@@ -311,6 +311,8 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
         same = all((kg[c, j, M.LST // 4 :][: nt[0]] == l).all() and (kg[c, j, M.HDR2 // 4 :][:2] == nt).all() for j in range(24))
         fail += ["lists differ between cores"] * (not same) + ["double"] * (len(set(ids)) != len(ids))
     okset = got == want | {own}
+    if os.environ.get("DSA_PICKS"):  # for picks.py: against prefill's choice
+        np.save(f"{os.environ['DSA_PICKS']}/decode_{layer}_{p}.npy", np.array(sorted(got)))
     print(f"RES chosen groups per chip {lists}, exact choice from the device's scores: {okset}" + ("" if okset else f" missing {sorted(want - got)[:5]} extra {sorted(got - want - {own})[:5]}"))
     fail += ["choice"] * (not okset)
     cut = kg[0, 23, M.CUT // 4 :][:8]

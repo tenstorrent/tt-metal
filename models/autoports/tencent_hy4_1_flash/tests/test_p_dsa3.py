@@ -112,6 +112,9 @@ def main(layer, T, start, end, text):
     t0 = s_[:, hc, 0].min(1)
     us = lambda c, i: np.round((s_[:, c, i].max(1) - t0) / 1350, 1).tolist()
     oc = [y * 11 + x for y in range(8) for x in range(-(-R // per))]
+    one, two = [i for i in hc if i // 11 < 4 and i % 11 < 8], [i for i in hc if not (i // 11 < 4 and i % 11 < 8)]
+    md = lambda c, i: round(float(np.median(s_[:, c, i] - t0[:, None])) / 1350, 1)
+    print("RES us, chip 0..3 median: set 0 has its weights' portions", [md(one, 18 + k) for k in range(4)], "all passed on", md(one, 16), "; the others their inputs", md(two, 18), "q_b", md(two, 19), "kv_b", md(two, 21))
     print(f"RES us, last core of each chip: weights here {us(hc, 32)}, first query made {us(hc, 33)}, first latents here {us(hc, 34)}, senders done {us(sc, 1)}, heads done {us(hc, 35)}, second program begins {us(oc, 2)}, ends {us(oc, 36)}; L1 {size} bytes")
     print("RES", "FAIL" if fails else "PASS", fails)
     sys.exit(bool(fails))

@@ -73,4 +73,5 @@ void kernel_main() {
     W32(B + STAMPS)[17] = k;
     for (uint32_t i = 0; i < 3; ++i) W32(B + STAMPS)[20 + i] = spent[i];
     W32(B + STAMPS)[23] = first;
+    if (bank == 0 && reader == 0) check_tasks(B);
 }

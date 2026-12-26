@@ -159,6 +159,7 @@ def stages(v, tok, pos, r, kinds):
         d.arena.now = None  # all counts from zero
         v.block(tok[pos : pos + r + 2], pos, 0)
         d.run(k + 2)  # the item after it: its first stamp is this one's end
+        v.one.feed += k + 2 == len(it)  # with the head the host has got tokens, and served the number after them
         ttnn.synchronize_device(v.m)
         mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)
         S = lambda cs, who, j, i=k: mem[[d.ix[x] for x in cs], (SM.STAMPS + who * 256 + (i % 4) * 64) // 4 + j].astype(np.int64)
@@ -167,7 +168,7 @@ def stages(v, tok, pos, r, kinds):
         rows = {
             MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("W io: latents sent", c.W, 1, 0), ("owner: latents summed, sent", c.own[:16], 0, 0), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: chosen", c.user, 0, 1), ("hub: set sent", [c.hub], 0, 1), ("user: weights sent", c.user, 0, 2),
                   ("hub: weights sent", [c.hub], 0, 5), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3), ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
-            SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k, 1, 0), ("K: token rows here", c.k, 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k, 0, 0), ("K: first o packed", c.k, 0, 2), ("K: o sent", c.k, 0, 3),
+            SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k[:r], 1, 0), ("K: token rows here", c.k[:r], 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k[:r], 0, 0), ("K: first o packed", c.k[:r], 0, 2), ("K: o sent", c.k[:r], 0, 3),
                   ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
             DSA: [("hub: q sent", [c.hub], 0, 0), ("W: query on latents done", c.W, 2, 1), ("W io: ready for the first job", c.W, 1, 0), ("W: gate done", c.W, 2, 3), ("W: first row's sums here", c.W, 2, 6), ("W io: last job sent", c.W, 1, 1), ("W: all o in place", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
         }.get(kind, [])  # fmt: skip

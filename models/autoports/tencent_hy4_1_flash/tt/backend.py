@@ -98,7 +98,7 @@ class DeviceBackend(Backend):
         self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, pool_blocks=num_blocks, arena=self.arena)
         self.snaps = Snapshots(self.u.d, self.plan_.snapshots)
         self.sixteen = self.pre = None
-        if os.environ.get("HY41_SIXTEEN", "0") == "1":
+        if os.environ.get("HY41_SIXTEEN", "1") == "1":
             from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 
             self.sixteen = SixteenUsers(self.u)
@@ -130,11 +130,12 @@ class DeviceBackend(Backend):
 
     def prefill(self, slot, tokens, start, end, want, sampling):
         """tokens: ids of positions start - 2 .. end - 1. The prompt's last token goes through decode, which gives the first new one"""
-        t, at, last = np.asarray(tokens), start, end if want == "none" else end - 1
+        t, at, last, chunks = np.asarray(tokens), start, end if want == "none" else end - 1, 0
         while at < end:
             if self.pre and at < last and at % self.plan_.kv_block == 0:  # the only places where a chunk may start
                 n = min(self.pre.sizes[-1], last - at)
                 self.pre.chunk(slot, t[at - start : at - start + n + 2], at, n)
+                chunks += 1
                 self._count("prefill_tokens", n)
             else:
                 n = 1
@@ -144,7 +145,7 @@ class DeviceBackend(Backend):
             at += n
         self.rows = None
         if want == "token":
-            return self.u.token(feed)
+            return self.u.token(feed, 10.0 + 2.0 * chunks)  # the chunks are only queued so far
         if want == "logits":
             return self.u.d.read_logits()
         ttnn.synchronize_device(self.m)

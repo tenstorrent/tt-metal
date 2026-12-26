@@ -126,8 +126,8 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P1 experts stage (scheme C) on layer 2, real routes | 3 | 0.6 | 1.43 ms simulated at 2048, 0.86 at 128 | 1.77 ms, 0.96 ms |
 | P2 2D matmul engine reading the decode image; router, pre, shared gate and up done, post, down, o_proj, dense MLP open | 3 | 0.4 so far | 85 % of FPU floor | 81 % attention set, 54 % MLP set |
 | P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | 0.5 | errors at bf16 rounding; shuffles 7.6 + 5.7 us at 128 tokens (wire) | both correct, not yet chained; boundary 35 us, shuffles 34-51 us at 128 |
-| P4 SWA attention and its rings | 3 | | | |
-| P5 DSA index, selection, attention, state | 4 | 3.0 so far (01:31-04:31, more than one of them waiting for the boards) | floors in the table below | correct at 128, 512, 2048 tokens; choice of groups up to 1M tokens before the chunk; 3 to 9 times the floor |
+| P4 SWA attention and its rings | 3 | 3.7 (0.8 of them waiting for the boards) | | correct at 128, 512, 2048 tokens; 92-130, 177-200, 556-565 us |
+| P5 DSA index, selection, attention, state | 4 | 4.1 so far (01:31-05:40, more than one of them waiting for the boards) | floors in the table below | correct at 128, 512, 2048 tokens; choice of groups up to 1M tokens before the chunk; 3 to 9 times the floor |
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
 | P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 so far (02:36-03:34, 128 tokens) | about 48 ms estimated at 128, target 200 | 88.3 ms at 128 tokens, correct |
 
@@ -176,12 +176,103 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | same; layer 5, 0-2048, four passes | 2048 | 4113 us | about 1050 | same | 9.8e-3 max |
 | same; layer 1, 1024-2901, four passes | 2048 | 6142 us | about 1270 | same | 1.0e-2 max; 1.19 groups |
 | its choice of groups alone, first program; 31K / 125K / 1043K tokens before (made-up keys) | 128 | 0.56 / 1.19 / 5.7 ms | 0.004 / 0.014 / 0.11 | same | 7.3 / 8.8 / 8.0 of 511 groups differ from fp32 on the host, all within 0.1 of the cut |
+| same, both data movement processors choose, cut by counts per interval; 31K / 1043K before | 128 | 0.26 / 2.7 ms | 0.004 / 0.11 | 9a2da420729 | the same groups as the first program |
+| sparse attention, all of it, with that; layer 5, 2304-2432 | 128 | 703 us as a trace | about 80 | same | 0.68 of 511 groups differ from the golden's |
+| same; layer 1, 3072-3584 | 512 | 1762 us (1864 before) | about 320 | same | 1.1e-2 max against fp64 on the device's choice; 2.77 groups |
+| same; layer 5, 2048-4096, four passes | 2048 | 6769 us (7341 before) | about 1300 | same | 1.90 groups |
+| HiFi3 instead of HiFi4 in the stream of latents | 512 | 1855 us against 1864 | | not kept | the same error, no gain: the FPU is not what stage 3 waits for |
 
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
 boundary's time is the wait for its constants (norms and F, 16 KB per core and hidden tile, read again by every tile row: 25 MB at
 2048 tokens): to be multicast later. The shuffle's lane cores wait for a flush every two packets. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
+
+## Known miss: scores of the sparse attention's index, more than 0.1 off (tests/test_p_dsa2.py prints FAIL)
+The test allows a score 0.1 against fp32. The number formats alone (bf16 query inputs, bfp8 query weights, bfp8 keys, bf16 query)
+exceed that: computed on the host with no other error, 0.115 on layer 1 and 0.164 on layer 5 (tokens 3072-3583), 5 to 19 of 426,000
+scores over 0.1. The first basis of the 0.1 was one run of 128 tokens (0.098). The limit stays, the test fails there.
+
+| Layer, tokens | Largest error | Formats alone (host) | Device against the same formats | Of the limit | Verdict on 0.1 |
+|---|---|---|---|---|---|
+| 1, 3072-3583 | 0.11 | 0.115 | 0.020 | 0.59 | FAIL |
+| 5, 3072-3583 | 0.17 | 0.164 | 0.023 | 0.65 | FAIL |
+| 5, 2304-2431 | 0.12 | 0.122 | 0.013 | 0.51 | FAIL |
+| 5, 512 tokens behind 125,184 with made-up keys | a chosen group 0.122 from the cut | 0.122 | 0.006 from the cut | 0.09 | FAIL |
+
+"The limit" of the check against the same formats is computed per score from the FPU's documented rounding (six standard deviations,
+0.03 median) and was fixed before its first run. The made-up keys are not larger than real ones: the scores' standard deviation is
+1.02 against 1.11, the formats' error 2.1 % of it against 2.0 %. In every run the choice is exactly that of the device's own scores
+where they can be read (not behind long contexts).
+
+## Formats of the sparse attention's index: stay at bfp8, and when to change them
+Condition: if the KL of the whole model on the served path at 32K or 131K misses its bound, the first thing to try is the query
+projection and the keys at bf16: about +17 us per decoded token at 32K, +196 us at 1M. Not built: no KL gain shown at 4K.
+Host only. Error: rms in % of the scores' standard deviation; groups: mean number of 511 that differ from fp32.
+
+| Change | Layer 0 | Layer 1 | Layer 5 | Layer 5 behind 122,880 made-up tokens | Decode, per chip and layer | Prefill, per chip, layer and pass |
+|---|---|---|---|---|---|---|
+| today: weights and keys bfp8 | 1.5 %, 2.0 | 2.5 %, 2.5 | 2.0 %, 2.2 | 1.9 %, 9.2 | | |
+| query projection bf16 | 1.0 %, 1.7 | 1.5 %, 2.3 | 1.5 %, 2.0 | 1.5 %, 8.2 | +0.96 us | +3.8 us |
+| token-key, head-weight projections bf16 | 1.6 %, 2.0 | 2.6 %, 2.4 | 1.9 %, 2.0 | 1.9 %, 9.3 | +0.8 us | not worked out |
+| keys bf16 | 1.3 %, 1.3 | 2.2 %, 1.5 | 1.4 %, 1.2 | 1.4 %, 4.9 | +0.06 / 0.5 / 1.9 / 15 us at 4K / 32K / 128K / 1M | at least as decode |
+| query projection and keys bf16 | 0.6 %, 0.8 | 0.8 %, 1.0 | 0.7 %, 0.8 | 0.6 %, 2.7 | the two together | the two together |
+| all bf16 | 0.5 %, 0.8 | 0.7 %, 0.9 | 0.6 %, 0.7 | 0.6 %, 2.6 | all three together | |
+
+Costs are bytes at 512 GB/s, no overheads, not measured. Keys at bf16 take 768 instead of 408 bytes per token (latents: 13,824).
+HiFi3 or HiFi4 for the query makes no difference. KL of the fp32 model with only the index in device formats, `mixed4k`, tokens
+2044-4095: 0.0009 today and 0.0009 at bf16 on the assistant's 123 tokens; 0.0069 and 0.0027 on the 140 scored ones, the difference
+from the 17 others; 0.18 and 0.14 over all, where rounding noise alone moves the mean by up to 0.045 (seen before token 2044).
+Not measured at 32K.
+
+## Timeline of a traced layer without attention, and what to change
+
+Layer 2, 2048 tokens (mixed4k), traced, device profiler, slowest chip; one run (work/ptime/first.csv, tests/test_p_time.py). The chips
+end at 5.87 to 6.03 ms; the 21 gaps between programs together are 12 us. "Median" is the median core's end. The floor is each program's own: FPU
+cycles, DRAM bytes at 512 GB/s, or bytes on the links. A dash: not calculated.
+
+| Program | Start us | Time us | Median core us | Floor us | Gap us | What the time is |
+|---|---|---|---|---|---|---|
+| o_proj | 0 | 319 | 307 | 254 (FPU) | 65 | |
+| o_proj to bf16 | 319 | 11 | 11 | - | - | |
+| shuffle out | 331 | 321 | 178 | 121 (links) | 200 | lane cores send last |
+| boundary | 653 | 110 | 100 | - | - | mostly the wait for its constants |
+| shuffle in | 763 | 282 | 215 | 91 (links) | 191 | |
+| park | 1045 | 96 | 59 | 49 (DRAM) | 47 | |
+| matmul 1 | 1141 | 135 | 130 | 79 (FPU) | 56 | |
+| glue 1 | 1277 | 39 | 20 | - | - | |
+| shuffle 1 | 1316 | 434 | 403 | 106 (links; an earlier version of this table said 27, which was wrong) | 328 | |
+| glue 2 (choice of 16 experts) | 1750 | 1063 | 13 | - | - | a scan of 64 tokens on each of 32 data movement cores |
+| experts | 2814 | 1804 | 1736 | 995 (DRAM) | 809 | |
+| sums to bf16, tilize | 4618 | 55 | 53 | - | - | |
+| shuffle 2 | 4674 | 376 | 5 | 61 (links) | 315 | |
+| add parts | 5050 | 12 | 11 | - | - | |
+| matmul 2 | 5062 | 51 | 37 | 24 (FPU) | 27 | |
+| matmul 3 | 5114 | 60 | 49 | 24 (FPU) | 36 | |
+| glue 5 | 5175 | 11 | 11 | - | - | |
+| unpark | 5187 | 71 | 48 | 49 (DRAM) | 22 | |
+| shuffle out | 5259 | 388 | 207 | 121 (links) | 267 | |
+| boundary | 5648 | 110 | 100 | - | - | |
+| shuffle in | 5758 | 267 | 205 | 91 (links) | 176 | |
+
+The six shuffles take 2.07 ms against 0.59 ms on the links. The parts measured alone had suggested less because glue 2 had not been
+timed and the shuffles had been taken at 0.31 and 0.26 ms.
+
+The same at 512 tokens (work/ptime/t512.csv, one run, slowest chip 2.59 ms, layer check passed), us, floor in brackets where calculated:
+o_proj 293 (64 FPU, but 244 for its reads: each step's weights lie in one DRAM bank, so one eighth of the DRAM works), to bf16 4, shuffle out 71 (30),
+boundary 39, shuffle in 67 (23), matmul 1 125 (20), glue 1 14, shuffle 1 119, glue 2 267, experts 1169 (974), sums and tilize 11,
+shuffle 2 63 (15), add parts 5, matmul 2 43 (6), matmul 3 69 (6), glue 5 4, shuffle out 92 (30), boundary 39, shuffle in 66 (23).
+
+Changes by gain per hour (branch prefill-fast; bounds from the table, not results):
+
+| Change | Bound us | Hours | State |
+|---|---|---|---|
+| Choice of experts on the compute threads of all 110 cores | about 1,000 | 1 | ids and weights bit-equal to the definition at 128, 512, 2048 tokens; time not measured |
+| Shuffles: only a lane's last packet to a core is counted; the router waits for all its writes at every counted packet (384 per lane before, 34 to 39 now) | 1,477 for all of the gap | 0.5 | written, compiled, not run; data equal; alone 184 out, 148 in at 2048, before about 310 and 260 |
+| Park and unpark during the shuffles, on data movement cores that are idle there | 167 | 0.7 | written, compiled, not run |
+| Boundary constants read during the shuffle before | below 220 | with the one above | written, compiled, not run |
+| o_proj, matmul 1: all weights asked for at once | 65 + 56; at 512 tokens about 200 | 0.4 | written, compiled, not run |
+| Experts stage nearer to its DRAM floor | 809 | open | after the fix of the counters |
 
 ## The chain (tt/prefill/chain.py, prefill.py)
 
@@ -204,7 +295,68 @@ order in which rows reach an adder core (fixed by a grid of 2^-21, as in decode)
 slices of an expert in bf16, which followed from the worker instead of the task. That was all: the whole model
 gives the same logits bit for bit in four runs (128 tokens).
 
+### The experts stage stopped now and then: a wrong answer from an atomic
+
+What happened. A test with 128 and 512 tokens stopped once in a trace run, and a server on 128 tokens stopped once after minutes of work.
+In the first dump all 8 readers with number 0 were short of requests while two workers waited. In the second, read from the stopped chip:
+48 tasks, 126 draws, all counted; the last answers of the 78 workers were 48 .. 125 without 119; the worker that should have had 119 held
+0xffffffff.
+
+Cause. Workers took their next task with an atomic add on a counter on worker 0, which draws from it too. Quoted from
+https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/NoC/Atomics.md (shared with Blackhole), section "Hardware bug
+(Blackhole): a response can carry the wrong `Result`":
+
+> The value that a request with `NOC_CMD_RESP_MARKED` writes back to `NOC_RET_ADDR_LO` is sometimes not its own `Result`. The atomic
+> operation itself is always performed correctly at the target, and the response is still counted [...] This happens at the target tile,
+> when another atomic that sends no response is still being performed against the target's L1, by the same NIU (so on the same NoC), as
+> the request's own operation starts. Such atomics are: Atomic requests without `NOC_CMD_RESP_MARKED`, from any tile, unicast or
+> broadcast. The writes of `Result` for atomic requests that the target tile itself issued with `NOC_CMD_RESP_MARKED` on that NoC [...]
+> The value written back is then either a 32-bit word from the 16 bytes that the other atomic operated on [...] or that word
+> bitwise-ORed with the correct `Result`. [...] Limiting the initiating tile to one outstanding atomic request is not sufficient.
+
+So a worker could be given worker 0's last ticket again: one task twice, another never. A version that put a mark (0xffffffff) into the
+answer's word first, because I took the answer to be late, was given the mark and waited for ever.
+
+Probe (tests/test_p_draw.py: 78 cores draw at once, rows as in the stage beside it, 4 chips):
+
+| Task counter on | Task numbers wrong | of | Row numbers wrong | of |
+|---|---|---|---|---|
+| worker 0, which draws too | 383 + 1,103 | 149,760,000 | 0 | 399,360,000 |
+| reader 0, which does not | 0 | 149,760,000 | 0 | 399,360,000 |
+
+(Two runs, 20 and 60 rounds.) One fault per 101,000 draws in the old place, with more cores drawing at the same time than in the stage.
+Speed: 962 us at 128 tokens, 957 before.
+
+Fix. The counter is on reader 0. Atomics that a core with a counter whose answers are used can issue or receive while draws are under way:
+
+| Core, NoC | Who | Atomics |
+|---|---|---|
+| reader 0, NoC 0 (tasks) and all 32 readers, NoC 1 (rows): issued | p_x_read, p_x_send, p_x_serve | none: DRAM reads, plain writes, flags as plain writes |
+| | p_x_add (compute) | none, no NoC |
+| | firmware at a kernel's end | none: a plain inline write to the dispatcher's stream register (firmware_common.h, notify_dispatch_core_done) |
+| | kernels of earlier programs on these cores | none left: every p_ kernel with atomics ends behind an atomics' barrier, and an answer is written before it is counted |
+| reader 0, NoC 0: received | p_x_work on 78 workers | draws; at a worker's end its two sums and one count: all answered, and answered requests are served one at a time |
+| 32 readers, NoC 1: received | p_x_out on 78 workers | draws of rows, answered |
+| all, either NoC: received | fabric routers (arrivals of the shuffle before) | answered: Blackhole's noc_fast_atomic_increment turns every unanswered request into an answered one; and a core waits for all its arrivals before that program ends |
+| workers | semaphores of the index phase, draws | answered, written into the workers' own L1; no worker holds a counter whose answers are used |
+
+No other kernel of prefill uses the value an atomic returns.
+
+Check that stays: every worker adds up its tickets and their squares; reader 0 compares with the sums for 0 .. n - 1 and holds the stage if
+they differ. A count would not do, it is right when one task is done twice and one never. The adders need none: each takes slots
+0 .. n - 1 one after the other, so a slot number given twice leaves another slot empty and the adder waits.
+
+Were wrong tokens possible before the fix? Yes. The stage could end with wrong sums if the task done twice (a) and the one never done (b)
+needed the same reader (a = b mod 4) and had the same number of tokens for each of the 32 adders. On the real routes of four texts
+(layers 2, 5 and 11 where there are stage files) this holds for 4.6e-4 of the pairs at 128 tokens and 4.7e-5 at 512: about one silent error
+in 2,000 stops at 128 tokens. Assumed: a is any of the 156 tickets before b (up to two rounds of the workers), all equally likely. Not
+covered: answers that are two numbers OR-ed. Stops seen at 128 tokens so far: one, in the version with the mark, where the wrong answer
+was the mark and could not end in wrong sums. Results at 128 tokens measured before the fix (below and in the served figures) carry
+this doubt; those of the whole model agreed with forced decode and, repeated, bit for bit.
+
 What the simulation and I got wrong:
+- I called the lost task a late answer, from reading the code, and told the others so before a test had shown it. The count of late
+  answers was 0 in half a million; the ISA documentation had the cause. Look there first when a primitive misbehaves.
 - My first prompt test scored positions 128-189 of mixed4k, which are not the assistant's: there forced decode is 0.60 nats from fp32
   too, so the test said nothing about prefill. It now scores the assistant's tokens only, like tests/test_model.py.
 - The first chain gave NaN: one matmul table for all layers of a kind, though layer 0, the engram layers (1, 21 and 11, 31) and the

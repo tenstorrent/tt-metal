@@ -40,6 +40,9 @@ void kernel_main() {
         return n;
     };
 #endif
+#if HAS_DSA == 2
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+#endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
@@ -84,23 +87,24 @@ void kernel_main() {
                     for (uint32_t f = 0; f < 4; ++f) noc_async_write_one_packet(B + ROPE + (2 + j) * T32 + f * 1024 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
                 noc_async_write_barrier();
                 const Attend a{B, me, chip, it, sparse, get_common_arg_val<uint32_t>(V_ARG0 + vs::A_END) + sub_of(it) * get_common_arg_val<uint32_t>(V_ARG0 + vs::A_END + 1), 0, pos};
-                const AttendIn in{a, lanes};
+                Attend::Ahead ahead;
+                const AttendIn in{a, lanes, ahead};
                 wait_for(B + S_KV, kv);
                 stamp(B, DM0, it, 5);
                 give(H_P);
                 take(H_STATS);
                 in.token(U_SEL_JOB(sparse, sub_of(it)));
-                wait_for(B + S_UIQ, WS * sparse);
+                in.reached_ahead(B + S_UIQ, WS * sparse);
                 give(H_P);
                 take(H_STATS);
                 in.index();
                 stamp(B, DM0, it, 6);
-                wait_for(B + S_UQV, WS * sparse);
+                in.reached_ahead(B + S_UQV, WS * sparse);
                 stamp(B, DM0, it, 7);
                 in.query();
                 stamp(B, DM0, it, 8);
                 give(QRD);
-                a.run(RD_A, FR_A);
+                a.run(ahead, RD_A, FR_A);
                 stamp(B, DM0, it, 9);
                 a.parts(lanes, FR_A);
                 stamp(B, DM0, it, 10);

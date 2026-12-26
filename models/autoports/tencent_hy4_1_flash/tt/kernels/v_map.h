@@ -27,11 +27,8 @@ enum Arg : uint32_t { A_VB, A_VU, A_VL, A_CHIP, A_KEY, A_KEYS, A_PT, A_KXY, A_UX
 struct Job { uint32_t seq, sub; const volatile uint32_t *pos, *slot; };     // seq from 1, never the same again; pos -1: row not in use
 // K cores, from A_VB. CUT [user]: lo, hi, shift, flags (1 final, 2 tie), tied score, -, -, tag
 constexpr uint32_t CUT = 0, SEGH = 0x200, SEG = 0x210, BUSY = 0x420, STAMPS = 0x440, PT = 0x840, HS = 0x1440, LO = 0x1C40, ADR = 0x2880,
-                   KRING = 0x3080, Q = KRING + RINGP * KEYPAGE, QS = 0x1440, QTAG = 0x140C, SCORES = Q + U * QS, VB_SIZE = SCORES + CHUNK * 256,
-                   // in the ring of key pages, when the pass's scores are through: lists of A, B's work
-                   LO2 = KRING, NTMP = LO2 + 3136, NTMP2 = NTMP + 512;
-constexpr uint32_t NPICK = 576;
-enum Seg : uint32_t { S_U, S_B0, S_NB, S_PT, S_N, S_REL, S_TWO };                  // user, first batch, batches, its page table entries, groups on this chip, which of the user's cores, shared by both RISCs
+                   KRING = 0x3080, Q = KRING + RINGP * KEYPAGE, QS = 0x1440, QTAG = 0x140C, SCORES = Q + U * QS, SHORT = SCORES + CHUNK * 256, NSHORT = 640 + 3 * U, NTMP = SHORT + NSHORT * 8, LOK = NTMP + 512, VB_SIZE = LOK + CAP * 8;
+enum Seg : uint32_t { S_U, S_B0, S_NB, S_PT, S_N, S_REL };                  // user, first batch, batches, its page table entries, groups on this chip, which of the user's cores
 constexpr uint32_t WQ = 4096;                                               // in Q: 4 tiles, then the weight tile
 static_assert(LO + 16 + PRIOR * 4 + CAP * 8 <= ADR && KRING % 64 == 0 && Q % 16 == 0);
 // user cores, from A_VU. In: UQ (4 tiles), UW (16 fp32), then V_IN = seq
@@ -73,6 +70,4 @@ inline uint32_t pass_end(const volatile uint32_t* pos, uint32_t u, uint32_t chip
     return u;
 }
 inline uint32_t core_begin(uint32_t n, uint32_t j) { return n * j / K; }
-// a user on `cores` cores in a pass of n batches: both data-movement RISCs of a core work on it
-constexpr bool shared(uint32_t n, uint32_t cores) { return n >= 2 * K && cores * 2 <= SELN; }
 }  // namespace vs

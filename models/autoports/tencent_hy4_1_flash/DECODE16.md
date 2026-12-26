@@ -161,14 +161,25 @@ Floor per chip in us, 16 users of the same length (paper):
 | = final list | 8.1 | 15.7 | 42 |
 
 Scores: the FPU waits for the unpacker most of the time (a key tile is used for 16 rows only: 16 cycles of products, about 47 of unpacking,
-measured), so the FPU term of the floor above is too low by that factor; relu, weights and buckets of a batch run on the SFPU between the
-products of the next batch, in the other half of DEST.
+measured), so the FPU term of the floor above is too low by that factor. Relu, weights and buckets run on the SFPU after a batch's products.
+Tried and dropped: running them between the products of the next batch, in the other half of DEST. Slower: scored after 71.8 instead of 62.5 us at
+128K tokens, 18.3 instead of 16.0 at 32K.
 
-Counting: a core counts every score (one pass over the bucket tiles). RISC reads of L1 come in lines of 16 B, a scattered read costs about 10
-cycles, so everything is laid out to be read in order. From a user's fifth batch on, scores above a rising threshold (180 scores of this core
-from there on; a chip's share of the best 511 is about 128) are noted with their groups; after the cut only the notes are read. Users with up to
-5 batches on a core have no notes, their scores are read directly; so are all scores of a user if the cut lies below the threshold or the
-notes did not fit (many equal scores).
+Counting (v_b.hpp): data movement B counts every score. For a user with more than 5 batches on the core, scores from a rising threshold on (170 of
+the core's scores from there on; a chip's share of the best 511 is about 128) are noted in the RISC's own memory with their bucket. If the first cut
+is the last one, as it nearly always is, the list comes straight from the notes: the bucket says what is certain, and only scores in the cut's
+bucket are looked up. For more rounds and among equal scores the notes become entries (score, group) in L1 first. If the cut lies below the
+threshold or the notes did not fit, all scores are read again.
+Stack: histogram and notes are 3.8 KB of B's 8 KB of local memory and leave 1.1 KB for the stack, of which item() and lists() need about 0.8 KB. An
+overflow does not stop anything, it overwrites the last notes (seen on the boards as wrong groups; the host simulation cannot show it). So no
+arrays on B's stack, and any other static data in its kernel comes off NPICK.
+Not taken, open: counting and lists on both data-movement RISCs (even batches on B, odd ones on A; commit e4a7f346506). At 32K tokens the final list
+comes after 39 instead of 45 us (both with the interleaved scorer), mostly because each RISC makes half of the lists; at 4K nothing changes, and
+at 128K it takes 100 instead of 94 us, as A counts instead of asking for key pages. It would pay between those, for about 4 KB more code.
+
+Measured, slowest of 16 users of about the same length, us from the start of the item (list of the certain groups / final list): 4K 16.0 / 17.6,
+32K 41.5 / 43.9, 128K 83.2 / 86.3; with the interleaved scorer: 256K in two passes 181 / 185. Many equal scores at 32K 72 / 75, scores outside the
+histogram at 4K 43 / 45.
 
 New tokens' keys (v_kb.hpp, v_kc.hpp): K core 16 + layer % 8 of the owner chip of a user's group norms the token's key, writes it to the slot's
 list, and with a group's last token pools the four and writes the pooled key into the index page, after the selection of the same layer.

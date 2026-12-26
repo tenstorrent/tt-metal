@@ -460,6 +460,14 @@ def times(d, r, chain, kind):
                 ("user: latents read, A", c.user, 0, 9), ("user: latents read, B", c.user, 1, 1), ("user: parts sent", c.user, 0, 10), ("lane: all packets out", c.lanes, 0, 0), ("user: chips' parts here", c.user, 0, 11), ("user: o sent, A", c.user, 0, 12), ("user: o sent, B", c.user, 1, 3), ("W: o in place", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)]
     rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("lane: output out", c.lanes, 0, 2), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3),
              ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3), ("owner: scalars here", c.own, 0, 7), ("owner: input sent", c.own, 0, 8), ("hub: input here", [c.hub], 0, 4), ("hub: input sent", [c.hub], 0, 7)]
+    if kind == D.DSA and d.sparse == 2:
+        f = lambda cs, who, k: np.round((S(cs, who, it, k)[0] - z[0]) / 1350, 1)
+        print("RES   chip 0, users: groups here", [int(r.raw(u, M.VUK + D.V.HDR2, 1)[0, 0]) for u in c.user])
+        for n, who, k in (("query here (compute)", 2, 0), ("first batch read, A", 0, 13), ("first batch read, B", 1, 4), ("first batch starts", 2, 1), ("first batch done", 2, 2), ("last batch read, A", 0, 14), ("last batch read, B", 1, 5), ("last batch starts", 2, 3), ("last batch done", 2, 4), ("sums as bf16", 2, 5), ("division starts", 2, 6)):
+            print(f"RES   {n:22s}", " ".join(f"{v:6.1f}" if 0 < v < 1000 else "     -" for v in f(c.user, who, k)))
+        for n, k in (("W io: index query out", 0), ("W io: query sent", 1)):
+            print(f"RES   {n:22s}", " ".join(f"{v:5.1f}" for v in f(c.W, 1, k)))
+        print("RES   its NoC               ", " ".join(f"{1 - c.noc[w]:5d}" for w in c.W), "at", c.W[::4])
     print("RES us after the item's input reached the first W core, last core of each chip (chip 0: first, median, last)")
     for n, cs, who, k in rows:
         v = (S(cs, who, it, k) - z[:, None]) / 1350

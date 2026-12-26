@@ -136,12 +136,19 @@ def report(texts):
             for g in gold:
                 p = f"{ROOT}/{g.text}/quant_{v}.npz"
                 if os.path.exists(p):
-                    z, m = np.load(p), metrics.target_mask(getattr(g, which), np.arange(len(g.tokens)))
+                    z, m = np.load(p), metrics.target_mask(getattr(g, which), g.logit_positions())
                     pool.append((g.text, z["kl"][m], z["top1"][m]))
             if len(pool) > 1:
                 pool.append(("ALL", *(np.concatenate(x) for x in list(zip(*pool))[1:])))
             for t, kl, top1 in pool:
                 print(json.dumps({"variant": v, "targets": which, "text": t, **metrics.summary(kl, top1)}))
+            for a, b in ((0, 2048), (2048, 1 << 40)) if which == "model_mask" and len(pool) > 1 else ():
+                far = [metrics.target_mask(g.model_mask, g.logit_positions()) for g in gold]
+                far = np.concatenate([(lambda q: (q >= a) & (q < b))(g.logit_positions()[m]) for g, m in zip(gold, far)])
+                _, kl, top1 = pool[-1]
+                if len(far) == len(kl) and far.any():
+                    print(json.dumps({"variant": v, "targets": which, "text": f"ALL at {a}-{b if b < 1 << 40 else ''}",
+                                      **metrics.summary(kl[far], top1[far])}))  # fmt: skip
 
 
 def main():
@@ -180,11 +187,11 @@ def main():
         for v, ref, seqs in runs:
             pool = []
             for g, sq in zip(gold, seqs):
-                lg = ref.logits(ref.final(sq))
+                pos = g.logit_positions()
+                lg = ref.logits(ref.final(sq)[pos])
                 kl, top1 = metrics.compare(g.logits(), lg)
-                pos = np.arange(sq.T)
                 m = metrics.target_mask(g.score_mask, pos)
-                tg = np.append(g.tokens[1:], 0)
+                tg = np.append(g.tokens[1:], 0)[pos]
                 loss = metrics.nll(lg, tg)[m].mean()
                 np.savez(f"{ROOT}/{g.text}/quant_{v}.npz", kl=kl, top1=top1)
                 pool.append((kl[m], top1[m]))

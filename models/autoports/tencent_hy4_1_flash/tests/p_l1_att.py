@@ -88,7 +88,7 @@ def swa(b, P):
             if not (g < 13 if PASSES == 2 else g < 12):
                 continue
             gi = g if PASSES == 2 else g % G
-            g0, p1, p2, pw, pk, late_ = g - gi, (1, 3)[p], (2, 4)[p], ((1, 2), (3, 3))[p], (2, 3)[p], (2, (3, 4))[p]
+            g0, p1, p2, pw, pk, late_ = g - gi, (1, 3)[p], (2, 4)[p], ((1, 2), (3, 3))[p], (2, 3)[p], (2, (3.5, 4))[p]
             r0, r1 = span(gi, ATT, R)
             k0, k1 = span(gi, kvr, R + prior)
             late = D["PK_LATE"]
@@ -237,7 +237,7 @@ def d2a(b, P):
                 for s in range(me["j"], min(me["tiles"], port), me["team"]):
                     a("W", "scin", per + s * 128, 128, "b", 1, sync="portion", core=to)
             if me["q0"] < me["q1"]:
-                a("W", "P_SORT", D["P_SORT"], 2 * D["PD_SORT"], "a/b", 1, own=True)
+                a("W", "P_SORT", D["P_SORT"], D["P_EX"] - D["P_SORT"], "a/b", 1, own=True)
                 a("W", "ex", D["P_EX"] + chip * me["perq"] * 3136, (me["q1"] - me["q0"]) * 3136, "a/b", 1, own=True)
                 for q in range(me["q1"] - me["q0"]):
                     a("R", ("scin",), D["P_SCIN"] + q * port * 128, min(me["tiles"], port) * 128, "a/b", 1, sync="portion")
@@ -257,7 +257,7 @@ def d2b(b, P):
             a("W", "stamps", 0x180, 0x40, 0, sync="stamps")
             if not me["on"] or me["q0"] >= me["q1"]:
                 continue
-            a("W", "P_SORT", D["P_SORT"], 2 * D["PD_SORT"], 0, own=True)
+            a("W", "P_SORT", D["P_SORT"], D["P_EX"] - D["P_SORT"], 0, own=True)
             a("W", "list", D["P_LIST"], (me["q1"] - me["q0"]) * 1088, 0, own=True)
             for q in range(me["q0"], me["q1"]):
                 if me["own"](q) > 511:

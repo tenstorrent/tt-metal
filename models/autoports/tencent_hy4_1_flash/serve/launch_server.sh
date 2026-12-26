@@ -20,6 +20,8 @@ rm -f "$DIR/server.pid" "$DIR/stats.json"; [ -f "$DIR/server.log" ] && mv "$DIR/
 # One torch thread in the server: with 8 on a shared host, the engine's small tensor ops wait on each other and every
 # prefill/decode switch costs four times as much (serve/NOTES.md). A backend that needs threads to load weights sets its own.
 export HY41_STATS_PATH=$DIR/stats.json OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+# A stopped chip becomes an error of the engine, and the server exits, instead of silence: seconds without progress of the dispatcher.
+export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-30}
 [ $MODE != device ] && export HY41_BACKEND=models.autoports.tencent_hy4_1_flash.serve.fake_backend:FakeBackend
 CMD=(python -m models.autoports.tencent_hy4_1_flash.serve.vllm_main --model "$SNAP" --port "$PORT" --pid-file "$DIR/server.pid" ${ARGS[@]+"${ARGS[@]}"})
 cd "$CK" || exit 1

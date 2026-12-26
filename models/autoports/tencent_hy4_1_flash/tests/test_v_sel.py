@@ -380,7 +380,7 @@ def check(P, seats, pos, kg, rg, ug):
         v = us(st[0][k, i, b] - t0[0, k, i])
         print(f"RES   user {n:22s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
     s = kg[0, :, M.STAMPS // 4 :][:, : 256].reshape(M.K, 8, 32)[:, N & 7].astype(np.int64)
-    for b, n in {0: "a begins", 1: "a keys read", 8: "b begins", 9: "b counted", 10: "b histograms sent", 13: "b short lists ready", 11: "b last cut here", 12: "b lists sent", 16: "t query here", 17: "t scored"}.items():
+    for b, n in {0: "a begins", 1: "a keys read", 8: "b begins", 9: "b counted", 10: "b histograms sent", 11: "b last cut here", 12: "b lists sent", 16: "t query here", 17: "t scored"}.items():
         v = us(s[:, b] - t0[0, 0, i])
         print(f"RES   K {n:25s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
     full = s[:, 15]

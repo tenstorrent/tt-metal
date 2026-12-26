@@ -7,6 +7,14 @@ namespace d16 {
 struct AttendIn {
     const Attend& a;
     const uint32_t* lanes;
+    Attend::Ahead& h;  // units read while this RISC waits
+    void reached_ahead(uint32_t sem, uint32_t v) const {  // wait_for, with reads in between
+        for (uint32_t i = 0; i < 40 && !reached(sem, v); ++i) {
+            a.ahead(h);
+            invalidate_l1_cache();
+        }
+        wait_for(sem, v);
+    }
     inline void packet(uint32_t src, uint32_t len, uint32_t lane, uint32_t slot) const {  // its last 16 B: the item's number
         const uint32_t B = a.B;
         L(src + len)[3] = a.item + 1;
@@ -32,6 +40,7 @@ struct AttendIn {
                 f(c);
                 todo &= ~(1u << c);
             }
+            if (todo) a.ahead(h);
         }
     }
     void token(const vs::Job& J) const {  // the compute kernel has made the row

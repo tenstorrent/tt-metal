@@ -102,6 +102,8 @@ inline void a_last() { a_last_tile<224>(); a_last_tile<192>(); }
 namespace d16 {
 struct AttendC {
     uint32_t B, item, seq;
+    void stamp_in(uint32_t k) const { UNPACK((*reinterpret_cast<volatile uint32_t*>(B + stamp_at(TR, item, k)) = now())); }
+    void stamp_out(uint32_t k) const { PACK((ckernel::tensix_sync(), *reinterpret_cast<volatile uint32_t*>(B + stamp_at(TR, item, k)) = now())); }
     static inline void ready() { PACK((ckernel::tensix_sync())); }
     static inline void tell(uint32_t cb) { cb_reserve_back(cb, 1); cb_push_back(cb, 1); }
     static inline void here(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
@@ -165,9 +167,11 @@ struct AttendC {
     }
     void attend() const {
         here(QRD);
+        stamp_in(0);
         for (uint32_t b = 0;; ++b) {
             here(RD_A);
             here(RD_B);
+            stamp_in(b ? 3 : 1);
             volatile uint32_t* d = reinterpret_cast<volatile uint32_t*>(B + UBD + (b & 1) * 16);
             const uint32_t t = vs::tag(seq, b + 1);
             [[maybe_unused]] const uint32_t t0 = now();
@@ -176,7 +180,7 @@ struct AttendC {
                 && !gave_up(t0, B + UBD + (b & 1) * 16 + 12, t)
 #endif
             );
-            const uint32_t n = d[0], valid = d[1], last = d[2], units = B + UUN + (b & 1) * 8 * UNITB;
+            const uint32_t n = d[0], valid = d[1], last = d[2], units = B + UUN + (b & 1) * BU * UNITB;
             if (n) scores(units, n, valid);
             reconfig_full_operand<SrcOrder::Reverse>(A_IN0, A_IN1);
             pack_reconfig_data_format<true>(A_O32);
@@ -186,6 +190,7 @@ struct AttendC {
             ready();
             tell(FR_A);
             tell(FR_B);
+            stamp_out(b ? 4 : 2);
             if (last) break;
         }
         // as bf16 for the owner chips
@@ -205,8 +210,10 @@ struct AttendC {
     }
     // this chip's 8 heads: the four chips' sums / (exp(sink) + their divisors)
     void divide() const {
+        stamp_out(5);
         here(RD_A);
         here(RD_B);
+        stamp_in(6);
         begin_sfpu();
         pack_reconfig_data_format<true>(bnd::C_O32);
         tile_regs_acquire();

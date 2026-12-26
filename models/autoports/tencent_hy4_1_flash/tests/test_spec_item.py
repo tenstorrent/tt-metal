@@ -166,8 +166,9 @@ class Sparse:
         bad = [int((a != b).sum()) for a, b in zip(got, self.h)]
         check("pool in DRAM: the new rows and keys and nothing else", not any(bad), f"{bad} words differ")
 
-    def o(self, d, t, parts=False):
-        """[8, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64"""
+    def o(self, d, t, parts=False, own_q=None):
+        """[8, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64. own_q [32, 576]: the device's
+        query, then also over the latents as the pool holds them (bf16)"""
         w = lambda n: d.hc.w(f"model.layers.{self.l}.self_attn." + n).astype(np.float64)
         kv, sink, out = w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192], np.exp(w("learnable_sink_param").reshape(-1, 1)), []
         for n in t:
@@ -177,6 +178,10 @@ class Sparse:
             p = p[p <= n]
             q = self.q[i]
             qv = np.einsum("hk,hkl->hl", q[:, :192], kv)
+            if own_q is not None:
+                a = (self.rows[p].astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+                z = np.exp(own_q.astype(np.float64) @ a.T / 16)
+                return z @ a[:, :512], z.sum(1)
             z = np.exp((qv @ self.lat[p].T + q[:, 192:] @ self.kr[p].T) / 16)
             if parts:  # of the only user: query on the latents, rotary query, sums, their divisor without the sink
                 return qv, q[:, 192:], z @ self.lat[p], z.sum(1)
@@ -199,6 +204,19 @@ def write_rings(d):
 
 
 SHARED = {}
+
+
+def rounded_o(ck, st, t, s0, s1):
+    """layer 0: rounding o_proj's weights to bfp8, as every program holds them, alone moves its output by 1.1e-2 and the streams by up to 1.7e-2.
+    The reference's o_proj and streams with these weights, so that the limits keep to what the kernels do"""
+    w = ck.raw("model.layers.0.self_attn.o_proj.weight").float().numpy().astype(np.float64).T
+    x = w.reshape(len(w), -1, 16)
+    q = 2.0 ** (np.floor(np.log2(np.abs(x).max(2, keepdims=True))) - 6)
+    o = (st("attn_heads", t) * st("attn_gate", t)).reshape(len(t), -1).astype(np.float64) @ (np.clip(np.rint(x / q), -127, 127) * q).reshape(w.shape)
+    n = ck.raw("model.layers.0.self_attn.post_proj_norm.weight").float().numpy().astype(np.float64)
+    a = st("o_proj", t) * n
+    u = ((s1 - s0).astype(np.float64) * a[:, None]).sum(2) / (a * a).sum(1)[:, None]  # what each stream takes of it
+    return o, s0 + u[..., None] * (o * n)[:, None]
 
 
 def item(m, g, l, what):
@@ -314,7 +332,9 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         tile = lambda a: a.reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
         raw16 = lambda core, a, n: (r.raw(core, a, n, np.uint16).astype(np.uint32) << 16).view(np.float32)
         q18 = np.concatenate([tile(raw16(d.r.k[0], qat(k), 1024)[0]) for k in range(18)], 1)
-        rep("last job: query on the latents", q18[:, :512], qv, 1e-2)
+        e = np.linalg.norm(q18[:, :512] - qv, axis=1) / np.linalg.norm(qv, axis=1)
+        print(f"RES   last job: query on the latents by head: worst {e.max():.1e}, median {np.median(e):.1e}")
+        rep("last job: query on the latents, all heads", q18[:, :512].reshape(1, -1), qv.reshape(1, -1), 1e-2)
         rep("last job: rotary query", q18[:, 512:], qr, 1e-2)
         got = np.zeros((4, 4, 8, 512)), np.zeros((4, 4, 8))  # owner chip, chip of the part, head
         for o in range(4):
@@ -323,8 +343,14 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
                     a = M.LDSA + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
                     got[0][o, c, w * 4 : w * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
                     got[1][o, c, w * 4 : w * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
-        rep("last job: sums", got[0].sum(1).reshape(32, 512), num, 1e-2)
-        rep("last job: divisors", got[1].sum(1).reshape(1, 32), den[None], 1e-2)
+        # the exponent (score / 16, up to 19) turns the inputs' rounding to bf16 into an error of a head's sums: against the reference they are only
+        # shown, the kernels' own error is that against fp64 on the inputs they had. o below is against the reference
+        nd, dd = got[0].sum(1).reshape(32, 512), got[1].sum(1).reshape(1, 32)
+        e = np.linalg.norm(nd - num, axis=1) / np.linalg.norm(num, axis=1)
+        print(f"RES   last job: sums by head against the reference: worst {e.max():.1e}, median {np.median(e):.1e}")
+        num, den = sp.o(d, t[u : u + 1], own_q=q18)
+        rep("last job: sums by head, from the device's query", nd, num, 1e-2)
+        rep("last job: divisors, from the device's query", dd, den[None], 1e-2)
         print("RES   divisors, heads 0-3, by chip", got[1][0, :, :4].round(2).tolist(), "reference", den[:4].round(2).tolist())
         ol = h(M.OL, 512)
         check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
@@ -348,7 +374,10 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
             print("RES   divisor", den[:8].round(2).tolist(), "sink", sink[:8].round(2).tolist())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(U, -1), 1e-2)
         rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(U, -1), 1e-2)
-        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
+        oref = st("o_proj", t)
+        if l == 0:
+            oref, s1 = rounded_o(ck, st, t, g.resid_in(0).numpy()[t], s1)
+        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), oref, 1e-2)
     if kind == D.MOE:
         rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 2e-2)
         ids = np.stack([r.raw(c, M.TIDS, 16, np.uint16) for c in d.r.user], 1)

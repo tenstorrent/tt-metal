@@ -69,10 +69,13 @@ constexpr uint32_t OKV = HIGH, OQB = OKV + 18 * H32, OG = OQB + 4 * H32, OV = OG
 // The query's norm is x w / rms(x). x w goes round as it is; 1 / rms(x) is one factor of all scores of a user, so it can come later:
 // the sums of squares of the 32 W cores meet on the user core, the K core multiplies in the exponential.
 // WQN: w, 32 values per attention layer; WQX: those of the layer at hand in four rows; OQS: sums of squares; OQN: x w, bf16
-constexpr uint32_t WQN = OQA + H32, WQX = WQN + 42 * 128 + 128, OQS = WQX + N32, OQN = OQS + H32, W_END = OQN + H16;
+// WQN lasts from step to step, so it lies behind the engram rows and the experts' weights that every core receives at EVB
+static_assert(OQA + H32 <= EVB + 3072 * 16);
+constexpr uint32_t WQN = EVB + 3072 * 16, WQX = WQN + 42 * 128 + 128, OQS = WQX + N32, OQN = OQS + H32, W_END = OQN + H16;
 // sparse layers: per user the chips' sums (d_map.h W_NUM, W_DEN), kv_a and index query as half tiles, the users' o one after the other. All is
 // used before the output projection writes OOP. QF: rms factors of the queries, a row per user, comes with Q
-constexpr uint32_t OSUM = PRIV, OSUM1 = 4352, DKV = OSUM + 16 * OSUM1, DIQ = DKV + 23 * H32, OLU = DIQ + 2 * H32, QF = SCORES;
+constexpr uint32_t OSUM = PRIV, OSUM1 = 4352, DKV = OSUM + U * OSUM1, DIQ = DKV + 23 * H32, OLU = DIQ + 2 * H32, QF = SCORES;
+static_assert(OLU + (U + 1) * 1024 <= PRIV + 96 * H32);  // the pack of the last user's o writes a whole tile
 constexpr uint32_t OPD = HIGH, DGI = OPD + 8 * H32;                                                          // layer 0
 constexpr uint32_t OBEST = HIGH, BESTW = OBEST + T32;                                                        // sampler
 // owners: 96 hidden values = 3 half tiles j. IN [j][W core], IN2 [j][8 banks, up projection, 3 of zeros], P [2][chip][j]

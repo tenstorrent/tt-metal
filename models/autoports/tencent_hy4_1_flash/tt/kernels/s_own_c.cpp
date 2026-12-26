@@ -129,15 +129,15 @@ void kernel_main() {
                     BSFPU(u_sum4h);
                     to_pack();
                     pack_reconfig_data_format<true>(OH32);
-                    st(OH32, 0, B + EI + m * T32);  // the parts are not needed any more
+                    st(OH32, 0, B + EI + m * H32);  // the parts are not needed any more
                     tile_regs_release();
                 }
                 readback();
                 begin_sfpu(H32C);
                 tile_regs_acquire();
-                for (uint32_t m = 0; m < 4; ++m) ld(H32C, B + EI + m * T32, m);
+                for (uint32_t m = 0; m < 4; ++m) ld(H32C, B + EI + m * H32, m);
                 BSFPU(u_keys);
-                ld(H32C, B + EI + 4 * T32, 0);
+                ld(H32C, B + EI + 4 * H32, 0);
                 BSFPU(u_spread_value);
                 to_pack();
                 pack_reconfig_data_format<true>(O32);

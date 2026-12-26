@@ -1,4 +1,4 @@
-Status: current: server with 16 users and prefill at 128 tokens (determinism with 16 requests, 100 prompts in a row, GPQA-10); an unexplained prefill hang seen once in the 128+512 test | started at: 2026-12-26T04:38:00Z | next: soak of prefill at 128 and 512, then two short SWE-bench Pro tasks; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: prefill at 128 and 512 tokens, two faults fixed, proof on one build | started at: 2026-12-26T05:52:00Z | next: prefill on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -104,5 +104,49 @@ Evidence from the stopped chip, read over tt-exalens: 126 draws served (48 tasks
 work/logs/1226_045105_serve_hang.triage and _l1.npz. Two earlier explanations (a late answer; a lost or misdirected one) were wrong.
 No other kernel of the port uses a returned value except p_x_out, whose counters sit on cores that issue no atomics.
 
-Fix in work: the counter on a core without atomics; a probe that must reproduce the fault with the old placement and show none with the
-new one; a check of the tickets' sums; 600 mixed chunks. Open: whether wrong tokens, not only a stop, were possible.
+Probe (task counter on a core that draws / on one that does not, 37.4 million draws each): 383 wrong answers / 0; the row counters of
+p_x_out, which sit on reader cores: 0 of 99.8 million in each case. Longer run (05:33Z): 1103 wrong of 112 million with the old place, 0 of 112 million with
+the new one, 0 of 300 million row numbers in each case.
+
+Fix (e2eadc23fea, not yet run in the chain): the task counter sits on reader 0, which issues no atomics in the stage; the stage checks the
+sum of the tickets and of their squares and does not end if they differ. The server turns a stopped chip into an error after 30 s without
+progress (TT_METAL_OPERATION_TIMEOUT_SECONDS; not yet tried on a real stop). Passed: 1e8 draws. To pass before prefill is on again: the chain at 128
+and 512 tokens, 600 mixed chunks, a run with a wrong sum on purpose.
+
+Wrong tokens before the fix were possible but unlikely: the lost and the doubled task must have the same reader and the same number of
+rows for every adder, 4.6e-4 of the pairs at 128 tokens, so about one silent error in 2,000 stops (assuming the wrong answer is worker
+0's older ticket; answers OR-ed from two numbers not covered). Figures measured at 128 tokens before the fix are repeated on the fixed build.
+
+## First server with 16 users (2026-12-26 05:05-05:22Z, build 2daf31a9dd6, HY41_SIXTEEN=1, prefill off: prompts through decode)
+
+| Check | Result |
+|---|---|
+| 128 in, 128 out, 1 user | 156.7 tokens/s, first token 851 ms |
+| Session continued from the prefix cache against a cold start | equal, both kinds |
+| 17 requests alone against together (serve/checks/determinism) | **4 differ** (2048, 2049 and 3000 token prompts within 1-5 tokens, 300 tokens at token 37); 13 equal, 5000 tokens among them |
+| GPQA-10 (run gpqa10_a), about 7.5 min | 10/10, 95 % Wilson interval 72-100; 92,658 tokens, no request error, 0 % of the decode steps sampled on the host |
+| Scan of the replies | three Chinese words in English reasoning, each with the right meaning: the model's own mixing of languages, not corrupted output |
+
+Requests alone run in the one-user program, together in the 16-user program. serve/checks/pair.py (05:39Z, build 98a63377b1b) compares
+their probabilities on 13 prompts, 64 tokens each or up to the first difference:
+
+- The same request twice in a full batch: equal in all 13 cases, tokens and 20 best log probabilities.
+- KL between the two programs 0.000-0.049 mean per case, the size of each program's own distance to fp32.
+- 5 cases take another token at some point. In 4 the two best tokens were 0.07-0.19 nats apart, about as much as the programs differ there.
+- In one (mixed4k cut at 2500, token 20) the leading token was ahead by 1.84 and moved by 2.01, KL 1.0. Such single positions exist in the
+  host's simulation of the number formats alone too (KL above 0.5 at 0.05-0.5 % of the positions of code and reason, up to 3.5); here it was
+  1 of about 640. That fits rounding that tips the choice of an expert or group, but is not shown for this position: fp32 on the same
+  context is still to be made.
+
+Known limit until then, and the check stays as it is and FAILS: a greedy reply can differ with whether other requests run at the same time.
+
+## Defect: prefill's choice of experts could be wrong for some tokens (found by reading 2026-12-26 05:50Z, fix 7d3d05222f9 not yet run)
+
+At 128 and 512 tokens (not 2048) one program cleared the experts' inbox flags in memory from which the same program still read router keys
+and scores. At 128 tokens experts 192-207 could drop out of the choice for tokens 0-7 and 32-39 of a chunk; at 512 a chosen expert could get
+weight 0 in 6 of 16 tile rows. It gives no stop and no error, and repeated runs can agree bit for bit. How many tokens were hit is being measured.
+
+Results with prefill on before the fix, to be repeated: KL 0.0039 of prefilled against forced prompts, the chains at 128 and 512 tokens, first
+token 97.6 ms and 157.3 tokens/s (times, hardly affected), the determinism probe of build f50a6c64a34, the hung session of 04:41Z.
+Not affected, because prompts went through decode: all accuracy figures of decode against fp32, the 22 API tests of build 41ae96b7858, GPQA-10
+(gpqa10_a), the comparison of both decode programs.
