@@ -7,8 +7,7 @@ Both variants share the architecture and differ only in config values (RoPE base
 MSA flags) and checkpoint format. A run's variant is:
 
 * detected from the checkpoint's own ``config.json`` when ``HF_MODEL`` points at one (``detect_variant``:
-  the text config's ``architectures`` entry, else the model-defining fields), so a checkpoint is never
-  paired with the wrong defaults;
+  the text config's architecture and model-defining fields);
 * else ``M3_MODEL_VARIANT`` (tests / harnesses without a checkpoint, e.g. random weights);
 * else ``MiniMax-M3``.
 
@@ -128,13 +127,23 @@ def config_differences(a: dict, b: dict) -> list:
 def detect_variant(text_config: dict) -> ModelVariant:
     """The variant a checkpoint's text config belongs to.
 
-    Matches the text config's ``architectures`` entry first (the two releases name their text model
-    differently); a config without a known architecture matches the variant whose model-defining fields it
-    equals exactly. An architecture match whose fields differ is still that variant (a truncated or patched
-    checkpoint), with a warning: the model runs on the checkpoint's own values. Raises ValueError otherwise.
+    Identify MiniMax-M3.1-Flash by its RoPE base and attention schedule because it shares M3's architecture name.
+    Otherwise match by architecture, warning if the model-defining fields differ, or by an exact field match
+    if the architecture is unknown. The model uses the checkpoint's values. Raises ValueError otherwise.
     """
     text_config = text_config_dict(text_config)
     archs = text_config.get("architectures") or []
+    if "MiniMaxM3SparseForCausalLM" in archs:
+        m31 = VARIANTS["MiniMax-M3.1"]
+        m31_config = m31.config
+        m31_schedule = m31_config["sparse_attention_config"]["sparse_attention_freq"]
+        sparse_config = text_config.get("sparse_attention_config")
+        if (
+            text_config.get("rope_theta") == m31_config["rope_theta"]
+            and isinstance(sparse_config, dict)
+            and sparse_config.get("sparse_attention_freq") == m31_schedule
+        ):
+            return m31
     for variant in VARIANTS.values():
         if variant.architecture in archs:
             diffs = config_differences(variant.config, text_config)
