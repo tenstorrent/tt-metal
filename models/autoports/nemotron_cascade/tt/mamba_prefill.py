@@ -38,6 +38,7 @@ def run(
     push_bc=None,
     pair_carry=None,
     packed_start=None,
+    share_decay=0,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -90,6 +91,8 @@ def run(
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         return c.x + c.y * 256
 
+    if share_decay and not (share_decay in (1, 2) and lookahead and gather_pipeline and push_bc == 1 and compact):
+        raise ValueError("Shared decay requires compact pipelined scan with unicast B/C and convolution lookahead")
     fp, bf = scan_buffers(length, compact)
     if push_bc:
         bf[15] *= 2
@@ -104,7 +107,7 @@ def run(
             modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
         desc = ttnn.CBFormatDescriptor(buffer_index=cb, data_format=fmt, page_size=size)
         cbs.append(ttnn.CBDescriptor(total_size=count * size, core_ranges=cores, format_descriptors=[desc]))
-    flags = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+    flags = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(3 if share_decay == 2 else 2)]
     # Each independent segment has its own metadata and cache state.
     # Output blocks are 32 tiles, a whole number of eight-bank stripes.
     # Projected blocks are 81 tiles, so the reader must offset page IDs.
@@ -165,6 +168,7 @@ def run(
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])
                 + ([("PAIR_CARRY", "1")] if pair_carry else [])
+                + ([("SHARE_SCAN_DECAY", str(share_decay))] if share_decay else [])
                 + ([("WIDE_CARRY", "1")] if wide_carry else [])
                 + ([("GATHER_PIPELINE", "1")] if gather_pipeline else [])
                 + ([("DEFER_SCAN_WRITE", "1")] if defer_write else [])

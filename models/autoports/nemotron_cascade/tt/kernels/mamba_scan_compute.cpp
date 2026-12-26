@@ -39,6 +39,82 @@ inline void prefix() {
     output(16, 2);
 }
 
+inline void decay_matrix(uint32_t B, uint32_t C) {
+    // W[i,j] = (C[i] @ B[j]^T) * exp(prefix[i] - prefix[j]), j <= i.
+    tile_regs_acquire();
+    matrix(15, 15, C, B, 4, true, 0);
+    copy_from(19, 0, 1);
+    copy_from(18, 1, 2);
+    copy_tile(18, 2, 3);
+    sfpu_bcast_col_init();
+    sfpu_add_bcast_col(1, 2);
+    sfpu_bcast_row_init();
+    sfpu_sub_bcast_row(1, 3);
+    exp_tile_init<false>();
+    exp_tile<false>(1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    output(33);
+}
+
+inline void scale_decay(uint32_t B, uint32_t total) {
+    cb_reserve_back(26, 4);
+    pack_reconfig_data_format(26);
+#ifdef COMPACT_SCAN
+    // All columns share exp(prefix[last] - prefix). Reuse the vector
+    // twice while retaining unrounded products until the BF16 pack.
+    for (uint32_t base = 0; base < 4; base += 2) {
+        tile_regs_acquire();
+        copy_from(18, 1, 2);
+        binop_with_scalar_tile_init();
+        rsub_unary_tile(2, total, VectorMode::C);
+        exp_tile_init<false>();
+        exp_tile<false>(2, VectorMode::C);
+        copy_from(15, B + base, 0);
+        copy_tile(15, B + base + 1, 1);
+        sfpu_bcast_col_init();
+        sfpu_mul_bcast_col(0, 2);
+        sfpu_mul_bcast_col(1, 2);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, 26);
+        pack_tile(1, 26);
+        tile_regs_release();
+    }
+#else
+    for (uint32_t i = 0; i < 4; ++i) {
+        tile_regs_acquire();
+        copy_from(15, B + i, 0);
+        copy_from(18, 1, 1);
+        binop_with_scalar_tile_init();
+        rsub_unary_tile(1, total);
+        exp_tile_init<false>();
+        exp_tile<false>(1);
+        sfpu_bcast_col_init();
+        sfpu_mul_bcast_col(0, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, 26);
+        tile_regs_release();
+    }
+#endif
+    cb_push_back(26, 4);
+}
+
+#ifdef SHARE_SCAN_DECAY
+inline void decay_helper(uint32_t core) {
+    const uint32_t B = 32 + ((core - decay_base) / 8) * 4;
+    cb_wait_front(15, 48);
+    cb_wait_front(18, 3);
+#if SHARE_SCAN_DECAY == 2
+    decay_matrix(B, B + 8);
+#endif
+    scale_decay(B, read_tile_value(18, 1, 512 + 15 * 16));
+    cb_pop_front(15, 48);
+    cb_pop_front(18, 3);
+}
+#endif
+
 inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(prior, 4);
 #ifndef GATHER_PIPELINE
@@ -58,21 +134,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(15, 48);
 #endif
     cb_wait_front(18, 3);
-    // W[i,j] = (C[i] @ B[j]^T) * exp(prefix[i] - prefix[j]), j <= i.
-    tile_regs_acquire();
-    matrix(15, 15, C, B, 4, true, 0);
-    copy_from(19, 0, 1);
-    copy_from(18, 1, 2);
-    copy_tile(18, 2, 3);
-    sfpu_bcast_col_init();
-    sfpu_add_bcast_col(1, 2);
-    sfpu_bcast_row_init();
-    sfpu_sub_bcast_row(1, 3);
-    exp_tile_init<false>();
-    exp_tile<false>(1);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    output(33);
+#if SHARE_SCAN_DECAY != 2
+    decay_matrix(B, C);
+#endif
 
     tile_regs_acquire();
     copy_from(15, core, 0);
@@ -121,7 +185,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 
     // S' = exp(prefix[-1]) S + (dt X)^T @ (exp(prefix[-1]-prefix) B)
     constexpr uint32_t last = 512 + 15 * 16;
+#ifndef SHARE_SCAN_DECAY
     const uint32_t total = read_tile_value(18, 1, last);
+#endif
     const uint32_t carry = read_tile_value(31, 0, last);
     cb_pop_front(31, 1);
     tile_regs_acquire();
@@ -130,47 +196,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     transpose_tile(22, 0, 0);
     output(23);
     cb_pop_front(22, 1);
-    cb_reserve_back(26, 4);
-    pack_reconfig_data_format(26);
-#ifdef COMPACT_SCAN
-    // All columns share exp(prefix[last] - prefix). Reuse the vector
-    // twice while retaining unrounded products until the BF16 pack.
-    for (uint32_t base = 0; base < 4; base += 2) {
-        tile_regs_acquire();
-        copy_from(18, 1, 2);
-        binop_with_scalar_tile_init();
-        rsub_unary_tile(2, total, VectorMode::C);
-        exp_tile_init<false>();
-        exp_tile<false>(2, VectorMode::C);
-        copy_from(15, B + base, 0);
-        copy_tile(15, B + base + 1, 1);
-        sfpu_bcast_col_init();
-        sfpu_mul_bcast_col(0, 2);
-        sfpu_mul_bcast_col(1, 2);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, 26);
-        pack_tile(1, 26);
-        tile_regs_release();
-    }
-#else
-    for (uint32_t i = 0; i < 4; ++i) {
-        tile_regs_acquire();
-        copy_from(15, B + i, 0);
-        copy_from(18, 1, 1);
-        binop_with_scalar_tile_init();
-        rsub_unary_tile(1, total);
-        exp_tile_init<false>();
-        exp_tile<false>(1);
-        sfpu_bcast_col_init();
-        sfpu_mul_bcast_col(0, 1);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, 26);
-        tile_regs_release();
-    }
+#ifndef SHARE_SCAN_DECAY
+    scale_decay(B, total);
 #endif
-    cb_push_back(26, 4);
     cb_pop_front(15, 48);
     cb_pop_front(18, 3);
     cb_wait_front(23, 1);
@@ -252,6 +280,27 @@ void kernel_main() {
 
     compute_kernel_hw_startup(4, 13, 14);
     const uint32_t channel = core - scan_norm_offset;
+#ifdef SHARE_SCAN_DECAY
+    if (decay_worker(core)) {
+#ifdef COUNTED_SCAN
+        cb_wait_front(9, 1);
+        const uint32_t count = read_tile_value(9, 0, 0);
+        cb_pop_front(9, 1);
+#else
+        const uint32_t count = get_arg_val<uint32_t>(1);
+#endif
+#if SHARE_SCAN_DECAY == 2
+        cb_wait_front(19, 1);
+#endif
+        for (uint32_t b = 0; b < count; ++b) {
+            cascade_ssm::decay_helper(core);
+        }
+#if SHARE_SCAN_DECAY == 2
+        cb_pop_front(19, 1);
+#endif
+        return;
+    }
+#endif
     if (core > 48 && channel >= 32) {
 #ifdef MAMBA_FUSED_POST
         if (core < 84) {
@@ -272,9 +321,11 @@ void kernel_main() {
 #else
     const uint32_t blocks = get_arg_val<uint32_t>(1);
 #endif
+#if SHARE_SCAN_DECAY != 2
     if (core < 32) {
         cb_wait_front(19, 1);
     }
+#endif
     if (core == 48) {
         cb_wait_front(25, 2);
     }
@@ -346,9 +397,11 @@ void kernel_main() {
 #ifdef MAMBA_FUSED_POST
     cb_pop_front(3, 32);
 #endif
+#if SHARE_SCAN_DECAY != 2
     if (core < 32) {
         cb_pop_front(19, 1);
     }
+#endif
     if (core < 48 || channel < 32) {
         cb_pop_front(13, 7);
     }

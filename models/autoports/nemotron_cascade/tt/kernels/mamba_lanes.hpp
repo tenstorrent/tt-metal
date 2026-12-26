@@ -41,3 +41,10 @@ constexpr uint32_t scan_norm_offset = 0;
 #if defined(MAMBA_PROBE) && (MAMBA_PROBE & 4096)
 #define SCAN_NORM_GROUP 1
 #endif
+
+#ifdef SHARE_SCAN_DECAY
+// One helper per local head, after the 49 projections and 32 X/norm
+// workers. Both channel halves consume its four scaled B tiles.
+constexpr uint32_t decay_base = 81;
+inline bool decay_worker(uint32_t core) { return core >= decay_base && core < decay_base + 16; }
+#endif

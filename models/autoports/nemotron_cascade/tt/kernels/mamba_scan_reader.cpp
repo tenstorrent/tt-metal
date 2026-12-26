@@ -13,6 +13,32 @@ inline void prefetch_post(uint32_t core, uint32_t group) {
 }
 #endif
 
+inline void prepare_mask() {
+    cb_reserve_back(19, 1);
+#ifdef COMPACT_SCAN
+    auto* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(19));
+    for (uint32_t face = 0; face < 4; ++face) {
+        for (uint32_t row = 0; row < 16; ++row) {
+            const uint32_t r = (face / 2) * 16 + row;
+#pragma GCC unroll 8
+            for (uint32_t pair = 0; pair < 8; ++pair) {
+                const uint32_t c = (face % 2) * 16 + pair * 2;
+                mask[128 * face + 8 * row + pair] = c > r ? 0xff80ff80 : c == r ? 0xff800000 : 0;
+            }
+        }
+    }
+#else
+    auto* mask = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(19));
+    for (uint32_t r = 0; r < 32; ++r) {
+        for (uint32_t c = 0; c < 32; ++c) {
+            const uint32_t offset = (r / 16) * 512 + (c / 16) * 256 + (r % 16) * 16 + c % 16;
+            mask[offset] = c > r ? 0xff80 : 0;
+        }
+    }
+#endif
+    cb_push_back(19, 1);
+}
+
 void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(0);
 #ifdef LOOKAHEAD_CONV
@@ -47,6 +73,28 @@ void kernel_main() {
         noc_async_read_page(0, labels, buf);
         noc_async_read_barrier();
         cb_push_back(24, 2);
+    }
+#endif
+#ifdef SHARE_SCAN_DECAY
+    if (decay_worker(worker)) {
+#if SHARE_SCAN_DECAY == 2
+        prepare_mask();
+#endif
+#ifdef COUNTED_SCAN
+        if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= 128) {
+            blocks = (meta[2] + 31) / 32;
+        }
+        cb_reserve_back(9, 1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9)) = blocks;
+        cb_push_back(9, 1);
+#else
+        const InterleavedAddrGen<true> labels = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
+        cb_reserve_back(24, 2);
+        noc_async_read_page(0, labels, buf);
+        noc_async_read_barrier();
+        cb_push_back(24, 2);
+#endif
+        return;
     }
 #endif
     if (core > 48) {
@@ -107,29 +155,9 @@ void kernel_main() {
 #endif
         tail = count > 0 && count < 32 ? count : 32;
         if (worker < 32) {
-            cb_reserve_back(19, 1);
-#ifdef COMPACT_SCAN
-            auto* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(19));
-            for (uint32_t face = 0; face < 4; ++face) {
-                for (uint32_t row = 0; row < 16; ++row) {
-                    const uint32_t r = (face / 2) * 16 + row;
-#pragma GCC unroll 8
-                    for (uint32_t pair = 0; pair < 8; ++pair) {
-                        const uint32_t c = (face % 2) * 16 + pair * 2;
-                        mask[128 * face + 8 * row + pair] = c > r ? 0xff80ff80 : c == r ? 0xff800000 : 0;
-                    }
-                }
-            }
-#else
-            auto* mask = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(19));
-            for (uint32_t r = 0; r < 32; ++r) {
-                for (uint32_t c = 0; c < 32; ++c) {
-                    const uint32_t offset = (r / 16) * 512 + (c / 16) * 256 + (r % 16) * 16 + c % 16;
-                    mask[offset] = c > r ? 0xff80 : 0;
-                }
-            }
+#if SHARE_SCAN_DECAY != 2
+            prepare_mask();
 #endif
-            cb_push_back(19, 1);
         }
     }
     for (uint32_t b = 0; b < blocks; ++b) {

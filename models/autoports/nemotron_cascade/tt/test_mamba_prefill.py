@@ -28,6 +28,7 @@ def exercise(
     defer_write=False,
     push_bc=0,
     pair_carry=False,
+    share_decay=0,
 ):
     from transformers import DynamicCache
 
@@ -81,6 +82,7 @@ def exercise(
             defer_write=defer_write,
             push_bc=push_bc,
             pair_carry=pair_carry,
+            share_decay=share_decay,
             timing=timer,
         )
 
@@ -151,6 +153,7 @@ def exercise(
                 defer_write=defer_write,
                 push_bc=push_bc,
                 pair_carry=pair_carry,
+                share_decay=share_decay,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -212,6 +215,7 @@ def exercise(
                 defer_write=defer_write and physical == 128,
                 push_bc=push_bc if physical == 128 else 0,
                 pair_carry=pair_carry and physical == 128,
+                share_decay=share_decay if physical == 128 else 0,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -291,6 +295,7 @@ def main():
     p.add_argument("--push-defer", action="store_true")
     p.add_argument("--push-lookahead", action="store_true")
     p.add_argument("--compare-pair-carry", action="store_true")
+    p.add_argument("--compare-decay", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -384,6 +389,29 @@ def main():
                         defer_write=delay,
                         push_bc=push,
                         pair_carry=pair,
+                    )
+                    for a, b in zip(first, other, strict=True):
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
+                for share in args.compare_decay:
+                    print(f"SSD shared B {share=}", flush=True)
+                    other = exercise(
+                        dev,
+                        i,
+                        n,
+                        args.benchmark,
+                        args.prefix,
+                        args.read_noc0,
+                        True,
+                        args.counted,
+                        True,
+                        split_norm=True,
+                        lookahead=True,
+                        gather_pipeline=True,
+                        fold_norm=True,
+                        defer_write=True,
+                        push_bc=1,
+                        pair_carry=True,
+                        share_decay=share,
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)

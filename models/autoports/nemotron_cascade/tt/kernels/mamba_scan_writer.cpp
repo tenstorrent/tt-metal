@@ -9,6 +9,13 @@
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef SHARE_SCAN_DECAY
+    const bool helper = decay_worker(core);
+    const uint32_t head = helper ? core - decay_base : core / 2;
+#else
+    constexpr bool helper = false;
+    const uint32_t head = core / 2;
+#endif
 #ifdef MAMBA_FUSED_POST
     uint32_t blocks = GROUPS * 4;
     constexpr uint32_t carry_arg = 34;
@@ -25,7 +32,7 @@ void kernel_main() {
 #elif defined(LOOKAHEAD_CONV)
     // Lookahead removes the X convolution on each state worker. Its
     // writer must still wait for metadata before the first dt gather.
-    if (core < 32) {
+    if (core < 32 || helper) {
         cb_wait_front(24, 2);
     }
 #endif
@@ -88,7 +95,7 @@ void kernel_main() {
     stamp(0);
     for (uint32_t b = 0; b < blocks; ++b) {
         stamp(1);
-        if (core < 32) {
+        if (core < 32 || helper) {
             cb_reserve_back(15, 48);
         }
 #ifdef LOOKAHEAD_CONV
@@ -112,11 +119,26 @@ void kernel_main() {
             // first barrier of b-1 required completed carries for b-2.
             const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + core) * 2048;
 #if PUSH_SCAN_BC == 1
-            constexpr uint32_t consumers = 16;
-            const uint32_t base = ((core / 4) % 2) * consumers;
-            for (uint32_t i = 0; i < consumers; ++i) {
-                const uint32_t peer = base + (i + core) % consumers;
-                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+#ifdef SHARE_SCAN_DECAY
+            // Helpers always need B. Only matrix sharing also needs C.
+            if (SHARE_SCAN_DECAY == 2 || core < 40) {
+                for (uint32_t i = 0; i < 8; ++i) {
+                    const uint32_t peer = decay_base + 8 * ((core / 4) % 2) + (i + core) % 8;
+                    noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+                }
+            }
+#endif
+#if SHARE_SCAN_DECAY == 2
+            // With a shared W the state worker only consumes C.
+            if (core >= 40)
+#endif
+            {
+                constexpr uint32_t consumers = 16;
+                const uint32_t base = ((core / 4) % 2) * consumers;
+                for (uint32_t i = 0; i < consumers; ++i) {
+                    const uint32_t peer = base + (i + core) % consumers;
+                    noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+                }
             }
 #else
             exchange(core, get_read_ptr(14), dst, 2048);
@@ -148,13 +170,15 @@ void kernel_main() {
         }
         barrier(core);
         stamp(2);
-        if (core < 32) {
+        if (core < 32 || helper) {
             // The delayed pops at the next barrier keep remote producers
             // from overwriting these single-tile buffers on the next chunk.
 #ifndef PREFIX_BROADCAST
             noc_async_read(peer_addr(48, get_read_ptr(16)), get_write_ptr(17), 8192);
 #endif
-            noc_async_read(peer_addr(core + x_offset, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
+            if (!helper) {
+                noc_async_read(peer_addr(core + x_offset, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
+            }
 #ifndef PUSH_SCAN_BC
             for (uint32_t lane = 0; lane < 8; ++lane) {
 #ifdef PREFIX_BROADCAST
@@ -191,8 +215,8 @@ void kernel_main() {
                     for (uint32_t r = 0; r < 16; ++r) {
                         const uint32_t col = h * 512 + r * 16;
                         const uint32_t row = h * 256 + r;
-                        const uint32_t step = src[col + core / 2];
-                        const uint32_t sum = src[1024 + col + core / 2];
+                        const uint32_t step = src[col + head];
+                        const uint32_t sum = src[1024 + col + head];
                         dest[col] = step;
                         dest[1024 + col] = sum;
                         dest[2048 + row] = sum;
@@ -206,8 +230,8 @@ void kernel_main() {
                     uint32_t col = (i / 16) * 512 + (i % 16) * 16;
                     uint32_t row = (i / 16) * 256 + i % 16;
                     if (i < live) {
-                        dest[col] = src[col + core / 2];
-                        p = src[1024 + col + core / 2];
+                        dest[col] = src[col + head];
+                        p = src[1024 + col + head];
                     } else {
                         dest[col] = 0;
                     }
@@ -230,11 +254,51 @@ void kernel_main() {
 #endif
             cb_reserve_back(21, 32);
         }
+#ifdef SHARE_SCAN_DECAY
+        if (helper) {
+#if SHARE_SCAN_DECAY == 2
+            cb_wait_front(33, 1);
+            const uint32_t w = get_read_ptr(33);
+            for (uint32_t i = 0; i < 2; ++i) {
+                noc_async_write(w, peer_addr(2 * head + i, w), 2048);
+            }
+            noc_async_write_barrier();
+            for (uint32_t i = 0; i < 2; ++i) {
+                noc_semaphore_inc(peer_addr(2 * head + i, get_semaphore(2)), 1);
+            }
+            cb_pop_front(33, 1);
+#endif
+            cb_wait_front(26, 4);
+            const uint32_t addr = get_read_ptr(26);
+            for (uint32_t i = 0; i < 2; ++i) {
+                noc_async_write(addr, peer_addr(2 * head + i, addr), 8192);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(26, 4);
+        }
+#endif
         if (core < 32) {
+#ifdef SHARE_SCAN_DECAY
+            // Prior carry completion at the first barrier guarantees
+            // the previous CB26 generation is no longer in use.
+            cb_reserve_back(26, 4);
+#if SHARE_SCAN_DECAY == 2
+            cb_reserve_back(33, 1);
+            auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+            noc_semaphore_wait(done, 1);
+            noc_semaphore_set(done, 0);
+            cb_push_back(33, 1);
+#endif
+#endif
             cb_wait_front(20, 1);
             stamp(4);
         }
         barrier(core);
+#ifdef SHARE_SCAN_DECAY
+        if (core < 32) {
+            cb_push_back(26, 4);
+        }
+#endif
         if (conv) {
             cb_pop_front(14, 1);
         } else if (core == 48) {
@@ -310,7 +374,7 @@ void kernel_main() {
 #ifdef COUNTED_SCAN
     cb_pop_front(24, 2);
 #elif defined(LOOKAHEAD_CONV)
-    if (core < 32) {
+    if (core < 32 || helper) {
         cb_pop_front(24, 2);
     }
 #endif
