@@ -130,7 +130,7 @@ def run_compressed_custom_mm(
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
     in0_start_tile=0,
     *,
-    source="sources/quasar/compressed_custom_mm_quasar_test.cpp",
+    kernel_templates=(),
     pack_in1=pack_compressed_in1,
     requires_vector_ext=False,
     ttsim_skip_reason=TTSIM_SKIP_REASON,
@@ -138,8 +138,8 @@ def run_compressed_custom_mm(
     """Run one variant and check it against the golden.
 
     The keyword arguments select the kernel. Their defaults are the tile version of this module;
-    test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing, the build
-    option and the ttsim skip reason of the face version.
+    test_face_compressed_custom_mm_quasar.py passes the template parameter, the in1 packing, the
+    build option and the ttsim skip reason of the face version.
     """
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(ttsim_skip_reason)
@@ -189,11 +189,12 @@ def run_compressed_custom_mm(
     in0_faces = pack_in0_faces(in0_buffer, in0_buffer_tiles, FORMATS.input_format)
 
     configuration = TestConfig(
-        source,
+        "sources/quasar/compressed_custom_mm_quasar_test.cpp",
         FORMATS,
         templates=[
             MATH_FIDELITY(FIDELITY),
             DEST_SYNC(DestSync.Half),
+            *kernel_templates,
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),

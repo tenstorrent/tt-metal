@@ -8,8 +8,9 @@ Quasar version of the Blackhole face_compressed_mm (test_matmul_face_compressed.
 [M, kt_dim * 32] with M in {1, 2, 4, 8}, times in1 [kt_dim * 32, ct_dim * 32], where every 16x16 face
 of an in1 tile has its own MX format and all-zero faces are not stored.
 
-The inputs, the golden and the result check are those of test_compressed_custom_mm_quasar.py, whose
-runner this test calls. Only the packing of in1 and the kernel differ.
+The inputs, the golden, the result check and the test source are those of
+test_compressed_custom_mm_quasar.py, whose runner this test calls. Only the packing of in1 and the
+unpack kernel differ.
 """
 
 import pytest
@@ -31,6 +32,7 @@ from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM
 from helpers.param_config import parametrize, runtime
 from helpers.stimuli_generator import StimuliSpec
+from helpers.test_variant_parameters import COMPRESSED_MM_PER_FACE
 from quasar.test_compressed_custom_mm_quasar import (
     CT_KT_ROWS,
     DEEPSEEK_SHAPES,
@@ -46,10 +48,11 @@ TTSIM_SKIP_REASON = (
     "explicitly out of scope)."
 )
 
-# What the runner of the tile test needs to run this kernel instead. The unpack thread pushes its
-# ARG FIFO entries with vector stores.
+# What the runner of the tile test needs to run this kernel instead. The template parameter makes
+# the test source call the face version, and the unpack thread pushes its ARG FIFO entries with
+# vector stores.
 FACE_KERNEL = dict(
-    source="sources/quasar/face_compressed_custom_mm_quasar_test.cpp",
+    kernel_templates=[COMPRESSED_MM_PER_FACE()],
     pack_in1=pack_face_compressed_in1,
     requires_vector_ext=True,
     ttsim_skip_reason=TTSIM_SKIP_REASON,
