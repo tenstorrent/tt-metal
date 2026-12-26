@@ -49,7 +49,7 @@ inline void barrier(uint32_t core) {
     }
 }
 
-#if defined(ATTENTION) || defined(MOE)
+#if defined(ATTENTION) || defined(MOE) || defined(MAMBA)
 inline uint64_t peer_addr(uint32_t core, uint32_t offset) {
     // NoC0 translated worker columns need not be contiguous. The host
     // supplies the ten diagonal coordinates of the Cartesian worker grid.

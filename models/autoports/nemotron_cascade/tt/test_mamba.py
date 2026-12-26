@@ -38,7 +38,7 @@ def prefill(weights, i, x):
     return pack_cache(cache.layers[i].conv_states[0], cache.layers[i].recurrent_states[0], 1)
 
 
-def exercise(mesh, layer_index, steps, batch, benchmark=False):
+def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False):
     import ttnn
 
     from .layer import Weights, check, run, upload
@@ -63,23 +63,29 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False):
 
     def replay(pos):
         rows = torch.zeros(32, 2688)
-        rows[:batch] = x[pos]
+        # Rotate slot ownership and stagger admission. Negative positions
+        # are inactive and must never overwrite live state.
+        offsets = torch.arange(batch) if stagger else torch.zeros(batch, dtype=torch.long)
+        positions = pos - offsets
+        active = positions >= 0
+        rows[:batch] = x[positions.clamp_min(0)]
         inp = upload(mesh, rows)
         meta = torch.full((16, 2), -1, dtype=torch.int32)
-        meta[:batch, 0] = torch.arange(batch)
-        meta[:batch, 1] = pos
+        meta[:batch, 0] = torch.arange(batch).roll(3)
+        meta[:batch, 1] = positions.clamp_min(-1)
         slots = ttnn.from_torch(meta.reshape(1, 32), device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         run(
             mesh, batch, "MAMBA", 81, inp, g, up, down, out, metadata=slots, aux=aux, extra_cbs=mamba.cbs(), modes=modes
         )
         partials = [ttnn.to_torch(t).reshape(32, -1)[:batch].float() for t in ttnn.get_device_tensors(out)]
-        actual = sum(partials)
-        desired = expected[pos] - x[pos]
-        residual = rows[:batch] + actual
-        maxerr = (residual - expected[pos]).abs().max()
+        actual = sum(partials)[active]
+        target = expected[positions[active]]
+        desired = target - rows[:batch][active]
+        residual = rows[:batch][active] + actual
+        maxerr = (residual - target).abs().max()
         print(f"layer={layer_index} pos={pos} B={batch} residual_maxerr={maxerr:.6g}", flush=True)
         check(actual, desired.expand_as(actual))
-        check(residual, expected[pos].expand_as(residual))
+        check(residual, target)
 
     if benchmark:
         # Replay the same layer at position zero, including both TP projections.
@@ -131,7 +137,7 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False):
         launch(timer)
         ts = torch.stack([ttnn.to_torch(t).to(torch.int64) for t in ttnn.get_device_tensors(timer)])
         prev = 0
-        for k in (1, 2, 3, 10, 11, 12, 13, 14, 4, 7, 9):
+        for k in (1, 2, 3, 15, 10, 11, 12, 16, 17, 13, 14, 18, 4, 7, 9):
             d = ((ts[:, :32, k] - ts[:, :32, prev]) % 2**32).float()
             print(f"SSM stage {prev}..{k} median cycles {d.median().item():.0f}, maximum {d.max().item():.0f}")
             prev = k
@@ -153,6 +159,7 @@ def main():
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--stagger", action="store_true")
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
     args = parser.parse_args()
@@ -172,7 +179,7 @@ def main():
         else:
             indices = [args.layer]
         for index in indices:
-            exercise(dev, index, args.steps, args.batch, args.benchmark)
+            exercise(dev, index, args.steps, args.batch, args.benchmark, args.stagger)
     finally:
         ttnn.close_mesh_device(dev)
 

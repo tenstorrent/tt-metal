@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-inline void mamba_send(uint32_t core, uint32_t src, uint32_t dst) {
-    // Only the first BATCH_SIZE rows carry live users.
-    constexpr uint32_t size = 32 * BATCH_SIZE;
-    exchange(core, src, dst, size);
-    exchange(core, src + 512, dst + 512, size);
+inline void mamba_pull(uint32_t peer, uint32_t src, uint32_t dst) {
+    if constexpr (BATCH_SIZE == 16) {
+        noc_async_read(peer_addr(peer, src), dst, 1024);
+    } else {
+        constexpr uint32_t size = 32 * BATCH_SIZE;
+        noc_async_read(peer_addr(peer, src), dst, size);
+        noc_async_read(peer_addr(peer, src + 512), dst + 512, size);
+    }
 }
 
 inline auto mamba_lanes(uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr); }
@@ -50,24 +53,22 @@ inline void mixer(uint32_t core) {
         noc_async_read_barrier();
         cb_push_back(12, 3);
         cb_wait_front(14, 1);
-        mamba_send(core, get_read_ptr(14), get_write_ptr(15) + core * 2048);
     } else if (core == 48) {
         cb_wait_front(16, 2);
-        for (uint32_t t = 0; t < 2; ++t) {
-            exchange(core, get_read_ptr(16) + t * 4096, get_write_ptr(17) + t * 4096, BATCH_SIZE * 64);
-        }
     }
+    // The workers publish single-use CBs, all occupying exactly one cycle.
+    // A consumer fetches only its B/C rows, with no all-to-all multicast.
+    stamp(15);
     barrier(core);
     stamp(10);
-    if (core < 48) {
-        cb_pop_front(14, 1);
-    }
-    if (core == 48) {
-        cb_pop_front(16, 2);
+    if (core < 32) {
+        for (uint32_t t = 0; t < 2; ++t) {
+            noc_async_read(peer_addr(48, get_read_ptr(16) + t * 4096), get_write_ptr(17) + t * 4096, BATCH_SIZE * 64);
+        }
+        noc_async_read_barrier();
     }
     cb_push_back(17, 2);
-    // Scratch 15 is private to this writer after the all-core barrier.
-    const uint32_t conv = get_write_ptr(15);
+    const uint32_t conv = get_read_ptr(14);
     cb_reserve_back(21, 32);
     if (core < 32) {
         const uint32_t buf = get_read_ptr(24);
@@ -78,12 +79,12 @@ inline void mixer(uint32_t core) {
             const uint32_t base = get_write_ptr(18);
             for (uint32_t t = 0; t < 8; ++t) {
                 const uint32_t idx = 32 + (t / 4) * 8 + (core / 16) * 4 + (t % 4);
-                uint32_t src = conv + idx * 2048 + j * 32;
+                uint32_t src = conv + j * 32;
                 uint32_t dst = base + (t + 2) * 2048;
-                noc_async_read(get_noc_addr(src), dst, 32);
-                noc_async_read(get_noc_addr(src + 512), dst + 512, 32);
+                noc_async_read(peer_addr(idx, src), dst, 32);
+                noc_async_read(peer_addr(idx, src + 512), dst + 512, 32);
             }
-            mamba_transpose(conv + core * 2048 + j * 32, base, true);
+            mamba_transpose(conv + j * 32, base, true);
             mamba_transpose(projected + core * 2048 + j * 32, base + 2048, true);
             noc_async_read_barrier();
             cb_push_back(18, 10);
@@ -105,21 +106,37 @@ inline void mixer(uint32_t core) {
             noc_async_write_barrier();
             cb_pop_front(11, 4);
         }
-        mamba_send(core, local, get_write_ptr(21) + core * 2048);
     }
     if (core < 48) {
         cb_pop_front(24, 2);
+        cb_pop_front(14, 1);
+    } else if (core == 48) {
+        cb_pop_front(16, 2);
     }
+    stamp(16);
     barrier(core);
+    stamp(17);
+    if (core < 32) {
+        for (uint32_t i = core & 16; i < (core & 16) + 16; ++i) {
+            mamba_pull(i, get_write_ptr(28), get_write_ptr(21) + i * 2048);
+        }
+        noc_async_read_barrier();
+    }
     cb_push_back(21, 32);
     stamp(13);
     cb_reserve_back(5, 32);
     if (core < 32) {
         cb_wait_front(27, 1);
         stamp(14);
-        mamba_send(core, get_read_ptr(27), get_write_ptr(5) + core * 2048);
     }
     barrier(core);
+    stamp(18);
+    if (core < 84) {
+        for (uint32_t i = 0; i < 32; ++i) {
+            mamba_pull(i, get_read_ptr(27), get_write_ptr(5) + i * 2048);
+        }
+        noc_async_read_barrier();
+    }
     if (core < 32) {
         cb_pop_front(27, 1);
     }

@@ -127,7 +127,7 @@ def run(
             core_ranges=cores,
             defines=defines,
             compile_time_args=(
-                [xy(i, i) for i in range(10)] if name == "writer" and mode in ("ATTENTION", "MOE") else []
+                [xy(i, i) for i in range(10)] if name == "writer" and mode in ("ATTENTION", "MOE", "MAMBA") else []
             ),
             runtime_args=rt,
             config=config,
