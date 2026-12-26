@@ -90,6 +90,11 @@ def fresh(m, A, layer, slot, pool, lat, key, table, output, runs, chunks, layers
         print(f"RES fresh, run {run}{way}: words that differ from this way's first run: output, lists, latents, keys, unfinished group {off}; written outside of the chunks' blocks {stray}", flush=True)
         if any(stray):
             same.bad.setdefault("outside", []).append((run, sum(stray), []))
+    for way in ("", ", behind the chunk in front"):
+        if "latents" + way in same.wrote:  # garbage differs from what belongs there, so a word that no run changed was not written. A page: 16 tokens
+            miss = int((~same.wrote["latents" + way][:, : (end - start) // 16]).sum())
+            if miss:
+                same.bad.setdefault("latents not written" + way, []).append((0, miss, []))
     for t in tids:
         ttnn.release_trace(m, t)
     return same.report("fresh")
@@ -103,7 +108,8 @@ def edge(m, ck, A, layer, slot, pool, lat, key, output, entry, plans):
 
     sizes, bad = {A.T: A}, []
     waste = garbage(np.random.default_rng(9), (4, 110, A.st.size // 4))
-    want = sorted({c for plan in plans for c in plan})
+    times = [tuple(map(int, v.split(":"))) for v in os.environ.get("EDGE_TIME", "").split(",") if v]
+    want = sorted({c for plan in [*plans, times] for c in plan})
     for T in sorted({c[0] for c in want} - {A.T}):
         sizes[T] = dsa.Dsa(m, ck, T, A.st.l1, 0x1000, [layer], pool, A.t["chunk"], fixed=A.fix)
         assert sizes[T].end <= A.st.size
@@ -172,7 +178,7 @@ def edge(m, ck, A, layer, slot, pool, lat, key, output, entry, plans):
             fine = not any(off.values()) and x == y == 0 and np.isfinite(b["output"].view(np.float32)).all()
             bad += [] if fine else [f"{i}:{k}"]
             print(f"RES edge {i}, first {k} chunks, last {plan[k - 1]}, lists {'sent' if sent else 'not sent'}: words that differ {list(off.values())}; counts that disagree {x} {y}", flush=True)
-    for c in [tuple(map(int, v.split(":"))) for v in os.environ.get("EDGE_TIME", "").split(",") if v]:
+    for c in times:
         took = []
         for on in (False, True, False, True):
             empty(on)
@@ -234,6 +240,7 @@ def case(m, fixed, layer, T, start, end, text):
                            pool_stride=(blocks * 2 * dsa.GROUP, blocks // 8 * dsa.KEYPAGE), dsa=[None, layer])  # fmt: skip
     A = dsa.Dsa(m, ck, T, st.l1, 0x1000, [layer], pool, page, fixed=fixed.setdefault(layer, None) or dsa.Fixed(m, ck, [layer], stop=None))
     fixed[layer] = A.fix
+    A.st = st  # its own one knows the place, not the size
     assert A.end <= st.size
     per, B = A.d1["PD_PER"], 0x1000
 
