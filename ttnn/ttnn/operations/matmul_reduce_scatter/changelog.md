@@ -91,3 +91,20 @@ path-agnostic (step order / lead / port pull), not separately timed on other sha
 ### Helper bypasses — none
 (The pipelined pull uses the raw NoC transaction-id API — `noc_async_read_set_trid` / `noc_async_read_barrier_with_trid`,
 the same calls as kernel_lib's `set_read_trid` / `async_read_barrier_with_trid`; no compute helper was bypassed.)
+
+## Perf 2
+
+**Reference**: the op after Perf 1 (64c75d91c7a), same protocol: K=1792 **279.2 µs fastest / 293.3 µs slowest**;
+K=640 **255.2 / 262.3** (`generated/solo_perf/r2_ref/`).
+
+**Breakdown** (zones, one call; `generated/solo_perf/r2_ref/zones2_K*.txt`):
+
+| Stage | K=1792 | K=640 | Note |
+|---|---|---|---|
+| end chip: first piece staged (port idle at the start) | 41–43 µs | 19–21 µs | first matmul incl. the resident A slab load |
+| end chip: link busy to the end | ~227 µs | ~231 µs | 10.81 MB / 2 links → 23.4–23.8 GB/s per link; packets 3+3+2 fp32 tiles per piece (12 / 12 / 8 KB) |
+| middle chips: kernel end − end chips' link end | ~14–21 µs | ~2–9 µs | final adds after the last arrivals |
+| matmul c_mm | 117 µs (middle chips stretched to 133–141 by MM_LEAD 2) | 45 µs | Perf 1 matmul_floor: compute alone 88 µs; the 11 W-sender cores' DRAM reads bind |
+
+Ranked headroom on the fastest chip: (1) end-chip link time ~227–231 µs — per-packet efficiency (TRANSPORT);
+(2) end-chip start latency 41 / 19 µs (OVERLAP); (3) W supply → matmul → start latency and middle-chip MMs.
