@@ -92,6 +92,11 @@ def _ring(
             if lead or chunk:
                 writer_flags.append(("TP_ALT_GATE", "1"))
                 sender_flags.append(("TP_ALT_GATE", "1"))
+    owner = int(dict(kernels[1].defines).get("TP_OWNER", "0"))
+    if owner:
+        if not worker_gates or sender_schedule != 2 or dual or sender_flags or writer_flags:
+            raise ValueError("Owner transport requires the default two senders and worker pairs")
+        sender_flags.append(("TP_OWNER", str(owner)))
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     helpers = list(pool.helpers)
     if worker_gates:
@@ -115,6 +120,11 @@ def _ring(
         for i in range(0, 84, 2):
             c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % 10, i // 10))
             inboxes.append(c.x + (c.y << 8))
+    if owner:
+        odds = []
+        for i in range(1, 84, 2):
+            c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % 10, i // 10))
+            odds.append(c.x + (c.y << 8))
     desc = ttnn.MeshProgramDescriptor()
     for rank in range(4):
         program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
@@ -127,6 +137,10 @@ def _ring(
                 writers[j].defines = [*writers[j].defines, *writer_flags]
             program.kernels = writers
         tables = {j: program.kernels[j].runtime_args for j in set(writer_ids)}
+        if owner:
+            compute_args = program.kernels[2].runtime_args
+            for i in range(84):
+                compute_args[i % 10][i // 10][13] = rank
         alternate = 31 if expert_writers is not None else 15
         for i in range(84):
             row = tables[writer_ids[i]][i % 10][i // 10]
@@ -161,6 +175,8 @@ def _ring(
                     args[core.x][core.y].extend([partner_gate, rank % 2])
                 if worker_gates:
                     args[core.x][core.y].extend(inboxes[link * 21 : (link + 1) * 21] + worker_gates)
+                if owner:
+                    args[core.x][core.y].extend(odds[link * 21 : (link + 1) * 21])
                 if cycles:
                     args[core.x][core.y].extend([sender_timer.buffer_address()])
                 transport = dual if sender else 0
@@ -350,6 +366,12 @@ def _run(
                 raise ValueError("Unknown T128 post projection granularity")
             if granule < 4:
                 flags.append(("POST_GRANULE", str(granule)))
+    if post:
+        owner = int(os.getenv("CASCADE_TP_OWNER", "0"))
+        if owner:
+            if owner not in (1, 2) or not fp_output or scan is not None:
+                raise ValueError("Use TP_OWNER=1 or 2 with standalone FP32 output")
+            flags.append(("TP_OWNER", str(owner)))
     if fp_input:
         flags.append(("FP32_INPUT", "1"))
     if fp_output:

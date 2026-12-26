@@ -160,16 +160,12 @@ void kernel_main() {
         // partials. The reduction writes FP32 results to a separate
         // queue, preserving both TP addition order and output order.
         if (group != 0) {
-            for (uint32_t row = 0; row < 4; ++row) {
-                collective_sum(core);
-            }
+            post_group_sum(core);
         }
 #endif
     }
 #ifdef PIPE_POST
-    for (uint32_t row = 0; row < 4; ++row) {
-        collective_sum(core);
-    }
+    post_group_sum(core);
 #endif
 #ifndef POST
     cb_pop_front(1, 1);

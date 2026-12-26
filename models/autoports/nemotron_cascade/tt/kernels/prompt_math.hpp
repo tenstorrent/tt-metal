@@ -12,6 +12,19 @@
 #include "api/compute/tile_move_copy.h"
 #ifdef POST
 #include "collective_compute.hpp"
+
+inline void post_group_sum(uint32_t core) {
+    for (uint32_t row = 0; row < 4; ++row) {
+#if TP_OWNER
+        if (row != get_arg_val<uint32_t>(13)) {
+            cb_wait_front(35, 1);
+            cb_pop_front(35, 1);
+            continue;
+        }
+#endif
+        collective_sum(core);
+    }
+}
 #else
 #include "fixed_row_sum.hpp"
 #endif
@@ -98,8 +111,6 @@ inline void project_columns(uint32_t core) {
 #endif
 #endif
 #if defined(POST) && !defined(PIPE_POST)
-    for (uint32_t row = 0; row < 4; ++row) {
-        collective_sum(core);
-    }
+    post_group_sum(core);
 #endif
 }

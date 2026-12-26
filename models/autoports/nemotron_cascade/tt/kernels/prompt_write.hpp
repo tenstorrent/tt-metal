@@ -290,6 +290,9 @@ inline void gather(uint32_t core) {
 
 #ifdef POST
 #include "prompt_tp.hpp"
+#if TP_OWNER
+#include "prompt_owner.hpp"
+#endif
 #endif
 
 inline void write_prompt_group(uint32_t core, uint32_t group) {
@@ -301,6 +304,10 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
     if (core >= 84) {
         return;
     }
+#if TP_OWNER
+    owner_exchange(core, group);
+    return;
+#endif
 #ifdef POST_GRANULE
     cb_wait_front(6, POST_GRANULE);
 #else

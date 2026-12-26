@@ -13,6 +13,9 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #endif
 
+#if TP_OWNER
+#include "prompt_owner_sender.hpp"
+#else
 void kernel_main() {
     constexpr uint32_t payload = 42 * 2048;
     constexpr uint32_t chunk = get_compile_time_arg_val(0);
@@ -368,3 +371,4 @@ void kernel_main() {
     }
 #endif
 }
+#endif

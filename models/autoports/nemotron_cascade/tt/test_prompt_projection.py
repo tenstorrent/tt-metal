@@ -305,6 +305,24 @@ def exercise(mesh, args):
                         if args.profile:
                             profile(last, [s for s in stages if s not in (4, 5)], 84)
                         torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+            if args.owner_sweep:
+                assert args.fp32 and args.paired and pool.worker_gates
+                for lead, balance, owner in ((8, 1, 0), (0, 0, 1), (0, 0, 2), (8, 1, 0)):
+                    name = f"{case} {kind} owner={owner} lead={lead}"
+                    with patch.dict(
+                        os.environ,
+                        CASCADE_TP_OWNER=str(owner),
+                        CASCADE_TP_LEAD=str(lead),
+                        CASCADE_TP_BALANCE=str(balance),
+                    ):
+                        print("testing", name, length, flush=True)
+                        last()
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+                        if args.benchmark:
+                            benchmark(mesh, last, name, length)
+                        if args.profile:
+                            profile(last, [6, 8, 10, 11, 12], 84)
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
             if args.routing_sweep:
                 assert args.fp32 and args.paired and pool.worker_gates
                 assert os.getenv("CASCADE_TP_LEAD", "0") == "0" and os.getenv("CASCADE_TP_ORDER", "0") == "0"
@@ -388,6 +406,7 @@ if __name__ == "__main__":
     compare.add_argument("--sender-sweep", action="store_true")
     compare.add_argument("--dual-sweep", action="store_true")
     compare.add_argument("--pipeline-sweep", action="store_true")
+    compare.add_argument("--owner-sweep", action="store_true")
     compare.add_argument("--routing-sweep", action="store_true")
     compare.add_argument("--admission-sweep", action="store_true")
     compare.add_argument("--granule-sweep", action="store_true")

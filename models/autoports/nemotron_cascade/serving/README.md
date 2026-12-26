@@ -2503,3 +2503,40 @@ the outgoing fence. Keep the previous release control available.
   link. All 37,632 transfer reuse checks and 9,072 counter
   reuse checks passed. Descriptor probes checked 96,768 worker
   assignments. Twenty-one SFPI compiles passed.
+
+### One result owner per 32-row group, 23:14 UTC
+
+Estimate 0.33 agent-hours for an opt-in isolated probe. The
+four-chip all-gather replicates every BF16 partial to three
+peers. Every rank then computes the same FP32 sum plus residual.
+Instead, give each rank one of the four 32-row results. Gather
+the other three BF16 inputs to that rank and run exactly the
+same sum in the same order there. Broadcast the resulting FP32
+tile to all peers. A chip sends 84 columns × (1 + 1 + 2) BF16
+tile hops and 84 × 3 FP32 tile hops per 128 rows, equivalent to
+840 BF16 tile hops vs 4 × 84 × 3 = 1,008. Link traffic falls
+by one sixth. Relative to 456.779 µs T1024 direct this puts
+76.130 µs per layer or 3.96 ms per T1024 in reach if all time
+scaled with transfer volume. Extra barriers, forwarding and
+FP32 availability can cost most of this. Target at least
+15 µs per T1024 post and no loss at T128 before considering
+wider integration. Compare unweighted and early packet gates
+against the best measured two-threshold control.
+
+* `CASCADE_TP_OWNER=1` waits for all workers before each phase,
+  2 starts after the first 16 workers. Default 0. The helper
+  reuses its three 86,016-byte outgoing slots for partials and
+  starts the complete FP32 tiles in slot 3. The second half
+  reuses slot 0 only after all partial sends retire. The same
+  344,064-byte helper allocation and two worker counters suffice.
+  Every rank retains the same result layout for full, partial
+  and packed projections. Nonowners skip the redundant sum and
+  consume the owner's FP32 tile before depositing new inputs.
+  Rank order, row order, residual precision and MACs are unchanged.
+* Mock transport executed both C++ sender variants over eight
+  groups on every rank and link. All 18,816 payloads and
+  26,880 directed hops matched expected source and target
+  coordinates, addresses, destinations and semaphore updates.
+  Descriptor tests passed 672 rank and worker assignments.
+  A graph of the two phases checked 20,160 buffer and signal
+  reuse dependencies. Thirty-six SFPI compiles passed.
