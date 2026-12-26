@@ -1,11 +1,30 @@
 Current item — joined batch invariance | 2026-12-26T02:39:59Z | Next — grouped prompt validation | B1 32768 DRAM 28.54% synthetic
 
+## Release gates
 
+Interim results. All release gates remain missed until demonstrated on a single candidate using its shipping settings. Trial results are labeled by commit. No release actions taken.
 
+| Gate | Needed | Measured | Status | Commit |
+|---|---|---|---|---|
+| API parameter suite | 22/22 | 15 passes, 1 failure, 6 unfinished on a diagnostic B16-only server | Missed | 36e17092431 |
+| DRAM, B1 at 32768 | ≥50% | 28.54% on synthetic history, 12.159 ms | Missed | 06091bead75 |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 84.81 tokens/s | Missed | a5f2b6bce90 |
+| Served first token, same point | ≤56 ms | 284.19 ms | Missed | a5f2b6bce90 |
+| GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
+| SWE-bench Pro V1 | ≥13/30 | No score yet | Missed | — |
+| Terminal-Bench 2.1 | ≥3/10 | No score yet | Missed | — |
 
+Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. Accuracy at 32768 and at the maximum, and the 16-user mixed admission target of 5 tokens/s per user, remain under test.
 
+### Environment and scope
 
+Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7ad6297e8356f4f896d5a29c1c308702d. tt-metal 57d4ca8d9112119828b9c47dbc014116b570aa8c plus 36 patches through 8db5747f21dac7075891f7b4351be0ed4332d978. vllm-tt-plugin 0.1.0, f6fe76b63366053b648a7152e087daa3a507d033 plus 17 patches through 2162f95499e706c55487e6d76afaea5e5d2263cd. vLLM 0.32.0+empty installed without source commit metadata (commit_id is None). The plugin checkout remains unchanged. No changes in tt-metal outside this model folder. All device measurements use a committed archive of the model on the 1×4 mesh. Cost and hours are tracked with bringup/run_cost.py.
 
+### Observations
+
+* The served 128/128 trial used 3,227,754,560 active parameters from 31,577,937,344 total. The served-speed skill gives 346.99 tokens/s and 28.195 ms at the two theoretical limits. Ratios 24.44% and 9.92% fall just below FUNCTIONAL on first-token time. The sharded decode DRAM estimate including replicated and padded reads is 3.275 ms per step.
+* 36e17092431 completed all three presence-penalty checks. The 240 s diagnostic cutoff interrupted the frequency-penalty test group. 15 tests passed, the mixed-seed failure is under investigation, six tests incomplete. The model restored 17 snapshots covering 71808 requested prefix tokens. The probe sampled 0/69 decode steps on host. The next device open at 2ae23e02c5c timed out on the active Ethernet core 22-25 on chip 3. The wrapper reset after the unclean exit.
+* 70eae41cd62 grouped integration needed a host input shape correction. b3248b2d70a populates four 32-token ID rows before copying the prompt to the device.
 
 ## Starting point
 
