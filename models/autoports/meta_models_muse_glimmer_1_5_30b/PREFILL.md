@@ -55,6 +55,47 @@ One program per chip loops over all layers for a chunk. Buckets (R tile rows per
 `tests/test_generator.py`: traced and untraced runs, any chunking, and rows alone or together give the same bits. The rope
 table for 1M positions takes 268 MB of DRAM per chip.
 
+## The drafter's context (option `draft`; `tests/test_prefill_draft.py`, commit dfdc26802cf)
+
+DFlash's drafter reads, at every prompt position, k and v of c = hidden_norm(fc(residual after layers 1, 13, 25, 37, 49)) in
+each of its 5 layers (reference/DRAFTER.md). `Prefill(..., draft=draft_weights(mesh, cache) | {"cache": 5 x 2 KV tensors})`
+fills them for all positions, through the target's physical blocks. Off by default; without it all kernels compile to the same
+machine code as before (buckets 1x1 and 2x2 compared).
+
+- The layers' program also writes the five residuals to DRAM as fp32 tiles. Only its data-movement kernel (dm.cpp) changes.
+- A second program in the same trace (ctx_dm.cpp, ctx_compute.cpp) runs fc over the team ring, one tap after the other, summed
+  in fp32. Chip q computes column pair q of each core's 8 columns, so an all-gather completes c. After the norm one ring pass
+  makes k and v of all 5 layers: 20 streams with one KV head's k or v each. HiFi3, bfp8 weights (115 MB per chip, padded).
+
+Measured on agent_requests (2083 tokens):
+
+| check | result |
+|---|---|
+| K, V from the fp32 features against fp32, rel. error by layer | K 0.87-0.96 %, V 0.88-1.14 % (formats alone, CPU simulation: 0.84-0.93 %, 0.88-1.14 %) |
+| K, V behind the layers against fp32 | K 10-14 %, V 17-21 %; median token 1.7-4.2 %, p99 52-98 % |
+| target's hidden states (every 512-token chunk), K and V of 52 layers, with and without the option | same bits |
+| buckets of 128, 256, 512; other blocks; two rows in a call | same bits |
+
+Behind the layers the error is that of the target's own residual on the device: over positions 2048 to 2082 the taps are off by
+0.7, 1.1, 4.3, 19 and 22 % after layers 1, 13, 25, 37, 49. A few tokens carry most of it. The long golden shows the same size at
+the last layer, on the device and in the CPU control; this text has no such control, and the effect on acceptance is not measured.
+
+Time, traced, option off and on in turn, median (minimum), ms. The clock moves with the load, so differences of 1-2 % are noise:
+
+| tokens | off | on | added |
+|---|---|---|---|
+| 128 | 24.25 (21.97) | 24.75 (22.39) | 0.5 (0.4) |
+| 256 | 34.22 (31.60) | 36.06 (31.70) | 1.9 (0.1) |
+| 512 | 61.01 (57.31) | 61.58 (59.06) | 0.6 (1.8) |
+| 4096 | 505.6 (495.5) | 512.6 (506.7) | 7.0 (11.2) |
+| 32768 | 4559 (4547) | 4695 (4634) | 136 (88) |
+
+The second program alone takes 0.30, 0.42 and 0.83 ms (stamps, at 1350 MHz) in the three buckets, so 6.6 ms per 4096 tokens.
+
+DRAM with a pool of 1048576 tokens for target and drafter: 754 MB of 4247 free per bank (6.0 GB per chip), largest piece 729 MB.
+Counted: both KV pools, target weights and head, embedding, the context's weights, the prefill's own tensors. Not counted: what
+decode, the sampler and the drafter's own program allocate.
+
 ## Ring version: acceptance against the multicast version
 
 Measured, commits d6471808165 to 60bd97f3657: test_prefill_serve.py passes (traced = untraced bits, chunks of 128 = 512, two
