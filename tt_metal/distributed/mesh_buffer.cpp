@@ -75,11 +75,10 @@ private:
 // [start, end, start, end, ...].
 std::vector<DeviceAddr> local_per_core_ranges(
     const std::vector<AllocatorImpl*>& device_allocators, uint32_t num_banks) {
-    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
     std::vector<DeviceAddr> flat;
     for (auto* dev_alloc : device_allocators) {
         for (uint32_t bank_id = 0; bank_id < num_banks; bank_id++) {
-            for (const auto& [start, end] : dev_alloc->get_l1_allocated_ranges(AllocatorID{bank_id + 1})) {
+            for (const auto& [start, end] : dev_alloc->get_l1_allocated_ranges(/*node=*/bank_id)) {
                 flat.push_back(start);
                 flat.push_back(end);
             }
