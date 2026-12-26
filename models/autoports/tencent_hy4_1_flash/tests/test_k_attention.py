@@ -8,6 +8,7 @@ import faulthandler
 import functools
 import os
 import sys
+import threading
 
 import numpy as np
 import torch
@@ -18,7 +19,16 @@ from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, 
 from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
 
 print = functools.partial(print, flush=True)
-faulthandler.dump_traceback_later(45, exit=True)  # a stall shows where
+
+
+def stalled():  # shows where, and exits so that djob.sh resets the boards (it does for codes >= 124)
+    faulthandler.dump_traceback()
+    os._exit(125)
+
+
+_t = threading.Timer(45, stalled)
+_t.daemon = True
+_t.start()
 HERE = os.path.dirname(os.path.abspath(__file__))
 KD = os.path.join(os.path.dirname(HERE), "tt/kernels/")
 B = int(sys.argv[1]) if len(sys.argv) > 1 else 1
@@ -152,6 +162,9 @@ def main():
         tab = l1(m, KC, np.broadcast_to(table.reshape(1, 1, -1), (4, 16, table.size)).copy().view(np.uint32))
         kres, wres = l1(m, KC, np.zeros((4, 16, R * 16 + 16), np.uint32)), l1(m, wl, np.zeros((4, 32, R * 4 + 16), np.uint32))
         xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 16
+        for h in range(16):  # o goes to both W cores of a head with one multicast
+            (ax, ay), (bx, by) = wl[2 * h], wl[2 * h + 1]
+            assert abs(ax - bx) + abs(ay - by) == 1, "the two W cores of a head are not neighbours"
         coords = [xy(c) for c in KC] + [xy(c) for c in wl]
         tl = ttnn.Tile
         kset, wset = crs(KC), crs(wl)

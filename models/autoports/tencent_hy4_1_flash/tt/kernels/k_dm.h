@@ -19,8 +19,10 @@ inline void to_others(const uint32_t* xy, uint32_t me, uint32_t a, uint32_t len,
 }
 // the two W cores of a head are neighbours: one multicast serves both
 inline uint64_t pair_addr(uint32_t h, uint32_t a) {
-    const uint32_t p = wxy(h, noc_index ? 1 : 0), q = wxy(h, noc_index ? 0 : 1);
-    return get_noc_multicast_addr(p & 0xffff, p >> 16, q & 0xffff, q >> 16, a);
+    const uint32_t p = wxy(h, 0), q = wxy(h, 1), px = p & 0xffff, py = p >> 16, qx = q & 0xffff, qy = q >> 16;
+    const uint32_t x0 = px < qx ? px : qx, x1 = px < qx ? qx : px, y0 = py < qy ? py : qy, y1 = py < qy ? qy : py;
+    // the box must run in the NoC's direction, or the multicast wraps round the whole chip
+    return noc_index ? get_noc_multicast_addr(x1, y1, x0, y0, a) : get_noc_multicast_addr(x0, y0, x1, y1, a);
 }
 // o of heads h0..h0+7 from output tiles in L1 (first tile l1d0) to tile columns d0..d0+n-1 at the W cores, tile format
 // [B x 32] there: 2 rows of 16 values per tile; after the last tiles of the user the W cores' count goes up by one

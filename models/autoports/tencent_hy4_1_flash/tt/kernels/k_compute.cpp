@@ -22,7 +22,9 @@ inline void wait_eq(uint32_t a, uint32_t v) {
 }
 inline void wait_rows(uint32_t t) {  // the 16 rows of partial sums, marked in their last word
     for (uint32_t i = 0; i < 16; ++i) {
-        while (*W(t + i * 64 + 60) == 0) ckernel::invalidate_data_cache();
+        do {
+            ckernel::invalidate_data_cache();
+        } while (*W(t + i * 64 + 60) == 0);
     }
 }
 inline void set_rd(uint32_t cb, uint32_t a) { get_local_cb_interface(cb).fifo_rd_ptr = a >> 4; }
