@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // When fabric isn't running, the link sync runs as this kernel, on each port's eth core. When fabric is running, the
-// eth core's router runs the port instead, through link_sync::RouterHook.
+// eth relay tile runs the ports over the NoC instead (relay_link_sync.cpp), so the routers carry no sync code.
 
 #include <cstdint>
 

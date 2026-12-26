@@ -478,9 +478,13 @@ for a free-running 50 MHz refclk and for IEEE 1588 frame stamping.
   - `sync/link_sync.cpp` picks the links, and which of each link's two eth cores is the transmitter and which the
     receiver. It picks every eth link between two chips or, with fabric on, every link whose two ports are both fabric
     channels.
-  - With fabric on, the fabric router on each of those eth cores runs its side of the exchange.
-    `fabric_erisc_router.cpp` runs `link_sync::RouterHook` (`kernels/link_sync.hpp`) in the role its `LINK_SYNC_ROLE`
-    compile arg names. Without fabric, a resident kernel on each of those eth cores runs it (`kernels/link_sync.cpp`).
+  - With fabric on, the routers carry no sync code. `kernels/relay_link_sync.cpp`, on ERISC1 of the eth relay's idle
+    tile, runs every port of its chip and drives each port tile's PTP hardware over the NoC (`kernels/ptp_remote_impl.hpp`).
+    With the sync check on (1 ms rounds), the ports alternate between that ERISC1 and the check tile's ERISC1, because
+    one core keeps up with about 4 ports at that rate. A port's tile keeps only the 128 B frame slots the peer's frames
+    land in, at the top of its unreserved L1; every Blackhole fabric router leaves them free, profiler on or off. The
+    records go to a ring in the relay kernel's L1, which the eth relay drains. Without fabric, a resident kernel on each
+    of those eth cores runs its side (`kernels/link_sync.cpp`).
   - The clock solver (`sync/clock_solver.cpp`) solves every chip's refclk against the root chip's by least squares over
     all the links.
   - At each capture end one log line gives the links' precision. The solver fits a line to each window of a link's

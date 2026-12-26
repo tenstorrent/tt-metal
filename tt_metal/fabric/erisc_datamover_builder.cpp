@@ -535,11 +535,8 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(const FabricContext& fabr
     }
 
     // Channel Allocations
-    this->max_l1_loading_size = erisc_l1_unreserved_size + erisc_l1_unreserved_base;
-    if (rtoptions.get_streaming_profiler_enabled()) {
-        this->max_l1_loading_size =
-            tt::tt_metal::streaming_profiler::link_sync::router_l1_limit(fabric_context, this->max_l1_loading_size);
-    }
+    this->max_l1_loading_size = tt::tt_metal::streaming_profiler::link_sync::router_l1_limit(
+        fabric_context, erisc_l1_unreserved_size + erisc_l1_unreserved_base);
     auto buffer_region_start = (buffer_address + buffer_alignment) & ~(buffer_alignment - 1);  // Align
     auto available_channel_buffering_space = max_l1_loading_size - buffer_region_start;
     this->available_buffer_memory_regions.emplace_back(buffer_region_start, available_channel_buffering_space);
@@ -1767,13 +1764,6 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
 
     // --- Telemetry ---
     get_telemetry_compile_time_args(risc_id, named_args);
-
-    if (this->fabric_context_.get_rtoptions().get_streaming_profiler_enabled()) {
-        const bool is_receiver_risc =
-            should_risc_service_receiver_channels(config.arch, config.num_riscv_cores, risc_id);
-        tt::tt_metal::streaming_profiler::link_sync::add_router_compile_args(
-            this->fabric_context_, is_receiver_risc, this->local_fabric_node_id, this->my_eth_core_logical, named_args);
-    }
 
     // Addresses are emitted unconditionally because the regions are now always reserved, so the
     // compile-time selection above cannot disagree with the L1 map.

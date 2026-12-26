@@ -4,7 +4,8 @@
 
 // A clock sync port is the active eth core on one side of a link. Each round, a link's two ports exchange bursts of
 // stamped frames. The host fits a line to many rounds' stamps to get the offset and rate between the two chips'
-// refclks. RouterPort lets a fabric router run a port from its main loop.
+// refclks. This header runs a port on its own eth core (link_sync.cpp, when no fabric is up); with fabric up, the
+// eth relay tile drives the ports over the NoC instead (relay_link_sync.cpp).
 
 #pragma once
 
@@ -57,9 +58,7 @@ struct LinkFrame {
     uint32_t awaiting_echo;
 };
 static_assert(sizeof(LinkFrame) == kFrameBytes && kFrameBytes % 16 == 0);
-static_assert(
-    offsetof(kernel_profiler::LinkSyncL1, slots) == 0 &&
-    kBurstFrames * kFrameBytes == sizeof(kernel_profiler::LinkSyncL1::slots));
+static_assert(kBurstFrames * kFrameBytes == kernel_profiler::kLinkSyncSlotBytes);
 
 // One port's egress or ingress stamps in a round, kept as the first stamp, the sum of each stamp's offset from it, and
 // their count. The sum is 64-bit because a round's 128 offsets from its first stamp can add up to more than 2^32 ns
@@ -200,7 +199,7 @@ protected:
         while (eth_ptp::kWallClockLo.read() - start < cycles) {
         }
         // If the queue is busy, leave the frame for a later step. Waiting on a queue that a link-level resend keeps
-        // busy would stop the router serving the fabric.
+        // busy would stall the port's loop.
         if (internal_::eth_txq_is_busy(kLinkTxq)) {
             return 0;
         }
@@ -212,7 +211,7 @@ protected:
         return reinterpret_cast<volatile uint32_t*>(GET_MAILBOX_ADDRESS_DEV(profiler.control_vector));
     }
     // Writes one role's stamp sum for the round to the ring. The host computes the average, because a 64-bit divide
-    // would cost the router far more code size.
+    // would cost far more code size.
     __attribute__((noinline)) void record(const StampSum& sum, kernel_profiler::SyncRole role) {
         auto& slot = const_cast<kernel_profiler::SyncLinkRecord&>(
             l1->ring[ring_tail % kernel_profiler::kLinkSyncRingRecords].link);
@@ -357,56 +356,5 @@ private:
 
 template <kernel_profiler::LinkSyncRole Role>
 using Port = std::conditional_t<Role == kernel_profiler::LinkSyncRole::Transmitter, TransmitterPort, ReceiverPort>;
-
-// Runs a port inside a fabric router, which calls poll() every few passes of its main loop.
-template <kernel_profiler::LinkSyncRole Role>
-struct RouterPort {
-    static inline Port<Role> port;
-    // The interval at which the router serves the port while a burst is under way or expected. Each time, the port
-    // sends, or takes and echoes, one frame, so a burst is over in about 5 of the 16 intervals before the next one.
-    static constexpr uint32_t kBurstPollTicks = TransmitterPort::kBurstTicks / 16;
-    // The refclk count at which the router next serves the port. Zero, its start value, reads as passed, so the first
-    // poll starts the port.
-    static inline uint32_t next_poll_refclk = 0;
-    // The transmitter is next served at its next burst, or one poll interval ahead while a frame waits to be sent or a
-    // due burst waits for its echoes. The receiver is served one poll interval ahead.
-    static FORCE_INLINE void schedule_next_poll() {
-        if constexpr (Role == kernel_profiler::LinkSyncRole::Transmitter) {
-            next_poll_refclk = port.due() ? eth_ptp::kRefclkLo.read() + kBurstPollTicks : port.next_burst_refclk;
-        } else {
-            next_poll_refclk = eth_ptp::kRefclkLo.read() + kBurstPollTicks;
-        }
-    }
-    // Starts the port the first time. After that, serves it until the host stops it. Each time, schedules when the
-    // port is next served.
-    __attribute__((noinline, cold)) static void serve_port() {
-        if (port.l1 == nullptr) {
-            port.start();
-        } else if (!port.stopped) {
-            invalidate_l1_cache();
-            if (port.ctl() == kernel_profiler::LinkSyncCtl::Stop) {
-                port.stop();
-            } else if (port.due()) {
-                port.serve();
-            }
-        }
-        schedule_next_poll();
-    }
-    // Serves the port when next_poll_refclk has passed, by the same test as TransmitterPort::due().
-    static FORCE_INLINE void poll() {
-        if (next_poll_refclk - eth_ptp::kRefclkLo.read() > TransmitterPort::kMaxLeadTicks) [[unlikely]] {
-            serve_port();
-        }
-    }
-};
-
-struct NoPort {
-    static void poll() {}
-};
-
-constexpr auto kRouterRole =
-    static_cast<kernel_profiler::LinkSyncRole>(get_named_compile_time_arg_val("LINK_SYNC_ROLE"));
-using RouterHook =
-    std::conditional_t<kRouterRole == kernel_profiler::LinkSyncRole::None, NoPort, RouterPort<kRouterRole>>;
 
 }  // namespace link_sync

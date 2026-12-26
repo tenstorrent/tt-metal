@@ -20,7 +20,6 @@ constexpr uint32_t kCtrlAddr = get_named_compile_time_arg_val("ctrl");
 constexpr uint32_t kWallClockXy = get_named_compile_time_arg_val("wall_clock_xy");
 constexpr uint32_t kWallClockControlVectorL1 = get_named_compile_time_arg_val("wall_clock_control_vector_l1");
 constexpr uint32_t kSyncRingAddr = get_named_compile_time_arg_val("sync_ring");
-constexpr uint32_t kLinkRingAddr = get_named_compile_time_arg_val("link_ring");
 constexpr bool kSyncCheck = get_named_compile_time_arg_val("sync_check") != 0;
 constexpr uint32_t kCheckXy = get_named_compile_time_arg_val("check_xy");
 
@@ -66,8 +65,11 @@ __attribute__((noinline)) void ship(SocketSenderInterface& sender, uint32_t xy, 
     noc_async_write_clear_pcie_state(NOC_INDEX, write_cmd_buf);
 }
 
+// A ring of sync records. Its records are read from `read_xy`, shipped as `xy`'s, and its head is written to `xy`. A
+// link sync port's ring sits in the L1 of the relay_link_sync kernel that runs the port, while its tail and head stay
+// in the port tile's control vector.
 struct SyncRing {
-    uint32_t xy;
+    uint32_t xy, read_xy;
     uint32_t head_addr, addr, capacity;
 };
 // Whether a ring's last, partial frame is sent now. Holding it lets later records go out in the same frame.
@@ -78,6 +80,7 @@ struct EthRelay {
     // and only reads the tails' block of the control vector.
     struct Core {
         uint32_t xy, control_vector_l1;
+        uint32_t link_ring_xy, link_ring_addr;  // where the core's link sync ring is (SyncRing::read_xy, addr)
         std::array<uint32_t, kernel_profiler::PROFILER_SPSC_TENSIX_RISC> heads;
         uint32_t link_head = 0;
     };
@@ -89,11 +92,19 @@ struct EthRelay {
     uint32_t check_head = 0;
 
     EthRelay() {
-        cores[0] = {.xy = kWallClockXy, .control_vector_l1 = kWallClockControlVectorL1};
+        // The wall-clock core runs no link sync port, so its link tail never moves and its ring is never read.
+        cores[0] = {
+            .xy = kWallClockXy,
+            .control_vector_l1 = kWallClockControlVectorL1,
+            .link_ring_xy = kWallClockXy,
+            .link_ring_addr = 0};
         core_count = 1 + get_arg_val<uint32_t>(0);
         for (uint32_t i = 1; i < core_count; i++) {
-            cores[i].xy = get_arg_val<uint32_t>(2 * i - 1);
-            cores[i].control_vector_l1 = get_arg_val<uint32_t>(2 * i);
+            const uint32_t arg = 1 + 4 * (i - 1);
+            cores[i].xy = get_arg_val<uint32_t>(arg);
+            cores[i].control_vector_l1 = get_arg_val<uint32_t>(arg + 1);
+            cores[i].link_ring_xy = get_arg_val<uint32_t>(arg + 2);
+            cores[i].link_ring_addr = get_arg_val<uint32_t>(arg + 3);
         }
         sockets[kSync] = create_sender_socket_interface(kSyncCfgAddr);
         sockets[kFrames] = create_sender_socket_interface(kFramesCfgAddr);
@@ -131,7 +142,8 @@ struct EthRelay {
             // A batch stops at the ring's end, so it is one read.
             const uint32_t slot = head & (ring.capacity - 1);
             const uint32_t batch = std::min({left, kernel_profiler::kSyncFrameRecords, ring.capacity - slot});
-            noc_async_read(noc_at(ring.xy, ring.addr + slot * kSyncRecordBytes), kStageBody, batch * kSyncRecordBytes);
+            noc_async_read(
+                noc_at(ring.read_xy, ring.addr + slot * kSyncRecordBytes), kStageBody, batch * kSyncRecordBytes);
             noc_async_read_barrier();
             ship(sockets[kSync], ring.xy, kPrefixWords + batch * kernel_profiler::kSyncRecordWords);
             head += batch;
@@ -148,6 +160,7 @@ struct EthRelay {
         const uint32_t tail = read_block(xy, kCtrlAddr)[kTail / 4u];
         const SyncRing ring{
             .xy = xy,
+            .read_xy = xy,
             .head_addr = kCtrlAddr + offsetof(kernel_profiler::ResidentCtrl, sync.head),
             .addr = kSyncRingAddr,
             .capacity = kernel_profiler::kSyncRingRecords};
@@ -172,8 +185,9 @@ struct EthRelay {
         const bool framed = ship_frame(core, block);
         const SyncRing ring{
             .xy = core.xy,
+            .read_xy = core.link_ring_xy,
             .head_addr = core.control_vector_l1 + kernel_profiler::SPSC_LINK_SYNC_HEAD * 4u,
-            .addr = kLinkRingAddr,
+            .addr = core.link_ring_addr,
             .capacity = kernel_profiler::kLinkSyncRingRecords};
         return drain_ring(ring, link_tail, core.link_head, PartialFrame::Send) || framed;
     }
