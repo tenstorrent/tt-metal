@@ -106,12 +106,16 @@ Result conv2d_L1(
 
     const auto compute_grid_size = device->compute_with_storage_grid_size();
 
-    bool auto_shard = false;
-    if (!input_tensor.is_sharded() && !conv_config.shard_layout.has_value()) {
-        if (!conv_config.weights_dtype.has_value()) {
+    bool auto_shard = !input_tensor.is_sharded() && !conv_config.shard_layout.has_value();
+    // Run the 1d depthwise layout validation even when auto shard selection is skipped, so an explicit or
+    // already-sharded non-height layout fails cleanly instead of reaching the depthwise kernels.
+    const bool validate_1d_depthwise_layout =
+        is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, bias_tensor.has_value());
+    if (auto_shard || validate_1d_depthwise_layout) {
+        if (auto_shard && !conv_config.weights_dtype.has_value()) {
             conv_config.weights_dtype = weight_tensor.dtype();
         }
-        // In this case we deduce the shard layout.
+        // In this case we deduce the shard layout (or validate one that was already chosen).
         conv_config = determine_conv_config_for_auto_shard(
             *device,
             conv_config,
@@ -136,7 +140,6 @@ Result conv2d_L1(
             groups,
             bias_tensor.has_value(),
             compute_config);
-        auto_shard = true;
     }
     const bool should_deallocate_act = conv_config.deallocate_activation && !input_tensor.memory_config().is_dram();
     auto [input_tensor_post_tm, parallel_config, output_parallel_config] = shard_or_reshard_tensor_if_required(
