@@ -11,7 +11,14 @@ inline void paired_column(uint32_t core, uint32_t peer, uint32_t first, uint32_t
     constexpr uint32_t half = 42;
     constexpr uint32_t bytes = 2048;
     const auto ready = get_semaphore(3 + (wave & 1));
+#ifdef EXPERT_TP
+    // The ring leaves slot 5 unused. Slot 6 on an expert worker is
+    // free until TP starts, after all up columns have been consumed
+    // and every worker has passed the final exchange barrier.
+    const auto done = get_semaphore(6);
+#else
     const auto done = get_semaphore(5);
+#endif
     cb_reserve_back(3, 84);
     const auto local = get_write_ptr(3) + (core < peer ? 0 : half * bytes);
     const auto tile = first + (core < peer ? 0 : half * 15);

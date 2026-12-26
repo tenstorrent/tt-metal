@@ -274,7 +274,7 @@ def run(
     worker_gates = []
     sender_schedule = 0
     if prompt_tp is not None:
-        assert prompt_groups and fp32_input and output.dtype == ttnn.float32 and not share_up
+        assert prompt_groups and fp32_input and output.dtype == ttnn.float32
         assert prompt_tp.pool.prompt_pairs
         if prompt_tp.pool.worker_gates:
             assert len(prompt_tp.pool.worker_gates) == 4 and prompt_tp.pool.partner_sem is None
@@ -547,16 +547,16 @@ def run(
             subset = ttnn.RuntimeArgs()
             rectangles = []
             for y in range(10):
-                x = 0
-                while x < 10:
-                    if writers[y * 10 + x] != 1 + 2 * side:
-                        x += 1
+                column = 0
+                while column < 10:
+                    if writers[y * 10 + column] != 1 + 2 * side:
+                        column += 1
                         continue
-                    start = x
-                    while x < 10 and writers[y * 10 + x] == 1 + 2 * side:
-                        subset[x][y] = [y * 10 + x, *addresses]
-                        x += 1
-                    rectangles.append(ttnn.CoreRange(ttnn.CoreCoord(start, y), ttnn.CoreCoord(x - 1, y)))
+                    start = column
+                    while column < 10 and writers[y * 10 + column] == 1 + 2 * side:
+                        subset[column][y] = [y * 10 + column, *addresses]
+                        column += 1
+                    rectangles.append(ttnn.CoreRange(ttnn.CoreCoord(start, y), ttnn.CoreCoord(column - 1, y)))
             group = ttnn.CoreRangeSet(rectangles)
             for name, engine in [("reader", 1), ("writer", 0)]:
                 cfg = ttnn.DataMovementConfigDescriptor(

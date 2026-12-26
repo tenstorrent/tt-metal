@@ -17,7 +17,7 @@ from .prompt_projection import post
 from .sampler import Sampler
 
 
-def probe(mesh, ring, layer, x, index):
+def probe(mesh, ring, layer, x, index, share):
     rows = len(x)
     inp = upload(mesh, x, dtype=ttnn.float32)
     tmp = upload(mesh, torch.zeros(4, rows, 2688), True)
@@ -31,6 +31,7 @@ def probe(mesh, ring, layer, x, index):
             x=inp,
             output=out[fused] if fused else tmp,
             prompt_groups=True,
+            share_up=share if fused else 0,
             prompt_tp=ring if fused else None,
             timing=stamps if measure else None,
             **layer,
@@ -43,7 +44,7 @@ def probe(mesh, ring, layer, x, index):
             for t in ttnn.get_device_tensors(result):
                 torch.testing.assert_close(ttnn.to_torch(t).view_as(expected), expected, atol=0, rtol=0)
 
-    print("warm", index, rows, flush=True)
+    print("warm", index, rows, "share", share, flush=True)
     step(False)
     expected = ttnn.to_torch(ttnn.get_device_tensors(out[0])[0]).clone()
     assert torch.isfinite(expected).all() and expected.abs().sum() > 0
@@ -92,13 +93,16 @@ def test(mesh, options):
             x = block.repeat(n // 128, 1)
             if n > 128:
                 x[128:] += torch.randn_like(x[128:]) * block.std() * 0.12
-            probe(mesh, ring, layer, x, index)
+            probe(mesh, ring, layer, x, index, 0)
+            if n > 128 and options.compare_share:
+                probe(mesh, ring, layer, x, index, 3)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--layers", type=int, nargs="+", default=[1, 8])
     parser.add_argument("--lengths", type=int, nargs="+", default=[128, 1024, 256, 512])
+    parser.add_argument("--compare-share", action="store_true")
     options = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(1729)
