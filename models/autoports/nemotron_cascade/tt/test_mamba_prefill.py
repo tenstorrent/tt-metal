@@ -25,6 +25,7 @@ def exercise(
     wide_carry=False,
     gather_pipeline=False,
     fold_norm=False,
+    defer_write=False,
 ):
     from transformers import DynamicCache
 
@@ -75,6 +76,7 @@ def exercise(
             wide_carry=wide_carry,
             gather_pipeline=gather_pipeline,
             fold_norm=fold_norm,
+            defer_write=defer_write,
             timing=timer,
         )
 
@@ -142,6 +144,7 @@ def exercise(
                 wide_carry=wide_carry,
                 gather_pipeline=gather_pipeline,
                 fold_norm=fold_norm,
+                defer_write=defer_write,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -200,6 +203,7 @@ def exercise(
                 wide_carry=wide_carry and physical == 128,
                 gather_pipeline=gather_pipeline and physical == 128,
                 fold_norm=fold_norm and physical == 128,
+                defer_write=defer_write and physical == 128,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -274,6 +278,7 @@ def main():
     p.add_argument("--compare-pipeline", action="store_true")
     p.add_argument("--compare-recommended", action="store_true")
     p.add_argument("--compare-fold", action="store_true")
+    p.add_argument("--compare-defer", action="store_true")
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -336,8 +341,10 @@ def main():
                         )
                         for a, b in zip(first, other, strict=True):
                             torch.testing.assert_close(a, b, rtol=0, atol=0)
-                if args.compare_fold:
-                    print("SSD grouped square accumulation", flush=True)
+                for mode, enabled in (("immediate", args.compare_fold), ("delayed", args.compare_defer)):
+                    if not enabled:
+                        continue
+                    print(f"SSD grouped square accumulation, {mode} output", flush=True)
                     other = exercise(
                         dev,
                         i,
@@ -352,6 +359,7 @@ def main():
                         lookahead=96 < n <= 128,
                         gather_pipeline=True,
                         fold_norm=True,
+                        defer_write=mode == "delayed",
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)

@@ -46,6 +46,45 @@ void kernel_main() {
             saved = true;
         }
     };
+    // Every channel worker has drained its CB20 reads before arriving
+    // at the next first barrier. DEFER_SCAN_WRITE delays CB27 waits and
+    // DRAM writes to overlap them with the following scan.
+    const auto drain = [&](uint32_t b) {
+        cb_wait_front(27, 1);
+        stamp(6);
+#ifdef MAMBA_FUSED_POST
+#ifndef SPLIT_SCAN_NORM
+        if (b % 4 == 0) {
+            cb_reserve_back(49, 4);
+        }
+#endif
+        const auto publish = [&](uint32_t row) {
+            const uint32_t dst = get_write_ptr(49) + 2048 * (row % 4);
+#ifdef SPLIT_SCAN_NORM
+            noc_async_write(get_read_ptr(27), peer_addr(channel, dst), 2048);
+#else
+            noc_async_write(get_read_ptr(27), get_noc_addr(dst), 2048);
+#endif
+        };
+#else
+        const auto publish = [&](uint32_t row) { noc_async_write_page(row * 32 + channel, out, get_read_ptr(27)); };
+#endif
+        publish(b);
+#ifdef COUNTED_SCAN
+        // Avoid stale padded operands downstream when skipping full blocks.
+        if (b + 1 == blocks) {
+            for (uint32_t extra = blocks; extra < 4; ++extra) {
+                publish(extra);
+            }
+        }
+#endif
+#ifndef SPLIT_SCAN_NORM
+        // CB27 is pushed after this worker has updated the carry.
+        snapshot(b);
+#endif
+        noc_async_write_barrier();
+        cb_pop_front(27, 1);
+    };
     stamp(0);
     for (uint32_t b = 0; b < blocks; ++b) {
         stamp(1);
@@ -163,6 +202,11 @@ void kernel_main() {
             stamp(3);
         }
         if (channel < 32) {
+#ifdef DEFER_SCAN_WRITE
+            if (b > 0) {
+                drain(b - 1);
+            }
+#endif
             cb_reserve_back(21, 32);
         }
         if (core < 32) {
@@ -187,40 +231,13 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(21, 32);
             stamp(5);
-            cb_wait_front(27, 1);
-            stamp(6);
-#ifdef MAMBA_FUSED_POST
-#ifndef SPLIT_SCAN_NORM
-            if (b % 4 == 0) {
-                cb_reserve_back(49, 4);
-            }
-#endif
-            const auto publish = [&](uint32_t row) {
-                const uint32_t dst = get_write_ptr(49) + 2048 * (row % 4);
-#ifdef SPLIT_SCAN_NORM
-                noc_async_write(get_read_ptr(27), peer_addr(channel, dst), 2048);
-#else
-                noc_async_write(get_read_ptr(27), get_noc_addr(dst), 2048);
-#endif
-            };
-#else
-            const auto publish = [&](uint32_t row) { noc_async_write_page(row * 32 + channel, out, get_read_ptr(27)); };
-#endif
-            publish(b);
-#ifdef COUNTED_SCAN
-            // Avoid stale padded operands downstream when skipping full blocks.
+#ifdef DEFER_SCAN_WRITE
             if (b + 1 == blocks) {
-                for (uint32_t extra = blocks; extra < 4; ++extra) {
-                    publish(extra);
-                }
+                drain(b);
             }
+#else
+            drain(b);
 #endif
-#ifndef SPLIT_SCAN_NORM
-            // CB27 is pushed after this worker has updated the carry.
-            snapshot(b);
-#endif
-            noc_async_write_barrier();
-            cb_pop_front(27, 1);
         }
 #ifndef PREFIX_BROADCAST
         barrier(core);
