@@ -1,4 +1,4 @@
-Current item — measure intermediate decode buckets on partially occupied batches | 2026-12-26T12:25:26Z | Next — compare sampling and layer contributions before selecting buckets | B1 32768 DRAM 61.05%
+Current item — monitor Tau3 history probes and intermediate decode queue | 2026-12-26T12:28:51Z | Next — read short and long stage profiles as the mesh clears | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1086,3 +1086,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * Intermediate B2/4/8 decode estimate 0.65 h. d6654d01b53 Pro spent 12517.671 s on 446910 decode steps, 28.01 ms mean during six-client evaluation. Two live Tau clients are generating ~127 tokens/s combined on the 16-row trace (~15.75 ms). Full B16 Mamba takes 3.05 ms vs 1.58 ms at B1. Even if expert data and attention traffic are unchanged by removing padding, recovering half the Mamba difference could save ~0.74 ms per step, 327 s over Pro. Smaller TP packets reduce traffic from 1024 B per worker to 128/256/512 B. Probe deterministic logits and sampled IDs against the B16 trace in a real prefix, including idle lanes and nonsequential slots. Keep B1 and B16 as direct measurement points.
 * Extend the occupancy study to B6. The first Pro run had 309056/446910 steps at five or six active users. Six rows fit two per Mamba slice and the attention kernel keeps the same virtual 96-leaf tree. Run the same B16 six-slice router with exact 320-byte-per-row multicast and metadata filtering at 2/4/6/8. Keep the full 16 physical states available for asynchronous slot ownership. Test 4096 and 32768, 12 sampled steps and one measured layer trace, against the same input and table on B16.
+
+* d10672609f5 intermediate traces waiting. Hardware-independent controls at 0aac1e2fd86 passed slot and seed checks. Measured first-trial steady submission periods from step_timing.bin, requiring three consecutive steps with constant active rows, no reload and no prefill. Pro medians in ms at 1…6 users 6.421/22.583/20.923/24.922/30.163/29.585. Terminal at 1…5 6.711/24.410/23.749/20.855/28.549. Tau at 1…6 5.611/16.251/16.620/17.039/17.022/17.978. Workloads and context lengths differ. These identify high-cost runs, not matched estimates of bucket gains. The history diagnostic has 78 of 80 responses with two requests still generating. No premature cap.
