@@ -77,7 +77,7 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
     const std::uint32_t num_row_groups      = (tensor_shape.face_r_dim + PACR_STRIDE_ROWS - 1) / PACR_STRIDE_ROWS;
     const std::uint32_t l1_row_stride       = tensor_shape.num_faces_c_dim * FULL_CT_DIM;
     const std::uint32_t block_face_columns  = BLOCK_CT_DIM * tensor_shape.num_faces_c_dim;
-    const std::uint32_t next_tile_dest_rows = tile_dest_rows - (tensor_shape.num_faces_c_dim - 1) * face_dest_rows;
+    const std::uint32_t next_tile_dest_rows = tile_dest_rows - ((tensor_shape.num_faces_c_dim - 1) * face_dest_rows);
     LLK_ASSERT(
         tensor_shape.num_faces_r_dim == 1 || (tensor_shape.num_faces_c_dim == 1 && num_row_groups * PACR_STRIDE_ROWS == face_dest_rows),
         "Strided pack untilize steps into the second face row only when it follows the first in Dest");
@@ -103,7 +103,7 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
                                 : ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(face_dest_rows), pack_face_rows(next_tile_dest_rows));
     temp.set_start_op(TT_OP_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_pacr::PACK0, 0));
     temp.set_end_ops(
-        TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS * l1_row_stride - block_face_columns),
+        TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, (PACR_STRIDE_ROWS * l1_row_stride) - block_face_columns),
         TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS));
 
     temp.program_bank0_sw_cntl(instrn_buffer);

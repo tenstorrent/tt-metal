@@ -767,7 +767,7 @@ void set_up_dest_dvalid_per_thread(dest_dvalid_client const (&clients)[N])
     {
         cfg[ctrl_regs[static_cast<int>(clients[0])]] = mk_dest_dvalid_reg<0b1111, 0b0000, 0b0001>::val;
     }
-    for (int i = 1; i < N - 1; i++)
+    for (int i = 1; i < (N - 1); i++)
     {
         if (CURR_CLIENT == clients[i])
         {
@@ -794,7 +794,7 @@ inline void init_prng_seed(const std::uint32_t seed)
     for (std::uint32_t i = 0; i < PRNG_SFPU_NUM_CIDS; i++)
     {
         // murmur3 fmix32 of seed + i * golden ratio, so neighbouring lanes get unrelated seeds.
-        std::uint32_t lane_seed = seed + i * 0x9E3779B9;
+        std::uint32_t lane_seed = seed + (i * 0x9E3779B9);
         lane_seed ^= lane_seed >> 16;
         lane_seed *= 0x85EBCA6B;
         lane_seed ^= lane_seed >> 13;

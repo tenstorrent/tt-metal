@@ -101,8 +101,8 @@ inline void _llk_unpack_unary_broadcast_operands_to_dest_mop_config_(const std::
 template <BroadcastType BROADCAST_TYPE>
 inline void _llk_unpack_unary_broadcast_operands_to_dest_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
 {
-    const bool full_tile =
-        tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM;
+    const bool full_tile = (tensor_shape.face_r_dim == MAX_FACE_R_DIM) && (tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM) &&
+                           (tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM);
     LLK_ASSERT(BROADCAST_TYPE != BroadcastType::COL || full_tile, "Unary column broadcast requires 32x32 tiles");
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0 /*TRANSPOSE_EN forced false for UNP_DEST*/);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);

@@ -151,7 +151,7 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(
             TTI_REPLAY(REPLAY_START, REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
         }
     };
-    if (vector_mode == VectorMode::RC || vector_mode == VectorMode::R)
+    if ((vector_mode == VectorMode::RC) || (vector_mode == VectorMode::R))
     {
         const int faces = (vector_mode == VectorMode::RC) ? 4 : 2;
         replay_face(faces * ITERATIONS);
@@ -182,31 +182,31 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(
 template <DataFormat SRC_FMT, DataFormat CAST_FMT>
 inline constexpr std::uint32_t _sfpu_stochround_conversion_()
 {
-    if constexpr (SRC_FMT == DataFormat::Float32 && CAST_FMT == DataFormat::Float16)
+    if constexpr ((SRC_FMT == DataFormat::Float32) && (CAST_FMT == DataFormat::Float16))
     {
         return ckernel::p_sfpu::sfp_stochrnd_mod::FP32_TO_FP16A;
     }
-    else if constexpr (SRC_FMT == DataFormat::Float32 && CAST_FMT == DataFormat::Float16_b)
+    else if constexpr ((SRC_FMT == DataFormat::Float32) && (CAST_FMT == DataFormat::Float16_b))
     {
         return ckernel::p_sfpu::sfp_stochrnd_mod::FP32_TO_FP16B;
     }
-    else if constexpr (SRC_FMT == DataFormat::Float32 && CAST_FMT == DataFormat::UInt8)
+    else if constexpr ((SRC_FMT == DataFormat::Float32) && (CAST_FMT == DataFormat::UInt8))
     {
         return ckernel::p_sfpu::sfp_stochrnd_mod::FP32_TO_UINT8;
     }
-    else if constexpr (SRC_FMT == DataFormat::Float32 && CAST_FMT == DataFormat::Int8)
+    else if constexpr ((SRC_FMT == DataFormat::Float32) && (CAST_FMT == DataFormat::Int8))
     {
         return ckernel::p_sfpu::sfp_stochrnd_mod::FP32_TO_INT8;
     }
-    else if constexpr (SRC_FMT == DataFormat::Int32 && CAST_FMT == DataFormat::UInt8)
+    else if constexpr ((SRC_FMT == DataFormat::Int32) && (CAST_FMT == DataFormat::UInt8))
     {
         return ckernel::p_sfpu::sfp_stochrnd_mod::INT32_TO_UINT8;
     }
-    else if constexpr (SRC_FMT == DataFormat::Int32 && CAST_FMT == DataFormat::Int8)
+    else if constexpr ((SRC_FMT == DataFormat::Int32) && (CAST_FMT == DataFormat::Int8))
     {
         return ckernel::p_sfpu::sfp_stochrnd_mod::INT32_TO_INT8;
     }
-    else if constexpr (SRC_FMT == DataFormat::Float32 && CAST_FMT == DataFormat::Int16)
+    else if constexpr ((SRC_FMT == DataFormat::Float32) && (CAST_FMT == DataFormat::Int16))
     {
         return ckernel::p_sfpu::sfp_stochrnd_mod::FP32_TO_INT16;
     }
@@ -240,7 +240,7 @@ inline constexpr std::uint32_t _sfpu_sfpmem_type_()
     {
         return ckernel::p_sfpu::sfpmem::FP16B;
     }
-    else if constexpr (FMT == DataFormat::Float32 || FMT == DataFormat::Tf32)
+    else if constexpr ((FMT == DataFormat::Float32) || (FMT == DataFormat::Tf32))
     {
         return ckernel::p_sfpu::sfpmem::FP32;
     }

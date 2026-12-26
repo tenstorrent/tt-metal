@@ -89,7 +89,7 @@ inline void _llk_math_reduce_row_sum_mop_config_(const MathFidelitySchedule fide
     const std::uint32_t last_row   = (row_groups - 1) * ELTWISE_MATH_ROWS;
     // Every tiny face is its own SrcB bank, so each face waits for its bank.
     const bool wait_srcb    = tensor_shape.face_r_dim < FACE_R_DIM;
-    const std::uint32_t len = fidelity.phase_count * row_groups + (wait_srcb ? 1 : 0);
+    const std::uint32_t len = (fidelity.phase_count * row_groups) + (wait_srcb ? 1 : 0);
 
     load_replay_buf(
         0,
@@ -158,7 +158,7 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
     addr_mod_t {.dest = {.incr = static_cast<std::uint16_t>(dest_row_pitch)}}.set(ADDR_MOD_2);
     addr_mod_t {.dest = {.clr = 1}}.set(ADDR_MOD_3);
     addr_mod_t {.srcb = {.incr = ELTWISE_MATH_ROWS}, .dest = {.incr = ELTWISE_MATH_ROWS}}.set(ADDR_MOD_4);
-    addr_mod_t {.srcb = {.clr = 1}, .dest = {.incr = static_cast<std::uint16_t>(dest_row_pitch - (row_groups - 1) * ELTWISE_MATH_ROWS)}}.set(ADDR_MOD_5);
+    addr_mod_t {.srcb = {.clr = 1}, .dest = {.incr = static_cast<std::uint16_t>(dest_row_pitch - ((row_groups - 1) * ELTWISE_MATH_ROWS))}}.set(ADDR_MOD_5);
 }
 
 /**
@@ -299,7 +299,7 @@ inline void _llk_math_reduce_col_mop_config_(const MathFidelitySchedule fidelity
     const std::uint32_t MOP_OUTER_LOOP      = 1;
     const std::uint32_t MOP_INNER_LOOP      = (tensor_shape.total_num_faces() >= 2) ? (tensor_shape.total_num_faces() >> 1) : tensor_shape.total_num_faces();
     const std::uint32_t NUM_FIDELITY_PHASES = fidelity.phase_count - 1;
-    const std::uint32_t replay_buf_len      = 2 + 2 * NUM_FIDELITY_PHASES;
+    const std::uint32_t replay_buf_len      = 2 + (2 * NUM_FIDELITY_PHASES);
 
     load_replay_buf(
         0,
@@ -392,7 +392,7 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
     const std::uint32_t FINAL_FIDELITY_PHASES = final_fidelity.phase_count - 1;
     constexpr std::uint32_t b2a_moves         = FACE_R_DIM / ELTWISE_MATH_ROWS;
     const std::uint32_t replay_buf_len =
-        4 + b2a_moves + tensor_shape.total_num_faces() - 1 + tensor_shape.total_num_faces() * NUM_FIDELITY_PHASES + FINAL_FIDELITY_PHASES;
+        4 + b2a_moves + tensor_shape.total_num_faces() - 1 + (tensor_shape.total_num_faces() * NUM_FIDELITY_PHASES) + FINAL_FIDELITY_PHASES;
 
     load_replay_buf(
         0,
@@ -496,7 +496,7 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
         "Int8 scalar SUM is not supported, partials do not fit back into source registers");
     [[maybe_unused]] const auto fidelity = math_fidelity_schedule<FIDELITY>(src_a_format, src_b_format);
 
-    if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW && POOL_TYPE == PoolType::MAX)
+    if constexpr ((REDUCE_DIMENSION == ReduceDim::REDUCE_ROW) && (POOL_TYPE == PoolType::MAX))
     {
         _llk_math_reduce_row_max_addrmod_<DENSE_TILES>(tensor_shape);
         _llk_math_reduce_row_max_mop_config_<EN_32BIT_DEST>(tensor_shape);

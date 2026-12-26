@@ -43,7 +43,7 @@ inline std::uint32_t _llk_unpack_to_dest_dst_tile_counter_(const TensorShape& te
         return _llk_unpack_dest_bank_tile_offset_() + dst_tile_idx;
     }
     const std::uint32_t tiles_per_tile = tensor_shape.total_num_faces() * tiny_face_stride(tensor_shape);
-    return (_get_dest_buffer_base_() >> rows_log2(tensor_shape.face_r_dim)) + dst_tile_idx * tiles_per_tile;
+    return (_get_dest_buffer_base_() >> rows_log2(tensor_shape.face_r_dim)) + (dst_tile_idx * tiles_per_tile);
 }
 
 /**
@@ -54,7 +54,7 @@ inline std::uint32_t _llk_unpack_to_dest_dst_tile_counter_(const TensorShape& te
  */
 constexpr std::uint32_t _llk_unpack_to_dest_src_tile_counter_(const TensorShape& tensor_shape, const std::uint32_t l1_tile_idx)
 {
-    return tensor_shape.total_num_faces() == NUM_FACES ? l1_tile_idx : l1_tile_idx * tensor_shape.total_num_faces();
+    return (tensor_shape.total_num_faces() == NUM_FACES) ? l1_tile_idx : (l1_tile_idx * tensor_shape.total_num_faces());
 }
 
 /**

@@ -34,7 +34,7 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
     static_assert((BROADCAST_TYPE != BroadcastType::NONE), "Broadcast type cannot be NONE for this operation");
     constexpr std::uint32_t UNP_SEL = p_unpacr::UNP_B;
     const std::uint32_t num_faces   = tensor_shape.total_num_faces();
-    const bool per_face_l1          = num_faces != 1u && num_faces != NUM_FACES;
+    const bool per_face_l1          = (num_faces != 1u) && (num_faces != NUM_FACES);
 
     const std::uint32_t MOP_OUTER_LOOP            = num_tiles;
     constexpr std::uint32_t MOP_INNER_LOOP        = 1;
@@ -117,7 +117,7 @@ inline void _llk_unpack_unary_broadcast_operands_mop_config_(const std::uint32_t
                 for (std::uint32_t face = 0; face < num_faces; ++face)
                 {
                     // The last face also moves the L1 tile counter to the next tile.
-                    const std::uint32_t src_tile_inc = (face == num_faces - 1) ? 1u : 0u;
+                    const std::uint32_t src_tile_inc = (face == (num_faces - 1)) ? 1u : 0u;
                     TT_UNPACR1_FACE(0 /*Dst Face Idx*/, face % tensor_shape.num_faces_c_dim /*Src Face Idx*/, 0, src_tile_inc, buf_desc_id, 1 /*SetDatValid*/);
                 }
             });
@@ -168,8 +168,8 @@ inline void _llk_unpack_unary_broadcast_operands_init_(const std::uint32_t buf_d
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
-    const bool full_tile =
-        tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM;
+    const bool full_tile = (tensor_shape.face_r_dim == MAX_FACE_R_DIM) && (tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM) &&
+                           (tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM);
     LLK_ASSERT(BROADCAST_TYPE != BroadcastType::COL || full_tile, "Unary column broadcast requires 32x32 tiles");
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_unary_broadcast_operands_init_", tensor_shape);
 

@@ -92,7 +92,7 @@ constexpr bool is_quasar_pack_f16_src_l1_dst_supported(const DataFormat dst)
 // L1 outputs allowed for Float32 pack input (Quasar Packer Gasket table).
 constexpr bool is_quasar_pack_f32_src_l1_dst_supported(const DataFormat dst)
 {
-    return dst == DataFormat::Float32 || dst == DataFormat::Tf32 || is_quasar_pack_f16_src_l1_dst_supported(dst);
+    return (dst == DataFormat::Float32) || (dst == DataFormat::Tf32) || is_quasar_pack_f16_src_l1_dst_supported(dst);
 }
 } // namespace
 
