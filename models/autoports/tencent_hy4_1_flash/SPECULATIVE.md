@@ -385,6 +385,11 @@ With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
   - Layer 0's `o_proj` 1.3e-2 and streams 1.9e-2: FAIL. Bfp8 weights alone move them by 1.1e-2 and 1.7e-2; against the reference with these weights they are at 4.5e-3 and 7.8e-3.
   - Sums from the device's own query, layer 5 at 1030: 1.2e-2, FAIL, **no cause yet**. This is the kernels' own part; to be found before the pass is served.
 
+- **Host path, checked without the boards** (`tests/spec_serve.sh`: real server and plugin, stand-in backend, the backend patch not committed yet): 99 replies with rounds against the plain
+  server, 0 differ; 14,007 tokens from 4,132 rounds, 158 dropped, 103 rounds unread; stress with 1, 2 and 24 users without a stop. Structured output, logprobs, penalties, min_p, logit_bias,
+  companions that force host sampling, conversation turns. In the first version 8 seeded replies beside such companions differed; plain against plain differed in the same 8, since the moment
+  sampling moves to the host varies. That request is greedy now, so a seeded one in that situation is not compared.
+
 ### Sparse rows in one job: expected gain, written before building it
 Bound: extra rows that cost nothing save 3 x 14 x 12 = 0.5 ms below 2048 tokens and 3 x 33 x 12 = 1.2 ms past them, so 10.5 and **11.1 ms at best**: this step alone
 cannot bring the pass to 11 ms past 2048 tokens. A row's own work stays: the W cores send its inputs (about 3.5 us), 16-17 units are read, multiplied and passed
