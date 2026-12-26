@@ -32,3 +32,17 @@ Class: the test asks more than the API promises on this text. It still counts as
 | 17069-17706 | 636 | 0.0012 | 0.0046 | 98.58% |
 | 32768-33508 | 741 | 0.0025 | 0.0123 | 98.11% |
 | all | 2080 | 0.0015 | 0.0066 | 98.65% |
+
+## Decode: ms per step (DRAM utilization), traced, without the sampler (2026-12-26, commit cba59811d33)
+| rows | 4096 | 32768 | 131072 | 1048512 |
+|---|---|---|---|---|
+| 1 | 14.15 (0.983) | **14.35 (0.984)** | 15.07 (0.982) | 23.16 (0.912) |
+| 4 | 14.98 (0.944) | 15.93 (0.937) | 19.36 (0.911) | 51.30 (0.838) |
+| 8 | 15.60 (0.925) | 17.46 (0.917) | 23.98 (0.895) | 88.82 (0.812) |
+| 16 | 18.89 (0.795) | 22.53 (0.807) | 35.18 (0.826) | 166.96 (0.781) |
+
+The timing rows share KV blocks where the pool is smaller than rows x context; the bytes read per step are those of separate requests.
+The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
+
+Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positions: KL mean 0.0022, p95 0.0055, top-1 98.93%; positions 0-511
+0.0021 / 0.0053 / 98.90%, 512-2047 0.0026 / 0.0065 / 99.06%.
