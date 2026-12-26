@@ -29,3 +29,12 @@
 - **Tests added**: `test_matmul_reduce_scatter.py` (accuracy 6 shapes, bit-exact 4 cases × 2 output dtypes, each
   partial once), `test_matmul_reduce_scatter_precision_baseline.py`, `perf_focus_measure.py`, `run_golden.sh`,
   `debug_util.py`, `tools/zones.py`.
+
+## Refinement 1 — Narrow operand formats: bfloat8_b activations and bfloat4_b weights
+
+- **SUPPORTED**: dtype += bfloat8_b; weight_dtype += bfloat4_b (TARGET reached on every axis).
+- Reused: the whole path (operand CB pages and the multicast sizes already follow the tensor's tile bytes; the matmul
+  helper unpacks block floats). Added: nothing but the two SUPPORTED values.
+- **Golden slice** (`test_op` -k bf8b-activation / bf4b-weight cells + the 640×1536×2048 shape): 320 passed, 0 failed.
+  Precision probe (4x1, cluster_axis 0): bf8b×bf4b PCC 0.999999, rel-RMS 1.6e-3; bf16×bf4b 0.999993 / 5.0e-3.
+- Acceptance test 12/12 (bit-exact cases untouched).

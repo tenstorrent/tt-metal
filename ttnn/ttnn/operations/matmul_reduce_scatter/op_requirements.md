@@ -30,7 +30,7 @@
 - **Numerics**: bit-exact with stock `ttnn.linear(fp32, HiFi4, fp32 DEST)` + `ttnn.reduce_scatter(Linear)` on the
   Mistral-5-Flash cases (fp32 output; bf16 output = `ttnn.typecast(stock)`)
 
-### [ ] Refinement 1 — Narrow operand formats: bfloat8_b activations and bfloat4_b weights
+### [x] Refinement 1 — Narrow operand formats: bfloat8_b activations and bfloat4_b weights
 
 **Goal**: add `bfloat8_b` to `SUPPORTED["dtype"]` and `bfloat4_b` to `SUPPORTED["weight_dtype"]` (the whole
 TARGET − SUPPORTED gap). The matmul reader already takes the operand tile size from the tensor (CB page = the operand's
