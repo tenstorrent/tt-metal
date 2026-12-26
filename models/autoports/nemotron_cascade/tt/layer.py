@@ -700,6 +700,9 @@ def run(
             defines.append(("PUSH_WAVE", "1"))
         if pair_shared:
             defines.append(("PAIR_SHARED", "1"))
+    full_gqa = mode == "ATTENTION" and os.getenv("CASCADE_FUSED_GQA", "0") == "1"
+    if full_gqa:
+        defines.append(("CASCADE_FUSED_GQA", "1"))
     if mode == "ATTENTION":
         unity = int(os.getenv("CASCADE_UNITY", "0"))
         if unity not in (0, 1, 2):
@@ -721,7 +724,7 @@ def run(
         "compute": ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest_acc_en=True,
-            dst_full_sync_en=bool(mamba_probe and mamba_probe & 256),
+            dst_full_sync_en=full_gqa or bool(mamba_probe and mamba_probe & 256),
             math_approx_mode=False,
         ),
     }

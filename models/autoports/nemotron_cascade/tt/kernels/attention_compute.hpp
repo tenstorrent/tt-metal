@@ -21,6 +21,13 @@ constexpr uint32_t factor_vectors = 8;
 constexpr uint32_t factor_vectors = 4;
 #endif
 
+#ifdef CASCADE_FUSED_GQA
+}  // namespace cascade_attention
+#include "attention_scores.hpp"
+#include "attention_prefill_fused.hpp"
+namespace cascade_attention {
+#endif
+
 // Decode has eight live query heads in rows 0..7. The upper two faces
 // contain every live score. Keep the exact FP32 exponential, but load a
 // shared broadcast maximum per pair of columns and skip the lower faces.
@@ -71,18 +78,34 @@ inline void probabilities(uint32_t maximum, uint32_t sum) {
 // FP32 tiles back to a fixed address after every cache page and merge.
 inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
     const uint32_t new_l = new_m + 1, new_o = new_m + 2;
-    reconfig_data_format(k, q);
-    pack_reconfig_data_format(scores);
-    matmul_blocks(q, k, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
-    if (masked) {
-        add_mask_block_fp32(scores, mask, 4);
-        cb_pop_front(mask, 4);
+#ifdef CASCADE_FUSED_GQA
+    if (!masked) {
+        complete_scores(first, m, new_m);
+    } else
+#endif
+    {
+        reconfig_data_format(k, q);
+        pack_reconfig_data_format(scores);
+        matmul_blocks(q, k, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
+        if (masked) {
+            add_mask_block_fp32(scores, mask, 4);
+            cb_pop_front(mask, 4);
+        }
+        reduce_max_row_fp32<scores, 1>(new_m, m, 4, !first);
+        reconfig_data_format(scores, new_m);
+        pack_reconfig_data_format(scores);
+        probabilities(new_m, new_l);
+        online_reduce_sum_fp32(new_l, 1);
+#ifdef CASCADE_FUSED_GQA
+        if (!first) {
+            cascade_factor<scale, factor_vectors>(m, new_m, f, 1);
+            cb_pop_front(m, 1);
+        }
+#endif
     }
-    reduce_max_row_fp32<scores, 1>(new_m, m, 4, !first);
-    reconfig_data_format(scores, new_m);
-    pack_reconfig_data_format(scores);
-    probabilities(new_m, new_l);
-    online_reduce_sum_fp32(new_l, 1);
+#ifdef CASCADE_FUSED_GQA
+    cascade_prefill::output_page<scores, v, f>(m, new_m, first);
+#else
     reconfig_data_format(v, scores);
     pack_reconfig_data_format(new_o);
     matmul_blocks(scores, v, new_o, 1, 4, 4, 1, 1, 4, 1, 4, false);
@@ -92,6 +115,7 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
         cb_pop_front(m, 1);
         update_page(m, f, new_m);
     }
+#endif
 }
 
 __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, uint32_t child_m = 23) {
@@ -179,17 +203,31 @@ inline void mixer(uint32_t core) {
         const auto end = stop(pages, lane, slots);
         for (uint32_t leaf = lane * width; leaf < end; ++leaf) {
             state = 20;
+            // On complete subtrees write the last page or merged right
+            // sibling directly into the saved left-child slot. The last
+            // leaf still uses ordinary parity for the tree's writer.
+#ifdef CASCADE_FUSED_GQA
+            const bool save = leaf + 1 < end;
+#else
+            constexpr bool save = false;
+#endif
             for (uint32_t page = leaf; page < pages; page += 96) {
-                page_step(page == leaf, page == pages - 1 && pos % 128 != 127, state, 37 - state);
-                state = 37 - state;
+                const bool direct = save && !(leaf & 1) && page + 96 >= pages;
+                const uint32_t next = direct ? 37 : 37 - state;
+                page_step(page == leaf, page == pages - 1 && pos % 128 != 127, state, next);
+                state = next;
             }
             for (uint32_t stride = 1, level = 0; stride < width; stride *= 2, ++level) {
                 const uint32_t saved = 37 + level * 3;
                 if (leaf & stride) {
-                    merge_child(saved, 37 - state, state);
-                    state = 37 - state;
+                    const bool direct = save && !(leaf & (stride * 2));
+                    const uint32_t next = direct ? saved + 3 : 37 - state;
+                    merge_child(saved, next, state);
+                    state = next;
                 } else if (leaf + 1 < end) {
+#ifndef CASCADE_FUSED_GQA
                     stack_push(state, saved);
+#endif
                     break;
                 }
             }

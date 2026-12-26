@@ -8,7 +8,12 @@ namespace ckernel::sfpu {
 template <uint32_t tiles>
 inline void cascade_rescale_add(uint32_t previous, uint32_t factor, uint32_t current) {
     constexpr auto mode = InstrModLoadStore::DEFAULT;
-    for (uint32_t band = 0; band < 8; ++band) {
+#ifdef CASCADE_FUSED_GQA
+    constexpr uint32_t row_bands = 2;
+#else
+    constexpr uint32_t row_bands = 8;
+#endif
+    for (uint32_t band = 0; band < row_bands; ++band) {
         const uint32_t off = (band >> 2) * FACE2_BASE + (band & 3) * ROW_BAND_STRIDE;
         const uint32_t src = off + previous * DEST_TILE_SIZE_RAW;
         TT_SFPLOAD(LREG_BCAST, mode, ADDR_MOD_7, off + factor * DEST_TILE_SIZE_RAW);
@@ -57,8 +62,13 @@ inline void cascade_rescale_add(uint32_t current) {
 #ifdef CASCADE_FIXED_PEAK
 #include "attention_prefill_peak.hpp"
 #else
+#ifndef CASCADE_FUSED_GQA
 #include "attention_prefill_overlap.hpp"
+#endif
 namespace cascade_prefill {
+#ifdef CASCADE_FUSED_GQA
+constexpr uint32_t heads = 1;
+#endif
 // Keep the P @ V product in DEST while applying the rescaled
 // numerator from the preceding pages. Apply the same rescaling to
 // the full tile of column sums before their final row reduction.

@@ -962,3 +962,75 @@ restores the original. Corrected unity remains opt-in. The
 historical `test_attention_unity` probe explicitly uses the
 ungrouped original control regardless of the current defaults.
 Selection and reporting 23:02:17–23:03 UTC, about 0.012 h.
+
+### Arithmetic comparison in full attention decode
+
+`20261226-232707-9aa1e408a00`, same programs, active-head policy,
+weights, seeds and inputs, fixed peak enabled on prefill only.
+Mode 0 keeps the original page and tree factors. Mode 1 uses the
+corrected exponentials. Each entry is the median of five
+measurements of six two-step traces, µs per complete layer.
+
+| Batch | KV before step | Original | Corrected | Original repeat |
+|---:|---:|---:|---:|---:|
+| 1 | 0 | 70.936 | 71.255 | 71.011 |
+| 1 | 4096 | 81.852 | 83.746 | 81.718 |
+| 1 | 32768 | 127.520 | 129.401 | 127.741 |
+| 1 | 131072 | 244.905 | 245.881 | 245.096 |
+| 1 | 1048576 | 1348.418 | 1347.131 | 1343.954 |
+| 6 | 4096 | 122.273 | 124.704 | 123.255 |
+| 6 | 32768 | 361.585 | 363.049 | 362.278 |
+| 16 | 0 | 117.973 | 115.084 | 117.959 |
+| 16 | 4096 | 222.985 | 225.867 | 222.670 |
+| 16 | 32768 | 789.379 | 788.450 | 786.329 |
+| 16 | 131072 | 2625.302 | 2615.452 | 2622.649 |
+| 16 | 1048576 | 19536.888 | 19414.625 | 19547.891 |
+
+At 4K and 32K with one or six users the extra cost across six
+layers is approximately 6.7–11.8 µs per step relative to the
+bracketing controls. The earlier Diamond 198, Pro 30, Terminal and
+τ³ runs together used about 1.15 million decode steps. At this
+increment the extra cost would be 8–14 s, before the effect of
+changing logits and output lengths. This estimate is illustrative.
+It does not assume these four measurements cover every batch and
+context. At B16 and 1M corrected saves 0.767 ms per step. All
+B16 and B6 output rows matched solo, and synthetic B1 with 1,048,575
+prior tokens gave relative L2 0.0017198 in both modes with
+PCC 0.99999839 vs 0.99999845. Keep fixed as the default for
+frequent B1 and B6 decoding, short prompts and unchanged logits.
+Timing of the full test 23:27:07–23:30:32 UTC, 0.057 h after 0.413 h
+queued. Estimate 0.07 h. Analysis 23:30:32–23:31 UTC, about 0.01 h.
+
+### Direct stack and complete-page decoder fusion
+
+`20261226-234745-9aa1e408a00` compared a0586a133f2 and current
+controls to each isolated option. Median complete layer time
+in µs over five samples, each with three two-step trace replays.
+
+| Variant | B1 0 | B1 4K | B1 32K | B16 0 | B16 4K | B16 32K |
+|---|---:|---:|---:|---:|---:|---:|
+| a0586a133f2 | 72.098 | 96.950 | 144.989 | 118.974 | 233.023 | 818.049 |
+| Current | 72.186 | 82.855 | 128.737 | 119.271 | 223.450 | 787.360 |
+| Stack only | 71.468 | 83.247 | 129.015 | 117.431 | 220.892 | 782.641 |
+| Full DST only | 72.053 | 83.995 | 131.777 | 118.389 | 229.982 | 795.915 |
+| Full DST, QK | 71.560 | 81.400 | 124.733 | 119.157 | 213.573 | 752.130 |
+| Full DST, QK and PV | 72.826 | 82.568 | 125.350 | 118.874 | 214.026 | 740.953 |
+| Full DST, QK, PV, stack | 72.273 | 82.667 | 125.645 | 117.426 | 210.585 | 736.967 |
+| Current repeat | 71.834 | 82.842 | 129.321 | 119.664 | 224.338 | 789.105 |
+
+Eight variants matched on all four ranks, 32 FP32-golden rows
+at layer 19, B16 including masked, complete and multiple pages
+and B1 at position 1,048,575. Each active B16 row matched its
+independent B1 replay and every written K and V matched the
+projected inputs. Directly saving completed left subtrees into the
+stack avoids copying six FP32 tiles per saved state. Keeping QK
+in DST until the probability pack recovered most of the improvement.
+The same on PV and direct stack gained a further 15 µs at B16
+and cost 0.91 µs at B1. Favor the combined trial for multiuser
+throughput. Expected full-layer gains 3.38/51.27 µs B1/B16 at
+32K from midpoint controls, pending paired production tests.
+
+Study 23:47:45–23:51:52 UTC, 0.069 h after 0.287 h queued.
+Production opt-in implementation estimate 0.08 h source and
+0.07 h device. Use `CASCADE_FUSED_GQA=1` to select this trial.
+Source and analysis 23:50:50–23:53:34 UTC, about 0.046 h.

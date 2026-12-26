@@ -144,8 +144,9 @@ def comparison_kernels(original, revision, folder="gqa-baseline"):
     tree = f"{commit}:models/autoports/nemotron_cascade/tt/kernels"
     names = ["attention_reader.hpp", "attention_writer.hpp", "attention_compute.hpp", "attention_state.hpp"]
     listing = subprocess.check_output(["git", "ls-tree", "--name-only", tree], cwd=root, text=True)
-    if "attention_pair.hpp" in listing.splitlines():
-        names.append("attention_pair.hpp")
+    for name in ("attention_pair.hpp", "attention_prefill_fused.hpp", "attention_max.hpp"):
+        if name in listing.splitlines():
+            names.append(name)
     for name in names:
         source = f"{commit}:models/autoports/nemotron_cascade/tt/kernels/{name}"
         (directory / name).write_bytes(subprocess.check_output(["git", "show", source], cwd=root))
@@ -320,8 +321,7 @@ def place_direct(directory):
 
 def score_kernels(original, name):
     """Reuse the complete-page prefill arithmetic but visit eight active rows."""
-    directory = Path.cwd() / f"gqa-full-{name}"
-    shutil.copytree(original, directory)
+    directory = comparison_kernels(original, "9aa1e408a00", f"gqa-full-{name}")
     if name in ("stack", "joined"):
         place_direct(directory)
     if name in ("sync", "stack"):
@@ -330,7 +330,7 @@ def score_kernels(original, name):
     source = maximum.read_text()
     assert source.count("pair < 4;") == 1
     maximum.write_text(source.replace("pair < 4;", "pair < 1;"))
-    score = Path(__file__).with_name("test_attention_score.hpp").read_text()
+    score = (original / "attention_scores.hpp").read_text()
     path = directory / "attention_compute.hpp"
     body = path.read_text()
     pos = body.index("// Decode has eight")
@@ -390,7 +390,14 @@ def main():
     parser.add_argument("--merge-studies", choices=MERGE_STUDIES, nargs="+", default=[])
     parser.add_argument("--score-studies", choices=("stack", "sync", "qk", "pv", "joined"), nargs="+", default=[])
     parser.add_argument("--unity-pair", action="store_true", help="Compare corrected factors over eight vs all rows")
+    parser.add_argument(
+        "--fused-pair", action="store_true", help="Compare full-DST SDPA and direct stack with original"
+    )
     args = parser.parse_args()
+    if args.fused_pair and (args.against or args.merge_studies or args.score_studies or args.unity_pair):
+        parser.error("--fused-pair uses its own three-run comparison")
+    if args.against or args.score_studies or args.merge_studies:
+        os.environ["CASCADE_FUSED_GQA"] = "0"
     if args.unity_pair and (args.against or args.merge_studies or args.score_studies):
         parser.error("--unity-pair uses its own three-run comparison")
     if args.profile:
@@ -413,7 +420,7 @@ def main():
 
         original = layer.KERNELS
         baseline = None
-        if (args.against or args.merge_studies or args.score_studies or args.unity_pair) and not (
+        if (args.against or args.merge_studies or args.score_studies or args.unity_pair or args.fused_pair) and not (
             args.layers or args.positions or args.extra_cases
         ):
             raise ValueError("Select at least one bitwise comparison")
@@ -429,9 +436,12 @@ def main():
         if studies:
             variants.extend(studies)
             variants.append(original)
-        if args.unity_pair:
+        if args.unity_pair or args.fused_pair:
             variants = [original] * 3
         for run_index, variant in enumerate(variants):
+            if args.fused_pair:
+                os.environ["CASCADE_FUSED_GQA"] = ("0", "1", "0")[run_index]
+                print("Compare full-DST decode", os.environ["CASCADE_FUSED_GQA"], flush=True)
             if args.unity_pair:
                 os.environ["CASCADE_UNITY"] = ("2", "1", "2")[run_index]
                 print("Compare corrected decode", os.environ["CASCADE_UNITY"], flush=True)

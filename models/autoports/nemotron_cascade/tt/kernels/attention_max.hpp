@@ -67,7 +67,12 @@ inline void cascade_page_max(uint32_t, uint32_t, uint32_t, bool initial) {
     set_sfpswap_direction<false>();
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, scale >> 16);
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, scale & 0xffff);
-    for (uint32_t pair = 0; pair < 4; ++pair) {
+#ifdef CASCADE_FUSED_GQA
+    constexpr uint32_t row_pairs = 1;
+#else
+    constexpr uint32_t row_pairs = 4;
+#endif
+    for (uint32_t pair = 0; pair < row_pairs; ++pair) {
         constexpr uint32_t src = first_tile * DEST_TILE_SIZE_RAW;
         constexpr uint32_t dst = (4 - first_tile) * DEST_TILE_SIZE_RAW;
         cascade_page_max_step<true, src>();
