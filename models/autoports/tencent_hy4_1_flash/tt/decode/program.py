@@ -133,7 +133,9 @@ def half_layers(layers, start=False, head=False):
 class Decode:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0, weights=None, rings=1):
+    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0, weights=None, rings=1, arena=None):
+        """arena: L1 shared with other programs (arena.py), else an allocation of its own"""
+        self.arena = arena
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
         assert M.RINGS + (slots[0] + slots[1]) * BURST + APRON <= M.EVR
@@ -252,6 +254,12 @@ class Decode:
         assert len(self.items) <= 128 and M.CONSTS + len(self.items) * M.CONST_BYTES <= self.size
 
     def upload(self):
+        if self.arena:
+            assert self.arena.size >= self.size
+            self.l1, self.full, regs = self.arena.l1, self.arena.full, [M.EVR + g * M.EVS for g in range(4)]
+            used = (int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4
+            self.arena.put("one", self.mem, max(used, M.CONSTS), [a for a in regs + [a + 28672 for a in regs] if a >= used])
+            return self.arena.load("one")
         if getattr(self, "l1", None) is not None:
             ttnn.deallocate(self.l1)
         full = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))])
