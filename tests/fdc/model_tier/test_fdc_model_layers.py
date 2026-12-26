@@ -321,11 +321,7 @@ class GlmLayer:
         prefix: int,
         kv_rows: int,
     ):
-        from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
-            full_indexer_rank,
-            indexer_layer_is_reused,
-            num_full_indexer_layers,
-        )
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused, num_full_indexer_layers
         from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
         from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import sparse_kv_dispatch_supported
         from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -372,7 +368,11 @@ class GlmLayer:
             gate_fallback_mode=GateComputeMode.DEVICE_FP32,
             weight_cache_path=None,
             layer_num=1,
-            **({"is_chunked": True, "max_seq_len": cache_rows, "slot_num": 1} if prefix else {}),
+            **(
+                {"is_chunked": True, "max_seq_len": cache_rows, "slot_num": 1, "first_layer_idx": layer_idx}
+                if prefix
+                else {}
+            ),
         )
         assert self.block.moe_block, f"GLM-5.3 layer {layer_idx} did not build the MoE block"
         self.kvpe = init_mla_kv_cache(
@@ -388,9 +388,9 @@ class GlmLayer:
         self.rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
             cache_seq_len_global=cache_rows, chunk_size_global=chunk
         )
-        # With a prefix the index cache holds only the slots up to this layer's: all of them at 532,480 rows would
-        # need a host copy of every full layer to preload.
-        index_layers = (full_indexer_rank(config, layer_idx) + 1) if prefix else (num_full_indexer_layers(config) or 1)
+        # With a prefix the block is a one-layer pipeline stage, so its index cache holds this layer's slot only:
+        # every full layer at 532,480 rows would need a host copy of each to preload.
+        index_layers = 1 if prefix else (num_full_indexer_layers(config) or 1)
         self.index = init_kvpe_cache(
             kvpe_cache_head_dim=config.index_head_dim,
             mesh_device=mesh_device,
@@ -706,6 +706,13 @@ def achieved(layer, rows: list, iteration: int | None = None) -> dict:
     return entry
 
 
+def drop_own_indices(layer) -> None:
+    """Frees the top-k tensor an eager forward returned: the capture's forward returns its own."""
+    if layer.indices is not None and layer.indices is not layer.injected:
+        ttnn.deallocate(layer.indices)
+        layer.indices = None
+
+
 def replay_loop(mesh_device, layer, env: FdcEnv, load_doc: dict, load_path: Path) -> None:
     tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
     out = layer.forward()
@@ -816,12 +823,13 @@ def test_fdc_layer(key, mesh_device, device_params, monkeypatch):
         load_doc["warmup"] = achieved(layer, moe_rows(layer.ffn, STAGE.chunk))
         write_json(load_path, load_doc)
         ttnn.deallocate(warm)
-        # The capture's forward returns its own top-k tensor.
-        if layer.indices is not None and layer.indices is not layer.injected:
-            ttnn.deallocate(layer.indices)
-            layer.indices = None
+        drop_own_indices(layer)
         if tap is not None:
             fdc("pcc", value=f"{kimi_moe_pcc(tap, layer.moe_state):.6f}")
+        # The KV dispatch planner's first call on a plan exchanges it and later calls replay it, another program: a
+        # second eager pass compiles the one the capture records.
+        ttnn.deallocate(layer.forward())
+        drop_own_indices(layer)
         replay_loop(mesh_device, layer, env, load_doc, load_path)
     finally:
         layer.close()
