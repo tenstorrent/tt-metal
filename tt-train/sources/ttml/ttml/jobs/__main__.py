@@ -130,11 +130,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.list_presets:
         for preset in presets():
-            limits = preset.limits
             print(
-                f"{preset.name}: {preset.strategy}/{preset.method} on {preset.device_type}, {preset.model_id}; up to "
-                f"{limits.max_sequence_length} tokens a sequence, {limits.max_tokens_per_device} a device "
-                f"({preset.source})"
+                f"{preset.name}: {preset.strategy}/{preset.method} on {preset.device_type}, {preset.model_id}; "
+                f"max_sequence_length={preset.limits.max_sequence_length} ({preset.source})"
             )
         return 0
     if args.config is None:

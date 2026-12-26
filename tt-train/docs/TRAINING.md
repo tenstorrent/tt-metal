@@ -242,13 +242,17 @@ preset:
   name: llama-3.1-8b-instruct/sft-p150-lora-1k
   model: meta-llama/Llama-3.1-8B-Instruct
   strategy: sft
-  device_type: p150
   method: lora                      # lora: sft_config.lora is set; full: every weight trains
-  limits:                           # the largest job it was run at
-    max_sequence_length: 1024       # transformer_config.max_sequence_length
-    max_tokens_per_device: 2048     # training_config.batch_size per data-parallel device, times that length
 device:
+  type: p150
   mesh_shape: [1, 1]
+limits:
+  general:
+    max_sequence_length: 1024       # largest transformer_config.max_sequence_length verified at bring-up
+  # model:
+  #   lora: {max_rank: 16, target_modules: [q_proj, k_proj, v_proj, o_proj]}
+  # optimizer: {}
+  # loss: {}
 components:
   model:
     runner_type: memory_efficient
@@ -260,19 +264,25 @@ python -m ttml.jobs --list-presets
 python -m ttml.jobs --preset llama-3.1-8b-instruct/sft-p150-lora-1k job.yaml
 ```
 
-A preset has three top-level blocks:
+A preset has four top-level blocks — decoupled from `train.py`'s `training_config` / `transformer_config` layout:
 
 - `preset`: `name` (reflecting model, strategy, device, method, and limits), `model` (a registered trainable model id),
-  optional `strategy` (default `sft`), `device_type`, `method` (`lora` or `full`), and tested `limits`.
-- `device`: mesh and parallelism (`mesh_shape`, `enable_ddp`, `enable_fsdp`, `enable_tp`, ...).
-- `components`: optional pinned component implementations and execution settings (each built-in or external):
+  optional `strategy` (default `sft`), and `method` (`lora` or `full`).
+- `device`: hardware `type` (`p150`, `p300`, `p300x2`, ...) plus mesh and parallelism (`mesh_shape`, `enable_ddp`,
+  `enable_fsdp`, `enable_tp`, ...).
+- `limits`: bring-up bounds checked against the job, partitioned by scope:
+  - `general`: `max_sequence_length` (multiple of 32);
+  - `model`: optional `lora` bounds (`max_rank`, `target_modules` allowlist; LoRA presets only);
+  - `optimizer`, `loss`: optional extensible limit sections.
+- `components`: optional pinned component implementations and configuration (each registered independently in `ttml`,
+  built-in or external):
   - `model`: `provider`, `model_type`, `runner_type`, `embedding_placement`, `reduce_dtype`, `options`;
   - `optimizer`: `type`, `master_dtype`, `options` (merged at key level so the job still sets hyperparameters like `lr`);
   - `loss`: `type`, `options`.
 
 `ttml.jobs.apply_preset(name, job)` translates the preset onto a job config with no device, before anything is
 downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset's trainable model doesn't
-cover, whose method isn't the preset's, or that is longer or wider than its limits.
+cover, whose method isn't the preset's, or that exceeds `limits`.
 `find_presets(model, device_type, method)` finds the presets for a deployment, which is how a training server picks one.
 
 A registered trainable model covers its hub `id`, and a local directory whose `config.json` has every value its optional
@@ -286,10 +296,10 @@ The built-in models live under `tt-train/configs/training_models` and built-in p
 the machine's device types (`TT_TRAINING_DEVICE_TYPE=p150`) at its limits, and checks that the validation loss falls
 and that the model's `hf_config` matches its checkpoint: what a preset's limits claim is what it ran.
 
-| Preset | Mesh | Limits (sequence, tokens a device) |
+| Preset | Mesh | `max_sequence_length` |
 |---|---|---|
-| `llama-3.1-8b-instruct/sft-p150-lora-1k`, `sft-p300-lora-1k`, `sft-p300x2-lora-1k` | one chip | 1024, 2048 |
-| `llama-3.1-8b-instruct/sft-p300x2-full-1k` | 4 chips, FSDP | 1024, 1024 |
+| `llama-3.1-8b-instruct/sft-p150-lora-1k`, `sft-p300-lora-1k`, `sft-p300x2-lora-1k` | one chip | 1024 |
+| `llama-3.1-8b-instruct/sft-p300x2-full-1k` | 4 chips, FSDP | 1024 |
 
 All of them run `memory_efficient` (gradient checkpointing).
 
