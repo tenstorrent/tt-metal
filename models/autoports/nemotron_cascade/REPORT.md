@@ -1,4 +1,4 @@
-Current item — verify served traffic and stream timing | 2026-12-26T17:11:11Z | Next — integrate sampler and TP trials | B1 32768 DRAM 65.56%
+Current item — integrate paired placement, sampler and TP trials | 2026-12-26T17:18:25Z | Next — measure expert precision and start Diamond | B1 32768 DRAM 65.56%
 
 ## Release gates
 
@@ -1354,3 +1354,9 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 78dbfde33a9. The CPU-only argument test parsed the exact launch command and rejected a deliberate model override. All future gate launches require identical server arguments, class, mesh and event counters. The check keeps the original pass marks.
 * Served timing verification estimate .12 h. In the running 131072-token trial, HTTP delivered 128 IDs at 112 distinct times, with 620.1 ms in the apparent decode interval vs 751.8 ms at the server. This would overstate generation speed if interpreted as device performance. Preserve the raw HTTP client gate definition. Report engine counters alongside every point, counting duplicate ID timestamps, and total throughput over client wall time including prefill.
+
+### Serving diagnostic d8af9ab2355
+
+* [HTTP, vLLM and routed traffic](measurements/d8af9ab2355.md) with 23 measured expert counts and live KV totals per step, .219 h including startup vs .28 h estimate. No preemptions. No host sampling in 5309 measured steps or 127 warmup or 2185 mixed steps. All dispatched counts agree with delivered intervals. The diagnostic point was 212.477 t/s and 47.985 ms, vs 212.911 t/s and 44.436 ms on 65950df9335. Adapter 41.537 vs 41.062 ms. Mixed synchronized/staggered minimum for incumbent users while the prompt was running was 15.246/14.191 t/s. The extra readback is unnecessary for generation and stays off in ordinary runs.
+* B16 offered at length 128/4096/32768/131072 had peak concurrent decoders 16/11/2/1. Mean engine queue times .176/5.091/40.718/193.955 s. B1 at 131072, vLLM generation 168.937 t/s vs 204.797 apparent HTTP with 16 coalesced IDs. vLLM includes the full prompt IDs in the first event. The tokenizer alone took 85.244 ms to start a 131072-token decode on a CPU replay. Do not clip tokenizer input, a <.35% total prompt gain with a risk of text changes. A 1M streamed client loopback spent 1515 ms scanning partial lines vs 6 ms using HTTP chunks. Preserve every response and the client clock and fix the client's redundant scanning. Keep reporting both times.
+* Candidate integration estimate .30 h before the accuracy and served trials. Known wins vs 65950df9335 are 25.5 µs B1 Mamba, ~.21 ms T128 output and ~2.17 ms at T1024 for expert transfers. The sampler modes and TP settings need independent and joint checks. Measure one combined set with the same numerical settings before considering the post-attention BFP8_B change.
