@@ -225,7 +225,7 @@ TensorSpec TensorSpec::sharded_across_dims(
     ttsl::Span<const int32_t> dims, CoreRangeSet grid, ShardOrientation orientation) const {
     Shape shard_shape = padded_shape();
     for (auto dim : dims) {
-        shard_shape[dim] = 1;
+        shard_shape[shard_shape.get_normalized_index(dim)] = 1;
     }
     NdShardSpec shard_spec(std::move(shard_shape), std::move(grid), orientation);
     return sharded(std::move(shard_spec), ShardShapeAlignment::RECOMMENDED);
@@ -236,7 +236,8 @@ TensorSpec TensorSpec::sharded_across_dims_except(
     const auto& padded_shape = this->padded_shape();
     Shape shard_shape = Shape().to_rank(padded_shape.rank());
     for (auto dim : dims) {
-        shard_shape[dim] = padded_shape[dim];
+        const auto index = shard_shape.get_normalized_index(dim);
+        shard_shape[index] = padded_shape[index];
     }
     auto shard_spec = NdShardSpec(std::move(shard_shape), std::move(grid), orientation);
     return sharded(std::move(shard_spec), ShardShapeAlignment::RECOMMENDED);
