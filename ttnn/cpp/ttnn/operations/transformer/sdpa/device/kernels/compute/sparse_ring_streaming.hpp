@@ -1279,18 +1279,26 @@ void sdpa_ring_resident(
 #else
     [[maybe_unused]] constexpr uint32_t kLogicalN = get_named_compile_time_arg_val("sparse_logical_n");
 #endif
-    const auto blk_count = [&](uint32_t b) -> uint32_t {
-        if (b >= kMaskNb) {
-            return 0;
-        }
+    // Geometric lengths: this shard's real tokens (sparse_blocks::geometric_len per block, folded once per call so
+    // the lookup holds one value, not the shard geometry: Wormhole's unpack stack has no room for the latter).
+    [[maybe_unused]] const uint32_t shard_real_tokens = [&]() -> uint32_t {
+        const uint32_t shard_start = ring_id * shard_Nt * 32;
+        const uint32_t shard_end = shard_start + shard_Nt * 32 < kLogicalN ? shard_start + shard_Nt * 32 : kLogicalN;
+        return shard_end > shard_start ? shard_end - shard_start : 0u;
+    }();
+    const auto blk_count = [&](uint32_t b) SR_WH_UNPACK_LAMBDA_INLINE -> uint32_t {
         if constexpr (has_block_counts) {
-            return block_counts[ring_id * kMaskNbPad + b];
+            return b < kMaskNb ? block_counts[ring_id * kMaskNbPad + b] : 0u;
         } else {
-            return sparse_blocks::geometric_len<kBlockTiles * 32>(shard_Nt * 32, kLogicalN, kMaskNb, ring_id, b);
+            // Blocks past kMaskNb start past the shard's tokens, so they count 0 here too.
+            constexpr uint32_t kBlockTokens = kBlockTiles * 32;
+            const uint32_t start = b * kBlockTokens;
+            const uint32_t left = shard_real_tokens > start ? shard_real_tokens - start : 0u;
+            return left < kBlockTokens ? left : kBlockTokens;
         }
     };
     // Key-bias tiles the reader pushes after piece k: one per block whose real tokens end inside a tile.
-    [[maybe_unused]] const auto piece_bias_tiles = [&](uint32_t k) -> uint32_t {
+    [[maybe_unused]] const auto piece_bias_tiles = [&](uint32_t k) SR_WH_UNPACK_LAMBDA_INLINE -> uint32_t {
         uint32_t n = 0;
         for (uint32_t j = 0; j < blocks_per_piece; ++j) {
             n += blk_count(k * blocks_per_piece + j) % 32 != 0 ? 1u : 0u;
