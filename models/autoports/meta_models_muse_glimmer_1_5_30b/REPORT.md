@@ -1,4 +1,4 @@
-**Status:** current item: odd replies in the question evals against fp32; device checks of the faster prefill attention | started: 2026-12-26T14:06Z | next: build b8 (all short checks), accuracy at 262K, speed sweep | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: serve build b8 (faster prefill attention, logit_bias and min_p beside speculation), all short checks | started: 2026-12-26T14:33Z | next: odd replies against fp32, speed sweep, accuracy at 262K | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -244,3 +244,4 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 - current item: serve build b6 (16-row speculation lane only), all short checks; first token at 128/128 | started: 2026-12-26T10:28Z
 - current item: serve build b7 (both speculation lanes, first-token fix), all short checks | started: 2026-12-26T11:01Z
 - current item: long evals on build b7: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300) | started: 2026-12-26T11:33Z
+- current item: odd replies in the question evals against fp32; device checks of the faster prefill attention | started: 2026-12-26T14:06Z
