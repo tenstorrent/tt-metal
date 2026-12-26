@@ -1,5 +1,6 @@
 """Prefill through its serving interface (warmup, submit, `last`) with decode's head-only program behind it.
 Usage: [TIME_TOKENS] [MAX_POS] [LAYERS]"""
+import subprocess
 import importlib, os
 import sys, time
 import numpy as np, torch, ttnn
@@ -85,7 +86,18 @@ def main():
                 for c in range(0, n, pf.max_tokens):
                     pf.submit([(ids[c : c + pf.max_tokens], c, np.arange(blocks))], 0 if c + pf.max_tokens >= n else None)
                 q = time.time() - t0; ttnn.synchronize_device(mesh); ts.append(time.time() - t0)
-            print(f"SERVE time {n} tokens: {min(ts) * 1e3:.1f} ms (host queued in {q * 1e3:.1f} ms)", flush=True)
+            print(f"SERVE time {n} tokens: median {sorted(ts)[len(ts) // 2] * 1e3:.1f} min {min(ts) * 1e3:.1f} ms of {len(ts)} (host queued in {q * 1e3:.1f} ms)", flush=True)
+        # clock and power while cold prompts of time_n tokens run back to back
+        secs = float(os.environ.get("PF_CLOCK_S", 15))
+        tool = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "clocks.py")
+        smp, ids, m, t0 = subprocess.Popen([sys.executable, tool, str(secs)], stdout=subprocess.PIPE, text=True), np.resize(long, time_n), 0, time.time()
+        while smp.poll() is None:
+            for c in range(0, time_n, pf.max_tokens):
+                pf.submit([(ids[c : c + pf.max_tokens], c, np.arange(blocks))], 0 if c + pf.max_tokens >= time_n else None)
+            ttnn.synchronize_device(mesh); m += 1
+        print(f"SERVE {m} prompts of {time_n} tokens back to back: {(time.time() - t0) / m * 1e3:.0f} ms each", flush=True)
+        for line in smp.stdout.read().splitlines():
+            print("SERVE", line, flush=True)
     finally:
         close_mesh(mesh)
     print("SERVE", "PASS" if ok else "FAIL")
