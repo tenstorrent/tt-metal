@@ -5871,6 +5871,64 @@ class TestPythonIOArgumentImport:
         conn.close()
 
 
+class TestPythonIONestedOutputImport:
+    """Metadata for an outer Python op's output tensor id that has no C++ tensor node."""
+
+    @pytest.mark.parametrize("consumed", [False, True])
+    def test_outer_output_takes_last_nested_result(self, consumed, tmp_path):
+        def tensor(counter, tensor_id, shape, address):
+            params = {"tensor_id": str(tensor_id), "shape": shape, "address": str(address)}
+            return {"counter": counter, "node_type": "tensor", "params": params, "connections": []}
+
+        def start(counter, name, inputs=()):
+            return {
+                "counter": counter,
+                "node_type": "function_start",
+                "params": {"name": name},
+                "connections": [],
+                "input_tensors": list(inputs),
+            }
+
+        def end(counter, name, outputs=()):
+            return {
+                "counter": counter,
+                "node_type": "function_end",
+                "params": {"name": name},
+                "connections": list(outputs),
+            }
+
+        mock_graph = [
+            {"counter": 0, "node_type": "capture_start", "params": {}, "connections": [1]},
+            start(1, "ttnn.outer"),
+            start(2, "ttnn.first"),
+            tensor(3, 10, "[1, 64]", 1000),
+            end(4, "ttnn.first", [3]),
+            start(5, "ttnn.last", [3]),
+            tensor(6, 20, "[1, 32]", 2000),
+            end(7, "ttnn.last", [6]),
+            end(8, "ttnn.outer"),
+        ]
+        python_io = [
+            {"name": "ttnn.outer", "input_tensor_ids": [], "output_tensor_ids": [99]},
+            {"name": "ttnn.first", "input_tensor_ids": [], "output_tensor_ids": [10]},
+            {"name": "ttnn.last", "input_tensor_ids": [10], "output_tensor_ids": [20]},
+        ]
+        if consumed:
+            # A later consumer gives id 99 its own C++ tensor node.
+            mock_graph += [
+                tensor(9, 99, "[32]", 3000),
+                start(10, "ttnn.relu", [9]),
+                end(11, "ttnn.relu"),
+            ]
+            python_io.append({"name": "ttnn.relu", "input_tensor_ids": [99], "output_tensor_ids": []})
+
+        conn, cursor = _import_to_db(_make_report(mock_graph, python_io=python_io), tmp_path)
+
+        cursor.execute("SELECT shape, address FROM tensors WHERE tensor_id = 99")
+        assert cursor.fetchall() == [("[32]", 3000) if consumed else ("[1, 32]", 2000)]
+        conn.close()
+
+
 class TestPerOpCapturedGraphImport:
     """Tests that per-op captured_graph from python_io is used directly."""
 

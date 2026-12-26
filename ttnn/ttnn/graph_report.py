@@ -1762,6 +1762,9 @@ def import_graph(
                             cpp_output_nodes.append(cn)
                 if not cpp_output_nodes and nested_output_tensor_nodes:
                     cpp_output_nodes = nested_output_tensor_nodes
+                    # A single result comes from the last nested operation, not the first.
+                    if len(py_io["output_tensor_ids"]) == 1:
+                        cpp_output_nodes = nested_output_tensor_nodes[-1:]
 
                 for i, tid in enumerate(py_io["output_tensor_ids"]):
                     output_tensors_batch.append((operation_id, output_idx, int(tid), rank))
