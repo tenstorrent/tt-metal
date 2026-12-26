@@ -454,9 +454,10 @@ void run_single_core_tilize_program(distributed::MeshDevice& mesh_device, const 
     validate_result(test_config, src0_vec, /*src1_vec=*/{}, result_vec);
 }
 
-// Gen1-only single-core helper for the `unpack_tilizeA_B` + eltwise binary add compute kernel.
-// On Quasar, llk_unpack_tilizeA_B is only compatible with the math reduce kernel, not eltwise
-// binary add, so the caller (`TensixComputeUnpackTilizeA_B`) skips on Quasar.
+// Wormhole-only single-core helper for the `unpack_tilizeA_B` + eltwise binary add compute kernel.
+// On Quasar and Blackhole llk_unpack_tilizeA_B only feeds the math reduce kernel, not eltwise
+// binary add. The caller (`TensixComputeUnpackTilizeA_B`) skips there. On Quasar the reduce
+// pairing is covered by `QuasarComputeUnpackTilizeA_B`.
 void run_single_core_unpack_tilizeA_B_program(distributed::MeshDevice& mesh_device, const TestConfig& test_config) {
     auto& cq = mesh_device.mesh_command_queue(0);
     Program program = tt::tt_metal::CreateProgram(mesh_device);
@@ -1034,7 +1035,8 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeUnpackTilizeA_BNarrowTile) {
 TEST_F(LLKMeshDeviceFixture, TensixComputeUnpackTilizeA_B) {
     const auto arch = MetalContext::instance().get_cluster().arch();
     if (arch == ARCH::QUASAR || arch == ARCH::BLACKHOLE) {
-        GTEST_SKIP() << "tilizeA_B + eltwise binary is not supported on Quasar/Blackhole";
+        GTEST_SKIP() << "Not applicable: on Quasar and Blackhole tilizeA_B only feeds the math reduce kernel, not "
+                        "eltwise binary (Quasar covers it with QuasarComputeUnpackTilizeA_B)";
     }
     for (bool dst_full_sync_en : {true, false}) {
         unit_tests::compute::tilize::TestConfig test_config = {
