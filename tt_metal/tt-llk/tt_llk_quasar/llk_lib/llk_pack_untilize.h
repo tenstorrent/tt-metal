@@ -17,6 +17,7 @@ using namespace ckernel;
 namespace llk_pack_untilize_detail
 {
 inline bool strided_mop_leaves_src_zero = false;
+inline bool strided_mop_uses_abs_src    = false;
 inline std::uint32_t strided_last_src_row_idx = 0;
 }
 
@@ -93,6 +94,7 @@ inline void _llk_pack_untilize_strided_mop_config_(
         tensor_shape.num_faces_r_dim == 1 || (tensor_shape.num_faces_c_dim == 1 && num_row_groups * PACR_STRIDE_ROWS == face_dest_rows),
         "Strided pack untilize steps into the second face row only when it follows the first in Dest");
     const std::uint32_t num_outer_loops = tensor_shape.num_faces_r_dim * num_row_groups;
+    llk_pack_untilize_detail::strided_mop_uses_abs_src = false;
 
     // Packs one 4-row group of a face, then steps L1 by 2^l1_inc_log2 face columns and Dest by dest_rows_to_next_face
     // (0 resets the Src row counter instead of stepping it).
@@ -166,6 +168,46 @@ inline void _llk_pack_untilize_strided_mop_config_(
     // Multi-row tile-major replay MOP for 1-face-column blocks (16x16/32x16 2x2 etc., FULL_CT_DIM == BLOCK_CT_DIM):
     // Record one tile row (col 0..BLOCK_CT_DIM-1 with L1 rewind between cols, final col ending at +1 = start of next tile row!)
     // in replay buffer; MOP runs (block_rt_dim_mop - 1) full rows + last row ending with Src reset + optional ClrDatValid!
+    // Production-safe single-section 16x16 optimizations (Tile_Idx_Inc=1 works for any l1_tile_idx/DFB offset;
+    // gated on clr_dvalid so dest_idx is guaranteed 0 across the entire Dest bank).
+    const std::uint32_t tile_rows_mul4 = tile_dest_rows / PACR_STRIDE_ROWS;
+    if (clr_dvalid && block_rt_dim_mop == 2 && FULL_CT_DIM == 2 && BLOCK_CT_DIM == 2 && tensor_shape.num_faces_c_dim == 1 &&
+        num_outer_loops == 4 && tile_rows_mul4 * 4u <= 64u)
+    {
+        const auto pack_abs_src = [buf_desc_id](const std::uint32_t abs_dest_mul4, const std::uint32_t l1_inc_log2, const std::uint32_t clr_dv = 0)
+        {
+            return TT_OP_PACR_STRIDE(abs_dest_mul4, 0 /*abs Src*/, l1_inc_log2, 1 /*Tile_Idx_Inc*/, 0, buf_desc_id, 0, clr_dv);
+        };
+        const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step)); // +8
+        const std::uint32_t neg_rewind  = (ckernel::trisc::TILE_SEL_IDX_LIMIT - (8u * group_l1_step - 1u)) & (ckernel::trisc::TILE_SEL_IDX_LIMIT - 1);
+        load_replay_buf(0, 16u, false, 0, 0, [&] {
+            for (std::uint32_t r = 0; r < 2u; ++r)
+            {
+                for (std::uint32_t g = 0; g < 4u; ++g)
+                {
+                    TT_INSN(pack_abs_src((r * 2u) * tile_rows_mul4 + g, l1_inc_log2, 0u));
+                }
+            }
+            for (std::uint32_t r = 0; r < 2u; ++r)
+            {
+                for (std::uint32_t g = 0; g < 4u; ++g)
+                {
+                    const bool is_last = (r == 1u && g == 3u);
+                    TT_INSN(pack_abs_src((r * 2u + 1u) * tile_rows_mul4 + g, l1_inc_log2, is_last ? 1u : 0u));
+                }
+            }
+        });
+        llk_pack_untilize_detail::strided_mop_uses_abs_src = true;
+        ckernel_template temp(
+            1,
+            1,
+            TT_OP_REPLAY(0, 8u, 0, 0, 0, 0),
+            TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, neg_rewind));
+        temp.set_end_op(TT_OP_REPLAY(8u, 8u, 0, 0, 0, 0));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
     if (block_rt_dim_mop > 1 && FULL_CT_DIM == BLOCK_CT_DIM && tensor_shape.num_faces_c_dim == 1 && BLOCK_CT_DIM > 1 && BLOCK_CT_DIM <= 4 &&
         num_outer_loops > 1 && group_l1_step_pow2 && (BLOCK_CT_DIM * num_outer_loops + BLOCK_CT_DIM - 2 <= 16u))
     {
@@ -524,6 +566,7 @@ inline void _llk_pack_untilize_(
     const std::uint32_t dest_row_idx = dest_idx * padded_tile_rows(tensor_shape);
     LLK_ASSERT(l1_row_idx < ckernel::trisc::TILE_SEL_IDX_LIMIT, "L1 row index exceeds the 18-bit SET_DST_TILE_FACE_ROW_IDX value field");
     LLK_ASSERT(dest_row_idx < ckernel::trisc::TILE_SEL_IDX_LIMIT, "Dest row index exceeds the 18-bit SET_SRC_TILE_FACE_ROW_IDX value field");
+    LLK_ASSERT(!llk_pack_untilize_detail::strided_mop_uses_abs_src || dest_row_idx == 0, "Absolute-Src strided MOP requires dest_idx == 0");
     TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, l1_row_idx);
     if (dest_row_idx != 0 || llk_pack_untilize_detail::strided_last_src_row_idx != 0 || !llk_pack_untilize_detail::strided_mop_leaves_src_zero)
     {
