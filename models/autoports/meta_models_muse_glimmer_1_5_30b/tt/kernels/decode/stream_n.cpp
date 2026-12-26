@@ -189,6 +189,7 @@ void kernel_main() {
     }
     uint32_t half = 0;
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        d::mark_layer(l);
         if constexpr (HALVES & 1) {
             exchange(d::ACT_H, d::T_H, d::HC, 11);
             send_sums();

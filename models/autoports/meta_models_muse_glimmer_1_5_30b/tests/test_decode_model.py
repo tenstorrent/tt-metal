@@ -63,12 +63,12 @@ def accuracy(mesh, m, steps, blocks, kw):
 
 
 def timeline(dec):
-    """stage times of the last layer of the last step, us after its attention input left the stream cores: earliest-latest core"""
+    """stage times of layer MUSE_MARKS of the last step, us after its attention input left the stream cores: earliest-latest core"""
     raw = D.read_sharded(dec.sync, dec.cores).to(torch.int64)[0, :, 0, 1024 : 1024 + 192] & 0xFFFFFFFF
     at = lambda cs: raw[[dec.cores.index(c) for c in cs]]  # noqa: E731
     t0 = at(dec.st)[:, 64 + 11].min()
     kinds = [("stream n", dec.st, 64, {11: "h out", 12: "h in", 20: "partials in", 13: "qkvg out", 14: "o in", 15: "o part out", 16: "landed", 17: "inv", 1: "h2 out", 2: "h2 in",
-                                       3: "inv2", 4: "f out", 5: "f in", 6: "down out", 7: "landed", 8: "sums", 9: "inv"}),
+                                       3: "inv2", 4: "f out", 5: "f in", 6: "down out", 7: "landed", 8: "sums", 9: "inv", 63: "next layer"}),
              ("prep n", D.PREP[: dec.valid], 64, {1: "qkvg in", 5: "Q ready", 2: "Q sent", 3: "sums in", 4: "row out"}),
              ("sdpa n", dec.sd, 64, {0: "first Q", 1: "last Q", 2: "last sum out", 3: "leader in", 4: "leader out"})]
     if dec.help:

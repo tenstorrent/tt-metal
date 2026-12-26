@@ -57,6 +57,7 @@ void kernel_main() {
     }
     d::mark(SYNC, 0);
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        d::mark_layer(l);
         ++n;
         for (uint32_t s = 0; s < 24; ++s) {
             d::wait_ge(d::word(SYNC, d::F_QK + s), n);

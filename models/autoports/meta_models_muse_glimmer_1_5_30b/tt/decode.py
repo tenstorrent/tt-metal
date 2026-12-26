@@ -269,6 +269,8 @@ class Decode:
             defs.append(("DUMP", "1"))
         if os.environ.get("MUSE_STALL"):  # tests: DRAM idle time of the stream cores (stream_b.cpp)
             defs.append(("STALL", "1"))
+        if os.environ.get("MUSE_MARKS"):
+            defs.append(("MARKL", os.environ["MUSE_MARKS"]))
         if os.environ.get("MUSE_NOKV"):  # tests: the attention's compute without its DRAM reads (sdpa_b.cpp)
             defs.append(("NOKV", "1"))
         rb, rn, rc, hb, hn, hc, cn, pn, pc, sb, sn, sc = (ttnn.RuntimeArgs() for _ in range(12))

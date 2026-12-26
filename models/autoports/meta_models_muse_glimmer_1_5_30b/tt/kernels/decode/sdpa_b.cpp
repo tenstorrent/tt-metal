@@ -38,6 +38,7 @@ void kernel_main() {
         h += 4;
     }
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        d::mark_layer(l);
         if (n) {
             volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::F_GO);
             ++layer;

@@ -155,7 +155,22 @@ FORCE_INLINE void check(uint32_t cb, uint32_t addr) {
         *word(SYNC, F_BAD) = 0x1000 + cb;
     }
 }
+#if defined(MARKL)  // tests: only the marks of layer MARKL, and mark 63 when the next one starts
+static bool marking = false;
+FORCE_INLINE void mark_layer(uint32_t l) {
+    marking = l == MARKL;
+    if (l == MARKL + 1) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SYNC + MARKS)[MARK0 + 63] = static_cast<uint32_t>(get_timestamp());
+    }
+}
+#else
+FORCE_INLINE void mark_layer(uint32_t) {}
+constexpr bool marking = true;
+#endif
 FORCE_INLINE void mark(uint32_t base, uint32_t i) {
+    if (!marking) {
+        return;
+    }
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + MARKS)[MARK0 + i] = static_cast<uint32_t>(get_timestamp());
 }
 #endif

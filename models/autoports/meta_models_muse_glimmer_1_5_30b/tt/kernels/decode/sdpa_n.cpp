@@ -65,6 +65,7 @@ void kernel_main() {
         }
     };
     for (uint32_t l = 0; l < LAYERS; ++l) {
+        d::mark_layer(l);
         ++n;
         if (qkvg) {
             assist(3 * l + 1, 3, 2 * n - 1);
