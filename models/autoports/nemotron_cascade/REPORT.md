@@ -1,4 +1,4 @@
-Current item — deterministic expert accumulation | 2026-12-26T02:31:00Z | Next — prompt grouping | B1 32768 DRAM 28.54% synthetic
+Current item — RMS row invariance | 2026-12-26T02:33:20Z | Next — grouped prefill | B1 32768 DRAM 28.54% synthetic
 
 
 
@@ -81,3 +81,7 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * a5f2b6bce90 first API trial ended with 10/22 passes. The engine stopped on an invalid sampler parameter after receiving the plugin's top-p zero sentinel for greedy top-k=1. Identical seed zero under mixed requests also produced distinct outputs. Diagnose each test separately against the final build.
 * Deterministic MoE estimate 0.5 h. Existing B1 scores determined addition order, B16 union scheduling determined a different order and added FP32 partials in groups of eight. Sort expert IDs after selection and restore the accumulator before multiplying each new group. Compare every BF16 partial on every rank between an active batch and independent requests. Expect little time change, one copy into DST replaces copy plus add.
 * ffbc7c94080 with parallel normalization (and sparse Mamba pull, alternating attention state buffers) MoE 246.02 µs, Mamba 134.30 µs, GQA 138.17 µs and head 852.05 µs. Median MoE normalization cycles 25560 vs 46413 in 261d172ecd6. Await separate ablation of longer weight bursts.
+* 2969c9ae5ad joined prompt replay under the allocation tracker passed. Full prompt time ~306 ms, unchanged teacher-forced metrics. Tail lengths 1, 2, 7, 16, 31, 33, 65, 97 and 127 exercised. Handoff to recurrent steps, KL 0.001480 mean and 0.004032 p95 over 32 positions, 31/32 matches.
+* DRAM layout probe estimate 0.15 h. Compare K-major, output-column-major and expert-major reads, 1 to 4 tiles per packet on the exact per-worker projection shapes. 90 routed columns and 84 K tiles at 2 KiB take 30.24 µs minimum. The 84 × 90 down weights take the same. At 300 vs 400 GB/s these two differ by 25.8 µs per MoE, a 0.59 ms opportunity per step. Check if larger bursts or a checkpoint repack pay.
+* f4182fbdcfd early shared expert with deterministic ordering B1 227.92 µs vs 246.02 µs, 0.416 ms saved across 23 layers. The critical up interval fell 164751→129543 cycles and down 76473→52793. Normalization and routing increased from 49562 to 91501 cycles under parallel DRAM traffic. Mamba 134.52 and GQA 138.73 µs.
+* RMS invariance estimate 0.2 h. Same hidden vectors in different tile rows gave 1304 distinct Mamba branch values over four ranks, 392 positions and 2688 output channels. Verify each layer-zero input replicated to all 32 rows, then compare after replacing row-dependent reductions.
