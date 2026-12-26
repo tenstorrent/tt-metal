@@ -109,7 +109,8 @@ void kernel_main() {
     constexpr uint32_t PROGRESS_UPDATE_INTERVAL = 1000;  // Write progress every 1000 loops
 
     // The hot path keeps its per-config state on the stack, which caps its config count (see
-    // HOT_STATE_MAX_CONFIGS_* in tt_fabric_test_pattern.hpp). A core with more configs sends from its L1 state.
+    // HOT_STATE_MAX_CONFIGS_* in tt_fabric_test_pattern.hpp). Benchmark mode, and a core with more configs, keep the
+    // configs in L1 and send from a local copy of the connection array.
 #ifdef ARCH_BLACKHOLE
     constexpr uint32_t MAX_HOT_STATE_CONFIGS = HOT_STATE_MAX_CONFIGS_BLACKHOLE;
 #else
@@ -213,6 +214,12 @@ void kernel_main() {
             write_sender_sched(
                 sender_config->get_result_buffer_address(), sched, sched_finish, sched_misses, NUM_TRAFFIC_CONFIGS);)
     } else {
+        // Send from a local-memory copy of the connection array (the adapters' slot and credit state), as the hot path
+        // does; it is written back to L1 before the connections are closed.
+        FabricConnectionArray<EdmSenderType> local_connections = sender_config->connections;
+        for (uint8_t i = 0; i < NUM_TRAFFIC_CONFIGS; i++) {
+            sender_config->traffic_config_ptrs[i]->rebind_connections(&local_connections);
+        }
         while (packets_left_to_send) {
             packets_left_to_send = false;
 
@@ -236,6 +243,10 @@ void kernel_main() {
                     write_test_packets(sender_config->get_result_buffer_address(), progress_packets_sent);
                 }
             }
+        }
+        sender_config->connections = local_connections;
+        for (uint8_t i = 0; i < NUM_TRAFFIC_CONFIGS; i++) {
+            sender_config->traffic_config_ptrs[i]->rebind_connections(&sender_config->connections);
         }
     }
 
