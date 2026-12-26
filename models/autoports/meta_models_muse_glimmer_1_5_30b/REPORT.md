@@ -61,8 +61,11 @@ search phrase the task gives; sam-cell-seg tells the agent to use the MobileSAM 
 GPQA on b7: Biology 15/19, Chemistry 82/93, Physics 82/86. Two answers reached the 120,000-token cap without an answer (gpqa-079, gpqa-147; both counted as wrong; neither repeats itself). No preemption.
 Omniscience on b7: graded by the served model itself, where AA uses GPT-5.6 Luna (medium), and on the 300 public questions, not the private set: the two indices are not directly comparable. The normalised match found no
 reply with the gold answer that the grader had marked wrong; 25 were marked correct without it (disagreements.jsonl). No preemption.
-Flags: most "garbled" ones are Russian, Chinese or Japanese phrases the model recalls on purpose. Open until compared with fp32 (reference/odd_replies.py): omni-227 repeats `"???"` up to the cap, a stray `<|message|>` in the
-reasoning of omni-263, broken characters in gpqa-079.
+Flags: most "garbled" ones are Russian, Chinese or Japanese phrases the model recalls on purpose. Three were compared with fp32 (reference/odd_replies.py, 7 replies, 36851 served tokens, up to 7600 positions each):
+omni-227 repeats `"???"` up to the cap, omni-263 has a stray `<|message|>` in its reasoning, and `???` stands in most replies. All are the model's own. The served tokens are draws from fp32's distribution under the eval's
+sampling: (surprise - fp32's entropy) / its deviation is between -1.0 and +1.5 per reply, two controls +0.2 and +0.4; 0.08 % of the tokens are just outside fp32's top_p set, in the control without `???` as well (2 of 3088). fp32
+itself goes on with the loop of omni-227 (surprise 0.000 per token over its last 1349 tokens), gives the stray `<|message|>` 1.5 % (rank 11), and expects 37 +- 3 `???` in the last 800 positions of each reply where 31 were
+served. Not compared: the broken characters in gpqa-079, half an emoji within the same `"???"` habit, 47,000 tokens into the reply.
 
 ## Defects found and fixed in the model
 - **Wrong logits at long contexts with several users, in every build up to b3** (found 2026-12-26 04:48Z, fixed in 917078ee5f4). An SDPA core waited for a
