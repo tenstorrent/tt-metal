@@ -94,7 +94,9 @@ def variants(bail, names):
             items = D.half_layers(range(42), start=True, head=True)
             d.__dict__.update(r=mod.Roles(), m=MagicMock(), items=items, slots=inspect.signature(cls.__init__).parameters["slots"].default, fly=3, rings=16, defs=[], host_page=0, l1=A(), mbox=A(), logits=A(), ropet=A(), consts=A(), ring=A(), pool=[A() for _ in range(4)], pool_stride=[0, 0], sparse=max(two, 1))
             d.dsa, d.swa = [l for k, l in items if k == D.DSA], [l for k, l in items if k == D.SWA]
-            if hasattr(mod, "V"):
+            if hasattr(mod, "defines"):
+                d.defs = mod.defines(two, items)
+            elif hasattr(mod, "V"):
                 d.defs = [("HAS_DSA", str(two or 1))]
             cls.xy = lambda self, c: 0
             cbs.clear()
