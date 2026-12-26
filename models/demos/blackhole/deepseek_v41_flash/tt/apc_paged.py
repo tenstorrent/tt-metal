@@ -999,12 +999,16 @@ class BlockIndex:
         t0 = time.perf_counter()
         gen, n, done = self.tier_gen, 0, []
         pf = getattr(io, "prefetch", None)
+        # (a block the tier already holds -- the same digest queued by another mesh row, a re-queue for a late halo -- is not read from the device again: t7j measured 60 % of the prefetched blocks never used)
+        dup = {d.digest for d in items if tier.has("k", d.digest)}
+        c_["tier_dup_skipped"] = c_.get("tier_dup_skipped", 0) + len(dup)
+        need = [d for d in items if d.digest not in dup]
         if (
-            pf is not None and len(items) > 1
+            pf is not None and len(need) > 1
         ):  # (the device IO reads the queued blocks ahead in batches; ``read_block`` below is then served from that copy)
             tp0 = time.perf_counter()
             try:
-                pf({d.digest: d.loc for d in items})
+                pf({d.digest: d.loc for d in need})
             except Exception:  # noqa: BLE001 - the per-block reads below read them one by one
                 self.counters["tier_prefetch_fail"] += 1
             c_["tier_us_prefetch"] = c_.get("tier_us_prefetch", 0) + int(1e6 * (time.perf_counter() - tp0))
@@ -1015,7 +1019,9 @@ class BlockIndex:
                 try:
                     io.set_locs({d.digest: d.loc})
                     tb0 = time.perf_counter()
-                    ok = tier.demote_block(io, d.digest, parent=d.parent, idx=d.idx, tip=d.tip, b_zone=d.b_zone)
+                    ok = d.digest in dup or tier.demote_block(
+                        io, d.digest, parent=d.parent, idx=d.idx, tip=d.tip, b_zone=d.b_zone
+                    )
                     c_["tier_us_blocks"] = c_.get("tier_us_blocks", 0) + int(1e6 * (time.perf_counter() - tb0))
                     if not ok:
                         self.counters["tier_demote_fail"] += 1

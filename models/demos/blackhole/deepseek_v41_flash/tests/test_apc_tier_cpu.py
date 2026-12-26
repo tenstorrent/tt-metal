@@ -1460,6 +1460,24 @@ def test_a_read_only_tier_reads_nothing_back_and_the_queue_waits(mk):
     assert w.pa.tier_tick(now=2.0) > 0 and w.idx.tier_pending() < n
 
 
+def test_a_block_the_tier_already_holds_is_not_read_from_the_device_again(mk):
+    """t7j: more than half of the prefetched blocks were never used (the digest was queued by a second mesh row or re-queued for a late halo and the tier held it): the flush skips the device read"""
+    w = mk()
+    t = toks(76, 3100)
+    w.prefill(0, "A", t, flush=False)
+    assert w.pa.tier_flush() > 0
+    ds = w.digests(t)
+    blk = w.idx._rows[0].blocks[ds[2]]
+    w.idx._tier_q[(1, ds[2])] = blk  # (the same digest queued under another row)
+    blk.tpin = 1
+    reads0 = sum(1 for op, d in w.io.calls if op == "read_block" and d == ds[2])
+    w.pa.tier_flush()
+    reads1 = sum(1 for op, d in w.io.calls if op == "read_block" and d == ds[2])
+    assert reads1 == reads0 and w.idx.counters["tier_dup_skipped"] == 1
+    assert w.idx.tier_pending() == 0
+    w.idx.check()
+
+
 def test_the_flush_profile_is_in_the_tier_line(mk):
     w = mk()
     w.prefill(0, "A", toks(74, 4200), flush=False)

@@ -1388,6 +1388,7 @@ class PagedApc:
             f"{1e3 * ts['restore_s']:.1f} ms, failed {ts['failed']} partial {ts['partial']}, halo rescue {c['tier_halo_rescue']}, demoted {c['tier_demoted']} blocks + {c['tier_demote_halos']} records "
             f"(queued {c['tier_queued']}, forced evictions {c['tier_forced']}, unpersisted {c['tier_evict_unpersisted']}), pins {c['tier_pins']} refused {c['tier_pin_refused']}, "
             f"memguard {s.get('memguard_trips', 0)} trips{' READ-ONLY' if s.get('read_only') else ''}, "
+            f"dup reads skipped {c.get('tier_dup_skipped', 0)}, "
             f"halo-first {c['tier_halo_prio']} blocks, halo evicted before persist a/b {c['tier_halo_evict_unp_a']}/{c['tier_halo_evict_unp_b']}, lookups partial on halo a/b {c.get('lookup_partial_halo_a', 0)}/{c.get('lookup_partial_halo_b', 0)} ({c.get('lookup_lost_tok_halo_a', 0)}/{c.get('lookup_lost_tok_halo_b', 0)} tok), "
             f"retention_shortfall {s.get('retention_shortfall', 0)}, host {s.get('arena_bytes', 0) / 2**30:.2f}/{s.get('arena_capacity', 0) / 2**30:.2f} GiB, ssd {s.get('ssd_bytes', 0) / 2**30:.2f} GiB, "
             f"hits host/ssd {s.get('hit_host', 0)}/{s.get('hit_ssd', 0)} miss {s.get('miss', 0)} prewarm {ts['prewarm_blocks']} blocks, "
