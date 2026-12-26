@@ -199,7 +199,7 @@ cycles, DRAM bytes at 512 GB/s, or bytes on the links. A dash: not calculated.
 | park | 1045 | 96 | 59 | 49 (DRAM) | 47 | |
 | matmul 1 | 1141 | 135 | 130 | 79 (FPU) | 56 | |
 | glue 1 | 1277 | 39 | 20 | - | - | |
-| shuffle 1 | 1316 | 434 | 403 | 27 (links) | 407 | |
+| shuffle 1 | 1316 | 434 | 403 | 106 (links; an earlier version of this table said 27, which was wrong) | 328 | |
 | glue 2 (choice of 16 experts) | 1750 | 1063 | 13 | - | - | a scan of 64 tokens on each of 32 data movement cores |
 | experts | 2814 | 1804 | 1736 | 995 (DRAM) | 809 | |
 | sums to bf16, tilize | 4618 | 55 | 53 | - | - | |
@@ -213,17 +213,23 @@ cycles, DRAM bytes at 512 GB/s, or bytes on the links. A dash: not calculated.
 | boundary | 5648 | 110 | 100 | - | - | |
 | shuffle in | 5758 | 267 | 205 | 91 (links) | 176 | |
 
-The six shuffles take 2.07 ms against 0.51 ms on the links. The parts measured alone had suggested less because glue 2 had not been
+The six shuffles take 2.07 ms against 0.59 ms on the links. The parts measured alone had suggested less because glue 2 had not been
 timed and the shuffles had been taken at 0.31 and 0.26 ms.
+
+The same at 512 tokens (work/ptime/t512.csv, one run, slowest chip 2.59 ms, layer check passed), us, floor in brackets where calculated:
+o_proj 293 (64 FPU, but 244 for its reads: each step's weights lie in one DRAM bank, so one eighth of the DRAM works), to bf16 4, shuffle out 71 (30),
+boundary 39, shuffle in 67 (23), matmul 1 125 (20), glue 1 14, shuffle 1 119, glue 2 267, experts 1169 (974), sums and tilize 11,
+shuffle 2 63 (15), add parts 5, matmul 2 43 (6), matmul 3 69 (6), glue 5 4, shuffle out 92 (30), boundary 39, shuffle in 66 (23).
 
 Changes by gain per hour (branch prefill-fast; bounds from the table, not results):
 
 | Change | Bound us | Hours | State |
 |---|---|---|---|
-| Choice of experts on the compute threads of all 110 cores | about 1,000 | 1 | written, compiled, not run |
-| Shuffles: only a lane's last packet to a core is counted; the router waits for all its writes at every counted packet (384 per lane before, 34 to 39 now) | 1,560 for all of the gap | 0.5 | written, compiled, not run; how much of the gap this wait is, is not measured |
+| Choice of experts on the compute threads of all 110 cores | about 1,000 | 1 | ids and weights bit-equal to the definition at 128, 512, 2048 tokens; time not measured |
+| Shuffles: only a lane's last packet to a core is counted; the router waits for all its writes at every counted packet (384 per lane before, 34 to 39 now) | 1,477 for all of the gap | 0.5 | written, compiled, not run; data equal; alone 184 out, 148 in at 2048, before about 310 and 260 |
 | Park and unpark during the shuffles, on data movement cores that are idle there | 167 | 0.7 | written, compiled, not run |
 | Boundary constants read during the shuffle before | below 220 | with the one above | written, compiled, not run |
+| o_proj, matmul 1: all weights asked for at once | 65 + 56; at 512 tokens about 200 | 0.4 | written, compiled, not run |
 | Experts stage nearer to its DRAM floor | 809 | open | after the fix of the counters |
 
 ## The chain (tt/prefill/chain.py, prefill.py)
