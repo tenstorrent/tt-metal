@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+# job.py starts us in a unique snapshot directory. Keep outputs next to its log.
+set -euo pipefail
+here=$(dirname "$0")
+python="$TT_METAL_HOME/python_env/bin/python"
+if (( $# == 0 )); then
+    set -- chat point cache api
+fi
+for test_name in "$@"; do
+    case "$test_name" in
+        chat|point|cache|mixed|sweep|probe) ;;
+        api) : "${CASCADE_API_HOME:?set to the isolated directory used by api.sh}" ;;
+        *) echo "Unknown test $test_name" >&2; exit 2 ;;
+    esac
+done
+bash "$here/serve.sh" --prefix &
+server=$!
+shutdown_server() {
+    if kill -0 "$server" 2>/dev/null; then
+        kill -INT "$server"
+        wait "$server"
+    fi
+}
+trap shutdown_server EXIT
+until curl -fs http://127.0.0.1:8394/health >/dev/null; do
+    kill -0 "$server" 2>/dev/null || { wait "$server"; exit 1; }
+    sleep 1
+done
+status=0
+for test_name in "$@"; do
+    kill -0 "$server" 2>/dev/null || { wait "$server"; exit 1; }
+    cmd=("$python" "$here/measure.py" "$test_name" "$PWD" "$PWD/$test_name.jsonl")
+    if [[ $test_name == chat ]]; then
+        cmd=("$python" -m models.autoports.nemotron_cascade.serving.check_chat)
+    elif [[ $test_name == api ]]; then
+        cmd=(bash "$here/api.sh" "$PWD/api")
+    fi
+    date -u
+    "${cmd[@]}" 2>&1 | tee "$test_name.log" || status=1
+    date -u
+done
+exit "$status"

@@ -6,10 +6,10 @@ The scheduler smoke uses a seeded host recurrence with a separate model name. It
 ```sh
 python_env/bin/python -m models.autoports.nemotron_cascade.serving.check
 python models/autoports/nemotron_cascade/job.py --timeout 600 --idle 240 -- bash @/serving/smoke.sh
-python models/autoports/nemotron_cascade/job.py --timeout 43200 --idle 600 -- bash @/serving/serve.sh
-# In a second terminal once the Cascade server is ready
 export CASCADE_API_HOME=$(mktemp -d)
-bash models/autoports/nemotron_cascade/serving/api.sh /tmp/cascade-api-results
+bash models/autoports/nemotron_cascade/serving/api.sh "$CASCADE_API_HOME/collect" --collect-only
+python models/autoports/nemotron_cascade/job.py --timeout 2400 --idle 600 -- bash @/serving/validate.sh chat point cache api
+python models/autoports/nemotron_cascade/job.py --timeout 43200 --idle 600 -- bash @/serving/serve.sh --prefix
 ```
 
 The local endpoint is http://127.0.0.1:8394/v1 and the served name is `nemotron-cascade-3`. The
@@ -20,9 +20,15 @@ turns thinking off. The job directory contains `sampling_counts.bin`, two little
 
 The adapter maps scheduler slots to physical recurrent slots. A new prompt at position zero resets
 a slot, a continuing prompt must match its current length, and a full remap preserves omitted
-requests even in a one-row bucket. Prefix caching stays disabled while only attention pages can be
-restored. The initial interface runs synchronously with host sampling until trace and device
-sampling are available.
+requests even in a one-row bucket. The `--prefix` path uses asynchronous decode, resident
+greedy and nucleus sampling, and matched attention/Mamba cache hits. An explicit top-k above
+one (except the full vocabulary), logprobs and penalties use the host sampler. The generation
+speed probes preserve the server's native temperature and top-p. Only the determinism checks
+request greedy output. Run `validate.sh` with the desired checks in order. In addition to the
+checks above, `probe` exercises staggered sessions and solo replays, `mixed` submits a new
+32k prompt during 16 generations, and `sweep` visits the configured lengths and user counts.
+The runner prints the output directory for each job. A nonzero status from one check is
+retained even when later checks succeed.
 
 ## Journal (UTC)
 
@@ -132,3 +138,16 @@ sampling are available.
   and after 20 traced launches, every rank matched both the greedy and stochastic
   reference at temperature 0.9. This narrows the seed failure to interactions with
   model outputs or scheduling.
+* 02:35:22–02:41:45, diagnostic at 36e17092431. Wall time since starting cache
+  implementation was 0.303 h including queues, overlapping 0.206 h of batch
+  diagnosis. B16-only trace and prefix caching. One 4,225-token cold request took
+  9,196.34 ms to first token. A new independent request reused 4,224 tokens in
+  55.34 ms and produced exactly the same 24 greedy IDs (9.141 s saved).
+  Sixteen concurrent replays each reused 4,224 tokens. All sixteen agreed with
+  each other but differed from solo at generated index 1 (1,032 vs 1,293).
+  This is a correctness failure. All 69 decode steps in the probe ran sampling
+  on device. The engine recorded 1 snapshot, 17 restores and 71,808 restored
+  tokens. The API diagnostic passed 15 tests including explicit top_k=1, top_p=.01
+  and all presence-penalty cases. Non-uniform seed determinism still failed.
+  The 240 s client deadline interrupted the remaining 6 penalty tests. This
+  diagnostic build preceded the accumulation-order and RMS fixes.
