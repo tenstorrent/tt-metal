@@ -403,6 +403,10 @@ prompts; 3 is the only one that also helps prompts of 512 and 2048 tokens.
 
 ### Paths in the served prefill kernels that no judged test has taken (26.12. 21:55Z, read by P4, P5 and me independently; nothing changed)
 
+**23:05Z: paths 11 (equal scores at the cut) and 12 (joined list over 4,080 groups) are now a condition for the evals** (main). The drafter's pass keeps 144 to 3,477 groups instead of
+512 where more scores are equal than its list holds; repeats and rows agree bit for bit all the same, only counting the groups shows it. Whether prefill's lists can do that is not known:
+P5 reads every list's bound first, then a stage test with made-up equal scores counts the groups.
+
 No kernel counts its paths today, so "taken" is concluded from the prompts that have run. From now on every new path has a counter, and a test fails if it stays at 0.
 "p_paths" = tests/test_p_prompt.py on 125cdc9e685 (tt/prefill and p_* as in the evals' candidate), main moved it to the front, a condition for the evals; its limits, set before: short prompts and the repeated token as always
 (prefilled within 0.05 nats of forced, repeats bit for bit), own_* one read, mean KL to fp32 at most 0.02 and shown beside the runs with 2048-token edges.
