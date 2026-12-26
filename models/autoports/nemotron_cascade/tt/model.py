@@ -51,10 +51,13 @@ def load_layer(mesh, weights, index, kind, capacity):
 
 
 class Model:
-    def __init__(self, mesh_device, batch_size, context):
+    def __init__(self, mesh_device, batch_size, context, *, prefix_slots=0):
         if tuple(mesh_device.shape) != (1, 4) or not 1 <= batch_size <= 16 or not 1 <= context <= 1048576:
             raise ValueError("Cascade requires TP4, 1..16 slots, context <= 1048576")
         self.mesh = mesh_device
+        if prefix_slots < 0:
+            raise ValueError("Negative prefix slot count")
+        self.prefix_slots = prefix_slots
         self.capacity = batch_size
         self.context = context
         self.traces = {}
@@ -78,7 +81,7 @@ class Model:
         self.norm = upload(self.mesh, weights["backbone.norm_f.weight"].expand(32, -1))
         self.head = upload(self.mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
         for index, kind in enumerate(pattern):
-            self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity + 1))
+            self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity + 1 + self.prefix_slots))
             if kind == "E":
                 ttnn.synchronize_device(self.mesh)
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)

@@ -21,7 +21,7 @@ class Prompt:
         self.projections = {n: upload(mesh, torch.zeros(4, 32, n), True) for n in (2592, 1280)}
         self.mixed = upload(mesh, torch.zeros(4, 32, 1024), True)
 
-    def inputs(self, tokens, pos, slot):
+    def inputs(self, tokens, pos, slot, *, restore=0, save=0):
         m = self.model
         valid = tokens.numel()
         if not 1 <= valid <= 32:
@@ -33,6 +33,8 @@ class Prompt:
         meta[0, 0] = slot
         meta[0, 1] = pos
         meta[0, 2] = valid
+        meta[0, 3] = restore
+        meta[0, 4] = save
         m._copy(meta, m.meta)
 
     def forward(self, head, observe=None):
@@ -86,14 +88,27 @@ class Prompt:
             m.traces[key] = trace
         return m.traces[key]
 
-    def prefill(self, tokens, pos, slot, table):
+    def prefill(self, tokens, pos, slot, table, *, restore=0, save=0, save_at=0):
         m = self.model
         n = tokens.numel()
+        first = m.capacity + 2
+        if any(index and not first <= index < first + m.prefix_slots for index in (restore, save)):
+            raise ValueError("Prefix slot is outside reserved Mamba storage")
+        if restore and (pos <= 0 or pos % 128):
+            raise ValueError("Can only restore a positive multiple of 128 tokens")
+        if save and (save_at % 128 or not pos < save_at <= pos + n or (save_at - pos) % 32):
+            raise ValueError("Snapshot requires a completed, aligned prompt page")
         middle = self.trace(False) if n > 32 else None
         last = self.trace(True)
         m._table(table.reshape(1, -1))
         for start in range(0, n, 32):
-            self.inputs(tokens[start : start + 32], pos + start, slot)
+            self.inputs(
+                tokens[start : start + 32],
+                pos + start,
+                slot,
+                restore=restore if not start else 0,
+                save=save if pos + start + 32 == save_at else 0,
+            )
             trace = last if start + 32 >= n else middle
             ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
         return m.read(32)[(n - 1) % 32]

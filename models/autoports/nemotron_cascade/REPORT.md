@@ -1,4 +1,5 @@
-Current item — prompt tails and route validation | 2026-12-26T02:24:28Z | Next — weight and norm profile | B1 32768 DRAM unmeasured
+Current item — aligned prefix snapshots | 2026-12-26T02:25:08Z | Next — norm and expert pipeline | B1 32768 DRAM unmeasured
+
 
 
 
@@ -52,3 +53,5 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 
 * Prompt tails estimate 0.25 h. 7581b8c92c3 isolated Mamba at 16 lengths, including tails around face and tile boundaries, exact state and valid outputs under two distinct paddings. 1825ec5a843 GQA partial lengths passed with cache checks. Metadata now carries valid row count so a partial tile can update the two caches without padding tokens entering either one. Average serial tail cost before the direct-read change was 15.5 × 21.98 = 341 ms vs 76 ms per whole block. A single-token warmup may cost more but fixed partitions improve repeated session consistency.
 * 1825ec5a843 TP sampler B16 nucleus 2.431 ms vs 9.327 ms (6.896 ms gain vs estimated 6.7), greedy 0.337 vs 0.788. Sparse and empty buckets also matched. B1 nucleus 0.650 and greedy 0.083 ms. 42/42 task containers preflighted. Tau3 fixture completed three local domains. No task grades inferred.
+
+* Prefix reuse estimate 0.5 h for model integration. Save only aligned prompt boundaries to keep SSD and attention grouping fixed. Mamba snapshot per rank 23 × (524288 + 9216) = 12270592 bytes, 1.46 GiB for 128 entries, 24 µs per snapshot at peak. Saves at least one prompt page of computation per hit. Keep the default zero until serving can coordinate eviction with KV block ownership and cold-vs-reused outputs have passed.
