@@ -177,6 +177,7 @@ def main(minutes, seed, most):
                         print(f"RES WRONG slot {s} (position {LENGTHS[s]}): token {i}, read late, after {steps} steps", flush=True)
 
         count, seen = time.time() + 20, []  # batches in parts (s_d_map.h NU), read after a stretch now and then
+        cuts = np.zeros(2, np.int64)  # in the same stretches: choices whose cut lay outside the first window of scores, all choices
         crossed = [0, 0]  # stretches by rounds that went over EDGE: of one user, of several in turns
         duo = 0  # steps of several users by rounds, also counted among those of 16
         far, wholes, between = {}, 0, 0  # slot -> logits behind its whole prompt; prompts read whole; steps between their calls
@@ -241,7 +242,9 @@ def main(minutes, seed, most):
             crossed[k > 1] += by_rounds and any(LENGTHS[s] < EDGE - 3 and LENGTHS[s] + n > EDGE + 4 for s in rows)
             if by_rounds and n >= 20 and time.time() > count and b.arena.now == "verify":
                 ttnn.synchronize_device(m)
-                seen.append(int(b.verify.d.parts(b.verify.d.read()).sum()))
+                mem = b.verify.d.read()
+                seen.append(int(b.verify.d.parts(mem).sum()))
+                cuts += b.verify.d.cuts(mem)
                 count = time.time() + 30
             R = 1 if by_rounds else B  # whose tokens they must be
             stretches += 1
@@ -266,6 +269,8 @@ def main(minutes, seed, most):
             print("RES rounds:", {k: v for k, v in c.items() if k.startswith("spec_")}, f"; {c['spec_tokens_read'] / max(1, c['spec_rounds_read']):.2f} tokens a round; {duo} steps of 2 to {turns} users in turns", flush=True)
             print(f"RES batches in parts: {sum(seen)} further parts in {len(seen)} stretches looked at, {sum(v > 0 for v in seen)} of them with some{'' if sum(seen) else ': WRONG, not tested'}", flush=True)
             wrong += not sum(seen)
+            print(f"RES cuts outside the first window of scores: {cuts[0]} of {cuts[1]} in the same stretches{'' if cuts[1] else ': WRONG, none looked at'}", flush=True)
+            wrong += not cuts[1]
             print(f"RES stretches by rounds over position {EDGE}: {crossed[0]} of one user, {crossed[1]} in turns{'' if crossed[0] and (crossed[1] or turns == 1) else ': WRONG, not tested'}", flush=True)
             wrong += not crossed[0] or (turns > 1 and not crossed[1])
             print(f"RES the one-user program chooses another token within {MOST} in {len(parted)} of {sum(k[0] == 1 for k in ref)} slots, first at (slot: token) {parted}", flush=True)

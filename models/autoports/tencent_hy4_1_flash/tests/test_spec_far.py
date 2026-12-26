@@ -40,6 +40,7 @@ def main(what):
     times = next((int(w[6:]) for w in what if w.startswith("times=")), 1)
     save, against = (next((w.split("=", 1)[1] for w in what if w.startswith(k)), None) for k in ("save=", "against="))
     known, kept = dict(np.load(against)) if against else {}, {}
+    looked = np.zeros(3, np.int64)  # further parts, cuts outside the first window of scores, all cuts
     share = np.zeros(2, np.int64)  # of the passes of 4 rows, layers 25 to 41, chips: in parts, all
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SIXTEEN", "0")
@@ -90,6 +91,13 @@ def main(what):
             print(f"RES       {len(took)} passes of {n} rows from {P}: median {1000 * np.median(took):.1f} ms, longest {1000 * max(took):.0f} ms [{time.time() - t0:.0f} s]", flush=True)
             return np.concatenate(x), np.concatenate(l, 1)
 
+        def look(name, P):
+            """the device's own counts since the image was loaded: before another program takes its place"""
+            mem = v.d.read()
+            p, c = int(v.d.parts(mem).sum()), v.d.cuts(mem)
+            looked[:] += p, c[0], c[1]
+            print(f"RES       {name} {P}: {c[0]} of {c[1]} cuts outside the first window of scores; further parts on the device {p}", flush=True)
+
         def ordinary(seq, P, slot, count=N):
             b.snapshot_load(1, slot, P)
             x = []
@@ -106,6 +114,7 @@ def main(what):
             one, l1 = passes(seq, P, slot, [1], count=N)
             runs = {"single rows again": passes(seq, P, slot, [1], count=N)} | {k: passes(seq, P, slot, s, count=N) for k, s in plans.items()}
             runs["row 0 before 3 wrong drafts"] = passes(seq, P, slot, [4], wrong=True, count=N)
+            look(name, P)
             kept[f"{name}_{P}"], kept[f"{name}_{P}_lists"] = one, l1
             if against:
                 d = (known[f"{name}_{P}"].view(np.uint32) != one.view(np.uint32)).any(1)
@@ -243,21 +252,21 @@ def main(what):
                 b.write_pages(3, 0, np.r_[table[: P // 256], 4097 + 3 * i + np.arange(3), 0][:4096])
                 seq, before = np.load(f"{d}/fork_{P}.npz")["ids"], share.copy()
                 x, _ = passes(seq, P, 3, [4], count=first + n)
+                look("fork", P)
                 np.save(f"{d}/pass_{P}.npy", x[first:])
                 kl, top = metrics.compare(np.load(f"{d}/dev_{P}.npy", mmap_mode="r")[: n - 1], x[first : first + n - 1])
                 print(f"RES fork {P}: {n - 1} model-written positions, one-user program || pass of 4 rows: KL {np.mean(kl):.5f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top):.2f}; {share[0] - before[0]} of {share[1] - before[1]} batches in parts [{time.time() - t0:.0f} s]", flush=True)
         print(f"RES batches in parts (more than {NU} units on the chip): {share[0]} of {share[1]}", flush=True)
         ttnn.synchronize_device(m)
         mem = v.d.read()
-        print(f"RES parts behind the first since the last change of programs, by chip, all sparse layers and the drafter's: {v.d.parts(mem).tolist()}", flush=True)
+        print(f"RES the device's counts, all sparse layers: {looked[0]} further parts, {looked[1]} of {looked[2]} cuts outside the first window of scores", flush=True)
+        if not looked[2] and {"text", "repeated", "ties", "edge", "forks"} & set(what):
+            bad.append("no cut was looked at")
         # a job with a long case must have had batches in parts. edge alone cannot: 4 rows at position 2100 have at most 4 x 17 = 68 units of 8 groups on a chip, 72 fit
         if not share[0] and ({"text", "repeated", "ties", "forks"} & set(what) or NU < 68):
             bad.append("no batch ran in parts: not tested")
         if save:
             np.savez(save, **kept)
-        if hasattr(v.d, "cuts"):
-            w = v.d.cuts(mem)
-            print(f"RES cuts outside the first window of scores since the last change of programs: {w[0]} of {w[1]}", flush=True)
         stuck = v.d.stuck(mem)
         print("RES waits that gave up:", stuck[:4], flush=True)
         b.close()
