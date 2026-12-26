@@ -77,3 +77,34 @@ the same KV pages, clips the new hit to the longest surviving 128-aligned
 snapshot and checks that the physical restore count increments by one.
 Every eligible and excluded distribution must then match the cold logits
 exactly. The direct adapter replay excludes HTTP and scheduler timing.
+
+## Agentic sensitivity
+
+Reproduce from the checkout root with
+`nice -n 16 python "$R/controls.py" "$W" "$D/agent.pt"`. This diagnostic
+rounds selected activations to BF16 inside the CPU implementation,
+leaving everything else in FP32. It uses the same 479 scored rows as
+the TT run. It does not model every source of hardware error. The
+first trials ran these seven branches in two processes in succession
+(03:04:14 UTC, estimate 0.25 agent-hour, actual 0.16 h including host
+time). The native chat template generated identical token IDs. The
+tokenizer splits the assistant role name in two. With only residual
+rounding the two highest KL divergences occur inside that role marker
+at positions 883 and 808, both retained in the score.
+
+| CPU path or BF16 round | Mean KL | Overall p95 | Top-1 matches | p95 511–638 | p95 767–894 |
+|---|---:|---:|---:|---:|---:|
+| HF stock blocks | 7.34e-8 | 6.86e-8 | 479 | 2.02e-7 | 2.66e-7 |
+| Repeated streamed blocks | 3.91e-8 | 1.05e-8 | 479 | 5.50e-11 | 7.93e-8 |
+| Residual only | .008979 | .010257 | 475 | .044194 | .104346 |
+| Input RMS only | .008194 | .007025 | 474 | .011397 | .100619 |
+| Mamba and attention input projections only | .008943 | .008658 | 474 | .028332 | .024311 |
+| RMS + input projections | .014300 | .014832 | 474 | .020423 | .064397 |
+| RMS + input projections + residual | .020820 | .014010 | 473 | .036112 | .143806 |
+
+This motivates a hardware measurement with the residual carried in
+FP32. `compare.py --serial-probe` additionally feeds a single token to
+prefill and forces the remainder through ordinary decode, retaining
+the same suffix for comparison. `--logits-dir PATH` saves all logits
+for per-position analysis in local scratch. The normal replay still
+measures the served prefill and decode path.
