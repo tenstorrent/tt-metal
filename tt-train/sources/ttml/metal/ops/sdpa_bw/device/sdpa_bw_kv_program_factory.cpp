@@ -427,6 +427,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[tt::CBIndex::c_8] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradValueAccumCbIndex
         mode[tt::CBIndex::c_9] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradKeyAccumCbIndex
+        // lse is read only by the 32-bit column broadcast into DST, so it reaches exp(S - lse) at full fp32.
+        mode[tt::CBIndex::c_6] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kIntermediatesCbIndex
         // P (c_10) is consumed only via copy-to-dest in the compute kernel (never through a
         // Src-register unpack), so unpack-to-dest keeps it at full FP32 through the
         // elementwise dS chain. dS never leaves DST untransposed: P^T and dS^T are produced

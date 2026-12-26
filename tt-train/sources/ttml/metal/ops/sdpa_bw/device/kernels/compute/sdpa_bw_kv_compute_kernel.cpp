@@ -169,6 +169,9 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
                     /* tile_idx */ tile_idx,
                     /* dst_reg_idx*/ matmul_accum_reg);
             }
+            // The forward pass reads S back from an fp32 CB through SrcA, as Tf32, before its exp. Truncate the
+            // recomputed S the same way, so both passes build P from the same scores.
+            sdpa_truncate_to_tf32_tile(matmul_accum_reg);
 
 #ifdef CAUSAL_MASK
             if (h == k_row_tile) {
@@ -185,9 +188,8 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             mul_unary_tile(matmul_accum_reg, scaler_bits);
 #endif
 
-            // Fused softmax: scores are still in DST at full FP32 from the matmul.
-            // Apply exp(S - lse) directly on DST — no CB roundtrip, no TF32 truncation.
-            apply_softmax_statistics_on_dst(matmul_accum_reg, cb_intermediates);
+            // Fused softmax: apply exp(S - lse) directly on DST, with no CB roundtrip.
+            apply_softmax_statistics_on_dst(matmul_accum_reg, cb_intermediates, /* cb_matmul_srca */ cb_key);
 
             tile_regs_commit();
             tile_regs_wait();
