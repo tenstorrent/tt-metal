@@ -53,6 +53,7 @@ def main(layer, T, start, end, text):
         a, b = dsa2.programs(st, 0, defs, t, pool, (0, blocks // 8 * dsa2.KEYPAGE), sub)
         ts = [*t.values(), pool[1], pool[3]]
         ttnn.generic_op([*ts, st.l1], a)
+        mid = st.read()  # the scores: the shuffle's scratch lies over them
         ttnn.generic_op([tt, st.l1], D.shuffle_program(st, tt, pages, size - 4096, defs["P_SHUF"]))
         ttnn.generic_op([*ts, st.l1], b)
         ttnn.synchronize_device(m)
@@ -80,7 +81,7 @@ def main(layer, T, start, end, text):
             for q in range(32):
                 if r * 32 + q < n:
                     o = defs["P_SCIN"] // 4 + q % perq * tl * 32
-                    v = got[c, r * team + q // perq, o : o + tl * 32]
+                    v = mid[c, r * team + q // perq, o : o + tl * 32]
                     ids = np.arange(tl * 32) * 4 + c
                     s[r * 32 + q, ids[ids < own[r * 32 + q]]] = v[ids < own[r * 32 + q]]
     if rows:
