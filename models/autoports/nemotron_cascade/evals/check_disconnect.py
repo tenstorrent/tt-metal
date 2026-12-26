@@ -64,16 +64,23 @@ def check():
                     t = time.perf_counter()
                 assert closed.wait(2), "Cancelled client left the upstream request running"
                 print(f"Disconnected within {(time.perf_counter()-t)*1000:.3f} ms")
-                answer = httpx.post(url + "/1/v1/chat/completions", json={"model": "stub"}, trust_env=False)
+                # These Unicode separators are legal inside a JSON string.
+                # Only the record delimiter terminates a JSONL row.
+                prompt = "first\u2028second\u2029third\u0085fourth"
+                request = {"model": "stub", "messages": [{"role": "user", "content": prompt}]}
+                answer = httpx.post(url + "/1/v1/chat/completions", json=request, trust_env=False)
                 assert answer.raise_for_status().json()["choices"][0]["message"] == {"content": "ok"}
         finally:
             server.shutdown()
             thread.join()
-        rows = [json.loads(line) for line in (out / "replies.jsonl").read_text().splitlines()]
+        with (out / "replies.jsonl").open(encoding="utf-8") as stream:
+            rows = list(map(json.loads, stream))
         assert len(rows) == 2
         cancelled, complete = sorted(rows, key=lambda r: r["task"])
         assert cancelled["client_disconnected"] and "usage" not in cancelled
         assert "client_disconnected" not in complete and complete["usage"]["completion_tokens"] == 1
+        assert complete["request"]["messages"][0]["content"] == prompt
+        assert prompt.encode() in (out / "replies.jsonl").read_bytes()
         print("Cancellation recorded and the next request completed")
 
 

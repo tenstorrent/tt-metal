@@ -89,7 +89,8 @@ def validate(docker):
                     if docker and s == "swe2":
                         assert not trial(job, out)
                         assert json.loads((out / "result.json").read_text())["exit_status"] == "Submitted"
-                        turns = [json.loads(row) for row in (run / "replies.jsonl").read_text().splitlines()]
+                        with (run / "replies.jsonl").open(encoding="utf-8") as stream:
+                            turns = list(map(json.loads, stream))
                         ids = list(read_replay(run / "replies.jsonl"))
                         assert len(ids) == 2 and ids[-1][0]["prompt_prefix_length"] == 9
                         assert ids[0][1] == list(range(10)) and ids[-1][1] == list(range(9)) + [12]

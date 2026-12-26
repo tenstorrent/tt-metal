@@ -19,7 +19,8 @@ def prompts(log, suite):
 
     snapshot = next((HERE.parents[4] / "hf/hub").glob("models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B/snapshots/382*"))
     tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True, token=False)
-    turns = [json.loads(line)["request"] for line in log.read_text().splitlines() if json.loads(line)["task"] == "0"]
+    with log.open(encoding="utf-8") as stream:
+        turns = [row["request"] for row in map(json.loads, stream) if row["task"] == "0"]
     before, after = turns
     # Same conversion performed by vllm.renderers.chat_utils for function calls.
     for msg in after["messages"]:

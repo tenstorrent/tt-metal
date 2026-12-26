@@ -100,7 +100,8 @@ def main():
     parser.add_argument("--cadence", type=int, default=4)
     args = parser.parse_args()
     data = requests(args.short)
-    verifiers = [json.loads(line) for line in args.verifiers.read_text().splitlines()]
+    with args.verifiers.open(encoding="utf-8") as stream:
+        verifiers = list(map(json.loads, stream))
     assert [r["index"] for r in verifiers] == list(range(30))
     assert all(r["passed"] for r in verifiers)
     durations = [r["elapsed"] for r in verifiers]
