@@ -70,8 +70,17 @@ Tensor prod_impl(
     const std::optional<MemoryConfig>& memory_config) {
     ttnn::prim::validate_reduce_op_default_tile(input_a, "ttnn.prod", "the input");
     auto output_mem_config = memory_config.value_or(input_a.memory_config());
-    const Tensor input_a_padded =
-        input_a.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input_a, 1.0f) : input_a;
+    const bool needs_padding =
+        input_a.layout() == Layout::TILE && (input_a.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
+                                             input_a.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0);
+    const Tensor input_a_padded = needs_padding ? ttnn::fill_implicit_tile_padding(
+                                                      ttnn::clone(
+                                                          input_a,
+                                                          /*dtype=*/std::nullopt,
+                                                          /*memory_config=*/std::nullopt,
+                                                          /*compute_kernel_config=*/std::nullopt),
+                                                      1.0f)
+                                                : input_a;
     std::size_t rank_st = input_a_padded.logical_shape().rank();
     TT_FATAL(rank_st <= std::numeric_limits<int>::max(), "Rank is too large to convert to int");
     const int old_rank = static_cast<int>(rank_st);
@@ -221,7 +230,17 @@ Tensor prod_nc_impl(
         ttnn::prim::validate_reduce_op_default_tile(output, "ttnn.prod", "the output");
     }
     auto mem_cfg = memory_config.value_or(input.memory_config());
-    const Tensor input_padded = input.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input, 1.0f) : input;
+    const bool needs_padding =
+        input.layout() == Layout::TILE && (input.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
+                                           input.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0);
+    const Tensor input_padded = needs_padding ? ttnn::fill_implicit_tile_padding(
+                                                    ttnn::clone(
+                                                        input,
+                                                        /*dtype=*/std::nullopt,
+                                                        /*memory_config=*/std::nullopt,
+                                                        /*compute_kernel_config=*/std::nullopt),
+                                                    1.0f)
+                                              : input;
 
     if (dims.empty()) {
         return compute_prod_all(input_padded, mem_cfg);
