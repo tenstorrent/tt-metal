@@ -1012,6 +1012,10 @@ void CmdlineParser::print_help() {
         "  --filter <type>.<value>                      Filter tests, e.g. name.LinearLooped_short, "
         "topology.Mesh. For 'name', <value> is an exact match unless it contains a '*' (gtest-style "
         "glob), e.g. name.'*_short', name.'FlowControl*'.");
+    log_info(
+        LogTest,
+        "  --require-traffic                            Fail a selected test group that builds no traffic "
+        "(e.g. no pairs match its patterns on this system). Without it, such a group is skipped.");
     log_info(LogTest, "");
     log_info(LogTest, "Display Options:");
     log_info(
@@ -1043,6 +1047,8 @@ void CmdlineParser::print_help() {
         "  --validation-detail-file <path>               Detailed report file path (default: "
         "pairwise_validation_detailed.log).");
 }
+
+bool CmdlineParser::require_traffic() { return test_args::has_command_option(input_args_, "--require-traffic"); }
 
 // Display methods
 bool CmdlineParser::show_workers() { return test_args::has_command_option(input_args_, "--show-workers"); }
