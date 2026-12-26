@@ -57,6 +57,32 @@ inline void normalize(uint32_t core) {
 }
 #endif
 
+#ifdef STRIPED
+template <bool horizontal>
+inline uint64_t stripe(uint32_t core, uint32_t offset) {
+    constexpr uint32_t xy[] = {
+        get_compile_time_arg_val(0),
+        get_compile_time_arg_val(1),
+        get_compile_time_arg_val(2),
+        get_compile_time_arg_val(3),
+        get_compile_time_arg_val(4),
+        get_compile_time_arg_val(5),
+        get_compile_time_arg_val(6),
+        get_compile_time_arg_val(7),
+        get_compile_time_arg_val(8),
+        get_compile_time_arg_val(9)};
+    const uint32_t a = noc_index == 1 ? 9 : 0;
+    const uint32_t b = 9 - a;
+    if constexpr (horizontal) {
+        const uint32_t row = xy[core / 10] >> 8;
+        return get_noc_multicast_addr(xy[a] & 255, row, xy[b] & 255, row, offset);
+    } else {
+        const uint32_t column = xy[core % 10] & 255;
+        return get_noc_multicast_addr(column, xy[a] >> 8, column, xy[b] >> 8, offset);
+    }
+}
+#endif
+
 template <uint32_t cb, uint32_t cols>
 inline void gather(uint32_t core) {
     if (core < cols) {
@@ -74,8 +100,22 @@ inline void gather(uint32_t core) {
         barrier(core);
         if (core >= base && core < base + depth) {
             const uint32_t lane = (base % (2 * depth)) + core - base;
+#ifdef STRIPED
+            // Stage each sender on its column. All ten disjoint rows can
+            // then gather these disjoint slices concurrently.
+            noc_async_write_multicast_loopback_src(
+                get_read_ptr(cb), stripe<false>(core, buffer + lane * 8192), 8192, 10);
+#else
             exchange(core, get_read_ptr(cb), buffer + lane * 8192, 8192);
+#endif
         }
+#ifdef STRIPED
+        barrier(core);
+        for (uint32_t i = (core + 100 - base) % 10; i < depth; i += 10) {
+            const uint32_t addr = buffer + (base % (2 * depth) + i) * 8192;
+            noc_async_write_multicast(addr, stripe<true>(core, addr), 8192, 9);
+        }
+#endif
         barrier(core);
         if (core < WIDTH) {
             cb_push_back(2, depth * 4);

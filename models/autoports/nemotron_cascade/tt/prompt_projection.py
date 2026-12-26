@@ -136,6 +136,8 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
         cbs.append(_cb(36, 1))
     if multicast:
         flags.append(("MULTICAST_INPUT", "1"))
+        if multicast == "striped":
+            flags.append(("STRIPED", "1"))
     args = [x, weight, extra, timing, output, xy(0), xy(9)] + [0] * 6 + [ids, 0, 0] + (embeddings or [])
     address = [a.buffer_address() if isinstance(a, ttnn.Tensor) else a or 0 for a in args]
     rt = ttnn.RuntimeArgs()

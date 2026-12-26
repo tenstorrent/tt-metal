@@ -102,7 +102,7 @@ def exercise(mesh, args):
                     layer,
                     projected,
                     timing=timing,
-                    multicast=args.multicast,
+                    multicast="striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
                 )
@@ -147,7 +147,7 @@ def exercise(mesh, args):
                     residual,
                     collective,
                     timing=timing,
-                    multicast=args.multicast,
+                    multicast="striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
                 )
@@ -181,6 +181,7 @@ if __name__ == "__main__":
     parser.add_argument("--embed", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--multicast", action="store_true")
+    parser.add_argument("--striped", action="store_true")
     parser.add_argument("--read-noc0", action="store_true")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)
