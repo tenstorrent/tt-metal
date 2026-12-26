@@ -55,7 +55,7 @@ CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --se
   --middleware reply_log.ReplyLog
   --additional-config "{\"tt\": {\"sample_on_device_mode\": \"all\", \"trace_mode\": \"all\", \"trace_region_size\": $TRACE_REGION, \"l1_small_size\": $L1_SMALL, \"decode_interleave_prefill_steps\": $PREFILL_STEPS, \"decode_interleave_decode_steps\": $DECODE_STEPS}}"
   "$@")
-{ echo "# $(date -u +%FT%TZ) mode=$MODE commit=$(git -C "$CK" rev-parse --short HEAD) plugin=$(git -C "$W/vllm-tt-plugin" rev-parse --short HEAD)"
+{ echo "# $(date -u +%FT%TZ) mode=$MODE commit=$(cat "$CK/SNAP_COMMIT" 2>/dev/null || git -C "$CK" rev-parse --short HEAD) plugin=$(git -C "$W/vllm-tt-plugin" rev-parse --short HEAD)"
   env | grep -E '^(MUSE_|TT_|MESH_DEVICE|VLLM_|HF_HOME|PYTHONPATH)' | sort; printf '%q ' "${CMD[@]}"; echo; } > "$RUN/command.txt"
 cd "$RUN"
 setsid "${JOB[@]}" "${CMD[@]}" > "$RUN/server.log" 2>&1 < /dev/null &

@@ -13,7 +13,7 @@ exec 9>$LOCK; flock 9
 for i in 1 2 3 4 5 6; do h=$(lsof -t /dev/tenstorrent/* 2>/dev/null | sort -u | tr '\n' ' '); [ -z "$h" ] && break; sleep 5; done
 [ -n "$h" ] && { echo "devjob: boards held by pid(s) $h outside the lock; not starting" >&2; exit 97; }
 S=$(date -u +%FT%TZ); L=$W/joblogs/$(date -u +%m%d-%H%M%S)-$N.log
-C=$(git -C "$CK" rev-parse --short HEAD)$([ -n "$(git -C "$CK" status --porcelain -uno)" ] && echo +dirty)
+C=$(cat "$CK/SNAP_COMMIT" 2>/dev/null || echo "$(git -C "$CK" rev-parse --short HEAD)$([ -n "$(git -C "$CK" status --porcelain -uno)" ] && echo +dirty)")
 export TT_METAL_HOME=${TT_METAL_HOME:-$CK} PYTHONPATH=${PYTHONPATH:-$CK} TT_LOGGER_LEVEL=${TT_LOGGER_LEVEL:-warning}
 echo "devjob: $N commit $C log $L"
 setsid "$@" > >(tee "$L") 2>&1 9>&- &
