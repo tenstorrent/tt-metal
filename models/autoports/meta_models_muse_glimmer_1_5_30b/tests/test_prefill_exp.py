@@ -5,7 +5,7 @@ import torch, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import prefill as P
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 
-TILES, CC = 192, ttnn.CoreCoord
+TILES, CC = 128, ttnn.CoreCoord
 h = torch.arange(65536, dtype=torch.int64)
 v = torch.from_numpy((h.numpy().astype("uint32") << 16).view("float32").copy())
 v = v[torch.isfinite(v) & (v.abs() <= 43.8)]
