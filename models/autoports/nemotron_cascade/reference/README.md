@@ -65,3 +65,15 @@ eight-head groups on eight threads, extrapolated per layer from one group.
 The first head was bit-identical. This reduces the 1M reference projection
 from 31 to about 25 host hours, scaling the six attention blocks
 quadratically and the rest linearly. These are estimates, not 1M results.
+
+## Prefix replay and reporting
+
+`compare.py` reports both overall metrics across all eligible rows and
+128-position buckets. Without `--cached`, the second replay splits a
+prompt at a deliberately unaligned position within a live request. This
+can change the SSD partition. With `--cached` the logits path instantiates
+the cached adapter, releases the live request after its cold pass, retains
+the same KV pages, clips the new hit to the longest surviving 128-aligned
+snapshot and checks that the physical restore count increments by one.
+Every eligible and excluded distribution must then match the cold logits
+exactly. The direct adapter replay excludes HTTP and scheduler timing.

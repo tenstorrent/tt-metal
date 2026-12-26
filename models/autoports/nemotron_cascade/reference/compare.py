@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 
-def compare(logits, golden, bucket_size=128):
+def compare(logits, golden, bucket_size=128, *, aggregate=False):
     """KL(fp32 || candidate) in nats and exact top-1 agreement per position bucket."""
     ref = golden["logits"]
     if logits.shape != ref.shape or logits.ndim != 2:
@@ -28,6 +28,14 @@ def compare(logits, golden, bucket_size=128):
     if not torch.isfinite(kl).all():
         raise ArithmeticError("Nonfinite distribution")
     rows = []
+    if aggregate:
+        totals = dict(
+            count=int(mask.sum()),
+            kl_mean=float(kl[mask].mean()),
+            kl_p95=float(kl[mask].quantile(0.95)),
+            top1=float(agree[mask].double().mean()),
+            matches=int(agree[mask].sum()),
+        )
     # Include the prefill boundary in the first bucket.
     bucket = (positions - positions[0]) // bucket_size
     for i in torch.unique(bucket):
@@ -43,10 +51,12 @@ def compare(logits, golden, bucket_size=128):
                     top1=float(agree[selected].double().mean()),
                 )
             )
+    if aggregate:
+        return dict(overall=totals, buckets=rows)
     return rows
 
 
-def replay(adapter, cache, golden, chunk=4096, resume_at=None):
+def replay(adapter, cache, golden, chunk=4096, resume_at=None, *, restore=0):
     """Return the last prefill logit and all following decode logits."""
     tokens = golden["tokens"].int().reshape(1, -1)
     positions = golden.get("positions", torch.arange(tokens.numel()))
@@ -55,13 +65,17 @@ def replay(adapter, cache, golden, chunk=4096, resume_at=None):
         raise ValueError("Replay requires a contiguous suffix of next-token logits")
     pages = (tokens.numel() + 127) // 128
     table = torch.arange(1, pages + 1, dtype=torch.int32).reshape(1, -1)
-    pos = 0
+    if not 0 <= restore <= start or (restore and resume_at is not None):
+        raise ValueError("Invalid prefix restore range")
+    pos = restore
     if resume_at is not None and not 0 < resume_at <= start:
         raise ValueError("Resume position must be inside the prefill")
     for boundary in ([resume_at] if resume_at is not None else []) + [start + 1]:
         while pos < boundary:
             end = min(boundary, pos + chunk)
-            out = adapter.prefill_forward(tokens[:, :end], [pos], [end], table, cache, empty_slots=[0])
+            out = adapter.prefill_forward(
+                tokens[:, :end], [pos], [end], table, cache, empty_slots=[0], original_prompt_lens=[start + 1]
+            )
             pos = end
             print(f"Prefill through {pos} of {start + 1}", flush=True)
     rows = [out[0, 0].float().clone()]
@@ -79,12 +93,17 @@ def main():
 
     import ttnn
 
-    from ..tt.generator_vllm import CascadeForCausalLM
+    from ..tt.generator_vllm import CachedCascadeForCausalLM, CascadeForCausalLM
     from ..tt.layer import Weights
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trajectories", nargs="+", type=Path)
     parser.add_argument("--chunk", type=int, default=4096)
+    parser.add_argument(
+        "--cached",
+        action="store_true",
+        help="Use the cached adapter and replay each eligible prefix via a second request",
+    )
     args = parser.parse_args()
     if args.chunk <= 0:
         parser.error("Chunk size must be positive")
@@ -98,21 +117,50 @@ def main():
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
-        adapter = CascadeForCausalLM.initialize_vllm_model(cfg, mesh, 16, 1048576)
+        adapter_type = CachedCascadeForCausalLM if args.cached else CascadeForCausalLM
+        adapter = adapter_type.initialize_vllm_model(cfg, mesh, 16, 1048576)
         cache = adapter.allocate_kv_cache((8193, 1, 128, 128), None, 6)
         adapter.generator.prepare_traces([1], sample=False)
         for path in args.trajectories:
             golden = torch.load(path, mmap=True, weights_only=True)
             cold = replay(adapter, cache, golden, args.chunk)
-            print(json.dumps(dict(input=str(path), cold=compare(cold, golden))), flush=True)
-            if "positions" in golden:
-                split = int(golden["positions"][0]) // 2
-                if split:
-                    resumed = replay(adapter, cache, golden, args.chunk, split)
-                    delta = (resumed - cold).abs().max().item()
-                    print(
-                        json.dumps(dict(input=str(path), resumed=compare(resumed, golden), max_delta=delta)), flush=True
+            print(json.dumps(dict(input=str(path), cold=compare(cold, golden, aggregate=True))), flush=True)
+            if "positions" not in golden:
+                continue
+            start = int(golden["positions"][0])
+            if args.cached:
+                # The preceding request released its row. Retain the same
+                # attention pages, just as vLLM would on a cache hit.
+                prefix = adapter.generator.prefix
+                split = prefix.clip(golden["tokens"], start)
+                if split != (start // 128) * 128:
+                    raise AssertionError(f"Expected aligned snapshot ending at {start//128*128}, got {split}")
+                if not split:
+                    continue
+                hits = prefix.hits
+                resumed = replay(adapter, cache, golden, args.chunk, restore=split)
+                if prefix.hits != hits + 1:
+                    raise AssertionError("No physical Mamba restore on the second request")
+            else:
+                split = start // 2
+                if not split:
+                    continue
+                resumed = replay(adapter, cache, golden, args.chunk, split)
+            delta = (resumed - cold).abs().max().item()
+            print(
+                json.dumps(
+                    dict(
+                        input=str(path),
+                        resume_at=split,
+                        cached=args.cached,
+                        resumed=compare(resumed, golden, aggregate=True),
+                        max_delta=delta,
                     )
+                ),
+                flush=True,
+            )
+            if args.cached:
+                torch.testing.assert_close(resumed, cold, rtol=0, atol=0)
         adapter.release_persistent_capture()
     finally:
         ttnn.close_mesh_device(mesh)
