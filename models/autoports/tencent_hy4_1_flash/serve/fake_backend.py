@@ -9,6 +9,8 @@ in the history changes the text; the stored positions and hashes are also checke
 Times are simulated on one device queue (milliseconds, environment):
   HY41_FAKE_CHUNK_MS + HY41_FAKE_CHUNK_MS_PER_1K per prefill call, HY41_FAKE_DECODE_MS="1:20,16:40" per step and bucket,
   HY41_FAKE_SWITCH_MS between prefill and decode, HY41_FAKE_SNAPSHOT_MS per snapshot copy.
+HY41_FAKE_FULL_CHECK=0 skips the scan of the whole history on reloads and chunks (window, order, n-gram and write checks
+stay), for timing runs: with 16 long histories the scan itself costs tens of ms.
 Sizes: HY41_FAKE_CHUNK (C), HY41_FAKE_POOL_TOKENS, HY41_FAKE_SNAPSHOTS, HY41_FAKE_BUCKETS="1,16".
 """
 
@@ -112,6 +114,7 @@ class FakeBackend(Backend):
         self.t_chunk, self.t_1k = _env("HY41_FAKE_CHUNK_MS", 20), _env("HY41_FAKE_CHUNK_MS_PER_1K", 40)
         steps = os.environ.get("HY41_FAKE_DECODE_MS", "1:20,16:40")
         self.t_decode = {int(k): float(v) for k, v in (x.split(":") for x in steps.split(","))}
+        self.full_check = _env("HY41_FAKE_FULL_CHECK", 1, int)
         self.t_switch, self.t_snap = _env("HY41_FAKE_SWITCH_MS", 1), _env("HY41_FAKE_SNAPSHOT_MS", 0.1)
         self.busy_until, self.last_kind = 0.0, None
 
@@ -185,6 +188,9 @@ class FakeBackend(Backend):
     def _history(self, slot, n):
         """All n written cells through the page table, verified (invariants 1 and 2)."""
         block = self.plan_.kv_block
+        if not self.full_check:
+            where = np.arange(max(0, n - 2), n)
+            return self.pool[self.table[slot, where // block], where % block]
         cols = -(-n // block)
         ids = self.table[slot, :cols]
         check((ids > 0).all(), f"slot {slot}: table column {int(np.argmin(ids))} of {cols} is the null block")

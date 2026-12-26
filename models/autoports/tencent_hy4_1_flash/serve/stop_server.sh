@@ -8,6 +8,8 @@ DIR=${HY41_SERVE_DIR:-$WORK/serve/$PORT}
 L=$(cat "$DIR/launcher.pid" 2>/dev/null); S=$(cat "$DIR/server.pid" 2>/dev/null)
 is_ours() { [ -n "$1" ] && ps -o args= -p "$1" | grep -q "tencent_hy4_1_flash"; }
 is_ours "$L" || is_ours "$S" || { echo "no server on port $PORT"; exit 0; }
+# vLLM finishes running requests before it stops, and kills the engine if that outlasts --shutdown-timeout: abort them first
+is_ours "$S" && curl -s -m 20 -o /dev/null -X POST "http://127.0.0.1:$PORT/pause?mode=abort&clear_cache=false"
 is_ours "$S" && kill -TERM "$S"
 for ((i = 0; i < 120; i++)); do
   if ! is_ours "$L" && ! is_ours "$S"; then rm -f "$DIR/server.pid" "$DIR/launcher.pid"; echo "stopped after ${i}s"; exit 0; fi

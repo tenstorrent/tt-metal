@@ -44,6 +44,9 @@ class MeshDevice:
     def get_device_ids(self):
         return list(range(self.get_num_devices()))
 
+    def get_submeshes(self):
+        return []
+
 
 class ClusterType(Enum):
     P300_X2 = 0

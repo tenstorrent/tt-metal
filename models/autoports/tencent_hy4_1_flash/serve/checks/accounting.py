@@ -26,7 +26,8 @@ def read(port):
         for k, m in METRICS.items()
     }
     s = adapter_stats(port)
-    flat = {f"adapter.{k}": v for k, v in {**s.get("counts", {}), **s.get("seconds", {})}.items()}
+    flat = {f"adapter.{k}": v for k, v in s.get("counts", {}).items()}
+    flat.update({f"adapter.{k}.s": v for k, v in s.get("seconds", {}).items()})
     flat.update({f"snapshots.{k}": v for k, v in s.get("snapshots", {}).items()})
     return dict(values, time=s.get("time", 0), **flat)
 
@@ -43,8 +44,12 @@ def summary(d):
             round(d["cached_prompt_tokens"] / d["prompt_tokens"], 4) if d["prompt_tokens"] else None
         ),
         "preemptions": d["preemptions"],
-        "host_gap_ms_mean": round(1e3 * g("host_gap") / g("host_gaps"), 3) if g("host_gaps") else None,
-        "prefill_seconds": round(g("prefill"), 2),
+        "host_gap_ms_mean": {
+            k.removeprefix("adapter."): round(1e3 * d[f"{k}.s"] / v, 3)
+            for k, v in d.items()
+            if k.startswith("adapter.host_gap") and not k.endswith(".s") and v
+        },
+        "prefill_seconds": round(g("prefill.s"), 2),
         "mean_queue_s": round(d["queue_seconds"] / d["requests"], 3) if d["requests"] else None,
     }
 

@@ -70,6 +70,8 @@ def main():
         "--max-num-batched-tokens": plan.prefill_chunk,
         "--block-size": plan.kv_block,
         "--distributed-executor-backend": "uni",
+        # vLLM's default, 0, kills the engine process at once: the plugin never closes the mesh
+        "--shutdown-timeout": 100,
         "--reasoning-parser": "hy_v4",
         "--tool-call-parser": "hy_v4",
         "--additional-config": json.dumps({"tt": tt}),

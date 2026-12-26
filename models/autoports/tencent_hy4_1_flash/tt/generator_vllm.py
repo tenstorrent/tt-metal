@@ -127,7 +127,7 @@ class Hy41FlashForCausalLM:
         self.seconds = Counter()
         self.seats = deque(maxlen=512)  # (unix time, prompt tokens, tokens from the cache): when a request got a slot
         self.outstanding = 0
-        self.idle_since = None
+        self.idle_since = self.last_kind = None
         self.stats_path = os.environ.get("HY41_STATS_PATH")
         self.stats_written = 0.0
         return self
@@ -236,7 +236,7 @@ class Hy41FlashForCausalLM:
         if unexpected:
             raise TypeError(f"prefill_forward got {sorted(unexpected)}, which this model does not declare")
         began = time.monotonic()
-        self._device_busy(began)
+        self._device_busy(began, "prefill")
         self.prefix.tick()
         rows = tokens.shape[0]
         device = sampling_params is not None
@@ -360,7 +360,7 @@ class Hy41FlashForCausalLM:
                 st.written += 1
                 entries.append((row, slot, st.seat, st.written))
         now = time.monotonic()
-        self._device_busy(now)
+        self._device_busy(now, "decode")
         handle = self.backend.decode(DecodeStep(bucket, want, reload))
         self.batch, self.last_want = (bucket, rows), want
         with self.lock:
@@ -453,15 +453,17 @@ class Hy41FlashForCausalLM:
 
     # ---- accounting ----
 
-    def _device_busy(self, now):
-        """The device had nothing queued since idle_since: host time between steps."""
+    def _device_busy(self, now, kind):
+        """The device had nothing queued since idle_since: host time between steps, by the kinds of the two steps."""
         with self.lock:
             if self.idle_since is not None and self.outstanding == 0:
                 gap = now - self.idle_since
                 if gap < 0.5:  # longer: no requests
-                    self.seconds["host_gap"] += gap
-                    self.counts["host_gaps"] += 1
+                    for name in ("host_gap", f"host_gap_{self.last_kind}_{kind}"):
+                        self.seconds[name] += gap
+                        self.counts[name] += 1
             self.idle_since = None
+            self.last_kind = kind
 
     def stats(self):
         device, host = (self.counts[f"decode_steps_{k}_sampled"] for k in ("device", "host"))

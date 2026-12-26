@@ -54,7 +54,10 @@ def prompt(n, seed):
 
 
 def session():
-    return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=aiohttp.TCPConnector(limit=0))
+    # the first event of a stream repeats the prompt's ids, one line of several MB at 1M tokens
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=None), connector=aiohttp.TCPConnector(limit=0), read_bufsize=1 << 26
+    )
 
 
 async def complete(http, port, ids, max_tokens, **params):

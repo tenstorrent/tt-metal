@@ -1,7 +1,7 @@
 # Hy4.1-flash: what the device generator must implement for vLLM
 
 Pinned stack: vllm-tt-plugin 5731313 (`bringup-base`), vLLM 0.32.0. Everything here was read from that code unless
-marked **measured** (host-only microbenchmarks) or **to verify** (needs the running server).
+marked **measured** (host-only microbenchmarks).
 
 Two layers:
 
