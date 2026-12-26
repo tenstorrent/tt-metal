@@ -2348,7 +2348,6 @@ class GLM53FlashForCausalLM:
                 f"resident decode step over rows {live} but the last staged step had {self._resident_live}: the decode "
                 "layout changed without reload_inputs (the plugin's reload plan reloads on a layout change)"
             )
-        self._stage_sampling(sampling_params, live, positions)
         feed_tokens: dict[int, int] = {}
         feed_positions: dict[int, int] = {}
         rows = DecodeRowMap(wire_rows=wire, read_index=[-1] * wire)
@@ -2373,6 +2372,7 @@ class GLM53FlashForCausalLM:
             feed_tokens[i] = -1  # the id the device fed itself (its last sampled id) is recorded when the read lands
             feed_positions[i] = state.position
             rows.read_index[i] = self.slots.read_index(i)
+        self._stage_sampling(sampling_params, live, feed_positions)
         return live, feed_tokens, feed_positions, rows
 
     def _load_inputs(self, ids_feed: list[int], pos_feed: list[int], live: list[int]) -> None:

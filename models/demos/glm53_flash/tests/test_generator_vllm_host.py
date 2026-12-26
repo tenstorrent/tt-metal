@@ -1102,6 +1102,27 @@ def test_decode_reload_contract_is_enforced(monkeypatch):
         a.decode_forward(tokens, torch.tensor([44, 41, -1, -1]), reload_inputs=True, reload_page_table=True)
 
 
+def test_resident_decode_seeds_follow_device_position(monkeypatch):
+    monkeypatch.setenv(RESIDENT_ENV, "1")
+    a, model = _adapter()
+    model.sampler = _FakeSampler(rows=2, users=4)
+    prompt = torch.full((1, 40), 5, dtype=torch.int32)
+    a.prefill_forward(
+        prompt, prompt_lens=[40], start_pos=torch.tensor([0]), empty_slots=[0], sampling_params=_greedy(1)
+    )
+    sampling_params = SimpleNamespace(temperature=[0.8], top_k=[20], seed=[100])
+    tokens = torch.tensor([[1], [0], [0], [0]], dtype=torch.int32)
+
+    for position, reload_inputs, expected_seed in [(40, True, 140), (41, False, 141), (41, False, 142)]:
+        a.decode_forward(
+            tokens,
+            torch.tensor([position, -1, -1, -1]),
+            sampling_params=sampling_params,
+            **_decode_kw(reload_inputs=reload_inputs),
+        )
+        assert [model.sampler.seeds[i] for i in a.slots.flat_indices(0)] == [expected_seed] * 2
+
+
 def test_chunked_prefill_contiguity_and_the_mid_prefill_guard():
     a, m = _adapter()
     L = 16384 * 2 + 100
