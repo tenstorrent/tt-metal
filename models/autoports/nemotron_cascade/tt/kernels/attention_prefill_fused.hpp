@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "attention_state.hpp"
 
 namespace cascade_prefill {
 // A complete page has no future keys. Retain its 32 x 128 QK

@@ -9,7 +9,7 @@ import ttnn
 KERNELS = Path(__file__).parent / "kernels"
 
 
-def run(mesh, projected, output, aux, metadata, page_table, length, *, study=0):
+def run(mesh, projected, output, aux, metadata, page_table, length):
     """Use the first position of metadata and row zero of page_table.
 
     Per-rank BF16 tile shapes are [T,1280], [T,1024] and two
@@ -60,10 +60,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, study=0):
         "reader": ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
         "writer": ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
         "compute": ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            fp32_dest_acc_en=True,
-            math_approx_mode=False,
-            dst_full_sync_en=bool(study),
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False, dst_full_sync_en=True
         ),
     }
     configs["compute"].unpack_to_dest_mode = modes
@@ -77,7 +74,6 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, study=0):
                 ("KV_LANES", str(lanes)),
                 ("PREFILL_WORKERS", str(width * 10)),
                 ("ATTENTION", "1"),
-                ("GQA_PREFILL_STUDY", str(study)),
             ],
             compile_time_args=[xy(i) for i in range(10)] if name == "writer" else [],
             runtime_args=rt,

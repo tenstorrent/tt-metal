@@ -58,7 +58,7 @@ def measure(mesh, step, reps):
         print("traced us", statistics.median(samples), samples, flush=True)
 
 
-def sweep(mesh, reps, lengths, study=0):
+def sweep(mesh, reps, lengths):
     """Profile the same live cache across chunk sizes at two long prefixes."""
     total = 1048576
     pages = total // 128
@@ -83,7 +83,7 @@ def sweep(mesh, reps, lengths, study=0):
             out = layer.upload(mesh, torch.zeros(length, 1024))
 
             def step():
-                attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, length, study=study)
+                attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, length)
 
             measure(mesh, step, reps)
             prior[:, start : start + length] = qkv[:, 1024:].view(length, 2, 128).transpose(0, 1)
@@ -95,7 +95,7 @@ def sweep(mesh, reps, lengths, study=0):
             layer.check(targets[0][rows], expected)
 
 
-def test(mesh, start, length, reps, real=None, tail=None, study=0):
+def test(mesh, start, length, reps, real=None, tail=None):
     print(f"Attention prefill start={start} length={length} real={real} tail={tail}", flush=True)
     total = start + length
     padded = 128 if tail is not None else (length + 31) // 32 * 32
@@ -130,7 +130,7 @@ def test(mesh, start, length, reps, real=None, tail=None, study=0):
 
     def step():
         attention_prefill.run(
-            mesh, uploaded, out, cache, meta, block_table, 128 if tail is not None else max(length, 32), study=study
+            mesh, uploaded, out, cache, meta, block_table, 128 if tail is not None else max(length, 32)
         )
 
     measure(mesh, step, reps)
@@ -190,7 +190,6 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, nargs="*", default=[5, 12, 19, 26, 33, 42])
     parser.add_argument("--sweep-lengths", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=5)
-    parser.add_argument("--study", nargs="+", type=int, choices=range(4), default=[0])
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(316)
@@ -201,21 +200,18 @@ if __name__ == "__main__":
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
-        for study in args.study:
-            print("Prefill study", study, flush=True)
-            torch.manual_seed(316)
-            if args.sweep_lengths:
-                sweep(mesh, args.reps, args.sweep_lengths, study)
-            if args.tails:
-                for i, length in enumerate((1, 17, 32, 33, 63, 64, 65, 80, 95, 96, 97, 117, 127, 128)):
-                    start = (0, 127, 128, 4096, 32768, 3173)[i % 6]
-                    test(mesh, start, length, args.reps, tail=(length, 1), study=study)
-                for length, flag in [(0, 1), (129, 1), (65, 0), (31, 2)]:
-                    test(mesh, 127, 128, args.reps, tail=(length, flag), study=study)
-            for case in args.cases:
-                start, length = map(int, case.split(","))
-                test(mesh, start, length, args.reps, study=study)
-            for index in args.layers:
-                test(mesh, 0, 128, 0, index, study=study)
+        if args.sweep_lengths:
+            sweep(mesh, args.reps, args.sweep_lengths)
+        if args.tails:
+            for i, length in enumerate((1, 17, 32, 33, 63, 64, 65, 80, 95, 96, 97, 117, 127, 128)):
+                start = (0, 127, 128, 4096, 32768, 3173)[i % 6]
+                test(mesh, start, length, args.reps, tail=(length, 1))
+            for length, flag in [(0, 1), (129, 1), (65, 0), (31, 2)]:
+                test(mesh, 127, 128, args.reps, tail=(length, flag))
+        for case in args.cases:
+            start, length = map(int, case.split(","))
+            test(mesh, start, length, args.reps)
+        for index in args.layers:
+            test(mesh, 0, 128, 0, index)
     finally:
         ttnn.close_mesh_device(mesh)
