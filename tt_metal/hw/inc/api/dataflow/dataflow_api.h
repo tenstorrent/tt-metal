@@ -899,6 +899,18 @@ inline void noc_async_write(
 /**
  * Initiates an asynchronous multicast write for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size).
  * Refer to \a noc_async_write_multicast for more details.
+ *
+ * Return value: None
+ *
+ * | Argument                               | Description                                                              | Type     | Valid Range                                | Required |
+ * |----------------------------------------|--------------------------------------------------------------------------|----------|--------------------------------------------|----------|
+ * | src_local_l1_addr                      | Source address in local L1 memory                                        | uint32_t | 0..L1 size                                 | True     |
+ * | dst_noc_addr_multicast                 | Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address | uint64_t | Results of \a get_noc_multicast_addr calls | True     |
+ * | size                                   | Size of data transfer in bytes                                           | uint32_t | 0..NOC_MAX_BURST_SIZE                      | True     |
+ * | num_dests                              | Number of destinations that the multicast source is targeting            | uint32_t | 1..(number of cores - 1)                   | True     |
+ * | linked                                 | Whether the transaction is linked                                        | bool     | true or false                              | False    |
+ * | noc                                    | Which NOC to use for the transaction                                     | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
+ * | enable_noc_tracing (template argument) | NOC tracing enable                                                       | bool     | true or false                              | False    |
  */
 // clang-format on
 template <bool enable_noc_tracing = true>
