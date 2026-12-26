@@ -512,3 +512,9 @@ Run f28ef7c8bd1 in `20261226-161621-f28ef7c8bd1` via `python -m models.autoports
 | 1,047,552 | 1,024 | 160.022 | 157.661 | 155.042 | 160.110 |
 
 The maximum saves 2.36 ms vs 4–8 expected. The second change contributes 2.62 ms in the joint experiment, consistent with its isolated result. Adopt both statically. The study for later changes compares all output bits against the original source in local ancestor 3db8412e5c1.
+
+### Row-address issue bandwidth
+
+The four current score tiles need 128 vector loads, 128 max comparisons, four horizontal reductions, then 128 vectors each of load, add, multiply and store. Before horizontal swaps and setup this is at least 768 instructions × (2,097,152 / 110) heads ÷ 1.35 GHz or 10.85 ms. The 384 dynamic vector loads and stores potentially consume an additional two or three issue cycles each while the control core computes and writes their addresses, worth 10.85–16.27 ms. Compare with a stage omission. Specialize the two possible starting tiles in templates and advance by eight, 24 and eight rows between four successive pairs. All load and store offsets can now be encoded directly in the instruction stream. Expected 4–9 ms after issue overlap and instruction cache effects. Estimate 0.04 h for code and probe setup, 0.02 h device.
+
+Preparation 16:21:46–16:23:06 UTC (0.022 h), including immediate offset and experiment selection. Run the exact comparison using `--options immediate combined` to isolate the maximum/center addresses with and without grouped correction.

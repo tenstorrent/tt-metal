@@ -26,7 +26,7 @@ def comparison_kernels(original, revision):
     return directory
 
 
-OPTIONS = ("direct", "sum", "late", "group", "add", "delta", "early")
+OPTIONS = ("direct", "sum", "late", "group", "add", "delta", "early", "immediate", "combined")
 
 
 def inline_delta(target, data):
@@ -105,6 +105,11 @@ def direct_pack(original, mode):
     """Time exact accumulation into a fixed numerator bank when scale == 1 on every row."""
     directory = Path.cwd() / f"sdpa-direct-{mode}"
     shutil.copytree(original, directory)
+    if mode in ("immediate", "combined"):
+        shutil.copy(Path(__file__).with_name("test_attention_immediate.hpp"), directory / "attention_max.hpp")
+        if mode == "immediate":
+            return directory
+        mode = "group"
     p = directory / "attention_prefill_compute.cpp"
     body = p.read_text()
     assert body.count("output_page<scores, v, f>(state, next, initial);") == 1
