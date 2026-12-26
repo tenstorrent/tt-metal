@@ -134,7 +134,7 @@ def submit(model, cases, greedy=False, stagger=False, mixed=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["sweep", "point", "mixed", "probe", "standin"])
+    parser.add_argument("mode", choices=["sweep", "point", "mixed", "probe", "standin", "cache"])
     parser.add_argument("directory", type=Path, help="job directory containing sampling_counts.bin")
     parser.add_argument("out", type=Path, help="new JSONL results file")
     parser.add_argument("--baseline", type=Path)
@@ -201,6 +201,15 @@ def main():
                     )
         elif args.mode == "mixed":
             record("mixed", [(prompt(128, seed + i), 1024) for i in range(16)], mixed=True)
+        elif args.mode == "cache":
+            cases = [(prompt(4225, seed), 24)]
+            cold = record("cold", cases, greedy=True)
+            warm = record("warm", cases, greedy=True)
+            if cold[0]["cached"] not in (None, 0) or warm[0]["cached"] != 4224:
+                raise AssertionError(f"Unexpected hit counts: cold {cold[0]['cached']}, warm {warm[0]['cached']}")
+            compare(cold, warm)
+            many = record("repeated", cases * 16, greedy=True)
+            compare(cold * 16, many)
         elif args.mode == "probe":
             cases = [
                 (prompt(30000 if i == 0 else 128 + 39 * i, 55663 + i), 10400 if i in (0, 3) else 320 + 80 * i)

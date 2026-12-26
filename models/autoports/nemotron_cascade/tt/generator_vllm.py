@@ -40,6 +40,8 @@ class CascadeForCausalLM:
         self.generator = generator
         self.physical = list(range(generator.batch_size))
         self.tt_supported_decode_batch_sizes = tuple(sorted({1, generator.batch_size}))
+        if os.getenv("CASCADE_DIAG_B16") == "1":
+            self.tt_supported_decode_batch_sizes = (generator.batch_size,)
         self.host_steps = 0
         self.total_steps = 0
         path = os.environ.get("CASCADE_SAMPLING_COUNTS")
@@ -246,7 +248,9 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
                 if t > 0 and k not in (-1, 0, 1, 131072):
                     raise ValueError("Explicit bounded top-k requires host sampling")
                 temperatures.append(0.0 if k == 1 else t)
-                ps.append(sampling_params.top_p[i])
+                # TT plugin input_batch maps explicit top_k=1 to top_p=0
+                # for legacy samplers. Our greedy branch ignores nucleus mass.
+                ps.append(1.0 if k == 1 else sampling_params.top_p[i])
                 seed = sampling_params.seed[i]
                 if seed is None or seed == -1:
                     if self.streams[slot] is None:
@@ -255,6 +259,8 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
                 seeds.append(seed)
             # The RNG is counter-based. A reset binds seeds above and absolute
             # positions through reload_inputs, with no mutable stream to advance.
+            if os.getenv("CASCADE_DIAG_B16") == "1":
+                print("Cascade sampling reload", self.total_steps, start_pos.tolist(), slots, seeds, temperatures, ps)
             model.sampler.set_params(temperatures, ps, seeds)
         result = model.decode_device(
             tokens, start_pos, slots, page_table, reload_inputs=reload_inputs, reload_page_table=reload_page_table

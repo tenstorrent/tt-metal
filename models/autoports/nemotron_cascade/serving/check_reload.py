@@ -58,7 +58,10 @@ def main():
     assert model.calls[-1][0] == [1, 0]
     adapter.release_request(1)
     assert adapter.streams[0] is None
+    params.top_k[0] = 1
+    params.top_p[0] = 0.0
     run([126, -1], reload_sampling_params=True, reset_sampling_state=True)
+    assert model.sampling[-1][0][0] == 0.0 and model.sampling[-1][1][0] == 1.0
     assert adapter.generator.ends == [0, 127]
     try:
         run([127, -1], reset_batch=True)

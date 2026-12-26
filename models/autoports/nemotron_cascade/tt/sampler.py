@@ -174,7 +174,7 @@ def oracle(logits, temp, p, seed, pos):
     return torch.searchsorted(prob.cumsum(0), target, right=True).item()
 
 
-def probe(mesh):
+def probe(mesh, repeat=False):
     sampler = Sampler(mesh)
     reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
     scores = reference["logits"].bfloat16()
@@ -182,6 +182,8 @@ def probe(mesh):
     rows = scores[by_peak[::8][:16]].clone()
     rows[2] = 0
     rows[3, 65535:65537] = 100
+    if repeat:
+        rows[:] = rows[0].clone()
     scores = torch.zeros(4, 32, 32768, dtype=torch.bfloat16)
     scores[:, :16] = rows.view(16, 4, 32768).transpose(0, 1)
     logits = ttnn.from_torch(
@@ -193,8 +195,10 @@ def probe(mesh):
     )
     ids = ttnn.to_device(_host(mesh, torch.zeros(1, 16, dtype=torch.int32)), mesh)
     state = torch.stack((torch.arange(16), torch.arange(16) + 123), dim=1).int().reshape(1, -1)
+    if repeat:
+        state[0, 1::2] = 37
     meta = ttnn.to_device(_host(mesh, state), mesh)
-    for batch, active in ((1, 1), (16, 16), (16, 2), (16, 0)):
+    for batch, active in ((1, 1), (16, 16), (16, 9), (16, 2), (16, 1), (16, 0)):
         if active < batch:
             state[0, 2 * active :] = -1
         for greedy in (True, False):
@@ -202,6 +206,9 @@ def probe(mesh):
             temperatures = [0.0 if greedy else 1.0] * batch
             ps = [0.95] * batch
             seeds = [(1 << 60) + i for i in range(batch)]
+            if repeat:
+                seeds = [0] * batch
+                temperatures = [0.0 if greedy else 0.9] * batch
             sampler.set_params(temperatures, ps, seeds)
             ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
             sampler.run(logits, ids, meta, batch)
@@ -258,5 +265,7 @@ if __name__ == "__main__":
     )
     try:
         probe(mesh)
+        print("Identical seed, position, and logits across every active row")
+        probe(mesh, repeat=True)
     finally:
         ttnn.close_mesh_device(mesh)
