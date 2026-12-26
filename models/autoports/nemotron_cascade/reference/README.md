@@ -226,3 +226,47 @@ and matches all short and agentic argmax tokens.
 | agent | both | BFP8_B | 0.013392 | 0.026390 | 474/479 | 0.131638 |
 | agent | down | BF16 | 0.009986 | 0.009899 | 472/479 | 0.090408 |
 | agent | down | BFP8_B | 0.010047 | 0.010026 | 473/479 | 0.090007 |
+
+## Saved SWE-bench reasoning and tool call
+
+A supplemental local reference at b9e58fdf9ba uses d6654d01b53's
+two-task run, selecting the first completed response with at least
+384 generated IDs (zero-based relay record 9). The relay stores the
+common length relative to each task's preceding prompt and the exact
+new IDs. The script reconstructs the 12693-ID prompt, checks usage
+counts and fixed digests, and preserves all 488 generated IDs.
+The first 439 generated IDs are reasoning. They are followed by the
+end of thinking, one tool call and the chat terminator.
+
+`swe-full.pt` contains the entire 13181-ID trajectory. `swe-turn.pt`
+omits the 10682-ID common prefix and starts with the newly appended
+2011 prompt IDs, including the intervening tool result. The two
+precomputed score masks cover only model-written IDs. Logit positions
+12692–13179 and 2010–2497 predict these same 488 IDs in the two cases.
+The last generated ID is still fed back, and the final logit is
+excluded because it predicts the following turn. All 489 × 131072
+FP32 entries in both files were finite. Both have bucket counts
+128, 128, 128 and 104.
+
+The cropped case tests local precision on a short sample. Keeping
+the full history matters for agent behavior. Comparing the two
+CPU controls on the identical response, KL(full || cropped) is
+0.989533 mean and 4.854669 p95, with top-1 agreement 346/488. The
+served path should be compared against each corresponding reference.
+These controls do not change any earlier thresholds.
+
+Run locally with the same `W`, `D` and `R` as above. The raw relay
+log stays outside the model directory.
+
+```bash
+S=/tmp/nemotron-cascade-qb2/20261226-052110-d6654d01b53/swe2
+OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 OPENBLAS_NUM_THREADS=1 \
+nice -n 19 python "$R/swe_turn.py" "$W" "$S/replies.jsonl" "$D" --threads 3
+python "$R/../job.py" --idle 180 -- python -m models.autoports.nemotron_cascade.reference.compare --cached "$D/swe-turn.pt" "$D/swe-full.pt"
+```
+
+Estimated 0.16 h for both CPU cases, actual 183.60 and 719.18 s
+(0.251 h) in sequence with a local 80 GiB virtual memory limit and
+the maximum-context reference already running. Started 05:26:59 UTC
+on 2026-12-26, completed 05:42:10. Extraction, validation and
+documentation used about 0.05 active agent-hours.
