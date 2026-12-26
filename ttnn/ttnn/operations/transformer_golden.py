@@ -246,10 +246,11 @@ def scaled_dot_product_attention_golden(
     cu_window_seqlens=None,
     windowed_q_token_offset=0,
     windowed_q_token_offset_tensor=None,
+    output_concat_heads=False,
     **_,
 ):
     query_offset = _scalar(windowed_q_token_offset_tensor, windowed_q_token_offset)
-    return _scaled_attention(
+    output = _scaled_attention(
         input_tensor_q,
         input_tensor_k,
         input_tensor_v,
@@ -261,6 +262,9 @@ def scaled_dot_product_attention_golden(
         query_start=query_offset if cu_window_seqlens is not None else None,
         cu_window_seqlens=cu_window_seqlens,
     )
+    if output_concat_heads:
+        output = output.transpose(1, 2).reshape(output.shape[0], 1, output.shape[2], -1)
+    return output
 
 
 def _chunked_paged_attention(
