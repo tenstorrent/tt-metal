@@ -39,6 +39,12 @@ def prepare(mesh, state, *, snapshot=None, index=None):
     )
 
     precision = os.environ.get("CASCADE_EXPERT_PRECISION", "bf16")
+    if precision == "tail":
+        # Limit the diagnostic to the section after the last full
+        # attention. Its perturbations cannot propagate into any KV.
+        if index is None:
+            raise ValueError("Post-attention trial requires a layer index")
+        precision = "both" if index in (43, 45, 47, 49, 51) else "bf16"
     if precision == "calibrated":
         if index is None:
             raise ValueError("Per-layer calibration requires an expert layer index")
