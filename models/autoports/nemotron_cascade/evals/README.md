@@ -21,7 +21,7 @@ The canonical list is [tasks.json](tasks.json). Run `python freeze.py <kit>/skil
 Use the checkout's Python 3.12 environment and the server launched from its committed snapshot via `../job.py`. `python prepare.py` verifies the SHA-256 digests of the public inputs and installs the agent packages into separate virtual environments. `python validate.py --docker` runs a two-turn loopback fixture in a fresh Pro V1 container. It checks the mini agent's tool call and reasoning replay, streaming reply capture, task IDs, agent versions and selected τ³ tasks. No model is scored by the fixture.
 
 ```bash
-python evaluate.py swe2 --counts "$SNAPSHOT/sampling_counts.bin" --out results/short --users 2
+python evaluate.py swe2 --counts "$SNAPSHOT/sampling_counts.bin" --out results/short --users 1
 python score.py results/short
 python score.py results/short --audit results/short/audit.json
 ```
@@ -63,3 +63,22 @@ Use 459.4 prefill tokens/s from 36e17092431, which took 9.19634 s with 4,225 col
 | SWE30 six agents stress | 97.893 | 5,503 | 10,025 | 4.314 | 75.340 |
 
 Plan 25 minutes plus verification for the short set, then five hours plus verification for Pro if the measured short runs support the extrapolation. The serial short run avoids padding just two active users to the 16-user bucket. Keep the server's prefix mode and default thinking. Compare cached token counts with the aligned estimate after the short run. Estimate for this planning study 0.1 h, actual 02:39:53–02:42:10 (0.038 h).
+
+## Snapshot workflow
+
+From the tt-metal checkout root, use the server commit under test. The launcher pins the current harness commit before waiting for the shared job lock. Specify `--harness` to repeat a previous evaluator exactly. The launcher is available from 5b9ae84c0ce. The selected server commit may predate it.
+
+```bash
+python models/autoports/nemotron_cascade/evals/launch.py --rev "$SERVER_COMMIT" swe2
+python models/autoports/nemotron_cascade/evals/launch.py --rev "$SERVER_COMMIT" swe30 terminal tau
+```
+
+Each invocation passes through `job.py`. The runner exports the model folder, then the launcher exports the committed evaluator to a separate `harness/` directory. It compares frozen task lists and runs the snapshot's `serving/serve.sh --prefix`. Default user counts are 1, 6, 4 and 6 for the four suites above. The server keeps its normal thinking configuration. Each suite stores its reply log, trajectories, metric snapshots, settings, outcomes and provisional score under the snapshot's suite name. Audit every passing SWE case as above before reporting a final score. The exit trap signals only the server process it started. The launcher checks for remaining containers belonging to the unique run label after the job runner returns, including after a watchdog kill. The idle limit is 600 s to accommodate slow independent grading jobs. The hard limit includes startup time and the trial caps.
+
+Launcher estimate 0.15 h, actual 03:21:44–03:25:03 UTC (0.055 h). A local loopback server exercised both short Docker tasks, metric snapshots, 4 logged replies, the sampling counter delta, scoring and server teardown with a 72748bd7944 model snapshot and 5b9ae84c0ce harness. No model generations entered these checks.
+
+## Grader preflight
+
+Use `python oracles.py swe30 /new/results/directory` in this folder for the frozen Pro V1 tasks. All 30 published patches passed in clean images on the same grader as the model, covering 945 required test outcomes. Serial elapsed time was 1,669.27 s, median 20.46 s and maximum 423.49 s. Assigning these durations to six workers in order projects another 540 s for verification in isolation. Actual verification can overlap agent work. Setup and verification estimate 0.50 h, actual 02:58:22–03:26:11 UTC (0.464 h) overlapping model work. Docker was limited to one image at a time, four CPUs and 8 GiB per grader. These results validate the grading infrastructure and do not count as evaluation scores.
+
+Use `python oracles.py terminal /new/results/directory` for Terminal-Bench. All 10 published solutions passed their original verifiers under the declared CPU and memory constraints, including the local inference service and pipeline-parallel tasks. Serial elapsed time was 508.40 s, median 27.43 s, maximum 147.66 s. This preflight includes execution of the reference solution. Estimate 0.25 h, actual 03:19:24–03:20:26 UTC preparation plus 03:26:12–03:34:41 UTC execution (0.159 h total, concurrent with device jobs).

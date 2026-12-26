@@ -130,3 +130,17 @@ The a0488d6c856 T1024 test ran at 03:10:52 for 22 s. At starting positions 0, 12
 The 19b11b65167 NoC0 decode test passed shuffled mixed histories and real layer 19 but the profile import referred to a CLI-only variable. The direct CLI accepts the same arguments, and 868fae303a3 fixes the import.
 
 For batched decode, 16 independent producers and 84 consumers had issued 86,016 unicast reads of 32 bytes each. The measured transfer was about 96,000 cycles. In 098b8416db0, 64 workers each own 16 columns. Collect 1024 half-rows into 64 strips in temporary L1, then issue 5,376 contiguous unicast writes. At 512 bytes per strip and 32 bytes/cycle the sender and destination payload floors are 1,344 and 1,024 cycles. Allowing for NoC contention, headers and issue, expect 15–25k cycles. Estimate 0.1 h, design and script 02:53:32–02:54:16, commit 03:04:52–03:05:28 (0.022 h total).
+
+The NoC0 direct profiles at 19b11b65167 ran at 03:15:48 and 03:16:17. The B1 process and checks passed. The B16 process exited zero and closed devices before the Slurm post-check timed out again. The next scheduled probe had no device launch when its pre-check timed out. Estimates for NoC0 decode were 0.08 h, measured device time 0.021 h (17 s first test, 29 s B1, 31 s B16) plus waiting.
+
+| Context | B1 µs | B1 mixer cycles | B16 µs | B16 mixer cycles |
+|---:|---:|---:|---:|---:|
+| 0 | 102.217 | 51,099 | 196.369 | 114,660 |
+| 4,096 | 125.209 | 81,857 | 345.549 | 281,676 |
+| 32,768 | 174.992 | 129,219 | 1,197.428 | 1,359,457 |
+| 131,072 | 372.956 | 375,602 | 4,277.944 | 5,340,848 |
+| 1,048,576 | 2,169.494 | 2,620,495 | 33,057.088 | 42,917,192 |
+
+NoC0 improved all B1 and B16 whole-layer points. At the largest test B16, median worker read and free-buffer waits fell to 6,418 and rose to 12,096 cycles per page respectively. Yet the bottleneck worker took about 32,000 cycles per page. Splitting K and V over two networks can reduce skew. A balanced split limited by ~220 GB/s on the slower network gives a 19.5 ms payload floor. Estimate 21–25 ms with overhead. Keep single-network operation on short histories to avoid delaying the first V read until the writer has published Q.
+
+868fae303a3 ran 03:32:19–03:32:57 after two pre-launch Slurm socket timeouts. All six real checkpoint deltas passed. All 16 rows matched solo at 0, 896, 4,096 and 32,768. At 4,096 the B16 transfer interval fell from 82,234 to 12,233 cycles, exceeding the estimate. B1 measured 92.886, 117.151 and 171.909 µs at contexts 0, 4,096 and 32,768. B16 took 127.008, 258.532 and 1,112.398 µs. Whole-layer comparisons include concurrent weight-prefetch and normalization changes. The measured B16 mixer saved about 53.6 µs at 4,096, comparing 209,344 against 281,676 cycles.
