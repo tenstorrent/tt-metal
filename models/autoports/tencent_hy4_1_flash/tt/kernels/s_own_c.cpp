@@ -81,7 +81,7 @@ void kernel_main() {
     const uint32_t item0 = state[7];
     compute_kernel_hw_startup(F32T, O32);
     for (uint32_t item = item0; item < item0 + items; ++item) {
-        volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(B + TABLE + item % ntab * 32);
+        volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(B + TABLE + (item - item0 + first_entry(items, ntab)) * 32);
         const uint32_t kind = t[T_KIND], co = B + CO + (item & 1) * CO_BYTES, nw = co + 3 * T32, eco = B + ECO + t[T_SUB] * ECO_BYTES;
         if (is_head(kind)) continue;
         if (is_start(kind)) {

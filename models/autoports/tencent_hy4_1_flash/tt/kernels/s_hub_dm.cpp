@@ -73,7 +73,7 @@ void kernel_main() {
     uint32_t fl = L(B + FCN)[0], fe = L(B + FCN)[1];  // times that all W cores have reported to S_FLI, steps of the chain
 #endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
-        volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
+        volatile tt_l1_ptr uint32_t* e = entry(B, it, tab0);
         const uint32_t kind = e[T_KIND];
         if (kind == START || kind == FSTART) {
 #ifdef DFLY

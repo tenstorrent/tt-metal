@@ -56,7 +56,7 @@ void kernel_main() {
     }
 #endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
-        const uint32_t kind = entry(B, it, ntab)[T_KIND];
+        const uint32_t kind = entry(B, it, tab0)[T_KIND];
         if (is_start(kind) || kind == FHEAD) continue;
         if (!IS_DFLY && kind == HEAD) {
             if (me == 0) phase(16, 1, [&](uint32_t) { all(B + LSB, 128, hub, B + BESTS + 128 * chip, B + S_BEST + 16 * chip); });

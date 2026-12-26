@@ -351,7 +351,7 @@ void kernel_main() {
     uint32_t fe = state[5];  // steps of the drafter's chain
     (void)fe;
     for (item = item0; item < item0 + items; ++item) {
-        volatile uint32_t* t = L(B + TABLE + item % ntab * 32);
+        volatile uint32_t* t = L(B + TABLE + (item - item0 + first_entry(items, ntab)) * 32);
         const uint32_t kind = t[T_KIND];
         if (is_start(kind)) continue;
         wait_sem(S_X, item + 1);

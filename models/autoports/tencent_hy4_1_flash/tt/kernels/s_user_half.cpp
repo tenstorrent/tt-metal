@@ -7,7 +7,7 @@ void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0);
     uint32_t& moe = cnt[0];
     for (uint32_t it = item0; it < item0 + items; ++it) {
-        if (entry(B, it, ntab)[T_KIND] != MOE) continue;
+        if (entry(B, it, tab0)[T_KIND] != MOE) continue;
         wait_for(B + S_SC, ++moe);
         const uint32_t row = B + SCORES + me * 64;
         Best best;

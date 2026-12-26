@@ -11,7 +11,7 @@ void kernel_main() {
     compute_kernel_hw_startup(bnd::C_DST, C_O32);
     begin_sfpu();
     for (uint32_t item = item0; item < item0 + items; ++item) {
-        volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(B + TABLE + item % ntab * 32);
+        volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(B + TABLE + (item - item0 + first_entry(items, ntab)) * 32);
         const uint32_t kind = t[T_KIND];
 #ifdef DFLY
         if (kind == FCHAIN) {

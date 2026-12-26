@@ -25,9 +25,9 @@ void kernel_main() {
     uint32_t& round = cnt[0];
     uint32_t xi = 0, e = 0, n = 0, p = 0;  // experts: item, next expert of n, burst
     uint32_t step = 0, rank = 0;  // the set is looked at in small steps between reads: 0 waiting, then one word at a time
-    auto next_moe = [&]() { while (xi < items && entry(B, item0 + xi, ntab)[T_KIND] != MOE) ++xi; };
+    auto next_moe = [&]() { while (xi < items && entry(B, item0 + xi, tab0)[T_KIND] != MOE) ++xi; };
     next_moe();
-    auto next_static = [&]() { while (si < items && entry(B, item0 + si, ntab)[T_BURSTS] == 0) ++si; };
+    auto next_static = [&]() { while (si < items && entry(B, item0 + si, tab0)[T_BURSTS] == 0) ++si; };
     next_static();
     auto issue = [&](Ring& r, uint32_t addr, uint32_t size) {
         if (size != len) {
@@ -53,7 +53,7 @@ void kernel_main() {
                 continue;
             }
             if (si < items && cb_pages_reservable_at_back(SS, s.fly + 1)) {
-                volatile tt_l1_ptr uint32_t* t = entry(B, item0 + si, ntab);
+                volatile tt_l1_ptr uint32_t* t = entry(B, item0 + si, tab0);
                 issue(s, t[T_STATIC] + sp * BURST, BURST);
                 if (sp == 0) stamp(B, ROLE, item0 + si, 1);
                 if (++sp == t[T_BURSTS]) { sp = 0; ++si; next_static(); }
@@ -78,7 +78,7 @@ void kernel_main() {
             invalidate_l1_cache();
             if (!reached(B + S_ID, round + 1)) continue;
             stamp(B, ROLE, item0 + xi, 0);
-            xbase = entry(B, item0 + xi, ntab)[T_EXPERTS];
+            xbase = entry(B, item0 + xi, tab0)[T_EXPERTS];
             n = e = rank = 0;
             step = 1;
         } else {

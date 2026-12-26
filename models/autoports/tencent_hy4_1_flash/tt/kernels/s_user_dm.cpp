@@ -28,7 +28,7 @@ void kernel_main() {
         count_up(at(hub, B + S_KM));
     };
     for (uint32_t it = item0; it < item0 + items; ++it) {
-        volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
+        volatile tt_l1_ptr uint32_t* e = entry(B, it, tab0);
         const uint32_t kind = e[T_KIND];
         if (is_head(kind)) continue;
         for (uint32_t i = 0; i < 10; ++i) t[word_of((i < 8 ? PL_BASE : PL_SCALE - 8) + i)] = L(B + HCB + e[T_CONST] * 64)[i];

@@ -31,8 +31,9 @@ struct Counts {  // running counts of one RISC, kept in L1 between launches
 #define U_WHO(w)                                       \
     sv::stuck_at = B + sv::STUCK + 16 * (w);           \
     sv::Counts cnt(B + sv::STATE + 32 * (w));          \
-    const uint32_t item0 = cnt[7]
-inline volatile tt_l1_ptr uint32_t* entry(uint32_t base, uint32_t item, uint32_t ntab) { return L(base + TABLE + item % ntab * 32); }
+    const uint32_t item0 = cnt[7], tab0 = first_entry(items, ntab) - item0; \
+    (void)tab0
+inline volatile tt_l1_ptr uint32_t* entry(uint32_t base, uint32_t item, uint32_t tab0) { return L(base + TABLE + (item + tab0) * 32); }
 inline void stamp(uint32_t base, uint32_t who, uint32_t item, uint32_t k) { *L(base + stamp_at(who, item, k)) = get_timestamp_32b(); }
 inline uint64_t at(uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 0xFF, xy >> 8, addr); }
 // the sampler's two seeds for the token at `pos`; prefill uses the same

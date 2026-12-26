@@ -69,7 +69,7 @@ void kernel_main() {
         count_up(at(hub, B + S_BW));
     };
     for (uint32_t it = item0; it < item0 + items; ++it) {
-        const uint32_t kind = entry(B, it, ntab)[T_KIND];
+        const uint32_t kind = entry(B, it, tab0)[T_KIND];
         if (is_start(kind)) continue;
 #ifdef DFLY
         if (kind == FUSE) {  // this core's 48 of [anchor's embedding | hidden state], rows 0 and FHID of X, to rows 0-2
@@ -152,7 +152,7 @@ void kernel_main() {
             stream_owners(OWN, 3, OOP);
         } else {
             {
-                const volatile tt_l1_ptr uint32_t* n = L(B + WQN + entry(B, it, ntab)[T_SUB] * 128);
+                const volatile tt_l1_ptr uint32_t* n = L(B + WQN + entry(B, it, tab0)[T_SUB] * 128);
                 volatile tt_l1_ptr uint32_t* x = L(B + WQX);
                 for (uint32_t i = 0; i < 32; ++i) {
                     const uint32_t v = n[i], at = i / 16 * 256 + i % 16;

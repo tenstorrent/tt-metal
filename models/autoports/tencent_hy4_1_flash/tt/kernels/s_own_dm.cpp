@@ -36,7 +36,7 @@ void kernel_main() {
     };
     auto from_peers = [&](uint32_t it, uint32_t base, uint32_t step, uint32_t len) { for (uint32_t c = 0; c < 4; ++c) if (c != chip) wait_for(B + base + c * step + len, it + 1); };
     for (uint32_t it = item0; it < item0 + items; ++it) {
-        volatile tt_l1_ptr uint32_t* t = entry(B, it, ntab);
+        volatile tt_l1_ptr uint32_t* t = entry(B, it, tab0);
         const uint32_t kind = t[T_KIND];
         *L(B + S_ITEM) = it + 1;
         if (is_head(kind)) continue;

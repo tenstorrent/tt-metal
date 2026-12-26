@@ -13,7 +13,7 @@ void kernel_main() {
     }
     uint32_t& batch = cnt[0];
     for (uint32_t it = item0; it < item0 + items; ++it) {
-        if (!is_sparse(entry(B, it, ntab)[T_KIND])) continue;
+        if (!is_sparse(entry(B, it, tab0)[T_KIND])) continue;
         wait_for(B + S_X, it + 1);  // the header is this step's
         const volatile tt_l1_ptr uint32_t* pos = L(B + HDR + 4 * H_POS);
         for (uint32_t u = 0; u < U; u += dsa::NB) {

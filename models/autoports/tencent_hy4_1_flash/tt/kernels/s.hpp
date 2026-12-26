@@ -28,6 +28,9 @@ enum Arg : uint32_t { A_BASE, A_MBOX, A_ITEMS, A_TABLE, A_CHIP, A_HUB, A_LOGITS,
                    ntab = get_common_arg_val<uint32_t>(sv::A_TABLE), chip = get_common_arg_val<uint32_t>(sv::A_CHIP);     \
     (void)B; (void)items; (void)ntab; (void)chip;
 constexpr uint32_t TABLE = 0x1000;  // 32 B per item, every core
+// A launch's first entry: the pass begins at the table's start, the drafter behind the pass's items. Item numbers go on over all launches, and two passes may follow
+// each other without a drafter between them, so the entry does not follow from the number
+constexpr uint32_t first_entry(uint32_t items, uint32_t ntab) { return IS_DFLY ? ntab - items : 0; }
 enum Tab : uint32_t { T_KIND, T_CONST, T_SUB, T_STATIC, T_BURSTS, T_EXPERTS, T_FLAGS, T_BIG };  // as in dec.hpp. BIG: see OEX
 
 // semaphores (16 B apart): counters that only grow
