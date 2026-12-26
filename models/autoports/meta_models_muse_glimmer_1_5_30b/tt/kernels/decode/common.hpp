@@ -66,13 +66,12 @@ constexpr uint32_t SDPA = 64, BLOCK = 128, WINDOW = 2048, KVB = 34816;  // SDPA 
 struct Range {  // KV blocks lo..hi that a token at pos attends to in this layer
     uint32_t lo, hi;
 };
+inline bool is_global(uint32_t layer) { return (layer < 32 ? GLOBAL_LO >> layer : GLOBAL_HI >> (layer - 32)) & 1; }
 inline Range range(uint32_t layer, uint32_t pos) {
-    const bool global = (layer < 32 ? GLOBAL_LO >> layer : GLOBAL_HI >> (layer - 32)) & 1;
-    return {global || pos < WINDOW ? 0 : (pos - WINDOW + 1) / BLOCK, pos / BLOCK};
+    return {is_global(layer) || pos < WINDOW ? 0 : (pos - WINDOW + 1) / BLOCK, pos / BLOCK};
 }
 // Core P plays logical core (P - 4 u) % 64 for user u, so users at the same position load different cores; blocks and the order
-// of the sums go by the logical core.
-inline uint32_t logical(uint32_t P, uint32_t u) { return (P - 4 * u) & (SDPA - 1); }
+// of the sums go by the logical core (logical() below).
 // logical SDPA core c: its first block of the range and how many it has (every 64th)
 inline uint32_t first_block(Range r, uint32_t c) { return r.lo + ((c - r.lo) & (SDPA - 1)); }
 inline uint32_t n_blocks(Range r, uint32_t c) {
@@ -109,7 +108,21 @@ inline uint32_t leader(uint32_t u) { return GROUPS ? reinterpret_cast<volatile u
 inline bool straddles(Range r, uint32_t u, uint32_t C) {
     return GROUPS && r.hi && (r.hi - 1) % SDPA == C && position(leader(u)) / BLOCK < r.hi;
 }
-inline bool last_of_group(uint32_t u) { return !GROUPS || u + 1 == NV || leader(u + 1) != leader(u); }
+// In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads: all of them have their
+// leader's core order, each block is read once and every row attends to it before it goes. (With fewer blocks the rows' own orders
+// spread the work better.) Idle rows, at the end of a group, stay alone. The rows u .. unit_end(l, u) - 1 are served together.
+inline bool shares(uint32_t l, uint32_t u) { return GROUPS && !idle(u) && is_global(l) && position(leader(u)) / BLOCK >= SDPA; }
+inline uint32_t logical(uint32_t P, uint32_t l, uint32_t u) { return (P - 4 * (shares(l, u) ? leader(u) : u)) & (SDPA - 1); }
+inline uint32_t unit_end(uint32_t l, uint32_t u) {
+    uint32_t e = u + 1;
+    if (shares(l, u)) {
+        while (e < NV && leader(e) == leader(u) && !idle(e)) {
+            ++e;
+        }
+    }
+    return e;
+}
+inline bool last_of_group(uint32_t u) { return !GROUPS || u + 1 == NV || leader(u + 1) != leader(u) || idle(u + 1); }
 // sync words (16 B each) in a persistent L1 tensor at the same address on every core; all counters only grow
 constexpr uint32_t F_ACT = 0;     // + stream: slices handed to the collector
 constexpr uint32_t F_INV = 26;    // 1 / rms multicasts

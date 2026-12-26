@@ -6,6 +6,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
 namespace {
+constexpr uint32_t EMPTY_ROW = 0xFFFFFFFF;
 FORCE_INLINE volatile tt_l1_ptr uint32_t* at(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
 FORCE_INLINE bool ready(uint32_t w, uint32_t n) { return static_cast<int32_t>(*d::word(SYNC, w) - n) >= 0; }
 FORCE_INLINE void token(uint32_t t) {
@@ -52,7 +53,8 @@ void kernel_main() {
         uint32_t q = 0, o = 0, li = me, lo = me;  // next user to: get its query, send its sum, reduce, send the reduction
         bool marked = false;
         bool given = false;  // user q's query is with the compute kernel, its tail block is not
-        auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), d::logical(P, u)); };
+        uint32_t masks = EMPTY_ROW;  // the unit's next row whose mask is due
+        auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), d::logical(P, l, u)); };
         auto any = [&](uint32_t u) {
             const d::Range r = d::range(l, d::position(u));
             bool x = false;
@@ -64,16 +66,19 @@ void kernel_main() {
         while (q < NV || o < NV || li < NV || lo < NV) {
             invalidate_l1_cache();
             if (q < NV) {
-                const uint32_t pos = d::position(q), C = d::logical(P, q);
+                // the rows q .. e - 1 share their blocks; usually it is one row
+                const uint32_t e = d::unit_end(l, q), z = e - 1;
+                const bool unit = d::shares(l, q);
+                const uint32_t pos = d::position(z), C = d::logical(P, l, q);
                 const d::Range r = d::range(l, pos);
                 const uint32_t nb = d::n_blocks(r, C);
                 const bool last = r.hi % d::SDPA == C, tail = last || d::straddles(r, q, C);
                 // never block here: the compute kernel may itself wait for this loop to drain its output
                 if (!nb) {
-                    ++q;
+                    q = e;
                 } else if (!given) {
                     bool in = true;
-                    for (uint32_t i = tail ? d::leader(q) : q; i <= q; ++i) {
+                    for (uint32_t i = tail ? d::leader(q) : q; i < e; ++i) {
                         in &= ready(d::F_Q + i, n);
                     }
                     if (in && cb_pages_reservable_at_back(d::MASK, 4) && cb_pages_reservable_at_back(d::T_Q, 1)) {
@@ -90,8 +95,21 @@ void kernel_main() {
                     }
                 } else if (!tail) {
                     seq += nb;
-                    ++q;
+                    q = e;
                     given = false;
+                } else if (masks != EMPTY_ROW) {  // a unit's rows end at different tokens of the tail block: a mask each, in order
+                    if (cb_pages_reservable_at_back(d::MASK, 4)) {
+                        const uint32_t s = d::position(masks);
+                        if (s / d::BLOCK == (last ? r.hi : r.hi - 1) && s % d::BLOCK != d::BLOCK - 1) {
+                            mask(0, s % d::BLOCK + 1);
+                        }
+                        if (++masks == e) {
+                            masks = EMPTY_ROW;
+                            seq += nb;
+                            q = e;
+                            given = false;
+                        }
+                    }
                 } else if (cb_pages_reservable_at_back(d::MASK, 4) && cb_pages_reservable_at_back(d::T_TAIL, 1) &&
                            static_cast<int16_t>(*get_cb_tiles_received_ptr(d::KRING) - (seq + nb) * (d::KVB / 64)) >= 0) {
                     // the tail block, the last of this core's, has landed (the ring may be shorter than the user's blocks)
@@ -100,14 +118,14 @@ void kernel_main() {
                     const uint64_t dram = get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB);
                     const uint32_t block = last ? r.hi : r.hi - 1;
                     // the last row with a token in the block writes the tiles back, whole: another row's core may hold them too
-                    const bool store = last && !d::idle(q) && (d::last_of_group(q) || d::position(q + 1) / d::BLOCK != block);
-                    for (uint32_t g = d::leader(q); g <= q; ++g) {
+                    const bool store = unit || (last && !d::idle(q) && (d::last_of_group(q) || d::position(q + 1) / d::BLOCK != block));
+                    for (uint32_t g = d::leader(q); g < e; ++g) {
                         const uint32_t s = d::position(g), row = s % 32, jt = s % d::BLOCK / 32;
                         if (s / d::BLOCK != block) {
                             continue;
                         }
                         const uint32_t rec = A_Q + g * 5 * d::T16 + 4 * d::T16;
-                        const bool full = g == q || d::position(g + 1) / 32 != s / 32;  // the tiles have all their new rows
+                        const bool full = g == z || d::position(g + 1) / 32 != s / 32;  // the tiles have all their new rows
                         for (uint32_t i = 0; i < 8; ++i) {
                             const uint32_t off = (i < 4 ? 4 * i + jt : 16 + 4 * jt + i - 4) * 1088;
                             for (uint32_t f = 0; f < 2; ++f) {
@@ -124,6 +142,11 @@ void kernel_main() {
                         }
                     }
                     noc_async_writes_flushed();  // the block's L1 is reused once the compute kernel frees it
+                    if (unit) {
+                        token(d::T_TAIL);
+                        masks = q;
+                        continue;
+                    }
                     if (last && t != d::BLOCK - 1) {
                         mask(0, t + 1);
                     }
@@ -137,7 +160,7 @@ void kernel_main() {
                 if (!mine(o)) {
                     ++o;
                 } else if (cb_pages_available_at_front(d::R_OUT, 5)) {
-                    const uint32_t C = d::logical(P, o), to = cores + 2 * (C / 8 * 8 + o % 8);
+                    const uint32_t C = d::logical(P, l, o), to = cores + 2 * (C / 8 * 8 + o % 8);
                     const uint32_t x = get_arg_val<uint32_t>(to), y = get_arg_val<uint32_t>(to + 1);
                     const uint32_t slot = o / 8 * 8 + C % 8;
                     noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + slot * 5 * d::T32), 5 * d::T32);

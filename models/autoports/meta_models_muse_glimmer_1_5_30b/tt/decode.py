@@ -189,7 +189,7 @@ class Decode:
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
 
         def sdpa(cores):
-            q16(47, 4 * maxb, cores), q32(48, 5, cores), q32(49, 5, cores), q32(50, 8, cores), q32(53, 5, cores)
+            q16(47, 4 * maxb, cores), q32(48, 5 * (n if self.groups else 1), cores), q32(49, 5, cores), q32(50, 8, cores), q32(53, 5, cores)
             tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores), f32(59, 12, cores)
             cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
 

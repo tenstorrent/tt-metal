@@ -1,5 +1,7 @@
 """The decode program with groups: rows that are consecutive tokens of one request must give the logits of one-row steps bit for
 bit, and leave the same KV behind. Before every checked launch the same positions are written with wrong tokens (rejected drafts).
+LONG: the same at positions up to 1M, over tables that repeat the text's blocks, with the last blocks of every group its own.
+A negative number of rows: the group has 16 or 8 rows, the ones behind are idle (fewer drafts).
 Every group of a launch is a request of its own, with its own copy of the text's KV: groups of one launch never share blocks."""
 import json, os, sys, time
 import numpy as np, torch, ttnn
@@ -13,6 +15,9 @@ N = 2420
 # launches: groups of (first position, rows); tile and block boundaries, the start and the edge of the sliding window
 CASES = [[(5, 16)], [(100, 16)], [(120, 16)], [(127, 16)], [(250, 8), (1000, 8)], [(380, 4), (508, 4), (639, 4), (1270, 4)], [(1530, 5), (1660, 3)],
          [(2040, 16)], [(2100, 7), (2174, 9)], [(2303, 16)], [(2400, 16)]]  # fmt: skip
+LONG = [[(8180, 16)], [(8192, 16)], [(8310, 16)], [(20000, -11)], [(32760, 16)], [(40000, 8), (8185, 8)], [(70000, -5), (3000, 8)], [(131060, 16)], [(131072 + 57, 16)],
+        [(300000, 4), (300095, 4), (12345, 4), (77, 4)], [(1048560 - 9, 16)]]  # fmt: skip
+SHORT_IDLE = [[(20, -6)], [(60, -3), (1000, 8)], [(2040, -13)]]
 
 if __name__ == "__main__":
     t = max(json.load(open(REF + "../texts_mid.json")), key=lambda t: len(t["ids"])); ids = np.array(t["ids"][:N + 1])
@@ -66,6 +71,31 @@ if __name__ == "__main__":
                 use(i); after.append(bool(np.array_equal(logits(one, [ids[a + n]], [a + n])[0], ref[a + n])))
             err = max(np.abs(x[i] - ref[p]).max() for i, p in enumerate(pos) if p >= 0); good = all(same) and all(after) and not any(differs); ok &= good
             print(f"OUT {case}: {'ok' if good else 'WRONG'}; equal rows {sum(same)}/{len(same)}, max difference {err:.2e}, next token from the stored KV equal {after}", flush=True)
+        rng = np.random.default_rng(1); pool = blocks.reshape(-1); text = lambda p: ids[np.asarray(p) % N]  # noqa: E731
+        for case in LONG + SHORT_IDLE:
+            size = 16 // len(case); pos, lead = np.full(16, -1), np.arange(16) // size * size; t = np.zeros((16, 8192), np.int32); own = 201
+            for i, (a, n) in enumerate(case):
+                n = abs(n); last = (a + n) // 128; t[size * i : size * (i + 1), : last + 1] = rng.choice(pool, last + 1)
+                for j in range(a // 128, last + 1):
+                    t[size * i : size * (i + 1), j] = own; own += 1
+                pos[size * i : size * i + n] = a + np.arange(n)
+            live = [i for i, p in enumerate(pos) if p >= 0]; tok = np.where(pos >= 0, text(np.maximum(pos, 0)), 0); want = {}
+            def alone(i, p):
+                q = np.zeros((16, 8192), np.int32); q[0] = t[size * i]; one.set_table(q); return logits(one, [text(p)], [p])[0]
+            for r in live:
+                want[r] = alone(r // size, int(pos[r]))
+            after = [(i, a + abs(n)) for i, (a, n) in enumerate(case)]; then = [alone(i, p) for i, p in after]
+            v.set_table(t); wrong = logits(v, np.where(pos >= 0, (tok * 7 + 11) % 200000, 0), pos, list(lead)); x = logits(v, tok, pos, list(lead))
+            same = [bool(np.array_equal(x[k], want[r])) for k, r in enumerate(live)]; differs = any(np.array_equal(wrong[k], want[r]) for k, r in enumerate(live))
+            kept = [bool(np.array_equal(alone(i, p), y)) for (i, p), y in zip(after, then)]; good = all(same) and all(kept) and not differs; ok &= good
+            err = max(np.abs(x[k] - want[r]).max() for k, r in enumerate(live))
+            print(f"OUT long {case}: {'ok' if good else 'WRONG'}; equal rows {sum(same)}/{len(same)}, max difference {err:.2e}, next token from the stored KV equal {kept}", flush=True)
+        for a in (4000, 32700, 131000, 1048000):
+            for size in (16, 8, 4):
+                t = np.zeros((16, 8192), np.int32); t[:] = rng.choice(pool, 8192); pos = a + np.arange(16) % size; v.set_table(t)
+                v.load(text(pos), pos, list(np.arange(16) // size * size)); v.step(True); hs = []; t0 = time.time(); hs = [v.step(True) for _ in range(40)]
+                ttnn.event_synchronize(hs[-1].event); print(f"OUT time context {a}, {16 // size} requests of {size} rows: {(time.time() - t0) / 40 * 1e3:.2f} ms/step", flush=True)
+        pos, lead = np.arange(2400, 2416), [0] * 16; tok = ids[pos]
         tables([16]); v.load(tok, pos, lead); t0 = time.time(); hs = [v.step(True) for _ in range(60)]; ttnn.event_synchronize(hs[-1].event)
         print(f"OUT 16 rows of one request with the sampler: {(time.time() - t0) / 60 * 1e3:.2f} ms/step", flush=True)
         # draws and acceptance: drafts = the plain continuation with one wrong token

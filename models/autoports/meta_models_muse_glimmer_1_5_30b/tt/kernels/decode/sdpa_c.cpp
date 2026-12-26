@@ -48,76 +48,90 @@ FORCE_INLINE void pack5(uint32_t cb) {
     cb_push_back(cb, 5);
     tile_regs_release();
 }
-void attend(uint32_t u, uint32_t nb, bool mask_first, bool tail, bool mask_last) {
-    for (uint32_t done = 0; done < nb;) {
-        const uint32_t m = nb - done < MAXB ? nb - done : MAXB;
+// this core's blocks of the rows u0 .. u1 - 1 (more than one: they share the blocks), a chunk at a time, every row on each chunk.
+// C: the logical core; hi: the last row's last block. A row's sums between chunks wait in EACC, in row order.
+void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint32_t hi) {
+    const bool tail = hi % d::SDPA == C || d::straddles(d::range(l, d::position(u1 - 1)), u0, C);
+    for (uint32_t done = 0, m; done < nb; done += m) {
+        m = nb - done < MAXB ? nb - done : MAXB;
         cb_wait_front(d::KRING, m * UNITS);
         if (tail && done + m == nb) {
             take(d::T_TAIL);
         }
-        cb_reserve_back(d::E, 4 * MAXB);
-        for (uint32_t b = 0; b < m; ++b) {
-            point(b);
-            reconfig_full_operand<SrcOrder::Reverse>(d::Q, d::KV);
-            matmul_block_init(d::Q, d::KV, 1, 4, 1, 4);
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < 4; ++i) {
-                matmul_block(d::Q, d::KV, 5 * u + i, 4 * i, 0, 1, 4, 1, 4);
+        for (uint32_t u = u0; u < u1; ++u) {
+            const uint32_t pos = d::position(u);
+            const d::Range r = d::range(l, pos);
+            const uint32_t all = d::n_blocks(r, C);  // a row before the last may end a block earlier
+            if (all <= done) {
+                continue;
             }
-            exp_tile_init<false>();
-            for (uint32_t i = 0; i < 4; ++i) {
-                exp_tile<false>(i, TOP);
-            }
-            if ((mask_first && done + b == 0) || (mask_last && done + b == nb - 1)) {
-                cb_wait_front(d::MASK, 4);
-                copy_from(d::MASK);
+            const uint32_t k = all - done < m ? all - done : m;
+            const bool end = done + k == all;
+            const bool mask_first = done == 0 && r.lo % d::SDPA == C && r.lo > 0 && (pos - d::WINDOW + 1) % d::BLOCK;
+            const bool mask_last = end && r.hi % d::SDPA == C && pos % d::BLOCK != d::BLOCK - 1;
+            cb_reserve_back(d::E, 4 * MAXB);
+            for (uint32_t b = 0; b < k; ++b) {
+                point(b);
+                reconfig_full_operand<SrcOrder::Reverse>(d::Q, d::KV);
+                matmul_block_init(d::Q, d::KV, 1, 4, 1, 4);
+                tile_regs_acquire();
                 for (uint32_t i = 0; i < 4; ++i) {
-                    copy_tile(d::MASK, i, 4);
-                    sfpu_mul_bcast_row_init();
-                    sfpu_mul_bcast_row(i, 4);
+                    matmul_block(d::Q, d::KV, 5 * u + i, 4 * i, 0, 1, 4, 1, 4);
                 }
-                cb_pop_front(d::MASK, 4);
+                exp_tile_init<false>();
+                for (uint32_t i = 0; i < 4; ++i) {
+                    exp_tile<false>(i, TOP);
+                }
+                if ((mask_first && b == 0) || (mask_last && b == k - 1)) {
+                    cb_wait_front(d::MASK, 4);
+                    copy_from(d::MASK);
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        copy_tile(d::MASK, i, 4);
+                        sfpu_mul_bcast_row_init();
+                        sfpu_mul_bcast_row(i, 4);
+                    }
+                    cb_pop_front(d::MASK, 4);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_data_format(d::E);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    pack_tile<true>(i, d::E, 4 * b + i);
+                }
+                tile_regs_release();
             }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_reconfig_data_format(d::E);
-            for (uint32_t i = 0; i < 4; ++i) {
-                pack_tile<true>(i, d::E, 4 * b + i);
+            cb_push_back(d::E, 4 * MAXB);
+            cb_wait_front(d::E, 4 * MAXB);
+            tile_regs_acquire();
+            if (done) {
+                cb_wait_front(d::EACC, 5);
+                copy_from(d::EACC);
+                for (uint32_t i = 0; i < 5; ++i) {
+                    copy_tile(d::EACC, i, i);
+                }
+                cb_pop_front(d::EACC, 5);
             }
-            tile_regs_release();
-        }
-        cb_push_back(d::E, 4 * MAXB);
-        cb_wait_front(d::E, 4 * MAXB);
-        tile_regs_acquire();
-        if (done) {
-            cb_wait_front(d::EACC, 5);
-            copy_from(d::EACC);
-            for (uint32_t i = 0; i < 5; ++i) {
-                copy_tile(d::EACC, i, i);
+            reconfig_full_operand<SrcOrder::Reverse>(d::E, d::KV);
+            matmul_block_init(d::E, d::KV, 0, 4, 1, 4);
+            for (uint32_t b = 0; b < k; ++b) {
+                point(b);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    matmul_block(d::E, d::KV, 4 * b + i, 16 + 4 * i, 0, 0, 4, 1, 4);
+                }
             }
-            cb_pop_front(d::EACC, 5);
-        }
-        reconfig_full_operand<SrcOrder::Reverse>(d::E, d::KV);
-        matmul_block_init(d::E, d::KV, 0, 4, 1, 4);
-        for (uint32_t b = 0; b < m; ++b) {
-            point(b);
-            for (uint32_t i = 0; i < 4; ++i) {
-                matmul_block(d::E, d::KV, 4 * b + i, 16 + 4 * i, 0, 0, 4, 1, 4);
+            reconfig_full_operand(d::E, d::E);
+            add_init(d::E, d::E, true);
+            for (uint32_t i = 0; i < 2 * k; ++i) {
+                add_tiles(d::E, d::E, 2 * i, 2 * i + 1, 4);
             }
+            if (end) {
+                sfpu_row_sum_init();
+                sfpu_row_sum_band_pair<0, 1>(4);
+                sfpu_row_sum_band_pair<2, 3>(4);
+            }
+            pack5(end ? d::R_OUT : d::EACC);
+            cb_pop_front(d::E, 4 * MAXB);
         }
-        reconfig_full_operand(d::E, d::E);
-        add_init(d::E, d::E, true);
-        for (uint32_t i = 0; i < 2 * m; ++i) {
-            add_tiles(d::E, d::E, 2 * i, 2 * i + 1, 4);
-        }
-        done += m;
-        if (done == nb) {
-            sfpu_row_sum_init();
-            sfpu_row_sum_band_pair<0, 1>(4);
-            sfpu_row_sum_band_pair<2, 3>(4);
-        }
-        pack5(done == nb ? d::R_OUT : d::EACC);
-        cb_pop_front(d::E, 4 * MAXB);
         cb_pop_front(d::KRING, m * UNITS);
     }
 }
@@ -160,14 +174,14 @@ void kernel_main() {
     const uint32_t helps = HELP ? get_arg_val<uint32_t>(1) : 0, k0 = helps ? get_arg_val<uint32_t>(2) : 0;
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
     for (uint32_t l = 0; l < LAYERS; ++l) {
-        for (uint32_t u = 0; u < NV; ++u) {
-            const uint32_t pos = d::position(u), C = d::logical(P, u);
-            const d::Range r = d::range(l, pos);
+        for (uint32_t u = 0, e; u < NV; u = e) {
+            e = d::unit_end(l, u);
+            const uint32_t C = d::logical(P, l, u);
+            const d::Range r = d::range(l, d::position(e - 1));
             const uint32_t nb = d::n_blocks(r, C);
             if (nb) {
                 take(d::T_Q);
-                attend(u, nb, r.lo % d::SDPA == C && r.lo > 0 && (pos - d::WINDOW + 1) % d::BLOCK,
-                       r.hi % d::SDPA == C || d::straddles(r, u, C), r.hi % d::SDPA == C && pos % d::BLOCK != d::BLOCK - 1);
+                attend(l, u, e, C, nb, r.hi);
             }
         }
         for (uint32_t u = me; u < NV; u += 8) {

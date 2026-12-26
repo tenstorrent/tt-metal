@@ -38,9 +38,10 @@ void kernel_main() {
     }
     for (uint32_t l = 0; l < LAYERS; ++l) {
         d::mark_layer(l);
-        for (uint32_t u = 0; u < NV; ++u) {
-            const d::Range r = d::range(l, d::position(u));
-            const uint32_t C = d::logical(P, u);
+        for (uint32_t u = 0, e; u < NV; u = e) {
+            e = d::unit_end(l, u);
+            const d::Range r = d::range(l, d::position(e - 1));
+            const uint32_t C = d::logical(P, l, u);
             for (uint32_t j = d::first_block(r, C); j <= r.hi; j += d::SDPA) {
                 const uint32_t p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pt)[u * PT_W + j / d::SDPA];
 #if defined(NOKV)  // timing of the compute alone: blocks arrive at once, unread
