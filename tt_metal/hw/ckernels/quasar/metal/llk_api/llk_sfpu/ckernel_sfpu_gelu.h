@@ -310,6 +310,9 @@ inline void gelu_init() {
     }
 }
 
+// Whether BF16 DEST runs the generated gelu kernel as one call over the whole tile.
+inline constexpr bool gelu_bf16_whole_tile = false;
+
 /**
  * @brief Compute GELU in-place over a Dest tile.
  *
