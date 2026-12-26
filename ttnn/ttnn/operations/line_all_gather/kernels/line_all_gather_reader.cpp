@@ -44,7 +44,7 @@ void kernel_main() {
     // A batch ends at the next multiple of `group` chunks in the CB (2 x group chunks: a reservation never wraps) or
     // at the end of an entry (an unpushed tail would keep my sender, and every downstream relay, waiting).
     uint32_t batch = 0, need = 0, pos = 0, wptr = 0;
-    for (uint32_t k = 0; k < num_entries; ++k) {
+    auto process_entry = [&](uint32_t k) {
         const uint32_t slot_base = get_arg_val<uint32_t>(entries_idx + 2 * k);
         const uint32_t part = get_arg_val<uint32_t>(entries_idx + 2 * k + 1);
         // relay entry k is upstream entry k - 1; every upstream entry before it is a whole shard. Upstream increments
@@ -90,6 +90,18 @@ void kernel_main() {
             cb_push_back(cb, run_pages * batch);
             pos += batch;
             batch = 0;
+        }
+    };
+    {
+        MaybeDeviceZoneScope("LAG-RD-OWN");
+        if (num_entries > 0) {
+            process_entry(0);
+        }
+    }
+    {
+        MaybeDeviceZoneScope("LAG-RD-RELAY");
+        for (uint32_t k = 1; k < num_entries; ++k) {
+            process_entry(k);
         }
     }
 }

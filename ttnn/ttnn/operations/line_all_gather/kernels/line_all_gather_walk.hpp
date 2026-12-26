@@ -15,6 +15,12 @@
 #pragma once
 
 #include <cstdint>
+#include <api/debug/kernel_profiler.hpp>
+
+// Permanent per-stage zones (device profiler builds only; no-ops otherwise).
+#ifndef MaybeDeviceZoneScope
+#define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+#endif
 
 template <uint32_t num_banks, typename F>
 FORCE_INLINE void for_each_chunk(

@@ -1,0 +1,10 @@
+{
+  "name": "line_all_gather",
+  "math": "out[q][p*H + h, w] = x_p[h, w] for every chip q, p of the line (dim 2)",
+  "shape": {"x_per_chip": [1792, 1408], "page_bytes": 1088, "G": 4},
+  "dtype": "bfp8_b",
+  "placement": {"x": "chip p holds x_p [1408,1536] bfloat8_b in DRAM, interleaved", "out": "every chip: [5632,1536] in DRAM"},
+  "hardware": {"system": "bh_galaxy", "mesh": [1, 4], "torus": "none", "links": 2, "line_rate_gbs": 24.0, "max_payload": 14400},
+  "constraints": {},
+  "must": {"link_bytes": 0}
+}

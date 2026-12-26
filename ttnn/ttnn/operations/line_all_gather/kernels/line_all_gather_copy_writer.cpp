@@ -27,6 +27,7 @@ void kernel_main() {
     uint32_t chunks_left = get_arg_val<uint32_t>(a++);
     const auto out = TensorAccessor(out_args, out_addr, page_bytes);
 
+    MaybeDeviceZoneScope("LAG-COPY");
     uint32_t pending = 0;
     for_each_chunk<num_banks>(
         rows,

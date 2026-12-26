@@ -73,6 +73,7 @@ void kernel_main() {
     const auto out = TensorAccessor(out_args, out_addr, page_bytes);
 
     if (has_conn) {
+        MaybeDeviceZoneScope("LAG-TX");
         auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
         volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[num_headers];
         for (uint32_t h = 0; h < num_headers; ++h) {
@@ -90,6 +91,7 @@ void kernel_main() {
                 reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
         }
         if (num_entries > 0) {
+            MaybeDeviceZoneScope("LAG-TX-READY-WAIT");
             volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
             noc_semaphore_wait_min(ready, 1);
             noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
@@ -141,6 +143,7 @@ void kernel_main() {
 
     // Everything from upstream has landed (the relays needed part of it already); then re-arm for the next call.
     if (expect_in > 0) {
+        MaybeDeviceZoneScope("LAG-DRAIN-WAIT");
         volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_addr);
         noc_semaphore_wait_min(arrived, expect_in);
         noc_semaphore_inc(get_noc_addr(arrival_addr), 0u - expect_in);
