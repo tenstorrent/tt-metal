@@ -99,6 +99,10 @@ class Prompt:
                     prompt_tp=self.collective if self.fused_tp else None,
                     share_up=self.share_up if layer["aux"][0].dtype == ttnn.bfloat16 else 0,
                     shared_tail=self.shared_tail,
+                    # Single pages reuse CB22 after the first relay.
+                    # Multi-page programs have separate input staging.
+                    page_pack=3 if self.length == 128 and self.shared_tail == 3 else 0,
+                    local_moves=1 if self.length == 128 and self.shared_tail == 3 else None,
                     row_offsets=self.row_offsets,
                     local_relay=2 if self.length > 128 else 0,
                     reader_gather=3 if self.length > 128 else 0,

@@ -65,6 +65,8 @@ def compare(m, seed, root, length, faces, packing):
                     packed_rank=mode != "control",
                     ring_finish=3,
                     relay_packet=2,
+                    page_pack=0,
+                    local_moves=None,
                     independent_rows=independent,
                     shared_tail=0 if independent else 3,
                     local_relay=2 if independent else 0,

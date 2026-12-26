@@ -1,4 +1,4 @@
-Current item — test next-wave packing in the full 128-token trace | 2026-12-26T23:32:50Z | Next — HTTP teacher metrics and T128 floor | B1 32768 DRAM 67.00%
+Current item — select the single-page gather and account for HTTP teacher logits | 2026-12-26T23:53:58Z | Next — physical profile with matched 128-token prompts | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1652,3 +1652,17 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 |---|---:|---:|---:|---:|
 | Varied | 31.6826 | 31.8890 | 31.8815 | 32.1417 |
 | Repeated | 13.3335 | 13.5555 | 13.5940 | 13.3762 |
+
+### HTTP teacher and page selection
+
+* c6f141e3fee 20261226-233811. Job elapsed 527.098 s, replay 244.531 s with 19366/19366 forced steps sampled on the host. Same 83 turns and 19449 positions as 4fd3de21cf2. Top-1 matches BF16 expert control on 19401/19449. 29 of 48 differences tied, largest control margin .25 logit, mean/p95 KL against this control .0001791/.0013115. Against the CPU FP32 full-turn trajectory, positions 12692–13179 top-1 481/488, KL .0007795/.0038069. Every one of those 63963136 HTTP logits equals cold and restored adapter output.
+* de32a199e32 80.010 s. Full TP4 trace of all 52 layers with the post-attention expert format. Five modes bitwise equal across all 27 prompts. Mean of the per-prompt median times (8 repetitions per mode, ms). Final column uses both changes plus configuring a single packet length once per copy loop. It beat the control 27/27 and both changes without packet reuse 22/27, saving .4401 ms on the 128-in point, .3035 on other full pages, .0977 on partial pages. Choose this on the single-page path. Longer prompts retain independent row lists.
+
+| Prompt | Count | Control | Next gather | Row offsets | Both | Both and packet reuse |
+|---|---:|---:|---:|---:|---:|---:|
+| Point | 5 | 36.2688 | 35.9167 | 36.2141 | 35.8666 | 35.8287 |
+| Natural | 13 | 38.0570 | 37.8040 | 38.0255 | 37.7789 | 37.7535 |
+| Partial | 9 | 32.9941 | 32.9128 | 32.9753 | 32.9102 | 32.8964 |
+| All | 27 | 36.0382 | 35.8241 | 36.0067 | 35.8018 | 35.7780 |
+
+* 7d495cba25f 35.007 s. A designated output rank per row gathers peer BF16 inputs, reduces with the original local FP32 accumulation order and broadcasts the FP32 result. Measured T1024 direct 481.75→348.41 µs, Mamba output 516.73→386.90, GQA output 518.27→387.42. T128 direct 70.90→53.44, Mamba 87.48→79.44 and GQA 87.95→79.64. Verify packed and regular full-model traces including experts before selection.
