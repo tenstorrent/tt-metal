@@ -426,7 +426,7 @@ def parts(one, v, name):
             p, d, A = (one, one.d, M) if rows == 0 else (v, v.d, SM)
             it = d.items if rows == 0 else d.items[: d.nv]
             put = (lambda: one.force(tok[pos : pos + 3], pos, 1)) if rows == 0 else (lambda: v.block(tok[pos : pos + rows + 2], pos, 0))
-            took = np.zeros(len(it) - 1)
+            took, stamps = np.zeros(len(it) - 1), {}
             # a program cut short has to end with a layer: the readers deliver a layer's weights as one stretch, and wait for ever if its later items never take theirs
             for n in [i + 1 for i in range(2, len(it)) if i + 1 == len(it) or it[i + 1][1] != it[i][1]]:
                 v.d.arena.now = None  # all counts from zero
@@ -438,6 +438,8 @@ def parts(one, v, name):
                 mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)
                 t = [int(min((mem[d.ix[x], (A.STAMPS + 512 + (i % 4) * 64) // 4].astype(np.int64) for x in d.r.W), key=int)) for i in range(max(0, n - 4), n)]
                 took[max(0, n - 4) : n - 1] = [((y - x) % 2**32) / 1350 for x, y in zip(t, t[1:])]
+                if it[n - 2][0] == SWA:
+                    stamps[n - 2] = window_stages(mem, d, A, n - 2, rows)
             v.d.arena.now = None
             put()
             p.step()
@@ -451,6 +453,24 @@ def parts(one, v, name):
             total = sum(np.sum(x) for x in kinds.values()) / 1e3  # without START, whose input has no stamp
             print(f"RES at {pos}, {'one-user step' if rows == 0 else f'pass, {rows} rows'}: {ms:.3f} ms; items {total:.3f} ms, start and head {ms - total:.3f}; "
                   + ", ".join(f"{k} {len(x)} x {np.mean(x):.1f} us (median {np.median(x):.1f}) = {np.sum(x) / 1e3:.3f} ms" for k, x in kinds.items() if x), flush=True)
+            for i, x in sorted(stamps.items()):
+                print(f"window item of layer {it[i][1]}, {rows} rows at {pos}: {took[i]:.1f} us | " + ", ".join(f"{k} {y:.1f}" for k, y in x.items()), flush=True)
+            print(f"RES   window items, mean of the layers: {np.mean([took[i] for i in stamps]):.1f} us | " + ", ".join(f"{k} {np.mean([x[k] for x in stamps.values()]):.1f}" for k in next(iter(stamps.values()))), flush=True)
+
+
+def window_stages(mem, d, A, i, rows):
+    """us after window item i reached the first W core, the last core of chip 0 that ends each stage; the same stages in the one-user program (rows 0) and the pass"""
+    c = d.r
+    S = lambda cs, who, j: mem[[d.ix[x] for x in cs], (A.STAMPS + who * 256 + (i % 4) * 64) // 4 + j].astype(np.int64)
+    z = min(S(c.W, 2, 0), key=int)
+    us = lambda x: float((((x - z + 2**31) % 2**32 - 2**31) / 1350).max())
+    one = rows == 0
+    hub, user = ([c.root], [c.lat]) if one else ([c.hub], c.user)
+    k = c.k if one else [x for j, x in enumerate(c.k) if j % 4 < rows]
+    own = [("q sent", hub, 0, 0), ("kv_a here", user, 0, 0), ("token row sent", user, 0, 1), ("scores' input done", c.W, 2, 1), ("K: window read", k, *((0, 0) if one else (1, 0))), ("K: query here", k, *((0, 4) if one else (0, 0))),
+           ("K: o sent", k, 0, 3), ("W: gate done", c.W, 2, 3), ("W: o here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5), ("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4),
+           ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("all arrived", hub if one else user, 0, 3), ("scalars sent", hub if one else user, 0, 6 if one else 4), ("owner: input sent", c.own, 0, 8), ("input sent", hub, 0, 7)]  # fmt: skip
+    return {n: us(S(cs, who, j)) for n, cs, who, j in own}
 
 
 def starts(one, v, name, times):
