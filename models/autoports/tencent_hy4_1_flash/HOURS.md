@@ -21,3 +21,4 @@
 | Sliding-window and global attention mixed in one program | 0.3 | 0.1 | | layers 4-6 PASS, 132 us per layer |
 | Whole model, first runs | 0.5 | 1.0 | | hang found: at positions below 12 chips without tokens deliver their sums before their part of the query, and the lane left the item; fixed. Layers 0-3 with embedding and head run traced. All 42 layers: 6.45-6.79 ms per step (floor 4.79: 0.71-0.74), KL mean 0.010-0.013 on model-written text |
 | First server on the device backend (prompts through decode, 16 users row by row) | 1.0 | 0.2 | functional | 152 tokens/s for one user, first token 0.87 s at 128 tokens; started at the first try |
+| 32K accuracy and time per step at every context | 0.5 | 0.3 | | 6.49 / 6.55 / 6.91 / 8.29 ms at 4K / 32K / 128K / 1M; KL mean 0.018, top-1 95.8 % at 32768-33151 |

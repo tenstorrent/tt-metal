@@ -1,4 +1,4 @@
-Status: current: first server on the device backend (prompts read by decode steps until prefill is in) | started at: 2026-12-26T02:25:00Z | next: 16-user program, prefill, gates | decode DRAM utilization (b1, 32K): not measured yet at 32K; 0.74 at positions 2K-4K (6.45-6.79 ms per step, floor 4.79)
+Status: current: API parameter tests and determinism on the first server build | started at: 2026-12-26T02:46:00Z | next: 16-user program, prefill, gates | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -25,3 +25,25 @@ vLLM on the device backend, pool of 1.5M tokens, 16 slots, prompts still read by
 128 out, one user, thinking on: 152 tokens/s (136.9 in the first of five requests, then 151.7-154.8), first token 860-884 ms.
 Chat replies are coherent and correct at 147 tokens/s. FUNCTIONAL (>= 9.9 tokens/s) is met; COMPLETE (>= 49.5 tokens/s and first
 token <= 278 ms) needs prefill. A step takes 6.5 ms = 154 tokens/s, so the served path adds nothing that shows.
+
+## Decode, one user, by context (2026-12-26 02:45Z, commit 1400bec6376)
+
+`tests/test_model.py long32k contexts`: 33152 tokens forced through decode, then 200 traced steps at each context. At 128K and 1M
+the page table repeats the blocks of the 32K text, so every index key is read and scored and the selection works on real
+scores; the state is not that of a real long text, so this gives times, not accuracy.
+
+| Context | ms per step | Floor, ms | DRAM utilization | tokens/s |
+|---|---|---|---|---|
+| 4096 | 6.49 | 4.79 | 0.74 | 154 |
+| 32768 | 6.55 | 4.80 | 0.73 | 153 |
+| 131072 | 6.91 | 4.84 | 0.70 | 145 |
+| 1048576 | 8.29 | 5.18 | 0.62 | 121 |
+
+Accuracy at 32K against fp32 (tokens the model wrote):
+
+| Positions | Scored | KL mean | KL p95 | Top-1 % |
+|---|---|---|---|---|
+| 4096-8191 | 56 | 0.018 | 0.088 | 92.9 |
+| 8192-16383 | 57 | 0.036 | 0.161 | 94.7 |
+| 16384-32767 | 489 | 0.022 | 0.092 | 94.1 |
+| 32768-33151 | 383 | 0.018 | 0.073 | 95.8 |
