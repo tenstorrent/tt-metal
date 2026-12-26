@@ -38,7 +38,9 @@ def prefill(weights, i, x):
     return pack_cache(cache.layers[i].conv_states[0], cache.layers[i].recurrent_states[0], 1)
 
 
-def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, dump=None, against=None, solo=None):
+def exercise(
+    mesh, layer_index, steps, batch, benchmark=False, stagger=False, dump=None, against=None, solo=None, probe=0
+):
     import ttnn
 
     from .layer import Weights, check, run, upload
@@ -77,7 +79,20 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, du
         meta[:batch, 1] = positions.clamp_min(-1)
         slots = ttnn.from_torch(meta.reshape(1, 32), device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         run(
-            mesh, batch, "MAMBA", 81, inp, g, up, down, out, metadata=slots, aux=aux, extra_cbs=mamba.cbs(), modes=modes
+            mesh,
+            batch,
+            "MAMBA",
+            81,
+            inp,
+            g,
+            up,
+            down,
+            out,
+            metadata=slots,
+            aux=aux,
+            extra_cbs=mamba.cbs(),
+            modes=modes,
+            mamba_probe=probe,
         )
         partials = [ttnn.to_torch(t).reshape(32, -1)[:batch].float() for t in ttnn.get_device_tensors(out)]
         if dump or against or solo:
@@ -116,6 +131,7 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, du
                 aux=aux,
                 extra_cbs=mamba.cbs(),
                 modes=modes,
+                mamba_probe=probe,
             )
 
         launch()
@@ -196,6 +212,14 @@ def main():
     parser.add_argument("--against", help="Require exact equality with a previous dump")
     parser.add_argument("--solo", help="Require exact agreement with a one-user dump for each active row")
     parser.add_argument("--also-stagger", help="Also verify 32 staggered B16 steps against this baseline")
+    parser.add_argument(
+        "--probe",
+        nargs="+",
+        type=int,
+        choices=(0, 1, 2, 3, 4, 5),
+        default=[0],
+        help="Bit mask. 1 fuses state products, 2 multicasts rows, 4 sends rows individually",
+    )
     args = parser.parse_args()
     if args.also_stagger and (args.all_layers or args.batch != 1 or args.steps < 32 or not args.against):
         parser.error("Paired replay expects a single B1 layer and a baseline with at least 32 steps")
@@ -217,11 +241,32 @@ def main():
         else:
             indices = [args.layer]
         for index in indices:
-            exercise(
-                dev, index, args.steps, args.batch, args.benchmark, args.stagger, args.dump, args.against, args.solo
-            )
-            if args.also_stagger:
-                exercise(dev, index, 32, 16, args.benchmark, True, against=args.also_stagger, solo=args.against)
+            for probe in args.probe:
+                print(f"Mamba probe {probe}", flush=True)
+                exercise(
+                    dev,
+                    index,
+                    args.steps,
+                    args.batch,
+                    args.benchmark,
+                    args.stagger,
+                    args.dump,
+                    args.against,
+                    args.solo,
+                    probe,
+                )
+                if args.also_stagger and probe in (0, 1):
+                    exercise(
+                        dev,
+                        index,
+                        32,
+                        16,
+                        args.benchmark,
+                        True,
+                        against=args.also_stagger,
+                        solo=args.against,
+                        probe=probe,
+                    )
     finally:
         ttnn.close_mesh_device(dev)
 

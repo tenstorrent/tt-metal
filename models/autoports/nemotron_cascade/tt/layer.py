@@ -80,6 +80,7 @@ def run(
     ablation=None,
     full_cache=False,
     routes=None,
+    mamba_probe=0,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -197,6 +198,9 @@ def run(
     for i in range(100):
         rt[i % 10][i // 10] = [i, *addresses]
     defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    if mamba_probe:
+        assert mode == "MAMBA"
+        defines.append(("MAMBA_PROBE", str(mamba_probe)))
     if fp32_input:
         defines.append(("FP32_INPUT", "1"))
     if fp32_output:

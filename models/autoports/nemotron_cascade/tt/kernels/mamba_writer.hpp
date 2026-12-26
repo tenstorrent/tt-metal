@@ -67,7 +67,26 @@ inline void mamba_transpose(uint32_t src, uint32_t dst) {
     }
 }
 
+// Compare one multicast per face with staggered point-to-point fanout.
+template <uint32_t receivers>
+inline void mamba_send_row(uint32_t core, uint32_t src, uint32_t dst) {
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 2)
+    exchange(core, src, dst, 32);
+    exchange(core, src + 512, dst + 512, 32);
+#else
+    for (uint32_t i = 0; i < receivers; ++i) {
+        const uint32_t peer = (receivers == 16 ? (core & 16) : 0) + (core + i) % receivers;
+        noc_async_write(src, peer_addr(peer, dst), 32);
+        noc_async_write(src + 512, peer_addr(peer, dst + 512), 32);
+    }
+#endif
+}
 inline void mixer(uint32_t core) {
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 6) && BATCH_SIZE == 1
+    constexpr bool publish = true;
+#else
+    constexpr bool publish = false;
+#endif
     const uint32_t projected = get_write_ptr(4);  // exactly one CB cycle was pushed
     const InterleavedAddrGen<true> history = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 192};
     const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
@@ -160,6 +179,9 @@ inline void mixer(uint32_t core) {
             cb_wait_front(20, 1);
             mamba_transpose<false>(get_read_ptr(20), local + j * 32);
             cb_pop_front(20, 1);
+            if constexpr (publish) {
+                mamba_send_row<16>(core, local, get_write_ptr(21) + core * 2048);
+            }
             // Assemble strided user rows into the primary worker's tile.
             if (core >= 32) {
                 const uint32_t y = local + j * 32;
@@ -181,7 +203,7 @@ inline void mixer(uint32_t core) {
     stamp(16);
     barrier(core);
     stamp(17);
-    if (core < 32) {
+    if (!publish && core < 32) {
         for (uint32_t k = 0; k < 16; ++k) {
             const uint32_t i = (core & 16) + ((core + k) & 15);
             mamba_pull(i, get_write_ptr(28), get_write_ptr(21) + i * 2048);
@@ -194,10 +216,13 @@ inline void mixer(uint32_t core) {
     if (core < 32) {
         cb_wait_front(27, 1);
         stamp(14);
+        if constexpr (publish) {
+            mamba_send_row<84>(core, get_read_ptr(27), get_write_ptr(5) + core * 2048);
+        }
     }
     barrier(core);
     stamp(18);
-    if (core < 84) {
+    if (!publish && core < 84) {
         for (uint32_t k = 0; k < 32; ++k) {
             const uint32_t i = (core + k) & 31;
             mamba_pull(i, get_read_ptr(27), get_write_ptr(5) + i * 2048);

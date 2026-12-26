@@ -30,6 +30,37 @@ inline void cascade_add_square() {
         sfpi::dst_reg++;
     }
 }
+// Tiles 0..3 hold S, x, B and C. Keep the rounded products
+// separate from the sum to preserve the same FP32 rounding points.
+template <int iterations>
+inline void cascade_state_terms(uint32_t dt, uint32_t decay) {
+    const sfpi::vFloat step = Converter::as_float(dt);
+    const sfpi::vFloat keep = Converter::as_float(decay);
+#pragma GCC unroll 2
+    for (int i = 0; i < iterations; ++i) {
+        const sfpi::vFloat old = sfpi::dst_reg[0];
+        const sfpi::vFloat x = sfpi::dst_reg[32];
+        const sfpi::vFloat b = sfpi::dst_reg[64];
+        const sfpi::vFloat dx = x * step;
+        sfpi::dst_reg[0] = old * keep;
+        sfpi::dst_reg[64] = dx * b;
+        sfpi::dst_reg++;
+    }
+}
+
+template <int iterations>
+inline void cascade_state_output() {
+#pragma GCC unroll 2
+    for (int i = 0; i < iterations; ++i) {
+        const sfpi::vFloat old = sfpi::dst_reg[0];
+        const sfpi::vFloat update = sfpi::dst_reg[64];
+        const sfpi::vFloat c = sfpi::dst_reg[96];
+        const sfpi::vFloat next = old + update;
+        sfpi::dst_reg[0] = next;
+        sfpi::dst_reg[96] = next * c;
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -153,6 +184,19 @@ inline void step(uint32_t core, uint32_t user) {
     for (uint32_t i = 0; i < 4; ++i) {
         tile_regs_acquire();
         copy_from(10, i, 0);
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 1)
+        reconfig_data_format_srca(18);
+        unary_bcast_init<BroadcastType::COL>(18);
+        unary_bcast<BroadcastType::COL>(18, 0, 1);
+        unary_bcast_uninit<BroadcastType::COL>(18);
+        unary_bcast_init<BroadcastType::ROW>(18);
+        unary_bcast<BroadcastType::ROW>(18, 2 + i, 2);
+        unary_bcast<BroadcastType::ROW>(18, 6 + i, 3);
+        unary_bcast_uninit<BroadcastType::ROW>(18);
+        binop_with_scalar_tile_init();
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_state_terms, (8), 0, VectorMode::RC, dt, decay));
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_state_output, (8), 0, VectorMode::RC));
+#else
         copy_from(18, 0, 1);
         unary_bcast_init<BroadcastType::ROW>(18);
         unary_bcast<BroadcastType::ROW>(18, 2 + i, 2);
@@ -167,6 +211,7 @@ inline void step(uint32_t core, uint32_t user) {
         add_binary_tile(0, 2, 0);
         mul_binary_tile_init();
         mul_binary_tile(0, 3, 3);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, 11);
