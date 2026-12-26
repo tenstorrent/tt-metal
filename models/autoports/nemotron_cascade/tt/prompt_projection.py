@@ -188,7 +188,7 @@ def _run(
         and scan is None
         and os.getenv("CASCADE_POST_PIPELINE", "1") == "1"
     )
-    faces = not post and os.getenv("CASCADE_PROMPT_FACES", "0") == "1"
+    faces = not post and os.getenv("CASCADE_PROMPT_FACES", "1") == "1"
     span = 21
     dual = 0
     if not post and multicast in ("relay", "relay_unicast"):

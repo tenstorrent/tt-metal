@@ -1,4 +1,4 @@
-Current item — integrate counted tails and grouped page ranking | 2026-12-26T21:29:14Z | Next — check peer release and joint traces before server | B1 32768 DRAM 67.00%
+Current item — combined tail precision, packed prompts and counted suffix validation | 2026-12-26T21:38:04Z | Next — measure first token and serving accuracy | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1531,3 +1531,11 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 | Partial natural pages | 9 | 33.175 | 33.045 | 34.814 | 34.590 |
 
 * Keep packed ranking with ordinary single-page grouping for all requests. It improves all three groups consistently. The late staging option regressed the common partial and natural cases, despite faster point prompts. Enable dynamic metadata across all four participating operators. Estimated .08 h integration. No changes to the template, flags or precision from this selection.
+
+### Grouped and recurrent selection
+
+* 7de4c0acb06, 61.013 s or .0169 h device. All ranks exact. Neighbor-only retirement over 23 expert layers, T256 40.3714→40.3783, T512 48.3924→48.4298, T1024 67.4811→67.5591 ms on varied prompts. Repeated rows 13.316→12.934, 22.443→21.937, 38.274→37.079. No .98 ms gain on varied text. Leave off.
+* 96068529dcf, 31.007 s. All 186 grouped expert cases matched the independent 128-row passes. E1/22/51, 14/21/27 lengths through 256/512/1024, including the 191-live-row failure. Outputs agree on all four devices, invalid rows are zero, counters agree. 5ada16060fa, 176.034 s. Earlier full test repeated with new multi-page kernels, all exact. 31 lengths, 20316160 logits, 4127916032 cache bytes. P128 restored plus 161/289/641/1023 rows 67.086→49.382, 79.918→65.783, 127.811→100.056, 204.937→118.073 ms. Full T256/T512/T1024 52.602/73.824/117.947 versus 59.627/84.752/122.354 on the previous schedule. Realized gains 7.025/10.928/4.407 ms vs 6.26/10.32/4.06 projected. Headless T1024 116.919→116.905 static vs counted.
+* 5b52e78ad9d, 98.021 s. B1 router IDs, gates, ties and full trajectory of 16777216 logits exact. Median ms over the recurrent trajectory, 4.20104 control, 4.20059 four-way atomic, 4.20349 parallel scaling, 4.20447 both. The first option decreased E1/22/51 isolated time by .310/.345/.688 µs and marked recurrent expert time by 7.88 µs but fell short of .015–.020 ms and gained only .45 µs end to end. Keep both off.
+* aee2e164c29. Enable packed inverse-RMS values on prompt input projections. Exact on every rank. At T1024 Mamba 402.354→384.451 and attention 372.761→351.088 µs per layer. Projected .542 ms/T1024. T128 embedded Mamba 104.923→101.299, other Mamba 65.361→65.151, attention 55.535→52.812 µs, .025 ms prompt. Reduces L1 usage by 44 KiB. No change to arithmetic. Retain current attention until its independent checks complete.
+* New integrated trial. Use five post-attention BFP8_B expert layers with the current mixed vocabulary, all other defaults at this commit. Control is dc8a1160b03 for same-precision logits, 4fd3de21cf2 for BF16 expert HTTP. Require all cold and restored logits, per-layer FP32 checks, exact batch and cache tests before the short server evals. Time estimates as above, plus .08 h physical prefix measurements through 32768. Expected B1 C32768 ~4.58 ms from 4.672 with the attention tree. Expected HTTP first token around 48 ms and decode 225–232 tokens/s vs 51.35 ms and 211.6.
