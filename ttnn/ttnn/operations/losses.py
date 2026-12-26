@@ -37,19 +37,23 @@ def _reduced_loss(loss_module, ref_tensor, pred_tensor, reduction):
     )
 
 
-def _golden_function_l1_loss(ref_tensor: ttnn.Tensor, pred_tensor: ttnn.Tensor, *args, reduction="none", **kwargs):
+def _golden_function_l1_loss(
+    input_reference: ttnn.Tensor, input_prediction: ttnn.Tensor, *args, reduction="none", **kwargs
+):
     import torch
 
-    return _reduced_loss(torch.nn.L1Loss, ref_tensor, pred_tensor, reduction)
+    return _reduced_loss(torch.nn.L1Loss, input_reference, input_prediction, reduction)
 
 
 ttnn.attach_golden_function(ttnn.l1_loss, golden_function=_golden_function_l1_loss)
 
 
-def _golden_function_mse_loss(ref_tensor: ttnn.Tensor, pred_tensor: ttnn.Tensor, *args, reduction="none", **kwargs):
+def _golden_function_mse_loss(
+    input_reference: ttnn.Tensor, input_prediction: ttnn.Tensor, *args, reduction="none", **kwargs
+):
     import torch
 
-    return _reduced_loss(torch.nn.MSELoss, ref_tensor, pred_tensor, reduction)
+    return _reduced_loss(torch.nn.MSELoss, input_reference, input_prediction, reduction)
 
 
 ttnn.attach_golden_function(ttnn.mse_loss, golden_function=_golden_function_mse_loss)
