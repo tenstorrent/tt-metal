@@ -293,6 +293,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack_common.h"
 #include "params.h"
 
+// Tilize packs only 32x32 tiles: its constant width lets the Blackhole Tilize pack init drop its narrow-tile check.
+inline ckernel::TensorShape pack_tensor_shape(const std::uint32_t num_faces)
+{
+    if constexpr (tilize_en)
+    {
+        return tilize_tensor_shape(num_faces);
+    }
+    return ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -308,8 +318,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<false, tilize_en>>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
-        _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /*tile_size*/, pack_tensor_shape(num_faces));
+        _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /*zero_output*/>(formats.pack_dst, pack_tensor_shape(num_faces));
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }

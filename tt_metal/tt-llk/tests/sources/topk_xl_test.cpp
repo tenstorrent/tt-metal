@@ -839,8 +839,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            pack_src_format, pack_dst_format, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, 4 /* num_faces */);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(pack_dst_format, FACE_R_DIM, TILE_C_DIM, 4 /* num_faces */);
+            pack_src_format, pack_dst_format, 16 * 16 * 4 /* tile_size */, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(pack_dst_format, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
 
         if constexpr (INDEX_OP_REMOVE_MSB && !ckernel::sfpu::topk_xl_blaze_compat)

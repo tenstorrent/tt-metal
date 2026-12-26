@@ -355,8 +355,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         topk_xl_split::wait_start();
         PROFILER_SYNC();
@@ -387,7 +387,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_packer_wait_for_math_done_();
                         }
-                        _llk_pack_mop_config_<PackMode::Default, false /* zero_output */>(FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES, 1 /* num_tiles */);
+                        _llk_pack_mop_config_<PackMode::Default, false /*zero_output*/>(
+                            ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES), 1 /*num_tiles*/);
                         for (std::uint32_t t = 0; t < 2 * TILES_PER_SEQ; t++)
                         {
                             _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(t, L1_ADDRESS(buffer_Res[2 * TILES_PER_SEQ * r + t]));

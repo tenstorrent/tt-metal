@@ -182,9 +182,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // ---- Run 0: pack the BLOCK_CT_DIM tilized tiles to scratch ----
     int run = 0;
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>>(
-        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, TILE_C_DIM, num_faces);
+        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-        formats_array[run].pack_dst, face_r_dim, TILE_C_DIM, num_faces);
+        formats_array[run].pack_dst, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>();
 
     _llk_packer_wait_for_math_done_();
@@ -203,8 +203,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // Blackhole run-0 used PackMode::Tilize; re-establish a Default-mode packer
     // for the plain datacopy result (Wormhole tilize pack cfg mode is Default).
     _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
-        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, TILE_C_DIM, num_faces);
-    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(formats_array[run].pack_dst, face_r_dim, TILE_C_DIM, num_faces);
+        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
+    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(
+        formats_array[run].pack_dst, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
 #endif
 
     _llk_packer_wait_for_math_done_();

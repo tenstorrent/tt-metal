@@ -295,8 +295,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // Partial-face packing preserves the two 8-row faces in this 8x32 tile.
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, TEST_FACE_R_DIM, TILE_C_DIM, num_faces, true /* partial_face */);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces), true /* partial_face */);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
+            formats.pack_dst, ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
         _llk_pack_dest_init_<DST_SYNC, is_fp32_dest_acc_en>();
         if constexpr (DENSE)
         {

@@ -53,6 +53,14 @@
 // Inverse of LLK_ASSERT: Triggers when the condition is true (failure condition)
 #define LLK_PANIC(condition, message) LLK_ASSERT(!(condition), message)
 
+// For a wrapper called from many sites: with asserts on, its checks make each inlined copy too big
+// for the TRISC code and stack budget, so it is kept out of line. Without asserts it inlines as usual.
+#ifdef ENABLE_LLK_ASSERT
+#define LLK_ASSERT_NOINLINE __attribute__((noinline, noclone))
+#else
+#define LLK_ASSERT_NOINLINE
+#endif
+
 // Dest accumulation mode as last configured on this TRISC (math / pack hw_configure, _llk_set_fp32_dest_acc_).
 // Kept in software rather than read from ALU_ACC_CTRL_Fp32_enabled: that bit is MATH-owned, toggled transiently
 // (transpose_dest, 32b datacopy, fast_tilize), and a RISC cfg_read is not ordered behind queued CFG writes.
