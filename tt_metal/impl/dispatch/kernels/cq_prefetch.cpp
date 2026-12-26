@@ -1556,7 +1556,7 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
     // Second step - read into buf[next], write from buf[cur], advance around the ring, iterate
     // Writes are fast, reads are slow
     uint32_t db_cur = 0;
-    uint32_t scratch_write_addr;
+    uint32_t scratch_write_addr = scratch_db_base;
     // Checkpoint of the nonposted writes issued right after the write that last sourced from each buffer.
     // Waiting on it before refilling that buffer replaces the global flush. At depth two the buffer being
     // refilled always sourced the immediately preceding write, so there is nothing to be gained over a flush
@@ -1569,8 +1569,10 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
         transfer_length_t read_length = take_transfer_length(read_wlength, max_batch_size);
         while (read_length != 0) {
             uint32_t db_next = db_cur + 1;
+            scratch_read_addr = scratch_write_addr + scratch_db_buf_size;
             if (db_next == scratch_db_nbuf) {
                 db_next = 0;
+                scratch_read_addr = scratch_db_base;
             }
 
             // Only the write that previously sourced from buf[db_next] has to be out of the way, not every
@@ -1584,9 +1586,6 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
             } else {
                 noc_async_writes_flushed();
             }
-
-            scratch_read_addr = scratch_db_base + db_next * scratch_db_buf_size;
-            scratch_write_addr = scratch_db_base + db_cur * scratch_db_buf_size;
 
             uint32_t amt_to_write = amt_read;
             amt_to_read = (scratch_db_buf_size > read_length) ? read_length : scratch_db_buf_size;
@@ -1608,6 +1607,7 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
             noc_async_read_barrier();
 
             db_cur = db_next;
+            scratch_write_addr = scratch_read_addr;
         }
     }
 
@@ -1615,7 +1615,6 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
     // Note that we may write less than full pages despite reading full pages based on length_adjust
     // Expectation is that the gain from reading less is small to 0, revisit as needed
     ASSERT(length_adjust < page_size);
-    scratch_write_addr = scratch_db_base + db_cur * scratch_db_buf_size;
     uint32_t amt_to_write = amt_read - length_adjust;
     uint32_t npages = write_pages_to_dispatcher<1, true>(downstream_data_ptr, scratch_write_addr, amt_to_write);
 

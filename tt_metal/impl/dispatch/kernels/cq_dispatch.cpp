@@ -335,7 +335,7 @@ void completion_queue_push_back(uint32_t num_pages) {
     notify_host_of_completion_queue_write_pointer();
 }
 
-void process_write_host_h() {
+__attribute__((noinline)) void process_write_host_h() {
     volatile tt_l1_ptr CQDispatchCmd* cmd = reinterpret_cast<volatile tt_l1_ptr CQDispatchCmd*>(cmd_ptr);
 
     // We will send the cmd back in the first X bytes, this makes the logic of reserving/pushing completion queue
@@ -726,7 +726,7 @@ __attribute__((noinline)) void process_write_paged() {
 // Since all subcmds all appear in the first page and given the size restrictions
 // this command can't be too many pages.  All pages are released at the end
 template <bool mcast, typename WritePackedSubCmd>
-void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
+__attribute__((noinline)) void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
     volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
 
     uint32_t count = load_aligned<uint16_t>(&cmd->write_packed.count);
@@ -857,7 +857,7 @@ void process_write_packed(uint32_t flags, uint32_t* l1_cache) {
 //  - utilizing the full space creates a full prefetcher stall as all memory is tied up
 //  - so a better practical full size is 3-4 full sets of 4K kernel binaries
 // May eventually want a separate implementation for tensix vs eth dispatch
-void process_write_packed_large(uint32_t* l1_cache) {
+__attribute__((noinline)) void process_write_packed_large(uint32_t* l1_cache) {
     volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
 
     uint32_t count = load_aligned<uint16_t>(&cmd->write_packed_large.count);
@@ -989,7 +989,7 @@ void process_write_packed_large(uint32_t* l1_cache) {
 }
 
 // Unicast variant of packed large write with uint32_t length and discard support
-void process_write_packed_large_unicast(uint32_t* l1_cache) {
+__attribute__((noinline)) void process_write_packed_large_unicast(uint32_t* l1_cache) {
     volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
 
     uint32_t count = load_aligned<uint16_t>(&cmd->write_packed_large_unicast.count);
@@ -1090,7 +1090,7 @@ FORCE_INLINE void wait_worker_completion(uint32_t stream, uint32_t wait_count) {
 #endif
 }
 
-static void process_wait() {
+static __attribute__((noinline)) void process_wait() {
     volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
     auto flags = cmd->wait.flags;
 
@@ -1244,8 +1244,6 @@ void process_go_signal_mcast_cmd() {
         wait_worker_completion(stream, wait_count);
         WAYPOINT("WCD");
     }
-
-    *aligned_go_signal_storage_uncached = go_signal_value;
 
     cmd_ptr += sizeof(CQDispatchCmd);
 }
