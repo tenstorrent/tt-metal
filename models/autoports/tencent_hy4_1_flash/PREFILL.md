@@ -128,7 +128,8 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | 0.5 | errors at bf16 rounding; shuffles 7.6 + 5.7 us at 128 tokens (wire) | both correct, not yet chained; boundary 35 us, shuffles 34-51 us at 128 |
 | P4 SWA attention and its rings | 3 | | | |
 | P5 DSA index, selection, attention, state | 4 | | | |
-| P6 layers chained, chunks, short sizes, entry point for the generator | 3 | | | |
+| P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
+| P6b all 42 layers, chunk sizes, entry point for the generator | 3 | | | |
 
 ## Measured (layer 2, mixed4k, all 4 chips; slowest core and chip; no fabric traffic beside it)
 
@@ -153,14 +154,23 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | Layer boundary, layer 2 after attention | 128 | 35 us (24 cores) | | 350d4c0b20c | next input 1.9e-3 mean, 2.4e-3 max; residual 1.2e-3 max |
 | same | 512 | 50 us (96 cores) | | same | 2.3e-3 max; 1.2e-3 max |
 | same | 2048 | 139 us (96 cores) | | same | 2.6e-3 max; 1.2e-3 max |
+| MLP half of layer 2 (12 programs), golden input | 128 | | | 22bc67eb240 | golden top 16 for 95 % of tokens; output 3.9e-2 mean against the golden |
+| Engram layer 1 (5 programs), golden residual, host rows | 128 | | | ca17754fbba | added vectors 5.6e-3 mean, 6.4e-3 max against the golden |
+| Layer 2 from gate x values on (20 programs): o_proj, boundary, MLP half, boundary | 128 | 1813 us as a trace, 2.3-4.0 ms without | | 22bc67eb240 | residual 5.9e-3 mean, 1.9e-2 max; the layer's own update 2.0e-2 |
 
-Errors are against the same product on the dequantised weights, for the boundary against fp32 on golden inputs. Most of the
+Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
 boundary's time is the wait for its constants (norms and F, 16 KB per core and hidden tile, read again by every tile row: 25 MB at
 2048 tokens): to be multicast later. The shuffle's lane cores wait for a flush every two packets. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
 
+The chain runs as a trace: what differs per chunk (ids, engram rows, start, end, slot, rotary tables) is data in DRAM, not an
+argument. Repeated runs of a layer differ in the last digits (residual error 1.892e-2 against 1.891e-2 max), presumably because the
+experts' partial sums arrive in another order; decode puts every expert's output on a fixed grid for this, prefill does not yet.
+
 What the simulation and I got wrong:
+- A multicast of zero bytes is not a no-op. At 128 tokens seven of the eleven grid columns have no tokens; their empty multicasts
+  spoiled the weights next to the input buffer and gave infinities. At 2048 tokens, where the matmul was first tested, it cannot happen.
 - A `vFloat16b` assigned to `dst_reg` is stored in 16-bit mode and lands on other rows of a 32-bit DST: two of four tiles were wrong.
   Round with `convert<vFloat16b>`, then store as `vFloat`.
 - Unequal work per reader (75-131 slices) looked like the reason for 1115 instead of 864 us at 128 tokens. With equal work
