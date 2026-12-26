@@ -2308,7 +2308,8 @@ class GLM53FlashForCausalLM:
         if getattr(self.model, "sampler", None) is None or sampling_params is None:
             return int(first)
         g, k, top_p, inv_t, seed = row_sampling(sampling_params, i)
-        if g or last_logits is None:
+        # A zero top-p cutoff keeps only the most likely token.
+        if g or top_p <= 0.0 or last_logits is None:
             return int(first)
         logits = torch.as_tensor(last_logits).float().reshape(-1) * float(inv_t)
         if k > 0:
