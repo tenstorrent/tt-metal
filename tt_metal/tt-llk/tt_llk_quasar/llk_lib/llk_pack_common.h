@@ -170,6 +170,7 @@ inline void _llk_pack_dest_dvalid_section_done_()
     {
         TT_ZEROACC(ZEROACC_CLR_MODE, EN_32BIT_DEST, 0, ADDR_MOD_0, ckernel::pack::clear_dest_bank_id);
     }
+    TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::NOTHING, p_stall::MATH, p_stall::PACK);
     TTI_CLEARDVALID(0, 0, 0, 0, p_cleardvalid::PACK, 0);
     if constexpr (DST == DstSync::SyncFull)
     {

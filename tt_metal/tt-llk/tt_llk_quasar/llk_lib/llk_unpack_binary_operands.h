@@ -25,6 +25,19 @@ inline void _llk_unpack_binary_operands_mop_config_(
     const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const std::uint32_t num_tiles, const TensorShape& tensor_shape)
 {
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    if (num_faces == 2 && tensor_shape.face_r_dim == 1)
+    {
+        // Two-face 1x32 tile: explicit row addressing (row 0 and row 8) avoids per-tile DST counter resets.
+        const std::uint32_t row0_a = TT_OP_UNPACR0_ROW(0 /*Dst_Row_Idx*/, 0, 0, 0, 0, 1 /*Src_Tile_Inc*/, buf_desc_id_0, 0 /*Set Dvalid*/);
+        const std::uint32_t row0_b = TT_OP_UNPACR1_ROW(0 /*Dst_Row_Idx*/, 0, 0, 0, 0, 1 /*Src_Tile_Inc*/, buf_desc_id_1, 0 /*Set Dvalid*/);
+        const std::uint32_t row8_a = TT_OP_UNPACR0_ROW(8 /*Dst_Row_Idx*/, 0, 0, 0, 0, 1 /*Src_Tile_Inc*/, buf_desc_id_0, 1 /*Set Dvalid*/);
+        const std::uint32_t row8_b = TT_OP_UNPACR1_ROW(8 /*Dst_Row_Idx*/, 0, 0, 0, 0, 1 /*Src_Tile_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
+        ckernel_template temp(num_tiles, 1u, row0_a, row0_b);
+        temp.set_end_ops(row8_a, row8_b);
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
     if (num_faces != NUM_FACES && num_faces != 1)
     {
         // construct_buf_desc maps two-face SW tiles to one-face HW tiles (z_dim=1);
@@ -38,18 +51,14 @@ inline void _llk_unpack_binary_operands_mop_config_(
             MOP_INNER_LOOP,
             TT_OP_UNPACR0_TILE_INC(dest_tile_idx_inc, 1 /*Src Tile Idx*/, buf_desc_id_0, 0 /*Set Dvalid*/),
             TT_OP_UNPACR1_TILE_INC(dest_tile_idx_inc, 1 /*Src Tile Idx*/, buf_desc_id_1, 0 /*Set Dvalid*/));
-        if (num_tiles > 1)
-        {
-            // Reset both unpacker destination counters for each SW tile in a batch.
-            // Single-tile calls use the counter reset in _llk_unpack_binary_operands_.
-            load_replay_buf<0, 2>(
-                []
-                {
-                    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
-                    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
-                });
-            temp.set_start_op(TT_OP_REPLAY(0, 2, 0, 0, 0, 0));
-        }
+        // Reset both unpacker destination counters for each SW tile (avoids per-call SET_DST in execute).
+        load_replay_buf<0, 2>(
+            []
+            {
+                TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
+                TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+            });
+        temp.set_start_op(TT_OP_REPLAY(0, 2, 0, 0, 0, 0));
         // Publish each operand only after its last face is loaded.
         temp.set_end_ops(
             TT_OP_UNPACR0_TILE_INC(dest_tile_idx_inc, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/),
@@ -95,6 +104,9 @@ inline void _llk_unpack_binary_operands_init_(
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_binary_operands_init_", tensor_shape);
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
+    // Reset destination counters once at init (MOP maintains dst=0 for all shapes).
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_A, 0);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
     _llk_unpack_binary_operands_mop_config_(buf_desc_id_0, buf_desc_id_1, num_tiles, tensor_shape);
 }
 
@@ -106,19 +118,15 @@ inline void _llk_unpack_binary_operands_init_(
  * @param tensor_shape: Shape shared by both operands; must match init.
  * @note Call @ref _llk_unpack_binary_operands_init_ with matching template args before this function.
  */
+template <bool SKIP_SRC_ADDR = false>
 inline void _llk_unpack_binary_operands_(const std::uint32_t start_l1_tile_idx_0, const std::uint32_t start_l1_tile_idx_1, const TensorShape& tensor_shape)
 {
-    // RT: for the best performance, setting counters should be placed in a REPLAY buffer
-    // in the mop_config, but for back compatibility with APIs, the counter functions must
-    // be programmable with users input offset idx
-
-    // Reset Dest counters for Unpacker0/1 to 0
-    // Set Source counter to L1 base + offset
-    const std::uint32_t hw_tiles_per_sw_tile = tensor_shape.total_num_faces() == NUM_FACES ? 1 : tensor_shape.total_num_faces();
-    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, start_l1_tile_idx_0 * hw_tiles_per_sw_tile);
-    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, start_l1_tile_idx_1 * hw_tiles_per_sw_tile);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+    if constexpr (!SKIP_SRC_ADDR)
+    {
+        const std::uint32_t hw_tiles_per_sw_tile = tensor_shape.total_num_faces() == NUM_FACES ? 1 : tensor_shape.total_num_faces();
+        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, start_l1_tile_idx_0 * hw_tiles_per_sw_tile);
+        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, start_l1_tile_idx_1 * hw_tiles_per_sw_tile);
+    }
 
     // Runs MOP
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
