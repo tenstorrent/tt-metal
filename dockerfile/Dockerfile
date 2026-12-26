@@ -500,6 +500,10 @@ RUN umask 000 && \
     uv pip install --no-cache -r models/common/multimedia_store/requirements.txt && \
     "$PYTHON_ENV_DIR/bin/python3" -c "import mooncake.store"
 
+# We publish this image, so fail if a package brought in a GPL codec build
+# (see tt_metal/python_env/requirements-gpl-video.txt).
+RUN ! find "$PYTHON_ENV_DIR" \( -name 'libx26[45]*' -o -name 'ffmpeg-linux*' \) -print | grep .
+
 COPY --from=mig-client \
      /opt/tt-llm-engine/disaggregation/migration/build_RelWithDebInfo/python/ \
      /opt/tt-llm-engine/disaggregation/migration/build_RelWithDebInfo/python/

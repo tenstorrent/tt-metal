@@ -759,6 +759,7 @@
       export OMP_NUM_THREADS=$(nproc)
       export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
       test -f "$KIMI_K3_HF_MODEL/model.safetensors.index.json" || { echo "::error::no Kimi-K3 checkpoint at $KIMI_K3_HF_MODEL"; exit 1; }
+      uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
       python3 -m pytest \
         models/experimental/kimi_k3_moonvit_v2/tests/test_vision_attention.py \
         models/experimental/kimi_k3_moonvit_v2/tests/test_vision_block.py \

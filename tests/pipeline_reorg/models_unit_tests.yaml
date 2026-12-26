@@ -1338,6 +1338,7 @@
 
 - name: TT-DiT common unit tests, shared amongst all models.
   cmd: |
+    uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
     export TT_METAL_WATCHER=30
     # The VBench device port's parity tests run in their own jobs ("TT-DiT VBench device port vs CPU
     # reference unit tests") on bh_p150.
@@ -1365,6 +1366,7 @@
 
 - name: TT-DiT VBench device port vs CPU reference unit tests
   cmd: |
+    uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
     # Scores a committed 480p Wan2.2 clip with VBench on the CPU and with models/tt_dit/vbench_tt on the
     # device, and checks each ported model against its torch model. See models/tt_dit/vbench_tt/README.md.
     # The other sizes Wan2.2 gates on run in their own jobs below, in parallel. Each run starts with an empty kernel
@@ -1386,6 +1388,7 @@
 
 - name: TT-DiT VBench device port vs CPU reference unit tests (720p)
   cmd: |
+    uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
     # The same score check on a 720p Wan2.2 clip, the resolution the quad-Galaxy Wan2.2 perf jobs gate
     # on with the device scorer. About 4400 kernels on an empty cache: 7 min on 16 cores locally,
     # roughly 3.4x that on this runner.
@@ -1401,6 +1404,7 @@
 
 - name: TT-DiT VBench device port vs CPU reference unit tests (I2V sizes)
   cmd: |
+    uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
     # The same score check at the sizes the Wan2.2 I2V pipeline test gates on with the device scorer
     # (it sizes its output to its seed image's aspect ratio).
     pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k i2v_
@@ -2028,6 +2032,13 @@
 
 - name: TT-DiT Wan2.2-I2V-A14B unit tests (single BH galaxy)
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     # Multihost jobs skip setup-job's watcher env; DISABLE_ETH avoids the ACTIVE_ETH overflow.
     export TT_METAL_WATCHER=30 TT_METAL_WATCHER_APPEND=1
     export TT_METAL_WATCHER_NOINLINE=1 TT_METAL_WATCHER_DISABLE_ETH=1
