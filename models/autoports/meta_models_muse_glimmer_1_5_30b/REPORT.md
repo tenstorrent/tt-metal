@@ -1,4 +1,4 @@
-**Status:** current item: long evals on build b7: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300) | started: 2026-12-26T11:33Z | next: accuracy at 262K, speed sweep, prefill at long prompts | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: odd replies in the question evals against fp32; device checks of the faster prefill attention | started: 2026-12-26T14:06Z | next: build b8 (all short checks), accuracy at 262K, speed sweep | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -36,6 +36,8 @@ Class: the test asks more than the API promises on this text. It still counts as
 |---|---|---|---|---|---|---|---|
 | DeepSWE v1.1, 20 tasks | b7 | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 1.03 h (estimated 4.6 h at 20 tok/s) | 297 with 4 agents, tool time included | 0 of 133548 |
 | Terminal-Bench 2.1, 10 tasks | b7 | **9/10 = 90.0 %** [59.6, 98.2], the same after the audit | at least 3: **met** | none | 0.49 h (estimated 1.7 h) | 171 with 4 agents, tool time included | 0 of 54494 |
+| GPQA Diamond, all 198 | b7 | **179/198 = 90.4 %** [85.5, 93.8] | report only | none | 0.64 h | 709 with 16 users | 0 of 120555 |
+| AA-Omniscience v1.1, 300 public questions | b7 | **index -3.0** [-10.7, 4.7]; correct 21.7 % [17.4, 26.7], hallucination rate 31.5 % [25.9, 37.7] | report only | -5.9 (full private set, other grader) | 0.41 h, grading included | 707 with 16 users | 0 of 79639 |
 
 DeepSWE on b7: 1669 requests, no garbled reply, loop, cut-off or special token; no agent timeout, no harness error, no preemption; 98.9 % of 188.8 M prompt tokens from the prefix cache; the largest
 context was 323,862 tokens (median 146,142), beyond the 131K where accuracy is measured so far. Speculation gave 3.0 tokens per cycle and user, with up to 4 users. The scan's one flag, "server down 5 s", is one
@@ -44,6 +46,12 @@ Differences from the card's setup: 20 of 113 tasks, one attempt each; the rest i
 
 Terminal-Bench on b7: 244 requests, no agent timeout, no harness error; 3.1 tokens per cycle and user. Failed: raman-fitting. The audit stopped at two solves, both read and clean: in mteb-retrieve "terminal-bench" is the
 search phrase the task gives; sam-cell-seg tells the agent to use the MobileSAM repository it cloned. The scan's one "garbled" flag is a Chinese prompt of the embedding model that the agent quotes.
+
+GPQA on b7: Biology 15/19, Chemistry 82/93, Physics 82/86. Two answers reached the 120,000-token cap without an answer (gpqa-079, gpqa-147; both counted as wrong; neither repeats itself). No preemption.
+Omniscience on b7: graded by the served model itself, where AA uses GPT-5.6 Luna (medium), and on the 300 public questions, not the private set: the two indices are not directly comparable. The normalised match found no
+reply with the gold answer that the grader had marked wrong; 25 were marked correct without it (disagreements.jsonl). No preemption.
+Flags: most "garbled" ones are Russian, Chinese or Japanese phrases the model recalls on purpose. Open until compared with fp32 (reference/odd_replies.py): omni-227 repeats `"???"` up to the cap, a stray `<|message|>` in the
+reasoning of omni-263, broken characters in gpqa-079.
 
 ## Defects found and fixed in the model
 - **Wrong logits at long contexts with several users, in every build up to b3** (found 2026-12-26 04:48Z, fixed in 917078ee5f4). An SDPA core waited for a
