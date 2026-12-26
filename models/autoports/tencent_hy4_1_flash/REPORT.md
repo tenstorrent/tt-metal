@@ -55,13 +55,13 @@ for one user at temperature 0.9, against about 160 without (measured on the boar
 
 ## 2. Prefill
 
-FPU utilization = FPU floor / measured. With routed experts a chunk also has to read its experts, so the floor of all limits (FPU, DRAM, L1) is given too.
+FPU utilization = FPU floor / measured. With routed experts a chunk also has to read its experts, so the floor of all limits (stage by stage the largest of FPU, DRAM and the links between the chips) is given too.
 
 | One chunk, whole model | Measured, ms | Floor of all limits, ms | Utilization of that | FPU floor, ms | FPU utilization |
 |---|---|---|---|---|---|
 | 128 | 66.3 (62.4 as a prompt) | 34.8 | 0.52 | 3.0 | 0.05 |
-| 512 | 99.4 | about 52 | 0.52 | 12.1 | 0.12 |
-| 2048 | 231.7 | about 102 | 0.44 | 49.1 | 0.21 |
+| 512 | 99.4 (100.8 as a prompt) | about 52 | 0.52 | 12.1 | 0.12 |
+| 2048 | 231.7 (256 as a prompt) | about 101 | 0.44 | 49.1 | 0.21 |
 
 Counted up from profiles of six layers (6ccbcdf5d03; PREFILL.md has every part with its floor). Largest gaps at 2048: experts and sparse attention, together half of
 the gap. The table by prompt length (128, 4096, 32768, 131072, 1048576) without the server is queued (p_n1_lengths). Through the server, 9ce1b20a885:
@@ -69,6 +69,7 @@ the gap. The table by prompt length (128, 4096, 32768, 131072, 1048576) without 
 | Prompt | 128 | 512 | 2048 | 4096 | 8192 | 32768 | 131072 | 1048576 |
 |---|---|---|---|---|---|---|---|---|
 | First token, s | 0.082 | 0.121 | 0.302 | 0.615 | 1.275 | 5.701 | to measure | to measure |
+| FPU floor of the prefill, s | 0.003 | 0.012 | 0.049 | 0.099 | 0.204 | 0.837 | 3.42 | 31.9 |
 
 ## 3. Served speed
 
@@ -154,7 +155,31 @@ None in tt-metal (`git diff bringup-base` shows only this folder) and none in vl
 - **Prompts in chunks of 128, 512 and 2048**, chosen by measured time (641 tokens are 512 + 128).
 - **One user and 16 users have programs of their own;** 2 to 16 running requests use the 16-user program.
 - **KV pool of 1,572,864 tokens** shared by 16 slots (needed: 1,048,576).
-- **No unfused version;** the separate programs that exist (change of program, snapshots, prefill's chain of programs) are listed with reasons in DESIGN.md and PREFILL.md.
+- **No unfused version;** the separate programs that exist (change of program, snapshots, prefill's chain of programs) are listed with reasons in the next section.
+
+## What is not one program
+
+Decode is one program for all 42 layers, one for each number of users. Prefill is a trace of 990 programs a chunk (128, 512) or 1,268 (2048): 22 in a layer with
+sliding attention, 27 in one with sparse attention (45 at 2048). Every one is a `ttnn.generic_op` with our own kernels; there is no other ttnn op, only copies, reads, traces and events.
+Cost of the cuts in ms per chunk at 128 / 512 / 2048, counted up from six layers (6ccbcdf5d03, one profile each). **Gap:** no core of the chip runs. **Idle:** mean wait
+of a stage's cores behind their own last kernel until its slowest core ends; an upper limit of what overlap could give, not an expected gain.
+
+| Programs | What they hold | Why cut there | Gap | Idle |
+|---|---|---|---|---|
+| attention matmul; o_proj, to bf16 | projections in front of and behind the attention | possible; does not pay: under 1 ms in all | 0.23 / 0.23 / 0.28 | 0.7 / 0.6 / 0.7 |
+| swa | whole sliding attention with softmax and ring state | one program already | 0.07 / 0.07 / 0.07 | 0 |
+| keys and state | sparse attention: norms, pooled keys, what decode reads | layer 41 ends here; does not pay | 0.03 / 0.03 / 0.03 | 0.4 / 0.4 / 0.3 |
+| scores, lists, choice, sparse attention, parts, sum of parts (per 512 tokens) | selection and attention | lists and parts are exchanges between the chips; the choice needs all chips' lists. Starting on what has arrived: possible, not built | 0.14 / 0.14 / 0.25 | 0.9 / 1.9 / 11.1 |
+| shuffle out, boundary, shuffle in (twice a layer) | sums to the tokens' owner chips, residual, norm, inputs back out | exchange over the ring; constants and tables of the next stage already load beside it. Norm on rows as they arrive: possible, not built | 0.28 / 0.70 / 1.15 | 2.2 / 4.2 / 12.3 |
+| matmul 1, glue 1, shuffle 1, glue 2 | router, shared expert, choice of 16 experts | an expert's tasks need the choices of all tokens | 0.19 / 0.47 / 0.28 | 0.8 / 2.4 / 5.5 |
+| experts | the routed experts | at 2048 not possible beside a neighbour: its buffers fill L1 (the residual waits in DRAM) | 0.02 / 0.02 / 0.02 | 2.6 / 3.0 / 2.4 |
+| sums to bf16, tilize, shuffle 2, add parts; matmul 2, 3, glue 5 | sum of a token's experts, way back up | shuffle 2 crosses the chips; the matmuls: possible, does not pay | 0.17 / 0.17 / 0.15 | 1.3 / 2.0 / 6.2 |
+| start; layer 0's MLP (5 programs); engram (5, at 2048 5 passes of 5) | once, once, four times per chunk | engram at 2048 in passes for lack of L1; the rest does not pay | 0.03 / 0.08 / 0.30 | 0.3 / 0.4 / 2.1 |
+| **Sum** | | | **1.2 / 1.9 / 2.5** | **9.1 / 14.8 / 40.6** |
+| change of program (arena load) | loads the tables of decode or prefill into L1 | decode and prefill share the same L1 | 0.12 ms into prefill, 0.41 to one user, 0.51 to 16 | |
+| ring snapshot copy | sliding windows, DRAM to DRAM | only every 16,384 tokens and at a prompt's end; not in any step | not measured | |
+
+Fusing without overlap would save the gaps, 1 to 2 %. The idle time (14 %, 15 %, 18 % of the chunk) is not shown to be out of reach: no bound yet for starting a stage on the rows that have arrived.
 
 ## Known limits
 
