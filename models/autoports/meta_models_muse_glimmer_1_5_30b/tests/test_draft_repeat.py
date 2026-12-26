@@ -8,7 +8,7 @@ import torch
 from collections import Counter
 from types import SimpleNamespace as NS
 RUNS, R = map(int, (sys.argv[1:] + ["250", "16"][len(sys.argv) - 1 :])[:2]); sys.argv[1:] = []; os.environ["MUSE_SPEC_LANES"] = str(R)
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft_lane import W, G, close_mesh, fill, np, open_mesh, record, ttnn
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft_lane import W, G, cache, close_mesh, fill, np, open_mesh, record, ttnn
 C, P, SIZE = 40, 2100, 16 if R == 16 else 4; Q = np.arange(0, R, SIZE)  # the groups' leaders
 
 
@@ -28,11 +28,13 @@ def run(g, first, table):
     return cycles, text
 
 
-def stored(g):
-    h = hashlib.sha256()
+def stored(g, table, end):
+    """digests of the K, V that every group's cycles stored, P to end, and of the whole cache: past a run's end stands what the run before left"""
+    at = P // 128; blocks = table[:, at : end // 128 + 1]; x = torch.stack([x for u in cache(g.spec.drafter.full.kv, blocks.reshape(-1).tolist(), 0, 128 * blocks.size) for x in u])
+    own = {hashlib.sha256(y[:, P - 128 * at : end - 128 * at].contiguous().numpy().tobytes()).hexdigest()[:12] for y in x.unflatten(1, (len(table), -1)).unbind(1)}; h = hashlib.sha256()
     for t in (s for pair in g.spec.drafter.full.kv for t in pair for s in ttnn.get_device_tensors(t)):
         h.update(ttnn.to_torch(t, dtype=torch.float32).contiguous().numpy().tobytes())
-    return h.hexdigest()[:12]
+    return "groups differ" if len(own) > 1 else own.pop(), h.hexdigest()[:12]
 
 
 if __name__ == "__main__":
@@ -49,16 +51,17 @@ if __name__ == "__main__":
                 x.append(int(g.read_finish(g.decode(s))[0]))
         seen, wrong, kv = [], 0, []
         for i in range(RUNS):
-            x = plain[i % 2]; cycles, text = run(g, x[0], np.repeat(table[:-1], SIZE, 0)); seen.append(cycles); kv.append(stored(g)); wrong += text != x[: len(text)]
+            x = plain[i % 2]; cycles, text = run(g, x[0], np.repeat(table[:-1], SIZE, 0)); seen.append(cycles); kv.append(stored(g, table[:-1], P + len(text) - 1)); wrong += text != x[: len(text)]
             if i % 50 == 49:
-                print(f"OUT {i + 1} runs: {len({json.dumps(c) for c in seen})} kinds, {len(set(kv))} of K, V, {wrong} texts unlike the plain one", flush=True)
+                print(f"OUT {i + 1} runs: {len({json.dumps(c) for c in seen})} kinds, {len({k for k, _ in kv})} of their K, V, {len(set(kv[1:]))} of the whole cache from run 1 on, {wrong} texts unlike the plain one", flush=True)
         common = lambda x: [Counter(x[k::2]).most_common(1)[0][0] for k in range(2)]; odd = 0  # noqa: E731  of each text
-        keys, usuals = common(kv), [json.loads(c) for c in common([json.dumps(c) for c in seen])]
+        keys, wholes, usuals = common([k for k, _ in kv]), common([k for _, k in kv]), [json.loads(c) for c in common([json.dumps(c) for c in seen])]
         for i, c in enumerate(seen):
             usual, key = usuals[i % 2], keys[i % 2]; at = next((k for k in range(C + 1) if k >= min(len(c), len(usual)) or c[k] != usual[k]), None)
-            if at is not None or kv[i] != key:
-                odd += 1; print(f"OUT run {i}: K, V {'as usual' if kv[i] == key else 'unlike'}" + (f"; drafts unlike from cycle {at} on: {c[at : at + 1]}, usual {usual[at : at + 1]}" if at is not None else ""), flush=True)
-        ok = not odd and not wrong and not any("groups differ" in u for u in usuals); print(f"OUT {odd} of {RUNS} runs ({RUNS * (C + 1)} launches) unlike the usual one, {wrong} texts unlike the plain one", flush=True)
+            same = kv[i][0] == key and (kv[i][1] == wholes[i % 2] or not i)  # nothing stood past the end of run 0
+            if at is not None or not same:
+                odd += 1; print(f"OUT run {i}: K, V {'as usual' if same else f'unlike: {kv[i]}, usual {key, wholes[i % 2]}'}" + (f"; drafts unlike from cycle {at} on: {c[at : at + 1]}, usual {usual[at : at + 1]}" if at is not None else ""), flush=True)
+        ok = not odd and not wrong and not any("groups differ" in u for u in usuals + keys); print(f"OUT {odd} of {RUNS} runs ({RUNS * (C + 1)} launches) unlike the usual one, {wrong} texts unlike the plain one", flush=True)
         g.close()
     finally:
         close_mesh(mesh)
