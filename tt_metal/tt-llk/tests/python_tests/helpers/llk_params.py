@@ -523,6 +523,14 @@ class ReducePool(Enum):
         return f"PoolType::{self.value}"
 
 
+class DataLayout(Enum):
+    """How a tile's rows sit in Dest, ``ckernel::DataLayout``: tilized faces, or
+    the tile's 32 rows one after another."""
+
+    TILE = "TILE"
+    ROW_MAJOR = "ROW_MAJOR"
+
+
 class ReduceOrder(Enum):
     """Order of the chained SFPU reduce passes in sources/sfpu_reduce_multidim_test.cpp, all under one
     shared init_reduce. Mirrors the REDUCE_ORDER_* constants there."""
