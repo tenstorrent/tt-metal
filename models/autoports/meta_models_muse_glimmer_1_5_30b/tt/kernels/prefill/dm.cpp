@@ -314,6 +314,20 @@ void kernel_main() {
             for (uint32_t c = 0; c < 8; ++c) noc_async_write(ar + O_X + (i * 8 + c) * T32, go.get_noc_addr(in_page0 + i * 208 + c), T32);
     }
 #endif
+    {  // the hidden row the call asks for (segment words 2, 3: token in the chunk, page) -> row-major fp32 page
+        const InterleavedAddrGen<true> gl = {.bank_base_address = get_common_arg_val<uint32_t>(NL + 6), .page_size = 26624};
+        vu32* c0 = reinterpret_cast<vu32*>(ctrl);
+        for (uint32_t g = 0; g < c0[0]; ++g) {
+            const uint32_t tok = c0[18 + 4 * g], page = c0[19 + 4 * g];
+            if (tok == 0xFFFFFFFF || tok / (32 * R) != team) continue;
+            const uint32_t i = tok / 32 % R, r = tok % 32, off = (r / 16) * 2048 + (r % 16) * 64;
+            for (uint32_t c = 0; c < 8; ++c) {
+                const uint32_t a = ar + O_X + (i * 8 + c) * T32 + off;
+                noc_async_write(a, gl.get_noc_addr(page, (s * 8 + c) * 128), 64);
+                noc_async_write(a + 1024, gl.get_noc_addr(page, (s * 8 + c) * 128 + 64), 64);
+            }
+        }
+    }
     ts(13);
 #if PROF
     *reinterpret_cast<vu32*>(sync + 16 * 4) = ts_i;

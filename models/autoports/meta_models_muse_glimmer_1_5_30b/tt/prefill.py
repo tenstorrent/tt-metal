@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 
 import ttnn
@@ -70,7 +71,7 @@ class Plan:
     w_slots: int = 0
     in_slots: int = 3
     kv_half: int = 2
-    limit: int = 1_300_000
+    limit: int = 1_250_000  # CB bytes: leaves 200 KB at the top of L1 to decode and the sampler
     regions: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -85,6 +86,8 @@ class Plan:
         off |= {"Q": off["ARO"], "G": off["AGR"], "MRG": off["P"], "NUM": off["RED"], "Q2": off["XN"],
                 "P4": off["XN"] + 4 * R * T16}  # fmt: skip
         self.regions, self.arena = off, o
+        if o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096 + 5 * 24 * 1088 > self.limit:
+            self.in_slots = 2
         fixed = o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096
         if not self.w_slots:
             self.w_slots = min(40, (self.limit - fixed) // (24 * 1088))
@@ -105,9 +108,17 @@ N_SEM = 14
 class Prefill:
     """Weights and KV are DESIGN.md's tensors; this class owns the small ones (constants, norm weights, rope, embedding)."""
 
-    def __init__(self, mesh, ck: L.Checkpoint, weights, kv, *, layers=None, dtypes=None, embed=None, max_pos=8192, fid=None):
-        """weights[l] = {"A": tensor, "M": tensor}; kv[l] = tensor"""
+    BUCKETS = (1, 2, 4)  # tile rows per core: 128, 256, 512 tokens
+
+    def __init__(self, mesh, ck: L.Checkpoint, weights, kv, *, embed=None, last=None, max_pos=8192, layers=None, dtypes=None, fid=None):
+        """weights: list or dict by layer of {"A": tensor, "M": tensor}; kv: list or dict by layer; embed: the raw bf16
+        embedding rows (or decode's (rows, scales)); last: interleaved row-major fp32 DRAM tensor [1, 1, 1, 6656], where
+        submit() leaves the hidden state of the row asked for; max_pos: positions served (multiple of 128).
+        With `last` every bucket is built here; otherwise the tests call build()."""
+        by_layer = lambda x: x if isinstance(x, dict) else dict(enumerate(x))  # noqa: E731
+        weights, kv = by_layer(weights), by_layer(kv)
         self.mesh, self.ck, self.weights, self.kv = mesh, ck, weights, kv
+        self.max_pos, self.last = max_pos, last
         self.layers = sorted(weights) if layers is None else layers
         self.dtypes = dtypes or {l: {"A": "bfp8", "M": "bfp8"} for l in weights}
         self.fid = {"QKVG": "HIFI2", "O": "HIFI2", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": "false"} | (fid or {})
@@ -123,16 +134,23 @@ class Prefill:
             nw[l, 0] += ck.layer(l, "post_attention_layernorm")
             nw[l, 1] += ck.layer(l, "post_feedforward_layernorm")
         self.nw = self.rm(nw.reshape(1, 1, -1, 256), ttnn.float32)
-        pos = torch.arange(max_pos).float()[:, None] / (500000.0 ** (torch.arange(0, 128, 2).float() / 128))[None]
-        self.rope = ttnn.from_torch(torch.cat([pos.cos(), pos.sin()], -1)[None, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                    device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)  # fmt: skip
-        self.embed = embed
+        f = 1.0 / 500000.0 ** (torch.arange(0, 128, 2, dtype=torch.float64) / 128)
+        rope = torch.empty(1, 1, -(-max_pos // 128) * 128, 128, dtype=torch.bfloat16)
+        for a in range(0, rope.shape[2], 65536):  # angles in fp64: fp32 is off by up to 0.06 rad at 1M
+            t = torch.arange(a, min(a + 65536, rope.shape[2]), dtype=torch.float64)[:, None] * f
+            rope[0, 0, a : a + 65536] = torch.cat([t.cos(), t.sin()], -1).to(torch.bfloat16)
+        self.rope = ttnn.from_torch(rope, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)  # fmt: skip
+        self.embed = embed[0] if isinstance(embed, (tuple, list)) else embed
         spec = ttnn.ShardSpec(crs(ALL), [1, 512], ttnn.ShardOrientation.ROW_MAJOR)
         self.sync = ttnn.from_torch(torch.zeros(1, 1, 110, 512, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                     device=mesh, mesh_mapper=rep,
                                     memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec))  # fmt: skip
         self.xy = {c: self._v(c) for c in ALL}
-        self.progs = {}
+        self.buckets = [128 * r for r in self.BUCKETS]
+        self.max_tokens = self.buckets[-1]
+        self.traces, self.compiled = {}, set()
+        self.progs = {r: self.build(Plan(r)) for r in self.BUCKETS} if last is not None else {}
 
     def rm(self, x, dt):
         return ttnn.from_torch(x, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -143,34 +161,41 @@ class Prefill:
         return v.x | v.y << 8
 
     # ---- control words (compute.cpp, dm.cpp, kv_read.cpp)
-    def control(self, plan: Plan, rows):
-        """rows: [(tokens of [start, end), start, page_table_row)], start a multiple of 128 -> (control page, block list)"""
-        ctrl = torch.zeros(plan.ctrl_bytes // 4, dtype=torch.int64)
+    def control(self, plan: Plan, rows, last_row=None):
+        """rows: [(tokens of [start, end), start, page_table_row)], start a multiple of 128; last_row: the row whose last
+        hidden state goes to `last` -> (control page, block list, token index of every row's last token in the chunk)"""
+        none = 0xFFFFFFFF
+        ctrl = np.zeros(plan.ctrl_bytes // 4, np.uint32)
         blk = ctrl[64:128].reshape(16, 4)
-        blk[:, 1:3] = 0xFFFFFFFF
+        blk[:, 1:3] = none
         b, old, new, last = 0, ([], []), [], []
         for g, (toks, start, table) in enumerate(rows):
-            assert start % 128 == 0 and g < 8
-            p0, n = start // 128, -(-len(toks) // 128)
-            for i in range(n):
-                blk[b + i] = torch.tensor([p0 + i, int(table[p0 + i]), g, 0])
-            ctrl[512 + b * 128 : 512 + b * 128 + len(toks)] = torch.as_tensor(toks)
-            ctrl[16 + 4 * g], ctrl[17 + 4 * g] = p0, p0 + n
-            old[0].extend(int(x) for x in table[max(0, p0 - 16) : p0])
-            old[1].extend(int(x) for x in table[:p0])
-            new.extend(int(x) for x in table[p0 : p0 + n])
+            toks, table = np.asarray(toks), np.asarray(table)
+            p0, n = int(start) // 128, -(-len(toks) // 128)
+            assert start % 128 == 0 and n and start + len(toks) <= self.max_pos, (start, len(toks), self.max_pos)
+            assert b + n <= plan.R, "rows do not fit the bucket"
+            blk[b : b + n, 0], blk[b : b + n, 1], blk[b : b + n, 2] = np.arange(p0, p0 + n), table[p0 : p0 + n], g
+            ctrl[512 + b * 128 : 512 + b * 128 + len(toks)] = toks
             last.append(b * 128 + len(toks) - 1)
+            ctrl[16 + 4 * g : 20 + 4 * g] = p0, p0 + n, last[-1] if g == last_row else none, 0
+            old[0].append(table[max(0, p0 - 16) : p0])
+            old[1].append(table[:p0])
+            new.append(table[p0 : p0 + n])
             b += n
-        assert b <= plan.R, "rows do not fit the bucket"
-        ctrl[0], ctrl[2], ctrl[3] = len(rows), len(old[0]) + len(new), len(old[1]) + len(new)
-        lst = [0, 0, len(old[0]) + len(new), len(old[1]) + len(new), len(new), 0, len(old[0]) + len(new)] + [0] * 9
-        lst += old[0] + new + old[1] + new
-        out = torch.zeros(self.list_words, dtype=torch.int64)
-        out[: len(lst)] = torch.tensor(lst)
-        to32 = lambda x: torch.where(x >= 2**31, x - 2**32, x).to(torch.int32)[None, None, None]  # noqa: E731
-        return to32(ctrl), to32(out), last
+        parts = [*old[0], *new, *old[1], *new]
+        n_new = b
+        n_s, n_g = (sum(map(len, o)) + n_new for o in old)
+        ctrl[0], ctrl[2], ctrl[3] = len(rows), n_s, n_g
+        lst = np.zeros(self.list_words(plan), np.uint32)
+        lst[2:7] = n_s, n_g, n_new, 0, n_s
+        if parts:
+            ids = np.concatenate(parts)
+            lst[16 : 16 + len(ids)] = ids
+        page = lambda x: torch.from_numpy(x.view(np.int32))[None, None, None]  # noqa: E731
+        return page(ctrl), page(lst), last
 
-    list_words = 16 * 1200
+    def list_words(self, plan):  # every row of a bucket can start near max_pos
+        return -(-(16 + plan.R * (-(-self.max_pos // 128) + 18)) // 16) * 16
 
     # ---- the program
     def build(self, plan: Plan, *, x_in=None, x_out=None, prof=False, opt="O2"):
@@ -179,9 +204,9 @@ class Prefill:
         nl, l0 = len(self.layers), self.layers[0]
         assert self.layers == list(range(l0, l0 + nl))
         ctrl = self.rm(torch.zeros(1, 1, 1, plan.ctrl_bytes // 4, dtype=torch.int32), ttnn.uint32)
-        lst = self.rm(torch.zeros(1, 1, 1, self.list_words, dtype=torch.int32), ttnn.uint32)
+        lst = self.rm(torch.zeros(1, 1, 1, self.list_words(plan), dtype=torch.int32), ttnn.uint32)
         d = {"PF_R": R, "NL": nl, "PF_L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
-             "KV_SLOTS": 2 * plan.kv_half, "CTRL_BYTES": plan.ctrl_bytes, "LIST_BYTES": self.list_words * 4, "PROF": int(prof),
+             "KV_SLOTS": 2 * plan.kv_half, "CTRL_BYTES": plan.ctrl_bytes, "LIST_BYTES": self.list_words(plan) * 4, "PROF": int(prof),
              "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
@@ -207,7 +232,8 @@ class Prefill:
         tb = [L.TILE_BYTES[self.dtypes[l][t]] for l in self.layers for t in "AM"]
         wb = [self.weights[l][t].buffer_address() for l in self.layers for t in "AM"]
         dm_common = kvb + [self.nw.buffer_address(), ctrl.buffer_address(), self.cst.buffer_address(), self.rope.buffer_address(),
-                           (x_in if x_in is not None else self.embed).buffer_address(), x_out.buffer_address() if x_out is not None else 0]  # fmt: skip
+                           (x_in if x_in is not None else self.embed).buffer_address(), x_out.buffer_address() if x_out is not None else 0,
+                           self.last.buffer_address() if self.last is not None else 0]  # fmt: skip
         mpd = ttnn.MeshProgramDescriptor()
         for chip in range(4):
             rw, rd, rc, rf, rk, rs = (ttnn.RuntimeArgs() for _ in range(6))
@@ -242,7 +268,7 @@ class Prefill:
             m = ttnn.MeshCoordinate(0, chip)
             mpd[ttnn.MeshCoordinateRange(m, m)] = prog
         io = [t for l in self.layers for t in (self.weights[l]["A"], self.weights[l]["M"], self.kv[l])]
-        io += [self.sync, self.nw, self.cst, self.rope, ctrl, lst] + [t for t in (self.embed, x_in) if t is not None]
+        io += [self.sync, self.nw, self.cst, self.rope, ctrl, lst] + [t for t in (self.embed, x_in, self.last) if t is not None]
         io.append(x_out if x_out is not None else self.sync)
         return {"mpd": mpd, "io": io, "ctrl": ctrl, "lst": lst, "plan": plan}
 
@@ -263,17 +289,46 @@ class Prefill:
         rd = lambda n: open(os.path.join(KDIR, n)).read()  # noqa: E731
         return rd(name).replace('#include "dm.hpp"', rd("dm.hpp").replace("#pragma once", ""))
 
-    def write(self, prog, rows):
-        ctrl, lst, last = self.control(prog["plan"], rows)
+    def write(self, prog, rows, last_row=None):
+        ctrl, lst, last = self.control(prog["plan"], rows, last_row)
         for x, t in ((ctrl, prog["ctrl"]), (lst, prog["lst"])):
             h = ttnn.from_torch(x, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(h, t)
         return last
 
-    def run(self, prog, rows):
-        last = self.write(prog, rows)
+    def run(self, prog, rows, last_row=None):
+        last = self.write(prog, rows, last_row)
         ttnn.generic_op(prog["io"], prog["mpd"])
         return last
+
+    # ---- serving
+    def warmup(self, trace: bool):
+        """runs (False) or captures (True) every bucket with an empty call: no KV block and not `last` is written"""
+        for r, prog in self.progs.items():
+            if r not in self.compiled:
+                self.run(prog, [])
+                self.compiled.add(r)
+        ttnn.synchronize_device(self.mesh)
+        if trace:
+            for r, prog in self.progs.items():
+                if r not in self.traces:
+                    t = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                    ttnn.generic_op(prog["io"], prog["mpd"])
+                    ttnn.end_trace_capture(self.mesh, t, cq_id=0)
+                    self.traces[r] = t
+
+    def submit(self, rows, last_row=None):
+        """Queue one chunk without waiting. rows: [(tokens of [start, end), start, physical blocks by position / 128)],
+        start a multiple of 128, together at most max_tokens after rounding every row up to 128. The last token's hidden
+        state (fp32, before the final norm) of rows[last_row] goes to `last`."""
+        need = sum(-(-len(t) // 128) for t, _, _ in rows)
+        r = next((r for r in self.BUCKETS if r >= need), None)
+        assert rows and r is not None, f"{need * 128} tokens after rounding, the largest bucket has {self.max_tokens}"
+        if r in self.traces:
+            self.write(self.progs[r], rows, last_row)
+            ttnn.execute_trace(self.mesh, self.traces[r], cq_id=0, blocking=False)
+        else:
+            self.run(self.progs[r], rows, last_row)
 
 
 def print_profile(pf, chips=(0,)):
