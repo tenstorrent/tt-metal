@@ -13,6 +13,7 @@ from pathlib import Path
 from .evals.score import score
 from .results import table
 from .roofline import DRAM, SPEC, decode
+from .serving.settings import compare
 from .serving.summary import report
 from .stages import read
 
@@ -115,6 +116,7 @@ def main(args):
     jobs = [args.physical, args.served.parent, args.gpqa.parent, args.swe.parent, args.terminal.parent]
     if any(revision(folder) != rev for folder in jobs):
         raise ValueError("The gate snapshots span different server commits")
+    compare([args.api, *jobs[1:]])
     rows = []
 
     def gate(label, needed, measured, met):

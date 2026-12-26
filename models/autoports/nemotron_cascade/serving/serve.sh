@@ -53,7 +53,7 @@ if [[ $1 == --prefix && ${CASCADE_CACHE_CHAT_TOKENS:-1} == 1 ]]; then
     server=(models.autoports.nemotron_cascade.serving.cached_server --tokenizer-mode cascade_chat)
 fi
 # Give EngineCore time to release TT traces and close the fabric before worker exit.
-exec "$root/python_env/bin/python" -m "${server[@]}" \
+set -- -m "${server[@]}" \
     --model "$ckpt" --served-model-name "$name" --host 127.0.0.1 --port 8394 \
     --shutdown-timeout 60 --tensor-parallel-size 1 --dtype bfloat16 --max-model-len 1048576 --block-size 128 \
     --max-num-seqs 16 --max-num-batched-tokens 1024 --enable-chunked-prefill \
@@ -64,3 +64,7 @@ exec "$root/python_env/bin/python" -m "${server[@]}" \
     --enable-auto-tool-choice --tool-call-parser qwen3_coder --max-logprobs 20 --enable-prompt-tokens-details \
     --generation-config vllm --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":-1}' \
     --additional-config '{"tt":{"fabric_config":"FABRIC_1D_RING","l1_small_size":24576,"worker_l1_size":'"$worker_l1"','"$sampling"'"prefill_chunk_alignment":128,"decode_interleave_prefill_steps":1,"decode_interleave_decode_steps":3,"trace_mode":"decode_only","trace_region_size":'"$trace_region"',"dispatch_core_axis":"col"}}'
+if [[ -f job.log && -f models/autoports/nemotron_cascade/serving/settings.py ]]; then
+    "$root/python_env/bin/python" -m models.autoports.nemotron_cascade.serving.settings capture "$@"
+fi
+exec "$root/python_env/bin/python" "$@"
