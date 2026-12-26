@@ -7,6 +7,11 @@ Everything is repeated from the same state, so a slot's tokens must be the same 
 A slot whose prompt ends inside a group of 4 tokens reads that end again before every stretch: the keys of its unfinished group have one place,
 which later groups use too.
 
+With HY41_SPEC=3 (drafts per round) the stretches of one user are half of all, and go through the rounds of tt/spec. Every other slot then runs at
+temperature 0.9 with a seed of its own there. Their tokens are compared with a plain run, single rows of the verify pass; the first difference to the
+one-user program is only counted (near ties may fall the other way, SPECULATIVE.md). After half of these stretches the last token is read only when the
+next stretch has been submitted, as when a request ends under vLLM.
+
 A stop is reported by name with HY41_BAIL (waits give up after so many cycles), else by the backend with HY41_TRIAGE.
 
   HY41_BAIL=300000000 tools/djob.sh -n soak -t 2400 -- python -u tests/test_soak.py MINUTES [seed] [most rows of a stretch]"""
@@ -15,7 +20,7 @@ import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
-from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, DecodeStep, Reload
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, DecodeStep, Reload, Sampling
 
 IDS = "/home/ttuser/bringup-hy41-opus56/work/own/own_131k_prompt.json"
 LENGTHS = [38076, 27058, 300, 1500, 2049, 5000, 9100, 17000, 33000, 12000, 700, 130, 2460, 24000, 3500, 641]
@@ -28,6 +33,32 @@ def prompt_ids():
     return [int(v) for v in d]
 
 
+def single_rows(b, last3, pos, slot, sampling, n):
+    """n tokens by passes of one row, without a drafter"""
+    b.spec.stop()
+    v = b.verify
+    v.block([int(t) for t in last3], pos, slot, sampling)
+    out = []
+    for _ in range(n):
+        out.append(int(v.tokens(v.step())[0]))
+        if v.trace is None:
+            v.capture()
+    return np.array(out, np.int32)
+
+
+def one_user(b, last3, pos, slot, sampling, n):
+    """n tokens by the one-user program, as without HY41_SPEC"""
+    b.spec.stop()
+    spec, b.spec, out, step = b.spec, None, [], Reload(np.array([slot], np.int32), np.array([pos], np.int32), np.array([last3], np.int32), [sampling])
+    try:
+        for _ in range(n):
+            out.append(int(b.read_end(b.read_begin(b.decode(DecodeStep(1, "token", step)))[0])[0]))
+            step = None
+    finally:
+        b.spec = spec
+    return np.array(out, np.int32)
+
+
 def main(minutes, seed, most):
     rng, ids, bail = np.random.default_rng(seed), prompt_ids(), int(os.environ.get("HY41_BAIL", 0))
     os.environ.setdefault("HY41_PREFILL", "128,512,2048")
@@ -37,12 +68,15 @@ def main(minutes, seed, most):
         b = DeviceBackend(m, SNAP, None, plan)
         b.allocate(plan.pool_tokens // plan.kv_block)
         b.warmup(False), b.warmup(True)
+        spec = getattr(b, "spec", None) is not None
+        how = [Sampling(0.9, 1000 + s) if spec and s % 2 else GREEDY for s in range(16)]  # of a slot in the stretches of one user
+        parted, late = {}, None  # parted: slot -> first token that the one-user program chooses otherwise
 
         def look(what):
-            n, bad = 0, [(name, d) for name, d in (("one", b.u.d), ("sixteen", b.sixteen.d)) if b.arena.now == name]
+            n, bad = 0, [(name, d) for name, d in (("one", b.u.d), ("sixteen", b.sixteen.d), *([("verify", b.verify.d)] if spec else [])) if b.arena.now == name]
             for name, d in bad:
                 seen = {}
-                for *_, who, wait, want, had in (k if name == "sixteen" else k[:1] + k[2:] for k in d.stuck(d.read())):
+                for *_, who, wait, want, had in (k[:1] + k[2:] if name == "one" else k for k in d.stuck(d.read())):
                     seen.setdefault((_[1].rstrip("0123456789"), who, wait, want, had), []).append(f"{_[0]}:{_[1]}")
                 n += len(seen)
                 print(f"RES {what}: {len(seen)} kinds of waits gave up in the program '{name}'", flush=True)
@@ -78,8 +112,18 @@ def main(minutes, seed, most):
                 wrong += 1
                 print(f"RES WRONG first token of slot {s}: {got}, was {first[s]}, after {steps} steps", flush=True)
 
+        def read_late():
+            """the token that the last stretch of one user left unread"""
+            nonlocal late, wrong
+            if late:
+                (h, s, i), late = late, None
+                x = int(b.read_end(b.read_begin(h)[0])[0])
+                if x != ref[1, s][i]:
+                    wrong += 1
+                    print(f"RES WRONG slot {s} (position {LENGTHS[s]}): token {i}, read late, after {steps} steps", flush=True)
+
         while time.time() < end:
-            k = min(most, int(rng.choice([1, 2, 2, 2, 3, 3, 4, 5, 8, 12, 16])))
+            k = 1 if spec and rng.random() < 0.5 else min(most, int(rng.choice([1, 2, 2, 2, 3, 3, 4, 5, 8, 12, 16])))
             rows = [int(v) for v in rng.permutation(16)[:k]]
             for s in rows:
                 if LENGTHS[s] % 4 and s in moved:
@@ -90,10 +134,28 @@ def main(minutes, seed, most):
             pos, last3, slot = np.full(B, -1, np.int32), np.full((B, 3), PAD_ID, np.int32), np.full(B, -1, np.int32)
             for i, s in enumerate(rows):  # the first new token, already known, is consumed first
                 slot[i], pos[i], last3[i] = s, LENGTHS[s], hist[s][-2:] + [first[s]]
-            out, ahead = [], [b.decode(DecodeStep(B, "token", Reload(slot, pos, last3, [GREEDY] * B)))]
+            samp = [how[rows[0]]] if B == 1 else [GREEDY] * B
+            if spec and B == 1 and (1, rows[0]) not in ref:  # both plain runs once, from the same state
+                read_late()  # the host's loop keeps the lines of its last rounds only
+                s = rows[0]
+                x = one_user(b, last3[0], int(pos[0]), s, samp[0], MOST)
+                if LENGTHS[s] % 4:
+                    again(s)
+                ref[1, s] = single_rows(b, last3[0], int(pos[0]), s, samp[0], MOST)
+                if LENGTHS[s] % 4:
+                    again(s)
+                    moved.add(s)
+                if (x != ref[1, s]).any():
+                    parted[s] = int((x != ref[1, s]).argmax())
+            out, ahead = [], [b.decode(DecodeStep(B, "token", Reload(slot, pos, last3, samp)))]
+            read_late()
+            keep = spec and B == 1 and n > 2 and rng.random() < 0.5
             for i in range(n):
                 if i + 1 < n:
                     ahead.append(b.decode(DecodeStep(B, "token", None)))
+                if keep and i == n - 1:
+                    late = ahead.pop(0), rows[0], i
+                    break
                 t = time.time()
                 out.append(b.read_end(b.read_begin(ahead.pop(0))[0]).copy())
                 t = time.time() - t
@@ -113,13 +175,18 @@ def main(minutes, seed, most):
                     print(f"RES WRONG slot {s} (position {LENGTHS[s]}) in the {B}-user program: token {int((x[:c] != r[:c]).argmax())} of the stretch differs, rows {rows}, after {steps} steps", flush=True)
                 elif len(x) > len(r):
                     ref[B, s] = x
-            if rng.random() < 0.6:
+            if rng.random() < 0.6 and not late:
                 for s in rng.permutation(16)[: int(rng.integers(1, 3))]:
                     again(int(s))
             if time.time() > say:
                 say += 60
                 print(f"RES {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
+        read_late()
         look("at the end")
+        if spec:
+            c = b.stats()
+            print("RES rounds:", {k: v for k, v in c.items() if k.startswith("spec_")}, f"; {c['spec_tokens_read'] / max(1, c['spec_rounds_read']):.2f} tokens a round", flush=True)
+            print(f"RES the one-user program chooses another token within {MOST} in {len(parted)} of {sum(k[0] == 1 for k in ref)} slots, first at (slot: token) {parted}", flush=True)
         print(f"RES {'PASS' if not wrong else 'FAIL'} {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
         b.close()
     sys.exit(bool(wrong))
