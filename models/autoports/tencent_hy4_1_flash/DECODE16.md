@@ -265,17 +265,19 @@ pass it), and collecting with rare cuts instead of a heap (exact, but about twic
 
 ## Item checks (`tests/test_dec16.py`) whose limits had been raised or that had been dropped
 The first limits stand again (fa0e875ce8f and the commit of this list). Values are the worst user's relative error in the last run that measured it, all of 2026-12-26 and
-all from before the build now served; no item test has run since the limits are back. "Fails" is what that value means against the limit, and it counts as failed.
+most from before the build now served; the sparse items' are from kernels equal to the served ones (dfbbf310fb3, 3923cf275a1). "Fails" is what that value means against the limit, and it counts as failed.
 
 | Check | First limit | Raised to, in | Last value (log) | At the first limit |
 |---|---|---|---|---|
-| sparse, divisors against the reference | 1e-2 | dropped, dcc138826f9 | 1.9e-2 (1226_060051), 1.2e-2 (1226_060054) | **fails** |
+| sparse, divisors against the reference | 1e-2 | dropped, dcc138826f9 | 1.9e-2 reason (1226_132749), 1.2e-2 mixed4k (1226_132754) | **fails** |
 | sparse, sums over all chips, per head | 1e-2 (first version's check) | 3e-2 when written, a086dfa15b8 | 2.6e-2, 2.5e-2 (the same two) | **fails** |
+| sparse, sums from the device's query, per head | 1e-2 (new, dfbbf310fb3) | - | layer 5: 5.9e-3 reason, 1.8e-2 mixed4k (the same two); layer 1: 2.6e-2 mixed4k (1226_135514) | **fails** |
+| sparse, sums from the device's query, per user | 1e-2 | - | layer 5: 2.7e-3, 7.6e-3 (the same two); layer 1: 1.0e-2 (1226_135514) | **fails** on layer 1 |
 | first sparse version, last job: sums per head | 1e-2 | 3e-2, a086dfa15b8 | 1.6e-2 (1226_035003) | **fails** |
 | experts, latent (moe_in) | 5e-3 | 2e-2, taken over from test_dec.py (9b1ae11c845) | 9.5e-3 (1226_014753) | **fails** |
 | experts, shared expert | 1e-2 | 3e-2, taken over from test_dec.py (9b1ae11c845) | 9.0e-3 (1226_014753) | holds |
 | streams after an item that is not the experts' | 5e-3 | 1e-2, taken over from test_dec.py (0f1b31f0331) | 4.2e-3 (1226_033130) at most | holds |
-| sparse item alone: streams after it, next input, copies of it | 5e-3, 1e-2, equal bits | not run: `compare` returned before them for the second version, a086dfa15b8 | never measured | not known |
+| sparse item alone: streams after it, next input, copies of it | 5e-3, 1e-2, equal bits | not run: `compare` returned before them for the second version, a086dfa15b8; they run again since a2d7cad1571 | streams 3.4e-3, 4.4e-3, layer 1 1.9e-3; next input 3.9e-3, 5.5e-3; bits equal | holds |
 | streams after chained layers | 0.1 (test_dec.py) | 0.15 when written, 8ffe5a7682d | 4.6e-2 (1226_023239) | holds |
 | first sparse version, kv_a, rope part | 1e-2 | dropped, 44f7ec7247d | 9.9 (1226_025335) | **failed** when it was dropped |
 | copies in other rows (test_step16) | equal bits | equal values, 87d05a3505c: +0 and -0 passed as equal | all rows equal at every run of `repeat`, which compares values too | not known for the sign of a zero |
@@ -290,9 +292,43 @@ Causes, as far as known:
   | mixed4k, 711-3888 | 3.9e-2 | 2.5e-2 | 1.7e-2 | 1.2e-2 |
 
   So with these formats no kernel can keep the two limits, and both checks stay as failed. What the kernels add themselves: against fp64 on the device's own query the divisors are off by
-  1.4e-3 and 2.2e-3, the sums by 2.7e-3 and 7.6e-3 per user. Per head (limit 1e-2) the check is new and has not run. o, the quotient, is within its limit (5.9e-3, 7.6e-3 of 1e-2).
+  1.4e-3 and 2.2e-3, the sums by 2.7e-3 and 7.6e-3 per user. o, the quotient, is within its limit (5.9e-3, 7.6e-3 of 1e-2).
+- sums from the device's query, per head: two causes in the check's inputs and one in the arithmetic. Worst of 32 rows x 32 heads, mixed4k, fp64 on what the user cores hold
+  (`HY41_DUMP`, 1226_135510 and 1226_135514):
+
+  | | layer 5 | layer 1 |
+  |---|---|---|
+  | the reference's groups, its own new row (the check) | 2.7e-2 | 2.6e-2 |
+  | the new token's row as the device wrote it | 2.7e-2 | 2.6e-2 |
+  | the groups the device chose | 1.1e-2 | 1.4e-2 |
+  | both: the kernels' own part | 4.3e-3 | 1.2e-2, 2 of 1024 heads over 1e-2 |
+
+  Past position 2048 the device chooses 0 to 4 of the 511 groups differently, all of them near the cut (24 in 12 rows on either layer). The formats alone (query and head weights bf16,
+  keys bfp8, scores fp64) miss 19 on layer 5 and 23 on layer 1 at the same positions, fp64 without rounding none. The check stays and counts as failed; d6f610bd69e puts the
+  one with the device's groups and row beside it, at the same limit. What layer 1 has left is the next section.
 - moe_in: the bfp8 weights, by the one-user test's check on the same weights (2.3e-3 and 1.8e-3 of 4e-3, 1226_012858_dsadec); this test has no such check of its own.
 - kv_a: not established. Nothing was written down when the check went. Only the first version was concerned, which is deleted; the one left checks the token's rotary part.
+
+## The error of the sparse attention's scores: the FPU's lanes
+Source: tt-isa-documentation, TensixTile/TensixCoprocessor/MatrixUnitArithmetic.md (exact model, Blackhole). MVMUL adds products in lanes of 8. In each fidelity phase a lane takes its largest
+product's exponent, shifts the others to it and **rounds each to 10 fractional bits** before it adds them. A small product beside a large one loses its low bits there; DEST as fp32 comes too late
+to help. The rotary part of q . l (64 places, tiles 16 and 17) has products of some hundreds that cancel, the latent part has not.
+
+Evidence, layer 1, mixed4k (1226_135514), the model computed on the host from the tiles the user cores held:
+
+| | measured | the model |
+|---|---|---|
+| score, back from the exponential, 57,590 scores of 5 heads: rms, largest error | 0.051, 0.26 | 0.044, 0.25; correlation with the measured 0.85 |
+| what is left without the model's part | 0.0267 | the bf16 rounding of the exponential alone: 0.0265 |
+| of it from the 16 latent tiles / the 2 rotary ones | - | 0.0006 / 0.044 |
+| sums, 32 rows x 32 heads: worst, over 1e-2, over 5e-3 | 1.2e-2, 2, 18 | 1.2e-2, 2, 18 |
+| the same with HiFi4: worst, over 1e-2, over 5e-3 (trial, 1226_140946) | 1.2e-2, 3, 22 | no gain: rms 0.044 with HiFi3 and with HiFi4 |
+
+An error of 0.16 in a score is 1 % in its exponential, so it shows where one token carries most of a head's sum (position 1891, head 16: 80 %). In o it mostly cancels (3.9e-3 there), as
+sum and divisor carry the same factor.
+
+`HY41_ROT=4` (u_att_c.hpp, default 1): the rotary tiles in 4 passes, pass p with the query's places p, p + 4, .. and zeros elsewhere, so 2 products share a lane instead of 8. Other
+orders by the model, rms of the score on layer 1: 2 passes 0.032, 4 passes 0.020, 8 passes 0.011; the two sources swapped 0.044; the places sorted by size 0.033.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
