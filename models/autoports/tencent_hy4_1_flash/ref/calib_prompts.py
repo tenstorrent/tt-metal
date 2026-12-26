@@ -8,6 +8,7 @@ the base commit: the model calls the tools and its commands run in a container w
 
   python calib_prompts.py check                                  # overlap, prompt tokens, generated-token estimate
   python calib_prompts.py serve --port 8000 --out <dir>          # answers, 16 at a time, ids as served
+  python calib_prompts.py more --port 8000 --out <dir>           # goes on with the replies their cap cut off
   python calib_prompts.py finish --out <dir> [--tokens 80000]    # sources.json (held-out own_* goldens appended)
 
 `serve` writes <dir>/replies/<id>/ per prompt and `finish` links them to <dir>/NN/ as `gptq.py calib` reads them (roles: 0 template, 1 user,
@@ -539,6 +540,48 @@ def serve(out, port, concurrency, temperature, top_p, tokens=0):
     return finish(out, tokens) or bool(bad)  # what was answered is usable; a second call asks for the rest
 
 
+def more(out, port, concurrency, tokens):
+    """Goes on with the replies that their cap cut off, from the ids they had, until they end or have `tokens` more: without it
+    the set is nearly all thinking and hardly any answers. A reply that was continued once is not continued again."""
+    t0, lock, total, todo, bad = time.time(), threading.Lock(), [0], [], []
+    for d in sorted(os.listdir(f"{out}/replies")):
+        f = f"{out}/replies/{d}/source.json"
+        z = json.load(open(f)) if os.path.exists(f) else {}
+        if z.get("finish_reason") == "length" and not z.get("continued"):
+            todo.append((f"{out}/replies/{d}", z))
+    print(f"{len(todo)} replies to continue", flush=True)
+
+    def one(d, z):
+        seq, roles = np.load(f"{d}/tokens.npy").tolist(), np.load(f"{d}/roles.npy").tolist()
+        assert len(seq) == z["T"], f"{len(seq)} tokens on disk, {z['T']} in source.json"
+        c = post(port, dict(model=MODEL, prompt=seq, max_tokens=tokens, temperature=z["temperature"], top_p=z["top_p"], return_token_ids=True), 3600)  # fmt: skip
+        o = c["token_ids"]
+        assert c.get("prompt_token_ids") in (None, seq), "the server used other prompt ids"
+        assert o, "empty reply"
+        new = d + ".more"
+        os.makedirs(new, exist_ok=True)
+        np.save(f"{new}/tokens.npy", np.array(seq + o, dtype=np.int64))
+        np.save(f"{new}/roles.npy", np.array(roles + [2] * len(o), dtype=np.int8))
+        z = dict(z, T=len(seq) + len(o), reply=z["reply"] + len(o), continued=len(o), finish_reason=c["finish_reason"])
+        json.dump(z, open(f"{new}/source.json", "w"), indent=1)
+        for n in ("source.json", "tokens.npy", "roles.npy"):  # an interruption in between fails the length check above
+            os.replace(f"{new}/{n}", f"{d}/{n}")
+        os.rmdir(new)
+        with lock:
+            total[0] += len(o)
+            print(f"{time.strftime('%H:%M:%S')} {z['id']:22s} {len(o):5d} more ({c['finish_reason']}); {total[0]} in {time.time() - t0:.0f} s", flush=True)
+
+    with ThreadPoolExecutor(concurrency) as ex:
+        for d, f in [(d, ex.submit(one, d, z)) for d, z in todo]:
+            try:
+                f.result()
+            except Exception as e:
+                bad.append(d)
+                print("FAILED", d, f"{type(e).__name__}: {e}", flush=True)
+    print(f"{len(todo) - len(bad)} continued, {total[0]} tokens in {time.time() - t0:.0f} s", flush=True)
+    return finish(out) or bool(bad)
+
+
 def link(out, k, src):
     """<out>/NN/ holds the token files of one sequence, one copy on disk. Always relinked: a number that kept a file of
     an earlier, differently ordered run would pair the wrong tokens with the wrong roles."""
@@ -613,18 +656,20 @@ def finish(out, tokens=0):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["check", "serve", "finish"])
+    ap.add_argument("what", choices=["check", "serve", "more", "finish"])
     ap.add_argument("--out", default="/home/ttuser/bringup-hy41-opus56/work/calib_gen")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--words", type=int, default=8, help="check: the length of a forbidden word run")
-    ap.add_argument("--tokens", type=int, default=0, help="finish: stop at about this many calibration tokens, one kind "
+    ap.add_argument("--tokens", type=int, default=0, help="more: at most this many further tokens per reply (6000); finish: stop at about this many calibration tokens, one kind "
                     "after the other (0: every reply; the fp32 pass costs about 2.0 ms per token and layer)")  # fmt: skip
     a = ap.parse_args()
     if a.what == "check":
         sys.exit(check(a.words))
     if a.what == "serve":
         sys.exit(serve(a.out, a.port, a.concurrency, a.temperature, a.top_p, a.tokens))
+    if a.what == "more":
+        sys.exit(more(a.out, a.port, a.concurrency, a.tokens or 6000))
     sys.exit(finish(a.out, a.tokens))

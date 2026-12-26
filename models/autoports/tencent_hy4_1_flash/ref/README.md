@@ -232,7 +232,13 @@ card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the fo
 - The fp32 pass of `gptq.py calib` costs about 2.0 ms per token and layer (91 s per layer for 45.8K tokens, held-out ones included, 6 threads
   on 3 cores): about 2 h for 80K tokens plus the 12K of own_*, about 4 h for every reply. `finish --tokens 80000` takes one reply of each kind
   in turn up to that size and leaves the rest spare. Doubling the older set gained 2%; whether that holds for this text is not measured.
-- Tested end to end against a stand-in server (82 prompts, tool calls, resume, renumbering); never yet against the real build.
+- Answered on 2026-12-26 by a 16-user build that later stopped once (open defect): 82 replies, 293527 tokens, 194662 generated. They read as
+  sane text: no broken characters, no repetition loop (16-token runs, compression ratio). Overlap of replies and tool output with eval and
+  golden text: chat markup, licence headers and common Python idioms, and in `46_agent` eight runs of C function signatures, probably from
+  code that `long32k` quotes: that session stays out of the fit.
+- Fault of the first run: the caps were too small. 66 of the 68 long single prompts were cut off while still thinking, so outside the agent
+  sessions only 1365 of the generated tokens are answers. `calib_prompts.py more` continues such replies from the ids they had, by up to
+  6000 tokens; it has to run before the fit. Tested against the stand-in server only.
 - `own_texts.py pair DIR ID=NAME` writes one generated reply twice, as the ids served and as its text tokenised again: the difference of
   their fp32 excess (`sampled.py`) is the share of the 0.032 nats that re-tokenising costs, the last part of that split still open.
 - `gptq.py table` compares the table `tt/weights/image.py` decodes the codes with against `gptq.cpp` on 4096 random inputs (524288 values,
