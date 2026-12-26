@@ -61,7 +61,8 @@ def breakdown(u, last3, pos):
         u.d.arena.now = None  # the image again: all counts from zero
         u.force(last3, pos)
         d.run(k)
-        mem = d.read()[0, d.ix[d.r.root]]
+        mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)[d.ix[d.r.root]].astype(np.int64).astype(np.uint32)
+        print(f"breakdown: {k} of {len(items)} items", flush=True)
         at = lambda i, j: int(mem[(M.STAMPS + (i % 4) * 64) // 4 + j])
         done = [at(i, 0 if items[i][0] == HEAD else 7) for i in range(k - 4, k)]
         for i in range(1, 4):

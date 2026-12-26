@@ -43,17 +43,18 @@ scores; the state is not that of a real long text, so this gives times, not accu
 | 131072 | 6.91 | 4.84 | 0.70 | 145 |
 | 1048576 | 8.29 | 5.18 | 0.62 | 121 |
 
-**Measured before a fix** (465650a4980: below a cut of about -16 the sparse layers' choice of groups counted some twice; possible only past
-2,048 tokens; whether it happened in this run is not known). To be repeated.
-
 Accuracy at 32K against fp32 (the assistant's tokens):
 
 | Positions | Scored | KL mean | KL p95 | Top-1 % |
 |---|---|---|---|---|
-| 4096-8191 | 56 | 0.018 | 0.088 | 92.9 |
-| 8192-16383 | 57 | 0.036 | 0.161 | 94.7 |
-| 16384-32767 | 489 | 0.022 | 0.092 | 94.1 |
-| 32768-33151 | 383 | 0.018 | 0.073 | 95.8 |
+| 4096-8191 | 56 | 0.018 | 0.084 | 92.9 |
+| 8192-16383 | 57 | 0.046 | 0.156 | 94.7 |
+| 16384-32767 | 489 | 0.022 | 0.087 | 94.5 |
+| 32768-33151 | 383 | 0.019 | 0.072 | 95.6 |
+
+Measured again at 04:03Z after the fix of the sparse layers' choice (465650a4980). The fault had been active in the first run: every
+bucket past 2,048 tokens changed, none before. The effect was small: all 1009 positions KL mean 0.0219 / top-1 94.65 before, 0.0228 /
+94.85 after.
 
 ## API parameter tests, first server build (2026-12-26 03:00Z, server started from commit 41ae96b7858)
 
