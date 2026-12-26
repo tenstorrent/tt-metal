@@ -70,7 +70,7 @@ def run(
     prompt_groups=False,
     route_pipeline=True,
     partial_layout=0,
-    whole_experts=False,
+    whole_experts=None,
     line_exchange=0,
     buffer_wave=True,
     push_wave=True,
@@ -249,6 +249,8 @@ def run(
         if line_exchange:
             assert push_wave and line_exchange in (3, 4, 5)
             defines.append(("LINE_EXCHANGE", str(line_exchange)))
+        if whole_experts is None:
+            whole_experts = pair_shared and not long_prompt
         if whole_experts:
             assert pair_shared and not long_prompt
             defines.append(("WHOLE_EXPERTS", "1"))
