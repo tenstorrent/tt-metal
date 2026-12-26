@@ -179,6 +179,7 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
     for no in (0, 1):
         q = sr[:, n1 == no]
         print(f"RES   readers on NoC {no}, us: " + ", ".join(f"{a} {f(us(q[:, :, i]))}" for a, i in zip(names, (20, 21, 22, 24))) + f"; list to end {f(us(q[:, :, 16] - q[:, :, 23]))}")
+    print("RES   sending per reader, us (mean of chips): " + " ".join(f"{c[0]},{c[1]}/n{n1[k]}:{us(sr[:, k, 24]).mean():.0f}" for k, c in enumerate(readers)))
     reads = sw[0, 0, 6] * 8 * EXPERT
     print(f"RES SUMMARY layer {layer} {text} T {T} cap {cap}: {end.max():.0f} us (chips {end.round().astype(int).tolist()}), {reads / end.max() / 1e3:.0f} GB/s read; error max {e_k.max():.1e}", flush=True)
     return fails
