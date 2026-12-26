@@ -59,6 +59,9 @@ def close(name, a, b):
 
 
 def main(layers, texts, a):
+    if "groups" in a:
+        for t in texts:
+            group_reference(t)  # a text without one stops here, not when half of the run is through
     ck = Checkpoint()
     tab = E.Tables() if "ram" in a else E.Tables(ram=False, populate=False, keep_warm=0)
     span = (2040, 2150) if "long" in a else (2440, 2520) if "model" in a else (0, 80)
@@ -455,7 +458,7 @@ def parts(one, v, name):
             p, d, A = (one, one.d, M) if rows == 0 else (v, v.d, SM)
             it = d.items if rows == 0 else d.items[: d.nv]
             put = (lambda: one.force(tok[pos : pos + 3], pos, 1)) if rows == 0 else (lambda: v.block(tok[pos : pos + rows + 2], pos, 0))
-            took, stamps = np.zeros(len(it) - 1), {}
+            took, stamps, back = np.zeros(len(it) - 1), {}, {}
             # a program cut short has to end with a layer: the readers deliver a layer's weights as one stretch, and wait for ever if its later items never take theirs
             for n in [i + 1 for i in range(2, len(it)) if i + 1 == len(it) or it[i + 1][1] != it[i][1]]:
                 v.d.arena.now = None  # all counts from zero
@@ -467,6 +470,9 @@ def parts(one, v, name):
                 mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)
                 t = [int(min((mem[d.ix[x], (A.STAMPS + 512 + (i % 4) * 64) // 4].astype(np.int64) for x in d.r.W), key=int)) for i in range(max(0, n - 4), n)]
                 took[max(0, n - 4) : n - 1] = [((y - x) % 2**32) / 1350 for x, y in zip(t, t[1:])]
+                for i in range(max(0, n - 4), n - 1):
+                    if it[i][0] in (SWA, DSA, MOE, DENSE):
+                        back[i] = way_back(mem, d, A, i, rows)
                 if it[n - 2][0] == SWA:
                     stamps[n - 2] = window_stages(mem, d, A, n - 2, rows)
             v.d.arena.now = None
@@ -485,6 +491,29 @@ def parts(one, v, name):
             for i, x in sorted(stamps.items()):
                 print(f"window item of layer {it[i][1]}, {rows} rows at {pos}: {took[i]:.1f} us | " + ", ".join(f"{k} {y:.1f}" for k, y in x.items()), flush=True)
             print(f"RES   window items, mean of the layers: {np.mean([took[i] for i in stamps]):.1f} us | " + ", ".join(f"{k} {np.mean([x[k] for x in stamps.values()]):.1f}" for k in next(iter(stamps.values()))), flush=True)
+            sums = {}
+            for kind, name_ in ((SWA, "window"), (DSA, "sparse"), (MOE, "experts"), (DENSE, "dense")):
+                x = np.array([y for i, y in back.items() if it[i][0] == kind])
+                if len(x):
+                    sums[name_] = x.sum() / 1e3
+                    print(f"RES   way back at {pos}, {rows} rows, {name_}, {len(x)} items: {x.sum(1).mean():.1f} us (median {np.median(x.sum(1)):.1f}) | " + ", ".join(f"{k} {y:.1f}" for k, y in zip(BACK, x.mean(0))), flush=True)
+            print(f"RES   way back at {pos}, {rows} rows, all {len(back)} items: {sum(sums.values()):.3f} ms = " + " + ".join(f"{k} {y:.3f}" for k, y in sums.items()), flush=True)
+            np.savez(WORK / "spec" / f"way_back_{pos}_{rows}.npz", took=took, item=np.array(sorted(back)), kind=np.array([it[i][0] for i in sorted(back)]), back=np.array([back[i] for i in sorted(back)]))
+
+
+BACK = ("summed over W cores, sent", "chips' sums here", "products done", "scalars at root or users", "scalars sent", "owners' input sent", "input sent", "input at W")
+
+
+def way_back(mem, d, A, i, rows):
+    """us between the stages after the last owner of chip 0 has all partial sums of item i, to the next item's input at the first W core: the same steps for every kind of
+    item (but engram) and in both programs. Each stage from its last core to the next one's last core, so that they add up; the last one ends at the first W core"""
+    c, one = d.r, rows == 0
+    S = lambda cs, who, j, k=i: [int(mem[d.ix[x], (A.STAMPS + who * 256 + (k % 4) * 64) // 4 + j]) for x in cs]
+    hub, user = ([c.root], [c.root]) if one else ([c.hub], c.user)
+    z = S(c.own, 0, 3)[0]
+    us = [[((x - z + 2**31) % 2**32 - 2**31) / 1350 for x in S(*y)] for y in ((c.own, 0, 3), (c.own, 0, 4), (c.own, 0, 5), (c.own, 0, 6), (user, 0, 3), (user, 0, 6 if one else 4), (c.own, 0, 8), (hub, 0, 7), (c.W, 2, 0, i + 1))]
+    t = [max(x) for x in us[:-1]] + [min(us[-1])]
+    return np.diff(t)
 
 
 def window_stages(mem, d, A, i, rows):
@@ -535,18 +564,29 @@ def starts(one, v, name, times):
         check(f"start {i + 1} of {times}: went through, logits as at the first", all(np.array_equal(x, y) for x, y in zip(got, first)))
 
 
+def group_reference(name):
+    """-> groups that layer 41 chooses [T, 511], what they come from, positions whose choice is a tie"""
+    own = WORK / "spec" / "own"
+    try:
+        sel = Golden(name).stage(41, "index_selected").numpy()
+        return sel, "fp32", np.zeros(len(sel), bool)
+    except FileNotFoundError:
+        pass
+    if (own / f"{name}_sel41.npz").exists():  # ref/group_reference.py
+        z = np.load(own / f"{name}_sel41.npz")
+        return z["sel"], "fp32", z["tie"]
+    sel = torch.load(own / f"{name}.pt", weights_only=False, mmap=True)["sel"][-1].numpy()  # ref/spec_own.py
+    return sel, "fp32 with the devices' weight formats", np.zeros(len(sel), bool)
+
+
 def groups(one, v, name, slot):
     """both programs over a text (the pass: 4 and 5 rows); from 2048 on the KL and the relative error of the logits (their mean removed) at every position with a
-    reference, and at every 20th the groups chosen in layer 41, against each other and the reference's: fp32 where its stages are kept, else ref/spec_own.py's
-    state, which has the devices' weight formats"""
+    reference, and at every 20th the groups chosen in layer 41, against each other and the reference's (group_reference)"""
     g, m, d = Golden(name), v.m, one.d
     tok, n = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int), len(g.tokens)
     at = {int(p): i for i, p in enumerate(np.asarray(g.logit_positions())) if p >= 2048}
-    look, table = list(range(2050, n, 20)), lambda s: {int(b): k for k, b in enumerate(d.table[s, : (n - 1) // 256 + 1])}
-    try:
-        sel, src = g.stage(41, "index_selected").numpy(), "fp32"
-    except FileNotFoundError:
-        sel, src = torch.load(WORK / "spec" / "own" / f"{name}.pt", weights_only=False, mmap=True)["sel"][-1].numpy(), "fp32 with the devices' weight formats"
+    sel, src, tie = group_reference(name)
+    look, table = [p for p in range(2050, n, 20) if not tie[p]], lambda s: {int(b): k for k, b in enumerate(d.table[s, : (n - 1) // 256 + 1])}
     want = {p: set(sel[p][sel[p] >= 0].tolist()) - {p // 4} for p in look}
     ids = lambda x, inv, c: {(inv.get(int(y) >> 4, -9999) * 16 + (int(y) & 15)) * 4 + c for y in x}
     got, out, p, k = ({}, {}), ({}, {}), 0, 0
