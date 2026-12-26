@@ -71,6 +71,13 @@ def test_runner_starts_glm54_with_media_and_mtp(monkeypatch, tmp_path):
     assert runner["ADAPTER"]._release_path is None
 
 
+def test_runner_refuses_media_with_mtp_unless_the_model_takes_both(monkeypatch, tmp_path, expect_error):
+    monkeypatch.setattr(GLM54Adapter, "supports_media_with_mtp", False)
+    with expect_error(AssertionError, "supports_media_with_mtp=False"):
+        _runner_globals(monkeypatch, tmp_path)
+    assert _runner_globals(monkeypatch, tmp_path, PREFILL_MTP_LEVELS="0")["MEDIA_MAX_REFS"] == 4
+
+
 @pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL", None])
 def test_released_checkpoint_refuses_media(monkeypatch, tmp_path, expect_error, env):
     for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL"):
