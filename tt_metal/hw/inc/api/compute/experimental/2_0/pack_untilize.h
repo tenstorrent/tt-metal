@@ -291,7 +291,6 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)      | uint32_t   | >= 0                                    | False (default = 0)   |
  * | Function   | tile_dst_rt_offset | Runtime offset of the tile index in DEST from which to pack    | uint32_t   | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  * | Function   | output_tile_index  | Tile of out where the block's first tile row starts            | uint32_t   | >= 0                                    | False (default = 0)   |
- * | Function   | row_offset         | Row-major rows to shift the output down by (a stick inside a tile row, e.g. pooling one output row at a time); non-block-float out | uint32_t | >= 0 | False (default = 0) |
  */
 // clang-format on
 template <
@@ -309,8 +308,7 @@ ALWI void pack_untilize_dest_block(
     LLKOperand<OutFormat, OutShape> out,
     std::uint32_t block_c_index = 0,
     std::uint32_t tile_dst_rt_offset = 0,
-    std::uint32_t output_tile_index = 0,
-    std::uint32_t row_offset = 0) {
+    std::uint32_t output_tile_index = 0) {
     static_assert(diagonal == false, "pack_untilize_dest_block: diagonal is only supported on WH.");
     static_assert(is_legal_tile_shape(OutShape), "pack_untilize_dest_block: illegal output tile shape.");
     static_assert(
@@ -332,8 +330,7 @@ ALWI void pack_untilize_dest_block(
           narrow_row,
           row_num_datums,
           tile_dst_ct_offset,
-          dense>(
-        block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset, row_offset)));
+          dense>(block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset)));
 }
 
 // clang-format off
