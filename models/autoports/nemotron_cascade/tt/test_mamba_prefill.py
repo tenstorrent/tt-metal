@@ -27,6 +27,7 @@ def exercise(
     fold_norm=False,
     defer_write=False,
     push_bc=0,
+    pair_carry=False,
 ):
     from transformers import DynamicCache
 
@@ -79,6 +80,7 @@ def exercise(
             fold_norm=fold_norm,
             defer_write=defer_write,
             push_bc=push_bc,
+            pair_carry=pair_carry,
             timing=timer,
         )
 
@@ -148,6 +150,7 @@ def exercise(
                 fold_norm=fold_norm,
                 defer_write=defer_write,
                 push_bc=push_bc,
+                pair_carry=pair_carry,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -208,6 +211,7 @@ def exercise(
                 fold_norm=fold_norm and physical == 128,
                 defer_write=defer_write and physical == 128,
                 push_bc=push_bc if physical == 128 else 0,
+                pair_carry=pair_carry and physical == 128,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -286,6 +290,7 @@ def main():
     p.add_argument("--compare-push", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--push-defer", action="store_true")
     p.add_argument("--push-lookahead", action="store_true")
+    p.add_argument("--compare-pair-carry", action="store_true")
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -356,8 +361,12 @@ def main():
                 schemes.extend(
                     (args.push_defer, push, 96 < n <= 128 or args.push_lookahead) for push in args.compare_push
                 )
-                for delay, push, ahead in schemes:
-                    print(f"SSD grouped square accumulation, {delay=} {push=} {ahead=}", flush=True)
+                for delay, push, ahead, pair in (
+                    (*entry, pair)
+                    for entry in schemes
+                    for pair in ((False, True) if args.compare_pair_carry else (False,))
+                ):
+                    print(f"SSD grouped square accumulation, {delay=} {push=} {ahead=} {pair=}", flush=True)
                     other = exercise(
                         dev,
                         i,
@@ -374,6 +383,7 @@ def main():
                         fold_norm=True,
                         defer_write=delay,
                         push_bc=push,
+                        pair_carry=pair,
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)

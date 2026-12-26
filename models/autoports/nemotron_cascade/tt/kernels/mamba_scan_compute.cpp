@@ -197,6 +197,32 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
         add_binary_tile(i, 4 + i, i);
     }
     output(next, 4);
+#elif defined(PAIR_CARRY)
+    // Two rank updates and two previous states fit in one half of
+    // Dst. Overlap packing with the next pair of matrix products.
+    cb_reserve_back(next, 4);
+    pack_reconfig_data_format(next);
+    for (uint32_t i = 0; i < 4; i += 2) {
+        tile_regs_acquire();
+        reconfig_data_format<SrcOrder::Reverse>(23, 26);
+        matmul_init(23, 26);
+        matmul_tiles(23, 26, 0, i, 0);
+        matmul_tiles(23, 26, 0, i + 1, 1);
+        copy_from(prior, i, 2);
+        copy_tile(prior, i + 1, 3);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(2, carry);
+        mul_unary_tile(3, carry);
+        add_binary_tile_init();
+        add_binary_tile(0, 2, 0);
+        add_binary_tile(1, 3, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, next);
+        pack_tile(1, next);
+        tile_regs_release();
+    }
+    cb_push_back(next, 4);
 #else
     cb_reserve_back(next, 4);
     pack_reconfig_data_format(next);
