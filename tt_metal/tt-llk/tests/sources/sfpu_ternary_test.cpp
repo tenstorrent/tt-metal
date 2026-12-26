@@ -211,11 +211,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t block_tiles = std::min(TILE_CNT - block_start, MAX_TILES_DEST);
                     for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
                     {
+                        // Same per-tile re-inits as L1_TO_L1; neither waits on a dvalid.
+                        _llk_math_eltwise_unary_datacopy_init_<data_copy_type, is_fp32_dest_acc_en>(
+                            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces), formats.math);
                         if constexpr (!unpack_to_dest)
                         {
                             _llk_math_eltwise_unary_datacopy_<data_copy_type, DST_SYNC_MODE, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
                                 block_tile, formats.math, formats.math);
                         }
+                        test_utils::call_ternary_sfpu_operation_init<SFPU_TERNARY_OPERATION, APPROX_MODE, is_fp32_dest_acc_en>();
                         // SFPU cost is data-independent, so MATH_ISOLATE aliases operands to adjacent Dest slots.
                         test_utils::call_ternary_sfpu_operation<
                             DST_SYNC_MODE,
@@ -244,6 +248,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
                         _llk_math_wait_for_dest_available_<DST_SYNC_MODE>();
+                        // Per-tile re-inits, also run by MATH_ISOLATE. Production ternary_sfpu_no_bcast_ttt.cpp also pays, per
+                        // tile, the llk_unpack_A_init in each copy_init, two more per-operand datacopy inits and three srcA
+                        // reconfigs; none of these are timed here.
                         _llk_math_eltwise_unary_datacopy_init_<data_copy_type, is_fp32_dest_acc_en>(
                             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces), formats.math);
                         _llk_math_eltwise_unary_datacopy_<data_copy_type, DST_SYNC_MODE, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
