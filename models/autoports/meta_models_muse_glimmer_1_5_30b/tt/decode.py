@@ -197,11 +197,11 @@ class Decode:
 
         kvring = lambda cores: cb(self.kv_ring * KVB, cores, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))  # noqa: E731
 
-        def sums():  # groups: partial sums of every row between the chunks of shared blocks
+        def sums():  # groups: partial sums of a unit's rows (common.hpp, UNIT) between the chunks of shared blocks
             if self.groups:
                 for cores in ([c for c in sd if c in sc], [c for c in sd if c not in sc]):
                     if cores:
-                        q32(48, 5 * n, cores)
+                        q32(48, 5 * 4, cores)
 
         act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
         if self.halves & 1:

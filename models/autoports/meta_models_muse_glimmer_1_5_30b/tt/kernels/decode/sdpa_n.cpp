@@ -118,7 +118,7 @@ void kernel_main() {
                     const uint64_t dram = get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB);
                     const uint32_t block = last ? r.hi : r.hi - 1;
                     // the last row with a token in the block writes the tiles back, whole: another row's core may hold them too
-                    const bool store = unit || (last && !d::idle(q) && (d::last_of_group(q) || d::position(q + 1) / d::BLOCK != block));
+                    const bool store = unit ? d::position(q) / d::BLOCK <= block && (d::last_of_group(z) || d::position(e) / d::BLOCK != block) : (last && !d::idle(q) && (d::last_of_group(q) || d::position(q + 1) / d::BLOCK != block));
                     for (uint32_t g = d::leader(q); g < e; ++g) {
                         const uint32_t s = d::position(g), row = s % 32, jt = s % d::BLOCK / 32;
                         if (s / d::BLOCK != block) {

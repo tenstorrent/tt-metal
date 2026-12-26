@@ -108,15 +108,17 @@ inline uint32_t leader(uint32_t u) { return GROUPS ? reinterpret_cast<volatile u
 inline bool straddles(Range r, uint32_t u, uint32_t C) {
     return GROUPS && r.hi && (r.hi - 1) % SDPA == C && position(leader(u)) / BLOCK < r.hi;
 }
-// In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads: all of them have their
-// leader's core order, each block is read once and every row attends to it before it goes. (With fewer blocks the rows' own orders
-// spread the work better.) Idle rows, at the end of a group, stay alone. The rows u .. unit_end(l, u) - 1 are served together.
+// In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads by UNIT (4) rows: they have
+// their first row's core order, a block is read once and each of them attends to it before it goes. (More rows would need more L1
+// for their sums, and the reads already hide behind the compute; with fewer blocks the rows' own orders spread the work better.)
+// Idle rows, at the end of a group, stay alone. The rows u .. unit_end(l, u) - 1 are served together.
+constexpr uint32_t UNIT = 4;
 inline bool shares(uint32_t l, uint32_t u) { return GROUPS && !idle(u) && is_global(l) && position(leader(u)) / BLOCK >= SDPA; }
-inline uint32_t logical(uint32_t P, uint32_t l, uint32_t u) { return (P - 4 * (shares(l, u) ? leader(u) : u)) & (SDPA - 1); }
+inline uint32_t logical(uint32_t P, uint32_t l, uint32_t u) { return (P - 4 * (shares(l, u) ? u - (u - leader(u)) % UNIT : u)) & (SDPA - 1); }
 inline uint32_t unit_end(uint32_t l, uint32_t u) {
     uint32_t e = u + 1;
     if (shares(l, u)) {
-        while (e < NV && leader(e) == leader(u) && !idle(e)) {
+        while (e < NV && leader(e) == leader(u) && (e - leader(u)) % UNIT && !idle(e)) {
             ++e;
         }
     }
