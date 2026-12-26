@@ -173,6 +173,20 @@ another order is higher than itself in five of the six ranges (0.00591 over all)
 lies on the low side of chance here. An exp ten times more exact at the same cost (quartic, 14 instructions) was built and not taken: level at 131K and 32K,
 but the worst of five versions on the short texts (KL mean 0.00302, p95 0.00611). These texts do not separate the exps; tables in DESIGN.md.
 
+## Changes outside the model folder
+tt-metal: none by this run. `git diff bringup-base` also shows 43 deleted files of `models/demos/muse_glimmer_30b*`: they come from the setup commit 13cbb50ad31, not from this run.
+
+vllm-tt-plugin, after its base 431a5cb621b1; each is off by default and turned on by this model's `model_capabilities` or its own answer object:
+
+| commit | what | effect here |
+|---|---|---|
+| 3022e08 | a pending ordinary decode may say `host_answered`: the plugin does not block on it when submitting | the first token no longer waits for the first speculation cycle, about 22 ms |
+| 477313a | `spec_last_positions`: the model is told where each request ends | no cycle runs on after `max_tokens`: up to 18 ms less before the next request's first token |
+| d00476f | `spec_serves_logit_bias_min_p`: such requests are accepted while speculation is on and decoded without drafts, sampled on the host | API feature kept; on the CPU stand-in 71 completions equal those of a launch without speculation. Not in builds up to b7. While such a request runs, nobody in its steps speculates |
+
+The plugin's AGENTS.md (section 6) asks for a person's approval of every new model capability. The run's rules allow such switches here; before a pull request to the plugin the two new keys
+(`spec_last_positions`, `spec_serves_logit_bias_min_p`) still need that approval.
+
 ## Incidents
 - 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
   reset the boards as it does after an unclean exit; that `tt-smi -r` hung past its 300 s limit and device 3 dropped off PCIe. One more
