@@ -127,6 +127,11 @@ inline void project(uint32_t input, uint32_t kt) {
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(0, 1, 6);
+#ifdef POST_ONLY
+    if (core < 84) {
+        project(5, 32);
+    }
+#else
     normalize(core);
 #ifdef MOE
     expert_math(core);
@@ -139,6 +144,7 @@ void kernel_main() {
     if (core < 84) {
         project(5, 32);
     }
+#endif
 #endif
 #endif
 #ifdef TP_REDUCE

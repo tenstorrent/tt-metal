@@ -31,10 +31,13 @@ inline void collect(uint32_t core, uint32_t active, uint32_t n, uint32_t dst) {
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     stamp(0);
+#ifdef POST_ONLY
+    constexpr uint32_t width = 84;
+#else
     cb_reserve_back(7, 12);
     if (core < 12) {
         cb_wait_front(33, 1);
-#if defined(PROJECTION_ONLY) || defined(LM_HEAD)
+#if defined(PROJECTION_ONLY) || defined(LM_HEAD) || BATCH_SIZE > 16
         // Projection ablations also validate the padded rows against CPU.
         exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, 4096);
 #else
@@ -63,8 +66,9 @@ void kernel_main() {
     constexpr uint32_t width = WIDTH;
 #endif
 #endif
+#endif
 #ifndef LM_HEAD
-    if (core < 84) {
+    if (core < width) {
         cb_wait_front(6, 1);
         stamp(7);
     }

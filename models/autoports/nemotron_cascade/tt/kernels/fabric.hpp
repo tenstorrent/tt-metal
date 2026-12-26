@@ -14,21 +14,10 @@ inline void exchange(uint32_t core, uint32_t src, uint32_t dest, uint32_t bytes)
     noc_async_write_multicast_loopback_src(src, grid_addr(dest), bytes, 100);
 }
 
-// In decode only the two half-rows of each live user enter the next
-// projection. The matmul does not reduce across independent rows.
+// One packet per tile group. Splitting each row into two face transfers
+// costs more than the payload savings on this grid.
 inline void exchange_rows(uint32_t core, uint32_t src, uint32_t dest, uint32_t tiles = 1) {
-#if defined(PROJECTION_ONLY) || defined(LM_HEAD) || BATCH_SIZE > 16
     exchange(core, src, dest, 2048 * tiles);
-#else
-    for (uint32_t i = 0; i < tiles; i++) {
-        if constexpr (BATCH_SIZE == 16) {
-            exchange(core, src + i * 2048, dest + i * 2048, 1024);
-        } else {
-            exchange(core, src + i * 2048, dest + i * 2048, 32 * BATCH_SIZE);
-            exchange(core, src + i * 2048 + 512, dest + i * 2048 + 512, 32 * BATCH_SIZE);
-        }
-    }
-#endif
 }
 
 inline void barrier(uint32_t core) {

@@ -38,12 +38,13 @@ inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
             const InterleavedAddrGen<true> table = {
                 .bank_base_address = get_arg_val<uint32_t>(30 + (id >> 14)), .page_size = 64};
             const auto src = table.get_noc_addr((id & 16383) * 84 + start + i);
-            noc_async_read(src, get_write_ptr(9) + 64 * (row + 1), 64);
+            noc_async_read(src, get_write_ptr(9) + 64 * (row + 2), 64);
         }
         noc_async_read_barrier();
         for (uint32_t row = 0; row < BATCH_SIZE; row++) {
-            const auto* stick = ids + 16 * (row + 1);
-            auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb) + 2048 * i + row * 32);
+            const auto* stick = ids + 16 * (row + 2);
+            auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                get_write_ptr(cb) + 2048 * i + (row / 16) * 1024 + (row % 16) * 32);
             for (uint32_t j = 0; j < 8; j++) {
                 dst[j] = stick[j];
                 dst[128 + j] = stick[8 + j];
@@ -58,11 +59,13 @@ void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
 #ifdef EMBED
     if (core < 84) {
-        const InterleavedAddrGen<true> tokens = {.bank_base_address = get_arg_val<uint32_t>(14), .page_size = 64};
+        const InterleavedAddrGen<true> tokens = {
+            .bank_base_address = get_arg_val<uint32_t>(14), .page_size = BATCH_SIZE > 16 ? 128u : 64u};
         noc_async_read_page(0, tokens, get_write_ptr(9));
         noc_async_read_barrier();
     }
 #endif
+#ifndef POST_ONLY
     if (core < 12) {
 #ifdef EMBED
         embeddings(0, core * 7, 7);
@@ -76,10 +79,17 @@ void kernel_main() {
             fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 4, WIDTH);
         }
     }
+#endif
 #if defined(MOE)
     experts(core);
 #elif !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
+#ifdef POST_ONLY
+    if (core < 84) {
+        fetch(5, get_arg_val<uint32_t>(3), 0, 32);
+    }
+#else
     mixer(core);
+#endif
     if (core < 84) {
         for (uint32_t k = 0; k < 32; k += 4) {
             fetch(3, get_arg_val<uint32_t>(4), k * 84 + core, 4, 84);

@@ -72,7 +72,7 @@ def run(
     sizes = [7, 7, 84, 16, min(width, 81), 32, 8, 12, 1]
     specs = {i: (n, ttnn.bfloat16) for i, n in enumerate(sizes)}
     if ids is not None:
-        specs[9] = (1, ttnn.bfloat16)
+        specs[9] = (2 if batch > 16 else 1, ttnn.bfloat16)
     if route_union:
         assert mode == "MOE"
         specs.update({17: (5, ttnn.bfloat16), 18: (1, ttnn.bfloat16), 19: (1, ttnn.float32)})

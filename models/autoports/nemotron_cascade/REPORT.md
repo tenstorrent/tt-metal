@@ -1,4 +1,5 @@
-Current item — active-row multicast | 2026-12-26T02:09:08Z | Next — decoder accuracy and prompt kernels | B1 32768 DRAM unmeasured
+Current item — prompt integration | 2026-12-26T02:13:08Z | Next — decode weight overlap and 32K sweep | B1 32768 DRAM unmeasured
+
 
 ## Starting point
 
@@ -32,3 +33,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 | LM head | 785.43 | 344.06 | 441.37 |
 
 * Active-row multicast estimate 0.25 h. Baseline median writer cycles for norm exchange, first projection with exchange, mixer and output through TP were 32094, 178698, 315173 and 105374 for Mamba. MoE up with exchange took 268344 cycles. B1 needs 64 B of each 2048 B tile per core. Restrict the NoC writes to active faces, a 32× payload reduction at B1. Even recovering half the excess over the weight floors of Mamba input and MoE up would save about 3.03 ms over 23 pairs. Test against identical goldens.
+
+* 7d0b0aefffe joined 128-token teacher forcing, 124/128 top-1 matches, mean KL 0.010389, p95 0.013683 and 21.983 ms repeated B1 position-zero step with exact trace reset. Offline only. 5a633454a3e expert union reduced B16 layer 1 from 5035.7 µs (073db3b0545) to 3207.2 µs, 36.3% on this group. b917cb4ec5d active-row exchange regressed MoE to 518.76 µs, Mamba to 578.47 µs and GQA to 284.19 µs. Drop the extra packets. The reduced FP32 norm partial stays under test.
+* Prompt integration estimate 1.0 h. Per 32 tokens use fused embedding/norm/input projection, a stateful SSD or paged attention program, and fused output projection/TP/residual. The mixer spans a sequence of dependent positions and uses a different work partition and L1 footprint. The split allows grouping mixer work across token blocks. MoE keeps one program with union routing. With 64.54 mean unique experts, the padded expert groups cost ~9 weight streams in place of 32. At measured layer times this suggests ~100 ms per 32-token block vs 703 ms serial. Further grouping will be needed for TTFT.
