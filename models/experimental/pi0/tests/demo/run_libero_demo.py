@@ -140,6 +140,10 @@ def main():
         print(f"❌ No LIBERO images found in {LIBERO_IMAGES_DIR}")
         sys.exit(1)
 
+    if not wrist_images:
+        print(f"No *_wrist.png files found in {LIBERO_IMAGES_DIR}")
+        sys.exit(1)
+
     config = create_config()
     image_size = config.siglip_config.image_size
 
