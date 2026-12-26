@@ -809,12 +809,15 @@ union bstatus_u
 
 inline void init_prng_seed(const std::uint32_t seed)
 {
-    // The seed for PRNG should at least be initialized during chip boot-up time.
+    // Same ordering as Wormhole: the seed store and the SFPNOPs are different memory regions.
+    // Auto TTSync covers this when it is on; TRISC_CFG (STALLWAIT C10) does not depend on that.
+    // Lane 0 takes its seed ~780 cycles after the write is processed, so wait at least 800
+    // before any PRNG read. The stochastic-rounding PRNGs outside the Vector Unit finish
+    // nearer 1800 cycles; this wait is for the SFPU lanes dropout and rand read.
     volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
     cfg[PRNG_SEED_Seed_Val_ADDR32]         = seed;
-
-    // TODO: ckernel::wait does not work properly. Use ckernel::wait when fixed.
-    for (int i = 0; i < 600; i++)
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::TRISC_CFG);
+    for (int i = 0; i < 800; i++)
     {
         TTI_SFPNOP;
     }
