@@ -33,7 +33,6 @@
 #include "tt_metal/impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 
-#include <thread>
 #include "impl/context/metal_context.hpp"
 #include "common/tt_backend_api_types.hpp"
 
@@ -610,45 +609,33 @@ void run(
     std::map<tt_cxy_pair, std::vector<LinkStats>> sender_stats;
     std::map<tt_cxy_pair, std::vector<LinkStats>> receiver_stats;
 
-    // Create MeshWorkloads from programs for this iteration
-    bool slow_dispath_mode = std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr;
+    // The kernels run on active ethernet cores, which only slow dispatch can launch (main() checks the mode).
+    // Build each device's workload once, before the loop: the workloads must outlive their enqueue until Finish
+    // returns, and moving the programs into a new workload on every iteration would leave later iterations with
+    // moved-from programs.
+    std::vector<tt_metal::distributed::MeshWorkload> mesh_workloads(device_helper.devices.size());
+    for (size_t i = 0; i < device_helper.devices.size(); i++) {
+        mesh_workloads[i].add_program(
+            tt_metal::distributed::MeshCoordinateRange(
+                tt_metal::distributed::MeshCoordinate(0, 0), tt_metal::distributed::MeshCoordinate(0, 0)),
+            std::move(programs[i]));
+    }
     for (uint32_t iteration = 0; iteration < params.num_iterations; iteration++) {
         dump_eth_link_stats(
             device_helper, iteration, sender_stats, receiver_stats, params.num_iterations, false, iteration == 0);
-        if (slow_dispath_mode) {
-            std::vector<std::thread> threads;
-            for (size_t i = 0; i < device_helper.devices.size(); i++) {
-                const auto& device = device_helper.devices[i];
-                auto& program = programs[i];
-                tt_metal::distributed::MeshWorkload mesh_workload;
-                mesh_workload.add_program(
-                    tt_metal::distributed::MeshCoordinateRange(
-                        tt_metal::distributed::MeshCoordinate(0, 0), tt_metal::distributed::MeshCoordinate(0, 0)),
-                    std::move(program));
-                threads.emplace_back([&]() {
-                    // Use distributed::EnqueueMeshWorkload instead of LaunchProgram
-                    tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, false);
-                });
+        // Enqueue every device before waiting on any of them, so that senders and receivers run at the same time.
+        // A non-blocking enqueue in slow dispatch returns once the launch messages are written.
+        for (size_t i = 0; i < device_helper.devices.size(); i++) {
+            for (auto& [device_range, program] : mesh_workloads[i].get_programs()) {
+                // The profiler post-processing uses the runtime id as the iteration index.
+                program.set_runtime_id(iteration);
             }
-            for (auto& thread : threads) {
-                thread.join();
-            }
-        } else {
-            for (size_t i = 0; i < device_helper.devices.size(); i++) {
-                const auto& device = device_helper.devices[i];
-                auto& program = programs[i];
-                program.set_runtime_id(0);
-                tt_metal::distributed::MeshWorkload mesh_workload;
-                mesh_workload.add_program(
-                    tt_metal::distributed::MeshCoordinateRange(
-                        tt_metal::distributed::MeshCoordinate(0, 0), tt_metal::distributed::MeshCoordinate(0, 0)),
-                    std::move(program));
-                tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, false);
-            }
-            log_info(tt::LogTest, "Iteration {} Calling Finish", iteration);
-            for (const auto& device : device_helper.devices) {
-                tt_metal::distributed::Finish(device->mesh_command_queue(0));
-            }
+            tt_metal::distributed::EnqueueMeshWorkload(
+                device_helper.devices[i]->mesh_command_queue(0), mesh_workloads[i], false);
+        }
+        log_info(tt::LogTest, "Iteration {} Calling Finish", iteration);
+        for (const auto& device : device_helper.devices) {
+            tt_metal::distributed::Finish(device->mesh_command_queue(0));
         }
         dump_eth_link_stats(device_helper, iteration, sender_stats, receiver_stats, params.num_iterations, true);
     }
@@ -711,6 +698,16 @@ int main(int /*argc*/, char** argv) {
         .test_latency = test_latency,
         .disable_trid = disable_trid,
         .num_iterations = num_iterations};
+
+    // The sender and receiver kernels are placed on active ethernet cores. Fast dispatch does not launch kernels on
+    // active ethernet cores (it rejects such programs at enqueue), so this benchmark needs slow dispatch.
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
+        log_error(
+            tt::LogTest,
+            "test_all_ethernet_links runs kernels on active ethernet cores, which needs slow dispatch; set "
+            "TT_METAL_SLOW_DISPATCH_MODE=1");
+        return -1;
+    }
 
     log_info(tt::LogTest, "Setting up test fixture");
     ConnectedDevicesHelper device_helper(params);

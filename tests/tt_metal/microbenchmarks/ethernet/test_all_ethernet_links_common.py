@@ -83,10 +83,9 @@ def process_profile_results(packet_size, num_packets, channel_count, benchmark_t
                     receiver_eth = receiver & 0xFF
 
                 if metadata["zone_name"] == main_test_body_string:
-                    run_host_id = metadata["run_host_id"]
-                    # if fast dispatch, run_host_id encapsulates the device id, need to decode it
-                    if os.environ.get("TT_METAL_SLOW_DISPATCH_MODE") is None:
-                        run_host_id = run_host_id >> DEVICE_ID_NUM_BITS
+                    # The benchmark sets each program's runtime id to the iteration index. The profiler reports a
+                    # non-zero runtime id with the device id in its low bits (in slow and fast dispatch alike).
+                    run_host_id = metadata["run_host_id"] >> DEVICE_ID_NUM_BITS
                     if metadata["type"] == "ZONE_START":
                         starts[run_host_id] = ts
                     if metadata["type"] == "ZONE_END":
