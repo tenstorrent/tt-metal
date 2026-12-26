@@ -40,13 +40,15 @@ constexpr uint32_t P_IN = 30;    // 12 x fp32: q heads (rows 0-7) + k (row 8) x 
 constexpr uint32_t P_ROPE = 31;  // cos, cos, sin, sin of the user's position
 constexpr uint32_t P_TAB = 32;   // cos A x 2, sin A x 2, cos B x 2, sin B x 2 (position = 1024 A + B)
 constexpr uint32_t P_NRM = 33, P_SCALE = 34, P_Q = 35, P_KV = 36, P_G = 37, P_INVX = 38;
-constexpr uint32_t P_R2 = 39;    // [8 groups][5] x fp32, 8 rows
+constexpr uint32_t P_R2 = 39;    // [8 groups] V sums in strips (reduce.hpp), fp32 tiles of 32 x 32
+constexpr uint32_t P_S2 = 44;    // their exp sums, a strip each: one tile
 constexpr uint32_t P_OUT = 40, T_PIN = 41, T_R2 = 42;
 // SDPA cores, tiles of 8 rows (a row per head), EACC of 16
 constexpr uint32_t KRING = 45, KV = 46;  // KV blocks: 64-B units / bfp8 tiles
 constexpr uint32_t E = 47;               // exp(scores), bf16
 constexpr uint32_t EACC = 48, R_OUT = 49, T_Q = 51, T_R1 = 52, R1_OUT = 53;
-constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members][5] x fp32
+constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members] V sums in strips (reduce.hpp), fp32 tiles of 32 x 32; R_OUT and R1_OUT: V sums, exp sums
+constexpr uint32_t R1_S = 50;  // leaders: [NV / 8] tiles of 8 strips of exp sums
 constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
 constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)
@@ -61,7 +63,8 @@ constexpr uint32_t GH = 60, T_GH = 61;   // stream cores: the partial sums of pa
 constexpr uint32_t T_AH = 62;            // helpers: the FFN's activations have landed
 constexpr uint32_t KGRP = 52, OWN = KGRP - HA - HB, WIDE = 16;  // groups of gate (up); slices from WIDE on go to every core
 constexpr uint32_t T16 = 1024, T32 = 2048;  // bytes of a 16-row tile
-constexpr uint32_t H16 = 512, H32 = 1024;   // bytes of an 8-row tile
+constexpr uint32_t H16 = 512;               // bytes of an 8-row tile
+constexpr uint32_t VSUMS = 4096, STRIP = 512;  // bytes of a member's V sums and exp sums (reduce.hpp)
 constexpr uint32_t SDPA = 64, BLOCK = 128, WINDOW = 2048, KVB = 34816;  // SDPA cores, tokens and bytes of a KV block
 
 struct Range {  // KV blocks lo..hi that a token at pos attends to in this layer
@@ -172,7 +175,9 @@ constexpr uint32_t MARK0 = 64, STATE = P_STATE + 8;
 #define A_COL (A_LAND + O_COL)
 #define A_P_IN (A_LAND + O_P_IN)
 #define A_P_R2 (A_LAND + O_P_R2)
+#define A_P_S2 (A_LAND + O_P_S2)
 #define A_R1 (A_LAND + O_R1)
+#define A_R1_S (A_LAND + O_R1_S)
 #define A_GH (A_LAND + O_GH)
 FORCE_INLINE void check(uint32_t cb, uint32_t addr) {
     if (get_write_ptr(cb) != addr) {

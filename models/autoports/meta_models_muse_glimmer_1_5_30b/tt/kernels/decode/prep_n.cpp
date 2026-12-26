@@ -31,6 +31,7 @@ void kernel_main() {
     const uint64_t all = get_noc_multicast_addr(x0, y0, x1, y1, 0);  // the whole grid
     d::check(d::P_IN, A_P_IN);
     d::check(d::P_R2, A_P_R2);
+    d::check(d::P_S2, A_P_S2);
     volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
     uint32_t n = st[0], n_inv = st[4];
     d::await_inputs();

@@ -29,6 +29,7 @@ void kernel_main() {
     const uint32_t me = P % 8, grp = P / 8;  // as leader: users u % 8 == me, logical cores 8 grp .. 8 grp + 7
     d::check(d::Q, A_Q);
     d::check(d::R1, A_R1);
+    d::check(d::R1_S, A_R1_S);
     volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
     uint32_t n = st[0];
     cb_wait_front(d::PT, 1);
@@ -131,18 +132,19 @@ void kernel_main() {
             if (o < NV) {
                 if (!mine(o)) {
                     ++o;
-                } else if (cb_pages_available_at_front(d::R_OUT, 5)) {
+                } else if (cb_pages_available_at_front(d::R_OUT, 2)) {
                     const uint32_t C = d::logical(P, l, o), to = cores + 2 * (C / 8 * 8 + o % 8);
                     const uint32_t x = get_arg_val<uint32_t>(to), y = get_arg_val<uint32_t>(to + 1);
                     const uint32_t slot = o / 8 * 8 + C % 8;
-                    noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + slot * 5 * d::H32), 5 * d::H32);
+                    noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + slot * d::VSUMS), d::VSUMS);
+                    noc_async_write(get_read_ptr(d::R_OUT) + d::VSUMS, get_noc_addr(x, y, A_R1_S + slot * d::STRIP), d::STRIP);
                     // a word of my own as the source: F_R1 + slot is another member's landing place on a leader
                     volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 2);
                     noc_async_writes_flushed();
                     *f = n;
                     noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, SYNC + 16 * (d::F_R1 + slot)), 4);
                     noc_async_writes_flushed();
-                    cb_pop_front(d::R_OUT, 5);
+                    cb_pop_front(d::R_OUT, 2);
                     ++o;
                     d::mark(SYNC, 2);
                 }
@@ -164,15 +166,16 @@ void kernel_main() {
             if (lo < NV) {
                 if (!any(lo)) {
                     lo += 8;
-                } else if (cb_pages_available_at_front(d::R1_OUT, 5)) {
+                } else if (cb_pages_available_at_front(d::R1_OUT, 2)) {
                     const uint32_t x = get_arg_val<uint32_t>(prep + 2 * lo), y = get_arg_val<uint32_t>(prep + 2 * lo + 1);
-                    noc_async_write(get_read_ptr(d::R1_OUT), get_noc_addr(x, y, A_P_R2 + grp * 5 * d::H32), 5 * d::H32);
+                    noc_async_write(get_read_ptr(d::R1_OUT), get_noc_addr(x, y, A_P_R2 + grp * d::VSUMS), d::VSUMS);
+                    noc_async_write(get_read_ptr(d::R1_OUT) + d::VSUMS, get_noc_addr(x, y, A_P_S2 + grp * d::STRIP), d::STRIP);
                     volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 3);
                     noc_async_writes_flushed();
                     *f = n;
                     noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, SYNC + 16 * (d::F_R2 + grp)), 4);
                     noc_async_writes_flushed();
-                    cb_pop_front(d::R1_OUT, 5);
+                    cb_pop_front(d::R1_OUT, 2);
                     d::mark(SYNC, 4);
                     lo += 8;
                 }
