@@ -13,6 +13,8 @@ differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
             its `score`: the pass against fp32 on model-written tokens
   edge:     from 1792 tokens of text on, 300 positions in passes of 4 rows that lie over 2048 in all three ways: rows that attend to all groups and rows that choose
   ties:     the page table repeats 16 blocks up to 255 times: more equal scores at the cut than candidates are kept (CAP), so the choice goes on by group number
+  pages:    the same text, 700 tokens by rounds while the slot's table gets a block only when the step that writes its first position is submitted, as under vLLM: the
+            rounds stop ahead of every edge and go on behind it
   most=P:   with text: no length beyond P
   save=F, against=F: the logits of the single rows to a file, or compared with those of another run (HY41_SPEC_UNITS and HY41_SPEC_YLO must not change them)
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
@@ -39,7 +41,7 @@ def main(what):
     share = np.zeros(2, np.int64)  # of the passes of 4 rows, layers 25 to 41, chips: in parts, all
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SIXTEEN", "0")
-    os.environ["HY41_POOL_TOKENS"] = str((1 << 20) + 8192 if {"text", "forks", "edge"} & set(what) else 1 << 20)
+    os.environ["HY41_POOL_TOKENS"] = str((1 << 20) + 8192 if {"text", "forks", "edge", "pages"} & set(what) else 1 << 20)
     with mesh("FABRIC_1D_RING", trace=300_000_000) as m:
         plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
         b = DeviceBackend(m, SNAP, None, plan)
@@ -125,14 +127,19 @@ def main(what):
                 kl, top = metrics.compare(o, x)
                 print(f"RES       {name} {P}: one-user program || {n_}: KL {np.mean(kl):.5f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top):.1f} [{time.time() - t0:.0f} s]", flush=True)
 
-        def rounds(name, P, seq, slot, n=200):
+        def rounds(name, P, seq, slot, n=200, grow=None):
+            """grow: blocks for the slot's table behind P, one at a time"""
             hot = Sampling(0.9, 1000 + P)
             b.snapshot_load(1, slot, P)
             v.block([int(q) for q in seq[:3]], P, slot, hot)
             want = [int(v.tokens(v.step())[0]) for _ in range(n)]
             b.snapshot_load(1, slot, P)
             c0, step, got = b.spec.counts(), Reload(np.array([slot], np.int32), np.array([P], np.int32), np.array([seq[:3]], np.int32), [hot]), []
-            for _ in range(n):
+            if grow:
+                b.write_pages(slot, P // 256, [0])
+            for i in range(n):
+                if grow and (P + i) % 256 == 0:
+                    b.write_pages(slot, (P + i) // 256, [grow[(P + i) // 256 - P // 256], 0])
                 got.append(int(b.read_end(b.read_begin(b.decode(DecodeStep(1, "token", step)))[0])[0]))
                 step = None
             b.spec.stop()
@@ -171,6 +178,13 @@ def main(what):
             compare("edge", P, ids[P:], 1, {f"{k}, then 4 rows": [k, 4] for k in (1, 2, 3)}, 300)
             if "rounds" in what:
                 rounds("edge", P, ids[P:], 1, 400)
+        if "pages" in what:
+            ids, P = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][:4096]].astype(np.int32), 1792
+            b.write_pages(0, 0, np.r_[np.arange(1, 8), 0])
+            b.prefill(0, ids[: P + 2], 0, P, "none", None)
+            b.snapshot_save(0, P, 1)
+            b.write_pages(1, 0, np.r_[np.arange(1, 8), 20, 21, 22, 0])
+            rounds("pages", P, ids[P:], 1, 700, [20, 21, 22])
         if "text" in what:
             z = np.load(LONG)
             ids, table = np.r_[[PAD_ID, PAD_ID], z["body"]].astype(np.int32), np.arange(1, 4097)
@@ -210,7 +224,7 @@ def main(what):
         ttnn.synchronize_device(m)
         mem = v.d.read()
         print(f"RES parts behind the first since the last change of programs, by chip, all sparse layers and the drafter's: {v.d.parts(mem).tolist()}", flush=True)
-        if not share[0]:
+        if not share[0] and {"text", "repeated", "ties", "edge", "forks"} & set(what):
             bad.append("no batch ran in parts: not tested")
         if save:
             np.savez(save, **kept)
