@@ -125,7 +125,7 @@ def run(
         specs[4] = (2, ttnn.bfloat16)
         # Fetch the end of the input column on the writer's idle NoC.
         # B16 uses a shorter burst to leave room for the larger exchange.
-        late_k = (36 if batch == 1 else 12) if mamba_probe is None else (mamba_probe >> 3) * 12
+        late_k = (36 if batch == 1 else 12) if mamba_probe is None else ((mamba_probe >> 3) & 3) * 12
         if late_k:
             specs[53] = (late_k, ttnn.bfloat16)
         specs[3] = (84 - late_k, ttnn.bfloat16)

@@ -60,6 +60,23 @@ inline void mixer(uint32_t core) {
     }
     noc_async_read_barrier();
     cb_push_back(24, 2);
+#ifdef MAMBA_READER_HISTORY
+    // Expand the three previous sticks while the writer exchanges
+    // activation tiles. CB24 remains read-only until the program ends.
+    if (core < 48) {
+        cb_reserve_back(12, 3);
+        for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
+            for (uint32_t t = 0; t < 3; ++t) {
+                const uint32_t src = buf + 128 + j * 192 + t * 64;
+                const uint32_t dst = get_write_ptr(12) + t * 2048 + j * 32;
+                noc_async_read(get_noc_addr(src), dst, 32);
+                noc_async_read(get_noc_addr(src + 32), dst + 512, 32);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(12, 3);
+    }
+#endif
     if (core < ssm_workers) {
         for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
             cb_reserve_back(10, 4);

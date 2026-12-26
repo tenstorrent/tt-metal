@@ -95,15 +95,19 @@ inline void mixer(uint32_t core) {
         cb_wait_front(24, 2);
         const uint32_t buf = get_read_ptr(24);
         auto* slots = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buf);
+#ifndef MAMBA_READER_HISTORY
         cb_reserve_back(12, 3);
+#endif
         for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
             const uint32_t start = buf + 128 + j * 192;
+#ifndef MAMBA_READER_HISTORY
             for (uint32_t t = 0; t < 3; ++t) {
                 uint32_t src = start + t * 64;
                 uint32_t dst = get_write_ptr(12) + t * 2048 + j * 32;
                 noc_async_read(get_noc_addr(src), dst, 32);
                 noc_async_read(get_noc_addr(src + 32), dst + 512, 32);
             }
+#endif
             if (slots[2 * j] >= 0 && slots[2 * j + 1] >= 0) {
                 auto dest = get_noc_addr((slots[2 * j] + 1) * 48 + core, history);
                 const uint32_t now = projected + 2048 + j * 32;
@@ -112,11 +116,20 @@ inline void mixer(uint32_t core) {
                 noc_async_write(now + 512, dest + 160, 32);
             }
         }
+#ifndef MAMBA_READER_HISTORY
         noc_async_read_barrier();
         cb_push_back(12, 3);
+#endif
         cb_wait_front(14, 1);
     } else if (core == 48) {
         cb_wait_front(16, 2);
+#ifdef MAMBA_DT_BROADCAST
+        // Only the first 16 columns contain dt/decay. One full face
+        // supplies a 16-row batch, and CB17 has a single generation.
+        for (uint32_t t = 0; t < 2; ++t) {
+            exchange(core, get_read_ptr(16) + t * 4096, get_write_ptr(17) + t * 4096, BATCH_SIZE * 64);
+        }
+#endif
     }
     // The workers publish single-use CBs, all occupying exactly one cycle.
     // A consumer fetches only its B/C rows, with no all-to-all multicast.
@@ -132,9 +145,11 @@ inline void mixer(uint32_t core) {
                 cb_wait_front(24, 2);
             }
         }
+#ifndef MAMBA_DT_BROADCAST
         for (uint32_t t = 0; t < 2; ++t) {
             noc_async_read(peer_addr(48, get_read_ptr(16) + t * 4096), get_write_ptr(17) + t * 4096, BATCH_SIZE * 64);
         }
+#endif
         noc_async_read_barrier();
     }
     cb_push_back(17, 2);
@@ -220,6 +235,12 @@ inline void mixer(uint32_t core) {
             mamba_send_row<84>(core, get_read_ptr(27), get_write_ptr(5) + core * 2048);
         }
     }
+#ifdef MAMBA_OUTPUT_RELAY
+    // Each producer owns one stable 16-row payload. Start the column
+    // scatter immediately. The relay barrier protects source lifetime.
+    stamp(18);
+    relay_tiles<false, true, 1024>(core, 32, get_read_ptr(27), get_write_ptr(5));
+#else
     barrier(core);
     stamp(18);
     if (!publish && core < 84) {
@@ -229,6 +250,7 @@ inline void mixer(uint32_t core) {
         }
         noc_async_read_barrier();
     }
+#endif
     if (core < 32) {
         cb_pop_front(27, 1);
     }

@@ -216,11 +216,14 @@ def main():
         "--probe",
         nargs="+",
         type=int,
-        choices=[p + k for p in range(6) for k in (0, 8, 16, 24)],
+        metavar="MASK",
         default=[None],
-        help="Bit mask. 1 fuses state products, 2 multicasts rows, 4 uses point-to-point. Add 8 per 12 BRISC K tiles.",
+        help="Bit mask. 1 fuses state terms. B1 2 multicasts, 4 unicasts. Add 8 per 12 writer K tiles (up to 36). "
+        "32 prepares history on reader, 64 broadcasts timestep, 128 relays B16 outputs.",
     )
     args = parser.parse_args()
+    if any(probe is not None and (not 0 <= probe < 256 or (probe & 7) >= 6) for probe in args.probe):
+        parser.error("Invalid mixer probe mask")
     if args.also_stagger and (args.all_layers or args.batch != 1 or args.steps < 32 or not args.against):
         parser.error("Paired replay expects a single B1 layer and a baseline with at least 32 steps")
     if (args.dump or args.against or args.solo) and (args.all_layers or args.steps < 1):
