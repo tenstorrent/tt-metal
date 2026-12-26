@@ -267,7 +267,7 @@ TopologyMapper::TopologyMapper(
     distributed_context_(distributed_context),
     mesh_graph_(mesh_graph),
     physical_system_descriptor_(physical_system_descriptor),
-    live_descriptor_(live_descriptor != nullptr ? *live_descriptor : physical_system_descriptor),
+    live_descriptor_(live_descriptor != nullptr ? live_descriptor : &physical_system_descriptor),
     local_mesh_id_(local_mesh_id),
     local_host_rank_(local_host_rank),
     pinning_groups_({}),
@@ -294,7 +294,7 @@ TopologyMapper::TopologyMapper(
     distributed_context_(distributed_context),
     mesh_graph_(mesh_graph),
     physical_system_descriptor_(physical_system_descriptor),
-    live_descriptor_(live_descriptor != nullptr ? *live_descriptor : physical_system_descriptor),
+    live_descriptor_(live_descriptor != nullptr ? live_descriptor : &physical_system_descriptor),
     local_mesh_id_(local_mesh_id),
     local_host_rank_(local_host_rank),
     pinning_groups_(pinning_groups),
@@ -321,7 +321,7 @@ TopologyMapper::TopologyMapper(
     distributed_context_(distributed_context),
     mesh_graph_(mesh_graph),
     physical_system_descriptor_(physical_system_descriptor),
-    live_descriptor_(live_descriptor != nullptr ? *live_descriptor : physical_system_descriptor),
+    live_descriptor_(live_descriptor != nullptr ? live_descriptor : &physical_system_descriptor),
     local_mesh_id_(local_mesh_id),
     local_host_rank_(local_host_rank),
     pinning_groups_({}),
@@ -454,7 +454,7 @@ void TopologyMapper::initialize_chip_topology_mapping_map() {
         // descriptor's own label. On the discovered path the two are the same value and this is an
         // identity; on the factory path the label is file order and means nothing to UMD, so the
         // address is the only way across.
-        if (const auto live_asic = live_descriptor_.find_asic_id(info.physical_node_id); live_asic.has_value()) {
+        if (const auto live_asic = live_descriptor_->find_asic_id(info.physical_node_id); live_asic.has_value()) {
             info.asic_id = *live_asic;
         }
         info.hostname = asic_descriptor.host_name;
@@ -1836,7 +1836,7 @@ void TopologyMapper::verify_topology_mapping(const Cluster& cluster) const {
 
     // Every check below compares a UMD fact against the cluster, so all of them read the live
     // descriptor. On the factory path the descriptor being solved on has no UMD ids to check.
-    const auto& live = live_descriptor_;
+    const auto& live = *live_descriptor_;
 
     // Build a map from physical chip ID to ASIC ID for verification (local chips only)
     std::unordered_map<ChipId, tt::tt_metal::AsicID> physical_chip_id_to_asic_id;
