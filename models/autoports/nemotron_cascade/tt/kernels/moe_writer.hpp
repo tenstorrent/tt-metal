@@ -65,6 +65,7 @@ inline void expert_exchange(uint32_t core) {
         cb_pop_front(10, 1);
     }
     barrier(core);
+    stamp(3);
     if (core < 84) {
         cb_reserve_back(16, 1);
     }
@@ -79,6 +80,7 @@ inline void expert_exchange(uint32_t core) {
             exchange(core, get_write_ptr(9), get_write_ptr(14), 64);
         }
         barrier(core);
+        stamp(4);
         const auto* route = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(14));
         cb_push_back(14, 1);
         cb_reserve_back(5, 120);
@@ -93,9 +95,11 @@ inline void expert_exchange(uint32_t core) {
             cb_pop_front(6, 1);
         }
         barrier(core);
+        stamp(5);
         if (core < 84) {
             cb_push_back(5, 120);
             cb_wait_front(6, 1);
+            stamp(6);
             const uint32_t src = get_read_ptr(6) + row * 32;
             const uint32_t dst = get_write_ptr(16) + row * 32;
             noc_async_read(get_noc_addr(src), dst, 32);

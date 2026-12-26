@@ -60,6 +60,7 @@ def run(
     collective=None,
     site=0,
     ids=None,
+    timing=None,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -70,6 +71,8 @@ def run(
     specs = {i: (n, ttnn.bfloat16) for i, n in enumerate(sizes)}
     if ids is not None:
         specs[9] = (1, ttnn.bfloat16)
+    if timing is not None:
+        specs[36] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     cbs = []
@@ -78,7 +81,7 @@ def run(
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=[fmt]))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
-    args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, 0] + list(aux)
+    args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     addresses = [0 if t is None else (t if isinstance(t, int) else t.buffer_address()) for t in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):
@@ -88,6 +91,8 @@ def run(
         defines.append(("EMBED", "1"))
     if collective is not None:
         defines.append(("TP_REDUCE", "1"))
+    if timing is not None:
+        defines.append(("STAGE_TIMES", "1"))
     configs = {
         "reader": ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default

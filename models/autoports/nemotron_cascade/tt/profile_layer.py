@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Measure normal traces and sampled in-kernel writer completion times on one layer."""
+
+import argparse
+import statistics
+import time
+
+import torch
+
+import ttnn
+
+from . import attention
+from .collective import Collective
+from .layer import Weights, run, upload
+from .model import host_tensor, load_layer
+
+
+def profile(mesh, weights, source, idx, batch, reps):
+    kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
+    print("profile", idx, kind, "B", batch, flush=True)
+    timing = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
+    data = source["hidden"][idx, :batch]
+    inputs = upload(mesh, torch.nn.functional.pad(data, (0, 0, 0, 32 - batch)))
+    meta = torch.full((16, 2), -1, dtype=torch.int32)
+    meta[:batch, 0] = torch.arange(batch)
+    meta[:batch, 1] = 0
+    args = dict(metadata=ttnn.to_device(host_tensor(mesh, meta.view(1, 32)), mesh))
+    if idx == 52:
+        gamma = upload(mesh, weights["backbone.norm_f.weight"].expand(32, -1))
+        head = upload(mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
+        out = upload(mesh, torch.zeros(4, 32, 32768), True)
+        args.update(mode="LM_HEAD", width=1024, gamma=gamma, up=head, down=None)
+    else:
+        args.update(load_layer(mesh, weights, idx, kind, batch))
+        out = upload(mesh, torch.zeros(32, 2688))
+        args.update(collective=Collective(mesh, batch))
+        if kind == "*":
+            table = torch.zeros((16, 8192), dtype=torch.int32)
+            table[:, 0] = torch.arange(16)
+            args.update(pages=ttnn.to_device(host_tensor(mesh, table), mesh), aux=attention.prepare(mesh, 16, 128))
+
+    def step(site, clock=None):
+        run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
+
+    step(0)
+    step(1)
+    ttnn.synchronize_device(mesh)
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        step(0)
+        step(1)
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    samples = []
+    for _ in range(5):
+        ttnn.synchronize_device(mesh)
+        start = time.perf_counter()
+        for _ in range(reps):
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        samples.append((time.perf_counter() - start) * 5e5 / reps)
+    ttnn.release_trace(mesh, trace)
+    print(f"{kind} us {statistics.median(samples):.3f}", samples)
+    if idx != 52:
+        ranks = [ttnn.to_torch(t).view(32, -1)[:batch] for t in ttnn.get_device_tensors(out)]
+        assert all(torch.equal(t, ranks[0]) for t in ranks)
+        actual = ranks[0].float()
+        gold = source["hidden"][idx + 1, :batch]
+        print("first row residual relative L2", float((actual[0] - gold[0]).norm() / gold[0].norm()))
+        assert torch.isfinite(actual).all()
+    step(0, timing)
+    step(1, timing)
+    ttnn.synchronize_device(mesh)
+    ts = torch.stack([ttnn.to_torch(t).to(torch.int64) for t in ttnn.get_device_tensors(timing)])
+    stages = {
+        "M": [1, 2, 3, 4, 7, 8, 9],
+        "E": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        "*": [1, 2, 3, 4, 7, 8, 9],
+        "head": [1, 2, 9],
+    }[kind]
+    prev = 0
+    for k in stages:
+        d = ((ts[:, :84, k] - ts[:, :84, prev]) % 2**32).float()
+        print(f"writer {prev}..{k} median cycles {d.median().item():.0f} max {d.max().item():.0f}")
+        prev = k
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--layers", nargs="+", type=int, default=[1, 0, 5, 52])
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--reps", type=int, default=40)
+    opts = parser.parse_args()
+    torch.set_num_threads(4)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    dev = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+        l1_small_size=24576,
+        trace_region_size=32000000,
+    )
+    try:
+        source = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
+        weights = Weights()
+        for i in opts.layers:
+            profile(dev, weights, source, i, opts.batch, opts.reps)
+    finally:
+        ttnn.close_mesh_device(dev)
