@@ -12,7 +12,7 @@ harness=${CASCADE_HARNESS_REV:-$server_rev}
 [[ $server_rev =~ ^[a-f0-9]{40}$ && $harness =~ ^[a-f0-9]{40}$ ]]
 cmp "$here/tasks.json" "$model/evals/tasks.json"
 (( $# > 0 )) || { echo "Expected at least one suite" >&2; exit 2; }
-declare -A users=([gpqa10]=10 [gpqa198]=14 [swe2]=1 [swe30]=6 [terminal]=1 [tau]=6)
+declare -A users=([gpqa10]=7 [gpqa198]=7 [swe2]=1 [swe30]=6 [terminal]=1 [tau]=6)
 for suite in "$@"; do
     case "$suite" in
         gpqa10|gpqa198|swe2|swe30|terminal|tau) ;;
@@ -70,6 +70,9 @@ for suite in "$@"; do
     if [[ -s "$suite/summary.json" ]]; then
         "$python" "$here/score.py" "$suite" | tee "$suite/score.json" || status=1
         "$python" "$here/progress.py" "$suite" > "$suite/response_summary.json" || status=1
+        if [[ $suite == gpqa* ]]; then
+            "$python" "$here/review_gpqa.py" "$suite" > "$suite/grading_audit.json" || status=1
+        fi
         if [[ $suite == swe* ]]; then
             "$python" "$here/review_swe.py" "$suite" > "$suite/swe_review.json" || status=1
         fi

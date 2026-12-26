@@ -20,7 +20,7 @@ else:
 
 
 def read_replay(path):
-    """Reconstruct consecutive non-streamed trial requests with exact server token IDs."""
+    """Reconstruct consecutive logged trial requests with exact server token IDs."""
     previous = {}
     with path.open() as stream:
         for line in stream:
@@ -65,7 +65,7 @@ async def terminal_post(port, payload, client):
 
 
 @contextmanager
-def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False, tau_history=False):
+def relay(port, model, out, *, capture_ids=False, stream_ids=False, cancel_disconnected=False, tau_history=False):
     history = History() if tau_history else None
     previous = {}
     lock = threading.Lock()
@@ -88,7 +88,7 @@ def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False, tau
                     self.send_error(400)
                     return
                 task = match[1]
-                capture = capture_ids and task != "probe" and not payload.get("stream")
+                capture = stream_ids if payload.get("stream") else capture_ids and task != "probe"
                 if capture:
                     payload["return_token_ids"] = True
                 start = time.monotonic()
@@ -112,6 +112,9 @@ def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False, tau
                             self.end_headers()
                             content = []
                             reasoning = []
+                            if capture:
+                                emitted = []
+                                prompt = None
                             for line in response.iter_lines():
                                 self.wfile.write((line + "\n").encode())
                                 self.wfile.flush()
@@ -119,9 +122,16 @@ def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False, tau
                                     continue
                                 delta = json.loads(line[6:])
                                 item["id"] = delta["id"]
+                                if capture and delta.get("prompt_token_ids") is not None:
+                                    if prompt is not None:
+                                        raise ValueError("Repeated prompt metadata in chat stream")
+                                    prompt = delta["prompt_token_ids"]
                                 if delta.get("usage"):
                                     item["usage"] = delta["usage"]
                                 for choice in delta["choices"]:
+                                    if capture:
+                                        # Include empty deltas and the stop-bearing chunk.
+                                        emitted.extend(choice.get("token_ids") or ())
                                     msg = choice.get("delta", {})
                                     text = msg.get("content") or ""
                                     thought = msg.get("reasoning") or msg.get("reasoning_content") or ""
@@ -132,6 +142,8 @@ def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False, tau
                                     if choice.get("finish_reason"):
                                         item["finish_reason"] = choice["finish_reason"]
                             item["message"] = {"content": "".join(content), "reasoning": "".join(reasoning)}
+                            if capture:
+                                item.update(prompt_prefix_length=0, prompt_suffix_ids=prompt, token_ids=emitted)
                         else:
                             data = response.read()
                             result = json.loads(data)

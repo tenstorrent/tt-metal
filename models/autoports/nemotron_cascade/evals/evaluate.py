@@ -19,6 +19,7 @@ from pathlib import Path
 
 import httpx
 from accounting import counters
+from gpqa_protocol import MAX_TOKENS, PROTOCOL, USERS, validate_stream_ids
 from prepare import HERE, TASKS
 from relay import relay
 from trials import jobs, trial
@@ -112,6 +113,8 @@ def snapshot(args, label):
 
 def run(args):
     if args.suite.startswith("gpqa"):
+        if args.users != USERS:
+            raise ValueError(f"GPQA {PROTOCOL} requires {USERS} concurrent clients")
         tasks = diamond(args.csv, args.suite == "gpqa10")
     else:
         tasks = jobs(args.suite)
@@ -157,6 +160,8 @@ def run(args):
     )
     if args.suite.startswith("gpqa"):
         config.update(
+            gpqa_protocol=PROTOCOL,
+            max_tokens=MAX_TOKENS,
             dataset="Idavidrein/gpqa",
             split="gpqa_diamond/train",
             revision=TASKS["gpqa"]["revision"],
@@ -175,6 +180,7 @@ def run(args):
         args.model,
         args.out,
         capture_ids=args.suite in ("swe2", "tau"),
+        stream_ids=args.suite.startswith("gpqa"),
         cancel_disconnected=args.suite == "terminal",
         tau_history=args.suite == "tau",
     ) as url:
@@ -189,6 +195,8 @@ def run(args):
             and any(probe["message"].values())
         ):
             raise RuntimeError("Reply logging or streaming is incomplete")
+        if args.suite.startswith("gpqa"):
+            validate_stream_ids(probe)
         before = snapshot(args, "before")
         initial = counters(args.counts.parent)
         begin = time.perf_counter_ns()
@@ -204,7 +212,7 @@ def run(args):
             try:
                 endpoint = f"{url}/{i}/v1"
                 if job["kind"] == "gpqa":
-                    answer = ask(endpoint, args.model, job["prompt"], 65536)
+                    answer = ask(endpoint, args.model, job["prompt"], MAX_TOKENS)
                     result["pass"] = grade(answer, job["answer"])
                 else:
                     result["pass"] = trial(dict(job, model=args.model, url=endpoint, seed=TASKS["seed"] + i), dest)
@@ -253,5 +261,5 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=lambda s: Path(s).resolve(), required=True)
     options = parser.parse_args()
     if options.users is None:
-        options.users = 1 if options.suite == "terminal" else 4
+        options.users = USERS if options.suite.startswith("gpqa") else 1 if options.suite == "terminal" else 4
     run(options)

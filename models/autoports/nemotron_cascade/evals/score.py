@@ -9,6 +9,11 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+if __package__:
+    from .gpqa_protocol import validate_protocol, validate_request
+else:
+    from gpqa_protocol import validate_protocol, validate_request
+
 
 def wilson(k, n):
     if not n:
@@ -49,6 +54,9 @@ def metric(path, name):
 def score(out, verdicts):
     run = json.loads((out / "run.json").read_text())
     summary = json.loads((out / "summary.json").read_text())
+    gpqa = run["suite"].startswith("gpqa")
+    if gpqa:
+        validate_protocol(run)
     results = summary["results"]
     if [r["id"] for r in results] != run["tasks"] or len(set(run["tasks"])) != len(results):
         raise ValueError("Task list mismatch")
@@ -61,6 +69,8 @@ def score(out, verdicts):
             reply = json.loads(line)
             if reply["task"] == "probe":
                 continue
+            if gpqa and reply.get("status") == 200:
+                validate_request(run, reply)
             issue = list(flags(reply))
             if issue:
                 flags_by_task[reply["task"]].append([reply.get("id"), issue])

@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from evaluate import HERE, TASKS, grade
+from gpqa_protocol import validate_protocol, validate_request
 from score import flags, wilson
 
 
@@ -18,6 +19,7 @@ def audit(out):
     summary = json.loads((out / "summary.json").read_text())
     spec = TASKS["gpqa"]
     assert run["suite"] in ("gpqa10", "gpqa198")
+    validate_protocol(run)
     indices = [v["row"] for v in spec["short"]] if run["suite"] == "gpqa10" else spec["long_rows"]
     manifest = (HERE / "gpqa_ids.json").read_bytes()
     assert hashlib.sha256(manifest).hexdigest() == run["prompt_manifest_sha256"]
@@ -50,9 +52,7 @@ def audit(out):
         (prompt,) = request["messages"]
         assert prompt["role"] == "user"
         assert hashlib.sha256(prompt["content"].encode()).hexdigest() == row["prompt_sha256"]
-        assert request["stream"] and request["stream_options"]["include_usage"]
-        assert request["temperature"] == 1 and request["top_p"] == 0.95 and request["top_k"] == -1
-        assert request["max_tokens"] == 65536 and not request.get("chat_template_kwargs")
+        validate_request(run, record)
         order = list(range(4))
         random.Random(f"options:{TASKS['seed']}:{index}").shuffle(order)
         gold = "ABCD"[order.index(0)]
