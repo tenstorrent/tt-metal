@@ -119,16 +119,16 @@ class DeviceBackend(Backend):
 
             self.sixteen = SixteenUsers(self.u, bail=self.bail)
         self.spec = None
-        if os.environ.get("HY41_SPEC", "0") != "0":  # drafts per round (1-4): one running user's tokens come from tt/spec (SPECULATIVE.md)
+        drafts, users = int(os.environ.get("HY41_SPEC", 0)), int(os.environ.get("HY41_SPEC_USERS", 1))
+        if drafts not in range(4) or users not in (1, 2):  # 4 drafts: a second batch of rows, which only tests/test_dfly.py has run. Users 2: two running users, too, by rounds in turns
+            raise ValueError(f"HY41_SPEC={drafts}: 0 to 3; HY41_SPEC_USERS={users}: 1 or 2")
+        if drafts:  # drafts per round: one running user's tokens come from tt/spec (SPECULATIVE.md)
             from models.autoports.tencent_hy4_1_flash.tt.spec.loop import Stream
             from models.autoports.tencent_hy4_1_flash.tt.spec.program import Verify
 
             self.verify = Verify(self.u, bail=self.bail, drafter=True)
             log = lambda feed, anchor, way: self.last_ops.append(("round", feed, "behind anchor", anchor, "with", way, "under way"))
-            users = int(os.environ.get("HY41_SPEC_USERS", 1))  # 2: two running users, too, by rounds in turns. Three gain nothing over the 16-user program
-            if users not in (1, 2):
-                raise ValueError(f"HY41_SPEC_USERS={users}: 1 or 2")
-            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=int(os.environ["HY41_SPEC"]), log=log, users=users)
+            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=drafts, log=log, users=users)
         sizes = os.environ.get("HY41_PREFILL", "128,512,2048")  # chunk sizes; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill

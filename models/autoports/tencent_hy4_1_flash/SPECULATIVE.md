@@ -263,7 +263,7 @@ Let v = the position the plugin believes in (steps submitted), A = the last know
 | Question | Rule |
 |---|---|
 | Pages | The hub drops rows at or beyond `limit` = 256 x blocks in the slot's page table, which the host writes to the mailbox page and the hub reads at the start of every pass. The host submits a pass only if its anchor is below the limit in any case (A + 5 per pass under way). vLLM allocates the next block when it schedules the step at the edge; that step's page table raises the limit. So the run ahead pauses for one or two passes per 256 tokens, about 1 % |
-| End of the page table | The drafter lays out 4 rows from the new anchor p, however many drafts are asked for, and looks up the pages of all of them. From p = 1,048,573 on that read went 64 B past the table's 4096 columns, onto weights in L1, unreported. Since 24d9962187c rounds have no row from 1,048,572 (`loop.END`) on; the last up to 3 tokens of a full context are single rows of the pass. `tests/test_spec_loop.py`: 60 of 60 texts wrong without the rule, 0 of 100 with it. On the boards: `tests/test_spec_end.py`, not run yet. A guard in the kernels is a patch for a later build |
+| End of the page table | The drafter lays out 4 rows from the new anchor p, however many drafts are asked for, and looks up the pages of all of them. From p = 1,048,573 on that read went 64 B past the table's 4096 columns, onto weights in L1, unreported. Since 24d9962187c rounds have no row from 1,048,572 (`loop.END`) on; the last up to 3 tokens of a full context are single rows of the pass. `tests/test_spec_loop.py`: 60 of 60 texts wrong without the rule, 0 of 100 with it. On the boards (`tests/test_spec_end.py`, d16a5624f62, 1226_202538): words behind the table and the other slot unchanged; without the rule 52 of 96 cores' words changed and 75 of 100 tokens of the other slot differ. The full slot's own 511 tokens **failed** there from 1,048,080 on: batches in parts, see below; the run with that fix is queued. A guard in the kernels is a patch for a later build |
 | Raw keys of the unfinished group | They have one place per slot and chip, which the group 4 further on overwrites. To go on at v in the ordinary way, the tokens from 4 (v / 4) on must still have theirs. So a pass is submitted only if A + 9 <= 4 (v / 4) + 15. This holds as soon as the plugin has taken all but about 3 tokens of the buffer, long before the pass that is running ends. Within a pass 4 rows at most are taken back, which the rule covers |
 | Rings, snapshots | A snapshot is taken at a block's edge at or before v, from a ring of 1024. Its window ends at the edge, and all in it was accepted. Rows ahead lie at most 255 + 15 behind the edge; the ring has room for 513 |
 | Latents, pooled keys | By position. All before v come from right tokens; those at v and later are written again before anything reads them (masks, and only groups before the own one are candidates) |
@@ -289,8 +289,8 @@ stream. The five sparse layers get the target's groups from a DRAM page that the
 | Both programs compile, stacks, kernel buffer (pass 4.1 KB left, drafter 20.9 KB) | `tools/stack_build.py verify drafter` | passes |
 | Engram rows of a text and its drafts, what a reload refuses | `tests/test_engram_line.py`, host | passes, 1263 rows |
 | The loop on a stand-in whose rejected rows are really written: random drafts, stops, late reads, two threads | `tests/test_spec_loop.py`, host | passes, 305,468 tokens; without the raw-key rule 20 of 60 runs fail, without the page rule 55 |
-| Drafts and logits against `ref/dfly.py` on 48 anchors below and past 2048; time of a round; the loop's text against single rows, greedy and at 0.9 | `tests/test_dfly.py`, boards | not run yet |
-| Changes between all programs, with engram rows still owed | `tests/test_spec_switch.py 2 drafter`, boards | not run yet |
+| Drafts and logits against `ref/dfly.py` on 48 anchors below and past 2048; time of a round; the loop's text against single rows, greedy and at 0.9 | `tests/test_dfly.py`, boards | run, see "Before it is served": the drafter's logits fail on a prompt's text, all 30 streams have the tokens of single rows |
+| Changes between all programs, with engram rows still owed | `tests/test_spec_switch.py 2 drafter`, boards | passes, 40 of 40 (1226_145306) |
 
 Not built yet: the confidence head (244 against 235 tokens/s with 3 drafts always, computed).
 
@@ -473,8 +473,7 @@ Rows are bit for bit those of one row per pass in every run (0-79, 2440-2519, ow
 - mixed4k 0-79: KL 0.044 (first judged at 9af03cedda3 and 51f439cd1e5, the same in both). Text of the prompt. Against fp32 the pass is 0.021 worse, standard error 0.022: no difference shown.
 - reason 0-79: KL 0.0212. Both programs are equally far from fp32 there, see the last line of the table. To be measured on the full texts.
 
-Not run yet: a batch whose units do not fit (`HY41_SPEC_UNITS=40`; happens when 4 rows choose more than about 144 groups each on one chip), all four programs in one process
-(`tests/test_spec_switch.py`). The host's mailbox is now a page in DRAM that the hub reads at the start of a pass; its cost was not measured on its own (1 row: 7.80 ms, 7.77 before).
+A batch whose units do not fit runs in parts; that had never been run and was wrong: see "Batches in parts" below. The host's mailbox is now a page in DRAM that the hub reads at the start of a pass; its cost was not measured on its own (1 row: 7.80 ms, 7.77 before).
 
 **What would bring 2520 below 11.5 ms:**
 
@@ -652,6 +651,22 @@ Of the 0.76 ms of one row: K cores 0.32, way back 0.30, gate and o_proj 0.08, no
 | Four K cores a row | 0.23 | 208 (+2 %) |
 | Way back on 4 rows instead of 8 (guess) | 0.5 | 212 (+4 %) |
 | The 19 us, if they can be had at all | at most 0.58 | at most 214 (+5 %) |
+
+### Batches in parts: wrong until c237ce35c87
+The rows of a batch choose up to 65 units of 8 groups each on a chip, and 72 fit. With more, the batch goes on in parts. After the first part one data movement processor of a core
+could read the next part's groups to where the other one was still sending tiles from: each sends half of the tiles, and every tile has pieces from both. The result was wrong bits in
+rows of that batch, no stop. Now nobody reads before all 24 cores have finished the part. Every build with HY41_SPEC before that commit has the defect, at any length.
+
+| `tests/test_spec_far.py`, 64 positions a case, bits against single rows | Without the fix | With it |
+|---|---|---|
+| Real text, all batches in parts (HY41_SPEC_UNITS=40), 8192 and 32768 | 37 to 64 of 64 differ (132a1a9fca6, 1226_212013) | 0 of 64 (c237ce35c87, 1226_212021) |
+| Page table that repeats 32 blocks, 12 lengths from 8192 to 1,048,064 | wrong from 32768 on (edb2bf33ef1, 1226_210837) | 0 of 64 in all 48 cases, 5674 of 22080 batches in parts (1226_212030) |
+
+It was found by a repeated page table, not by the soak: no test said whether a batch had run in parts. test_spec_far and test_soak now fail if none did.
+
+**Limits.** HY41_SPEC takes 0 to 3 and HY41_SPEC_USERS 1 or 2, else the backend refuses to start: with 4 drafts the fifth row starts a second batch, which only `tests/test_dfly.py` has run.
+The tags of the batches, 4 x number + part, pass 2^32 after 63 million rounds, about 230 h of rounds at 13.2 ms without another program in between (loading one starts them again).
+The comparisons are written for the wrap; that was read, not run.
 
 ## Two users in turns (tt/spec/turns.py): right and 26 % faster on the boards; soak and server still to come
 
