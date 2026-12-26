@@ -1,4 +1,4 @@
-Status: current: which prefill goes into the first eval round's build (garbage-first test, time of bf8 outputs in the chain) | started at: 2026-12-26T22:26:00Z | next: accuracy at 131072, the drafter's remaining paths, soak of the build, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: build of the first eval round (prefill branch merged; its paths, the drafter's remaining paths, soak) | started at: 2026-12-26T22:41:00Z | next: accuracy at 131072, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -244,8 +244,8 @@ chunks' blocks, no value that is not finite; per token against fp64 on the devic
 
 Prefill branch pf-rel (empty lists skipped, change B, shuffled outputs in bf8), against today's build: without bf8 bit equal in all 19 prompts, 0.7 to 2.2 ms a 2048 chunk (3 asked for). With bf8: KL to fp32 paired over
 11,619 positions +0.00006 (95% -0.00019 to +0.00033; allowed +0.001), top-1 -0.06 points; the whole branch 6.9 ms a chunk faster at 32K, bf8 alone 4.7 to 6.1 ms by prompt, one run each, where 5 ms measured in the chain were
-asked for. The branch's garbage-first test passed (1226_*_p_dsabfr_b, chunks of 2048 and 512, 16 runs, 0 words differ; same prefill code as the prepared merge ccccd422a21). The chain measurement (p_rel_ch16/ch8) decides whether it goes into
-the first round's build.
+asked for. The branch's garbage-first test passed (1226_*_p_dsabfr_b, chunks of 2048 and 512, 16 runs, 0 words differ; same prefill code as the prepared merge ccccd422a21). bf8 alone in the chain of layers 0 to 5, both forms alternating 150 times in one opening
+(1226_223109_p_rel_ab; conversion and bar committed before the run, d8e990d87e0): 6.71 ms a chunk (95% 5.82 to 8.51), 5.00 asked for. So the branch goes into the first round's build; the prefill paths are run again on it.
 
 ## Changes outside the model folder
 
