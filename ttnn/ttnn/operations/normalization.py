@@ -444,7 +444,7 @@ def dram_group_norm_params_from_torch(
         channels_per_device: Number of channels per device if using multi-device else number of channels
         groups_per_device: Number of groups per device if using multi-device else number of groups
         device: Device to create the group norm parameters on. Set to None if setting up on host. Must be provided if core_grid is None
-        mesh_axis: Axis to shard the parameters on. Set to None if not sharding.
+        mesh_axis: Axis to shard the parameters on. Set to None if not sharding. Requires device.
         core_grid: Core grid to use for the group norm parameters. Must be provided if device is None
         return_mask: Whether to return the mask.
         dtype: Data type to use for the group norm parameters.
@@ -464,6 +464,8 @@ def dram_group_norm_params_from_torch(
     num_devices = 1
     mapper_dims = [None, None]
     if mesh_axis is not None:
+        if device is None:
+            raise ValueError("device must be provided when mesh_axis is set")
         num_devices = tuple(device.shape)[mesh_axis]
         mapper_dims[mesh_axis] = 0  # shadding on channel dimension
 
@@ -493,14 +495,19 @@ def dram_group_norm_params_from_torch(
                 tensor_to_shard,
                 dtype=dtype,
                 device=device,
-                mesh_mapper=ttnn.ShardTensor2dMesh(device, mesh_shape=tuple(device.shape), dims=mapper_dims),
+                mesh_mapper=(
+                    ttnn.ShardTensor2dMesh(device, mesh_shape=tuple(device.shape), dims=mapper_dims)
+                    if device is not None
+                    else None
+                ),
             )
         )
 
     tt_params = tt_params[0] if isinstance(torch_params, torch.Tensor) else tt_params
     if return_mask:
         tt_mask = ttnn.create_group_norm_input_mask(channels_per_device, groups_per_device, num_virtual_cols, dtype)
-        tt_mask = ttnn.to_device(tt_mask, device)
+        if device is not None:
+            tt_mask = ttnn.to_device(tt_mask, device)
         return tt_params, tt_mask
     else:
         return tt_params
