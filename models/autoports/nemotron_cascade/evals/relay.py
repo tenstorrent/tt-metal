@@ -12,7 +12,11 @@ from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
-from tau_probe import History
+
+if __package__:
+    from .tau_probe import History
+else:
+    from tau_probe import History
 
 
 def read_replay(path):
