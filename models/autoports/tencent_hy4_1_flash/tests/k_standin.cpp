@@ -11,17 +11,17 @@ void kernel_main() {
     constexpr uint32_t PERIOD = get_compile_time_arg_val(8), LEAD = get_compile_time_arg_val(9);
     const uint32_t w = get_arg_val<uint32_t>(0), h = w >> 1, part = w & 1;
     const uint32_t kb = get_common_arg_val<uint32_t>(A_BASE), qin = get_common_arg_val<uint32_t>(A_TABLE), cnt_o = get_common_arg_val<uint32_t>(A_CNT_O);
-    const uint32_t res = get_common_arg_val<uint32_t>(A_RES), Q = kb + OFF_Q;  // res: word 0 id, word 1 start time, then 4 per layer
+    const uint32_t res = get_common_arg_val<uint32_t>(A_RES), Q = kb + OFF_Q;  // res: word 0 id, word 4 start time, from word 16 4 per layer
     *W(res) = w;
     if (w == 0) {
-        *W(res + 8) = (get_timestamp_32b() + 400000) | 1;
-        for (uint32_t i = 0; i < 32; ++i) noc_async_write_one_packet(res + 8, at(wxy(i >> 1, i & 1), res + 4), 4);
+        *W(res + 32) = (get_timestamp_32b() + 400000) | 1;
+        for (uint32_t i = 0; i < 32; ++i) noc_async_write_one_packet(res + 32, at(wxy(i >> 1, i & 1), res + 16), 4);
         noc_async_write_barrier();
     }
     uint32_t T;
     do {
         invalidate_l1_cache();
-        T = *W(res + 4);
+        T = *W(res + 16);
     } while (T == 0);
     // tile t of q ([B x 32] at `src`) to slot q of the K cores: a user's row goes to the core that gathers it
     auto send = [&](uint32_t src, uint32_t q, uint32_t c, uint32_t u) {
@@ -32,7 +32,7 @@ void kernel_main() {
     };
     for (uint32_t s = 0; s < NSEQ; ++s) {
         const uint32_t t0 = T + s * PERIOD, src = qin + s * 12 * B * 64;
-        volatile tt_l1_ptr uint32_t* st = W(res + 16 + s * 16);
+        volatile tt_l1_ptr uint32_t* st = W(res + 64 + s * 16);
         if (w < K) noc_semaphore_inc(at(kxy(w), kb + CNT_KV), 1);
         if (part) {
             until(t0 - LEAD);

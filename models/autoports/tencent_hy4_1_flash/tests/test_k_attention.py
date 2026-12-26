@@ -217,7 +217,7 @@ def main():
     print(f"RES SUMMARY users {B} layer {LAYER} rot_lo {ROT_LO}: relative error per head median {np.median(allr):.1e} p90 {np.quantile(allr, .9):.1e} p99 {np.quantile(allr, .99):.1e} max {allr.max():.1e} over {allr.size}")
     fail += ["error"] * bool(allr.max() > (5e-3 if ROT_LO else 5e-2))
     # times, us after the first W core started to send qv
-    w = wr[..., 4 : 4 + 4 * R].reshape(4, 32, R, 4).astype(np.int64)
+    w = wr[..., 16 : 16 + 4 * R].reshape(4, 32, R, 4).astype(np.int64)
     t0 = w[..., 0].min(1)
     late = (w[..., 0].max(1) - t0).max()
     us = lambda x: np.round(x / MHZ, 2)
