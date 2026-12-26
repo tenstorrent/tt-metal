@@ -11,9 +11,9 @@
 #include "p_x.hpp"
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
-// three half tiles: every value to the nearest multiple of 2^-20 (the last bit of X_BIG), so that all sums below 16 are exact and do
+// three half tiles: every value to the nearest multiple of 2^-21 (the last bit of X_BIG), so that all sums below 8 are exact and do
 // not depend on the order in which the rows arrive; as decode's OEX (u.hpp)
-constexpr float X_BIG = 12.0f;  // outputs have an rms of 8e-4 (layer 1) to 5e-2
+constexpr float X_BIG = 6.0f;  // outputs have an rms of 8e-4 (layer 1) to 5e-2
 template <int q> struct grid_ { static sfpi_inline void run() {
     constexpr int p = q / 16 * 32 + q % 16;
     vFloat a = dst_reg[p];

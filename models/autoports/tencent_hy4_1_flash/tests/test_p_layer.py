@@ -94,6 +94,10 @@ def main(layer, T, text, repeats):
             ttnn.synchronize_device(m)
             print(f"RES run {rep}: {(time.perf_counter() - t0) * 1e3:.2f} ms on the host's clock", flush=True)
             got, h1 = look()
+            if rep and not (got == before).all():
+                print(f"RES run {rep} differs from the one before in {(got != before).mean():.2e} of the residual's values", flush=True)
+                bad.append("repeat")
+            before = got
             e, same = rel(got, want), bool((h1 == h1[:1]).all())
             line = f"RES SUMMARY layer {layer} {text} T {T}, attention from the golden: residual {e.mean():.3e} mean, {e.max():.3e} max; the layer's update alone {np.linalg.norm(got - want) / np.linalg.norm(want - s0):.3e}; chips' next inputs equal {same}"
             if layer + 1 in (2, 5):
