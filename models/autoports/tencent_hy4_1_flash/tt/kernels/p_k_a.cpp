@@ -36,7 +36,7 @@ void kernel_main() {
     wait_ge(B + F_BAR, base + bars);
     stamp(2);
     auto finish = [&]() {
-        for (uint32_t c : {C_RAWQ, C_RAWK, C_RAWK + 16, C_WR, C_GR, C_KV}) W32(B + c)[0] = base + 4096;
+        for (uint32_t c = C_RAWQ; c <= C_KV; c += 16) W32(B + c)[0] = base + 4096;
         noc_async_full_barrier();
         W32(B + L_A)[0] = base + 1;
     };
