@@ -295,7 +295,7 @@ Ranked. "Bound" is what the step can lose at most by it, "expected" what I would
 
 | | What | Bound, ms | Expected, ms | Hours | Bits | Main risk |
 |---|---|---|---|---|---|---|
-| 1 | 16 guessed experts per layer (built for 8, off). 13 of 16 are needed on real routes = 25 us x 41 = 1.04; rings 22,32 cost 0.16 (measured without guesses). 8 guesses: 0.56, no change of rings | 1.5 (from there on the matmuls are the limit: 1.67 us an expert) | 0.9 | 1-1.5 | equal by construction (sums are exact), to be shown | two runs with it stopped, causes only likely; needs its own soak |
+| 1 | 16 guessed experts per layer (built for 8, off). 14.4 of 16 are needed on real routes = 28 us x 41 = 1.14; rings 22,32 cost 0.16 (measured without guesses). 8 guesses: 0.60, no change of rings | 1.5 (from there on the matmuls are the limit: 1.67 us an expert) | 1.0 | 1-1.5 | equal by construction (sums are exact), to be shown | two runs with it stopped, one of them not explained (see "Guessing"); needs its own soak |
 | 2 | next input and products of the connections on the owners (11.9 us x 84) | 0.5 if halved | 0.2 | 1 to count cycles, then 3 | equal only if the order of operations stays | whether half is possible is not known; count first |
 | 3 | o_proj's outputs from another start on each core, so that not all 32 send to the same 4 owners at once. SUM=2 halved the same data and gave 0.11 | 0.21 (5 us x 42) | 0.15 | 2-3 | equal | the reader has to start inside a segment that is not cut at bursts |
 | 4 | selection: counting on both data-movement RISCs (written once, e4a7f346506). List after 45 us at 32K, paper 15.7 | 0.35 | 0.07 (39 measured in place of 45) | 1 | equal (whole numbers) | 4 KB of code; at 128K it was 6 us slower |
