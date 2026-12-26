@@ -35,9 +35,14 @@ struct Stream {
         base = i.fifo_limit - i.fifo_size;
         issued = *get_cb_tiles_received_ptr(cb);
     }
+    // A read counts as outstanding only once the NIU has taken it from the command buffer; before that the id looks landed (see
+    // noc_async_read_barrier_with_trid). On a busy NoC that takes a while.
+    FORCE_INLINE bool landed(uint32_t t) {
+        return noc_cmd_buf_ready(on[t], read_cmd_buf) && ncrisc_noc_read_with_transaction_id_flushed(on[t], t);
+    }
     FORCE_INLINE bool retire() {
         const uint32_t t = tid0 + (n_done % window);
-        if (n_done == n_issued || !ncrisc_noc_read_with_transaction_id_flushed(on[t], t)) {
+        if (n_done == n_issued || !landed(t)) {
             return false;
         }
         *get_cb_tiles_received_ptr(cb) += units[t];  // the CB's own write pointer is not used (pos is)
@@ -54,7 +59,7 @@ struct Stream {
         uint32_t f[2] = {0, 0};
         for (uint32_t k = n_done; k != n_issued; ++k) {
             const uint32_t t = tid0 + k % window;
-            f[on[t]] += !ncrisc_noc_read_with_transaction_id_flushed(on[t], t);
+            f[on[t]] += !landed(t);
         }
         return f[noc_index ^ 1] < f[noc_index];
     }
