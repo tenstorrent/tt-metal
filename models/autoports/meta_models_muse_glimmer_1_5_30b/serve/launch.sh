@@ -22,7 +22,7 @@ export HF_HOME=${HF_HOME:-$W/hf} HF_HUB_OFFLINE=1
 SNAP=${SNAP:-$(ls -d "$HF_HOME"/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/* | head -1)}
 CONTEXT=${CONTEXT:-1048576} USERS=${USERS:-16} BLOCK=${BLOCK:-128}
 CHUNK=${CHUNK:-4096} PREFILL_STEPS=${PREFILL_STEPS:-1} DECODE_STEPS=${DECODE_STEPS:-4}
-SPECULATE=${SPECULATE:-1} # 1: draft with the DFlash-2 model (tt/speculator.py); vLLM then refuses logit_bias and min_p
+SPECULATE=${SPECULATE:-1} # 1: draft with the DFlash-2 model (tt/speculator.py); a request with logit_bias or min_p takes no drafts
 TRACE_REGION=${TRACE_REGION:-200000000} L1_SMALL=${L1_SMALL:-0} # as tt/device.py
 HOST=${HOST:-127.0.0.1} HEALTH_S=${HEALTH_S:-2400} LIMIT_S=${LIMIT_S:-172800}
 RUN=${RUN:-$W/work/serve/run-$PORT}

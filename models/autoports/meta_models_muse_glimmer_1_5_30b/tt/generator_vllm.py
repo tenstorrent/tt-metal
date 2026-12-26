@@ -143,6 +143,7 @@ class MuseGlimmerForCausalLM:
         spec_requirements=["device_propose"],
         spec_ids_are_sampled=True,
         spec_last_positions=True,
+        spec_serves_logit_bias_min_p=True,  # such a request takes no drafts and is sampled on the host
         supports_async_spec_decode=True,
     )
     SPEC_K = ((1, 15), (2, 7), (4, 3))  # drafts by users: 16 rows in all; above 4 users the plain lanes are faster
