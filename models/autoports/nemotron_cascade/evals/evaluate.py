@@ -114,7 +114,19 @@ def run(args):
         vars(args),
         server_git=server_git,
         server_switches={
-            k: os.environ[k] for k in ("CASCADE_BULK", "CASCADE_FP32_RESIDUAL", "CASCADE_BFP8_HEAD") if k in os.environ
+            k: os.environ[k]
+            for k in (
+                "CASCADE_BULK",
+                "CASCADE_FP32_RESIDUAL",
+                "CASCADE_BFP8_HEAD",
+                "CASCADE_EXPERT_PRECISION",
+                "CASCADE_DEVICE_PREFILL",
+                "CASCADE_TRACE_PROMPT_SAMPLER",
+                "CASCADE_WEIGHT_CACHE",
+                "CASCADE_DIAG_B16",
+                "CASCADE_PROFILE_PREFILL",
+            )
+            if k in os.environ
         },
         network="open" if args.suite in ("swe2", "swe30", "terminal") else "local",
         agent_steps=250 if args.suite in ("swe2", "swe30", "terminal") else (200 if args.suite == "tau" else 1),

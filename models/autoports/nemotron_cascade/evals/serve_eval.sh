@@ -59,6 +59,9 @@ for suite in "$@"; do
     if [[ -s "$suite/summary.json" ]]; then
         "$python" "$here/score.py" "$suite" | tee "$suite/score.json" || status=1
         "$python" "$here/progress.py" "$suite" > "$suite/response_summary.json" || status=1
+        if [[ $suite == swe* ]]; then
+            "$python" "$here/review_swe.py" "$suite" > "$suite/swe_review.json" || status=1
+        fi
     else
         status=1
     fi
