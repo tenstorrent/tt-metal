@@ -63,6 +63,7 @@ from .sfpu_dispatch_constants import (
     DROPOUT_SEED,
     RELU_MAX_THRESHOLD,
 )
+from .tile_shape import construct_tile_shape
 
 
 def fp32_bits(value: float) -> int:
@@ -1603,6 +1604,16 @@ class VECTOR_MODE(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr auto VECTOR_MODE = {self.vector_mode.cpp_enum_value};"
+
+
+@dataclass
+class SFPU_DST_TILE_SHAPE(TemplateParameter):
+    """Dest tile shape a Quasar SFPU call addresses its operand tiles by (``ckernel::trisc::DstTileShape``)."""
+
+    sfpu_dst_tile_dims: tuple = (32, 32)
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr auto SFPU_DST_TILE_SHAPE = {construct_tile_shape(self.sfpu_dst_tile_dims).dst_tile_shape};"
 
 
 @dataclass
