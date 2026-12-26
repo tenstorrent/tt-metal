@@ -67,6 +67,9 @@ inline void mixer(uint32_t core) {
     }
     const auto dst = get_write_ptr(5);
     clear_tiles(dst, 32);
+    if (lane == 0 && !n) {
+        clear_tiles(get_write_ptr(28), 4);
+    }
     if (lane < n) {
         cb_reserve_back(11, 4);
         const auto q = get_write_ptr(11);
@@ -116,23 +119,33 @@ inline void mixer(uint32_t core) {
         if (lane == 0) {
             cb_wait_front(28, 4);
             stamp(25);
-            const uint32_t src = get_read_ptr(28);
+        }
+    }
+    // Each root packs eight contiguous query heads. Pull its rows from
+    // the 84 consumers in parallel instead of serializing many tiny
+    // loopback multicasts. Rotate roots to distribute read traffic.
+    barrier(core);
+    stamp(26);
+    if (core < 84) {
+        const auto src = get_read_ptr(28);
+        for (uint32_t i = 0; i < BATCH_SIZE; ++i) {
+            const uint32_t target = (i + core) % BATCH_SIZE;
             for (uint32_t h = 0; h < 8; ++h) {
                 for (uint32_t t = 0; t < 4; ++t) {
                     for (uint32_t half = 0; half < 2; ++half) {
-                        exchange(
-                            core,
-                            src + t * 2048 + half_row(h, half),
-                            dst + (h * 4 + t) * 2048 + half_row(row, half),
+                        noc_async_read(
+                            peer_addr(target * group, src + t * 2048 + half_row(h, half)),
+                            dst + (h * 4 + t) * 2048 + half_row(target, half),
                             32);
                     }
                 }
             }
-            noc_async_write_barrier();
-            stamp(26);
-            cb_pop_front(28, 4);
         }
+        noc_async_read_barrier();
     }
     barrier(core);
+    if (lane == 0 && n) {
+        cb_pop_front(28, 4);
+    }
     cb_push_back(5, 32);
 }
