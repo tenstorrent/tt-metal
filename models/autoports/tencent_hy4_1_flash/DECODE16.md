@@ -24,12 +24,19 @@ the one-user program's ~17 us.
 | products of 12 rows per user | tiles of 8 users x 4 streams; matmuls compute all pairs, the SFPU keeps each user's own block | one call does 8 users |
 | lanes receive and hand out | lanes only send; packets land in the core that uses them on the remote chip | 96 KB through two cores twice |
 | experts' sum all-gathered | each quarter goes only to the chip that uses it | 12 KB instead of 48 KB per peer |
-| expert k of a user -> reader k % 4 | expert id -> reader id % 4, ascending ids | a user's sum must not depend on the neighbours. Cost: busiest reader 1.12x, busiest NoC pair 1.045x of the mean |
+| expert k of a user -> reader k % 4 | the union of all users' experts in ascending order, rank k -> reader k % 4 | equal work. A user's experts are then grouped differently with every set of neighbours, so sums must be exact: see below |
 
 ## Cores (110)
 32 W (readers + matmuls), 32 owners, 16 user cores, 1 hub (the only multicast sender, query norm, rotary values; the same core as
 the one-user program's root, because the host's engram loop writes to it), 2 lanes,
 16 reserved for the sliding-window K cores, 11 spare (sparse attention).
+
+## Sums that do not depend on the neighbours
+Which reader adds up which of a user's experts depends on the union, that is on the other users. Every expert's output is therefore
+rounded to multiples of 2^(m-23) by `(x + c) - c`, c = 1.5 x 2^m (T_BIG, 6.0: grid 4.8e-7, range +-2; largest sum in the goldens, layers 1, 2, 5, 11: 0.85,
+smallest rms of a layer 0.002). fp32 sums of such numbers are exact, whatever the order. It runs on the pack thread's SFPU beside the
+matmuls and costs no time. Starting the accumulation from c instead, without rounding each term, is not enough: the packer rounds
+ties to even, so a tie depends on the sum so far (24956 values differed; mean error +25 +- 14 grid steps, truncation would give -64).
 
 ## Engram rows
 The host writes flag and rows to the hub only (`EVR + g EVS`); its own multicasts have no path reservation and can deadlock with the
@@ -46,6 +53,9 @@ kept in L1 between steps: running counters, step header, V only within a step. R
 | Design, L1 map, kernels of all item kinds, host side, test | 6 | 0.7 | runs at DRAM rate + latencies | START, ENG, DENSE, MOE, HEAD, SWA (latents from the host) pass against the goldens on 4 chips, bit for bit the same in other rows, beside other users and alone beside NaN rows |
 | Packets with a last word instead of an atomic each | 0.2 | 0.15 | output exchange 14 -> 6 us | 5.5 us (first form 14.3) |
 | Ids grouped by reader, top-16 on two RISCs, products of the streams ahead | 0.3 | 0.15 | 15 us per MoE item | 296 -> 281 us at 104 experts (DRAM 215); weight table 12 -> 5.7 us |
+| K cores in the program: rings in DRAM, latents through owners and user cores | 2 | 0.4 | - | SWA item without stand-in, o within 6.5e-3 of the reference, rings exact, 120 us |
+| Whole layers (SWA + experts) chained in the test | 0.3 | 0.1 | - | layers 2-4 pass, 528 us per layer at 157 experts (DRAM about 420) |
+| Experts dealt by rank in the union, exact sums, reads start before the weights | 0.7 | 0.6 | 37 us per MoE item (1.5 ms per step): spread of the readers' ends 53-105 us, head 6 us | spread 1.5 us, head 30 -> 23.7 us, 1.96 us per expert (DRAM 1.944) |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the

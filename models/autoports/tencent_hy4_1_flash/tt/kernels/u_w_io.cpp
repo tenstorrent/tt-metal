@@ -1,5 +1,7 @@
 // W core, the other data-movement RISC (on the NoC its reader does not use): sends every result of the compute kernel to
 // where it is summed or used, in the order the compute kernel produces them. Args: core index, 32 owners, 4 cores of the bank, 16 K cores, 16 user cores
+// For size: the five kernels of a W core share 69 KB, and this one mostly waits. Saves 2 KB
+#pragma GCC optimize("Os")
 #include "u_dm.hpp"
 using namespace d16;
 constexpr uint32_t H = 16, HE = 7;
