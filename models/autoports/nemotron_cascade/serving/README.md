@@ -2387,3 +2387,37 @@ matching 865,837,312 KV position reads. No preemptions.
   slot plus 4.302 s. Staggered 47.701 t/s per user, 726.333 total,
   minimum 15.606. Incoming TTFT 14.388 s = 8.365 s plus 6.023 s.
   Maximum gaps were 148.25 ms and 190.10 ms respectively.
+* c6f141e3fee validation also matched all 26,720 IDs in the
+  independent cold generator across ten requests. Clean close,
+  elapsed 1,245.249 s.
+
+### Sender issue bound, 22:58 UTC
+
+Estimate 0.21 agent-hours. The direct T1024 exchange averaged
+15.07 µs per row. Sending two copies of 86,016 B at the 43.2 GB/s
+NoC limit costs 3.98 µs per sender. Measure the other 11.09 µs
+by stamping the gate, packet issue, payload retirement and end
+of every row. Compare with an intrusive measurement of fabric
+credit waits. Collect all eight sender RISCs using the otherwise
+unused last 16 worker timer pages per chip. Only the standalone
+post timer can enable these counters. Timed launches stay clean.
+
+Each receiving pair gets three packets at its 43.2 GB/s local
+endpoint. With the same packet order at every source, up to
+2 × 4,096 B (0.190 µs per packet pair) can contend for one
+destination. That sums to at most 3.98 µs per row before overlap.
+Offset the destination by five packets per source rank, step
+across worker rows in strides of five, or do both. Also probe
+x10 helper rows near each sender's writers, with each link in
+its own row. No changes to arithmetic or packet count. Target
+0.5–2 µs T128 and 4–16 µs T1024 per layer if incoming writes
+or local deposits stall the links for 3–12% of this upper bound.
+
+Host descriptor checks covered 48,384 source worker assignments
+including split writers, helper placement, runtime arguments,
+packet permutations and all three timer modes. An offline build
+caught a missing guard for the optional lead count. Fixed the
+guard and passed 24 SFPI compiles. Controls are
+`CASCADE_TP_ORDER=0`, `CASCADE_TP_HELPERS=8,9` and
+`CASCADE_TP_CYCLES=0`. Timer values 1 and 2 only affect
+standalone post calls explicitly supplied with a timer tensor.

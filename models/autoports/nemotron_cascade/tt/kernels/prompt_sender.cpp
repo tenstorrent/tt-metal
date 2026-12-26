@@ -54,10 +54,23 @@ void kernel_main() {
 #if TP_LEAD
     static_assert(!TP_DUAL && EARLY_ROWS && TP_LEAD < 21);
 #endif
-#if TP_BALANCE
+#if TP_ORDER
+    // Every packet must be visible before permuting the order.
+#if TP_LEAD
+#error "Prompt order is incompatible with partial packet release"
+#endif
+    static_assert(!TP_DUAL);
+#endif
+#if TP_BALANCE || TP_ORDER
     const uint32_t rank = (buffer - get_arg_val<uint32_t>(7)) / 4096;
 #endif
+#if TP_CYCLES
+    static_assert(!TP_DUAL && GROUPS <= 8);
+    const uint32_t timer = get_arg_val<uint32_t>(36);
+    size_t arg = 37;
+#else
     size_t arg = 36;
+#endif
 #elif PAIRED
     const uint32_t destinations[] = {even, get_arg_val<uint32_t>(8), odd, get_arg_val<uint32_t>(9)};
     size_t arg = STRIPE_PAIRS ? 13 : 11;
@@ -113,6 +126,11 @@ void kernel_main() {
         const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, recv, 0);
 #endif
 #endif
+#if TP_CYCLES
+        auto* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(60)) + row * 8;
+        uint32_t fwd = 0, bwd = 0;
+        stamps[0] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
         // In the four-row schedule, row 1 uses the row 0 signal.
         // Rows 2 and 3 each require the corresponding earlier receive.
 #if TP_LEAD
@@ -153,6 +171,12 @@ void kernel_main() {
             noc_semaphore_set(gate, 0);
 #endif
         }
+#if TP_CYCLES
+        stamps[1] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
+#if TP_ORDER
+        uint32_t dest_packet = (TP_ORDER & 1) ? 5 * rank : 0;
+#endif
 #if TP_DUAL && TP_STATEFUL
         // A row has no intervening NoC operations besides fabric sends.
         // Restore command state after the previous row's notification.
@@ -165,10 +189,21 @@ void kernel_main() {
                 noc_semaphore_set(release, 0);
             }
 #endif
+#if TP_ORDER
+            // Rank staggering and a coprime stride spread traffic
+            // among worker pairs. Both endpoints use the same packet.
+            const uint32_t packet = dest_packet;
+            dest_packet += (TP_ORDER & 2) ? 5 : 1;
+            if (dest_packet >= chunks) {
+                dest_packet -= chunks;
+            }
+#else
+            const uint32_t packet = c;
+#endif
             const uint32_t h = c % depth;
             const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
 #if WORKER_PAIRS
-            const uint32_t xy = get_arg_val<uint32_t>(11 + c);
+            const uint32_t xy = get_arg_val<uint32_t>(11 + packet);
             const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, gate_address, 0);
             const uint64_t dest = safe_get_noc_addr(xy & 255, xy >> 8, row_slot, 0);
 #else
@@ -192,9 +227,9 @@ void kernel_main() {
             headers[h]->to_noc_fused_unicast_write_atomic_inc(op, size);
             conn.wait_for_empty_write_slot();
 #if TP_STATEFUL
-            conn.send_current_slot_stateful_non_blocking(source + chunk * c, size, (uint32_t)headers[h]);
+            conn.send_current_slot_stateful_non_blocking(source + chunk * packet, size, (uint32_t)headers[h]);
 #else
-            conn.send_current_slot_non_blocking(source + chunk * c, size, (uint32_t)headers[h]);
+            conn.send_current_slot_non_blocking(source + chunk * packet, size, (uint32_t)headers[h]);
 #endif
 #else
             forward[h]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
@@ -203,15 +238,32 @@ void kernel_main() {
             forward[h]->to_noc_fused_unicast_write_atomic_inc(op, size);
             backward[h]->to_noc_fused_unicast_write_atomic_inc(op, size);
             auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* header) {
+#if TP_CYCLES == 2
+                auto started = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
                 conn.wait_for_empty_write_slot();
-                conn.send_payload_without_header_non_blocking_from_address(source + chunk * c, size);
+#if TP_CYCLES == 2
+                auto elapsed = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L) - started;
+                if (header == forward[h]) {
+                    fwd += elapsed;
+                } else {
+                    bwd += elapsed;
+                }
+#endif
+                conn.send_payload_without_header_non_blocking_from_address(source + chunk * packet, size);
                 conn.send_payload_flush_non_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
             };
             send(fabric.get_forward_connection(), forward[h]);
             send(fabric.get_backward_connection(), backward[h]);
 #endif
         }
+#if TP_CYCLES
+        stamps[2] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
         noc_async_writes_flushed();
+#if TP_CYCLES
+        stamps[3] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
 #if TP_DUAL
         // Only the forward RISC performs remote or multicast notification.
         // The local completion marker is never reset during the launch.
@@ -238,8 +290,21 @@ void kernel_main() {
             announce(7);
         }
 #endif
+#if TP_CYCLES
+        stamps[4] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        stamps[5] = fwd;
+        stamps[6] = bwd;
+        stamps[7] = row + 1;
+#endif
     }
     fabric.close();
+#if TP_CYCLES
+    const InterleavedAddrGen<true> out = {.bank_base_address = timer, .page_size = 128};
+    for (uint32_t group = 0; group < GROUPS; group++) {
+        noc_async_write_page(84 + link * 8 + group, out, get_write_ptr(60) + group * 128);
+    }
+    noc_async_write_barrier();
+#endif
 #else
 #if STRIPE_PAIRS
     const uint32_t helper = get_arg_val<uint32_t>(10);

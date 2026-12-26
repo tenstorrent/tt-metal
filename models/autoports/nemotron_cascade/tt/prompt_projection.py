@@ -25,7 +25,17 @@ def _cb(index, count, fp=False):
 
 
 def _ring(
-    collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates, sender_schedule, *, expert_writers=None
+    collective,
+    kernels,
+    cbs,
+    groups,
+    overlap_rows,
+    stripe_pairs,
+    worker_gates,
+    sender_schedule,
+    *,
+    expert_writers=None,
+    sender_timer=None,
 ):
     if collective.batch != 32:
         raise ValueError("Prompt TP requires the full-tile ring")
@@ -44,6 +54,19 @@ def _ring(
         if not worker_gates or sender_schedule != 2 or dual:
             raise ValueError("Packet admission requires worker pairs with early sends and one RISC")
         sender_flags = [("TP_LEAD", str(lead)), ("TP_BALANCE", str(balance))]
+    order = int(os.getenv("CASCADE_TP_ORDER", "0"))
+    slots = tuple(map(int, os.getenv("CASCADE_TP_HELPERS", "8,9").split(",")))
+    if len(slots) != 2 or len(set(slots)) != 2 or not all(0 <= i < 10 for i in slots):
+        raise ValueError("Use two distinct sender rows from 0 to 9")
+    if order not in range(4) or order and lead:
+        raise ValueError("Packet ordering requires TP_LEAD=0 and TP_ORDER=0..3")
+    cycles = int(os.getenv("CASCADE_TP_CYCLES", "0")) if sender_timer is not None else 0
+    if order or cycles or slots != (8, 9):
+        if not worker_gates or sender_schedule != 2 or dual:
+            raise ValueError("Sender trials require one RISC with paired early sends")
+        if cycles not in range(3) or cycles and (groups > 8 or tuple(sender_timer.shape)[-2:] != (100, 32)):
+            raise ValueError("Use TP_CYCLES=0..2, at most 8 groups and a [100,32] timer")
+        sender_flags.extend([("TP_ORDER", str(order)), ("TP_CYCLES", str(cycles))])
     writer_flags = [("TP_LEAD", str(lead))] if lead else []
     store = int(os.getenv("CASCADE_TP_STORE", "0"))
     if store not in range(4):
@@ -58,12 +81,23 @@ def _ring(
         if store & 2 and expert_writers is not None:
             writer_flags.append(("POST_GRANULE", "1"))
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
+    helpers = list(pool.helpers)
+    if worker_gates:
+        helpers[8:] = [pool.helpers[i] for i in slots]
+        if slots != (8, 9):
+            all_cores = _workers().merge(_grid(10, min(slots), 10, max(slots)))
+    if cycles:
+        fmt = ttnn.CBFormatDescriptor(buffer_index=60, data_format=ttnn.bfloat16, page_size=2048)
+        timer_range = _grid(10, min(slots), 10, max(slots))
+        cbs = [*cbs, ttnn.CBDescriptor(total_size=2048, core_ranges=timer_range, format_descriptors=[fmt])]
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 4, 6, 7, 8)]
     base = pool.buf.buffer_address()
     gate = ttnn.get_global_semaphore_address(pool.sem)
     if stripe_pairs:
         partner_gate = ttnn.get_global_semaphore_address(pool.partner_sem)
     coords = [c.x + (c.y << 8) for c in pool.targets]
+    if worker_gates:
+        coords[8:] = [coords[i] for i in slots]
     inboxes = []
     if worker_gates:
         for i in range(0, 84, 2):
@@ -92,7 +126,7 @@ def _ring(
                 for index, coord in enumerate(coords[4:]):
                     row[25 + index] = coord
         corners = list(tables[writer_ids[0]][0][0])[6:8]
-        for helper, core in enumerate(pool.helpers):
+        for helper, core in enumerate(helpers):
             link = helper % 2
             sender = helper >= 8 if pairs else helper < 2
             if worker_gates and not sender:
@@ -115,6 +149,8 @@ def _ring(
                     args[core.x][core.y].extend([partner_gate, rank % 2])
                 if worker_gates:
                     args[core.x][core.y].extend(inboxes[link * 21 : (link + 1) * 21] + worker_gates)
+                if cycles:
+                    args[core.x][core.y].extend([sender_timer.buffer_address()])
                 transport = dual if sender else 0
                 kernel = ttnn.KernelDescriptor(
                     kernel_source=str(KERNELS / "prompt_sender.cpp"),
@@ -397,7 +433,17 @@ def _run(
         for name, config in cfg.items()
     ]
     if post:
-        desc = _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates, sender_schedule)
+        desc = _ring(
+            collective,
+            kernels,
+            cbs,
+            groups,
+            overlap_rows,
+            stripe_pairs,
+            worker_gates,
+            sender_schedule,
+            sender_timer=timing,
+        )
     else:
         sem = [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0)

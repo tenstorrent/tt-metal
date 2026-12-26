@@ -124,6 +124,39 @@ def exercise(mesh, args):
             elapsed = (raw[:, :, b] - raw[:, :, a]) % 2**32
             print(f"prompt {a}..{b} cycles median={elapsed.median().item()} max={elapsed.max().item()}", flush=True)
 
+    def sender_profile(fn, name, level):
+        timer = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
+        with patch.dict(os.environ, CASCADE_TP_CYCLES=str(level)):
+            fn(timer)
+        data = torch.stack([ttnn.to_torch(t).reshape(100, 32).long()[84:] for t in ttnn.get_device_tensors(timer)])
+        rows = data.reshape(4, 2, 32, 8)[:, :, : length // 32]
+        assert (rows[..., 7] == torch.arange(1, len(rows[0, 0]) + 1)).all()
+        durations = torch.diff(rows[..., :5], dim=-1) % 2**32
+        assert durations.max() < 5000000
+        breakdown = torch.cat([durations, rows[..., 5:7]], dim=-1)
+        print(
+            "sender",
+            name,
+            "T",
+            length,
+            "level",
+            level,
+            "mean cycles gate/issue/flush/announce/fwd/bwd by row position",
+            [[round(float(v), 1) for v in line] for line in breakdown.reshape(-1, 4, 6).float().mean(dim=0)],
+            flush=True,
+        )
+        print(
+            "sender",
+            name,
+            "T",
+            length,
+            "level",
+            level,
+            "issue means by rank and plane",
+            durations[..., 1].float().mean(dim=-1).round().int().tolist(),
+            flush=True,
+        )
+
     if args.embed:
         for part in weights["backbone.embeddings.weight"].chunk(8):
             embeddings.append(ttnn.to_device(host_tensor(mesh, part.reshape(-1, 32).clone()), mesh))
@@ -272,6 +305,31 @@ def exercise(mesh, args):
                         if args.profile:
                             profile(last, [s for s in stages if s not in (4, 5)], 84)
                         torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+            if args.routing_sweep:
+                assert args.fp32 and args.paired and pool.worker_gates
+                assert os.getenv("CASCADE_TP_LEAD", "0") == "0" and os.getenv("CASCADE_TP_ORDER", "0") == "0"
+                for order, slots in (
+                    (1, "8,9"),
+                    (2, "8,9"),
+                    (3, "8,9"),
+                    (0, "2,6"),
+                    (0, "0,5"),
+                    (0, "4,9"),
+                    (0, "9,8"),
+                    (0, "0,1"),
+                    (0, "8,9"),
+                ):
+                    name = f"{case} {kind} order={order} slots={slots}"
+                    with patch.dict(os.environ, CASCADE_TP_ORDER=str(order), CASCADE_TP_HELPERS=slots):
+                        last()
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+                        if args.benchmark:
+                            benchmark(mesh, last, name, length)
+                        if args.profile:
+                            sender_profile(last, name, 1)
+                            if not order and slots == "8,9":
+                                sender_profile(last, name, 2)
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
             if args.admission_sweep:
                 assert args.fp32 and args.paired and pool.worker_gates
                 for lead, balance in (
@@ -330,6 +388,7 @@ if __name__ == "__main__":
     compare.add_argument("--sender-sweep", action="store_true")
     compare.add_argument("--dual-sweep", action="store_true")
     compare.add_argument("--pipeline-sweep", action="store_true")
+    compare.add_argument("--routing-sweep", action="store_true")
     compare.add_argument("--admission-sweep", action="store_true")
     compare.add_argument("--granule-sweep", action="store_true")
     mode = parser.add_mutually_exclusive_group()
