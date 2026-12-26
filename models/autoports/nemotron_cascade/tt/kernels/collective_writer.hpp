@@ -3,6 +3,15 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 
+inline void copy_collective_face(uint32_t from, uint32_t to) {
+    const auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(from);
+    auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(to);
+#pragma GCC unroll 8
+    for (uint32_t i = 0; i < 8; ++i) {
+        dst[i] = src[i];
+    }
+}
+
 // Each of two links gathers 42 adjacent output columns at its own L1 helper.
 // Read both upper faces for B16 and all four faces for B32.
 inline void collective_write(uint32_t core) {
@@ -27,7 +36,6 @@ inline void collective_write(uint32_t core) {
         noc_async_write(src + 512, helper(target + face), face);
     }
     noc_async_write_barrier();
-    cb_pop_front(6, 1);
     noc_semaphore_inc(helper(get_semaphore(6)), 1);
 #ifdef STAGE_TIMES
 #ifdef MOE
@@ -39,6 +47,14 @@ inline void collective_write(uint32_t core) {
 #endif
 
     cb_reserve_back(34, 4);
+    if constexpr (BATCH_SIZE == 1) {
+        // The helper already has both active faces. Copy the local contribution
+        // while its packet travels, retaining the producer tile until done.
+        const uint32_t dst = get_write_ptr(34) + local * 2048;
+        copy_collective_face(src, dst);
+        copy_collective_face(src + 512, dst + 512);
+    }
+    cb_pop_front(6, 1);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link)), 1);
 #ifdef STAGE_TIMES
     stamp(published + 1);
@@ -46,7 +62,13 @@ inline void collective_write(uint32_t core) {
     const uint32_t out = get_write_ptr(34);
     for (uint32_t rank = 0; rank < 4; ++rank) {
         const uint32_t offset = slots + rank * payload;
-        if constexpr (BATCH_SIZE >= 16) {
+        if constexpr (BATCH_SIZE == 1) {
+            // One NoC request per remote shard. The second packed face first
+            // lands in inactive row 1, then moves to row 0 of the second face.
+            if (rank != local) {
+                noc_async_read(helper(offset), out + 2048 * rank, bytes);
+            }
+        } else if constexpr (BATCH_SIZE >= 16) {
             noc_async_read(helper(offset), out + 2048 * rank, bytes);
         } else {
             noc_async_read(helper(offset), out + 2048 * rank, face);
@@ -54,5 +76,12 @@ inline void collective_write(uint32_t core) {
         }
     }
     noc_async_read_barrier();
+    if constexpr (BATCH_SIZE == 1) {
+        for (uint32_t rank = 0; rank < 4; ++rank) {
+            if (rank != local) {
+                copy_collective_face(out + 2048 * rank + 32, out + 2048 * rank + 512);
+            }
+        }
+    }
     cb_push_back(34, 4);
 }
