@@ -1,4 +1,4 @@
-Current item — overlap expert input transfers with compute | 2026-12-26T17:06:59Z | Next — verify served traffic through 131072 | B1 32768 DRAM 65.56%
+Current item — record and verify serving settings | 2026-12-26T17:08:46Z | Next — verify served traffic through 131072 | B1 32768 DRAM 65.56%
 
 ## Release gates
 
@@ -1349,3 +1349,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 845e86d6bb7, 89.016 s. The production exponential passed a 409600-value test with maximum relative error 7.4352e-8 and no BF16 differences. A separate degree-five experiment failed the original 1e-6 check at .195168 with 394652 BF16 changes. It is disabled. Device closed normally. Subsequent variants need independent trials with the original checks. d8af9ab2355 began its routed HTTP sweep at 17:04:20.
 * T1024 input scatter estimate .38 h. E1, 54 waves, all first exchanges 1456897 cycles (20.0 µs/wave), all up waits 404665 (5.55 µs/wave). Each source sends 18×2048 B to half-row owners before the four local hops. A 32 B/cycle sender spends at least 1,152 cycles on this first phase, then all cores wait for a grid barrier. Stage each worker's incoming 17 or fewer tiles in the retired 12 FP32 tile RMS buffer while up or down runs, using the product retirement barrier to also cover this scatter. The first local copy of 17 tiles overlaps four hops. Aim to hide 1.5–2.5 µs/wave, ~2–3 ms per 1024. No added L1 storage. Compare five layers, two token distributions, marked and unmarked output on every chip.
+
+* ea4a751e02a queued both early-scatter schedules. For a check of the final build and settings, estimate .15 h. Save the effective vLLM switches and model adapter at server startup and explicitly check for model overrides, separately from result measurements. The profiler counters need to be the same for served speed and evaluations. Checkpoint, chat options, token cap, mesh and server class will come from the actual launch. No work in the request path.
