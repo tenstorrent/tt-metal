@@ -56,7 +56,11 @@ def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, ex
     att = layers[-1]
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
     planner = att._dispatch
-    assert planner is not None and att._full_layers_from == SPARSE_DISPATCH_FROM
+    assert planner is not None
+    for layer in layers:
+        assert layer._dispatch is planner
+        assert not layer._full_layer_dispatches(SPARSE_DISPATCH_FROM - CHUNK_START_ALIGN, None)
+        assert layer._full_layer_dispatches(SPARSE_DISPATCH_FROM, None)
 
     # Measure first use after all six layers reserved the same storage.
     def allocated():

@@ -31,7 +31,7 @@ from ...tt.dsa_attention import FlashDsa
 from ...tt.indexer import SPARSE_DISPATCH_FROM
 from ...tt.kv_cache import AttentionCache
 from ...tt.model_config import FlashConfig
-from ...tt.stage import CHUNK, FlashStage
+from ...tt.stage import CHUNK, DEPTH, FlashStage
 from ..mesh import stage_mesh
 from .dsa_data import FlashInputs, global_ids, transport_traces
 from .projection_plans import selected_rows
@@ -53,11 +53,11 @@ TARGETS_MS = {
 }
 
 
-def _prefix(mesh, request, i, start):
-    if not (root := os.environ.get("M5_DSA_TRACE")):
+def _prefix(mesh, request, i, start, *, synthetic=False):
+    if not synthetic and not (root := os.environ.get("M5_DSA_TRACE")):
         pytest.skip("Set M5_DSA_TRACE to the 517,120-token Flash code_debug capture")
     require_high_power(f"mistral_5_flash sparse MLA Galaxy 4x4 L{i} start={start}")
-    source = FlashInputs(Path(root), i)
+    source = None if synthetic else FlashInputs(Path(root), i)
     ref = NemoChonkReference(
         {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=[i]
     )
@@ -80,8 +80,12 @@ def _prefix(mesh, request, i, start):
     assert att._dispatch is not None and att.local == layout.dsa.index(i)
     cache = AttentionCache.allocate(mesh, extent=layout.padded_extent, layers=len(layout.dsa), slots=slots)
     config = SimpleNamespace(hidden_size=ref.H)
+    # Match the populated synthetic prefix in sparse_mla.perf_cases beyond the capture.
+    direction = torch.randn(ref.H, generator=torch.Generator().manual_seed(999)) if synthetic else None
     for pos in range(0, start + CHUNK, CHUNK):
-        x = prefix_chunk_input(mesh, config, pos, chunk=CHUNK, shard_dims=[-2, -1], real_data=source)
+        x = prefix_chunk_input(
+            mesh, config, pos, chunk=CHUNK, shard_dims=[-2, -1], real_data=source, prompt_direction=direction
+        )
         if pos == start:
             break
         att.indexer.write_k(x, CHUNK // 4, pos, cache_user_id=slot, index_kbuf=cache.index_key, actual_end=pos + CHUNK)
@@ -155,21 +159,37 @@ def test_dsa_real_data_perf(mesh_device, device_params, request, layer, data):
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("i", [pytest.param(i, id=f"stage{i // 26}-layer{i}") for i in FlashConfig.DSA_LAYERS])
-@pytest.mark.parametrize("start", [SPARSE_DISPATCH_FROM + j * CHUNK for j in (-1, 0, 1)])
+@pytest.mark.parametrize(
+    "i,start,synthetic",
+    [
+        pytest.param(i, SPARSE_DISPATCH_FROM + j * CHUNK, False, id=f"stage{i // 26}-layer{i}-switch{j:+}")
+        for i in FlashConfig.DSA_LAYERS
+        for j in (-1, 0, 1)
+    ]
+    + [
+        pytest.param(i, start, synthetic, id=f"stage{i // 26}-layer{i}-long-{kind}")
+        for i in LAYERS.values()
+        for start, synthetic, kind in (
+            (REAL_DATA_CASES["512k"], False, "code-debug-512k"),
+            (REAL_DATA_CASES["512k"], True, "synthetic-512k"),
+            ((DEPTH // CHUNK - 1) * CHUNK, True, "synthetic-1m"),
+        )
+    ],
+)
 @stage_mesh(trace_region_size=64 << 20)
-def test_dsa_crossover(mesh_device, device_params, request, i, start):
+def test_dsa_crossover(mesh_device, device_params, request, i, start, synthetic):
     """Compare flat top-k beside HBAG and two-level top-k followed by dispatch. Report only."""
     mesh = mesh_device
-    att, _, cache, slot, x, step = _prefix(mesh, request, i, start)
+    att, _, cache, slot, x, step = _prefix(mesh, request, i, start, synthetic=synthetic)
     end = start + CHUNK
-    assert end <= att._sparse_kv_gather_rows()
+    # Only the forced HBAG control needs to fit a long prefix. Reserve it before first use.
+    att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=end)
     # Force the two-level search also on the chunk just before the production
     # switch. The gather branch always uses flat top-k. Ties can select different
     # keys, so compare each trace with its own host-addressed result.
     composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
-    expected, result = {}, dict(layer=i, start=start)
-    with patch.object(dsa_attention, "TWO_LEVEL_FROM", end):
+    expected, result = {}, dict(layer=i, start=start, synthetic=synthetic)
+    with patch.object(dsa_attention, "TWO_LEVEL_FROM", min(end, FlashConfig.TWO_LEVEL_FROM)):
         for flag, key in enumerate(("gather", "dispatch")):
             with selected_rows(att) as picks:
                 out = att._forward(x, cache, slot, start, end, None, None, compact=bool(flag))

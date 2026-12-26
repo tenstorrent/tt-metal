@@ -71,10 +71,19 @@ eager calls (±5%) and one traced replay (±3%). Report 128,000 and 256,000 sepa
 The crossover test covers all 12 layers at three adjacent starts. It compares medians
 of 13 alternating pairs after two warmups. For dispatch traffic, add the current
 rows to the historical rows per chip. Each trace must match its own eager call
-because top-k ties may differ between paths. Use flat top-k alongside the full KV
-gather below 174,080 prior tokens. From that point use block maxima, two-level top-k
-and compact KV dispatch. F4 chooses the transport for the deepest lane. Shorter lanes
-can still use flat top-k. Every Flash DSA layer has independent queries and keys.
+because top-k ties may differ between paths. All 12 DSA layers on both stages use
+one cutoff. Below 174,080 prior tokens, run flat top-k alongside the full KV gather.
+From that point use block maxima, two-level top-k and compact KV dispatch. The deepest
+live F4 lane selects the transport for the entire pack. Shorter lanes can still use
+flat top-k. The layer distributions guide benchmarking only.
+
+To run only the long-context comparison, replace the filters in those commands
+with `-k "stage0 and long"` on top and `-k "stage1 and long"` on the bottom.
+L23 and L32 use captured inputs at 512,000 and the shared synthetic prompt at
+512,000 and 1,044,480 prior tokens. The latter is the last aligned full chunk.
+Only this diagnostic reserves extra rows to force HBAG. Compare dispatch with
+HBAG on the same populated cache. Both versions of Flash already use dispatch
+at these depths, so comparing buffer sizes measures a different effect.
 
 The last 32-aligned gather can end at 176,608, rounded to 176,640 rows. Dispatch can
 need 160 × 2,048 distinct rows per chip. One shared scratch buffer holds the larger
