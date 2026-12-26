@@ -85,8 +85,11 @@ public:
 
         // Optional inline metadata multicast. When non-zero, every transfer ships
         // these extra bytes to a fixed L1 address (get_metadata_addr()) on every
-        // worker core before flipping data_ready. Requires worker_cores; must be
-        // <= the socket page size. Per-call metadata must be exactly this size.
+        // worker core before flipping data_ready. Requires worker_cores. It travels
+        // as the transfer's trailing socket pages: one page when it fits the socket
+        // page, else ceil(metadata_size_bytes / socket page), up to 64 KiB. Its L1 (one CB slot on
+        // the service core, one shard per worker core) must fit beside the data CB.
+        // Per-call metadata must be exactly this size.
         uint32_t metadata_size_bytes = 0;
 
         // Optional host-side hook applied in place to a copy of `bytes` before the
@@ -298,8 +301,11 @@ private:
     // Path to the exported service descriptor (empty otherwise); the dtor unlinks it.
     std::string descriptor_path_;
 
-    // Host scratch reused across calls; empty when metadata is disabled.
+    // Host scratch reused across calls (metadata_socket_pages_ whole socket pages); empty when metadata is
+    // disabled.
     std::vector<std::byte> metadata_scratch_;
+    // Socket pages each transfer's metadata takes on the wire: 0 when disabled, 1 when it fits one page.
+    uint32_t metadata_socket_pages_ = 0;
 
     // Host scratch reused across calls; empty when no preprocessor is registered.
     std::vector<std::byte> preprocess_scratch_;
