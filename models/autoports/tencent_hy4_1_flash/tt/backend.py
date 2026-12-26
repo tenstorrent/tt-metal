@@ -97,13 +97,32 @@ class DeviceBackend(Backend):
         self.arena = Arena(self.m, M.PM_TOP + 4 * M.PM_GEN)
         self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, pool_blocks=num_blocks, arena=self.arena)
         self.snaps = Snapshots(self.u.d, self.plan_.snapshots)
+        self.sixteen = self.pre = None
+        if os.environ.get("HY41_SIXTEEN", "0") == "1":
+            from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
+
+            self.sixteen = SixteenUsers(self.u)
+        if os.environ.get("HY41_PREFILL", ""):  # chunk sizes
+            from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
+
+            self.pre = Prefill(self.m, self.ck, self.weights, self.tables, self.u.d, self.arena, sizes=tuple(int(v) for v in os.environ["HY41_PREFILL"].split(",")))
 
     def warmup(self, trace):
+        idle = [[PAD_ID] * 3] * 16, [-1] * 16, [0] * 16, [GREEDY] * 16
         if trace:
+            if self.pre:
+                self.pre.capture()
+            if self.sixteen:
+                self.sixteen.force(*idle)
+                self.sixteen.capture()
+            self.u.force([PAD_ID, PAD_ID, PAD_ID], 0)
             self.u.capture()
             return
         self.u.force([PAD_ID, PAD_ID, PAD_ID], 0)
         self.u.step()
+        if self.sixteen:
+            self.sixteen.force(*idle)
+            self.sixteen.step()
         self.snaps.save(0, 0)
         self.snaps.load(0, 0)
         ttnn.synchronize_device(self.m)
@@ -112,12 +131,20 @@ class DeviceBackend(Backend):
         self.u.d.write_table(slot, first_col, np.asarray(blocks))
 
     def prefill(self, slot, tokens, start, end, want, sampling):
-        t = np.asarray(tokens)
-        for p in range(start, end):
+        """tokens: ids of positions start - 2 .. end - 1. The prompt's last token goes through decode, which gives the first new one"""
+        t, at, last = np.asarray(tokens), start, end if want == "none" else end - 1
+        if self.pre:
+            for at in range(start, last, self.pre.sizes[-1]):
+                n = min(self.pre.sizes[-1], last - at)
+                self.pre.chunk(slot, t[at - start : at - start + n + 2], at, n)
+            at = last
+            self._count("prefill_tokens", last - start)
+        else:
+            self._count("prefill_tokens_by_decode", last - start)
+        for p in range(at, end):
             self.u.force(t[p - start : p - start + 3], p, slot, sampling if p == end - 1 and want == "token" else GREEDY)
             feed = self.u.step()
         self.rows = None
-        self._count("prefill_tokens_by_decode", end - start)
         if want == "token":
             return self.u.token(feed)
         if want == "logits":
@@ -129,6 +156,14 @@ class DeviceBackend(Backend):
         self._count(f"decode_steps_{step.bucket}_{step.want}")
         if r is not None:
             self.rows = [None if r.position[i] < 0 else dict(slot=int(r.slot_index[i]), pos=int(r.position[i]), last3=[int(x) for x in r.last3[i]], sampling=r.sampling[i]) for i in range(step.bucket)]
+        elif self.rows is None or len(self.rows) != step.bucket:
+            raise RuntimeError("the first step after a prefill or a change of bucket needs a reload")
+        if not one and self.sixteen:
+            if r is not None:
+                rows = [w or dict(slot=0, pos=-1, last3=[PAD_ID] * 3, sampling=GREEDY) for w in self.rows]
+                self.sixteen.force(*([w[k] for w in rows] for k in ("last3", "pos", "slot", "sampling")))
+            feed = self.sixteen.step()
+            return dict(out=self.sixteen.read_logits() if step.want == "logits" else None, feed16=feed, want=step.want)
         out = np.zeros(step.bucket, np.int32) if step.want == "token" else np.zeros((step.bucket, self.plan_.vocab), np.float32)
         feeds = [None] * step.bucket
         for i, w in enumerate(self.rows):
@@ -148,6 +183,8 @@ class DeviceBackend(Backend):
 
     def read_end(self, h):
         if h["want"] == "token":
+            if "feed16" in h:
+                return self.sixteen.tokens(h["feed16"]).astype(np.int32)
             for i, f in enumerate(h["feeds"]):
                 if f is not None:
                     h["out"][i] = self.u.token(f)
@@ -167,4 +204,6 @@ class DeviceBackend(Backend):
 
     def close(self):
         if self.u:
+            if self.sixteen:
+                self.sixteen.close()
             self.u.close()
