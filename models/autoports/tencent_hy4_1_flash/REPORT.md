@@ -104,5 +104,14 @@ Evidence from the stopped chip, read over tt-exalens: 126 draws served (48 tasks
 work/logs/1226_045105_serve_hang.triage and _l1.npz. Two earlier explanations (a late answer; a lost or misdirected one) were wrong.
 No other kernel of the port uses a returned value except p_x_out, whose counters sit on cores that issue no atomics.
 
-Fix in work: the counter on a core without atomics; a probe that must reproduce the fault with the old placement and show none with the
-new one; a check of the tickets' sums; 600 mixed chunks. Open: whether wrong tokens, not only a stop, were possible.
+Probe (task counter on a core that draws / on one that does not, 37.4 million draws each): 383 wrong answers / 0; the row counters of
+p_x_out, which sit on reader cores: 0 of 99.8 million in each case.
+
+Fix (e2eadc23fea, not yet run in the chain): the task counter sits on reader 0, which issues no atomics in the stage; the stage checks the
+sum of the tickets and of their squares and does not end if they differ. The server turns a stopped chip into an error after 30 s without
+progress (TT_METAL_OPERATION_TIMEOUT_SECONDS; not yet tried on a real stop). To pass before prefill is on again: 1e8 draws, the chain at 128
+and 512 tokens, 600 mixed chunks, a run with a wrong sum on purpose.
+
+Wrong tokens before the fix were possible but unlikely: the lost and the doubled task must have the same reader and the same number of
+rows for every adder, 4.6e-4 of the pairs at 128 tokens, so about one silent error in 2,000 stops (assuming the wrong answer is worker
+0's older ticket; answers OR-ed from two numbers not covered). Figures measured at 128 tokens before the fix are repeated on the fixed build.
