@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only: plan_media_splice delivers each media row where pack_forward_tokens puts that position's token."""
+"""Host-only: plan_media_splice delivers each media row where pack_forward_tokens puts that position's token, and
+plan_media_splice_at where a grid of positions says."""
 
 import pytest
 import torch
 
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
-from models.demos.common.prefill.media.plan import _positions, plan_media_splice
+from models.demos.common.prefill.media.plan import _positions, plan_media_splice, plan_media_splice_at
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, MediaRef, PrefillChunk
 
 SP, LOCAL, HIDDEN = 4, 32, 8
@@ -114,3 +115,34 @@ def test_a_value_of_the_wrong_length_is_refused(n, expect_error):
     rows = u16(torch.zeros(n, HIDDEN, dtype=torch.bfloat16))
     with expect_error(ValueError, f"rows_of returned {n} rows"):
         plan_media_splice([ref(0, 10, 16, 1)], [PrefillChunk(0, 0, C)], lambda r: rows, SP, LOCAL)
+
+
+@pytest.mark.parametrize(
+    "chunk", [PrefillChunk(0, 0, C), PrefillChunk(0, 96, 96 + C), PrefillChunk(0, 2 * C, 2 * C + 50)], ids=str
+)
+def test_plan_at_the_chunk_positions_is_the_by_position_plan(chunk):
+    refs = [ref(0, chunk.actual_start + 20, 100, 1)]
+    emb = u16(torch.randn(100, HIDDEN).to(torch.bfloat16))
+    positions = _positions(chunk.actual_start, SP, LOCAL)
+    got = plan_media_splice_at(refs, torch.where(positions < chunk.actual_end, positions, -1), lambda r: emb)
+    want = plan_media_splice(refs, [chunk], lambda r: emb, SP, LOCAL, by_position=True)
+    assert torch.equal(got.lookup, want.lookup) and torch.equal(got.is_img, want.is_img)
+    assert [(r.sp_row, r.slot, r.rows.tolist()) for r in got.runs] == [
+        (r.sp_row, r.slot, r.rows.tolist()) for r in want.runs
+    ]
+
+
+def test_plan_at_a_grid_delivers_the_rows_at_its_positions():
+    """A grid of each SP row's two next positions, the rest -1 (kept): an image over 30..69 reaches the first two."""
+    positions = torch.full((SP, LOCAL), -1)
+    positions[:, :2] = torch.tensor([[32, 33], [64, 65], [96, 97], [128, 129]])
+    refs = [ref(0, 30, 40, 1)]
+    emb = torch.randn(40, HIDDEN).to(torch.bfloat16)
+    plan = plan_media_splice_at(refs, positions, lambda r: u16(emb))
+    table = table_of(LOCAL + 1, plan.runs)
+    got = torch.stack([table[r][plan.lookup[r].long()] for r in range(SP)])
+
+    want = torch.zeros(SP, LOCAL, HIDDEN, dtype=torch.bfloat16)
+    want[0, :2], want[1, :2] = emb[2:4], emb[34:36]
+    assert torch.equal(got, want)
+    assert plan.is_img.view(SP, LOCAL).nonzero().tolist() == [[0, 0], [0, 1], [1, 0], [1, 1]]

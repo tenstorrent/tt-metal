@@ -180,14 +180,15 @@ def decode_forward_metadata(words, forward_chunks: int) -> list:
     return [PrefillChunk(*r) for r in records[:num_chunks]] + [EMPTY_CHUNK] * (forward_chunks - num_chunks)
 
 
-def decode_media_refs(raw: bytes, forward_chunks: int, max_refs: int) -> list:
-    """The MediaRefs of a forward's metadata bytes; not for a sentinel."""
+def decode_media_refs(raw: bytes, forward_chunks: int, max_refs: int, offset: int = 0) -> list:
+    """The MediaRefs of a forward's metadata bytes, which start ``offset`` bytes past the chunk records; not for a
+    sentinel."""
     if not max_refs:
         return []
-    offset = metadata_size_bytes(forward_chunks)
-    if len(raw) < metadata_size_bytes(forward_chunks, max_refs):
+    offset += metadata_size_bytes(forward_chunks)
+    if len(raw) < offset + media_refs_size_bytes(max_refs):
         raise ValueError(
-            f"metadata of {len(raw)} B, {max_refs} media refs need {metadata_size_bytes(forward_chunks, max_refs)}"
+            f"metadata of {len(raw)} B, {max_refs} media refs need {offset + media_refs_size_bytes(max_refs)}"
         )
     (count,) = _REF_COUNT.unpack_from(raw, offset)
     if count > max_refs:
