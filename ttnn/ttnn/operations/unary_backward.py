@@ -122,8 +122,8 @@ def _golden_function_backward_with_reverse_string(
 
 ttnn.attach_golden_function(
     ttnn.atanh_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "atanh", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "atanh", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
@@ -142,99 +142,99 @@ ttnn.attach_golden_function(ttnn.rdiv_bw, golden_function=_golden_function_rdiv_
 
 ttnn.attach_golden_function(
     ttnn.asin_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "asin", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "asin", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.asinh_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "asinh", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "asinh", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.sin_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "sin", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "sin", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.sinh_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "sinh", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "sinh", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.log10_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "log10", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "log10", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.log1p_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "log1p", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "log1p", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.erfc_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "erfc", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "erfc", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.ceil_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "ceil", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "ceil", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.softsign_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "softsign", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "softsign", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.hardshrink_bw,
-    golden_function=lambda grad, input, lambd=0.5, *args, **kwargs: _golden_function_unary_backward_with_float(
-        "hardshrink", grad, input, lambd=lambd
+    golden_function=lambda grad_tensor, input_tensor, lambd=0.5, *args, **kwargs: _golden_function_unary_backward_with_float(
+        "hardshrink", grad_tensor, input_tensor, lambd=lambd
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.softshrink_bw,
-    golden_function=lambda grad, input, lambd=0.5, *args, **kwargs: _golden_function_unary_backward_with_float(
-        "softshrink", grad, input, lambd=lambd
+    golden_function=lambda grad_tensor, input_tensor, lambd=0.5, *args, **kwargs: _golden_function_unary_backward_with_float(
+        "softshrink", grad_tensor, input_tensor, lambd=lambd
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.leaky_relu_bw,
-    golden_function=lambda grad, input, negative_slope=1e-2, *args, **kwargs: _golden_function_unary_backward_with_float(
-        "leaky_relu", grad, input, negative_slope=negative_slope
+    golden_function=lambda grad_tensor, input_tensor, negative_slope=1e-2, *args, **kwargs: _golden_function_unary_backward_with_float(
+        "leaky_relu", grad_tensor, input_tensor, negative_slope=negative_slope
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.elu_bw,
-    golden_function=lambda grad, input, alpha=1.0, *args, **kwargs: _golden_function_unary_backward_with_float(
-        "elu", grad, input, alpha=alpha, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, alpha=1.0, *args, **kwargs: _golden_function_unary_backward_with_float(
+        "elu", grad_tensor, input_tensor, alpha=alpha, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.celu_bw,
-    golden_function=lambda grad, input, alpha=1.0, *args, **kwargs: _golden_function_unary_backward_with_float(
-        "celu", grad, input, alpha=alpha, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, alpha=1.0, *args, **kwargs: _golden_function_unary_backward_with_float(
+        "celu", grad_tensor, input_tensor, alpha=alpha, *args, **kwargs
     ),
 )
 
@@ -255,29 +255,29 @@ ttnn.attach_golden_function(ttnn.rpow_bw, golden_function=_golden_function_rpow_
 
 ttnn.attach_golden_function(
     ttnn.logiteps_bw,
-    golden_function=lambda grad, input, eps=0.0, *args, **kwargs: _golden_function_unary_backward_with_float(
-        "logit", grad, input, eps=eps, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, eps=0.0, *args, **kwargs: _golden_function_unary_backward_with_float(
+        "logit", grad_tensor, input_tensor, eps=eps, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.cosh_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "cosh", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "cosh", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.sign_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "sign", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "sign", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.log2_bw,
-    golden_function=lambda grad, input, *args, **kwargs: _golden_function_unary_backward(
-        "log2", grad, input, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, *args, **kwargs: _golden_function_unary_backward(
+        "log2", grad_tensor, input_tensor, *args, **kwargs
     ),
 )
 
@@ -290,15 +290,15 @@ ttnn.attach_golden_function(
 
 ttnn.attach_golden_function(
     ttnn.clamp_bw,
-    golden_function=lambda grad, input, a, b, *args, **kwargs: _golden_function_unary_backward_with_two_float(
-        "clamp", grad, input, a, b, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, min=None, max=None, *args, **kwargs: _golden_function_unary_backward_with_two_float(
+        "clamp", grad_tensor, input_tensor, min, max, *args, **kwargs
     ),
 )
 
 ttnn.attach_golden_function(
     ttnn.clip_bw,
-    golden_function=lambda grad, input, a, b, *args, **kwargs: _golden_function_unary_backward_with_two_float(
-        "clamp", grad, input, a, b, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, min=None, max=None, *args, **kwargs: _golden_function_unary_backward_with_two_float(
+        "clamp", grad_tensor, input_tensor, min, max, *args, **kwargs
     ),
 )
 
