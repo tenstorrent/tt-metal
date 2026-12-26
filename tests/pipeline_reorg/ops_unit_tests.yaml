@@ -61,6 +61,20 @@
   budget_type: unit
   category: fused
 
+# The group_norm cells that tests/ttnn/unit_tests/operations/fused/group_norm/slow_cells.py keeps out of the per-PR
+# "ttnn fused group" jobs (marked slow, skipped there without --runslow).
+- name: ttnn nightly group_norm slow tests
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused/group_norm --runslow -xv -m "slow and not disable_fast_runtime_mode"'
+  skus:
+    wh_n300_civ2:
+      timeout: 40
+    bh_p100:
+      timeout: 40
+  owner_id: U084B1CES7M # Borys Bradel
+  team: ttnn
+  budget_type: unit
+  category: fused
+
 - name: ttnn nightly reduction tests
   cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/reduction -xv -m "not disable_fast_runtime_mode" --timeout=600'
   ai_summary:

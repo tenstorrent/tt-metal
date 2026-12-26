@@ -27,12 +27,17 @@ namespace detail {
 // Returns once the NoC has read the L1 source of every untagged (trid 0) write this core issued,
 // so the source can be reused. On Wormhole the NIU has been seen reading a source after
 // NIU_MST_WRITE_REQS_OUTGOING_ID drops (see #63951), so wait for write acks there.
+// Dynamic NoC mode has no per-trid flush (#31405); flushing every write also covers trid 0.
 template <typename NocT>
 FORCE_INLINE void wait_write_sources_read(NocT& noc) {
 #ifdef ARCH_WORMHOLE
     noc.async_write_barrier();
 #else
-    noc.template async_writes_flushed<NocOptions::TXN_ID>({.trid = 0});
+    if constexpr (noc_mode == DM_DYNAMIC_NOC) {
+        noc.async_writes_flushed();
+    } else {
+        noc.template async_writes_flushed<NocOptions::TXN_ID>({.trid = 0});
+    }
 #endif
 }
 
