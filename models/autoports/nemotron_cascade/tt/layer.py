@@ -73,9 +73,9 @@ def run(
     full_columns=True,
     active_math=None,
     split=None,
-    head_workers=100,
-    head_depth=84,
-    dual_expert=0,
+    head_workers=64,
+    head_depth=168,
+    dual_expert=None,
     full_cache=False,
     routes=None,
 ):
@@ -120,6 +120,8 @@ def run(
         specs.update({i: (n, ttnn.bfloat16) for i, n in bf.items()})
         specs.update({i: (n, ttnn.float32) for i, n in fp.items()})
     reuse_up = full_columns and early_shared
+    if dual_expert is None:
+        dual_expert = int(reuse_up)
     if reuse_up:
         specs[2] = (120, ttnn.bfloat16)
         specs[3] = (84, ttnn.bfloat16)

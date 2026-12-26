@@ -13,7 +13,7 @@ import ttnn
 from . import attention
 from .collective import Collective
 from .layer import Weights, run, upload
-from .model import host_tensor, load_layer
+from .model import host_tensor, load_layer, vocabulary
 
 
 def collective_timing(ts, kind):
@@ -47,8 +47,8 @@ def profile(
     *,
     full_columns=True,
     active_math=None,
-    split=0,
-    dual_expert=0,
+    split=None,
+    dual_expert=None,
 ):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     if context and (kind != "*" or not 0 < context <= 1048576):
@@ -63,7 +63,7 @@ def profile(
     args = dict(metadata=ttnn.to_device(host_tensor(mesh, meta.view(1, 32)), mesh))
     if idx == 52:
         gamma = upload(mesh, weights["backbone.norm_f.weight"].expand(32, -1))
-        head = upload(mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
+        head = vocabulary(mesh, weights)
         out = upload(mesh, torch.zeros(4, 32, 32768), True)
         args.update(mode="LM_HEAD", width=1024, gamma=gamma, up=head, down=None)
     else:
@@ -189,8 +189,8 @@ if __name__ == "__main__":
     parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--full-columns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--active-math", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--split", type=int, default=0, choices=[0, 1, 50, 60, 70])
-    parser.add_argument("--dual-expert", type=int, nargs="+", default=[0])
+    parser.add_argument("--split", type=int, default=None, choices=[0, 1, 50, 60, 70])
+    parser.add_argument("--dual-expert", type=int, nargs="+", default=[None])
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

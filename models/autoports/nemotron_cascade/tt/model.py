@@ -16,6 +16,14 @@ from .collective import Collective, CollectivePool
 from .layer import Weights, run, upload
 
 
+def vocabulary(mesh, weights):
+    # Place one output tile column's 84 K tiles in successive DRAM banks.
+    # A K-major stride of 1024 pinned each worker to a single bank.
+    matrix = weights["lm_head.weight"].view(4, 1024, 32, 84, 32).permute(0, 1, 3, 4, 2)
+    dtype = ttnn.bfloat8_b if os.environ.get("CASCADE_BFP8_HEAD", "0") == "1" else ttnn.bfloat16
+    return upload(mesh, matrix.reshape(4, -1, 32), True, dtype=dtype)
+
+
 def pack_attention(w):
     q = w["q_proj.weight"].view(4, 1024, 2688)
     k, v = (w[f"{name}_proj.weight"].view(2, 128, 2688).repeat_interleave(2, 0) for name in "kv")
@@ -90,11 +98,8 @@ class Model:
             ttnn.synchronize_device(self.mesh)
             print(f"embedding shard {len(self.embeddings)} loaded", flush=True)
         self.norm = upload(self.mesh, weights["backbone.norm_f.weight"].expand(32, -1))
-        head_dtype = ttnn.bfloat8_b if os.environ.get("CASCADE_BFP8_HEAD", "0") == "1" else ttnn.bfloat16
-        self.head = upload(
-            self.mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True, dtype=head_dtype
-        )
-        print("Cascade head", head_dtype, flush=True)
+        self.head = vocabulary(self.mesh, weights)
+        print("Cascade head", self.head.dtype, flush=True)
         for index, kind in enumerate(pattern):
             self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity + 1 + self.prefix_slots))
             if kind == "E":
