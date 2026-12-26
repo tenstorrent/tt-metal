@@ -195,6 +195,26 @@ kind as the test text is worth more than twice as much other text (layers 2 and 
 is not measured. The gain stays above the 0.003 that would have stopped the work. Calibration and test text come from the same eval here;
 the shipped weights will not have that advantage.
 
+### Measured with weights fitted on GPQA replies (test only, deleted): the gain does not carry over to other text
+All 41 layers fitted on the 34K tokens of served GPQA replies (`gptq.py run`, 65 min at 6 threads), KL of the whole model simulated
+(`quant_sim.py --variants G`), assistant's tokens, +- from a bootstrap over blocks of 64 tokens:
+
+| Text | n | plain bfp4 | fitted | gain |
+|---|---|---|---|---|
+| own_chem | 4046 | 0.0143 | 0.0085 | 0.0057 +- 0.0008 |
+| own_quantum | 3908 | 0.0181 | 0.0146 | 0.0035 +- 0.0009 |
+| own_phys | 2023 | 0.0121 | 0.0090 | 0.0031 +- 0.0010 |
+| own_bio | 1211 | 0.0296 | 0.0247 | 0.0049 +- 0.0023 |
+| the four | 11188 | 0.0169 | 0.0125 | 0.0044 +- 0.0005, top-1 95.63 -> 96.09 |
+| reason, code, agentic (hand-written) | 4389 | 0.0106 | 0.0102 | 0.0005 +- 0.0005 |
+
+- The energy ratio forecast 0.0095 and the model gives 0.0125: the ratio (twelve layers, mean 0.55) is no reliable forecast of the KL.
+- On other kinds of text there is no measurable gain. Whether a broad calibration text changes that is what the generated set has to show.
+- Fitted weights can fail where plain ones do not: on a few prompt and tool tokens of `reason` and `agentic` the KL rises from 0.05-0.4 to 9-15;
+  mean on the user's tokens of `reason` 0.13 -> 0.29. Likely cause, not tested: experts that saw few tokens (above layer 1 some saw none, median
+  340 to 411 on layers 20, 30 and 41). So the gate also has to look at the largest errors, on all tokens and not only the assistant's.
+- `tests/test_image.py` with the recipe: layers 2 and 20 pass, sampled tiles equal to the codes.
+
 ### Calibration text: generated, never an eval's text (`calib_prompts.py`)
 No text of an eval we report may be fitted on, GPQA replies included, so the calibration text is generated: 82 prompts written here (34
 science and maths questions with long reasoning, 12 code, 10 agent sessions over this repository's files at the base commit, 12 general
@@ -222,6 +242,7 @@ card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the fo
 ### What is left to do
 - Answer the prompts on a served build, then `gptq.py calib` (1-1.5 h for 75K tokens), `run` (about 1.2 h), `quant_sim.py --variants A,G` on
   own_* and on the hand-written texts (about 0.5 h). Gate: the KL mean over the four own_* texts must fall and no text may get worse.
+  The hand-written texts must not get worse either, and no token may show a new large error (see above).
 - Then the layer images: `HY41_EXPERTS=<recipe>` makes `tt/weights/image.py` take the experts' values from `<work>/gptq/<recipe>` instead of
   rounding the checkpoint (same format, same size, no cost at run time) and gives the image cache a directory of its own, so the present
   `<work>/weights/8fff61eb29_bfp8_bfp4` stays untouched. `tests/test_image.py` then compares every sampled tile against the recipe's values
