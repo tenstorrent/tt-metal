@@ -334,8 +334,8 @@ registered from its plug-in (see [Plug-ins](#plug-ins)):
 python -m ttml.jobs.verify <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model --device --check-reuse
 ```
 
-Pass `--model-provider <name>` (or `--preset <name>`, which supplies the preset's `device_config` and
-`sft_config.model.provider` for multi-chip or external-provider models). With no device: the plug-ins load; the model
+Pass `--model-provider <name>` (or `--preset <name>`, which supplies the preset's `device` and
+`components` settings for multi-chip or external-provider models). With no device: the plug-ins load; the model
 provider takes the checkpoint; the spec reads every tensor of the checkpoint (one nothing reads would be dropped from
 every export); the tensor-parallel split of each preset that uses one; each preset covering the model applies to a job,
 and its `hf_config` is the checkpoint's (without `--model-name`, the presets are the ones whose `hf_config` the

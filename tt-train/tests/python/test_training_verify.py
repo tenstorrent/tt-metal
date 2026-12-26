@@ -152,7 +152,7 @@ def test_the_presets_of_the_model_are_checked(hf_dir, registries):
                     "method": "lora",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
                 },
-                "device_config": {"mesh_shape": mesh, "enable_tp": tp},
+                "device": {"mesh_shape": mesh, "enable_tp": tp},
             }
         )
 
@@ -185,7 +185,7 @@ def test_a_presets_hf_config_must_be_the_checkpoints(hf_dir, registries):
                     "method": "full",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
                 },
-                "device_config": {"mesh_shape": [1, 1]},
+                "device": {"mesh_shape": [1, 1]},
             }
         )
 
@@ -261,7 +261,7 @@ def test_verify_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_pat
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 128},
             },
-            "device_config": {"mesh_shape": [2, 2], "enable_ddp": True, "enable_tp": True},
+            "device": {"mesh_shape": [2, 2], "enable_ddp": True, "enable_tp": True},
         }
     )
     tied_checks = _by_name(verify_model(tied_dir))
@@ -459,10 +459,8 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {
-                "sft_config": {"model": {"provider": "nested_prov", "options": {"nested": {"k": "v"}}}}
-            },
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"provider": "nested_prov", "options": {"nested": {"k": "v"}}}},
         }
     )
     register_preset(
@@ -474,8 +472,8 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"options": {"preset_only": "ok"}}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"options": {"preset_only": "ok"}}},
         }
     )
     register_preset(
@@ -487,8 +485,8 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"options": {}}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"options": {}}},
         }
     )
     nested_checks = _by_name(verify_model(hf_dir, preset="nested/p150-lora", max_sequence_length=32))
@@ -635,8 +633,8 @@ def test_an_external_model_provider_passes_verify_checks_without_device(hf_dir, 
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"provider": "custom_verify", "options": {"tag": "v1"}}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"provider": "custom_verify", "options": {"tag": "v1"}}},
         }
     )
 
@@ -737,11 +735,10 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
                 "method": "full",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {
-                "precision": {"master_dtype": "float32"},
-                "optimizer": {"type": "SGD", "momentum": 0.9},
-                "sft_config": {"loss": {"type": "verify_test_loss", "options": {"scale": 2.0}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {
+                "optimizer": {"type": "SGD", "master_dtype": "float32", "options": {"momentum": 0.9}},
+                "loss": {"type": "verify_test_loss", "options": {"scale": 2.0}},
             },
         }
     )
@@ -767,8 +764,8 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"optimizer": {"type": "UnregisteredOptXYZ"}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"optimizer": {"type": "UnregisteredOptXYZ"}},
         }
     )
     bad_opt = _by_name(verify_model(hf_dir, preset="tiny/bad-opt", max_sequence_length=32))
@@ -784,8 +781,8 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"loss": {"type": "unregistered_loss_xyz"}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"loss": {"type": "unregistered_loss_xyz"}},
         }
     )
     bad_loss = _by_name(verify_model(hf_dir, preset="tiny/bad-loss", max_sequence_length=32))
@@ -847,8 +844,8 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"provider": "unregistered_prov_xyz"}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"provider": "unregistered_prov_xyz"}},
         }
     )
     bad_prov = _by_name(verify_model(hf_dir, model_provider="hf", max_sequence_length=32))
@@ -877,8 +874,8 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"provider": "rec_tp_prov", "options": {"k": "v"}}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"provider": "rec_tp_prov", "options": {"k": "v"}}},
         }
     )
     register_preset(
@@ -890,8 +887,8 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 2], "enable_tp": True},
-            "training_config": {"sft_config": {"model": {"provider": "rec_tp_prov", "options": {}}}},
+            "device": {"mesh_shape": [1, 2], "enable_tp": True},
+            "components": {"model": {"provider": "rec_tp_prov", "options": {}}},
         }
     )
     tp_checks = _by_name(verify_model(hf_dir, preset="rec/p150-lora", lora_targets=(), max_sequence_length=32))
@@ -955,8 +952,8 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"provider": "req_opts_prov"}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"provider": "req_opts_prov"}},
         }
     )
     req_checks = _by_name(
@@ -979,8 +976,8 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
                     "method": "lora",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
                 },
-                "device_config": {"mesh_shape": [1, 1]},
-                "transformer_config": {"embedding_placement": "replicated"},
+                "device": {"mesh_shape": [1, 1]},
+                "components": {"model": {"embedding_placement": "replicated"}},
             }
         )
         register_preset(
@@ -992,7 +989,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
                     "method": "lora",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
                 },
-                "device_config": {"mesh_shape": [1, 2], "enable_tp": True},
+                "device": {"mesh_shape": [1, 2], "enable_tp": True},
             }
         )
         leak_checks = _by_name(verify_model(tied_dir, preset="tied/p150-rep", max_sequence_length=32))
@@ -1025,8 +1022,8 @@ def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path
                 "method": "lora",
                 "limits": {"max_sequence_length": 32, "max_tokens_per_device": 64},
             },
-            "device_config": {"mesh_shape": [1, 1]},
-            "training_config": {"sft_config": {"model": {"provider": "custom_verify_dev"}}},
+            "device": {"mesh_shape": [1, 1]},
+            "components": {"model": {"provider": "custom_verify_dev"}},
         }
     )
 
