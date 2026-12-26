@@ -265,7 +265,7 @@ class Hy41FlashForCausalLM:
         self.batch = None
         now = time.monotonic()
         self.seconds["prefill"] += now - began
-        self.idle_since = now
+        self.idle_since = None if want == "none" else now  # none: the chunk may still run
         self._write_stats(now)
         return out
 

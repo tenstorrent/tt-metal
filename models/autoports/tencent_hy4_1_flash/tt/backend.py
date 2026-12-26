@@ -102,6 +102,7 @@ class DeviceBackend(Backend):
         self.weights = Weights(mesh, self.ck)
         self.tables = E.Tables()
         self.counts, self.rows, self.u = {}, None, None
+        self.behind = None  # event behind the last prefill call that returned nothing
         self.last_ops, self.reported = collections.deque(maxlen=48), False  # for the report of a stop
         self.bail = int(os.environ.get("HY41_BAIL", 0))  # tests: cycles after which a wait inside a decode program gives up and says so
 
@@ -182,7 +183,11 @@ class DeviceBackend(Backend):
             return self._wait(lambda: self.u.token(feed, 10.0 + 2.0 * chunks))  # the chunks are only queued so far
         if want == "logits":
             return self.u.d.read_logits()
-        ttnn.synchronize_device(self.m)
+        # a prompt's next call lays out its engram rows while this chunk runs: wait for the call before only. All writes and programs
+        # go through one queue in order, and Arena.load waits by itself where the boards have to be idle
+        before, self.behind = self.behind, ttnn.record_event(self.m, 0)
+        if before is not None:
+            ttnn.event_synchronize(before)
 
     def decode(self, step):
         r, one = step.reload, step.bucket == 1
