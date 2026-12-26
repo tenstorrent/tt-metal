@@ -3,9 +3,10 @@ each in many sets of 16, so that its experts fall to other readers every time (u
 
   python tests/test_dec16_grid.py 8 6 48      layer; a constant that is expected to fail; the one that must hold (T_BIG = 1.5 x 2^m)
 
-Inputs: work/grid/item_<layer>.npz (work/grid/prep.py: fp32 reference on four texts). Compared for a token between sets: the exact sum (fp64, on the
-host) over what the 32 matmul cores of all four chips hold, any difference in a core's rounding shows there; then the streams and the next input,
-which are what a user gets, bit for bit. If the first constant shows no difference the boards do not show the fault, and the run says so."""
+Inputs: work/grid/item_<layer>.npz (work/grid/prep.py: fp32 reference on four texts). Compared for a token between sets: (1) the exact sum (fp64, on the
+host) over what the 32 matmul cores of a chip hold: a rounding inside a core shows there; (2) the same sum in fp32, on the host, from those very values: what
+the owners do before they hand it on as bf16; (3) the streams and (4) the next input, which are what a user gets, from the boards, bit for bit. If the
+first constant shows no difference the boards do not show the fault, and the run says so."""
 import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import ROOT
@@ -34,7 +35,7 @@ def main(l, bad, good):
         for c in (bad, good):
             d.big = lambda _: c
             d._table()
-            grid, first, n, diff = c / 1.5 * 2.0**-23, {}, 0, np.zeros(3, int)
+            grid, first, n, diff = c / 1.5 * 2.0**-23, {}, 0, np.zeros(4, int)
             low, high, off, total, users = 0.0, 0.0, 0, 0.0, set()
             for i, r in enumerate(rows):
                 T.put_state(d, z["resid_mid"][r], z["ffn_in"][r], z["ffn_hc_post_w"][r], np.arange(16) + 100)
@@ -46,23 +47,25 @@ def main(l, bad, good):
                     return
                 part = x.parts(d.r.W, M.OEX, 1536)  # [chip, core, row, value]
                 low, high, off = min(low, part.min()), max(high, part.max()), off + int((part / grid != np.rint(part / grid)).sum())
-                s, v, y = part.sum((0, 1)), x.v().view(np.uint32), x.x().view(np.uint32)
+                s, q, v, y = part.sum(1), np.zeros((4, 16, 1536), np.float32), x.v().view(np.uint32), x.x().view(np.uint32)
+                for k in range(part.shape[1]):
+                    q = q + part[:, k].astype(np.float32)
                 total = max(total, np.abs(s).max())
                 for u, t in enumerate(r):
                     if t not in first:
-                        first[t] = s[u], v[:, u].copy(), y[:, u].copy()
+                        first[t] = s[:, u].copy(), q[:, u].copy(), v[:, u].copy(), y[:, u].copy()
                         continue
                     n += 1
-                    e = [int((a != b).sum()) for a, b in zip(first[t], (s[u], v[:, u], y[:, u]))]
+                    e = [int((a != b).sum()) for a, b in zip(first[t], (s[:, u], q[:, u], v[:, u], y[:, u]))]
                     users |= {int(t)} if any(e) else set()
                     diff += e
                 print(f"RES step: constant {c:g}, set {i + 1} of {SETS}, {time.time() - t0:.0f} s", flush=True)
-            text = f"{n} comparisons of {len(first)} tokens; differing values: exact sums {diff[0]}, streams {diff[1]}, next input {diff[2]}, in {len(users)} tokens; cores' sums {low:.2f} to {high:.2f}, {off} not on the grid, whole sums up to {total:.2f}"
+            text = f"{n} comparisons of {len(first)} tokens; differing values: exact sums {diff[0]}, fp32 sums {diff[1]}, streams {diff[2]}, next input {diff[3]}, in {len(users)} tokens; cores' sums {low:.2f} to {high:.2f}, {off} not on the grid, a chip's sums up to {total:.2f}"
             if c == bad:
-                print(f"RES constant {c:g}: {'the sums DEPEND on the neighbours, as expected' if diff[0] else 'the boards do NOT show the fault'}: {text}", flush=True)
+                print(f"RES constant {c:g}: {'what a user gets DEPENDS on the neighbours' if diff[2:].any() else 'the sums depend on the neighbours, what a user gets does NOT here' if diff.any() else 'the boards do NOT show the fault'}: {text}", flush=True)
             else:
                 T.check(f"constant {c:g}: sums, streams and next input the same beside other users, bit for bit", not diff.any(), text, of=n)
-                T.check(f"constant {c:g}: every core's sum on the grid, whole sums below its limit", off == 0 and total < c / 1.5 * 2, f"{total:.2f} of {c / 1.5 * 2:g}")
+                T.check(f"constant {c:g}: every core's sum on the grid, a chip's sums below its limit", off == 0 and total < c / 1.5 * 2, f"{total:.2f} of {c / 1.5 * 2:g}")
     print("RES", "PASS" if T.ok else "FAIL")
 
 
