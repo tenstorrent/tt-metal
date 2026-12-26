@@ -139,12 +139,19 @@ void help(uint32_t n, uint32_t k0) {
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(d::HP);
+        if constexpr (ROWS != 16) {  // the packer's tile shape
+            pack_init(d::HP);
+        }
         for (uint32_t i = 0; i < d::FC; ++i) {
             pack_tile<true>(i, d::HP, d::FC * m + i);
         }
         tile_regs_release();
     }
     cb_push_back(d::HP, 12);
+    if constexpr (ROWS != 16) {
+        pack_reconfig_data_format(d::E);
+        pack_init(d::E);
+    }
 }
 }  // namespace
 void kernel_main() {
