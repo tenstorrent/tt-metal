@@ -20,6 +20,7 @@
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
 
@@ -56,6 +57,18 @@ struct RingGrads {
     ttnn::Tensor key;
     ttnn::Tensor value;
 };
+
+ttnn::Tensor empty_attention_output(const ttnn::Tensor& query, const ttnn::Tensor& value, uint32_t seq_len) {
+    const auto& query_shape = query.logical_shape();
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape{query_shape[0], query_shape[1], seq_len, value.logical_shape()[3]},
+        tt::tt_metal::TensorLayout(query.dtype(), tt::tt_metal::PageConfig(query.layout()), query.memory_config()));
+    return ttnn::create_device_tensor(spec, query.device(), query.tensor_topology());
+}
+
+ttnn::Tensor zeros_attention_output(const ttnn::Tensor& query, const ttnn::Tensor& value, uint32_t seq_len) {
+    return ttnn::zeros_like(empty_attention_output(query, value, seq_len));
+}
 
 // Step 0 attends to the device's own K/V, so every device writes every row of output and intermediates.
 // The running output is FP32: the online-softmax rescaling rewrites the whole accumulator every ring step, so a
@@ -220,7 +233,7 @@ autograd::TensorPtr ring_attention_sdpa_contiguous(
     std::vector<ttnn::Tensor> k_steps(reuse_forward_kv ? ring.ring_size : 0U);
     std::vector<ttnn::Tensor> v_steps(reuse_forward_kv ? ring.ring_size : 0U);
 
-    ttnn::Tensor output_tensor = ttnn::empty_like(query_tensor);
+    ttnn::Tensor output_tensor = empty_attention_output(query_tensor, v_current, seq_len_local);
     ttnn::Tensor intermediate_tensor = make_intermediates(query_tensor, seq_len_local);
     const ttnn::Tensor no_contrib_intermediate = make_no_contrib_intermediates(query_tensor, seq_len_local);
     ForwardAccum accum =
@@ -293,19 +306,18 @@ ZigZagForwardAccum zigzag_forward_step0(
         value,
         ring,
         AttentionMaskType::Causal,
-        ttnn::empty_like(query),
+        empty_attention_output(query, value, query.logical_shape()[2]),
         make_intermediates(query, query.logical_shape()[2]));
     return {.output = split_seq(step0.output), .lse = split_seq(step0.lse)};
 }
 
-ZigZagForwardBuffers make_zigzag_forward_buffers(const ttnn::Tensor& query, const ttnn::Tensor& q_half) {
-    const uint32_t half = q_half.logical_shape()[2];
+ZigZagForwardBuffers make_zigzag_forward_buffers(const ttnn::Tensor& query, const ttnn::Tensor& value, uint32_t half) {
     // Chunk outputs must be finite where a rank does not write them: the merge multiplies them by exp(-inf) = 0.
     ZigZagForwardBuffers buffers{
         .no_contrib_intermediates = make_no_contrib_intermediates(query, half),
-        .cross_output = ttnn::empty_like(q_half),
+        .cross_output = empty_attention_output(query, value, half),
         .cross_intermediates = make_intermediates(query, half),
-        .chunk_output = {ttnn::zeros_like(q_half), ttnn::zeros_like(q_half)},
+        .chunk_output = {zeros_attention_output(query, value, half), zeros_attention_output(query, value, half)},
         .chunk_intermediates = {make_intermediates(query, half), make_intermediates(query, half)}};
     ttnn::copy(buffers.no_contrib_intermediates, buffers.chunk_intermediates[0]);
     return buffers;
@@ -561,7 +573,8 @@ autograd::TensorPtr ring_attention_sdpa_zigzag(
 
     const SeqHalves q_halves = split_seq(query_tensor);
     ZigZagForwardAccum accum = zigzag_forward_step0(query_tensor, key->get_value(), value->get_value(), ring);
-    ZigZagForwardBuffers buffers = make_zigzag_forward_buffers(query_tensor, q_halves.first);
+    ZigZagForwardBuffers buffers =
+        make_zigzag_forward_buffers(query_tensor, value->get_value(), q_halves.first.logical_shape()[2]);
 
     std::vector<SeqHalves> k_steps(reuse_forward_kv ? ring.ring_size : 0U);
     std::vector<SeqHalves> v_steps(reuse_forward_kv ? ring.ring_size : 0U);

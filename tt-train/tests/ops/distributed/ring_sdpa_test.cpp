@@ -96,7 +96,7 @@ static void ExpectRingAttentionBackward(
     using ttml::test_utils::ring_sdpa::gather_cp_sequence;
     auto& rng = ttml::autograd::ctx().get_generator();
     const xt::xarray<float> grad_output_xt =
-        ttml::test_utils::make_uniform_xarray<float>(run.query.shape(), 0.0F, 2.0F, rng());
+        ttml::test_utils::make_uniform_xarray<float>(run.ref.output.shape(), 0.0F, 2.0F, rng());
     const auto ref_grads = ttml::test_utils::ring_sdpa::sdpa_backward(
         run.query, run.key, run.value, run.ref.output, run.ref.probabilities, grad_output_xt);
 
@@ -137,7 +137,7 @@ static void ExpectRingAttentionBackward(
         << "Ring attention dV gradient does not match reference: " << report(ref_grads.dv, gathered_dV);
 }
 
-// kv_heads = 0 means as many K/V heads as query heads.
+// kv_heads = 0 means as many K/V heads as query heads; value_head_dim = 0 means head_dim.
 static void TestRingAttention(
     const size_t batch,
     const size_t num_heads,
@@ -148,7 +148,8 @@ static void TestRingAttention(
     const float atol = 5e-1F,
     const ttml::core::distributed::CpSharding sharding = ttml::core::distributed::CpSharding::Contiguous,
     const std::optional<bool> reuse_forward_kv = std::nullopt,
-    const size_t kv_heads = 0U) {
+    const size_t kv_heads = 0U,
+    const size_t value_head_dim = 0U) {
     using namespace ttml;
 
     auto* device = &autograd::ctx().get_device();
@@ -157,12 +158,15 @@ static void TestRingAttention(
     const uint32_t cp_size = pctx.get_cp_size();
     auto& rng = autograd::ctx().get_generator();
 
+    const size_t num_kv_heads = kv_heads == 0U ? num_heads : kv_heads;
     const std::array<std::size_t, 4> q_shape{batch, num_heads, seq_len, head_dim};
-    const std::array<std::size_t, 4> kv_shape{batch, kv_heads == 0U ? num_heads : kv_heads, seq_len, head_dim};
+    const std::array<std::size_t, 4> k_shape{batch, num_kv_heads, seq_len, head_dim};
+    const std::array<std::size_t, 4> v_shape{
+        batch, num_kv_heads, seq_len, value_head_dim == 0U ? head_dim : value_head_dim};
     RingAttentionRun run;
     run.query = ttml::test_utils::make_uniform_xarray<float>(q_shape, 0.0F, 2.0F, rng());
-    run.key = ttml::test_utils::make_uniform_xarray<float>(kv_shape, 0.0F, 2.0F, rng());
-    run.value = ttml::test_utils::make_uniform_xarray<float>(kv_shape, 0.0F, 2.0F, rng());
+    run.key = ttml::test_utils::make_uniform_xarray<float>(k_shape, 0.0F, 2.0F, rng());
+    run.value = ttml::test_utils::make_uniform_xarray<float>(v_shape, 0.0F, 2.0F, rng());
     run.ref = ttml::test_utils::ring_sdpa::sdpa_forward(run.query, run.key, run.value, /*causal=*/true);
 
     const auto mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, /*dim=*/2, cp_axis);
@@ -192,6 +196,8 @@ static void TestRingAttention(
         ttml::test_utils::ring_sdpa::gather_cp_sequence(run.output->get_value(), cp_axis, sharding);
     EXPECT_TRUE(xt::allclose(run.ref.output, gathered_output, rtol, atol))
         << "Ring attention output does not match reference SDPA output";
+    EXPECT_TRUE(run.output->get_value().tensor_topology() == run.query_tensor->get_value().tensor_topology())
+        << "Ring attention output placement differs from the query's";
 
     if (test_backward) {
         ExpectRingAttentionBackward(run, to_device, cp_axis, sharding);
@@ -427,6 +433,53 @@ TEST_F(Mesh1x2RingSDPATest, ZigZagGroupedQueryBackward) {
         /*kv_heads=*/2U);
 }
 
+// DeepSeek MLA head dims: Q/K 192 (128 + 64 RoPE), V 128.
+TEST_F(Mesh1x2RingSDPATest, ZigZagMlaHeadDimsBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/4,
+        /*seq_len=*/512,
+        /*head_dim=*/192,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        /*value_head_dim=*/128U);
+}
+
+// 32 heads give each device more Q rows than cores, so sdpa_fw pairs heavy and light rows.
+TEST_F(Mesh1x2RingSDPATest, ZigZagMlaHeadDimsBalancedBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/32,
+        /*seq_len=*/512,
+        /*head_dim=*/192,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        /*value_head_dim=*/128U);
+}
+
+TEST_F(Mesh1x2RingSDPATest, ContiguousMlaHeadDimsBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/4,
+        /*seq_len=*/512,
+        /*head_dim=*/192,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::Contiguous,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        /*value_head_dim=*/128U);
+}
+
 TEST_F(Mesh1x2RingSDPATest, ReuseMatchesReshiftBitExact) {
     ExpectReuseMatchesReshiftBitExact(/*seq_len=*/256, ttml::core::distributed::CpSharding::Contiguous);
 }
@@ -543,6 +596,22 @@ TEST_F(SystemMeshRingSDPATest, ZigZagGroupedQueryHeadDim128Backward) {
         ttml::core::distributed::CpSharding::ZigZag,
         /*reuse_forward_kv=*/std::nullopt,
         /*kv_heads=*/2U);
+}
+
+// DeepSeek-V2-Lite's per-device MLA attention at TP8: 2 heads, Q/K head dim 192, V head dim 128.
+TEST_F(SystemMeshRingSDPATest, ZigZagMlaHeadDimsBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/2,
+        seq_len_with_local(128U),
+        /*head_dim=*/192,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        /*value_head_dim=*/128U);
 }
 
 TEST_F(SystemMeshRingSDPATest, ZigZagSecondBackwardDoublesGrads) {
