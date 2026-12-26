@@ -34,6 +34,7 @@ from models.demos.glm53_flash.custom_ops.kda_decode.op import (  # noqa: E402
 )
 from models.demos.glm53_flash.tests.custom_ops.test_kda_decode_host import (  # noqa: E402
     ACC_WORDS,
+    PAGE_ACC_WORDS,
     Grid,
     _accessor_start,
     _cb_consts,
@@ -47,8 +48,8 @@ from models.demos.glm53_flash.tests.custom_ops.test_kda_decode_host import (  # 
 
 K = V = 128
 COMMON = dict(num_heads=16, gate_lower_bound=-5.0, l2_eps=1e-6, norm_eps=1e-5)
-FUSED_ACC = ACC_WORDS * 8 + [2, 128]  # the reader's 8 blocks + the step page accessor (RM int32, 128 B pages)
-FUSED_WACC = ACC_WORDS * 2 + [2, 128]
+FUSED_ACC = ACC_WORDS * 8 + PAGE_ACC_WORDS  # the reader's 8 blocks + the step page accessor (RM int32, 128 B pages)
+FUSED_WACC = ACC_WORDS * 2 + PAGE_ACC_WORDS
 SOURCES = ("reader_kda_decode_fused.cpp", "writer_kda_decode_fused.cpp", "compute_kda_decode_fused.cpp")
 
 
@@ -149,7 +150,7 @@ def test_fused_writer_abi():
         and "steps_a = TensorAccessorArgs<st_a.next_compile_time_args_offset()>" in src
     )
     _, writer, _ = op.compile_time_args(32, 5, FUSED_ACC, FUSED_WACC)
-    assert writer == [4, 4, 1, 32, 16, 5, 64, 8, 4, 0] + ACC_WORDS * 2 + [2, 128]
+    assert writer == [4, 4, 1, 32, 16, 5, 64, 8, 4, 0] + ACC_WORDS * 2 + PAGE_ACC_WORDS
     assert _fused(4, True).compile_time_args(32, 5, FUSED_ACC, FUSED_WACC)[1][7:10] == [8, 4, 1]
     rt = _rt_indices(src)
     names = {("out" if k == "o_addr" else k.replace("_addr", "")): v for k, v in rt.items()}

@@ -68,9 +68,7 @@ void build_and_run_program(
     uint32_t program2_semaphore0 = CreateSemaphore(program2, cr_set, 0);
     uint32_t program2_semaphore1 = CreateSemaphore(program2, cr_set, 0);
 
-    vector<uint32_t> compile_args = {MAX_LOOP, page_size, 2};
-    compile_args.push_back(0);          // TensorAccessorArgs: args_config = None (L1 interleaved)
-    compile_args.push_back(page_size);  // TensorAccessorArgs: aligned_page_size
+    const vector<uint32_t> compile_args = {MAX_LOOP, page_size, 2};
 
     auto brisc_kernel1 = CreateKernel(
         program1,
@@ -214,9 +212,7 @@ void build_and_run_program_ethernet(
     uint32_t program2_semaphore0 = CreateSemaphore(program2, eth_cr_set, 0, CoreType::ETH);
     uint32_t program2_semaphore1 = CreateSemaphore(program2, eth_cr_set, 0, CoreType::ETH);
 
-    vector<uint32_t> compile_args = {MAX_LOOP, page_size, 2};
-    compile_args.push_back(0);          // TensorAccessorArgs: args_config = None (L1 interleaved)
-    compile_args.push_back(page_size);  // TensorAccessorArgs: aligned_page_size
+    const vector<uint32_t> compile_args = {MAX_LOOP, page_size, 2};
 
     // Create ERISC0 kernel for program1 (Dynamic NOC)
     auto eth_erisc0_kernel1 = CreateKernel(
