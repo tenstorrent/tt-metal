@@ -92,7 +92,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings):
         raise ValueError("Expected TP4 Mamba, attention, or output projection")
     if (ids is None) != (embeddings is None):
         raise ValueError("Token ids and the embedding shards must be supplied together")
-    cbs = [_cb(2, 128 if post else 336), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4)]
+    cbs = [_cb(2, 128 if post else 168), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4)]
     if post:
         cbs.extend([_cb(34, 4), _cb(35, 4)])
     else:

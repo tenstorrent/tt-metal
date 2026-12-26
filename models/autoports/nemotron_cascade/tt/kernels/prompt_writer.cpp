@@ -55,13 +55,18 @@ inline void gather(uint32_t core) {
     }
     barrier(core);
     if (core < WIDTH) {
-        cb_reserve_back(2, cols * 4);
-        for (uint32_t i = 0; i < cols; ++i) {
-            const uint32_t peer = (core + i) % cols;
-            noc_async_read(peer_addr(peer, get_read_ptr(cb)), get_write_ptr(2) + peer * 8192, 8192);
+        constexpr uint32_t depth = cols == 84 ? 21 : 32;
+        // Double-buffer 21 input columns to leave room for the ring
+        // helpers and resident sampler while keeping all weights in L1.
+        for (uint32_t base = 0; base < cols; base += depth) {
+            cb_reserve_back(2, depth * 4);
+            for (uint32_t i = 0; i < depth; ++i) {
+                const uint32_t lane = (core + i) % depth;
+                noc_async_read(peer_addr(base + lane, get_read_ptr(cb)), get_write_ptr(2) + lane * 8192, 8192);
+            }
+            noc_async_read_barrier();
+            cb_push_back(2, depth * 4);
         }
-        noc_async_read_barrier();
-        cb_push_back(2, cols * 4);
     }
     if (core < cols) {
         cb_pop_front(cb, 4);

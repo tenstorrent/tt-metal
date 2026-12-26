@@ -14,6 +14,7 @@ from .collective import Collective, CollectivePool
 from .layer import Weights, check, run, upload
 from .model import host_tensor, load_layer
 from .prompt_projection import post, project
+from .sampler import Sampler
 
 
 def benchmark(mesh, fn, name):
@@ -45,6 +46,11 @@ def exercise(mesh, args):
     weights = Weights()
     gold = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
     collective = Collective(mesh, 32, CollectivePool(mesh))
+    sampler = Sampler(mesh)
+    print(
+        f"Helper and sampler allocation {collective.pool.buf.buffer_address()} {sampler.recv.buffer_address()}",
+        flush=True,
+    )
     embeddings = []
     if args.embed:
         for part in weights["backbone.embeddings.weight"].chunk(8):

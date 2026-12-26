@@ -123,20 +123,23 @@ void kernel_main() {
     emit<6, 4>();
     cb_pop_front(2, 4);
 #else
-    cb_wait_front(2, 4 * ktiles);
+    constexpr uint32_t depth = ktiles == 84 ? 21 : 32;
     cb_wait_front(3, ktiles);
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
     matmul_init(2, 3);
     tile_regs_acquire();
     // K-major activations. Four output tiles accumulate concurrently,
     // sharing the weights read from DRAM by this output-column worker.
-    for (uint32_t k = 0; k < ktiles; ++k) {
-        for (uint32_t r = 0; r < 4; ++r) {
-            matmul_tiles(2, 3, k * 4 + r, k, r);
+    for (uint32_t k0 = 0; k0 < ktiles; k0 += depth) {
+        cb_wait_front(2, depth * 4);
+        for (uint32_t k = 0; k < depth; ++k) {
+            for (uint32_t r = 0; r < 4; ++r) {
+                matmul_tiles(2, 3, k * 4 + r, k0 + k, r);
+            }
         }
+        cb_pop_front(2, depth * 4);
     }
     emit<6, 4>();
-    cb_pop_front(2, 4 * ktiles);
     cb_pop_front(3, ktiles);
 #endif
 #ifdef POST
