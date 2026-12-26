@@ -305,7 +305,8 @@ Causes, as far as known:
 
   Past position 2048 the device chooses 0 to 4 of the 511 groups differently, all of them near the cut (24 in 12 rows on either layer). The formats alone (query and head weights bf16,
   keys bfp8, scores fp64) miss 19 on layer 5 and 23 on layer 1 at the same positions, fp64 without rounding none. The check stays and counts as failed; d6f610bd69e puts the
-  one with the device's groups and row beside it, at the same limit. What layer 1 has left is the next section.
+  one with the device's groups and row beside it, at the same limit, b9851e5ca33 for both sets of 16 positions: on layer 1 it fails with the kernels as they are (1.2e-2; the first
+  set alone would pass with 9.8e-3). What layer 1 has left is the next section.
 - moe_in: the bfp8 weights, by the one-user test's check on the same weights (2.3e-3 and 1.8e-3 of 4e-3, 1226_012858_dsadec); this test has no such check of its own.
 - kv_a: not established. Nothing was written down when the check went. Only the first version was concerned, which is deleted; the one left checks the token's rotary part.
 
@@ -329,6 +330,20 @@ sum and divisor carry the same factor.
 
 `HY41_ROT=4` (u_att_c.hpp, default 1): the rotary tiles in 4 passes, pass p with the query's places p, p + 4, .. and zeros elsewhere, so 2 products share a lane instead of 8. Other
 orders by the model, rms of the score on layer 1: 2 passes 0.032, 4 passes 0.020, 8 passes 0.011; the two sources swapped 0.044; the places sorted by size 0.033.
+
+Measured from 3bb4a6dbce4, mixed4k, 32 rows x 32 heads, against fp64 on the device's own query, groups and row:
+
+| | worst head | over 1e-2 | over 5e-3 | divisors | o, their quotient | log |
+|---|---|---|---|---|---|---|
+| layer 1, 1 pass | 1.2e-2 | 2 | 18 | 1.0e-2 | 5.1e-3 | 1226_144106 |
+| layer 1, 2 passes | 7.7e-3 | 0 | 14 | 7.4e-3 | 5.0e-3 | 1226_144109 |
+| layer 1, 4 passes | 7.7e-3 | 0 | 6 | 6.9e-3 | 3.6e-3 | 1226_144101 |
+| layer 5, 1 pass | 4.3e-3 | 0 | 0 | 3.2e-3 | 2.5e-3 | 1226_135510 |
+| layer 5, 4 passes | 4.2e-3 | 0 | 0 | 2.8e-3 | 2.5e-3 | 1226_144104 |
+
+Against the fp32 reference o does not get better (layer 1 7.8e-3 to 8.2e-3, layer 5 7.6e-3 to 7.7e-3): the rounding of the inputs is larger than this effect. Time per step and the
+texts are not measured yet, so the default stays 1. The split query has no L1 of its own: it stands in UOB, which the same kernel fills after the last score. The default's
+code changed too in 3bb4a6dbce4 (shared functions, for room in the kernel config buffer); all its words of query, exponentials, sums and parts on layer 1 are equal to those before.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
