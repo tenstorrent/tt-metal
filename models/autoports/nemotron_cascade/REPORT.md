@@ -1,4 +1,4 @@
-Current item — verify physical floors on 65950df9335 | 2026-12-26T16:48:10Z | Next — compare joint T1024 transports and served traffic | B1 32768 DRAM 65.56%
+Current item — QKV read overlap at B1 | 2026-12-26T16:50:49Z | Next — compare joint T1024 transports and served traffic | B1 32768 DRAM 65.56%
 
 ## Release gates
 
@@ -1328,3 +1328,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 7d83c6734a6 queued the independent row grouping experiment. The original T128 and all three alternative transfers will run on eight live lengths and two input distributions. Separate histogram lists honor the final page boundary and keep empty workers in every synchronization.
 * Physical sweep at 20261226-164526. The actual 128/128 prompts from 20261226-154037 yielded 25.7971 ms first-token floor, 58.05% of observed. At B1 32768, 65.56% of peak from 1699537920 bytes in 5.0632 ms vs 5.4114 ms before. No precision change in this comparison.
+
+* [Full development sweep at 65950df9335](measurements/65950df9335.md), 236.042 s. Measured with real prefixes through 131072. B1/16 5.0632/23.4368 ms at 32768 vs 5.4114/23.8351 earlier. The 23 expert programs at B1 fell 2623.46→2306.39 µs. At the same batch and length, attention costs 908.42 µs vs a 341.82 µs floor. T131072 improved 26.108→24.817 s, 10.82% FPU utilization. The default temperature and top-p sampling settings did not change.
+* QKV placement estimate .35 h. With 4096 cached at B1, norm, gather and QKV take 93.72 + 130.30 µs, rising to 113.43 + 229.50 at 32768. Compulsory input read time across six layers is 80.64 µs. Up to 56 workers without a QKV column start pulling KV immediately, contending with just 40 workers reading QKV. Shard the 84 K tiles like the Mamba projection, and vary the fraction of workers per network. Expect to recover a third of the 118.91 µs context-dependent increase, ~40 µs at 32768, and 15 µs at short contexts. Check the same TP outputs at six lengths through 131072. Preserve page coverage, append ordering and the attention reduction tree.
