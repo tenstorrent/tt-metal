@@ -9,15 +9,11 @@
 #include "attention_state.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 
-#ifndef GQA_PROBE
-#define GQA_PROBE 0
-#endif
 namespace cascade_attention {
 constexpr uint32_t scale = 0x3db504f3;  // 1/sqrt(128) as float32.
 constexpr uint32_t q = 11, k = 13, v = 14, mask = 15, scores = 16;
 constexpr uint32_t f = 26, child_f = 27;
 
-#if (GQA_PROBE & 4)
 // Decode has eight live query heads in rows 0..7. The upper two faces
 // contain every live score. Keep the exact FP32 exponential, but load a
 // shared broadcast maximum per pair of columns and skip the lower faces.
@@ -64,7 +60,6 @@ inline void probabilities(uint32_t maximum, uint32_t sum) {
     PACK((llk_pack_relu_config(ReluConfig::none())));
 }
 
-#endif
 // Alternate the producer and consumer banks instead of copying all six
 // FP32 tiles back to a fixed address after every cache page and merge.
 inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
@@ -77,38 +72,24 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
         cb_pop_front(mask, 4);
     }
     reduce_max_row_fp32<scores, 1>(new_m, m, 4, !first);
-#if (GQA_PROBE & 4)
     reconfig_data_format(scores, new_m);
     pack_reconfig_data_format(scores);
     probabilities(new_m, new_l);
-#else
-    reconfig_data_format(scores, new_m);
-    pack_reconfig_data_format(scores);
-    sub_exp_block_bcast_cols_inplace<scores, 1, scale, true, true, VectorMode::RC>(new_m, new_l, 4);
-#endif
     online_reduce_sum_fp32(new_l, 1);
     reconfig_data_format(v, scores);
     pack_reconfig_data_format(new_o);
     matmul_blocks(scores, v, new_o, 1, 4, 4, 1, 1, 4, 1, 4, false);
     cb_pop_front(scores, 4);
     if (!first) {
-#if (GQA_PROBE & 8)
         sub_exp_block<scale>(m, new_m, f, 1);
         cb_pop_front(m, 1);
         cascade_state::accumulate<1, VectorMode::R>(m, f, new_m);
-#else
-        sub_exp_block<scale>(m, new_m, f, 1);
-        cb_pop_front(m, 1);
-        online_mul_add_fp32<1, 1, true, false>(m + 1, f, new_l);
-        online_mul_add_fp32<1, 4, true, true>(m + 2, f, new_o);
-#endif
     }
 }
 
 __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, uint32_t child_m = 23) {
     const uint32_t child_l = child_m + 1, child_o = child_m + 2;
     const uint32_t l = m + 1, o = m + 2, new_l = new_m + 1, new_o = new_m + 2;
-#if (GQA_PROBE & 2)
     // The denominator and four numerator tiles use the same two
     // factors. Multiply both halves in one DEST acquisition and pack
     // once, without materializing a full scaled partial in L1.
@@ -145,16 +126,6 @@ __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, 
     cb_push_back(new_m, 1);
     cb_push_back(f, 1);
     cb_push_back(child_f, 1);
-#else
-    // The denominator and four numerator tiles use the same two
-    // factors. Multiply both halves in one DEST acquisition and pack
-    // once, without materializing a full scaled partial in L1.
-    reconfig_data_format_srca(m);
-    pack_reconfig_data_format(new_m);
-    max_block<VectorMode::C>(m, child_m, new_m, 1);
-    sub_exp_block<scale>(m, new_m, f, 1);
-    sub_exp_block<scale>(child_m, new_m, child_f, 1);
-#endif
     cb_wait_front(f, 1);
     cb_wait_front(child_f, 1);
     cb_wait_front(l, 1);
