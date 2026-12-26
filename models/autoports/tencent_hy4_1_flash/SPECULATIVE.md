@@ -1,7 +1,8 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
 Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. In the backend since 6fa4716d2b4, **off by default**
-(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until soak and server session with the final build have passed.
+(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). The soak of the merged build 0c4763cf7d0 passed as well. It stays off until the server session with
+the final build has passed.
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -516,6 +517,11 @@ The one-user program chooses another token within 400 in 15 of 16 slots. What th
 - Slots at temperature 0.9: 8 in 273 steps, 2.9 % a step. Expected about 1.4-2.0 %, if the difference of the two programs has the shape of the one-user step's error against fp32, scaled to the share above. As early as
   this by chance: 4 to 13 %. The next section settles it: the sampler is right, and on these prompts the programs' logits differ more than on the own texts.
 - The pass's logits were not kept (`own_pass.npz` has KL and top-1 only), so the KL between the two programs on the own texts and the 422 positions need a run (queued).
+
+**Soak of the merged build 0c4763cf7d0** with HY41_SPEC=3 (`1226_190426_soak.log`, seed 1; the one above had seed 0): PASS. 30 minutes, 50,476 steps of 16 users, 54,480 tokens of one user in 547 starts, 1,399 prompts,
+besides them 116 whole prompts in calls of 2048 with steps of 16 users between the calls, 0 wrong, no wait gave up. 19,847 rounds read, 2.77 tokens a round, 13.22 ms from one line to the next, 21.4 ms the longest. 562 tokens dropped
+and 645 rounds unread at the ends of stretches. Partings from the one-user program again in 15 of 16 slots. The seed sets where a prompt's last chunk starts: in the four slots where that place is the same in both soaks
+(2, 10, 11, 15) the partings are the same to the token (none in 2), in 10 of the other 12 they are elsewhere. That fits the next section: the difference goes with the state.
 
 ### Large single-step differences behind the soak's prompts
 Texts: the soak's 16 prompts (130 to 38,076 tokens of documentation cut at arbitrary places, no chat template) and the 300 tokens that the one-user program wrote behind each. The other programs get the same tokens.
