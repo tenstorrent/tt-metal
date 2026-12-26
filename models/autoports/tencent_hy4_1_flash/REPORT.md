@@ -207,6 +207,13 @@ rejected). By reading, a request's temperature reaches both programs unchanged. 
 0.017 +- 0.008 (2.1 standard errors): retokenised ids, the 16-user program that served most of these tokens, or chance. To be repeated on replies
 logged with their ids.
 
+### Which positions count (10:00Z)
+
+fp32 itself predicts text it did not write almost arbitrarily: in mixed4k NLL 7.3 nats on tool output (35 % of tokens above 10), 1.6 on the assistant's
+tokens (median 0.00); own_chem 0.72; the reference is proven against HF's classes (ref/check_hf.py). Likely the model was never trained on those roles.
+There small errors flip a confident prediction (position 2083: ' engine' at 0.996 before a line number; both our decode programs are 12 nats off). So KL
+and top-1 are judged only where the next token is model-written. The two outliers 2041 and 2083, open since 08:00Z, are such positions.
+
 ## Stack of every kernel (2026-12-26 06:41Z, tools/stack_check.py, commit 6499be7ae6f)
 
 Worst-case stack depth over the linked code, firmware frames included, against each RISC's local memory: 413 variants of 95 kernels of 73fad0f51f3
