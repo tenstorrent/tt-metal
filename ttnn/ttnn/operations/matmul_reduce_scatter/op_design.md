@@ -48,7 +48,7 @@
 | Speed of light (fp32 wire) | 85 0xx (matmul) / eth 72 090 at 50 GB/s | feature_spec `sol_terms_fp32_wire`; matmul 84 954 (HiFi4, 110 cores) binds |
 | Roofline, link at measured rate | ≈ 235 000 | end chip's outgoing link carries the 3 fp32 slices it starts: 3 × 640×1408×4 B = 10.81 MB over 2 links × 23 GB/s (prompt: links measured 22.5–24 GB/s/direction on this Galaxy). No design can avoid this: P_0's contribution to slices 1..3 must cross link 0→1, and the add semantics need fp32 (tf32-significant) operands. |
 | Calculator estimate (rank 1) | 275 952 | `pipeline_spec.py pipeline_spec.json --sweep` (below) |
-| Measured | (Stage 3) | |
+| Measured (Phase 0) | 320 230 fastest / 333 342 slowest (K=1792); 256 208 / 262 871 (K=640) | perf_focus_measure.py, ccl_perf protocol, fp32 out, 5×500 calls. Stage zones: matmul 117 µs (SOL 85), end-chip link active ~222 µs at ~24 GB/s/link + 52 µs idle waiting for staged data |
 
 Calculator record:
 - `python3 .claude/tools/perf_calculator/pipeline_spec.py ttnn/ttnn/operations/matmul_reduce_scatter/pipeline_spec.json --sweep` (relay pattern, line, bh_galaxy, 2 links, 23 GB/s): rank 1 `cores=110 rounds=concurrent block=4` 275.95 µs (3.25× SOL), tie with `cores=96` and `crossing_first`; `block=11` 306.6 µs (+11%), `local_first` 326.5 µs. Link load 10.81 MB/chip. Chosen: 110 cores, 4 N-tiles per core per slice (the split below is exactly that), concurrent rounds.
@@ -85,7 +85,7 @@ Calculator record:
 |-----------|--------------------|-------|------------------------|
 | fp32 DEST half-sync = 4 tiles | out subblock h×w | `h·w ≤ 4` | DEST overflow → wrong results |
 | fabric packet payload (`get_tt_fabric_max_payload_size_bytes`) | bytes per packet | piece split into packets of ≤ payload rounded down to 16 B | router rejects / corrupts |
-| landing slot addressing (scratch-backed CB, same address on every chip) | landing CB capacity | exactly `D_ROUND·A_d·P` pages | slot address mismatch between chips |
+| landing slot addressing (identical CB lists on every chip → same CB address everywhere) | every CB capacity | group-wide max (worst chip) on every chip | slot address mismatch between chips |
 | resident re-push (FIFO wraps exactly) | resident CB capacity | exactly `nkb·kb·b` pages, all pushes nominal-size | stale data reused |
 | L1 budget | bm, bn, kb | `_plan_split` shrinks bn then bm, then kb | OOM |
 | arrival counter / credit semaphores | per call counts < 2^32 | — | — |
@@ -149,7 +149,7 @@ Frequencies: matmul init once per MM, add init once per add step; mcast once per
 | sender → line | same | kernel_lib `Mcast` (handshake) — A along grid rows, W down grid columns | every core pushes nominal-size blocks so write pointers agree |
 | matmul → cb_partial / cb_send | fp32 | `matmul_block` helper, spill via fp32 `UnpackToDestFp32` CB (lossless) | exact per fact 1 |
 | cb_send (matmul core) → port stage | fp32 | port NCRISC NoC read of the core's slot (address = scratch base + slot·piece) | mailbox word per served core on the port; port acks `consumed_d` semaphore |
-| port stage → neighbour's landing | fp32 | fabric unicast writes (BRISC), payload ≤ max packet | scratch-backed landing CB, same address on every chip |
+| port stage → neighbour's landing | fp32 | fabric unicast writes (BRISC), payload ≤ max packet | every chip declares the same CB list, so the landing CB has the same address on every chip; the port reads it with get_write_ptr (the CB spans the ports) |
 | landing + partial → sum | fp32 → fp32 | FPU `add_tiles(cb_partial, cb_land)`: both CB operands unpacked to SrcA/SrcB (tf32), fp32 DEST, packed fp32 | exactly the stock op |
 | final | fp32 → out dtype | `add(add(P, F), B)` through fp32 `cb_sum1` | forward first, then backward (stock order) |
 | cb_out → DRAM | out dtype | TensorAccessor writes (NoC1) | |
@@ -174,9 +174,9 @@ Perf focus split: Ms=20, Ns=44 → gy=10, bm=2, gx=11, bn=4, R=1, kb=14 (Kt=56) 
 | cb_wgt | 1 | W tile | resident (scatter -2): `nkb·kb·bn`; else `D_STREAM·kb·bn` | spans/streams k | W dtype | reader | compute | call |
 | cb_spill | 2 | 4096 | `P` (only if nkb > 1) | one piece's partial between K-blocks | Float32, UnpackToDestFp32 | compute | compute | per MM |
 | cb_partial | 3 | 4096 | `n_partial·P` | MMs of a round whose piece is summed | Float32 | compute | compute | round |
-| cb_send | 4 | 4096 | `D_SEND·P` (scratch-backed) | sends in flight | Float32 | compute | writer (pops; port reads remotely) | round |
-| cb_land_fwd | 5 | 4096 | `D_ROUND·A_f·P` (scratch-backed) | arrivals of D_ROUND rounds | Float32 | writer (push after remote write) | compute | rounds |
-| cb_land_bwd | 6 | 4096 | `D_ROUND·A_b·P` (scratch-backed) | same | Float32 | writer | compute | rounds |
+| cb_send | 4 | 4096 | `D_SEND·P` (also on the port cores: same address) | sends in flight | Float32 | compute | writer (pops; port reads remotely) | round |
+| cb_land_fwd | 5 | 4096 | `D_ROUND·A_f·P` (also on the port cores) | arrivals of D_ROUND rounds | Float32 | writer (push after remote write) | compute | rounds |
+| cb_land_bwd | 6 | 4096 | `D_ROUND·A_b·P` (also on the port cores) | same | Float32 | writer | compute | rounds |
 | cb_sum1 | 7 | 4096 | `P` (if final has both arrivals) | `add(P, F)` before `+B` | Float32 | compute | compute | final step |
 | cb_stage | 8 | packet bytes | `D_STAGE·npk` (ports only) | packets of 2 pieces | Float32 bytes | port reader | port sender | call |
 | cb_out | 16 | out tile | `2·P` | final piece + next | out dtype | compute | writer | final step |
@@ -214,4 +214,4 @@ Helpers considered and rejected for the fabric relay: `kernel_lib/ccl/ccl_helper
 | Arrival increments throttle the link (flushed) | prior op measured halving per packet | one flushed increment per FLUSH_GROUP cores; the leader's writer forwards local increments |
 | bf16 output vs `typecast(stock)` | packer rounding fp32→bf16 may differ from the SFPU typecast | verified in the acceptance test; fallback: SFPU typecast tile op |
 | Ring not testable on this box | no wrap link, ring mock collects nothing here | same tables for any G; schedule unit-tested on host |
-| Host cost | 76 calls a chunk | descriptor cached per signature; addresses patched |
+| Host cost | 76 calls a chunk | per-chip programs cached per call signature (no addresses in the key); a call patches (A, W, OUT) into the common args: 0.43 ms/call measured |

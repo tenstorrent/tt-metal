@@ -12,8 +12,8 @@ fp32 4096, out `to` (bf16 2048 / fp32 4096).
 | cb_wgt | resident (scatter -2): `nkb·kb·bn`; else `D_STREAM·kb·bn` | same | {m: —, n: spans bn, k: spans/streams, slice: resident across (scatter -2), round: streams} | W dtype | reader | compute | call | none: live with cb_act |
 | cb_spill | `P` if nkb > 1 else 0 | one piece between K-blocks | {m: spans, n: spans, k: —, slice: streams, round: streams} | Float32 (UnpackToDestFp32: lossless reload, exactness fact 1) | compute | compute | per MM | cannot share cb_partial: cb_partial must NOT be UnpackToDestFp32 (its tiles are FPU add operands, truncated to tf32 exactly as stock) |
 | cb_partial | `n_partial·P` (n_partial ≤ G MMs that are summed later) | all summed pieces of a round (MM_LEAD = G) | {m: spans, n: spans, k: —, slice: spans n_partial, round: streams} | Float32 (exactness: partial packed fp32) | compute | compute | round | cannot share cb_send: both live during the add phase |
-| cb_send | `D_SEND·P`, D_SEND = sends per round (≤ G-1) | sends of one round awaiting the port | {m: spans, n: spans, k: —, slice: spans sends, round: streams} | Float32 (wire carries fp32 partials) | compute | writer | round | scratch-backed (port reads it remotely by address); not shareable with landing (live together) |
-| cb_land_fwd | `D_ROUND·A_f·P` | arrivals of D_ROUND rounds | {m: spans, n: spans, k: —, slice: spans A_f, round: spans D_ROUND} | Float32 | writer | compute | rounds | scratch-backed (remote chips write by address); distinct from bwd (separate arrival ordinals/counters) |
+| cb_send | `D_SEND·P`, D_SEND = sends per round (≤ G-1) | sends of one round awaiting the port | {m: spans, n: spans, k: —, slice: spans sends, round: streams} | Float32 (wire carries fp32 partials) | compute | writer | round | spans the port cores too (same address everywhere; the port pulls it by address); not shareable with landing (live together) |
+| cb_land_fwd | `D_ROUND·A_f·P` | arrivals of D_ROUND rounds | {m: spans, n: spans, k: —, slice: spans A_f, round: spans D_ROUND} | Float32 | writer | compute | rounds | spans the port cores; identical size on every chip so remote chips write it by address; distinct from bwd (separate arrival ordinals/counters) |
 | cb_land_bwd | `D_ROUND·A_b·P` | same | same with A_b | Float32 | writer | compute | rounds | same |
 | cb_sum1 | `P` if the final step has both arrivals | `add(P, F)` | {m: spans, n: spans, k: —, slice: one, round: streams} | Float32 (stock packs the intermediate fp32) | compute | compute | final step | could alias cb_spill (disjoint lifetime: spill lives inside an MM, sum1 inside the final add) — kept separate in Phase 0: the spill CB carries UnpackToDestFp32 and sum1 must not |
 | cb_out | `2·P` | one piece + next | {m: spans, n: spans, k: —, slice: one, round: streams} | out dtype | compute | writer | final step | none |
@@ -30,7 +30,8 @@ L1 scratch (not CBs): mailbox words on ports (`n_served · 16 B`), global semaph
 
 | Symbol | Bound | Predicate |
 |--------|-------|-----------|
-| bm, bn | ≥ 1, chosen so the total ≤ L1_BUDGET | `_plan_split` |
+| bm, bn | ≥ 1, chosen so the total ≤ L1_BUDGET | `make_plan` |
+| n_partial, D_SEND, A_f, A_b, sum1 | group-wide max over the chips (every chip declares the same CB list) | `group_caps` |
 | kb | divisor of Kt, ≤ KB_MAX = 16 | `_plan_split` |
 | n_partial, D_SEND, A_f, A_b | ≤ G | schedule (every chip handles G slices per round) |
 | D_ROUND | min(R, 2) | plan |
