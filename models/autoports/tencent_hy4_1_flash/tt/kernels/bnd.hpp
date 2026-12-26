@@ -30,7 +30,6 @@ constexpr uint32_t word_of(uint32_t p) { return p / 32 * 1024 + p % 32 / 8 * 256
 #include <utility>
 #include "sfpi.h"
 #include "ckernel_sfpu_exp.h"
-#include "ckernel_sfpu_converter.h"
 namespace ckernel::sfpu {
 using namespace sfpi;
 constexpr float HC_EPS = 1e-6f, RMS_EPS = 1e-5f;
@@ -356,12 +355,12 @@ sfpi_inline vFloat colsum(vFloat a) {
 // root: tile 0 plane 0 key^2, 1 key.query (sums over the owners, still per column); tile 3 planes 0 value^2, 1 s^2
 // -> tile 3 = the owners' message: rows 0-3 gate_i c, rows 4-7 c; c = 1 / rms(value)
 inline void eng_root() {
-    constexpr float D = 1.0f / 3072.0f, EPS = 1.1920929e-7f;
+    constexpr float D = 1.0f / 3072.0f, eps = 1.1920929e-7f;
     vFloat kn = colsum(dst_reg[0]);
-    kn = rsqrt(kn * D + EPS);
+    kn = rsqrt(kn * D + eps);
     dst_reg[2] = kn;
     vFloat sn = colsum(dst_reg[97]);
-    sn = rsqrt(sn * D + EPS);
+    sn = rsqrt(sn * D + eps);
     vFloat g = colsum(dst_reg[1]);
     g = g * sn * dst_reg[2] * 0.018042195912175804f;  // 1 / sqrt(3072)
     vFloat m = sfpi::max(sfpi::setsgn(g, 0), 1e-6f);
@@ -369,7 +368,7 @@ inline void eng_root() {
     m = sfpi::copysgn(m, g);
     dst_reg[2] = sigmoid32(m);
     vFloat c = colsum(dst_reg[96]);
-    c = rsqrt(c * D + EPS);
+    c = rsqrt(c * D + eps);
     vFloat u = c * dst_reg[2];
     dst_reg[96] = u; dst_reg[97] = u; dst_reg[104] = u; dst_reg[105] = u;
     dst_reg[98] = c; dst_reg[99] = c; dst_reg[106] = c; dst_reg[107] = c;
@@ -449,7 +448,7 @@ inline void sample_best(uint32_t inv_t, uint32_t noise, uint32_t seed0, uint32_t
         const uint32_t base = p / 8 * 256 + p % 8 / 2 * 64 + (p & 1);  // values lie in face order
         vInt i = vConstTileId + vInt((int)base);
         vFloat v = dst_reg[p];
-        v = v * Converter::as_float(inv_t);
+        v = v * vFloat(sfpi::as<vFloat>(vUInt(inv_t)));
         if (noise) {
             vUInt h = as<vUInt>(i) + vUInt(first + seed0);
             h = hash32(h);
