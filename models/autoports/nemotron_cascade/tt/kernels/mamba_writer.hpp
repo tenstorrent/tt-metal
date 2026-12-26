@@ -16,7 +16,7 @@ inline void mamba_pull(uint32_t peer, uint32_t src, uint32_t dst) {
 // The mixer consumes one XBC tile per convolution worker, one gate
 // tile per recurrent worker, and the final dt tile on worker 48.
 inline void mamba_collect(uint32_t core, uint32_t base) {
-    cb_reserve_back(4, 81);
+    cb_reserve_back(4, 2);
     if (core < 81) {
         cb_wait_front(6, 1);
     }
@@ -24,18 +24,18 @@ inline void mamba_collect(uint32_t core, uint32_t base) {
     const uint32_t dst = get_write_ptr(4);
     if (core < ssm_workers) {
         const uint32_t lane = core % 32;
-        mamba_pull(lane, base, dst + lane * 2048);
+        mamba_pull(lane, base, dst);
     }
     if (core <= 48) {
         const uint32_t field = 32 + core;
-        mamba_pull(field, base, dst + field * 2048);
+        mamba_pull(field, base, dst + 2048);
     }
     noc_async_read_barrier();
     barrier(core);
     if (core < 81) {
         cb_pop_front(6, 1);
     }
-    cb_push_back(4, 81);
+    cb_push_back(4, 2);
 }
 
 template <bool row_to_col>
@@ -80,7 +80,7 @@ inline void mixer(uint32_t core) {
             }
             if (slots[2 * j] >= 0 && slots[2 * j + 1] >= 0) {
                 auto dest = get_noc_addr((slots[2 * j] + 1) * 48 + core, history);
-                const uint32_t now = projected + (32 + core) * 2048 + j * 32;
+                const uint32_t now = projected + 2048 + j * 32;
                 noc_async_write(start + 64, dest, 128);
                 noc_async_write(now, dest + 128, 32);
                 noc_async_write(now + 512, dest + 160, 32);
@@ -129,7 +129,7 @@ inline void mixer(uint32_t core) {
                 noc_async_read(peer_addr(idx, src + 512), dst + 512, 32);
             }
             mamba_transpose<true>(x + j * 32, base);
-            mamba_transpose<true>(projected + lane * 2048 + j * 32, base + 2048);
+            mamba_transpose<true>(projected + j * 32, base + 2048);
             noc_async_read_barrier();
             cb_push_back(18, 10);
             if (j == 0) {

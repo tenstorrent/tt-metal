@@ -87,7 +87,11 @@ inline void conv(uint32_t core) {
         if (t < 3) {
             copy_tile(12, t, 1);
         } else {
+#ifdef MAMBA
+            copy_tile(4, 1, 1);
+#else
             copy_tile(4, 32 + core, 1);
+#endif
         }
         copy_tile(13, t, 2);
         mul_weight();
@@ -105,7 +109,7 @@ inline void conv(uint32_t core) {
 inline void timestep() {
     cb_wait_front(25, 2);
     tile_regs_acquire();
-    copy_from(4, 80, 0);
+    copy_from(4, 1, 0);
     copy_from(25, 0, 1);
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
@@ -229,7 +233,7 @@ inline void group_norm(uint32_t core) {
 }  // namespace cascade_ssm
 
 inline void mixer(uint32_t core) {
-    cb_wait_front(4, 81);
+    cb_wait_front(4, 2);
     if (core < 48) {
         cascade_ssm::conv(core);
     }
@@ -244,7 +248,7 @@ inline void mixer(uint32_t core) {
         }
     }
     cb_pop_front(17, 2);
-    cb_pop_front(4, 81);
+    cb_pop_front(4, 2);
     cb_wait_front(21, 32);
     if (core < 32) {
         cascade_ssm::group_norm(core);

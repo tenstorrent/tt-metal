@@ -1,4 +1,4 @@
-Current item — NoC selection | 2026-12-26T02:46:18Z | Next — grouped prompt validation | B1 32768 DRAM 28.54% synthetic
+Current item — Mamba weight prefetch | 2026-12-26T02:47:35Z | Next — joined accuracy and grouped prompt validation | B1 32768 DRAM 28.54% synthetic
 
 ## Release gates
 
@@ -110,3 +110,5 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * Joined invariance diagnostic estimate 0.25 h. Compare per-layer outputs after a shared 129-token prompt, independent pages and slot IDs, solo vs padded vs fully occupied, and mixed token values with a reversed slot map. The greedy parameter fix passed the top-k=1 check in 36e17092431. 12/13 non-penalty checks passed in this diagnostic, with seed reproducibility still failing.
 * 2a9a4fc1b1c first projection showed no different values across 32 rows for 128 inputs even before the row-order fix. 3048187156e internal Mamba normalization restored B1 vs B16 exactness on all 392 staggered positions, preserving B1 state and output over 128 steps. 64baacd2596 GQA all 16 users bit-exact vs solo at 0, 896, 4096 and 32768 with noncontiguous page tables.
 * 64a72638204 NoC1 burst/layout probe, GB/s baseline vs best among all layouts. 90 routed up columns 234.23 vs 237.49, down 219.58 vs 228.04, Mamba in 219.89 vs 223.18, vocabulary-sized 244.23 vs 249.85. The repack bound is small. The earlier 401 GB/s result used ReaderConfigDescriptor which selects NoC0 here. NoC selection estimate 0.2 h. Swapping reader and writer networks could recover 2.61 ms on 1.5 GB at 235 vs 398 GB/s, before accounting for different L1 contention. Reverse multicast corners for NoC1.
+* Mamba prefetch estimate 0.15 h. Each worker actually consumes at most two projected columns, leaving 79 tiles unused. Reclaim those slots and grow the input weight stream from 24 to all 84 K tiles. With the measured 220 GB/s projection stream and ~30 µs norm interval, this can overlap at most 30 µs per layer or 0.69 ms per step. Check NoC0 and NoC1.
+* d88d2d81a38 → f4182fbdcfd T32 SDPA mixer after 131072 cached tokens 13.55→2.72 ms and at the end of 1M 107.88→20.99 ms per layer. T128 13.58→10.48 and 108.01→83.28 ms. Worst sampled long relative L2 0.001794. The 1M result is for the last block only.

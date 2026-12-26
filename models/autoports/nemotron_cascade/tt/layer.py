@@ -83,6 +83,11 @@ def run(
     if timing is not None:
         specs[36] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
+    if mode == "MAMBA":
+        # One gate and one X/B/C or dt tile per worker. Use the space for
+        # the complete input projection column while RMS is in flight.
+        specs[4] = (2, ttnn.bfloat16)
+        specs[3] = (84, ttnn.bfloat16)
     early_shared = mode == "MOE" and batch == 1 and not route_union
     if early_shared:
         specs[3] = (48, ttnn.bfloat16)
