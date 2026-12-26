@@ -7,6 +7,7 @@ import sys
 import signal
 import os
 import io
+import shlex
 import subprocess
 import time
 import socket
@@ -30,6 +31,7 @@ from .common import (
     TRACY_CAPTURE_TOOL,
     TRACY_CSVEXPROT_TOOL,
     generate_logs_folder,
+    recreate_folder,
     resolve_tracy_tool_path,
 )
 
@@ -96,18 +98,14 @@ def run_report_setup(verbose, outputFolder, binFolder, port):
     logsFolder = generate_logs_folder(outputFolder)
     captureProcess = None
     if toolsReady:
-        subprocess.run(
-            f"rm -rf {logsFolder}; mkdir -p {logsFolder}",
-            shell=True,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        recreate_folder(logsFolder)
         options = ""
         if port:
             options += f"-p {port}"
 
-        captureCommand = (f"{capture_exe} -o {logsFolder / TRACY_FILE_NAME} -f {options}",)
+        captureCommand = (
+            f"{shlex.quote(str(capture_exe))} -o {shlex.quote(str(logsFolder / TRACY_FILE_NAME))} -f {options}",
+        )
         if verbose:
             logger.info(f"Capture command: {captureCommand}")
             captureProcess = subprocess.Popen(captureCommand, shell=True)
@@ -152,7 +150,7 @@ def generate_report(
         if childCallsList:
             childCallStr = f"-x {','.join(childCallsList)}"
         subprocess.run(
-            f"{csvexport_exe} -u -t TT_ {childCallStr} {logsFolder / TRACY_FILE_NAME}",
+            f"{shlex.quote(str(csvexport_exe))} -u -t TT_ {childCallStr} {shlex.quote(str(logsFolder / TRACY_FILE_NAME))}",
             shell=True,
             check=True,
             stdout=csvFile,
@@ -163,7 +161,7 @@ def generate_report(
 
     with open(logsFolder / TRACY_OPS_DATA_FILE_NAME, "w") as csvFile:
         subprocess.run(
-            f'{csvexport_exe} -m -s ";" {logsFolder / TRACY_FILE_NAME}',
+            f'{shlex.quote(str(csvexport_exe))} -m -s ";" {shlex.quote(str(logsFolder / TRACY_FILE_NAME))}',
             shell=True,
             check=True,
             stdout=csvFile,
