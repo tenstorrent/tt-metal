@@ -34,6 +34,7 @@ else
   if [ ! -e "$SNAPDIR/.complete" ]; then
     rm -rf "$SNAPDIR"; mkdir -p "$SNAPDIR" && git archive "$BUILD" "$F" models/autoports/__init__.py | tar -x -C "$SNAPDIR" || exit 1
     sed -i "s#\"$F/tt/kernels/#\"#" "$SNAPDIR/$F"/tt/kernels/*  # includes by full path would come from the working tree
+    ln -s "$CK/tt_metal" "$CK/tt_stl" "$SNAPDIR/"  # headers of tt-metal that tt/weights/wpack.py builds its converter from
     mkdir -p "$SNAPDIR/$F/tt/engram/build"; cp "$M/tt/engram/build/libengram.so" "$SNAPDIR/$F/tt/engram/build/"; touch "$SNAPDIR/$F/tt/engram/build/libengram.so" "$SNAPDIR/.complete"
   fi
   echo "build $BUILD from $SNAPDIR" | tee "$DIR/build.txt"
