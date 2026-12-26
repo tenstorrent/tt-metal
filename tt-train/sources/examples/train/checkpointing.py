@@ -119,6 +119,24 @@ def prefixed(prefix: str, suffix: str) -> str:
     return f"{prefix}_{suffix}" if prefix else suffix
 
 
+def resolve_resume(
+    resume: str, checkpoint_dir: str, checkpoint_prefix: str = ""
+) -> tuple[str | None, int | None, ModelConfig | None]:
+    """The checkpoint to resume from as `(path, step, model_config)`, all `None` when there is none.
+
+    `resume` is an explicit path; without it the latest checkpoint under `checkpoint_dir` is used. A checkpoint that
+    was asked for or found but cannot be read stops the run: training from scratch would overwrite the saved ones.
+    """
+    path = resume or (find_latest_checkpoint(checkpoint_dir, checkpoint_prefix) if checkpoint_dir else None)
+    if not path:
+        return None, None, None
+    try:
+        step, model_cfg = peek_checkpoint(path)
+    except Exception as e:
+        raise SystemExit(f"error: cannot resume from {path}: {e!r}. Pass --fresh to train from scratch.") from e
+    return path, step, model_cfg
+
+
 def find_latest_checkpoint(checkpoint_dir: str, checkpoint_prefix: str = "") -> str | None:
     """Highest-step `<prefix>_step_*.pkl` (or `step_*.pkl` if prefix empty) under `checkpoint_dir`. `<prefix>_final.pkl` wins ties."""
     directory = Path(checkpoint_dir)
@@ -131,10 +149,14 @@ def find_latest_checkpoint(checkpoint_dir: str, checkpoint_prefix: str = "") -> 
     if not files:
         return None
 
-    def step_of(p: Path) -> float:
+    def step_of(p: Path) -> tuple[float, bool]:
         if p.name == final_name:
-            return float("inf")
+            # An earlier, shorter run can have left its final checkpoint behind, so compare the step it records.
+            try:
+                return int(read_header(str(p))["step"]), True
+            except Exception:
+                return float("inf"), True  # unreadable: pick it, so that resuming from it reports the error
         m = re.search(r"step_(\d+)\.pkl$", p.name)
-        return int(m.group(1)) if m else -1
+        return int(m.group(1)) if m else -1, False
 
     return str(max(files, key=step_of))
