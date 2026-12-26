@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare counted tails with the original sequence of shorter prefill traces."""
 
+import os
 import statistics
 import time
+from unittest.mock import patch
 
 import torch
 
 import ttnn
 
+from .generator import DeviceGenerator
 from .model import Model
+from .prefix import PromptCache
 from .test_packed import exact, states
 
 
@@ -18,26 +22,71 @@ def test(mesh):
     rows = (data["tokens"] if isinstance(data, dict) else data).flatten().int()
     m = Model(mesh, 16, 1048576, prefix_slots=2)
     try:
-        m.allocate_cache(24, 128)
+        g = DeviceGenerator(m, 16, 1048576)
+        g.prefix = PromptCache(16, 2)
+        g.allocate_cache(24, 128)
         p = m.prompt
         groups = (p.bulk, *p.intermediate)
-        limits = tuple(g.tail_min for g in groups)
+        limits = tuple(group.tail_min for group in groups)
         assert len(groups) == 3 and all(limits), "Set CASCADE_LONG_TAILS=1 before launching"
+
+        def configure(counted):
+            for group, minimum in zip(groups, limits, strict=True):
+                group.tail_min = minimum if counted else None
+
+        # Build a separate control without the dynamic kernel defines.
+        # Warm both sets of programs before capturing either one.
         m.warmup(1, sample=True)
-        p.warmup()
-        for group in (p, p.wide, *groups):
-            for head in (False, True):
-                group.trace(head)
+        configure(False)
+        with patch.dict(os.environ, CASCADE_LONG_TAILS="0"):
+            p.warmup()
+        configure(True)
+        g.prepare_traces((1,), True)
+        configure(False)
+        with patch.dict(os.environ, CASCADE_LONG_TAILS="0"):
+            for group in groups:
+                for head in (False, True):
+                    key = (group.length, head)
+                    trace = m.traces.pop(key)
+                    m.traces["static", *key] = group.trace(head)
+                    m.traces[key] = trace
+        configure(True)
         m._trace(1, True)
         m.traces[("prompt_sampler",)] = m.sampler.capture_prompt(m.logits, m.ids, m.meta)
+        if g.packed:
+            # Packed clients must still see their own last row and must
+            # not inherit the dynamic trace's shared metadata.
+            slots = [3, 9, 12]
+            pages = torch.tensor([[3, 4], [22, 23], [17, 18]], dtype=torch.int32)
+            histories = rows[: 3 * 128].reshape(3, 128)
+
+            def batch():
+                return g.prefill(
+                    histories.unbind(), [0] * 3, slots, pages, histories=histories, original_lens=[128] * 3
+                )
+
+            packed = g.packed
+            g.packed = {}
+            expected = batch()
+            g.packed = packed
+            actual = batch()
+            exact(actual, expected, "three independent prompt rows")
+            if 3 in g.pack_padding:
+                assert packed[4].active == 3
+            print("Packed and serial prefill exact", actual.numel(), flush=True)
+
         table = torch.randperm(23, generator=torch.Generator().manual_seed(8003)).int() + 1
         p.prefill(rows[:128], 0, 6, table, save=18, save_at=128)
 
         def select(counted):
-            for group, minimum in zip(groups, limits, strict=True):
-                # Both arms use identical captured kernels at full widths.
-                # Only the choice to fill a larger trace can change.
-                group.tail_min = minimum if counted else None
+            if bool(p.bulk.tail_min) == bool(counted):
+                return
+            configure(counted)
+            for group in groups:
+                for head in (False, True):
+                    key = (group.length, head)
+                    other = ("static", *key)
+                    m.traces[key], m.traces[other] = m.traces[other], m.traces[key]
 
         def compare(pos, length, *, check_state=False):
             end = pos + length
@@ -136,6 +185,28 @@ def test(mesh):
             compare(128, n, check_state=n in (161, 289, 641, 1023))
         for n in (161, 255, 289, 511, 641, 1023):
             compare(0, n)
+        # Long cold prompts predominantly issue full headless blocks.
+        # Expose any overhead of the counted control path itself.
+        trials = [[], []]
+        control = []
+        for r in range(8):
+            for counted in (r % 2, 1 - r % 2):
+                select(counted)
+                tokens = rows[1024 * r : 1024 * (r + 1)]
+                ttnn.synchronize_device(m.mesh)
+                start = time.perf_counter()
+                index = p.prefill(tokens, 0, 5, table, readout=lambda i: i, project=False)
+                ttnn.synchronize_device(m.mesh)
+                trials[counted].append(1e3 * (time.perf_counter() - start))
+                assert index == 31
+                result = m.decode(
+                    rows[1024 * (r + 1) : 1024 * (r + 1) + 1], torch.tensor([1024]), [5], table.view(1, -1)
+                )[0]
+                if len(control) == r:
+                    control.append(result)
+                else:
+                    exact(result, control[r], "headless continuation")
+        print("headless T1024", [statistics.mean(a) for a in trials], trials, flush=True)
     finally:
         m.close()
 
