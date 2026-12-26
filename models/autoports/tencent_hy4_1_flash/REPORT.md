@@ -1,4 +1,4 @@
-Status: current: next build (multicast rule kept in all kernels, faster prefill, 16 users version 2): merge and qualification | started at: 2026-12-26T09:54:00Z | next: server session on it (API tests, 128/128, calibration text, SWE short), 16-user speed sweep | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: server session on 6ccbcdf5d03 (speed, 22 API tests, SWE short, GPQA-10, calibration text) | started at: 2026-12-26T10:58:00Z | next: served 16-user speed sweep and mixed load, drafter, prefill past 2048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -271,6 +271,12 @@ not yet (corrected test queued).
 Six-layer chains 9.41 / 14.42 / 37.85 ms at 128 / 512 / 2048 (13.06 / 19.91 / 51.73 before), every accuracy line as before. All seven jobs passed: experts
 right in 36 cases, seven prompts behind a cached prefix with the same KL as before, a wrong sum ends in an exception after 31.0 s, soak of 600 chunks in
 490 s with both kinds of garbage, 40 of 40 repeats of logits and state equal. Traces 24.5 MB per chip.
+
+### One user on 6ccbcdf5d03 (10:58Z, logs 1226_100101_repeat, 1226_105042_model)
+
+Repeat: 0 of 30,000 positions differ (20 rounds at 1000-1499, 2060-2559, 3000-3499). Accuracy on the four own texts, 11,188 positions: KL 0.0167, top-1
+95.64; below 2048 0.0177 / 95.77 (6,764), from 2048 on 0.0153 / 95.43 (4,424). Free run 6.24-6.31 ms per step at 2200-4200 tokens (6.49 before at 4096):
+the owners' parts are sent while the matmul makes them (a2318207b98; 0.17 ms expected). own_bio (all below 2048) has the same digits as before.
 
 ### 16 users on 6ccbcdf5d03, second sparse version (10:46Z, logs 1226_100028 / 100033 / 100037_step16)
 
