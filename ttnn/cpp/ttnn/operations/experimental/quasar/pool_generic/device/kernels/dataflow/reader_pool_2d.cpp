@@ -365,6 +365,8 @@ void kernel_main() {
     // this thread gathers and writes only sticks where stick_idx % num_lanes == my_lane, and its
     // in-order lane pushes deliver exactly those sticks to its paired NEO.
     uint32_t stick_idx = 0;
+    // stick_idx % num_lanes, stepped with the stick: a divide per stick is slow on a data-movement core.
+    uint32_t stick_lane = 0;
 
 #ifndef OUTPUT_TILED
     // Copy each output stick out only after the next window is pushed, so the second in_cb entry
@@ -396,7 +398,11 @@ void kernel_main() {
         uint16_t end = start_end_segment >> 16;
 
         for (uint16_t ind = start; ind <= end; ind += stride_w) {
-            if (stick_idx % num_lanes != my_lane) {
+            const bool my_stick = stick_lane == my_lane;
+            if (++stick_lane == num_lanes) {
+                stick_lane = 0;
+            }
+            if (!my_stick) {
                 stick_idx++;
                 continue;
             }
