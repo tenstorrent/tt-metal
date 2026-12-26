@@ -11,7 +11,7 @@ import torch
 import ttnn
 
 from . import attention, mamba, moe
-from .collective import Collective
+from .collective import Collective, CollectivePool
 from .layer import Weights, run, upload
 
 
@@ -59,6 +59,7 @@ class Model:
         self.context = context
         self.traces = {}
         self.rings = {}
+        self.ring_pool = CollectivePool(self.mesh)
         self.page_ids = None
         self.pages = 0
         self.layers = []
@@ -77,7 +78,7 @@ class Model:
         self.norm = upload(self.mesh, weights["backbone.norm_f.weight"].expand(32, -1))
         self.head = upload(self.mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
         for index, kind in enumerate(pattern):
-            self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity))
+            self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity + 1))
             if kind == "E":
                 ttnn.synchronize_device(self.mesh)
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
@@ -92,7 +93,7 @@ class Model:
             raise ValueError("Expected first allocation of 128-token blocks")
         for args in self.layers:
             if args["mode"] == "ATTENTION":
-                args["aux"] = attention.prepare(self.mesh, pages, block)
+                args["aux"] = attention.prepare(self.mesh, pages + 1, block)
         self.pages = pages
         ttnn.synchronize_device(self.mesh)
         print(f"Cascade allocated {pages*block} KV tokens on TP4", flush=True)
@@ -136,7 +137,7 @@ class Model:
         if not self.pages:
             raise RuntimeError("KV pool is unallocated")
         if batch not in self.rings:
-            self.rings[batch] = Collective(self.mesh, batch)
+            self.rings[batch] = Collective(self.mesh, batch, self.ring_pool)
         # Invalid slots are side-effect free even when the first call is a resume.
         self._copy(torch.full((1, 32), -1, dtype=torch.int32), self.meta)
 
@@ -202,7 +203,16 @@ class Model:
         ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
         return self.read(batch)
 
+    @cached_property
+    def prompt(self):
+        from .prompt import Prompt
+
+        return Prompt(self)
+
     def prefill(self, tokens, pos, slot, page_table):
+        return self.recurrent(tokens, pos, slot, page_table)
+
+    def recurrent(self, tokens, pos, slot, page_table):
         # All steps use identical device state and absolute page offsets. The
         # vocabulary projection is absent from intermediate-token traces.
         self._table(page_table.reshape(1, -1))

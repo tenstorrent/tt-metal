@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""TP4 sequence prefill. Mixer state and KV buffers are shared with decode."""
+
+import torch
+
+import ttnn
+
+from . import attention_prefill, mamba_prefill
+from .collective import Collective
+from .layer import run, upload
+from .model import host_tensor
+
+
+class Prompt:
+    def __init__(self, model):
+        self.model = model
+        mesh = model.mesh
+        self.collective = Collective(mesh, 32, model.ring_pool)
+        self.ids = ttnn.to_device(host_tensor(mesh, torch.zeros(1, 32, dtype=torch.int32)), mesh)
+        self.projections = {n: upload(mesh, torch.zeros(4, 32, n), True) for n in (2592, 1280)}
+        self.mixed = upload(mesh, torch.zeros(4, 32, 1024), True)
+
+    def inputs(self, tokens, pos, slot):
+        m = self.model
+        m._copy(tokens.int().view(1, 32), self.ids)
+        meta = torch.full((1, 32), -1, dtype=torch.int32)
+        meta[0, 0] = slot
+        meta[0, 1] = pos
+        m._copy(meta, m.meta)
+
+    def forward(self, head, observe=None):
+        m = self.model
+        mesh = m.mesh
+        x = m.embeddings[0]
+        for i, layer in enumerate(m.layers):
+            mode = layer["mode"]
+            y = m.buffers[i % 2]
+            tp = dict(collective=self.collective, site=i % 2)
+            if mode == "MOE":
+                run(mesh, 32, x=x, output=y, route_union=True, **tp, **layer)
+            else:
+                width = layer["width"]
+                z = self.projections[width * 32]
+                embed = {} if i else dict(ids=self.ids, embeddings=m.embeddings)
+                run(mesh, 32, "PROJECTION_ONLY", width, x, layer["gamma"], layer["up"], None, z, **embed)
+                if mode == "MAMBA":
+                    mamba_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, 32)
+                else:
+                    attention_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, m.table, 32)
+                run(mesh, 32, "POST_ONLY", 84, x, None, self.mixed, layer["down"], y, **tp, **embed)
+            x = y
+            if observe is not None:
+                observe(i, x)
+        if head:
+            run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
+
+    def trace(self, head):
+        m = self.model
+        key = (32, head)
+        if key not in m.traces:
+            # Warmup can occur between chunks of a live request. Use the
+            # reserved final KV page and Mamba slot beyond the admitted pool.
+            m._table(torch.tensor([[m.pages]], dtype=torch.int32))
+            self.inputs(torch.zeros(32, dtype=torch.int32), 0, m.capacity)
+            self.forward(head)
+            ttnn.synchronize_device(m.mesh)
+            trace = ttnn.begin_trace_capture(m.mesh, cq_id=0)
+            try:
+                self.forward(head)
+            finally:
+                ttnn.end_trace_capture(m.mesh, trace, cq_id=0)
+            m.traces[key] = trace
+        return m.traces[key]
+
+    def prefill(self, tokens, pos, slot, table):
+        m = self.model
+        n = tokens.numel()
+        blocks, tail = divmod(n, 32)
+        middle = self.trace(False) if blocks > 1 or tail else None
+        last = self.trace(True) if not tail else None
+        m._table(table.reshape(1, -1))
+        for start in range(0, blocks * 32, 32):
+            self.inputs(tokens[start : start + 32], pos + start, slot)
+            trace = last if start + 32 == n else middle
+            ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
+        if tail:
+            return m.recurrent(tokens[blocks * 32 :], pos + blocks * 32, slot, table)
+        return m.read(32)[-1]

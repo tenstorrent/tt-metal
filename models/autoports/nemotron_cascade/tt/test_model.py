@@ -3,7 +3,6 @@
 """Check joined rank outputs, position-zero reset, traced replay and warm step time."""
 
 import argparse
-import faulthandler
 import time
 
 import torch
@@ -31,7 +30,7 @@ def test(mesh, positions, reps):
     m = Model(mesh, 16, 1048576)
     try:
         m.allocate_cache(8208, 128)
-        m.rings[1] = Collective(mesh, 1)
+        m.rings[1] = Collective(mesh, 1, m.ring_pool)
         table = torch.arange(1, 8193, dtype=torch.int32).view(1, -1)
         m._table(table)
         m._inputs(data["tokens"][:1], torch.tensor([0]), [0])
@@ -90,7 +89,6 @@ if __name__ == "__main__":
     p.add_argument("--positions", type=int, default=128)
     p.add_argument("--reps", type=int, default=100)
     args = p.parse_args()
-    faulthandler.dump_traceback_later(60)
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     dev = ttnn.open_mesh_device(
