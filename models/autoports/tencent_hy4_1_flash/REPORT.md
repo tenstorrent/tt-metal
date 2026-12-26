@@ -317,8 +317,11 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   control (2,304 tokens alone) agrees on all 2,048 positions, KL at most 2.7e-8. So the reference is used. No second fp32 run covers the 640 scored positions near 131,072.
 - **Open, 22:58Z: a test of the drafter's pass stood still for more than 3 minutes until its time limit** (`tests/test_spec_far.py edge`, bf654be3850, 1226_212811_spec): rows on both sides of position 2,048 in one batch.
   Not reproduced so far: the same case alone (1226_230300_spec) ran through in 28 s, 0 of 300 positions differ in five ways of cutting the rows, 400 tokens by rounds from 1,792 the same as single rows, no wait
-  gave up. In the first run the case with equal scores came before it in the same process; that order is being repeated. Cause not known. No earlier soak had crossed 2,048 by rounds. No evals with the drafter while this is open. The same log says "groups instead of 512" for more than 128
-  equal scores: that was a mistake in the test's new count (it added over positions, not chips), not a finding; the bits of those cases agree (0 of 64 differ), the number of groups is still to be counted.
+  gave up. In the first run the case with equal scores came before it in the same process; that order, with the crossing four times (1226_231535_spec), passed as well. So one stop
+  in six passes, cause not known; the drafter stays off until it is explained or many more repetitions bound it. No earlier soak had crossed 2,048 by rounds. No evals with the drafter while this is open. The same log says "groups instead of 512" for more than 128
+  equal scores: that was a mistake in the test's new count (it added over positions, not chips), not a finding; the bits of those cases agree (0 of 64 differ), and counted rightly every list has its 512 groups (1226_231535_spec).
+- **Open, 23:18Z: with the first search window moved (a test switch, not the default) the pass's logits differ from the usual ones in 64 of 64 positions** (1226_230302_spec, 8,192 and 32,768). Window, order of the groups or
+  the newer test file: being separated. The usual window begins at -16; scores seen so far -9.7 to 13.6.
 - **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
   has more than 72 units of the rows' chosen groups; the next part was read into the memory from which the last one was still being sent, so a row's tokens depended on what the other rows contain. Now nobody reads before all
   cores have finished the part. Same tokens, logits of 4 rows against single rows, positions that differ (`tests/test_spec_far.py`):
