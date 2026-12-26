@@ -12,6 +12,7 @@ from helpers.llk_params import (
     ReduceDimension,
     Tilize,
 )
+from helpers.perf.core import INIT_MARKER, TILE_LOOP_MARKER
 from helpers.tile_shape import TileShape
 
 from .arch_common import fpu_common, pack_common, sfpu_common, unpack_common
@@ -25,6 +26,19 @@ from .sfpu_node import SfpuNode
 
 if TYPE_CHECKING:
     from .fuser_config import GlobalConfig
+
+
+def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
+    if stage_id == config.counted_stage:
+        return f'MEASURE_PERF_COUNTERS("{name}")\n'
+    return "const llk_perf::perf_counter_rendezvous<PERF_RUN_TYPE> perf_counter_other_stage;\n"
+
+
+def _opens_counter_scope(config: "GlobalConfig", name: str) -> bool:
+    # Counters-off kernels keep main's zones, with no scope and so no rendezvous barrier between the operations.
+    # counters_enabled is only set on Quasar (GlobalConfig.counters_enabled in fuser_config.py).
+    # The zones that open a scope are INIT and TILE_LOOP (counters.h fixes INIT=0 and TILE_LOOP=1).
+    return config.counters_enabled and name in (INIT_MARKER, TILE_LOOP_MARKER)
 
 
 @dataclass
@@ -119,6 +133,8 @@ class L1Operation:
         if not config.profiler_enabled:
             return body
         code = "{\n"
+        if _opens_counter_scope(config, name):
+            code += counter_scope(config, self.stage_id, name)
         code += f'ZONE_SCOPED("{name}")\n'
         code += body
         code += "PROFILER_SYNC();\n"
@@ -129,6 +145,8 @@ class L1Operation:
         if not config.profiler_enabled:
             return body
         code = "{\n"
+        if _opens_counter_scope(config, name):
+            code += counter_scope(config, self.stage_id, name)
         code += f'ZONE_SCOPED("{name}")\n'
         code += f"for(int loop = 0; loop < {config.loop_factor}; loop++)\n"
         code += "{\n"

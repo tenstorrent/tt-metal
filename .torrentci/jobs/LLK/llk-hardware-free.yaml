@@ -21,7 +21,7 @@ jobs:
           limits:
             memory: 4Gi
             ephemeral-storage: 30Gi
-    # GitHub uploads the three JUnit reports run_hardware_free.sh writes.
+    # GitHub uploads the four JUnit reports run_hardware_free.sh writes.
     artifacts:
       publish:
         - name: hardware-free-wormhole-test-report
@@ -34,6 +34,10 @@ jobs:
           when: always
         - name: hardware-free-blackhole-accuracy-test-report
           path: tt_metal/tt-llk/tests/python_tests/pytest-report-hardware-free-blackhole-accuracy.xml
+          content-type: application/junit+xml
+          when: always
+        - name: hardware-free-quasar-test-report
+          path: tt_metal/tt-llk/tests/python_tests/pytest-report-hardware-free-quasar.xml
           content-type: application/junit+xml
           when: always
     steps:
