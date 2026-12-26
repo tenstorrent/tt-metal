@@ -43,10 +43,56 @@ State: the target has run positions 0..s-1; token s (the anchor) is emitted and 
 
 The block length is 1 + K in V, also for K < 15; the drafter was trained with 16.
 
-## Not confirmed
+## Points that needed a decision
 
-- **Scale of the unary logits.** V reads `output_multiplier` and `final_logit_softcapping` from `dflash_config`, default 1 and none.
-  The 1.5 checkpoint's config has neither; C1 has 0.19611613513818404 and 20.0, the target's own transform. The ranking of
-  the unary logits is the same either way; the weight of the pair term is not (5.1 times larger with the transform). Both are
-  measured below. `scaled` = with the transform, `raw` = V with the checkpoint's config as it is.
-- The published acceptance of the 1.5 drafter comes from comments and descriptions of vLLM PRs, on other texts (below).
+- **Scale of the unary logits: raw.** V reads `output_multiplier` and `final_logit_softcapping` from `dflash_config`, default 1
+  and none. The 1.5 checkpoint's config has neither; C1 has 0.19611613513818404 and 20.0, the target's own transform. Measured on
+  GPQA, K = 15, whole sample, tokens per step: raw 4.84 greedy and 5.25 sampled, with the transform 3.56 and 1.76. So the config
+  is meant as it is.
+- **Window edge: not confirmed.** V reaches 2047 positions back, H 2048. `drafter.py` follows V. The effect was not measured.
+
+## Checks (`verify_drafter.py`)
+
+Random features, 2300 positions, blocks at 700 and 2300. With the convolutions set to identity the forward equals H's model,
+its window set to ours, to a relative 1e-6. Convolution and selector scores equal V's functions exactly. V's functions are taken out
+of the source file: importing vllm in python_env imports ttnn.
+
+## Acceptance (`draft_accept.py`)
+
+Tokens per step = accepted drafts + 1. Text the target sampled at T 1.0, top_p 0.95, top_k 64. fp32 target features, fp32
+drafter, block 1 + K. *Steps*: the next draft starts where the last step ended, as a server does; steps that start in the first 16
+positions of a stretch of 48 are left out. *Positions*: mean over all start positions; higher, because random positions fall into easy text
+more often than steps do. Greedy: argmax walk, accepted when equal to the sampled token. Sampled: expected value for drafts drawn at
+T 1 with rejection sampling. 95% intervals: bootstrap over the questions.
+
+GPQA, the 10 replies of the eval build b2, each cut to 2000 tokens, 4 stretches each (1920 positions). Most replies begin by restating
+the question, which drafts almost perfectly and weighs too much in the cut texts; the first columns leave the first 300 reply tokens out
+(1374 positions). That split was chosen after seeing the data.
+
+| K | greedy, steps, after 300 | sampled, steps, after 300 | greedy, steps, all | sampled, steps, all | greedy, positions, all |
+|---|---|---|---|---|---|
+| 3 | 2.78 [2.52, 3.06] | 2.95 [2.70, 3.21] | 2.97 [2.74, 3.21] | 3.13 [2.92, 3.35] | 3.17 [2.96, 3.36] |
+| 5 | 3.31 [2.87, 3.88] | 3.60 [3.17, 4.10] | 3.63 [3.23, 4.12] | 3.92 [3.55, 4.36] | 4.16 [3.77, 4.56] |
+| 7 | 3.53 [3.00, 4.23] | 3.94 [3.39, 4.68] | 4.01 [3.52, 4.65] | 4.44 [3.93, 5.13] | 4.98 [4.42, 5.59] |
+| 11 | 3.82 [3.11, 4.83] | 4.28 [3.55, 5.33] | 4.34 [3.66, 5.27] | 4.82 [4.14, 5.83] | 6.32 [5.33, 7.34] |
+| 15 | 4.07 [3.20, 5.53] | 4.49 [3.63, 5.76] | 4.84 [3.96, 6.31] | 5.30 [4.40, 6.59] | 7.45 [6.02, 8.90] |
+
+First i drafts all accepted, K = 15, greedy, all positions, %: 85 72 62 54 48 42 39 36 34 32 31 29 28 27 26. The target's own
+top-1 is the sampled token at 84-92% of the model-written positions.
+
+Without the selector (each position's argmax), steps, after 300: K = 3 2.76, 7 3.35, 15 3.85.
+
+SWE-bench Pro, the first 12500 tokens of the two b2 runs (788 positions), greedy, steps: K = 3 3.01, 7 4.24, 15 5.68; tool calls alone
+7 6.38, 15 10.28. Without the selector 2.97, 4.30, 5.77. Two tasks: no useful interval. Used are the turns whose prompt has the
+server's token count within 8 tokens.
+
+Published for this drafter (a comment on vLLM PR 75696, K = 15 by the model's guide): GSM8K 4.42, MATH-500 4.45, HumanEval 4.29, MT-Bench 3.05.
+The 5.70 of B is for Glimmer 1.0.
+
+bfp8 and bfp4 drafter weights were not measured here; the run was dropped when the device had measured them on the same texts.
+
+## Files, `work/ref/draft/`
+
+- `goldens/agent_requests.safetensors`: two 16-token blocks (starts 1370 and 2060): features, context, per layer k and v of context and
+  block, kernels, convolution and matmul outputs; hidden, candidates, logits, scores [block, step, predecessor, candidate], draft.
+- `fp32/NAME.safetensors`: per text ids, feats [T, 33280], the target's top 64. `d_fp32*/`: drafts per start position.

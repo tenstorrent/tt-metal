@@ -316,7 +316,8 @@ def report(a):
                 for v in a.variants:
                     ga = (d[f"walk_{v}_{K}"][m] == ids[at]).float()
                     sa = (d[f"q_{v}_{K}"][m] / p[at]).clamp(max=1)
-                    for mode, x in (("greedy", ga), ("sampled", sa)):
+                    na = (d[f"first_{K}"][m] == ids[at]).float()  # each position's own argmax: no selector
+                    for mode, x in (("greedy", ga), ("sampled", sa), ("no selector", na)):
                         c = x.cumprod(-1)
                         tok, steps = renewal(x, st, a.burn)
                         r = rows.setdefault((K, v, mode), {}).setdefault(unit, [0.0] * 4)
@@ -328,10 +329,6 @@ def report(a):
                 hit = (d[f"rank_{K}"][m] >= 0).float()
                 q = pos.setdefault((K, "", "in top-16"), [torch.zeros(K), 0])
                 q[0] += hit.cumprod(-1).sum(0)
-                q[1] += len(S)
-                c1 = (d[f"first_{K}"][m] == ids[at]).float().cumprod(-1)
-                q = pos.setdefault((K, "", "no selector"), [torch.zeros(K), 0])
-                q[0] += c1.sum(0)
                 q[1] += len(S)
         if not n:
             continue
