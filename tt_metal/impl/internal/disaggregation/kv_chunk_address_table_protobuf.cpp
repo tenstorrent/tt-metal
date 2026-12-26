@@ -131,6 +131,7 @@ KvChunkTensorType from_wire(::tt::disaggregation::proto::KvChunkTensorType t) {
     switch (t) {
         case ::tt::disaggregation::proto::KV: return KvChunkTensorType::Kv;
         case ::tt::disaggregation::proto::SNAPSHOT: return KvChunkTensorType::Snapshot;
+        case ::tt::disaggregation::proto::WINDOW: return KvChunkTensorType::Window;
         default:
             throw std::runtime_error(
                 "KvChunkAddressTable proto declares unknown tensor_type=" + std::to_string(static_cast<int>(t)) +
@@ -142,6 +143,7 @@ KvChunkTensorType from_wire(::tt::disaggregation::proto::KvChunkTensorType t) {
     switch (t) {
         case KvChunkTensorType::Kv: return ::tt::disaggregation::proto::KV;
         case KvChunkTensorType::Snapshot: return ::tt::disaggregation::proto::SNAPSHOT;
+        case KvChunkTensorType::Window: return ::tt::disaggregation::proto::WINDOW;
     }
     throw std::runtime_error("unhandled KvChunkTensorType=" + std::to_string(static_cast<int>(t)));
 }
@@ -394,6 +396,7 @@ void emit_config_payload(
         pb_cfg->set_chunk_n_tokens(cfg.chunk_n_tokens);
         pb_cfg->set_chunk_size_bytes(cfg.chunk_size_bytes);
         pb_cfg->set_tensor_type(to_wire(cfg.tensor_type));
+        pb_cfg->set_page_tokens(cfg.page_tokens);
 
         // Static dispatch per map representation (overload set above — one instantiation per
         // alternative; no runtime branch).
@@ -464,6 +467,7 @@ KvChunkAddressTable from_proto_message(const ::tt::disaggregation::proto::KvChun
                         .chunk_n_tokens = pb_cfg.chunk_n_tokens(),
                         .chunk_size_bytes = pb_cfg.chunk_size_bytes(),
                         .tensor_type = from_wire(pb_cfg.tensor_type()),  // absent => KV; throws on unknown tag
+                        .page_tokens = pb_cfg.page_tokens(),             // absent => 0, one chunk
                     },
                 .compression = from_wire(pb_cfg.compression()),  // throws on unknown tag
             };
