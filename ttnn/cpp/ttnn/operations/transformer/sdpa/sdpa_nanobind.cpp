@@ -399,9 +399,9 @@ void bind_sdpa(nb::module_& mod) {
             input_tensor_v (ttnn.Tensor): the input tensor.          [b x nkv x s x dh]
 
         Keyword args:
-            attn_mask (ttnn.Tensor, optional): Defaults to `None`. Shape [b x nqh x s x s] where batch and head dims can each be 1 for broadcasting.
+            attn_mask (ttnn.Tensor, optional): Defaults to `None`. Shape [b x nqh x s x s] where batch and head dims can each be 1 for broadcasting. When the key length isn't a multiple of 32, a BFLOAT8_B or BFLOAT4_B mask can still give wrong results, because its tile padding can't be filled with -inf; use a BFLOAT16 mask there.
             is_causal (bool): Defaults to `true`.
-            scale (float, optional): Defaults to `None`.
+            scale (float, optional): Defaults to `None`. Must be positive when `attn_mask` is given.
             sliding_window_size (int, optional): Defaults to `None`. Size of sliding window for attention. If provided && is_causal, only attends to the last `sliding_window_size` tokens. If provided && !is_causal, attends to a window of size `sliding_window_size` centered at the current position.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             program_config (SDPAProgramConfig, optional): Defaults to `None`.
