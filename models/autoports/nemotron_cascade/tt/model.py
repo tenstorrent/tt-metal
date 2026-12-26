@@ -1,0 +1,185 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Persistent TP4 buffers and one trace per active row count."""
+
+import json
+import time
+
+import torch
+
+import ttnn
+
+from . import attention, mamba, moe
+from .collective import Collective
+from .layer import Weights, run, upload
+
+
+def pack_attention(w):
+    q = w["q_proj.weight"].view(4, 1024, 2688)
+    k, v = (w[f"{name}_proj.weight"].view(2, 128, 2688).repeat_interleave(2, 0) for name in "kv")
+    return torch.cat((q, k, v), 1).transpose(1, 2)
+
+
+def host_tensor(mesh, data):
+    return ttnn.from_torch(
+        data.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+    )
+
+
+def load_layer(mesh, weights, index, kind, capacity):
+    gamma, w = weights.layer(index)
+    args = dict(gamma=upload(mesh, gamma.expand(32, -1)), down=None)
+    if kind == "E":
+        gate, *aux = moe.prepare(mesh, w)
+        args.update(mode="MOE", width=4, up=gate, aux=aux, extra_cbs=moe.cbs())
+        return args
+    if kind == "M":
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for cb in (10, 19, 25):
+            modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        up = mamba.pack_in(w)
+        args.update(mode="MAMBA", width=81, aux=mamba.prepare(mesh, w, capacity), extra_cbs=mamba.cbs(), modes=modes)
+        down = w["out_proj.weight"]
+    else:
+        assert kind == "*"
+        up = pack_attention(w)
+        args.update(mode="ATTENTION", width=40, extra_cbs=attention.cbs(), modes=attention.unpack_modes())
+        down = w["o_proj.weight"]
+    args.update(up=upload(mesh, up, True), down=upload(mesh, down.T.reshape(4, 1024, 2688), True))
+    return args
+
+
+class Model:
+    def __init__(self, mesh_device, batch_size, context):
+        if tuple(mesh_device.shape) != (1, 4) or not 1 <= batch_size <= 16 or not 1 <= context <= 1048576:
+            raise ValueError("Cascade requires TP4, 1..16 slots, context <= 1048576")
+        self.mesh = mesh_device
+        self.capacity = batch_size
+        self.context = context
+        self.traces = {}
+        self.rings = {}
+        self.page_ids = None
+        self.pages = 0
+        self.layers = []
+        start = time.monotonic()
+        weights = Weights()
+        pattern = json.loads((weights.path / "config.json").read_text())["hybrid_override_pattern"]
+        self.embeddings = ttnn.to_device(host_tensor(self.mesh, weights["backbone.embeddings.weight"]), self.mesh)
+        self.norm = upload(self.mesh, weights["backbone.norm_f.weight"].expand(32, -1))
+        self.head = upload(self.mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
+        for index, kind in enumerate(pattern):
+            self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity))
+            if kind == "E":
+                ttnn.synchronize_device(self.mesh)
+                print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
+        self.buffers = [upload(self.mesh, torch.zeros(32, 2688)) for _ in range(2)]
+        self.logits = upload(self.mesh, torch.zeros(4, 32, 32768), True)
+        self.ids = ttnn.to_device(host_tensor(self.mesh, torch.zeros(1, 16, dtype=torch.int32)), self.mesh)
+        self.meta = ttnn.to_device(host_tensor(self.mesh, torch.full((1, 32), -1, dtype=torch.int32)), self.mesh)
+        self.table = ttnn.to_device(host_tensor(self.mesh, torch.zeros(16, 8192, dtype=torch.int32)), self.mesh)
+
+    def allocate_cache(self, pages, block):
+        if self.pages or block != 128 or pages < 1:
+            raise ValueError("Expected first allocation of 128-token blocks")
+        for args in self.layers:
+            if args["mode"] == "ATTENTION":
+                args["aux"] = attention.prepare(self.mesh, pages, block)
+        self.pages = pages
+        ttnn.synchronize_device(self.mesh)
+        print(f"Cascade allocated {pages*block} KV tokens on TP4", flush=True)
+
+    def _forward(self, batch, observe=None, head=True):
+        x = self.embeddings
+        for i, args in enumerate(self.layers):
+            y = self.buffers[i % 2]
+            run(
+                self.mesh,
+                batch,
+                x=x,
+                output=y,
+                metadata=self.meta,
+                pages=self.table,
+                collective=self.rings[batch],
+                site=i % 2,
+                ids=self.ids if not i else None,
+                **args,
+            )
+            x = y
+            if observe is not None:
+                observe(i, x)
+        if head:
+            run(self.mesh, batch, "LM_HEAD", 1024, x, self.norm, self.head, None, self.logits)
+
+    def _copy(self, x, dst):
+        ttnn.copy_host_to_device_tensor(host_tensor(self.mesh, x), dst)
+
+    def _trace(self, batch, head):
+        key = (batch, head)
+        if key in self.traces:
+            return self.traces[key]
+        if not self.pages:
+            raise RuntimeError("KV pool is unallocated")
+        if batch not in self.rings:
+            self.rings[batch] = Collective(self.mesh, batch)
+        # Invalid slots are side-effect free even when the first call is a resume.
+        self._copy(torch.full((1, 32), -1, dtype=torch.int32), self.meta)
+        self._forward(batch, head=head)
+        ttnn.synchronize_device(self.mesh)
+        trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        try:
+            self._forward(batch, head=head)
+        finally:
+            ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
+        self.traces[key] = trace
+        return trace
+
+    def _table(self, table):
+        if table.ndim != 2 or table.shape[0] > 16 or table.shape[1] > 8192:
+            raise ValueError(f"Bad page table dimensions {table.shape}")
+        if self.page_ids is not None and torch.equal(table, self.page_ids):
+            return
+        self.page_ids = table.clone()
+        padded = torch.zeros(16, 8192, dtype=torch.int32)
+        padded[: table.shape[0], : table.shape[1]] = table
+        self._copy(padded, self.table)
+
+    def _inputs(self, tokens, pos, slots):
+        batch = len(slots)
+        ids = torch.zeros(1, 16, dtype=torch.int32)
+        ids[0, :batch] = tokens.flatten()
+        ids[0, :batch].masked_fill_(pos < 0, 0)
+        meta = torch.full((16, 2), -1, dtype=torch.int32)
+        meta[:batch, 0] = torch.as_tensor(slots)
+        meta[:batch, 1] = pos
+        meta[:batch, 0].masked_fill_(pos < 0, -1)
+        self._copy(ids, self.ids)
+        self._copy(meta.view(1, 32), self.meta)
+
+    def read(self, batch):
+        return torch.cat(
+            [ttnn.to_torch(t).view(32, -1)[:batch] for t in ttnn.get_device_tensors(self.logits)], dim=1
+        ).float()
+
+    def decode(self, tokens, start_pos, slots, page_table):
+        batch = len(slots)
+        trace = self._trace(batch, True)
+        self._table(page_table)
+        self._inputs(tokens, start_pos.view(-1), slots)
+        ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
+        return self.read(batch)
+
+    def prefill(self, tokens, pos, slot, page_table):
+        # All steps use identical device state and absolute page offsets. The
+        # vocabulary projection is absent from intermediate-token traces.
+        self._table(page_table.reshape(1, -1))
+        middle = self._trace(1, False) if tokens.numel() > 1 else None
+        last = self._trace(1, True)
+        for i in range(tokens.numel()):
+            self._inputs(tokens[i : i + 1], torch.tensor([pos + i]), [slot])
+            ttnn.execute_trace(self.mesh, last if i == tokens.numel() - 1 else middle, cq_id=0, blocking=False)
+        return self.read(1)[0]
+
+    def close(self):
+        for trace in self.traces.values():
+            ttnn.release_trace(self.mesh, trace)
+        self.traces.clear()

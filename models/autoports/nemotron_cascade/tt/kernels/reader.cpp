@@ -35,13 +35,19 @@ inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
     cb_reserve_back(cb, n);
     for (uint32_t i = 0; i < n; i++) {
         for (uint32_t row = 0; row < BATCH_SIZE; row++) {
-            const auto src = get_noc_addr(ids[row], table) + (start + i) * 64;
-            const auto dst = get_write_ptr(cb) + 2048 * i + row * 32;
-            noc_async_read(src, dst, 32);
-            noc_async_read(src + 32, dst + 512, 32);
+            const auto src = table.get_noc_addr(ids[row], (start + i) * 64);
+            noc_async_read(src, get_write_ptr(9) + 64 * (row + 1), 64);
+        }
+        noc_async_read_barrier();
+        for (uint32_t row = 0; row < BATCH_SIZE; row++) {
+            const auto* stick = ids + 16 * (row + 1);
+            auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb) + 2048 * i + row * 32);
+            for (uint32_t j = 0; j < 8; j++) {
+                dst[j] = stick[j];
+                dst[128 + j] = stick[8 + j];
+            }
         }
     }
-    noc_async_read_barrier();
     cb_push_back(cb, n);
 }
 #endif
