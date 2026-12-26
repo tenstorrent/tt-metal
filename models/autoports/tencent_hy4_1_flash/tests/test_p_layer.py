@@ -80,7 +80,7 @@ def main(layer, T, text, repeats, parts=False):
 
         t0 = time.perf_counter()
         park = F.Park(f) if fm.parked else None
-        progs = [*O.programs(wt), *e1.programs(consts, 0, images), *([park.program(True)] if park else []), *(M.programs(wt, down, off["expert_base"]) if layer else M.programs(wt, down)), *([park.program(False)] if park else []), *e2.programs(consts, 1)]
+        progs = [*O.programs(wt), *e1.programs(consts, 0, images, park=None if layer else park), *(M.programs(wt, down, off["expert_base"], park=park) if layer else M.programs(wt, down)), *e2.programs(consts, 1, unpark=None if layer else park)]
         print(f"RES {len(progs)} programs described in {(time.perf_counter() - t0) * 1e3:.0f} ms", flush=True)
         for rep in range(repeats):
             if rep:  # the counters only ever count up
@@ -89,6 +89,8 @@ def main(layer, T, text, repeats, parts=False):
             ttnn.synchronize_device(m)
             t0 = time.perf_counter()
             for name, p, io in progs:
+                if rep == 0:
+                    print("at", name, flush=True)  # the last line names a program that hangs
                 ttnn.generic_op(io, p)
                 if rep == 0:
                     ttnn.synchronize_device(m)
@@ -128,6 +130,7 @@ def main(layer, T, text, repeats, parts=False):
 
         def traced(ps):
             """us of the best of four runs, bytes of the trace"""
+            print("at trace", flush=True)
             was, tid, us = used(), ttnn.begin_trace_capture(m, cq_id=0), []
             for _, p, io in ps:
                 ttnn.generic_op(io, p)
@@ -149,6 +152,7 @@ def main(layer, T, text, repeats, parts=False):
         if parts:
             ts = [traced(progs[: k + 1])[0] for k in range(len(progs))]
             print("RES parts, us: " + ", ".join(f"{p[0]} {b - a:.0f}" for p, a, b in zip(progs, [0, *ts], ts)), flush=True)
+        f.st.free()  # a caller may go on with another case under the same mesh
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 

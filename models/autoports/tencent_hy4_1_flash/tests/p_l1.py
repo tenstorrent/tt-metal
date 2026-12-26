@@ -150,7 +150,7 @@ def tree(noc, at, rect):
     return way | {(i, j) for j in rows for i in go(x0, x1, 12)}
 
 
-CASTS = {"p_m_w.cpp": 2, "p_m_h.cpp": 2, "p_k_a.cpp": 4, "p_k_b.cpp": 1, "p_d3_s.cpp": 3, "p_x_work.cpp": 2}  # calls in the text, as modelled
+CASTS = {"p_m_w.cpp": 4, "p_m_h.cpp": 2, "p_k_a.cpp": 4, "p_k_b.cpp": 1, "p_d3_s.cpp": 3, "p_x_work.cpp": 2}  # calls in the text, as modelled
 
 
 def crossings(name, book):
@@ -390,17 +390,17 @@ def side(b, k, i, w, chip):
     if "SIDE_CONSTS" in k.d:
         consts(b, k, i, root, 1, "side", [chip])
     if "SIDE_PARK" in k.d:
-        park(b, i, num(k, "PK_AT"), num(k, "PK_BYTES"), num(k, "SIDE_PARK") == 1, "side", [chip])
+        park(b, i, num(k, "PK_AT"), num(k, "PK_BYTES"), num(k, "SIDE_PARK") == 1, "side", chip if isinstance(chip, range) else [chip], num(k, "PK_FROM") * 16384, num(k, "PK_TO") * 16384)
 
 
-def park(b, i, at, size, out, src, chips=ALL4):
-    """at: post weights (8192), behind them the residual"""
-    if out:
-        b.add("R", ("post", "zero"), i, at, 8192, src, 1, fresh=False, chips=chips)
-        b.add("R", ("residual",), i, at + 8192, size - 8192, src, 1, fresh=False, chips=chips)
-    else:
-        b.add("W", "post", i, at, 8192, src, 1, chips=chips)
-        b.add("W", "residual", i, at + 8192, size - 8192, src, 1, chips=chips)
+def park(b, i, at, size, out, src, chips=ALL4, first=0, end=1 << 30):
+    """at: post weights (8192), behind them the residual; the bytes first .. end of both"""
+    for name, lo, hi in (("post", 0, 8192), ("residual", 8192, size)):
+        lo, hi = max(lo, first), min(hi, end)
+        if lo < hi and out:
+            b.add("R", (name, "zero") if name == "post" else (name,), i, at + lo, hi - lo, src, (0, 1), fresh=False, chips=chips)
+        elif lo < hi:
+            b.add("W", name, i, at + lo, hi - lo, src, (0, 1), chips=chips)
 
 
 def consts(b, k, i, root, p, src, chips=ALL4):
@@ -717,6 +717,12 @@ def model(name, p, size, base, buf, M):
     b.srcs = {k.src for q in ps or [p] for k in q.kernels}
     P = KL(p.kernels, p.cbs) if ps is None else KL(ps[0].kernels, ps[0].cbs)
     srcs = {k.src for k in P}
+    if "p_s_rd.cpp" not in srcs:  # a glue program with side work
+        for k in P:
+            if "SIDE_ARGS" in k.d:
+                for x, rt in k.rt.items():
+                    side(b, k, gi(x), rt[k.src == "p_g_rows.cpp"], ALL4)
+        P = KL([k for k in P if k.src != "p_s_side.cpp"], P.cbs)
     if "p_s_rd.cpp" in srcs:
         for c, q in enumerate(ps):
             for k in q.kernels:

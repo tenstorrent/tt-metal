@@ -6,7 +6,7 @@
 chain: layers 0-5 with their attentions (tests/test_p_chain.py), time by kind of layer and program, and from it the time of 42 layers
 (layer 0 is the dense one; the last layer only writes its state and is not counted).
 Each case is tests/test_p_layer.py as it is (from gate x values on), all under one mesh. The table is of the last replay of the trace."""
-import contextlib, os, sys
+import contextlib, gc, os, sys
 import numpy as np
 
 SPARSE = ("keys and state", "scores", "lists", "choice", "sparse attention", "parts", "sum of parts")
@@ -15,7 +15,7 @@ MLP = ["matmul 1", "glue 1", "shuffle 1", "glue 2", "experts", "sums to bf16", "
 
 
 def names(T):
-    return ["o_proj", "o_proj to bf16", *EDGE, *["park"] * (T > 1024), *MLP, *["unpark"] * (T > 1024), *EDGE]
+    return ["o_proj", "o_proj to bf16", *EDGE, *MLP, *EDGE]
 
 
 def run(cases):
@@ -32,6 +32,7 @@ def run(cases):
                 test_p_layer.main(int(layer), int(T), text, 1)
             except SystemExit as e:
                 rc |= int(e.code or 0)
+            gc.collect()
     log = os.environ.get("TT_METAL_PROFILER_DIR", "") + "/.logs/profile_log_device.csv"  # written when the mesh closes
     if os.path.exists(log):
         read(log, cases)

@@ -92,7 +92,8 @@ class Matmul:
         self.per = S.per(R)
         self.rows = [max(0, min(self.per, R - x * self.per)) for x in range(S.COLS)]
         self.nc, self.cols, self.in1 = max(len(c) for c, _, _ in P), max(len(c) for _, c, _ in P), max(b for _, _, b in P)
-        im = np.zeros((110, MIMG), np.uint8)
+        self.stage, self.share, self.most = None, 0, 0  # L1 offset where a core gathers its weights of all steps (None: step by step); bytes, reads
+        im, load = np.zeros((110, MIMG), np.uint8), np.zeros((64, 8), np.int64)  # load: bytes that the cores ask of a bank with their q-th read
         for i, (x, y) in enumerate(GRID):
             ch = P[y][0]
 
@@ -103,7 +104,13 @@ class Matmul:
 
             put(0x200, [[c.ofs, c.ct, c.kn, c.kofs, c.col, c.fmt == "bf16", c.first and not keep, c.cofs | c.stride << 8] for c in ch])
             reads = [(s, b | a // 64 << 3, c.bytes, c.ofs) for s in range(steps) for j, c in enumerate(ch) for b, a in [c.addr[s]] if (j + s * len(ch)) % S.COLS == x]
-            put(0x800, [(len(reads), 0, 0, 0)] + reads)
+            n = len(reads)
+            ask = lambda b: [((q, reads[(b + q) % n][1] & 7), reads[(b + q) % n][2]) for q in range(n)]
+            begin = min(range(n), key=lambda b: sum((2 * load[at] + v) * v for at, v in ask(b)), default=0)
+            for at, v in ask(begin):
+                load[at] += v
+            put(0x800, [(n, begin, 0, 0)] + reads)
+            self.share, self.most = max(self.share, sum(r[2] for r in reads)), max(self.most, len(reads))
             put(0x700, [xy[x, j][1] for j in range(S.ROWS)])
         self.image = im
 
@@ -211,9 +218,15 @@ class Frame:
         x.reshape(4, -1)[:, : 110 * slot] = im[:, :, :slot].reshape(4, -1)
         return dram(self.m, x, PAGE), slot << 16
 
+    def gather(self, name, mm, t):
+        """room for a matmul's weights at step t (p_m_w.cpp, M_STAGE); behind all other regions of that step"""
+        assert mm.most <= 15, mm.most  # one transaction id each
+        mm.stage = self.fit(name, mm.share, t, t)
+
     # ---- programs
     def matmul(self, mm, weights, fid="HiFi3"):
-        d = dict(M_STEPS=mm.steps, M_KB=mm.kb, M_NC=mm.nc, M_ROWS=mm.per, M_COLS=mm.cols, M_HOME=mm.home - mm.base, M_OUT=mm.out - mm.base).items()
+        d = dict(M_STEPS=mm.steps, M_KB=mm.kb, M_NC=mm.nc, M_ROWS=mm.per, M_COLS=mm.cols, M_HOME=mm.home - mm.base, M_OUT=mm.out - mm.base)
+        d = [*d.items(), *([("M_STAGE", mm.stage - mm.base)] if mm.stage else [])]
         a, common = mm.per * mm.kb * 2048, [self.B() + mm.base, weights.buffer_address()]
         cbs = [self.cb(0, mm.cbs, 2 * a, B16, a), self.cb(1, mm.cbs + 2 * a, 2 * mm.in1, ttnn.uint32, mm.in1), self.cb(2, None, 0, B8), self.cb(3, None, 0, B16), self.cb(4, None, 0, B16), self.cb(5, None, 0, F32)]
         xy, P, rows = self.xy, mm.P, mm.rows
@@ -244,20 +257,41 @@ class Frame:
 
 
 class Park:
-    """moves the residual to DRAM and back around an MLP that needs its place"""
+    """the residual's place in DRAM while an MLP needs its place in L1; idle data movement cores move it: in the MLP with experts those of
+    its glue programs, around the dense MLP those of the shuffles, whose lanes it slows down"""
 
     def __init__(self, f):
         g, n = S.groups(f.R)
         at, self.bytes = f.pp, f.res + 4 * n * 4096 - f.pp
         self.f, self.pages = f, -(-self.bytes // PAGE)
         assert not f.parked and at % 64 == 0
-        self.at, self.cores = at, [GRID[i] for q in g for i in q]
-        self.t = dram(f.m, np.zeros((4, len(self.cores) * self.pages, PAGE), np.uint8), PAGE)
+        self.at = at
+        self.t = dram(f.m, np.zeros((4, sum(map(len, g)) * self.pages, PAGE), np.uint8), PAGE)
 
-    def program(self, park):
-        c = crs(self.cores)
-        k = kernel("p_park.cpp", c, dm(0, 1) if park else dm(1, 0), {x: [i] for i, x in enumerate(self.cores)}, [self.f.B(), self.t.buffer_address()], [("PK_PAGES", self.pages), ("PK_AT", self.at), ("PK_BYTES", self.bytes)] + [("PARK", 1)] * park)
-        return ("park" if park else "unpark", ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]), [self.t, self.f.st.l1])
+    def side(self, park, first=0, end=None):
+        """for a shuffle (p_side.hpp): defines, DRAM tensor; pages first .. end - 1 of a core's"""
+        d = dict(SIDE_PARK=1 if park else 2, PK_PAGES=self.pages, PK_FROM=first, PK_TO=end or self.pages, PK_AT=self.at, PK_BYTES=self.bytes)
+        return [*d.items()], self.t
+
+    def beside(self, p, park, first, end, risc=0, rows=None):
+        """program p, a glue without kernels on data movement core `risc`, with pages first .. end - 1 moved there. rows: common
+        arguments and defines of a p_g_rows.cpp, its first kernel, which does it on its own cores"""
+        f, w = self.f, side_words(self.f.R)
+        d, _ = self.side(park, first, end)
+        ks, args = list(p.kernels), [self.t.buffer_address(), 0, 0]
+        if rows is not None:
+            mine, (c, defs) = GRID[: f.R], rows
+            ks[0] = kernel("p_g_rows.cpp", crs(mine), dm(0, 1), {x: [i, w.get(i, 255)] for i, x in enumerate(mine)}, [*c, *args, f.B()], [*defs, *d, ("SIDE_ARGS", len(c))])
+            w = {i: v for i, v in w.items() if i >= f.R}
+        own = {GRID[i]: [v] for i, v in w.items()}
+        ks.append(kernel("p_s_side.cpp", crs(list(own)), dm(risc, 1), own, [f.B(), *args], [*d, ("SIDE_ARGS", 1)]))
+        return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=list(p.cbs))
+
+
+def side_words(R):
+    """{core index: p_side.hpp's word} of the cores that hold a residual"""
+    g, n = S.groups(R)
+    return {i: q * len(c) + j | j * n << 8 | (j == 0) << 16 for q, c in enumerate(g) for j, i in enumerate(c)}
 
 
 START = 84  # boundary_table's entry in front of layer 0; 85 + i: behind the i-th engram layer
@@ -290,26 +324,44 @@ class Edge:
             pages = S.tables(S.to_all(R, 96, S.boundary(R, 0), S.mm_home(R, 6, home)), f.xyl).shape[2] * 4 // PAGE
             self.scratch = f.top - pages * PAGE - 16 * 4096
             f.region(f"scratch {t + 2}", self.scratch, pages * PAGE + 16 * 4096, t + 2, t + 2)
+        # what the first shuffle sends may belong to another Frame's regions: seen here only by what is placed at step t
+        source = ("source", min(out_at(r, k)[1] for r in range(R) for k in range(96)) if out_at else end, 0, t, t)
+        source = (source[0], source[1], end - source[1], t, t)
+        f.regions.append(source)
         rest = dict(B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
         for k, v in rest.items():
-            d[k] = f.fit(f"{k} {t}", v, t + 1, t + 2 if k == "B_OUT" else t + 1)
+            early = out_at and k in ("B_WN", "B_F", "B_K")  # constants: the shuffle before the boundary brings them
+            d[k] = f.fit(f"{k} {t}", v, t if early else t + 1, t + 2 if k == "B_OUT" else t + 1)
         if out_at:
             self.tab1, pages, where = f.table(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)))
             at = f.top - pages * PAGE - 16 * 4096
             f.region(f"scratch {t}", at, pages * PAGE + 16 * 4096, t, t)
-            self.out = shuffle_program(f.st, self.tab1, pages, CTL, at, where=where)
+            self.out = self.tab1, pages, CTL, at, (), where
+        f.regions.remove(source)
         if home:
             self.tab2, self.pages2, self.where2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
             assert self.scratch + self.pages2 * PAGE + 16 * 4096 <= f.top
 
-    def programs(self, consts, index, images=()):
-        """images: tables and constants of what follows, [(DRAM tensor, pages, L1 offset)]"""
+    def _side(self, defs=(), park=None, consts=None, index=0):
+        """side work of a shuffle: see p_side.hpp"""
+        return list(defs), [t.buffer_address() if t is not None else 0 for t in (park, consts)] + [index], side_words(self.f.R)
+
+    def programs(self, consts, index, images=(), park=None, unpark=None):
+        """images: tables and constants of what follows, [(DRAM tensor, pages, L1 offset)]; park, unpark: a Park whose residual the last
+        shuffle takes to DRAM, the first one brings back"""
         for _, w, at in images:  # the shuffle reads B_OUT while they arrive: their places have to be known when this edge is laid out
             assert any(o <= at and at + image_bytes(w) <= o + b for o, b in self.loads), f"image at {at:#x} was not announced"
         f, l1 = self.f, self.f.st.l1
-        out = ([("shuffle out", self.out, [self.tab1, l1])] if self.tab1 is not None else []) + [("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index), [consts, l1])]
+        out, early = [], self.tab1 is not None
+        if early:
+            d, t = unpark.side(False) if unpark else ([], None)
+            side = self._side([("SIDE_CONSTS", 1), *((k, self.d[k]) for k in ("BN", "B_WN", "B_F", "B_K")), *d], t, consts, index)
+            out.append(("shuffle out", shuffle_program(f.st, *self.out, side), [self.tab1, consts, *([t] if unpark else []), l1]))
+        out.append(("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index, early), [consts, l1]))
         if self.tab2 is not None:
-            out.append(("shuffle in", shuffle_program(f.st, self.tab2, self.pages2, CTL, self.scratch, images, self.where2), [self.tab2, *(i[0] for i in images), l1]))
+            d, t = park.side(True) if park else ([], None)
+            side = self._side(d, t) if park else None
+            out.append(("shuffle in", shuffle_program(f.st, self.tab2, self.pages2, CTL, self.scratch, images, self.where2, side), [self.tab2, *(i[0] for i in images), *([t] if park else []), l1]))
         return out
 
 
@@ -326,6 +378,7 @@ class Oproj:
         self.tables = Tables(f, self.m, layer0, offs, lambda l, o: plan(l, ["o_proj"], 8, o))
         self.out = out + o
         self.end = f.region("out o bf16", self.out, o // 2, t + 1, t + 2)
+        f.gather("weights o", self.m, t)
         self.glue = f.glue({i: [(0, self.m.rows[x] * self.m.cols, out, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m.rows[x]})
         self.out_at = S.mm_out(R, P, self.m.cols, "o_proj", self.out)
 
@@ -539,9 +592,19 @@ class Mlp:
 
     def __init__(self, f, layer0, offs):
         self.f, T, R = f, f.T, f.R
+        self.beside = None  # the glue programs that move the residual, too
         p = S.per(R)
         X = self.X = IMG
         f.region("shared y", f.yh, p * 6 * 2048, 3, 8)
+        low, self.parks = f.top, {}
+        if f.parked:
+            # the residual goes to DRAM behind matmul 1: first what lies where shared y will be; it comes back behind the experts
+            low, n = f.pp, -(-(f.st.size - f.pp) // PAGE)
+            y0 = (f.yh - f.pp) // PAGE  # page
+            a, b = y0 - 4, y0 // 2
+            f.region("residual, parked in glue 2", f.pp, a * PAGE, 0, 4); f.region("residual, parked in glue 1", f.pp + a * PAGE, f.st.size - f.pp - a * PAGE, 0, 2)  # fmt: skip
+            f.region("residual, back behind the experts", f.pp, y0 * PAGE, 6, 99); f.region("residual, back in glue 5", f.pp + y0 * PAGE, f.st.size - f.pp - y0 * PAGE, 9, 99)  # fmt: skip
+            self.parks = {"glue 1": (True, a, n), "glue 2": (True, 0, a), "sums to bf16": (False, 0, b), "tilize": (False, b, y0), "glue 5": (False, y0, n)}
         W = w_cores()
         self.readers = [c for b in W for c, _ in b]
         self.read_noc = [n for b in W for _, n in b]
@@ -562,10 +625,11 @@ class Mlp:
         nb, nr = max(sum(k != "router" for k in ks) for ks in kinds), max(sum(k == "router" for k in ks) for ks in kinds)
         assert nr <= 4
         g1 = p * (nb * 2048 + nr * 8192)
-        self.g1 = f.top - g1
+        self.g1 = low - g1
         self.scratch = self.g1 - 2 * PAGE - 16 * 4096
         self.bias = -(-(cb1 + c) // 4096) * 4096  # one page: the biases of the core's router columns, loaded before matmul 1
         f.region("glue 1", self.g1, g1, 2, 3); f.region("bias", self.bias, PAGE, 0, 2); f.region("scratch 1", self.scratch, 2 * PAGE + 16 * 4096, 3, 3)  # fmt: skip
+        f.gather("weights 1", self.m1, 1)
         where, runs1 = {}, {}
         for i, (x, y) in enumerate(GRID):
             if not self.m1.rows[x]:
@@ -627,7 +691,7 @@ class Mlp:
         self.ximg = f.image(xim)
         self.shuffle1, self.tab1, n = f.shuffle(runs, self.scratch, [(*self.ximg, X)])
         assert n <= 2 * PAGE + 65536
-        self.glue2, self.clear = self._glue2(ukey, usc, urow), self._clear()
+        self.glue2 = self._glue2(ukey, usc, urow)
         # glue 3: sums to bf16 rows on the adder cores, then tiles on core r
         self.sum16 = X + PINB
         f.region("sums", X + PACC, T // NR * 6144, 6, 6); f.region("sums bf16", self.sum16, T // NR * 3072, 6, 6)  # fmt: skip
@@ -675,21 +739,26 @@ class Mlp:
         pull = mode == "G_PULL"
         a, b = (rows, tiles) if pull else (tiles, rows)
         cbs = [f.cb(0, a, 96 * 1024, B16, cores=at), f.cb(1, b, 96 * 1024, B16, cores=at)]
-        ks = [kernel("p_g_rows.cpp", at, dm(0, 0 if pull else 1), {GRID[r]: [r] for r in range(f.R)}, [f.B() + self.X, src], [*self.xdefs.items(), (mode, 1)]),
+        self.rows_args = [f.B() + self.X, src], [*self.xdefs.items(), (mode, 1)]  # common arguments and defines of the last one made
+        ks = [kernel("p_g_rows.cpp", at, dm(0, 0 if pull else 1), {GRID[r]: [r] for r in range(f.R)}, *self.rows_args),
               kernel("p_g_tilize.cpp", at, compute("HiFi4"), {}, [], [("G_TILIZE", 1)] if pull else [])]  # fmt: skip
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
 
     def _glue2(self, key, score, rows):
-        f, X, at = self.f, self.X, crs(self.workers[:NI])
-        p = self._rows("G_PUSH", rows, self.u)
-        ks = [*p.kernels,
-              kernel("p_g_topk.cpp", at, dm(1, 0), {c: [i] for i, c in enumerate(self.workers[:NI])}, [f.B() + X, key - X, score - X], self.xdefs.items())]  # fmt: skip
+        """untilized expert inputs to their tokens' home cores; the 16 experts of every token to the index cores"""
+        f, X, on = self.f, self.X, GRID[: self.f.R]
+        top = f.fit("top 16", -(-f.T // NHOME) * 4096, 4, 4) - X
+        # the inbox trailers that have to be zero lie in the tile rows of small chunks: cleared there when all have read them
+        tr = X + self.xdefs["PINB"] + 32 * 3072
+        assert all(a + s <= tr or tr + 512 <= a for n, a, s, *_ in f.regions if n in ("top 16", "untilized", "experts' ids, weights, rows"))
+        assert tr >= self.u + 48 * 2048  # nor in what the untilize reads
+        shared = tr < self.u + 48 * 2048 + 131072
+        p, self.push_args = self._rows("G_PUSH", rows, self.u), self.rows_args
+        d = [*self.xdefs.items(), ("G_TOP", top)] + [("G_SHARED", 1)] * shared
+        ks = [p.kernels[0], kernel("p_g_top.cpp", FULL, dm(1, 0), {c: [i, c in self.readers] for i, c in enumerate(GRID)}, [f.B() + X, tr - X, key - X, score - X], d)]
+        for rows, cores in ((True, on), (False, GRID[self.f.R :])):
+            ks.append(kernel("p_g_top_c.cpp", crs(cores), compute("HiFi4"), {c: [GRID.index(c)] for c in cores}, [f.B() + X], d + [("G_ROWS", 1)] * rows))
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=list(p.cbs))
-
-    def _clear(self):
-        """the experts' inbox trailers. A program of its own: at 128 and 512 tokens they lie on the keys and scores that glue 2 reads"""
-        k = kernel("p_g_zero.cpp", crs(self.readers), dm(1, 0), {}, [self.f.B() + self.X + self.xdefs["PINB"] + 32 * 3072, 128])
-        return ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
 
     def experts(self, weights, base):
         """base: byte offset of the experts in a bank"""
@@ -714,9 +783,15 @@ class Mlp:
         ks.append(kernel("p_x_add.cpp", cr, compute("HiFi2"), {c: [len(range(k, f.T, NR)) * 16] for k, c in enumerate(self.readers)}, [B], d))
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
 
-    def programs(self, weights, down, expert_base, layer=None, offs=None):
-        """[(name, program, tensors)] for a layer: its image and its shared_down pages in DRAM"""
+    def programs(self, weights, down, expert_base, layer=None, offs=None, park=None):
+        """[(name, program, tensors)] for a layer: its image and its shared_down pages in DRAM; park: where the residual waits, if it has to"""
         f, l1, img2 = self.f, self.f.st.l1, self.img2(layer, offs)
-        return [("matmul 1", f.matmul(self.m1, weights), [weights, l1]), ("glue 1", self.glue1, [l1, l1]), ("shuffle 1", self.shuffle1, [self.tab1, self.ximg[0], l1]), ("glue 2", self.glue2, [l1, l1]), ("clear inboxes", self.clear, [l1, l1]),
+        out = [("matmul 1", f.matmul(self.m1, weights), [weights, l1]), ("glue 1", self.glue1, [l1, l1]), ("shuffle 1", self.shuffle1, [self.tab1, self.ximg[0], l1]), ("glue 2", self.glue2, [l1, l1]),
                 ("experts", self.experts(weights, expert_base), [weights, l1]), ("sums to bf16", self.glue3a, [l1, l1]), ("tilize", self.glue3b, [l1, l1]), ("shuffle 2", self.shuffle2(img2), [self.tab2, img2[0], self.img3[0], l1]),
                 ("add parts", self.glue4, [l1, l1]), ("matmul 2", f.matmul(self.m2, weights), [weights, l1]), ("matmul 3", f.matmul(self.m3, down), [down, l1]), ("glue 5", self.glue5, [l1, l1])]  # fmt: skip
+        if park and self.parks:
+            if self.beside is None:
+                p = {n: q for n, q, _ in out}
+                self.beside = {n: park.beside(p[n], *v, risc=n == "tilize", rows=self.push_args if n == "glue 2" else None) for n, v in self.parks.items()}
+            out = [(n, self.beside[n], [park.t, *io]) if n in self.beside else (n, q, io) for n, q, io in out]
+        return out

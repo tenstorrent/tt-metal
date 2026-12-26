@@ -1,6 +1,7 @@
 """Prefill, 2D matmul on the weights of the decode image: T real tokens, all chips, against the same product on the dequantised
 weights and against the golden (tools/djob.sh).
-  python -m ...tests.test_p_mm layer text set:T,... [times]     set: attn, mlp, o_proj, post, down
+  python -m ...tests.test_p_mm layer text set:T[:s],... [times]     set: attn, mlp, o_proj, post, down; s: all weights at once (M_STAGE), as
+                                                       the chain does for o_proj and mlp
 o_proj, post and down have no golden input in this form: normally distributed numbers instead, each chip's part checked alone.
 Every case runs twice: all L1 that a matmul does not get filled for it holds other values, and so do the last 37 tokens, as in a chunk that
 is only partly full. The other tokens' outputs must have the same bits."""
@@ -36,7 +37,7 @@ def untile(t):
     return t.reshape(r, c, 2, 2, 16, 16).transpose(0, 2, 4, 1, 3, 5).reshape(r * 32, c * 32)
 
 
-def main(m, layer, T, text, which, fid="HiFi3"):
+def main(m, layer, T, text, which, stage=False, fid="HiFi3"):
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, noc
 
@@ -67,6 +68,10 @@ def main(m, layer, T, text, which, fid="HiFi3"):
     key = layer, which == "down"
     wt = KEEP.get(key) or (F.dram(m, F.shared_down(layer), F.PAGE) if key[1] else ttnn.from_torch(TT(np.array(img).reshape(4, 1, -1, 16384).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0)))
     KEEP[key] = wt
+    mm = F.Matmul(R, P, steps, KB, 0, HOME, OUT, CB0, xy)  # the chain's: where a core starts to ask, and its share of the weights
+    assert mm.most <= 15 or not stage
+    STAGE = -(-size // 64) * 64
+    size = STAGE + (mm.share if stage else 0)
     l1 = np.zeros((110, size), np.uint8)
 
     def put(i, at, a):
@@ -78,12 +83,13 @@ def main(m, layer, T, text, which, fid="HiFi3"):
         put(i, LIST, np.array([[c.ofs, c.ct, c.kn, c.kofs, c.col, c.fmt == "bf16", c.first, c.cofs | c.stride << 8] for c in ch], np.uint32))
         reads = [(s, b | a // 64 << 3, c.bytes, c.ofs) for s in range(steps) for j, c in enumerate(ch) for b, a in [c.addr[s]] if (j + s * len(ch)) % COLS == x]
         assert TAB + 16 + 16 * len(reads) <= HOME
-        put(i, TAB, np.array([(len(reads), 0, 0, 0)] + reads, np.uint32))
+        begin = int(mm.image[i, TAB + 4 : TAB + 8].view(np.uint32)[0]) if stage else 0
+        put(i, TAB, np.array([(len(reads), begin, 0, 0)] + reads, np.uint32))
         put(i, XYS, np.array([xy[x, j][1] for j in range(ROWS)], np.uint32))
     mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs(home), [1, size // 4], ttnn.ShardOrientation.ROW_MAJOR))
     full = crs(home)
     N, Pr, K = ttnn.NOC, ttnn.DataMovementProcessor, ttnn.KernelDescriptor
-    defs = [(k, str(v)) for k, v in dict(M_STEPS=steps, M_KB=KB, M_NC=nc, M_ROWS=per, M_COLS=cols, M_HOME=HOME, M_OUT=OUT).items()]
+    defs = [(k, str(v)) for k, v in dict(M_STEPS=steps, M_KB=KB, M_NC=nc, M_ROWS=per, M_COLS=cols, M_HOME=HOME, M_OUT=OUT, **(dict(M_STAGE=STAGE) if stage else {})).items()]
     outs = []
     for hh, junk in ((h, 0), (other, 0x4B4B4B4B)):
         l1[:, HOME:] = np.array([junk], np.uint32).view(np.uint8)[0]
@@ -160,7 +166,7 @@ def main(m, layer, T, text, which, fid="HiFi3"):
     end = (st[:, :, 4] - t0).max(1) / 1350
     most, on = max(sum(c.ct * c.kn for c in ch) for ch, _, _ in P) * steps * per * 16 * ph / 1350, [i for i, (x, _) in enumerate(home) if rows[x]]
     w = st[:, on, 3] / 1350
-    print(f"RES SUMMARY {which} layer {layer} T {T}: {end.max():.0f} us (chips {end.round().astype(int).tolist()}), FPU alone {most:.0f} on the slowest core; L1 {size // 1024} KB;"
+    print(f"RES SUMMARY {which}{' all weights at once' if stage else ''} layer {layer} T {T}: {end.max():.0f} us (chips {end.round().astype(int).tolist()}), FPU alone {most:.0f} on the slowest core; L1 {size // 1024} KB;"
           f" first step {(st[:, on, 2] - t0).mean() / 1350:.1f}; cores with tokens wait {w.mean():.0f}/{w.max():.0f}, work {(end[:, None] - w).mean():.0f}", flush=True)  # fmt: skip
     return fails
 
@@ -191,8 +197,8 @@ if __name__ == "__main__":
     with mesh() as m:
         for i in range(int(a[3]) if len(a) > 3 else 1):
             for c in a[2].split(","):
-                which, T = c.split(":")
-                bad = main(m, int(a[0]), int(T), a[1], which)
+                which, T, *stage = c.split(":")
+                bad = main(m, int(a[0]), int(T), a[1], which, bool(stage))
                 fails += [(c, i, f) for f in bad]
         KEEP.clear()  # the boards' tensors go before the mesh closes
     print("RES", "FAIL" if fails else "PASS", fails)

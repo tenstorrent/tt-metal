@@ -2,8 +2,10 @@
 
   python tests/test_p_experts.py ref 2 2048 mixed4k          host: the same math on the dequantised weights, cached under work/
   python tests/test_p_experts.py run 2 2048 mixed4k [cap] [slots]      device (through tools/djob.sh)
+  python tests/test_p_experts.py many 2 mixed4k T:cap:slots:in:out,... [times]   the same for several, on one opening of the boards;
+                                                    in, out: blocks of 32 rows that the row-major buffers of a worker hold (1, 1)
 Errors per token: against that reference (what the kernels add) and against the golden moe_sum (bfp4 included)."""
-import os, sys, time
+import contextlib, os, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -61,7 +63,7 @@ def bf16(x):
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def run(layer, T, text, cap, SLOTS):
+def run(layer, T, text, cap, SLOTS, rows_in=1, rows_out=1, m=None):
     rounds = 1
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
@@ -81,7 +83,7 @@ def run(layer, T, text, cap, SLOTS):
     size = PINB + 32 * 3072 + 512
     PRING = PACC  # workers: their weight slots, where the readers have sums and inbox
     size = max(size, PRING + SLOTS * EXPERT)
-    with mesh() as m:
+    with contextlib.nullcontext(m) if m else mesh() as m:
         TT, xy = torch.from_numpy, {c: noc(m, c) for c in home}
         wt = ttnn.from_torch(TT(np.array(img).reshape(4, 1, -1, 16384).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
         l1 = np.zeros((NHOME, size), np.uint8)
@@ -105,7 +107,7 @@ def run(layer, T, text, cap, SLOTS):
             return ttnn.CBDescriptor(total_size=f[0].page_size * pages, core_ranges=cores, format_descriptors=f)
 
         H, F, B4 = ttnn.bfloat16, (32, 32), ttnn.bfloat4_b
-        cbs = [cb(cw, [(0, H, F)], 48), cb(cw, [(1, H, F)], cap // 32 * 48), cb(cw, [(5, H, F)], cap // 32 * 48), cb(cw, [(7, H, F)], 48),
+        cbs = [cb(cw, [(0, H, F)], 48 * rows_in), cb(cw, [(1, H, F)], cap // 32 * 48), cb(cw, [(5, H, F)], cap // 32 * 48), cb(cw, [(7, H, F)], 48 * rows_out),
                cb(cw, [(2, B4, F)], 1), cb(cw, [(9, B4, (32, 16))], 2), cb(cw, [(10, H, F)], 4), cb(cr, [(1, H, (16, 32))], 1), cb(cr, [(2, ttnn.float32, (16, 32))], 1),
                ttnn.CBDescriptor(total_size=16 * 16384, core_ranges=cr, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=16384)])]  # fmt: skip
         defs = [(k, str(v)) for k, v in dict(PT=T, PCAP=cap, PNI=NI, PW=nw, PSLOTS=SLOTS, PXH=XH, PACC=PACC, PINB=PINB, PRING=PRING).items()]
@@ -150,8 +152,9 @@ def run(layer, T, text, cap, SLOTS):
             ttnn.deallocate(t)
             print(f"RES slots {SLOTS}, L1 block {size // 1024} KB")
             fails += report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text)
-    print("RES", "FAIL" if fails else "PASS", fails)
-    sys.exit(bool(fails))
+        ttnn.deallocate(wt)
+        m.clear_program_cache()  # the next case may differ in buffers only
+    return fails
 
 
 def w_noc():
@@ -199,6 +202,18 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if a[0] == "many":
+        from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+
+        fails = []
+        with mesh() as m:
+            for i in range(int(a[4]) if len(a) > 4 else 1):
+                for c in a[3].split(","):
+                    T, cap, slots, r, w = (int(v) for v in c.split(":"))
+                    print(f"RES --- {T} tokens, cap {cap}, {slots} slots, blocks in {r}, out {w}", flush=True)
+                    fails += [(c, i, f) for f in run(int(a[1]), T, a[2], cap, slots, r, w, m)]
+        print("RES", "FAIL" if fails else "PASS", fails)
+        sys.exit(bool(fails))
     layer, T, text = int(a[1]), int(a[2]), a[3]
     if a[0] == "ref":
         t0 = time.time()
@@ -206,4 +221,6 @@ if __name__ == "__main__":
         e = np.linalg.norm(s.sum(0) - inputs(layer, T, text)[3], axis=-1) / np.linalg.norm(s.sum(0), axis=-1)
         print(s.shape, f"{time.time() - t0:.0f} s, against moe_sum mean {e.mean():.3f}")
     else:
-        run(layer, T, text, int(a[4]) if len(a) > 4 else 96, int(a[5]) if len(a) > 5 else SLOTS)
+        fails = run(layer, T, text, int(a[4]) if len(a) > 4 else 96, int(a[5]) if len(a) > 5 else SLOTS)
+        print("RES", "FAIL" if fails else "PASS", fails)
+        sys.exit(bool(fails))

@@ -68,18 +68,25 @@ def connect(m, prog, core, c, link, ki, ways=(1, 3)):
         prog.kernels[ki].runtime_args[core[0]][core[1]].extend(ttnn.setup_fabric_connection(m, nid(c), nid(c + d), link, prog, ttnn.CoreCoord(*core)))
 
 
-def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None):
+def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None, side=None):
     """pages: the most a core has of the table (its place in L1); where: of shuffle.packed, None if every core has `pages` pages of it.
-    images: (DRAM tensor, pages per core or what p_load.hpp says, L1 offset) of the stages that follow"""
+    images: (DRAM tensor, pages per core or what p_load.hpp says, L1 offset) of the stages that follow. side: (defines, three common
+    arguments, {core index: word}) of p_side.hpp: DRAM work on the cores' idle data movement core"""
     where = where or {i: (i * pages, 0, pages * S.PAGE) for i in range(110)}
     common = [st.l1.buffer_address(), ctl, scratch, table.buffer_address(), pages, len(images)] + [v for t, n, o in images for v in (t.buffer_address(), n, o)]
+    defs, args, words = side or ((), (), {})
+    defs = [*defs, ("SIDE_ARGS", len(common))] if side else []
+    common += args
     lanes, rest = list(S.LANES), [c for c in GRID if c not in S.LANES]
 
     def build(c):
         pkt = [("S_PACKET", S.PKT)]
-        ks = [kernel("p_s_tx.cpp", crs(lanes), dm(0, 1), {x: [i] for i, x in enumerate(lanes)}, common, pkt),
+        ks = [kernel("p_s_tx.cpp", crs(lanes), dm(0, 1), {x: [words.get(GRID.index(x), 255)] for x in lanes}, common, pkt + defs),
               kernel("p_s_rd.cpp", crs(lanes), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in lanes}, common, [("LANE", 1), *pkt]),
               kernel("p_s_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in rest}, common, pkt)]  # fmt: skip
+        own = {GRID[i]: [w] for i, w in words.items() if GRID[i] not in lanes}
+        if own:
+            ks.append(kernel("p_s_side.cpp", crs(list(own)), dm(0, 1), own, common, defs))
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=[])
         for i, x in enumerate(lanes):
             connect(st.m, p, x, c, i % 2, 0, (1 + i // 2 * 2,))
@@ -117,8 +124,8 @@ def compute(fid, full=False, dst32=()):
     return c
 
 
-def boundary_program(st, R, defs, ctl, consts, index):
-    """consts: DRAM pages of boundary_constants, index: which boundary"""
+def boundary_program(st, R, defs, ctl, consts, index, loaded=False):
+    """consts: DRAM pages of boundary_constants, index: which boundary; loaded: they are in L1 already"""
     g, n = S.groups(R)
     xy = {i: noc(st.m, GRID[i]) for q in g for i in q}
     members = {GRID[i]: (j, q) for q in g for j, i in enumerate(q)}
@@ -130,6 +137,6 @@ def boundary_program(st, R, defs, ctl, consts, index):
     for cores, extra in ((roots, [("ROOT", 1)]), (rest, [])):
         c = crs(cores)
         ks += [kernel("p_b_dm.cpp", c, dm(0, 1), {x: msg[x] for x in cores}, common, d + extra),
-               kernel("p_b_rd.cpp", c, dm(1, 0), {x: [members[x][0] * n] for x in cores}, common, d + extra),
+               kernel("p_b_rd.cpp", c, dm(1, 0), {x: [members[x][0] * n] for x in cores}, common, d + extra + [("LOADED", 1)] * loaded),
                kernel("p_b_c.cpp", c, compute("HiFi4", True, (0,)), {}, common, d + extra)]  # fmt: skip
     return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members))))
