@@ -6,6 +6,8 @@ refusals, and a chunk whose rows cannot be served failing alone. No device."""
 
 from __future__ import annotations
 
+import importlib.util
+import runpy
 import sys
 import types
 from collections import Counter
@@ -38,6 +40,35 @@ def _params(**overrides):
 def test_only_glm54_takes_media():
     assert GLM54Adapter.supports_media
     assert not GLM53Adapter.supports_media
+
+
+def _runner_globals(monkeypatch, tmp_path, **env):
+    from models.demos.common.prefill import adapter as prefill_adapter
+
+    for key in ("PREFILL_MANIFEST", "GLM54_HF_MODEL", "PREFILL_HF_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    # a fresh adapter that reads this environment, not one an earlier test cached
+    monkeypatch.setattr(prefill_adapter, "_ADAPTER_INSTANCES", {})
+    monkeypatch.setattr(prefill_adapter, "_ADAPTERS_OF_CONFIG", {})
+    env = {
+        "PREFILL_TTNN_CACHE": "",  # the runner's defaults, set here so the test undoes them
+        "TT_METAL_FABRIC_DISABLE_INTERMESH_VC": "1",
+        "PREFILL_MODEL": "glm_5_4",
+        "GLM53_HF_MODEL": str(tmp_path),  # the legacy checkpoint: the released one takes no media
+        "PREFILL_MTP_LEVELS": "1",
+        "PREFILL_MEDIA_MAX_REFS": "4",
+        **env,
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    # the path only: importing the runner would run its module code under the caller's environment
+    return runpy.run_path(importlib.util.find_spec("models.demos.common.prefill.runners.prefill_runner").origin)
+
+
+def test_runner_starts_glm54_with_media_and_mtp(monkeypatch, tmp_path):
+    runner = _runner_globals(monkeypatch, tmp_path)
+    assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (1, 4)
+    assert runner["ADAPTER"]._release_path is None
 
 
 @pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL", None])
@@ -120,7 +151,6 @@ def _runtime(reader=True, **config):
         ({"is_first_rank": False}, "first rank only"),
         ({"reader": False}, "media_embedding_reader"),
         ({"use_trace": True}, "eagerly only"),
-        ({"mtp_levels": 1}, "MTP"),
     ],
 )
 def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match):
@@ -129,15 +159,22 @@ def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match
 
 
 @pytest.mark.parametrize(
-    "config", [{"reader": False}, {"is_first_rank": False}, {"use_trace": True}, {"mtp_levels": 1}, {}]
+    "config, warms",
+    [
+        ({"reader": False}, False),
+        ({"is_first_rank": False}, False),
+        ({"use_trace": True}, False),
+        ({"mtp_levels": 1}, True),
+        ({}, True),
+    ],
 )
-def test_runtime_warms_the_splice_only_where_it_splices(config):
+def test_runtime_warms_the_splice_only_where_it_splices(config, warms):
     runtime = _runtime(**config)
     runtime._warm_media()
-    if config:
-        runtime.model.warm_media.assert_not_called()
-    else:  # one image over a whole SP rank's 32 positions
+    if warms:  # one image over a whole SP rank's 32 positions
         runtime.model.warm_media.assert_called_once_with([MediaRef(0, 0, 32, stub_media_key(32, 0))], 64)
+    else:
+        runtime.model.warm_media.assert_not_called()
 
 
 def test_runtime_sends_chunk_failures_to_either_sink(monkeypatch):
@@ -171,8 +208,9 @@ def test_release_trace_closes_the_reader_once(monkeypatch, expect_error, failing
     assert released == [runtime, runtime]
 
 
-def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error):
-    runtime = _runtime()
+@pytest.mark.parametrize("mtp_levels", [0, 1])
+def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_levels):
+    runtime = _runtime(mtp_levels=mtp_levels)
     seen = []
 
     def forward(self, *args, **kwargs):

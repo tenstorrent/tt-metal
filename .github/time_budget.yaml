@@ -378,7 +378,7 @@ models:
   e2e:
     bh_p150b_civ2: 8
     bh_p300: 20
-    bh_loudbox: 227
+    bh_loudbox: 232  # +5 GLM-5.4 media splice with MTP in the disaggregated prefill LB leg (PR #71362)
     bh_quietbox_2: 90
     bh_sc1: 20
     bh_galaxy: 43

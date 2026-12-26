@@ -664,7 +664,8 @@
     # Galaxy). The folded chains put both of that chip's routes in one direction, where the two services
     # must still get different fabric routers.
     ./build/test/ttnn/unit_tests_ttnn_tensor --gtest_filter='D2DStreamServiceTest.*:StreamPipelineTest.*' || exit_code=$?
-    # GLM-5.4's first rank splicing stored image rows over its token embeddings on SP2xTP4 (layer 0, random weights).
+    # GLM-5.4's first rank splicing stored image rows over its token embeddings on SP2xTP4 (layer 0, random weights),
+    # without and with MTP.
     # A failure stops the leg: it can leave the devices unreset (tt-metal#57706).
     pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_media_splice.py -vvv --tb=short || exit $?
     # Sparse MLA on SP2xTP4 (Galaxy's TP=4 head split): K3.1 accuracy vs the CPU reference with random weights and
@@ -684,7 +685,7 @@
     authoritative_job_status: true
   skus:
     bh_loudbox:
-      timeout: 45
+      timeout: 50
   owner_id: U094PKWHNJ0 # Petar Milojevic
   team: models
   budget_type: e2e
