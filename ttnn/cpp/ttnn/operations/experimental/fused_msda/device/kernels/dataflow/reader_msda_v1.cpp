@@ -16,10 +16,6 @@
 
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/dataflow/fused_msda_reader_common.hpp"
 
-constexpr auto value_args = TensorAccessorArgs<MSDA_TENSOR_ACCESSOR_ARG_BASE>();
-constexpr auto attn_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
-constexpr auto loc_args = TensorAccessorArgs<attn_args.next_compile_time_args_offset()>();
-
 static_assert(!FROM_OFFSETS, "V1 reader must not be built with the from-offsets frontend");
 #ifdef MSDA_DEVICE_COUNTS
 #error "device valid query counts are only offered on the from-offsets reader"
@@ -29,7 +25,7 @@ namespace {
 
 // Staged sampling_locations, handed on as bf16 bit patterns.
 struct MaterializedLocations {
-    decltype(TensorAccessor(loc_args, 0u, 0u)) acc;
+    decltype(TensorAccessor(tensor::loc)) acc;
     uint32_t arena_l1;
 
     void stage(Noc& noc, uint32_t b, uint32_t q_start, uint32_t head, uint32_t v_rows) {
@@ -46,19 +42,12 @@ struct MaterializedLocations {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t value_addr = get_arg_val<uint32_t>(0);
-    const uint32_t attn_addr = get_arg_val<uint32_t>(1);
-    const uint32_t loc_addr = get_arg_val<uint32_t>(2);
-
-    const auto value_acc = TensorAccessor(value_args, value_addr, value_page_nbytes);
-    const auto attn_acc = TensorAccessor(attn_args, attn_addr, attn_stick_nbytes);
-
-    CircularBuffer loc_scratch_cb(loc_scratch_cb_index);
-    loc_scratch_cb.reserve_back(TILE_MAX_ROWS * LOC_STICKS_PER_ROW);
+    const auto value_acc = TensorAccessor(tensor::value);
+    const auto attn_acc = TensorAccessor(tensor::attn);
 
     MaterializedLocations loc_src{
-        .acc = TensorAccessor(loc_args, loc_addr, loc_page_nbytes),
-        .arena_l1 = loc_scratch_cb.get_write_ptr(),
+        .acc = TensorAccessor(tensor::loc),
+        .arena_l1 = fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(scratch::loc_scratch)),
     };
 
     fused_msda::reader_main(value_acc, attn_acc, loc_src);

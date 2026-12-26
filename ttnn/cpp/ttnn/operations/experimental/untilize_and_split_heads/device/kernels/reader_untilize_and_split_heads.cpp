@@ -9,25 +9,23 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t in_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t TILES_PER_PAGE = get_compile_time_arg_val(1);  // D / 32
-constexpr uint32_t NUM_HEADS = get_compile_time_arg_val(2);
-constexpr uint32_t PAGES_PER_HEAD = get_compile_time_arg_val(3);  // ceil(S / 32)
-constexpr uint32_t TILE_NBYTES = get_compile_time_arg_val(4);
-constexpr auto in_args = TensorAccessorArgs<5>();
+constexpr uint32_t TILES_PER_PAGE = get_arg(args::tiles_per_page);  // D / 32
+constexpr uint32_t NUM_HEADS = get_arg(args::num_heads);
+constexpr uint32_t PAGES_PER_HEAD = get_arg(args::pages_per_head);  // ceil(S / 32)
+constexpr uint32_t TILE_NBYTES = get_arg(args::tile_nbytes);
 
 void kernel_main() {
-    const uint32_t in_addr = get_arg_val<uint32_t>(0);
-    const uint32_t first_page = get_arg_val<uint32_t>(1);
-    const uint32_t num_pages = get_arg_val<uint32_t>(2);
+    const uint32_t first_page = get_arg(args::first_page);
+    const uint32_t num_pages = get_arg(args::num_pages);
 
-    const auto in_acc = TensorAccessor(in_args, in_addr, TILE_NBYTES);
+    const auto in_acc = TensorAccessor(tensor::input);
     Noc noc;
-    CircularBuffer in_cb(in_cb_index);
+    DataflowBuffer in_cb(dfb::in);
 
     for (uint32_t p = first_page; p < first_page + num_pages; ++p) {
         const uint32_t tile_row = p % PAGES_PER_HEAD;

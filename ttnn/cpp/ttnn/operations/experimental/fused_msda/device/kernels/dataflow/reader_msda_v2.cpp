@@ -32,22 +32,14 @@
 
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/dataflow/fused_msda_reader_common.hpp"
 
-constexpr auto value_args = TensorAccessorArgs<MSDA_TENSOR_ACCESSOR_ARG_BASE>();
-constexpr auto attn_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
-constexpr auto off_args = TensorAccessorArgs<attn_args.next_compile_time_args_offset()>();
-constexpr auto ref_args = TensorAccessorArgs<off_args.next_compile_time_args_offset()>();
-#ifdef MSDA_DEVICE_COUNTS
-constexpr auto counts_args = TensorAccessorArgs<ref_args.next_compile_time_args_offset()>();
-#endif
-
 static_assert(NUM_REFS > 0, "V2 reader requires R > 0");
 static_assert(FROM_OFFSETS, "V2 reader must be built with the from-offsets frontend");
 
 namespace {
 
 struct ReferencePlusOffset {
-    decltype(TensorAccessor(off_args, 0u, 0u)) off_acc;
-    decltype(TensorAccessor(ref_args, 0u, 0u)) ref_acc;
+    decltype(TensorAccessor(tensor::off)) off_acc;
+    decltype(TensorAccessor(tensor::ref)) ref_acc;
     uint32_t off_arena_l1;
     uint32_t ref_arena_l1;
     // First query row (b * Q + q_start) whose reference points the ref arena
@@ -155,35 +147,26 @@ struct ReferencePlusOffset {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t value_addr = get_arg_val<uint32_t>(0);
-    const uint32_t attn_addr = get_arg_val<uint32_t>(1);
-    const uint32_t off_addr = get_arg_val<uint32_t>(2);
-    const uint32_t ref_addr = get_arg_val<uint32_t>(3);
-
-    const auto value_acc = TensorAccessor(value_args, value_addr, value_page_nbytes);
-    const auto attn_acc = TensorAccessor(attn_args, attn_addr, attn_stick_nbytes);
+    const auto value_acc = TensorAccessor(tensor::value);
+    const auto attn_acc = TensorAccessor(tensor::attn);
 
     // Tiled geometry stages the offsets into its row-major block instead, and
     // the factory allocates no offset arena.
     uint32_t off_arena_l1 = 0;
     if constexpr (!TILED_GEOMETRY) {
-        CircularBuffer off_scratch_cb(loc_scratch_cb_index);
-        off_scratch_cb.reserve_back(TILE_MAX_ROWS * LOC_STICKS_PER_ROW);
-        off_arena_l1 = off_scratch_cb.get_write_ptr();
+        off_arena_l1 =
+            fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(*scratch::get_token_if_present<"loc_scratch">()));
     }
-    CircularBuffer ref_scratch_cb(ref_scratch_cb_index);
-    ref_scratch_cb.reserve_back(TILE_MAX_ROWS * NUM_REFS);
 
     ReferencePlusOffset loc_src{
-        .off_acc = TensorAccessor(off_args, off_addr, loc_page_nbytes),
-        .ref_acc = TensorAccessor(ref_args, ref_addr, ref_stick_nbytes),
+        .off_acc = TensorAccessor(tensor::off),
+        .ref_acc = TensorAccessor(tensor::ref),
         .off_arena_l1 = off_arena_l1,
-        .ref_arena_l1 = ref_scratch_cb.get_write_ptr(),
+        .ref_arena_l1 = fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(scratch::ref_scratch)),
     };
 
 #ifdef MSDA_DEVICE_COUNTS
-    // Counts are uint32, so the page is B * 4 bytes.
-    const auto counts_acc = TensorAccessor(counts_args, get_arg_val<uint32_t>(4), MSDA_BATCH * sizeof(uint32_t));
+    const auto counts_acc = TensorAccessor(tensor::counts);
     fused_msda::reader_main(value_acc, attn_acc, loc_src, counts_acc);
 #else
     fused_msda::reader_main(value_acc, attn_acc, loc_src);

@@ -11,8 +11,8 @@ import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
 
 
-@pytest.mark.parametrize("height", [64])
-@pytest.mark.parametrize("width", [128])
+@pytest.mark.parametrize("height", [64, 1024])
+@pytest.mark.parametrize("width", [128, 3200])
 def test_composite_example(device, height, width):
     torch.manual_seed(0)
 

@@ -6,10 +6,11 @@
 
 #include <cstdint>
 #include <optional>
+#include <variant>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::operations::experimental::multi_scale_deformable_attn {
 
@@ -31,13 +32,14 @@ struct MSDAOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    // Single-descriptor program factory: build a ProgramDescriptor declaratively.
-    // The framework caches the program and patches buffer addresses on cache
-    // hits via the buffer_bindings populated by emplace_runtime_args(...).
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& output);
+    // The per-core tile lists derive from the hashed shapes, so a cache hit only refreshes the tensor bindings.
+    struct MSDAProgramFactory {
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& output);
+    };
+    using program_factory_t = std::variant<MSDAProgramFactory>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);

@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Circular-buffer plan of the GDN decode op (fused_recurrent_gated_delta_rule), shared by the program factory and the
-// reader / compute / writer kernels (and by the LLK gtests of the compute passes). Host and device compile this header,
-// so it holds constants only.
+// Dataflow-buffer plan of the GDN decode op (fused_recurrent_gated_delta_rule), shared by the program factory and the
+// reader / compute / writer kernels. Host and device compile this header, so it holds constants only. An index below
+// selects a buffer's entry in the plan's tables (name, tile dims, unpack mode); the kernels address a buffer by its
+// name (dfb::<name>, scratch::<name>). The c_N labels below are those indices.
 //
-// All CBs are fp32. The token vectors travel in tiny tiles: a 16x32 tile is face 0 (rows 0-15, cols 0-15, 1 KB) then
-// face 1 (cols 16-31); row r of face f sits at byte f*1024 + r*64. A 32x16 tile is face 0 (rows 0-15) then face 1
+// All buffers are fp32. The token vectors travel in tiny tiles: a 16x32 tile is face 0 (rows 0-15, cols 0-15, 1 KB)
+// then face 1 (cols 16-31); row r of face f sits at byte f*1024 + r*64. A 32x16 tile is face 0 (rows 0-15) then face 1
 // (rows 16-31); element (r, 0) sits at byte (r/16)*1024 + (r%16)*64. A 32x32 tile is faces 0..3 (rows 0-15 cols 0-15,
 // rows 0-15 cols 16-31, rows 16-31 cols 0-15, rows 16-31 cols 16-31); element (r, 0) sits at byte
 // (r/16)*2048 + (r%16)*64.
@@ -22,41 +23,41 @@
 //   c_5   bcol16     16x32  1 x 2     column 0 (rows 0-15) = beta                     reader -> vector pass (utd)
 //   c_6   S          32x32  kv        the state at t = 0                              reader -> pass 2 seed (utd); c_20 is its matmul view
 //   c_7   ones32     32x32  1         all 1.0, written once at kernel start           reader -> constants pass in0
-//   c_8   zero32     32x32  1         zeros, written once                             reader -> compute (utd)
+//   c_8   zero32     32x32  1         zeros, written once                             reader scratchpad
 //   c_9   ecol32     32x32  1         exp(gcol32): column 0 = e, elsewhere 1          compute -> vector pass, pass 2 (utd)
-//   c_10  obf16      n/a    1 page    the writer's bf16 rows of o, Vt x 2 x 32 B       writer scratch (bf16 output only)
+//   c_10  obf16      n/a    1 page    the writer's bf16 rows of o, Vt x 2 x 32 B       writer scratchpad (bf16 output only)
 //   c_11  craw16     16x32  1         [0, 0] = c = q_tilde . k_hat                    compute -> constants pass
-//   c_12  raw64      n/a    1 page    the 64-byte DRAM-aligned chunks of bf16 rows      reader scratch (bf16 inputs only)
+//   c_12  raw64      n/a    1 page    the 64-byte DRAM-aligned chunks of bf16 rows      reader scratchpad (bf16 inputs only)
 //   c_13  u16        16x32  Vt        row 0 = u, rows 1-15 exactly zero               compute -> pass 2 in1
 //   c_14  s2         32x32  kv        state ring (ping)                               compute -> compute (utd); c_21 is its matmul view
 //   c_15  s3         32x32  kv        state ring (pong)                               compute -> compute (utd); c_22 is its matmul view
 //   c_16  out16      16x32  Vt x 2    row 0 = o (fp32; the writer rounds to bf16)      compute -> writer
 //   c_17  state_out  32x32  kv x 2    per-token or final state                        compute -> writer
-//   c_18  blkidx     n/a    1 page    ring-mode block-index scratch (uint32 [BH])     reader
+//   c_18  blkidx     n/a    1 page    ring-mode block-index scratch (uint32 [BH])     reader scratchpad
 //   c_19  ebc16      16x32  1         column 0: rows 0-3 = e, 4-7 = beta, 8-11 = c    compute constants pass -> vector pass (utd)
 //   c_20  S_mm       32x32  kv        matmul view of c_6 (same L1, never pushed)      pass 1 in1
 //   c_21  s2_mm      32x32  kv        matmul view of c_14 (same L1, never pushed)     pass 1 in1
 //   c_22  s3_mm      32x32  kv        matmul view of c_15 (same L1, never pushed)     pass 1 in1
-//   c_23  qk16_utd   16x32  Kt x 2    utd view of c_0 (same L1; read pointer synced)  constants pass copies (the norm)
+//   c_23  qk16_utd   16x32  Kt x 2    utd view of c_0 (same L1; indexed from base)    constants pass copies (the norm)
 //   c_24  ncol16     16x32  1         column 0 rows 0, 2 = ik, s_q                    compute constants pass -> ebc16 (utd)
 // clang-format on
-// "utd": the factory lists the CB with UnpackToDestMode::UnpackToDestFp32 (it is only ever read by copy_tile into
-// DEST). Every CB sized exactly `count` tiles cycles through the same L1 slots token after token, so the reader writes
-// the zero paddings once at kernel start and only the live rows / columns per token.
+// "utd": the factory gives the buffer UnpackMode::UnpackToDest (it is only ever read by copy_tile into DEST). Every
+// buffer sized exactly `count` tiles cycles through the same L1 entries token after token, so the reader writes the
+// zero paddings once at kernel start and only the live rows / columns per token.
 //
-// State CBs (S, s2, s3) are each one allocation under two ids (one CircularBufferConfig, two buffer indices), a
-// StateCb below. The `utd` id is UnpackToDestFp32 and owns all the flow control: it is reserved, pushed, waited on and
-// popped. The `mm` id is a format view for the read-pass matmul (a utd CB cannot be a matmul operand: the jit-build
-// gives it the Float32 unpack format and the matmul reads garbage from SrcA; measured on Blackhole)
-// and is never reserved, pushed, waited on or popped. That is sound because a state CB holds exactly one state (kv
-// tiles, single-buffered) and every token produces and consumes it whole: the read and write pointers of both ids
-// start at the CB base and wrap back to it after kv tiles, so tile i sits at base + i tiles for every id, every token.
+// State buffers (S, s2, s3) are each one allocation under two aliased buffers, a StateCb below. The `utd` buffer
+// unpacks to DEST and owns all the flow control: it is reserved, pushed, waited on and popped. The `mm` buffer is a
+// format view for the read-pass matmul (a utd buffer cannot be a matmul operand: the jit-build gives it the Float32
+// unpack format and the matmul reads garbage from SrcA; measured on Blackhole) and is never reserved, pushed, waited on
+// or popped. That is sound because a state buffer holds exactly one state (kv tiles, single-buffered) and every token
+// produces and consumes it whole: the read and write pointers of both buffers start at the base and wrap back to it
+// after kv tiles, so tile i sits at base + i tiles for both, every token.
 // (The reader pushes the t = 0 state in column groups of Kt tiles as the columns land and the read pass waits for it
 // column by column; the pushes move the write pointer only, and it has wrapped to the base after the last group.)
-// The unpack thread waits on the utd id before it unpacks through the mm view, and that wait is the only ordering the
-// view needs. The factory checks the one-state sizing (add_state_cb); the compute passes check the pointers under LLK
-// asserts (gdn_decode::check_state_views). Double-buffering a state CB would break the invariant; the view would then
-// have to copy the utd id's read pointer before each read pass instead (the matmul kernels' evil_set_read_ptr form).
+// The unpack thread waits on the utd buffer before it unpacks through the mm view, and that wait is the only ordering
+// the view needs. The factory sizes both to one state; the compute passes check the pointers under LLK asserts
+// (gdn_decode::check_state_views). Double-buffering a state buffer would break the invariant; the read pass would then
+// have to index the view from the utd buffer's current entry instead (as the constants pass does for qk16_utd).
 #pragma once
 
 #include <array>
@@ -74,11 +75,9 @@ constexpr uint32_t S = 6;
 constexpr uint32_t ones32 = 7;
 constexpr uint32_t zero32 = 8;
 constexpr uint32_t ecol32 = 9;
-constexpr uint32_t obf16 = 10;         // the writer's bf16 landing for o's rows (bf16 output only; was r16)
-constexpr uint32_t freed_r16 = obf16;  // the name the math header's TokenCbs still uses; never touched by the compute
+constexpr uint32_t obf16 = 10;  // the writer's bf16 landing for o's rows (bf16 output only)
 constexpr uint32_t craw16 = 11;
 constexpr uint32_t raw64 = 12;  // the reader's bf16 landing zone (64 B chunks), allocated only with bf16 inputs
-constexpr uint32_t freed_ccol32 = raw64;  // the name the math header's TokenCbs still uses; never read by the compute
 constexpr uint32_t u16 = 13;
 constexpr uint32_t s2 = 14;
 constexpr uint32_t s3 = 15;
@@ -90,31 +89,32 @@ constexpr uint32_t S_mm = 20;   // matmul-operand id of S (same L1 as c_6)
 constexpr uint32_t s2_mm = 21;  // matmul-operand id of s2 (same L1 as c_14)
 constexpr uint32_t s3_mm = 22;  // matmul-operand id of s3 (same L1 as c_15)
 
-constexpr uint32_t qk16_utd = 23;  // the exact-copy view of qk16 for the norm's squares (never pushed; pointer synced)
+constexpr uint32_t qk16_utd = 23;  // the exact-copy view of qk16 for the norm's squares (never pushed or popped)
 constexpr uint32_t ncol16 = 24;    // the norm scalars ik, s_q in column 0 rows 0 and 2, compute-internal
 constexpr uint32_t num_cbs = 25;   // c_0 .. c_24 (blkidx only in ring mode, raw64 only with bf16 inputs)
-// A state CB under its two ids (see the note above). single(id) is the degenerate pair for a CB that is only ever
-// copied, never a matmul operand (a test's output CB).
+// A state buffer under its two aliased buffers (see the note above).
 struct StateCb {
     uint32_t utd;
     uint32_t mm;
-    static constexpr StateCb single(uint32_t id) { return StateCb{id, id}; }
 };
 constexpr StateCb state_S{S, S_mm};
 constexpr StateCb state_s2{s2, s2_mm};
 constexpr StateCb state_s3{s3, s3_mm};
 constexpr std::array<StateCb, 3> state_cbs = {{state_S, state_s2, state_s3}};
-// The compute kernel's state ring: the reader's S at t = 0, then s2 / s3 alternate (a token reads one, writes the
-// other).
-constexpr StateCb state_cur(uint32_t t) { return t == 0 ? state_S : ((t & 1u) ? state_s2 : state_s3); }
-constexpr StateCb state_next(uint32_t t) { return (t & 1u) ? state_s3 : state_s2; }
 
-// The reader's per-token CBs (qk16, kT16, qcol32, v16, gcol32, bcol16) hold this many tokens, so the reader builds
+// The reader's per-token buffers (qk16, kT16, qcol32, v16, gcol32, bcol16) hold this many tokens, so the reader builds
 // token t+1 while the compute consumes token t (decode_token pops its inputs only at its end). The reader zero-fills
 // every slot set once at kernel start; the per-token reserve/push walks the slot sets in a fixed order.
 constexpr uint32_t token_cb_nbuf = 2;
 
-// Tile dims {rows, cols} per CB id (blkidx is not a tile CB; its entry is a placeholder).
+// The buffer and scratchpad names, the kernels' accessor names.
+constexpr std::array<const char*, num_cbs> names = {{
+    "qk16",   "kT16",  "qcol32", "v16",   "gcol32", "bcol16",   "S",      "ones32", "zero32",
+    "ecol32", "obf16", "craw16", "raw64", "u16",    "s2",       "s3",     "out16",  "state_out",
+    "blkidx", "ebc16", "S_mm",   "s2_mm", "s3_mm",  "qk16_utd", "ncol16",
+}};
+
+// Tile dims {rows, cols} per index (zero32, obf16, raw64 and blkidx are scratchpads; their entries are placeholders).
 constexpr std::array<uint32_t, 2> tile_16x32 = {16, 32};
 constexpr std::array<uint32_t, 2> tile_32x16 = {32, 16};
 constexpr std::array<uint32_t, 2> tile_32x32 = {32, 32};
@@ -147,7 +147,7 @@ constexpr std::array<std::array<uint32_t, 2>, num_cbs> tile_dims = {{
     tile_16x32,  // c_24 ncol16
 }};
 
-// CBs read only by copy_tile into DEST: the factory lists them with UnpackToDestMode::UnpackToDestFp32.
+// Buffers read only by copy_tile into DEST: the factory gives them UnpackMode::UnpackToDest.
 constexpr std::array<bool, num_cbs> unpack_to_dest_fp32 = {{
     false,  // c_0  qk16      (matmul in0)
     false,  // c_1  kT16      (matmul in0)
@@ -157,7 +157,7 @@ constexpr std::array<bool, num_cbs> unpack_to_dest_fp32 = {{
     true,   // c_5  bcol16
     true,   // c_6  S
     false,  // c_7  ones32    (bcast-scalar in0)
-    true,   // c_8  zero32
+    false,  // c_8  zero32    (reader-private)
     true,   // c_9  ecol32
     false,  // c_10 obf16     (writer-private)
     false,  // c_11 craw16    (bcast-scalar in1)

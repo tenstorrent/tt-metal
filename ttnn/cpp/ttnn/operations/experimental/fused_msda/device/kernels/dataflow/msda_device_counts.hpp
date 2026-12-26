@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Device valid query counts (MSDA_DEVICE_COUNTS): a data-movement kernel reads
-// the (B,) uint32 counts into its own single-page CB, used as plain L1 scratch
-// and never pushed, and derives its core's tile run from them with
-// msda_work_list.hpp. The reader and the writer each stage their own copy, so
-// they agree on the run without signalling each other: nothing writes the
-// counts tensor while the program runs.
+// A data-movement kernel derives its core's tile run from the (B,) uint32 valid
+// query counts with msda_work_list.hpp: the valid_counts common arg, or with
+// device valid counts (MSDA_DEVICE_COUNTS) the counts tensor. The reader and the
+// writer each stage their own copy of the tensor in a scratchpad, so they agree
+// on the run without signalling each other: nothing writes the counts tensor
+// while the program runs.
 
 #pragma once
 
@@ -15,7 +15,6 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_work_list.hpp"
 
@@ -41,25 +40,25 @@ struct DeviceWorkList {
     Unit unit(uint32_t t) const { return fused_msda_work::unit(valid, BATCH, NUM_HEADS, run.first + t); }
 };
 
+// The counts at counts_l1.
+template <uint32_t BATCH, uint32_t Q, uint32_t NUM_HEADS>
+DeviceWorkList<BATCH, Q, NUM_HEADS> work_list(uint32_t counts_l1, uint32_t core, uint32_t num_cores) {
+    DeviceWorkList<BATCH, Q, NUM_HEADS> work;
+    work.valid.l1 = counts_l1;
+    work.run = core_run(active_tiles(work.valid, BATCH, NUM_HEADS), core, num_cores);
+    return work;
+}
+
 template <uint32_t BATCH, uint32_t Q, uint32_t NUM_HEADS, typename CountsAccessor>
 DeviceWorkList<BATCH, Q, NUM_HEADS> stage_work_list(
-    Noc& noc, const CountsAccessor& counts_acc, uint32_t cb_index, uint32_t core, uint32_t num_cores) {
-    CircularBuffer counts_cb(cb_index);
-    counts_cb.reserve_back(1);
-    DeviceWorkList<BATCH, Q, NUM_HEADS> work;
-    work.valid.l1 = counts_cb.get_write_ptr();
+    Noc& noc, const CountsAccessor& counts_acc, uint32_t counts_l1, uint32_t core, uint32_t num_cores) {
     noc.async_read(
-        counts_acc,
-        CoreLocalMem<uint32_t>(work.valid.l1),
-        BATCH * sizeof(uint32_t),
-        {.page_id = 0},
-        {.offset_bytes = 0});
+        counts_acc, CoreLocalMem<uint32_t>(counts_l1), BATCH * sizeof(uint32_t), {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     // The NoC write bypasses the RISC data cache; drop any line it holds for
     // these addresses before reading the counts.
     invalidate_l1_cache();
-    work.run = core_run(active_tiles(work.valid, BATCH, NUM_HEADS), core, num_cores);
-    return work;
+    return work_list<BATCH, Q, NUM_HEADS>(counts_l1, core, num_cores);
 }
 
 }  // namespace fused_msda_work

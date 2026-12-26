@@ -2,22 +2,19 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// PrefetcherPipe validator receiver: the PrefetcherPipe counterpart of gcb_validator_receiver.cpp.
+// PrefetcherPipe validator receiver.
 //
-// Same contract and the same (bank, receiver, block) -> tile-range derivation
-// (tt_metal/impl/buffers/prefetcher_matmul_design.md §3); only the consume side differs. Per
-// delivered entry:
+// Derives the expected bytes from the (bank, receiver, block) -> tile-range mapping
+// (tt_metal/impl/buffers/prefetcher_matmul_design.md §3). Per delivered entry:
 //   1. pipe.wait_front(1)
 //   2. read this receiver's expected tile range from the source tensor via TensorAccessor
 //   3. compare expected vs received, every compare_word_stride'th word; on mismatch DPRINT details
 //      and hang so the dispatch timeout surfaces the core
 //   4. pipe.pop_front(1)
 //
-// Differences from the GlobalCircularBuffer validator:
-//   * reads through the device PrefetcherPipe class (Attached by the host) rather than remote_cb_*;
-//   * no update_remote_cb_config_in_l1 / atomic barrier at exit -- the durable read cursor is
-//     checkpointed by PrefetcherPipe::commit() when the object goes out of scope, and acks are
-//     posted.
+// It reads through the device PrefetcherPipe class (Attached by the host). No barrier at exit: the
+// durable read cursor is checkpointed by PrefetcherPipe::commit() when the object goes out of scope,
+// and acks are posted.
 
 #include <stdint.h>
 

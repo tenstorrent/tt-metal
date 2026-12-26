@@ -70,25 +70,22 @@
 //     the same rule applies per corner slot. With SPLIT_GATHER the writer
 //     produces part of the block; the reader pushes it once both are done.
 //
-// Runtime-arg layout (identical for both readers):
-//   [0]                 value buffer address
-//   [1]                 attention_weights buffer address
-//   [2]                 sampling_locations (V1) / sampling_offsets (V2) address
-//   [3]                 reference_points address (V2; 0 for V1)
-//   [4]                 num_output_tiles; with MSDA_DEVICE_COUNTS, the address
-//                       of the (B,) uint32 valid query counts instead
-//   [5 .. 5+3L)         per level l: H_l (unread; compute bounds the corner),
-//                       W_l, level_start_index_l
-//   [5+3L .. 5+11L)     TILED_GEOMETRY only: per level l, the fp32 bit patterns
-//                       of (primary, secondary, bias, extent) for x, then for y
-//   [...]               per output tile: b, head, q_start, v_rows; with
-//                       MSDA_DEVICE_COUNTS, this core's index and the core count
-//                       instead, from which the reader derives its tiles
+// Runtime args (identical for both readers):
+//   levels              common, per level l: W_l, level_start_index_l
+//   axis_constants      common, read only with TILED_GEOMETRY: per level l, the
+//                       fp32 bit patterns of (primary, secondary, bias, extent)
+//                       for x, then for y
+//   core_index          this core's place in the work split
+//   num_cores           common, the cores in the work split
+//   valid_counts        common, with MSDA_HOST_COUNTS: the MSDA_BATCH valid
+//                       query counts (without either define every query is
+//                       valid)
+// The reader derives its tiles from the counts (msda_device_counts.hpp).
 //
-// With MSDA_DEVICE_COUNTS the reader stages the MSDA_BATCH counts in
-// MSDA_READER_COUNTS_CB (msda_device_counts.hpp) and hands its tile count to
-// compute through MSDA_TILE_COUNT_CB, so nothing that depends on the counts is
-// a runtime arg and a replayed trace follows the counts tensor.
+// With MSDA_DEVICE_COUNTS the reader stages the counts tensor in its counts
+// scratchpad and hands its tile count to compute through dfb::tile_count, so
+// nothing that depends on the counts is a runtime arg and a replayed trace
+// follows the counts tensor.
 
 // NOTE: kernels are JIT-compiled as C++17. No abbreviated function templates
 // (`const auto&` parameters), no concepts — spell template parameters out.
@@ -100,47 +97,41 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/semaphore.h"
+#include "experimental/kernel_args.h"
 #include "api/tensor/noc_traits.h"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_corner_word.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_tile_layout.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_tiled_geometry.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_dfb_id.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_work_list.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/dataflow/msda_device_counts.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/dataflow/msda_gather_rows.hpp"
 
 // ---------------------------------------------------------------------------
-// Compile-time args (same indices for both readers; the program factory emits
-// them in this order and appends the TensorAccessor args from
-// MSDA_TENSOR_ACCESSOR_ARG_BASE onwards).
+// Compile-time args (the same set for both readers).
 // ---------------------------------------------------------------------------
-constexpr uint32_t value_scratch_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t attn_scratch_cb_index = get_compile_time_arg_val(1);
-constexpr uint32_t loc_scratch_cb_index = get_compile_time_arg_val(2);
-constexpr uint32_t input_tile_cb_index = get_compile_time_arg_val(3);
-[[maybe_unused]] constexpr uint32_t ref_scratch_cb_index = get_compile_time_arg_val(4);
+constexpr uint32_t D = get_arg(args::head_dim);
+constexpr uint32_t Q = get_arg(args::num_queries);
+constexpr uint32_t NUM_HEADS = get_arg(args::num_heads);
+constexpr uint32_t NUM_LEVELS = get_arg(args::num_levels);
+constexpr uint32_t NUM_POINTS = get_arg(args::num_points);
+constexpr uint32_t NUM_KEYS = get_arg(args::num_keys);                   // S
+[[maybe_unused]] constexpr uint32_t NUM_REFS = get_arg(args::num_refs);  // R (V2; 0 for V1)
 
-constexpr uint32_t D = get_compile_time_arg_val(5);
-constexpr uint32_t Q = get_compile_time_arg_val(6);
-constexpr uint32_t NUM_HEADS = get_compile_time_arg_val(7);
-constexpr uint32_t NUM_LEVELS = get_compile_time_arg_val(8);
-constexpr uint32_t NUM_POINTS = get_compile_time_arg_val(9);
-constexpr uint32_t NUM_KEYS = get_compile_time_arg_val(10);                   // S
-[[maybe_unused]] constexpr uint32_t NUM_REFS = get_compile_time_arg_val(11);  // R (V2; 0 for V1)
+constexpr uint32_t value_stick_nbytes = get_arg(args::value_stick_nbytes);
+constexpr uint32_t attn_stick_nbytes = get_arg(args::attn_stick_nbytes);
+constexpr uint32_t loc_stick_nbytes = get_arg(args::loc_stick_nbytes);
+[[maybe_unused]] constexpr uint32_t ref_stick_nbytes = get_arg(args::ref_stick_nbytes);
 
-constexpr uint32_t value_stick_nbytes = get_compile_time_arg_val(12);
-constexpr uint32_t attn_stick_nbytes = get_compile_time_arg_val(13);
-constexpr uint32_t loc_stick_nbytes = get_compile_time_arg_val(14);
-[[maybe_unused]] constexpr uint32_t ref_stick_nbytes = get_compile_time_arg_val(15);
-
-constexpr bool LOC_PACKED = get_compile_time_arg_val(16) != 0;
-constexpr bool ATTN_PACKED = get_compile_time_arg_val(17) != 0;
-[[maybe_unused]] constexpr uint32_t REF_MODE = get_compile_time_arg_val(18);  // 0 = level, 1 = pillar
-constexpr auto VALUE_LAYOUT = static_cast<fused_msda_value_layout::ValueLayout>(get_compile_time_arg_val(19));
-constexpr uint32_t value_page_nbytes = get_compile_time_arg_val(20);
-constexpr bool FROM_OFFSETS = get_compile_time_arg_val(21) != 0;
+constexpr bool LOC_PACKED = get_arg(args::loc_packed) != 0;
+constexpr bool ATTN_PACKED = get_arg(args::attn_packed) != 0;
+[[maybe_unused]] constexpr uint32_t REF_MODE = get_arg(args::ref_mode);  // 0 = level, 1 = pillar
+constexpr auto VALUE_LAYOUT = static_cast<fused_msda_value_layout::ValueLayout>(get_arg(args::value_layout));
+constexpr bool FROM_OFFSETS = get_arg(args::from_offsets) != 0;
 
 struct ReaderGatherCfg {
     static constexpr uint32_t D = ::D;
@@ -151,27 +142,15 @@ struct ReaderGatherCfg {
 };
 
 // Reader <-> compute tile pipes.
-constexpr uint32_t geom_x_cb_index = get_compile_time_arg_val(22);
-constexpr uint32_t geom_y_cb_index = get_compile_time_arg_val(23);
-constexpr uint32_t attn_tile_cb_index = get_compile_time_arg_val(24);
-constexpr uint32_t corner_cb_index = get_compile_time_arg_val(25);
-constexpr uint32_t geom_cb_pages = get_compile_time_arg_val(26);
-constexpr bool RM_STAGING = get_compile_time_arg_val(27) != 0;
-constexpr bool SPLIT_GATHER = get_compile_time_arg_val(28) != 0;
-constexpr uint32_t gather_ready_sem_id = get_compile_time_arg_val(29);
-constexpr uint32_t gather_done_sem_id = get_compile_time_arg_val(30);
-constexpr uint32_t gather_mailbox_cb_index = get_compile_time_arg_val(31);
-constexpr uint32_t gather_mailbox_nbytes = get_compile_time_arg_val(32);  // allocated page; 0 without SPLIT_GATHER
-constexpr bool TILED_GEOMETRY = get_compile_time_arg_val(33) != 0;
-constexpr uint32_t geom_rm_cb_index = get_compile_time_arg_val(34);
-constexpr uint32_t ref_tile_cb_index = get_compile_time_arg_val(35);
-constexpr uint32_t const_cb_index = get_compile_time_arg_val(36);
+constexpr uint32_t geom_cb_pages = get_arg(args::geom_cb_pages);
+constexpr bool RM_STAGING = get_arg(args::rm_staging) != 0;
+constexpr bool SPLIT_GATHER = get_arg(args::split_gather) != 0;
+constexpr uint32_t gather_mailbox_nbytes = get_arg(args::gather_mailbox_nbytes);  // 0 without SPLIT_GATHER
+constexpr bool TILED_GEOMETRY = get_arg(args::tiled_geometry) != 0;
 // Heads-packed locations, (B, Q, H*L*P*2): one page per (b, q), head h's stick at byte offset
 // h * loc_stick_nbytes. derive_shapes has checked that the stick fills whole alignment units, so
 // the aligned loc_stick_nbytes is the unpadded stick.
-constexpr bool LOC_HEADS_IN_PAGE = get_compile_time_arg_val(37) != 0;
-constexpr uint32_t MSDA_LAST_SCALAR_CT_ARG = 37;
-constexpr uint32_t MSDA_TENSOR_ACCESSOR_ARG_BASE = MSDA_LAST_SCALAR_CT_ARG + 1;
+constexpr bool LOC_HEADS_IN_PAGE = get_arg(args::loc_heads_in_page) != 0;
 
 // ---------------------------------------------------------------------------
 // Derived constants
@@ -195,7 +174,6 @@ constexpr uint32_t ATTN_STICKS_PER_ROW = ATTN_PACKED ? 1u : NUM_LEVELS;
 constexpr uint32_t LOC_STICKS_PER_ROW = LOC_PACKED ? 1u : (NUM_LEVELS * NUM_POINTS);
 
 static_assert(!LOC_HEADS_IN_PAGE || LOC_PACKED, "heads-packed locations are packed");
-constexpr uint32_t loc_page_nbytes = LOC_HEADS_IN_PAGE ? NUM_HEADS * loc_stick_nbytes : loc_stick_nbytes;
 
 // Sampling points per output block: the reduction runs over (level, point).
 constexpr uint32_t POINTS_PER_BLOCK = NUM_LEVELS * NUM_POINTS;
@@ -316,8 +294,8 @@ inline void stage_location_tensor(
 // `pages` must be that CB's own depth, and this must run before the first
 // push_back on it — the write starts at the write pointer, which is only at
 // page 0 while the CB has never been pushed.
-inline void zero_tile_cb(uint32_t cb_index, uint32_t pages, uint32_t tile_nbytes = TILE_NBYTES) {
-    CircularBuffer cb(cb_index);
+template <typename XDfb>
+inline void zero_tile_cb(XDfb& cb, uint32_t pages, uint32_t tile_nbytes = TILE_NBYTES) {
     cb.reserve_back(pages);
     CoreLocalMem<volatile uint32_t> base(cb.get_write_ptr());
     // `tile_nbytes` must be the CB's page size: a float32 geometry tile is
@@ -381,16 +359,15 @@ constexpr uint32_t REF_TILE_NBYTES = TILE_NBYTES;
 // msda_tiled_geometry.hpp), and zeroes the reference tile, setting its bias
 // column, and the row-major staging page. Staging writes only rows < v_rows;
 // the rest keep what an earlier block left, which never reaches the output
-// (see the contract at the top of this file). `arg` is the first per-level
-// constant runtime arg, fp32 bit patterns whose low halves the factory has
+// (see the contract at the top of this file). The per-level constants are the
+// axis_constants arg, fp32 bit patterns whose low halves the factory has
 // checked to be zero.
-inline void init_tiled_geometry(Noc& noc, uint32_t arg) {
+template <typename XDfb>
+inline void init_tiled_geometry(Noc& noc, XDfb& const_cb, XDfb& ref_tile_cb, XDfb& geom_rm_cb) {
     namespace tg = fused_msda_tiled_geometry;
     constexpr uint32_t CONST_TILES = tg::const_tiles(POINTS_PER_BLOCK);
     constexpr uint32_t RM_CB_PAGES = tg::rm_cb_pages(POINTS_PER_BLOCK);
-    CircularBuffer const_cb(const_cb_index);
-    CircularBuffer ref_tile_cb(ref_tile_cb_index);
-    CircularBuffer geom_rm_cb(geom_rm_cb_index);
+    const auto axis_constants = get_arg(args::axis_constants);
     const_cb.reserve_back(CONST_TILES);
     ref_tile_cb.reserve_back(1);
     // The row-major CB has never been pushed, so the write pointer is at page
@@ -414,7 +391,7 @@ inline void init_tiled_geometry(Noc& noc, uint32_t arg) {
         // (primary, secondary, bias, extent) of axis 0 = x, 1 = y.
         auto level_bf16 = [&](uint32_t axis, uint32_t i) {
             return static_cast<uint16_t>(
-                get_arg_val<uint32_t>(arg + tg::CONSTANTS_PER_LEVEL * l + tg::CONSTANTS_PER_AXIS * axis + i) >> 16);
+                axis_constants[tg::CONSTANTS_PER_LEVEL * l + tg::CONSTANTS_PER_AXIS * axis + i] >> 16);
         };
         write_tile_elem(m_ref, k, j, level_bf16(0, 0));
         write_tile_elem(m_off, 2 * j, j, level_bf16(0, 1));
@@ -525,44 +502,44 @@ inline void reader_main(
     const AttnAccessor& attn_acc,
     LocSrc& loc_src,
     [[maybe_unused]] const CountsAccessor& counts_acc = {}) {
+    const auto level_table = get_arg(args::levels);
     LevelGeom levels[MSDA_MAX_LEVELS];
     for (uint32_t l = 0; l < NUM_LEVELS; ++l) {
-        levels[l].width = get_arg_val<uint32_t>(5 + 3 * l + 1);
-        levels[l].start_index = get_arg_val<uint32_t>(5 + 3 * l + 2);
+        levels[l].width = level_table[2 * l];
+        levels[l].start_index = level_table[2 * l + 1];
     }
 
     Noc noc;
-    CircularBuffer value_scratch_cb(value_scratch_cb_index);
-    CircularBuffer attn_scratch_cb(attn_scratch_cb_index);
-    CircularBuffer input_tile_cb(input_tile_cb_index);
-    CircularBuffer geom_x_cb(geom_x_cb_index);
-    CircularBuffer geom_y_cb(geom_y_cb_index);
-    CircularBuffer attn_tile_cb(attn_tile_cb_index);
-    CircularBuffer corner_cb(corner_cb_index);
+    DataflowBuffer input_tile_cb(dfb::input_tile);
+    DataflowBuffer corner_cb(dfb::corner);
+    // Bound only for the per-point hand-off (geom_x, geom_y, attn_tile) or only
+    // for the tiled geometry (geom_rm, ref_tile, consts).
+    DataflowBufferAnyPattern geom_x_cb(dfb_id_if_bound<"geom_x">());
+    DataflowBufferAnyPattern geom_y_cb(dfb_id_if_bound<"geom_y">());
+    DataflowBufferAnyPattern attn_tile_cb(dfb_id_if_bound<"attn_tile">());
+    DataflowBufferAnyPattern geom_rm_cb(dfb_id_if_bound<"geom_rm">());
+    DataflowBufferAnyPattern ref_tile_cb(dfb_id_if_bound<"ref_tile">());
+    DataflowBufferAnyPattern const_cb(dfb_id_if_bound<"consts">());
 
-    // Scratch CBs are reserved once and used as fixed linear L1 arenas; they
-    // are never pushed, so nothing downstream waits on them.
-    value_scratch_cb.reserve_back(TILE_MAX_ROWS);
-    const uint32_t value_arena_l1 = value_scratch_cb.get_write_ptr();
+    // Fixed linear L1 arenas, private to this kernel.
+    const uint32_t value_arena_l1 = fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(scratch::value_scratch));
     [[maybe_unused]] uint32_t attn_arena_l1 = 0;
 
-    uint32_t arg_idx = 5 + 3 * NUM_LEVELS;
     if constexpr (TILED_GEOMETRY) {
-        init_tiled_geometry(noc, arg_idx);
-        arg_idx += fused_msda_tiled_geometry::CONSTANTS_PER_LEVEL * NUM_LEVELS;
+        init_tiled_geometry(noc, const_cb, ref_tile_cb, geom_rm_cb);
     } else {
-        attn_scratch_cb.reserve_back(TILE_MAX_ROWS * ATTN_STICKS_PER_ROW);
-        attn_arena_l1 = attn_scratch_cb.get_write_ptr();
+        attn_arena_l1 =
+            fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(*scratch::get_token_if_present<"attn_scratch">()));
         // All three operand pipes are allocated kGeomCbPages deep by the
         // factory, which is what geom_cb_pages carries.
 #ifdef REF_FP32
-        zero_tile_cb(geom_x_cb_index, geom_cb_pages, fused_msda_tile_layout::FP32_TILE_NBYTES);
-        zero_tile_cb(geom_y_cb_index, geom_cb_pages, fused_msda_tile_layout::FP32_TILE_NBYTES);
+        zero_tile_cb(geom_x_cb, geom_cb_pages, fused_msda_tile_layout::FP32_TILE_NBYTES);
+        zero_tile_cb(geom_y_cb, geom_cb_pages, fused_msda_tile_layout::FP32_TILE_NBYTES);
 #else
-        zero_tile_cb(geom_x_cb_index, geom_cb_pages);
-        zero_tile_cb(geom_y_cb_index, geom_cb_pages);
+        zero_tile_cb(geom_x_cb, geom_cb_pages);
+        zero_tile_cb(geom_y_cb, geom_cb_pages);
 #endif
-        zero_tile_cb(attn_tile_cb_index, geom_cb_pages);
+        zero_tile_cb(attn_tile_cb, geom_cb_pages);
     }
 
     // On Blackhole the gathers leave out-of-bounds slots unwritten and only
@@ -570,12 +547,9 @@ inline void reader_main(
     // once keeps uninitialised L1 out of those slots; an earlier inf or NaN
     // value stick is cancelled by the FPU itself. The CB has never been pushed,
     // so the write pointer is at page 0.
-    {
-        const auto& iface = get_local_cb_interface(input_tile_cb_index);
-        input_tile_cb.reserve_back(iface.fifo_size / iface.fifo_page_size);
-        noc.async_write_zeros(input_tile_cb, iface.fifo_size);
-        noc.write_zeros_l1_barrier();
-    }
+    input_tile_cb.reserve_back(input_tile_cb.get_total_num_entries());
+    noc.async_write_zeros(input_tile_cb, input_tile_cb.get_total_size_bytes());
+    noc.write_zeros_l1_barrier();
 
     RowGeometry geom;
 
@@ -583,43 +557,42 @@ inline void reader_main(
     // `ready`; the writer gathers its rows and bumps `done`. Both counters only
     // grow, so neither side resets anything.
     [[maybe_unused]] const uint32_t gather_mailbox_l1 =
-        SPLIT_GATHER ? CircularBuffer(gather_mailbox_cb_index).get_write_ptr() : 0u;
-    [[maybe_unused]] Semaphore<> gather_ready(gather_ready_sem_id);
-    [[maybe_unused]] Semaphore<> gather_done(gather_done_sem_id);
+        SPLIT_GATHER
+            ? fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(*scratch::get_token_if_present<"gather_mailbox">()))
+            : 0u;
+    [[maybe_unused]] Semaphore<> gather_ready(sem::gather_ready);
+    [[maybe_unused]] Semaphore<> gather_done(sem::gather_done);
     [[maybe_unused]] uint32_t gather_seq = 0;
 
     using Unit = fused_msda_work::Unit;
 #ifdef MSDA_DEVICE_COUNTS
     const auto work = fused_msda_work::stage_work_list<MSDA_BATCH, Q, NUM_HEADS>(
-        noc, counts_acc, MSDA_READER_COUNTS_CB, get_arg_val<uint32_t>(arg_idx), get_arg_val<uint32_t>(arg_idx + 1));
-    {
-        CircularBuffer tile_count_cb(MSDA_TILE_COUNT_CB);
-        tile_count_cb.reserve_back(1);
-        CoreLocalMem<volatile uint32_t>(tile_count_cb.get_write_ptr())[0] = work.run.count;
-        tile_count_cb.push_back(1);
-    }
+        noc,
+        counts_acc,
+        fused_msda_gather::scratch_l1(Scratchpad<uint32_t>(scratch::counts)),
+        get_arg(args::core_index),
+        get_arg(args::num_cores));
+    DataflowBuffer tile_count_cb(dfb::tile_count);
+    tile_count_cb.reserve_back(1);
+    CoreLocalMem<volatile uint32_t>(tile_count_cb.get_write_ptr())[0] = work.run.count;
+    tile_count_cb.push_back(1);
+#elif defined(MSDA_HOST_COUNTS)
+    const auto work = fused_msda_work::work_list<MSDA_BATCH, Q, NUM_HEADS>(
+        reinterpret_cast<uint32_t>(get_arg(args::valid_counts).begin()),
+        get_arg(args::core_index),
+        get_arg(args::num_cores));
+#else
+    const fused_msda_work::AllValidWorkList<MSDA_BATCH, Q, NUM_HEADS> work(
+        get_arg(args::core_index), get_arg(args::num_cores));
+#endif
     const uint32_t num_output_tiles = work.run.count;
     auto unit = [&](uint32_t t) { return work.unit(t); };
-#else
-    const uint32_t num_output_tiles = get_arg_val<uint32_t>(4);
-    const uint32_t unit_args = arg_idx;
-    auto unit = [&](uint32_t t) {
-        const uint32_t base = unit_args + 4 * t;
-        return Unit{
-            get_arg_val<uint32_t>(base),
-            get_arg_val<uint32_t>(base + 1),
-            get_arg_val<uint32_t>(base + 2),
-            get_arg_val<uint32_t>(base + 3)};
-    };
-#endif
 
     // Tiled geometry: block t's offsets and attn rows go into one row-major
     // page, its reference points into the source's arena. Nothing is pushed
     // until a barrier has covered the reads (publish_block). With
     // TILED_GEOMETRY off, `if constexpr` drops these bodies, so a source need
     // not define stage_tiled / fill_ref_tile.
-    [[maybe_unused]] CircularBuffer geom_rm_cb(geom_rm_cb_index);
-    [[maybe_unused]] CircularBuffer ref_tile_cb(ref_tile_cb_index);
     [[maybe_unused]] auto stage_block = [&](uint32_t t) {
         if constexpr (TILED_GEOMETRY) {
             namespace tg = fused_msda_tiled_geometry;
@@ -690,7 +663,10 @@ inline void reader_main(
 
         // Hands one sampling point's operands to the SFPU: column 0, and on V2 the
         // offset in column 16.
-        auto push_point_geometry = [&](uint32_t j) {
+        // Inlined, with the DFBs as parameters, so their ids fold: captured by
+        // reference or called out of line, they are runtime values.
+        auto push_point_geometry = [&] [[gnu::always_inline]] (
+                                       uint32_t j, auto& geom_x_cb, auto& geom_y_cb, auto& attn_tile_cb) {
             const uint32_t l = j / NUM_POINTS;
             const uint32_t p = j - l * NUM_POINTS;
 
@@ -762,7 +738,7 @@ inline void reader_main(
         // pipelining note at the top of this file). Iteration j pushes j+1, so
         // point 0 goes out here.
         if constexpr (!TILED_GEOMETRY) {
-            push_point_geometry(0);
+            push_point_geometry(0, geom_x_cb, geom_y_cb, attn_tile_cb);
         }
 
         for (uint32_t j = 0; j < POINTS_PER_BLOCK; ++j) {
@@ -772,7 +748,7 @@ inline void reader_main(
             // second site always exists.
             if constexpr (!SPLIT_GATHER && !TILED_GEOMETRY) {
                 if (j + 1 < POINTS_PER_BLOCK) {
-                    push_point_geometry(j + 1);
+                    push_point_geometry(j + 1, geom_x_cb, geom_y_cb, attn_tile_cb);
                 }
             }
 
@@ -806,7 +782,7 @@ inline void reader_main(
                     fused_msda_gather::post_point(gather_mailbox_l1, pt);
                     gather_ready.set(++gather_seq);
                     if (!TILED_GEOMETRY && j + 1 < POINTS_PER_BLOCK) {
-                        push_point_geometry(j + 1);
+                        push_point_geometry(j + 1, geom_x_cb, geom_y_cb, attn_tile_cb);
                     }
                     fused_msda_gather::gather_rows<ReaderGatherCfg>(
                         noc, value_acc, pt, 0, fused_msda_gather::SPLIT_ROW<ValueAccessor>);

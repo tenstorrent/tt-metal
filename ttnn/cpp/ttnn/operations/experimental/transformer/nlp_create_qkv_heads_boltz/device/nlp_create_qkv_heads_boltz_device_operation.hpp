@@ -13,7 +13,6 @@
 #include "ttnn/distributed/types.hpp"  // exposes ttnn::MeshCoordinate used in override_runtime_arguments()
 #include "ttnn/metal_v2_artifacts.hpp"
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 namespace ttnn::operations::experimental::transformer {
@@ -51,13 +50,12 @@ struct NlpCreateHeadsBoltzDeviceOperation {
     };
 
     struct Sharded {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
 
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,

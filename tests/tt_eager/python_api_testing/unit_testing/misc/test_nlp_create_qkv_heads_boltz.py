@@ -132,3 +132,93 @@ def test_nlp_create_qkv_heads_boltz_transpose_k_float32(device):
     ref_k = ref_k.reshape(k.shape)
 
     assert torch.equal(k, ref_k)
+
+
+def run_sharded_nlp_create_qkv_heads_boltz_test(num_q_heads, num_kv_heads, read_from_input_tensor_kv, dtype, device):
+    """Width-sharded fused (or Q + KV) input of one tile row into height-sharded Q, K, V heads.
+
+    The outputs are passed in: the sharded reader moves whole heads of a single tile row, one head per output shard.
+    """
+    torch.manual_seed(1234)
+    seq_len, batch, head_dim = 1, 32, 64
+    grid = device.compute_with_storage_grid_size()
+    num_cores = num_kv_heads
+    in_grid = ttnn.num_cores_to_corerangeset(num_cores, grid, True)
+
+    Q = torch.randn([seq_len, 1, batch, num_cores, num_q_heads // num_cores * head_dim])
+    K = torch.randn([seq_len, 1, batch, num_cores, num_kv_heads // num_cores * head_dim])
+    V = torch.randn([seq_len, 1, batch, num_cores, num_kv_heads // num_cores * head_dim])
+
+    def width_sharded(t):
+        shard_spec = ttnn.ShardSpec(
+            in_grid, [seq_len * batch, t.shape[-1] // num_cores], ttnn.ShardOrientation.ROW_MAJOR
+        )
+        mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, shard_spec)
+        return ttnn.Tensor(t, dtype).to(ttnn.TILE_LAYOUT).to(device, mem_config)
+
+    if read_from_input_tensor_kv:
+        ref_q = Q.flatten(-2, -1)
+        ref_k, ref_v = K.flatten(-2, -1), V.flatten(-2, -1)
+        in0_t = width_sharded(torch.concat([Q], -1).flatten(-2, -1))
+        in1_t = width_sharded(torch.concat([K, V], -1).flatten(-2, -1))
+    else:
+        ref_q, ref_k, ref_v = Q.flatten(-2, -1), K.flatten(-2, -1), V.flatten(-2, -1)
+        in0_t = width_sharded(torch.concat([Q, K, V], -1).flatten(-2, -1))
+        in1_t = None
+
+    def height_sharded(num_heads):
+        shard_spec = ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(num_heads, grid, True), [batch, head_dim], ttnn.ShardOrientation.ROW_MAJOR
+        )
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    out_mem_config = height_sharded(num_q_heads)
+    outputs = [
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([seq_len, num_heads, batch, head_dim]),
+            dtype,
+            ttnn.TILE_LAYOUT,
+            device,
+            height_sharded(num_heads),
+        )
+        for num_heads in (num_q_heads, num_kv_heads, num_kv_heads)
+    ]
+    q, k, v = ttnn.experimental.nlp_create_qkv_heads_boltz(
+        in0_t,
+        in1_t,
+        num_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        transpose_k_heads=False,
+        memory_config=out_mem_config,
+        output_tensors=outputs,
+    )
+
+    pcc = 0.99 if dtype == ttnn.bfloat8_b else 1.0
+    for out, ref, num_heads in ((q, ref_q, num_q_heads), (k, ref_k, num_kv_heads), (v, ref_v, num_kv_heads)):
+        ref = torch.reshape(ref, [seq_len, batch, num_heads, head_dim]).transpose(-3, -2)
+        passing, output_pcc = comp_pcc(tt2torch_tensor(out), ref, pcc)
+        assert passing, output_pcc
+
+
+@pytest.mark.parametrize("dtype", (ttnn.bfloat16, ttnn.bfloat8_b), ids=["BFLOAT16", "BFLOAT8_B"])
+@pytest.mark.parametrize(
+    "num_q_heads, num_kv_heads, read_from_input_tensor_kv",
+    ((16, 1, False), (16, 1, True), (32, 2, False), (32, 2, True), (16, 8, False), (16, 8, True)),
+)
+@pytest.mark.timeout(120)
+def test_sharded_nlp_create_qkv_heads_boltz(num_q_heads, num_kv_heads, read_from_input_tensor_kv, dtype, device):
+    run_sharded_nlp_create_qkv_heads_boltz_test(num_q_heads, num_kv_heads, read_from_input_tensor_kv, dtype, device)
+
+
+@pytest.mark.timeout(120)
+def test_sharded_nlp_create_qkv_heads_boltz_program_cache(device):
+    # The cache hit must re-point the input shard bases and the output buffers after the dummy tensor shifts them.
+    for _ in range(2):
+        run_sharded_nlp_create_qkv_heads_boltz_test(16, 8, False, ttnn.bfloat16, device)
+        run_sharded_nlp_create_qkv_heads_boltz_test(32, 2, True, ttnn.bfloat16, device)
+        dummy = (
+            ttnn.Tensor(torch.randn([1, 1, 32, 32]), ttnn.bfloat16)
+            .to(ttnn.TILE_LAYOUT)
+            .to(device, ttnn.L1_MEMORY_CONFIG)
+        )
+    assert device.num_program_cache_entries() == 2

@@ -9,18 +9,15 @@
 #include <vector>
 
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include "hostdevcommon/kernel_structs.h"
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "fused_msda_device_operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/experimental/fused_msda/device/kernels/msda_tiled_geometry.hpp"
 #include "ttnn/operations/experimental/fused_msda/device/kernels/msda_work_list.hpp"
 #include "ttnn/operations/experimental/fused_msda/device/kernels/msda_value_layout.hpp"
@@ -42,11 +39,6 @@ uint32_t aligned_page_size(
 uint32_t aligned_page_size(const Tensor& tensor, uint32_t raw_bytes) {
     return tt::align(raw_bytes, tensor.mesh_buffer().alignment());
 }
-
-// One unit of work: up to 32 consecutive queries of a single (batch, head).
-// Queries and heads are independent and the whole 4 * L * P reduction for a
-// unit stays on the core that owns it, so there is no cross-core reduction.
-using TileAssignment = fused_msda_work::Unit;
 
 // The normalized -> pixel mapping for one axis of one level, folded into the
 // three constants the SFPU geometry applies:
@@ -172,35 +164,54 @@ constexpr uint32_t kTileMaxRows = 32;
 static_assert(kTileMaxRows == fused_msda_work::TILE_ROWS);
 constexpr uint32_t kTileWidth = 32;
 
-constexpr uint8_t value_scratch_cb = tt::CBIndex::c_0;
-constexpr uint8_t attn_scratch_cb = tt::CBIndex::c_1;
-constexpr uint8_t loc_scratch_cb = tt::CBIndex::c_2;
-constexpr uint8_t input_tile_cb = tt::CBIndex::c_3;
-constexpr uint8_t scalar_tile_cb = tt::CBIndex::c_4;
-constexpr uint8_t ref_scratch_cb = tt::CBIndex::c_6;
+constexpr std::string_view reader_kernel = "reader";
+constexpr std::string_view compute_kernel = "compute";
+constexpr std::string_view writer_kernel = "writer";
+
+constexpr std::string_view value_tensor = "value";
+constexpr std::string_view attn_tensor = "attn";
+// sampling_locations (V1) or sampling_offsets (V2).
+constexpr std::string_view loc_tensor = "loc";
+constexpr std::string_view ref_tensor = "ref";
+constexpr std::string_view counts_tensor = "counts";
+constexpr std::string_view output_tensor = "output";
+
+// Bound in every program so the kernels can always name them; only the split
+// gather uses them.
+constexpr std::string_view gather_ready_sem = "gather_ready";
+constexpr std::string_view gather_done_sem = "gather_done";
+
+// Reader-private L1 arenas (scratchpads).
+constexpr std::string_view value_scratch = "value_scratch";
+constexpr std::string_view attn_scratch = "attn_scratch";
+constexpr std::string_view loc_scratch = "loc_scratch";
+constexpr std::string_view ref_scratch = "ref_scratch";
+constexpr std::string_view input_tile_cb = "input_tile";
+constexpr std::string_view scalar_tile_cb = "scalar";
 // The geometry pipeline (README.md §6). geom/attn go reader -> compute, the
 // corner words come back compute -> reader.
-constexpr uint8_t geom_x_cb = tt::CBIndex::c_7;
-constexpr uint8_t geom_y_cb = tt::CBIndex::c_8;
-constexpr uint8_t attn_tile_cb = tt::CBIndex::c_11;
-constexpr uint8_t corner_cb = tt::CBIndex::c_12;
-constexpr uint8_t output_tile_cb = tt::CBIndex::c_16;
-constexpr uint8_t tiled_input_cb = tt::CBIndex::c_17;
-constexpr uint8_t gather_mailbox_cb = tt::CBIndex::c_18;
+constexpr std::string_view geom_x_cb = "geom_x";
+constexpr std::string_view geom_y_cb = "geom_y";
+constexpr std::string_view attn_tile_cb = "attn_tile";
+constexpr std::string_view corner_cb = "corner";
+constexpr std::string_view output_tile_cb = "output_tile";
+constexpr std::string_view tiled_input_cb = "tiled_input";
+// Reader and writer scratchpad.
+constexpr std::string_view gather_mailbox = "gather_mailbox";
 // Tiled geometry only, in place of geom_x/geom_y/attn_tile and the offset/attn
 // arenas (kernels/msda_tiled_geometry.hpp).
-constexpr uint8_t geom_rm_cb = tt::CBIndex::c_9;
-constexpr uint8_t geom_operand_cb = tt::CBIndex::c_10;
-constexpr uint8_t ref_tile_cb = tt::CBIndex::c_14;
-constexpr uint8_t const_cb = tt::CBIndex::c_15;
-constexpr uint8_t weight_cb = tt::CBIndex::c_19;
+constexpr std::string_view geom_rm_cb = "geom_rm";
+constexpr std::string_view geom_operand_cb = "geom_operand";
+constexpr std::string_view ref_tile_cb = "ref_tile";
+constexpr std::string_view const_cb = "consts";
+constexpr std::string_view weight_cb = "weights";
 // float32 reference points only: the reference tile split into bf16 parts.
-constexpr uint8_t ref_parts_cb = tt::CBIndex::c_13;
+constexpr std::string_view ref_parts_cb = "ref_parts";
 // Device valid query counts only: the reader's and the writer's copies of the
-// counts, and the reader's tile count handed to compute.
-constexpr uint8_t reader_counts_cb = tt::CBIndex::c_20;
-constexpr uint8_t writer_counts_cb = tt::CBIndex::c_21;
-constexpr uint8_t tile_count_cb = tt::CBIndex::c_22;
+// counts (scratchpads), and the reader's tile count handed to compute.
+constexpr std::string_view reader_counts = "reader_counts";
+constexpr std::string_view writer_counts = "writer_counts";
+constexpr std::string_view tile_count_cb = "tile_count";
 
 // Row-major staging: when D is a whole number of tile widths, the reader
 // lands the four corners of a point side by side as a row-major block and
@@ -211,7 +222,7 @@ bool uses_rm_staging(const MSDAShapes& s) { return s.head_dim % kTileWidth == 0;
 // Split gather (msda_gather_rows.hpp): the writer RISC takes part of every
 // row-major block. Blackhole only, as Wormhole has not been measured; the
 // scatter path (D % 32 != 0) is always reader-only. Decided only here, by the
-// CB plan; create_descriptor reads the decision back from the plan.
+// plan; create_program_artifacts reads the decision back from the plan.
 bool uses_split_gather(const MSDAShapes& s, tt::ARCH arch) { return uses_rm_staging(s) && arch == tt::ARCH::BLACKHOLE; }
 
 struct LevelConstants {
@@ -266,171 +277,80 @@ bool uses_tiled_geometry(
            attn_stick_aligned <= tg::TILE_ROW_NBYTES && constants_exact;
 }
 
-uint32_t page_size_for_cb(const MSDACircularBufferPlan& plan, uint8_t index) {
+bool planned(const MSDACircularBufferPlan& plan, std::string_view name) {
+    return std::any_of(plan.begin(), plan.end(), [name](const auto& spec) { return spec.name == name; });
+}
+
+uint32_t page_size_for_cb(const MSDACircularBufferPlan& plan, std::string_view name) {
     const auto* const it =
-        std::find_if(plan.begin(), plan.end(), [index](const auto& spec) { return spec.index == index; });
-    TT_FATAL(it != plan.end(), "fused_msda: internal error, missing circular buffer {}", index);
+        std::find_if(plan.begin(), plan.end(), [name](const auto& spec) { return spec.name == name; });
+    TT_FATAL(it != plan.end(), "fused_msda: internal error, missing circular buffer {}", name);
     return it->page_size;
 }
 
-// Work split shared by create_descriptor (cache miss) and override_runtime_arguments
-// (cache hit). The core set and the tile slots are sized for every query, so they
-// do not depend on num_valid_queries, which is excluded from the program hash. Only
-// which tiles fill the slots, and how many, changes between calls.
-//
-// The tile order and the per-core runs are kernels/msda_work_list.hpp's. With
-// device_valid_counts the tile list is left empty: the kernels derive their
-// runs from the counts tensor with the same header.
-//
-// Every core gets the same number of slots: a cached program reports each core's
-// runtime-arg count as the kernel's longest, so per-core lengths could not be
-// matched on a hit.
+// Work split. A tile is up to 32 consecutive queries of one (batch, head); its
+// whole 4 * L * P reduction stays on its core, so there is no cross-core
+// reduction. The cores are sized for every query, so they do not depend on
+// num_valid_queries, which is excluded from the program hash. Each core gets
+// its index in `cores`; the kernels derive its tiles from the valid query
+// counts with kernels/msda_work_list.hpp, so a cache hit changes no per-core
+// arg.
 struct MSDAWorkSplit {
     CoreRangeSet all_cores;
     std::vector<CoreCoord> cores;
-    uint32_t slots = 0;                 // tile slots per core
-    std::vector<uint32_t> counts;       // tiles this call runs per core
-    std::vector<TileAssignment> tiles;  // tiles this call runs, in core order
 };
 
-MSDAWorkSplit msda_work_split(
-    const FusedMSDAOperation::operation_attributes_t& attrs, const MSDAShapes& s, const CoreCoord& grid) {
+MSDAWorkSplit msda_work_split(const MSDAShapes& s, const CoreCoord& grid) {
     const uint32_t q_blocks = (s.num_queries + kTileMaxRows - 1) / kTileMaxRows;
-    const uint32_t total_slots = s.batch * s.num_heads * q_blocks;
-
-    MSDAWorkSplit split;
-    auto [num_cores, all_cores, core_group_1, core_group_2, slots_group_1, slots_group_2] =
-        tt::tt_metal::split_work_to_cores(grid, total_slots);
+    const uint32_t total_tiles = s.batch * s.num_heads * q_blocks;
+    auto [num_cores, all_cores, core_group_1, core_group_2, tiles_group_1, tiles_group_2] =
+        tt::tt_metal::split_work_to_cores(grid, total_tiles);
     (void)core_group_1;
     (void)core_group_2;
-    (void)slots_group_2;
-    split.all_cores = all_cores;
-    split.cores = corerange_to_cores(all_cores, num_cores, /*row_wise=*/true);
-    // split_work_to_cores puts the larger per-core count in group 1; the groups
-    // themselves are not used, since every core gets that many slots.
-    split.slots = slots_group_1;
-
-    const auto n = static_cast<uint32_t>(split.cores.size());
-    split.counts.assign(n, 0u);
-    if (attrs.device_valid_counts) {
-        return split;
-    }
-    const auto valid = [&](uint32_t b) {
-        return attrs.num_valid_queries.empty() ? s.num_queries : attrs.num_valid_queries[b];
-    };
-    const uint32_t active = fused_msda_work::active_tiles(valid, s.batch, s.num_heads);
-    split.tiles.reserve(active);
-    for (uint32_t g = 0; g < active; ++g) {
-        split.tiles.push_back(fused_msda_work::unit(valid, s.batch, s.num_heads, g));
-    }
-    // A run never exceeds the slots: slots are ceil(total / n) and active <= total.
-    for (uint32_t i = 0; i < n; ++i) {
-        split.counts[i] = fused_msda_work::core_run(active, i, n).count;
-    }
-    return split;
+    (void)tiles_group_1;
+    (void)tiles_group_2;
+    return MSDAWorkSplit{.all_cores = all_cores, .cores = corerange_to_cores(all_cores, num_cores, /*row_wise=*/true)};
 }
 
-// Per-core runtime args of the three kernels. Slots past a core's count are
-// zero-filled so the arg count, and with it the cached program, stays fixed.
-// With device_valid_counts there are no slots: the reader's count arg and the
-// writer's carry the counts tensor's address, and each core gets its index and
-// the core count in place of the tile list.
-struct MSDARuntimeArgs {
-    std::vector<std::vector<uint32_t>> reader;
-    std::vector<std::vector<uint32_t>> compute;
-    std::vector<std::vector<uint32_t>> writer;
-};
+// The valid_counts common arg: num_valid_queries, or every query.
+std::vector<uint32_t> valid_counts(const FusedMSDAOperation::operation_attributes_t& attrs, const MSDAShapes& s) {
+    if (attrs.num_valid_queries.empty()) {
+        return std::vector<uint32_t>(s.batch, s.num_queries);
+    }
+    return std::vector<uint32_t>(attrs.num_valid_queries.begin(), attrs.num_valid_queries.end());
+}
 
-MSDARuntimeArgs msda_runtime_args(
+// The kernels take the counts as the valid_counts common arg, so that changing them (or dropping them) is a cache
+// hit; past max_host_valid_counts batches every query is valid and the kernels need no counts.
+bool host_valid_counts(const FusedMSDAOperation::operation_attributes_t& attrs, const MSDAShapes& s) {
+    return !attrs.device_valid_counts && s.batch <= FusedMSDAOperation::max_host_valid_counts;
+}
+
+// The tensor bindings, rebound on every hit.
+void append_tensor_args(
+    ProgramRunArgs& run_args,
     const FusedMSDAOperation::operation_attributes_t& attrs,
     const FusedMSDAOperation::tensor_args_t& tensor_args,
-    const Tensor& output,
-    const MSDAShapes& s,
-    const MSDAWorkSplit& split,
-    bool tiled_geometry) {
+    const Tensor& output) {
     const Tensor& loc = attrs.from_offsets ? *tensor_args.sampling_offsets : *tensor_args.sampling_locations;
-    // The tiled geometry's reader writes the per-level constants into its
-    // matrices, so it gets them too, after the level table.
-    const uint32_t reader_fixed = 5 + 3 * s.num_levels + (tiled_geometry ? kAxisConstantsPerLevel * s.num_levels : 0);
-    const uint32_t ref_addr = attrs.from_offsets ? tensor_args.reference_points->buffer()->address() : 0u;
-    const bool device_counts = attrs.device_valid_counts;
-    const uint32_t counts_addr = device_counts ? tensor_args.num_valid_queries_tensor->buffer()->address() : 0u;
-    const auto num_cores = static_cast<uint32_t>(split.cores.size());
-
-    // Same constants on every core.
-    std::vector<uint32_t> compute_template;
-    compute_template.reserve(1 + kAxisConstantsPerLevel * s.num_levels);
-    compute_template.push_back(0);
-    const auto level_k = level_constants(attrs, s);
-    append_axis_constants(compute_template, level_k.kx, level_k.ky);
-
-    MSDARuntimeArgs args;
-    uint32_t tile_cursor = 0;
-    const uint32_t slots = split.slots;
-    for (size_t i = 0; i < split.cores.size(); ++i) {
-        const uint32_t count = split.counts[i];
-
-        auto& reader = args.reader.emplace_back();
-        reader.reserve(reader_fixed + slots * 4);
-        reader.push_back(tensor_args.value.buffer()->address());
-        reader.push_back(tensor_args.attention_weights.buffer()->address());
-        reader.push_back(loc.buffer()->address());
-        reader.push_back(ref_addr);
-        reader.push_back(device_counts ? counts_addr : count);
-        uint32_t level_start = 0;
-        for (uint32_t l = 0; l < s.num_levels; ++l) {
-            const uint32_t h = attrs.spatial_shapes_hw[2 * l];
-            const uint32_t w = attrs.spatial_shapes_hw[2 * l + 1];
-            reader.push_back(h);
-            reader.push_back(w);
-            reader.push_back(level_start);
-            level_start += h * w;
-        }
-        if (tiled_geometry) {
-            append_axis_constants(reader, level_k.kx, level_k.ky);
-        }
-
-        auto& writer = args.writer.emplace_back();
-        writer.reserve(3 + slots * 3);
-        writer.push_back(output.buffer()->address());
-        writer.push_back(device_counts ? counts_addr : count);
-        writer.push_back(tensor_args.value.buffer()->address());
-
-        if (device_counts) {
-            reader.insert(reader.end(), {static_cast<uint32_t>(i), num_cores});
-            writer.insert(writer.end(), {static_cast<uint32_t>(i), num_cores});
-            args.compute.push_back(compute_template);
-            continue;
-        }
-
-        for (uint32_t t = 0; t < count; ++t) {
-            const auto& asn = split.tiles[tile_cursor + t];
-            reader.insert(reader.end(), {asn.b, asn.head, asn.q_start, asn.v_rows});
-            // Output is (B, Q, H*D): one page per (b, q), head placed by offset.
-            writer.insert(writer.end(), {asn.b * s.num_queries + asn.q_start, asn.head, asn.v_rows});
-        }
-        reader.resize(reader_fixed + slots * 4, 0u);
-        writer.resize(3 + slots * 3, 0u);
-
-        // The per-level constants are runtime args. Their count is fixed by
-        // num_levels, which is in the program hash.
-        auto compute = compute_template;
-        compute[0] = count;
-        args.compute.push_back(std::move(compute));
-        tile_cursor += count;
+    run_args.tensor_args.emplace(TensorParamName{std::string(value_tensor)}, tensor_args.value.mesh_tensor());
+    run_args.tensor_args.emplace(
+        TensorParamName{std::string(attn_tensor)}, tensor_args.attention_weights.mesh_tensor());
+    run_args.tensor_args.emplace(TensorParamName{std::string(loc_tensor)}, loc.mesh_tensor());
+    if (attrs.from_offsets) {
+        run_args.tensor_args.emplace(
+            TensorParamName{std::string(ref_tensor)}, tensor_args.reference_points->mesh_tensor());
     }
-    return args;
+    if (attrs.device_valid_counts) {
+        run_args.tensor_args.emplace(
+            TensorParamName{std::string(counts_tensor)}, tensor_args.num_valid_queries_tensor->mesh_tensor());
+    }
+    run_args.tensor_args.emplace(TensorParamName{std::string(output_tensor)}, output.mesh_tensor());
 }
 
-// Kernel order in create_descriptor's descriptor.kernels; override_runtime_arguments
-// patches by these indices.
-constexpr uint32_t kReaderKernel = 0;
-constexpr uint32_t kComputeKernel = 1;
-constexpr uint32_t kWriterKernel = 2;
-
 // One split-gather point's arguments, reader -> writer. Both kernels get the
-// allocated page size as a compile-time arg and static_assert that PointArgs
-// fits it.
+// allocated size as a compile-time arg and static_assert that PointArgs fits
+// it.
 constexpr uint32_t kGatherMailboxNbytes = 64;
 
 }  // namespace
@@ -482,38 +402,35 @@ MSDACircularBufferPlan derive_circular_buffer_plan(
         value_stick_raw);
 
     MSDACircularBufferPlan plan;
-    auto push = [&](uint8_t index, uint32_t pages, uint32_t page_size, tt::DataFormat data_format) {
+    auto push = [&](std::string_view name, uint32_t pages, uint32_t page_size, tt::DataFormat data_format) {
         plan.push_back(MSDACircularBufferSpec{
-            .index = index,
+            .name = name,
             .total_size = pages * page_size,
             .page_size = page_size,
             .data_format = data_format,
         });
     };
+    // A kernel-private L1 arena (scratchpad); page_size is its stick.
+    auto push_scratch = [&](std::string_view name, uint32_t pages, uint32_t page_size) {
+        plan.push_back(MSDACircularBufferSpec{
+            .name = name,
+            .scratch = true,
+            .total_size = pages * page_size,
+            .page_size = page_size,
+        });
+    };
 
     const bool tiled_geometry = uses_tiled_geometry(attrs, args, s, loc_stick_aligned, attn_stick_aligned);
 
-    // Reader-only staging arenas: reserved once and treated as flat L1 space.
+    // Reader-only staging arenas, flat L1 space.
     // The tiled geometry stages offsets and attn into its own row-major page.
-    push(value_scratch_cb, kTileMaxRows, value_stick_aligned, datatype_to_dataformat_converter(value.dtype()));
+    push_scratch(value_scratch, kTileMaxRows, value_stick_aligned);
     if (!tiled_geometry) {
-        push(
-            attn_scratch_cb,
-            kTileMaxRows * attn_sticks_per_row,
-            attn_stick_aligned,
-            datatype_to_dataformat_converter(attn.dtype()));
-        push(
-            loc_scratch_cb,
-            kTileMaxRows * loc_sticks_per_row,
-            loc_stick_aligned,
-            datatype_to_dataformat_converter(loc.dtype()));
+        push_scratch(attn_scratch, kTileMaxRows * attn_sticks_per_row, attn_stick_aligned);
+        push_scratch(loc_scratch, kTileMaxRows * loc_sticks_per_row, loc_stick_aligned);
     }
     if (attrs.from_offsets) {
-        push(
-            ref_scratch_cb,
-            kTileMaxRows * s.num_refs,
-            ref_stick_aligned,
-            datatype_to_dataformat_converter(args.reference_points->dtype()));
+        push_scratch(ref_scratch, kTileMaxRows * s.num_refs, ref_stick_aligned);
     }
     // The sample stream, sized so that reader and compute can each run one
     // sampling point ahead of the other (see kGeomCbPages and friends).
@@ -554,18 +471,17 @@ MSDACircularBufferPlan derive_circular_buffer_plan(
     // Compute -> writer, double-buffered.
     push(output_tile_cb, 2 * n_d_tiles, tile_nbytes, output_format);
     if (uses_split_gather(s, value.device()->arch())) {
-        // Reader -> writer, one point's gather arguments at a time. Raw uint32
-        // words; the format only satisfies the CB config.
-        push(gather_mailbox_cb, 1, kGatherMailboxNbytes, tt::DataFormat::UInt32);
+        // Reader -> writer, one point's gather arguments at a time.
+        push_scratch(gather_mailbox, 1, kGatherMailboxNbytes);
     }
     if (attrs.device_valid_counts) {
         const uint32_t l1_alignment =
             tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment();
         const uint32_t counts_page = tt::align(s.batch * static_cast<uint32_t>(sizeof(uint32_t)), l1_alignment);
-        push(reader_counts_cb, 1, counts_page, tt::DataFormat::UInt32);
-        push(writer_counts_cb, 1, counts_page, tt::DataFormat::UInt32);
+        push_scratch(reader_counts, 1, counts_page);
+        push_scratch(writer_counts, 1, counts_page);
         // UInt32: compute reads the count with read_tile_value, whose indexing
-        // follows the CB format; a float format would misread the raw word.
+        // follows the DFB format; a float format would misread the raw word.
         push(tile_count_cb, 1, l1_alignment, tt::DataFormat::UInt32);
     }
     return plan;
@@ -579,10 +495,8 @@ uint64_t circular_buffer_bytes_per_core(const MSDACircularBufferPlan& plan) {
     return total;
 }
 
-ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts FusedMSDAOperation::ProgramFactory::create_program_artifacts(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args, Tensor& output) {
-    ProgramDescriptor descriptor{};
-
     const auto s = derive_shapes(attrs, tensor_args);
 
     const auto& value = tensor_args.value;
@@ -594,23 +508,21 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
 
     const uint32_t n_d_tiles = (s.head_dim + kTileWidth - 1) / kTileWidth;
 
-    const auto split = msda_work_split(attrs, s, compute_grid);
+    const auto split = msda_work_split(s, compute_grid);
     const auto& all_cores = split.all_cores;
 
     // ---- page / stick sizes ----
     const auto cb_plan =
         derive_circular_buffer_plan(attrs, tensor_args, s, value.buffer()->buffer_type(), output.dtype());
     const uint32_t value_stick_raw = s.head_dim * value.element_size();
-    const uint32_t output_page_raw = s.num_heads * s.head_dim * output.element_size();
-    const uint32_t value_stick_aligned = page_size_for_cb(cb_plan, value_scratch_cb);
+    const uint32_t value_stick_aligned = page_size_for_cb(cb_plan, value_scratch);
     // Not read back from the plan: the tiled geometry allocates no attn / offset
     // arena, but its reader still reads sticks of these sizes.
     const uint32_t attn_stick_aligned =
         aligned_page_size(attn, (s.weights_packed ? s.num_levels * s.num_points : s.num_points) * attn.element_size());
     const uint32_t loc_stick_aligned =
         aligned_page_size(loc, (s.locations_packed ? s.num_levels * s.num_points * 2u : 2u) * loc.element_size());
-    const uint32_t ref_stick_aligned = attrs.from_offsets ? page_size_for_cb(cb_plan, ref_scratch_cb) : 0;
-    const uint32_t output_page_aligned = aligned_page_size(output, output_page_raw);
+    const uint32_t ref_stick_aligned = attrs.from_offsets ? page_size_for_cb(cb_plan, ref_scratch) : 0;
 
     // Packed value stores the heads back to back in one (b, s) page, so head h
     // is read at byte offset h * D * elem_size, which must be a multiple of
@@ -638,151 +550,190 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
             value.mesh_buffer().alignment());
     }
 
-    // ---- circular buffers (see README.md §6) ----
-    for (const auto& spec : cb_plan) {
-        descriptor.cbs.push_back(CBDescriptor{
-            .total_size = spec.total_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = spec.index,
-                .data_format = spec.data_format,
-                .page_size = spec.page_size,
-            }}},
-        });
+    ProgramSpec spec;
+    spec.name = "fused_msda";
+
+    // ---- DFBs and scratchpads (see README.md §6) ----
+    for (const auto& entry : cb_plan) {
+        if (entry.scratch) {
+            spec.scratchpads.push_back(ScratchpadSpec{
+                .unique_id = ScratchpadSpecName{std::string(entry.name)},
+                .size_per_node = entry.total_size,
+                // The reader posts each split-gather point to the writer through it.
+                .advanced_options = {.allow_instance_multi_binding = entry.name == gather_mailbox},
+            });
+        } else {
+            spec.dataflow_buffers.push_back(DataflowBufferSpec{
+                .unique_id = DFBSpecName{std::string(entry.name)},
+                .entry_size = entry.page_size,
+                .num_entries = entry.total_size / entry.page_size,
+                .data_format_metadata = entry.data_format,
+            });
+        }
     }
     const bool rm_staging = uses_rm_staging(s);
     const bool ref_fp32 = attrs.from_offsets && tensor_args.reference_points->dtype() == DataType::FLOAT32;
-    // The mailbox CB, the semaphores and both kernels' SPLIT_GATHER must agree,
-    // so all of them follow the CB plan.
-    const bool split_gather =
-        std::any_of(cb_plan.begin(), cb_plan.end(), [](const auto& spec) { return spec.index == gather_mailbox_cb; });
-    const uint32_t gather_mailbox_nbytes = split_gather ? page_size_for_cb(cb_plan, gather_mailbox_cb) : 0u;
-    constexpr uint32_t gather_ready_sem = 0;
-    constexpr uint32_t gather_done_sem = 1;
-    // The tiled geometry's CBs, decided by the plan like the split gather.
-    const bool tiled_geometry =
-        std::any_of(cb_plan.begin(), cb_plan.end(), [](const auto& spec) { return spec.index == geom_rm_cb; });
-    const bool tiled_ref_fp32 =
-        std::any_of(cb_plan.begin(), cb_plan.end(), [](const auto& spec) { return spec.index == ref_parts_cb; });
-    if (split_gather) {
-        descriptor.semaphores.push_back(SemaphoreDescriptor{
-            .id = gather_ready_sem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
-        descriptor.semaphores.push_back(SemaphoreDescriptor{
-            .id = gather_done_sem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    // The mailbox, the semaphores and both kernels' SPLIT_GATHER must agree,
+    // so all of them follow the plan.
+    const bool split_gather = planned(cb_plan, gather_mailbox);
+    const uint32_t gather_mailbox_nbytes = split_gather ? page_size_for_cb(cb_plan, gather_mailbox) : 0u;
+    // The tiled geometry's DFBs, decided by the plan like the split gather.
+    const bool tiled_geometry = planned(cb_plan, geom_rm_cb);
+    const bool tiled_ref_fp32 = planned(cb_plan, ref_parts_cb);
+    spec.semaphores.push_back(
+        SemaphoreSpec{.unique_id = SemaphoreSpecName{std::string(gather_ready_sem)}, .target_nodes = all_cores});
+    spec.semaphores.push_back(
+        SemaphoreSpec{.unique_id = SemaphoreSpecName{std::string(gather_done_sem)}, .target_nodes = all_cores});
+
+    // ---- tensors ----
+    spec.tensor_parameters.push_back(
+        TensorParameter{.unique_id = TensorParamName{std::string(value_tensor)}, .spec = value.tensor_spec()});
+    spec.tensor_parameters.push_back(
+        TensorParameter{.unique_id = TensorParamName{std::string(attn_tensor)}, .spec = attn.tensor_spec()});
+    spec.tensor_parameters.push_back(
+        TensorParameter{.unique_id = TensorParamName{std::string(loc_tensor)}, .spec = loc.tensor_spec()});
+    if (attrs.from_offsets) {
+        spec.tensor_parameters.push_back(TensorParameter{
+            .unique_id = TensorParamName{std::string(ref_tensor)},
+            .spec = tensor_args.reference_points->tensor_spec()});
     }
+    if (attrs.device_valid_counts) {
+        spec.tensor_parameters.push_back(TensorParameter{
+            .unique_id = TensorParamName{std::string(counts_tensor)},
+            .spec = tensor_args.num_valid_queries_tensor->tensor_spec()});
+    }
+    spec.tensor_parameters.push_back(
+        TensorParameter{.unique_id = TensorParamName{std::string(output_tensor)}, .spec = output.tensor_spec()});
+
+    // Accessor names are the spec names.
+    auto dfb = [](std::string_view name, DFBEndpointType endpoint_type) {
+        return DFBBinding{
+            .dfb_spec_name = DFBSpecName{std::string(name)},
+            .accessor_name = std::string(name),
+            .endpoint_type = endpoint_type,
+        };
+    };
+    auto scratch = [](std::string_view name, std::string_view accessor_name) {
+        return ScratchpadBinding{
+            .scratchpad_spec_name = ScratchpadSpecName{std::string(name)},
+            .accessor_name = std::string(accessor_name),
+        };
+    };
+    auto tensor = [](std::string_view name, std::string_view accessor_name) {
+        return TensorBinding{
+            .tensor_parameter_name = TensorParamName{std::string(name)},
+            .accessor_name = std::string(accessor_name),
+        };
+    };
+    const Group<SemaphoreBinding> gather_semaphores = {
+        SemaphoreBinding{
+            .semaphore_spec_name = SemaphoreSpecName{std::string(gather_ready_sem)}, .accessor_name = "gather_ready"},
+        SemaphoreBinding{
+            .semaphore_spec_name = SemaphoreSpecName{std::string(gather_done_sem)}, .accessor_name = "gather_done"},
+    };
 
     const auto value_layout = static_cast<uint32_t>(s.value_layout);
+    const auto level_k = level_constants(attrs, s);
+    std::vector<uint32_t> axis_constants;
+    append_axis_constants(axis_constants, level_k.kx, level_k.ky);
+
+    // With device valid counts the kernels read every count with one B * 4-byte
+    // read of page 0, the single page validation guarantees.
+    KernelSpec::CompilerOptions::Defines counts_defines = {{"MSDA_BATCH", std::to_string(s.batch)}};
+    if (attrs.device_valid_counts) {
+        counts_defines.emplace("MSDA_DEVICE_COUNTS", "1");
+    } else if (host_valid_counts(attrs, s)) {
+        counts_defines.emplace("MSDA_HOST_COUNTS", "1");
+    }
+    // Every kernel derives its core's tiles from the valid query counts: the
+    // counts tensor, this common arg, or Q for every batch.
+    const ArrayArgDecl valid_counts_arg{.name = "valid_counts", .size = s.batch};
 
     // ---- reader ----
-    // Compile-time arg order is fixed by fused_msda_reader_common.hpp; both
-    // readers read the same indices.
-    KernelDescriptor::CompileTimeArgs reader_ct{
-        value_scratch_cb,
-        attn_scratch_cb,
-        loc_scratch_cb,
-        input_tile_cb,
-        attrs.from_offsets ? static_cast<uint32_t>(ref_scratch_cb) : 0u,
-        s.head_dim,
-        s.num_queries,
-        s.num_heads,
-        s.num_levels,
-        s.num_points,
-        s.num_keys,
-        s.num_refs,
-        value_stick_aligned,
-        attn_stick_aligned,
-        loc_stick_aligned,
-        ref_stick_aligned,
-        static_cast<uint32_t>(s.locations_packed),
-        static_cast<uint32_t>(s.weights_packed),
-        static_cast<uint32_t>(attrs.reference_mode == MSDAReferenceMode::Level ? 0 : 1),
-        value_layout,
-        // Must match the tensor's DRAM page size, not the D-wide scratch stick.
-        // Packed value is one (B, S) stick of H*D; canonical is one (B, S, H) stick of D; head-major is
-        // 32 keys of one head.
-        static_cast<uint32_t>(value.buffer()->page_size()),
-        static_cast<uint32_t>(attrs.from_offsets),
-        geom_x_cb,
-        geom_y_cb,
-        attn_tile_cb,
-        corner_cb,
-        kGeomCbPages,
-        static_cast<uint32_t>(rm_staging),
-        static_cast<uint32_t>(split_gather),
-        gather_ready_sem,
-        gather_done_sem,
-        gather_mailbox_cb,
-        gather_mailbox_nbytes,
-        static_cast<uint32_t>(tiled_geometry),
-        geom_rm_cb,
-        ref_tile_cb,
-        const_cb,
-        static_cast<uint32_t>(s.locations_heads_packed),
+    KernelSpec reader{
+        .unique_id = KernelSpecName{std::string(reader_kernel)},
+        .source = std::string(kKernelDir) +
+                  (attrs.from_offsets ? "dataflow/reader_msda_v2.cpp" : "dataflow/reader_msda_v1.cpp"),
+        .compiler_options = {.defines = counts_defines},
+        .dfb_bindings =
+            {
+                dfb(input_tile_cb, DFBEndpointType::PRODUCER),
+                dfb(corner_cb, DFBEndpointType::CONSUMER),
+            },
+        .semaphore_bindings = gather_semaphores,
+        .scratchpad_bindings = {scratch(value_scratch, value_scratch)},
+        .tensor_bindings =
+            {
+                tensor(value_tensor, "value"),
+                tensor(attn_tensor, "attn"),
+                tensor(loc_tensor, attrs.from_offsets ? "off" : "loc"),
+            },
+        .compile_time_args =
+            {
+                {"head_dim", s.head_dim},
+                {"num_queries", s.num_queries},
+                {"num_heads", s.num_heads},
+                {"num_levels", s.num_levels},
+                {"num_points", s.num_points},
+                {"num_keys", s.num_keys},
+                {"num_refs", s.num_refs},
+                {"value_stick_nbytes", value_stick_aligned},
+                {"attn_stick_nbytes", attn_stick_aligned},
+                {"loc_stick_nbytes", loc_stick_aligned},
+                {"ref_stick_nbytes", ref_stick_aligned},
+                {"loc_packed", static_cast<uint32_t>(s.locations_packed)},
+                {"attn_packed", static_cast<uint32_t>(s.weights_packed)},
+                {"ref_mode", static_cast<uint32_t>(attrs.reference_mode == MSDAReferenceMode::Level ? 0 : 1)},
+                {"value_layout", value_layout},
+                {"from_offsets", static_cast<uint32_t>(attrs.from_offsets)},
+                {"geom_cb_pages", kGeomCbPages},
+                {"rm_staging", static_cast<uint32_t>(rm_staging)},
+                {"split_gather", static_cast<uint32_t>(split_gather)},
+                {"gather_mailbox_nbytes", gather_mailbox_nbytes},
+                {"tiled_geometry", static_cast<uint32_t>(tiled_geometry)},
+                {"loc_heads_in_page", static_cast<uint32_t>(s.locations_heads_packed)},
+            },
+        // axis_constants: the tiled geometry's reader writes the per-level
+        // constants into its matrices. Declared in every mode, as the kernel
+        // names it in every mode.
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"core_index"},
+             .common_runtime_arg_names = {"num_cores"},
+             .common_runtime_array_args =
+                 {{.name = "levels", .size = 2 * s.num_levels},
+                  {.name = "axis_constants", .size = kAxisConstantsPerLevel * s.num_levels}}},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
-    TensorAccessorArgs(*value.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*attn.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*loc.buffer()).append_to(reader_ct);
+    if (tiled_geometry) {
+        reader.dfb_bindings.push_back(dfb(geom_rm_cb, DFBEndpointType::PRODUCER));
+        reader.dfb_bindings.push_back(dfb(ref_tile_cb, DFBEndpointType::PRODUCER));
+        reader.dfb_bindings.push_back(dfb(const_cb, DFBEndpointType::PRODUCER));
+    } else {
+        reader.dfb_bindings.push_back(dfb(geom_x_cb, DFBEndpointType::PRODUCER));
+        reader.dfb_bindings.push_back(dfb(geom_y_cb, DFBEndpointType::PRODUCER));
+        reader.dfb_bindings.push_back(dfb(attn_tile_cb, DFBEndpointType::PRODUCER));
+        reader.scratchpad_bindings.push_back(scratch(attn_scratch, attn_scratch));
+        reader.scratchpad_bindings.push_back(scratch(loc_scratch, loc_scratch));
+    }
     if (attrs.from_offsets) {
-        TensorAccessorArgs(*tensor_args.reference_points->buffer()).append_to(reader_ct);
+        reader.scratchpad_bindings.push_back(scratch(ref_scratch, ref_scratch));
+        reader.tensor_bindings.push_back(tensor(ref_tensor, "ref"));
     }
-    // The kernels read every count with one B * 4-byte read of page 0, the
-    // single page validation guarantees.
-    KernelDescriptor::Defines counts_defines;
-    if (attrs.device_valid_counts) {
-        TensorAccessorArgs(*tensor_args.num_valid_queries_tensor->buffer()).append_to(reader_ct);
-        counts_defines = {
-            {"MSDA_DEVICE_COUNTS", "1"},
-            {"MSDA_BATCH", std::to_string(s.batch)},
-            {"MSDA_TILE_COUNT_CB", std::to_string(tile_count_cb)},
-        };
+    if (split_gather) {
+        reader.scratchpad_bindings.push_back(scratch(gather_mailbox, gather_mailbox));
     }
-
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        std::string(kKernelDir) + (attrs.from_offsets ? "dataflow/reader_msda_v2.cpp" : "dataflow/reader_msda_v1.cpp");
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_ct);
-    reader_desc.defines = counts_defines;
     if (attrs.device_valid_counts) {
-        reader_desc.defines.emplace_back("MSDA_READER_COUNTS_CB", std::to_string(reader_counts_cb));
+        reader.dfb_bindings.push_back(dfb(tile_count_cb, DFBEndpointType::PRODUCER));
+        reader.scratchpad_bindings.push_back(scratch(reader_counts, "counts"));
+        reader.tensor_bindings.push_back(tensor(counts_tensor, "counts"));
+    } else if (host_valid_counts(attrs, s)) {
+        reader.runtime_arg_schema.common_runtime_array_args.push_back(valid_counts_arg);
     }
     if (ref_fp32) {
-        reader_desc.defines.emplace_back("REF_FP32", "1");
+        reader.compiler_options.defines.emplace("REF_FP32", "1");
     }
-    reader_desc.config = ReaderConfigDescriptor{};
 
     // ---- compute (shared by V1 and V2) ----
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = std::string(kKernelDir) + "compute/compute_msda.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    if (attrs.device_valid_counts) {
-        compute_desc.defines = counts_defines;
-    }
-    compute_desc.compile_time_args = {
-        input_tile_cb,
-        scalar_tile_cb,
-        output_tile_cb,
-        n_d_tiles,
-        geom_x_cb,
-        geom_y_cb,
-        attn_tile_cb,
-        corner_cb,
-        s.num_levels,
-        s.num_points,
-        static_cast<uint32_t>(attrs.from_offsets),
-        static_cast<uint32_t>(rm_staging),
-        tiled_input_cb,
-        static_cast<uint32_t>(tiled_geometry),
-        geom_rm_cb,
-        geom_operand_cb,
-        ref_tile_cb,
-        const_cb,
-        weight_cb,
-        static_cast<uint32_t>(tiled_ref_fp32),
-        ref_parts_cb,
-    };
     // fp32 destination: the geometry builds px, which reaches the feature map's
     // extent. In a 16-bit destination the ulp at 200 is 1.0, so floor(px) and
     // the fraction it feeds are lost outright on the larger levels and bilinear
@@ -793,113 +744,198 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
     // unsupported alongside a 32-bit destination (docs/L1_ACCUMULATION_FP32_ANALYSIS.md;
     // sdpa_fw disables L1 acc when the flag is on). Validated on Blackhole;
     // Wormhole is unverified.
-    ComputeConfigDescriptor compute_cfg{};
-    compute_cfg.fp32_dest_acc_en = true;
+    //
+    // HiFi4 is required by the tiled geometry: its matmuls must reproduce bf16
+    // data exactly, and only HiFi4 multiplies every mantissa bit of both
+    // sources: in0 (the data) is SrcB, in1 (the bf16-exact constants) is SrcA
+    // (tech_reports/matrix_engine/matrix_engine.md).
+    ComputeHardwareConfig compute_hw{
+        .fpu_math_fidelity = MathFidelity::HiFi4,
+        .enable_32_bit_dest = true,
+    };
     // copy_tile through SrcA keeps 10 of a float32 reference point's 23 mantissa
     // bits; unpacking straight into the 32-bit destination keeps all of them.
     if (ref_fp32) {
-        compute_cfg.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
         if (tiled_geometry) {
-            compute_cfg.unpack_to_dest_mode[ref_tile_cb] = UnpackToDestMode::UnpackToDestFp32;
+            compute_hw.unpack_modes.emplace(DFBSpecName{std::string(ref_tile_cb)}, UnpackMode::UnpackToDest);
         } else {
-            compute_cfg.unpack_to_dest_mode[geom_x_cb] = UnpackToDestMode::UnpackToDestFp32;
-            compute_cfg.unpack_to_dest_mode[geom_y_cb] = UnpackToDestMode::UnpackToDestFp32;
+            compute_hw.unpack_modes.emplace(DFBSpecName{std::string(geom_x_cb)}, UnpackMode::UnpackToDest);
+            compute_hw.unpack_modes.emplace(DFBSpecName{std::string(geom_y_cb)}, UnpackMode::UnpackToDest);
         }
     }
-    // HiFi4 (the default) is required by the tiled geometry: its matmuls must
-    // reproduce bf16 data exactly, and only HiFi4 multiplies every mantissa bit
-    // of both sources: in0 (the data) is SrcB, in1 (the bf16-exact constants)
-    // is SrcA (tech_reports/matrix_engine/matrix_engine.md).
-    compute_cfg.math_fidelity = MathFidelity::HiFi4;
-    compute_desc.config = compute_cfg;
+    KernelSpec compute{
+        .unique_id = KernelSpecName{std::string(compute_kernel)},
+        .source = std::string(kKernelDir) + "compute/compute_msda.cpp",
+        // -O3: the level this kernel is tuned at (the Metal 2.0 default is -O2).
+        .compiler_options = {.defines = counts_defines, .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                dfb(input_tile_cb, DFBEndpointType::CONSUMER),
+                dfb(scalar_tile_cb, DFBEndpointType::PRODUCER),
+                dfb(scalar_tile_cb, DFBEndpointType::CONSUMER),
+                dfb(corner_cb, DFBEndpointType::PRODUCER),
+                dfb(output_tile_cb, DFBEndpointType::PRODUCER),
+            },
+        .compile_time_args =
+            {
+                {"n_d_tiles", n_d_tiles},
+                {"num_heads", s.num_heads},
+                {"num_queries", s.num_queries},
+                {"num_levels", s.num_levels},
+                {"num_points", s.num_points},
+                {"from_offsets", static_cast<uint32_t>(attrs.from_offsets)},
+                {"rm_staging", static_cast<uint32_t>(rm_staging)},
+                {"tiled_geometry", static_cast<uint32_t>(tiled_geometry)},
+                {"tiled_ref_fp32", static_cast<uint32_t>(tiled_ref_fp32)},
+            },
+        .runtime_arg_schema =
+            {.common_runtime_array_args = {{.name = "axis_constants", .size = kAxisConstantsPerLevel * s.num_levels}}},
+        .hw_config = std::move(compute_hw),
+    };
+    if (rm_staging) {
+        compute.dfb_bindings.push_back(dfb(tiled_input_cb, DFBEndpointType::PRODUCER));
+        compute.dfb_bindings.push_back(dfb(tiled_input_cb, DFBEndpointType::CONSUMER));
+    }
+    if (tiled_geometry) {
+        compute.dfb_bindings.push_back(dfb(geom_rm_cb, DFBEndpointType::CONSUMER));
+        compute.dfb_bindings.push_back(dfb(geom_operand_cb, DFBEndpointType::PRODUCER));
+        compute.dfb_bindings.push_back(dfb(geom_operand_cb, DFBEndpointType::CONSUMER));
+        compute.dfb_bindings.push_back(dfb(ref_tile_cb, DFBEndpointType::CONSUMER));
+        compute.dfb_bindings.push_back(dfb(const_cb, DFBEndpointType::CONSUMER));
+        compute.dfb_bindings.push_back(dfb(weight_cb, DFBEndpointType::PRODUCER));
+        compute.dfb_bindings.push_back(dfb(weight_cb, DFBEndpointType::CONSUMER));
+        if (tiled_ref_fp32) {
+            compute.dfb_bindings.push_back(dfb(ref_parts_cb, DFBEndpointType::PRODUCER));
+            compute.dfb_bindings.push_back(dfb(ref_parts_cb, DFBEndpointType::CONSUMER));
+        }
+    } else {
+        compute.dfb_bindings.push_back(dfb(geom_x_cb, DFBEndpointType::CONSUMER));
+        compute.dfb_bindings.push_back(dfb(geom_y_cb, DFBEndpointType::CONSUMER));
+        compute.dfb_bindings.push_back(dfb(attn_tile_cb, DFBEndpointType::CONSUMER));
+    }
+    if (attrs.device_valid_counts) {
+        compute.dfb_bindings.push_back(dfb(tile_count_cb, DFBEndpointType::CONSUMER));
+    } else {
+        compute.runtime_arg_schema.runtime_arg_names = {"core_index"};
+        compute.runtime_arg_schema.common_runtime_arg_names = {"num_cores"};
+        if (host_valid_counts(attrs, s)) {
+            compute.runtime_arg_schema.common_runtime_array_args.push_back(valid_counts_arg);
+        }
+    }
 
     // ---- writer (shared by V1 and V2) ----
-    // Compile-time arg order is fixed by writer_msda.cpp.
-    KernelDescriptor::CompileTimeArgs writer_ct{
-        output_tile_cb,
-        output_page_aligned,
-        s.head_dim,
-        static_cast<uint32_t>(split_gather),
-        gather_ready_sem,
-        gather_done_sem,
-        gather_mailbox_cb,
-        gather_mailbox_nbytes,
-        s.num_levels * s.num_points,
-        s.num_heads,
-        s.num_keys,
-        value_layout,
-        value_stick_aligned,
-        static_cast<uint32_t>(value.buffer()->page_size()),
+    KernelSpec writer{
+        .unique_id = KernelSpecName{std::string(writer_kernel)},
+        .source = std::string(kKernelDir) + "dataflow/writer_msda.cpp",
+        .compiler_options = {.defines = counts_defines},
+        .dfb_bindings = {dfb(output_tile_cb, DFBEndpointType::CONSUMER)},
+        .semaphore_bindings = gather_semaphores,
+        .tensor_bindings =
+            {
+                tensor(output_tensor, "output"),
+                tensor(value_tensor, "value"),
+            },
+        .compile_time_args =
+            {
+                {"head_dim", s.head_dim},
+                {"split_gather", static_cast<uint32_t>(split_gather)},
+                {"gather_mailbox_nbytes", gather_mailbox_nbytes},
+                {"points_per_block", s.num_levels * s.num_points},
+                {"num_heads", s.num_heads},
+                {"num_keys", s.num_keys},
+                {"value_layout", value_layout},
+                {"value_stick_nbytes", value_stick_aligned},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"core_index"}, .common_runtime_arg_names = {"num_cores"}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
-    TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
-    TensorAccessorArgs(*value.buffer()).append_to(writer_ct);
+    if (split_gather) {
+        writer.scratchpad_bindings.push_back(scratch(gather_mailbox, gather_mailbox));
+    }
     if (attrs.device_valid_counts) {
-        TensorAccessorArgs(*tensor_args.num_valid_queries_tensor->buffer()).append_to(writer_ct);
+        writer.scratchpad_bindings.push_back(scratch(writer_counts, "counts"));
+        writer.tensor_bindings.push_back(tensor(counts_tensor, "counts"));
+    } else if (host_valid_counts(attrs, s)) {
+        writer.runtime_arg_schema.common_runtime_array_args.push_back(valid_counts_arg);
+    }
+    writer.compiler_options.defines.emplace("MSDA_NUM_QUERIES", std::to_string(s.num_queries));
+
+    // ---- run args ----
+    // Every core-invariant arg is common; per core only the work split's.
+    ProgramRunArgs::KernelRunArgs reader_run_args{.kernel = reader.unique_id};
+    ProgramRunArgs::KernelRunArgs compute_run_args{.kernel = compute.unique_id};
+    ProgramRunArgs::KernelRunArgs writer_run_args{.kernel = writer.unique_id};
+    std::vector<uint32_t> levels;
+    levels.reserve(2 * s.num_levels);
+    for (uint32_t l = 0, level_start = 0; l < s.num_levels; ++l) {
+        const uint32_t h = attrs.spatial_shapes_hw[2 * l];
+        const uint32_t w = attrs.spatial_shapes_hw[2 * l + 1];
+        levels.insert(levels.end(), {w, level_start});
+        level_start += h * w;
+    }
+    reader_run_args.common_runtime_array_arg_values["levels"] = levels;
+    reader_run_args.common_runtime_array_arg_values["axis_constants"] = axis_constants;
+    compute_run_args.common_runtime_array_arg_values["axis_constants"] = axis_constants;
+    // core_index and num_cores never change on a cache hit.
+    const auto num_cores = static_cast<uint32_t>(split.cores.size());
+    reader_run_args.common_runtime_arg_values["num_cores"] = num_cores;
+    writer_run_args.common_runtime_arg_values["num_cores"] = num_cores;
+    auto& reader_core_index = reader_run_args.runtime_arg_values["core_index"];
+    auto& writer_core_index = writer_run_args.runtime_arg_values["core_index"];
+    for (uint32_t i = 0; i < num_cores; ++i) {
+        reader_core_index[split.cores[i]] = i;
+        writer_core_index[split.cores[i]] = i;
+    }
+    if (!attrs.device_valid_counts) {
+        compute_run_args.common_runtime_arg_values["num_cores"] = num_cores;
+        compute_run_args.runtime_arg_values["core_index"] = reader_core_index;
+    }
+    if (host_valid_counts(attrs, s)) {
+        const auto counts = valid_counts(attrs, s);
+        reader_run_args.common_runtime_array_arg_values["valid_counts"] = counts;
+        compute_run_args.common_runtime_array_arg_values["valid_counts"] = counts;
+        writer_run_args.common_runtime_array_arg_values["valid_counts"] = counts;
     }
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = std::string(kKernelDir) + "dataflow/writer_msda.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct);
-    writer_desc.config = WriterConfigDescriptor{};
-    if (attrs.device_valid_counts) {
-        writer_desc.defines = counts_defines;
-        writer_desc.defines.emplace_back("MSDA_WRITER_COUNTS_CB", std::to_string(writer_counts_cb));
-        writer_desc.defines.emplace_back("MSDA_NUM_QUERIES", std::to_string(s.num_queries));
-    }
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(compute));
+    spec.kernels.push_back(std::move(writer));
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "fused_msda",
+        .kernels =
+            {KernelSpecName{std::string(reader_kernel)},
+             KernelSpecName{std::string(compute_kernel)},
+             KernelSpecName{std::string(writer_kernel)}},
+        .target_nodes = all_cores,
+    });
 
-    // ---- per-core runtime args ----
-    // Plain addresses, not Buffer* bindings: override_runtime_arguments rewrites
-    // every arg on a cache hit, addresses included. num_valid_queries changes the
-    // tile lists and is excluded from the program hash, so buffer bindings alone
-    // cannot refresh a hit.
-    // Order must match kReaderKernel, kComputeKernel, kWriterKernel.
-    auto rt = msda_runtime_args(attrs, tensor_args, output, s, split, tiled_geometry);
-    for (size_t i = 0; i < split.cores.size(); ++i) {
-        const auto& core = split.cores[i];
-        reader_desc.runtime_args.emplace_back(core, std::move(rt.reader[i]));
-        compute_desc.runtime_args.emplace_back(core, std::move(rt.compute[i]));
-        writer_desc.runtime_args.emplace_back(core, std::move(rt.writer[i]));
-    }
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(compute_run_args), std::move(writer_run_args)};
+    append_tensor_args(run_args, attrs, tensor_args, output);
 
-    descriptor.kernels.push_back(std::move(reader_desc));
-    descriptor.kernels.push_back(std::move(compute_desc));
-    descriptor.kernels.push_back(std::move(writer_desc));
-
-    return descriptor;
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-void FusedMSDAOperation::ProgramFactory::override_runtime_arguments(
-    Program& program,
+ProgramRunArgs FusedMSDAOperation::ProgramFactory::override_runtime_arguments(
     const operation_attributes_t& attrs,
     const tensor_args_t& tensor_args,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    ProgramRunArgs run_args;
     const auto s = derive_shapes(attrs, tensor_args);
-    const auto split = msda_work_split(attrs, s, tensor_args.value.device()->compute_with_storage_grid_size());
-    const auto cb_plan =
-        derive_circular_buffer_plan(attrs, tensor_args, s, tensor_args.value.buffer()->buffer_type(), output.dtype());
-    const bool tiled_geometry =
-        std::any_of(cb_plan.begin(), cb_plan.end(), [](const auto& spec) { return spec.index == geom_rm_cb; });
-    const auto rt = msda_runtime_args(attrs, tensor_args, output, s, split, tiled_geometry);
-    const auto patch = [&](uint32_t kernel, const CoreCoord& core, const std::vector<uint32_t>& values) {
-        auto& args = GetRuntimeArgs(program, kernel, core);
-        TT_FATAL(
-            args.size() == values.size(),
-            "fused_msda: internal error, runtime-arg count changed on a cache hit (kernel {}, core {}: {} cached, {} "
-            "now)",
-            kernel,
-            core,
-            args.size(),
-            values.size());
-        std::copy(values.begin(), values.end(), args.data());
-    };
-    for (size_t i = 0; i < split.cores.size(); ++i) {
-        patch(kReaderKernel, split.cores[i], rt.reader[i]);
-        patch(kComputeKernel, split.cores[i], rt.compute[i]);
-        patch(kWriterKernel, split.cores[i], rt.writer[i]);
+    if (host_valid_counts(attrs, s)) {
+        const auto counts = valid_counts(attrs, s);
+        for (const auto name : {reader_kernel, compute_kernel, writer_kernel}) {
+            ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = KernelSpecName{std::string(name)}};
+            kernel_run_args.common_runtime_array_arg_values["valid_counts"] = counts;
+            run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+        }
     }
+    append_tensor_args(run_args, attrs, tensor_args, output);
+    return run_args;
 }
 
 }  // namespace ttnn::operations::experimental::fused_msda
