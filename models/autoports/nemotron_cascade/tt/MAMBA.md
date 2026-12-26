@@ -931,3 +931,49 @@ opt-in schedule and keeps the old arithmetic and precision.
   32 tokens or 1.09–2.18 ms per 1024 tokens across the model.
   Estimate 0.23 h, active 0.05 h plus offline compilation of all
   three variants. No extra L1 operand storage.
+
+#### First measurements at 32447b0de75
+
+The combined job ran for 142.03 s after 0.95 h queued. Every
+candidate matched all four ranks for 128 B1 output rows, final
+history and state, and across all compared projection rows. Each
+B1 launch also ran independent prefill-to-63 resumption checks.
+Times below are trace medians in µs.
+
+| B1 mask | Before TP | Group gather cycles | Last gather cycles |
+|---:|---:|---:|---:|
+| 25 | 62.469 | 1,953 | 3,421 |
+| 537 | 64.639 | 3,597 | 3,436 |
+| 1049 | 61.544 | 1,454 | 2,626 |
+| 2073 | 62.491 | 1,768 | 3,264 |
+| 4121 | 62.513 | 1,883 | 3,421 |
+| 5145 | 61.746 | 1,500 | 2,624 |
+| 4633 | 64.843 | 3,711 | 3,436 |
+| 5657 | 63.728 | 3,211 | 2,639 |
+| 6681 | 64.273 | 3,504 | 3,282 |
+
+Deferring the final state write exposed contention on the group
+gather. Grouped BF16 square inputs did not help B1. Select explicit
+one-packet pulls alone for integration (1024 added to the B1
+schedule). The measured saving predicts 0.0213 ms per step.
+Reproduce with `tt.test_mamba --steps 128 --probe 25 --dump SOLO`,
+then `--steps 128 --against SOLO --overlap-sweep --benchmark`.
+Leave `CASCADE_MAMBA_PACKET=0` for the sweep.
+
+| DUAL | T128 M | T128 GQA | T1024 M | T1024 GQA | Embedded T128 M |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 85.773 | 67.787 | 533.104 | 492.958 | 116.369 |
+| 1 | 82.668 | 64.884 | 507.668 | 471.270 | |
+| 3 | 78.805 | 65.467 | 460.571 | 420.970 | 107.406 |
+| 7 | 77.860 | 59.260 | 461.426 | 414.386 | 109.458 |
+
+Select DUAL=7 for integration. The last T1024 gather dropped
+52,058 → 40,414 cycles for M, 50,947 → 36,804 for GQA. Group one
+retains a single-NoC first slab to overlap weight reads. This
+predicts 0.232 ms at T128, 2.12 ms at T1024 using FP32 residuals
+without first-layer embedding. Reproduce with
+`CASCADE_PROMPT_DUAL=0 CASCADE_PROMPT_NORM=5 CASCADE_PROMPT_PHASE=0`
+and `tt.test_prompt_projection --cases project --fp32 --length
+128 --benchmark --profile --dual-relay 1 3 7`, then `--length 1024`.
+The additional embedding trial used `--length 128 --embed
+--dual-relay 3 7`.
