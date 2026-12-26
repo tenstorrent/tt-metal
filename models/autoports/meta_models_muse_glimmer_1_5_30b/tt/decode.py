@@ -325,7 +325,7 @@ class Decode:
         if self.halves & 1:
             kv = [t.buffer_address() for t in self.kv]
             for u, c in enumerate(PREP[: self.valid]):
-                pn[c[0]][c[1]] = [u, col.x, col.y, *(t.buffer_address() for t in self.rope), *full]
+                pn[c[0]][c[1]] = [u, col.x, col.y, *(t.buffer_address() for t in self.rope), *full, *xy(PREP[:1])]
                 pc[c[0]][c[1]] = [u]
             for i, c in enumerate(self.sd):
                 sb[c[0]][c[1]] = [i, self.table.buffer_address()] + kv
