@@ -1,5 +1,5 @@
 """Tokens per step of the device's drafts on the texts of reference/draft_accept.py. args: file of texts, tag to save under, K,.. [weights: rest,
-feed-forward,head,fidelity; several sets divided by /, saved under TAG.844 and so on]. DRAFT_ROWS=8: the program of 8 rows (K 7, 3). The context K, V are the program's own (stage A, 16 tokens a launch, fp32 taps); then
+feed-forward,head,fidelity; several sets divided by /, saved under TAG.844 and so on]. A fifth argument: the program's rows (8: K 7, 3). The context K, V are the program's own (stage A, 16 tokens a launch, fp32 taps); then
 one draft per start position. Compare with: reference/draft_accept.py report --variants raw --skip 300 --ks 3 7 15 --file F --tag TAG"""
 import json, os, sys, time
 import numpy as np, torch, ttnn
@@ -20,7 +20,7 @@ def inputs(rig, vpos, npos, lead, tok):
 
 
 def run(mesh, file, tag, ks, dtypes):
-    ck = L.Checkpoint(); R = int(os.environ.get("DRAFT_ROWS", 16)); rig = Rig(mesh, ck, dtypes=dtypes, rows=R); A, B = rig.draft("A"), rig.draft("B5H"); (out := f"{REF}{tag}") and os.makedirs(out, exist_ok=True); sums = {k: [0.0, 0.0] for k in ks}
+    ck = L.Checkpoint(); R = int(sys.argv[5]) if len(sys.argv) > 5 else 16; rig = Rig(mesh, ck, dtypes=dtypes, rows=R); A, B = rig.draft("A"), rig.draft("B5H"); (out := f"{REF}{tag}") and os.makedirs(out, exist_ok=True); sums = {k: [0.0, 0.0] for k in ks}
     t = torch.zeros(1, 1, 64, R * PT, dtype=torch.int32)  # every row: block j at physical block j
     for u in range(R):
         for j in range(128): t[0, 0, (j + 4 * u) % 64, u * PT + j // 64] = j

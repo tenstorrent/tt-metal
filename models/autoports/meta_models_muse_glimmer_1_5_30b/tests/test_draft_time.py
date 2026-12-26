@@ -19,7 +19,7 @@ def marks(dr, chip=0):
     say("K, V of layer 0 read", torch.stack([at(c)[0, 0] for c in dr.sd if at(c)[0, 0]])); say("K, V of layer 4 read", torch.stack([at(c)[0, 4] for c in dr.sd if at(c)[0, 4]]))
     if A:
         for i, n in ((1, "taps on the strips"), (2, "fc reduced"), (3, "context handed over")): say(n, st[:, 1, i])
-        say("K, V blocks complete", torch.stack([at(c)[1, 0] for c in dr.sd if at(c)[1, 0]]))
+        say("K, V of layer 0 complete", torch.stack([at(c)[1, 0] for c in dr.sd if at(c)[1, 0]]))
     if B:
         for k in range(l):
             if k in (0, l - 1):
