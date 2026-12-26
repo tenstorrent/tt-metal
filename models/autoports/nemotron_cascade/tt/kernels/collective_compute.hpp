@@ -39,8 +39,12 @@ inline void collective_sum(uint32_t core) {
     }
     copy_tile(35, 0, 1);
     add_binary_tile(0, 1, 0);
+#if BATCH_SIZE == 32
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, cascade_residual_rne, (8), 0, VectorMode::RC));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, cascade_residual_rne, (2 * ((BATCH_SIZE + 3) / 4)), 0, VectorMode::R));
+#endif
     tile_regs_commit();
     cb_reserve_back(6, 1);
     tile_regs_wait();

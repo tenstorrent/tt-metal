@@ -30,41 +30,43 @@ def _cb(index, count):
     return ttnn.CBDescriptor(total_size=2048 * count, core_ranges=_grid(0, 0, 9, 9), format_descriptors=[fmt])
 
 
+class CollectivePool:
+    """The two alternating receive sites occupy disjoint pairs of x=10 helpers."""
+
+    def __init__(self, mesh, rows=32):
+        self.mesh = mesh
+        self.rows = rows
+        self.helpers = [ttnn.CoreCoord(10, y) for y in range(4)]
+        self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
+        grid = _grid(10, 0, 10, 3)
+        pages = (4 * 42 * 64 * rows + 2047) // 2048
+        memory = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(grid, (32, 32 * pages), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        self.buf = ttnn.empty(
+            [1, 1, 32, 4 * pages * 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=memory
+        )
+        self.sem = ttnn.create_global_semaphore(mesh, grid, 0)
+
+
 class Collective:
-    def __init__(self, mesh, batch):
-        if tuple(mesh.shape) != (1, 4) or not 1 <= batch <= 16:
-            raise ValueError("Expected a 1x4 TP mesh with 1..16 active rows")
+    def __init__(self, mesh, batch, pool=None):
+        if tuple(mesh.shape) != (1, 4) or not (1 <= batch <= 16 or batch == 32):
+            raise ValueError("Expected a 1x4 TP mesh with 1..16 or 32 active rows")
+        self.pool = pool if pool is not None else CollectivePool(mesh, batch)
+        if self.pool.mesh is not mesh or batch > self.pool.rows:
+            raise ValueError("Incompatible ring receive pool")
         self.mesh = mesh
         self.batch = batch
         self.payload = 42 * 64 * batch
         self.chunk = min(self.payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 32 * 32)
-        self.helpers = [ttnn.CoreCoord(10, y) for y in range(2)]
-        self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
         self.workers = _grid(0, 0, 9, 9)
-        self.all_cores = self.workers.merge(_grid(10, 0, 10, 1))
-        pages = (4 * self.payload + 2047) // 2048
-        memory = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(_grid(10, 0, 10, 1), (32, 32 * pages), ttnn.ShardOrientation.ROW_MAJOR),
-        )
-        self.sites = [
-            (
-                ttnn.empty(
-                    [1, 1, 32, 2 * pages * 32],
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=mesh,
-                    memory_config=memory,
-                ),
-                ttnn.create_global_semaphore(mesh, _grid(10, 0, 10, 1), 0),
-            )
-            for _ in range(2)
-        ]
 
-    def _sender(self, program, rank, link, slot, sem, corners):
-        core = self.helpers[link]
-        target = self.targets[link]
+    def _sender(self, program, rank, site, link, slot, sem, corners):
+        core = self.pool.helpers[2 * site + link]
+        target = self.pool.targets[2 * site + link]
         args = ttnn.RuntimeArgs()
         args[core.x][core.y] = [slot, sem, target.x, target.y, link, *corners]
         sender = ttnn.KernelDescriptor(
@@ -92,11 +94,14 @@ class Collective:
         program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
 
     def program(self, desc, site):
-        buf, sem = self.sites[site]
+        if site not in (0, 1):
+            raise ValueError("Alternate site 0 and site 1")
+        buf, sem = self.pool.buf, self.pool.sem
+        all_cores = self.workers.merge(_grid(10, 2 * site, 10, 2 * site + 1))
         base, gate = buf.buffer_address(), ttnn.get_global_semaphore_address(sem)
         mesh_program = ttnn.MeshProgramDescriptor()
         semaphores = list(desc.semaphores) + [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in (6, 7, 8)
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (6, 7, 8)
         ]
         cbs = [*desc.cbs, _cb(34, 4), _cb(35, 1)]
         for rank in range(4):
@@ -105,20 +110,20 @@ class Collective:
             for i in range(84):
                 rt = writer[i % 10][i // 10]
                 rt[10] = base
-                for link, target in enumerate(self.targets):
+                for link, target in enumerate(self.pool.targets[2 * site : 2 * site + 2]):
                     rt[11 + link] = target.x + (target.y << 8)
                 rt[13] = rank
             corners = list(writer[0][0])[6:8]
             for link in range(2):
-                self._sender(program, rank, link, base + rank * self.payload, gate, corners)
+                self._sender(program, rank, site, link, base + rank * self.payload, gate, corners)
             coord = ttnn.MeshCoordinate(0, rank)
             mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
         return mesh_program
 
 
-def probe(mesh, batch):
+def probe(mesh, batch, pool):
     """Inject known producer tiles, check each chip and time alternating sites under trace."""
-    collective = Collective(mesh, batch)
+    collective = Collective(mesh, batch, pool)
     print(f"B{batch} payload={collective.payload} chunk={collective.chunk}")
     torch.manual_seed(721)
     x = torch.randn(32, 2688, dtype=torch.bfloat16)
@@ -185,8 +190,10 @@ def probe(mesh, batch):
     step()
     check()
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    step()
-    ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        step()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
     ttnn.synchronize_device(mesh)
     start = time.perf_counter()
     for _ in range(100):
@@ -207,7 +214,8 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        for batch_size in (1, 16):
-            probe(device, batch_size)
+        pool = CollectivePool(device)
+        for batch_size in (1, 16, 32):
+            probe(device, batch_size, pool)
     finally:
         ttnn.close_mesh_device(device)

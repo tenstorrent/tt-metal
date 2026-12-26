@@ -4,7 +4,7 @@
 #include "api/dataflow/dataflow_api.h"
 
 // Each of two links gathers 42 adjacent output columns at its own L1 helper.
-// Only the first BATCH_SIZE rows of each face carry data (B <= 16).
+// Read both upper faces for B16 and all four faces for B32.
 inline void collective_write(uint32_t core) {
     if (core >= 84) {
         return;
@@ -20,7 +20,7 @@ inline void collective_write(uint32_t core) {
     cb_wait_front(6, 1);
     const uint32_t src = get_read_ptr(6);
     const uint32_t target = slots + local * payload;
-    if constexpr (BATCH_SIZE == 16) {
+    if constexpr (BATCH_SIZE >= 16) {
         noc_async_write(src, helper(target), bytes);
     } else {
         noc_async_write(src, helper(target), face);
@@ -35,7 +35,7 @@ inline void collective_write(uint32_t core) {
     const uint32_t out = get_write_ptr(34);
     for (uint32_t rank = 0; rank < 4; ++rank) {
         const uint32_t offset = slots + rank * payload;
-        if constexpr (BATCH_SIZE == 16) {
+        if constexpr (BATCH_SIZE >= 16) {
             noc_async_read(helper(offset), out + 2048 * rank, bytes);
         } else {
             noc_async_read(helper(offset), out + 2048 * rank, face);
