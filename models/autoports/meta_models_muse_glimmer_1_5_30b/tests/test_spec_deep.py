@@ -29,7 +29,7 @@ if __name__ == "__main__":
     ids = [i for t in json.load(open(W + "ref/draft/texts_gpqa.json")) for i in t["ids"]]
     try:
         m = MuseGlimmerForCausalLM.initialize_vllm_model(None, mesh, USERS, 1 << 20)
-        m.allocate_kv_cache_per_layer([((800, 1, BLOCK, 128), torch.bfloat16, i) for i in range(52)])
+        m.allocate_kv_cache_per_layer([((8192, 1, BLOCK, 128), torch.bfloat16, i) for i in range(52)])
         for trace in (False, True):
             m.warmup_model_prefill(m.kv, trace); m.warmup_model_decode(m.kv, trace)
         random.seed(0); mine = list(range(600, 600 + CONTEXT // BLOCK))
