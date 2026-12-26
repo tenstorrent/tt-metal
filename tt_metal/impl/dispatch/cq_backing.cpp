@@ -37,6 +37,36 @@ namespace tt::tt_metal {
 
 namespace {
 
+// Optional host backoff while spin-polling completion/fetch queues.
+// Unset / 0 preserves historical behavior (yield on the timed path; busy-wait
+// on the untimed path). Set TT_METAL_CQ_WAIT_SLEEP_US (e.g. 50) to sleep that
+// many microseconds per poll iteration and cut host CPU usage under vLLM-TT
+// light load without a measurable tok/s drop on Blackhole P150.
+inline long cq_wait_sleep_us() {
+    static const long sleep_us = []() -> long {
+        const char* value = std::getenv("TT_METAL_CQ_WAIT_SLEEP_US");
+        if (value == nullptr || value[0] == '\0') {
+            return 0;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(value, &end, 10);
+        if (end == value || parsed < 0) {
+            return 0;
+        }
+        return parsed;
+    }();
+    return sleep_us;
+}
+
+inline void cq_wait_backoff(bool yield_when_unset) {
+    const long sleep_us = cq_wait_sleep_us();
+    if (sleep_us > 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+    } else if (yield_when_unset) {
+        std::this_thread::yield();
+    }
+}
+
 // The timeout counts from the last change in get_progress(); a non-positive timeout_duration waits forever.
 template <typename StillWaiting, typename OnTimeout, typename GetProgress>
 void loop_and_wait_with_timeout(
@@ -84,7 +114,7 @@ void loop_and_wait_with_timeout(
             }
             error_watch.poll();
 
-            std::this_thread::yield();
+            cq_wait_backoff(/*yield_when_unset=*/true);
         }
     } else {
         while (exit_condition == nullptr || !exit_condition->load(std::memory_order_acquire)) {
@@ -92,6 +122,8 @@ void loop_and_wait_with_timeout(
             if (!still_waiting()) {
                 break;
             }
+            // Untimed path was a pure busy-wait. Sleep only when requested via env.
+            cq_wait_backoff(/*yield_when_unset=*/false);
         }
     }
 }
