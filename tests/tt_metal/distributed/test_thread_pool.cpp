@@ -13,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -202,6 +203,52 @@ TEST(ThreadPoolTest, PickCpuRestartsAfterAllPoolsDestroyed) {
 TEST(ThreadPoolTest, PickCpuFallbackAfterNodePicks) {
     ExplicitTopology placement{.node_cpus = {{0, 1, 2, 3}, {4, 5, 6, 7}, {0, 1, 2, 3, 4, 5, 6, 7}}};
     EXPECT_EQ(distinct(placement.place({0, 0, 1, 1, 2, 2, 2, 2})), 8);
+}
+
+// Devices are numbered per NUMA node in PCIe order; a device with no known node gets no slot.
+TEST(ThreadPoolTest, DeviceSlotsPerNumaNode) {
+    const auto slots = thread_binding::device_slots({{0, 0}, {1, 1}, {2, 0}, {3, 1}, {4, -1}, {5, 0}});
+    EXPECT_FALSE(slots.contains(4));
+    for (const auto& [device, slot, count] : std::vector<std::tuple<int, size_t, size_t>>{
+             {0, 0, 3}, {2, 1, 3}, {5, 2, 3}, {1, 0, 2}, {3, 1, 2}}) {
+        EXPECT_EQ(slots.at(device).slot, slot) << "device " << device;
+        EXPECT_EQ(slots.at(device).num_slots, count) << "device " << device;
+    }
+}
+
+// A node's CPUs split into equal blocks in device order, and wrap when there are more devices than CPUs.
+TEST(ThreadPoolTest, DeviceCpuBlock) {
+    const std::vector<uint32_t> cpus = {10, 11, 12, 13, 14, 15, 16, 17, 18};
+    EXPECT_EQ(thread_binding::device_cpu_block(cpus, 0, 4), (std::vector<uint32_t>{10, 11}));
+    EXPECT_EQ(thread_binding::device_cpu_block(cpus, 3, 4), (std::vector<uint32_t>{16, 17}));
+    EXPECT_EQ(thread_binding::device_cpu_block({0, 1}, 3, 4), (std::vector<uint32_t>{1}));
+}
+
+// Two processes on one host, each with a read and a write pool over only its own two devices, as MPI ranks under
+// TT_VISIBLE_DEVICES: every worker of every pool lands on its own CPU, in its device's block on the device's node.
+TEST(ThreadPoolTest, DeviceBlocksKeepProcessesApart) {
+    const std::vector<std::vector<uint32_t>> node_cpus = {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}};
+    const auto slots = thread_binding::device_slots({{0, 0}, {1, 0}, {2, 1}, {3, 1}});
+    std::vector<uint32_t> all;
+    for (const std::vector<int>& process_devices : {std::vector<int>{0, 2}, std::vector<int>{1, 3}}) {
+        // Each process counts only its own workers, as cpu_placement() does.
+        std::unordered_map<uint32_t, uint32_t> workers_per_cpu;
+        for (int pool_index = 0; pool_index < 2; pool_index++) {
+            std::vector<uint32_t> pool;
+            for (const int device : process_devices) {
+                const auto& slot = slots.at(device);
+                const auto block =
+                    thread_binding::device_cpu_block(node_cpus[slot.numa_node], slot.slot, slot.num_slots);
+                size_t next = 0;
+                const uint32_t cpu = thread_binding::pick_cpu(block, pool, workers_per_cpu, next);
+                EXPECT_NE(std::find(block.begin(), block.end(), cpu), block.end()) << "device " << device;
+                pool.push_back(cpu);
+            }
+            all.insert(all.end(), pool.begin(), pool.end());
+        }
+    }
+    EXPECT_EQ(all.size(), 8);
+    EXPECT_EQ(distinct(all), 8);
 }
 
 TEST(ThreadPoolTest, ParallelForOneWorkerRunsOnCaller) {
