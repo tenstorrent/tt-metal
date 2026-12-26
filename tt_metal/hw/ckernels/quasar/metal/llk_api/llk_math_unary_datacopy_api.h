@@ -38,7 +38,14 @@ inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t opera
 
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
         static_assert(!acc_to_dest, "acc_to_dest is supported only for unary broadcast");
-        _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(srcA_format, srcB_format);
+        // Float16_b in SrcA/SrcB is an exact subset of Tf32 (same 8-bit exponent, three zero LSB mantissa bits).
+        // Using MOV_OPS_EXPLICIT_FORMAT for 32-bit Dest Float16_b lets ELWADD datacopy and transpose_dest share
+        // one ALU config state without per-tile reconfiguration (as cumsum along W runs them back-to-back).
+        if (EN_32BIT_DEST && !unpack_to_dest && srcA_format == DataFormat::Float16_b) {
+            _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(srcA_format, srcB_format);
+        } else {
+            _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(srcA_format, srcB_format);
+        }
         // Unpack-to-dest: the unpacker writes Dest under a loan, so math has nothing to do.
         if constexpr (!unpack_to_dest) {
             _llk_math_eltwise_unary_datacopy_init_<type, EN_32BIT_DEST>(get_operand_tensor_shape(operand));
