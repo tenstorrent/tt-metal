@@ -7,6 +7,7 @@ import numpy as np
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tests.test_p_layer import rel
+from models.autoports.tencent_hy4_1_flash.tests.test_p_mlp import wide_out
 from models.autoports.tencent_hy4_1_flash.tests.test_p_mm import tiles, untile
 from models.autoports.tencent_hy4_1_flash.tt.engram.engram import Tables
 from models.autoports.tencent_hy4_1_flash.tt.prefill import shuffle as S
@@ -31,6 +32,7 @@ def main(first, last, T, text, used_tokens=None):
     import ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
     from models.autoports.tencent_hy4_1_flash.tt.prefill.device import GRID, Stage, dram
     from models.autoports.tencent_hy4_1_flash.tt.prefill.swa import Swa
     from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
@@ -149,7 +151,8 @@ def main(first, last, T, text, used_tokens=None):
                 report("post weights behind the attention", l, post(y), gold("attn_hc_post_w"))
             elif name == "o_proj to bf16":
                 y = x()
-                report("o_proj", l, sum(bf16_rows(y, O.out_at, 96, [h]) for h in range(4)), gold("o_proj"))
+                out = np.stack([np.stack([wide_out(y[:, o[0], o[1] : o[1] + F.OUTB]).sum(0) for o in (O.out_at(r, j) for j in range(96))]) for r in range(R)])
+                report("o_proj", l, untile(out), gold("o_proj"))
             elif name == "boundary" and seen[l] == last - 1:
                 report("residual behind the attention", l, residual(x(), f, R), gold("resid_mid"))
 

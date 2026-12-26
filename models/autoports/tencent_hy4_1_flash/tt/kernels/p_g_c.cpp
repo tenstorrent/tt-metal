@@ -65,7 +65,9 @@ void kernel_main() {
             const uint32_t s = B + w[2] + i * w[3], d = B + w[4] + i * w[5];
             tile_regs_acquire();
             load(s, 0);
+#ifndef G_OUT8  // to bfp8 the packer rounds to nearest itself, from fp32
             if (op == COPY) SFPU(copy16);
+#endif
             if (op == GLU) SFPU(glu);
             if (op == ROUTE) {
                 load(B + w[6], 1);

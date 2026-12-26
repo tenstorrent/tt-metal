@@ -10,6 +10,12 @@ COLS, ROWS = 11, 10
 PKT = int(os.environ.get("P_PKT", 4096))  # the fabric's largest payload has to be at least this
 LANES = ((5, 0), (6, 0), (4, 0), (7, 0))  # link 0 and 1 to the right, link 0 and 1 to the left
 PAGE = 16384
+T8, T16 = 1088, 2048  # bytes of a bfp8 and a bf16 tile
+
+
+def packet(tile):
+    """bytes in a packet of the fabric for tiles of this size: 4352, its default limit, holds four of bfp8"""
+    return max(PKT, 4 * T8) if tile == T8 else PKT
 
 
 def per(R):
@@ -66,12 +72,12 @@ def boundary(R, off, tile=2048, part=False):
 
 
 def merge(tiles, tile):
-    """[(source core, offset, destination core, offset, hops)] -> runs of at most PKT bytes, contiguous on both sides"""
-    out = []
+    """[(source core, offset, destination core, offset, hops)] -> runs of at most a packet, contiguous on both sides"""
+    out, most = [], packet(tile)
     for t in sorted(tiles):
         if out:
             a = out[-1]
-            if a[0] == t[0] and a[2] == t[2] and a[4] == t[4] and a[1] + a[5] == t[1] and a[3] + a[5] == t[3] and a[5] + tile <= PKT:
+            if a[0] == t[0] and a[2] == t[2] and a[4] == t[4] and a[1] + a[5] == t[1] and a[3] + a[5] == t[3] and a[5] + tile <= most:
                 a[5] += tile
                 continue
         out.append([*t, tile])
@@ -99,21 +105,21 @@ def to_all(R, K, src, dst, tile=2048):
 SIGNAL, MORE = 1 << 24, 1 << 25
 
 
-def packets(runs):
+def packets(runs, most=PKT):
     """runs for the links -> lists of runs that travel in one packet: together contiguous at the destination, from any source cores"""
     out = []
     for r in sorted(runs, key=lambda a: (a[2], a[4], a[3])):
         a = out[-1] if out else None
-        if a and (a[-1][2], a[-1][4], a[-1][3] + a[-1][5]) == (r[2], r[4], r[3]) and sum(b[5] for b in a) + r[5] <= PKT:
+        if a and (a[-1][2], a[-1][4], a[-1][3] + a[-1][5]) == (r[2], r[4], r[3]) and sum(b[5] for b in a) + r[5] <= most:
             a.append(r)
         else:
             out.append([r])
     at = {id(r): i for i, r in enumerate(runs)}
-    return sorted(out, key=lambda a: (a[0][1] // PKT, a[0][0], a[0][4], at[id(a[0])]))  # mixes sources, destinations and directions
+    return sorted(out, key=lambda a: (a[0][1] // most, a[0][0], a[0][4], at[id(a[0])]))  # mixes sources, destinations and directions
 
 
-def tables(runs, xy, lanes=LANES):
-    """uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, signals this core gets, -; then 4 words per run;
+def tables(runs, xy, lanes=LANES, most=PKT):
+    """most: bytes in a packet. uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, signals this core gets, -; then 4 words per run;
     MORE: the next run goes on in the same packet.
     Only a lane's last packet to a core counts there (SIGNAL): the router behind the link then waits until all it wrote before has
     arrived, and lets nothing through meanwhile. With every packet counted that wait was most of a shuffle's time."""
@@ -123,11 +129,11 @@ def tables(runs, xy, lanes=LANES):
         load = [[0, 0], [0, 0]]  # bytes x hops per direction and link
         word = lambda s, so, to, do: [xy[s][0] | xy[s][1] << 8 | xy[to][0] << 16 | xy[to][1] << 24, so // 64 | do // 64 << 16]
         assert all(r[1] % 64 == 0 and r[3] % 64 == 0 for r in runs[c])
-        for s, so, to, do, hop, size in sorted((r for r in runs[c] if r[4] == 0), key=lambda a: (a[1] // PKT, a[0])):
+        for s, so, to, do, hop, size in sorted((r for r in runs[c] if r[4] == 0), key=lambda a: (a[1] // most, a[0])):
             lists[c][to][1].append(word(s, so, to, do) + [size, 0])
         # routes: (direction 0 right, 1 left; range | first hop << 4; hops travelled). To all: two hops one way, one the other
         ways = {1: [[(0, 0x11, 1)]], 3: [[(1, 0x11, 1)]], 2: [[(0, 0x21, 2)], [(1, 0x21, 2)]], ALL: [[(0, 0x12, 2), (1, 0x11, 1)], [(1, 0x12, 2), (0, 0x11, 1)]]}
-        pkts, choice = packets([r for r in runs[c] if r[4]]), {}
+        pkts, choice = packets([r for r in runs[c] if r[4]], most), {}
         for k in sorted(range(len(pkts)), key=lambda k: len(ways[pkts[k][0][4]])):  # the emptiest links; first what can only go one way
             size = sum(r[5] for r in pkts[k])
             after = lambda way, i: sorted((load[d][i] + size * h for d, _, h in way), reverse=True)

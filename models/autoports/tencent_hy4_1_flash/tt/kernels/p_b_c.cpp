@@ -61,10 +61,10 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(C_B16, C_FW, C_O32);
     stamp(0);
     // 1. the block's output from the four chips' parts, and its square norm
-    begin(C_B16);
+    begin(C_PART);
     for (uint32_t h = 0; h < BN; ++h) {
         tile_regs_acquire();
-        for (uint32_t c = 0; c < 4; ++c) load(C_B16, B_PART + (c * BN + h) * T16, c);
+        for (uint32_t c = 0; c < 4; ++c) load(C_PART, B_PART + (c * BN + h) * TPART, c);
         SFPU(sum_parts);
         tile_regs_commit();
         tile_regs_wait();

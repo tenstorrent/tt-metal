@@ -57,15 +57,15 @@ def main(Ts, tiles=(BF16,)):
         home = [(x, y) for y in range(10) for x in range(11)]
         xy = [noc(m, c) for c in home]
         for T, B, name in [(T, B, name) for T in Ts for name in ("out", "in", "mix") for B in tiles]:
-                S.PKT = B[1]
+                most = B[1]
                 runs = kinds(T // 32, B[0])[name]
-                t = S.tables(runs, xy)
+                t = S.tables(runs, xy, most=most)
                 mem = np.random.default_rng(T).integers(0, 1 << 32, (4, 110, SIZE // 4), np.uint32)
                 mem[:, :, :A // 4] = 0
                 st = Stage(m, SIZE)
                 st.write(mem)
                 tab = dram(m, t, S.PAGE)
-                prog = shuffle_program(st, tab, t.shape[2] * 4 // S.PAGE, CTL, SCR)
+                prog = shuffle_program(st, tab, t.shape[2] * 4 // S.PAGE, CTL, SCR, most=most)
                 us = []
                 want = mem.view(np.uint8).reshape(4, 110, -1)
                 for _ in range(3):
@@ -93,9 +93,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "host":
         xy = [(x + 1, y + 2) for y in range(10) for x in range(11)]
         for T, B in [(T, B) for T in (128, 512, 2048) for B in (BF16, BF8)]:
-            t0, S.PKT = time.time(), B[1]
+            t0 = time.time()
             for name, runs in kinds(T // 32, B[0]).items():
-                t = S.tables(runs, xy)
+                t = S.tables(runs, xy, most=B[1])
                 n = [sum(r[5] for r in runs[0] if r[4] == h) for h in (0, 1, 2, 3, -1)]
                 dst = {(q, r[2], r[3] + i) for c in range(4) for r in runs[c] for i in range(0, r[5], B[0]) for q in (range(4) if r[4] == -1 else [(c + r[4]) % 4]) if not (r[4] == -1 and q == c)}
                 tot = sum(r[5] // B[0] * (3 if r[4] == -1 else 1) for c in range(4) for r in runs[c])

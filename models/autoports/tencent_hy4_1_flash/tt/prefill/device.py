@@ -68,10 +68,10 @@ def connect(m, prog, core, c, link, ki, ways=(1, 3)):
         prog.kernels[ki].runtime_args[core[0]][core[1]].extend(ttnn.setup_fabric_connection(m, nid(c), nid(c + d), link, prog, ttnn.CoreCoord(*core)))
 
 
-def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None, side=None):
+def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None, side=None, most=S.PKT):
     """pages: the most a core has of the table (its place in L1); where: of shuffle.packed, None if every core has `pages` pages of it.
     images: (DRAM tensor, pages per core or what p_load.hpp says, L1 offset) of the stages that follow. side: (defines, three common
-    arguments, {core index: word}) of p_side.hpp: DRAM work on the cores' idle data movement core"""
+    arguments, {core index: word}) of p_side.hpp: DRAM work on the cores' idle data movement core. most: bytes in a packet, as in tables()"""
     where = where or {i: (i * pages, 0, pages * S.PAGE) for i in range(110)}
     common = [st.l1.buffer_address(), ctl, scratch, table.buffer_address(), pages, len(images)] + [v for t, n, o in images for v in (t.buffer_address(), n, o)]
     defs, args, words = side or ((), (), {})
@@ -80,7 +80,7 @@ def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None, side=
     lanes, rest = list(S.LANES), [c for c in GRID if c not in S.LANES]
 
     def build(c):
-        pkt = [("S_PACKET", S.PKT)]
+        pkt = [("S_PACKET", most)]
         ks = [kernel("p_s_tx.cpp", crs(lanes), dm(0, 1), {x: [words.get(GRID.index(x), 255)] for x in lanes}, common, pkt + defs),
               kernel("p_s_rd.cpp", crs(lanes), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in lanes}, common, [("LANE", 1), *pkt]),
               kernel("p_s_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in rest}, common, pkt)]  # fmt: skip
@@ -98,11 +98,11 @@ def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None, side=
 HS = (8, 9, 10, 11, 12, 13)  # handshakes: one small page each
 
 
-def bcbs(cores):
+def bcbs(cores, part8=False):
     """boundary: format-only buffers and handshakes, outside the shared block (13 KB per core)"""
     f = lambda i, d: ttnn.CBDescriptor(total_size=ttnn.Tile((32, 32)).get_tile_size(d), core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=ttnn.Tile((32, 32)).get_tile_size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
     h = lambda i: ttnn.CBDescriptor(total_size=32, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
-    return [f(0, ttnn.float32), f(1, ttnn.bfloat16), f(2, ttnn.bfloat16), f(3, ttnn.float32), f(4, ttnn.bfloat16)] + [h(i) for i in HS]
+    return [f(0, ttnn.float32), f(1, ttnn.bfloat16), f(2, ttnn.bfloat16), f(3, ttnn.float32), f(4, ttnn.bfloat16)] + [f(5, ttnn.bfloat8_b)] * part8 + [h(i) for i in HS]
 
 
 def boundary_map(R, res, scratch):
@@ -139,4 +139,4 @@ def boundary_program(st, R, defs, ctl, consts, index, loaded=False):
         ks += [kernel("p_b_dm.cpp", c, dm(0, 1), {x: msg[x] for x in cores}, common, d + extra),
                kernel("p_b_rd.cpp", c, dm(1, 0), {x: [members[x][0] * n] for x in cores}, common, d + extra + [("LOADED", 1)] * loaded),
                kernel("p_b_c.cpp", c, compute("HiFi4", True, (0,)), {}, common, d + extra)]  # fmt: skip
-    return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members))))
+    return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members)), "B_PART8" in defs))
