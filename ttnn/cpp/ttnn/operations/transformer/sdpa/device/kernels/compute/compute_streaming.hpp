@@ -203,6 +203,46 @@ void blocked_matmul_and_pack(
     tile_regs_release();
 }
 
+#ifdef ARCH_BLACKHOLE
+template <
+    bool transpose,
+    uint32_t in1_stride,
+    uint32_t out_num_cols,
+    uint32_t subblock_w,
+    uint32_t subblock_h,
+    uint32_t matmul_stride,
+    bool k_gt_1 = true>
+void blocked_matmul_and_pack_static(
+    uint32_t in0_cb,
+    uint32_t in1_cb,
+    uint32_t out_cb,
+    uint32_t in0_index_start,
+    uint32_t in1_index_start,
+    uint32_t row_subblock_idx,
+    uint32_t out_col_offset,
+    uint32_t inner_dim,
+    bool skip_pack_configure = false) {
+    tile_regs_acquire();
+    experimental::matmul_block_no_mop_k_static<
+        subblock_w,
+        subblock_h,
+        matmul_stride,
+        transpose,
+        k_gt_1,
+        sdpa_matmul_fidelity_set,
+        sdpa_matmul_fidelity>(in0_cb, in1_cb, in0_index_start, in1_index_start, 0, inner_dim, in1_stride);
+    tile_regs_commit();
+
+    tile_regs_wait();
+    if (!skip_pack_configure) {
+        configure_row_pack_width(out_cb, subblock_w);
+    }
+    pack_contiguous_rows_nocfg(
+        out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
+    tile_regs_release();
+}
+#endif
+
 /**
  * Matmul + pack of scores against in-place latent V (V read from K^T: V[sk][vd] == K^T[vd][sk]).
  * Output column vd is a matmul chain over K^T row vd (in1 base vd*KT_stride, inner stride 1), so
@@ -1012,7 +1052,17 @@ static void sdpa_inner_loop_step(
 
         sdpa_maybe_pack_reconfig_data_format<cb_normalized_out, cb_qkt_im>();
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_identity_scale_in, cb_q_in>();
+#ifdef ARCH_BLACKHOLE
+        const bool use_static_qkt = (actual_sbw == qkt_subblock_w);
+        if (use_static_qkt) {
+            sdpa_mm_init_static<qkt_subblock_w, qkt_subblock_h, in0_block_w, true, (in0_block_w > 1)>(
+                cb_q_in, cb_kt_in);
+        } else {
+            sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+        }
+#else
         sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+#endif
         // Configure pack once before the kt loop for cb_qkt_im. Both sub_exp
         // and blocked_matmul_and_pack skip their internal configure (same cb+width).
         // sub_exp's configure_single_tile_pack(reduce_cb) clobbers the global to 1,
@@ -1084,10 +1134,54 @@ static void sdpa_inner_loop_step(
                     /*skip_pack_configure=*/true);
                 sdpa_maybe_pack_reconfig_data_format<cb_recip_scratch, cb_qkt_im>();
                 sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
+#ifdef ARCH_BLACKHOLE
+                if (use_static_qkt) {
+                    sdpa_mm_reinit_static<qkt_subblock_w, qkt_subblock_h, in0_block_w, true, (in0_block_w > 1)>(
+                        cb_q_in, cb_kt_in);
+                } else {
+                    sdpa_mm_reinit(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+                }
+#else
                 sdpa_mm_reinit(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+#endif
             }
             {
                 MaybeDeviceZoneScopedN(profiling_enabled, "Q@KT MM+Pack");
+#ifdef ARCH_BLACKHOLE
+                if (use_static_qkt) {
+                    blocked_matmul_and_pack_static<
+                        true,
+                        KT_stride,
+                        KT_stride,
+                        qkt_subblock_w,
+                        qkt_subblock_h,
+                        in0_block_w,
+                        (in0_block_w > 1)>(
+                        cb_q_in,
+                        cb_kt_in,
+                        cb_qkt_im,
+                        q_index_offset,
+                        kt_index_offset,
+                        q_subblock,
+                        kt_subblock * actual_sbw,
+                        in0_block_w,
+                        /*skip_pack_configure=*/q_subblock == 0);
+                } else {
+                    blocked_matmul_and_pack<true, KT_stride, KT_stride>(
+                        cb_q_in,
+                        cb_kt_in,
+                        cb_qkt_im,
+                        q_index_offset,
+                        kt_index_offset,
+                        q_subblock,
+                        kt_subblock * actual_sbw,
+                        actual_sbw,
+                        qkt_subblock_h,
+                        in0_block_w,
+                        in0_block_w,
+                        /*skip_pack_configure=*/q_subblock == 0);
+                }
+#else
                 blocked_matmul_and_pack<true, KT_stride, KT_stride>(
                     cb_q_in,
                     cb_kt_in,
@@ -1101,6 +1195,7 @@ static void sdpa_inner_loop_step(
                     in0_block_w,
                     in0_block_w,
                     /*skip_pack_configure=*/q_subblock == 0);
+#endif
                 // Signal the first half is committed so run()#1 overlaps the second-half
                 // pack. STALL_PACK drains the L1 writes before the token retires.
                 if (overlap_first_half && kt_subblock == first_half_last_sb) {
@@ -1313,7 +1408,11 @@ static void sdpa_inner_loop_step(
                         // cb_qkt_im rows are laid out at KT_stride even when this kt_sub only consumes a
                         // narrower logical width. Keep unpack init on the physical stride; inner_dim below
                         // still limits how many V rows are multiplied.
+#ifdef ARCH_BLACKHOLE
+                        sdpa_pv_mm_setup_static<qktv_subblock_w, qktv_h, KT_stride, false, false>(cb_qkt_im, cb_v_in);
+#else
                         sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, qktv_h, KT_stride);
+#endif
                         configure_row_pack_width(out_cb, qktv_subblock_w);
                         if constexpr (qktv_first_group_reads_inplace_row) {
                             // UNPACK half of the rendezvous posted above.
@@ -1322,6 +1421,25 @@ static void sdpa_inner_loop_step(
                         }
                         for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
                             const uint32_t qktv_in1_index = kt_sub * matmul_inner * vDHt + v_index_offset;
+#ifdef ARCH_BLACKHOLE
+                            blocked_matmul_and_pack_static<
+                                false,
+                                vDHt,
+                                vDHt,
+                                qktv_subblock_w,
+                                qktv_h,
+                                KT_stride,
+                                false>(
+                                cb_qkt_im,
+                                cb_v_in,
+                                out_cb,
+                                qktv_in0_index_offset + kt_sub * matmul_inner,
+                                qktv_in1_index,
+                                0,
+                                v_subblock * qktv_subblock_w,
+                                matmul_inner,
+                                /*skip_pack_configure=*/true);
+#else
                             blocked_matmul_and_pack<false, vDHt, vDHt>(
                                 cb_qkt_im,
                                 cb_v_in,
@@ -1335,6 +1453,7 @@ static void sdpa_inner_loop_step(
                                 matmul_inner,
                                 KT_stride,
                                 /*skip_pack_configure=*/true);
+#endif
                             v_index_offset += qktv_subblock_w;
                         }
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
@@ -1499,7 +1618,21 @@ static void sdpa_inner_loop_step(
                     out_cb, out_cb);
                 // See the q_subblock-0 V matmul above: active_Sk can be narrower than the physical
                 // cb_qkt_im row stride, but the unpacker is configured for the physical layout.
+#ifdef ARCH_BLACKHOLE
+                constexpr uint32_t safe_rem_h = has_qktv_remainder ? qktv_remainder_h : 1;
+                if constexpr (has_qktv_remainder) {
+                    if (is_remainder_iter) {
+                        sdpa_pv_mm_setup_static<qktv_subblock_w, safe_rem_h, KT_stride, false, false>(
+                            cb_qkt_im, cb_v_in);
+                    } else {
+                        sdpa_pv_mm_setup_static<qktv_subblock_w, qktv_h, KT_stride, false, false>(cb_qkt_im, cb_v_in);
+                    }
+                } else {
+                    sdpa_pv_mm_setup_static<qktv_subblock_w, qktv_h, KT_stride, false, false>(cb_qkt_im, cb_v_in);
+                }
+#else
                 sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, cur_h, KT_stride);
+#endif
                 // Configure once before v_subblock loop; skip inside.
                 configure_row_pack_width(out_cb, qktv_subblock_w);
                 for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
@@ -1509,6 +1642,65 @@ static void sdpa_inner_loop_step(
                     // path and kt_inplace_v is effectively false here. The ternary is kept symmetric
                     // with the q_subblock-0 site so the addressing forms stay paired.
                     const uint32_t qktv_in1_index = kt_inplace_v ? (v_subblock * KT_stride) : v_index_offset;
+#ifdef ARCH_BLACKHOLE
+                    if constexpr (has_qktv_remainder) {
+                        if (is_remainder_iter) {
+                            blocked_matmul_and_pack_static<
+                                false,
+                                kt_inplace_v ? 1 : vDHt,
+                                vDHt,
+                                qktv_subblock_w,
+                                safe_rem_h,
+                                KT_stride,
+                                false>(
+                                cb_qkt_im,
+                                cb_v_in,
+                                out_cb,
+                                qktv_in0_index_offset,
+                                qktv_in1_index,
+                                w_q,
+                                v_subblock * qktv_subblock_w,
+                                active_Sk,
+                                /*skip_pack_configure=*/true);
+                        } else {
+                            blocked_matmul_and_pack_static<
+                                false,
+                                kt_inplace_v ? 1 : vDHt,
+                                vDHt,
+                                qktv_subblock_w,
+                                qktv_h,
+                                KT_stride,
+                                false>(
+                                cb_qkt_im,
+                                cb_v_in,
+                                out_cb,
+                                qktv_in0_index_offset,
+                                qktv_in1_index,
+                                w_q,
+                                v_subblock * qktv_subblock_w,
+                                active_Sk,
+                                /*skip_pack_configure=*/true);
+                        }
+                    } else {
+                        blocked_matmul_and_pack_static<
+                            false,
+                            kt_inplace_v ? 1 : vDHt,
+                            vDHt,
+                            qktv_subblock_w,
+                            qktv_h,
+                            KT_stride,
+                            false>(
+                            cb_qkt_im,
+                            cb_v_in,
+                            out_cb,
+                            qktv_in0_index_offset,
+                            qktv_in1_index,
+                            w_q,
+                            v_subblock * qktv_subblock_w,
+                            active_Sk,
+                            /*skip_pack_configure=*/true);
+                    }
+#else
                     blocked_matmul_and_pack<false, kt_inplace_v ? 1 : vDHt, vDHt>(
                         cb_qkt_im,
                         cb_v_in,
@@ -1522,6 +1714,7 @@ static void sdpa_inner_loop_step(
                         active_Sk,
                         KT_stride,
                         /*skip_pack_configure=*/true);
+#endif
                     v_index_offset += qktv_subblock_w;
                 }
                 sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();

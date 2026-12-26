@@ -8,6 +8,9 @@
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/matmul.h"
+#ifdef ARCH_BLACKHOLE
+#include "api/compute/experimental/matmul_specialized.h"
+#endif
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
@@ -293,7 +296,12 @@ void kernel_main() {
     DataflowBuffer dfb_untilize_mode_out(untilize_mode_out_cb_id);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(mm_in0_cb_id, in1_cb_id, out_cb_id);
+#ifdef ARCH_BLACKHOLE
+    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, (in0_block_w > 1)>(
+        mm_in0_cb_id, in1_cb_id);
+#else
     matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
+#endif
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION
 #endif
@@ -340,7 +348,17 @@ void kernel_main() {
                                 in0_num_subblocks_read_last);
                         }
                         reconfig_data_format(in0_pretilize_cb_id, in1_cb_id, in0_pretilize_cb_id, in0_cb_id);
+#ifdef ARCH_BLACKHOLE
+                        experimental::matmul_block_init<
+                            out_subblock_w,
+                            out_subblock_h,
+                            in0_block_w,
+                            false,
+                            false,
+                            (in0_block_w > 1)>(in0_cb_id, in1_cb_id);
+#else
                         matmul_block_init(in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
+#endif
                     }
                 } else {
                     if constexpr (pack_relu && !fuse_bias) {
@@ -392,7 +410,13 @@ void kernel_main() {
                     }
 
                     reconfig_data_format(in0_cb_id, in1_cb_id, in0_cb_id, mm_in0_cb_id);
+#ifdef ARCH_BLACKHOLE
+                    experimental::
+                        matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, (in0_block_w > 1)>(
+                            mm_in0_cb_id, in1_cb_id);
+#else
                     matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
+#endif
                 }
 
                 dfb_mm_in0.wait_front(in0_block_num_tiles);
@@ -437,14 +461,40 @@ void kernel_main() {
                             dfb_matmul_partials.pop_front(out_subblock_num_tiles);
                             // Reconfigure srcA back
                             reconfig_data_format_srca(matmul_partials_cb, in1_cb_id);
+#ifdef ARCH_BLACKHOLE
+                            experimental::matmul_block_init<
+                                out_subblock_w,
+                                out_subblock_h,
+                                in0_block_w,
+                                false,
+                                false,
+                                (in0_block_w > 1)>(mm_in0_cb_id, in1_cb_id);
+#else
                             matmul_block_init(
                                 mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
+#endif
                         } else {
                             // just acquire
                             tile_regs_acquire();
                         }
 
                         // Compute output sub-block
+#ifdef ARCH_BLACKHOLE
+                        experimental::matmul_block_k<
+                            out_subblock_w,
+                            out_subblock_h,
+                            in0_block_w,
+                            false,
+                            false,
+                            (in0_block_w > 1)>(
+                            mm_in0_cb_id,
+                            in1_cb_id,
+                            in0_index_subblock_offset,
+                            in1_index_subblock_offset,
+                            0,
+                            in0_block_w,
+                            in1_block_w);
+#else
                         uint32_t dst_index =
                             0;  // start at 0, each call to matmul_block internally increments dst_index
                         uint32_t in0_index = in0_index_subblock_offset;  // offset into in0 block
@@ -468,6 +518,7 @@ void kernel_main() {
                             in1_index += in1_block_w;  // to stride down by 1 need to stride by in_per_core_w (should be
                                                        // called in1_block_w)
                         }
+#endif
 
 #ifdef SFPU_OP_INIT_ACTIVATION
                         if constexpr (!fuse_bias) {

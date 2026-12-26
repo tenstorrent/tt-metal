@@ -22,6 +22,9 @@
 #include <cstdint>
 
 #include "api/compute/matmul.h"
+#ifdef ARCH_BLACKHOLE
+#include "api/compute/experimental/matmul_specialized.h"
+#endif
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
@@ -43,15 +46,9 @@ FORCE_INLINE void step_over_in1_blocks(DFB0& in1_dfb, uint32_t num_blocks, uint3
     }
 }
 
-template <typename MmPartialsDFB>
+template <uint32_t out_subblock_w, uint32_t out_subblock_h, uint32_t in0_block_w, typename MmPartialsDFB>
 FORCE_INLINE void reload_from_dfb_to_dst(
-    MmPartialsDFB& mm_partials_dfb,
-    uint32_t in0_dfb_id,
-    uint32_t in1_dfb_id,
-    uint32_t out_subblock_num_tiles,
-    uint32_t out_subblock_w,
-    uint32_t out_subblock_h,
-    uint32_t in0_block_w) {
+    MmPartialsDFB& mm_partials_dfb, uint32_t in0_dfb_id, uint32_t in1_dfb_id, uint32_t out_subblock_num_tiles) {
     const uint32_t mm_partials_dfb_id = mm_partials_dfb.get_id();
     // Reconfigure input
     reconfig_data_format_srca(in1_dfb_id, mm_partials_dfb_id);
@@ -65,7 +62,12 @@ FORCE_INLINE void reload_from_dfb_to_dst(
     mm_partials_dfb.pop_front(out_subblock_num_tiles);
     // Reconfigure srcA back
     reconfig_data_format_srca(mm_partials_dfb_id, in1_dfb_id);
+#ifdef ARCH_BLACKHOLE
+    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
+        in0_dfb_id, in1_dfb_id);
+#else
     matmul_block_init(in0_dfb_id, in1_dfb_id, /*transpose=*/false, out_subblock_w, out_subblock_h, in0_block_w);
+#endif
 }
 
 void kernel_main() {
@@ -138,7 +140,12 @@ void kernel_main() {
     // subblocks have to spill them to the partials buffer between blocks.
     constexpr bool spill = num_blocks > 1 && (out_block_num_tiles / out_subblock_num_tiles) > 1;
 
+#ifdef ARCH_BLACKHOLE
+    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
+        in0_dfb_id, in1_dfb_id);
+#else
     matmul_block_init(in0_dfb_id, in1_dfb_id, /*transpose=*/false, out_subblock_w, out_subblock_h, in0_block_w);
+#endif
 
     // In K order the layer starts at in1's front. This kernel steps over its first ring_idx K-blocks to
     // reach its own, and after the layer's last K-block over the rest of the ring, which holds none of
@@ -181,17 +188,21 @@ void kernel_main() {
             for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
                 tile_regs_acquire();
                 if (enable_reload) {
-                    reload_from_dfb_to_dst(
-                        mm_partials_dfb,
-                        input0_dfb_id,
-                        in1_dfb_id,
-                        out_subblock_num_tiles,
-                        out_subblock_w,
-                        out_subblock_h,
-                        in0_block_w);
+                    reload_from_dfb_to_dst<out_subblock_w, out_subblock_h, in0_block_w>(
+                        mm_partials_dfb, input0_dfb_id, in1_dfb_id, out_subblock_num_tiles);
                 }
 
                 // Compute output sub-block
+#ifdef ARCH_BLACKHOLE
+                experimental::matmul_block_k<out_subblock_w, out_subblock_h, in0_block_w, false, false, false>(
+                    input0_dfb_id,
+                    in1_dfb_id,
+                    in0_index_subblock_offset,
+                    in1_index_subblock_offset,
+                    0,
+                    unpadded_in0_block_w,
+                    in1_block_w);
+#else
                 const uint32_t dst_index = 0;  // start at 0, each call to matmul_block internally increments dst_index
                 uint32_t in0_index = in0_index_subblock_offset;  // offset into in0 block
                 uint32_t in1_index = in1_index_subblock_offset;  // offset into in1 block
@@ -213,6 +224,7 @@ void kernel_main() {
                     in0_index++;               // stride right by 1
                     in1_index += in1_block_w;  // to stride down by 1 need to stride by in1_block_w
                 }
+#endif
 
                 if (last_out) {
                     if constexpr (untilize_out) {

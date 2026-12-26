@@ -10,6 +10,9 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tilize.h"
 #include "api/compute/matmul.h"
+#ifdef ARCH_BLACKHOLE
+#include "api/compute/experimental/matmul_specialized.h"
+#endif
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
@@ -344,6 +347,43 @@ void add_bias_and_addcmul_block(
     cb_intermediate.pop_front(out_block_num_tiles);
 }
 
+#ifdef ARCH_BLACKHOLE
+template <uint32_t K_block_tiles, uint32_t full_N_block_tiles, uint32_t subblock_h, uint32_t subblock_w>
+void matmul_blocks_static(
+    const uint32_t in0_cb,
+    const uint32_t in1_cb,
+    const uint32_t out_cb,
+    const uint32_t M_block_tiles,
+    const uint32_t N_block_tiles) {
+    uint32_t in0_index_offset = 0;
+
+    for (uint32_t M_start = 0; M_start < M_block_tiles; M_start += subblock_h) {
+        uint32_t in1_index_offset = 0;
+        for (uint32_t N_start = 0; N_start < N_block_tiles; N_start += subblock_w) {
+            tile_regs_acquire();
+            experimental::matmul_block_k<subblock_w, subblock_h, K_block_tiles, false, false, (K_block_tiles > 1)>(
+                in0_cb, in1_cb, in0_index_offset, in1_index_offset, 0, K_block_tiles, full_N_block_tiles);
+            tile_regs_commit();
+            tile_regs_wait();
+            uint32_t write_dst_index = 0;
+            for (uint32_t h = 0; h < subblock_h; h++) {
+                uint32_t h_tile_id = M_start + h;
+                for (uint32_t w = 0; w < subblock_w; w++) {
+                    uint32_t w_tile_id = N_start + w;
+                    uint32_t out_tile_id = h_tile_id * full_N_block_tiles + w_tile_id;
+                    pack_tile<true>(write_dst_index, out_cb, out_tile_id);
+                    write_dst_index++;
+                }
+            }
+            tile_regs_release();
+
+            in1_index_offset += subblock_w;
+        }
+        in0_index_offset += subblock_h * K_block_tiles;
+    }
+}
+#endif
+
 // Slightly modified from compute_common.hpp
 void matmul_blocks(
     const uint32_t in0_cb,
@@ -486,6 +526,22 @@ void kernel_main() {
             // configured for the previous output stage's operands (see #55052).
             reconfig_data_format(in1_cb, in0_cb);
             pack_reconfig_data_format(intermediate_cb);
+#ifdef ARCH_BLACKHOLE
+            const bool use_static_sb = (current_subblock_w == subblock_w) && (current_subblock_h == subblock_h);
+            if (use_static_sb) {
+                experimental::
+                    matmul_block_init<subblock_w, subblock_h, K_block_tiles, false, false, (K_block_tiles > 1)>(
+                        in0_cb, in1_cb);
+            } else {
+                matmul_block_init(
+                    in0_cb,
+                    in1_cb,
+                    false /*transpose*/,
+                    current_subblock_w /*ct_dim*/,
+                    current_subblock_h /*rt_dim*/,
+                    K_block_tiles /*kt_dim*/);
+            }
+#else
             matmul_block_init(
                 in0_cb,
                 in1_cb,
@@ -493,12 +549,30 @@ void kernel_main() {
                 current_subblock_w /*ct_dim*/,
                 current_subblock_h /*rt_dim*/,
                 K_block_tiles /*kt_dim*/);
+#endif
             // Accumulation buffer
             cb_intermediate.reserve_back(out_block_num_tiles);
             for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
                 cb_in0.wait_front(in0_block_num_tiles);
                 cb_in1.wait_front(in1_block_num_tiles);
 
+#ifdef ARCH_BLACKHOLE
+                if (use_static_sb) {
+                    matmul_blocks_static<K_block_tiles, N_block_tiles, subblock_h, subblock_w>(
+                        in0_cb, in1_cb, intermediate_cb, current_M_block_tiles, current_N_block_tiles);
+                } else {
+                    matmul_blocks(
+                        in0_cb,
+                        in1_cb,
+                        intermediate_cb,
+                        current_M_block_tiles,
+                        current_N_block_tiles,
+                        N_block_tiles,
+                        K_block_tiles,
+                        current_subblock_h,
+                        current_subblock_w);
+                }
+#else
                 matmul_blocks(
                     in0_cb,
                     in1_cb,
@@ -509,6 +583,7 @@ void kernel_main() {
                     K_block_tiles,
                     current_subblock_h,
                     current_subblock_w);
+#endif
 
                 if (k_block == K_num_blocks - 1) {
                     /**

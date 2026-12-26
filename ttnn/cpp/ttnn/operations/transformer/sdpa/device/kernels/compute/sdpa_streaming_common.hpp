@@ -12,6 +12,9 @@
 #include "api/compute/experimental/matmul_custom.h"
 #include "api/compute/experimental/sdpa_sub_custom.h"
 #endif
+#ifdef ARCH_BLACKHOLE
+#include "api/compute/experimental/matmul_specialized.h"
+#endif
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -60,6 +63,41 @@ ALWI void sdpa_pv_mm_setup(
         sdpa_mm_reinit(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
     }
 }
+
+#ifdef ARCH_BLACKHOLE
+template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, bool transpose, bool k_gt_1 = true>
+ALWI void sdpa_mm_init_static(uint32_t in0_cb, uint32_t in1_cb) {
+    experimental::mm_no_mop_init_static<
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        transpose,
+        k_gt_1,
+        sdpa_matmul_fidelity_set,
+        sdpa_matmul_fidelity>(in0_cb, in1_cb);
+}
+
+template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, bool transpose, bool k_gt_1 = true>
+ALWI void sdpa_mm_reinit_static(uint32_t in0_cb, uint32_t in1_cb) {
+    experimental::mm_no_mop_reinit_static<
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        transpose,
+        k_gt_1,
+        sdpa_matmul_fidelity_set,
+        sdpa_matmul_fidelity>(in0_cb, in1_cb);
+}
+
+template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, bool transpose, bool k_gt_1 = true>
+ALWI void sdpa_pv_mm_setup_static(uint32_t in0_cb, uint32_t in1_cb) {
+    if constexpr ((sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) || sdpa_compute_lofi) {
+        sdpa_mm_init_static<ct_dim, rt_dim, kt_dim, transpose, k_gt_1>(in0_cb, in1_cb);
+    } else {
+        sdpa_mm_reinit_static<ct_dim, rt_dim, kt_dim, transpose, k_gt_1>(in0_cb, in1_cb);
+    }
+}
+#endif
 
 ALWI void sdpa_matmul_block_no_mop(
     uint32_t in0_cb,
@@ -442,7 +480,11 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MATMUL_RECIP");
             constexpr uint32_t N = 1;
+#ifdef ARCH_BLACKHOLE
+            experimental::matmul_1x1_init<false>(cur_sum_cb, col_identity_cb);
+#else
             matmul_block_init(cur_sum_cb, col_identity_cb, 0, N, 1, N);
+#endif
             sdpa_maybe_reconfig_data_format<normalized_out_cb, col_identity_cb, normalized_out_cb, scratch_cb>();
             // Pack format follows scratch_cb for the reciprocal intermediate. The old/new form folds away
             // when scratch and normalized output formats match, and reconfigures after rows that packed output.
@@ -453,7 +495,11 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
 
             CircularBuffer(scratch_cb).reserve_back(1);
             tile_regs_acquire();
+#ifdef ARCH_BLACKHOLE
+            experimental::matmul_1x1_tiles(cur_sum_cb, col_identity_cb, 0, 0, 0);
+#else
             matmul_block(cur_sum_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
+#endif
             if constexpr (use_attention_sink) {
                 // DST[1] = exp((sink[s] - max[row_offset+s]) * scale); DST[0] += DST[1].
                 // max - sink with a negated scale is equivalent and avoids expanding the sink
