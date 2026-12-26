@@ -937,3 +937,24 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   were rejected. The twelve dual-sender SFPI compile checks for
   5e9ab388976 also passed offline. The paired receiver trial entered
   the device queue at 06:20:40 UTC.
+
+### Decode sender tests
+
+* 06:24–06:27 UTC, estimated 0.18 h including on-device tests, 0.05 h
+  implementation. The serving default remains 0. For
+  `CASCADE_DECODE_TP_16=1` both RISCs issue packets, one direction
+  each. At B16 each of two helpers currently issues 2 × 43,008 bytes
+  over NoC0. The local floor of 1.99 µs falls to 1.00 µs with two
+  NoCs at 32 B/cycle. Each RISC also prepares all ten headers while
+  the layer computes, removing six header reuse waits. Mode 2 adds
+  command state reuse. Mode 3 keeps one sender, prepares six pairs of
+  headers and flushes at the bank boundary once. Predicted savings
+  0.05–0.13 ms per 52 layers at B16. B1 moves 2,688 bytes per helper
+  per direction, so a dual issue saves only 0.062 µs locally plus any
+  overlapping setup and credit costs. Control with
+  `CASCADE_DECODE_TP_1`. The transport sweep in `tt.test_union_tp
+  --transport --batch 16` compares the same 24 alternating MoE layers
+  and all output rows on four chips. Rerun at B1. Mock descriptors
+  checked 576 connection directions across both sites, ordinary and
+  split writers, B1/16/32, and all supported modes. Thirteen Blackhole
+  SFPI checks passed offline.

@@ -80,7 +80,7 @@ class CollectivePool:
 
 
 class Collective:
-    def __init__(self, mesh, batch, pool=None):
+    def __init__(self, mesh, batch, pool=None, *, transport=None):
         if tuple(mesh.shape) != (1, 4) or not (1 <= batch <= 16 or batch == 32):
             raise ValueError("Expected a 1x4 TP mesh with 1..16 or 32 active rows")
         self.pool = pool if pool is not None else CollectivePool(mesh, batch)
@@ -92,7 +92,15 @@ class Collective:
         self.chunk = min(self.payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 32 * 32)
         self.workers = _grid(0, 0, 9, 9)
 
-    def _sender(self, program, rank, site, link, slot, sem, corners):
+        if transport is None:
+            transport = int(os.getenv(f"CASCADE_DECODE_TP_{batch}", "0")) if batch in (1, 16) else 0
+        if transport not in (0, 1, 2, 3) or (transport and batch not in (1, 16)):
+            raise ValueError("Unknown decode fabric configuration")
+        if transport in (1, 2) and self.chunk * 12 < self.payload:
+            raise ValueError("Dual decode senders need a packet header for each chunk")
+        self.transport = transport
+
+    def _sender(self, program, rank, site, link, slot, sem, corners, direction):
         core = self.pool.helpers[2 * site + link]
         target = self.pool.targets[2 * site + link]
         args = ttnn.RuntimeArgs()
@@ -101,13 +109,25 @@ class Collective:
             kernel_source=str(KERNELS / "collective_sender.hpp"),
             core_ranges=_grid(core.x, core.y, core.x, core.y),
             compile_time_args=[self.chunk],
-            defines=[("BATCH_SIZE", str(self.batch))],
+            defines=[
+                ("BATCH_SIZE", str(self.batch)),
+                ("TP_DUAL", str(int(direction != 0))),
+                ("TP_REVERSE", str(int(direction == -1))),
+                ("TP_GROUPED", str(int(self.transport == 3))),
+                ("TP_STATEFUL", str(int(self.transport == 2))),
+            ],
             runtime_args=args,
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_1 if direction == -1 else ttnn.DataMovementProcessor.RISCV_0,
+                noc=ttnn.NOC.NOC_1 if direction == -1 else ttnn.NOC.NOC_0,
+            ),
         )
         program.kernels = [*program.kernels, sender]
         fabric = []
         for delta in (1, -1):
+            if direction and direction != delta:
+                fabric.append(0)
+                continue
             fabric.append(1)
             fabric.extend(
                 ttnn.setup_fabric_connection(
@@ -144,7 +164,9 @@ class Collective:
                 rt[13] = rank
             corners = list(writer[0][0])[6:8]
             for link in range(2):
-                self._sender(program, rank, site, link, base + rank * self.payload, gate, corners)
+                directions = (1, -1) if self.transport in (1, 2) else (0,)
+                for direction in directions:
+                    self._sender(program, rank, site, link, base + rank * self.payload, gate, corners, direction)
             coord = ttnn.MeshCoordinate(0, rank)
             mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
         return mesh_program

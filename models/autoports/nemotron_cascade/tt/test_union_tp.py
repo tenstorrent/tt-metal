@@ -15,7 +15,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, batch=16, padding=False):
+def test(mesh, batch=16, padding=False, transport=False):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
@@ -45,10 +45,18 @@ def test(mesh, batch=16, padding=False):
         cases = [False, True]
         order = torch.randperm(16, generator=torch.Generator().manual_seed(4102))
         metadata = ttnn.to_device(host_tensor(mesh, torch.zeros(1, 32, dtype=torch.int32)), mesh)
+    variants = {}
+    if transport:
+        if padding:
+            raise ValueError("Run the padding and sender comparisons separately")
+        cases = [0, 3, 1, 2]
+        variants = {i: Collective(mesh, batch, collective.pool, transport=i) for i in cases}
     traces = []
 
     def step(cfg, profile=False):
-        if padding:
+        if transport:
+            tuning = {}
+        elif padding:
             tuning = dict(omit_padding=cfg, metadata=metadata)
         elif batch == 16:
             split, ring, gate, active = cfg
@@ -62,7 +70,7 @@ def test(mesh, batch=16, padding=False):
                 mesh,
                 batch,
                 route_union=batch == 16,
-                collective=collective,
+                collective=variants[cfg] if transport else collective,
                 site=j % 2,
                 **tuning,
                 timing=clock if profile and j == 23 else None,
@@ -107,6 +115,14 @@ def test(mesh, batch=16, padding=False):
                 reference = actual
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
             stamps = torch.stack([ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(clock)])
+            if transport:
+                phases = [(7, 10), (10, 11), (11, 8), (8, 9)]
+                print(
+                    "TP sender stages",
+                    cfg,
+                    [int(((stamps[:, :84, b] - stamps[:, :84, a]) % 2**32).median()) for a, b in phases],
+                    flush=True,
+                )
             print(
                 "writer cycles",
                 cfg,
@@ -151,6 +167,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch", type=int, choices=(1, 16), default=16)
     parser.add_argument("--padding", action="store_true")
+    parser.add_argument("--transport", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -161,6 +178,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev, args.batch, args.padding)
+        test(dev, args.batch, args.padding, args.transport)
     finally:
         ttnn.close_mesh_device(dev)

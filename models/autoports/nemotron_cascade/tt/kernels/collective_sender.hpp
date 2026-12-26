@@ -25,7 +25,41 @@ void kernel_main() {
 
     // Split the two-hop route evenly between the two physical links.
     PacketHeaderPool::reset();
-    constexpr uint32_t depth = chunks < 4 ? chunks : 4;
+#if TP_DUAL
+    // One direction per RISC. All header writes and fabric setup can hide
+    // behind the layer matmuls. No header is reused during the launch.
+    static_assert(chunks <= NUM_PACKET_HEADERS / MaxDMProcessorsPerCoreType);
+    volatile PACKET_HEADER_TYPE* packets[chunks];
+    for (uint32_t c = 0; c < chunks; ++c) {
+        const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
+        const uint64_t dest = safe_get_noc_addr(x, y, buffer + chunk * c, 0);
+        const uint64_t sem = safe_get_noc_addr(x, y, recv, 0);
+        const uint8_t hops = (link + c) % 2 ? 1 : 2;
+        const uint8_t count = TP_REVERSE ? 3 - hops : hops;
+        packets[c] = PacketHeaderPool::allocate_header();
+        packets[c]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, count});
+        packets[c]->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dest, sem, 1, true}, size);
+    }
+    fabric.open_finish();
+    auto& conn = TP_REVERSE ? fabric.get_backward_connection() : fabric.get_forward_connection();
+#if TP_STATEFUL
+    conn.setup_stateful_send_cmd_bufs();
+#endif
+    // Both RISCs wait on the same launch-local counter. Neither resets it.
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6)), 42);
+    for (uint32_t c = 0; c < chunks; ++c) {
+        const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
+        conn.wait_for_empty_write_slot();
+#if TP_STATEFUL
+        conn.send_current_slot_stateful_non_blocking(buffer + chunk * c, size, (uint32_t)packets[c]);
+#else
+        conn.send_current_slot_non_blocking(buffer + chunk * c, size, (uint32_t)packets[c]);
+#endif
+    }
+#else
+    constexpr uint32_t cap = TP_GROUPED ? 6 : 4;
+    constexpr uint32_t depth = chunks < cap ? chunks : cap;
     volatile PACKET_HEADER_TYPE* forward[depth];
     volatile PACKET_HEADER_TYPE* backward[depth];
     auto prepare = [&](uint32_t c, uint32_t h) {
@@ -49,7 +83,9 @@ void kernel_main() {
     for (uint32_t c = 0; c < chunks; ++c) {
         uint32_t h = c % depth;
         if (c >= depth) {
-            noc_async_writes_flushed();
+            if (!TP_GROUPED || h == 0) {
+                noc_async_writes_flushed();
+            }
             prepare(c, h);
         }
         const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
@@ -62,6 +98,11 @@ void kernel_main() {
         send(fabric.get_backward_connection(), backward[h]);
     }
 
+#endif
+#if !TP_REVERSE
+    // The forward sender alone marks receiver completion. The output
+    // workers only read this slab. Its next writer is two layers later,
+    // after both data movers have closed these connections.
     auto* received = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv);
     noc_semaphore_wait(received, chunks * 3);
     noc_semaphore_set(received, 0);
@@ -69,5 +110,6 @@ void kernel_main() {
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(notify), 1);
     noc_semaphore_set_multicast(notify, get_noc_multicast_addr(lo & 255, lo >> 8, hi & 255, hi >> 8, notify), 100);
     noc_async_write_barrier();
+#endif
     fabric.close();
 }
