@@ -1,13 +1,13 @@
 """Items of the 16-user decode program against the fp32 goldens, all 4 chips.
 
-  python tests/test_dec16.py 2 mlp|attn [chain]    0 mlp    1 eng    0 start    42 head
+  python tests/test_dec16.py 2 mlp|attn [chain]    0 mlp    1 eng    0 start    42 head    2 layers 4 [passes]
 Per item: (a) 16 users at 16 positions of a golden text; (b) user 0 of (a) again in row 7 between 15 other users; (c) the same user
 alone in row 0, the unused rows full of NaN. The user's results must be the same bit for bit. Then `chain` items for time."""
 import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
-from models.autoports.tencent_hy4_1_flash.tests.test_dec import gumbel, hc_ref, latents_out
+from models.autoports.tencent_hy4_1_flash.tests.test_dec import attn_inputs, gumbel, hc_ref, keys, latents_out
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
 from models.autoports.tencent_hy4_1_flash.tt.decode16 import program as D
@@ -239,6 +239,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL):
 
 
 def times(d, r, chain, kind):
+    """stages of item number chain - 1"""
     tm, c = r.mem, d.r
     S = lambda cs, who, it, k: tm[:, [d.ix[x] for x in cs], (M.STAMPS + who * 256 + (it % 4) * 64) // 4 + k].astype(np.int64)
     it = chain - 1
@@ -314,8 +315,76 @@ def head():
     sys.exit(not ok)
 
 
+def layers(a, b, reps):
+    """whole layers a..b (sliding window + experts) from the golden streams, against the golden input of layer b + 1; the invariance of
+    main() over the chain; the time per layer over `reps` passes"""
+    g, ck = Golden("reason"), Checkpoint()
+    hc = D.Hc(ck)
+    items = D.half_layers(range(a, b + 1))
+    assert all(k in (D.SWA, D.MOE) for k, _ in items)
+    toks = np.random.default_rng(16).permutation(len(g.tokens) - 600)[:31] + 600
+    A, B = toks[:16], np.r_[toks[16:23], toks[0], toks[23:31]]
+    s, post, x = attn_inputs(g, hc, a, toks)
+    at = {t: i for i, t in enumerate(toks)}
+    past = {l: keys(ck, l, attn_inputs(g, hc, l, slice(0, toks.max() + 1))[2], 0) for k, l in items if k == D.SWA}
+    past = {l: np.concatenate([D.bf16(v[0]), one.hi_lo(v[1])], 1) for l, v in past.items()}
+    with mesh("FABRIC_1D_RING") as m:
+        d = D.Decode16(m, ck, items, bail=30_000_000)
+
+        def go(t, act, n):
+            i = np.array([at[v] for v in t])
+            ss, xx = np.array(s[i]), np.array(x[i])
+            ss[~act] = np.nan
+            xx[~act] = np.nan
+            put_state(d, ss, xx, post[i], np.where(act, t, -1))
+            d.put(D.GRID, M.S_X, np.array([1], np.uint32))
+            d.put(D.GRID, M.ROPE, np.concatenate([faces(v) for v in rope(t).astype(np.float32)]))
+            sl = np.random.default_rng(int(t[0])).permutation(16)
+            d.put(D.GRID, M.HDR + 4 * M.H_SLOT, sl.astype(np.uint32))
+            d.ring_h = np.full((len(past) * 16, 1024, 640), 0x4316, np.uint16)
+            for j, v in enumerate(past.values()):
+                for u in np.flatnonzero(act):
+                    p = np.arange(max(0, t[u] - 1023), t[u])
+                    d.ring_h[16 * j + sl[u], p % 1024] = v[p]
+            d.write_rings()
+            d.upload()
+            d.run(n)
+            return Read(d)
+
+        full = np.ones(16, bool)
+        got = go(A, full, len(items))
+        others = [go(B, full, len(items)), go(A, np.arange(16) == 0, len(items))] if ok else []
+        n = reps * len(items)
+        tm = go(A, full, n) if ok else None
+    rep(f"streams after layer {b}", got.v().reshape(4, 16, -1), g.resid_in(b + 1).numpy()[A].reshape(16, -1), 0.15)
+    xs = got.mem[:, :, M.X // 4 : (M.X + 96 * 1024) // 4]
+    check("next input identical on all cores and chips", (xs == xs[:1, :1]).all())
+    bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))
+    for name, row, r in zip(("row 7 of 16", "alone"), (7, 0), others):
+        df = sum(int((p != q).sum()) for p, q in zip(bits(got, 0), bits(r, row)))
+        check(f"same user, {name}: streams and next input bit for bit", df == 0, f"{df} values differ")
+    if tm:
+        S = lambda cs, who, it, k: tm.mem[:, [d.ix[c] for c in cs], (M.STAMPS + who * 256 + (it % 4) * 64) // 4 + k].astype(np.int64)
+        t0 = S(d.r.W, 2, n - 4, 0).min(1)
+        print(f"RES time per layer, last two of {n // 2}: {np.round((S([d.r.hub], 0, n - 1, 7)[:, 0] - t0) / 2700, 2)} us")
+        for i in range(n - 4, n):
+            t1 = S(d.r.W, 2, i, 0).min(1)
+            end = S(d.r.W, 2, i + 1, 0).min(1) if i < n - 1 else S([d.r.hub], 0, i, 7)[:, 0]
+            print(f"RES item {i} ({'experts' if i % 2 else 'attention'}): {np.round((end - t1) / 1350, 2)} us")
+            if i % 2:
+                print(f"RES   first expert after {np.round((S(d.r.W, 2, i, 3).min(1) - t1) / 1350, 2)}, last done {np.round((S(d.r.W, 2, i, 4).max(1) - t1) / 1350, 2)}, first W done {np.round((S(d.r.W, 2, i, 4).min(1) - t1) / 1350, 2)}")
+        print("RES the last attention item")
+        times(d, tm, n - 1, D.SWA)
+        print("RES the last experts' item")
+        times(d, tm, n, D.MOE)
+    print("RES", "PASS" if ok else "FAIL")
+    sys.exit(not ok)
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if a[1] == "layers":
+        layers(int(a[0]), int(a[2]), int(a[3]) if len(a) > 3 else 2)
     if a[1] == "head":
         head()
     main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 6)
