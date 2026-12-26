@@ -1,0 +1,113 @@
+"""Prefill's sliding-window attention (kernels p_k_*): L1 map, weights in the order the kernels read them, program.
+
+Weights per layer and chip: 16 heads x 30 pages of 16 bfp8 tiles: q_b as [32 inputs][8 outputs], then K (6) and V (8) of kv_b as
+[outputs][16 latent]. In the last two the outputs are tile rows (SrcB), not as in the decode image. 8.4 MB."""
+import numpy as np
+
+from ..weights.wpack import pack
+
+# ttnn is imported by program() only: host-side users must not open the boards
+GRID = [(x, y) for y in range(10) for x in range(11)]
+
+T8, T16, T32 = 1088, 2048, 4096
+WPAGE, LPAGE, QPAGE, OPAGE, KRPAGE, CPAGE = 16 * T8, 20 * T16, 32 * T16, 8 * T16, 2 * T32, 6 * T32 + 64
+HEAD_PAGES = 30
+
+
+def shape(R):
+    """tile rows of a chunk -> groups of 8 heads' cores, passes, tile rows per group"""
+    G, passes = (13, 2) if R > 32 else (6, 1)
+    return dict(PK_R=R, PK_PER=-(-R // 11), PK_G=G, PK_PASSES=passes, PK_ATT=-(-R // G))
+
+
+def l1_map(R, cols, base):
+    """offsets from `base` (where the control block is) -> (defines, end). The input block lies right behind the control block."""
+    s = shape(R)
+    per, att, two = s["PK_PER"], s["PK_ATT"], s["PK_PASSES"] == 2
+    d = dict(s, PK_COLS=cols)
+
+    def lay(at, regions):
+        for name, size in regions:
+            d[name], at = at, at + (size + T32 - 1) // T32 * T32
+        return at
+
+    r0 = 4096
+    e0 = lay(r0, [("P_IN", per * cols * T32), ("P_QRAW", 32 * T32), ("P_KRAW", 2 * 18 * T32), ("P_QN", QPAGE), ("P_LN", 2 * (LPAGE + KRPAGE)), ("P_GN", 16 * T16),
+                  ("P_NW", CPAGE), ("P_ROPE", 2 * KRPAGE), ("P_ACC", T32), ("P_ZERO", T32), ("P_PRIOR", LPAGE + KRPAGE)])  # fmt: skip
+    SL, home = att + 16, 2 * per * OPAGE
+    c = lay(r0, [("P_K", SL * 6 * T8), ("P_V", SL * 8 * T16), ("P_KR", max(SL * KRPAGE, 2 * QPAGE)), ("P_Q", att * (6 * T16 + 2 * T32))])
+    d.update(P_QA=d["P_KR"], P_LAT=d["P_KR"], P_PROD=d["P_KR"] + 2 * 16 * T16)
+    assert 3 * (6 * T8 + 8 * T16) <= d["P_Q"] - d["P_PROD"]
+    e1 = lay(c, [("P_WQ", 16 * WPAGE), ("P_QROPE", 2 * KRPAGE)])
+    e2 = lay(c, [("P_WKV", 14 * WPAGE)])
+    e3 = lay(c, [("P_E", 17 * T16), ("P_GR", 8 * T32), ("P_ONES", T16), ("P_OUT", 2 * OPAGE), ("P_GATE", 2 * OPAGE)] + ([("P_HOME", home)] if two else []))
+    end = max(e0, e1, e2, e3)
+    if not two:  # the values of a fast core may arrive while a slow one still has weights there
+        end = lay(max(e1, e2, e3), [("P_HOME", home)])
+        end = max(end, e0)
+    return d, end
+
+
+def weights(src, layer):
+    """[4 chips, 480, WPAGE] uint8"""
+    p = f"model.layers.{layer}.self_attn."
+    q, kv = np.array(src(p + "q_b_proj.weight")), np.array(src(p + "kv_b_proj.weight"))
+    kt, out = np.ascontiguousarray(kv.T), np.empty((64, HEAD_PAGES, WPAGE), np.uint8)
+    for h in range(64):
+        out[h, :16] = pack(q, h * 256 + np.arange(256), np.arange(1024), "bfp8").reshape(16, WPAGE)
+        out[h, 16:] = pack(kt, np.arange(512), h * 448 + np.arange(448), "bfp8").reshape(14, WPAGE)
+    return out.reshape(4, 16 * HEAD_PAGES, WPAGE)
+
+
+def constants(q_norm, lat_norm, sink):
+    """[4 chips, CPAGE]: norm weights as SFPU planes (value of column c in 4 equal rows; 8 hidden tiles per tile), exp(sink) of the chip's heads"""
+    w = np.concatenate([q_norm, lat_norm]).astype(np.float32).reshape(6, 8, 32)
+    t = np.zeros((6, 4, 16, 16), np.float32)
+    for k in range(8):
+        for c in range(4):  # columns 16 (c / 2) + c % 2 + 2 lane
+            p = 4 * k + c
+            t[:, p // 8, p % 8 // 2 * 4 :][:, :4, p % 2 :: 2] = w[:, k, None, c // 2 * 16 + c % 2 : c // 2 * 16 + 16 : 2]
+    a = np.zeros((4, CPAGE), np.uint8)
+    a[:, : 6 * T32] = t.reshape(-1).view(np.uint8)
+    a[:, 6 * T32 :] = np.exp(np.asarray(sink, np.float32).reshape(4, 16)).view(np.uint8)
+    return a
+
+
+def tiles(x):
+    """[32 r, 32 c] -> [r, c, 1024] in face order"""
+    r, c = x.shape[0] // 32, x.shape[1] // 32
+    return x.reshape(r, 2, 16, c, 2, 16).transpose(0, 3, 1, 4, 2, 5).reshape(r, c, 1024)
+
+
+def rope_table(start, T, theta=1e4):
+    """[T / 32, KRPAGE / 4] fp32: cos in even, sin in odd columns of each pair of the 64 rotary values"""
+    a = np.arange(start, start + T)[:, None] * theta ** (-np.arange(0, 64, 2) / 64)
+    return tiles(np.stack([np.cos(a), np.sin(a)], -1).reshape(T, 64)).astype(np.float32).reshape(T // 32, -1)
+
+
+def control(xy, plan):
+    """uint32 [110, 1024]: coordinates of all cores, the core's output tiles of the first matmul"""
+    a = np.zeros((110, 1024), np.uint32)
+    for i, (x, y) in enumerate(GRID):
+        a[i, 0x200 // 4 :][:110] = [xy[c][0] | xy[c][1] << 16 for c in GRID]
+        for j, (seg, hf) in enumerate(plan[y][1]):
+            a[i, 0x400 // 4 + j] = {"gate": 0, "q_a": 1, "kv_a": 2}[seg] << 8 | hf // 32
+    return a
+
+
+def program(l1, defs, t, start, end, seq, ring_page, cpage=0, wpage=0, fid="HiFi3", extra=()):
+    """t: DRAM tensors w, const, rope, ring, qa, lat, kr, gate, out"""
+    import ttnn
+    from . import device as D
+
+    full = D.FULL
+    f = lambda i, d: ttnn.CBDescriptor(total_size=ttnn.Tile((32, 32)).get_tile_size(d), core_ranges=full, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=ttnn.Tile((32, 32)).get_tile_size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
+    h = lambda i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=full, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
+    b8, b16, f32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32
+    cbs = [f(0, b8), f(1, b16), f(2, f32), f(3, f32), f(4, b16), f(5, f32), f(6, b8)]
+    cbs += [h(i, n) for i, n in {7: 4, 8: 4, 9: 16, 10: 1, 11: 2, 12: 2, 13: 3, 14: 1, 15: 1, 16: 2, 17: 2, 18: 1}.items()]
+    common = [l1.buffer_address(), *(t[k].buffer_address() for k in ("w", "const", "rope", "ring", "qa", "lat", "kr", "gate", "out")), ring_page, start, end, seq, cpage, wpage]
+    rt = {c: [i] for i, c in enumerate(GRID)}
+    ds = list(defs.items()) + list(extra)
+    ks = [D.kernel("p_k_a.cpp", full, D.dm(1, 0), rt, common, ds), D.kernel("p_k_b.cpp", full, D.dm(0, 1), rt, common, ds), D.kernel("p_k_c.cpp", full, D.compute(fid, dst32=(3,)), rt, common, ds)]
+    return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
