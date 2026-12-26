@@ -19,7 +19,9 @@ def main(text, n):
     n = min(n, len(g.tokens))
     keep = metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[:n]
     print(f"RES {text}: {n} positions, {keep.sum()} scored")
+    t0 = time.time()
     tab = E.Tables() if "disk" not in sys.argv else E.Tables(ram=False, populate=False, keep_warm=0)  # as served: tables in RAM
+    print(f"RES lookup tables after {time.time() - t0:.1f} s", flush=True)
     with mesh("FABRIC_1D_RING", trace=100_000_000) as m:
         t0 = time.time()
         u = OneUser(m, Weights(m, ck), tab, bail=300_000_000)

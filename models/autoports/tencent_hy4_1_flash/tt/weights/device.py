@@ -24,7 +24,7 @@ class Weights:
 
     def layers(self, ls, readers=3):
         """loads what is not there yet; files are read ahead by a few threads"""
-        ls, t0 = [l for l in ls if l not in self.buf], time.time()
+        ls, t0, wait = [l for l in ls if l not in self.buf], time.time(), 0.0
 
         def read(l):
             img, off = I.load(l)
@@ -33,13 +33,15 @@ class Weights:
         with ThreadPoolExecutor(readers) as ex:
             todo = [ex.submit(read, l) for l in ls[:readers]]
             for i, l in enumerate(ls):
+                t1 = time.time()
                 a, self.off[l] = todo[i].result()
+                wait += time.time() - t1
                 todo[i] = None  # a layer is 2.2 GB
                 if i + readers < len(ls):
                     todo.append(ex.submit(read, ls[i + readers]))
                 self.buf[l] = self._up(a, True)
                 if i % 6 == 5 or i + 1 == len(ls):
-                    print(f"weights: {i + 1} of {len(ls)} layers on the devices after {time.time() - t0:.0f} s", flush=True)
+                    print(f"weights: {i + 1} of {len(ls)} layers on the devices after {time.time() - t0:.0f} s, {wait:.0f} s of them waiting for the files", flush=True)
         return self
 
     def embedding(self):
