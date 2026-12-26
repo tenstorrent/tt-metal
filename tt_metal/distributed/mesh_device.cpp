@@ -569,6 +569,22 @@ void MeshDeviceImpl::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f
 
 void MeshDeviceImpl::wait_for_thread_pool() { dispatch_thread_pool_->wait(); }
 
+void MeshDeviceImpl::parallel_for_on_thread_pool(size_t count, ttsl::move_only_function<void(size_t)>&& fn) {
+    if (local_devices_.empty()) {
+        // No local device to pick a worker by.
+        for (size_t i = 0; i < count; i++) {
+            fn(i);
+        }
+        return;
+    }
+    std::vector<uint32_t> device_ids;
+    device_ids.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+        device_ids.push_back(local_devices_[i % local_devices_.size()]->id());
+    }
+    dispatch_thread_pool_->parallel_for(device_ids, std::move(fn));
+}
+
 std::map<int, std::shared_ptr<MeshDevice>> MeshDevice::create_unit_meshes(
     const std::vector<int>& device_ids,
     size_t l1_small_size,
