@@ -12,7 +12,7 @@ from unittest.mock import patch
 import torch
 
 from ..tt.generator import DeviceGenerator, Generator
-from ..tt.generator_vllm import DeviceCascadeForCausalLM, PromptCascadeForCausalLM
+from ..tt.generator_vllm import DeviceCascadeForCausalLM, PrefillWindow, PromptCascadeForCausalLM
 from ..tt.prefix import PromptCache
 from . import step_timing
 
@@ -158,6 +158,38 @@ def check_recorder():
         print("Batched decode timing includes overlap, excludes prefill, and detects exposed host delay")
 
 
+def check_window():
+    mesh = object()
+    log = []
+    issued = []
+
+    def record(target, cq):
+        assert target is mesh and cq == 0
+        marker = len(issued) + 1
+        issued.append(marker)
+        log.append(("issue", marker))
+        return marker
+
+    def wait(marker):
+        log.append(("wait", marker))
+
+    window = PrefillWindow(SimpleNamespace(record_event=record, event_synchronize=wait))
+    assert window.submitted(mesh) == 1
+    assert log == [("issue", 1)]
+    assert window.submitted(mesh) == 2
+    assert log == [("issue", 1), ("issue", 2), ("wait", 1)]
+    assert window.submitted(mesh) == 3
+    assert log[-2:] == [("issue", 3), ("wait", 2)]
+    # The final readback is already synchronous. Start a new prompt, then
+    # simulate shutdown following cancellation during an intermediate chunk.
+    assert window.submitted(None) is None
+    assert window.submitted(mesh) == 4
+    window.drain()
+    window.drain()
+    assert log[5:] == [("issue", 4), ("wait", 4)]
+    print("Two pending chunks, synchronous final draw and cancellation drain passed")
+
+
 def check_accounting():
     with TemporaryDirectory() as folder:
         root = Path(folder)
@@ -178,7 +210,8 @@ def check_accounting():
         path = root / "step_timing.bin"
         recorder = step_timing.Recorder(path, event_api=api)
         recorder.mark(1, b"P")
-        recorder.finish_prefill(1, 1, 0, mesh=object())
+        with patch.object(api, "record_event", side_effect=AssertionError("duplicate marker")):
+            recorder.finish_prefill(1, 1, 0, mesh=object(), marker=gate)
         # The serving thread has returned with an unsignaled device event.
         assert not done.is_set()
         recorder.mark(1, b"P")
@@ -193,6 +226,7 @@ def check_accounting():
 
 
 def main():
+    check_window()
     check_accounting()
     check_recorder()
     check_warmup()

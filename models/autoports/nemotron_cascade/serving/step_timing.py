@@ -74,14 +74,16 @@ class Recorder:
         except Exception as error:
             self.error = error
 
-    def finish_prefill(self, step, batch, finals, mesh=None):
-        # An intermediate final row returns before the trace completes. The
-        # serving thread only appends an event on CQ0. Its consumer runs
-        # independently and releases the GIL during event_synchronize.
+    def finish_prefill(self, step, batch, finals, mesh=None, marker=None):
+        # The last row can be an asynchronous intermediate prompt chunk.
+        # Reuse the existing CQ0 window marker. Its observer runs separately
+        # and releases the GIL during event_synchronize.
         watch = self.event_api is not None and mesh is not None
         self.mark(step, b"F", batch, finals, watch)
         if watch:
-            self.events.put((step, self.event_api.record_event(mesh, 0)))
+            if marker is None:
+                marker = self.event_api.record_event(mesh, 0)
+            self.events.put((step, marker))
 
     def mark(self, step, tag, bucket=0, active=0, reload=False):
         self.file.write(EVENT.pack(perf_counter_ns(), step, tag, bucket, active, reload))

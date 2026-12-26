@@ -21,7 +21,9 @@ turns thinking off. The job directory contains `sampling_counts.bin`, two little
 The adapter maps scheduler slots to physical recurrent slots. A new prompt at position zero resets
 a slot, a continuing prompt must match its current length, and a full remap preserves omitted
 requests even in a one-row bucket. The `--prefix` path uses asynchronous decode, resident
-greedy and nucleus sampling, and matched attention/Mamba cache hits. An explicit top-k above
+greedy and nucleus sampling during prefill and decode, and matched attention/Mamba cache hits.
+With simultaneous traffic it requests three decode steps per 1,024-token prefill chunk.
+At most two prefill submissions are in flight. An explicit top-k above
 one (except the full vocabulary), logprobs and penalties use the host sampler. The generation
 speed probes preserve the server's native temperature and top-p. Only the determinism checks
 request greedy output. Run `validate.sh` with the desired checks in order. In addition to the
@@ -518,3 +520,42 @@ retained even when later checks succeed.
   Enable this split by default at B16. B1 uses the same shader and
   buffer allocation as before. The standalone sampler permits
   --no-parallel-rows for a paired diagnostic.
+* 04:40:49–04:44:05, c57a960995b diagnostic, 0.054 h on device and
+  0.183 h including queue. Default thinking, answer and tool checks passed.
+  Five uncached 128/128 HTTP requests gave 184.3731 tokens/s and 56.0348 ms
+  mean TTFT. The 346.9904 tokens/s and 28.1946 ms convention gives
+  COMPLETE. The run spec TTFT gate missed by 0.0348 ms. Adapter 48.6755,
+  HTTP 2.5870, engine 1.5011, queue 0.0352 and prefill scheduling 3.2360 ms.
+  Trial two included 7.7971 ms of prefill scheduling. It remains included.
+  Cold 4,225 TTFT 1,238.07 ms, warm 30.05 ms, exact IDs across 16 warm
+  users and a separate 2,065-token seeded prompt with eight staggered hits.
+  All 25 hits restored 88,192 tokens. Whole server host 0/3,280 decode
+  steps, point 0/635 and both mixed runs 0/1,158 and 0/1,031, respectively.
+  No preemptions. Shutdown closed the TT mesh and returned status zero.
+* 04:42:51–04:43:59, c57a960995b mixed timings included above. At 16
+  clients the new 32,768-token prompt took 31.892 s to first token,
+  including 21.687 s waiting for admission. Existing users had at least
+  45.40 tokens/s. Fully occupied B16 mean step period 21.367 ms,
+  host submit 0.060 ms, exposed gap 0.0031 ms, 1,013/1,015 overlapped.
+  With a shorter client freeing the first slot, TTFT was 23.978 s,
+  including 10.894 s waiting. Existing users had at least 30.19 tokens/s
+  across the request, and 9.55 tokens/s while the new prompt ran after
+  that slot opened. The 4:1 policy can likely drop to 3:1, projected
+  at 93 / (13.084 − 31 × 0.0214) = 7.49 tokens/s and 0.66 s faster TTFT.
+* 04:44:06–04:44:19, e9b367ca60c event calibration, 0.304 h since the
+  04:26:01 estimate including queued time. Marker submission median 39.391 µs
+  and maximum 65.104 µs. Completion disagreement with blocking sync median
+  18.535 µs and maximum 24.888 µs. Unmarked 16 and 128 repeats of a real
+  prompt expert took 27.4481 and 218.8938 ms. Marked took 27.4446 and
+  218.9484 ms. Every output on all four chips was identical.
+* 04:43:15–04:45:30, depth bound, estimate 0.06 h, actual 0.038 h.
+  At c57a960995b, 30 pending prompt chunks took 29.5 ms to enqueue and
+  waited 9.426 s for the final draw. A later arrival or cancellation
+  could queue behind the entire prompt. Now the next prompt chunk can
+  submit before the preceding marker is awaited. Limit two in flight.
+  The profiler reuses the same marker without altering scheduling.
+  CPU mocks passed queue order, cancellation drain, asynchronous
+  accounting, no duplicate markers, prompt masks, remap and seeds.
+  Enable the device prefill path and 3:1 scheduling for validation.
+  vllm_tt_plugin/model_runner.py already runs final prompt draws
+  synchronously under --async-scheduling. No separate first-step mode.

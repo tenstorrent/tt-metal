@@ -11,6 +11,32 @@ from pathlib import Path
 from .generator import build_cached_generator, build_generator
 
 
+class PrefillWindow:
+    """Keep at most two prompt submissions outstanding on CQ0."""
+
+    def __init__(self, events):
+        self.events = events
+        self.pending = None
+
+    def submitted(self, mesh):
+        # A final draw or readout already waited for every preceding trace.
+        if mesh is None:
+            self.pending = None
+            return None
+        marker = self.events.record_event(mesh, 0)
+        # The next chunk is in flight before we wait for the previous one.
+        # Without this bound a single long request can fill the device queue
+        # before the scheduler sees a cancellation or another arrival.
+        self.drain()
+        self.pending = marker
+        return marker
+
+    def drain(self):
+        if self.pending is not None:
+            self.events.event_synchronize(self.pending)
+            self.pending = None
+
+
 class CascadeForCausalLM:
     MAX_CONTEXT = 1048576
     MAX_USERS = 16
@@ -50,6 +76,7 @@ class CascadeForCausalLM:
         self.counts = Path(path).open("wb", buffering=0) if path else None
         self.timing = None
         self.recorder = None
+        self.prompt_window = None
         if path and os.getenv("CASCADE_PROFILE_DECODE") == "1":
             from ..serving.step_timing import Recorder
 
@@ -137,6 +164,13 @@ class CascadeForCausalLM:
             histories=tokens,
             original_lens=kwargs.get("original_prompt_lens"),
         )
+        asynchronous = mask is not None and not mask[-1]
+        mesh = getattr(self.generator.model, "mesh", None) if asynchronous else None
+        if mesh is not None and self.prompt_window is None:
+            import ttnn
+
+            self.prompt_window = PrefillWindow(ttnn)
+        marker = self.prompt_window.submitted(mesh) if self.prompt_window else None
         if self.timing or self.recorder:
             finished = time.perf_counter_ns()
             original = kwargs.get("original_prompt_lens")
@@ -148,9 +182,7 @@ class CascadeForCausalLM:
                 else sum(int(end) >= int(n) for end, n in zip(prompt_lens, original, strict=True))
             )
             if self.recorder:
-                asynchronous = mask is not None and not mask[-1]
-                mesh = getattr(self.generator.model, "mesh", None) if asynchronous else None
-                self.recorder.finish_prefill(self.total_steps + 1, batch, finals, mesh)
+                self.recorder.finish_prefill(self.total_steps + 1, batch, finals, mesh, marker)
         if self.timing:
             self.prompt_ns += finished - begin
             restored = self.generator.prefix.tokens if self.generator.prefix is not None else 0
@@ -219,6 +251,8 @@ class CascadeForCausalLM:
 
     def release_persistent_capture(self):
         try:
+            if self.prompt_window:
+                self.prompt_window.drain()
             if self.recorder:
                 self.recorder.close()
         finally:
