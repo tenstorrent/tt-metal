@@ -2,6 +2,7 @@
 program (tt/decode16, commit 46646cb) with tiles of 8 rows: core roles, L1 image, constants in DRAM, program descriptors; map: tt/kernels/s.hpp.
 It works on the one-user program's state: rings, pool, page tables, weights, the host's engram loop and the feed numbers.
 Nothing has to be undone after a rejection: all state is addressed by position, and the next pass writes the rejected positions again."""
+import os
 import re
 
 import numpy as np
@@ -30,6 +31,21 @@ def _offsets():
 
 
 M = _offsets()
+
+
+def _batch_offsets():
+    """the constants of s_d_map.h (the sparse layers' batches of rows), on top of those of d_map.h"""
+    src, env = re.sub(r"static_assert.*|#define.*", "", re.sub(r"//.*", "", open(KD + "s_d_map.h").read())), {k: v for k, v in vars(S).items() if not k.startswith("__")} | {"SV_NU": 72}
+    for body in re.findall(r"constexpr uint32_t ([^;{]*);", src):
+        for part in re.split(r",(?![^()]*\))", body):
+            k, v = part.split("=", 1)
+            env[k.strip()] = eval(v.replace("/", "//"), {}, env)
+    env["fb"] = lambda i: env["FRONT"] + i * env["FS"]
+    env["hub_of"] = lambda i: env["HUB"] - i if i < 3 else 18
+    return type("SB", (), {k: staticmethod(v) if callable(v) else v for k, v in env.items()})
+
+
+SB = _batch_offsets()
 
 
 def faces(x):
@@ -66,6 +82,7 @@ class Program:
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in s.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
+        self.defs += [("SV_NU", os.environ["HY41_SPEC_UNITS"])] if "HY41_SPEC_UNITS" in os.environ else []  # tests of a batch in parts
         self.defs += [("HAS_DSA", str(int(any(k == DSA for k, _ in items))))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
@@ -88,6 +105,7 @@ class Program:
         assert share.swa == self.swa and share.dsa == self.dsa
         self.ring, self.rings, self.pool, self.pool_stride = share.ring, share.rings, share.pool, share.pool_stride
         assert M.W_END <= M.END and M.KEND <= M.EVB and M.DBLK == S.DBLK and M.LCNT + 1024 <= M.LDSA and M.KL + 12 * M.KUNIT <= S.DBLK + S.LATW and M.KROPE == S.DBLK + S.ITD and M.KL2 >= S.DBLK + S.STAMPS + 0x600 and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
+        assert M.LDSA + SB.NB * S.L_SIZE <= M.EVR and SB.KRINGS + S.RINGP * S.KEYPAGE <= SB.SCO and SB.LINA + SB.NLA * S.TS <= S.PT and SB.C_KD < SB.FRONT and SB.PGF + 16 <= M.KL - M.DBLK
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
         self._table()
@@ -212,7 +230,7 @@ class Program:
         After a switch of programs the next step must be a reload()."""
         assert self.arena.size >= self.size
         self.l1 = self.arena.l1
-        used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + S.L_SIZE, M.KL, M.TWH + 16384)
+        used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + SB.NB * S.L_SIZE, M.KL, M.TWH + 16384)
         if self.mem.shape[2] < self.arena.size // 4:  # its last page is a whole one
             self.mem = np.concatenate([self.mem, np.zeros((4, 110, self.arena.size // 4 - self.mem.shape[2]), np.uint32)], 2)
         self.arena.put("verify", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] if a >= used])

@@ -79,7 +79,9 @@ void kernel_main() {
         noc_async_write_barrier();
     }, [&]([[maybe_unused]] const KJob& j) {
 #if HAS_DSA
-        dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, 0});
+        dsa::Batch b{j.seq, j.before, j.first, j.n, j.slot, j.layer, {}};
+        for (uint32_t i = 0; i < j.n; ++i) b.pos[i] = j.pos[i];
+        dsa::item(b);
         noc_async_write_barrier();
         noc_semaphore_inc(dsa::kat(0, B + S_KJ), 1);
 #endif

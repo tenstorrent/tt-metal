@@ -18,7 +18,7 @@ from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M, S
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
-from models.autoports.tencent_hy4_1_flash.tt.spec.program import DENSE, DSA, ENG, MOE, SWA, Verify
+from models.autoports.tencent_hy4_1_flash.tt.spec.program import DENSE, DSA, ENG, MOE, SB, SWA, Verify
 from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
@@ -220,11 +220,11 @@ def by_layer(one, v, g, tok, span, at, ref, got):
                         s[:, (96 if w == 0 else 64) * o + 32 * j :][:, :32] = x[:4]
                 ids = set()
                 if sparse:
-                    b, inv = (SM.DBLK if w == 0 else S.DBLK), {int(b): k for k, b in enumerate(one.d.table[slot, : p // 256 + 1])}
+                    b, inv = (SM.DBLK + SB.fb(0) + SB.FHDR if w == 0 else S.DBLK + S.HDR2), {int(b): k for k, b in enumerate(one.d.table[slot, : p // 256 + 1])}
                     for c, x in enumerate(mem):
                         x = x[d[w].ix[d[w].r.d[0]]]
-                        n_ = int(x[(b + S.HDR2) // 4])
-                        ids |= {(inv.get(int(y) >> 4, -9999) * 16 + (int(y) & 15)) * 4 + c for y in x[(b + S.LST) // 4 :][:n_]}
+                        lst = b + 16 if w == 0 else S.DBLK + S.LST
+                        ids |= {(inv.get(int(y) >> 4, -9999) * 16 + (int(y) & 15)) * 4 + c for y in x[lst // 4 :][: int(x[b // 4])]}
                 out[w, i, l] = s, ids
             force()
             (v if w == 0 else one).step()

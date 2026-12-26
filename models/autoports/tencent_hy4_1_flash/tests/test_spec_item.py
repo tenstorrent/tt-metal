@@ -3,7 +3,9 @@
   python tests/test_spec_item.py start0 dsa0 mlp0 eng1 mlp1 swa2 head
 
 Per item: (a) 8 rows at 8 positions of a golden text, each in a slot of its own; (b) row 0 of (a) again in row 5 between 7 others; (c) the same
-row alone in row 0, the unused rows full of NaN. The row's results must be the same bit for bit. (Rows of one slot: test_spec.py)"""
+row alone in row 0, the unused rows full of NaN. The row's results must be the same bit for bit. (Rows of one slot: test_spec.py)
+Sparse layers take the rows as they come in a pass, consecutive positions of one slot: (a) 8 rows from p - 5; (b) 8 rows from p, on what
+(a) left in the pool, so that its last rows are written again; (c) p alone, the same. dsa5@2045: p, else a random one."""
 import sys, time
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -102,8 +104,8 @@ def rope(pos):
 
 
 class Sparse:
-    """a sparse layer's latents, keys and page tables of 8 rows in the one-user program's layout (d_map.h). Blocks at random places, a slot
-    of its own for every user; all that no user owns holds large numbers"""
+    """a sparse layer's latents, keys and page table of a slot in the one-user program's layout (d_map.h), up to the pass's first position. Blocks
+    at random places; all that the slot does not own yet holds large numbers"""
 
     def __init__(self, g, l, toks):
         st = lambda n: g.stage(l, n).numpy()
@@ -114,22 +116,22 @@ class Sparse:
 
     def fill(self, d, t, act):
         rng, S, P = np.random.default_rng(int(t[0])), D.S, d.share.pool_blocks
-        self.slot, free = rng.permutation(16)[:U], rng.permutation(np.arange(1, P))
         lat, key, tk = self.h = [np.full((4, x.shape[2], x.shape[3]), 0x43164316, np.uint32) for x in d.pool[:3]]
-        for u in np.flatnonzero(act):
-            n, own, nb = int(t[u]), int(t[u]) // 4, int(t[u]) // 256 + 1
-            b, free = free[:nb], free[nb:]
-            d.share.table[self.slot[u], :nb] = b
-            a = np.full((nb * 256, 576), 0x4316, np.uint16)
-            a[:n] = self.rows[:n]
-            k = np.full((nb * 64, 128), 150.0, np.float32)
-            k[:own] = self.gk[:own]
-            a, k = a.reshape(nb, 16, 4, 4, 36, 16), k.reshape(nb, 16, 4, 128)  # block, group in block, chip, token, piece
-            for c in range(4):
-                lat[c].reshape(P, 16, -1)[b] = np.ascontiguousarray(a[:, :, c].transpose(0, 1, 3, 2, 4)).reshape(nb, 16, -1).view(np.uint32)
-                key[c][b] = np.ascontiguousarray(one.key_pages(k[:, :, c])).view(np.uint32)
-            if n % 4:
-                tk[:, self.slot[u]].reshape(4, 4, 64)[:, : n % 4] = np.ascontiguousarray(bf16(self.tk[4 * own : n])).view(np.uint32)
+        assert (np.diff(t[act]) == 1).all()
+        n, own, nb = int(t[0]), int(t[0]) // 4, int(self.toks[-1]) // 256 + 1  # what earlier passes left; blocks also for these ones
+        self.slot = np.full(U, rng.integers(16))
+        b = rng.permutation(np.arange(1, P))[:nb]
+        d.share.table[self.slot[0], :nb] = b
+        a = np.full((nb * 256, 576), 0x4316, np.uint16)
+        a[:n] = self.rows[:n]
+        k = np.full((nb * 64, 128), 150.0, np.float32)
+        k[:own] = self.gk[:own]
+        a, k = a.reshape(nb, 16, 4, 4, 36, 16), k.reshape(nb, 16, 4, 128)  # block, group in block, chip, token, piece
+        for c in range(4):
+            lat[c].reshape(P, 16, -1)[b] = np.ascontiguousarray(a[:, :, c].transpose(0, 1, 3, 2, 4)).reshape(nb, 16, -1).view(np.uint32)
+            key[c][b] = np.ascontiguousarray(one.key_pages(k[:, :, c])).view(np.uint32)
+        if n % 4:
+            tk[:, self.slot[0]].reshape(4, 4, 64)[:, : n % 4] = np.ascontiguousarray(bf16(self.tk[4 * own : n])).view(np.uint32)
         d.share._to_all(d.share.table, d.pool[3])
         for a, x in zip(self.h, d.pool):
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(d.m, dim=0)), x)
@@ -219,13 +221,19 @@ def rounded_o(ck, st, t, s0, s1):
     return o, s0 + u[..., None] * (o * n)[:, None]
 
 
-def item(m, g, l, what):
+def item(m, g, l, what, at=None):
     global ok
     ok, ck = True, SHARED["ck"]
     kind = {"dsa": D.DSA, "swa": D.SWA, "mlp": D.DENSE if l == 0 else D.MOE, "eng": D.ENG, "start": D.START}[what]
     toks = np.random.default_rng(16).permutation(len(g.tokens) - 600)[:15] + 600
     A, B = toks[:8], np.r_[toks[8:13], toks[0], toks[13:15]]
+    if what == "dsa":
+        p = at or int(toks[0])
+        toks = np.arange(p - 5, p + 8)
+        A, B = toks[5:], toks[:8]
     sets = [("8 rows", A, 0, np.ones(8, bool)), ("row 5 of 8", B, 5, np.ones(8, bool)), ("alone", A, 0, np.arange(8) == 0)]
+    if what == "dsa":
+        sets = [("8 rows", B, 5, np.ones(8, bool)), ("row 0 of the next 8", A, 0, np.ones(8, bool)), ("alone", A, 0, np.arange(8) == 0)]
     st = lambda n, t: g.stage(l, n).numpy()[t]
     resid, hc = g.resid_in(l).numpy(), D.Hc(ck)
     nxt = hc.start(l + 1, True) if what == "mlp" else hc.start(l, what not in ("swa", "dsa"))
@@ -256,7 +264,8 @@ def item(m, g, l, what):
             d.put([d.r.hub], M.EVR + 64, faces(np.concatenate([v, np.full_like(v, 0x7FC0)])))  # as the host's loop writes them for 16 users
         if kind == D.DSA:
             d.put(D.GRID, M.ROPE, rfaces(rope(t).astype(np.float32)))
-            sp.fill(d, t, act)
+            if t[0] == toks[0]:
+                sp.fill(d, t, act)
             d.put(D.GRID, M.HDR + 4 * M.H_SLOT, sp.slot.astype(np.uint32))
         if kind == D.SWA:
             d.put(D.GRID, M.ROPE, rfaces(rope(t).astype(np.float32)))
@@ -275,7 +284,7 @@ def item(m, g, l, what):
     sp = Sparse(g, l, toks) if kind == D.DSA else None
     OL = {t: latents_out(g, ck, l, t) for t in toks} if kind == D.SWA else {}
     t0 = time.time()
-    d = make(m, [(kind, l)], 1 + max(int((t // 256 + 1).sum()) for _, t, _, _ in sets))
+    d = make(m, [(kind, l)], 1 + max(int((t // 256 + 1).sum()) for _, t, _, _ in sets) if kind != D.DSA else 2 + int(toks[-1]) // 256 + 1)
     got = []
     for name, t, row, act in sets:
         setup(d, t, act)
@@ -288,10 +297,10 @@ def item(m, g, l, what):
             sp.after(d, t, act)
         if not ok:
             break
-    _, x, _, s1 = golden(A)
-    compare(d, got[0], g, ck, l, kind, A, x, s1, nxt, st, OL, sp)
+    _, x, _, s1 = golden(sets[0][1])
+    compare(d, got[0], g, ck, l, kind, sets[0][1], x, s1, nxt, st, OL, sp)
     bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))
-    ref = bits(got[0], 0)
+    ref = bits(got[0], sets[0][2])
     for (name, _, row, _), r in list(zip(sets, got))[1:]:
         b = bits(r, row)
         check(f"same row, {name}: streams and next input bit for bit", all((p == q).all() for p, q in zip(ref, b)), f"{sum(int((p != q).sum()) for p, q in zip(ref, b))} values differ")
@@ -324,11 +333,11 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         rep("q (normed)", r.b16(W[0], M.Q, 1024), st("q_a_norm", t), 1e-2)
         rep("q plain", flat(h(M.QP, 192)[:, ::4]), q[:, :, :192].reshape(U, -1), 1e-2)
         rep("q rope", flat(h(M.OQR, 64)[:, 3::4]), q[:, :, 192:].reshape(U, -1), 1e-2)
-        # the last job is still where the one-user kernels work: its query on a K core, its sums on the lanes
+        # the last batch is still where the sparse kernels work: its last row's query on a K core, its sums on the lanes
         u = int(np.flatnonzero(t >= 0)[-1]) if (t >= 0).any() else 0
-        S, k0 = D.S, M.DBLK
+        S, k0, i4 = D.S, M.DBLK, u % 4
         qv, qr, num, den = sp.o(d, t[u : u + 1], parts=True)
-        qat = lambda k: k0 + S.QV + (k if k < 8 else 8 if k == 16 else k + 1 if k < 16 else 17) * 2048
+        qat = lambda k: k0 + D.SB.fb(i4) + D.SB.FQV + (k if k < 8 else 8 if k == 16 else k + 1 if k < 16 else 17) * 2048
         tile = lambda a: a.reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
         raw16 = lambda core, a, n: (r.raw(core, a, n, np.uint16).astype(np.uint32) << 16).view(np.float32)
         q18 = np.concatenate([tile(raw16(d.r.k[0], qat(k), 1024)[0]) for k in range(18)], 1)
@@ -341,7 +350,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         for o in range(4):
             for c in range(4):
                 for w, core in enumerate(d.r.lanes):
-                    a = M.LDSA + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
+                    a = M.LDSA + i4 * S.L_SIZE + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
                     got[0][o, c, w * 4 : w * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
                     got[1][o, c, w * 4 : w * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
         # the exponent (score / 16, up to 19) turns the inputs' rounding to bf16 into an error of a head's sums; the kernels' own error is that
@@ -493,6 +502,9 @@ if __name__ == "__main__":
     SHARED["ck"], texts = Checkpoint(), Golden("reason")
     with mesh("FABRIC_1D_RING") as m:
         SHARED["w"], SHARED["arena"] = Weights(m, SHARED["ck"]), Arena(m, one.M.PM_TOP + 4 * one.M.PM_GEN)
-        res = [head(m, texts) if a == "head" else item(m, texts, int(a.lstrip("abcdefghijklmnopqrstuvwxyz")), a.rstrip("0123456789")) for a in sys.argv[1:]]
+        res, long = [], Golden("mixed4k")
+        for a in sys.argv[1:]:
+            n, _, at = a.partition("@")
+            res.append(head(m, texts) if a == "head" else item(m, long if int(at or 0) > 1900 else texts, int(n.lstrip("abcdefghijklmnopqrstuvwxyz")), n.rstrip("0123456789"), int(at) if at else None))
     print("RES", "PASS" if all(res) else "FAIL")
     sys.exit(not all(res))

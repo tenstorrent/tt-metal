@@ -3,7 +3,7 @@
 // Positions before the start of the text are zeros in the window: they add exp(0) = 1 each, which the divisor takes off.
 #include <cstdint>
 #if HAS_DSA
-#include "d_c.hpp"
+#include "s_d_c.hpp"
 #define now k_now
 #endif
 #ifndef K_SPARSE_ONLY
@@ -232,10 +232,11 @@ void kernel_main() {
 #if HAS_DSA
 #ifdef TRISC_UNPACK
         wait_until(B + sv::S_X, j.item + 1, [&] { return (int32_t)(*W(B + sv::S_X) - (j.item + 1)) >= 0; });  // the tables come after the header, before the item's input
-        for (uint32_t t = 0; t < 2; ++t)  // cos, sin of the user's position, 64 values each, from the step's tables
-            for (uint32_t f = 0; f < 4; ++f)
-                for (uint32_t c = 0; c < 16; ++c) W(B + sv::KROPE + 256 * t + 64 * f)[c] = W(B + sv::ROPE + (2 + t) * sv::RT + 512 * f + 64 * j.user)[c];
-        (void)*W(B + sv::KROPE + 508);
+        for (uint32_t i = 0; i < j.n; ++i)
+            for (uint32_t t = 0; t < 2; ++t)  // cos, sin of the row's position, 64 values each, from the step's tables
+                for (uint32_t f = 0; f < 4; ++f)
+                    for (uint32_t c = 0; c < 16; ++c) W(B + sv::KROPE + 512 * i + 256 * t + 64 * f)[c] = W(B + sv::ROPE + (2 + t) * sv::RT + 512 * f + 64 * (j.first + i))[c];
+        (void)*W(B + sv::KROPE + 512 * j.n - 4);
 #endif
 #ifdef TRISC_MATH  // the window's exponentials, on the pack thread, use other constants. The page table comes after that thread's last ones
         dsa::wait_ge(B + sv::DBLK + dsa::C_PT, j.seq);
@@ -243,7 +244,9 @@ void kernel_main() {
         sfpi::vConstFloatPrgm1 = ckernel::sfpu::EXP_21F_C1;
         sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2;
 #endif
-        dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, B + sv::KROPE});
+        dsa::Batch b{j.seq, j.before, j.first, j.n, j.slot, j.layer, {}};
+        for (uint32_t i = 0; i < j.n; ++i) b.pos[i] = j.pos[i];
+        dsa::item(b, B + sv::KROPE);
 #endif
     });
 #if HAS_DSA
