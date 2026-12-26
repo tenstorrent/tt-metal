@@ -14,8 +14,8 @@ void kernel_main() {
             continue;
         }
         const int32_t j = d::block_on(d::context(g), g, i);
-        if (j >= 0) {  // the decode program's table: page (j + 4 g) % 64, entry g * PT_W + j / 64
-            off[nb] = (g * PT_W + j / d::SDPA_T) * 4;
+        if (j >= 0) {  // the decode program's table: page (j + 4 g) % 64, entry (ROW0 + g) * PT_W + j / 64
+            off[nb] = ((ROW0 + g) * PT_W + j / d::SDPA_T) * 4;
             noc_async_read(t.get_noc_addr((j + 4 * g) % d::SDPA_T) + (off[nb] & ~63u), tmp + 64 * nb, 64);
             ++nb;
         }

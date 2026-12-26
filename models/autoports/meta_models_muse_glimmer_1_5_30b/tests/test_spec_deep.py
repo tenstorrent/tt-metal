@@ -1,4 +1,4 @@
-"""Speculation with 1 to 8 users far into their contexts, over tables as wide as the server's: every text must equal the request's plain text
+"""Speculation with 1 to 16 users far into their contexts, over tables as wide as the server's: every text must equal the request's plain text
 (alone, one row, one token per step). The prompts are real text; greedy and sampled. args: [tokens per request] [drafter 0/1]"""
 import glob, json, os, random, sys, time
 os.environ["MUSE_SPECULATE"] = "1"; os.environ["MUSE_DRAFTER"] = sys.argv[2] if len(sys.argv) > 2 else "1"; os.environ["SIM_CONTEXT"] = "16384"
@@ -12,7 +12,8 @@ from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator_vllm import 
 
 # prompt lengths of the requests that run side by side
 CASES = [[2500, 2600], [3500, 5300, 5000, 9400], [37, 2049, 4096, 9000], [1900, 2000, 2040, 8100], [8180, 8190, 8300, 12000], [9000], [8100, 300], [5000, 600, 7000],
-         [2040, 8185, 9000, 300, 3500, 4090, 8300, 5000], [8190, 1900, 12000, 8188, 700]]
+         [2040, 8185, 9000, 300, 3500, 4090, 8300, 5000], [8190, 1900, 12000, 8188, 700],
+         [2040, 8185, 9000, 300, 3500, 4090, 8300, 5000, 2100, 6200], [2050, 8190, 9000, 37, 3500, 4095, 8300, 5000, 2100, 6200, 1900, 9500, 700, 7300, 8100, 2600]]
 
 
 def plain(m, q, blocks):
@@ -33,10 +34,10 @@ if __name__ == "__main__":
         m.allocate_kv_cache_per_layer([((8192, 1, BLOCK, 128), torch.bfloat16, i) for i in range(52)])
         for trace in (False, True):
             m.warmup_model_prefill(m.kv, trace); m.warmup_model_decode(m.kv, trace)
-        random.seed(0); mine = list(range(600, 600 + CONTEXT // BLOCK))
+        random.seed(0); mine = list(range(1500, 1500 + CONTEXT // BLOCK))
         for case in CASES:
             for t in (0.0, 1.0):
-                p = Plugin(m, 600); c = dict(m.stats.c); qs = [p.add(ids[977 * i : 977 * i + n], 50 + i, t, limit=limit) for i, n in enumerate(case)]
+                p = Plugin(m, 1500); c = dict(m.stats.c); qs = [p.add(ids[977 * i : 977 * i + n], 50 + i, t, limit=limit) for i, n in enumerate(case)]
                 while p.live:
                     p.step()
                 n = {k: m.stats.c[k] - c[k] for k in c}; bad = []

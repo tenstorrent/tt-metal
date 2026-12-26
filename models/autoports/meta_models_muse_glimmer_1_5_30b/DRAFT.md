@@ -42,7 +42,8 @@ core gets more than ceil(8 x 17 / 24) = 6 blocks of a layer wherever the context
 the kernels' own header). The same 20 places then hold 3 layers of 6; layers 3 and 4 are read when layers 0 and 1 are done with. With up to 4
 groups nothing changed. Until 2026-12-26 the 8 groups had the placement of 4: up to 8 blocks on a core with room for 4, which overwrote its
 neighbours in L1; the boards hung. A group's sum over the cores is rounded by which cores are added in pairs: with more than 4 groups the
-pairs are fixed (prep_c.cpp), so a request's drafts do not depend on the others'; with up to 4 they can, in the last bits.
+pairs are fixed (prep_c.cpp), so a request's drafts do not depend on the others'; with up to 4 they can, in the last bits. In the lane of 32 rows
+they are fixed always: 8 groups of 4 are 4 in each half, and there the last bits changed 1 draft in 40 cycles of 8 requests.
 **Stage B**, one half layer (attention; feed-forward the same with gate, up, down):
 1. x (bf16, not normalized) to all strips, row sums of squares to the root -> 1 / rms.
 2. Convolution kernels d = x @ KP (2 columns per stream core: exactly its own 16 channel groups x 2 sides x 2 taps), times 1 / rms.

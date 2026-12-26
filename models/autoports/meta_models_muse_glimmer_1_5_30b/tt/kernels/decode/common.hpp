@@ -11,6 +11,10 @@
 namespace d {
 constexpr uint32_t STREAMS = 26, HC = 8, HT = 208, FC = 6, FT = 156;  // hidden / FFN tile columns per stream, totals
 constexpr uint32_t TB16 = ROWS * 64, TB32 = ROWS * 128;               // bytes of a ROWS x 32 tile in bf16 / fp32
+constexpr bool TWO = ROWS > 16;  // 32 rows: tiles of four faces, and every prep core serves rows u and u + 16
+constexpr uint32_t FR = TWO ? 16 : ROWS, PLACES = TWO ? 32 : 16;  // rows of a face; places per field of POS
+// byte offset of row u's half h (16 columns) in a tile of e-byte numbers
+constexpr uint32_t in_tile(uint32_t u, uint32_t h, uint32_t e) { return (TWO ? (u / 16 * 2 + h) * 16 + u % 16 : h * ROWS + u) * 16 * e; }
 // CBs
 constexpr uint32_t LAND = 0;   // [2 generations][4 chips][8 tiles] bf16: the partials of an all-reduce, never popped
 constexpr uint32_t INV = 1;    // 2 x fp32 tile, column 0 = 1 / rms per row
@@ -35,12 +39,12 @@ constexpr uint32_t Q = 24;
 constexpr uint32_t LOGITS = 26;  // up to 64 x fp32 where ACT_F was: raw logits (before the softcap) of the step
 constexpr uint32_t EMB = 27, SCL = 28;  // embedding rows, 8 x bf16, and their 1 / rms, fp32 column 0
 constexpr uint32_t EROW = 29;           // one user's 256 embedding values, and one page of scales
-// prep cores (one per user), 16-row tiles
+// prep cores (one per user, or users u and u + 16: P_IN, P_ROPE, P_G, P_R2, P_S2 twice), 16-row tiles
 constexpr uint32_t P_IN = 30;    // 12 x fp32: q heads (rows 0-7) + k (row 8) x 4, g x 4, v (row 0) x 4
 constexpr uint32_t P_ROPE = 31;  // cos, cos, sin, sin of the user's position
 constexpr uint32_t P_TAB = 32;   // cos A x 2, sin A x 2, cos B x 2, sin B x 2 (position = 1024 A + B)
 constexpr uint32_t P_NRM = 33, P_SCALE = 34, P_Q = 35, P_KV = 36, P_G = 37, P_INVX = 38;
-constexpr uint32_t P_R2 = 39;    // [8 groups] V sums in strips (reduce.hpp), fp32 tiles of 32 x 32
+constexpr uint32_t P_R2 = 39;    // [its rows][8 groups] V sums in strips (reduce.hpp), fp32 tiles of 32 x 32
 constexpr uint32_t P_S2 = 44;    // their exp sums, a strip each: one tile
 constexpr uint32_t P_OUT = 40, T_PIN = 41, T_R2 = 42;
 // SDPA cores, tiles of 8 rows (a row per head), EACC of 16
@@ -53,6 +57,7 @@ constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
 constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)
 // which of the drafter's inputs the residual after layer l is, -1: none
+// TAPS 2: they go to DRAM instead (stream_n.cpp)
 inline int32_t tap_of(uint32_t l) { return !TAPS ? -1 : l == 1 ? 0 : l == 13 ? 1 : l == 25 ? 2 : l == 37 ? 3 : l == 49 ? 4 : -1; }
 // The gate and up matmuls are summed in three fixed parts of the K range (tiles of 4 K x 6 columns to a group): OWN groups on
 // the stream core, HA and HB on its two helpers, SDPA cores that read those weights while the DRAM waits for the attention
@@ -103,11 +108,11 @@ inline void await_inputs() {
 // -1: an idle row; it computes at position 0 and writes no KV
 inline bool idle(uint32_t u) { return reinterpret_cast<volatile int32_t*>(POS)[u] < 0; }
 inline uint32_t position(uint32_t u) { return idle(u) ? 0 : reinterpret_cast<volatile uint32_t*>(POS)[u]; }
-inline uint32_t token_of(uint32_t u) { return reinterpret_cast<volatile uint32_t*>(POS)[16 + u]; }
+inline uint32_t token_of(uint32_t u) { return reinterpret_cast<volatile uint32_t*>(POS)[PLACES + u]; }
 // GROUPS (speculation): rows that are consecutive tokens of one request, sharing its KV blocks. leader(u): the first row of u's
 // group; every row attends to the K, V rows of the group's rows up to itself. A group is shorter than a block, so its new rows lie
 // in the row's last block and, across a boundary, in the one before.
-inline uint32_t leader(uint32_t u) { return GROUPS ? reinterpret_cast<volatile uint32_t*>(POS)[32 + u] : u; }
+inline uint32_t leader(uint32_t u) { return GROUPS ? reinterpret_cast<volatile uint32_t*>(POS)[2 * PLACES + u] : u; }
 // core C holds the block before the last, and it has new rows
 inline bool straddles(Range r, uint32_t u, uint32_t C) {
     return GROUPS && r.hi && (r.hi - 1) % SDPA == C && position(leader(u)) / BLOCK < r.hi;
@@ -139,10 +144,10 @@ constexpr uint32_t F_PROD = 33;   // + producer: partials handed to the hub
 constexpr uint32_t F_BAD = 46;    // an address of the host's differs from the CB's
 constexpr uint32_t F_BASE = 47;   // stream cores: address of CB LAND
 constexpr uint32_t F_QK = 64;     // prep: + stream: q, k, v, g columns delivered
-constexpr uint32_t F_Q = 96;      // + user: queries multicast
-constexpr uint32_t F_R1 = 112;    // reduce leaders: + 8 * (user / 8) + member
-constexpr uint32_t F_R2 = 128;    // prep: + group
-constexpr uint32_t F_OUT = 136;   // collector: + user: attention rows delivered
+constexpr uint32_t F_Q = TWO ? 162 : 96;      // + user: queries multicast
+constexpr uint32_t F_R1 = TWO ? 194 : 112;    // reduce leaders: + 8 * (user / 8) + member
+constexpr uint32_t F_R2 = 128;    // prep: + 8 * (user / 16) + group
+constexpr uint32_t F_OUT = TWO ? 96 : 136;   // collector: + user: attention rows delivered
 constexpr uint32_t F_COLO = 152;  // attention rows multicast
 constexpr uint32_t F_POS = 153;   // launches whose positions and tokens have landed
 constexpr uint32_t F_GH = 160;    // stream cores: + part: partial sums delivered
@@ -150,6 +155,9 @@ constexpr uint32_t F_SEEN = 154;  // + RISC: launches this RISC has started
 constexpr uint32_t P_STATE = 48;  // counters kept across launches, 8 words per RISC: BRISC 48.., NCRISC 56..
 constexpr uint32_t MARKS = 4096;  // byte offset of the timestamps: 3 RISC groups x 64 words
 constexpr uint32_t EMPTY = 0xFFFFFFFF;
+// 32 rows: some buffers lie in others whose data are used up by then (decode.py, _cbs): the first tile of R1 and R1_S in ACT_H's place
+// (behind Q), of GH behind LAND; byte offset of EROW behind GH
+constexpr uint32_t R1_AT = TWO ? 20 : 0, S1_AT = TWO ? 52 : 0, GH_AT = TWO ? 32 : 0, EROW_AT = TWO ? 224 * 1024 : 0;
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
 FORCE_INLINE volatile tt_l1_ptr uint32_t* word(uint32_t base, uint32_t i) {

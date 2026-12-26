@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Drafter program (DRAFT.md): L1 layout, sync words, positions. tt/draft.py builds the descriptors from the same numbers.
-// Defines from the host: ROWS, LAYERS, HALVES (of the last layer: 1 attention only, 3 both), STAGE_A, STAGE_B, HEAD, CHIP, SYNC, POSV, PT_W, UA, UM, UH.
+// Defines from the host: ROWS, LAYERS, HALVES (of the last layer: 1 attention only, 3 both), STAGE_A, STAGE_B, HEAD, CHIP, SYNC, POSV, PT_W, UA, UM, UH; ROW0: 16 for the second half of a lane of 32 rows,
+// else 0; TAPS32: the taps are such a lane's, in DRAM (tt/decode.py).
 //
 // Data lie in one ARENA per core, the first CB of every core (same base everywhere), and are addressed by tile index: its pointers never
 // move. What has arrived is counted by token CBs. A second or third format of the arena is another CB id over the same L1.

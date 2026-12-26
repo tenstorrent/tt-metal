@@ -12,7 +12,7 @@ import torch
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import sampling_ref as ref
 
 BLOCK, USERS, CONTEXT = 128, 16, int(os.environ.get("SIM_CONTEXT", 4096))
-K, CAP = 15, lambda n: 15 if n == 1 else 7 if n == 2 else 3 if n <= 4 else 1 if n <= 8 else 0
+K, CAP = 15, lambda n: 15 if n == 1 else 7 if n == 2 else 3 if n <= 8 else 1 if n <= 16 else 0
 
 
 def params(n, seeds=None, t=1.0):

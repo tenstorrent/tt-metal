@@ -18,7 +18,7 @@ from .placement import GRID, banks_of, place
 KD = "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/"
 CC = ttnn.CoreCoord
 HUBS = [(5, 0), (6, 0)]
-PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
+PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user; at 32 rows one for users u and u + 16
 SDPA, KVB = 64, 34816  # KV block j of user u is handled by SDPA core (j + 4 u) % 64
 PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two helpers compute (HA, HB of common.hpp)
 WIDE = 16  # activation slices from this one on go to every core
@@ -74,14 +74,19 @@ def embed_tensors(mesh, ck, rows=None):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
-                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False, groups=False, taps=False):  # fmt: skip
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False, groups=False, taps=False, like=None):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
         embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
         replicated row-major fp32 DRAM tensor [.., 6656]; head: the LM head tensor or None; tokens: (core,
-        address) in L1 where the sampler leaves the 16 token ids, None: this class's own `tok`"""
+        address) in L1 where the sampler leaves the 16 (32) token ids, None: this class's own `tok`; like: a program of 16 rows whose
+        post-norm tensor this one of 32 uses too"""
         self.groups = groups  # rows may be consecutive tokens of one request (set_pos)
-        self.taps = None  # [5 taps][8 tiles] bf16 per stream core: the residual after layers 1, 13, 25, 37, 49, for the drafter
+        self.places = 32 if rows > 16 else 16  # of the fields of positions, tokens and leaders
+        face = self.face = min(rows, 16)  # rows of a tile's face
+        # [5 taps][8 tiles] bf16 per stream core: the residual after layers 1, 13, 25, 37, 49, for the drafter; 32 rows: in DRAM, [5][26] pages.
+        # `taps` may be the buffer of a lane with more rows: they are read in the cycle that wrote them
+        self.taps = None
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
         self.fidelity, self.dtypes, self.window = fidelity, dtypes, window
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
@@ -105,23 +110,29 @@ class Decode:
         self.tile, self.tile16 = ttnn.Tile((rows, 32)), ttnn.Tile((16, 32))
         self.tile8 = ttnn.Tile((8, 32))  # attention of one user: a row per head
         self.sync = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1280, dtype=torch.int32), ttnn.uint32)
-        self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 48, dtype=torch.int32), ttnn.uint32)  # 16 positions, 16 tokens, 16 group leaders
+        self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 3 * self.places, dtype=torch.int32), ttnn.uint32)  # positions, tokens, group leaders
         # the residual: a tensor only where the host fills it (set_x)
         self.x = l1_sharded(mesh, self.st, torch.zeros(1, 26, rows, 256), ttnn.float32, self.tile) if keep_x or (embed is None and x_from is None) else None
         s = torch.zeros(2 * rows, 32, dtype=torch.int32)
         for t in range(2):
             s[t * rows : t * rows + valid, :26] = -1
         # row-major words in tile order: faces of 16 columns
-        f = s.reshape(2, rows, 2, 16).permute(0, 2, 1, 3).reshape(1, 1, 1, -1)
+        f = s.reshape(2, rows // face, face, 2, 16).permute(0, 1, 3, 2, 4).reshape(1, 1, 1, -1)
         self.sums = l1_sharded(mesh, [HUBS[0]], f, ttnn.uint32)
-        w = torch.ones(max(self.norms, 1) * 208, 1, rows, 32)
-        if self.norms:
-            w[:, 0, 0] = (1 + post_w).reshape(-1, 32)
         dram = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-        self.w = ttnn.from_torch(w.reshape(1, 1, -1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile, **dram)
-        if taps:
-            self.taps = l1_sharded(mesh, self.st, torch.zeros(1, 26, 5 * rows, 256), ttnn.bfloat16, self.tile)
-        self.io = [self.w, self.sums] + ([self.taps] if taps else []) + ([self.x] if self.x is not None else [])
+        if like is not None:
+            assert like.face == face and like.norms == self.norms
+            self.w = like.w
+        else:
+            w = torch.ones(max(self.norms, 1) * 208, 1, face, 32)
+            if self.norms:
+                w[:, 0, 0] = (1 + post_w).reshape(-1, 32)
+            self.w = ttnn.from_torch(w.reshape(1, 1, -1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((face, 32)), **dram)
+        if taps is True and rows > 16:
+            self.taps = ttnn.from_torch(torch.zeros(1, 1, 5 * 26, 8 * rows * 16, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, **dram)
+        elif taps is not False:
+            self.taps = taps if taps is not True else l1_sharded(mesh, self.st, torch.zeros(1, 26, 5 * rows, 256), ttnn.bfloat16, self.tile)
+        self.io = [self.w, self.sums] + ([self.taps] if self.taps is not None else []) + ([self.x] if self.x is not None else [])
         if self.halves & 1:
             self.pt_w = -(-max_blocks // SDPA // 16) * 16  # table entries per user and SDPA core
             self.table = ttnn.from_torch(torch.zeros(1, 1, SDPA, valid * self.pt_w, dtype=torch.int32), dtype=ttnn.uint32,
@@ -136,7 +147,7 @@ class Decode:
         self.embed, self.head, self.x_from = embed, head, x_from
         self.io += [*(embed or ()), *([x_from] if x_from is not None else []), *([head] if head is not None else [])]
         one = lambda fill, n=16: l1_sharded(mesh, [HUBS[1]], torch.full((1, 1, 1, n), fill, dtype=torch.int32), ttnn.uint32)  # noqa: E731
-        self.state, self.tok = one(-1, 32), one(0)  # positions, advanced by the program, and group leaders
+        self.state, self.tok = one(-1, 2 * self.places), one(0, self.places)  # positions, advanced by the program, and group leaders
         self.token_src = tokens or (HUBS[1], self.tok.buffer_address())
         self.base = None  # L1 address of the first CB, known after the first launch
         self.launches, self.mpd, self.room = 0, None, None
@@ -187,14 +198,17 @@ class Decode:
                 act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
 
         def prep():
-            for i, k in ((30, 12), (31, 4), (32, 8), (33, 1), (34, 1), (37, 4), (38, 1)):
+            m = 2 if self.rows > 16 else 1  # users
+            for i, k in ((31, 4 * m), (32, 8), (33, 1), (34, 1), (37, 4 * m), (38, m)):
                 q32(i, k, pc)
-            v32(39, 8, pc), v32(44, 1, pc)
+            v32(39, 8 * m, pc), v32(44, m, pc)
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
 
-        def sdpa(cores):
+        def sdpa(cores=sd):
             e16(47, 4 * maxb, cores), v32(49, 2, cores), v32(53, 2, cores)
-            tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores), f32(59, 12, cores)
+            tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores)
+            if self.rows <= 16:
+                f32(59, 12, cores)
             cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
             if not self.groups:
                 q32(48, 5, cores)
@@ -207,16 +221,48 @@ class Decode:
                     if cores:
                         q32(48, 5 * 4, cores)
 
-        act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
-        if self.halves & 1:
-            e16(24, 5 * n, self.cores)
+        if self.rows <= 16:
+            act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
+            if self.halves & 1:
+                e16(24, 5 * n, self.cores)
         # the gated FFN activations; after the last layer the logits
         act_f = lambda cores: cb(156 * t16, cores, fd(3, ttnn.bfloat16, t16, td), fd(26, ttnn.float32, t32, td))  # noqa: E731
         if not self.help:
             act(4, 208, hub), act(21, 208, hub), act(2, 208, sc), act_f(sc), act(22, 32, sc)
             private(), tok(16, h0), f32(17, 1, h0)
             if self.halves & 1:
-                prep(), v32(54, -(-n // 8) * 8, sd), v32(50, -(-n // 8), sd), sdpa(sd), kvring(sd), sums()
+                q32(30, 12, pc), prep(), v32(54, -(-n // 8) * 8, sd), v32(50, -(-n // 8), sd), sdpa(sd), kvring(sd), sums()
+            ring(st)
+        elif self.rows > 16:
+            # Tiles are twice as large and buffers whose data are not needed at the same time share L1 (common.hpp: R1_AT ..): below INV the
+            # all-reduce, the helpers' partial sums and the logits, on the SDPA cores the KV ring and what goes with it; from `mid` on the
+            # activations ACT_H, then the queries and, behind them, the group sums, then ACT_O, then ACT_F. The hubs collect in the same place.
+            assert self.help and self.groups and self.embed
+            strip, inner = [c for c in sd if c in sc], [c for c in sd if c not in sc]
+            low, land = 256 << 10, fd(0, ttnn.bfloat16, t16, td)
+            cb(low, st, land, fd(26, ttnn.float32, t32, td), fd(60, ttnn.float32, t32, td), fd(29, ttnn.uint8, 64))
+            cb(self.kv_ring * KVB, sd, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088), land), sdpa(), q32(48, 5 * 4, sd)
+            cb(24 * 2048, pc, fd(30, ttnn.float32, 2048, tq), land), prep()
+            cb(t16, [c for c in self.cores if c not in end], land)
+            assert max(end.values()) <= low, max(end.values())
+            for at in set(end.values()) - {low}:
+                cb(low - at, [c for c in self.cores if end[c] == at], fd(63, ttnn.uint8, 64))
+            f32(1, 2, self.cores)
+            mid = [fd(24, ttnn.bfloat16, 512, te)]
+            hid, ffn, att, col = fd(2, ttnn.bfloat16, t16, td), fd(3, ttnn.bfloat16, t16, td), fd(22, ttnn.bfloat16, t16, td), fd(21, ttnn.bfloat16, t16, td)
+            r1, hp = [fd(i, ttnn.float32, 4096) for i in (54, 50)], fd(59, ttnn.float32, t32, td)
+            sizes = ((st, [hid, ffn, att]), (strip, [hid, *r1]), (inner, [hid, *r1, hp]), ([HUBS[1]], [col]))
+            for cores, fmts in (*sizes, ([c for c in self.cores if not any(c in s for s, _ in sizes)], [])):
+                cb(208 * t16, cores, *mid, *fmts)
+            act(4, 208, hub), tok(16, h0), f32(17, 1, h0)
+            f32(59, 12, strip)
+            for cores, k in ((strip, 0), (inner, 1)):
+                assert set(self.helpers[k]) <= set(cores)
+                cb(self.help[k] * 2 * 24 * m, self.helpers[k], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))
+            cb(8 * t32, st, fd(6, ttnn.float32, t32, td), fd(28, ttnn.float32, t32, td)), cb(12 * t32, st, fd(7, ttnn.float32, t32, td), fd(27, ttnn.bfloat16, t16, td))
+            f32(5, 8, st), f32(8, 8, st), f32(9, 2, st), f32(10, 1, st), f32(23, 3, st)
+            for i in (11, 12, 13, 14, 61):
+                tok(i, st)
             ring(st)
         else:
             # The helpers' weights take what the landing buffers leave: buffers of one kind of core lie beside those of the others,
@@ -239,7 +285,7 @@ class Decode:
             act(2, 208 - WIDE * 8, rest)
             assert off[2] == tail
             off.update(keep)
-            prep()
+            q32(30, 12, pc), prep()
             if self.rows != 16:
                 sdpa(inner)
             act(4, 208, hub), act(21, 208, hub), tok(16, h0), f32(17, 1, h0)
@@ -255,8 +301,10 @@ class Decode:
         assert max(end.values()) <= self.room, (max(end.values()), self.room)
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
-        if self.taps is not None:
-            out.append(ttnn.cb_descriptor_from_sharded_tensor(43, self.taps))
+        if self.taps is not None and self.rows <= 16:
+            t = ttnn.cb_descriptor_from_sharded_tensor(43, self.taps)
+            t.format_descriptors, t.total_size = [fd(43, ttnn.bfloat16, t16, td)], 5 * 8 * t16
+            out.append(t)
         return out + [s] + ([ttnn.cb_descriptor_from_sharded_tensor(5, self.x)] if self.x is not None else []), off
 
     def _program(self, chip: int):
@@ -280,7 +328,7 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
-                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("TAPS", str(int(self.taps is not None))), ("MAXB", str(self.maxb)), ("KVWIN", os.environ.get("MUSE_KVWIN", "8")),
+                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("TAPS", str(0 if self.taps is None else 2 if self.rows > 16 else 1)), ("MAXB", str(self.maxb)), ("KVWIN", os.environ.get("MUSE_KVWIN", "8")),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, P_S2=44, R1=54, R1_S=50, GH=60).items()]  # fmt: skip
@@ -309,7 +357,7 @@ class Decode:
             rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + shape + at
             h = v(HUBS[s // 13])
             rn[c[0]][c[1]] = [sync, s, col.x, col.y, h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(),
-                              self.w.buffer_address()] + xy((PREP * 2)[: self.valid]) + (
+                              self.w.buffer_address()] + xy((PREP * 2)[: self.valid]) + ([self.taps.buffer_address()] if self.taps is not None and self.rows > 16 else []) + (
                               [t.buffer_address() for t in self.embed] if self.embed else [self.x_from.buffer_address(), 0] if self.x_from is not None else [0, 0])  # fmt: skip
             if self.dump is not None:
                 rn[c[0]][c[1]].append(self.dump.buffer_address())
@@ -325,12 +373,12 @@ class Decode:
         cn[HUBS[1][0]][HUBS[1][1]] = [sync] + rect + full + [self.state.buffer_address(), *xy([tc]), ta]
         if self.halves & 1:
             kv = [t.buffer_address() for t in self.kv]
-            for u, c in enumerate(PREP[: self.valid]):
+            for u, c in enumerate(PREP[: min(self.valid, 16)]):
                 pn[c[0]][c[1]] = [u, col.x, col.y, *(t.buffer_address() for t in self.rope), *full, *xy(PREP[:1])]
                 pc[c[0]][c[1]] = [u]
             for i, c in enumerate(self.sd):
                 sb[c[0]][c[1]] = [i, self.table.buffer_address()] + kv
-                sn[c[0]][c[1]] = [i] + kv + xy(self.sd) + xy(PREP[: self.valid])
+                sn[c[0]][c[1]] = [i] + kv + xy(self.sd) + xy((PREP * 2)[: self.valid])
                 sc[c[0]][c[1]] = [i]
                 if self.help:
                     h = next((h for h in range(2) if c in self.helpers[h]), None)
@@ -342,7 +390,7 @@ class Decode:
                     row = int(L.place(lens["M"], s, torch.tensor([0]))[1][0]) * tb["M"]
                     sb[c[0]][c[1]].extend([PARTS[h], g0, len(bk), i & 3] + (bk + [0] * 4)[:4] + [w["M"].buffer_address() + row for w in self.weights])
                     sn[c[0]][c[1]].extend([h, v(st[s]).x, v(st[s]).y])
-                    sc[c[0]][c[1]].extend([PARTS[h], 4 * g0 - (0 if c in self.strip_cores else 8 * WIDE)])
+                    sc[c[0]][c[1]].extend([PARTS[h], 4 * g0 - (0 if c in self.strip_cores or self.rows > 16 else 8 * WIDE)])  # where the core's ACT_H starts
         dm = lambda n: ttnn.DataMovementConfigDescriptor(  # noqa: E731
             processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[n],
             noc=(ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default)[n])  # fmt: skip
@@ -420,16 +468,17 @@ class Decode:
     def set_pos(self, pos: list, leaders: list | None = None):
         """the positions the next launch consumes (-1: idle row); every launch advances them. leaders (groups): per row the first
         row of its group; a group's rows are consecutive, and so are their positions"""
-        p = torch.full((1, 1, 1, 32), -1, dtype=torch.int32)
-        p[..., 16:] = torch.arange(16)
+        n = self.places
+        p = torch.full((1, 1, 1, 2 * n), -1, dtype=torch.int32)
+        p[..., n:] = torch.arange(n)
         if leaders is not None:
             assert self.groups
-            p[..., 16 : 16 + len(leaders)] = torch.tensor(leaders, dtype=torch.int32)
+            p[..., n : n + len(leaders)] = torch.tensor(leaders, dtype=torch.int32)
         p[..., : len(pos)] = torch.tensor(pos, dtype=torch.int32)
         l1_sharded(self.mesh, [HUBS[1]], p, ttnn.uint32, into=self.state)
 
     def set_tokens(self, tokens: list):
-        p = torch.zeros(1, 1, 1, 16, dtype=torch.int32)
+        p = torch.zeros(1, 1, 1, self.places, dtype=torch.int32)
         p[..., : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
         l1_sharded(self.mesh, [HUBS[1]], p, ttnn.uint32, into=self.tok)
 

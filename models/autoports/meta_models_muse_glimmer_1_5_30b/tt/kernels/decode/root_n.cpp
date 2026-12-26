@@ -21,8 +21,7 @@ void kernel_main() {
     for (uint32_t it = 0; it < n; ++it) {
         const uint32_t tile = sum + (it & 1) * d::TB32;
         auto last = [&](uint32_t c) {
-            return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                tile + 64 * (NV - 1) + (c < 16 ? 4 * c : ROWS * 64 + 4 * (c - 16)));
+            return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile + d::in_tile(NV - 1, c / 16, 4) + c % 16 * 4);
         };
         for (uint32_t c = 0; c < d::STREAMS; ++c) {
             while (*last(c) == d::EMPTY) {
@@ -35,13 +34,13 @@ void kernel_main() {
         for (uint32_t c = 0; c < d::STREAMS; ++c) {
             *last(c) = d::EMPTY;
         }
-        // column 0 only: the first face's valid rows. CB INV holds two tiles, used in turn
+        // column 0 only: the left faces' valid rows. CB INV holds two tiles, used in turn
         const uint32_t src = get_read_ptr(d::INV_OUT), dst = inv + (it & 1) * d::TB32;
         ++k;
         *d::word(sync, d::F_INV) = k;
         const uint32_t f = sync + 16 * d::F_INV;
         for (uint32_t r = 0; r < 3; ++r) {
-            noc_async_write_multicast(src, rect[r] | dst, NV * 64, r < 2 ? 30 : 16);
+            noc_async_write_multicast(src, rect[r] | dst, d::in_tile(NV - 1, 0, 4) + 64, r < 2 ? 30 : 16);
             noc_semaphore_set_multicast(f, rect[r] | f, r < 2 ? 30 : 16);
         }
         noc_async_writes_flushed();

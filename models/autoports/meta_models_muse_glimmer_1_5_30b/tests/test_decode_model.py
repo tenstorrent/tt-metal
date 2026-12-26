@@ -1,4 +1,4 @@
-"""The whole decode step (embedding .. raw logits). args: [fid=HiFi4] [ring=KB] [ctx=128,32768] acc [max steps] | time [rows...]
+"""The whole decode step (embedding .. raw logits). args: [fid=HiFi4] [ring=KB] [ctx=128,32768] [size=rows of a request] acc [max steps] | time [rows...]
 acc: the 14 short reference texts side by side in 16 rows, teacher-forced from position 0, against the fp32 log-probs.
 time: ms per traced step at the decode contexts that fit the pool."""
 import json, os, sys, time, torch, ttnn
@@ -6,6 +6,7 @@ from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, kv
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.reference import compare as C
 
+SIZE = 0  # of a group of consecutive tokens (speculation), 0: every row a request
 WORK = os.path.expanduser("~/bringup-muse-opus56/work/")
 
 
@@ -87,8 +88,8 @@ def timing(mesh, m, rows_list, blocks, ctxs, kw):
         dec.set_table(torch.arange(8192)[None].expand(rows, -1) % blocks)
         tid = None
         for ctx in ctxs:
-            if kw.get("groups"):  # the rows are consecutive tokens of one request
-                dec.set_pos([ctx - rows + r for r in range(rows)], [0] * rows)
+            if kw.get("groups"):
+                dec.set_pos([ctx - SIZE + r % SIZE for r in range(rows)], [r // SIZE * SIZE for r in range(rows)])
             else:
                 dec.set_pos([ctx - 1] * rows)
             dec.set_tokens([1000 + r for r in range(rows)])
@@ -127,6 +128,8 @@ if __name__ == "__main__":
                 k, v = k.split("=")
                 if k == "ctx":
                     ctxs = [int(c) for c in v.split(",")]
+                elif k == "size":
+                    SIZE, kw["groups"] = int(v), True
                 else:
                     kw["fidelity" if k == "fid" else "ring_kb"] = v if k == "fid" else int(v)
                 print("SET", k, v, flush=True)

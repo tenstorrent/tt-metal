@@ -11,7 +11,7 @@ cycle was started, and the next cycle starts as soon as the last one's record ha
 The device writes K, V at the positions of all rows of a cycle: a cycle starts only if the blocks for them are allocated, and never on its
 own once anything else was submitted after the last one (the blocks may belong to another request by then).
 
-A cycle has 16 rows or, where the generator has that lane, 8: shorter, with fewer drafts. The device's state is only the KV cache, so any
+A cycle has 16 rows or, where the generator has those lanes, 8 (shorter, with fewer drafts) or 32 (for more requests). The device's state is only the KV cache, so any
 cycle may be the other lane's. Widths chooses by the tokens the last cycles committed."""
 
 from __future__ import annotations
@@ -61,17 +61,20 @@ class Widths:
     KEEP, GAIN, FADE = 12, 1.04, 1 / 24  # cycles between two changes; what a change must promise; weight of the newest cycle
 
     def __init__(self, lanes: dict):
-        self.lanes = lanes  # rows -> (request groups, ms per cycle at [(position, ms), ...])
+        self.lanes = lanes  # rows -> request groups -> ms per cycle: [(position, ms), ...]
         self.since, self.tail = 0, {}
 
     def fits(self, rows: int, users: int) -> bool:
-        return users <= max(self.lanes[rows][0])
+        return users <= max(self.lanes[rows])
+
+    def groups(self, rows: int, users: int) -> int:
+        return min(g for g in self.lanes[rows] if g >= users)
 
     def size(self, rows: int, users: int) -> int:
-        return rows // next(g for g in sorted(self.lanes[rows][0]) if g >= users)
+        return rows // self.groups(rows, users)
 
-    def ms(self, rows: int, position: int) -> float:
-        at = self.lanes[rows][1]
+    def ms(self, rows: int, users: int, position: int) -> float:
+        at = self.lanes[rows][self.groups(rows, users)]
         return float(np.interp(position, [p for p, _ in at], [t for _, t in at]))
 
     def saw(self, stream, n: int, size: int):
@@ -88,9 +91,9 @@ class Widths:
         self.since += 1
 
     def best(self, rows: int, streams: list) -> int:
-        """the lane for the next cycle; `rows`: the one running"""
+        """the lane for the next cycle; `rows`: the one running, 0: none"""
         users, able = len(streams), [r for r in self.lanes if self.fits(r, len(streams))]
-        rate = lambda r: sum(s.mean[self.size(r, users)] for s in streams) / self.ms(r, max(s.end for s in streams))  # noqa: E731
+        rate = lambda r: sum(s.mean[self.size(r, users)] for s in streams) / self.ms(r, users, max(s.end for s in streams))  # noqa: E731
         if rows not in able:
             return max(able, key=rate)
         if self.since < self.KEEP:
@@ -146,14 +149,14 @@ class Speculator:
     def __init__(self, gen, num_blocks: int, block: int, width: int, max_seq_len: int, stats):
         self.gen, self.block, self.width, self.max_seq_len, self.stats = gen, block, width, max_seq_len, stats
         self.widths = Widths(gen.spec_lanes)
-        self.rows, self.max_users = max(gen.spec_lanes), max(max(g) for g, _ in gen.spec_lanes.values())
+        self.rows, self.max_users = 0, max(map(max, gen.spec_lanes.values()))
         self.cover = Coverage(num_blocks, block)
         self.lock = threading.RLock()  # the plugin reads outputs on a thread of its own; every device call goes through here
         self.streams: list[Stream] = []
         self.flight = None  # (handle, streams, rows per group)
         self.told = True  # the streams' `last` belong to the requests of now: not after a prefill, whose request may go on in a stream it finds
         self.resident = False  # the device can go on from its own state
-        self.table = np.zeros((self.rows, width), np.int32)  # its first `rows` rows are the running lane's
+        self.table = np.zeros((max(gen.spec_lanes), width), np.int32)  # its first `rows` rows are the running lane's
 
     # ---------------------------------------------------------------- the device
     def disturbed(self):
@@ -211,15 +214,16 @@ class Speculator:
         """take the running cycle's record; with go_on start the next one at once"""
         handle, streams, size = self.flight
         rec = self.gen.read_finish(handle)
+        p = len(rec) // 4  # places of a field (tt/spec.py)
         self.flight = None
         for g, s in enumerate(streams):
-            r, n = g * size, int(rec[16 + g * size])
-            assert 1 <= n <= size and rec[32 + r] == s.end + n and rec[48 + r] == rec[r + n - 1], (n, s.end, rec.tolist())
+            r, n = g * size, int(rec[p + g * size])
+            assert 1 <= n <= size and rec[2 * p + r] == s.end + n and rec[3 * p + r] == rec[r + n - 1], (n, s.end, rec.tolist())
             self.cover.fill(s.blocks, s.end, s.end + n)
             s.tokens += [int(t) for t in rec[r : r + n]]
-            s.drafts = [int(t) for t in rec[48 + r + 1 : 48 + r + size]]
+            s.drafts = [int(t) for t in rec[3 * p + r + 1 : 3 * p + r + size]]
             self.widths.saw(s, n, size)
-            self.stats.add(spec_tokens=n, spec_users=1, **({} if self.rows == 16 else {"spec_narrow": 1}))
+            self.stats.add(spec_tokens=n, spec_users=1, **({"spec_narrow": 1} if self.rows < 16 else {}))
         # where every reply has ended, another cycle would only stand before the next request's prefill
         if go_on and not all(s.ended() for s in streams) and self.resident and streams == self.streams and self._room():
             self._cycle()
@@ -249,8 +253,8 @@ class Speculator:
                 if self.flight is not None and any(s in new for s in self.flight[1]):
                     self._resolve(False)  # what it found out stays true
                 self.streams, self.resident = new, False
-                if not self.widths.fits(self.rows, len(new)):
-                    self.rows = max(self.widths.lanes)
+                if len(new) != len(old):
+                    self.rows, self.widths.since = self.widths.best(0, new), 0
             for i, s in enumerate(new):
                 s.forget(int(positions[i]))
             if (self.flight is None or self.flight[1] != new) and not all(s.ended() for s in new):

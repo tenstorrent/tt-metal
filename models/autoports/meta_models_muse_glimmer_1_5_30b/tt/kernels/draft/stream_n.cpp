@@ -170,8 +170,16 @@ void kernel_main() {
     d::mark(0);
     d::await_inputs(n);
     if constexpr (STAGE_A) {  // this chip's quarter of every tap: tiles 2 c, 2 c + 1 of my 8
+        if constexpr (TAPS32) {  // tiles of 32 rows: mine are two of their faces
+            const auto s = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), taps, 16 * d::TB16);
+            for (uint32_t i = 0; i < d::TC; ++i) {
+                noc_async_read(s.get_noc_addr(i / 2 * d::STREAMS + me) + (2 * CHIP + i % 2) * 2 * d::TB16 + ROW0 * 64, d::addr(me * d::TC + i), d::TB16);
+            }
+            noc_async_read_barrier();
+        }
         for (uint32_t t = 0; t < 5; ++t) {
-            noc_async_write(taps + (t * 8 + 2 * CHIP) * d::TB16, get_noc_addr(col_x, col_y, d::addr(me * d::TC + 2 * t)), 2 * d::TB16);
+            const uint32_t to = d::addr(me * d::TC + 2 * t);
+            noc_async_write(TAPS32 ? to : taps + (t * 8 + 2 * CHIP) * d::TB16, get_noc_addr(col_x, col_y, to), 2 * d::TB16);
         }
         d::flag(col_x, col_y, d::F_ACT + me, ++n_act);
     }

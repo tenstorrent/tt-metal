@@ -58,7 +58,7 @@ void kernel_main() {
         uint32_t first[K];
         for (uint32_t i = 0; i < n; i++) {
             const uint32_t s = best.h[i].id >> 8, t = best.h[i].id & 0xFF;
-            const uint64_t from = get_noc_addr(src(s, 0), src(s, 1), logits + 2 * face * t + 64 * row);
+            const uint64_t from = get_noc_addr(src(s, 0), src(s, 1), logits + TILE_BYTES * t + 64 * row);
             noc_async_read(from, values + 128 * i, 64);
             noc_async_read(from + face, values + 128 * i + 64, 64);
             first[i] = src(s, 3) + 32 * t;

@@ -83,7 +83,7 @@ def _fabric():
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = 32
-    spec_lanes = {16: ((1, 2, 4, 8), ((0, 21.5),)), 8: ((1, 2), ((0, 17.4),))}
+    spec_lanes = {r: {g: ((0, ms),) for g in groups} for r, groups, ms in ((32, (8, 16), 27.0), (16, (1, 2, 4, 8), 21.5), (8, (1, 2), 17.4))}
     fabric_config = _fabric()
 
     @classmethod
@@ -202,7 +202,7 @@ class Generator:
     # ---- speculation: the device's side of tt/speculator.py
     def spec_start(self, size, tokens, positions, leaders, starts, table, params):
         n = len(tokens)
-        assert n // size in self.spec_lanes[n][0] and len(table) == len(params) == n and (leaders == np.arange(n) // size * size).all()
+        assert n // size in self.spec_lanes[n] and len(table) == len(params) == n and (leaders == np.arange(n) // size * size).all()
         self.s_size, self.s_table, self.s_params = size, table.copy(), list(params)
         self.s_pos = positions.astype(np.int64)
         self.s_tok = np.full(n, 201818, np.int64)
@@ -247,8 +247,9 @@ class Generator:
     def spec_cycle(self):
         assert self.resident == "spec", "a cycle on a state another program has disturbed"
         n, size = len(self.s_pos), self.s_size
-        rec = np.zeros(64, np.int32)
-        rec[32:48], rec[48:64] = -1, 201818
+        f = max(n, 16)  # places of a field of the record (tt/spec.py)
+        rec = np.zeros(4 * f, np.int32)
+        rec[2 * f : 3 * f], rec[3 * f :] = -1, 201818
         for r in range(0, n, size):
             p = int(self.s_pos[r])
             if p < 0:
@@ -258,12 +259,12 @@ class Generator:
                 self._put(self.s_table[r], p + i, int(self.s_tok[r + i]))
                 rec[r + i] = self._answer(self.s_table[r], p + i, self.s_params[r][:3], self.s_params[r][3])
             m = next((i for i in range(size - 1) if self.s_tok[r + i + 1] != rec[r + i]), size - 1)
-            rec[16 + r] = m + 1
+            rec[f + r] = m + 1
             self.s_pos[r : r + size] = p + m + 1 + np.arange(size)
             self.s_tok[r] = rec[r + m]
             if p + m + size < self.max_seq_len - 1:
                 self._draft(r)
-            rec[32 + r : 32 + r + size], rec[48 + r : 48 + r + size] = self.s_pos[r : r + size], self.s_tok[r : r + size]
+            rec[2 * f + r : 2 * f + r + size], rec[3 * f + r : 3 * f + r + size] = self.s_pos[r : r + size], self.s_tok[r : r + size]
         self.checked["spec_cycles"] += 1
         return rec, self._occupy(self.cycle_s)
 

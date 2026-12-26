@@ -9,12 +9,12 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::T16, d::A16);
     d::await_inputs(d::launch());
     uint32_t part[d::NS + 1], np = 0;
-    // The rounding of the sum depends on which parts are added in pairs. With more than 4 groups cores 2 k and 2 k + 1 are a pair, zeros
-    // where one has no block, so that a group's sum does not depend on the others; with up to 4 it can, in the last bits.
+    // The rounding of the sum depends on which parts are added in pairs. With more than 4 groups, and in the lane of 32 rows, cores 2 k and
+    // 2 k + 1 are a pair, zeros where one has no block, so that a group's sum does not depend on the others; else it can, in the last bits.
     for (uint32_t i = 0; i < d::NS; ++i) {
         if (d::blocks_on(i)) {
             part[np++] = d::P_SLOT + 5 * i;
-        } else if (d::crowded && d::blocks_on(i ^ 1)) {
+        } else if ((d::crowded || TAPS32) && d::blocks_on(i ^ 1)) {
             part[np++] = d::P_Z;
         }
     }

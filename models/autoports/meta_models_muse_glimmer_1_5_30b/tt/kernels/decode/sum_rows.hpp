@@ -13,4 +13,8 @@ ALWI void sum_rows(uint32_t t) {
     if constexpr (ROWS > 8) {
         sfpu_row_sum_band_pair<2, 3>(t);
     }
+    if constexpr (ROWS > 16) {
+        sfpu_row_sum_band_pair<4, 5>(t);
+        sfpu_row_sum_band_pair<6, 7>(t);
+    }
 }

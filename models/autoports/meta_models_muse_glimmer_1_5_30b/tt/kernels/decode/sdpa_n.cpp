@@ -136,8 +136,8 @@ void kernel_main() {
                     const uint32_t C = d::logical(P, l, o), to = cores + 2 * (C / 8 * 8 + o % 8);
                     const uint32_t x = get_arg_val<uint32_t>(to), y = get_arg_val<uint32_t>(to + 1);
                     const uint32_t slot = o / 8 * 8 + C % 8;
-                    noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + slot * d::VSUMS), d::VSUMS);
-                    noc_async_write(get_read_ptr(d::R_OUT) + d::VSUMS, get_noc_addr(x, y, A_R1_S + slot * d::STRIP), d::STRIP);
+                    noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + (d::R1_AT + slot) * d::VSUMS), d::VSUMS);
+                    noc_async_write(get_read_ptr(d::R_OUT) + d::VSUMS, get_noc_addr(x, y, A_R1_S + d::S1_AT * d::VSUMS + slot * d::STRIP), d::STRIP);
                     // a word of my own as the source: F_R1 + slot is another member's landing place on a leader
                     volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 2);
                     noc_async_writes_flushed();
@@ -168,12 +168,13 @@ void kernel_main() {
                     lo += 8;
                 } else if (cb_pages_available_at_front(d::R1_OUT, 2)) {
                     const uint32_t x = get_arg_val<uint32_t>(prep + 2 * lo), y = get_arg_val<uint32_t>(prep + 2 * lo + 1);
-                    noc_async_write(get_read_ptr(d::R1_OUT), get_noc_addr(x, y, A_P_R2 + grp * d::VSUMS), d::VSUMS);
-                    noc_async_write(get_read_ptr(d::R1_OUT) + d::VSUMS, get_noc_addr(x, y, A_P_S2 + grp * d::STRIP), d::STRIP);
+                    const uint32_t part2 = (d::TWO ? lo / 16 * 8 : 0) + grp;
+                    noc_async_write(get_read_ptr(d::R1_OUT), get_noc_addr(x, y, A_P_R2 + part2 * d::VSUMS), d::VSUMS);
+                    noc_async_write(get_read_ptr(d::R1_OUT) + d::VSUMS, get_noc_addr(x, y, A_P_S2 + part2 * d::STRIP), d::STRIP);
                     volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 3);
                     noc_async_writes_flushed();
                     *f = n;
-                    noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, SYNC + 16 * (d::F_R2 + grp)), 4);
+                    noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, SYNC + 16 * (d::F_R2 + part2)), 4);
                     noc_async_writes_flushed();
                     cb_pop_front(d::R1_OUT, 2);
                     d::mark(SYNC, 4);
@@ -186,7 +187,7 @@ void kernel_main() {
             d::mark(SYNC, 6);
             token(d::T_AH);
             cb_wait_front(d::HP, 12);
-            noc_async_write(get_read_ptr(d::HP), get_noc_addr(sx, sy, A_GH + part * 12 * d::TB32), 12 * d::TB32);
+            noc_async_write(get_local_cb_interface(d::HP).fifo_limit - get_local_cb_interface(d::HP).fifo_size, get_noc_addr(sx, sy, A_GH + (d::GH_AT + part * 12) * d::TB32), 12 * d::TB32);
             volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 5);
             noc_async_writes_flushed();
             *f = n;
