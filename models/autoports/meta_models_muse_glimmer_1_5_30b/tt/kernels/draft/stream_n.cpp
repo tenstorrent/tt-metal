@@ -276,6 +276,9 @@ void kernel_main() {
                 noc_async_write(src + 64 * r, get_noc_addr(x, y, d::addr(0) + d::OWN_MX + (c * d::STREAMS + me) * 64), 64);
                 d::flag(x, y, d::F_MX + me, before * blocks + c + 1);
             }
+            if (c + 2 < blocks) {
+                d::push(d::T_EV);  // the buffer is free again
+            }
         }
         d::mark(45);
     }
