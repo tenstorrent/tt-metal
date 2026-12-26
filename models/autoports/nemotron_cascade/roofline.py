@@ -43,6 +43,9 @@ def prefill(length, start=0):
     rows = (length + 31) // 32
     return {
         "M": MAMBA * rows * 84 * (81 + 32),
+        # Sixteen head-wise C B^T products (K=4), then 32 channel
+        # blocks each with local action (1), readout (4) and update (4).
+        "SSD": MAMBA * rows * (16 * 4 + 32 * (1 + 4 + 4)),
         "QKV+O": ATTN * rows * 84 * (40 + 32),
         "QK+PV": ATTN * 8 * 4 * 2 * sum((start + i * 32 + 31) // 32 for i in range(1, rows + 1)),
         "router": MOE * rows * 84 * 4,
