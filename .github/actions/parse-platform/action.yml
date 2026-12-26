@@ -61,10 +61,10 @@ runs:
           fi
         }
 
-        # Helper: output python-version — 24.04 → 3.12, everything else → 3.10
+        # Helper: output python-version: 24.04 and 26.04 → 3.12, everything else → 3.10
         output_python_version() {
           local version="$1"
-          if [ "$version" = "24.04" ]; then
+          if [ "$version" = "24.04" ] || [ "$version" = "26.04" ]; then
             echo "python-version=3.12" >> "$GITHUB_OUTPUT"
           else
             echo "python-version=3.10" >> "$GITHUB_OUTPUT"
@@ -87,6 +87,13 @@ runs:
               echo "toolchain=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
               output_enable_lto "false"
               output_python_version "24.04"
+              ;;
+            "Ubuntu 26.04")
+              echo "distro=ubuntu" >> "$GITHUB_OUTPUT"
+              echo "version=26.04" >> "$GITHUB_OUTPUT"
+              echo "toolchain=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
+              output_enable_lto "false"
+              output_python_version "26.04"
               ;;
             *)
               # Unknown platform, use legacy fallback

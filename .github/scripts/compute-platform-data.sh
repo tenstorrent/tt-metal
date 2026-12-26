@@ -57,7 +57,7 @@ DISTRO="ubuntu"
 ARCH="amd64"
 
 # Determine Python version based on Ubuntu version
-if [ "$VERSION" = "24.04" ]; then
+if [ "$VERSION" = "24.04" ] || [ "$VERSION" = "26.04" ]; then
     PYTHON_VERSION="3.12"
 else
     PYTHON_VERSION="3.10"
