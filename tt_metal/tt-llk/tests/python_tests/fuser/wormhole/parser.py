@@ -55,11 +55,20 @@ from fuser.validator import (
     UnarySfpuMathSchema,
     eltwise_unpacker_rules,
     forced_unpackers,
+    reject,
     require_dest_tiles,
     require_src_a_tiles,
     require_src_b_tiles,
 )
-from helpers.llk_params import MathOperation
+from helpers.format_config import DataFormat
+from helpers.llk_params import (
+    AccToDest,
+    BroadcastType,
+    MathOperation,
+    ReduceDimension,
+    Transpose,
+    UnpackToDest,
+)
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -137,12 +146,46 @@ _eltwise_checks = [
 ]
 _eltwise_lofi_checks = [*_eltwise_checks, LOFI_ONLY]
 
+# Configs the WH LLK refuses (llk_math_matmul.h and experimental/llk_math_reduce_custom.h
+# assert them), documents as unsupported (llk_math_transpose_dest.h) or never accumulates
+# (llk_math_eltwise_unary_datacopy.h: B2D broadcasts only)
+_matmul_transpose_full_in1 = reject(
+    lambda s, a, b: b is not None
+    and s.transpose_within_face == Transpose.Yes
+    and b.tile_shape.tile_dims in ((32, 16), (16, 32)),
+    "Matmul transpose is not supported with 32x16 or 16x32 in1 tiles",
+)
+_block_max_16x32_no_dest_acc = reject(
+    lambda s, a, b: s._dest_acc
+    and a is not None
+    and a.tile_shape.tile_dims == (16, 32),
+    "16x32 reduce_block_max_row is not supported with dest_acc",
+)
+_datacopy_acc_needs_broadcast = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.broadcast_type == BroadcastType.None_,
+    "Datacopy acc_to_dest needs a broadcast: the math datacopy accumulates only for B2D broadcasts",
+)
+_transpose_dest_16b_needs_faces = reject(
+    lambda s, a, b: not s._dest_acc and s.transpose_faces == Transpose.No,
+    "TransposeDest of a 16-bit Dst always transposes the faces too: set transpose_faces",
+)
+
 _matmul_checks = [
+    _matmul_transpose_full_in1,
     NO_REUSE_DEST,
     MATMUL_OPERAND_DIMS,
     forced_unpackers("MatmulUnpacker"),
     MATMUL_INNER_TILE_DIMS,
 ]
+
+# llk_unpack_A.h static_asserts it ("Not supported configuration when unpacking to dest!")
+_datacopy_acc_not_to_dest = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.unpack_to_dest == UnpackToDest.Yes,
+    "Datacopy acc_to_dest is not supported with unpack_to_dest",
+)
+
 
 FPU_MAP = {
     "Elwadd": (
@@ -163,6 +206,8 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             DATACOPY_TILE_32X32_ONLY,
+            _datacopy_acc_needs_broadcast,
+            _datacopy_acc_not_to_dest,
         ],
     ),
     "Matmul": (
@@ -191,6 +236,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "ReduceBlockMaxRuntime": (
@@ -199,6 +245,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxRuntimeUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "SubBcastColCustom": (
@@ -216,6 +263,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("TransposeDestUnpacker"),
             TRANSPOSE_WITHIN_FACE_REQUIRED,
+            _transpose_dest_16b_needs_faces,
             require_dest_tiles((32, 32)),
         ],
     ),
@@ -337,12 +385,56 @@ PackEntrySchema = Union[
     WormholePackSchema,
 ]
 
+# test_unpack_tilize.py skips a Bfp8_b input: its shared exponents don't survive a row-major read
+_tilize_no_bfp8_input = reject(
+    lambda node, config: isinstance(node.unpacker, UnpackerTilizeA)
+    and node.src_a.data_format == DataFormat.Bfp8_b,
+    "tilize unpackers do not support a Bfp8_b input",
+)
+
+# The experimental block-max reduces' own tests run only these in0 formats (test_reduce_block_max.py)
+_CUSTOM_OP_IN0_FORMATS = {
+    ReduceBlockMaxUnpacker: (DataFormat.Float16_b,),
+    ReduceBlockMaxRuntimeUnpacker: (DataFormat.Float16_b,),
+}
+_custom_op_tested_formats = reject(
+    lambda node, config: any(
+        isinstance(node.unpacker, u) and node.src_a.data_format not in f
+        for u, f in _CUSTOM_OP_IN0_FORMATS.items()
+    ),
+    "this experimental op is tested only with other in0 formats",
+)
+
+# llk_math_eltwise_unary_datacopy.h asserts "acc_to_dest broadcast needs a set dst_format other than UInt16"
+_datacopy_acc_no_uint16 = reject(
+    lambda node, config: isinstance(node.fpu, DatacopyFpu)
+    and node.acc_to_dest == AccToDest.Yes
+    and node.unpack_A_dst == DataFormat.UInt16,
+    "Datacopy acc_to_dest does not support UInt16",
+)
+
 
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
     # Wormhole drops UInt16 FPU math with dest_acc to support typecast (tenstorrent/tt-metal#68030).
-    _fpu_format_checks: ClassVar = [*WH_BH_FPU_FORMAT_CHECKS, NO_UINT16_DEST_ACC]
+    _fpu_format_checks: ClassVar = [
+        *WH_BH_FPU_FORMAT_CHECKS,
+        NO_UINT16_DEST_ACC,
+        _tilize_no_bfp8_input,
+        _custom_op_tested_formats,
+        _datacopy_acc_no_uint16,
+    ]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
 
     math: List[MathSchema] = Field(..., min_length=1)
     pack: List[PackEntrySchema] = Field(..., min_length=1)
+
+    def _arch_validate(self):
+        if any(getattr(p, "packer", None) == "PackUntilize" for p in self.pack) and any(
+            getattr(m, "operation", None) == "Reduce"
+            and getattr(m, "reduce_dim", None) != ReduceDimension.Row
+            for m in self.math
+        ):
+            raise ValueError(
+                "a column or scalar Reduce cannot be packed with PackUntilize on WH"
+            )

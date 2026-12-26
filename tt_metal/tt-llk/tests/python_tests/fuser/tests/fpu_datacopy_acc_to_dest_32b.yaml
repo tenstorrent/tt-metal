@@ -1,0 +1,27 @@
+# fpu_datacopy_acc_to_dest with a 32-bit Dst.
+
+supported_archs: ["blackhole"]
+
+dest_acc: true
+
+operands:
+  - {name: "input_A", dims: [32, 64], format: "Float16_b"}
+  - {name: "input_B", dims: [32, 64], format: "Float16_b"}
+  - {name: "row_out", dims: [32, 64], format: "Float16_b"}
+  - {name: "col_out", dims: [32, 64], format: "Float16_b"}
+  - {name: "seeded_out", dims: [32, 64], format: "Float16_b"}
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "input_A", operation: "Datacopy", unpacker: "UnpackerA", broadcast_type: "ROW", acc_to_dest: true}
+    pack:
+      - {output: "row_out", packer: "Packer"}
+  - math:
+      - {type: "Fpu", in0: "input_B", operation: "Datacopy", unpacker: "UnpackerA", broadcast_type: "COL", acc_to_dest: true}
+    pack:
+      - {output: "col_out", packer: "Packer"}
+  - math:
+      - {type: "Fpu", in0: "input_A", operation: "Datacopy", unpacker: "UnpackerA"}
+      - {type: "Fpu", in0: "input_B", operation: "Datacopy", unpacker: "UnpackerA", broadcast_type: "ROW", acc_to_dest: true}
+    pack:
+      - {output: "seeded_out", packer: "Packer"}

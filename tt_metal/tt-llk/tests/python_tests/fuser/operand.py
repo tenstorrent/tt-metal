@@ -137,6 +137,14 @@ class Operand:
         raw_data = torch.tensor(faces_data[: height * width], dtype=dtype).view(
             height, width
         )
+        if self.data_format == DataFormat.Fp8_e4m3:
+            # L1 holds e4m3 (pack_fp8_e4m3); the unpacker reads an e4m3 subnormal as zero
+            raw_data = (
+                raw_data.to(torch.float32).to(torch.float8_e4m3fn).to(torch.float32)
+            )
+            raw_data = torch.where(
+                raw_data.abs() < 2.0**-6, torch.zeros_like(raw_data), raw_data
+            ).to(dtype)
 
         self._raw_data = raw_data
 
