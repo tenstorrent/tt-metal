@@ -126,3 +126,14 @@ def test_the_next_turn_does_not_take_over_the_end_of_the_first(spec, model):  # 
             p.step()
         assert len(q["text"]) == len(prompt) + limit and q["text"] == plain(model, q)
         prompt = q["text"] + words(40, turn)  # beyond what the last cycle found
+
+
+def test_twins_keep_their_own_limits(spec, model):  # noqa: F811
+    """the same prompt at the same time, greedy, so equal tokens at equal positions, but other max_tokens"""
+    for i in range(24):
+        limits = [60, *(5 + (7 * i + 11 * j) % 40 for j in range(1 + i % 7))]
+        p = Plugin(model, 350)
+        qs = [p.add(words(100, i), 5, 0.0, limit=n) for n in limits]
+        while p.live:
+            p.step()
+        assert [len(q["text"]) for q in qs] == [100 + n for n in limits] and all(q["text"] == plain(model, q) for q in qs)

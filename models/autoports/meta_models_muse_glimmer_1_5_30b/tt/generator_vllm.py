@@ -155,7 +155,7 @@ class MuseGlimmerForCausalLM:
         spec_serves_logit_bias_min_p=True,  # such a request takes no drafts and is sampled on the host
         supports_async_spec_decode=True,
     )
-    SPEC_K = ((1, 15), (2, 7), (4, 3))  # drafts by users: 16 rows in all; above 4 users the plain lanes are faster
+    SPEC_K = ((1, 15), (2, 7), (4, 3), (8, 1))  # drafts by users: 16 rows in all; more users decode plainly
 
     # vLLM inspects this protocol before the TT loader takes over; nothing calls it.
     def embed_input_ids(self, input_ids):
@@ -426,7 +426,7 @@ class MuseGlimmerForCausalLM:
                 self.stats.add(decode_steps=1, decode_tokens=len(a.asked), reloads=1)
                 self.stats.report()
                 return VerifyOutput(mode, argmax_ids=_Pending(a, started=True))
-        # A request joined that no cycle can serve (host sampling, a fifth user): the block one position at a time, once.
+        # A request joined that no cycle can serve (host sampling, a ninth user): the block one position at a time, once.
         steps, (batch, width) = [], tokens.shape
         for j in range(1 + int(valid[positions[:, 0] >= 0].max())):
             pos = np.where((positions[:, 0] >= 0) & (j <= valid), positions[:, j], -1)
@@ -450,7 +450,7 @@ class MuseGlimmerForCausalLM:
             for r in range(rows):
                 c = int(count[r]) - 1
                 if c >= 0 and pos[r, c] >= 0:
-                    d = self.spec.offer(int(pos[r, c]), int(tok[r, c]), num_drafts, None if last_positions is None else int(last_positions[r]))
+                    d = self.spec.offer(r, int(pos[r, c]), int(tok[r, c]), num_drafts, None if last_positions is None else int(last_positions[r]))
                     ids[r, : len(d)], n[r] = torch.tensor(d, dtype=torch.int32), len(d)
         return DraftOutput(ids, n)
 

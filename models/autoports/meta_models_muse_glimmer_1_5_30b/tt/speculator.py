@@ -107,6 +107,7 @@ class Stream:
         self.drafts: list = []  # the device's drafts after the last token
         self.mean = {2: 1.9, 4: 2.9, 8: 3.9, 16: 4.5}  # tokens a cycle of so many rows commits, lately
         self.blocks, self.last = None, None  # last: the position of the last token the request may have, once the host has said so
+        self.given: dict = {}  # position of the last token an answer gave -> the batch row it was for
 
     @property
     def end(self) -> int:
@@ -131,6 +132,7 @@ class Stream:
         pos = min(pos, self.end)
         del self.tokens[: pos - self.pos]
         self.pos = pos
+        self.given = {p: r for p, r in self.given.items() if p >= pos}
 
 
 class Answer:
@@ -281,13 +283,15 @@ class Speculator:
                         self._cycle()
                     self._resolve(True)
                 out[row, : same + 1] = t[: same + 1]
+                s.given[pos + same + 1] = row
         self.stats.add(spec_steps=1)
         return out
 
-    def offer(self, pos: int, token: int, k: int, last=None) -> list:
-        """drafts after the token the host has just committed at pos"""
+    def offer(self, row: int, pos: int, token: int, k: int, last=None) -> list:
+        """drafts after the token the host has just committed at pos in `row` of the batch. By row: two requests may stand at the same
+        position with the same token, and one must not get the other's `last`."""
         with self.lock:
-            s = next((s for s in self.streams if s.holds(pos, token)), None)
+            s = next((s for s in self.streams if s.given.get(pos) == row and s.holds(pos, token)), None)
             if s is None:
                 return []
             if last is not None and last >= 0:
