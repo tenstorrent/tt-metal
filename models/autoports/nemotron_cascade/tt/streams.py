@@ -17,7 +17,7 @@ def probe(device, data, width, k, waves, packet, span, layout):
         rt[i % 10][i // 10] = [i, width, k, waves, packet, span, layout, data.buffer_address()]
     fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=2048)
     cb = ttnn.CBDescriptor(total_size=48 * 2048, core_ranges=grid, format_descriptors=[fmt])
-    cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default)
+    cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
     kernel = ttnn.KernelDescriptor(
         kernel_source=str(KERNELS / "streams.cpp"), core_ranges=grid, runtime_args=rt, config=cfg
     )

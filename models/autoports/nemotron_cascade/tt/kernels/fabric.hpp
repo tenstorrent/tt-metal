@@ -3,10 +3,13 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 
-// Writer NOC0. A sender owns a disjoint interval of the same CB on all 100 cores.
+// Writer. A sender owns a disjoint interval of the same CB on all 100 cores.
 inline uint64_t grid_addr(uint32_t addr) {
     uint32_t lo = get_arg_val<uint32_t>(6);
     uint32_t hi = get_arg_val<uint32_t>(7);
+    if (noc_index == 1) {
+        return get_noc_multicast_addr(hi & 255, hi >> 8, lo & 255, lo >> 8, addr);
+    }
     return get_noc_multicast_addr(lo & 255, lo >> 8, hi & 255, hi >> 8, addr);
 }
 

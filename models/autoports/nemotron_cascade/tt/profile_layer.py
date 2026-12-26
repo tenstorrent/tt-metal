@@ -16,7 +16,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def profile(mesh, weights, source, idx, batch, reps, union, context=0):
+def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0=False):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     if context and (kind != "*" or not 0 < context <= 1048576):
         raise ValueError("Only synthetic GQA histories of 1..1048576 preceding tokens are supported")
@@ -60,6 +60,8 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0):
             else:
                 cache = attention.prepare(mesh, count, 128)
             args.update(pages=ttnn.to_device(host_tensor(mesh, table), mesh), aux=cache)
+
+    args["read_noc0"] = read_noc0
 
     def step(site, clock=None):
         run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
@@ -126,6 +128,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--reps", type=int, default=40)
     parser.add_argument("--union", action="store_true")
+    parser.add_argument("--read-noc0", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -141,6 +144,8 @@ if __name__ == "__main__":
         for i in opts.layers:
             for ctx in opts.contexts if i == 5 else [0]:
                 torch.manual_seed(502)
-                profile(dev, weights, source, i, opts.batch, opts.reps, opts.union, context=ctx)
+                profile(
+                    dev, weights, source, i, opts.batch, opts.reps, opts.union, context=ctx, read_noc0=opts.read_noc0
+                )
     finally:
         ttnn.close_mesh_device(dev)

@@ -63,6 +63,7 @@ def run(
     timing=None,
     embeddings=None,
     route_union=False,
+    read_noc0=False,
     prompt_groups=False,
     full_cache=False,
     routes=None,
@@ -133,10 +134,10 @@ def run(
         defines.append(("LOG_ROUTES", "1"))
     configs = {
         "reader": ttnn.DataMovementConfigDescriptor(
-            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0 if read_noc0 else ttnn.NOC.NOC_1
         ),
         "writer": ttnn.DataMovementConfigDescriptor(
-            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1 if read_noc0 else ttnn.NOC.NOC_0
         ),
         "compute": ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
