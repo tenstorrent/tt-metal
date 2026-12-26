@@ -33,6 +33,15 @@
 // Sentinel used by compute to tell this kernel to exit its send loop.
 constexpr uint32_t ROUTE_INFO_SENTINEL = 0xFFFFFFFF;
 
+#ifdef SENDERS_PER_DIRECTION
+template <typename T>
+FORCE_INLINE void swap_values(T& a, T& b) {
+    T t = a;
+    a = b;
+    b = t;
+}
+#endif
+
 void kernel_main() {
     // ===== Compile-time args =====
     constexpr uint32_t aligned_output_page_size = get_compile_time_arg_val(0);
@@ -211,6 +220,49 @@ void kernel_main() {
     uint32_t write_slot = 0;
     constexpr uint32_t TRID_NON_LOCAL_WRITE = 1;
 
+#ifdef SENDERS_PER_DIRECTION
+    // Two senders serve this group: side 0 (toward lower combine-axis coordinates; the ring set up above,
+    // from trailer[0..1]) and side 1 (toward higher; trailer[2..3] + the runtime args below), each with its
+    // own SLOTS_PER_UNTILIZER ring, credits and data_ready. A remote row goes to the ring of its
+    // destination's side. The variables above always hold the active ring; the other ring lives in alt_*
+    // and swap_ring() exchanges the two.
+    constexpr uint32_t mesh_cols = get_compile_time_arg_val(output_args.next_compile_time_args_offset() + 15);
+    constexpr uint32_t combine_axis = get_compile_time_arg_val(output_args.next_compile_time_args_offset() + 16);
+    constexpr uint32_t my_axis_coord =
+        combine_axis == 0 ? linearized_mesh_coord / mesh_cols : linearized_mesh_coord % mesh_cols;
+    uint32_t alt_sender_noc_x = get_arg_val<uint32_t>(rt_args_idx++);
+    uint32_t alt_sender_noc_y = get_arg_val<uint32_t>(rt_args_idx++);
+    uint32_t alt_data_ready_semaphore_id = get_arg_val<uint32_t>(rt_args_idx++);
+    uint32_t alt_credits_semaphore_id = get_arg_val<uint32_t>(rt_args_idx++);
+    Semaphore<> alt_credits_sem(alt_credits_semaphore_id);
+    uint64_t alt_sender_data_ready_noc_addr =
+        get_noc_addr(alt_sender_noc_x, alt_sender_noc_y, get_semaphore(alt_data_ready_semaphore_id));
+    volatile tt_l1_ptr uint32_t* alt_credits_sem_ptr =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(alt_credits_semaphore_id));
+    uint64_t alt_our_slice_noc_addr = get_noc_addr(
+        alt_sender_noc_x, alt_sender_noc_y, trailer[2] + core_id * SLOTS_PER_UNTILIZER * aligned_output_page_size);
+    uint64_t alt_our_metadata_slice_noc_addr = get_noc_addr(
+        alt_sender_noc_x,
+        alt_sender_noc_y,
+        trailer[3] + core_id * SLOTS_PER_UNTILIZER * aligned_dispatched_metadata_page_size);
+    uint32_t alt_local_credits = SLOTS_PER_UNTILIZER;
+    uint32_t alt_write_slot = 0;
+    uint32_t active_side = 0;
+    auto swap_ring = [&]() {
+        swap_values(sender_noc_x, alt_sender_noc_x);
+        swap_values(sender_noc_y, alt_sender_noc_y);
+        swap_values(data_ready_semaphore_id, alt_data_ready_semaphore_id);
+        swap_values(credits_sem, alt_credits_sem);
+        swap_values(credits_sem_ptr, alt_credits_sem_ptr);
+        swap_values(sender_data_ready_noc_addr, alt_sender_data_ready_noc_addr);
+        swap_values(our_slice_noc_addr, alt_our_slice_noc_addr);
+        swap_values(our_metadata_slice_noc_addr, alt_our_metadata_slice_noc_addr);
+        swap_values(local_credits, alt_local_credits);
+        swap_values(write_slot, alt_write_slot);
+        active_side ^= 1;
+    };
+#endif
+
     // Snapshot per-expert token counts from the multicasted counter buffer.  This kernel and
     // the compute kernel (untilize_combine) iterate experts/batches the same way reader_untilize
     // does, so neither needs a per-batch signal from the other — each walks the same sequence
@@ -285,6 +337,12 @@ void kernel_main() {
                         {.page_id = output_page_idx});
 
                 } else {
+#ifdef SENDERS_PER_DIRECTION
+                    const uint32_t dst_axis_coord = combine_axis == 0 ? dst_chip / mesh_cols : dst_chip % mesh_cols;
+                    if ((dst_axis_coord > my_axis_coord ? 1u : 0u) != active_side) {
+                        swap_ring();
+                    }
+#endif
                     if (local_credits == 0) {
                         credits_sem.wait_min(1);
                         uint32_t n = *credits_sem_ptr;
@@ -342,6 +400,10 @@ void kernel_main() {
 
     // All batches processed — send job-done sentinel to sender so it knows this untilizer
     // core has finished completely.  Uses one ring slot (credit consumed, data_ready++).
+    // SENDERS_PER_DIRECTION: once per ring (both senders wait for a sentinel from every untilizer).
+#ifdef SENDERS_PER_DIRECTION
+    for (uint32_t ring = 0; ring < 2; ring++, swap_ring()) {
+#endif
 
     credits_sem.wait_min(SLOTS_PER_UNTILIZER - local_credits);
     uint32_t n = *credits_sem_ptr;
@@ -356,6 +418,9 @@ void kernel_main() {
     Semaphore<> sender_data_ready_sem(data_ready_semaphore_id);
     sender_data_ready_sem.up(noc, sender_noc_x, sender_noc_y, 1);
     noc.async_atomic_barrier();
+#ifdef SENDERS_PER_DIRECTION
+    }
+#endif
 
     // The per-row remote path resets the transaction ID after every tagged
     // barrier. Repeat it at exit so the firmware's dynamic-NoC handoff check

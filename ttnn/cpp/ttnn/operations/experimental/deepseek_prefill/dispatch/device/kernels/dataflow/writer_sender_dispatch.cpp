@@ -302,9 +302,42 @@ void kernel_main() {
         done[s] = false;
     }
 
+    // A fused row send (below) returns its ring slot to the worker only once the row has left L1, and
+    // that wait is deferred to the next send so the row drains while the next one is being prepared.
+    // At most one credit is pending; it is released before the next row is issued, after a poll pass
+    // that found nothing to send (so a worker blocked on that slot is never starved), and after the loop.
+    constexpr uint32_t NO_PENDING_CREDIT = 0xFFFFFFFF;
+    uint32_t pending_credit_ring = NO_PENDING_CREDIT;
+    auto release_pending_credit = [&]() {
+        if (pending_credit_ring != NO_PENDING_CREDIT) {
+            noc_async_writes_flushed();  // pending row's payload+metadata (and its header) departed L1
+            noc_semaphore_inc<true>(ring_space_avail_noc[pending_credit_ring], 1);
+            pending_credit_ring = NO_PENDING_CREDIT;
+        }
+    };
+
+#if defined(DEST_CHIP_ID) && !defined(SPARSE_MCAST_DISPATCH)
+    // Payload and metadata of a remote row travel as one NOC_UNICAST_SCATTER_WRITE packet: chunk 0 is
+    // the payload to its output page, chunk 1 the metadata to its metadata page (the same bytes to the
+    // same addresses as the former two unicast packets). Needs both to fit one fabric packet and the
+    // metadata chunk to start on a NoC-aligned offset (64 B covers the Blackhole DRAM alignment).
+    constexpr bool fuse_row_packet = aligned_output_page_size + aligned_metadata_page_size <= fabric_max_packet_size &&
+                                     aligned_output_page_size % 64 == 0 &&
+                                     aligned_metadata_page_size % l1_alignment == 0;
+    // Both packet-header slots of cb_packet_header_id, alternated so the next row's header can be built
+    // while the previous row's header may still be in flight. Slot 1 is only used outside the drain
+    // loop otherwise (FABRIC_1D handshakes); flush its init-handshake use before reusing it here.
+    volatile PACKET_HEADER_TYPE* row_packet_headers[2] = {
+        unicast_packet_header,
+        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address + sizeof(PACKET_HEADER_TYPE))};
+    uint32_t row_header_idx = 0;
+    noc_async_writes_flushed();
+#endif
+
     DPRINT_DISPATCH("[SND] drain loop start (rings={})\n", num_workers);
 
     while (num_done < num_workers) {
+        bool progressed = false;
         for (uint32_t s = 0; s < num_workers; s++) {
             if (done[s]) {
                 continue;
@@ -321,6 +354,7 @@ void kernel_main() {
             // (which compiles to a `fence`, itself a no-op on Wormhole) does nothing there.
             invalidate_l1_cache();
             if (*ring_data_avail_ptr[s] >= consumed[s] + 1) {
+                progressed = true;
                 uint32_t slot = consumed[s] % writer_cb_size;
                 volatile tt_l1_ptr uint32_t* route_info =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring_route_base[s] + slot * route_info_slot_stride);
@@ -329,6 +363,7 @@ void kernel_main() {
                     num_done++;
                     DPRINT_DISPATCH("[SND] ring={} SENTINEL (consumed={})\n", s, consumed[s]);
                 } else {
+                    bool credit_now = true;
 #ifdef SPARSE_MCAST_DISPATCH
                     // Grouped ring slot (1D Ring, any top-k): one direction-group of destinations plus
                     // the fields needed to rebuild each destination's metadata here (the producer
@@ -462,7 +497,44 @@ void kernel_main() {
 #else
                     auto& payload_sender = fabric_connections[fabric_route];
 #endif
-                    {
+                    if constexpr (fuse_row_packet) {
+                        volatile PACKET_HEADER_TYPE* row_header = row_packet_headers[row_header_idx];
+                        ccl_routing_utils::fabric_set_line_unicast_route(
+                            pkt_hdr_for_route_helper(row_header), pkt_route_info);
+                        row_header->to_noc_unicast_scatter_write(
+                            tt::tt_fabric::NocUnicastScatterCommandHeader(
+                                {tt::tt_fabric::linear::addrgen_detail::get_noc_address(output_addr_gen, page_idx),
+                                 tt::tt_fabric::linear::addrgen_detail::get_noc_address(metadata_addr_gen, page_idx)},
+                                {static_cast<uint16_t>(aligned_output_page_size)}),
+                            aligned_output_page_size + aligned_metadata_page_size);
+
+                        payload_sender.wait_for_empty_write_slot();
+                        release_pending_credit();  // previous row drained while this one was prepared
+
+                        // Stage the packet in the EDM slot: payload, then metadata right behind it (the adapter
+                        // has no offset variant; the slot address is derived exactly as the adapter does for a
+                        // worker connection), then the header, which also returns the EDM credit.
+                        using SenderT = std::remove_reference_t<decltype(payload_sender)>;
+                        static_assert(!SenderT::USER_DEFINED_NUM_BUFFER_SLOTS, "slot address assumes edm_buffer_addr");
+                        payload_sender.send_payload_without_header_non_blocking_from_address(
+                            payload_addr, aligned_output_page_size);
+                        tt::tt_fabric::send_chunk_from_address<tt::tt_fabric::EDM_IO_BLOCKING_MODE::NON_BLOCKING>(
+                            metadata_addr,
+                            1,
+                            aligned_metadata_page_size,
+                            get_noc_addr(
+                                payload_sender.edm_noc_x,
+                                payload_sender.edm_noc_y,
+                                payload_sender.edm_buffer_addr + sizeof(PACKET_HEADER_TYPE) + aligned_output_page_size,
+                                tt::tt_fabric::get_fabric_worker_noc()),
+                            tt::tt_fabric::get_fabric_worker_noc());
+                        payload_sender.send_payload_non_blocking_from_address(
+                            reinterpret_cast<uint32_t>(row_header), sizeof(PACKET_HEADER_TYPE));
+
+                        pending_credit_ring = s;
+                        row_header_idx ^= 1;
+                        credit_now = false;
+                    } else {
                         // Send payload
                         ccl_routing_utils::fabric_set_line_unicast_route(
                             pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
@@ -490,12 +562,18 @@ void kernel_main() {
                     }
 #endif
 #endif  // SPARSE_MCAST_DISPATCH
-                    noc_semaphore_inc<true>(ring_space_avail_noc[s], 1);
+                    if (credit_now) {
+                        noc_semaphore_inc<true>(ring_space_avail_noc[s], 1);
+                    }
                     consumed[s]++;
                 }
             }
         }
+        if (!progressed) {
+            release_pending_credit();
+        }
     }
+    release_pending_credit();
 
 #ifdef DEST_CHIP_ID
     // Defensive: drain any pending local NOC writes before fabric atomic-inc traffic,

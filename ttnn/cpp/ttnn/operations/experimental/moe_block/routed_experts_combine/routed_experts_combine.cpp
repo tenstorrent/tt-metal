@@ -61,6 +61,11 @@ fre::FlatRoutedExpertConfig base_flat_config(MoEBlockResources& res, uint32_t m,
         layout);
     cfg.activation = routed_activation_code(dims.routed_expert_activation);  // (the model's, from the resources)
     cfg.down_fp32 = true;
+    // MoEDtypes::routed_fidelity, else the weights': LoFi is exact for bfp4 weights, bfp8 weights take HiFi2
+    // (FlatRoutedExpertParams::math_fidelity)
+    const auto own = res.dtypes().routed_weights == DataType::BFLOAT8_B ? tt::tt_metal::MathFidelity::HiFi2
+                                                                        : tt::tt_metal::MathFidelity::LoFi;
+    cfg.math_fidelity = static_cast<uint32_t>(res.dtypes().routed_fidelity.value_or(own));
     return cfg;
 }
 

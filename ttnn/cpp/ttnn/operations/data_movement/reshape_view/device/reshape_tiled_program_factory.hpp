@@ -24,6 +24,10 @@ struct ReshapeViewTiledProgramFactory {
     // and the L1 that is free for program buffers right now; other architectures always get 1. The L1 limit
     // changes with what lives in L1 while the tensor specs stay the same, so the program hash includes the answer.
     static uint32_t num_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input);
+
+    // True only when the process was started with TTNN_RESHAPE_TILED_COMPACT_MAPPING=1 (read once per
+    // process; default off). Selects the compact column-stride page mapping; keys the program hash when on.
+    static bool compact_mapping_enabled();
 };
 
 }  // namespace ttnn::prim

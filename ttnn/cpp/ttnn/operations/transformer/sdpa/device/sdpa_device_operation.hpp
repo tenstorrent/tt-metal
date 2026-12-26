@@ -62,6 +62,20 @@ Tensor sdpa(
     const std::optional<Tensor>& windowed_q_token_offset_tensor = std::nullopt,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry = std::nullopt,
     bool output_concat_heads = false,
-    const std::optional<Tensor>& attn_mask_block_map = std::nullopt);
+    const std::optional<Tensor>& attn_mask_block_map = std::nullopt,
+    // Optional preallocated softmax-statistics output (see sdpa_stats_spec). When given, return_stats is
+    // set and the op writes the per-(batch, q head, q row) M and L into it in place.
+    const std::optional<Tensor>& stats_output = std::nullopt);
+
+// Spec of the softmax-statistics tensor written when SDPAParams::return_stats is set.
+//   logical shape [B, NQH, Sq, 64], TILE layout, FLOAT32, DRAM interleaved (padded rows: Sq rounded up
+//   to 32). Two 32x32 tiles side by side per (batch, head, 32-row tile). For batch b, q head h, q row i:
+//     stats[b, h, i, 0]  = M = max_j s_j      (s_j = RAW unscaled q.k_j logit + mask_j / scale, as the
+//                                              kernel keeps it; masked keys excluded)
+//     stats[b, h, i, 32] = L = sum_j exp(scale * (s_j - M))
+//   i.e. the final values the output was normalised with (out = sum_j exp(scale*(s_j-M)) v_j / L).
+//   Log-sum-exp in natural-log units: LSE = scale * M + ln(L). Columns 1..31 and 33..63 are scratch.
+//   Rows of padded Q tiles beyond Sq are not written.
+tt::tt_metal::TensorSpec sdpa_stats_spec(const Tensor& input_tensor_q);
 
 }  // namespace ttnn::prim

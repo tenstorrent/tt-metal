@@ -8,6 +8,10 @@
 
 #include <tt_stl/reflection.hpp>
 
+#include <algorithm>
+#include <cstdlib>
+#include <string_view>
+
 namespace ttnn::operations::generic {
 
 using namespace tt::tt_metal;
@@ -35,6 +39,27 @@ void GenericOpDeviceOperation::validate_on_program_cache_miss(
 void GenericOpDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attributes, const tensor_args_t& /*tensor_args*/) {
     verify_no_duplicate_mesh_coord_ranges(attributes.mesh_programs);
+}
+
+GenericOpDeviceOperation::program_factory_t GenericOpDeviceOperation::select_program_factory(
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    static const bool per_chip = [] {
+        const char* v = std::getenv("TT_GENERIC_OP_PER_CHIP");
+        return v != nullptr && std::string_view(v) == "1";
+    }();
+    const auto& mesh_programs = attributes.mesh_programs;
+    auto* mesh_device = tensor_args.output_tensor.device();
+    if (!per_chip && mesh_programs.size() == 1 && mesh_device != nullptr &&
+        mesh_programs.front().first == ttnn::MeshCoordinateRange(mesh_device->shape())) {
+        return program::GenericSpmdDescriptorFactory{};
+    }
+    if (!per_chip && mesh_programs.size() > 1 &&
+        std::all_of(mesh_programs.begin(), mesh_programs.end(), [](const auto& entry) {
+            return entry.first.shape().mesh_size() == 1 && entry.second.custom_program_hash.has_value();
+        })) {
+        return program::GenericMergedMeshDescriptorFactory{};
+    }
+    return program::GenericMeshDescriptorFactory{};
 }
 
 spec_return_value_t GenericOpDeviceOperation::compute_output_specs(

@@ -24,7 +24,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         .value("Silu", RoutedExpertActivation::Silu)
         .value("SwiGluOai", RoutedExpertActivation::SwiGluOai)
         .value("SituGlu", RoutedExpertActivation::SituGlu)
-        .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu);
+        .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu)
+        .value("ReluSquaredSoftcap", RoutedExpertActivation::ReluSquaredSoftcap);
 
     // The worker rectangle this op fixes regardless of device grid. Exported so a hybrid forward can
     // pass moe_fused_swiglu the same grid -- that op defaults to the whole device instead -- without
@@ -65,7 +66,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
             activation (ttnn.RoutedExpertActivation, optional):
                 Silu (default, DeepSeek), SwiGluOai (clamped, MiniMax-M3 / gpt-oss),
                 SituGlu (tanh-capped, Kimi K3; Blackhole only), or ClampedSiluGlu
-                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only).
+                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only), or ReluSquaredSoftcap
+                (relu(16 tanh(gate/16))^2, `up` ignored, Mistral 5 Flash Preview; Blackhole only).
 
             l1_end (int, optional): L1 address the op's circular buffers must end below; 0 (default)
                 uses the whole L1. Pass the lowest address of buffers kept resident in L1
@@ -78,6 +80,9 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
                 dispatched_buffer only). Rows outside every expert region stay uninitialized.
             zero_output_row (int, optional): with output_row_major, one output row the op sets to zeros.
                 It must not hold a routed token (it is never written with expert output).
+            non_gated (bool, optional): non-gated FFN down(act(x @ gate)), ReluSquaredSoftcap only. The up
+                weights are never read (up_projs may repeat gate_projs or be empty), the up matmul is dropped
+                and its L1 goes to a wider gate K-block. Default False (the gated program, unchanged).
 
         Each per-expert FFN picks its chunk_M_tiles / per_core_M / num_chunks at
         RUNTIME from the device-resident token count, so there is no expected-token
@@ -106,7 +111,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         nb::arg("l1_end") = 0,
         nb::arg("x_row_index") = nb::none(),
         nb::arg("output_row_major") = false,
-        nb::arg("zero_output_row") = std::numeric_limits<uint32_t>::max());
+        nb::arg("zero_output_row") = std::numeric_limits<uint32_t>::max(),
+        nb::arg("non_gated") = false);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::detail

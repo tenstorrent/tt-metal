@@ -128,26 +128,12 @@ void validate_ring_joint_all_gather_on_program_cache_miss(
         !input_tensors.empty(), "Error, Input tensor size should be greater than 0 but has {}", input_tensors.size());
     TT_FATAL(input_tensors[0].is_allocated(), "Input tensor 0 must be allocated in buffers on device");
 
-    const auto dtype = input_tensors[0].dtype();
-    const auto page_size = input_tensors[0].mesh_buffer().page_size();
     for (size_t i = 0; i < input_tensors.size(); ++i) {
         const auto& input_tensor = input_tensors[i];
 
         TT_FATAL(input_tensor.layout() == Layout::TILE, "Input tensor {} must be tiled", i);
         TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor {} must be on device", i);
         TT_FATAL(input_tensor.is_allocated(), "Input tensor {} must be allocated in buffers on device", i);
-        TT_FATAL(
-            input_tensor.dtype() == dtype,
-            "All input tensors must have the same dtype. Input tensor {} has dtype {} but expected {}",
-            i,
-            input_tensor.dtype(),
-            dtype);
-        TT_FATAL(
-            input_tensor.mesh_buffer().page_size() == page_size,
-            "All input tensors must have the same page size. Input tensor {} has page size {} but expected {}",
-            i,
-            input_tensor.mesh_buffer().page_size(),
-            page_size);
     }
 
     TT_FATAL(
@@ -170,16 +156,21 @@ void validate_ring_joint_all_gather_on_program_cache_miss(
             TT_FATAL(output_tensor.layout() == Layout::TILE, "Output tensor {} must be tiled", i);
             TT_FATAL(output_tensor.storage_type() == StorageType::DEVICE, "Output tensor {} must be on device", i);
             TT_FATAL(output_tensor.is_allocated(), "Output tensor {} must be allocated in buffers on device", i);
+            // Inputs may differ from each other (e.g. BFP8 K, BFP4 V); each gather buffer pairs with its input.
             TT_FATAL(
-                output_tensor.dtype() == dtype,
-                "Output tensor {} dtype should match input tensors but has {}",
+                output_tensor.dtype() == input_tensors[i].dtype(),
+                "Output tensor {} dtype {} should match input tensor {} dtype {}",
                 i,
-                output_tensor.dtype());
+                output_tensor.dtype(),
+                i,
+                input_tensors[i].dtype());
             TT_FATAL(
-                output_tensor.mesh_buffer().page_size() == page_size,
-                "Output tensor {} page size should match input tensors but has {}",
+                output_tensor.mesh_buffer().page_size() == input_tensors[i].mesh_buffer().page_size(),
+                "Output tensor {} page size {} should match input tensor {} page size {}",
                 i,
-                output_tensor.mesh_buffer().page_size());
+                output_tensor.mesh_buffer().page_size(),
+                i,
+                input_tensors[i].mesh_buffer().page_size());
             TT_FATAL(
                 output_tensor.memory_config() == operation_attributes.output_mem_config,
                 "Output tensor {} memory config should match output_mem_config",

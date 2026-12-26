@@ -1,0 +1,6 @@
+# The source op's own tests, run in place against this fork (python -m bringup_fw.testing.fork_source).
+# Best-effort selection: see FORK_OP.md (the bring-up method), "Carry the source op's tests".
+upstream_sha: 37178622051a06321789c9962d1c4b9b753a8131
+swap:
+  ttnn.experimental.nomic_embed_text_v2_moe.routing_metadata: ttnn.bringup.routing_metadata
+tests: []

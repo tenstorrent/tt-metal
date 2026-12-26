@@ -229,9 +229,54 @@ void process_named_args(Program& program, const KernelDescriptor& kernel_descrip
     kernel->set_named_ct_arg_namespaces(ct_ns_map);
 }
 
+namespace {
+
+// The common case of validate_cached_runtime_arg_counts without building the merged-count map: no named per-core args,
+// every positional list nonempty and on a distinct core with exactly the cached count, and every other cached core
+// empty. True only when the full check below would pass; false sends the caller to that check (whose errors it keeps).
+bool positional_counts_match(const Kernel& kernel, const KernelDescriptor& kernel_descriptor) {
+    const auto& named_args = kernel_descriptor.blaze_named_args;
+    if (!named_args.named_per_core_runtime_args.empty() || !named_args.named_per_core_runtime_arg_arrays.empty()) {
+        return false;
+    }
+    std::size_t max_x = 0, max_y = 0;
+    for (const auto& [core, args] : kernel_descriptor.runtime_args) {
+        max_x = std::max<std::size_t>(max_x, core.x);
+        max_y = std::max<std::size_t>(max_y, core.y);
+    }
+    const std::size_t width = max_x + 1;
+    std::vector<uint8_t> seen(kernel_descriptor.runtime_args.empty() ? 0 : width * (max_y + 1), 0);
+    for (const auto& [core, args] : kernel_descriptor.runtime_args) {
+        auto& bit = seen[core.y * width + core.x];
+        if (args.empty() || bit || kernel.logical_runtime_arg_count(core) != args.size()) {
+            return false;
+        }
+        bit = 1;
+    }
+    for (const auto& core : kernel.cores_with_runtime_args()) {
+        const bool described = core.x <= max_x && core.y <= max_y && !seen.empty() && seen[core.y * width + core.x];
+        if (!described && kernel.logical_runtime_arg_count(core) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 void validate_cached_runtime_arg_counts(
     Program& program, const KernelDescriptor& kernel_descriptor, uint32_t kernel_index) {
     auto kernel = program.impl().get_kernel(kernel_index);
+    if (positional_counts_match(*kernel, kernel_descriptor)) {
+        const std::size_t expected_common = merged_common_runtime_arg_count(kernel_descriptor);
+        const std::size_t cached_common = kernel->logical_common_runtime_arg_count();
+        TT_FATAL(
+            cached_common == expected_common,
+            "Common runtime args size mismatch: cached {} vs new {}",
+            cached_common,
+            expected_common);
+        return;
+    }
     // Apply writes every positional entry; the merged count keeps only the last one per core.
     for (const auto& [core, args] : kernel_descriptor.runtime_args) {
         const std::size_t cached = kernel->logical_runtime_arg_count(core);

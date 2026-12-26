@@ -16,7 +16,7 @@ ttnn::Tensor unified_routed_expert_moe(
     const ttnn::Tensor& expert_token_counts,
     const ttnn::Tensor& global_expert_idx_table,
     const std::vector<ttnn::Tensor>& gate_projs,
-    const std::vector<ttnn::Tensor>& up_projs,
+    const std::vector<ttnn::Tensor>& up_projs_arg,
     const std::vector<ttnn::Tensor>& down_projs,
     uint32_t max_dispatched_tokens_per_expert,
     const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
@@ -29,7 +29,14 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t l1_end,
     const std::optional<ttnn::Tensor>& x_row_index,
     bool output_row_major,
-    uint32_t zero_output_row) {
+    uint32_t zero_output_row,
+    bool non_gated) {
+    // Non-gated: the program never reads the up weights, so an empty up list stands for gate_projs (the device op
+    // still validates it like a weight list and binds its addresses, unused).
+    TT_FATAL(
+        !non_gated || activation == RoutedExpertActivation::ReluSquaredSoftcap,
+        "unified_routed_expert_moe: non_gated needs activation ReluSquaredSoftcap (the only activation that ignores up)");
+    const std::vector<ttnn::Tensor>& up_projs = (non_gated && up_projs_arg.empty()) ? gate_projs : up_projs_arg;
     // Single fused device op across ALL local experts. This builds ONE program
     // whose reader/compute/writer kernels iterate over every local expert.
     TT_FATAL(
@@ -124,7 +131,8 @@ ttnn::Tensor unified_routed_expert_moe(
         max_active_tokens,
         l1_end,
         x_row_index,
-        zero_output_row);
+        zero_output_row,
+        non_gated);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn

@@ -13,6 +13,10 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
+#include "api/compute/sfpu_binary_bcast.h"
+#include "api/compute/eltwise_unary/typecast.h"
+#endif
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
@@ -25,6 +29,10 @@
 #include "api/compute/reduce.h"
 #include "api/compute/reduce_custom.h"
 #include "api/dataflow/circular_buffer.h"
+#ifdef SDPA_FP32_SCORE_MATH
+#include "api/compute/experimental/2_0/bcast.h"
+#include "api/compute/experimental/2_0/reconfig_data_format.h"
+#endif
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/q_chunk_remapping.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 #include "cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -303,6 +311,25 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_
     cb_out.push_back(rows);
 }
 
+#ifdef SDPA_FP32_SCORE_MATH
+// Use an explicit Float32 operand only for this load. Setting the CB-wide unpack mode would also
+// change the FPU readers of qk_im (including P @ V), losing probability mantissa bits before the matmul.
+// NONE is a full-tile copy; COL broadcasts column zero while retaining all 32 bits.
+// Blackhole's unary-broadcast LLK handles the hi16/lo16 unpack-to-DEST protocol in both cases.
+template <BroadcastType broadcast = BroadcastType::NONE>
+ALWI void sdpa_load_fp32(uint32_t cb_id, uint32_t tile_index, uint32_t dst_index) {
+    static_assert(DST_ACCUM_MODE, "SDPA FP32 score arithmetic requires FP32 DEST");
+    using Operand = ckernel::experimental::LLKOperand<DataFormat::Float32, ckernel::DEFAULT_TENSOR_SHAPE>;
+    const auto& cb = get_local_cb_interface(cb_id);
+    const Operand operand(cb.fifo_rd_ptr - 1 + cb.fifo_page_size * tile_index);
+    ckernel::experimental::reconfig_data_format_srca(operand);
+    ckernel::experimental::unary_bcast_init<broadcast>(operand);
+    ckernel::experimental::unary_bcast_tile<broadcast>(operand, dst_index);
+    // Restore the legacy source format after each isolated load. No CB-wide format table changes.
+    reconfig_data_format_srca(cb_id);
+}
+#endif
+
 /**
  * out_cb = max(in0_cb, dim=-1), and eltwise_max(prev_cb, ...) if do_eltwise_max.
  *
@@ -328,6 +355,14 @@ void reduce_max_row_fp32(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool 
     constexpr uint32_t in_dst_idx = 1;
     for (uint32_t i = 0; i < rows; i++) {
         tile_regs_acquire();
+#ifdef SDPA_FP32_SCORE_MATH
+        sdpa_load_fp32(in0_cb, i * cols, max_dst_idx);
+        for (uint32_t j = 1; j < cols; j++) {
+            sdpa_load_fp32(in0_cb, i * cols + j, in_dst_idx);
+            binary_max_tile_init();
+            binary_max_tile(max_dst_idx, in_dst_idx, max_dst_idx);
+        }
+#else
         reconfig_data_format_srca(in0_cb);
         copy_init(in0_cb);
         binary_max_tile_init();
@@ -336,12 +371,17 @@ void reduce_max_row_fp32(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool 
             copy_tile(in0_cb, i * cols + j, in_dst_idx);
             binary_max_tile(max_dst_idx, in_dst_idx, max_dst_idx);
         }
+#endif
         sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
         sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(max_dst_idx);
         if (do_eltwise_max) {
+#ifdef SDPA_FP32_SCORE_MATH
+            sdpa_load_fp32(prev_cb, i, in_dst_idx);
+#else
             reconfig_data_format_srca(prev_cb);
             copy_init(prev_cb);
             copy_tile(prev_cb, i, in_dst_idx);
+#endif
             binary_max_tile_init();
             binary_max_tile(max_dst_idx, in_dst_idx, max_dst_idx, VectorMode::C);
         }
@@ -390,6 +430,36 @@ void recip_block_inplace(uint32_t in_cb, uint32_t num_tiles) {
     cb_in.push_back(num_tiles);
 }
 
+#ifdef SDPA_FAST_EXP
+// Opt-in score exponentiation of the legacy kernel (TTNN_SDPA_LEGACY_FAST_EXP). The init runs once per call of
+// sub_exp_block_bcast_cols_inplace instead of once per tile: nothing between two exps touches the SFPU state.
+// 1: the fp32-accurate exp as before (bit-exact; with a unit scale the per-tile multiply by 1.0 is skipped).
+// 2: the exp_21f body (about 3 fp32 ulp, 15 SFPU instructions per row of lanes against 24) with an fp32 result
+//    (no bf16 rounding); the scores' exp feeds P, which the PV matmul reads as tf32.
+ALWI void sdpa_fast_exp_init() {
+#if SDPA_FAST_EXP == 2
+    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();  // exp_21f constants, ADDR_MOD_6
+#else
+    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
+#endif
+}
+template <int iterations>
+ALWI void sdpa_fast_exp_tile(uint32_t idst, VectorMode vector_mode) {
+#if SDPA_FAST_EXP == 2
+    MATH((SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        true,
+        _sfpu_exp_21f_bf16_tti_,
+        (false, true, true, iterations),
+        idst,
+        vector_mode,
+        static_cast<uint16_t>(0x3F80))));
+#else
+    exp_tile<false, false, InputClamping::ClampToNegative, iterations>(idst, vector_mode);
+#endif
+}
+#endif
+
 /**
  * in0_cb = exp((in0_cb - in1_cb) * scale_fp32)
  */
@@ -411,8 +481,10 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     // llk_unpack_AB_init (inside sub_bcast_cols_init) validates the live
     // unpacker configuration.  Reconfigure first: qk_im can be FP32 while the
     // row maximum is BF16, notably after applying a windowed BF16 mask.
+#ifndef SDPA_FP32_SCORE_MATH
     reconfig_data_format(in0_cb, in1_cb);
     sub_bcast_cols_init(in0_cb, in1_cb);
+#endif
 
     // Approximate exp skips negative-input clamping for speed. Inputs below about -88 can
     // produce negative outputs, which packer ReLU clears. Keep this path for partial faces.
@@ -420,6 +492,11 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
         exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
     }
+#ifdef SDPA_FAST_EXP
+    if constexpr (!(EXP_APPROX_MODE || vector_mode != VectorMode::RC)) {
+        sdpa_fast_exp_init();
+    }
+#endif
     PACK((llk_pack_relu_config(ReluConfig::zero())));
 
     cb_in0.wait_front(rows * cols);
@@ -428,7 +505,11 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
         cb_reduce.reserve_back(rows);
     }
 
-#ifdef SUB_EXP_GRANULARITY
+#ifdef SDPA_FP32_SCORE_MATH
+    // One score plus one broadcast maximum uses two DEST slots. Preserve the original tile order.
+    uint32_t dst_tiles = 1;
+    uint32_t granularity = cols;
+#elif defined(SUB_EXP_GRANULARITY)
     uint32_t dst_tiles = (cols < SUB_EXP_GRANULARITY) ? cols : SUB_EXP_GRANULARITY;
     uint32_t granularity = (cols >= SUB_EXP_GRANULARITY) ? (cols / SUB_EXP_GRANULARITY) : 1;
 #else
@@ -440,7 +521,15 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
         for (uint32_t u = 0; u < granularity; u++) {
             tile_regs_acquire();
             for (uint32_t j = 0; j < dst_tiles; ++j) {
+#ifdef SDPA_FP32_SCORE_MATH
+                static_assert(!EXP_APPROX_MODE && vector_mode == VectorMode::RC && write_result_inplace);
+                sdpa_load_fp32(in0_cb, j, j);
+                sdpa_load_fp32<BroadcastType::COL>(in1_cb, i, 1);
+                sub_binary_tile_init();
+                sub_binary_tile(j, 1, j);
+#else
                 sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
+#endif
                 // A 32x32 tile has four 16x16 faces, each requiring eight SFPU iterations.
                 // None visits the full tile in 32 iterations; R/C traverse faces with eight each.
                 constexpr int iterations = (vector_mode == VectorMode::RC) ? 32 /*ITER*/ : 8 /*ITER*/;
@@ -449,6 +538,14 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                     exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(
                         j, vector_mode_exp);
                 } else {
+#ifdef SDPA_FAST_EXP
+                    if constexpr (scale_fp32 != 0x3F800000u) {
+                        binop_with_scalar_tile_init();
+                        mul_unary_tile(j, scale_fp32);
+                        sdpa_fast_exp_init();
+                    }
+                    sdpa_fast_exp_tile<iterations>(j, vector_mode_exp);
+#else
                     // Apply the full FP32 attention scale once before accurate exponentiation.
                     // The init scale 0x3F800000 is the IEEE-754 encoding of 1.0f.
                     // Negative clamping protects masked/large-negative scores in accurate BF16 exp.
@@ -456,6 +553,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                     mul_unary_tile(j, scale_fp32);
                     exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
                     exp_tile<false, false, InputClamping::ClampToNegative, iterations>(j, vector_mode_exp);
+#endif
                 }
             }
             tile_regs_commit();
@@ -504,6 +602,98 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
 
     PACK((llk_pack_relu_config(ReluConfig::none())));
 }
+
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
+// FP32 online state with full-FP32 copies and SFPU multiply/add (SDPA_FP32_ROW_SUM: the row sum only).
+// Accumulating output CBs have exactly rows*cols entries and are already full,
+// as in mul_block_bcast_cols's existing L1-accumulate path. Read each old output
+// before overwriting that slot; refresh its CB accounting only after all writes.
+template <uint32_t rows, uint32_t cols, bool accumulate, bool consume_scale, bool final_output = false>
+void online_mul_add_fp32(uint32_t src_cb, uint32_t scale_cb, uint32_t out_cb) {
+    CircularBuffer src(src_cb);
+    CircularBuffer scale(scale_cb);
+    CircularBuffer out(out_cb);
+    constexpr uint32_t count = rows * cols;
+    src.wait_front(count);
+    scale.wait_front(rows);
+    if constexpr (accumulate) {
+        out.wait_front(count);
+    } else {
+        out.reserve_back(count);
+    }
+    pack_reconfig_data_format(out_cb);
+    PACK((llk_pack_reconfig_l1_acc(false)));
+    for (uint32_t row = 0; row < rows; ++row) {
+        for (uint32_t col = 0; col < cols; ++col) {
+            const uint32_t index = row * cols + col;
+            tile_regs_acquire();
+            reconfig_data_format_srca(src_cb);
+            copy_init(src_cb);
+            copy_tile(src_cb, index, 0);
+            reconfig_data_format_srca(scale_cb);
+            copy_init(scale_cb);
+            copy_tile(scale_cb, row, 1);
+            if constexpr (accumulate) {
+                reconfig_data_format_srca(out_cb);
+                copy_init(out_cb);
+                copy_tile(out_cb, index, 2);
+            }
+            sfpu_bcast_col_init();
+            sfpu_mul_bcast_col(0, 1);
+            if constexpr (accumulate) {
+                add_binary_tile_init();
+                add_binary_tile(0, 2, 0);
+            }
+#ifdef SDPA_FP32_ONLINE_BF16_OUTPUT
+            if constexpr (final_output) {
+                // Match explicit FP32 -> BF16 round-to-nearest-even, including ties.
+                typecast_tile_init<
+                    static_cast<uint32_t>(DataFormat::Float32),
+                    static_cast<uint32_t>(DataFormat::Float16_b)>();
+                typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(
+                    0);
+            }
+#endif
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, out_cb);
+            tile_regs_release();
+        }
+    }
+    src.pop_front(count);
+    if constexpr (consume_scale) {
+        scale.pop_front(rows);
+    }
+    if constexpr (accumulate) {
+        out.pop_front(count);
+        out.reserve_back(count);
+    }
+    out.push_back(count);
+}
+
+// The online denominator is stored as a tile of partial column sums. Its final
+// row reduction must also bypass the FPU once those CBs use full-FP32 unpack.
+void online_reduce_sum_fp32(uint32_t cb_id, uint32_t rows) {
+    CircularBuffer cb(cb_id);
+    cb.wait_front(rows);
+    reconfig_data_format_srca(cb_id);
+    copy_init(cb_id);
+    pack_reconfig_data_format(cb_id);
+    for (uint32_t row = 0; row < rows; ++row) {
+        tile_regs_acquire();
+        copy_tile(cb_id, row, 0);
+        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_id);
+        tile_regs_release();
+    }
+    cb.pop_front(rows);
+    cb.reserve_back(rows);
+    cb.push_back(rows);
+}
+#endif
 
 /**
  * out_cb = in0_cb * in1_cb
@@ -680,6 +870,35 @@ void mul_block_bcast_scalar_inplace(uint32_t in0_cb) {
     cb_in0.push_back(num_tiles);
 }
 
+#ifdef SDPA_FP32_SCORE_MATH
+// Preserve FP32 scores when adding a BF16 causal mask. The ordinary FPU add
+// unpacks scores through TF32, changing even valid entries with a zero mask.
+// The mask remains retained, matching decode's last-chunk mask ownership.
+void add_mask_block_fp32(uint32_t scores_cb, uint32_t mask_cb, uint32_t num_tiles) {
+    CircularBuffer scores(scores_cb);
+    CircularBuffer mask(mask_cb);
+    scores.wait_front(num_tiles);
+    mask.wait_front(num_tiles);
+    pack_reconfig_data_format(scores_cb);
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        tile_regs_acquire();
+        sdpa_load_fp32(scores_cb, i, 0);
+        reconfig_data_format_srca(mask_cb);
+        copy_init(mask_cb);
+        copy_tile(mask_cb, i, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, scores_cb);
+        tile_regs_release();
+    }
+    scores.pop_front(num_tiles);
+    scores.reserve_back(num_tiles);
+    scores.push_back(num_tiles);
+}
+#endif
+
 /**
  * in0_cb += in1_cb
  */
@@ -795,7 +1014,12 @@ void sub_exp_block(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t n
     // Postcondition: out_cb has num_tiles produced
     // Postcondition: in0_cb and in1_cb has num_tiles produced
 
+#ifndef SDPA_FP32_SCORE_MATH
     sub_init(in0_cb, in1_cb);
+#endif
+#if defined(SDPA_FP32_SCORE_MATH) || defined(SDPA_FP32_ONLINE_STATE)
+    pack_reconfig_data_format(out_cb);
+#endif
     exp_tile_init<EXP_APPROX_MODE>();
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
@@ -807,8 +1031,23 @@ void sub_exp_block(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t n
     for (uint32_t i = 0; i < num_tiles; i++) {
         invalidate_l1_cache();
         tile_regs_acquire();
+#ifdef SDPA_FP32_SCORE_MATH
+        sdpa_load_fp32(in0_cb, i, 0);
+        sdpa_load_fp32(in1_cb, i, 1);
+        sub_binary_tile_init();
+        sub_binary_tile(0, 1, 0);
+#else
         sub_tiles(in0_cb, in1_cb, i, i, 0);
+#endif
+#ifdef SDPA_FP32_ONLINE_STATE
+        // Use the same full-FP32 scale as the exact score exponentiation.
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, scale_fp32);
+        exp_tile_init<false>();
+        MATH((exp_tile_first_column<false, 0x3F80>(0)));
+#else
         MATH((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(0)));
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, out_cb);
@@ -932,6 +1171,32 @@ void move_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
         cb_in.pop_front(num_tiles);
     }
 }
+
+#ifdef SDPA_RETURN_STATS_CB
+/**
+ * Softmax-statistics output: copy num_tiles of in_cb to the stats CB WITHOUT popping in_cb, one tile per
+ * push (the stats CB holds 2 tiles; the writer drains it). Only compiled in when stats are requested.
+ */
+__attribute__((noinline)) void sdpa_emit_stats_tiles(uint32_t in_cb, uint32_t num_tiles) {
+    CircularBuffer cb_in(in_cb);
+    CircularBuffer cb_stats(SDPA_RETURN_STATS_CB);
+    reconfig_data_format_srca(in_cb);
+    pack_reconfig_data_format(SDPA_RETURN_STATS_CB);
+    copy_init(in_cb);
+    cb_in.wait_front(num_tiles);
+#pragma GCC unroll 0
+    for (uint32_t i = 0; i < num_tiles; i++) {
+        cb_stats.reserve_back(1);
+        tile_regs_acquire();
+        copy_tile(in_cb, i, 0 /*dst*/);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, SDPA_RETURN_STATS_CB);
+        tile_regs_release();
+        cb_stats.push_back(1);
+    }
+}
+#endif
 
 void copy_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
     CircularBuffer cb_in(in_cb);
@@ -1906,6 +2171,11 @@ void sdpa_inner_loop(
                 }
                 // Apply mask if causal overlap, sliding window, or this K chunk has padding
                 apply_mask = (q_start_tile < k_high_idx) || (sliding_window_size > 0) || needs_padding_mask;
+#ifdef SDPA_EXT_MASK_SKT
+                // Chunked SDPA with an additive mask: the reader streams a (mask + causal) block for EVERY
+                // K chunk, so every K chunk consumes one.
+                apply_mask = true;
+#endif
             } else if constexpr (use_provided_mask) {
                 apply_mask = true;
             } else if constexpr (use_padded_mask) {
@@ -2051,17 +2321,26 @@ void sdpa_inner_loop(
                  * This is a bcast_cols since max_diff is a column vector and prev_sum is a partial
                  * reduction, containing the sum of tiles in dim=-1 of QK.
                  */
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
+                online_mul_add_fp32<Sq_chunk_t, 1, true, false>(alias_prev_sum, cb_exp_max_diff, alias_cur_sum);
+#else
                 mul_tiles_bcast_cols_inplace(alias_prev_sum, cb_exp_max_diff, Sq_chunk_t);
 
                 /* cb_cur_sum += cb_prev_sum */
                 add_block_inplace(alias_cur_sum, alias_prev_sum, Sq_chunk_t);
+#endif
 
                 /**
                  * alias_mm2_cur_out += alias_mm2_prev_out * cb_exp_max_diff
                  * This uses L1 accumulation to accumulate onto mm2_cur_out.
                  */
+#ifdef SDPA_FP32_ONLINE_STATE
+                online_mul_add_fp32<Sq_chunk_t, vDHt, true, true>(
+                    alias_mm2_prev_out, cb_exp_max_diff, alias_mm2_cur_out);
+#else
                 mul_block_bcast_cols<Sq_chunk_t, vDHt, false, true>(
                     alias_mm2_prev_out, cb_exp_max_diff, alias_mm2_cur_out);
+#endif
             }
 
             // Swap CB handles to prepare for next iteration
@@ -2075,7 +2354,11 @@ void sdpa_inner_loop(
         /**
          * Performs final row-reduction on the partial sum.
          */
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
+        online_reduce_sum_fp32(alias_prev_sum, Sq_chunk_t);
+#else
         matmul_reduce<Sq_chunk_t>(cb_col_identity, alias_prev_sum);
+#endif
 
         /**
          * Process attention sink as a virtual K chunk.
@@ -2190,12 +2473,22 @@ void sdpa_inner_loop(
                 copy_block(alias_prev_max, cb_lse_out, Sq_chunk_t);
             }
         } else {
+#ifdef SDPA_RETURN_STATS_CB
+            // Softmax statistics: final row max M (unscaled logits) and final row sum L, the values the
+            // output is normalised with below. M tiles first, then L tiles; the value is in column 0.
+            sdpa_emit_stats_tiles(alias_prev_max, Sq_chunk_t);
+            sdpa_emit_stats_tiles(alias_prev_sum, Sq_chunk_t);
+#endif
             /* cb_cur_sum = 1.0 / cb_cur_sum */
             recip_block_inplace(alias_prev_sum, Sq_chunk_t);
 
             /* cb_out_accumulate_im *= cb_cur_sum */
             pack_reconfig_data_format(cb_out);
+#if defined(SDPA_FP32_ONLINE_STATE) || defined(SDPA_FP32_ROW_SUM)
+            online_mul_add_fp32<Sq_chunk_t, vDHt, false, true, true>(alias_mm2_prev_out, alias_prev_sum, cb_out);
+#else
             mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(alias_mm2_prev_out, alias_prev_sum, cb_out);
+#endif
 
             // free up cb_prev_max after K chunks
             CircularBuffer(alias_prev_max).pop_front(Sq_chunk_t);

@@ -43,9 +43,13 @@ constexpr uint32_t down_passes = get_named_compile_time_arg_val(names::kDownPass
 // (a W slot: the tiles a step pops)
 constexpr uint32_t w_slot_tiles = get_named_compile_time_arg_val(names::kWSlotTiles);
 constexpr uint32_t k_shards = get_named_compile_time_arg_val(names::kKShards);  // (K shards: one a TP chip)
+// the shared expert (1); 0: none - no gate / up, down or reduce-scatter: the router's logits, then per row chunk the
+// dispatch prep once the chunk's x landed (a page of cb_x, the BRISC's)
+constexpr bool shared_expert_enabled = get_named_compile_time_arg_val(names::kSharedExpertEnabled) != 0;
 // (x segments, at least one a TP shard and TP >= 2 (head_plan.cpp): the gate / up accumulates in cb_partial_sums and
 // pads each chunk to its region's end)
-static_assert(k_shards > 1, "the shared expert's gate / up accumulates over at least two K shards");
+static_assert(
+    !shared_expert_enabled || k_shards > 1, "the shared expert's gate / up accumulates over at least two K shards");
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
 // the router's logits matmul (router_iterations of it, 1: one)
@@ -67,6 +71,9 @@ constexpr uint32_t window_columns = shared_expert_dest_tiles / row_tiles_per_cor
 constexpr uint32_t down_scratch_tiles = 2 * shared_expert_dest_tiles;
 constexpr uint32_t shared_expert_accumulator_pages =
     get_named_compile_time_arg_val(names::kSharedExpertAccumulatorPages);
+// (no shared expert: no partials, 0 pages - never divided by 0)
+constexpr uint32_t shared_expert_accumulator_pages_divisor =
+    shared_expert_accumulator_pages ? shared_expert_accumulator_pages : 1;
 // the reduce-scatter's CBs, zones and entries
 constexpr uint32_t reduce_scatter_entries = get_named_compile_time_arg_val(names::kReduceScatterEntries);
 constexpr uint32_t reduce_scatter_hold_cb = get_named_compile_time_arg_val(names::kReduceScatterHoldCb);
@@ -233,7 +240,9 @@ void router_logits() {
         }
         pack_reconfig_l1_acc(0);
         cb_push_back(router_out_cb, expert_tiles * router_core_row_tiles);
-        reconfig_data_format(cb_w, cb_x);  // (back to gate / up's formats)
+        if constexpr (shared_expert_enabled) {
+            reconfig_data_format(cb_w, cb_x);  // (back to gate / up's formats)
+        }
     }
 }
 
@@ -348,7 +357,9 @@ FORCE_INLINE void finish_pending_window(PendingPass& pending) {
 // where the last block's left it, as a chunk's do after the last chunk's.
 void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_tiles_pushed) {
     router_logits();
-    expert_activation::init<activation>();
+    if constexpr (shared_expert_enabled) {
+        expert_activation::init<activation>();
+    }
     uint32_t x_tiles[k_step_tiles];  // (a gate / up step's x tiles: in order)
     for (uint32_t k = 0; k < k_step_tiles; ++k) {
         x_tiles[k] = k;
@@ -366,7 +377,8 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
     // arrivals, written to y) after the next chunk's gate / up, so the reduce-scatter's last hop runs under it and not
     // ahead of every row's next chunk (GLM-5.3 10k on the 4x4 carve: -27 us). Their syncs and arrival zones pop then.
     // Deferred relay finishes (ReduceScatterPlan::defer_relay_finishes) go with them.
-    constexpr bool defer_output_finishes = row_chunks > 1;
+    // (no shared expert: no reduce-scatter, nothing to defer)
+    constexpr bool defer_output_finishes = shared_expert_enabled && row_chunks > 1;
     uint32_t deferred_finishes[reduce_scatter_entries > 0 ? reduce_scatter_entries : 1];
     uint32_t num_deferred_finishes = 0, deferred_passes = 0;
     // entry `index`'s finish: its held partial + the arrival(s), after passes_done down passes
@@ -442,7 +454,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
     };
     auto pop_chunk_syncs = [&](uint32_t passes_done) {
-        if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
+        if constexpr (shared_expert_enabled && (row_chunks > 1 || row_block::BLOCKS > 1)) {
             cb_wait_front(reduce_scatter_pass_sync_cb, passes_done);
             cb_pop_front(reduce_scatter_pass_sync_cb, passes_done);
             uint32_t arrival_directions = 0;
@@ -460,8 +472,14 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
     };
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
+        if constexpr (!shared_expert_enabled) {
+            // (no shared expert: every shard of the chunk's x landed in x own - the BRISC's page - before its prep)
+            DeviceZoneScopedN("SE-XWAIT");
+            cb_wait_front(cb_x, 1);
+            cb_pop_front(cb_x, 1);
+        }
         // gate / up: per pass its K (held in DEST, or wide: summed in L1), the activation, h packed once
-        {
+        if constexpr (shared_expert_enabled) {
             DeviceZoneScopedN("SE-GU");
             if (row_chunks > 1 && chunk > 0) {
                 reconfig_data_format(cb_w, cb_x);  // (the last chunk's down / reduce-scatter left other formats)
@@ -637,8 +655,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             // sub-blocks are bf16.
             // (h-gathered columns waited for: the first pass follows the exchange's rounds)
             uint32_t down_passes_done = 0, h_columns_waited = 0;
-            if (row_chunks > 1 && chunk > 0) {  // (the ports read the last chunk's final block: mine to write again -
-                                                // the NCRISC's credit)
+            if (shared_expert_enabled && row_chunks > 1 && chunk > 0) {  // (the ports read the last chunk's final
+                                                                         // block: mine to write again - the NCRISC's
+                                                                         // credit)
                 cb_wait_front(reduce_scatter_final_free_cb, 1);
                 cb_pop_front(reduce_scatter_final_free_cb, 1);
             }
@@ -648,7 +667,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 const OperationKind kind =
                     static_cast<OperationKind>(moe_head_reduce_scatter_words::kOperationKind.get(operation));
                 const uint32_t index = moe_head_reduce_scatter_words::kOperationIndex.get(operation);
-                if (kind == OperationKind::DownPass) {
+                if (shared_expert_enabled && kind == OperationKind::DownPass) {
                     // (fp32 rows of the final block: in a scratch slot, packed bf16 after the last step)
                     const uint32_t down_pass = index;
                     const uint32_t pass_width = args.down_pass_width(down_pass);
@@ -740,7 +759,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     cb_reserve_back(reduce_scatter_pass_sync_cb, 1);
                     cb_push_back(reduce_scatter_pass_sync_cb, 1);
                     ++down_passes_done;
-                } else if (kind == OperationKind::HandOff) {
+                } else if (shared_expert_enabled && kind == OperationKind::HandOff) {
                     cb_reserve_back(reduce_scatter_final_counter_cb, 1);
                     cb_push_back(reduce_scatter_final_counter_cb, 1);
                 } else if (kind == OperationKind::DispatchPrep) {
@@ -794,7 +813,8 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         pack_untilize_uninit(dispatch_prep_out_cb);
                     }
                     UNPACK((get_local_cb_interface(dispatch_prep_unit_cb).fifo_rd_ptr = unit_cb_read_pointer));
-                } else {  // (OperationKind::Finish) entry `index`: its held partial + the arrival(s)
+                } else if (shared_expert_enabled) {  // (OperationKind::Finish) entry `index`: its held partial + the
+                                                     // arrival(s)
                     // (an output entry or a deferred relay, but the last chunk's: after the next gate / up)
                     if (defer_output_finishes && chunk + 1 < live_chunks &&
                         ((args.entry(index).mode & 4) ||
@@ -805,16 +825,20 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     finish_entry(index, down_passes_done);
                 }
             }
-            if (down_scratch_pushed % shared_expert_accumulator_pages) {  // (cb_partial_sums back to its start for the
+            if (shared_expert_enabled &&
+                down_scratch_pushed %
+                    shared_expert_accumulator_pages_divisor) {  // (cb_partial_sums back to its start for the
                 // next chunk's gate / up)
                 const uint32_t pad =
-                    shared_expert_accumulator_pages - down_scratch_pushed % shared_expert_accumulator_pages;
+                    shared_expert_accumulator_pages - down_scratch_pushed % shared_expert_accumulator_pages_divisor;
                 cb_reserve_back(cb_partial_sums, pad);
                 cb_push_back(cb_partial_sums, pad);
                 cb_wait_front(cb_partial_sums, pad);
                 cb_pop_front(cb_partial_sums, pad);
             }
-            cb_pop_front(cb_h_gathered, h_gathered_tiles);
+            if constexpr (shared_expert_enabled) {
+                cb_pop_front(cb_h_gathered, h_gathered_tiles);
+            }
             // (the chunk's syncs and arrival zones popped: the next chunk's - or the next row block's - from their
             // start; with deferred finishes after them, after the next chunk's gate / up)
             if (defer_output_finishes && chunk + 1 < live_chunks) {
@@ -859,7 +883,11 @@ void kernel_main() {
     moe_block_args::load();  // (this core's args: the page the BRISC hands over)
     const SharedExpertComputeArgs args = read_shared_expert_compute_args();
     // (once: every reconfiguration after this is an explicit *_init / reconfig_data_format call)
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_h_local);
+    if constexpr (shared_expert_enabled) {
+        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_h_local);
+    } else {  // (no shared expert: cb_x holds flags; the router's logits come first)
+        compute_kernel_hw_startup<SrcOrder::Reverse>(router_x_cb, router_w_cb, router_out_cb);
+    }
     uint32_t output_tiles_pushed = 0;
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);

@@ -28,7 +28,12 @@
 // is valid in BRISC, NCRISC, and TRISC translation units alike.
 namespace adaptive_chunk {
 
-constexpr uint32_t kGridY = 8;  // M-row cores; a chunk spans per_core_M * kGridY tile-rows
+// M-row cores; a chunk spans per_core_M * kGridY tile-rows. 8 (kCoreGridY) unless the program factory widens the
+// grid's M axis (non-gated mode: URE_GRID_Y=10) and tells all three kernels through this define.
+#ifndef URE_GRID_Y
+#define URE_GRID_Y 8
+#endif
+constexpr uint32_t kGridY = URE_GRID_Y;
 
 // Row-major x, tilized once per M-row: how many gate/up K-blocks ahead of its matmul an
 // owner core tilizes (it tilizes block kb + kXTilizeLookahead before MACing kb). The
@@ -170,6 +175,27 @@ inline uint32_t num_chunks(uint32_t count_tiles, uint32_t max_chunk) {
     const uint32_t num_full = count_tiles / max_chunk;
     const uint32_t tail = count_tiles - num_full * max_chunk;
     return num_full + ((tail > 0) ? 1u : 0u);
+}
+
+// The chunk size this expert's layout actually uses (<= max_chunk). By default max_chunk: full chunks then a tail.
+// URE_BALANCED_CHUNKS (non-gated programs): the same chunk COUNT, ceil(count_tiles / max_chunk), but the rows spread
+// evenly over them -- the smallest whole-grid-row chunk that still needs no extra chunk. A hot expert then runs e.g.
+// 79 tile-rows as 40 + 39 (4 + 4 rows per core) instead of 70 + 9 (7 + 1): the same row work, but no near-empty tail
+// chunk, which costs a whole weight pass for almost no compute. Every kernel derives its layout from this value
+// (chunk count, per-chunk per_core_M, chunk start = chunk * this), so they stay in lockstep.
+inline uint32_t layout_chunk(uint32_t count_tiles, uint32_t max_chunk) {
+#ifdef URE_BALANCED_CHUNKS
+    const uint32_t chunks = num_chunks(count_tiles, max_chunk);
+    if (chunks == 0) {
+        return max_chunk;
+    }
+    const uint32_t span = chunks * kGridY;
+    const uint32_t rows = (count_tiles + span - 1) / span;  // per_core_M of the full chunks, <= max_chunk / kGridY
+    return rows * kGridY;
+#else
+    (void)count_tiles;
+    return max_chunk;
+#endif
 }
 
 // per_core_M for chunk index `c`: per_core_M_max for the full chunks; for the

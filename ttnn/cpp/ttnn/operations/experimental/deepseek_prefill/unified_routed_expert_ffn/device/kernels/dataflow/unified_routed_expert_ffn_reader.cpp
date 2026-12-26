@@ -154,6 +154,11 @@ void kernel_main() {
     constexpr uint32_t X_RM_ELEM_BYTES = get_compile_time_arg_val(29);
     // UP_SPLIT iff the reader multicasts up but does not read it from DRAM.
     constexpr bool up_split = (reader_mcasts_up != 0) && (reader_reads_up == 0);
+#ifdef NON_GATED
+    // Non-gated (ReluSquaredSoftcap): nobody reads or multicasts up; cb_in1_up is not even allocated. The gate path
+    // below is the one the retired no-up mode left: gate alone, multicast here on NoC 0 or by the writer on NoC 1.
+    static_assert(reader_reads_up == 0 && reader_mcasts_up == 0, "NON_GATED must not touch the up weight");
+#endif
 
     constexpr uint32_t g_in1_block_num_tiles = per_core_N_gu * in0_block_w_gu;
     // CB block sizes are the compile-time MAX and never vary with the runtime
@@ -479,7 +484,8 @@ void kernel_main() {
         // mapping). Full chunks span chunk_M_max tile-rows; the tail chunk shrinks
         // per_core_M to the remainder, so per_core_M is per-chunk (see the chunk
         // loop) and adapts to each expert's own load with minimal phantom work.
-        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const uint32_t chunk_M_rt = adaptive_chunk::layout_chunk(count_tiles, chunk_M_max);
+        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_rt);
 
         // x-read row offset: this expert's rows begin at start[global_id].
         // Convert the token row to a tile-page offset (row_tile * K_gate_tiles)
@@ -564,8 +570,8 @@ void kernel_main() {
         // Per-chunk per_core_M: per_core_M_max for full chunks, a smaller divisor
         // for the tail. Chunk starts are UNIFORM at chunk*chunk_M_max (full chunks
         // are max_chunk; the tail is last, so its start is num_full*max_chunk too).
-        const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
-        const uint32_t this_core_first_row = chunk * chunk_M_max + my_mt * per_core_M;
+        const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_rt);
+        const uint32_t this_core_first_row = chunk * chunk_M_rt + my_mt * per_core_M;
 
         // x_indexed: this M-row's x-row ids for the chunk, read once and reused by every gate/up K-block. x_indexed
         // needs a ROW_MAJOR x (tilize_once), whose K-block owner rotates over the M-row's cores, so every core reads

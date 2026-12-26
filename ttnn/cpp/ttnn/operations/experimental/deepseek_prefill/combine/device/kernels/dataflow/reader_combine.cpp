@@ -190,6 +190,20 @@ void kernel_main() {
         self_data_ready_noc_addrs[c] = get_noc_addr(my_x[noc_index], my_y[noc_index], data_ready_l1);
         untilizer_credits_noc_addrs[c] = get_noc_addr(untilizer_noc_x[c], untilizer_noc_y[c], credits_l1);
     }
+#ifdef SENDERS_PER_DIRECTION
+    // Two senders (side 0 / side 1) serve this untilizer group. Side 0 multicasts the counters and both
+    // senders' ring addresses (trailer [0..1] its own, [2..3] the side-1 sender's); side 1 writes its ring
+    // addresses into side 0's trailer (c_2 is one CB on every sender: the same L1 offset) and bumps
+    // partner_ready there.
+    const uint32_t sender_side = get_arg_val<uint32_t>(rt_args++);
+    const uint32_t partner_noc_x = get_arg_val<uint32_t>(rt_args++);
+    const uint32_t partner_noc_y = get_arg_val<uint32_t>(rt_args++);
+    Semaphore<> partner_ready_sem(get_arg_val<uint32_t>(rt_args++));
+    static_assert(l1_alignment >= 4 * sizeof(uint32_t), "the counter trailer holds 4 words");
+    const bool multicast_counters = sender_side == 0;
+#else
+    constexpr bool multicast_counters = true;
+#endif
 
 #if INIT_ZEROS
     // Signal writer that output-zeroing is complete
@@ -241,7 +255,27 @@ void kernel_main() {
     // Trailer layout (one l1_alignment region after counter_total_size bytes):
     //   [0]: receive_buf_addr  — sender's c_18 L1 offset (where untilizer NOC-writes untilized data)
     //   [1]: metadata_buf_addr — sender's c_19 L1 offset (where untilizer NOC-writes routing metadata)
-    {
+    //   [2], [3]: the same for the group's side-1 sender (SENDERS_PER_DIRECTION only)
+#ifdef SENDERS_PER_DIRECTION
+    if (sender_side == 1) {
+        const uint32_t partner_trailer_l1 =
+            counter_base_addr + experts_tok_counter_pages * aligned_experts_tok_counter_page_size;
+        noc_inline_dw_write(
+            get_noc_addr(partner_noc_x, partner_noc_y, partner_trailer_l1 + 2 * sizeof(uint32_t)),
+            get_write_ptr(cb_untilize_id));
+        noc_inline_dw_write(
+            get_noc_addr(partner_noc_x, partner_noc_y, partner_trailer_l1 + 3 * sizeof(uint32_t)),
+            get_write_ptr(cb_metadata_buf_id));
+        noc_async_write_barrier();
+        partner_ready_sem.up(noc_obj, partner_noc_x, partner_noc_y, 1);
+        noc_async_atomic_barrier();
+    } else {
+        // The side-1 sender's addresses have landed in this trailer's [2..3]; re-arm for the next run.
+        partner_ready_sem.wait(1);
+        partner_ready_sem.set(0);
+    }
+#endif
+    if (multicast_counters) {
         // DeviceZoneScopedN("combine-sender-multicast-sending");
         constexpr uint32_t counter_total_size = experts_tok_counter_pages * aligned_experts_tok_counter_page_size;
 
