@@ -157,3 +157,8 @@ Rows: 16 = users x (1 + K): K = 15 for 1 user, 7 for 2, 3 for 3-4; from 5 users 
 chip), so prefix reuse and preemption need nothing new; a position without them only costs acceptance.
 Plugin contract: custom_class drafter, accept_modes argmax_ids + logits, spec_ids_are_sampled, supports_narrow_decode, k_by_rows
 ((1, 15), (2, 7), (4, 3)); the verify is answered from the result computed at proposal time (section 4a).
+
+Status 2026-12-26 03:28Z: steps 1-3 built and tested (tests/test_verify.py, all cases): 16 rows in groups of 3 to 16 at tile, block and window
+boundaries give the logits of one-row steps bit for bit after rejected drafts were written at the same positions, the next token from the
+stored KV too; acceptance right for greedy and seeded requests. Verify with the sampler at ~2400 tokens of context: 19.5 ms for 16 rows.
+Steps 4-5 wait for the measured acceptance.
