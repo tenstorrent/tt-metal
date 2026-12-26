@@ -9,7 +9,7 @@ from functools import cache
 import numpy as np
 
 from ..tt.model_config import FlashConfig
-from .roofline import CHUNK, DEPTH
+from ..tt.stage import CHUNK, DEPTH
 
 STRIPE = CHUNK // 16
 DIRECTIONS = ("X+", "X-", "Y+", "Y-")

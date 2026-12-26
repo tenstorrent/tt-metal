@@ -44,7 +44,7 @@ struct TeamReduceScatter {
     static constexpr uint32_t relay_id = flat_options::reduce_relay_sem;
     static constexpr uint32_t relay_trid = 6, relay_cb = 16;
     static_assert(ks == 1 || (ks == 8 && rsd == 2 && owners == 4 && rows == 4 && ow == 2 && tcols == ks));
-    static_assert(ks == 1 || flat_options::h_buffers == 4 || flat_options::h_buffers == 3);
+    static_assert(ks == 1 || flat_options::h_buffers == 4);
     uint32_t relay = 0, entry = 0, sub = 0;
     bool relaying = false, half_published = false;
     bool done() const { return sent >= num_v && cons >= num_v && (is_owner || relay >= num_v); }

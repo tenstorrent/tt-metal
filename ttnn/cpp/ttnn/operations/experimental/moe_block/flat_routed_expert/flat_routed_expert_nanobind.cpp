@@ -31,11 +31,6 @@ namespace nanobind_detail {
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::distributed::MeshDevice;
 
-// A plan as Python holds it (plans are shared and immutable).
-struct PlanHandle {
-    std::shared_ptr<const FlatRoutedExpertPlan> plan;
-};
-
 nb::list cores(const std::vector<CoreCoord>& cs) {
     nb::list l;
     for (const auto& c : cs) {
@@ -66,9 +61,6 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["gate_up_weight_ring_blocks"] = p.gate_up_weight_ring_blocks;
     d["pin_chunk_sub_blocks"] = p.pin;
     d["pin_two_experts"] = p.pin_two_experts;
-    d["up_residual_experts"] = p.up_residual_experts;
-    d["up_residual_k_blocks"] = p.up_residual_k_blocks;
-    d["down_residual_k_blocks"] = p.down_residual_k_blocks;
     d["down_weight_ring_experts"] = p.down_weight_ring_experts;
     d["down_weights_per_load"] = p.down_weights_per_load();
     d["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
@@ -92,12 +84,13 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["down_weight_regions_per_bank"] = p.down_weight_regions_per_bank;
     d["down_h_buffers"] = p.down_h_buffers;
     d["gate_up_block_pieces"] = p.gate_up_block_pieces;
+    d["gate_up_reads_in_flight"] = p.gate_up_reads_in_flight;
     d["down_chains"] = p.down_chains;
     d["arena_bytes"] = p.arena_tiles * kArenaUnitBytes;
     d["static_l1_bytes"] = p.static_l1_bytes;
     d["coordinator_cores"] = cores(p.coordinator_cores);
     d["gate_up_cores"] = cores(p.gate_up_cores);
-    d["relay_cores"] = cores(p.relay_cores);
+    d["relay_cores"] = cores(p.x_feeder_cores);
     d["down_cores"] = cores(p.down_cores);
     return d;
 }
@@ -119,9 +112,6 @@ void bind_flat_routed_expert(nb::module_& mod) {
             relu2_softcap (bool): use two weights and squared ReLU with a tanh cap of 16.
             split_down_k (bool): split a 1,536 x 7,168 two-matrix down projection eight ways. Requires row-major Y.
             pin_two_experts (bool): use small loads during two long runs in succession. Requires split_down_k and pin=1.
-            up_residual_experts (int): leading local experts with an additional BFP4_B up matrix. Requires split_down_k.
-            up_residual_k_blocks (int): leading blocks of 256 inputs to correct. Zero uses the full input.
-            down_residual_k_blocks (int): leading blocks per split-down slice with a second BFP4_B term.
     )doc")
         .def(
             "__init__",
@@ -131,20 +121,14 @@ void bind_flat_routed_expert(nb::module_& mod) {
                bool h_bf16,
                bool relu2_softcap,
                bool split_down_k,
-               bool pin_two_experts,
-               uint32_t up_residual_experts,
-               uint32_t up_residual_k_blocks,
-               uint32_t down_residual_k_blocks) {
+               bool pin_two_experts) {
                 new (self) FlatLayoutOptions{
                     .arena_bytes = arena_bytes,
                     .x_bf16 = x_bf16,
                     .h_bf16 = h_bf16,
                     .relu2_softcap = relu2_softcap,
                     .split_down_k = split_down_k,
-                    .pin_two_experts = pin_two_experts,
-                    .up_residual_experts = up_residual_experts,
-                    .up_residual_k_blocks = up_residual_k_blocks,
-                    .down_residual_k_blocks = down_residual_k_blocks};
+                    .pin_two_experts = pin_two_experts};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
@@ -152,19 +136,13 @@ void bind_flat_routed_expert(nb::module_& mod) {
             nb::arg("h_bf16") = false,
             nb::arg("relu2_softcap") = false,
             nb::arg("split_down_k") = false,
-            nb::arg("pin_two_experts") = false,
-            nb::arg("up_residual_experts") = 0,
-            nb::arg("up_residual_k_blocks") = 0,
-            nb::arg("down_residual_k_blocks") = 0)
+            nb::arg("pin_two_experts") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def_rw("relu2_softcap", &FlatLayoutOptions::relu2_softcap)
         .def_rw("split_down_k", &FlatLayoutOptions::split_down_k)
         .def_rw("pin_two_experts", &FlatLayoutOptions::pin_two_experts)
-        .def_rw("up_residual_experts", &FlatLayoutOptions::up_residual_experts)
-        .def_rw("up_residual_k_blocks", &FlatLayoutOptions::up_residual_k_blocks)
-        .def_rw("down_residual_k_blocks", &FlatLayoutOptions::down_residual_k_blocks)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });
@@ -232,7 +210,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
         R"doc(
         Flat spatially pipelined routed experts (Blackhole): every local expert's GLU FFN of a chip in ONE program
         that streams each expert's weights once through a spatial pipeline (the gate/up cores read their weight
-        blocks from DRAM, x relays read / tilize the row-major dispatch buffer and feed it along unicast snakes, down
+        blocks from DRAM, x feeders read / tilize the row-major dispatch buffer and feed it along unicast snakes, down
         cores write y at each expert's region). The routing's counts / regions rows are read on device, so one cached
         program serves every routing.
 
@@ -251,7 +229,9 @@ void bind_flat_routed_expert(nb::module_& mod) {
 
         Keyword Args:
             activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 softcapped ReLU squared.
-            pin (int): pin the largest expert's weights in chunks of >= pin sub-blocks (0: off).
+            pin (int): minimum sub-blocks per chunk when interleaving a long expert with shorter ones.
+                Zero disables pinning. With the default of one and both projections' weights resident,
+                the scheduler can split two long experts in succession.
             token_index (ttnn.Tensor, optional): [1, rows] uint32 ROW_MAJOR DRAM; flat row r reads x row
                 token_index[r] (x is then e.g. the all-gathered tokens); y has token_index's rows.
             x_pages_per_row (int): x stores each token row as this many consecutive pages.

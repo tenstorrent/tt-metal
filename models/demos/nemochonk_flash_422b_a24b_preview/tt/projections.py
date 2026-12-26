@@ -43,7 +43,7 @@ def projection_640(width):
     """One 2 × N tile block per core. All workers keep FP32 K-block partials."""
     # Each of the 10 grid rows owns two 32-token tiles. Each column
     # receives one aligned block and uses at most four FP32 destination tiles.
-    columns, n = {512: (8, 2), 1408: (11, 4), 2176: (10, 7), 5632: (11, 16)}[width]
+    columns, n = {512: (8, 2), 1408: (11, 4), 5632: (11, 16)}[width]
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(columns, 10),
         in0_block_w=16,

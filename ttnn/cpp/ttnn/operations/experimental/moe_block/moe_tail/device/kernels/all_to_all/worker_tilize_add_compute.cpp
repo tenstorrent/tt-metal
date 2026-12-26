@@ -19,6 +19,7 @@ void kernel_main() {
     using namespace moe_tail_all_to_all;
     using namespace compute_kernel_lib;
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
+    static_assert(worker_columns <= DEST_AUTO_LIMIT);
     constexpr bool has_shared_expert = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
     constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
     constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;

@@ -3,7 +3,7 @@
 
 """F1/F4 allocation on one Galaxy half. Owner and page rules live in KvLayout."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from types import SimpleNamespace
 
@@ -54,6 +54,8 @@ class AttentionCache:
 class StageState(KvCaches):
     dsa: AttentionCache
     kda: KdaStates
+    # Share the runtime's logical ends with the post-drain migration check.
+    live_prefixes: dict[int, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def allocate(cls, mesh, stage: FlashStage):

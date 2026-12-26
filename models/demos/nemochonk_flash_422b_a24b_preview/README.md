@@ -1,81 +1,85 @@
 # Mistral 5 Flash prefill on one Blackhole Galaxy
 
-Blaze selects [Mistral 5 Flash Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) with `mistral_5_flash`. The Python package takes its name from the published checkpoint, `mistralai/NemoChonk-Flash-422B-A24B-Preview`. We use its text decoder. The tests cover operators, blocks, layers, two 4×4 stages and the worker handoff. Both F1 and F4 use a trace for aligned full chunks when enabled. A partial or rotated chunk runs the forward eagerly through the same socket buffers. This guide covers local verification on one Galaxy. A production decode worker needs separate deployment validation.
+Blaze selects the text decoder with `mistral_5_flash`. The package follows the checkpoint name
+[`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
+The runner uses two 4×4 stages on a single 32-chip Galaxy. Both use a Y line for sequence
+parallelism and an X ring for tensor parallelism. The 7,232-byte payload fits the 3,104-byte
+MoE combine token and the 4,096-byte router tile.
 
-## Qualification status
+| Stage | Layers, inclusive | DSA | GDP | MoE | Dense FFN |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Top | 0–25 | 6 | 20 | 18 | 2 |
+| Bottom | 26–51 | 6 | 20 | 18 | 2 |
 
-One Blackhole Galaxy uses two 4×4 line × ring stages. Stage 0 owns layers
-0–25 and stage 1 owns 26–51. Each stage has SP4 × TP4 and a 7,232-byte
-fabric payload. F1 processes one 2,560-token chunk per forward. F4 packs
-up to four consecutive chunks, which can belong to the same user or to
-different users. Both widths support 16 slots with 1,048,576 tokens each.
+The stage boundary carries three BF16 residual streams. A chunk has 2,560 positions.
+F1 processes one chunk. F4 runs attention in lane order and batches the MoE over up to
+four chunks, which can belong to the same or different users. Both widths allocate
+16 user slots of 1,048,576 logical tokens each, with storage aligned to 1,064,960 positions.
+F4 uses one additional token-cache slot for scratch. It never exports that slot to users.
 
-| Local measurement | F1 | F4 |
-| --- | ---: | ---: |
-| 56,320-token request, including pipeline fill | 43,409 tokens/s | 35,767 tokens/s |
-| 16 full slots, valid tokens through retirement | 34,623 tokens/s | 34,455 tokens/s |
-| State checks passing at 7,680 tokens | 107/116 | 107/116 |
+## Code map
 
-**Local generation passed two prompts.** The model answered Paris and
-returned all four requested inventory fields correctly. Both questions reached
-EOS with greedy full-prefix replay. For exactly 50,000 real input tokens, the
-median prefill time from submission to the last acknowledgment was 1.245 s
-across seven warm runs. This excludes queueing, handoff and decode.
-
-**Accuracy against the original checkpoint remains open.** On the short accuracy
-fixture, seven DSA value caches and two recurrent states exceed 10% normalized
-error. On 144 isolated F1 MoE calls, all 144 pass against the projected
-BFP4_B weights and 127 pass against the original checkpoint. In 16 of the
-17 misses, conversion alone exceeds 10%. Median MoE time is 1.471 ms.
-All 144 meet the whole-call limit and 113 meet every component limit.
-
-**All 52 F1 layers pass in isolation over the same three chunks.** Feeding
-each layer the recorded input while keeping its own state gave 348/348
-passing cache and recurrent comparisons and 468/468 passing residual
-comparisons. The nine failing fields from the full run measured 1.11% to
-2.82% error on those inputs. The gap points to accumulated error in the
-incoming activations. See [the layer replay](docs/layers.md) to reproduce
-the comparison. All results here are local Galaxy measurements.
-
-## Where to start
-
-| Task | Code and instructions |
+| Area | Implementation |
 | --- | --- |
-| Generate answers and time a single user | [Greedy prefill](docs/blaze.md#generate-a-local-answer-through-prefill) · [Exact-length latency](docs/blaze.md#time-an-exact-input-length) |
-| Check layers, state layout and precision | [Layer tests](docs/layers.md) · [reference](reference/) · [device blocks](tt/) |
-| Run the two ranks and qualify d-gen | [Blaze and handoff](docs/blaze.md) · [CI launcher](scripts/blaze.sh) |
-| Reproduce block timings, memory and bandwidth estimates | [Timing and capacity](docs/blocks.md) · [performance tests](tests/perf/) |
-| Compare one BFP4_B matrix per projection with the checkpoint | [MoE checks](docs/moe.md) · [converter](scripts/routed_conversion.py) |
-| Reproduce earlier offline experiments | [Diagnostic controls](docs/experiments.md) |
+| Checkpoint semantics | [CPU block graph](reference/model.py), [weight loading](reference/weights.py), [recording](reference/golden.py) |
+| Serving | [Adapter](tt/adapter.py), [runtime](tt/runtime.py), [stage](tt/stage.py), [decoder layer](tt/layer.py) |
+| DSA | [Direct attention](tt/dsa_attention.py) uses the [shared indexer](../deepseek_v3_d_p/tt/mla/indexer.py), [sparse KV transport](../deepseek_v3_d_p/tt/mla/sparse_kv_transport.py) and trace manager |
+| GDP | [Flash preparation](tt/gdp_block.py) uses Kimi’s convolution exchange, recurrent scan and relay, with a 128×64 carry and three updates per token |
+| Feed-forward | [Dense FFN](tt/mlp.py), [Flash MoE](tt/moe.py) and the shared [MoE block](../deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py) including routing, dispatch, experts, combine and tail |
+| State | [Storage](tt/kv_cache.py), [geometry](tt/kv_layout.py), [migration](tt/migration.py) and [Blaze handoff](docs/blaze.md) |
 
-## Reproduce the results
+## Local checks
 
-Run from the tt-metal root in the built Python environment. Point `M5_CHECKPOINT` at the local consolidated checkpoint and `TT_D_GEN_HOME` at a compatible tt-d-gen tree containing `kv_manager/tools/kv_dump_compare.py`. The qualification script uses the existing Galaxy binding generator and stage launcher. Reserve an idle Galaxy and use a fresh output directory for each run.
+Use a built tt-metal checkout with its Python environment active. Set `M5_CHECKPOINT` to the
+local checkpoint and `TT_D_GEN_HOME` to a compatible tt-d-gen checkout. Use private storage for
+intermediate tensors and prompt data. Run commands from the repository root.
 
 ```bash
 pkg=models/demos/nemochonk_flash_422b_a24b_preview
 mod=models.demos.nemochonk_flash_422b_a24b_preview
 launcher=models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh
-python -m pytest "$pkg/tests/host"
-bash "$pkg/scripts/verify.sh" /tmp/flash-qualification
-python "$pkg/scripts/evidence.py" /tmp/flash-qualification
+export TT_METAL_HOME="$PWD" PYTHONPATH="$PWD:$PWD/ttnn${PYTHONPATH:+:$PYTHONPATH}"
+export M5_CHECKPOINT TT_D_GEN_HOME
+export PREFILL_HF_MODEL="$M5_CHECKPOINT"
+work=$(mktemp -d)
+python -m pytest "$pkg/tests/host" "$pkg/tests/bringup" -q
 ```
 
-The host tests use a small geometry fixture derived from the checkpoint. Device tests use the checkpoint itself. The qualification runner rejects skipped cases. The JSON summary omits prompts, system names, paths, tensor data and addresses. Pass `--f1` and `--f4` with the respective two-rank test logs to include per-layer measurements, per-rank completions, expert overlap and eager timings. Use one attempt per log. Partial runs retain their incomplete status. Publishing the summary to Sites is a separate step.
+On an idle Galaxy, `bash "$pkg/scripts/verify.sh" "$work/blocks"` runs the local host,
+single-chip operator and isolated 4×4 block suites serially. It writes per-suite logs
+and JUnit XML and rejects skipped cases. The [block guide](docs/blocks.md) covers
+real-input timings, DSA layer selection, precision and the roofline.
+The [integration guide](docs/blaze.md) covers separate two-rank runs.
 
-The guides use these same shell variables. Use a private work directory for
-`work` and a fresh output path for each run.
+## Acceptance criteria
 
-To replay the complete CPU graph, use a host with access to all 13 shards. The reference reads selected experts on demand. The two-token check is a quick regression probe. Long-context recording can require substantial RAM and storage.
+1. Verify checkpoint and prompt identity. Check operators, isolated blocks and individual
+   layers against the CPU graph before timing the worker. Retain separate results for the
+   original weights and the exact routed weights stored on device.
+2. Require finite values, PCC ≥ 0.99 and normalized RMSE ≤ 0.10 on required fields.
+   Keep stricter block checks. Require zero top-token mismatches where the original
+   top two logits differ by at least one.
+3. Check both stage mappings, full and partial chunks, slot reuse, trace replay,
+   the final position of a 1M slot, prefix ownership, acknowledgment order, cancellation
+   and the [d-gen boundary](docs/blaze.md). Require exact continuation before deployment.
+4. Check the block limits first. Record time per call, prior KV length, fabric and
+   power class. Report end-to-end rates separately for F1 and F4 with real token counts,
+   user count, fill and drain, and per-bank memory at 16 slots.
 
-```bash
-python -m "$mod.reference.golden" "$M5_CHECKPOINT" /tmp/flash-full --tokens 1 1723
-python -m "$mod.reference.golden" "$M5_CHECKPOINT" /tmp/flash-split --tokens 1 1723 --chunk-size 1
-python -m "$mod.scripts.compare_replays" /tmp/flash-full /tmp/flash-split
-python -m "$mod.reference.golden" "$M5_CHECKPOINT" /tmp/flash-rounded --tokens 1 1723 --fp8-diagnostic
-python -m "$mod.scripts.compare_replays" /tmp/flash-full /tmp/flash-rounded
-```
+## Preview results and limitations
 
-## Release gate
+Earlier local worker measurements include fill and drain through the last prefill
+acknowledgment. They exclude handoff and decode. These results predate the latest
+block-only cleanup and DSA cutoff change.
 
-Require independent native reference parity, every isolated layer on its assigned stage, both 4×4 ranks together, packed F4 and F1 trace replay, rotated starts and partial tails, slot recycle and prefix resume, d-gen acknowledgments and exact decode continuation. Measure peak memory per bank with all weights resident and report throughput, TTFT and stage skew against the stated assumptions before advertising capacity or enabling serving.
+| Input | F1 | F4 |
+| --- | ---: | ---: |
+| 50,000 tokens, one user, median prefill latency | 1.159 s | 1.196 s |
+| 50,000 tokens each, 16 users | 45,009 tokens/s | 50,830 tokens/s |
+| 51,200 tokens each, 16 users | 46,058 tokens/s | 52,100 tokens/s |
+
+**Checkpoint accuracy is open.** Each width missed 152 of 44,086 high-margin
+predictions. All 144 sampled isolated MoE calls passed against their stored weights,
+127 passed against the original checkpoint and 84 met every component timing limit.
+Three local greedy prompt checks passed. Separate verification of decoder continuation
+is required for release.

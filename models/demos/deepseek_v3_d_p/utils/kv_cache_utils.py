@@ -446,7 +446,6 @@ def populate_kv_chunk_address_table_block_cyclic(
     alias_rows=None,
     chunk_size_global=PREFILL_CHUNK_TOKENS,
     *,
-    record_stride_bytes=None,
     logical_length=None,
 ):
     """
@@ -474,8 +473,6 @@ def populate_kv_chunk_address_table_block_cyclic(
         chunk_size_global: the block-cyclic period, i.e. the prefill chunk size the cache was written
             with (update_padded_kv_cache places each chunk's C/sp tokens on every SP row). 5120 by
             default; a 4x4 stage runs 2560.
-        record_stride_bytes: bank stride for one physical record when this config exposes only
-            a portion of the record. A gathered stage base already includes the portion offset.
         logical_length: publish only this many positions while retaining the full padded slab stride.
         (remaining args as in create_kv_chunk_address_table_block_cyclic)
 
@@ -483,14 +480,10 @@ def populate_kv_chunk_address_table_block_cyclic(
         lookup_table: the same table, with config_id populated.
     """
 
-    if record_stride_bytes is not None or logical_length is not None:
+    if logical_length is not None:
         if stage_layout is None:
-            raise ValueError("Strided or padded records require gathered stage layouts")
-        if record_stride_bytes is not None and record_stride_bytes < chunk_size_bytes:
-            raise ValueError("Physical stride must cover the published record")
-        if logical_length is not None and (
-            not 0 < logical_length <= seq_len or logical_length % NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-        ):
+            raise ValueError("Padded records require gathered stage layouts")
+        if not 0 < logical_length <= seq_len or logical_length % NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK:
             raise ValueError("Invalid logical record extent")
 
     # Row a dense cache layer is published at; identity unless the cache is compacted.
@@ -588,7 +581,7 @@ def populate_kv_chunk_address_table_block_cyclic(
 
                                     curr_bank_id = (curr_bank_id + 1) % num_dram_banks
                                     if curr_bank_id == 0:
-                                        curr_bank_offset += record_stride_bytes or chunk_size_bytes
+                                        curr_bank_offset += chunk_size_bytes
         return lookup_table
 
     # ---- Legacy single-stage path (direct call, stage_layout is None). ----

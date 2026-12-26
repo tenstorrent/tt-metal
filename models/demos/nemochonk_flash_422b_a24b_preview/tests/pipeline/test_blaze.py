@@ -23,18 +23,20 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_bloc
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import metrics
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay import first_chunk_streams
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.test_resident import _memory, isolate
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.replay import validation_params
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_source import serving_conversion
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_worker_l1
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.replay import (
+    TAIL_LENGTH,
+    TAIL_SEED,
+    check_exact_tail,
+    checked_tail_replay,
+    live_tail_planes,
+    run_exact_tail,
+    validation_params,
+)
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
-# A conversion validates up to 2,048 packed matrices per layer before the first forward.
-# Keep the standard deadline for cached or unmodified weights.
-@pytest.mark.timeout(
-    25200
-    if any(os.getenv(name, "plain") != "plain" for name in ("M5_MOE_CONVERSION", "PREFILL_FLASH_ROUTED_CONVERSION"))
-    else 7200
-)
+@pytest.mark.timeout(25200)
 def test_blaze(tmp_path, monkeypatch):
     if not ttnn.distributed_context_is_initialized():
         ttnn.init_distributed_context()
@@ -50,18 +52,6 @@ def test_blaze(tmp_path, monkeypatch):
     width = p.forward_chunks
     chunks = [PrefillChunk(15 - i, 0, len(tokens)) for i in range(width)]
 
-    if "M5_MOE_BALANCE" in os.environ:
-        from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
-
-        setting = os.environ["M5_MOE_BALANCE"]
-        if width != 1 or setting not in ("0", "1"):
-            raise ValueError("The Flash expert placement comparison requires F1 and M5_MOE_BALANCE=0 or 1")
-        monkeypatch.setattr(FlashConfig, "BALANCE_F1_EXPERTS", setting == "1")
-    if os.getenv("M5_SEPARATE_SHORTCUT_READ") == "1":
-        from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
-
-        monkeypatch.setattr(FlashLayer, "_share_shortcut_read", False)
-    profile = os.getenv("M5_PROBE_F1")
     prompts = []
     root_real = os.getenv("M5_REAL_REPLAY")
     held_out = os.getenv("M5_HELD_OUT_REPLAY")
@@ -73,43 +63,18 @@ def test_blaze(tmp_path, monkeypatch):
     stored_root = os.getenv("M5_STORED_REPLAY")
     tail = os.getenv("M5_REPLAY_TAIL_CHUNKS")
     tail = int(tail) if tail is not None else None
-    calibration = os.getenv("M5_MOE_CALIBRATION")
-    trial = None
-    conversion = os.getenv("M5_MOE_CONVERSION", "plain")
-    conversion = None if conversion == "plain" else conversion
-    if conversion is not None and (calibration or "M5_MOE_UP_RESIDUAL" in os.environ):
-        raise ValueError("Checkpoint-only conversion cannot use calibration or per-layer W1 overrides")
-    if (calibration or conversion is not None) and not (root_real and stored_root):
-        raise ValueError("Converted pipeline replay requires both M5_REAL_REPLAY and M5_STORED_REPLAY")
     if (stored_root or tail is not None) and not root_real:
         raise ValueError("Replay options require M5_REAL_REPLAY")
     if root_real:
-        from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import prompt_tokens
+        from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import checkpoint_replay
         from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.replay import ReplayCase, held_out_case
 
-        if width == 4 and (calibration or conversion is not None):
-            raise ValueError("Packed prompt replay uses the serving weights")
-        if conversion is not None:
-            from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import checkpoint_replay
-
-            trial = checkpoint_replay(Path(root_real), Path(stored_root), vars(cfg), conversion, layer_tail_chunks=tail)
-            text, size = trial[0]["tokens"], trial[0]["chunk_size"]
-        elif calibration:
-            from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import fitted_replay
-
-            trial = fitted_replay(
-                Path(root_real), Path(stored_root), Path(calibration), vars(cfg), layer_tail_chunks=tail
-            )
-            text, size = trial[0]["tokens"], trial[0]["chunk_size"]
-        else:
-            text, size = prompt_tokens(
-                Path(root_real), Path(stored_root) if stored_root else None, layer_tail_chunks=tail
-            )
+        stored = Path(stored_root) if stored_root else None
+        original, digests = checkpoint_replay(Path(root_real), stored, vars(cfg), layer_tail_chunks=tail)
+        text, size = original["tokens"], original["chunk_size"]
         if size != CHUNK or not text or len(text) % CHUNK:
             raise ValueError("The replay must use full 2,560-token chunks")
-        if profile and json.loads(Path(profile).read_text()) != text:
-            raise ValueError("The profile and the reference must contain the same token IDs")
-        prompts.append(ReplayCase(Path(root_real), text, Path(stored_root) if stored_root else None, tail))
+        prompts.append(ReplayCase(Path(root_real), text, stored, tail))
         if held_out:
             prompts.append(
                 held_out_case(
@@ -117,46 +82,20 @@ def test_blaze(tmp_path, monkeypatch):
                     held_out,
                     held_out_stored,
                     vars(cfg),
-                    conversion=conversion,
-                    digests=trial[2] if conversion is not None else None,
+                    digests=digests,
                 )
             )
         print(f"Flash prompt set count={len(prompts)} trace={int(p.use_trace)}", flush=True)
-    if profile or p.use_trace:
-        if width != 1 and (profile or os.getenv("M5_STAGE_PROFILE")):
-            raise ValueError("Stage profiling requires one chunk per forward")
+    if p.use_trace:
         monkeypatch.setattr(runner, "_TRACE_REGION_SIZE", 256 << 20)
     with runner._runner_mesh(rank, 2) as mesh:
+        check_worker_l1(mesh)
         runtime = adapter.build_runtime(mesh_device=mesh, hf_config=cfg, params=p)
-        if os.getenv("M5_FP32_RESIDUAL") == "1":
-            runtime.model.residual_dtype = ttnn.float32
-        selected = serving_conversion(os.environ)
         routed = [layer.feed_forward for layer in runtime.model.layers if layer.ffn == "moe"]
-        assert len(routed) == 18 and all(getattr(m._stream, "mode", None) == selected for m in routed)
-        if selected == "projected":
-            assert all(not m.options.routed_bf8 and not m.options.up_residual_experts for m in routed)
-        balanced = runtime.model.stage.balance_experts(selected)
-        if "M5_MOE_BALANCE" in os.environ:
-            assert balanced == (os.environ["M5_MOE_BALANCE"] == "1")
-        assert all(m.balance_experts == balanced for m in routed)
-        print(f"Flash expert placement rank={rank} balanced={int(balanced)} layers={len(routed)}")
-        print(f"Flash run rank={rank} F={width} residual={runtime.model.residual_dtype}")
-        print(f"Flash serving rank={rank} source={selected or ('trial' if trial else 'plain')} layers={len(routed)}")
+        assert len(routed) == 18
+        print(f"Flash serving rank={rank} F={width} source=projected layers={len(routed)}")
         state = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=cfg, params=p)
         try:
-            if trial is not None:
-                from models.demos.nemochonk_flash_422b_a24b_preview.tests.fitted_moe import prepare_trial
-
-                additional = (
-                    ()
-                    if root.resolve() == Path(root_real).resolve()
-                    else (json.loads((root / "manifest.json").read_text()),)
-                )
-                if held_out and calibration:
-                    additional += (json.loads((Path(held_out) / "manifest.json").read_text()),)
-                prepare_trial(
-                    runtime, Path(calibration) if calibration else None, trial, *additional, conversion=conversion
-                )
             check_lanes = width == 4 and os.environ.get("M5_CHECK_F4_LAYERS") == "1"
             if check_lanes:
                 print(f"Flash F4 controls enabled rank={rank}")
@@ -286,6 +225,21 @@ def test_blaze(tmp_path, monkeypatch):
                     )
                 return elapsed
 
+            def tail_stream():
+                # Retain only the last input to stage 1. Read it after the stream drains and before reusing the socket.
+                received = []
+
+                def prepare_tail(batch, rows, *, index):
+                    request = prepare(batch, rows, index=index)
+                    if rank == 1 and batch[-1].actual_end == TAIL_LENGTH:
+                        return (*request, received)
+                    return request
+
+                run_exact_tail(runtime, prompts[-1], prepare_tail, run_stream, replaying=replaying)
+                if rank == 1:
+                    (planes,) = received
+                    return live_tail_planes(ttnn.to_torch(planes, mesh_composer=composer), width)
+
             def forward(batch, token_rows):
                 return run_stream([prepare(batch, token_rows)])
 
@@ -368,16 +322,6 @@ def test_blaze(tmp_path, monkeypatch):
 
             if runs > 0:
                 measure()
-            if profile:
-                from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.stage_cost import fixed_stage
-
-                sample = json.loads(Path(profile).read_text())[:CHUNK]
-                assert len(sample) == CHUNK
-                batch = [PrefillChunk(0, 0, CHUNK)]
-                retain = []
-                run_stream([(*prepare(batch, [sample]), retain)], label="text")
-                fixed_stage(mesh, runtime, state, batch, retain[0], rank)
-                _memory(mesh, f"after_fixed_rank_{rank}")
             for case in prompts:
                 from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.replay import check_real_prompt
 
@@ -396,6 +340,10 @@ def test_blaze(tmp_path, monkeypatch):
                     )
                 )
             if p.use_trace:
+                exact_tail = held_out and len(prompts[-1].tokens) >= TAIL_SEED
+                if exact_tail:
+                    print(f"Flash exact tail plan rank={rank} F={width}", flush=True)
+                    expected_planes = tail_stream()
                 if rank == 0:
                     if prompts and runs > 0:
                         print(f"Flash stability plan runs={runs}")
@@ -436,13 +384,16 @@ def test_blaze(tmp_path, monkeypatch):
                     compare_replayed_state(
                         runtime, state, case.slot, case.trace_slot, len(case.tokens), held_out=case.held_out
                     )
-                    if not case.held_out and (output_dir := os.getenv("M5_STAGE_PROFILE")):
-                        from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.stream_profile import (
-                            profile_stream,
-                        )
-
-                        profile_stream(mesh, rank, requests, run_stream, output_dir, layers=runtime.model.layers)
-                        compare_replayed_state(runtime, state, case.slot, case.trace_slot, len(case.tokens))
+                if exact_tail:
+                    actual_planes = checked_tail_replay(runtime, tail_stream)
+                    rows = 0
+                    if rank == 1 and torch.isfinite(actual_planes).all():
+                        if torch.equal(actual_planes.view(torch.int16), expected_planes.view(torch.int16)):
+                            rows = actual_planes.shape[1]
+                    # Both ranks must reject a changed seam before either starts reading KV.
+                    _, matched = ttnn.distributed_context_allgather_int(rows)
+                    assert matched > 0, "Live residual planes at 50,000 tokens differ from eager execution"
+                    check_exact_tail(runtime, state, matched)
                 _memory(mesh, f"after_trace_rank_{rank}")
             print(f"Flash accuracy rank={rank} failures={len(failures)}")
             counts = ttnn.distributed_context_allgather_int(len(failures))

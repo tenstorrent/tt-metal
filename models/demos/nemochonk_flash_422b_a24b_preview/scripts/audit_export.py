@@ -8,11 +8,14 @@ from collections import Counter
 from pathlib import Path
 
 import ttnn
+from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
 from models.demos.common.prefill.runners.migration import device_map_rank_sidecar_path
+from models.demos.common.prefill.runners.model_descriptor import SCHEMA_VERSION
 
 from ..reference.config import load_config
 from ..tt.kv_layout import CONFIGS, KINDS, KvLayout
 from ..tt.migration import STAGE_COUNTS, validate_slab_ranges
+from ..tt.model_config import FlashConfig
 from ..tt.stage import CHUNK, DEPTH
 
 
@@ -126,25 +129,57 @@ def audit_table(table, lay, nodes, *, forward_chunks=1, bases=None):
     return result
 
 
+def validate_descriptor(doc, *, depth, checkpoint=None, width=None, slots=None, service_id=None):
+    """Check a live or archived Blaze descriptor before reading a table or opening a socket.
+
+    Slots count scheduler users. The packed scratch slot belongs only to the two
+    token caches. The descriptor advertises the physical depth, not the user cap.
+    """
+
+    def field(section, key, kind, expected=None):
+        mapping = doc.get(section) if section and isinstance(doc, dict) else doc
+        value = mapping.get(key) if isinstance(mapping, dict) else None
+        if type(value) is not kind or (expected is not None and value != expected):
+            path = f"{section}.{key}" if section else key
+            raise ValueError(f"Flash live worker descriptor mismatch at {path}")
+        return value
+
+    field(None, "schema_version", int, SCHEMA_VERSION)
+    field(None, "role", str, "prefill")
+    model = field("model", "id", str)
+    if not model.strip() or (checkpoint is not None and Path(model).resolve() != Path(checkpoint).resolve()):
+        raise ValueError("Flash live worker descriptor mismatch at model.id")
+    capacity = field("capacity", "max_slots", int, slots)
+    if not 1 <= capacity <= FlashConfig.MAX_USERS:
+        raise ValueError("Flash live worker descriptor exceeds the user slot contract")
+    field("capacity", "kv_depth", int, depth)
+    field("kv", "num_layers", int, FlashConfig.NUM_LAYERS)
+    field("kv", "layer_begin", int, 0)
+    field("kv", "layer_end", int, FlashConfig.NUM_LAYERS)
+    field("kv", "page_tokens", int, ttnn.TILE_SIZE)
+    field("prefill", "chunk_size", int, CHUNK)
+    field("prefill", "sp_factor", int, 4)
+    field("prefill", "num_mtp_tokens", int, 0)
+    field("prefill", "dense_layer_acks", bool, True)
+    lanes = field("prefill", "max_chunks_per_batch", int, width)
+    if lanes not in (1, 4):
+        raise ValueError("Flash live worker descriptor must use F1 or F4")
+    service = field("io", "service_id", str, service_id)
+    if not service.strip():
+        raise ValueError("Flash live worker descriptor has no service ID")
+    field("io", "ack_shm_name", str, scheduler_shm_name(service))
+    return capacity, lanes
+
+
 def audit_export(checkpoint, descriptor, table_path, device_map):
     doc = json.loads(Path(descriptor).read_text())
-    n = doc["capacity"]["max_slots"]
-    lay = KvLayout(load_config(checkpoint), (4, 4), range(52), CHUNK, DEPTH, n)
-    p, kv = doc["prefill"], doc["kv"]
-    if (
-        doc["role"],
-        doc["capacity"]["kv_depth"],
-        p["chunk_size"],
-        p["sp_factor"],
-        kv["num_layers"],
-        kv["layer_begin"],
-        kv["layer_end"],
-        kv["page_tokens"],
-    ) != ("prefill", lay.padded_extent, CHUNK, 4, 52, 0, 52, 32):
-        raise ValueError("Descriptor mismatch for 1M Flash prefill")
+    cfg = load_config(checkpoint)
+    depth = KvLayout(cfg, (4, 4), range(52), CHUNK, DEPTH, 1).padded_extent
+    slots, width = validate_descriptor(doc, depth=depth, checkpoint=checkpoint)
+    lay = KvLayout(cfg, (4, 4), range(52), CHUNK, DEPTH, slots)
     nodes = exported_nodes(device_map)
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(str(table_path))
-    return audit_table(table, lay, nodes, forward_chunks=p["max_chunks_per_batch"])
+    return audit_table(table, lay, nodes, forward_chunks=width)
 
 
 if __name__ == "__main__":

@@ -267,7 +267,6 @@ If a pipeline is not found:
 ## Related Commands
 
 - `verify-device-operation-hash.md` - Verify device operation hash implementation
-- `migrate-device-operation.md` - Migrate device operations
 
 ## Building and Testing
 

@@ -15,7 +15,7 @@ import numpy as np
 
 from ..tt.model_config import FlashConfig
 from .kv_traffic import dispatch_cost
-from .roofline import CHUNK, DEPTH, KDA_SPILL_MIB, MIB, routed_owner_cost
+from .roofline import CHUNK, DEPTH, KDA_SPILL_MIB, MIB
 
 GRID = 12 * 10
 # Same ring assumption as deepseek_v3_d_p/tests/perf/benchmark_moe_tail.py.
@@ -68,37 +68,6 @@ def dsa_row_counts(indices, prior_kv, *, dispatch_payload=None, scaled_fp8_vk=Fa
     if dispatch_payload is not None:
         result["dispatch"] = dispatch_cost(requests, payload_bytes=dispatch_payload, scaled_fp8_vk=scaled_fp8_vk)
     return result
-
-
-def summary_storage(start, *, parallel, shared):
-    """FP32 state L1 footprint and packs per chip for one full Flash GDP call.
-
-    The 60 updates span the 640 local tokens, three steps at a time. Both
-    paths retain four value tiles per head. Serial and parallel launches
-    differ only in how the eight tiles per key row divide among workers.
-    Count the extra seed on the rank that owns a separated tail.
-    """
-    if type(start) is not int or start % 32 or not 0 <= start <= DEPTH - CHUNK:
-        raise ValueError("Expected a complete aligned GDP interval")
-    if type(parallel) is not bool or type(shared) is not bool:
-        raise ValueError("Expected boolean GDP path and storage policies")
-    local_rows = CHUNK // 4
-    workers = 12 * 4 * (2 if parallel else 1)
-    copies = 1 if shared else 2
-    tiles = 4 if parallel else 8
-    state = workers * tiles * 4096
-    updates = 3 * local_rows // 32
-    first, offset = divmod(start % CHUNK, local_rows)
-    seeds = [1 + int(rank == first and offset > 0) for rank in range(4)]
-    return dict(
-        copies=copies,
-        workers=workers,
-        state_per_worker_bytes=tiles * 4096 * copies,
-        state_per_chip_bytes=state * copies,
-        updates=updates,
-        update_pack_bytes=updates * state * copies,
-        seed_pack_bytes_by_rank=[n * state * copies for n in seeds],
-    )
 
 
 def _summary_work():
@@ -197,19 +166,12 @@ def operation_costs(
     prior_kv=0,
     dram_gbs=512,
     link_gbs=LINK_GBS,
-    wide_mix_l1=False,
-    shared_shortcut_read=False,
-    moe_shared_reuse=False,
-    moe_head_gather=False,
-    parallel_summary_paths=False,
-    index_key_row_scatter=False,
-    gather_qkv=False,
 ):
     """Return one-call estimates for each covered region of a 4x4 F1 stage.
 
     GDP and dense input projections use an 11x10 grid. KDA distributes four
-    32-column value tiles for each of twelve padded heads over 48 workers.
-    Splitting the two paths doubles the worker count. The estimate excludes
+    32-column value tiles for each of twelve padded heads over 48 workers
+    per path, with both paths in parallel. The estimate excludes
     the FP32 join and does not assume that measured scan time halves.
     The collective projection grids match TTNN's F1 planner. Check them
     against the emitted geometry with tests/perf/test_projection_plans.py.
@@ -269,7 +231,7 @@ def operation_costs(
         int(KDA_SPILL_MIB * MIB),
         ops=_summary_work(),
         fidelity="HiFi4",
-        workers=12 * 4 * (2 if parallel_summary_paths else 1),
+        workers=12 * 4 * 2,
     )
     # N-scatter, single chunk, resident. The three outputs use 10x11
     # math cores and read each weight once.
@@ -277,44 +239,25 @@ def operation_costs(
     # Three resident BF16 projections in the direct-query indexer. TTNN
     # matmul_reduce_scatter_prefill defaults to HiFi2 without an override.
     # On the 5x11 grid the longest Q worker processes 3 of 32 columns.
-    # K column scatter uses 10 workers. Row scatter gives a 5x4 grid,
-    # one tile per worker and ring step. Both keep weights resident.
-    matrix("dsa", "index_key", 6, h // 4, 128, "HiFi2", 20 if index_key_row_scatter else 10, bf16=True)
+    # K row scatter gives a 5x4 grid, one tile per worker and ring step.
+    matrix("dsa", "index_key", 6, h // 4, 128, "HiFi2", 20, bf16=True)
     matrix("dsa", "index_query", 6, h // 4, 1024, "HiFi2", 55, bf16=True, padded_n=33 * 32)
     matrix("dsa", "index_weight", 6, h // 4, 32, "HiFi2", 5, bf16=True)
     cases.append(indexer_score_cost(prior_kv, clock_ghz, dram_gbs=dram_gbs, link_gbs=link_gbs))
-    if gather_qkv:
-        # K3.1's column-parallel gather uses 10 columns of 7 tiles each,
-        # with only 68 real tiles. The final column carries both Q and KV.
-        matrix("dsa", "projection", 6, h, 2176, "HiFi4", 100, gather=True, padded_n=70 * 32)
-        # The two all-to-alls follow the matmul. A TP4 ring sends a quarter
-        # to each neighbor and one quarter two hops. Assume even link use.
-        exchange = m * (2048 + 128) * 2 * (1 + 1 + 2) // TP
-        transfer = exchange / (DIRECTED_LINKS * link_gbs * 1000)
-        case = cases[-1]
-        case.update(exchange_bytes=exchange, exchange_us=transfer)
-        case["estimate_us"] += transfer
-    else:
-        # Row reduce-scatter streams W at each of the four ring steps.
-        # The 5×12 grid assigns 23 output tiles to the busiest worker.
-        matrix("dsa", "projection", 6, h // 4, 8192 + 256 + 256, "HiFi4", 60, weight_reads=4, padded_n=12 * 23 * 32)
+    # Row reduce-scatter streams W at each of the four ring steps.
+    # The 5×12 grid assigns 23 output tiles to the busiest worker.
+    matrix("dsa", "projection", 6, h // 4, 8192 + 256 + 256, "HiFi4", 60, weight_reads=4, padded_n=12 * 23 * 32)
     matrix("dsa", "output", 6, 8192 // 4, h, "HiFi4", 110)
     matrix("ffn", "up", 2, h, 22528 // 4, "HiFi4", 110, gather=True)
     matrix("ffn", "down", 2, 22528 // 4, h, "HiFi4", 110)
-    # Current BF16 residual path, one [640, 1408] slice on each chip.
-    # The mix reads three, writes one. Distributed RMS reads and writes one.
-    # The writer reads three plus the update, then writes three. The shared
-    # MoE input all-gather reads one local slice and writes the four TP slices.
+    # One [640, 1408] BF16 slice. Read three streams once for each
+    # mixture (both mixtures together on MoE layers). RMSNorm reads the
+    # mixture from L1 and writes its result to DRAM.
     size = m * (h // 4) * 2
-    # With L1 staging only the three input streams and normalized
-    # output go through DRAM. Do not credit old profiles for this change.
-    # All 64 normalizations remain. On the 18 MoE layers the two mixtures
-    # use a single read of the three streams. Charge the mean per norm.
-    slices = 64 * (4 if wide_mix_l1 else 6) - (18 * 3 if shared_shortcut_read else 0)
+    slices = 64 * 4 - 18 * 3
     add("read", "read", 64, slices * size // 64)
     add("write", "write", 46, 7 * size)
-    if not moe_head_gather:
-        add("moe", "input", 18, 5 * size, tp_bytes=(TP - 1) * size)
+    add("moe", "input", 18, 5 * size, tp_bytes=(TP - 1) * size)
 
     def moe_phase(region, products, weights, inputs, fidelity, *, tp_bytes=None):
         # One tile product is [32,32] @ [32,32]. Model the longest
@@ -354,13 +297,10 @@ def operation_costs(
         },
         # Nongated up + down + latent, then the BF16 router matrix.
         k * (2 * shared + latent) * 1088 + (k // 4) * (512 // 32) * 2048,
-        # The two-input gather reads both local shards once. Otherwise the
-        # shared projection reads a gathered tensor once or twice from DRAM.
-        2 * size if moe_head_gather else (1 if moe_shared_reuse else 2) * (TP * size) + size,
+        # Reuse one gathered input step at a time in the F1 head.
+        (TP + 1) * size,
         "HiFi2 + HiFi3",
-        # TP all-gather payload only. The same total bytes move in both
-        # paths, and may now overlap the head's arithmetic.
-        tp_bytes=(2 if moe_head_gather else 1) * (TP - 1) * size,
+        tp_bytes=(TP - 1) * size,
     )
     # TailEngineGeometry splits K in half and spreads 20 M tiles
     # across five core pairs. Each column owns four of 44 output tiles.
@@ -374,196 +314,3 @@ def operation_costs(
         tp_bytes=(TP - 1) * (m // TP) * 1536 * 2,
     )
     return cases
-
-
-def compare_programs(row, rank):
-    """Pair like-for-like windows on one selected device, in microseconds per call."""
-    if rank not in (0, 1) or row["mode"] != "pipeline" or row["end"] - row["start"] != CHUNK:
-        raise ValueError("Expected a full F1 pipeline sample")
-    cases = operation_costs(
-        row["clock_ghz"][rank],
-        prior_kv=row["start"],
-        parallel_summary_paths=row.get("parallel_summary_paths", (False, False))[rank],
-        wide_mix_l1=row.get("wide_mix_l1", (False, False))[rank],
-        shared_shortcut_read=row.get("shared_shortcut_read", (False, False))[rank],
-        moe_shared_reuse=row.get("moe_shared_reuse", (False, False))[rank],
-        index_key_row_scatter=row.get("index_key_row_scatter", (False, False))[rank],
-        gather_qkv=row.get("gather_qkv", (False, False))[rank],
-    )
-    for case in cases:
-        block, region, calls = (case[k] for k in ("block", "region", "calls"))
-        if block in ("read", "write"):
-            actual_calls = len(row["residual_calls"][rank][block])
-            ms = row["parts"][rank][block]
-        else:
-            actual_calls = sum(block in layer for layer in row["layers"][rank].values())
-            if block == "dsa" and region.startswith("index_"):
-                spans = row["indexer"][rank]
-                if not math.isclose(sum(spans.values()), row["breakdown"][rank]["dsa"]["index"]):
-                    raise ValueError("Indexer timing must reconcile with the DSA interval")
-            else:
-                spans = row["moe"][rank] if block == "moe" else row["breakdown"][rank][block]
-            ms = spans[region]
-        if actual_calls != calls or not math.isfinite(ms) or ms <= 0:
-            raise ValueError(f"Invalid {block} {region} interval or call count on stage {rank}")
-        case["measured_us"] = 1000 * ms / calls
-        case["gap_ms"] = ms - calls * case["estimate_us"] / 1000
-    return cases
-
-
-def schedule_estimate(
-    row, rank, *, dram_gbs=512, link_gbs=LINK_GBS, moe_head_gather=False, parallel_summary_paths=None
-):
-    """Selected costs in order for one full BF16 F1 stage, in milliseconds.
-
-    A separate model from the common-rate roofline. Use the largest of math,
-    DRAM and link time inside a region. Add distinct regions. Assume each layer
-    waits for the slowest expert owner. The owner may differ by layer, so
-    this is a schedule assumption, not a device-wide physical limit.
-
-    Leave out index normalization, top-k, SDPA, GDP preparation,
-    relay, activation functions, other transfers, endpoints, synchronization
-    and launches. Assume perfect overlap within each fused kernel,
-    including routed up and down.
-    """
-    if rank not in (0, 1) or row["mode"] != "pipeline" or row["end"] - row["start"] != CHUNK:
-        raise ValueError("Expected a full F1 pipeline sample")
-    if parallel_summary_paths is None:
-        parallel_summary_paths = row.get("parallel_summary_paths", (False, False))[rank]
-    owners = row["owner_roofline"]["stages"][rank]
-    layers = owners["layers"]
-    ids = {x["layer"] for x in layers}
-    if (
-        owners["rank"] != rank
-        or len(layers) != 18
-        or len(ids) != 18
-        or not ids.issubset(range(rank * 26, (rank + 1) * 26))
-        or any(x["peak_tiles"] is None for x in layers)
-    ):
-        raise ValueError("Expected 18 distinct routed layers with K-split tile counts on this stage")
-
-    clock = row["clock_ghz"][rank]
-    times = {}
-    for case in operation_costs(
-        clock,
-        prior_kv=row["start"],
-        dram_gbs=dram_gbs,
-        link_gbs=link_gbs,
-        moe_head_gather=moe_head_gather,
-        parallel_summary_paths=parallel_summary_paths,
-        wide_mix_l1=row.get("wide_mix_l1", (False, False))[rank],
-        shared_shortcut_read=row.get("shared_shortcut_read", (False, False))[rank],
-        moe_shared_reuse=row.get("moe_shared_reuse", (False, False))[rank],
-        index_key_row_scatter=row.get("index_key_row_scatter", (False, False))[rank],
-        gather_qkv=row.get("gather_qkv", (False, False))[rank],
-    ):
-        key = case["block"]
-        if key == "moe":
-            key = "shared_gather" if case["region"] == "input" else "shared_latent_router"
-        times[key] = times.get(key, 0) + case["calls"] * case["estimate_us"] / 1000
-
-    # Routed + combine is the only modeled MoE phase still uncounted.
-    hifi4_tflops = GRID * LOFI_OPS_PER_CYCLE * clock / (PHASES["HiFi4"] * 1000)
-    per_layer = [
-        routed_owner_cost(x["peak"], x["load"], x["peak_tiles"], chip_tflops=hifi4_tflops, dram_gbs=dram_gbs)
-        for x in layers
-    ]
-    times["routed"] = sum(x["floor_us"] for x in per_layer) / 1000
-    return dict(
-        rank=rank,
-        dram_gbs=dram_gbs,
-        tp_gbs=DIRECTED_LINKS * link_gbs,
-        hifi4_tflops=hifi4_tflops,
-        weight_limited=sum(x["weight_us"] >= x["down_us"] for x in per_layer),
-        peak_weight_bytes=sum(x["weight_bytes"] for x in per_layer),
-        parts_ms=times,
-        stage_ms=sum(times.values()),
-    )
-
-
-def schedule_comparison(row, rank, *, dram_gbs=512, link_gbs=LINK_GBS, target_tps=None):
-    """Explain one measured stage with the same set of regions in every scenario.
-
-    The profile covers the entire stage. The schedule model covers selected
-    intervals, including the single routed + combine interval on the chosen chip.
-    Pairing moves the whole shared gather into the head. Only the model changes.
-    Preserve all original measurements and owner counts, including their skew.
-    Only an explicit hypothetical rate sets a budget for routed weights.
-    """
-
-    if target_tps is not None and (not math.isfinite(target_tps) or target_tps <= 0):
-        raise ValueError("Expected a positive finite stage target")
-
-    def estimate(sample, **options):
-        schedule = schedule_estimate(sample, rank, dram_gbs=dram_gbs, link_gbs=link_gbs, **options)
-        regions = schedule["parts_ms"]
-        return schedule, {
-            "moe": regions.get("shared_gather", 0.0) + regions["shared_latent_router"] + regions["routed"],
-            **{name: regions[name] for name in ("gdp", "dsa", "ffn", "read", "write")},
-        }
-
-    _, original = estimate(row)
-    # Current B1 placement compared with the settings on the recorded trace.
-    current = dict(
-        row,
-        wide_mix_l1=(True, True),
-        shared_shortcut_read=(True, True),
-        moe_shared_reuse=(True, True),
-        index_key_row_scatter=(True, True),
-    )
-    _, baseline = estimate(current, parallel_summary_paths=False)
-    selected, default = estimate(current, parallel_summary_paths=True)
-    _, head = estimate(current, moe_head_gather=True, parallel_summary_paths=False)
-    _, both = estimate(current, moe_head_gather=True, parallel_summary_paths=True)
-    # Optimistic necessary rate for just the routed weights. Charge all
-    # other modeled work first. Ignore unmodeled work and assume free
-    # combine and perfect overlap of routed compute with weight reads.
-    target_ms = budget = None
-    if target_tps is not None:
-        target_ms = CHUNK * 1000 / target_tps
-        budget = target_ms - (selected["stage_ms"] - selected["parts_ms"]["routed"])
-    peak_bytes = selected["peak_weight_bytes"]
-
-    parts = row["parts"][rank]
-    total = row["total"][rank]
-    host = row["host"][rank]
-    covered = dict.fromkeys(original, 0.0)
-    if (
-        set(parts) != set(covered)
-        or not math.isclose(sum(parts.values()), total, abs_tol=1e-6)
-        or not math.isfinite(host)
-        or host <= 0
-    ):
-        raise ValueError("Incomplete measured stage for schedule comparison")
-    for window in compare_programs(row, rank):
-        covered[window["block"]] += window["calls"] * window["measured_us"] / 1000
-    # Count the additive interval once, never sum maxima from different chips.
-    covered["moe"] += row["moe"][rank]["combine"]
-    omitted = {}
-    for block, ms in covered.items():
-        if not 0 < ms <= parts[block] + 1e-6:
-            raise ValueError(f"Overlapping or invalid {block} windows in the measured stage")
-        remainder = parts[block] - ms
-        omitted[block] = 0.0 if abs(remainder) < 1e-6 else remainder
-    # The difference of the two medians can include socket, host and clock effects.
-    outside = host - total
-    unchanged = sum(omitted.values()) + outside
-    return dict(
-        rank=rank,
-        dram_gbs=dram_gbs,
-        tp_gbs=DIRECTED_LINKS * link_gbs,
-        covered_ms=covered,
-        omitted_ms=omitted,
-        outside_ms=outside,
-        original_ms=original,
-        serial_summary_ms=baseline,
-        current_ms=default,
-        current_with_remainder_ms=sum(default.values()) + unchanged,
-        paired_head_ms=head,
-        both_ms=both,
-        both_with_remainder_ms=sum(both.values()) + unchanged,
-        target_ms=target_ms,
-        routed_budget_ms=budget,
-        peak_weight_bytes=peak_bytes,
-        required_weight_gbs=peak_bytes / (1e6 * budget) if budget is not None and budget > 0 else None,
-    )

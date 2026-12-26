@@ -14,33 +14,38 @@ from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING, acknowledg
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
+from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_models import _traced_times
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.operation_cost import dsa_row_counts
-from models.demos.nemochonk_flash_422b_a24b_preview.scripts.routed_layout import CHECKPOINT_CONVERSIONS, PAIR_BLOCKS
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     check_dispatch_traffic,
     check_placement,
     check_routed_traffic,
+    expert_counts,
+    owner_loads,
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.block_limits import block_accuracy, budget_samples
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.measure_moe import measure_moe
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import projection_plans, selected_rows
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
+from tt_py_test_utils_common.moe_block_op_checks import BLOCK_OPS, PERF_RUNS, median_us
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged
 
 
-def _read(mesh, t):
+def _digest(t):
+    return hashlib.sha256(t.contiguous().numpy()).hexdigest()
+
+
+def _read(mesh, t, width):
     return (
         ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
         .float()
-        .reshape(CHUNK, 5632)
+        .reshape(width * CHUNK, 5632)
     )
 
 
 def _device_samples(mesh, fn):
     # GLM-5.3 FFN gate metric. Sum each program's slowest-chip time, median of seven samples.
     samples = []
-    records = []
 
     def run():
         ttnn.deallocate(fn())
@@ -51,9 +56,8 @@ def _device_samples(mesh, fn):
     for _ in range(7):
         _, programs = profile_realtime_program_merged(mesh, run)
         assert programs
-        records.append([(p["duration_ns"], list(p["kernel_sources"])) for p in programs.values()])
         samples.append(sum(p["duration_ns"] for p in programs.values()) * 1e-3)
-    return samples, records
+    return samples
 
 
 def _exact(a, b, *, name):
@@ -84,7 +88,10 @@ def measure_block(
     attention=None,
     packed_expected=None,
     state_hash=None,
+    width=1,
 ):
+    if width != 1 and (width != 4 or block != "moe"):
+        raise ValueError("Packed block timing supports only F4 MoE")
     trace_args = {}
     if attention is not None:
         trace_args = dict(attach=attention.set_trace_controller, detach=lambda: attention.set_trace_controller(None))
@@ -93,14 +100,14 @@ def measure_block(
     with projection_plans() as plans, selected_rows(attention) as selected:
         before = fn()
     ttnn.synchronize_device(mesh)
-    actual = _read(mesh, before)
+    actual = _read(mesh, before, width)
     assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
     ttnn.deallocate(before)
     result = {"projection_plans": plans}
     if state_hash is not None:
         result["gdp_state_sha256"] = state_hash()
     if block in ("moe", "gdp"):
-        result["output_sha256"] = hashlib.sha256(actual.contiguous().numpy()).hexdigest()
+        result["output_sha256"] = _digest(actual)
     if attention is not None:
         composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(0, 1))
         picks = ttnn.to_torch(selected.pop(), mesh_composer=composer).reshape(16, 160, 2048).int()
@@ -117,8 +124,8 @@ def measure_block(
         result.update(
             kv_rows=counts,
             historical_rows_chip0=counts["historical"][0],
-            topk_sha256=hashlib.sha256(picks.contiguous().numpy()).hexdigest(),
-            output_sha256=hashlib.sha256(actual.contiguous().numpy()).hexdigest(),
+            topk_sha256=_digest(picks),
+            output_sha256=_digest(actual),
             vk_packets=attention._dispatch_vk_only,
         )
         if start:
@@ -157,30 +164,29 @@ def measure_block(
                 # carry separately, keeping initialization outside timing.
                 reset()
                 trace.replay()
-            _exact(actual, _read(mesh, trace.output), name="last replay against original eager output")
+            _exact(actual, _read(mesh, trace.output, width), name="last replay against original eager output")
         if state_hash is not None:
             assert state_hash() == result["gdp_state_sha256"], "GDP carry or convolution history changed on replay"
         if block == "moe":
             result["moe_perf_barrier"] = os.getenv("MOE_PERF_BARRIER", "1") == "1"
-            result["op_samples_ns"] = {}
-            result["owner_profile"] = {}
-            _, times, other, y = measure_moe(
-                fn, mesh, samples_ns=result["op_samples_ns"], owner_profile=result["owner_profile"]
-            )
-            result.update(op_us=times, other_us=other)
-            _exact(actual, _read(mesh, y), name="MoE barrier replay")
-            ttnn.deallocate(y)
+            outputs = []
+            times = _traced_times(fn, mesh, outputs)
+            assert all(len(times[name]) == PERF_RUNS for name in BLOCK_OPS)
+            result["op_us"] = {name: median_us(times[name]) for name in BLOCK_OPS}
+            result["other_us"] = sum(times["other"]) / PERF_RUNS / 1000
+            _exact(actual, _read(mesh, outputs[0], width), name="MoE barrier replay")
+            ttnn.deallocate(outputs[0])
         else:
-            result["device_us"], result["records"] = _device_samples(mesh, fn)
+            result["device_us"] = _device_samples(mesh, fn)
     finally:
         clock.restore()
     return result, actual
 
 
-def put_block_input(mesh, x):
-    assert x.shape == (CHUNK, 5632)
+def put_block_input(mesh, x, *, width=1):
+    assert width in (1, 4) and x.shape == (width * CHUNK, 5632)
     return ttnn.from_torch(
-        x.bfloat16().reshape(1, 1, CHUNK, 5632),
+        x.bfloat16().reshape(1, 1, width * CHUNK, 5632),
         device=mesh,
         layout=ttnn.TILE_LAYOUT,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),
@@ -211,18 +217,12 @@ def measure_moe_case(
     router,
     expected,
     packed,
-    *,
-    conversion="plain",
-    correction=None,
-    routed_digest=None,
-    calibration=None,
 ):
     """Measure one full F1 MoE from the same activations, in isolation or during stage loading."""
-    residual_count = feed_forward.options.up_residual_experts
     a = put_block_input(mesh, shortcut)
     b = put_block_input(mesh, shared)
     try:
-        r, actual = measure_block(
+        r, _ = measure_block(
             mesh,
             lambda: feed_forward(a, b),
             "moe",
@@ -244,63 +244,27 @@ def measure_moe_case(
         fabric_payload_bytes=payload,
     )
     moe = feed_forward._block(CHUNK, 1)
-    if calibration is not None:
-        r["calibration_sha256"] = calibration
-    if conversion != "plain":
-        r["routed_conversion"] = CHECKPOINT_CONVERSIONS[conversion]
-    if routed_digest is not None:
-        r["routed_sha256"] = routed_digest
+    r["routed_conversion"] = "projected-v1"
     picks, weight_bits = check_placement(moe.last_head, return_weights=True)
     logical_ids = feed_forward.checkpoint_ids[picks]
     layout = feed_forward._routed_layout(moe)
     assert layout["pin_two_experts"] == feed_forward.options.pin_two_experts
-    assert layout["up_residual_experts"] == residual_count
-    counts = torch.bincount(picks.flatten(), minlength=512).reshape(16, 32)
-    if correction is not None:
-        slots = feed_forward.checkpoint_ids.view(16, 32)
-        assert set(slots[:, :residual_count].flatten().tolist()) == correction.delta.keys()
-        r["up_residual_experts"] = residual_count
-        correction_blocks = layout["up_residual_k_blocks"]
-        assert correction_blocks == getattr(correction, "k_blocks", 6)
-        r["up_residual_k_blocks"] = correction_blocks
-        r["extra_weight_bytes_per_chip"] = residual_count * correction_blocks * 256 * 7168 // 1024 * 576
-        r["corrected_experts"] = slots[:, :residual_count].tolist()
-        corrected = counts[:, :residual_count]
-        r["corrected_active_per_chip"] = (corrected > 0).sum(1).tolist()
-        r["corrected_tiles_per_chip"] = ((corrected + 31) // 32).sum(1).tolist()
-    if conversion in PAIR_BLOCKS:
-        r["down_residual_k_blocks"] = layout["down_residual_k_blocks"]
-        r["down_h_buffers"] = layout["down_h_buffers"]
-        assert r["down_h_buffers"] in (3, 4)
-        r["extra_weight_bytes_per_chip"] += 32 * layout["down_residual_k_blocks"] * 8 * 64 * 1536 // 1024 * 576
-        assert correction.check_traffic(layout) == 32 * 2 * 6193152 + r["extra_weight_bytes_per_chip"]
-    elif not feed_forward.options.routed_bf8:
-        check_routed_traffic(layout)
+    assert moe.dtypes.routed_weights == ttnn.bfloat4_b
+    counts = expert_counts(picks)
+    check_routed_traffic(layout)
     r.update(
-        moe_head_gather=moe.gather_shared_input,
         pin_two_experts=layout["pin_two_experts"],
-        balanced_experts=feed_forward.balance_experts,
         remapped_slots=feed_forward.dims.router.remap_experts,
-        logical_topk_sha256=hashlib.sha256(logical_ids.contiguous().numpy()).hexdigest(),
-        router_weights_sha256=hashlib.sha256(weight_bits.contiguous().numpy()).hexdigest(),
+        logical_topk_sha256=_digest(logical_ids),
+        router_weights_sha256=_digest(weight_bits),
         dispatch_traffic=check_dispatch_traffic(moe.last_head, picks),
-        topk_sha256=hashlib.sha256(picks.contiguous().numpy()).hexdigest(),
+        topk_sha256=_digest(picks),
         combine_landing=feed_forward.options.combine_landing or "default",
-        routed_weight_format="bfloat8_b" if feed_forward.options.routed_bf8 else "bfloat4_b",
+        routed_weight_format="bfloat4_b",
         down_ksplit=layout["down_ksplit"],
         down_workers=layout["down_core_count"],
         matched=int((router.gather(1, logical_ids) > 0).sum()),
         picks=picks.numel(),
-        active=int((counts > 0).sum()),
-        max_active=int((counts > 0).sum(1).max()),
-        max_load=int(counts.sum(1).max()),
-        tiles=int(((counts + 31) // 32).sum()),
-        active_per_chip=(counts > 0).sum(1).tolist(),
-        assignments_per_chip=counts.sum(1).tolist(),
-        tiles_per_chip=((counts + 31) // 32).sum(1).tolist(),
+        **owner_loads(counts),
     )
-    if folder := os.getenv("M5_CAPTURE_MOE_ROUTES"):
-        from models.demos.nemochonk_flash_422b_a24b_preview.scripts.routed_observation import capture
-
-        capture(folder, r, logical_ids, weight_bits, actual)
     return r

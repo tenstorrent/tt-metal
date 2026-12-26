@@ -7,7 +7,6 @@ Exercise program selection and trace reuse on a physical or mock Galaxy. No tens
 or durations from this test are used as correctness or performance evidence.
 """
 
-import itertools
 import json
 import math
 import os
@@ -21,7 +20,6 @@ from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoC
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.operation_cost import operation_costs
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.projection_plans import projection_plans, selected_rows
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.stream_profile import profile_chip_ids
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
@@ -29,7 +27,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, Flash
 
 @stage_mesh(trace_region_size=128 << 20)
 def test_flash_gdp_placement_plans(mesh_device, device_params, request, monkeypatch):
-    """Switch placements under trace and check shapes, L1 usage and program reuse."""
+    """Check the Flash recurrence geometry, L1 usage and program reuse under trace."""
     mesh = mesh_device
     ref = NemoChonkReference(
         {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=[0]
@@ -43,24 +41,16 @@ def test_flash_gdp_placement_plans(mesh_device, device_params, request, monkeypa
         layout=ttnn.TILE_LAYOUT,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),
     )
-    layouts = ("standard", "single", "resident")
-    blocks = [
-        FlashLayer(
-            mesh, ref.cfg, stage, 0, ref.w[0], gdp_placement=p, gdp_direct_prep=direct, gdp_compact_state=compact
-        ).attention
-        for compact in (False, True)
-        for direct in (False, True)
-        for p in layouts
-    ]
+    block = FlashLayer(mesh, ref.cfg, stage, 0, ref.w[0]).attention
+    relay = block.scan._affine_relay
     kda = ttnn.experimental.kda
     relay_scan = kda.relay_chunk_scan
     prepare = kda.prepare_chunk_recurrence
     summary = kda.summarize_chunk_recurrence
-    allocations = {}
+    allocations = set()
 
     def check_relay(*inputs, **kwargs):
-        width = 64 if block.compact_state else 128
-        assert tuple(inputs[2].shape) == (1, 3, 128, width)
+        assert tuple(inputs[2].shape) == (1, 3, 128, 64)
         assert kwargs["raw_output_width"] == 64
         result = relay_scan(*inputs, **kwargs)
         assert result[1].buffer_address() == inputs[2].buffer_address()
@@ -68,27 +58,22 @@ def test_flash_gdp_placement_plans(mesh_device, device_params, request, monkeypa
         return result
 
     def check_inputs(*inputs, **kwargs):
-        direct = block.scan.compact_gdp
-        assert kwargs["compact_gdp"] == direct
-        widths = (1536, 4608, 2304, 32, 96) if direct else (1536, 1536, 1536, 12, 32)
-        rows = 640 if direct else 1920
-        for x, width in zip(inputs[:5], widths):
-            assert tuple(x.shape) == (1, rows, width) and x.dtype == ttnn.bfloat16
-        if direct:
-            assert all(x.memory_config() == ttnn.L1_MEMORY_CONFIG for x in inputs[:5])
+        assert kwargs["compact_gdp"]
+        for x, width in zip(inputs[:5], (1536, 4608, 2304, 32, 96), strict=True):
+            assert tuple(x.shape) == (1, 640, width) and x.dtype == ttnn.bfloat16
+            assert x.memory_config() == ttnn.L1_MEMORY_CONFIG
         result = prepare(*inputs, **kwargs)
         assert all(tuple(x.shape)[:2] == (12, 60) for x in result)
         return result
 
     def observe(*inputs, **kwargs):
         mask = sum((t.memory_config().buffer_type == ttnn.BufferType.L1) << i for i, t in enumerate(inputs[:7]))
-        assert mask == (127 if block.placement == "resident" else 95)
-        assert kwargs["parallel_paths"] == block.scan.parallel_summary_paths
-        assert kwargs["share_state_storage"] == block.scan.share_summary_state
+        assert mask == 95
+        assert kwargs["parallel_paths"]
         result = summary(*inputs, **kwargs)
         assert result[1].memory_config() == relay.terms_memory_config
         kib = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank // 1024
-        assert kib == allocations.setdefault(block.placement, kib)
+        allocations.add(kib)
         return result
 
     monkeypatch.setattr(kda, "relay_chunk_scan", check_relay)
@@ -99,39 +84,32 @@ def test_flash_gdp_placement_plans(mesh_device, device_params, request, monkeypa
         return block.forward_slot(x, state, layer=0, slot=1, start=0)
 
     for iteration in range(2):
-        for block in blocks:
-            relay = block.scan._affine_relay
-            heads = 2 if block.placement == "standard" else 1
-            assert relay.num_links == 2
-            assert relay.cores_per_head == 6 and relay.heads_per_relay_core == heads
-            assert len(set((core.x, core.y) for core in relay.cores)) == len(relay.cores)
-            first_row = math.ceil((2 * relay.num_links + 12 // heads) / 12)
-            assert [(c.x, c.y) for c in relay.cores[:72]] == [
-                (x, y) for x in range(12) for y in range(first_row, first_row + 6)
-            ]
-            for parallel, shared in itertools.product((False, True), repeat=2):
-                block.scan.parallel_summary_paths = parallel
-                block.scan.share_summary_state = shared
-                ttnn.deallocate(run())
-                with TracedStep(mesh, run) as trace:
-                    trace.capture()
-                    trace.replay()
-                    assert tuple(trace.output.shape) == tuple(x.shape)
+        heads = 1
+        assert relay.num_links == 2
+        assert relay.cores_per_head == 6 and relay.heads_per_relay_core == heads
+        assert len(set((core.x, core.y) for core in relay.cores)) == len(relay.cores)
+        first_row = math.ceil((2 * relay.num_links + 12 // heads) / 12)
+        assert [(c.x, c.y) for c in relay.cores[:72]] == [
+            (x, y) for x in range(12) for y in range(first_row, first_row + 6)
+        ]
+        ttnn.deallocate(run())
+        with TracedStep(mesh, run) as trace:
+            trace.capture()
+            trace.replay()
+            assert tuple(trace.output.shape) == tuple(x.shape)
         count = mesh.num_program_cache_entries()
         if iteration == 0:
             baseline = count
         else:
             assert count == baseline
-    assert allocations["standard"] - allocations["single"] == 128
-    assert allocations["resident"] - allocations["single"] == 48
+    assert len(allocations) == 1
     print("Flash GDP scan L1 KiB per core", allocations, flush=True)
 
 
-@pytest.mark.parametrize("chunks,gather_qkv", [(1, False), (1, True), (4, False)], ids=["scatter", "gather", "packed"])
+@pytest.mark.parametrize("chunks", [1, 4], ids=["scatter", "packed"])
 @stage_mesh(trace_region_size=128 << 20)
-def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch, chunks, gather_qkv):
+def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch, chunks):
     mesh = mesh_device
-    print("Flash profile chip IDs by expert owner", profile_chip_ids(mesh))
     ref = NemoChonkReference(
         {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=[0, 3]
     )
@@ -146,7 +124,7 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
     )
     x = packed if chunks == 1 else ttnn.slice(packed, [0, 0, 0, 0], [1, 1, 640, 1408])
     dense = FlashLayer(mesh, ref.cfg, stage, 0, ref.w[0])
-    sparse = FlashLayer(mesh, ref.cfg, stage, 3, ref.w[3], gather_qkv=gather_qkv)
+    sparse = FlashLayer(mesh, ref.cfg, stage, 3, ref.w[3])
     request.addfinalizer(sparse.attention.release_sparse_mla_overlap_manager)
     score = ttnn.experimental.ring_indexer_score_dsa
     score_plans = []
@@ -158,7 +136,8 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
         assert tuple(q.shape) == (1, 8, 160, 128) and q.dtype == ttnn.bfloat16
         assert kwargs["cluster_axis"] is None and kwargs["num_links"] == 2
         assert (cfg.q_chunk_size, cfg.k_chunk_size) == (32, 320)
-        assert kwargs["block_cyclic_chunk_local"] == 160 and kwargs["block_max_from_length"] == 163840
+        assert kwargs["block_cyclic_chunk_local"] == 160 and kwargs["block_max_from_length"] == 0
+        assert kwargs["block_max_output"] is None
         assert k.dtype == local.dtype == ttnn.bfloat8_b
         assert k.layout == local.layout == ttnn.TILE_LAYOUT
         assert tuple(k.shape) == (1, 1, 1064960, 128)
@@ -205,9 +184,8 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
         return update(cache, values, *args, **kwargs)
 
     monkeypatch.setattr(ttnn.experimental.deepseek_prefill, "update_padded_kv_cache", observe_update)
-    gathered, exchanges, input_widths = [], [], []
+    input_widths = []
     agmm = ttnn.experimental.all_gather_minimal_matmul_async
-    all_to_all = ttnn.experimental.all_to_all_async_generic
 
     def observe_gather(**kw):
         outputs = agmm(**kw)
@@ -223,33 +201,7 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
             assert compute.packer_l1_acc == gdp
             assert len(outputs) == 1 and outputs[0].dtype == (ttnn.bfloat16 if gdp else ttnn.float32)
             input_widths.append(w.shape[-1])
-        if tuple(w.shape) == (5632, 2176):
-            config = kw["config"]
-            grid = config.compute_with_storage_grid_size
-            assert (grid.x, grid.y) == (10, 10)
-            assert (config.M_block_size, config.K_block_size, config.N_block_size) == (2, 11, 7)
-            assert (config.subblock_h, config.subblock_w) == (2, 1)
-            assert kw["chunk_sizes"] == [2048, 128] and kw["chunks"] == 2
-            assert kw["num_links"] == 2 and kw["cluster_axis"] == 1 and kw["topology"] == ttnn.Topology.Ring
-            assert kw["compute_kernel_config"].math_fidelity == ttnn.MathFidelity.HiFi4
-            assert kw["compute_kernel_config"].fp32_dest_acc_en and w.dtype == ttnn.bfloat8_b
-            assert tuple(kw["input_tensor"].shape) == (1, 640, 1408)
-            assert len(outputs) == 2
-            gathered.append((kw["input_tensor"].shape[-2], *w.shape))
         return outputs
-
-    def observe_exchange(x, **kw):
-        out = all_to_all(x, **kw)
-        if tuple(x.shape) in ((1, 1, 640, 2048), (1, 1, 640, 128)):
-            width = x.shape[-1]
-            assert kw["in_dim"] == 3 and kw["out_dim"] == 2
-            assert kw["num_links"] == 2 and kw["cluster_axis"] == 1
-            assert tuple(out.shape) == (1, 1, 160, 4 * width)
-            assert out.dtype == x.dtype == ttnn.bfloat16 and out.layout == x.layout == ttnn.TILE_LAYOUT
-            assert x.memory_config().buffer_type == ttnn.BufferType.L1
-            assert out.memory_config().buffer_type == (ttnn.BufferType.L1 if width == 2048 else ttnn.BufferType.DRAM)
-            exchanges.append((width, out.shape[-1]))
-        return out
 
     def run_blocks():
         # F4 passes one 640-row slice per slot to attention and all lanes to the dense FFN.
@@ -261,18 +213,10 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
 
     def run():
         input_widths.clear()
-        gathered.clear()
-        exchanges.clear()
         with monkeypatch.context() as watch:
             watch.setattr(ttnn.experimental, "all_gather_minimal_matmul_async", observe_gather)
-            watch.setattr(ttnn.experimental, "all_to_all_async_generic", observe_exchange)
             run_blocks()
         assert input_widths == [8448] * chunks + [5632] * chunks
-        if gather_qkv:
-            assert gathered == [(640, 5632, 2176)]
-            assert exchanges == [(2048, 8192), (128, 512)]
-        else:
-            assert not gathered and not exchanges
 
     with projection_plans() as plans, selected_rows(sparse.attention, expected=chunks) as picks:
         run()
@@ -307,7 +251,7 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
         trace.replay()
         assert mesh.num_program_cache_entries() == programs
 
-    costs = {(c["block"], c["region"]): c for c in operation_costs(1.35, index_key_row_scatter=True)}
+    costs = {(c["block"], c["region"]): c for c in operation_costs(1.35)}
     projections = {
         (768, 5632): ("gdp", "output"),
         (5632, 5632): ("ffn", "down"),
@@ -317,8 +261,6 @@ def test_flash_projection_plans(mesh_device, device_params, request, monkeypatch
         (1408, 8704): ("dsa", "projection"),
         (2048, 5632): ("dsa", "output"),
     }
-    if gather_qkv:
-        projections.pop((1408, 8704))
     # The per-chunk cost model should match every lane and every occurrence.
     assert len(plans) == len(projections) * chunks
     for shape in projections:

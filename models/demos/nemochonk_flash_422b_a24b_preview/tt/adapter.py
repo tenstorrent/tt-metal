@@ -65,9 +65,6 @@ class FlashAdapter(PrefillModelAdapter):
         rows, cols = mesh_shape
         return Path(root) / "mistral_5_flash" / f"{rows}x{cols}_sp{sp_axis}"
 
-    migration_config_names = CONFIGS
-    _table_kinds = KINDS
-
     @property
     def default_sparse_kv_cache_format(self):
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat

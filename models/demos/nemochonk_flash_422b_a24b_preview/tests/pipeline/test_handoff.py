@@ -119,7 +119,10 @@ def _drive_runtime(python, directory, producer, width, batches, lengths, *, reco
 
 def _configure_producer(monkeypatch):
     """Match the reconnect client to the worker before submitting any runtime requests."""
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import flash_manifest
+    from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import (
+        check_worker_descriptor,
+        flash_manifest,
+    )
 
     budget = int(os.environ["PREFILL_FORWARD_TOKENS_BUDGET"])
     if budget not in (CHUNK, 4 * CHUNK):
@@ -130,18 +133,7 @@ def _configure_producer(monkeypatch):
         if os.environ.get(name, env[name]) != env[name]:
             raise ValueError(f"{name} does not match the Flash worker manifest")
         monkeypatch.setenv(name, env[name])
-    if path := os.getenv("PREFILL_MODEL_DESCRIPTOR_PATH"):
-        descriptor = json.loads(Path(path).read_text())
-        prefill = descriptor["prefill"]
-        if (
-            descriptor["io"]["service_id"] != os.environ["PREFILL_H2D_SERVICE_ID"]
-            or prefill["chunk_size"] != CHUNK
-            or prefill["max_chunks_per_batch"] != width
-            or prefill["sp_factor"] != int(env["PREFILL_SP"])
-            or not prefill["dense_layer_acks"]
-            or descriptor["capacity"]["kv_depth"] != int(env["PREFILL_MAX_SEQ_LEN"])
-        ):
-            raise ValueError("Flash producer does not match the live worker descriptor")
+    check_worker_descriptor(width, env)
     return width
 
 
@@ -341,7 +333,7 @@ def test_worker_handoff(monkeypatch):
             local = [decode_source_layer(stream, layer, layout) for layer in layout.layers]
             assert not stream.read(1)
         if stored_root := os.getenv("M5_STORED_REPLAY"):
-            comparisons = compare_worker_state(local, replay, Path(stored_root))
+            comparisons = compare_worker_state(local, replay, Path(stored_root), checkpoint)
             print("Flash captured state", json.dumps(comparisons, allow_nan=False), flush=True)
         source = "Galaxy prefill via DRISC" if live else "Galaxy UMD replay"
         result = verify_transfer(checkpoint, suffix, tmp, local, layout, source=source)

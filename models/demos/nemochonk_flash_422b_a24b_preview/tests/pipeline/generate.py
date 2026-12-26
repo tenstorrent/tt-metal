@@ -96,31 +96,24 @@ class LastToken:
         return int(scores.argmax())
 
 
-def run_prompts(runner, runtime, state, rank, chat, prompts, limit):
+def chunk_sender(runner, runtime, state, rank):
+    """One eager F1 forward with the live two-stage boundaries."""
     mesh = runtime.mesh_device
     planes = runner.ADAPTER.pipeline_activation_planes(runtime.config.num_layers)
-    readout = None
-    if rank == 1:
-        readout = LastToken(mesh, runtime.ref)
-        runtime._on_layer_hidden = readout.capture
     ttnn.distributed_context_barrier()
     incoming, outgoing = runner.build_d2d_pipeline_endpoints(
         mesh, StageLayout.single_host(2), rank, CHUNK, FlashConfig.EMB_SIZE, planes, planes
     )
     inbound, outbound = runner.D2DBoundary(incoming), runner.D2DBoundary(outgoing)
 
-    def step(index, ids):
-        # Start at zero so both the recurrent and the attention histories belong
-        # to this prefix. The actual end, never a padding row, selects the logits.
-        chunks = [PrefillChunk(FlashConfig.MAX_USERS - 1, 0, len(ids))]
-        chip, row, offset = last_position(len(ids))
+    def send(index, start, ids, pad=0):
+        chunks = [PrefillChunk(FlashConfig.MAX_USERS - 1, start, start + len(ids))]
         runner._lease_grant_receive(inbound)
         sockets = runner.SocketBuffers(None)
         if rank == 0:
             meta = runner._meta_from_words(forward_metadata_words(chunks, 1))
-            x = runtime.make_forward_input([ids + [chat.pad] * (CHUNK - len(ids))], [0])
+            x = runtime.make_forward_input([ids + [pad] * (CHUNK - len(ids))], [start])
         else:
-            readout.row = row
             x, extras, meta = runner._d2d_recv(incoming, sockets)
             if extras or meta["chunks"] != chunks:
                 raise RuntimeError("Unexpected stage handoff")
@@ -128,9 +121,24 @@ def run_prompts(runner, runtime, state, rank, chat, prompts, limit):
         runner._compute_and_send(runtime, state, rank, index, x, meta, outbound, sockets)
         if rank == 0:
             runner._lease_reclaim(inbound, outbound)
-            token = 0
-        else:
-            token = readout.predict(chip, offset)
+
+    return send
+
+
+def run_prompts(runner, runtime, state, rank, chat, prompts, limit):
+    mesh = runtime.mesh_device
+    readout = None
+    if rank == 1:
+        readout = LastToken(mesh, runtime.ref)
+        runtime._on_layer_hidden = readout.capture
+    send = chunk_sender(runner, runtime, state, rank)
+
+    def step(index, ids):
+        chip, row, offset = last_position(len(ids))
+        if readout is not None:
+            readout.row = row
+        send(index, 0, ids, chat.pad)
+        token = readout.predict(chip, offset) if readout is not None else 0
         ttnn.synchronize_device(mesh)
         return int(ttnn.distributed_context_allgather_int(token)[1])
 
@@ -153,7 +161,15 @@ def run_prompts(runner, runtime, state, rank, chat, prompts, limit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prompt", action="append", required=True, help="Repeat for independent questions")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prompt", action="append", help="Repeat for independent questions")
+    mode.add_argument(
+        "--capture-dsa",
+        nargs=2,
+        type=Path,
+        metavar=("TOKEN_DIR", "OUTPUT_DIR"),
+        help="Record the code_debug input shards for isolated DSA tests",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=512)
     args = parser.parse_args()
     from models.demos.common.prefill.runners import prefill_runner as runner
@@ -169,8 +185,8 @@ def main():
         raise ValueError("Use the 16-slot eager F1 manifest")
     cfg = adapter.load_hf_config()
     cfg.max_seq_len = p.max_seq_len
-    chat = Chat(Path(adapter.hf_model_path))
-    prompts = [(q, chat.encode(q)) for q in args.prompt]
+    chat = Chat(Path(adapter.hf_model_path)) if args.prompt else None
+    prompts = [(q, chat.encode(q)) for q in args.prompt or ()]
     for _, ids in prompts:
         if not 1 <= args.max_new_tokens <= CHUNK - len(ids) + 1:
             parser.error("Each prompt and its generated input must fit in 2,560 tokens")
@@ -179,7 +195,12 @@ def main():
         try:
             state = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=cfg, params=p)
             runtime.compile(state)
-            run_prompts(runner, runtime, state, rank, chat, prompts, args.max_new_tokens)
+            if args.capture_dsa:
+                from ..perf.dsa_data import capture
+
+                capture(runtime, rank, chunk_sender(runner, runtime, state, rank), *args.capture_dsa)
+            else:
+                run_prompts(runner, runtime, state, rank, chat, prompts, args.max_new_tokens)
         finally:
             runtime.release_trace()
             release_blocks(mesh)

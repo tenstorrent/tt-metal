@@ -12,15 +12,16 @@ from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.compare_replays import margin_hits, within_tolerance
-from models.demos.nemochonk_flash_422b_a24b_preview.scripts.control_report import score_projections
+from models.demos.nemochonk_flash_422b_a24b_preview.scripts.prediction_cache import prediction_tiles, score_projections
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import metrics
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table, value_projections
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import input_row
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.endpoints import ValidationHead
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
@@ -80,31 +81,66 @@ class ReplayCase:
         ]
 
 
-def prompt_forwards(tokens, slot, width):
-    """Pack the same request for observation and timing. Empty lanes have no user or logical tokens."""
-    if width not in (1, 4) or not tokens or len(tokens) % CHUNK:
+def prompt_forwards(tokens, slot, width, *, allow_partial=False):
+    """Keep archived reference replays chunk-aligned unless explicitly testing a short request."""
+    if width not in (1, 4) or not tokens or (len(tokens) % CHUNK and not allow_partial):
         raise ValueError("Expected one or four lanes and complete prompt chunks")
     for begin in range(0, len(tokens), width * CHUNK):
         starts = range(begin, min(begin + width * CHUNK, len(tokens)), CHUNK)
-        chunks = pad_chunks([PrefillChunk(slot, start, start + CHUNK) for start in starts], width)
-        rows = [tokens[c.actual_start : c.actual_end] if not c.is_empty else [0] * CHUNK for c in chunks]
+        chunks = pad_chunks([PrefillChunk(slot, start, min(start + CHUNK, len(tokens))) for start in starts], width)
+        rows = [input_row(tokens[c.actual_start : c.actual_end] if not c.is_empty else [], CHUNK) for c in chunks]
         yield chunks, rows
 
 
-def held_out_case(primary, root, stored, cfg, *, conversion=None, digests=None):
+TAIL_LENGTH = 50_000
+TAIL_SEED = 51_200
+TAIL_EAGER_SLOT, TAIL_REPLAY_SLOT = 9, 10
+
+
+def checked_tail_replay(runtime, run):
+    """Check both stages against the mode selected when the worker compiled."""
+    if not runtime._use_tail_trace:
+        return run()
+    controller = (runtime._tail_traces or {}).get(False)
+    if controller is None:
+        # The worker can fall back to eager on low trace space. Drain both
+        # streams before reporting the missing coverage to avoid stranding a peer.
+        planes = run()
+        calls = 0
+    else:
+        with patch.object(controller, "replay", wraps=controller.replay) as observed:
+            planes = run()
+            calls = observed.call_count
+    counts = tuple(ttnn.distributed_context_allgather_int(calls))
+    if counts != (1, 1):
+        raise RuntimeError(f"Expected one short F1 replay per stage at 50,000 tokens, saw {counts}")
+    return planes
+
+
+def run_exact_tail(runtime, case, prepare, run_stream, *, replaying):
+    """Compare a cold eager slot with a traced slot already populated beyond the new end."""
+    if not case.held_out or len(case.tokens) < TAIL_SEED:
+        raise ValueError("Exact tail requires the long held-out prompt")
+    width = runtime.config.forward_chunks
+    slot = TAIL_REPLAY_SLOT if replaying else TAIL_EAGER_SLOT
+    assert slot not in runtime._prefixes
+    for length in (TAIL_SEED, TAIL_LENGTH) if replaying else (TAIL_LENGTH,):
+        # Each run must drain before reusing any persistent input address for the shorter prompt.
+        batches = prompt_forwards(case.tokens[:length], slot, width, allow_partial=True)
+        run_stream([prepare(chunks, rows, index=i) for i, (chunks, rows) in enumerate(batches)])
+        assert runtime._prefixes[slot] == length
+
+
+def held_out_case(primary, root, stored, cfg, *, digests=None):
     """Reuse the resident model on a distinct prompt with the last layer table retained."""
-    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import checkpoint_replay, prompt_tokens
+    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import checkpoint_replay
 
     root = Path(root)
     stored = Path(stored) if stored else None
-    if stored is not None and conversion is not None:
-        original, _, weights = checkpoint_replay(root, stored, cfg, conversion, layer_tail_chunks=1)
-        if not digests or weights != digests:
-            raise ValueError("Held-out replay used different routed weights")
-        tokens, size = original["tokens"], original["chunk_size"]
-    else:
-        tokens, size = prompt_tokens(root, stored, layer_tail_chunks=1)
-        original = json.loads((root / "manifest.json").read_text())
+    original, weights = checkpoint_replay(root, stored, cfg, layer_tail_chunks=1)
+    if stored is not None and (not digests or weights != digests):
+        raise ValueError("Held-out replay used different routed weights")
+    tokens, size = original["tokens"], original["chunk_size"]
     first = json.loads((primary.root / "manifest.json").read_text())
     if not first.get("inputs") or first["inputs"] != original["inputs"]:
         raise ValueError("Held-out replay uses different checkpoint inputs")
@@ -154,7 +190,7 @@ def head_tiles(streams, *, full):
     return [ttnn.slice(streams, [0, 0, row, 0], [1, 1, row + 32, 4224]) for row in range(0 if full else 608, 640, 32)]
 
 
-def read_logits(terminal, head, composer, vocab, *, ref, hidden, start, labels=None):
+def read_logits(terminal, head, composer, vocab, *, ref, hidden, start, labels=None, capture=None):
     """Score local 32-token tiles on four SP rows without materializing a full chunk of logits."""
 
     def project(tile):
@@ -169,14 +205,14 @@ def read_logits(terminal, head, composer, vocab, *, ref, hidden, start, labels=N
     def projections():
         # Mesh row i contains consecutive tokens [640*i, 640*(i+1)).
         # Each read returns 32 tokens from each row, concatenated in SP order.
-        positions = torch.arange(CHUNK).view(4, -1).split(32, dim=1)
+        positions = prediction_tiles(CHUNK)
         if len(terminal) != len(positions) - 1:
             raise ValueError("Missing validation head tiles")
         for ids, tile in zip(positions[:-1], terminal, strict=True):
             yield ids.flatten(), project(tile)
         yield positions[-1].flatten(), last
 
-    return last[-32:], score_projections(ref, hidden, start, projections(), labels=labels)
+    return last[-32:], score_projections(ref, hidden, start, projections(), labels=labels, capture=capture)
 
 
 def check_prompt_layers(
@@ -192,12 +228,11 @@ def check_prompt_layers(
     stored_root=None,
     layer_tail_chunks=None,
     held_out=False,
-    from_handoff=False,
     width=1,
 ):
     """Share layer, live state, routing and logit checks between standalone and distributed runs."""
     root = Path(root)
-    prefix = "Flash handoff" if from_handoff else "Flash"
+    prefix = "Flash"
     if held_out:
         prefix += " held-out"
     references = [("replay", root)]
@@ -208,9 +243,12 @@ def check_prompt_layers(
     layer_start = 0 if layer_tail_chunks is None else len(tokens) - layer_tail_chunks * CHUNK
     # The final norm is retained for all chunks even when per-layer state is kept only at the end.
     full = os.getenv("M5_REPLAY_ALL_POSITIONS") == "1"
+    output = os.environ.get("M5_CAPTURE_BOUNDARY")
+    inspect_values = width == 1 and bool(output)
     print(
         f"{prefix} replay coverage tokens={len(tokens)} layer_start={layer_start} stride={CHUNK} "
-        f"all={int(full)} windows={int(layer_tail_chunks is not None)} stored={int(stored_root is not None)}"
+        f"all={int(full)} windows={int(layer_tail_chunks is not None)} stored={int(stored_root is not None)} "
+        f"value_controls={int(inspect_values)}"
     )
     high_margin = 0
     high_matches = 0
@@ -220,7 +258,17 @@ def check_prompt_layers(
     composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
     failures = []
     labels = None
+    capture = None
+    # Both stages already read the residual and live state outside trace timing.
+    # Each DSA layer follows another layer on the same stage.
+    value_layers = layout.dsa if inspect_values else ()
+    pending_values = {}
     if last_rank:
+        if output:
+            capture = Path(output)
+            if held_out:
+                capture /= "held-out"
+            capture.mkdir(mode=0o700, parents=True, exist_ok=True)
         if full and (folder := os.getenv("M5_REFERENCE_TOP1")):
             from models.demos.nemochonk_flash_422b_a24b_preview.scripts.prediction_cache import ReferenceTop1
 
@@ -258,12 +306,12 @@ def check_prompt_layers(
         score_state(i, start, end)
 
     def observe(i, streams):
-        from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.stage_cost import routing_ids
+        from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import routing_ids
 
         observed.append(i)
-        layer = model.layers[i - layout.layers[0]]
         if active[-1].actual_start < layer_start and i != 51:
             return
+        layer = model.layers[i - layout.layers[0]]
         routes = routing_ids(layer, width) if layer.ffn == "moe" else None
         for lane, chunk in enumerate(active):
             start = chunk.actual_start
@@ -279,14 +327,13 @@ def check_prompt_layers(
                 score_layer(i, start, part, None if routes is None else routes[lane])
 
     def score_layer(i, start, part, routes):
-        from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.stage_cost import routing_cost
-
         layer = model.layers[i - layout.layers[0]]
         live = read(i, slot, start + CHUNK) if width == 1 else {}
         values = ttnn.to_torch(part, mesh_composer=composer)
         rows = values.reshape(CHUNK, 4, 3, 1408).transpose(1, 2).reshape(-1, 5632)
+        if i + 1 in value_layers:
+            pending_values[i + 1, start] = value_projections(ref, i + 1, rows)
         if routes is not None:
-            routing_cost(layer, start=start, prefix=prefix, ids=routes, width=width)
             ids = layer.feed_forward.checkpoint_ids[routes]
         for label, directory in references:
             with safe_open(str(directory / f"{start}-L{i}.safetensors"), framework="pt") as record:
@@ -294,6 +341,14 @@ def check_prompt_layers(
                 score(start, label, i, "out", rows, target)
                 for key, tensor in live.items():
                     score(start, label, i, key, tensor, record.get_tensor("post." + key))
+                if label == "replay" and i in value_layers:
+                    controls = pending_values.pop((i, start))
+                    target_v = record.get_tensor("post.value")[start:]
+                    actual_v = live["value"][start:]
+                    local = {k: metrics(v, target_v) for k, v in controls.items()}
+                    local["observed"] = metrics(actual_v, target_v)
+                    local["observed_vs_packed"] = metrics(actual_v, controls["packed"])
+                    print(f"{prefix} DSA value start={start} layer={i} {json.dumps(local, allow_nan=False)}")
                 if routes is not None:
                     hits = int((record.get_tensor("router").gather(1, ids) > 0).sum())
                     print(f"{prefix} {label} picks start={start} layer={i} matched={hits} picks={ids.numel()}")
@@ -305,14 +360,8 @@ def check_prompt_layers(
                 print(
                     f"{prefix} tail start={start} layer={i} median={relative.median().item():.7f} p99={relative.quantile(.99).item():.7f} top8_share={(worst.values.sum()/diff.square().sum().clamp_min(1e-24)).item():.7f} positions={worst.indices.tolist()}"
                 )
-                if output := os.environ.get("M5_CAPTURE_BOUNDARY"):
-                    from safetensors.torch import save_file
-
-                    path = Path(output) / "handoff" if from_handoff else Path(output)
-                    if held_out:
-                        path /= "held-out"
-                    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    save_file({"out": rows.cpu().contiguous()}, str(path / f"{start}-L{i}.safetensors"))
+                if capture is not None:
+                    save_file({"out": rows.cpu().contiguous()}, capture / f"{start}-L{i}.safetensors")
 
     for chunks, inputs in prompt_forwards(tokens, slot, width):
         active = [c for c in chunks if not c.is_empty]
@@ -323,6 +372,7 @@ def check_prompt_layers(
             run(chunks, inputs, observe, on_write)
             assert writes == [(i, c.actual_start) for i in layout.layers for c in active]
         assert observed == list(layout.layers), (active, observed, layout.layers)
+        assert not pending_values
         if not last_rank:
             continue
         for chunk in active:
@@ -339,6 +389,7 @@ def check_prompt_layers(
                 hidden=hidden if full else None,
                 start=start,
                 labels=labels,
+                capture=capture / f"{start}-choices.safetensors" if capture is not None and full else None,
             )
             if report is not None:
                 print(f"{prefix} all predictions start={start} {json.dumps(report, allow_nan=False)}", flush=True)
@@ -372,7 +423,7 @@ def check_prompt_layers(
     return [("held-out", *failure) for failure in failures] if held_out else failures
 
 
-def compare_replayed_state(runtime, state, first, second, length, *, held_out=False):
+def _compare_live_state(runtime, state, first, second, length):
     """Check every live owner and layer on two disjoint executions."""
     layout = runtime.model.stage.layout
     read = live_table(runtime.mesh_device, runtime.model.stage, state, runtime.ref.cfg)
@@ -382,5 +433,32 @@ def compare_replayed_state(runtime, state, first, second, length, *, held_out=Fa
         b = read(layer.layer, second, length)
         torch.testing.assert_close(a, b, rtol=0, atol=0)
         fields += len(a)
+    return layout.layers[0], fields
+
+
+def compare_replayed_state(runtime, state, first, second, length, *, held_out=False):
+    start, fields = _compare_live_state(runtime, state, first, second, length)
     prefix = "Flash held-out" if held_out else "Flash"
-    print(f"{prefix} trace state start_layer={layout.layers[0]} fields={fields} length={length} exact=True")
+    print(f"{prefix} trace state start_layer={start} fields={fields} length={length} exact=True")
+
+
+def live_tail_planes(composed, width):
+    """Undo SP packing on the receiving rank. Every chunk in the last forward starts on a full stripe."""
+    if width not in (1, 4) or composed.dtype != torch.bfloat16 or composed.shape != (1, 3, width * CHUNK, 5632):
+        raise ValueError("Expected three BF16 Flash socket planes")
+    live = (TAIL_LENGTH - 1) % (width * CHUNK) + 1
+    ordered = composed.reshape(3, 4, width, CHUNK // 4, 5632).transpose(1, 2).reshape(3, -1, 5632)
+    return ordered[:, :live, :].contiguous()
+
+
+def check_exact_tail(runtime, state, seam_rows):
+    """Include both stages' recurrent state and all KV pages through the padded migration boundary."""
+    assert runtime._prefixes[TAIL_EAGER_SLOT] == runtime._prefixes[TAIL_REPLAY_SLOT] == TAIL_LENGTH
+    start, fields = _compare_live_state(runtime, state, TAIL_EAGER_SLOT, TAIL_REPLAY_SLOT, TAIL_LENGTH)
+    assert fields == 58
+    assert seam_rows == (TAIL_LENGTH - 1) % (runtime.config.forward_chunks * CHUNK) + 1
+    print(
+        f"Flash exact tail start_layer={start} F={runtime.config.forward_chunks} fields={fields} "
+        f"seed={TAIL_SEED} length={TAIL_LENGTH} seam_rows={seam_rows} exact=True",
+        flush=True,
+    )

@@ -668,16 +668,10 @@ class TtIndexerBase:
 
         # Direct Q can use the shared TP LayerNorm even if the rest of
         # indexer_fused is inapplicable (e.g. no SSMax or rotation).
-        self._use_fused_query_norm = self._queries_from_hidden and (
-            self._use_fused_stem
-            or (
-                getattr(config, "index_fused_query_norm", False)
-                and self._is_blackhole
-                and self.tp_factor > 1
-                and not key_only
-            )
+        self._standalone_query_norm = getattr(config, "index_fused_query_norm", False) and (
+            self._is_blackhole and self.tp_factor > 1 and not key_only
         )
-        if self._use_fused_query_norm:
+        if self._queries_from_hidden and (self._use_fused_stem or self._standalone_query_norm):
             width = config.hidden_size // self.tp_factor
             self._q_norm_resources = tt_ccl.get_layer_shared(
                 ("indexer_q_layernorm", self.active_seq_len_local, width, tp_axis, ccl_num_links),
@@ -942,7 +936,8 @@ class TtIndexerBase:
         Each TP rank owns a slice of hidden and wq_b. The distributed LayerNorm shares row statistics
         across ranks in one program on the fused path. The matmul reduces the partial projections over
         TP and scatters the resulting rows to their owners."""
-        if self._use_fused_query_norm:
+        fused_norm = self._use_fused_stem or self._standalone_query_norm
+        if fused_norm:
             recip, pairs = self._q_norm_resources
             semaphores, stats = next(pairs)
             normed = ttnn.experimental.dit_fused_distributed_layernorm(
@@ -970,9 +965,7 @@ class TtIndexerBase:
             topology=self.tp_ccl_topology,
             num_links=self.ccl_num_links,
             # Keep every matmul grid row for ML4's 640-row TP4 indexer projection.
-            use_column_major_ccl=self._use_fused_query_norm
-            and self.tp_factor == 4
-            and self.active_seq_len_local == 640,
+            use_column_major_ccl=fused_norm and self.tp_factor == 4 and self.active_seq_len_local == 640,
         )
         ttnn.deallocate(normed)
         return q

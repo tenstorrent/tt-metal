@@ -21,17 +21,72 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import KvLayout
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
 
 
+def _descriptor(width, checkpoint):
+    from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
+    from models.demos.common.prefill.runners.model_descriptor import prefill_descriptor
+
+    return prefill_descriptor(
+        model_id=str(checkpoint),
+        max_slots=16,
+        kv_depth=1064960,
+        num_layers=52,
+        page_tokens=32,
+        chunk_size=CHUNK,
+        sp_factor=4,
+        max_chunks_per_batch=width,
+        num_mtp_tokens=0,
+        service_id="dedicated",
+        ack_shm_name=scheduler_shm_name("dedicated"),
+        dense_layer_acks=True,
+    )
+
+
+@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize(
+    "section,key,value",
+    [
+        (None, "role", "decode"),
+        (None, "schema_version", True),
+        ("model", "id", "/wrong/snapshot"),
+        ("capacity", "max_slots", 17),
+        ("capacity", "max_slots", 0),
+        ("capacity", "kv_depth", DEPTH),
+        ("kv", "layer_begin", 1),
+        ("kv", "layer_end", 51),
+        ("kv", "num_layers", 53),
+        ("kv", "page_tokens", 128),
+        ("prefill", "max_chunks_per_batch", 2),
+        ("prefill", "max_chunks_per_batch", True),
+        ("prefill", "chunk_size", 5120),
+        ("prefill", "sp_factor", 8),
+        ("prefill", "num_mtp_tokens", 1),
+        ("prefill", "dense_layer_acks", "true"),
+        ("prefill", "dense_layer_acks", False),
+        ("io", "service_id", ""),
+        ("io", "ack_shm_name", "/previous_worker"),
+    ],
+)
+def test_archived_worker_rejects_stale_or_missing_contract(tmp_path, expect_error, width, section, key, value):
+    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.audit_export import validate_descriptor
+
+    doc = _descriptor(width, tmp_path)
+    assert validate_descriptor(doc, depth=1064960, checkpoint=tmp_path) == (16, width)
+    fields = doc if section is None else doc[section]
+    fields[key] = value
+    with expect_error(ValueError, "worker descriptor"):
+        validate_descriptor(doc, depth=1064960, checkpoint=tmp_path)
+    del fields[key]
+    with expect_error(ValueError, "worker descriptor"):
+        validate_descriptor(doc, depth=1064960, checkpoint=tmp_path)
+
+
 @pytest.mark.parametrize("width", [1, 4])
 def test_reconnect_uses_flash_geometry(tmp_path, monkeypatch, expect_error, width):
     from models.demos.common.prefill.runners import prefill_producer as producer
     from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.test_handoff import _configure_producer
 
     path = tmp_path / "worker.json"
-    doc = {
-        "io": {"service_id": "dedicated"},
-        "prefill": {"chunk_size": CHUNK, "max_chunks_per_batch": width, "sp_factor": 4, "dense_layer_acks": True},
-        "capacity": {"kv_depth": 1064960},
-    }
+    doc = _descriptor(width, tmp_path)
     path.write_text(json.dumps(doc))
     # The worker manifest is applied in another process. The producer cannot
     # assume its parent shell inherited SP4 or 2,560-token chunks.
@@ -42,11 +97,21 @@ def test_reconnect_uses_flash_geometry(tmp_path, monkeypatch, expect_error, widt
         env.setenv("PREFILL_FORWARD_TOKENS_BUDGET", str(width * CHUNK))
         env.setenv("PREFILL_H2D_SERVICE_ID", "dedicated")
         env.setenv("PREFILL_MODEL_DESCRIPTOR_PATH", str(path))
+        env.setenv("PREFILL_HF_MODEL", str(tmp_path))
         assert _configure_producer(env) == width
         assert producer.prefill_chunk_tokens() == CHUNK
         assert os.environ["PREFILL_SP"] == os.environ["PREFILL_TP"] == "4"
         assert os.environ["PREFILL_MAX_SEQ_LEN"] == "1064960"
         assert os.environ["PREFILL_LAYER_ACK_D2H"] == "1"
+        with monkeypatch.context() as stale:
+            stale.setenv("PREFILL_H2D_SERVICE_ID", "replacement")
+            with expect_error(ValueError, "io.service_id"):
+                _configure_producer(stale)
+        doc["capacity"]["max_slots"] = 15
+        path.write_text(json.dumps(doc))
+        with expect_error(ValueError, "capacity.max_slots"):
+            _configure_producer(env)
+        doc["capacity"]["max_slots"] = 16
         doc["prefill"]["max_chunks_per_batch"] = 5 - width
         path.write_text(json.dumps(doc))
         with expect_error(ValueError, "live worker descriptor"):
@@ -324,8 +389,14 @@ def test_invalid_native_prefix_never_connects(tmp_path, expect_error):
 
 
 def test_capture_attributes_storage_drift_without_waiving_worker_errors(tmp_path, expect_error):
-    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import ORIGINAL_PROFILE, STORED_PROFILE
+    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.stored_replay import (
+        ORIGINAL_PROFILE,
+        RECIPE,
+        STORED_PROFILE,
+        _recipe_sources,
+    )
 
+    checkpoint = Path(__file__).resolve().parents[1] / "fixtures"
     base, stored = tmp_path / "raw", tmp_path / "stored"
     sample = torch.tensor([0.0, 1.0, 2.0])
     local = [{"value": sample * (2 if layer == 23 else 1)} for layer in range(52)]
@@ -335,25 +406,25 @@ def test_capture_attributes_storage_drift_without_waiving_worker_errors(tmp_path
         for name in [*(f"L{i}" for i in range(52)), "embed", "final_norm", "logits"]:
             path = folder / f"0-{name}.safetensors"
             value = sample * (2 if name == "L23" and folder == stored else 1)
-            save_file({"post.value": value}, path)
+            save_file({"post.value": value}, path, metadata={"routed_sha256": "b" * 64})
             records[path.stem] = fingerprint(path)
         doc = dict(chunk_size=CHUNK, tokens=list(range(CHUNK)), records=records, inputs={}, profile=profile)
         if folder == stored:
-            doc["parent"] = fingerprint(base / "manifest.json")
+            doc.update(parent=fingerprint(base / "manifest.json"), routed_conversion=RECIPE, sources=_recipe_sources())
         (folder / "manifest.json").write_text(json.dumps(doc))
 
-    results = handoff.compare_worker_state(local, base, stored)
+    results = handoff.compare_worker_state(local, base, stored, checkpoint)
     assert len(results) == 52
     assert results[23]["original"]["nrmse"] == results[23]["storage_only"]["nrmse"] == 1
     assert all(row["stored"]["nrmse"] == 0 for row in results)
     with expect_error(ValueError, "complete Flash worker prefix"):
-        handoff.compare_worker_state(local[:-1], base, stored)
+        handoff.compare_worker_state(local[:-1], base, stored, checkpoint)
     local[10] = {"key": sample}
     with expect_error(ValueError, "fields differ at layer 10"):
-        handoff.compare_worker_state(local, base, stored)
+        handoff.compare_worker_state(local, base, stored, checkpoint)
     (stored / "0-L10.safetensors").write_bytes(b"damaged")
     with expect_error(ValueError, "Record hash mismatch"):
-        handoff.compare_worker_state(local, base, stored)
+        handoff.compare_worker_state(local, base, stored, checkpoint)
 
 
 @pytest.fixture(scope="module")

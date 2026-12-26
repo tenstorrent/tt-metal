@@ -57,8 +57,9 @@ ttnn::device_operation::MeshWorkloadArtifacts RecurrentChunkScanProgramFactory::
     // An emitting summary drains one output pair per chunk, like the recurrence. With a single value
     // tile per worker and only the decay spilled, move k_dec_t and final_decay to the writer's NoC.
     // A non-emitting summary has no per-chunk drain and must keep all operands on the reader.
-    const bool split_emitting_scan = emit && Vt == 1 && in.k_dec_t.memory_config().buffer_type() == BufferType::L1 &&
-                                     in.final_decay.memory_config().buffer_type() == BufferType::DRAM;
+    const bool split_emitting_scan = emit && Vt == 1 &&
+                                     in.k_dec_t.memory_config().buffer_type() == tt::tt_metal::BufferType::L1 &&
+                                     in.final_decay.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM;
     const bool late_on_writer = mcast_shared && (!summary || split_emitting_scan);
     const uint32_t cc = Ct * Ct;
     const uint32_t ck = Ct * Kt;
@@ -133,15 +134,6 @@ ttnn::device_operation::MeshWorkloadArtifacts RecurrentChunkScanProgramFactory::
             .num_entries = entries,
             .data_format_metadata = format};
     };
-    auto ring = make_dfb(state_ring_dfb_name, state_tiles, fp32);
-    auto carry = make_dfb(state_carry_dfb_name, state_tiles, fp32);
-    if (attrs.share_state_storage) {
-        // Both buffers belong exclusively to the compute kernel. Accumulate
-        // into the ring once and use the UnpackToDest view only at a segment
-        // boundary, as in the relay's matmul and exact views of its seed.
-        ring.advanced_options.alias_with = {state_carry_dfb_name};
-        carry.advanced_options.alias_with = {state_ring_dfb_name};
-    }
     const uint32_t split_head_tiles = summary ? Vt : 1;
     const uint32_t tail_entry_states_tiles = !summary ? kv : 1;
     tt::tt_metal::Group<tt::tt_metal::DataflowBufferSpec> dfbs = {
@@ -152,7 +144,7 @@ ttnn::device_operation::MeshWorkloadArtifacts RecurrentChunkScanProgramFactory::
         make_dfb(q_decay_dfb_name, reads_queries ? 2 * ck : 1, reads_queries ? input_format(in.q_decay) : fp32),
         make_dfb(intra_dfb_name, reads_queries ? 2 * cc : 1, reads_queries ? input_format(in.intra) : fp32),
         // Exactly one state: the update pops it and re-reserves the same tiles, then accumulates onto them in place.
-        std::move(ring),
+        make_dfb(state_ring_dfb_name, state_tiles, fp32),
         make_dfb(value_new_dfb_name, paths * cv, fp32),
         make_dfb(final_decay_dfb_name, 2 * Kt, input_format(in.final_decay)),
         make_dfb(output_dfb_name, summary ? kv : 2 * cv, output_format),
@@ -166,7 +158,7 @@ ttnn::device_operation::MeshWorkloadArtifacts RecurrentChunkScanProgramFactory::
         make_dfb(transport_state_dfb_name, summary ? kv : 1, tt::DataFormat::Float16_b),
         make_dfb(scratch_dfb_name, scratch_entries, fp32),
         // UnpackToDest view for exact state export.
-        std::move(carry),
+        make_dfb(state_carry_dfb_name, state_tiles, fp32),
         make_dfb(identity_dfb_name, 1, fp32),  // I, seeded by the reader in summary mode
         // ProgramSpec names must exist even when if-constexpr discards their
         // users. Give inactive-mode buffers one tile instead of reserving every
@@ -382,8 +374,7 @@ ttnn::device_operation::MeshWorkloadArtifacts RecurrentChunkScanProgramFactory::
              {"Vt", Vt},
              {"summary", static_cast<uint32_t>(summary)},
              {"emit_outputs", static_cast<uint32_t>(emit)},
-             {"parallel_paths", static_cast<uint32_t>(parallel)},
-             {"share_state_storage", static_cast<uint32_t>(attrs.share_state_storage)}},
+             {"parallel_paths", static_cast<uint32_t>(parallel)}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_chunks", "group", "value_block"}},
         .hw_config = std::move(compute_hw),
     };

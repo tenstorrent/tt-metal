@@ -10,6 +10,8 @@ from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.mesh_traffic import moe_traffic
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.roofline import routed_owner_cost
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_weights import CheckpointExperts
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
 def check_routed_traffic(layout):
@@ -48,17 +50,7 @@ def check_routed_traffic(layout):
     per_bank = 2 * up * 576
     cost = routed_owner_cost(32, 1600, 64)
     assert 32 * banks * per_bank == cost["weight_bytes"]
-    corrected = layout.get("up_residual_experts", 0)
-    blocks = layout.get("up_residual_k_blocks", 0)
-    assert 0 <= corrected <= 32
-    assert (0 < blocks <= layout["gate_up_k_blocks"]) if corrected else blocks == 0
-    delta = groups * layout["gate_up_pairs_per_core"] * blocks * weights.KBLK * 576
-    full_chip = cost["weight_bytes"] + corrected * banks * delta
-    print(
-        f"Flash BFP4_B routed per expert per bank up={up * 576} B down={up * 576} B "
-        f"correction={delta} B for {corrected} experts full_chip={full_chip} B"
-    )
-    return full_chip
+    return cost["weight_bytes"]
 
 
 class StoredExperts:
@@ -68,21 +60,24 @@ class StoredExperts:
         self.source = source
 
     def weight(self, expert, projection):
-        return _bfp4_round_trip(self.source.weight(expert, projection))
+        weight = self.source.weight(expert, projection)
+        if isinstance(self.source, CheckpointExperts):
+            # Reference calls visit each selected matrix once in expert order.
+            self.source.pairs.pop(expert)
+        return _bfp4_round_trip(weight)
 
 
 def verify_packing(experts):
     """Check every matrix, including experts the current chunk does not select."""
-    stored = StoredExperts(experts)
     for expert in range(experts.source.n):
         for name in ("w1", "w2"):
-            if not torch.equal(stored.weight(expert, name), experts.weight(expert, name)):
-                raise ValueError(f"BFP4_B pack changed fitted expert {expert} {name}")
+            if not torch.equal(_bfp4_round_trip(experts.weight(expert, name)), experts.weight(expert, name)):
+                raise ValueError(f"BFP4_B pack changed projected expert {expert} {name}")
 
 
 def stored_routed(ref, layer, shortcut, routes, *, verified=None):
     weights = ref.w[layer]
-    stored = {**weights, "experts": StoredExperts(weights["experts"]) if verified is None else verified}
+    stored = {**weights, "experts": StoredExperts(CheckpointExperts(weights)) if verified is None else verified}
     gated = ref.component(layer, "latent_down")(None, shortcut)
     return ref.component(layer, "latent_up")(None, ref._experts(stored, gated, routes))
 
@@ -114,6 +109,31 @@ def check_dispatch_traffic(head, picks):
     """Read one word per token after profiling. The head retains these until the next call."""
     words = torch.stack([ttnn.to_torch(t).long().reshape(-1) for t in ttnn.get_device_tensors(head.route_words)])
     return moe_traffic(words.numpy(), picks=picks.numpy())
+
+
+def expert_counts(ids):
+    """Group physical picks across all live lanes before rounding each expert to tiles."""
+    if ids.shape not in ((2560, 10), (4, 2560, 10)) or ids.dtype != torch.long:
+        raise ValueError("Expected top-ten expert IDs for one or four full chunks")
+    if ids.min() < 0 or ids.max() >= 512 or (ids.sort(dim=-1).values.diff(dim=-1) == 0).any():
+        raise ValueError("Expected ten distinct physical experts per token")
+    return torch.bincount(ids.flatten(), minlength=512).reshape(16, 32)
+
+
+def owner_loads(counts):
+    """Read each active expert once and round its assigned rows to 32-token tiles."""
+    active = (counts > 0).sum(1)
+    assignments = counts.sum(1)
+    tiles = ((counts + 31) // 32).sum(1)
+    return dict(
+        active=int(active.sum()),
+        max_active=int(active.max()),
+        max_load=int(assignments.max()),
+        tiles=int(tiles.sum()),
+        active_per_chip=active.tolist(),
+        assignments_per_chip=assignments.tolist(),
+        tiles_per_chip=tiles.tolist(),
+    )
 
 
 def packed_route_rows(rows, row_blocks):
@@ -151,3 +171,14 @@ def check_placement(head, *, live=2560, return_weights=False):
     if return_weights:
         return picks, rows[:, 10:].long() & 0xFFFF
     return picks
+
+
+def routing_ids(layer, width=1):
+    """Read each owner once per forward and recover the logical lane and token order."""
+    block = layer.feed_forward._block(CHUNK * width, width)
+    shards = [ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(block.last_head.routing_rows)]
+    if width == 4:
+        return packed_route_rows(torch.stack(shards), block.row_blocks)[:, :, :10]
+    rows = torch.cat(shards)
+    assert width == 1 and tuple(rows.shape) == (CHUNK, 20), rows.shape
+    return (rows[:, :10].long() & 65535).unsqueeze(0)

@@ -10,11 +10,13 @@ import torch
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
+from models.demos.deepseek_v3_d_p.tt.kda.config import KDA_PREP_OUTPUT_BF16_MASK
+from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference, l2norm
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.gdp_reference import local_recurrence, scan_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import read_gdp
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp import STEPS, gate_and_norm, local_recurrence, scan_inputs
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import FlashGDP
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import STEPS, FlashGDP, gate_and_norm
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import FlashStage
 
@@ -192,3 +194,85 @@ def test_gdp_decay_limits(mesh_device, device_params):
         errors = [float((a - b).norm() / b.norm()) for a, b in ((output[:, :, 2], expected), (final, carry))]
         print("Flash GDP limits", name, errors)
         assert all(e <= 0.02 for e in errors)
+
+
+def _compact_inputs(mesh, t, live):
+    seed = torch.Generator().manual_seed(2945)
+
+    def rand(*shape):
+        return torch.randn(t, 12, *shape, generator=seed).bfloat16()
+
+    q, k, v, decay, beta = rand(128), rand(3, 128), rand(3, 64), rand(), rand(3)
+
+    decay = -decay.abs() * 0.125
+    for x in (k, v, decay, beta):
+        x[live:] = torch.nan
+
+    def send(x):
+        return ttnn.from_torch(
+            x.reshape(1, t, -1).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    def by_owner(x):
+        return x.reshape(t, 4, 3, 3, -1).transpose(2, 3)
+
+    inputs = [
+        send(q),
+        send(by_owner(k)),
+        send(by_owner(v)),
+        send(torch.nn.functional.pad(decay, (0, 20))),
+        send(torch.nn.functional.pad(beta.transpose(1, 2), (0, 20))),
+    ]
+    return inputs, (q, k, v, decay, beta)
+
+
+@stage_mesh(trace_region_size=12 << 20)
+def test_compact_gdp_terms(mesh_device, device_params):
+    """Match all seven K3.1 terms on rank zero, including the last partial chunk."""
+    mesh, t = mesh_device, 640
+    prepare = ttnn.experimental.kda.prepare_chunk_recurrence
+    config = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    for live in (640, 1, 11, 22, 31, 32, 33, 638, 639):
+        inputs, host = _compact_inputs(mesh, t, live)
+        # Expand independently, including NaNs. Only device bounds mask the partial tile.
+        packed = scan_inputs(*host)
+        packed["beta"] = torch.nn.functional.pad(packed["beta"], (0, 20))
+        packed["v"] = torch.nn.functional.pad(packed["v"].reshape(1, t * STEPS, 12, 64), (0, 64)).flatten(2)
+        baseline_inputs = [
+            ttnn.from_torch(
+                packed[name],
+                device=mesh,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+            for name in ("q", "k", "v", "gate", "beta")
+        ]
+        options = dict(
+            num_heads=12,
+            output_bf16_mask=KDA_PREP_OUTPUT_BF16_MASK,
+            compute_kernel_config=config,
+            actual_start=device_scalar(mesh, 0),
+            actual_end=device_scalar(mesh, STEPS * live),
+        )
+        baseline = prepare(*baseline_inputs, **options)
+        direct = prepare(*inputs, compact_gdp=True, **options)
+        chunks = (STEPS * live + 31) // 32
+        for actual, expected in zip(direct, baseline, strict=True):
+            assert actual.dtype == expected.dtype and actual.shape == expected.shape
+
+            def active(y):
+                return ttnn.to_torch(ttnn.get_device_tensors(y)[0])[:, :chunks]
+
+            torch.testing.assert_close(active(actual), active(expected), atol=0, rtol=0)

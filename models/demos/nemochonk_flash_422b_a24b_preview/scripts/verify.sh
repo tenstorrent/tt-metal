@@ -51,7 +51,7 @@ for half in top bottom; do
         "$donor/kda/components/test_qkv_convolution_exchange.py" -k "4x4 and flash"
     run_suite "$half-recurrence" bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
         tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
-        "$donor/kda/components/test_relay_chunk_scan.py" -k "galaxy4x4 and (spilled_decay or summary_state_storage or raw_output or mismatched_state_width)"
+        "$donor/kda/components/test_relay_chunk_scan.py" -k "galaxy4x4 and (spilled_decay or raw_output or mismatched_state_width)"
     run_suite "$half-blocks" bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
         "$pkg/tests/blocks"/test_*.py "$pkg/tests/perf/test_projection_plans.py::test_flash_projection_plans" -k 4x4
 done

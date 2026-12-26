@@ -18,10 +18,13 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import (
+    EMPTY_CHUNK,
     INVALID_SLOT,
     PrefillChunk,
     forward_metadata_words,
     metadata_size_bytes,
+    packed_warmup_plan,
+    partial_chunk_counts,
     validate_chunks,
 )
 from models.demos.common.prefill.runners.layer_completion_ring_writer import NullLayerCompletionSink
@@ -475,17 +478,8 @@ class TtPrefillRuntime:
         """Construct ``MODEL_CLS`` from the shared build's arguments; a model variant adds its own."""
         return self.MODEL_CLS(**kwargs)
 
-    def _kv_cache_seq_len(self) -> int:
-        """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
-        return self.config.max_seq_len
-
-    def _build_mtp_predictor(self) -> None:
-        """Build this rank's ``TtMTPPredictor``. Last rank only.
-
-        Cache-only, with an empty state_dict; the weights have their own tree,
-        ``$TT_GLM53_MTP_TTNN_CACHE``.
-        """
-        k = self.config.mtp_levels
+    def _mtp_config_and_cache(self, k: int):
+        """Resolve this model's MTP geometry and mesh-specific tensorbin directory."""
         path = os.environ.get("GLM53_HF_MODEL") or os.environ.get("PREFILL_HF_MODEL")
         mtp_cfg = (
             MTPConfig.from_pretrained(path, num_levels=k)
@@ -501,6 +495,13 @@ class TtPrefillRuntime:
         mtp_root = Path(os.environ.get(MTP_CACHE_ENV) or eff.parent.parent.parent / "glm53_mtp_ttnn_cache")
         mtp_cache_path = mtp_root / eff.parent.name / eff.name
 
+        return mtp_cfg, mtp_cache_path
+
+    def _build_mtp_predictor(self) -> None:
+        """Build this rank's MTP predictor from its prepared cache. Last rank only."""
+        k = self.config.mtp_levels
+        mtp_cfg, mtp_cache_path = self._mtp_config_and_cache(k)
+        eff = Path(self.config.weight_cache_path)
         num_devices = self.config.mesh_shape[0] * self.config.mesh_shape[1]
         experts_per_chip = self.config.model_cfg.NUM_ROUTED_EXPERTS // num_devices
         mtp_cached = mtp_cache_path.is_dir()
@@ -525,9 +526,8 @@ class TtPrefillRuntime:
             if not self._can_build_missing_cache():
                 raise RuntimeError(
                     f"MTP weight cache incomplete at {mtp_cache_path}. Building it here would dequantise "
-                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate it "
-                    "once with tests/mtp_prefill/test_mtp_transformer_chunks.py, point "
-                    f"{MTP_CACHE_ENV} at a populated tree."
+                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate "
+                    "the model's MTP cache offline before serving."
                 )
             logger.warning(
                 f"MTP weight cache incomplete at {mtp_cache_path}; building it from {self.config.hf_model_path}"
@@ -573,7 +573,7 @@ class TtPrefillRuntime:
             first_layer_idx=self.config.first_layer_idx,
             is_chunked=True,
             # The stage's KVPE slot length, as the trunk blocks address it.
-            max_seq_len=self._kv_cache_seq_len(),
+            max_seq_len=self.config.max_seq_len,
             # The trunk's slots: a traced packed forward also runs the MTP layer of an empty chunk position, in the
             # scratch slot.
             slot_num=self.config.cache_num_users,
@@ -1254,28 +1254,19 @@ class TtPrefillRuntime:
     def _compile_packed(self, kv_caches: MlaKvCaches) -> None:
         """Warm the programs a packed forward can run, as MiniMax-M3 does: (i) chunks filling slots 0, 1, ...
         from position 0 (first-chunk and cache-read attention), (ii) one cache-read chunk then empties,
-        (iii) one ragged chunk then empties (the MoE padding-config variant). Writes slots the real run
+        (iii) one ragged chunk then empties (the MoE padding-config variant), plus any intermediate counts
+        the model needs for specialized loop bounds. Writes slots the real run
         overwrites. Completions go to a no-op sink so zero_pad_and_ack's programs compile here too (see
         compile())."""
         cfg = self.config
         chunk, n = cfg.chunk_size, cfg.forward_chunks
-        per_slot = cfg.max_seq_len // chunk
-        cache_read_start = chunk if per_slot >= 2 else 0
-        empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
-
-        def fill(k):  # k-th chunk of filling slots 0, 1, ... in order; empty once every slot is full
-            slot_id, i = divmod(k, per_slot)
-            return PrefillChunk(slot_id, i * chunk, (i + 1) * chunk) if slot_id < cfg.num_users else empty
-
-        plan = [
-            [fill(k) for k in range(n)],
-            [PrefillChunk(0, cache_read_start, cache_read_start + chunk)] + [empty] * (n - 1),
-            [PrefillChunk(0, cache_read_start, cache_read_start + chunk // 2)] + [empty] * (n - 1),
-        ]
+        plan = packed_warmup_plan(cfg, specialize=getattr(self.model, "specialize_packed", False))
         start = self._full_layers_from
         if start is not None:
             # A forward at the full-layer dispatch cutoff: the dispatching programs.
-            plan.append([PrefillChunk(0, start, start + chunk)] + [empty] * (n - 1))
+            dispatch = [PrefillChunk(0, start, start + chunk)] + [EMPTY_CHUNK] * (n - 1)
+            if dispatch not in plan:
+                plan.append(dispatch)
         logger.info(f"TtPrefillRuntime.compile() — warming first / cache-read / ragged packed forwards ({n} x {chunk})")
         prev_sink = self._layer_completion_sink
         self._layer_completion_sink = NullLayerCompletionSink()
@@ -1649,7 +1640,7 @@ class TtPrefillRuntime:
             return []
         if not getattr(self.model, "packed_trace_skips_empty_positions", False):
             return []
-        return list(range(1, cfg.forward_chunks))
+        return list(partial_chunk_counts(cfg))
 
     def _forward_traced_with_empty_tail(self, kv_caches: MlaKvCaches, real: int, capture: bool) -> None:
         """The traced packed forward for ``real`` real chunks (the empty tail skips its attention half), with its
@@ -1698,6 +1689,10 @@ class TtPrefillRuntime:
             mla._sparse_kv_gather_buffer.shape[2] < mla._sparse_kv_gather_spec["seq_len"]
             for mla in self._dispatching_full_layers()
         )
+
+    def _chunk_trace_controller(self, start: Optional[int], end: Optional[int]) -> SubDeviceTraceController:
+        """Select a single-chunk capture. A model can specialize a short, aligned last chunk."""
+        return self._dispatch_captures[0] if self._replays_dispatching(start) else self._controller
 
     def _replays_dispatching(self, start: Optional[int]) -> bool:
         """Use the deepest chunk's start. If only device metadata has it, dispatch whenever a prefix might be clipped."""
@@ -1803,7 +1798,7 @@ class TtPrefillRuntime:
         dispatching = SubDeviceTraceController(self.mesh_device)
         if self._on_layer_complete is not None:
             dispatching.set_layer_ack_callback(self._on_layer_complete)
-        with self._full_layers_dispatching(dispatching):
+        with self._use_trace_controller(dispatching, dispatch=True):
             region_before = dispatching.trace_bytes()  # (the whole trace region in use)
             programs_before = self.mesh_device.num_program_cache_entries()
             self._capture_into(
@@ -1827,7 +1822,7 @@ class TtPrefillRuntime:
         has room for one more (the dispatching full capture, `dispatching_bytes`, bounds each); a count without its
         capture replays the dispatching full one."""
         dispatching, partials = self._dispatch_captures
-        with self._full_layers_dispatching(dispatching):
+        with self._use_trace_controller(dispatching, dispatch=True):
             for real in self._controllers_by_real_count:
                 if self._trace_room() < dispatching_bytes:
                     break
@@ -1845,16 +1840,17 @@ class TtPrefillRuntime:
         )
 
     @contextlib.contextmanager
-    def _full_layers_dispatching(self, controller: SubDeviceTraceController):
-        """Makes `controller` the runtime's and its full layers dispatch, then restores the first capture's controller
-        and gathering full layers."""
+    def _use_trace_controller(self, controller: SubDeviceTraceController, *, dispatch: bool):
+        """Record an additional forward and restore the original controller and KV transport."""
         first = self._controller
         self._controller = controller
         try:
-            self._set_full_layers_dispatch(True)
+            if dispatch:
+                self._set_full_layers_dispatch(True)
             yield
         finally:
-            self._set_full_layers_dispatch(False)
+            if dispatch:
+                self._set_full_layers_dispatch(False)
             self._controller = first
             self.model.set_trace_controller(first)
 
@@ -2294,7 +2290,7 @@ class TtPrefillRuntime:
     ) -> Optional[ttnn.Tensor]:
         """Prefill ONE packed forward of ``forward_chunks`` ``chunks`` (PrefillChunk) into the engine-owned
         ``kv_caches``. Each layer runs attention once per non-empty chunk against its slot_id at its
-        actual_start, then ffn_norm + MoE once over every chunk's rows (TtPrefillTransformer.forward_packed).
+        actual_start, then ffn_norm + MoE once for the packed forward.
 
         Chunk rules are MiniMax-M3's (validate_chunks): a slot's chunks are one run of consecutive chunks,
         only the run's last may be partial, empties only at the tail.
@@ -2599,8 +2595,7 @@ class TtPrefillRuntime:
                 indexer_indices,
                 dflash_partial=dflash_partial,
             )
-            controller = self._dispatch_captures[0] if self._replays_dispatching(actual_start) else self._controller
-            controller.replay(variant=mtp_variant)
+            self._chunk_trace_controller(actual_start, actual_end).replay(variant=mtp_variant)
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.

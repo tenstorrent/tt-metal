@@ -51,6 +51,11 @@ EnginePlanPtr build_engine_plan(MoEBlockResources& resources, uint32_t w_tile_by
     const auto& dims = resources.dims();
     const uint32_t tp_size = resources.topology().C;
     TT_FATAL(dims.latent_dim.has_value(), "moe_tail: the engine is a latent model's tail");
+    if (const auto* grouped = resources.find_plan<uint32_t>(kGroupedRowBlocks); grouped && row_blocks == *grouped) {
+        TT_FATAL(
+            w_tile_bytes == w_up_tile_bytes(DataType::BFLOAT8_B),
+            "moe_tail: grouped packed execution requires bfloat8_b W_up weights");
+    }
     TT_FATAL(dims.latent_norm, "moe_tail: the engine always rms-normalizes the latent (latent_norm off)");
     TT_FATAL(
         dims.emb_dim % (tt::constants::TILE_WIDTH * tp_size) == 0,
@@ -92,23 +97,33 @@ Tensor moe_tail(
     const std::optional<Tensor>& actual_start,
     const std::optional<Tensor>& actual_end,
     const std::optional<Tensor>& metadata,
-    uint32_t split) {
+    uint32_t split,
+    uint32_t active_blocks) {
     ZoneScopedN("moe_tail: entry");
     const auto& dims = resources.dims();
     TT_FATAL(row_blocks >= 1, "moe_tail: row_blocks {} (the head's MoEHeadOutputs.row_blocks)", row_blocks);
     TT_FATAL(y_own.logical_shape()[-2] % row_blocks == 0, "moe_tail: y_own's rows over {} row blocks", row_blocks);
+    const auto& config = resources.config();
+    const auto chunks = config.chunks_per_split();
+    TT_FATAL(
+        !active_blocks || active_blocks == row_blocks ||
+            (metadata && chunks && active_blocks < row_blocks &&
+             (config.aligns_chunks(row_blocks) || chunks % row_blocks == 0) &&
+             (active_blocks * chunks) % row_blocks == 0),
+        "moe_tail: active_blocks must cover a whole prefix of chunks in this split");
     MoETailParams params{
         .plan_key = resources.plan_key(),
         .math_fidelity = math_fidelity,
         .row_blocks = row_blocks,
+        .active_blocks = active_blocks ? active_blocks : row_blocks,
     };
     MoETailInputs inputs{.y_own = y_own, .shared_expert = shared_expert, .w_up = w_up, .output = output};
-    // (a padded forward - moe_head's span: the all-to-all skips its padding row tiles; the engine computes every row)
+    // (a padded forward - moe_head's span: the all-to-all skips its padding row tiles; the engine runs whole active
+    // blocks)
     TT_FATAL(
         !metadata.has_value() || (!actual_start.has_value() && !actual_end.has_value()),
         "moe_tail: metadata or actual_start / actual_end");
     TT_FATAL(actual_start.has_value() == actual_end.has_value(), "moe_tail: actual_start and actual_end together");
-    const auto& config = resources.config();
     TT_FATAL(split < config.splits(), "moe_tail: split {} of {}", split, config.splits());
     if (!dims.latent_dim.has_value() && (actual_start.has_value() || metadata.has_value())) {
         TT_FATAL(

@@ -13,6 +13,26 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import build_ta
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import decode_layer
 
 
+@torch.inference_mode()
+def value_projections(ref, layer, streams):
+    """Replay just the V path on the actual incoming residual, before and after storage."""
+    from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import fp8_roundtrip, lin
+
+    if streams.ndim != 2 or streams.size(1) != ref.H or streams.size(0) % ref.S or not streams.numel():
+        raise ValueError("Expected complete residual streams for DSA values")
+    norm = ref.component(layer, "attn_norm")(None, streams.float())
+    weight = ref.w[layer]["attention.wv.weight"]
+    incoming = lin(norm, weight)
+    # Each TP slice has a multiple of 16 columns. Match the column groups of
+    # the transposed Q/V/K weight, and keep the reference products in FP32.
+    tiles = ttnn.from_torch(weight.T.float().contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    packed = ttnn.to_torch(tiles).float().T.contiguous()
+    projected = lin(norm.bfloat16().float(), packed).bfloat16().float()
+    return dict(
+        incoming=incoming, cache_only=fp8_roundtrip(incoming), projection=projected, packed=fp8_roundtrip(projected)
+    )
+
+
 def read_gdp(layout, history, carry):
     """Recover unpadded logical heads and convolution channels from their unique owners."""
     chips = torch.stack([ttnn.to_torch(d).reshape(3, 128, 64) for d in ttnn.get_device_tensors(carry)]).reshape(
@@ -51,13 +71,13 @@ def live_table(mesh, stage, state, cfg):
     table = build_table(cfg, lookup, users=stage.layout.slots)
     ids = {(m, c): u for m, c, u in _build_device_map(mesh, tuple(mesh.shape))}
 
-    def read(layer, slot, length):
+    def read(layer, slot, length, *, start=0):
         assert layer in stage.layout.layers
         ttnn.synchronize_device(mesh)
 
         def pages(cid, positions):
             return _read_chunks(table, ids, cid, layer, slot, positions)
 
-        return decode_layer(layer, length, stage.layout.geo, pages)
+        return decode_layer(layer, length - start, stage.layout.geo, pages, start=start)
 
     return read

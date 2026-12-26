@@ -34,7 +34,7 @@ from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import (
     unpack_summary,
 )
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
 
 pytestmark = [
@@ -751,15 +751,6 @@ def test_summarize_chunk_recurrence_rejects_invalid_inputs(
             memory_config=memory_config,
             compute_kernel_config=compute_kernel_config,
             actual_start=zero_actual_start,
-        )
-
-
-@pytest.mark.parametrize("channels,emit", [(64, True), (128, False)])
-def test_shared_summary_rejects_unsupported_shapes(zero_actual_start, device, expect_error, channels, emit):
-    inputs = device_protocol(host_protocol(2, 2, channels, channels), device)
-    with expect_error(RuntimeError, "share_state_storage requires an emitting summary"):
-        ttnn.experimental.kda.summarize_chunk_recurrence(
-            *inputs, actual_start=zero_actual_start, emit_outputs=emit, share_state_storage=True
         )
 
 

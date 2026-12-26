@@ -9,60 +9,30 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import clamped_relu2
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import Checkpoint, RoutedExperts
+from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference, clamped_relu2
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.routed_weights import CheckpointExperts
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 @pytest.mark.parametrize(
-    "split_down_k,pin_two,extra,blocks,down_blocks",
+    "split_down_k,pin_two",
     [
-        pytest.param(False, False, 0, 0, 0, id="columns"),
-        pytest.param(True, False, 0, 0, 0, id="split8"),
-        pytest.param(True, True, 0, 0, 0, id="split8-two"),
-        pytest.param(True, True, 7, 0, 0, id="split8-residual"),
-        pytest.param(True, True, 7, 3, 0, id="split8-prefix"),
-        pytest.param(True, True, 32, 3, 0, id="split8-prefix-all"),
-        pytest.param(True, False, 0, 0, 7, id="split8-down"),
-        pytest.param(True, True, 32, 3, 7, id="split8-halves"),
-        pytest.param(True, True, 32, 5, 12, id="split8-wide"),
-        pytest.param(True, True, 32, 6, 14, id="split8-both"),
+        pytest.param(False, False, id="columns"),
+        pytest.param(True, False, id="split8"),
+        pytest.param(True, True, id="split8-two"),
     ],
 )
-def test_two_projection_experts(device, split_down_k, pin_two, extra, blocks, down_blocks):
+def test_two_projection_experts(device, request, split_down_k, pin_two):
     fw = flat_weights_module()
-    ckpt = Checkpoint(os.environ["M5_CHECKPOINT"])
-    experts = RoutedExperts(ckpt, "layers.5", 512, torch.bfloat16, False)
+    ref = NemoChonkReference(
+        {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=[5]
+    )
+    request.addfinalizer(ref.ckpt.close)
+    experts = CheckpointExperts(ref.w[5])
     weights = [tuple(experts.weight(e, k).T.contiguous() for k in ("w1", "w2")) for e in (0, 511)]
     # Keep all 32 local slots. Alternate two real checkpoint projections across them.
     gids = list(range(31)) + [511]
-    # A deliberately large negative correction catches applying the nonlinearity twice,
-    # a dropped read or attributing the correction to the load index instead of the slot.
-    rows = 32 * fw.KBLK * blocks if blocks else 1536
-    deltas = [(-0.25 * pair[0][:rows]).contiguous() for pair in weights] if extra else []
-    down_rows = down_blocks * 64
-    down_deltas = [
-        (-0.5 * pair[1].view(8, 896, 1536)[:, :down_rows]).reshape(-1, 1536) for pair in weights if down_rows
-    ]
-    # The full two-term case also checks the original checkpoint without any synthetic perturbation.
-    checkpoint = None
-    if down_blocks == 14:
-        from models.demos.nemochonk_flash_422b_a24b_preview.scripts.routed_rounding import round_projection
-
-        def pack(w):
-            return round_projection(w.T.contiguous()).T.contiguous()
-
-        checkpoint = weights
-        weights = [(pack(a), pack(b)) for a, b in checkpoint]
-        deltas = [pack(a.float() - up.float()).bfloat16() for (a, _), (up, _) in zip(checkpoint, weights, strict=True)]
-        down_deltas = [
-            pack(b.float() - down.float()).bfloat16() for (_, b), (_, down) in zip(checkpoint, weights, strict=True)
-        ]
-    sources = []
-    for slot in range(32):
-        up, down = weights[slot % 2]
-        source = (up, deltas[slot % 2], down) if slot < extra else (up, down)
-        sources.append(source + (down_deltas[slot % 2],) if down_rows else source)
+    sources = weights * 16
     op = fw.FlatRoutedExpert(
         device,
         [sources],
@@ -75,27 +45,18 @@ def test_two_projection_experts(device, split_down_k, pin_two, extra, blocks, do
             "relu2_softcap": True,
             "split_down_k": split_down_k,
             "pin_two_experts": pin_two,
-            "up_residual_experts": extra,
-            "up_residual_k_blocks": blocks,
-            "down_residual_k_blocks": down_blocks,
         },
         act="relu2_softcap",
     )
     assert op.lay["nongated"] and op.lay["gate_up_pairs_per_core"] == 4
     assert op.lay["down_ksplit"] == (8 if split_down_k else 1)
     assert op.lay["pin_two_experts"] is pin_two
-    assert op.lay["down_residual_k_blocks"] == down_blocks
-    assert op.lay["up_residual_k_blocks"] == (blocks or (6 if extra else 0))
     print("Flash expert plan", op.lay["down_core_count"], op.lay["row_tiles_per_sub_block"])
 
     def quantize(w):
         return ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()
 
     packed = [tuple(quantize(w) for w in pair) for pair in weights]
-    packed_deltas = [quantize(d) for d in deltas]
-    if down_rows:
-        for (_, down), correction in zip(packed, down_deltas, strict=True):
-            down.view(8, 896, 1536)[:, :down_rows] += quantize(correction).view(8, down_rows, 1536)
 
     def upload(t, dt):
         return ttnn.from_torch(t, device=device, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -135,9 +96,6 @@ def test_two_projection_experts(device, split_down_k, pin_two, extra, blocks, do
         ).float()
         for slot, offset, n in checks:
             up, down = packed[slot % 2]
-            if slot < extra:
-                up = up.clone()
-                up[:rows] += packed_deltas[slot % 2]
             src = x[offset : offset + n].float()
             projected = src @ up
             if slot == 31:
@@ -148,15 +106,7 @@ def test_two_projection_experts(device, split_down_k, pin_two, extra, blocks, do
             error = (actual - expected).norm() / expected.norm()
             print("Flash expert", offset, n, pcc.item(), error.item())
             assert pcc > 0.99 and error < 0.1
-            if checkpoint is not None:
-                a, b = checkpoint[slot % 2]
-                target = clamped_relu2(src @ a.float(), 16.0) @ b.float()
-                original_error = (actual - target).norm() / target.norm()
-                original_pcc = torch.corrcoef(torch.stack([actual.flatten(), target.flatten()]))[0, 1]
-                print("Flash paired checkpoint", slot, n, original_pcc.item(), original_error.item())
-                assert original_pcc > 0.99 and original_error < 0.1
     op.close()
-    ckpt.close()
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)

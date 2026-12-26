@@ -76,7 +76,7 @@ class TtDenseMlp:
         self.activation = [*softcap, bf16, unary(op.RELU), unary(op.SQUARE), bf16]
 
     def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        if self.project is not None and x.shape[2] == 4 * 640:
+        if self.project is not None and x.shape[2] in (2 * 640, 3 * 640, 4 * 640):
             # SP rows store each lane's 640 tokens contiguously. Keep each
             # projection in L1 and preserve the F1 reduction and rounding.
             parts = []

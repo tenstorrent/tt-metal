@@ -46,10 +46,10 @@ namespace llk_perf
 {
 
 // Both builds, before the TRISCs run, as metal's firmware does before each kernel: zero the debug feature chicken bits
-// (L1 arbitration among them) an earlier program may have left set. Not counter work.
+// (L1 arbitration among them) an earlier program may have left set. Not counter work. Quasar ttsim refuses the write.
 inline void clear_debug_features()
 {
-#if !defined(TT_METAL_TTSIM)
+#if !(defined(ARCH_QUASAR) && defined(TT_METAL_TTSIM))
     llk::perf::clear_debug_feature_disable();
 #endif
 }
@@ -256,11 +256,7 @@ constexpr std::uint32_t COUNTED_ZONES_REG = LAUNCH_WORD_OVERLAY_BASE + LAUNCH_WO
 
 inline __attribute__((always_inline)) std::uint32_t launch_word()
 {
-#if defined(TT_METAL_TTSIM) // ttsim models no counter registers
-    return 0;
-#else
     return *reinterpret_cast<volatile std::uint32_t*>(COUNTED_ZONES_REG) & LAUNCH_WORD_MASK;
-#endif
 }
 
 inline __attribute__((always_inline)) std::uint32_t counted_zones()
@@ -325,9 +321,6 @@ inline __attribute__((always_inline)) void route_l1_client(std::uint32_t cmd)
 // reads of an L1 config before the release alone moved the TRISCs' timing.
 inline void configure_hardware()
 {
-#if defined(TT_METAL_TTSIM) // ttsim models no counter registers
-    return;
-#endif
     llk::perf::configure(llk::perf::bank_regs(Bank::INSTRN_THREAD));
     llk::perf::configure(llk::perf::bank_regs(Bank::FPU));
     llk::perf::configure(llk::perf::bank_regs(Bank::TDMA_UNPACK));
@@ -508,9 +501,6 @@ static_assert(PERF_COUNTERS_LAYOUT_END <= llk_profiler::EPOCH_ADDR, "Perf counte
 // PERF_CNT_ALL reaches only INSTRN_THREAD and FPU; the other banks take the pulse on their own control register.
 inline __attribute__((always_inline)) void arm_all_counters(std::uint32_t zone_id)
 {
-#if defined(TT_METAL_TTSIM)
-    return;
-#endif
     ckernel::fence_compiler();
     const std::uint32_t arm_cmd = detail::arm_cmds[zone_id];
     llk::perf::write(llk::perf::PERF_CNT_ALL, arm_cmd);
@@ -529,9 +519,6 @@ inline __attribute__((always_inline)) void arm_all_counters(std::uint32_t zone_i
 
 inline __attribute__((always_inline)) void freeze_all_counters()
 {
-#if defined(TT_METAL_TTSIM)
-    return;
-#endif
     ckernel::fence_compiler();
     llk::perf::stop_all();
     llk::perf::write(llk::perf::bank_regs(Bank::TDMA_UNPACK).control, llk::perf::STOP);
@@ -552,9 +539,6 @@ inline __attribute__((always_inline)) void freeze_all_counters()
 // in math_matmul), so it runs only after the windows: in a rendezvous, or on the measured thread in read_last_zone.
 inline __attribute__((always_inline)) void read_all_counters([[maybe_unused]] std::uint32_t zone_id)
 {
-#if defined(TT_METAL_TTSIM)
-    return;
-#endif
     ckernel::fence_compiler();
     std::uint32_t cycles_base              = PERF_COUNTERS_ZONES_BASE + zone_id * PERF_COUNTERS_ZONE_SIZE;
     volatile std::uint32_t* bank_cycles    = reinterpret_cast<volatile std::uint32_t*>(cycles_base);

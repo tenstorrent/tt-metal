@@ -14,10 +14,11 @@ G1 returns fresh handoff buffers per chunk and G2 takes the received segments as
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import Optional
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer, stage_kv_cache_seq_len
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
@@ -48,22 +49,19 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_handoff_in = None
         super().__init__(mesh_device, hf_config, state_dict, config)
 
+    def _mtp_config_and_cache(self, k: int):
+        if getattr(self.hf_config, "model_type", None) != "glm_loop_text":
+            return super()._mtp_config_and_cache(k)
+
+        from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
+
+        return MTPConfig.from_hf_config(self.hf_config, num_levels=k), Path(self.config.weight_cache_path) / "mtp"
+
     def _new_model(self, **kwargs):
         # The gates are host bf16 weights, never in the TTNN cache; they join the (cache-only) state dict here, after
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
         return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
-
-    def _kv_cache_seq_len(self) -> int:
-        """On a stage running loop pass 2 every slot holds the window ring past max_seq_len."""
-        return stage_kv_cache_seq_len(
-            self.hf_config,
-            self.config.first_layer_idx,
-            self.config.num_layers,
-            self.config.loop_passes,
-            self.config.max_seq_len,
-            self.config.chunk_size,
-        )
 
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""

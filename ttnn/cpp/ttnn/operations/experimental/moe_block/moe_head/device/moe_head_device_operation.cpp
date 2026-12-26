@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_head_device_operation.hpp"
+#include "head_model.hpp"
 #include <tracy/Tracy.hpp>
 
 #include <unordered_map>
@@ -71,6 +72,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
     }
     const uint32_t row_blocks = attrs.config.shape.row_blocks;
     out.row_blocks = row_blocks;
+    out.active_blocks = attrs.active_blocks;
     out.block = 0;
     out.split = attrs.split;
     if (row_blocks > 1) {
@@ -90,7 +92,6 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
                 row_blocks);
             return static_cast<uint32_t>(pages / row_blocks / num_banks * buffer->aligned_page_size());
         };
-        out.merged = true;
         out.x_stride = stride(args.x, "x");
         out.y_stride = stride(args.y, "y");
         const auto specs = head_words(*attrs.model);
@@ -116,10 +117,12 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.layout.row_tiles_per_core,
         config.layout.row_chunks,
         config.layout.k_step_tiles,
+        config.layout.segment_steps,
+        config.layout.gate_up_accumulation_tiles,
         config.layout.engine_columns,
         config.layout.compact_reduce_scatter_zones,
         config.layout.router_iterations,
-        config.gather_shared_input,
+        config.layout.whole_k_families,
         config.shape.rows,
         config.shape.accumulators,
         config.fidelity,
@@ -134,7 +137,8 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         args.shared_input.has_value(),
         args.shared_input ? args.shared_input->tensor_spec() : args.x.tensor_spec(),
         attrs.config.shape.row_blocks,
-        attrs.split);
+        attrs.split,
+        attrs.active_blocks);
 }
 
 MoEHeadDeviceOperation::program_factory_t MoEHeadDeviceOperation::select_program_factory(
@@ -146,6 +150,10 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     TT_FATAL(attrs.model != nullptr, "moe_head: the host model is missing");
     const auto shapes = head_tensor_shapes(*attrs.model);
+    const auto& model = *attrs.model;
+    TT_FATAL(
+        args.w.tensor_spec() == model.weight_spec(),
+        "moe_head: shared weights do not match the planned DRAM layout. Reprepare the head weights.");
     check_dram(args.x, "x");
     const auto& index = args.router_index;
     const auto& router = attrs.config.shape;
@@ -160,19 +168,17 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
         const auto& shared = *args.shared_input;
         const auto& shape = attrs.config.shape;
         check_dram(shared, "shared_input");
-        const auto shared_width =
-            attrs.config.gather_shared_input ? shape.hidden_dim / shape.tp_size : shape.hidden_dim;
         TT_FATAL(
             shape.nongated && shape.latent.has_value(),
             "moe_head: a separate shared input requires a non-gated latent MoE");
         TT_FATAL(
             shared.logical_shape().rank() == 4 && shared.logical_shape()[0] == 1 && shared.logical_shape()[1] == 1 &&
                 shared.logical_shape()[-2] == shape.rows * shape.row_blocks &&
-                shared.logical_shape()[-1] == shared_width && shared.layout() == Layout::TILE &&
+                shared.logical_shape()[-1] == shape.hidden_dim && shared.layout() == Layout::TILE &&
                 shared.dtype() == DataType::BFLOAT16 && !shared.is_sharded() && shared.device() == args.x.device(),
             "moe_head: shared_input must be interleaved bf16 TILE [1, 1, {}, {}] on x's mesh, got {}",
             shape.rows * shape.row_blocks,
-            shared_width,
+            shape.hidden_dim,
             shared.logical_shape());
     }
     const auto& x_shape = args.x.logical_shape();

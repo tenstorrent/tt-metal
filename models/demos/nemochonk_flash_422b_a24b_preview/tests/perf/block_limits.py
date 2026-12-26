@@ -12,8 +12,8 @@ import math
 from pathlib import Path
 from statistics import median
 
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import nrmse, pcc
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH, FlashStage
+from tt_py_test_utils_common.measure.accuracy import nrmse, pcc
 from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures, perf_failure
 
 # The GLM FFN clock measures seven program sums. The line × ring donor's

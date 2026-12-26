@@ -2,16 +2,18 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/tensor_accessor.h"
 #include "api/buffer_types.hpp"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include <cstdint>
@@ -23,85 +25,53 @@ using address_t = uint32_t;
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t my_chip_id = get_compile_time_arg_val(0);
-constexpr uint32_t reserved_packet_header_cb_id = get_compile_time_arg_val(1);
-constexpr uint32_t num_packet_headers_storable = get_compile_time_arg_val(2);
-constexpr uint32_t cb0_id = get_compile_time_arg_val(3);
-constexpr uint32_t packet_size_in_pages = get_compile_time_arg_val(4);
-constexpr uint32_t tensor0_page_size = get_compile_time_arg_val(5);
-constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(6);
-constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(7);
-constexpr ccl_routing_utils::line_multicast_route_info_t forward_multicast_route_info =
-    ccl_routing_utils::get_line_multicast_route_info_from_args<8>();
-constexpr ccl_routing_utils::line_multicast_route_info_t backward_multicast_route_info =
-    ccl_routing_utils::get_line_multicast_route_info_from_args<8 + ccl_routing_utils::num_line_multicast_args>();
-// The accessor args of the persistent buffer tensor come after the two route blocks.
-constexpr auto buffer_args = TensorAccessorArgs<8 + 2 * ccl_routing_utils::num_line_multicast_args>();
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t packet_size_in_pages = get_arg(args::packet_size_in_pages);
+constexpr uint32_t tensor0_page_size = get_arg(args::tensor0_page_size);
+constexpr auto forward_route = get_arg(args::forward_route);
+constexpr auto backward_route = get_arg(args::backward_route);
+constexpr ccl_routing_utils::line_multicast_route_info_t forward_multicast_route_info = {
+    .dst_mesh_id = static_cast<uint16_t>(forward_route[0]),
+    .dst_chip_id = static_cast<uint16_t>(forward_route[1]),
+    .e_num_hops = static_cast<uint16_t>(forward_route[2]),
+    .w_num_hops = static_cast<uint16_t>(forward_route[3]),
+    .n_num_hops = static_cast<uint16_t>(forward_route[4]),
+    .s_num_hops = static_cast<uint16_t>(forward_route[5]),
+};
+constexpr ccl_routing_utils::line_multicast_route_info_t backward_multicast_route_info = {
+    .dst_mesh_id = static_cast<uint16_t>(backward_route[0]),
+    .dst_chip_id = static_cast<uint16_t>(backward_route[1]),
+    .e_num_hops = static_cast<uint16_t>(backward_route[2]),
+    .w_num_hops = static_cast<uint16_t>(backward_route[3]),
+    .n_num_hops = static_cast<uint16_t>(backward_route[4]),
+    .s_num_hops = static_cast<uint16_t>(backward_route[5]),
+};
 
 void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
 
-    size_t arg_idx = 0;
-    const size_t out_ready_sem_bank_addr =
-        get_common_arg_val<uint32_t>(ttnn::ccl::AllReduceSemaphoreCommonArgs::semaphore);
-    // The base address of the persistent buffer tensor. Common arg 1 follows the semaphore address.
-    const address_t buffer_address = get_common_arg_val<address_t>(1);
-    uint32_t num_tiles_per_core = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t num_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t first_core_tile_start_offset = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t num_cores = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t num_mcast_cores = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_mcast_ranges = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t link = get_arg_val<uint32_t>(arg_idx++);
+    const size_t out_ready_sem_bank_addr = GlobalSemaphore(global_sem::semaphore).address();
+    uint32_t num_tiles_per_core = get_arg(args::num_tiles_per_core);
+    uint32_t num_tiles_to_read = get_arg(args::num_tiles_to_read);
+    // The varargs hold, per output core of this link, its NoC x, then its NoC y, then its buffer shard id.
+    uint32_t num_cores = get_arg(args::num_cores);
 
     Noc noc_obj;
-    CircularBuffer cb_packet_header(reserved_packet_header_cb_id);
-    CircularBuffer cb0(cb0_id);
-    const auto reduction_buffer = TensorAccessor(buffer_args, buffer_address);
+    DataflowBuffer cb0(dfb::src0);
+    const auto reduction_buffer = TensorAccessor(tensor::buffer);
 
-    tt_l1_ptr uint32_t* core_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_cores;
-    tt_l1_ptr uint32_t* core_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_cores;
-    tt_l1_ptr uint32_t* buffer_shard_id = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_cores;
-
-    tt_l1_ptr uint32_t* mcast_dest_noc_start_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_mcast_ranges;
-    tt_l1_ptr uint32_t* mcast_dest_noc_start_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_mcast_ranges;
-    tt_l1_ptr uint32_t* mcast_dest_noc_end_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_mcast_ranges;
-    tt_l1_ptr uint32_t* mcast_dest_noc_end_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-    arg_idx += num_mcast_ranges;
-
-    size_t arg_for_fab = arg_idx;
     // Open the fabric connection at the same time we build but only start the "open" process and don't
     // require it to finish before exiting because open_finish requires a barrier which can impact performance
     // We do open_finish later - deferred as late as possible
-    auto fabric_connection =
-        FabricConnectionManager::build_from_args<FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
-            arg_idx);
-
-    // packet header cb
-    cb_packet_header.reserve_back(1);
-    auto packet_header_buffer_addr_forward = cb_packet_header.get_write_ptr();
-    cb_packet_header.push_back(1);
-    cb_packet_header.reserve_back(1);
-    auto packet_header_buffer_addr_backward = cb_packet_header.get_write_ptr();
-    cb_packet_header.push_back(1);
-    cb_packet_header.reserve_back(1);
+    auto fabric_connection = FabricConnectionManager::build_from_optional_bindings<
+        FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
+        fabric::get_token_if_present<"forward">(), fabric::get_token_if_present<"backward">());
 
     // pre-populate packet headers
-    volatile PACKET_HEADER_TYPE* pkt_hdr_forward =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_forward);
-    volatile PACKET_HEADER_TYPE* pkt_hdr_backward =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_backward);
+    volatile PACKET_HEADER_TYPE* pkt_hdr_forward = PacketHeaderPool::allocate_header();
+    volatile PACKET_HEADER_TYPE* pkt_hdr_backward = PacketHeaderPool::allocate_header();
     ccl_routing_utils::fabric_set_line_multicast_route(pkt_hdr_forward, forward_multicast_route_info);
     ccl_routing_utils::fabric_set_line_multicast_route(pkt_hdr_backward, backward_multicast_route_info);
 
@@ -111,7 +81,7 @@ void kernel_main() {
 
     // 1. mcast via fabric to remote tensor addresses
     uint32_t tiles_read = 0;
-    uint32_t shard_tile_id = first_core_tile_start_offset;
+    uint32_t shard_tile_id = 0;
     uint32_t core_id = 0;
     uint32_t writer_chip_offset = my_chip_id * num_tiles_per_core * tensor0_page_size;
 
@@ -122,9 +92,10 @@ void kernel_main() {
         size_t l1_read_addr = cb0.get_read_ptr();
 
         const uint64_t noc0_dest_noc_addr = reduction_buffer.get_shard_noc_addr(
-            buffer_shard_id[core_id], writer_chip_offset + shard_tile_id * tensor0_page_size);
+            get_vararg(2 * num_cores + core_id), writer_chip_offset + shard_tile_id * tensor0_page_size);
 
-        uint64_t sema_noc_addr = safe_get_noc_addr(core_noc_x[core_id], core_noc_y[core_id], out_ready_sem_bank_addr);
+        uint64_t sema_noc_addr =
+            safe_get_noc_addr(get_vararg(core_id), get_vararg(num_cores + core_id), out_ready_sem_bank_addr);
 
         // This issues a flush barrier
         if (shard_tile_id + num_tiles_to_read_this_core >= num_tiles_per_core ||
@@ -165,7 +136,7 @@ void kernel_main() {
     // Device 2.0 migration: legacy primitive retained: out_ready_sem_bank_addr is the address of a GlobalSemaphore.
     // Semaphore<> binds to per-program ids via get_semaphore<>(id), so it cannot wrap a GlobalSemaphore.
     for (uint32_t i = 0; i < core_id; i++) {
-        noc_semaphore_inc(safe_get_noc_addr(core_noc_x[i], core_noc_y[i], out_ready_sem_bank_addr), 1);
+        noc_semaphore_inc(safe_get_noc_addr(get_vararg(i), get_vararg(num_cores + i), out_ready_sem_bank_addr), 1);
     }
     if (fabric_connection.is_logically_connected()) {
         fabric_connection.close_start();

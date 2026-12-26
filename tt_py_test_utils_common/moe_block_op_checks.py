@@ -23,7 +23,7 @@ from loguru import logger
 
 import ttnn
 from tt_py_test_utils_common.ci_failure import assert_perf_gate
-from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, profile_realtime_program_merged
 
 # the MoE block's ops, each by a path its program's kernel sources contain
 BLOCK_OPS = {
@@ -97,10 +97,10 @@ class MeshBarrier:
         ttnn.deallocate(self.tok)
 
 
-def op_device_times(mesh_device, run_fn, ops: dict = BLOCK_OPS, *, on_records=None):
+def op_device_times(mesh_device, run_fn, ops: dict = BLOCK_OPS):
     """run_fn's programs on the real-time profiler: {op: [device ns of each of its programs, in dispatch order]}
     (each program's slowest chip), plus the programs that matched no op under "other"."""
-    _, per_program = profile_realtime_program_merged(mesh_device, run_fn, on_records=on_records)
+    _, per_program = profile_realtime_program_merged(mesh_device, run_fn)
     out = {op: [] for op in ops}
     out["other"] = []
     for entry in per_program.values():
@@ -110,24 +110,14 @@ def op_device_times(mesh_device, run_fn, ops: dict = BLOCK_OPS, *, on_records=No
     return out
 
 
-def traced_op_device_times(
-    mesh_device, trace_id, replays: int, ops: dict = BLOCK_OPS, after_replay=None, *, on_records=None
-):
+def traced_op_device_times(mesh_device, trace_id, replays: int, ops: dict = BLOCK_OPS, after_replay=None):
     """Each of `replays` executions of a captured trace on its own profiler window (a trace's programs keep one runtime
     id, so replays in one window merge into one record): {op: [device ns a replay]}. after_replay(): e.g. fold the
-    replay's outputs into a DeterminismMarker (outside the timed program set: its own programs land in "other").
-    on_records receives one list of unmerged chip records per measured replay, excluding warmup."""
+    replay's outputs into a DeterminismMarker (outside the timed program set: its own programs land in "other")."""
     out = {op: [] for op in ops}
     out["other"] = []
     for _ in range(PERF_WARMUP):
         ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-    if on_records is not None:
-        # The profiler delivers records asynchronously, even after a blocking
-        # warmup. Trace replays reuse runtime IDs. Drain one untimed window
-        # before requiring exactly one record per chip for each measured op.
-        profile_realtime_program_merged(
-            mesh_device, lambda: ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-        )
     for _ in range(replays):
 
         def one():
@@ -135,10 +125,77 @@ def traced_op_device_times(
             if after_replay is not None:
                 after_replay()
 
-        t = op_device_times(mesh_device, one, ops, on_records=on_records)
+        t = op_device_times(mesh_device, one, ops)
         for op, v in t.items():
             out[op].extend(v)
     return out
+
+
+def traced_block_device_times(mesh_device, trace_id, replays: int, ops: dict = BLOCK_OPS):
+    """Longest chip-local MoE block span plus per-op critical-path times over `replays` traced replays.
+
+    For each replay, computes each chip's local `(tail_end - head_start) / frequency` and takes the maximum across
+    all chips (avoiding cross-op arrival-skew double-counting from summing per-op maxima; excludes inter-chip start
+    skew when no MeshBarrier precedes the head). Returns `(e2e_ns, per_op_ns, min_freq_ghz)`.
+    """
+    num_chips = mesh_device.get_num_devices() if hasattr(mesh_device, "get_num_devices") else 1
+    e2e_ns = []
+    per_op = {op: [] for op in ops}
+    per_op["other"] = []
+    min_freq = float("inf")
+    for _ in range(PERF_WARMUP):
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    # A blocking replay may still have profiler records in flight. Drain
+    # an untimed window before matching the reused runtime IDs by chip.
+    profile_realtime_program_merged(
+        mesh_device, lambda: ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    )
+    for _ in range(replays):
+
+        def one():
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+
+        _, records = profile_realtime_program(mesh_device, one, collect_all=True)
+        # Per-program merged max duration (same critical-path definition as op_device_times)
+        by_prog = {}
+        # Per-chip earliest moe_head start and latest moe_tail end for chip-local block span
+        chip_head_start = {}
+        chip_tail_end = {}
+        chip_head_cnt = {}
+        chip_tail_cnt = {}
+        chip_freq = {}
+        for rec in records:
+            rid = rec["runtime_id"]
+            if not rid:
+                continue
+            srcs = [s.replace("\\", "/") for s in rec["kernel_sources"]]
+            op = next((name for name, path in ops.items() if any(path in s for s in srcs)), "other")
+            entry = by_prog.setdefault(rid, {"op": op, "duration_ns": 0.0})
+            entry["duration_ns"] = max(entry["duration_ns"], rec["duration_ns"])
+            cid = rec["chip_id"]
+            freq = rec["frequency"]
+            min_freq = min(min_freq, freq)
+            if op == "moe_head":
+                chip_head_start[cid] = min(chip_head_start.get(cid, rec["start_timestamp"]), rec["start_timestamp"])
+                chip_head_cnt[cid] = chip_head_cnt.get(cid, 0) + 1
+                chip_freq[cid] = freq
+            elif op == "moe_tail":
+                chip_tail_end[cid] = max(chip_tail_end.get(cid, rec["end_timestamp"]), rec["end_timestamp"])
+                chip_tail_cnt[cid] = chip_tail_cnt.get(cid, 0) + 1
+                chip_freq[cid] = freq
+        for entry in by_prog.values():
+            per_op[entry["op"]].append(entry["duration_ns"])
+        common_chips = set(chip_head_start) & set(chip_tail_end)
+        assert len(common_chips) == num_chips, (
+            f"incomplete RT profiler records: head {len(chip_head_start)}, tail {len(chip_tail_end)}, "
+            f"common {len(common_chips)}, expected {num_chips} chips"
+        )
+        assert len(set(chip_head_cnt.values())) == 1 and chip_head_cnt == chip_tail_cnt, (
+            f"mismatched head/tail record counts across chips (stale replay?): "
+            f"head={set(chip_head_cnt.values())}, tail={set(chip_tail_cnt.values())}"
+        )
+        e2e_ns.append(max((chip_tail_end[c] - chip_head_start[c]) / chip_freq[c] for c in common_chips))
+    return e2e_ns, per_op, min_freq
 
 
 def median_us(ns_list):

@@ -202,9 +202,13 @@ def test_sparse_sdpa_scaled_fp8_kv_multi_query_tile(device):
 
 
 @run_for_blackhole()
-def test_sparse_sdpa_scaled_fp8_vk(device, expect_error):
-    """The compact query scores K and returns V without reading the cache's BF16 field."""
-    H, S, T, TOPK = 32, 160, 4096, 2048
+@pytest.mark.parametrize("whole_queries", [False, True], ids=["flash_rows", "one_query_per_core"])
+def test_sparse_sdpa_scaled_fp8_vk(device, expect_error, whole_queries):
+    """Check separate V and K columns with and without the split-K merge."""
+    H, T, TOPK = 32, 4096, 2048
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    S = cores if whole_queries else 160
     q, _, indices = make_inputs(H, S, T, TOPK, 256, lambda s: 1 + s * 31, seed=35)
     packed, logical = make_scaled_kv_cache(device, 1, T, seed=36, block_amax=[8, 2, 1, 4])
     fmt = ttnn.transformer.SparseKVFormat.SCALED_FP8_VK
@@ -216,6 +220,8 @@ def test_sparse_sdpa_scaled_fp8_vk(device, expect_error):
 
     actual = run(packed)
     assert tuple(actual.shape) == (1, H, S, 256)
+    if cores in (110, 120):
+        assert split_k_ran(device, tt_q, packed, tt_idx, fmt, 128, v_dim=256) == (not whole_queries)
     # Exercise both gather loops. Each row ends at the fourth FP32 scale, but
     # every destination still starts at a full page stride, even across a NoC split.
     torch.testing.assert_close(run(unstaged_kv(device, packed)), actual, atol=0, rtol=0)

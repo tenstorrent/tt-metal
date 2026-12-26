@@ -7,7 +7,6 @@ import contextlib
 from typing import Optional
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart
 from models.demos.deepseek_v3_d_p.tt.mla.utils import l1_if_fits
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, declared_seq_shard_factor
 
@@ -150,8 +149,7 @@ class SparseKvTransport:
         )
 
     def _kv_send(self, storage, output, plan, part, slot, *, scaled_fp8_vk=False):
-        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid: REST (after
-        a pre-send) as one program for the mesh, the pre-send and ALL a program per chip."""
+        """Move the requested rows into the compact buffer on the planner's dispatch grid."""
         return self._dispatch.dispatch(
             storage,
             output,
@@ -159,7 +157,6 @@ class SparseKvTransport:
             part,
             query_rows=self.indexer_indices_shape()[2],
             sp_axis=self.sp_axis,
-            single_program=part == SparseKvDispatchPart.REST,
             scaled_fp8_vk=scaled_fp8_vk,
             **slot,
         )

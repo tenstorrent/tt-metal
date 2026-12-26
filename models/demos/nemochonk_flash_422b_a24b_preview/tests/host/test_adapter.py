@@ -14,6 +14,7 @@ from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 from models.demos.common.prefill.runners.runner_utils import compute_layer_split
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_params
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.runtime import FlashRuntime
 
 
@@ -56,8 +57,7 @@ def test_contract(adapter, expect_error):
 
 
 @pytest.mark.parametrize("width", [1, 4])
-@pytest.mark.parametrize("conversion", [None, "projected"])
-def test_serving_terminal_state(adapter, monkeypatch, expect_error, width, conversion):
+def test_serving_terminal_state(adapter, monkeypatch, expect_error, width):
     from models.demos.nemochonk_flash_422b_a24b_preview.tt import decoder
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.layer import FlashLayer
 
@@ -81,9 +81,7 @@ def test_serving_terminal_state(adapter, monkeypatch, expect_error, width, conve
             assert not state_only
             return x
 
-    def build_layer(mesh, cfg, stage, layer, weights, *, routed_conversion, balance_experts):
-        assert routed_conversion == conversion
-        assert balance_experts is (width == 1 and conversion == "projected")
+    def build_layer(mesh, cfg, stage, layer, weights):
         if layer != 51:
             return EarlierLayer(layer)
         last = object.__new__(FlashLayer)
@@ -101,13 +99,14 @@ def test_serving_terminal_state(adapter, monkeypatch, expect_error, width, conve
         return last
 
     monkeypatch.setattr(decoder, "FlashLayer", build_layer)
+    monkeypatch.setattr(
+        decoder, "activation_prefix", lambda x, rows: SimpleNamespace(dtype=x.dtype, shape=(1, 1, rows, 4224))
+    )
     monkeypatch.setattr(ttnn, "slice", lambda x, *args: x)
     monkeypatch.setattr(ttnn, "concat", lambda parts, dim: events.append("concat") or residual)
     monkeypatch.setattr(ttnn, "zeros_like", lambda x: x)
     ref = SimpleNamespace(cfg=vars(cfg), w=dict.fromkeys(range(26, 52)))
-    model = decoder.FlashDecoderStage(
-        object(), ref, 1, users=4, forward_chunks=width, kv_only_last_layer=True, routed_conversion=conversion
-    )
+    model = decoder.FlashDecoderStage(object(), ref, 1, users=4, forward_chunks=width, kv_only_last_layer=True)
     for observe in (False, True):
         events.clear()
         seen = []
@@ -181,12 +180,14 @@ def test_completions(adapter, monkeypatch, expect_error, width):
     assert rt.config.shared_expert_weights_dtype == ttnn.bfloat8_b
     assert rt.config.sparse_kv_cache_format == adapter.default_sparse_kv_cache_format
     assert rt.config.gate_fallback_mode.name == "DEVICE_FP32"
-    rt.compile(None)
-    assert not rt._prefixes
+    state = StageState(None, None)
+    rt.compile(state)
+    assert rt._prefixes is state.live_prefixes and not state.live_prefixes
     events.clear()
     rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: events.append(args)))
     chunks = [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2592), PrefillChunk(2, 0, 7), EMPTY_CHUNK][:width]
-    rt.prefill_forward(None, None, chunks)
+    rt.prefill_forward(None, state, chunks)
+    assert state.live_prefixes == {c.slot_id: c.actual_end for c in chunks if not c.is_empty}
     expected = []
     for i in range(26):
         for lane, c in enumerate(chunks):
@@ -194,10 +195,10 @@ def test_completions(adapter, monkeypatch, expect_error, width):
                 expected.extend([("write", i, lane), "sync", (i, i + 1, c.slot_id, c.actual_start, c.actual_end)])
     assert events == expected
     with expect_error(ValueError, "Unowned slot"):
-        rt.prefill_forward(None, None, [PrefillChunk(1, 32, 64)] + [EMPTY_CHUNK] * (width - 1))
+        rt.prefill_forward(None, state, [PrefillChunk(1, 32, 64)] + [EMPTY_CHUNK] * (width - 1))
     assert events == expected
     with expect_error(ValueError, "completion transport"):
-        rt.prefill_forward(None, None, chunks, d2h_service=object())
+        rt.prefill_forward(None, state, chunks, d2h_service=object())
     assert events == expected
     rt.set_layer_completion_sink(None)
     monkeypatch.setattr(rt, "_ensure_packed_ack_records", lambda: None)
@@ -208,7 +209,7 @@ def test_completions(adapter, monkeypatch, expect_error, width):
         lambda service, metadata, ack_layer: events.append((ack_layer, metadata)),
     )
     events.clear()
-    rt.prefill_forward(None, None, chunks, d2h_service=object(), metadata_msg=chunks[0])
+    rt.prefill_forward(None, state, chunks, d2h_service=object(), metadata_msg=chunks[0])
     assert moe_metadata_seen[-1] is chunks[0]
     assert events == [
         item
@@ -217,6 +218,30 @@ def test_completions(adapter, monkeypatch, expect_error, width):
         if not c.is_empty
         for item in (("write", i, lane), (i, c))
     ]
+    # A new request can retire at a shorter prefix without altering other slots.
+    previous = dict(state.live_prefixes)
+    replacement = [PrefillChunk(1, 0, 1)] + [EMPTY_CHUNK] * (width - 1)
+    rt.prefill_forward(None, state, replacement)
+    assert state.live_prefixes == {**previous, 1: 1}
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_warm_rotated_cache_writers_for_each_local_dsa(rank):
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.decoder import FlashDecoderStage
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+
+    state = SimpleNamespace(dsa=object())
+    warmed = []
+    stage = FlashDecoderStage.__new__(FlashDecoderStage)
+    stage.layers = [
+        SimpleNamespace(
+            dsa=i in FlashConfig.DSA_LAYERS,
+            attention=SimpleNamespace(warm_eager_transport=lambda cache, idx=i: warmed.append((idx, cache))),
+        )
+        for i in range(26 * rank, 26 * (rank + 1))
+    ]
+    stage.warm_eager_transport(state)
+    assert warmed == [(i, state.dsa) for i in FlashConfig.DSA_LAYERS if i // 26 == rank]
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -224,7 +249,7 @@ def test_completions(adapter, monkeypatch, expect_error, width):
 def test_trace_warms_padded_head_before_full_capture(monkeypatch, rank, width):
     rt = FlashRuntime.__new__(FlashRuntime)
     rt.config = replace(stage_params(rank, width), use_trace=True)
-    rt.model = SimpleNamespace(warm_rotated_gathers=lambda state: events.append("rotated"))
+    rt.model = SimpleNamespace(warm_eager_transport=lambda state: events.append("transport"))
     rt.mesh_device = object()
     rt.compiled = False
     rt._prefixes = {}
@@ -243,17 +268,89 @@ def test_trace_warms_padded_head_before_full_capture(monkeypatch, rank, width):
         rt._prefixes[0] = chunks[0].actual_end
         events.append("partial")
 
-    caches = object()
+    caches = StageState(None, None)
     monkeypatch.setattr(rt, "_meta_words_dev", metadata)
     monkeypatch.setattr(rt, "_packed_warm_input", lambda chunks: chunks)
     monkeypatch.setattr(rt, "_run", warm)
     monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh: events.append("sync"))
     prepare = "_prepare_trace" if width == 1 else "_prepare_trace_packed"
     monkeypatch.setattr(rt, prepare, lambda state: events.append("full"))
+    monkeypatch.setattr(rt, "_tail_forward", lambda state, capture: events.append(("tail", capture)))
     rt.compile(caches)
     rt.compile(caches)
-    assert events == ["partial", "rotated", "sync", "full"]
-    assert not rt._prefixes and rt.compiled
+    tails = width == 1
+    assert rt._use_tail_trace == tails
+    extra = [("tail", False), "sync"] if tails else []
+    assert events == ["partial", "transport", "sync", "full", *extra]
+    assert rt._prefixes is caches.live_prefixes and not caches.live_prefixes and rt.compiled
+
+
+@pytest.mark.parametrize("mode", ["limited", "gather", "both", "miss"])
+def test_f1_tail_capture_lifecycle(monkeypatch, mode, expect_error):
+    """Keep full replays on low space. Failed captures release both sets of traces."""
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt import runtime
+
+    rt = FlashRuntime.__new__(FlashRuntime)
+    rt.config = replace(stage_params(0, 1), use_trace=True)
+    rt._use_tail_trace = True
+    rt._trace_captured = False
+    rt._controllers_by_real_count = {}
+    rt._on_layer_complete = rt._trace_output = None
+    rt._full_layers_from = 5120
+    rt._full_layer_gather_buffer_bounded = lambda: True
+    rt._trace_room = lambda: 124 if mode == "limited" else 125
+    rt._set_full_layers_dispatch = lambda flag: switches.append(flag)
+    rt.model = SimpleNamespace(set_trace_controller=lambda controller: restored.append(controller))
+    released, restored, switches, forwards = [], [], [], []
+    full = rt._controller = SimpleNamespace(
+        trace_bytes=lambda: 100 if rt._trace_captured else 0, release=lambda: released.append("full")
+    )
+    dispatch = SimpleNamespace(release=lambda: released.append("dispatch"))
+    rt._dispatch_captures = None if mode == "gather" else (dispatch, {})
+    monkeypatch.setattr(
+        runtime.TtPrefillRuntime, "_capture_trace_chunk", lambda self, kv: setattr(self, "_trace_captured", True)
+    )
+
+    tails = []
+
+    def controller(mesh):
+        name = "short-dispatch" if tails else "short-gather"
+        tails.append(SimpleNamespace(release=lambda: released.append(name)))
+        return tails[-1]
+
+    monkeypatch.setattr(runtime, "SubDeviceTraceController", controller)
+    rt.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: int(mode == "miss" and len(forwards) == 2))
+    rt._capture_into = lambda ctrl, forward: forward()
+    rt._tail_forward = lambda kv, capture: forwards.append((rt._controller, capture))
+
+    if mode == "miss":
+        with expect_error(RuntimeError, "compiled a new program"):
+            rt.capture_trace(None)
+        assert not rt._trace_captured and rt._tail_traces is rt._dispatch_captures is None
+        assert released == ["short-gather", "short-dispatch", "dispatch", "full"]
+        assert rt._controller is full and restored == [full, full] and switches == [True, False]
+        return
+
+    rt.capture_trace(None)
+    assert rt._trace_captured and rt._controller is full
+    assert forwards == [(controller, True) for controller in tails]
+    assert rt._chunk_trace_controller(0, 2560) is full
+    assert rt._chunk_trace_controller(32, 64) is full
+    assert rt._chunk_trace_controller(0, None) is full
+    deep = full if mode == "gather" else dispatch
+    assert rt._chunk_trace_controller(None, None) is deep
+    assert rt._chunk_trace_controller(5120, 7680) is deep
+    if mode == "limited":
+        assert not tails and not rt._tail_traces and rt._chunk_trace_controller(0, 1) is full
+    else:
+        assert len(tails) == (1 if mode == "gather" else 2)
+        assert rt._chunk_trace_controller(0, 1) is tails[0]
+        assert rt._chunk_trace_controller(5120, 5121) is tails[-1]
+        assert switches == ([] if mode == "gather" else [True, False])
+        assert restored == [full] * len(tails)
+    rt.release_captures()
+    assert rt._tail_traces is None and not rt._trace_captured
+    assert len(released) == len(tails) + 1 + int(mode != "gather")
 
 
 def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, expect_error):
@@ -265,6 +362,7 @@ def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, exp
     runtime.config = params
     runtime.compiled = runtime._trace_captured = True
     runtime._prefixes = {}
+    ends = runtime._prefixes
     service = runtime._trace_d2h_service = object()
     persistent = runtime._trace_metadata_msg = object()
     runtime._trace_input = object()
@@ -284,6 +382,8 @@ def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, exp
         with expect_error(ValueError, "socket metadata"):
             runtime.prefill_chunk(None, None, **pos, d2h_service=service)
         runtime.prefill_chunk(None, None, **pos, d2h_service=service, metadata_msg=record)
+    # Only the whole-chunk trace updates the prefix here. The eager control is stubbed.
+    assert runtime._prefixes is ends and ends == {1: 2560}
     assert events == [("replay", service, record), ("stage", record), ("eager", service, persistent)]
 
 
@@ -327,8 +427,9 @@ def test_packed_trace_uses_blaze_replay_for_whole_lanes(adapter, monkeypatch, ex
     with expect_error(ValueError, "Forward width"):
         run(full[:1])
     assert not events and not rt._prefixes
+    ends = rt._prefixes
     run(full)
-    assert rt._prefixes == {1: 5120, 2: 2560}
+    assert rt._prefixes is ends and ends == {1: 5120, 2: 2560}
     assert events == ([] if with_service else [("state", full)]) + [("replay", full)]
     with expect_error(ValueError, "multiple of 32"):
         run([PrefillChunk(1, 5121, 7681)] + [EMPTY_CHUNK] * 3)
@@ -340,7 +441,43 @@ def test_packed_trace_uses_blaze_replay_for_whole_lanes(adapter, monkeypatch, ex
         assert events == [("stage", record), ("tail", chunks)]
 
 
-def test_capture_uses_same_lane_for_state_and_completion(monkeypatch):
+@pytest.mark.parametrize("tail", [False, True])
+def test_traced_f1_acks_start_at_capture(monkeypatch, tail):
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt import runtime
+
+    rt = FlashRuntime.__new__(FlashRuntime)
+    rt.config = replace(stage_params(0, 1), use_trace=True)
+    rt.compiled = rt._trace_captured = False
+    rt.mesh_device = object()
+    rt._trace_input = object()
+    rt._trace_metadata = SimpleNamespace(scalars=object())
+    rt._trace_metadata_msg = object()
+    rt._controller = SimpleNamespace(has_layer_ack=lambda: False)
+    rt._on_layer_complete = None
+    service = object()
+    rt.set_d2h_ack_service(service)
+    sent = []
+    monkeypatch.setattr(runtime, "send_layer_ack", lambda **kw: sent.append((kw["d2h_service"], kw["metadata_msg"])))
+    monkeypatch.setattr(runtime, "to_planes", lambda y: y)
+
+    def forward(x, kv, *, chunks, device_chunks, on_write, moe_metadata, **kwargs):
+        assert device_chunks == [(rt._trace_metadata.scalars, rt._trace_metadata_msg)]
+        assert chunks == [PrefillChunk(0, 0, 2559 if tail else 2560)]
+        assert moe_metadata is (rt._trace_metadata_msg if tail else None)
+        if on_write is not None:
+            on_write(0, 0, chunks[0])
+        return x, {}
+
+    rt.model = SimpleNamespace(forward=forward)
+    rt._forward_flash(None, 1, tail=tail)
+    assert not sent
+    rt.compiled = True
+    rt._forward_flash(None, 1, tail=tail)
+    assert sent == [(service, rt._trace_metadata_msg)]
+
+
+@pytest.mark.parametrize("real", [1, 2, 3, 4])
+def test_capture_uses_same_lane_for_state_and_completion(monkeypatch, real, expect_error):
     from models.demos.nemochonk_flash_422b_a24b_preview.tt import runtime
 
     rt = FlashRuntime.__new__(FlashRuntime)
@@ -349,6 +486,7 @@ def test_capture_uses_same_lane_for_state_and_completion(monkeypatch):
     rt._trace_input = object()
     rt._controller = object()
     rt._trace_d2h_service = object()
+    rt.compiled = True
     rt._packed_metadata = [SimpleNamespace(scalars=object()) for _ in range(4)]
     rt._packed_padding = SimpleNamespace(forward_metadata=object())
     rt._packed_ack_records = [object() for _ in range(4)]
@@ -361,12 +499,25 @@ def test_capture_uses_same_lane_for_state_and_completion(monkeypatch):
         assert len(chunks) == len(device_chunks) == 4
         for lane, record in enumerate(device_chunks):
             assert record == (rt._packed_metadata[lane].scalars, rt._packed_ack_records[lane])
-            on_write(2, lane, chunks[lane])
+            assert chunks[lane].is_empty == (lane >= real)
+            if lane < real:
+                on_write(2, lane, chunks[lane])
         return x, {}
 
-    rt.model = SimpleNamespace(forward=forward)
-    assert rt._forward_traced(None) is rt._trace_input
-    assert sent == rt._packed_ack_records
+    rt.model = SimpleNamespace(
+        forward=forward, packed_trace_skips_empty_positions=runtime.FlashDecoderStage.packed_trace_skips_empty_positions
+    )
+    assert rt._real_counts_with_empty_tail() == [1, 2, 3]
+    if real == 4:
+        result = rt._forward_traced(None)
+    else:
+        result = rt._forward_traced_packed(None, active_chunks=real)
+    assert result is rt._trace_input
+    assert sent == rt._packed_ack_records[:real]
+    for bad in (0, 5):
+        with expect_error(ValueError, "live chunks"):
+            rt._forward_traced_packed(None, active_chunks=bad)
+    assert sent == rt._packed_ack_records[:real]
 
 
 def _socket_record(width, **override):
@@ -424,7 +575,6 @@ def test_moe_stage_reuses_one_record_then_clears_it_for_full_f1(adapter):
     dec = FlashDecoderStage.__new__(FlashDecoderStage)
     dec.embedding = None
     dec.kv_only_last_layer = False
-    dec.residual_dtype = ttnn.bfloat16
     dec.stage = adapter.stage_for(adapter.load_hf_config(), stage_params(0, 1))
     dec.layers = [layer] * 26
     record = _socket_record(1)
@@ -439,3 +589,61 @@ def test_moe_stage_reuses_one_record_then_clears_it_for_full_f1(adapter):
         )
         assert len(seen) == 26 and all(kwargs is seen[0] for kwargs in seen)
         assert seen[0] == ({} if end - start == 2560 else dict(forward_chunks=1, forward_metadata=record))
+
+
+@pytest.mark.parametrize("live", [1, 2, 3, 4])
+@pytest.mark.parametrize("tap", [False, True])
+def test_compact_forward_keeps_the_wire_and_user_map(adapter, monkeypatch, live, tap):
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt import decoder
+
+    dec = decoder.FlashDecoderStage.__new__(decoder.FlashDecoderStage)
+    dec.embedding = None
+    dec.kv_only_last_layer = False
+    dec.stage = adapter.stage_for(adapter.load_hf_config(), stage_params(0, 4))
+    height = 4 if tap else live
+    streams = SimpleNamespace(dtype=ttnn.bfloat16, shape=(1, 1, 4 * 640, 4224))
+    prefix = SimpleNamespace(dtype=ttnn.bfloat16, shape=(1, 1, height * 640, 4224))
+    moves = []
+
+    def crop(x, rows):
+        assert x is streams and rows == height * 640
+        moves.append("crop")
+        return prefix
+
+    def restore(x, rows):
+        assert x is prefix and rows == 4 * 640
+        moves.append("pad")
+        return streams
+
+    monkeypatch.setattr(decoder, "activation_prefix", crop)
+    monkeypatch.setattr(decoder, "pad_activation", restore)
+
+    chunks = [PrefillChunk(i, 0, 2560 if i < live - 1 else 13) for i in range(live)] + [EMPTY_CHUNK] * (4 - live)
+    metadata = _socket_record(4)
+
+    def observe(x, state, **kwargs):
+        assert kwargs["chunks"] is chunks
+        assert x is (prefix if height < 4 else streams)
+        layout = kwargs["packed_layout"]
+        assert (layout.capacity, layout.live, layout.retained) == (4, live, height)
+        ffn = kwargs["moe_kwargs"]
+        assert ffn["forward_metadata"] is metadata
+        assert ffn["forward_chunks"] == 4
+        assert ffn.get("active_chunks", 4) == live
+        assert ffn.get("residual_chunks", 4) == height
+        return x
+
+    dec.layers = [observe] * 26
+    taps = []
+    output, offsets = dec.forward(
+        streams,
+        None,
+        chunks=chunks,
+        prefix_lengths={15: 2560, **dict.fromkeys(range(live), 0)},
+        moe_metadata=metadata,
+        after_layer=(lambda i, c, h: taps.append(h)) if tap else None,
+    )
+    assert output is streams
+    assert offsets == {15: 2560, **{c.slot_id: c.actual_end for c in chunks[:live]}}
+    assert moves == (["crop", "pad"] if height < 4 else [])
+    assert taps == ([streams] * 26 if tap else [])

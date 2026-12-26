@@ -3,7 +3,6 @@
 
 import os
 
-import pytest
 import torch
 
 import ttnn
@@ -40,9 +39,8 @@ def _check_projected_rows(block, x, device_input, weights):
         ttnn.deallocate(kv)
 
 
-@pytest.mark.parametrize("gather_qkv", [False, True], ids=["scatter", "gather"])
 @stage_mesh
-def test_two_chunks(mesh_device, device_params, request, monkeypatch, gather_qkv):
+def test_two_chunks(mesh_device, device_params, request, monkeypatch):
     mesh = mesh_device
     ref = NemoChonkReference(
         {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=[3]
@@ -57,7 +55,6 @@ def test_two_chunks(mesh_device, device_params, request, monkeypatch, gather_qkv
         layer_num=1,
         seq_len=5120,
         slots=2,
-        gather_qkv=gather_qkv,
     )
     request.addfinalizer(block.release_sparse_mla_overlap_manager)
     cache = AttentionCache.allocate(mesh, extent=5120, layers=1, slots=2)

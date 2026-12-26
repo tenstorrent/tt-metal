@@ -3,29 +3,39 @@
 
 """One profile for both physical 4x4 tray halves."""
 
+
 import pytest
 
+import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_x_device_params
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
 
-def stage_mesh(test=None, *, payloads=None, **overrides):
-    sizes = payloads or [model_fabric_payload("mistral_5_flash")]
+def stage_mesh(test=None, **overrides):
+    size = model_fabric_payload("mistral_5_flash")
     decorate = pytest.mark.parametrize(
         "mesh_device,device_params",
         [
             pytest.param(
                 (4, 4),
                 torus_x_device_params(fabric_payload_size=size, l1_small_size=FlashConfig.L1_SMALL_SIZE, **overrides),
-                id="4x4-line-ring" if payloads is None else f"4x4-line-ring-{size}",
+                id="4x4-line-ring",
                 marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             )
-            for size in sizes
         ],
         indirect=True,
     )
     return decorate(test) if test is not None else decorate
+
+
+def check_worker_l1(mesh):
+    """Verify the effective per-core split once, outside the timed window."""
+    main, small = (
+        ttnn.get_memory_view(mesh, kind).total_bytes_per_bank for kind in (ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL)
+    )
+    print(f"Flash worker L1 main={main} small={small} total={main + small}", flush=True)
+    assert small == FlashConfig.L1_SMALL_SIZE
 
 
 def stage_params(rank, width):

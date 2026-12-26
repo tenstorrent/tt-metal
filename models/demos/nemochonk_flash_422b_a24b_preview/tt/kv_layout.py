@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 
 RECORD = 32
+KV_PAD_ALIGNMENT = 128  # The migration window spans up to four KV records.
 CONV_HISTORY = 3
 CONV_PAGE = 64
 TILE = 32
@@ -35,7 +36,6 @@ class GdpGeometry:
         self.v_all = self.nh_all * self.nhh * self.dv
         self.qw, self.kw, self.vw = self.nh * self.dk, self.nh * self.nhh * self.dk, self.nh * self.nhh * self.dv
         self.conv_w = self.qw + self.kw + self.vw  # conv channels per chip
-        self.gw = self.nh * self.dv  # gate / o_norm / wo input width per chip
 
     # K3.1 KdaStates and the common KDA table writer depend on this geometry.
     # A rectangular carry has two V bands per head. The uneven SP split leaves
@@ -68,22 +68,6 @@ class GdpGeometry:
         first, last = self._starts[sp_row : sp_row + 2]
         start = (tp_col * self.nh + first) * width
         return [(start + i, i) for i in range((last - first) * width)]
-
-    def channels(self, c: int) -> torch.Tensor:
-        """Checkpoint q|k|v channel ids (0 .. 28160) of column c in chip order: q (head, d), k (j, head, d),
-        v (j, head, dv)."""
-        h = torch.arange(self.nh) + c * self.nh
-        q = (h[:, None] * self.dk + torch.arange(self.dk)).flatten()
-        j = torch.arange(self.nhh)
-        k = ((h[None, :, None] * self.nhh + j[:, None, None]) * self.dk + torch.arange(self.dk)).flatten()
-        v = ((h[None, :, None] * self.nhh + j[:, None, None]) * self.dv + torch.arange(self.dv)).flatten()
-        return torch.cat([q, self.q_all + k, self.q_all + self.k_all + v])
-
-    def heads(self, c: int) -> torch.Tensor:
-        return torch.arange(self.nh) + c * self.nh
-
-    def gate_cols(self, c: int) -> torch.Tensor:
-        return torch.arange(self.gw) + c * self.gw
 
     # snapshot pages of one TP column
     @property
@@ -124,24 +108,19 @@ def is_dsa(cfg: dict, layer: int) -> bool:
 
 
 class KvLayout:
-    """The served cache's geometry for ``layers`` (global ids, 0 .. L-1 on this rank) of a model config ``cfg``;
-    ``extent``: the Kv configs' positions (the cache holds padded extent / (SP × TP) rows per chip), default ``max_seq``.
-    """
+    """Single-owner cache layout for the stage's global layer IDs."""
 
-    def __init__(
-        self, cfg: dict, mesh_shape, layers, chunk: int, max_seq: int, slots: int, banks: int = 8, extent=None
-    ):
+    def __init__(self, cfg: dict, mesh_shape, layers, chunk: int, max_seq: int, slots: int, banks: int = 8):
         self.sp, self.tp = (int(x) for x in mesh_shape)
         self.layers = list(layers)
         self.chunk, self.max_seq, self.slots, self.banks = chunk, max_seq, slots, banks
-        self.kv_extent = int(extent or max_seq)
         if (self.sp, self.tp, chunk, banks) != (4, 4, 2560, 8) or slots <= 0:
             raise ValueError("Flash requires a 4x4 stage, 2560 tokens and eight banks")
-        if not 0 < max_seq <= self.kv_extent <= 1048576 or self.kv_extent % RECORD:
+        if not 0 < max_seq <= 1048576 or max_seq % RECORD:
             raise ValueError("Invalid logical cache extent")
         self.blk = chunk // self.sp
         self.per_chip = self.blk // self.tp
-        self.padded_extent = ((self.kv_extent + chunk * banks - 1) // (chunk * banks)) * chunk * banks
+        self.padded_extent = ((self.max_seq + chunk * banks - 1) // (chunk * banks)) * chunk * banks
         self.rows = self.padded_extent // (self.sp * self.tp)
         self.dsa = [i for i in self.layers if is_dsa(cfg, i)]
         self.gdp = [i for i in self.layers if not is_dsa(cfg, i)]
@@ -179,8 +158,8 @@ class KvLayout:
 
     def segments(self, cid):
         return (
-            self.kv_extent // RECORD,
-            self.kv_extent // RECORD,
+            self.max_seq // RECORD,
+            self.max_seq // RECORD,
             self.geo.recurrent_segments_per_layer,
             self.geo.convolution_segments_per_layer,
         )[cid]
@@ -193,7 +172,7 @@ class KvLayout:
 
     def kv_record(self, slot: int, pos: int) -> tuple[int, int, int, int]:
         """SP row, TP column, bank and record within the bank."""
-        if not 0 <= slot < self.slots or not 0 <= pos < self.kv_extent or pos % RECORD:
+        if not 0 <= slot < self.slots or not 0 <= pos < self.max_seq or pos % RECORD:
             raise ValueError("Invalid KV record")
         chunk, offset = divmod(pos, self.chunk)
         row, offset = divmod(offset, self.blk)

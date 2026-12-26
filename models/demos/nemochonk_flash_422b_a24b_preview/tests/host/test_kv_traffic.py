@@ -92,3 +92,21 @@ def test_dispatch_rejects_invalid_requests(expect_error):
     for kw in (dict(dram_gbs=0), dict(link_gbs=-1), dict(dram_gbs=np.nan), dict(link_gbs=np.inf)):
         with expect_error(ValueError, "positive bandwidths"):
             dispatch_cost(np.ones(1, dtype=np.uint16), **kw)
+
+
+def test_dsa_representatives_require_the_full_stage_pair(expect_error):
+    from models.demos.nemochonk_flash_422b_a24b_preview.tests.perf.dsa_data import representatives
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+
+    # A single hot chip need not make the whole layer the most expensive.
+    # Ties split by layer, regardless of the order the ranks finish.
+    counts = {i: [100] * 16 for i in reversed(FlashConfig.DSA_LAYERS)}
+    counts[48][0] = 500
+    counts[32] = [150] * 16
+    assert representatives(counts) == {"median": 27, "max": 32}
+    counts[3].pop()
+    with expect_error(ValueError, "16 chip counts"):
+        representatives(counts)
+    del counts[3]
+    with expect_error(ValueError, "12 DSA layers"):
+        representatives(counts)

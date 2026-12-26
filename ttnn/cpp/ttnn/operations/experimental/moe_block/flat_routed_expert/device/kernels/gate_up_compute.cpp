@@ -300,7 +300,7 @@ FORCE_INLINE void compute_sub_block_in_column_passes(uint32_t first_block, uint3
 // pass_row_tiles: the x path sends a sub-block's x as one x sub-block a pass, in pass order), waited for and freed
 // block by block, so the next x streams in through the whole sub-block rather than only behind its last pass.
 FORCE_INLINE void compute_sub_block_in_row_passes(
-    uint32_t first_block, uint32_t first_slot, bool frees_weights, uint32_t rows, bool up_residual) {
+    uint32_t first_block, uint32_t first_slot, bool frees_weights, uint32_t rows) {
     static_assert(flat_options::x_row_tiles == pass_row_tiles, "row passes: an x block holds a pass's rows");
     constexpr uint32_t x_block_tiles = pass_row_tiles * x_block_k_tiles;
     const uint32_t passes = (rows + pass_row_tiles - 1) / pass_row_tiles;
@@ -329,12 +329,6 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
                                     static_cast<int32_t>(weight_block_tiles)
                               : w_base + static_cast<int32_t>(block * weight_block_tiles));
             matmul_x_block<pass_row_tiles>(0, w_offset, pass_rows);
-            if constexpr (flat_options::up_residual_experts != 0) {
-                // Accumulate into the same DST tile. Clamp and square the complete W1 product once.
-                if (up_residual && block < flat_options::up_residual_k_blocks) {
-                    matmul_x_block<pass_row_tiles>(0, w_offset + weight_block_tiles / 2, pass_rows);
-                }
-            }
             cb_pop_front(x_cb, x_block_tiles);
             if (freeing) {
                 free_weight_block();
@@ -388,8 +382,7 @@ void kernel_main() {
             if constexpr (col_pass_units != 0) {
                 compute_sub_block_in_column_passes(first_block, first_slot, frees_weights);
             } else if constexpr (row_passes) {
-                compute_sub_block_in_row_passes(
-                    first_block, first_slot, frees_weights, rows, schedule_page::load_word_up_residual(load_word));
+                compute_sub_block_in_row_passes(first_block, first_slot, frees_weights, rows);
             } else {
                 compute_sub_block(first_block, first_slot, frees_weights, rows);
             }

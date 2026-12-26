@@ -31,21 +31,28 @@ def compute_config(mesh):
 
 
 def mix_memory_config(rows, local_width):
-    # Each BF16 mixture uses a 640x1408 slice in L1 until its distributed
-    # RMS kernel consumes it. Paired reads need two. Packed F4 stays in DRAM.
-    return l1_if_fits((rows, local_width), 2, 2 << 20)
+    # Four 640-row chunks fill one SP shard. A full BF16 mixture takes
+    # 6.875 MiB per chip. Both mixtures die before the attention workspace.
+    return l1_if_fits((rows, local_width), 2, CHUNK * 1408 * 2)
 
 
 class TtWideRead:
     def __init__(
-        self, mesh, read_logit: torch.Tensor, norm_w: torch.Tensor, eps: float, tp_axis: int = 1, *, sharded=False
+        self,
+        mesh,
+        read_logit: torch.Tensor,
+        norm_w: torch.Tensor,
+        eps: float,
+        tp_axis: int = 1,
+        *,
+        sharded=False,
+        row_capacity: int | None = None,
     ):
         self.mesh, self.eps, self.tp_axis = mesh, eps, tp_axis
         self.H = norm_w.numel()
         # load-time scalars: round factors to the input stream dtype before the FP32 mixture
         coefficients = torch.sigmoid(read_logit.float())
         self.mix = WideMix(mesh, coefficients.bfloat16().tolist())
-        self.fp32_mix = WideMix(mesh, coefficients.tolist())
         self.distributed = None
         if sharded:
             # All four decoder block families consume TP slices. Keep the local
@@ -59,16 +66,18 @@ class TtWideRead:
                 num_links=2,
                 topology=ttnn.Topology.Ring,
                 use_fused=True,
+                row_capacity=row_capacity,
             )
             # As in Kimi / GLM MLA, reserve the persistent semaphore pair
             # before temporary L1 tensors can fragment space for the GDP relay.
             norm = self.distributed
             norm.tt_ccl.preallocate_fused_rmsnorm_resources(
-                [1, 1, CHUNK // mesh.shape[1 - tp_axis], self.H // mesh.shape[tp_axis]],
+                [1, 1, row_capacity or CHUNK // mesh.shape[1 - tp_axis], self.H // mesh.shape[tp_axis]],
                 ttnn.bfloat16,
                 norm.fused_weight,
                 tp_axis,
                 norm.num_links,
+                row_capacity=row_capacity,
             )
             return
         # TILE gamma: a ROW_MAJOR one keeps rms_norm on its whole-row kernel, whose buffers overflow L1 at H = 5632
@@ -97,18 +106,15 @@ class TtWideRead:
             or self.tp_axis != shortcut.tp_axis
         ):
             raise ValueError("Expected matching TP-sharded attention and MoE shortcut readers")
-        read = self.fp32_mix if h.dtype == ttnn.float32 else self.mix
-        second = shortcut.fp32_mix if h.dtype == ttnn.float32 else shortcut.mix
-        xb, sc = read(h, read_memory_config=mix_memory_config(h.shape[2], h.shape[3] // 3), shortcut=second)
+        xb, sc = self.mix(h, read_memory_config=mix_memory_config(h.shape[2], h.shape[3] // 3), shortcut=shortcut.mix)
         return self._normalize_shard(xb), shortcut._normalize_shard(sc)
 
     def __call__(self, h: ttnn.Tensor) -> ttnn.Tensor:
         mc = ttnn.DRAM_MEMORY_CONFIG
-        mix = self.fp32_mix if h.dtype == ttnn.float32 else self.mix
         if self.distributed is not None:
-            xb = mix(h, read_memory_config=mix_memory_config(h.shape[2], h.shape[3] // 3))
+            xb = self.mix(h, read_memory_config=mix_memory_config(h.shape[2], h.shape[3] // 3))
             return self._normalize_shard(xb)
-        xb = mix(h)
+        xb = self.mix(h)
         full = ttnn.all_gather(xb, dim=3, cluster_axis=self.tp_axis, memory_config=mc)
         ttnn.deallocate(xb)
         out = ttnn.rms_norm(full, weight=self.w, epsilon=self.eps, memory_config=mc, compute_kernel_config=self.cfg)

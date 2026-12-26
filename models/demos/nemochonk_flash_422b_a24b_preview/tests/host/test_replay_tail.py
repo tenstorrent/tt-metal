@@ -62,6 +62,12 @@ def test_layer_major_matches_every_retained_chunk_major_record(tmp_path, monkeyp
     for path, retain in [(full, None), (tail, 2)]:
         golden.record(tmp_path, path, [1, 2, 3, 4, 1], 2, layer_tail_chunks=retain, layer_records_only=True)
     manifest = json.loads((tail / "manifest.json").read_text())
+    assert manifest["cpu_math"] == {
+        "torch_version": str(torch.__version__),
+        "cpu_capability": torch.backends.cpu.get_cpu_capability(),
+        "threads": torch.get_num_threads(),
+        "matmul_precision": torch.get_float32_matmul_precision(),
+    }
     assert json.loads((tail / "metadata.json").read_text())["token_ids"] == manifest["tokens"]
     assert manifest["layer_record_start"] == 2
     assert len(manifest["records"]) == 3 * 3 + 2 * 2
@@ -129,6 +135,18 @@ def test_resume_verifies_prefix_then_matches_uninterrupted_replay(tmp_path, monk
     monkeypatch.setattr(golden, "NemoChonkReference", Restarted)
     with expect_error(ValueError, "identical prompt"):
         golden.record(tmp_path, dst, tokens[::-1], resume=True, **options)
+    threads = torch.get_num_threads()
+    for target, method, value in (
+        (torch, "get_num_threads", lambda: threads + 1),
+        (torch, "get_float32_matmul_precision", lambda: "different"),
+        (torch.backends.cpu, "get_cpu_capability", lambda: "different"),
+        (torch, "__version__", f"{torch.__version__.split('+')[0]}+changed"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(target, method, value)
+            with expect_error(ValueError, "CPU math"):
+                golden.record(tmp_path, dst, tokens, resume=True, **options)
+    assert not seen
     prefix = dst / "4-L0.safetensors"
     old = prefix.read_bytes()
     prefix.write_bytes(b"stale")

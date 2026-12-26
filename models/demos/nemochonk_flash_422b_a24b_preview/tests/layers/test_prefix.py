@@ -21,7 +21,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.resident_replay
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layers.test_trace import resident_stack
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.stage_cost import routing_ids
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import routing_ids
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 

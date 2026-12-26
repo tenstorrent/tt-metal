@@ -309,3 +309,63 @@ def test_flash_verdict_keeps_all_local_metrics_on_nrmse_failure(tmp_path, monkey
     del states[target]["value"]
     with expect_error(ValueError, "Unexpected Flash state fields"):
         producer._verify_resident_slots(table, stats, 0.99, {7: tmp_path}, rank=rank, num_ranks=2)
+
+
+@pytest.mark.parametrize("length", [1, 16, 31, 32, 33, 127, 128, 129, 159, 160, 161, 639, 640, 641, 1360, 2559, 2560])
+def test_migration_padding_window(length, expect_error):
+    """Read exactly through the next migration boundary, even across TP and SP stripes."""
+    import struct
+
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import BFP8_TILE_BYTES, KV_PITCH, RECORD
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import decode_layer
+
+    start = 19 * 2560
+    stop = start + ((length + 127) // 128) * 128
+    expected = list(range(start, stop, 32))
+    records = [[bytearray(size) for _ in expected] for size in (RECORD * KV_PITCH, 4 * BFP8_TILE_BYTES)]
+
+    def read(cid, positions):
+        assert list(positions) == expected
+        return [memoryview(page) for page in records[cid]]
+
+    def mark_index(token):
+        page, row = divmod(token, RECORD)
+        face, r = 2 * (row // 16), row % 16
+        buf = records[1][page]
+        buf[face * 16 + r] = 127
+        buf[64 + face * 256 + r * 16] = 64
+
+    # The last real V and index key must survive, even when they share the padded record.
+    page, row = divmod(length - 1, RECORD)
+    records[0][page][row * KV_PITCH] = 0x38
+    struct.pack_into("<f", records[0][page], row * KV_PITCH + 512, 1.0)
+    mark_index(length - 1)
+    result = decode_layer(3, length, None, read, start=start)
+    assert {t.shape[0] for t in result.values()} == {length}
+    assert result["value"][-1, 0] == result["index_key"][-1, 0] == 1
+
+    if length % 128:
+        # The first and last padding rows may belong to different chips.
+        for token in {length, len(expected) * RECORD - 1}:
+            page, row = divmod(token, RECORD)
+            for field in (0, 256, 512, 528, KV_PITCH - 1):
+                offset = row * KV_PITCH + field
+                records[0][page][offset] = 1
+                with expect_error(ValueError, "Nonzero Flash KV padding"):
+                    decode_layer(3, length, None, read, start=start)
+                records[0][page][offset] = 0
+            previous = records[1][page][:]
+            mark_index(token)
+            with expect_error(ValueError, "Nonzero Flash index padding"):
+                decode_layer(3, length, None, read, start=start)
+            records[1][page] = previous
+
+
+def test_incomplete_migration_window(expect_error):
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.validation import decode_layer
+
+    for offset, length in ((0, 0), (-32, 1), (1, 32)):
+        with expect_error(ValueError, "record-aligned"):
+            decode_layer(3, length, None, None, start=offset)
+    with expect_error(ValueError, "missing or malformed page"):
+        decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 704)])

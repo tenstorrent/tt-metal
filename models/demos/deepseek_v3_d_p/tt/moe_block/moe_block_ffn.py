@@ -30,7 +30,7 @@ import itertools
 import os
 import time
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -38,6 +38,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.packed_activations import activation_prefix, pad_activation
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
     flat_face_map,
     flat_weights_module,
@@ -45,7 +46,12 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
     gather_batches,
 )
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, MoEBlockWeights, sp_tp, to_mesh_order
-from models.demos.deepseek_v3_d_p.tt.moe_impl import model_adapter, moe_block_dims, moe_block_words_slab
+from models.demos.deepseek_v3_d_p.tt.moe_impl import (
+    model_adapter,
+    moe_block_dims,
+    moe_block_words_slab,
+    validate_moe_block_capacity,
+)
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -97,7 +103,6 @@ class MoEBlockFfnOptions:
     combine_landing: the combine's landing pool (CombineLanding): "rings" (one ring a source chip, in the accumulators'
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
-    routed_bf8: use BF8 tiles for state-dict experts. The TtMoe disk cache is BF4 only.
     pin_two_experts: interleave cold loads across two long runs on the Flash split-down path.
     align_head_to_chunks: use one head row block per packed chunk so each token has the same TP owner and
         router sum order as a one-chunk forward. Dispatch, experts and combine still run once on all rows.
@@ -107,11 +112,7 @@ class MoEBlockFfnOptions:
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
-    routed_bf8: bool = False
     pin_two_experts: bool = False
-    up_residual_experts: int = 0  # first K local experts get a second BFP4_B up matrix before ReLU²
-    up_residual_k_blocks: int = 0  # number of leading input blocks in that matrix, zero for all
-    down_residual_k_blocks: int = 0  # blocks per split-down K slice, zero for no correction
     align_head_to_chunks: bool = False
 
 
@@ -248,8 +249,6 @@ class TtMoEBlockFfn:
         # made from them, expert e on chip e // (E / N), instead of from the checkpoint and the TtMoe cache)
         self.host_sd = state_dict if state_dict and state_dict.get("routed_expert_weights") is not None else None
         # (everything model-specific comes from the model's adapter: moe_impl.py)
-        if self.options.routed_bf8 and self.host_sd is None:
-            raise ValueError("BF8 routed experts require host weights")
         self.adapter = model_adapter(model_cfg)
         self.model_config = getattr(model_cfg, "model_config", model_cfg)
         self.dims, self.act = moe_block_dims(model_cfg)
@@ -270,24 +269,16 @@ class TtMoEBlockFfn:
         self._by_block: dict = {}  # id(block) -> (block, its MoEBlockWeights): a call's lookup, no planning
 
     def _block(self, chunk, forward_chunks: int = 1):
+        validate_moe_block_capacity(forward_chunks)
         opts = self.options
-        split_down_k = getattr(self.model_config, "ROUTED_EXPERT_SPLIT_DOWN_K", False) and not opts.routed_bf8
+        split_down_k = getattr(self.model_config, "ROUTED_EXPERT_SPLIT_DOWN_K", False)
         if opts.pin_two_experts and not split_down_k:
             raise ValueError("Pinning two experts requires the Flash BFP4_B split-down path")
-        if opts.up_residual_k_blocks and not opts.up_residual_experts:
-            raise ValueError("Correction K blocks require extra up matrices")
-        if opts.down_residual_k_blocks and (not split_down_k or self.host_sd is None or self.act != "relu2_softcap"):
-            raise ValueError("Down corrections require host weights and the Flash BFP4_B split-down path")
-        if opts.up_residual_experts and (not split_down_k or self.host_sd is None or self.act != "relu2_softcap"):
-            raise ValueError("Extra up matrices require host weights and the Flash BFP4_B split-down path")
-        # Positive counts have identical scratch, dispatch and activation layouts.
-        # Retain the actual count on the layer's packed weights and program.
-        resource_options = replace(opts, up_residual_experts=1) if opts.up_residual_experts else opts
         key = (
             id(self.mesh),
             chunk,
             int(forward_chunks),
-            resource_options,
+            opts,
             id(self.model_config),
             self._router_to_expert is not None,
         )
@@ -306,13 +297,12 @@ class TtMoEBlockFfn:
             cfg.forward_chunks = int(forward_chunks)
             if opts.align_head_to_chunks and forward_chunks > 1:
                 cfg.force_head_row_blocks = cfg.forward_chunks
+            cfg.chunk_aligned = forward_chunks > 1
             if opts.combine_snap is not None:  # (else the config's default snap)
                 cfg.combine_snap = opts.combine_snap
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
             cfg.words_slab_bytes = self.words_slab
             dtypes = moe_block_utils.MoEDtypes()
-            if opts.routed_bf8:
-                dtypes.routed_weights = ttnn.bfloat8_b
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(
@@ -326,9 +316,6 @@ class TtMoEBlockFfn:
                     relu2_softcap=self.act == "relu2_softcap",
                     split_down_k=split_down_k,
                     pin_two_experts=opts.pin_two_experts,
-                    up_residual_experts=opts.up_residual_experts,
-                    up_residual_k_blocks=opts.up_residual_k_blocks,
-                    down_residual_k_blocks=opts.down_residual_k_blocks,
                 ),
                 combine=_combine_config(opts),
             )
@@ -365,35 +352,18 @@ class TtMoEBlockFfn:
         frozen = lambda v: tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v  # noqa: E731
         return tuple((k, frozen(flat.get(k))) for k in cls._ROUTED_PACKING)
 
-    def _weight_layout(self, block):
-        layout = block.expert_kw["layout"]
-        if self.options.up_residual_experts and layout.up_residual_experts != self.options.up_residual_experts:
-            return flat_weights_module().flat_layout(layout, up_residual_experts=self.options.up_residual_experts)
-        return layout
-
-    def _routed_layout(self, block) -> dict:
-        """The flat plan (as_dict) the block's routed experts are laid out for."""
-        R, C = tuple(self.mesh.shape)
-        N, E = R * C, self.dims.num_experts
-        kw = block.expert_kw
-        return moe_block_utils.flat_routed_expert_plan(
-            self.mesh,
-            self.dims.routed_width,
-            self.dims.routed_expert_hidden_dim,
-            E // N,
-            E,
-            kw["max_tokens_per_expert"],
-            weights_bf8=self.options.routed_bf8,
-            pin=1,
-            layout=self._weight_layout(block),
-        ).as_dict()
+    @staticmethod
+    def _routed_layout(block) -> dict:
+        """The flat plan already accounts for the combine's L1 regions."""
+        return block.plan.flat_plan.as_dict()
 
     def _packing(self, block) -> tuple:
         """(head key, routed key): what this layer's prepared weights' layouts depend on, for the block. The chunk picks
         the block's plans, so two blocks may need differently packed weights:
         * the head's (prepare_moe_head_weights): its planned layout's GX x GY matmul cores (the regions, GY K blocks
           dealt round-robin over a column's cores), MT (the gate / up and down pass widths) and K step KB (the blocks'
-          K rows), the shared expert's weight dtype and whether latent tiles may share a pass with the shared expert;
+          K rows) and the shared expert's weight dtype. The layer's mesh fixes the fabric packet capacity.
+          Row chunks and router iterations do not change the pack.
         * the routed experts' (flat_gather): the flat plan's _ROUTED_PACKING fields.
         The tail's W' (prepare_moe_tail_weights) is laid out by the engine's columns and K ranges, from the grid and
         the model's dims - the same at every chunk."""
@@ -406,9 +376,6 @@ class TtMoEBlockFfn:
             lay.row_tiles_per_core,
             lay.k_step_tiles,
             str(block.dtypes.shared_weights),
-            # head_sizing.cpp mixes latent tiles into the shared passes only
-            # with multiple row chunks. One chunk always uses separate passes.
-            self.dims.latent_dim is not None and lay.row_chunks > 1,
         )
         return head, self._routed_key(self._routed_layout(block))
 
@@ -422,8 +389,6 @@ class TtMoEBlockFfn:
         epc, Hr, I = E // N, self.dims.routed_width, self.dims.routed_expert_hidden_dim
         lay = self._routed_layout(block)
         nongated = lay.get("nongated", False)
-        extra = lay.get("up_residual_experts", 0)
-        down_rows = fw.down_residual_rows(lay)
         key = (Hr, I, epc, self._routed_key(lay))  # (the face map is a function of the plan's packing fields)
         # (the layer's sources go to DRAM GATHER_EXPERTS local experts at a time and are freed after their gather:
         # all 3 epc of them next to the laid-out dest held one layer's routed weights twice - 65 MB a bank on K3, which
@@ -434,9 +399,7 @@ class TtMoEBlockFfn:
         if batches is None:
             maps = flat_face_map(Hr, I, epc, lay)
             NT = (Hr // 32) * (I // 32)
-            batches = _FACE_MAPS[(key, per)] = gather_batches(
-                maps, NT, epc, per, nongated=nongated, up_residual_experts=extra, down_residual=bool(down_rows)
-            )
+            batches = _FACE_MAPS[(key, per)] = gather_batches(maps, NT, epc, per, nongated=nongated)
             del maps
             logger.info(
                 f"MoE block gather: face maps in {time.time() - t0:.0f} s, {len(batches)} batches of {per} experts"
@@ -467,13 +430,9 @@ class TtMoEBlockFfn:
             experts = range(e0, e1)
             if sources is None:
                 srcs = device_sources(self.mesh, self.layer_idx, epc, cache, experts=experts, nongated=nongated)
-            elif down_rows:
-                srcs = sources(experts, nongated=True, down_rows=down_rows)
             else:
                 srcs = sources(experts, nongated=True) if nongated else sources(experts)
-            expected_sources = (
-                ((2 if nongated else 3) + bool(down_rows)) * len(experts) + min(e1, extra) - min(e0, extra)
-            )
+            expected_sources = (2 if nongated else 3) * len(experts)
             if len(srcs) != expected_sources:
                 raise ValueError(f"Flat gather expected {expected_sources} weight sources, got {len(srcs)}")
             t2 = time.time()
@@ -499,26 +458,13 @@ class TtMoEBlockFfn:
         )
         return gidx, dst["w_gu"], dst["w_d"]
 
-    def _host_sources(self, experts, *, nongated=False, cache_path=None, down_rows=0, residual_cache_key=None):
+    def _host_sources(self, experts, *, nongated=False, cache_path=None):
         """The state dict's routed experts as flat_gather's plain sources (device_sources' layout): per local expert le
-        and projection, chip n's expert n * epc + le transposed to [in, out], BFP4_B or BFP8_B in DRAM - a batch of experts at a
+        and projection, chip n's expert n * epc + le transposed to [in, out], BFP4_B in DRAM - a batch of experts at a
         time, so the host holds one projection of every chip at once (not the layer packed)."""
         R, C = tuple(self.mesh.shape)
         N = R * C
         epc = self.dims.num_experts // N
-        if residual_cache_key is not None:
-            # Only a versioned uniform conversion may reuse these four source streams.
-            # Keep its primary tensors separate from both plain and calibrated weights.
-            if (
-                not nongated
-                or self.options.up_residual_experts != epc
-                or self.options.routed_bf8
-                or not isinstance(residual_cache_key, str)
-                or not residual_cache_key.replace("-", "").isalnum()
-            ):
-                raise ValueError("Expected a versioned BFP4_B conversion for every local expert")
-            if cache_path is not None:
-                cache_path = cache_path / residual_cache_key
         rw = self.host_sd["routed_expert_weights"]
         E = self.dims.num_experts
         assert len(rw) == E, f"MoE block: {len(rw)} routed experts in the state dict, the model has {E}"
@@ -527,33 +473,16 @@ class TtMoEBlockFfn:
         srcs = []
         for le in experts:
             projections = ("up_proj", "down_proj") if nongated else ("gate_proj", "up_proj", "down_proj")
-            if le < self.options.up_residual_experts:
-                if (cache_path is not None and residual_cache_key is None) or not nongated:
-                    raise ValueError("Extra up matrices require uncached nongated host weights or a conversion key")
-                projections = ("up_proj", "up_residual", "down_proj")
-            if down_rows:
-                if (cache_path is not None and residual_cache_key is None) or not nongated:
-                    raise ValueError("Down corrections require uncached nongated host weights or a conversion key")
-                projections += ("down_residual",)
             for proj in projections:
 
                 def prepare(_, le=le, proj=proj):
-                    if proj == "up_residual":
-                        width = self.options.up_residual_k_blocks * flat_weights_module().KBLK * 32
-                        expected = (self.dims.routed_expert_hidden_dim, width or self.dims.routed_width)
-                        if any(rw[n * epc + le][proj].shape != expected for n in chips):
-                            raise ValueError("Up correction shape disagrees with the flat plan")
-                    if proj == "down_residual":
-                        expected = (self.dims.routed_width, down_rows)
-                        if any(rw[n * epc + le][proj].shape != expected for n in chips):
-                            raise ValueError("Down correction shape disagrees with the flat plan")
                     if same:
                         local = rw[le][proj].T.contiguous()
                         return local.reshape(1, 1, *local.shape)
                     return torch.stack([rw[n * epc + le][proj].T for n in chips]).unsqueeze(1).contiguous()
 
                 kwargs = dict(
-                    dtype=ttnn.bfloat8_b if self.options.routed_bf8 else ttnn.bfloat4_b,
+                    dtype=ttnn.bfloat4_b,
                     layout=ttnn.TILE_LAYOUT,
                     device=self.mesh,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -672,8 +601,6 @@ class TtMoEBlockFfn:
         self._heads[head_key], self._w_up = head, w_up
         gidx, w_gu, w_d = routed
         weights = MoEBlockWeights(head=head, expert_ids=gidx, gate_up=w_gu, down=w_d, w_up=w_up)
-        if self.options.up_residual_experts:
-            weights.up_layout = self._weight_layout(block)
         self._prepared[(head_key, routed_key)] = weights
         self._by_block[id(block)] = (block, weights)
         logger.info(
@@ -693,6 +620,9 @@ class TtMoEBlockFfn:
         forward_metadata=None,
         chunks=None,
         forward_chunks: Optional[int] = None,
+        active_chunks: Optional[int] = None,
+        residual_chunks: Optional[int] = None,
+        *,
         shared_input=None,
     ):
         """x: ffn_norm's [1, 1, S/SP, H/TP]. The padding as TtMoe takes it (main's one-chunk contract): actual_isl None
@@ -702,10 +632,26 @@ class TtMoEBlockFfn:
         prefill_chunk.py: forward_chunks chunks back to back on each SP chip): forward_metadata = the forward's metadata
         words as one uint32 device tensor (traceable), or chunks = its PrefillChunks (eager); forward_chunks defaults to
         len(chunks), else 1. Padding tokens are not routed, dispatched or computed by the routed experts; the shared
-        expert and the tail skip the row tiles holding none (MoEBlock.__call__)."""
+        expert and tail can skip trailing empty chunks. active_chunks bounds the traced prefix in a chunk-aligned
+        plan. Eager calls infer the prefix from the chunks. Whole groups within that prefix can share one block
+        when their weights and buffers are compatible. residual_chunks describes the physical height when trailing empty
+        slots were removed. The plan still uses the original capacity and every executed split is whole."""
         R = sp_tp(self.mesh.shape, self.options.sp_axis)[0]  # (SP: the token shards)
         F = int(forward_chunks) if forward_chunks is not None else (len(chunks) if chunks is not None else 1)
-        block = self._block(int(x.shape[-2]) * R, F)
+        if chunks is not None and forward_metadata is not None:
+            raise ValueError("Provide either chunks or forward_metadata, not both")
+        if active_chunks is not None and not 1 <= active_chunks <= F:
+            raise ValueError(f"active_chunks={active_chunks} outside 1..{F}")
+        rows = int(x.shape[-2])
+        retained = F if residual_chunks is None else residual_chunks
+        capacity_rows = rows
+        if retained != F:
+            if not 1 <= retained < F or rows % retained or active_chunks != retained:
+                raise ValueError(f"Invalid compact MoE shape: {rows} rows for {retained} of {F} chunks")
+            if chunks is None and forward_metadata is None:
+                raise ValueError("Compact MoE inputs require packed padding metadata")
+            capacity_rows = (rows // retained) * F
+        block = self._block(capacity_rows * R, F)
         weights = self._weights(block)
         tmp = None
         if x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT:
@@ -722,9 +668,32 @@ class TtMoEBlockFfn:
             else:
                 start = int(actual_start or 0)
                 span = dict(actual_start=start, actual_end=start + int(actual_isl))
+        if active_chunks is not None and F > 1:
+            # Even a plan that runs all rows must validate the prefix against host metadata.
+            span["live_chunks"] = active_chunks
+        shared_tmp = None
+        if retained < F:
+            # The kernels have a fixed stride per split. Unaligned plans still need all splits.
+            required = capacity_rows
+            if block.chunk_aligned:
+                per_split = block.chunks_per_split
+                required = ((retained + per_split - 1) // per_split) * block.split_rows
+            if rows < required:
+                padded = pad_activation(x, required, consume=False)
+                if tmp is not None:
+                    ttnn.deallocate(tmp)
+                x = tmp = padded
+                if shared_input is not None:
+                    shared_input = shared_tmp = pad_activation(shared_input, required, consume=False)
         if shared_input is not None:
             span["shared_input"] = shared_input
-        y = block(x, weights, **span)
+        try:
+            y = block(x, weights, **span)
+        finally:
+            if shared_tmp is not None:
+                ttnn.deallocate(shared_tmp)
+        if retained < F and y.shape[2] > rows:
+            y = activation_prefix(y, rows, consume=True)
         if not getattr(block, "_logged_l1_small", False):  # (the block's persistent words, all made)
             from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import l1_small_bytes
 

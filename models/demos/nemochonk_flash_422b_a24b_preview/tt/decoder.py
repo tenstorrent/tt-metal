@@ -3,13 +3,12 @@
 
 """A Flash pipeline stage on one 4x4 Galaxy half."""
 
-import ttnn
-from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
+from models.demos.common.prefill.packed_activations import PackedLayout, activation_prefix, pad_activation
 
 from .endpoints import FlashEmbedding
 from .layer import FlashLayer
 from .moe import moe_forward_kwargs
-from .stage import CHUNK, FlashStage
+from .stage import FlashStage
 
 
 class FlashDecoderStage:
@@ -17,13 +16,13 @@ class FlashDecoderStage:
 
     # Blaze allocates the shared packed MoE metadata before capturing the stage.
     moe_is_block = True
+    packed_trace_skips_empty_positions = True
 
-    def __init__(self, mesh, ref, rank, *, users, forward_chunks, kv_only_last_layer=False, routed_conversion=None):
+    def __init__(self, mesh, ref, rank, *, users, forward_chunks, kv_only_last_layer=False):
         if kv_only_last_layer and rank != 1:
             raise ValueError("A state-only Flash layer cannot feed another stage")
         self.kv_only_last_layer = kv_only_last_layer
         self.mesh = mesh
-        self.residual_dtype = ttnn.bfloat16
         self.stage = FlashStage.build(ref.cfg, rank, forward_chunks=forward_chunks, users=users)
         self.embedding = None
         if rank == 0:
@@ -43,8 +42,6 @@ class FlashDecoderStage:
                 self.stage,
                 i,
                 ref.w[i],
-                routed_conversion=routed_conversion,
-                balance_experts=self.stage.balance_experts(routed_conversion),
             )
             self.layers.append(layer)
 
@@ -54,20 +51,13 @@ class FlashDecoderStage:
             if layer.ffn == "moe":
                 layer.feed_forward.cache = folder
 
-    def warm_rotated_gathers(self, state):
-        """Compile the two shared TP gathers before their semaphores can overlap trace scratch."""
+    def warm_eager_transport(self, state):
+        """Warm both rotated cache writes at every local DSA layer before trace capture."""
         for layer in self.layers:
             if layer.dsa:
-                # The initial eager warm-up filled slot zero. Only the cache
-                # writers differ for a window that crosses a TP boundary.
-                x = ttnn.zeros((1, 1, 640, 1408), device=self.mesh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-                attn = layer.attention
-                attn.indexer.write_k(
-                    x, 640, CHUNK_START_ALIGN, cache_user_id=0, index_kbuf=state.dsa.index_key, actual_end=CHUNK
-                )
-                ttnn.deallocate(attn.write_kv(x, state.dsa, 0, CHUNK_START_ALIGN, CHUNK))
-                ttnn.deallocate(x)
-                break
+                # The index and main KV writers both hash the compact layer
+                # index. A rotated prefix uses a different TP input window.
+                layer.attention.warm_eager_transport(state.dsa)
 
     def set_trace_controller(self, controller):
         self.trace_controller = controller
@@ -103,9 +93,16 @@ class FlashDecoderStage:
         stage = self.stage.for_width(len(chunks))
         updated = stage.validate_forward(chunks, prefix_lengths=prefix_lengths)
         moe_kwargs = moe_forward_kwargs(chunks, moe_metadata)
+        # Keep hidden taps at the requested capacity. Otherwise do only live
+        # work between the fixed-width sockets, including the residual and FFN.
+        layout = PackedLayout.for_forward(len(chunks), chunks=chunks, compact=after_layer is None)
+        if layout.live < layout.capacity:
+            moe_kwargs["active_chunks"] = layout.live
+            if layout.compact:
+                moe_kwargs["residual_chunks"] = layout.retained
         streams = self.embedding.forward(inputs) if self.embedding is not None else inputs
-        if streams.dtype != self.residual_dtype:
-            streams = ttnn.typecast(streams, self.residual_dtype)
+        if layout.compact:
+            streams = activation_prefix(streams, 640 * layout.retained)
         # The serving endpoint consumes only the last GDP state. A reference
         # comparison requesting hidden rows still observes the full final layer.
         state_only = self.kv_only_last_layer and after_layer is None
@@ -118,6 +115,7 @@ class FlashDecoderStage:
                 on_write=on_write,
                 device_chunks=device_chunks,
                 moe_kwargs=moe_kwargs,
+                packed_layout=layout,
                 state_only=state_only and layer.layer == stage.layout.layers[-1],
             )
             if after_layer is not None:
@@ -125,7 +123,6 @@ class FlashDecoderStage:
         if state_only:
             assert streams is None
             return None, updated
-        # The three socket planes are always BF16, independent of local accumulation.
-        if streams.dtype != ttnn.bfloat16:
-            streams = ttnn.typecast(streams, ttnn.bfloat16)
+        if layout.compact:
+            streams = pad_activation(streams, 640 * layout.capacity)
         return streams, updated

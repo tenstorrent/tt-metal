@@ -38,7 +38,6 @@ def _program(mesh, tensors, names, width, rows):
             "LOCAL_TILES": str(width // 32),
             **({"WRITER": "1"} if write else {}),
             **({"SHORTCUT": "1"} if shortcut else {}),
-            **({"FP32_OUT": "1"} if tensors["out"].dtype == ttnn.float32 else {}),
         }
     )
 
@@ -69,7 +68,6 @@ def _program(mesh, tensors, names, width, rows):
                     fpu_math_fidelity=ttnn.MathFidelity.HiFi4,
                     sfpu_precision_mode=E.Precision.Precise,
                     enable_32_bit_dest=True,
-                    unpack_modes={"src": E.UnpackMode.UnpackToDest} if tensors["streams"].dtype == ttnn.float32 else {},
                 ),
                 dfb_bindings=[E.consumer_of("src", "src"), E.producer_of("dst", "dst")],
                 compiler_options=options,
@@ -87,14 +85,11 @@ def _program(mesh, tensors, names, width, rows):
         dataflow_buffers=[
             E.DataflowBufferSpec(
                 unique_id=k,
-                entry_size=_TILE_BYTES * (2 if dtype == ttnn.float32 else 1),
+                entry_size=_TILE_BYTES,
                 num_entries=tiles * 3,
-                data_format_metadata=dtype,
+                data_format_metadata=ttnn.bfloat16,
             )
-            for k, tiles, dtype in (
-                ("src", 4 if write else 3, tensors["streams"].dtype),
-                ("dst", 3 if write else 2 if shortcut else 1, tensors["out"].dtype),
-            )
+            for k, tiles in (("src", 4 if write else 3), ("dst", 3 if write else 2 if shortcut else 1))
         ],
         tensor_parameters=[E.TensorParameter(unique_id=k, spec=t.spec) for k, t in tensors.items()],
         work_units=[E.WorkUnitSpec(name="wide", kernels=["reader", "compute", "writer"], target_nodes=cores)],
@@ -103,7 +98,7 @@ def _program(mesh, tensors, names, width, rows):
 
 
 class WideMix:
-    """Keep residual precision on writes. Reads return BF16 for the sublayer."""
+    """Mix the BF16 streams with FP32 accumulation and round once to BF16."""
 
     def __init__(self, mesh, factors, update_factors=None):
         self.mesh = mesh
@@ -133,21 +128,17 @@ class WideMix:
             raise ValueError("Expected three tile-aligned 1408-wide residual streams")
         tensors = {"streams": h}
         if self.write:
-            if u.dtype != ttnn.bfloat16:
-                raise ValueError("Expected a BF16 sublayer update")
-            tensors["update"] = ttnn.typecast(u, h.dtype) if h.dtype == ttnn.float32 else u
+            tensors["update"] = u
         if any(
-            t.dtype not in (ttnn.bfloat16, ttnn.float32)
-            or t.layout != ttnn.TILE_LAYOUT
-            or t.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+            t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.memory_config() != ttnn.DRAM_MEMORY_CONFIG
             for t in tensors.values()
         ):
-            raise ValueError("Flash residuals require tiled BF16 or FP32 in interleaved DRAM")
+            raise ValueError("Flash residuals require tiled BF16 in interleaved DRAM")
 
         def allocate():
             output = ttnn.empty(
                 [1, 1, rows, 3 * width if self.write else width],
-                dtype=h.dtype if self.write else ttnn.bfloat16,
+                dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh,
                 memory_config=read_memory_config,
@@ -165,7 +156,7 @@ class WideMix:
                 dst: shortcut.coefficients[src] for dst, src in zip("uvw", "abc", strict=True)
             }
             tensors["shortcut"] = allocate()
-        key = rows, h.dtype, read_memory_config == ttnn.L1_MEMORY_CONFIG, shortcut is not None
+        key = rows, read_memory_config == ttnn.L1_MEMORY_CONFIG, shortcut is not None
         if key not in self.programs:
             self.programs[key] = _program(self.mesh, tensors, coefficients, width, rows)
         spec, work = self.programs[key]

@@ -94,12 +94,12 @@ void bind_relay_chunk_scan(nb::module_& mod) {
             raw_output_width (int, optional): Set to a positive tile-aligned V <= K to return the first V
                 channels of the corrected rows before gating, as FLOAT32 [B*H, local_rows, V]. In this mode
                 pass None for gate_input, gate_weight, norm_weight and gate_workspace, omit gate_local,
-                and select FLOAT32 output. The recurrent state remains square. Defaults to 0 (gated norm).
+                and select FLOAT32 output. A slab may store K x V states. Defaults to 0 (gated norm).
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: TILE-layout ``[B, local_rows, H*K]`` gated-norm outputs, token-major,
-                and the FLOAT32 ``[B*H, K, K]`` final carry in DRAM on every rank (with ``slab_index``, the slab
-                itself).
+                or raw FLOAT32 ``[B*H, local_rows, V]`` outputs, followed by the FLOAT32 ``[B*H, K, K]`` final
+                carry in DRAM on every rank (with ``slab_index``, the original slab in place).
 
         Note:
             ``K`` must be positive, tile aligned and at most the DST's tiles wide; the fabric payload must hold

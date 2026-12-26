@@ -542,6 +542,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         bfloat16_format,
         kBf16TileBytes,
         geometry.finished_counts);
+    cbs.push_back(cb(CB_OUTPUT_FENCE, engine, kOutputFenceBytes, tt::DataFormat::UInt32, kOutputFenceBytes));
     engine_buffer(
         CB_OUTPUT,
         "output",
@@ -606,8 +607,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         {names::kExchangeTiles, kExchangeTiles},
         {names::kNumPairs, num_pairs},
         {names::kResidentBlocks, resident_blocks},
+        {names::kBlockCapacity, row_blocks},
         {names::kMaxSteps, geometry.max_steps},
-        {names::kRowBlocks, row_blocks}};
+        {names::kRowBlocks, attributes.active_blocks}};
     const NamedArgs norm_args = {
         {names::kInverseLatentDimBits, std::bit_cast<uint32_t>(static_cast<float>(1.0 / geometry.latent_dim))},
         {names::kNormEpsBits, std::bit_cast<uint32_t>(plan.norm_eps)}};
@@ -847,8 +849,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             {names::kNumPairs, num_pairs},
             {names::kLandedGroupColumns, plan.landed_group_columns},
             {names::kResidentBlocks, resident_blocks},
+            {names::kBlockCapacity, row_blocks},
             {names::kMaxSteps, geometry.max_steps},
-            {names::kRowBlocks, row_blocks}};
+            {names::kRowBlocks, attributes.active_blocks}};
         auto port_reader = kernel(
             "latent_engine/gather_port_staging_reader.cpp",
             ports,
@@ -1050,7 +1053,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                                                          : nullptr;
     Buffer* span_end = args.metadata.has_value() || !args.actual_end.has_value() ? nullptr : args.actual_end->buffer();
     const bool skip_padding = span_first != nullptr;
-    const uint32_t total_rows = geometry.owned_row_tiles * row_blocks;
+    const uint32_t total_rows = geometry.owned_row_tiles * attributes.active_blocks;
     const uint32_t slots = plan.slots;
     const uint32_t ready_words = plan.ready_words();
     const uint32_t ready_bytes = slots * ready_words * sizeof(uint32_t);
@@ -1126,6 +1129,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                bfloat16_format,
                kBf16TileBytes));
         program_descriptor.cbs.push_back(
+            cb(CB_OUTPUT_FENCE, workers, kOutputFenceBytes, tt::DataFormat::UInt32, kOutputFenceBytes));
+        program_descriptor.cbs.push_back(
             cb(CB_ROWS, workers, 2 * worker_columns * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
         program_descriptor.cbs.push_back(
             cb(CB_TILIZED, workers, worker_columns * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
@@ -1145,7 +1150,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         set_named_args(
             worker_reader,
             {{names::kWorkerColumns, worker_columns},
-             {names::kRowBlocks, row_blocks},
+             {names::kRowBlocks, attributes.active_blocks},
              {names::kRowsBlockStrideBytes, rows_block_stride_bytes}});
         auto worker_compute = kernel(
             "all_to_all/worker_tilize_add_compute.cpp",
@@ -1158,7 +1163,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             worker_compute,
             {{names::kWorkerColumns, worker_columns},
              {names::kHasSharedExpert, has_shared_expert},
-             {names::kRowBlocks, row_blocks}});
+             {names::kRowBlocks, attributes.active_blocks}});
         auto worker_writer = kernel(
             "all_to_all/worker_output_writer.cpp", workers, data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
         append_accessor(worker_writer, output_buffer);
@@ -1171,7 +1176,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
              {names::kRecycleSlots, total_rows > slots},
              {names::kReadyWords, ready_words},
              {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes},
-             {names::kRowBlocks, row_blocks},
+             {names::kRowBlocks, attributes.active_blocks},
+             {names::kBlockCapacity, row_blocks},
              {names::kOutputBlockStrideBytes, output_block_stride_bytes}});
         // (the port kernels' named compile-time args: port_common.hpp)
         const NamedArgs port_named_args = {
@@ -1183,7 +1189,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             {names::kPageBytes, kBf16TileBytes},
             {names::kPagesPerRun, geometry.pages_per_run},
             {names::kNumDramBanks, geometry.num_dram_banks},
-            {names::kRowBlocks, row_blocks}};
+            {names::kRowBlocks, attributes.active_blocks}};
         auto port_reader = kernel(
             "all_to_all/port_staging_reader.cpp",
             port_cores,

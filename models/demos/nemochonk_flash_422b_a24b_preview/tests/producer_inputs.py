@@ -3,6 +3,7 @@
 
 """Exercise Flash against the common producer without a socket or a second model."""
 
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,9 +12,21 @@ from unittest.mock import patch
 import numpy as np
 
 from models.demos.common.prefill.prefill_chunk import decode_forward_metadata
+from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners import prefill_producer as producer
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
+
+
+def input_row(tokens, size=CHUNK):
+    """Use the producer's pad words, viewed as int32 for the shared runtime's make_forward_input."""
+    if len(tokens) > size:
+        raise ValueError("A token row cannot exceed its chunk size")
+    if len(tokens) == size:
+        return tokens
+    # Only live chunks carry an actual prompt length. Inactive lanes use token 1 throughout.
+    words = producer._pool_slice(tokens, 0, size, len(tokens) if tokens else None)
+    return np.asarray(words, dtype=np.uint32).view(np.int32).tolist()
 
 
 def flash_manifest(width):
@@ -22,6 +35,21 @@ def flash_manifest(width):
     manifests = Path(__file__).resolve().parents[2] / "deepseek_v3_d_p/tt/runners/manifests"
     filename = "mistral_5_flash_4x4" + ("_packed" if width == 4 else "") + ".json"
     return manifests / filename
+
+
+def check_worker_descriptor(width, env):
+    """The direct producer and timing probe must drain the same ring as the dedicated worker."""
+    if path := os.getenv(model_descriptor.PATH_ENV):
+        from models.demos.nemochonk_flash_422b_a24b_preview.scripts.audit_export import validate_descriptor
+
+        validate_descriptor(
+            json.loads(Path(path).read_text()),
+            depth=int(env["PREFILL_MAX_SEQ_LEN"]),
+            checkpoint=os.getenv("PREFILL_HF_MODEL") or os.getenv("M5_CHECKPOINT"),
+            width=width,
+            slots=int(env["PREFILL_NUM_USERS"]),
+            service_id=os.environ["PREFILL_H2D_SERVICE_ID"],
+        )
 
 
 @contextmanager

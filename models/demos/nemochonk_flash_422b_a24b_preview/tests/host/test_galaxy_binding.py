@@ -14,12 +14,16 @@ import pytest
 import yaml
 
 
-@pytest.mark.parametrize(("trace", "tokens", "users"), [("1", "2560", 16), ("0", "10240", 16), ("1", "10240", 17)])
+@pytest.mark.parametrize(
+    ("trace", "tokens", "users"),
+    [(None, "2560", 16), (None, "10240", 16), ("0", "2560", 16), ("0", "10240", 16), ("1", "10240", 17)],
+)
 def test_galaxy_binding(tmp_path, trace, tokens, users):
     pkg = Path(__file__).resolve().parents[2]
     demos = tmp_path / "models/demos"
     launcher = demos / pkg.name / "scripts/galaxy.sh"
-    manifest = Path("deepseek_v3_d_p/tt/runners/manifests/mistral_5_flash_4x4.json")
+    variant = "_packed" if tokens == "10240" else ""
+    manifest = Path(f"deepseek_v3_d_p/tt/runners/manifests/mistral_5_flash_4x4{variant}.json")
     topology = demos / "common/prefill/runners/topology_configuration"
     for d in (launcher.parent, demos / manifest.parent, topology):
         d.mkdir(parents=True)
@@ -34,11 +38,11 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
     fake_tt_run.write_text('#!/bin/sh\nset -e\ntest "$1" = --rank-binding\ncat "$2"\n')
     fake_tt_run.chmod(0o700)
     worker = {
-        "PREFILL_USE_TRACE": trace,
         "PREFILL_FORWARD_TOKENS_BUDGET": tokens,
         "PREFILL_H2D_SERVICE_ID": "flash_test",
         "PREFILL_LAYER_COMPLETION_RING": "/flash_test_ring",
         "PREFILL_MIGRATION_EXPORT_TO_FILE": "1",
+        "PREFILL_CHECK_OUTPUT_FINITE": "1" if tokens == "2560" else "0",
         "PREFILL_MODEL_DESCRIPTOR_PATH": "/shared/descriptor.json",
         "PREFILL_MIGRATION_DEVICE_MAP_PATH": "/shared/mesh.json",
         "PREFILL_MIGRATION_TABLE_PATH": "/shared/kv.pb",
@@ -49,12 +53,12 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
         "M5_REFERENCE_TOP1": "/shared/reference-top1",
         "M5_HELD_OUT_REPLAY": "/shared/long",
         "M5_HELD_OUT_STORED_REPLAY": "/shared/long-stored",
-        "M5_MOE_CONVERSION": "full-both" if tokens == "2560" else "plain",
-        "PREFILL_FLASH_ROUTED_CONVERSION": "plain" if tokens == "2560" else "projected",
         "MALLOC_ARENA_MAX": "2",
         "MALLOC_MMAP_THRESHOLD_": "1048576",
         "MALLOC_TRIM_THRESHOLD_": "1048576",
     }
+    if trace is not None:
+        worker["PREFILL_USE_TRACE"] = trace
     result = subprocess.run(
         ["bash", str(launcher), "true"],
         env={**worker, "PATH": f"{tmp_path}:{os.environ['PATH']}", "PREFILL_NUM_USERS": "2"},
@@ -67,6 +71,7 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
     result.check_returncode()
     env = yaml.safe_load(result.stdout)["global_env"]
     assert env["FROM_TOPOLOGY"]
+    assert env["PREFILL_USE_TRACE"] == (trace if trace is not None else "1")
     assert env["PREFILL_NUM_USERS"] == "16"
     assert env["PREFILL_LAYER_ACK_D2H"] == "1"
     # KV Manager uses the DRISC service while both worker ranks are still live.
@@ -77,7 +82,24 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
     assert {key: env[key] for key in worker} == worker
 
 
-def test_packed_worker_also_leaves_dram_cores_for_migration():
+def test_packed_worker_only_changes_the_forward_budget():
     manifests = Path(__file__).resolve().parents[3] / "deepseek_v3_d_p/tt/runners/manifests"
-    env = yaml.safe_load((manifests / "mistral_5_flash_4x4_packed.json").read_text())["env"]
-    assert env["TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES"] == "0"
+    serial = json.loads((manifests / "mistral_5_flash_4x4.json").read_text())["env"]
+    packed = json.loads((manifests / "mistral_5_flash_4x4_packed.json").read_text())["env"]
+    assert packed == {**serial, "PREFILL_FORWARD_TOKENS_BUDGET": "10240"}
+    assert serial["PREFILL_CHUNK_SIZE"] == "2560"
+    assert serial["PREFILL_USE_TRACE"] == "1"
+    assert serial["TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES"] == "0"
+
+
+def test_bad_budget_fails_before_device_discovery(tmp_path):
+    launcher = tmp_path / "models/demos/flash/scripts/galaxy.sh"
+    launcher.parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "scripts/galaxy.sh", launcher)
+    result = subprocess.run(
+        ["bash", str(launcher), "true"],
+        env={"PATH": os.environ["PATH"], "PREFILL_FORWARD_TOKENS_BUDGET": "5120"},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 2 and "Expected F1 or F4" in result.stderr

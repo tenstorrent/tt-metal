@@ -9,6 +9,7 @@ from array import array
 import numpy as np
 import pytest
 
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.common.prefill.runners import prefill_producer as producer
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import (
@@ -17,6 +18,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import
     boundary_requests,
     check_boundary_completions,
     flash_wire,
+    input_row,
     payload,
     slot_tokens,
 )
@@ -68,10 +70,26 @@ def test_completion_order_rejects_bad_records(fault, expect_error):
         check_boundary_completions(records)
 
 
+def _check_direct_input(chunks, rows):
+    natural = [
+        input_row([] if c.is_empty else slot_tokens(c.slot_id, np.arange(c.actual_start, c.actual_end)).tolist())
+        for c in chunks
+    ]
+    packed = pack_forward_tokens(natural, [c.actual_start for c in chunks], 4)
+    np.testing.assert_array_equal(np.asarray(packed, dtype=np.int32).view(np.uint32), rows.reshape(-1))
+
+
+def test_reject_overlong_direct_input(expect_error):
+    with expect_error(ValueError, "chunk size"):
+        input_row([1] * (CHUNK + 1))
+
+
 def test_mixed_first_continuation(wire):
     width, _ = wire
     forwards = boundary_forwards(wire)
     assert all(rows.shape == (4, 1, width * 640) and rows.dtype == np.uint32 for _, rows in forwards)
+    for batch, rows in forwards:
+        _check_direct_input(batch, rows)
     chunks = [c for forward, _ in forwards for c in forward if not c.is_empty]
     assert sum(c.actual_end - c.actual_start for c in chunks) == sum(BOUNDARY_LENGTHS)
     if width == 1:
@@ -131,6 +149,7 @@ def test_every_rotation(wire):
         ends = [start + (i + 1 if i % 2 else CHUNK) for i in range(width)]
         pushes = [producer.ChunkPush(i, 0, start, end, end) for i, end in enumerate(ends)]
         chunks, rows = payload(wire, pushes, tokens, [dict.fromkeys(tokens, start) for _ in range(2)])
+        _check_direct_input(chunks, rows.transpose(1, 0, 2))
         # Independent of rotate_chunk_tokens. Assign global positions to SP owners.
         positions = np.arange(start, start + CHUNK)
         ordered = np.concatenate([positions[(positions // 640) % 4 == chip] for chip in range(4)])

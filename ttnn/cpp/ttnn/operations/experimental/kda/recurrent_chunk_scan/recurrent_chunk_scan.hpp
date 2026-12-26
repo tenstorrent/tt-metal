@@ -47,7 +47,6 @@ std::vector<ttnn::Tensor> summarize_chunk_recurrence(
     bool init = true,
     bool emit_outputs = false,
     const std::optional<ttnn::MemoryConfig>& emit_memory_config = std::nullopt,
-    bool parallel_paths = false,
-    bool share_state_storage = false);
+    bool parallel_paths = false);
 
 }  // namespace ttnn::experimental::kda

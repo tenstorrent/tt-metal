@@ -15,6 +15,7 @@ from ..reference._bringup_interface import run_block
 from ..reference.config import load_config, moe_layers
 from ..reference.golden import fingerprint
 from ..reference.model import NemoChonkReference
+from ..tt.model_config import FlashConfig
 from ..tt.stage import CHUNK
 
 
@@ -40,9 +41,64 @@ def load_inputs(path, checkpoint, i, start=0):
         return {k: file.get_tensor(k) for k in file.keys()}, source
 
 
+def _check_moe_inputs(cfg, checkpoint, inputs, manifest, starts):
+    """Check small headers against the CPU replay before occupying either tray half."""
+    if (
+        manifest["profile"] != "torch-fp32-bf16-weights-no-fp8"
+        or manifest["chunk_size"] != CHUNK
+        or len(manifest["tokens"]) < starts[-1] + CHUNK
+    ):
+        raise ValueError("Expected complete FP32 reference chunks at the requested offsets")
+    check_checkpoint(checkpoint, manifest["inputs"])
+    required = {}
+    for rank in range(2):
+        for layer in moe_layers(cfg, rank):
+            for start in starts:
+                required[layer, start] = {"shortcut", "ffn_norm", "router", "shared_out", "routed_out"}
+    for (layer, start), keys in required.items():
+        key = f"{start}-L{layer}"
+        with safe_open(inputs / f"{key}.safetensors", framework="numpy") as f:
+            source, checkpoint_inputs = input_metadata(f, layer, start)
+            if source != manifest["records"][key] or checkpoint_inputs != manifest["inputs"]:
+                raise ValueError(f"Activation source mismatch for {key}")
+            if "router" in keys and "routed_projected_v1" in f.keys():
+                keys.add("routed_projected_v1")
+            for tensor in keys:
+                width = FlashConfig.NUM_ROUTED_EXPERTS if tensor == "router" else cfg["hidden_size"]
+                if (
+                    tensor not in f.keys()
+                    or f.get_slice(tensor).get_shape() != [CHUNK, width]
+                    or f.get_slice(tensor).get_dtype() != "F32"
+                ):
+                    raise ValueError(f"Missing or invalid {tensor} in {key}")
+    return len(required)
+
+
+def serving_moe_inputs(cfg, checkpoint, env):
+    """Check both ranks' four independent B1 calls before opening the Galaxy."""
+    from ..tests.perf.block_limits import moe_fixture_starts, moe_replay_groups
+
+    groups = moe_replay_groups(
+        env["M5_BLOCK_INPUTS"],
+        moe_fixture_starts(chunks=3),
+        env["M5_GOLDEN"],
+        json.loads(env.get("M5_MOE_EXTRA_REPLAYS", "[]")),
+    )
+    if len(groups) != 2 or list(groups[1][1]) != [53760]:
+        raise ValueError("Expected three initial MoE chunks and one independent chunk at 53760")
+    primary, other = (manifest for _, _, manifest in groups)
+    if primary["tokens"][: 3 * CHUNK] == other["tokens"][: 3 * CHUNK]:
+        raise ValueError("The two MoE prompts must be distinct")
+    if not primary["inputs"] or primary["inputs"] != other["inputs"]:
+        raise ValueError("MoE prompts must use the same checkpoint")
+    for folder, starts, manifest in groups:
+        _check_moe_inputs(cfg, checkpoint, folder, manifest, starts)
+    return groups
+
+
 def conversion_errors(ref, layer, record, values):
     """Isolate the effect of the routed weight format with all inputs and routes fixed."""
-    packed = values["routed_bfp4"]
+    packed = values["routed_projected_v1"]
     raw = values["routed_out"]
     shared = values["shared_out"]
     mid = ref.component(layer, "attn_residual")(None, record["in"], values["attn_out"])
@@ -110,7 +166,7 @@ def build(checkpoint, replay, dest, layers, start=0, *, routed_bfp4=False):
                     from ..tests.moe_reference import stored_routed
 
                     packed = stored_routed(ref, i, values["shortcut"], values["router"])
-                    values["routed_bfp4"] = packed.contiguous()
+                    values["routed_projected_v1"] = packed.contiguous()
                     errors = conversion_errors(ref, i, record, values)
                     print(f"Flash conversion layer={i} start={start} BFP4_B NRMSE={json.dumps(errors)}", flush=True)
             save_file(

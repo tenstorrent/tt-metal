@@ -55,34 +55,9 @@ def _hg_units(Wg, Wu):
     return torch.cat([Wg.reshape(H, I // 16, 16), Wu.reshape(H, I // 16, 16)], dim=2).reshape(H, 2 * I)
 
 
-def up_residual_rows(hidden, lay):
-    """Height of a transposed up correction, in input channels. A zero request uses the full input."""
-    blocks = lay.get("up_residual_k_blocks", 0)
-    if blocks and (not lay.get("up_residual_experts") or not 0 < blocks <= lay["gate_up_k_blocks"]):
-        raise ValueError("Invalid number of up correction K blocks")
-    return blocks * KBLK * 32 if blocks else hidden
-
-
-def down_residual_rows(lay):
-    """Total compact W2 input channels, concatenated in K-slice order."""
-    blocks = lay.get("down_residual_k_blocks", 0)
-    if not blocks:
-        return 0
-    splits = lay.get("down_ksplit", 1)
-    if not lay.get("nongated") or splits <= 1:
-        raise ValueError("Down corrections require split-down nongated experts")
-    kt = lay["down_k_tiles"]
-    block_tiles = down_k_block_tiles(splits, kt)
-    if not 0 < blocks <= kt // block_tiles:
-        raise ValueError("Invalid number of down correction K blocks")
-    return 32 * splits * blocks * block_tiles
-
-
 def flat_weight_regions(W_l, lay):
     """One device's weights in the plan's per-core bank regions. W_l: per local expert (Wg [H, I], Wu [H, I],
-    Wd [I, H]), or (Wu, Wd) for a nongated plan. Its first up_residual_experts entries have
-    (Wu, Wu_residual, Wd). The extra up matrices cover the leading K blocks and follow all primary matrices.
-    A split-down correction adds a final Wd_residual to every tuple. Its compact K slices are in split order.
+    Wd [I, H]), or (Wu, Wd) for a nongated plan.
     lay: the plan's as_dict(). Returns (gate/up regions, one a weight slot; down regions, down_weight_
     regions_per_bank x dram_banks of them, region i x dram_banks + b being bank b's i-th - a down core's or zero
     padding), each a list of equal-size [tiles, 32, 32]:
@@ -102,34 +77,19 @@ def flat_weight_regions(W_l, lay):
     nongated = lay.get("nongated", False)
     if nongated and nu:
         raise ValueError("16-column interleaved gate/up units require a gated plan")
-    extra = lay.get("up_residual_experts", 0)
-    if not 0 <= extra <= len(W_l) or (extra and not nongated):
-        raise ValueError("Extra up matrices require a prefix of the nongated experts")
-    down_rows = down_residual_rows(lay)
-    if not W_l or any(len(w) != (2 + (e < extra) + bool(down_rows) if nongated else 3) for e, w in enumerate(W_l)):
+    if not W_l or any(len(w) != (2 if nongated else 3) for w in W_l):
         raise ValueError("Expert matrix count disagrees with the flat plan")
-    height, width = W_l[0][0].shape
-    if down_rows:
-        if any(w[-1].shape != (down_rows, height) for w in W_l):
-            raise ValueError("Down correction shape disagrees with the flat plan")
-        down_deltas = [tiles(w[-1]) for w in W_l]
-        W_l = [w[:-1] for w in W_l]
-    correction_rows = up_residual_rows(height, lay)
-    if any(w[1].shape != (correction_rows, width) for w in W_l[:extra]):
-        raise ValueError("Up correction shape disagrees with the flat plan")
     if nu:  # 16-column units: unit u's tile = [gate | up] of columns 16 u..; a column group's NU units in order
         U_l = [tiles(_hg_units(a, b)) for a, b, _ in W_l]
     T_l = [(None if nongated else tiles(w[0]), tiles(w[0 if nongated else 1]), tiles(w[-1])) for w in W_l]
-    up_rows = T_l + [(None, tiles(w[1]), None) for w in W_l[:extra]]
     it = W_l[0][0].shape[1] // 32
     RG, NP = lay["column_groups_per_weight_slot"], lay["gate_up_pairs_per_core"]
     regions = []
     for r in range(lay["gate_up_weight_slots"]):
         p0 = r * RG
         blocks = []
-        for e_, (Wg_t, Wu_t, _) in enumerate(up_rows):
-            count = lay["gate_up_k_blocks"] if e_ < len(W_l) else correction_rows // (32 * KBLK)
-            for c in range(count):
+        for e_, (Wg_t, Wu_t, _) in enumerate(T_l):
+            for c in range(lay["gate_up_k_blocks"]):
                 ks = slice(c * KBLK, (c + 1) * KBLK)
                 for pl in range(RG):
                     if nu:
@@ -153,17 +113,9 @@ def flat_weight_regions(W_l, lay):
 
     def dreg(d):
         p_ = pcds[d]
-        k_ = down_k_block_tiles(p_, kt)
         cols = slice(col0s[d], col0s[d] + p_)
         start = starts[d]
-        blocks = []
-        for e, (_, _, down) in enumerate(T_l):
-            blocks.append(down[start : start + kt, cols].reshape(-1, 32, 32))
-            if down_rows:
-                count = lay["down_residual_k_blocks"] * k_
-                offset = start // kt * count
-                blocks.append(down_deltas[e][offset : offset + count, cols].reshape(-1, 32, 32))
-        return torch.cat(blocks)
+        return torch.cat([down[start : start + kt, cols].reshape(-1, 32, 32) for _, _, down in T_l])
 
     # down core d's block k goes to the bank in pattern entry k % banks. A core with c entries naming bank b takes c
     # consecutive regions there, from its region base u: regions (u .. u + c - 1) x banks + b (bank_sharded puts region
@@ -274,15 +226,7 @@ def flat_weight_shapes(H, I, E, lay):
     weights = (meta(H, I), meta(I, H))
     if not lay.get("nongated"):
         weights = (meta(H, I), *weights)
-    extra = lay.get("up_residual_experts", 0)
-    correction = meta(up_residual_rows(H, lay), I)
-    with_extra = (weights[0], correction, weights[-1])
-    down_rows = down_residual_rows(lay)
-    if down_rows:
-        delta = (meta(down_rows, H),)
-        weights += delta
-        with_extra += delta
-    regions, dregs = flat_weight_regions([with_extra if e < extra else weights for e in range(E)], lay)
+    regions, dregs = flat_weight_regions([weights] * E, lay)
     return {"w_gu": (len(regions), regions[0].shape[0]), "w_d": (len(dregs), dregs[0].shape[0])}
 
 
@@ -293,9 +237,6 @@ FLAT_LAYOUT_FIELDS = (
     "relu2_softcap",
     "split_down_k",
     "pin_two_experts",
-    "up_residual_experts",
-    "up_residual_k_blocks",
-    "down_residual_k_blocks",
 )
 
 # The plan's (as_dict) fields the weights' bank layout is made from (flat_weight_regions / flat_weight_shapes): the
@@ -303,9 +244,6 @@ FLAT_LAYOUT_FIELDS = (
 # Two plans alike in these take the same packed weights (the rest - the x ring, row passes, the arena - is the
 # program's, not the weights').
 FLAT_PACKING_FIELDS = (
-    "up_residual_experts",
-    "up_residual_k_blocks",
-    "down_residual_k_blocks",
     "nongated",
     "down_k_tiles",
     "down_k_first",

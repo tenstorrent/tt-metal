@@ -10,19 +10,11 @@ from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart, sparse_kv_dispatch_supported
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_transport import SparseKvTransport
 
-from .indexer import FABRIC_LINKS, SPARSE_DISPATCH_FROM, FlashIndexer
+from .indexer import FABRIC_LINKS, SPARSE_DISPATCH_FROM, TWO_LEVEL_FROM, FlashIndexer
 from .kv_cache import KV_FORMAT, KV_GEOMETRY, AttentionCache
-from .norm import compute_config
-from .projections import GatheredProjection640, output_projection, projection_640
+from .kv_layout import KV_PAD_ALIGNMENT
+from .projections import output_projection
 from .stage import CHUNK, DEPTH
-
-
-def qkv_columns(q, v, k):
-    """Pack one quarter of Q and one quarter of [V | K] for each TP column."""
-    # Shard the concatenated KV width. It must be [V0 | V1 | K0 | K1] after
-    # all-to-all, not four interleaved V/K pairs. Every slice is tile aligned.
-    kv = torch.cat((v, k), dim=0)
-    return torch.cat((q.reshape(4, 2048, -1), kv.reshape(4, 128, -1)), dim=1).flatten(0, 1)
 
 
 class FlashDsa(SparseKvTransport):
@@ -40,7 +32,7 @@ class FlashDsa(SparseKvTransport):
     # dispatch can skip the unused suffix while retaining the D-gen page pitch.
     _dispatch_vk_only = True
 
-    def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1, gather_qkv=False):
+    def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):
         self.indexer = FlashIndexer.from_layer(
             mesh,
             cfg,
@@ -80,25 +72,18 @@ class FlashDsa(SparseKvTransport):
             self._dispatch.dispatch_semaphores(grid_key=(False, rows))
         self.tt_ccl.reserve_mla_sparse_kv_gather_rows(**self._sparse_kv_gather_spec, rows=self._sparse_kv_gather_rows())
 
-        def matrix(*names, column_parallel=False):
+        def matrix(*names):
             weights = [w[f"attention.{name}.weight"] for name in names]
-            weight = (qkv_columns(*weights) if column_parallel else torch.cat(weights, 0)).T.contiguous()
+            weight = torch.cat(weights, 0).T.contiguous()
             return ttnn.from_torch(
                 weight,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh,
                 dtype=ttnn.bfloat8_b,
-                mesh_mapper=ttnn.ShardTensor2dMesh(
-                    mesh, mesh_shape=tuple(mesh.shape), dims=(None, 1 if column_parallel else 0)
-                ),
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, 0)),
             )
 
-        self.qkv = matrix("wq", "wv", "wk", column_parallel=gather_qkv)
-        self.gathered_qkv = (
-            GatheredProjection640(mesh, self.qkv, projection_640(2176), compute_config(mesh), dtype=ttnn.bfloat16)
-            if gather_qkv
-            else None
-        )
+        self.qkv = matrix("wq", "wv", "wk")
         self.o = ttnn.reshape(matrix("wo"), (2048, 5632))
 
         # Preserve the K3.1 512+64 cache row for the shared writer, dispatch and
@@ -122,22 +107,6 @@ class FlashDsa(SparseKvTransport):
         return (1, 1, CHUNK // (self.sp_factor * self.tp_factor), self.topk)
 
     def _project(self, x):
-        if self.gathered_qkv is not None:
-            # Reuse the K3.1 gathered matmul and the same head-to-sequence
-            # exchange as MLA. Both outputs leave TP with 160 consecutive rows.
-            q, kv = self.gathered_qkv.split(x, (2048, 128))
-
-            def exchange(t, mem):
-                return ttnn.experimental.all_to_all_async_generic(
-                    ttnn.reshape(t, (1, 1, 640, t.shape[-1])),
-                    in_dim=3,
-                    out_dim=2,
-                    num_links=self.ccl_num_links,
-                    memory_config=mem,
-                    cluster_axis=self.tp_axis,
-                )
-
-            return exchange(q, ttnn.L1_MEMORY_CONFIG), exchange(kv, ttnn.DRAM_MEMORY_CONFIG)
         return ttnn.experimental.matmul_reduce_scatter_prefill_split(
             x,
             self.qkv,
@@ -150,6 +119,28 @@ class FlashDsa(SparseKvTransport):
             memory_config=ttnn.L1_MEMORY_CONFIG,
             split_memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+    def _clear_tail(self, cache, slot, start, end, metadata):
+        # A recycled slot can hold stale data through the migration boundary,
+        # including records owned by the next chip.
+        if metadata is not None and end - start < CHUNK:
+            # A short trace needs the device bound even when the placeholder
+            # happens to end exactly on the migration alignment.
+            ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
+                cache,
+                metadata[0],
+                metadata[2],
+                self.local,
+                self.layer_num,
+                CHUNK,
+                0,
+                pad_align=KV_PAD_ALIGNMENT,
+                tp_axis=self.tp_axis,
+            )
+        elif end % KV_PAD_ALIGNMENT:
+            ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
+                cache, slot, self.local, self.layer_num, end, CHUNK, 0, pad_align=KV_PAD_ALIGNMENT, tp_axis=self.tp_axis
+            )
 
     def write_kv(self, x, cache, slot, start, end, metadata=None):
         # Both paths return 160-row windows in SP-major, TP-minor order.
@@ -174,12 +165,7 @@ class FlashDsa(SparseKvTransport):
             tp_axis=None if direct else self.tp_axis,
             full_mesh=direct,
         )
-        # Traces here handle complete 2,560-token stripes. A partial
-        # eager chunk must clear stale bytes in a recycled transfer block.
-        if end % 128:
-            ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
-                cache.kvpe.storage, slot, self.local, self.layer_num, end, CHUNK, 0, tp_axis=1
-            )
+        self._clear_tail(cache.kvpe.storage, slot, start, end, metadata)
         return query
 
     def __call__(self, x, cache: AttentionCache, *, slot, start, end, indices=None, device_chunk=None):
@@ -193,8 +179,23 @@ class FlashDsa(SparseKvTransport):
         if not 0 <= slot < cache.kvpe.storage.shape[0] // self.layer_num:
             raise ValueError("Invalid DSA slot")
         metadata = device_chunk[0] if device_chunk is not None else None
-        if metadata is not None and (start % CHUNK or end != start + CHUNK):
-            raise ValueError("Device-addressed DSA requires an aligned full chunk")
+        if metadata is not None and start % CHUNK:
+            raise ValueError("Device-addressed DSA requires a chunk-aligned start")
+        return self._forward(
+            x, cache, slot, start, end, indices, metadata, compact=self._full_layer_dispatches(start, metadata)
+        )
+
+    def warm_eager_transport(self, cache):
+        """Warm rotated writes and the scalar K/V plan on the already populated first stripe."""
+        x = ttnn.zeros((1, 1, 640, 1408), device=self.mesh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        # Traces compile the device-scalar variants. An eager tail after the
+        # crossover also needs the host-scalar plan and dispatch. Send rows
+        # from the real warm-up prefix without borrowing a long user slot.
+        out = self._forward(x, cache, 0, CHUNK_START_ALIGN, CHUNK, None, None, compact=self._dispatch is not None)
+        ttnn.deallocate(out)
+        ttnn.deallocate(x)
+
+    def _forward(self, x, cache, slot, start, end, indices, metadata, *, compact):
         # Every Flash DSA layer is full. The following DSA has independent
         # keys and queries, so a plan or IDs from this layer cannot be reused.
         if self._dispatch is not None:
@@ -208,21 +209,21 @@ class FlashDsa(SparseKvTransport):
                 start_pos=start,
                 cache_user_id=slot,
                 index_kv_cache=cache.index_key,
+                # A gather capture never reads block maxima. Mixed F4 dispatch
+                # still lets each lane switch search at its own populated length.
+                two_level_from=TWO_LEVEL_FROM if compact else None,
                 actual_end=end,
                 metadata=metadata,
             )
-            if end % 128:
-                ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
-                    cache.index_key, slot, self.local, self.layer_num, end, 2560, 0, tp_axis=1
-                )
+            self._clear_tail(cache.index_key, slot, start, end, metadata)
         query = self.write_kv(x, cache, slot, start, end, metadata)
         vk = cache.kvpe.storage
         batch = slot * self.layer_num + self.local
-        compact = self._full_layer_dispatches(start, metadata)
         if compact:
             if scores is not None:
                 local = self.indexer.select_local(scores, sub_core_grids=self._sparse_mla_overlap.topk_core_grid)
                 indices = self.indexer.finalize_distribution(local, scores)
+                del scores
             # A Flash layer selects its own rows and sends them once. TTNN
             # trace replay rebuilds the plan from the current user metadata.
             plan = self._sparse_dispatch_plan(indices, start, metadata, record_routes=False)
@@ -253,6 +254,7 @@ class FlashDsa(SparseKvTransport):
                     seq_len_local=CHUNK // 4,
                     metadata=metadata,
                 )
+                del scores
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(query, num_heads=32, num_kv_heads=0, transpose_k_heads=False)
         q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
         att = self._sparse_attention(

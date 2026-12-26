@@ -124,12 +124,8 @@ class KDARecurrenceProgramConfig:
     # chunks in parallel (the entry correction). Matmul cores the relay may use (its correction and relay cores, so the
     # cores per head): their products count toward the Blackhole di/dt bound.
     relay_max_cores: int = 110
-    # Interleaved chunk terms for the local scan. The SP relay has a separate fixed budget.
-    preparation_l1_bytes_per_core: int = KDA_PREPARATION_L1_BYTES_PER_CORE
 
     def __post_init__(self) -> None:
-        if self.preparation_l1_bytes_per_core < 0:
-            raise ValueError("preparation_l1_bytes_per_core must be nonnegative")
         if self.local_scan_strategy not in ("direct", "grouped"):
             raise ValueError("local_scan_strategy must be 'direct' or 'grouped'")
         if self.summary_group_chunks <= 0:

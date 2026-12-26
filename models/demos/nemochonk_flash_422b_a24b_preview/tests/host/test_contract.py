@@ -35,20 +35,6 @@ def test_stage_moe_placement(cfg, width):
     assert bottom.combine_landing == ("shared_flat_cores" if width == 1 else None)
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("width", [1, 4])
-def test_balanced_slots_follow_stage_allocation(cfg, monkeypatch, rank, width):
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
-
-    stage = FlashStage.build(cfg, rank, forward_chunks=width, users=16)
-    assert stage.balance_experts("projected") == (width == 1)
-    for enable in (False, True):
-        monkeypatch.setattr(FlashConfig, "BALANCE_F1_EXPERTS", enable)
-        assert stage.balance_experts("projected") == (enable and width == 1)
-        assert not stage.balance_experts(None)
-        assert not stage.balance_experts("half-w1")
-
-
 def test_gdp_projection_order(cfg, expect_error):
     layout = FlashStage.build(cfg, 0, forward_chunks=1, users=16).layout
     indices = _owner_index(layout)
@@ -91,14 +77,6 @@ def test_stage(cfg, rank, expect_error):
     assert packed.for_width(4) is packed
     assert packed.for_width(1).layout is packed.layout
     assert packed.for_width(1).forward_chunks == 1
-    assert s.gdp_placement((12, 10)) == "single"
-    assert s.gdp_placement((11, 10)) == "standard"
-    assert s.gdp_placement((12, 9)) == "standard"
-    assert packed.gdp_placement((12, 10)) == "standard"
-    assert s.pin_two_experts(routed_bf8=False)
-    assert not s.pin_two_experts(routed_bf8=True)
-    assert not packed.pin_two_experts(routed_bf8=False)
-    assert not packed.pin_two_experts(routed_bf8=True)
     with expect_error(ValueError, "Unsupported forward width"):
         s.for_width(4)
     with expect_error(ValueError, "Unsupported forward width"):

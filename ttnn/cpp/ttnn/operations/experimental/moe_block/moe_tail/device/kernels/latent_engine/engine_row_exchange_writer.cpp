@@ -16,7 +16,7 @@ constexpr uint32_t reduction_column = get_named_compile_time_arg_val(moe_tail_na
 static_assert(!finish_workers || linked_weights);
 // Pace row multicasts so they leave bandwidth for the gather ports.
 constexpr uint32_t panel_columns = get_named_compile_time_arg_val(moe_tail_named_args::kPanelColumns);
-constexpr bool short_call = row_blocks == 1 && panel_columns < engine_columns && ring_slots > 2;
+constexpr bool short_call = block_capacity == 1 && panel_columns < engine_columns && ring_slots > 2;
 // A producer may start the next multicast only after the previous panel is visible.
 constexpr bool pace_on_publish = finish_workers || (short_call && linked_weights && max_steps == 4);
 constexpr uint32_t lookahead = (finish_workers || short_call) ? 2 : ring_slots;

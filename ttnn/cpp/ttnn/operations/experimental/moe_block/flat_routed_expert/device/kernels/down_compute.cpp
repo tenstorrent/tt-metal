@@ -46,9 +46,7 @@ constexpr uint32_t k_tiles_per_block = flat_options::down_k_block_tiles;
 constexpr uint32_t columns = flat_options::down_columns;
 constexpr uint32_t block_tiles = flat_options::down_block_tiles;
 constexpr uint32_t ring_blocks = flat_options::down_weight_ring_blocks;
-constexpr uint32_t primary_blocks = k_tiles / k_tiles_per_block;
-constexpr uint32_t blocks_per_expert = flat_options::down_blocks_per_expert;
-static_assert(primary_blocks <= blocks_per_expert && blocks_per_expert <= 2 * primary_blocks);
+constexpr uint32_t blocks_per_expert = k_tiles / k_tiles_per_block;
 constexpr uint32_t h_tiles = k_tiles * row_tiles;
 // matmul_block's in0 block width (kt_dim): the widest of 8 / 4 / 2 / 1 tiles that divides K (8 for an I that is a
 // multiple of 256; I 640's 20 K tiles: 4)
@@ -199,7 +197,10 @@ void compute_schedule() {
         const uint32_t region_first_slot = schedule_page::load_word_ring_region(entry_load_word) * blocks_per_expert;
         const uint32_t base_block = (reads_per_load ? load : entry) * blocks_per_expert;
         const uint32_t first_slot = reads_per_load ? region_first_slot : (base_block % ring_blocks);
-        cb_wait_front(h_cb, h_tiles);
+        constexpr bool stream_h = get_named_compile_time_arg_val("stream_h_halves");
+        if constexpr (!stream_h) {
+            cb_wait_front(h_cb, h_tiles);
+        }
         if constexpr (!mm_rm) {
             cb_reserve_back(mm_out_cb, row_tiles * columns);
         }
@@ -222,7 +223,7 @@ void compute_schedule() {
                         configured_row_batch = row_batch;
                     }
                 }
-                auto run_contiguous = [&](uint32_t block_idx, uint32_t slot, uint32_t run_blocks) {
+                auto run_matmul_k = [&](uint32_t block_idx, uint32_t slot, uint32_t run_blocks) {
                     const uint32_t in0_idx = row + block_idx * k_tiles_per_block * row_tiles;
                     const uint32_t in1_idx = slot_tile_offset(slot) + first_column;
                     const uint32_t k_steps = run_blocks * k_tiles_per_block;
@@ -240,27 +241,10 @@ void compute_schedule() {
                         columns,
                         row_tiles);
                 };
-                // Each expert's stream has its correction immediately after its primary blocks. Only H
-                // wraps at that boundary. Keep accumulating into the same partial until both terms land.
-                auto run_matmul_k = [&](uint32_t block, uint32_t slot, uint32_t count) {
-                    if constexpr (blocks_per_expert > primary_blocks) {
-                        if (block < primary_blocks && block + count > primary_blocks) {
-                            const uint32_t first = primary_blocks - block;
-                            run_contiguous(block, slot, first);
-                            block = primary_blocks;
-                            slot += first;
-                            count -= first;
-                        }
-                        if (block >= primary_blocks) {
-                            block -= primary_blocks;
-                        }
-                    }
-                    run_contiguous(block, slot, count);
-                };
                 tile_regs_acquire();
                 const bool all_landed = (blocks_landed >= base_block + blocks_per_expert);
                 const bool freeing = frees_weights && last_pass && last_row_batch;
-                if (all_landed && !freeing) {
+                if (all_landed && !freeing && (!stream_h || row != 0)) {
                     // All weight blocks for this load have landed: coalesce into 1 (or 2 across ring wrap) K-run calls.
                     const uint32_t first_span_blocks =
                         first_slot + blocks_per_expert <= ring_blocks ? blocks_per_expert : (ring_blocks - first_slot);
@@ -279,6 +263,19 @@ void compute_schedule() {
                         }
                         if (slot + run > ring_blocks) {
                             run = ring_blocks - slot;
+                        }
+                        // First traversal may start on half of h. Stop K runs at the midpoint
+                        // until the second half is present. All later passes reuse the same h.
+                        if constexpr (stream_h) {
+                            static_assert(!stream_h || blocks_per_expert % 2 == 0);
+                            constexpr uint32_t half = stream_h ? blocks_per_expert / 2 : 1;
+                            if (row == 0 && first_column == 0) {
+                                if (block % half == 0) {
+                                    cb_wait_front(h_cb, (block + half) * k_tiles_per_block * row_tiles);
+                                }
+                                const uint32_t left = half - block % half;
+                                run = run > left ? left : run;
+                            }
                         }
                         wait_weight_block(base_block + block + run - 1u);
                         run_matmul_k(block, slot, run);

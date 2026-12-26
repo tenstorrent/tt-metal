@@ -17,6 +17,16 @@ from .model import NemoChonkReference
 from .weights import RoutedExperts
 
 
+def cpu_math():
+    """Record the CPU reduction settings that can change the last bits of reference tensors."""
+    return {
+        "torch_version": str(torch.__version__),
+        "cpu_capability": torch.backends.cpu.get_cpu_capability(),
+        "threads": torch.get_num_threads(),
+        "matmul_precision": torch.get_float32_matmul_precision(),
+    }
+
+
 def fingerprint(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -44,7 +54,7 @@ def _load_progress(dest, manifest, starts, layer_ids, layer_start):
         previous = progress["manifest"]
         records = previous.pop("records")
         if dict(previous, records={}) != manifest or not 0 < done <= len(layer_ids):
-            raise ValueError("Resume requires identical prompt, model, sources and replay settings")
+            raise ValueError("Resume requires identical prompt, model, sources, CPU math and replay settings")
         expected = {f"{s}-embed" for s in starts}
         expected.update(f"{s}-L{i}" for i in layer_ids[:done] for s in starts if s >= layer_start)
         if set(records) != expected or set(f.keys()) != {str(s) for s in starts}:
@@ -100,6 +110,7 @@ def record(
         "profile": "torch-fp32-bf16-weights-fp8-storage" if fp8_diagnostic else "torch-fp32-bf16-weights-no-fp8",
         "tokens": tokens,
         "chunk_size": chunk_size,
+        "cpu_math": cpu_math(),
         "layer_records_only": layer_records_only,
         "inputs": {
             name: fingerprint(path / name)

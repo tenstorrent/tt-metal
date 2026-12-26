@@ -18,6 +18,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDA_LOCAL_PREFIX_MEMORY_CONFIG,
     KDA_OUTPUT_MEMORY_CONFIG,
     KDA_PREP_OUTPUT_BF16_MASK,
+    KDA_PREPARATION_L1_BYTES_PER_CORE,
     KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE,
     KDARecurrenceProgramConfig,
     l1_when_it_fits,
@@ -337,7 +338,6 @@ def _scan_sp_chunks(
     affine_relay: RelayChunkScan,
     output_norm: OutputNorm | RawOutput,
     parallel_paths: bool = False,
-    share_state_storage: bool = False,
 ) -> RecurrenceResult:
     """One group per head: the summary writes the packed transform the relay carries (the identity for a rank without a
     head) and each chunk's output terms, from which the relay forms the outputs once it has delivered the rank's entry
@@ -356,7 +356,6 @@ def _scan_sp_chunks(
         emit_outputs=True,
         emit_memory_config=affine_relay.terms_memory_config,
         parallel_paths=parallel_paths,
-        share_state_storage=share_state_storage,
     )
     # The summary is the chunk terms' last reader: free their L1 before the relay.
     for tensor in grouped.as_kernel_args():
@@ -397,7 +396,6 @@ class KDARecurrence:
         self.preparation_l1_mask = preparation_l1_mask
         # Opt in only for the 128-channel emitting summary with eight workers per head.
         self.parallel_summary_paths = False
-        self.share_summary_state = False
         # Preparation multiplies the gate by gate_scale before its cumulative sum.
         self._gate_scale = gate_scale
         preparation = ttnn.init_device_compute_kernel_config(
@@ -497,9 +495,7 @@ class KDARecurrence:
         # and chunk preparation's DRAM writes.
         preparation_size = preparation_bytes(batch * heads, local_rows // KDA_CHUNK_SIZE, key_dim, value_dim)
         preparation_budget = (
-            program_config.preparation_l1_bytes_per_core
-            if self._affine_relay is None
-            else KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
+            KDA_PREPARATION_L1_BYTES_PER_CORE if self._affine_relay is None else KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
         )
         self._preparation_memory = l1_when_it_fits(device, preparation_size, preparation_budget)
         if self._preparation_memory.buffer_type != ttnn.BufferType.L1 and not self.preparation_l1_mask:
@@ -711,5 +707,4 @@ class KDARecurrence:
             affine_relay=self._affine_relay,
             output_norm=output_norm,
             parallel_paths=self.parallel_summary_paths,
-            share_state_storage=self.share_summary_state,
         )

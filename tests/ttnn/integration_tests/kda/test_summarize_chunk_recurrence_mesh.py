@@ -6,7 +6,6 @@ Every head and tail slot is checked: a slot with a valid segment against the seg
 exact identity, (0, 0) in complement form [E | B], written with init.
 """
 
-from collections import Counter
 
 import pytest
 import torch
@@ -22,9 +21,8 @@ from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import (
     summary_oracle,
 )
 from models.demos.deepseek_v3_d_p.tests.kda.utils import kda_mesh_param
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
-from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import captured_graph, core_count
 
 pytestmark = run_for_blackhole()
 
@@ -222,45 +220,6 @@ def test_chronology_summaries_clipped_intervals_single_capture(
         ttnn.release_trace(device, trace)
 
 
-@pytest.mark.parametrize("parallel", [False, True], ids=["serial", "parallel"])
-@pytest.mark.parametrize(
-    "mesh_device,device_params",
-    [kda_mesh_param((4, 4), "mesh-4x4", "galaxy4x4-SP4xTP4")],
-    indirect=True,
-)
-def test_flash_summary_state_storage(mesh_device, device_params, parallel):
-    """The runtime must allocate exactly one fewer FP32 buffer per worker when the two views alias."""
-    host = host_protocol(12, 60, 128, 128, bf16_names={"kd", "q_decay", "final_decay"}, seed=207)
-    dram = device_protocol(host, mesh_device)
-    inputs = tuple(
-        x if name == "final_decay" else ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
-        for name, x in zip(PROTOCOL_NAMES, dram, strict=True)
-    )
-
-    start, end = _scalar(mesh_device, 3 * 1600), _scalar(mesh_device, 3 * (1600 + 2560))
-    workers = 96 if parallel else 48
-    footprints = []
-    for shared in (False, True):
-        graph = captured_graph(
-            lambda: ttnn.experimental.kda.summarize_chunk_recurrence(
-                *inputs,
-                actual_start=start,
-                actual_end=end,
-                sequence_parallel_axis=0,
-                emit_outputs=True,
-                parallel_paths=parallel,
-                share_state_storage=shared,
-            )
-        )
-        buffers = [node["params"] for node in graph if node["node_type"] == "dataflow_buffer_allocate"]
-        assert buffers and all(core_count(x["core_range_set"]) == workers for x in buffers)
-        footprints.append(Counter(int(x["size"]) for x in buffers))
-    separate, shared = footprints
-    # Two paths per serial worker and one per parallel worker. Each
-    # contains four FP32 tiles holding a 128 by 32 state column.
-    assert separate == shared + Counter({4 * 4096 * (1 if parallel else 2): 1})
-
-
 @pytest.mark.parametrize(
     "mesh_device,device_params",
     [
@@ -270,9 +229,8 @@ def test_flash_summary_state_storage(mesh_device, device_params, parallel):
     indirect=True,
 )
 @pytest.mark.parametrize("parallel_paths", [False, True], ids=["serial", "parallel"])
-@pytest.mark.parametrize("share_state", [False, True], ids=["separate", "shared"])
 def test_emitted_summary_with_spilled_decay_under_trace(
-    mesh_device: ttnn.MeshDevice, device_params: dict, parallel_paths, share_state
+    mesh_device: ttnn.MeshDevice, device_params: dict, parallel_paths
 ):
     """Compare both multicast schedules across empty ranks and a restart within the output stream."""
     axis = 0 if mesh_device.shape[0] == 4 else 1
@@ -286,7 +244,7 @@ def test_emitted_summary_with_spilled_decay_under_trace(
     actual_start = _scalar(mesh_device, 0)
     actual_end = _scalar(mesh_device, 4 * _CHUNKS_PER_GROUP * CHUNK_SIZE)
 
-    def run(inputs, *, parallel=False, shared=False):
+    def run(inputs, *, parallel=False):
         return ttnn.experimental.kda.summarize_chunk_recurrence(
             *inputs,
             actual_start=actual_start,
@@ -296,18 +254,17 @@ def test_emitted_summary_with_spilled_decay_under_trace(
             init=True,
             emit_outputs=True,
             parallel_paths=parallel,
-            share_state_storage=shared,
         )
 
     def _shards(outputs):
         for shard in zip(*(ttnn.get_device_tensors(x) for x in outputs), strict=True):
             yield tuple(ttnn.to_torch(tensor) for tensor in shard)
 
-    for inputs, parallel, shared in ((dram, False, False), (mixed, parallel_paths, share_state)):
-        for tensor in run(inputs, parallel=parallel, shared=shared):
+    for inputs, parallel in ((dram, False), (mixed, parallel_paths)):
+        for tensor in run(inputs, parallel=parallel):
             ttnn.deallocate(tensor)
     trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    reference, candidate = run(dram), run(mixed, parallel=parallel_paths, shared=share_state)
+    reference, candidate = run(dram), run(mixed, parallel=parallel_paths)
     ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
     try:
         oracles = {}

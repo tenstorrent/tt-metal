@@ -28,7 +28,7 @@ from ..tt.model_config import FlashConfig
 from ..tt.stage import CHUNK, DEPTH
 from ..tt.validation import decode_layer
 from .block_inputs import check_checkpoint
-from .stored_replay import ORIGINAL_PROFILE, metrics, prompt_tokens
+from .stored_replay import ORIGINAL_PROFILE, checkpoint_replay, metrics
 
 
 def _tiled(values, dtype):
@@ -216,9 +216,10 @@ def prefix_inputs(checkpoint, replay, tokens):
     return manifest, layout
 
 
-def compare_worker_state(local, replay, stored_replay):
+def compare_worker_state(local, replay, stored_replay, checkpoint):
     """Attribute prefix drift before the CPU continuation modifies the captured state."""
-    tokens, chunk = prompt_tokens(replay, stored_replay)
+    original, _ = checkpoint_replay(replay, stored_replay, load_config(checkpoint))
+    tokens, chunk = original["tokens"], original["chunk_size"]
     if chunk != CHUNK or len(tokens) < chunk or len(local) != FlashConfig.NUM_LAYERS:
         raise ValueError("Expected one complete Flash worker prefix on all layers")
 

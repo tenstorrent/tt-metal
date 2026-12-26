@@ -119,11 +119,6 @@ void RecurrentChunkScanOperation::validate_on_program_cache_miss(
         !attrs.parallel_paths || (attrs.emit_outputs && K == 128 && V == 128),
         "{}: parallel_paths requires an emitting summary with 128 key and value channels",
         operation_name);
-    TT_FATAL(
-        !attrs.share_state_storage ||
-            (attrs.mode == RecurrentChunkScanMode::SUMMARY && attrs.emit_outputs && K == 128 && V == 128),
-        "{}: share_state_storage requires an emitting summary with 128 key and value channels",
-        operation_name);
     check_shape(in.v_beta, Shape({BH, NC, chunk_size, V}), "v_beta", operation_name);
     check_shape(in.kd, Shape({BH, NC, chunk_size, K}), "kd", operation_name);
     check_shape(in.q_decay, Shape({BH, NC, chunk_size, K}), "q_decay", operation_name);
@@ -296,8 +291,7 @@ std::vector<Tensor> recurrent_chunk_scan(
     bool init,
     bool emit_outputs,
     const std::optional<MemoryConfig>& emit_mem_config,
-    bool parallel_paths,
-    bool share_state_storage) {
+    bool parallel_paths) {
     const auto& value_shape = v_beta.logical_shape();
     const auto& key_shape = kd.logical_shape();
     const std::string_view operation_name =
@@ -315,7 +309,6 @@ std::vector<Tensor> recurrent_chunk_scan(
             .init = init,
             .emit_outputs = emit_outputs,
             .parallel_paths = parallel_paths,
-            .share_state_storage = share_state_storage,
             .emit_mem_config = emit_mem_config,
             .sequence_parallel_axis = sequence_parallel_axis,
             .output_mem_config = output_mem_config,

@@ -57,6 +57,12 @@ def moe_block_words_slab(model=None) -> int:
     return int(own) if own is not None else int(moe_block_utils.MoEBlockConfig().words_slab_bytes)
 
 
+def validate_moe_block_capacity(forward_chunks: int) -> None:
+    """Match the forward metadata supported by MoEBlockConfig before allocating device buffers."""
+    if not 1 <= forward_chunks <= 8:
+        raise ValueError(f"MoE block requires 1..8 chunks per forward, got {forward_chunks}")
+
+
 def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
     """ "block" or "ttmoe" for a model (its adapter, or its config class)."""
     choice = moe_impl

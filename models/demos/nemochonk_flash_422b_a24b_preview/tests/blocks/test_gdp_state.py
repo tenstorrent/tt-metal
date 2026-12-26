@@ -6,7 +6,6 @@
 import os
 from pathlib import Path
 
-import pytest
 import torch
 
 import ttnn
@@ -17,8 +16,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp import STEPS
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import FlashGDP
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import STEPS, FlashGDP
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
 
@@ -106,14 +104,7 @@ def test_gdp_dynamic_state(mesh_device, device_params):
 
 
 @stage_mesh(trace_region_size=128 << 20)
-@pytest.mark.parametrize("parallel_paths", [False, True], ids=["serial", "parallel"])
-@pytest.mark.parametrize("placement", ["standard", "single", "resident"])
-@pytest.mark.parametrize("direct_prep", [False, True], ids=["packed", "direct"])
-@pytest.mark.parametrize("compact_state", [False, True], ids=["square", "live"])
-@pytest.mark.parametrize("share_state", [False, True], ids=["separate", "shared"])
-def test_gdp_relay_trace(
-    mesh_device, device_params, request, parallel_paths, placement, direct_prep, compact_state, share_state
-):
+def test_gdp_relay_trace(mesh_device, device_params, request):
     """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
     mesh = mesh_device
     ref = NemoChonkReference(
@@ -148,9 +139,10 @@ def test_gdp_relay_trace(
 
     cases = []
     active = set()
-    # Reference every placement against the original two-head relay with
-    # the serial scan and Kimi's all-DRAM preparation results.
+    # Compare the production parallel scan against the serial K3.1 path
+    # with all preparation results in DRAM and the same incoming state.
     chosen = block.scan.preparation_l1_mask
+    block.scan.parallel_summary_paths = False
     block.scan.preparation_l1_mask = 0
     for slot, start, length in chunks:
         x = ttnn.from_torch(
@@ -164,24 +156,9 @@ def test_gdp_relay_trace(
         cases.append((x, live(value, start, length), {s: snapshot(s) for s in active}))
         ttnn.deallocate(value)
 
-    if placement == "standard" and not direct_prep and not compact_state:
-        block.scan.preparation_l1_mask = chosen
-    else:
-        del block
-        block = FlashGDP(
-            mesh,
-            ref.w[0],
-            stage.layout,
-            eps=ref.eps,
-            placement=placement,
-            direct_prep=direct_prep,
-            compact_state=compact_state,
-        )
-    assert block.scan._affine_relay.heads_per_relay_core == (2 if placement == "standard" else 1)
+    block.scan.preparation_l1_mask = chosen
+    block.scan.parallel_summary_paths = True
     assert block.scan._affine_relay.cores_per_head == 6
-    assert block.scan.preparation_l1_mask == (127 if placement == "resident" else chosen)
-    block.scan.parallel_summary_paths = parallel_paths
-    block.scan.share_summary_state = share_state
     metadata = _metadata_msg(mesh, (0, 0, CHUNK))
     staged = ttnn.clone(cases[0][0])
 

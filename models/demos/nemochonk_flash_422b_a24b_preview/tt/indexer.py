@@ -15,8 +15,6 @@ from .model_config import FlashConfig
 from .norm import compute_config
 from .stage import CHUNK
 
-# Use the same score and transfer policy as full K3.1 layers. The
-# Flash crossover is measured with scaled FP8 KV on a 4x4 line × ring.
 TWO_LEVEL_FROM = FlashConfig.TWO_LEVEL_FROM
 # Top-k switches on the populated length. The dispatch capture switches
 # on the chunk start, one full chunk earlier on that same forward.
@@ -33,11 +31,6 @@ class FlashIndexer(TtIndexer):
         # columns so ring_indexer_score_dsa scores only the learned heads.
         q, gates = super()._chain_stem(*args, **kwargs)
         return q, gates[..., : self.index_args.index_n_heads]
-
-    def score(self, *args, two_level_from=TWO_LEVEL_FROM, **kwargs):
-        # The regular top-k and the two-level search return identical scores.
-        # Equal-score keys at the cutoff can be exchanged, as in ttMLA.
-        return super().score(*args, two_level_from=two_level_from, **kwargs)
 
     @classmethod
     def from_layer(cls, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):

@@ -226,13 +226,13 @@ FORCE_INLINE void reseed_state(DataflowBuffer& seed, DataflowBuffer& ring, Dataf
 
 // S_{n+1} = S_n + (final_decay * S_n + k_dec_t @ U_n) with final_decay = expm1(G_last) (complement form). Only the
 // change final_decay * S_n + k_dec_t @ U_n is formed in DST, from source-register operands (S_n is read through source
-// A for the decay term, truncated toward zero). The packer adds it onto the FP32 state in L1. The ring feeds the
-// matmuls and the carry is its exact UnpackToDest view. When they alias, only the ring can be accumulated into:
-// a second pack would add the change twice. Only the change carries source-register error.
+// A for the decay term, truncated toward zero), and the packer adds it onto the FP32 state in L1, in place in both the
+// ring (the matmul view of the state) and the carry (its UnpackToDest view), so S_n is carried to S_{n+1} without
+// rounding and only the change carries source-register error.
 // Both buffers hold exactly one state: popping it returns the write pointer to the same tiles, which every earlier
 // read of this chunk's state is done with, and each block reads only its own tiles before they are packed. The caller
 // waits for and releases k_dec_t, final_decay and U.
-template <uint32_t Ct, uint32_t Kt, uint32_t Columns, bool Shared = false>
+template <uint32_t Ct, uint32_t Kt, uint32_t Columns>
 FORCE_INLINE void update_state(
     DataflowBuffer& state,
     DataflowBuffer& carry,
@@ -247,18 +247,12 @@ FORCE_INLINE void update_state(
     constexpr uint32_t key_state_tiles = Kt * Columns;
 
     state.wait_front(key_state_tiles);
-    if constexpr (!Shared) {
-        carry.wait_front(key_state_tiles);
-    }
+    carry.wait_front(key_state_tiles);
     // Release and re-reserve the same tiles: the packer accumulates the change onto them in place.
     state.pop_front(key_state_tiles);
-    if constexpr (!Shared) {
-        carry.pop_front(key_state_tiles);
-    }
+    carry.pop_front(key_state_tiles);
     state.reserve_back(key_state_tiles);
-    if constexpr (!Shared) {
-        carry.reserve_back(key_state_tiles);
-    }
+    carry.reserve_back(key_state_tiles);
 
     const uint32_t state_id = state.get_id();
     const uint32_t carry_id = carry.get_id();
@@ -299,9 +293,7 @@ FORCE_INLINE void update_state(
                 for (uint32_t column = 0; column < columns; ++column) {
                     const uint32_t tile = (first_key + row) * Columns + first_column + column;
                     pack_tile<true>(row * columns + column, state_id, tile);
-                    if constexpr (!Shared) {
-                        pack_tile<true>(row * columns + column, carry_id, tile);
-                    }
+                    pack_tile<true>(row * columns + column, carry_id, tile);
                 }
             }
             tile_regs_release();
@@ -309,26 +301,13 @@ FORCE_INLINE void update_state(
     }
     pack_reconfig_l1_acc(0);
     state.push_back(key_state_tiles);
-    if constexpr (!Shared) {
-        carry.push_back(key_state_tiles);
-    }
-}
-
-// The same ring is reseeded for a separated tail. One whole state fills a
-// buffer, so both views always start a segment at the same tile address.
-template <uint32_t Tiles, bool Shared>
-FORCE_INLINE void seed_segment(DataflowBuffer& seed, DataflowBuffer& ring, DataflowBuffer& carry) {
-    if constexpr (Shared) {
-        kda::copy_exact<Tiles, dfb::state, dfb::state_ring>(seed, ring);
-    } else {
-        kda::copy_exact<Tiles, dfb::state, dfb::state_ring, dfb::state_carry>(seed, ring, carry);
-    }
+    carry.push_back(key_state_tiles);
 }
 
 // Publish one segment in the same BF16 complement form as the serial
 // summary. For parallel workers, join only the final FP32 state, after
 // every chunk has independently emitted its own rows. Consume the carry.
-template <uint32_t Kt, uint32_t Vt, uint32_t PacketRows, bool Parallel, bool EmitFinal, bool Shared>
+template <uint32_t Kt, uint32_t Vt, uint32_t PacketRows, bool Parallel, bool EmitFinal>
 FORCE_INLINE void publish_segment(
     DataflowBuffer& carry,
     DataflowBuffer& identity,
@@ -337,12 +316,6 @@ FORCE_INLINE void publish_segment(
     uint32_t worker) {
     constexpr uint32_t tiles = Kt * Vt;
     constexpr uint32_t local_tiles = Parallel ? tiles : 2 * tiles;
-    if constexpr (Shared) {
-        // The packer publishes this second view after the last update, before
-        // any export reads it. The caller releases the ring after export.
-        carry.reserve_back(local_tiles);
-        carry.push_back(local_tiles);
-    }
     const uint32_t value_block = Parallel ? worker / 2 : worker;
     DataflowBuffer peer(dfb::output_intermediate);
     if constexpr (Parallel) {
@@ -375,7 +348,7 @@ FORCE_INLINE void publish_segment(
 // With EmitOutputs each chunk's output is evaluated on both paths too, q_decay S + intra v_new, and published in
 // FP32 as F(0) (base) and F(I) (whose difference with F(0) is the sensitivity to the segment's entry state); the last
 // segment's E and B also leave in FP32.
-template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool EmitOutputs, bool Parallel, bool Shared>
+template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool EmitOutputs, bool Parallel>
 FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uint32_t worker) {
     DataflowBuffer state(dfb::state);
     DataflowBuffer t_inv(dfb::t_inv);
@@ -406,7 +379,7 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
     constexpr uint32_t key_chunk_tiles = Kt * Ct;
 
     identity.wait_front(1);
-    seed_segment<key_pair_tiles, Shared>(state, state_ring, state_carry);
+    kda::copy_exact<key_pair_tiles, dfb::state, dfb::state_ring, dfb::state_carry>(state, state_ring, state_carry);
     for (uint32_t chunk = 0; chunk < num_chunks; chunk++) {
         kd.wait_front(chunk_key_tiles);
         v_beta.wait_front(chunk_value_tiles);
@@ -424,7 +397,7 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
         matrix_multiply<Ct, Ct, pair_columns>(t_inv, value_new, scratch);  // v_new
         scratch.wait_front(Ct * pair_columns);
         value_new.pop_front(Ct * pair_columns);
-        update_state<Ct, Kt, pair_columns, Shared>(
+        update_state<Ct, Kt, pair_columns>(
             state_ring, state_carry, k_decay_transposed, final_decay, scratch);  // S += dl S + k_dec_t v_new
         if constexpr (EmitOutputs) {
             // q_decay S + intra v_new on both paths, [F(0) | F(I)], straight to the writer in FP32.
@@ -438,12 +411,13 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
         }
         scratch.pop_front(Ct * pair_columns);
         if (split_chunk != 0 && chunk + 1 == split_chunk) {
-            publish_segment<Kt, Vt, 1, Parallel, false, Shared>(
+            publish_segment<Kt, Vt, 1, Parallel, false>(
                 state_carry, identity, summary_head_output, summary_head_state, worker);
             // The split's carry has been consumed. Restart both paths from their original seeds.
             state_ring.wait_front(key_pair_tiles);
             state_ring.pop_front(key_pair_tiles);
-            seed_segment<key_pair_tiles, Shared>(state, state_ring, state_carry);
+            kda::copy_exact<key_pair_tiles, dfb::state, dfb::state_ring, dfb::state_carry>(
+                state, state_ring, state_carry);
         }
         kd.pop_front(chunk_key_tiles);
         v_beta.pop_front(chunk_value_tiles);
@@ -452,7 +426,7 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
         final_decay.pop_front(Kt);
     }
     state_ring.wait_front(key_pair_tiles);
-    publish_segment<Kt, Vt, Kt, Parallel, EmitOutputs, Shared>(state_carry, identity, output, transport_state, worker);
+    publish_segment<Kt, Vt, Kt, Parallel, EmitOutputs>(state_carry, identity, output, transport_state, worker);
     state_ring.pop_front(key_pair_tiles);
 }
 
@@ -543,14 +517,7 @@ FORCE_INLINE void compute_recurrent(uint32_t num_chunks, uint32_t reset_chunk) {
     kda::copy_exact<key_value_tiles, dfb::state_carry, dfb::final_state>(state_carry, final_state);
 }
 
-template <
-    uint32_t Ct,
-    uint32_t Kt,
-    uint32_t Vt,
-    uint32_t summary,
-    uint32_t emit_outputs,
-    uint32_t parallel_paths,
-    uint32_t share_state_storage>
+template <uint32_t Ct, uint32_t Kt, uint32_t Vt, uint32_t summary, uint32_t emit_outputs, uint32_t parallel_paths>
 TT_KERNEL void compute(uint32_t num_chunks, uint32_t group, uint32_t value_block) {
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::kd, dfb::v_beta, dfb::output);
 
@@ -566,8 +533,7 @@ TT_KERNEL void compute(uint32_t num_chunks, uint32_t group, uint32_t value_block
         return;
     }
     if constexpr (summary) {
-        compute_summary<Ct, Kt, Vt, emit_outputs != 0, parallel_paths != 0, share_state_storage != 0>(
-            valid_chunks, reset_chunk, value_block);
+        compute_summary<Ct, Kt, Vt, emit_outputs != 0, parallel_paths != 0>(valid_chunks, reset_chunk, value_block);
     } else {
         compute_recurrent<Ct, Kt, Vt>(valid_chunks, reset_chunk);
     }

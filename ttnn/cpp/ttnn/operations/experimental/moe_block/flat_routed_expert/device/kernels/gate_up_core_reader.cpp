@@ -17,9 +17,9 @@
 //   * runs the in1 (weight) ring: grants each free landing slot (this core's grant counter) to the weight reads
 //     (gate_up_weight_read.hpp: this core's NCRISC on NOC0) and publishes blocks as their DATA count moves; the ring
 //     holds the weight slices of the schedule's loads, compute frees blocks after their last use,
-//   * publishes x blocks to compute as their pieces arrive (XARR, incremented by the predecessor or the relay after
-//     each piece's write is acknowledged) and posts the consumed count (x_consumed_sem) for the NCRISC forwarder
-//     (gate_up_x_forwarder.cpp), which forwards x and reports freed slots upstream,
+//   * publishes x blocks as XARR advances. The head's forwarder combines the four feeders' arrivals in order.
+//     Other cores receive XARR from their predecessor. The reader posts x_consumed_sem for the forwarder,
+//     which forwards x and reports freed slots upstream,
 //   * sends its h slice of each virtual expert v ([MT x NP] tiles, h K-tiles CG * NP + p) into the h_all of every down
 //     chain head with a GATH increment there, once go >= v (counted by the down
 //     cores' coordinator).

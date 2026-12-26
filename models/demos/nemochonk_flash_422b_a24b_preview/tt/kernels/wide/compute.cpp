@@ -89,11 +89,9 @@ void kernel_main() {
 #else
     constexpr uint32_t first_output = 0;
 #endif
-#ifndef FP32_OUT
     constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
     constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
     typecast_tile_init<f32, bf16>();
-#endif
     for (uint32_t i = 0; i < count; ++i) {
         src.wait_front(inputs);
         tile_regs_acquire();
@@ -112,12 +110,10 @@ void kernel_main() {
 #else
         MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, flash_read, (0), 0, VectorMode::RC, a, b, c)));
 #endif
-#ifndef FP32_OUT
         // Match the explicit BF16 cast's round-to-nearest-even, including exact ties.
         for (uint32_t s = 0; s < outputs; ++s) {
             typecast_tile<f32, bf16>(s == 0 ? first_output : s);
         }
-#endif
         tile_regs_commit();
         src.pop_front(inputs);
         dst.reserve_back(outputs);

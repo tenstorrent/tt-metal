@@ -50,18 +50,6 @@ class FlashStage:
         # The upper stage and F4 allocations keep the shared block's default.
         return "shared_flat_cores" if self.forward_chunks == 1 and self.layout.layers[0] == 26 else None
 
-    def gdp_placement(self, grid: tuple[int, int]) -> str:
-        """Use twelve single-head relays for the F1 allocation on a full Blackhole grid."""
-        return "single" if self.forward_chunks == 1 and grid == (12, 10) else "standard"
-
-    def pin_two_experts(self, *, routed_bf8: bool) -> bool:
-        """Use the two-expert BFP4_B schedule for one chunk on either stage."""
-        return self.forward_chunks == 1 and not routed_bf8
-
-    def balance_experts(self, conversion: str | None) -> bool:
-        """Keep F4, its serial warm-up and all comparison weights in the donor's order."""
-        return FlashConfig.BALANCE_F1_EXPERTS and self.forward_chunks == 1 and conversion == "projected"
-
     def token_slots(self):
         return self.layout.slots + int(self.forward_chunks == 4)
 

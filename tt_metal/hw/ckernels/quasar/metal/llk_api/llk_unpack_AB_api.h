@@ -24,12 +24,13 @@
  * has one fixed BFD id (see ckernel_buf_desc.h), so re-init before re-execute whenever the operand
  * changes.
  *
+ * Tile shapes: any tile shape, except that MX operands with BType NONE must be 32x32 or 16x16.
+ *
  * @tparam BType: Broadcast type for SrcB; one of {NONE, ROW, COL, SCALAR}.
  * @param operandA: The input operand dataflow buffer for source A
  * @param operandB: The input operand dataflow buffer for source B
  * @param transpose: Unused param; only for API compatibility.
  * @note Both operands must have the same tile shape; the unpack MOP is built from operandA's shape.
- * @note BroadcastType::NONE supports full 32x32 tiles only.
  */
 template <BroadcastType BType = BroadcastType::NONE>
 inline void llk_unpack_AB_init(
@@ -55,11 +56,14 @@ inline void llk_unpack_AB_init(
     llk_unpack_set_unp1_format(operandB_id);
 
     if constexpr (BType == BroadcastType::NONE) {
-        // Keep the Metal eltwise binary pipeline full-tile until its tiny-tile paths have integration coverage
-        // (tt-metal #47597).
+        // An MX tile stores all its scales before all its data, but a 2-face tile is unpacked one face at a time,
+        // so the second face would read its scales from the data. Only 1- and 4-face MX tiles are supported.
+        const std::uint32_t num_faces = tensor_shape_a.total_num_faces();
         LLK_ASSERT(
-            tensor_shape_a.total_num_faces() == ckernel::MAX_NUM_FACES,
-            "eltwise binary without broadcast supports full 32x32 tiles only");
+            !(is_mx_format(static_cast<DataFormat>(unpack_src_format[operandA_id])) ||
+              is_mx_format(static_cast<DataFormat>(unpack_src_format[operandB_id]))) ||
+                num_faces == 1 || num_faces == ckernel::MAX_NUM_FACES,
+            "unpack_AB: MX operands support 32x32 and 16x16 tiles only");
         _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape_a, 1);
     } else {
         _llk_unpack_binary_broadcast_operands_init_<BType>(bfd_a, bfd_b, tensor_shape_a, 1);

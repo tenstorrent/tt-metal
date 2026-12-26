@@ -13,10 +13,8 @@ from models.demos.deepseek_v3_d_p.tt.kda.recurrence import KDARecurrence
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import RawOutput, SlabEntry
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
 
-from .gdp import STEPS, gate_and_norm
 from .norm import compute_config
 from .projections import GatheredProjection640, output_projection
-from .scan_pack import ScanPacker
 from .stage import CHUNK, DEPTH
 
 _Q, _K, _V = 1536, 4608, 2304  # 12 padded heads, one Q and three K/V updates.
@@ -28,6 +26,29 @@ _ZERO_OFFSET = _BETA_OFFSET + 3 * 32
 # 24 output tiles per core on the shared projection's 11-column compute grid.
 _PROJECTED_WIDTH = 11 * 24 * 32
 PREPARATION_L1_MASK = 0x7F ^ (1 << 5)  # All terms except final_decay.
+
+
+# The shared scalar-gate scan supports token updates crossing tile boundaries.
+# Each token decays on the first update and produces a query on the third.
+STEPS = 3
+
+
+def gate_and_norm(output, projected, gamma, *, eps, gate_column_offset=0):
+    """Use the third update, then SiLU gating and head-wise RMSNorm. Return token-major rows."""
+    return ttnn.experimental.kda.sigmoid_gated_rms_norm(
+        output,
+        projected,
+        gamma,
+        num_heads=gamma.shape[0],
+        epsilon=eps,
+        compute_kernel_config=compute_config(output.device()),
+        output_dtype=ttnn.bfloat16,
+        gate_column_offset=gate_column_offset,
+        silu_gate=True,
+        gate_before_norm=True,
+        input_row_stride=STEPS,
+        input_row_offset=2,
+    )
 
 
 def _columns(x, first, width):
@@ -72,7 +93,7 @@ def _projection_tiles(indices):
 class FlashGDP:
     """One rotated or aligned chunk. Consume one TP slice per rank and gather inside the projection."""
 
-    def __init__(self, mesh, w, layout, *, eps=1e-5, placement="standard", direct_prep=False, compact_state=False):
+    def __init__(self, mesh, w, layout, *, eps=1e-5):
         self.mesh = mesh
         self.eps = eps
         self.rows = layout.blk * 4
@@ -159,21 +180,14 @@ class FlashGDP:
         )
         self.project = GatheredProjection640(mesh, self.main, self.main_program, self.main_cfg, dtype=ttnn.bfloat16)
         self.conv_cfg = compute_config(mesh)
-        self.pack = None if direct_prep else ScanPacker(mesh, 640)
         self.exchange = _HistoryExchange.shared(mesh, _CONV_WIDTH)
         # On 12x10 Blackhole keep six terms in L1. The FP32 V and K terms take
         # 96 KiB each, the BF16 K and Q terms 48 each and intra and T_inv 24
         # each. Spilling final_decay leaves room for the scan's circular buffers.
         grid = mesh.compute_with_storage_grid_size()
         keep_terms = (grid.x, grid.y) == (12, 10)
-        if placement not in ("standard", "single", "resident") or (placement != "standard" and not keep_terms):
-            raise ValueError("The single-head and resident GDP placements require a 12x10 worker grid")
-        # With one head per relay core, the two FP32 landing slots take 128 KiB
-        # per core instead of 256. Keep the same six correction cores per head.
-        # The last preparation result (final_decay) needs another 48 KiB.
-        self.placement = placement
-        self.compact_state = compact_state
-        mask = 0x7F if placement == "resident" else PREPARATION_L1_MASK
+        # One head per relay core on a full Blackhole grid. The two
+        # FP32 landing slots then need 128 KiB per core.
         self.scan = KDARecurrence(
             mesh,
             cfg.recurrence,
@@ -183,10 +197,11 @@ class FlashGDP:
             heads=12,
             key_dim=128,
             value_dim=128,
-            preparation_l1_mask=mask if keep_terms else 0,
-            compact_gdp=direct_prep,
-            heads_per_relay_core=2 if placement == "standard" else 1,
+            preparation_l1_mask=PREPARATION_L1_MASK if keep_terms else 0,
+            compact_gdp=True,
+            heads_per_relay_core=1 if keep_terms else 2,
         )
+        self.scan.parallel_summary_paths = True
         self.raw = RawOutput(12, 64, ttnn.L1_MEMORY_CONFIG)
 
     def prepare(self, q, k, v, projected):
@@ -194,16 +209,10 @@ class FlashGDP:
         decay = ttnn.clamp(ttnn.multiply(self.scale, ttnn.softplus(dt)), min=-20.0)
         # Direct prep reads one gate tile per head. Keep the small
         # decay tensor in L1 to avoid reading the DRAM tile twelve times.
-        decay = ttnn.typecast(
-            decay,
-            ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG if self.scan.compact_gdp else ttnn.DRAM_MEMORY_CONFIG,
-        )
+        decay = ttnn.typecast(decay, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
         beta = _columns(projected, _BETA_OFFSET, 96)
         # Shared KDA uses the scaled device bounds to mask the actual tail on each rank.
-        if self.scan.compact_gdp:
-            return dict(q=q, k=k, v=v, gate=decay, beta=beta)
-        return self.pack(q, k, v, decay, beta, 640)
+        return dict(q=q, k=k, v=v, gate=decay, beta=beta)
 
     def forward_slot(self, x, state, *, layer, slot, start, length=None, record=None, state_only=False):
         """Advance the valid prefix of one physical chunk. A fresh slot ignores all prior contents."""
@@ -213,19 +222,14 @@ class FlashGDP:
         history, carry, conv_start, conv_end, scan_start, scan_end = state.gdp.read_for_relay(
             layer, slot, start, start + length, record
         )
-        # Each column of E @ carry is independent. A raw relay may send
-        # just the 64 live columns while still reducing over all 128 K rows.
-        initial = carry if self.compact_state else ttnn.pad(carry, [(0, 0), (0, 0), (0, 0), (0, 64)], 0.0)
         # Reserve before the history exchange barrier. A peer may enter the relay before this rank.
         self.scan.reserve_affine_relay()
         main = self.project(x)
         reservation = None
         if self.scan.preparation_l1_mask:
-            # Leave one contiguous region for the KDA results. The projection
-            # frees 88 KiB/core. The convolution also frees 88 unless KDA
-            # consumes it directly, in which case it stays live through prep.
-            terms_kib = 384 if self.scan.preparation_l1_mask == 0x7F else 336
-            tiles = (terms_kib - (88 if self.scan.compact_gdp else 176)) * 120 // 2
+            # Free a contiguous region for preparation. The projection
+            # already releases 88 KiB per core. The convolution stays live.
+            tiles = (336 - 88) * 120 // 2
             reservation = ttnn.empty(
                 (1, 1, 32, 32 * tiles),
                 layout=ttnn.TILE_LAYOUT,
@@ -252,9 +256,6 @@ class FlashGDP:
             program_config=self.conv_program,
         )
         inputs = self.prepare(q, k, v, main)
-        if not self.scan.compact_gdp:
-            for temp in (q, k, v):
-                ttnn.deallocate(temp)
         if reservation is not None:
             if not state_only:
                 gate = ttnn.slice(
@@ -268,16 +269,13 @@ class FlashGDP:
             **inputs,
             actual_start=scan_start,
             actual_end=scan_end,
-            initial_state=SlabEntry(initial, self.origin),
+            initial_state=SlabEntry(carry, self.origin),
             beta_logits_column_offset=0,
             output_norm=self.raw,
             release_inputs=True,
             release_beta=True,
         )
-        carry = result.final_state
-        if not self.compact_state:
-            carry = ttnn.slice(carry, [0, 0, 0, 0], [1, 3, 128, 64])
-        state.gdp.publish_taps(layer, slot, carry, taps, record)
+        state.gdp.publish_taps(layer, slot, result.final_state, taps, record)
         if state_only:
             # Keep the K3.1 recurrence and distributed relay unchanged. No
             # output rows are consumed after the final serving state write.

@@ -191,8 +191,8 @@ double max_abs_diff_bw_vs_elemwise(const Inputs& in) {
 
     const auto packed_grad = ttml::core::to_vector<float>(ttml::metal::swiglu_packed_bw(in.packed, in.dL_dh));
     const auto ref = ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dL_dh);
-    const auto dgate_ref = ttml::core::to_vector<float>(ref.dL_dlinear1);
-    const auto dup_ref = ttml::core::to_vector<float>(ref.dL_dgate);
+    const auto dgate_ref = ttml::core::to_vector<float>(ref.dgate);
+    const auto dup_ref = ttml::core::to_vector<float>(ref.dup);
 
     const size_t expected = static_cast<size_t>(rows) * 2U * inner;
     if (packed_grad.size() != expected || dgate_ref.size() != static_cast<size_t>(rows) * inner) {

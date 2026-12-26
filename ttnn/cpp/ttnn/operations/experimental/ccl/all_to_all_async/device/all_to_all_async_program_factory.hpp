@@ -7,24 +7,17 @@
 #include "all_to_all_async_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <optional>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct AllToAllAsyncProgram {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    // One ProgramSpec per coordinate: the ring index and the fabric routes differ per device.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllToAllAsyncParams& operation_attributes,
         const AllToAllAsyncInputs& tensor_args,
         Tensor& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
-
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
-        const AllToAllAsyncParams& operation_attributes,
-        const AllToAllAsyncInputs& tensor_args,
-        Tensor& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& coord = std::nullopt);
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 };
 
 }  // namespace ttnn::experimental::prim

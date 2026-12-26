@@ -33,21 +33,37 @@ struct MoETailParams {
     // The head's row blocks (MoEHeadOutputs.row_blocks): the call runs that many blocks' rows, block after block in
     // y_own, shared_expert and the output (the owner rows in the head's block layout); the kernels loop over them.
     uint32_t row_blocks = 1;
+    uint32_t active_blocks = 1;
     // A padded forward (the all-to-all): the call's first row loop over the chunk (split x row_blocks), the forward's
     // chunks (MoEBlockConfig.forward_chunks) and the SP row's tokens - its padding row tiles are skipped.
     uint32_t first_block = 0;
     uint32_t forward_chunks = 1;
     uint32_t row_tokens = 0;
-    // The plans (owned by the resources, built once). Hash-excluded: plan_key, ring_slots and the tensor specs
-    // determine them.
+    // The plans (owned by the resources, built once). The hash includes L1-dependent schedule choices.
     std::shared_ptr<const TailEnginePlan> engine_plan;
     std::shared_ptr<const TailAllToAllPlan> all_to_all_plan;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "kind", "plan_key", "math_fidelity", "ring_slots", "row_blocks", "first_block", "forward_chunks", "row_tokens");
+        "kind",
+        "plan_key",
+        "math_fidelity",
+        "ring_slots",
+        "row_blocks",
+        "active_blocks",
+        "first_block",
+        "forward_chunks",
+        "row_tokens");
     auto attribute_values() const {
         return std::forward_as_tuple(
-            kind, plan_key, math_fidelity, ring_slots, row_blocks, first_block, forward_chunks, row_tokens);
+            kind,
+            plan_key,
+            math_fidelity,
+            ring_slots,
+            row_blocks,
+            active_blocks,
+            first_block,
+            forward_chunks,
+            row_tokens);
     }
 };
 

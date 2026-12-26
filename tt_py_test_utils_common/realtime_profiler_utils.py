@@ -7,7 +7,6 @@ import time
 
 from loguru import logger
 
-
 DEFAULT_RT_PROFILER_RECORD_TIMEOUT_SECONDS = 1.0
 
 # collect_all: records are delivered asynchronously from the RT profiler receiver thread, and
@@ -23,11 +22,10 @@ def profile_realtime_program(
     run_fn,
     *,
     collect_all=False,
-    with_timestamps=False,
     record_timeout_seconds=DEFAULT_RT_PROFILER_RECORD_TIMEOUT_SECONDS,
     record_settle_seconds=RT_PROFILER_RECORD_SETTLE_SECONDS,
 ) -> tuple:
-    """Return the result and program records. Optionally keep chip-local ticks and ticks per ns."""
+    """Run measured device work and return (result, rt_record or rt_records)."""
     import ttnn
 
     profile_records = []
@@ -45,15 +43,17 @@ def profile_realtime_program(
             if frequency <= 0 or end_timestamp <= start_timestamp:
                 continue
 
-            sample = {
-                "runtime_id": int(record.runtime_id),
-                "chip_id": int(record.chip_id),
-                "duration_ns": (end_timestamp - start_timestamp) / frequency,
-                "kernel_sources": tuple(str(source) for source in record.kernel_sources),
-            }
-            if with_timestamps:
-                sample.update(start_timestamp=start_timestamp, end_timestamp=end_timestamp, frequency=frequency)
-            profile_records.append(sample)
+            profile_records.append(
+                {
+                    "runtime_id": int(record.runtime_id),
+                    "chip_id": int(record.chip_id),
+                    "start_timestamp": start_timestamp,
+                    "end_timestamp": end_timestamp,
+                    "frequency": frequency,
+                    "duration_ns": (end_timestamp - start_timestamp) / frequency,
+                    "kernel_sources": tuple(str(source) for source in record.kernel_sources),
+                }
+            )
 
     handle = ttnn.device.RegisterProgramRealtimeProfilerCallback(collect_records)
 
@@ -107,18 +107,13 @@ def require_realtime_profiler(what: str) -> None:
 
 
 def profile_realtime_program_merged(
-    device, run_fn, *, record_timeout_seconds=DEFAULT_RT_PROFILER_RECORD_TIMEOUT_SECONDS, on_records=None
+    device, run_fn, *, record_timeout_seconds=DEFAULT_RT_PROFILER_RECORD_TIMEOUT_SECONDS
 ) -> tuple:
     """profile_realtime_program with the per-chip records merged per program: returns (result,
     {runtime_id -> {"duration_ns" (max across chips = critical path), "kernel_sources"}}) in dispatch
-    order. Callers identify their own program, by kernel path or as the only entry. Pass on_records
-    to inspect the individual chip timestamps from the same profiler window after measurement."""
+    order. Callers identify their own program, by kernel path or as the only entry."""
     result, records = profile_realtime_program(
-        device,
-        run_fn,
-        collect_all=True,
-        record_timeout_seconds=record_timeout_seconds,
-        with_timestamps=on_records is not None,
+        device, run_fn, collect_all=True, record_timeout_seconds=record_timeout_seconds
     )
 
     per_program: dict = {}
@@ -130,8 +125,6 @@ def profile_realtime_program_merged(
         entry["duration_ns"] = max(entry["duration_ns"], record["duration_ns"])
 
     assert per_program, "real-time profiler returned no valid program records for the measured region"
-    if on_records is not None:
-        on_records(records)
     return result, per_program
 
 

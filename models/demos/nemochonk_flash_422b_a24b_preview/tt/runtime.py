@@ -3,23 +3,23 @@
 
 """Flash stages on Blaze's chunk, packed forward, D2D and completion interfaces."""
 
-import os
 
+from loguru import logger
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words, pad_chunks
 from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 from ..reference.model import NemoChonkReference
 from .decoder import FlashDecoderStage
 from .migration import migration_stages, serialize_table
 from .model_config import FlashConfig
-from .routed_source import serving_conversion
 from .stage import CHUNK
 
 
@@ -87,7 +87,6 @@ class FlashRuntime(TtPrefillRuntime):
     def _build_model(self, state_dict):
         cfg = self.config
         first = cfg.first_layer_idx
-        conversion = serving_conversion(os.environ)
         self.ref = NemoChonkReference(
             {"paths.hf": cfg.hf_model_path, "reference.weight_dtype": "bfloat16"},
             layers=range(first, first + cfg.num_layers),
@@ -99,7 +98,6 @@ class FlashRuntime(TtPrefillRuntime):
             users=cfg.num_users,
             forward_chunks=cfg.forward_chunks,
             kv_only_last_layer=cfg.kv_only_last_layer,
-            routed_conversion=conversion,
         )
         self.model_built = True
         self._prefixes = {}
@@ -108,9 +106,9 @@ class FlashRuntime(TtPrefillRuntime):
         if self.compiled:
             return
         width = self.config.forward_chunks
-        # Traced serving also runs partial chunks eagerly. Warm the cache
-        # zeroing programs and padded MoE head before their persistent buffers
-        # can overlap trace scratch. Only the last lane may be partial.
+        self._use_tail_trace = self.config.use_trace and width == 1
+        # Rotated restarts still need eager cache clearing and a padded MoE
+        # head. Warm both before persistent buffers overlap trace scratch.
         chunks = [PrefillChunk(0, i * CHUNK, (i + 1) * CHUNK) for i in range(width)]
         record = None
         if self.config.use_trace:
@@ -119,17 +117,83 @@ class FlashRuntime(TtPrefillRuntime):
         x = self._packed_warm_input(chunks)
         self._run(x, kv_caches, chunks, None, record)
         if self.config.use_trace:
-            self.model.warm_rotated_gathers(kv_caches)
+            self.model.warm_eager_transport(kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         if self.config.use_trace:
             prepare = self._prepare_trace if width == 1 else self._prepare_trace_packed
             prepare(kv_caches)
+            if self._use_tail_trace:
+                # Prepare both dynamic cache clears without sending D2H
+                # acknowledgments, even if the service registered early.
+                self._tail_forward(kv_caches, capture=False)
+                ttnn.synchronize_device(self.mesh_device)
+        # Drop warm-up offsets. Only this map tracks the current request on each slot.
+        self._prefixes = kv_caches.live_prefixes
         self._prefixes.clear()
         self.compiled = True
 
+    _tail_traces = None
+    _use_tail_trace = False
+
+    def _tail_forward(self, kv_caches, capture):
+        # Keep the socket pages and 16 cache slots of the original F1 trace.
+        out = self._forward_flash(kv_caches, 1, tail=True)
+        self._outputs_into_persistent(out, capture=capture)
+
     def _capture_trace_chunk(self, kv_caches):
+        before = self._controller.trace_bytes() if self._use_tail_trace else 0
         super()._capture_trace_chunk(kv_caches)
         self._mark_trace_output()
+        if not self._use_tail_trace:
+            return
+        # Apply Blaze's capture headroom to the pair. Keep eager tails when
+        # there is no room for both paths. The full captures remain usable.
+        need = self._controller.trace_bytes() - before
+        free = self._trace_room()
+        if free < 1.25 * need:
+            logger.warning(
+                f"[trace] F1 tails stay eager. {free / 2**20:.1f} MiB free, "
+                f"{1.25 * need / 2**20:.1f} MiB requested for the extra captures."
+            )
+            return
+        self._tail_traces = {}
+        for dispatch in (False, True):
+            if dispatch and self._dispatch_captures is None:
+                continue
+            controller = SubDeviceTraceController(self.mesh_device)
+            if self._on_layer_complete is not None:
+                controller.set_layer_ack_callback(self._on_layer_complete)
+            with self._use_trace_controller(controller, dispatch=dispatch):
+                before = self.mesh_device.num_program_cache_entries()
+                self._capture_into(controller, lambda: self._tail_forward(kv_caches, capture=True))
+                self._tail_traces[dispatch] = controller
+                if self.mesh_device.num_program_cache_entries() != before:
+                    raise RuntimeError("Flash tail capture compiled a new program")
+        logger.info(
+            f"[trace] Flash F1 short chunks from layer {self.config.first_layer_idx} "
+            f"captured {len(self._tail_traces)} paths, {self._controller.trace_bytes() / 2**20:.2f} MiB total"
+        )
+
+    def release_captures(self):
+        if self._tail_traces is not None:
+            for controller in self._tail_traces.values():
+                controller.release()
+            self._tail_traces = None
+        super().release_captures()
+
+    def _traces_tail(self, start, end):
+        return (
+            bool(self._tail_traces)
+            and start is not None
+            and end is not None
+            and start % CHUNK == 0
+            and 0 < end - start < CHUNK
+        )
+
+    def _chunk_trace_controller(self, start, end):
+        if self._traces_tail(start, end):
+            return self._tail_traces[self._replays_dispatching(start)]
+        return super()._chunk_trace_controller(start, end)
 
     def _capture_trace_packed(self, kv_caches):
         super()._capture_trace_packed(kv_caches)
@@ -142,11 +206,23 @@ class FlashRuntime(TtPrefillRuntime):
             acknowledge_corruptible(self._trace_output)
 
     def _forward_traced(self, kv_caches):
+        return self._forward_flash(kv_caches, self.config.forward_chunks)
+
+    def _forward_traced_packed(self, kv_caches, active_chunks=None):
+        # Blaze records additional graphs for the live prefixes that fit.
+        # Every graph shares the full trace's socket buffers and cache owners.
+        width = self.config.forward_chunks
+        live = width if active_chunks is None else active_chunks
+        if width != 4 or not 1 <= live <= width:
+            raise ValueError("Expected 1 to 4 live chunks for an F4 trace")
+        return self._forward_flash(kv_caches, live)
+
+    def _forward_flash(self, kv_caches, live, *, tail=False):
         """Use the same per-lane records for recurrent state and ordered layer acknowledgments."""
         width = self.config.forward_chunks
         if width == 1:
             records = [(self._trace_metadata.scalars, self._trace_metadata_msg)]
-            padding = None
+            padding = self._trace_metadata_msg if tail else None
         else:
             records = [
                 (meta.scalars, ack) for meta, ack in zip(self._packed_metadata, self._packed_ack_records, strict=True)
@@ -164,14 +240,21 @@ class FlashRuntime(TtPrefillRuntime):
                 trace_controller=self._controller,
             )
 
-        notify = self._trace_d2h_service is not None or self._controller.has_layer_ack()
+        # F1 may register D2H before compile. The startup drain covers only
+        # capture's warm forward, not the dispatch and gather compile passes.
+        notify = self.compiled and (self._trace_d2h_service is not None or self._controller.has_layer_ack())
         x = self._trace_input
         # The placeholder defines a static tile shape only. Every slot, position
         # and read bound in this path comes from the staged metadata.
+        chunks = [PrefillChunk(0, i * CHUNK, (i + 1) * CHUNK) for i in range(live)]
+        if tail:
+            # Choose the masked MoE head and both KV clears. The persistent
+            # record supplies the real length to every kernel at replay.
+            chunks = [PrefillChunk(0, 0, CHUNK - 1)]
         out, _ = self.model.forward(
             x if self.config.is_first_rank else from_planes(x),
             kv_caches,
-            chunks=[PrefillChunk(0, i * CHUNK, (i + 1) * CHUNK) for i in range(width)],
+            chunks=pad_chunks(chunks, width),
             prefix_lengths={0: 0},
             device_chunks=records,
             moe_metadata=padding,
@@ -230,7 +313,7 @@ class FlashRuntime(TtPrefillRuntime):
         result = None if self.config.is_last_rank else to_planes(out)
         # CQ-ordered submissions may follow immediately. Host callbacks synchronize
         # in send_layer_ack, device records stay ordered behind their writes.
-        self._prefixes = updated
+        self._prefixes.update(updated)
         return result
 
     def prefill_chunk(
@@ -258,7 +341,8 @@ class FlashRuntime(TtPrefillRuntime):
         if metadata_msg is None or (d2h_service is not None and d2h_service is not self._trace_d2h_service):
             raise ValueError("Traced F1 requires socket metadata and pre-registered completion transport")
         _, updated = self._validated_prefixes(chunks)
-        if actual_start % CHUNK == 0 and actual_end - actual_start == CHUNK:
+        whole = actual_start % CHUNK == 0 and actual_end - actual_start == CHUNK
+        if whole or self._traces_tail(actual_start, actual_end):
             result = super().prefill_chunk(
                 input_tensor,
                 kv_caches,
@@ -269,11 +353,11 @@ class FlashRuntime(TtPrefillRuntime):
                 d2h_service=d2h_service,
                 metadata_msg=metadata_msg,
             )
-            self._prefixes = updated
+            self._prefixes.update(updated)
             return result
 
-        # The fixed recurrent scan must never consume tail padding. Keep the
-        # same persistent receive, send and ack buffers for the socket traces.
+        # Keep rotated stripes and any uncaptured tails on the warmed eager
+        # path, at the same receive, send and ack addresses.
         self._stage_chunk(input_tensor, metadata_msg, None, (), None)
         out = self._run(self._trace_input, kv_caches, chunks, self._trace_d2h_service, self._trace_metadata_msg)
         if out is not None:
@@ -312,7 +396,7 @@ class FlashRuntime(TtPrefillRuntime):
             result = super().prefill_forward(
                 input_tensor, kv_caches, chunks, request_id, d2h_service, metadata_msg=metadata_msg
             )
-            self._prefixes = updated
+            self._prefixes.update(updated)
             return result
 
         # Keep the captured socket addresses while running unaligned or short lanes eagerly.

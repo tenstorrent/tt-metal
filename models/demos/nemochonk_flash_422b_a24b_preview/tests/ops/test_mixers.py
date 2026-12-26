@@ -11,7 +11,8 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference, l2norm
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp import STEPS, local_recurrence, scan_inputs
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.gdp_reference import local_recurrence, scan_inputs
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import STEPS
 
 
 def relative(a, b):

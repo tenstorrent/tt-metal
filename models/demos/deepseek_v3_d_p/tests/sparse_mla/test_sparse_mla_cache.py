@@ -251,9 +251,11 @@ def test_glm53_persistent_indexer_indices_are_replaced_without_deallocation(monk
         def __init__(self, layer_idx, mode):
             self.layer_idx = layer_idx
             self.mode = mode
+            self.mla = SimpleNamespace(is_kv_source=False)
 
         def __call__(self, hidden, *args, indexer_indices, **kwargs):
             nonlocal latest_full
+            assert kwargs["kv_record"] is None
             if self.mode == "full":
                 assert indexer_indices is None
                 latest_full = full_outputs[self.layer_idx]
@@ -269,6 +271,9 @@ def test_glm53_persistent_indexer_indices_are_replaced_without_deallocation(monk
     transformer._has_indexer = True
     transformer.is_first_rank = False
     transformer.indexer_types = modes
+    # GLM-5.3 shares the top-k indices. Each layer owns its KV.
+    transformer.num_layers = len(modes)
+    transformer._kv_consumer = [False] * transformer.num_layers
     transformer.first_layer_idx = 0
     transformer.layers = [FakeLayer(layer_idx, mode) for layer_idx, mode in enumerate(modes)]
     transformer.padding_side = "right"
@@ -1277,12 +1282,11 @@ def test_sparse_kv_gather_reservations_take_the_most_rows(monkeypatch):
     ccl.mla_sparse_kv_gather_outgrown = []
     allocated = []
 
-    def from_torch(host, **_):
-        allocated.append(host.shape[2])
-        return f"rows {host.shape[2]}"
+    def empty(shape, **_):
+        allocated.append(shape[2])
+        return f"rows {shape[2]}"
 
-    monkeypatch.setattr(ttnn, "from_torch", from_torch)
-    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda mesh_device: None)
+    monkeypatch.setattr(ttnn, "empty", empty)
     spec = dict(seq_len=1024, row_width=8, dtype="dtype", layout="layout")
     ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=256)
     ccl.reserve_mla_sparse_kv_gather_rows(**spec, rows=128)
