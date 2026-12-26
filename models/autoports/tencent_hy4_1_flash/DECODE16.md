@@ -241,6 +241,18 @@ Time: 1.94 us per needed expert x 41 layers. 16 guesses also need rings of 22,32
 **Forecast: 8 guesses 0.60 ms (0.56-0.63), 16 guesses 1.0 ms.** A measurement with the same step again and again guesses right every time (8 of 8)
 and shows up to 0.04 ms (8) or 0.12 ms (16) more than texts do: correct it by the hits counted with 16 different texts.
 
+**Open, off in the build the evals run on** (decided 2026-12-26 20:40Z: the rest of the list below needs about 100 minutes of boards, which other work needs more).
+To turn guesses on (HY41_GUESS=8, default 0), in this order:
+1. Stop 2 below explained: work/hang/runcold.sh (3 to 25 minutes). It ends right after more than 150 s of silence: explained, go on. It stands: there is a
+   dump, find the cause first. It ends right but faster: not explained, stay off.
+2. 10 x 3840 steps on the current commit with the dump armed: work/hang/guess_rep.sh (15 minutes, 75 GB of host memory).
+3. Step time, 42 layers, at 4K and 32K with and without guesses, same commit (2 x 5 minutes). Keep only from 0.4 ms at 32K, after the correction for real hits.
+4. All logits equal bit for bit to those without guesses, 16 different texts: `test_step16.py 0-41 texts ram` with HY41_BITS_OUT, then with HY41_GUESS=8 and
+   HY41_BITS_REF. The second run also counts the hits with 16 texts (2 x 10 minutes or more).
+5. `repeat 2` with guesses (7 minutes), a soak of 30 minutes with them as the default, and a run through changes of program (the ranking starts from zeros then).
+16 guesses only if 8 keep their forecast: they need rings of 22,32 slots (HY41_SLOTS), which are not the default, and all of 2 to 5 again.
+Not measured at all so far: any step time with guesses. What passed with them: layers 1-3 for 40 steps (1226_081903_step16, bits of copies in other rows included).
+
 Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
 - 1226_112107_g8: **shown from its dump** (work/hang/g8.1.npz). On all four chips the hub's first wait that gave up is the one for the host's engram
   rows of the 4th step (item 72 since the start): wanted feed 7, had 6, and the step's header says 7. Every other core's first wait is for that item or a
@@ -253,8 +265,8 @@ Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
 - 1226_074220_step16: **not shown**. Same test, same guesses, tables also from the disk, no dump. The queue's watchdog ended it after 150 s without a line
   (last kernel compiled 08:13:14, killed 08:15:46). It is not certain that it stood: that version of the test printed nothing during its 3840 steps. On an empty
   page cache these touch 986,000 different pages of the tables: 153 s at the 0.155 ms a page measured today, about 30 s on an idle disk, and the steps
-  themselves take 31 s. So about 185 s of silence are possible, and 85 s were seen that hour without guesses (1226_073823). Decided by a run of the same commit and arguments with
-  the tables pushed out of the page cache and longer limits (work/hang/runcold.sh): explained only if it ends right after more than 150 s of silence.
+  themselves take 31 s. So about 185 s of silence are possible, and 85 s were seen that hour without guesses (1226_073823). A run of the same commit and arguments with
+  the tables pushed out of the page cache and longer limits would decide it (work/hang/runcold.sh; not run).
 Until 3e6128d0a11 the hub's scores of the experts lay partly outside the image that a change of program restores, so after a prefill they began as
 foreign data.
 
