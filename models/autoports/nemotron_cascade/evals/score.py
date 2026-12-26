@@ -63,7 +63,7 @@ def score(out, verdicts):
                 continue
             issue = list(flags(reply))
             if issue:
-                flags_by_task[reply["task"]].append((reply.get("id"), issue))
+                flags_by_task[reply["task"]].append([reply.get("id"), issue])
             usage = reply.get("usage", {})
             generated += usage.get("completion_tokens", 0)
             prompts += usage.get("prompt_tokens", 0)
