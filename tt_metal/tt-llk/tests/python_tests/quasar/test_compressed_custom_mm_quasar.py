@@ -87,18 +87,21 @@ IN0_START_TILE = 3
 
 # The shapes (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the Blackhole
 # test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same width.
+# The face test uses the shapes, the map and the stimuli too.
 DEEPSEEK_SHAPES = [
     (1, 256, 64),  #  8x2
     (1, 896, 32),  # 28x1
     (1, 256, 224),  #  8x7
     (1, 1792, 32),  # 56x1
 ]
-_BFP_CODE_TO_MX = {
+BFP_CODE_TO_MX = {
     FMT_CODE["bfp8"]: DataFormat.MxInt8,
     FMT_CODE["bfp4"]: DataFormat.MxInt4,
     FMT_CODE["bfp2"]: DataFormat.MxInt2,
     FMT_CODE["bfp0"]: ZERO_TILE,
 }
+# Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
+DEEPSEEK_STIMULI_SPEC = StimuliSpec.uniform(low=-1.0, high=1.0)
 
 # The packed inputs are written to L1 as they are. StimuliConfig only reserves their space, counted in
 # Float16_b tiles of the output shape (2 * M * 16 datums).
@@ -129,9 +132,20 @@ def run_compressed_custom_mm(
     assignment,
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
     in0_start_tile=0,
+    *,
+    kernel_templates=(),
+    pack_in1=pack_compressed_in1,
+    requires_vector_ext=False,
+    ttsim_skip_reason=TTSIM_SKIP_REASON,
 ):
+    """Run one variant and check it against the golden.
+
+    The keyword arguments select the kernel. Their defaults are the tile version of this module;
+    test_face_compressed_custom_mm_quasar.py passes the template parameter, the in1 packing, the
+    build option and the ttsim skip reason of the face version.
+    """
     if TestTargetConfig().runs_on_ttsim():
-        pytest.skip(TTSIM_SKIP_REASON)
+        pytest.skip(ttsim_skip_reason)
 
     torch_format = format_dict[FORMATS.output_format]
 
@@ -159,9 +173,7 @@ def run_compressed_custom_mm(
     in0 = in0_buffer[:, in0_start_tile * TILE_DIM :]
     in1 = src_B.reshape(in1_dimensions).to(torch_format)
 
-    in1_stream, metadata, in1_dequant = pack_compressed_in1(
-        in1, kt_dim, ct_dim, assignment
-    )
+    in1_stream, metadata, in1_dequant = pack_in1(in1, kt_dim, ct_dim, assignment)
 
     golden_tensor = get_golden_generator(MatmulGolden)(
         in0,
@@ -185,6 +197,7 @@ def run_compressed_custom_mm(
         templates=[
             MATH_FIDELITY(FIDELITY),
             DEST_SYNC(DestSync.Half),
+            *kernel_templates,
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
@@ -225,6 +238,7 @@ def run_compressed_custom_mm(
         ),
         unpack_to_dest=False,
         dest_acc=DestAccumulation.No,
+        requires_vector_ext=requires_vector_ext,
     )
 
     res_from_L1 = configuration.run().result
@@ -269,7 +283,6 @@ def test_compressed_custom_mm_quasar_deepseek(shape):
         N // TILE_DIM,
         K // TILE_DIM,
         M,
-        [_BFP_CODE_TO_MX[code] for code in codes],
-        # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
-        spec=StimuliSpec.uniform(low=-1.0, high=1.0),
+        [BFP_CODE_TO_MX[code] for code in codes],
+        spec=DEEPSEEK_STIMULI_SPEC,
     )

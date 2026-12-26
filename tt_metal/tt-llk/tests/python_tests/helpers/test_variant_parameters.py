@@ -1177,6 +1177,14 @@ class CUSTOM_MM_CALLS(TemplateParameter):
         )
 
 
+@dataclass
+class COMPRESSED_MM_PER_FACE(TemplateParameter):
+    """``#define COMPRESSED_MM_PER_FACE``: the Quasar compressed_custom_mm test source runs the face version of the op, whose weights are compressed per 16x16 face and not per tile."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define COMPRESSED_MM_PER_FACE"
+
+
 @dataclass(init=False)
 class COMPRESSED_META(TemplateParameter):
     """Perf report label plus packed metadata that contributes to the build identity."""

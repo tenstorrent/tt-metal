@@ -4,9 +4,12 @@
 
 // Buffers, all written to L1 already packed by the Python test:
 //   buffer_A: TILE_CNT tiles of two M x 16 faces, in0 is the last kt_dim of them
-//   buffer_B: the compressed in1 stream
+//   buffer_B: the compressed in1 stream, one stored tile after another
 //   buffer_C: the metadata, one word per in1 tile
 //   buffer_Res: ct_dim output tiles of two M x 16 faces
+//
+// With COMPRESSED_MM_PER_FACE the unpack thread runs the face version of the op. buffer_B then holds one stored face
+// after another and buffer_C four words per in1 tile. The math and the pack thread are the same for both versions.
 
 #include <cstdint>
 
@@ -24,8 +27,14 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #ifdef LLK_TRISC_UNPACK
 
 #include "ckernel_buf_desc.h"
-#include "experimental/llk_unpack_compressed_custom_mm.h"
 #include "params.h"
+
+// params.h says which version of the op this build runs.
+#ifdef COMPRESSED_MM_PER_FACE
+#include "experimental/llk_unpack_face_compressed_custom_mm.h"
+#else
+#include "experimental/llk_unpack_compressed_custom_mm.h"
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -42,11 +51,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t base_address_meta = params.buffer_C[0];
 
     // Same unpacker roles as matmul: in0 -> UNPACR1/SrcB, in1 -> UNPACR0/SrcA.
-    // The in1 descriptor only gives the 32x32 tile shape, each tile's address and format come from the metadata.
+    // The in1 descriptor only gives the shape of what one UNPACR0_TILE of the op unpacks: a 32x32 tile, or one 16x16
+    // face in the face version. The address and the format of each come from the metadata.
+#ifdef COMPRESSED_MM_PER_FACE
+    constexpr ckernel::TensorShape in1_unpack_shape =
+        ckernel::make_tensor_shape(ckernel::MAX_FACE_R_DIM, ckernel::MAX_FACE_C_DIM, 1 /*num_faces_r_dim*/, 1 /*num_faces_c_dim*/);
+#else
+    constexpr ckernel::TensorShape in1_unpack_shape = ckernel::DEFAULT_TENSOR_SHAPE;
+#endif
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
     ckernel::trisc::program_bfd<bfd_a>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
-    ckernel::trisc::program_bfd<bfd_b>(ckernel::DEFAULT_TENSOR_SHAPE, base_address_in1, formats.unpack_B_src);
+    ckernel::trisc::program_bfd<bfd_b>(in1_unpack_shape, base_address_in1, formats.unpack_B_src);
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
@@ -66,9 +82,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
     }
 
+#ifdef COMPRESSED_MM_PER_FACE
+    _llk_unpack_face_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
+    _llk_unpack_face_compressed_custom_mm_(base_address_in1, base_address_meta, params.KT_DIM, params.CT_DIM, start_l1_tile_idx_0, tensor_shape_A);
+    _llk_unpack_face_compressed_custom_mm_uninit_();
+#else
     _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
     _llk_unpack_compressed_custom_mm_(base_address_in1, base_address_meta, params.KT_DIM, params.CT_DIM, start_l1_tile_idx_0, tensor_shape_A);
     _llk_unpack_compressed_custom_mm_uninit_();
+#endif
 }
 
 #endif
