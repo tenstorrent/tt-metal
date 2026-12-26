@@ -534,7 +534,9 @@ class Conv2d(Module):
                 raise ValueError(msg)
 
         slice_params = self.slice_params.get(tuple(self.mesh_device.shape), self.slice_default)
-        num_slices = slice_params.get((h, w, self.in_channels, self.out_channels))
+        # slice_params / slice_default entries are keyed on input (h, w) for stride-1 decoder convs;
+        # applying them to strided downsamplers can request more width slices than output tiles.
+        num_slices = slice_params.get((h, w, self.in_channels, self.out_channels)) if self.stride == (1, 1) else None
         slice_config = (
             ttnn.Conv2dSliceConfig(num_slices=num_slices, slice_type=ttnn.Conv2dDRAMSliceWidth)
             if num_slices is not None
