@@ -61,6 +61,8 @@ Tests must be placed in the pipeline matching their intent and runtime:
 
 Flag a test that violates its pipeline's runtime contract (e.g., a 10-minute test in a `smoke` yaml).
 
+Entries in `pr_gate`/`merge_gate` budget types must be <= 15 min per test: every non-deprecated SKU `timeout` is checked against this ceiling by `.github/scripts/utils/verify_time_budget.py`.
+
 ## Review Checklist
 
 - [ ] All `uses:` pinned to full SHA with version comment
