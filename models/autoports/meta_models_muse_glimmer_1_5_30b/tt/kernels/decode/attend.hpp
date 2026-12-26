@@ -41,6 +41,8 @@ constexpr uint32_t EXP_M = 0x4b40007f;  // 1.5 * 2^23 + 127
 // exp(a + b), |a + b| < 87, rounded to bf16, a in rows 0-7 and b in rows 8-15; the result replaces a. t = (a + b) / ln2 + M has the
 // rounded exponent i + 127 in its low bits: shifted into the exponent field they are 2^i, and t - M = i leaves f = (a + b) / ln2 - i.
 // Two vectors interleaved, 14 instructions each and no stalls. All constant registers are in use, LCONST_neg1 too: exp_done() after it.
+// No clamp: the scores of attended tokens are within 43.8. Stale tokens can give anything, inf and NaN too, but only in their own lanes,
+// and drop_columns writes 0 over those after the exp (tests/probe/exp8.py).
 inline void exp_math_init() {
     sfpu::_init_sfpu_config_reg();
     sfpu::_sfpu_load_config32_(p_sfpu::LREG11, EXP_C4 >> 16, EXP_C4 & 0xFFFF);
@@ -89,59 +91,6 @@ inline void exp_halves_face() {
     TTI_REPLAY(0, 28, 0, 0);
     TTI_REPLAY(0, 28, 0, 0);
 }
-#if EXPV == 3
-// 2^f = 1 + C1 f + C2 f^2 + C3 f^3 on [-1/2, 1/2], relative error 1.0e-4
-constexpr uint32_t EXP3_C1 = 0x3f317afe, EXP3_C2 = 0x3e780629, EXP3_C3 = 0x3d615102;
-// exp(a + b), |a + b| < 87, rounded to bf16, a in rows 0-7 and b in rows 8-15; the result replaces a. As exact as the exact exp rounded
-// to bf16 but for 1 % of the values (the prefill's cubic exp, tt/kernels/prefill/compute.cpp). t = (a + b) / ln2 + 127 = i + f; the
-// integer i shifted into the exponent is 2^(i - 127). Two vectors interleaved, 14 instructions each and no stalls.
-inline void exp3_math_init() {
-    sfpu::_init_sfpu_config_reg();
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG12, 0x3fb8, 0xaa3b);  // 1 / ln2
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG13, 0x42fe, 0x0000);  // 127
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG14, EXP3_C3 >> 16, EXP3_C3 & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, EXP3_C2 >> 16);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, EXP3_C2 & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, EXP3_C1 >> 16);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, EXP3_C1 & 0xFFFF);
-    load_replay_buf<NoExec>(0, 28, [] {
-        constexpr uint32_t A = p_sfpu::LREG0, AI = p_sfpu::LREG1, AY = p_sfpu::LREG2;
-        constexpr uint32_t B = p_sfpu::LREG3, BI = p_sfpu::LREG4, BY = p_sfpu::LREG5;
-        TTI_SFPLOAD(A, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
-        TTI_SFPLOAD(B, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
-        TTI_SFPLOAD(AI, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 8);
-        TTI_SFPLOAD(BI, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 10);
-        TTI_SFPMAD(A, p_sfpu::LREG12, p_sfpu::LREG13, A, 0);
-        TTI_SFPMAD(B, p_sfpu::LREG12, p_sfpu::LREG13, B, 0);
-        TTI_SFPMAD(AI, p_sfpu::LREG12, A, A, 0);  // t
-        TTI_SFPMAD(BI, p_sfpu::LREG12, B, B, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, A, AI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);  // i
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, B, BI, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
-        TTI_SFPCAST(AI, AY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPCAST(BI, BY, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPMAD(AY, p_sfpu::LCONST_neg1, A, A, 0);  // f
-        TTI_SFPMAD(BY, p_sfpu::LCONST_neg1, B, B, 0);
-        TTI_SFPSHFT(23, 0, AI, 1);  // 2^(i - 127)
-        TTI_SFPSHFT(23, 0, BI, 1);
-        TTI_SFPMAD(A, p_sfpu::LREG14, p_sfpu::LREG6, AY, 0);
-        TTI_SFPMAD(B, p_sfpu::LREG14, p_sfpu::LREG6, BY, 0);
-        TTI_SFPMAD(AY, A, p_sfpu::LREG7, AY, 0);
-        TTI_SFPMAD(BY, B, p_sfpu::LREG7, BY, 0);
-        TTI_SFPMAD(AY, A, p_sfpu::LCONST_1, AY, 0);
-        TTI_SFPMAD(BY, B, p_sfpu::LCONST_1, BY, 0);
-        TTI_SFPMAD(AY, AI, p_sfpu::LCONST_0, AY, 0);
-        TTI_SFPMAD(BY, BI, p_sfpu::LCONST_0, BY, 0);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, AY, AY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, BY, BY, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFPSTORE(AY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-        TTI_SFPSTORE(BY, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-    });
-}
-inline void exp3_halves_face() {
-    TTI_REPLAY(0, 28, 0, 0);
-    TTI_REPLAY(0, 28, 0, 0);
-}
-#endif
 // adds the halves of products: rows 8-15 to rows 0-7
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void calculate_fold() {
@@ -177,10 +126,6 @@ ALWI void mm_init(uint32_t in0, uint32_t in1, bool transpose) {
 // unpacker's half of one K step: tile i0 of in0 with the 4 tiles from i1 on of in1
 ALWI void mm_unpack(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1) { UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1, 4, 1, 4))); }
 ALWI void mm_math(uint32_t dst, uint32_t steps) { MATH((llk_math_matmul<MATH_FIDELITY, 0>(dst, 4, 1, steps))); }
-#if EXPV == 3
-#define exp_math_init exp3_math_init
-#define exp_halves_face exp3_halves_face
-#endif
 ALWI void exp_init() { MATH((exp_math_init())); }
 ALWI void exp_halves(uint32_t t) { MATH((_llk_math_eltwise_unary_sfpu_params_(exp_halves_face, t, VectorMode::R))); }
 ALWI void exp_done() { MATH((sfpu::_restore_lconst_neg1_())); }  // before other SFPU code
