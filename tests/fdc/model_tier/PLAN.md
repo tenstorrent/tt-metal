@@ -89,13 +89,14 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 | Stage | `sp_axis` | TP | Expert `e` sits on mesh | Order |
 |---|---|---|---|---|
 | 8x4 | 0 (SP on axis 0, default) | 4 mesh cols | `(n // 4, n % 4)` | row-major |
-| 4x4 tray half [LINE, RING] | 1 (SP on the axis-1 ring) | 4 mesh rows | `(n % 4, n // 4)` | column-major |
+| 4x4 tray half [LINE, RING] | 0 (SP on the axis-0 line, TP on the ring; `runner_utils.SP_AXIS`) | 4 mesh cols | `(n // 4, n % 4)` | row-major (confirmed on the sub-torus, same rule) |
 | 4x4 sub-torus [RING, RING] | 0 (as `models/demos/deepseek_v3_d_p/tests/attn_res/model/harness.py:72` @ `d5fc245c609`) | 4 mesh cols | `(n // 4, n % 4)` | row-major (to verify on device) |
 
 - Weights: `models/demos/deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py:234-237,430-448`; `models/demos/deepseek_v3_d_p/tt/moe_block/moe_block.py:382-390` (`to_mesh_order`).
 - Dispatch (paths under `ttnn/cpp/ttnn/operations/experimental/moe_block/`): `moe_head/device/head_router_program.cpp:485-491`
   (`expert / experts_per_chip`); `common/mesh_routing.hpp` `index()`/`coord()`; `common/mesh_routing.cpp:49-62`
-  (`of_mesh`, mesh coord transposed); 4x4 tray half = `sp_axis` 1 per `ttnn/cpp/ttnn/operations/experimental/moe_block/common/moe_block_config.hpp:97-99`
+  (`of_mesh`, mesh coord transposed when `sp_axis` 1); every prefill stage runs SP on axis 0 (`models/demos/common/prefill/runners/runner_utils.py:149-151`),
+  the tray half included; the MoE block's own `sp_axis` 1 option (`moe_block_config.hpp:97-99`) is not the models' stage
   (the test sets it: section 4). Weights and dispatch use the same map.
 - Not used here: the checkpoint / cache path (`host_weights` + `block_order_perm`, `models/demos/deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py:147-171`)
   permutes to TtMoe's column-major map (`models/demos/deepseek_v3_d_p/tt/moe/init_helpers.py:108-137`). That is the deck's
@@ -127,10 +128,10 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 | 8x4 | hot-ubb U1 | 128-143, 160-175, 192-207, 224-239 | 448-503, 560-615, 672-727, 784-839 |
 | 8x4 | hot-ubb U2 | 16-31, 48-63, 80-95, 112-127 | 56-111, 168-223, 280-335, 392-447 |
 | 8x4 | hot-ubb U3 | 144-159, 176-191, 208-223, 240-255 | 504-559, 616-671, 728-783, 840-895 |
-| 4x4 (column-major, `sp_axis` 1) | hot-chip (0,0) | 0-15 | 0-55 |
-| 4x4 | hot-chip (r,c) | `16n..16n+15`, `n = 4c+r` | `56n..56n+55`, `n = 4c+r` |
-| 4x4 | hot-ubb U0 | 0-127 | 0-447 |
-| 4x4 | hot-ubb U1 | 128-255 | 448-895 |
+| 4x4 (row-major, `sp_axis` 0) | hot-chip (0,0) | 0-15 | 0-55 |
+| 4x4 | hot-chip (r,c) | `16n..16n+15`, `n = 4r+c` | `56n..56n+55`, `n = 4r+c` |
+| 4x4 | hot-ubb U0 | 0-31, 64-95, 128-159, 192-223 | 0-111, 224-335, 448-559, 672-783 |
+| 4x4 | hot-ubb U1 | 32-63, 96-127, 160-191, 224-255 | 112-223, 336-447, 560-671, 784-895 |
 | 4x4 sub-torus (row-major, `sp_axis` 0) | hot-chip (r,c) | `16n..16n+15`, `n = 4r+c` | `56n..56n+55`, `n = 4r+c` |
 | any | `--hot-asic` / `--hot-tray` | experts of the resolved mesh coords, as the rows above | same |
 
@@ -161,8 +162,7 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 - Hot-ubb steers both MoE and indexer. "To verify": hot-ubb steering of crafted inputs is not in the CPU POC.
 - KV placement differs from expert placement: the chip at SP position `s`, TP position `t` holds KV stripe
   `s*TP + t` of each chunk (`models/demos/deepseek_v3_d_p/scripts/indexer_inject_poc/layout.py:6-8 @ 75c1b4524a1`).
-  8x4 and sub-torus (`sp_axis` 0): mesh `(r,c)` -> stripe `r*4 + c`. 4x4 tray half (`sp_axis` 1, SP = mesh col,
-  TP = mesh row): stripe `c*4 + r` (to verify on device).
+  Every stage (`sp_axis` 0): mesh `(r,c)` -> stripe `r*4 + c`.
 - Injected picks: `models/demos/deepseek_v3_d_p/scripts/indexer_inject_poc/patterns.py:21,53` (`water_fill`, `make_selection`); device tensor
   `models/demos/deepseek_v3_d_p/scripts/indexer_inject_poc/tt_glue.py:22-81` @ `75c1b4524a1`. Kimi-K3.1 raises on seeded indices (`models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py:785-786`).
 - Crafted inputs: `models/demos/deepseek_v3_d_p/scripts/indexer_steer_poc/steer.py:172` (`Steer`), `:249` (`hot_signs`) @ `75c1b4524a1`. CPU only,
@@ -208,7 +208,7 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 | `--stage` | Chips | Mesh | Chunk | How |
 |---|---|---|---|---|
 | `8x4` (default) | 32 | 8x4, SP 8 x TP 4, `sp_axis` 0 | 5,120 | full galaxy |
-| `4x4 --half top\|bottom` (default top) | 16 | [LINE, RING] 4x4, SP 4 x TP 4, `sp_axis` 1 | 2,560 | `TT_VISIBLE_DEVICES` + 4x4 graph descriptor, as `models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh:29-48` |
+| `4x4 --half top\|bottom` (default top) | 16 | [LINE, RING] 4x4, SP 4 x TP 4, `sp_axis` 0, fabric TorusX | 2,560 | `TT_VISIBLE_DEVICES` + 4x4 graph descriptor, as `models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh:29-48` |
 | `4x4-subtorus` (Q6) | 16 | [RING, RING] 4x4, SP 4 x TP 4, `sp_axis` 0 | 2,560 | `SUBTORUS_4X4_ENV` (`models/demos/deepseek_v3_d_p/tests/attn_res/model/harness.py:58-65` @ `d5fc245c609`): `TT_VISIBLE_DEVICES` 2,3,6,7,...,30,31 + `single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto`; the runner holds a copy (`harness.py` imports ttnn), `tests/test_runner.py` fails on drift |
 
 - Half -> devices per host: `models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4` writes
@@ -216,16 +216,15 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
   on an idle galaxy (`models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh:37-39`). The runner passes `--out <run dir>`, so no file
   under `models/` is written. top = rank 0 = 8x4
   mesh rows 0-3, bottom = rank 1 = rows 4-7. Mesh row order inside the bottom half is set by the topology mapper, not by the list order: read it from the chip map (`models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py:20-22,134`; `models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh:29-33`).
-- Binding generation is device work: device runs only, after the reset, before the first 4x4 step. `--co` with a
-  missing binding: that test's collect step FAIL (reason `no 4x4 binding`), no device opened. Sub-torus needs no
-  binding (fixed device list).
+- Binding generation is device work: device runs only, after the reset, before the first 4x4 step; a missing
+  half in it FAILs that step (`no 4x4 binding ...`). Collect needs no binding (ids do not depend on it). Sub-torus
+  needs no binding (fixed device list).
 - `TT_VISIBLE_DEVICES` = the integer device ids of rank 0 (top) / rank 1 (bottom) from that yaml, read as
   `models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh:41-47`. `TT_MESH_GRAPH_DESC_PATH` =
   `models/demos/common/prefill/runners/topology_configuration/single_4x4_sp1_mgd.textproto` (`:48`). The runner sets
   both itself and launches pytest (no shell script). The join to hardware is on BDF from the step's chip-map line.
-- The test sets `MoEBlockFfnOptions(sp_axis=1)` explicitly for 4x4 and logs it. Default is 0
-  (`models/demos/deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py:103`). 4x4 tray half = `sp_axis` 1 per `ttnn/cpp/ttnn/operations/experimental/moe_block/common/moe_block_config.hpp:97-99`
-  (section 3.2) and the MGD name `single_4x4_sp1_mgd`. Sub-torus: the test sets `sp_axis` 0 and logs it. The `models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh:7` header comment "SP on axis 0" is stale.
+- The tray half runs SP on axis 0 like every stage (`runner_utils.SP_AXIS`); the MGD's own comment says so. The test
+  opens it with `FABRIC_2D_TORUS_X` (only the 4-wide X ring survives in a half).
 - `chips[]` = host snapshot; not 32 -> exit 2 before any device work. Step chip map = 32 (8x4) or 16 (4x4); other
   counts: stop and flag.
 - Mesh (0,0) is pinned to tray 1 ASIC 1 on 8x4 only (graph descriptor). On 4x4 the physical chip at mesh (0,0) is
@@ -315,8 +314,8 @@ python tests/fdc/model_tier/fdc_model_runner.py \
   [--stage 8x4|4x4|4x4-subtorus] [--half top|bottom] [--out DIR]
 ```
 
-- `--stage 4x4` and `--half`: milestone 9 (tray-half binding). Until then the runner exits 2 on `--stage 4x4` and has
-  no `--half`.
+- `--stage 4x4 --half top|bottom`: the runner generates the binding into the run dir (`binding_4x4.yaml`) before the
+  first 4x4 step; `--half` without `--stage 4x4` -> exit 2.
 - The collect step of every test with a selected step always runs, also under `--skip <test>:collect`: no device
   step starts on an id that does not collect.
 - `--mode` selects that mode's 4 steps (default `smoke`); `--skip` leaves keys out. `--co` = `--mode collect`: chip
@@ -457,7 +456,7 @@ Invariants kept from `tests/didt/runner/CLAUDE.md`:
 Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via galaxy-sbatch, `--exclude=bh-glx-110-a01u02`.
 
 1. **[done] Load plan, CPU.** `load_plan.py` + `tests/test_load_plan.py`. Done: passes with `--noconftest`, no ttnn; table 3.4
-   reproduced (8x4 and sub-torus row-major via `sp_axis` 0, 4x4 tray half column-major via `sp_axis` 1); physical
+   reproduced (every stage row-major via `sp_axis` 0); physical
    pick resolved from a saved chip map.
 2. **[done] Config.** `config.json` + strict loader + `tests/test_config.py`. Done: every bad key in one pass; exit 2.
 3. **[done] Runner skeleton.** CLI, `--list`, `--only`/`--skip`, run dir, chip snapshot (exit 2 on failure), forked status.py,
@@ -465,15 +464,15 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
    empty-triage FAIL cases.
 4. **[done] Pytest file, collect.** Ids carry the root conftest's arch param (`blackhole-`, from `ttnn.get_arch_name()`; `NOTSET-` on a host without chips). The stage is read from `FDC_STAGE` at collection, so one id per test serves every stage. 4 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;
    snapshot taken, no device opened; `collect_gate.log` and `<test>_collect/load_plan.json` written.
-5. **Smoke, hot-chip (0,0), traced, 8x4, one galaxy** (deck "Next"). Order: Kimi-K3.1-L1 (no indexer), GLM-5.3-L6,
+5. **[done] Smoke, hot-chip (0,0), traced, 8x4, one galaxy** (deck "Next"). Order: Kimi-K3.1-L1 (no indexer), GLM-5.3-L6,
    Kimi-K3.1-L3, GLM-5.3-L7 (no prefix yet: milestone 7). Done: per-chip counts put >= 0.99 of rows on mesh (0,0); counts
    read after a replay equal the warm-up's (Q4); placement (3.2) confirmed from per-chip counts on an off-origin hot
    chip, e.g. mesh (1,0), and on one 4x4 hot-chip run (Q10); PCC (`kimi-k3.1-l1`) and determinism logged; no hang.
 6. **Smoke, average and hot-ubb; physical pick.** Done: 4 tests x 2 patterns; `load.json` written; achieved load
    within thresholds; `--hot-asic 1,1` resolves to mesh (0,0) on 8x4 (pinned by the graph descriptor).
 7. **Indexer control.** GLM-5.3-L7 injected picks; GLM-5.3-L6 and Kimi-K3.1-L3 crafted inputs (`steer.py`, copied
-   from `models/demos/deepseek_v3_d_p/scripts/indexer_steer_poc/steer.py` @ `75c1b4524a1`); synthesized prefix 527,360,
-   cache 532,480 rows. Done: `is_sparse_kv_dispatch_supported` true for 532,480 rows on 8x4 and 4x4, logged;
+   from `models/demos/deepseek_v3_d_p/scripts/indexer_steer_poc/steer.py` @ `75c1b4524a1`); prefix 527,360, cache
+   532,480 rows (C7). Done: `is_sparse_kv_dispatch_supported` true for 532,480 rows on 8x4 and 4x4, logged;
    `idx_hot_share` >= `hot_share_min` from the device's indices, hot-chip then hot-ubb; smoke still inside
    `modes.smoke.timeout_s`.
 8. **Soak.** One sbatch per test. Done: 4 soak steps PASS or WARN on one healthy galaxy; progress lines every
@@ -496,7 +495,7 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 | Random-init placement follows `sp_axis`; the deck's tables are column-major (checkpoint map) | rule logged per run in `load.placement`; counts check in milestone 5 (Q10) |
 | Kimi-K3.1 random experts repeated per chip (`models/demos/deepseek_v3_d_p/tests/kimi_k3/synthetic.py:121-144`) | load and dispatch are real; accept for v1 |
 | 4x4 device ids renumbered under `TT_VISIBLE_DEVICES` | join on BDF from the chip-map line, never on dev |
-| Wrong `sp_axis` on 4x4: MoE placement and KV stripes wrong | test sets `sp_axis` 1 explicitly (section 4); milestone 5 4x4 hot-chip count check |
+| Wrong `sp_axis` on 4x4: MoE placement and KV stripes wrong | `sp_axis` 0 from the runner's constant (C8); sub-torus hot (1,0) counts confirmed row-major |
 | Soak over the partition time limit | one sbatch per soak test, worst case 4,800 s each |
 | Imported model test helpers move or change upstream | collect gate fails first; no device time lost |
 | Sub-torus `sp_axis` 0 and its tray coverage unverified on device | milestone 9 per-chip counts; `--hot-ubb` refused there |
@@ -524,9 +523,12 @@ No open questions. Unverified items are marked `(unverified)` / `(to verify)` an
 
 | # | Deck / earlier notes say | Code says @ `1d91c72bf83` | Plan decision |
 |---|---|---|---|
-| C1 | expert placement `device_idx = e // epc`, column-major | random init: depends on `sp_axis`; 8x4 (`sp_axis` 0) row-major, 4x4 (`sp_axis` 1) column-major (section 3.2). Column-major on all stages is the checkpoint path only | follow code; device check milestone 5 (Q10) |
+| C1 | expert placement `device_idx = e // epc`, column-major | random init: row-major on every stage (`sp_axis` 0, section 3.2). Column-major is the checkpoint path only | follow code; confirmed on device: 8x4 hot (1,0) and sub-torus hot (1,0) put every row on (1,0) |
 | C2 | bias via a test adapter overriding `moe_block_nonrouted_weights` | with a state dict the adapter method is not called; bias from `state_dict["gate_weights"]["e_score_correction_bias"]` (`models/demos/deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py:463-470,509,531-535`) | override the state-dict entry before the first MoE head build |
 | C3 | status.json top `load`, step `metrics`, written by `tests/didt/runner/status.py` | `status.write` emits only `HEADER_KEYS` + `current` + `steps`; `_step` has fixed keys (`tests/didt/runner/status.py:15,53-67`) | fork status.py (Q1) |
 | C4 | CI ids `k31-l1-moe-1044480`, `k31-l3-dsa-1044480` as single-layer reuse | component cases: MoE-only and DSA-only, real weights, FP64 golden (`models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/cases.py:3-5,58-116`) | reuse the 4x4 launch only |
 | C5 | 8x4 opens TorusXY (production) | a single galaxy without X wrap cabling realizes TorusY (Y=RING X=LINE); a TorusXY config there fails the K3 MoE block and hangs GLM's `matmul_reduce_scatter_prefill` (bh-glx-110-c09u02) | 8x4 opens TorusY: SP on the ring, TP on the line |
+| C7 | synthesized, seeded random prefix | a steered indexer needs +u/-u index keys in the device's own cache format (Hadamard basis, RoPE layout) | random preload where nothing is steered (Kimi KVPE stays zero: scaled FP8 needs scales); steered prefixes are written by eager forwards of crafted rows, then the last chunk is traced |
+| C8 | 4x4 tray half `sp_axis` 1 (`moe_block_config.hpp:97-99`, MGD name `sp1`) | every prefill stage runs SP on axis 0 (`runner_utils.py:149-151`, the 4x4 MGD comment, Kimi `k31_stage.STAGE_LAYOUTS`) | `sp_axis` 0 on every stage |
+| C9 | the layer returns its top-k | GLM's block does (`return_indexer_indices`); Kimi's attention drops it (`tt/kimi_k3/attention.py:176-180`) | the test wraps that one ttMLA's `forward` to keep the top-k; Kimi's steered rows enter through a stand-in for the first rank's embedding (AttnRes reads the live stream at a rank's first layer) |
 | C6 | one trace of the layer forward | Kimi KDA uploads host ints unless `metadata` is given; sparse-MLA overlap swaps sub-device managers inside the forward (`tt/mla/mla.py` `_select_and_gather_overlapped`) | pass device `metadata` (slot, start, end); `TT_SPARSE_MLA_OVERLAP_PROFILE=off` (serial sparse MLA) |

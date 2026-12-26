@@ -21,6 +21,7 @@ failed.
 
 import argparse
 import json
+import re
 import shlex
 import signal
 import sys
@@ -36,7 +37,7 @@ if not __package__:
 from tests.didt.runner.chips import Chip, by_dev, snapshot
 from tests.didt.runner.checks import Status, collected_node_ids, missing_node_ids, read_tail
 from tests.didt.runner.steps import REPO, base_env, host, repo_commit, sh, triage_env
-from tests.fdc.model_tier.config import Config, ConfigError, load
+from tests.fdc.model_tier.config import HALVES, Config, ConfigError, load
 from tests.fdc.model_tier.load_plan import STAGES, LoadPlanError, check_target, placement_rule, plan, resolve_hot
 from tests.fdc.model_tier.status import Attempt, StepState, write
 from tests.fdc.model_tier.verdict import Limits, classify
@@ -52,6 +53,11 @@ SUBTORUS_DEVICES = (2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31)
 SUBTORUS_MGD = (
     "models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto"
 )
+# As models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh: the half -> devices map is per galaxy, read from a
+# binding the generator writes on an idle galaxy; top = rank 0, bottom = rank 1.
+BINDING_CMD = "python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4 --out"
+BINDING_TIMEOUT_S = 600
+TRAY_HALF_MGD = "models/demos/common/prefill/runners/topology_configuration/single_4x4_sp1_mgd.textproto"
 
 
 class UsageError(Exception):
@@ -64,6 +70,7 @@ class Load:
     stage: str
     hot_bias: float
     seed: int
+    half: str | None = None
     hot_chip: tuple | None = None
     hot_ubb: int | None = None
     hot_asic: tuple | None = None
@@ -75,6 +82,8 @@ class Load:
     def header(self) -> dict:
         stage = STAGES[self.stage]
         out = {"pattern": self.pattern, "stage": self.stage, "sp_axis": stage.sp_axis}
+        if self.half:
+            out["half"] = self.half
         out["placement"] = placement_rule(stage)
         if self.hot_from:
             out["hot_from"] = self.hot_from
@@ -110,24 +119,40 @@ def step_keys(cfg: Config) -> list[str]:
     return [f"{t}:{m}" for m in MODES for t in cfg.data["tests"]]
 
 
-def stage_devices(stage: str) -> tuple[int, ...] | None:
-    """Host device ids the stage's process opens, in its own device order; None: every chip."""
-    return SUBTORUS_DEVICES if stage == "4x4-subtorus" else None
+def stage_devices(stage: str, half_devices: tuple[int, ...] | None = None) -> tuple[int, ...] | None:
+    """Host device ids the stage's process opens, in its own device order; None: every chip. The tray half's come
+    from the binding."""
+    if stage == "4x4-subtorus":
+        return SUBTORUS_DEVICES
+    return tuple(sorted(half_devices)) if stage == "4x4" and half_devices else None
 
 
-def stage_env(stage: str) -> dict[str, str]:
+def stage_env(stage: str, half_devices: tuple[int, ...] | None = None) -> dict[str, str]:
     if stage == "4x4-subtorus":
         return {
             "TT_VISIBLE_DEVICES": ",".join(map(str, SUBTORUS_DEVICES)),
             "TT_MESH_GRAPH_DESC_PATH": str(REPO / SUBTORUS_MGD),
         }
+    if stage == "4x4":
+        return {
+            "TT_VISIBLE_DEVICES": ",".join(map(str, half_devices)),
+            "TT_MESH_GRAPH_DESC_PATH": str(REPO / TRAY_HALF_MGD),
+        }
     return {}
 
 
-def process_chips(chips: list[Chip], stage: str) -> dict[int, Chip]:
-    """Host identity by the device id the step's process sees: 0-15 over the narrowed set on the sub-torus."""
+def binding_devices(text: str, half: str) -> tuple[int, ...] | None:
+    """TT_VISIBLE_DEVICES of the half's rank in a generated 4x4 binding; None when absent."""
+    rank = HALVES.index(half)
+    m = re.search(rf'\{{rank: {rank}, .*TT_VISIBLE_DEVICES: "([0-9,]+)"', text)
+    return tuple(int(d) for d in m.group(1).split(",")) if m else None
+
+
+def process_chips(chips: list[Chip], stage: str, half_devices: tuple[int, ...] | None = None) -> dict[int, Chip]:
+    """Host identity by the device id the step's process sees: 0-15 over the narrowed set, which the process numbers
+    in host device order whatever order the list is in."""
     host = by_dev(chips)
-    devices = stage_devices(stage)
+    devices = stage_devices(stage, half_devices)
     if devices is None:
         return host
     return {i: host[d] for i, d in enumerate(devices) if d in host}
@@ -135,8 +160,9 @@ def process_chips(chips: list[Chip], stage: str) -> dict[int, Chip]:
 
 def resolve_load(cfg: Config, a: argparse.Namespace, chips: list[Chip]) -> Load:
     stage = a.stage or cfg.data["stage"]
-    if stage == "4x4":
-        raise UsageError("--stage 4x4: the tray-half binding is not in the runner yet; use 8x4 or 4x4-subtorus")
+    half = (a.half or cfg.data["half"]) if stage == "4x4" else None
+    if a.half and stage != "4x4":
+        raise UsageError(f"--half {a.half}: only with --stage 4x4")
     c = cfg.data["load"]
     pattern = a.load or c["pattern"]
     targets = {"hot_chip": a.hot_chip, "hot_ubb": a.hot_ubb, "hot_asic": a.hot_asic, "hot_tray": a.hot_tray}
@@ -151,12 +177,13 @@ def resolve_load(cfg: Config, a: argparse.Namespace, chips: list[Chip]) -> Load:
     except LoadPlanError as e:
         raise UsageError(str(e)) from e
     if hot_from == "physical":
+        # The tray half's chips are known only after its binding is generated on device: check the whole host here.
         on_stage = process_chips(chips, stage).values()
         tray, asic = targets["hot_asic"] or (targets["hot_tray"], None)
         if not any(ch.tray == tray and asic in (None, ch.asic) for ch in on_stage):
             what = f"tray {tray}" + (f" asic {asic}" if asic else "")
             raise UsageError(f"{what} is not on the {stage} chips of this host")
-    return Load(pattern, stage, c["hot_bias"], c["seed"], **targets, hot_from=hot_from, hot_mesh=hot_mesh)
+    return Load(pattern, stage, c["hot_bias"], c["seed"], half, **targets, hot_from=hot_from, hot_mesh=hot_mesh)
 
 
 def select(cfg: Config, mode: str, only: set[str], skip: set[str], co: bool = False) -> tuple[list[str], str]:
@@ -215,6 +242,7 @@ class Runner:
         }
         self.states: dict[str, StepState] = {}
         self.current: str | None = None
+        self.half_devices: tuple[int, ...] | None = None
 
     def save(self) -> None:
         write(self.run_dir / "status.json", self.header, list(self.states.values()), self.current)
@@ -282,6 +310,20 @@ class Runner:
                 return None
         return str(log)
 
+    def bind_half(self, d: Path) -> str | None:
+        """The tray half's devices from a binding generated now (after a reset: the generator opens the galaxy);
+        None when they are known, else why not."""
+        if self.half_devices:
+            return None
+        out, log = self.run_dir / "binding_4x4.yaml", d / "binding.log"
+        rc = self.shell(f"{BINDING_CMD} {shlex.quote(str(out))}", log, base_env(), REPO, BINDING_TIMEOUT_S)
+        text = out.read_text() if out.is_file() else ""
+        self.half_devices = binding_devices(text, self.load.half)
+        if self.half_devices is None:
+            return f"no 4x4 binding for the {self.load.half} half (generator exit {rc}, log {log})"
+        self.note(f"4x4 {self.load.half} half: TT_VISIBLE_DEVICES={','.join(map(str, self.half_devices))}")
+        return None
+
     def limits(self, test: str, mode: str) -> Limits:
         m, th, t = self.cfg.mode(mode), self.cfg.data["thresholds"], self.cfg.test(test)
         return Limits(
@@ -343,10 +385,18 @@ class Runner:
             if {c.bdf for c in now} != {c.bdf for c in chips}:
                 a.details.append(f"chip set changed after reset: {len(now)} chips, {len(chips)} at run start")
             chips = now
+        if self.load.stage == "4x4" and (why := self.bind_half(d)):
+            a.status, a.reason, a.log = Status.FAIL, why, str(d / "binding.log")
+            return
         log, csv = d / "pytest.log", d / "crash_triage.csv"
         a.log = str(log)
         hang = SimpleNamespace(hang_secs=self.cfg.data["hang_secs"])
-        env = base_env() | stage_env(self.load.stage) | triage_env(hang, csv) | self.step_env(test, mode, d)
+        env = (
+            base_env()
+            | stage_env(self.load.stage, self.half_devices)
+            | triage_env(hang, csv)
+            | self.step_env(test, mode, d)
+        )
         lim = self.limits(test, mode)
         rc = self.shell(f"pytest {shlex.quote(self.cfg.test(test)['id'])}", log, env, REPO, lim.timeout_s)
         csv_text = csv.read_text(errors="replace") if csv.is_file() and csv.stat().st_size > 0 else None
@@ -356,7 +406,7 @@ class Runner:
             csv_text,
             _read_json(d / "load.json"),
             _read_json(d / "chip_map.json"),
-            process_chips(chips, self.load.stage),
+            process_chips(chips, self.load.stage, self.half_devices),
             lim,
         )
         a.status, a.reason, a.details, a.devices, a.metrics = (
@@ -410,6 +460,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--hot-ubb", type=int, metavar="U", help="hot UBB, mesh numbering")
     ap.add_argument("--hot-tray", type=int, metavar="TRAY", help="hot physical tray")
     ap.add_argument("--stage", choices=tuple(STAGES), help="default: config stage")
+    ap.add_argument("--half", choices=HALVES, help="tray half of --stage 4x4, default: config half")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="run dir parent, default: %(default)s")
     return ap
 

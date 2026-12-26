@@ -28,7 +28,11 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params, torus_y_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    torus_x_device_params,
+    torus_xy_device_params,
+    torus_y_device_params,
+)
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_norm_weight, glm_random_moe_weights
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
@@ -52,10 +56,14 @@ CASES = {  # test key -> (model family, layer index)
 }
 
 
-# Galaxies without X wrap cabling realize TorusY only; a TorusXY config there hangs or fails the CCLs.
+def _fabric_maker():
+    """Galaxies without X wrap cabling realize TorusY only (a TorusXY config there hangs or fails the CCLs); a tray
+    half keeps only its 4-wide X ring; the sub-torus is wrapped both ways."""
+    return {"8x4": torus_y_device_params, "4x4": torus_x_device_params}.get(STAGE.name, torus_xy_device_params)
+
+
 def _glm_device_params() -> dict:
-    maker = torus_y_device_params if STAGE.name == "8x4" else torus_xy_device_params
-    return maker(
+    return _fabric_maker()(
         fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE),
         worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
         l1_small_size=GLM53Config.L1_SMALL_SIZE,
@@ -64,8 +72,7 @@ def _glm_device_params() -> dict:
 
 
 def _kimi_device_params() -> dict:
-    maker = torus_y_device_params if STAGE.name == "8x4" else torus_xy_device_params
-    params = maker(
+    params = _fabric_maker()(
         fabric_payload_size=KimiK31Config.FABRIC_PAYLOAD_SIZE,
         l1_small_size=KimiK31Config.L1_SMALL_SIZE,
         trace_region_size=TRACE_REGION_SIZE,
