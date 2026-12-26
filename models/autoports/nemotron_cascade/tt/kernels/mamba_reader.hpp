@@ -27,10 +27,15 @@ inline void mixer(uint32_t core) {
     noc_async_read_page(0, meta, buf);
     cb_reserve_back(13, 7);
     for (uint32_t i = 0; i < 7; ++i) {
-        const auto src = get_noc_addr(core * 7 + i, weights);
         const uint32_t dest = get_write_ptr(13) + i * 2048;
-        noc_async_read(src, dest, 32);
-        noc_async_read(src + 32, dest + 512, 32);
+        noc_async_read_page(core * 7 + i, weights, dest);
+    }
+    noc_async_read_barrier();
+    // DRAM reads need matching 64-byte offsets. Split the stick in L1,
+    // otherwise face 1 silently receives a duplicate of face 0.
+    for (uint32_t i = 0; i < 7; ++i) {
+        const uint32_t dest = get_write_ptr(13) + i * 2048;
+        noc_async_read(get_noc_addr(dest + 32), dest + 512, 32);
     }
     noc_async_read_barrier();
     cb_push_back(13, 7);
