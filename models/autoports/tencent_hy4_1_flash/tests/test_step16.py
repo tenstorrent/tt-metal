@@ -53,10 +53,19 @@ def rel(a, b):
     return float(np.abs(a - b).max() / np.abs(b).max())  # 0: bit for bit
 
 
+def tables(ram):
+    """The lookup tables. A feed read from a cold disk takes longer (0.24 s for 16 users) than the tests' waits last (0.22 s): then the hub gives up
+    on the host, and the program stops for no fault of its own (log 1226_112107_g8)"""
+    t = E.Tables() if ram else E.Tables(ram=False)
+    ms = float(t.bench(16, E.TILE, 200).max()) / 1e3
+    check(f"the host's rows for 16 users in time: {ms:.2f} ms at most, of 200 feeds", ms < 20)
+    return t
+
+
 def speed(layers, ram):
     """rows read different parts of long32k; longer contexts repeat a row's own blocks in its page table, so all keys are read and scored"""
     ck, tok = Checkpoint(), Golden("long32k").tokens
-    tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    tab = tables(ram)
     N, blocks = 3840, 17
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
@@ -135,7 +144,7 @@ def repeat(layers, ram, rounds):
     """tests/test_repeat.py for 16 users: does the same step always give the same bits? A message that comes before its data shows between rounds, not
     between rows of one step. A round rewrites the state it reads later with the same values. Ranges: nothing to select (control), then two
     behind position 2048; each shorter than the 512 positions that a window layer's ring holds besides its window"""
-    ck, tab = Checkpoint(), E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    ck, tab = Checkpoint(), tables(ram)
     ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
     ranges, blocks, greedy, slot = [(1000, 1200, max(2, rounds // 4)), (2060, 2260, rounds), (3700, 3900, rounds)], 17, [GREEDY] * 16, np.random.default_rng(5).permutation(16).tolist()
     hist = [np.r_[120002, 120002, ids[8000 * u : 8000 * u + ranges[-1][1] + 1]] for u in range(16)]
@@ -183,7 +192,7 @@ def texts(layers, ram, long):
     """no two rows alike. Rows 0-4 are scored, 5-15 read windows of a 130K-token prompt made of code"""
     names = ("own_chem", "own_quantum", "own_phys", "own_bio", "mixed4k")
     ck, g = Checkpoint(), [Golden(t) for t in names]
-    tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    tab = tables(ram)
     ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
     toks = [x.tokens for x in g] + [ids[8000 * u : 8000 * u + 4237] for u in range(16 - len(names))]
     hist = [np.r_[120002, 120002, t] for t in toks]
@@ -272,7 +281,7 @@ def texts(layers, ram, long):
 def main(layers, n, ram):
     whole = layers == list(range(42))
     ck, g = Checkpoint(), [Golden(t) for t in TEXTS]
-    tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    tab = tables(ram)
     text, start = np.arange(16) % 4, np.arange(16) // 4 * (0 if "together" in sys.argv else 3)  # rows 4-15: copies, 3, 6, 9 steps later
     size = np.array([0 if u == UNUSED else min(n, len(g[text[u]].tokens)) - min(4, n // 4) * (u // 4 % 3) for u in range(16)])
     slot = np.random.default_rng(1).permutation(16)
