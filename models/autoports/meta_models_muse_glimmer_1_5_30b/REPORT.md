@@ -1,4 +1,4 @@
-**Status:** current item: DFlash-2 speculation, drafter program and served path | started: 2026-12-26T03:58Z | next: mixed load, accuracy at 131K and longest, gated evals | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
+**Status:** current item: serve build b4 with speculation, all short checks | started: 2026-12-26T05:43Z | next: 8-row attention tiles, accuracy at 131K, gated evals | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -22,6 +22,10 @@ weights and KV) to +4.20, and at the other such place, position 634, from -1.33 
 (reference/reply_set.py). KL over the whole reply: device 0.0080, simulation of our formats 0.0087, of bf16 activations alone 0.0083. So neither the sampler nor a kernel is at fault,
 and whether any seed leaves the loop is decided by rounding. The parameter itself works: the other two presence tests pass on both builds.
 Class: the test asks more than the API promises on this text. It still counts as failed for b2, and is measured again on the final build.
+
+**Speculation with the real drafter** (tests/test_spec_text.py, 88fdd7517cd: 10 GPQA prompts, 1000 tokens each, temperature 1.0, through the adapter):
+1 / 2 / 4 users 5.13 / 4.31 / 3.21 tokens per step (after the first 300 tokens 4.34 / 3.83 / 3.03; the fp32 drafter on other replies 4.07 / 3.53 / 2.78),
+21.9 / 21.6 / 21.6 ms per step, so 4.28 / 5.02 / 6.73 ms per token and user against 14.2 / ~15 / ~15 of plain decoding.
 
 ## Defects found and fixed in the model
 - **Wrong logits at long contexts with several users, in every build up to b3** (found 2026-12-26 04:48Z, fixed in 917078ee5f4). An SDPA core waited for a
@@ -80,3 +84,4 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
 - current item: speculation verify step, ring prefill acceptance, harness fault | started: 2026-12-26T02:41Z
 - current item: serve build b3 with the ring prefill | started: 2026-12-26T03:46Z
 - current item: DFlash-2 speculation, drafter program and served path | started: 2026-12-26T03:58Z
+- current item: serve build b4 with speculation, all short checks | started: 2026-12-26T05:43Z
