@@ -20,11 +20,13 @@ template <
     ckernel::experimental::LLKMemDescriptor IN0_DESC,
     ckernel::experimental::LLKMemDescriptor IN1_DESC,
     MathFidelity math_fidelity,
-    int THROTTLE_LEVEL = 0>
+    int THROTTLE_LEVEL = 0,
+    bool ROW_MOP = false>
 inline void llk_math_matmul_init(
     [[maybe_unused]] const std::uint32_t transpose = 0,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1) {
+    static_assert(!ROW_MOP, "The matmul row MOP is only implemented for Blackhole");
     static_assert(
         ckernel::experimental::llk_fpu_operand_format<IN0_DESC.format, DST_ACCUM_MODE>() &&
             ckernel::experimental::llk_fpu_operand_format<IN1_DESC.format, DST_ACCUM_MODE>(),
@@ -40,9 +42,10 @@ inline void llk_math_matmul_init(
  * @brief One matmul step: a single tile into Dest tile `dst_index` (ct_dim == rt_dim == 1), else a ct_dim x rt_dim
  * block, which the Quasar block LLK writes from Dest tile 0 (dst_index must be 0).
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0>
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
 inline void llk_math_matmul(
     const std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1) {
+    static_assert(!ROW_MOP, "The matmul row MOP is only implemented for Blackhole");
     if (ct_dim == 1 && rt_dim == 1) {
         llk_math_matmul_tile(dst_index);
     } else {

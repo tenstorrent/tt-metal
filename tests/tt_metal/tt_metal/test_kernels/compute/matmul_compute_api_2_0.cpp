@@ -14,6 +14,7 @@
 //   block = 1 (block mode): ct x rt output tiles per section, C = in0[rt, kt] x in1[kt, ct] (both row-major,
 //     matmul_block<ct, rt, kt> for k < kt), with each in1 tile transposed when transpose = 1. ct * rt divides
 //     num_tiles (no tails, static_assert).
+//   block = 2: block mode with the row MOP (matmul_block_init / matmul_block <ct, rt, kt, row_mop = true>).
 //   mode: 0 = one run, 6 = client switch (copy of C for 3 sections, tile-mode matmul 5, copy 3),
 //     7 = two DFB sets (in0 x in1 -> out0 then in1 x in0 -> out1, num_tiles / 2 each, tile mode),
 //     11 = copy + matmul in one section (copy, FPU, PACK).
@@ -42,6 +43,7 @@ constexpr std::uint32_t KT = get_arg(args::kt);
 constexpr std::uint32_t CT = get_arg(args::ct);
 constexpr std::uint32_t RT = get_arg(args::rt);
 constexpr std::uint32_t TRANSPOSE = get_arg(args::transpose);
+constexpr bool ROW_MOP = get_arg(args::block) == 2;
 
 template <std::uint32_t N, typename I0, typename I1, typename Out, typename Dfb>
 void matmul_tile_sections(Dfb& in0, Dfb& in1, Dfb& out) {
@@ -71,7 +73,7 @@ void matmul_tile_sections(Dfb& in0, Dfb& in1, Dfb& out) {
 template <std::uint32_t N, typename I0, typename I1, typename Out, typename Dfb>
 void matmul_block_sections(Dfb& in0, Dfb& in1, Dfb& out) {
     static_assert(N % (CT * RT) == 0, "no tails: the ct x rt block must divide the tile count");
-    ex::matmul_block_init<CT, RT, KT>(in0.template front<I0>(), in1.template front<I1>(), TRANSPOSE);
+    ex::matmul_block_init<CT, RT, KT, ROW_MOP>(in0.template front<I0>(), in1.template front<I1>(), TRANSPOSE);
     ex::pack_init(out.template back<Out>());
     for (std::uint32_t done = 0; done < N; done += CT * RT) {
         in0.wait_front(RT * KT);
@@ -79,7 +81,7 @@ void matmul_block_sections(Dfb& in0, Dfb& in1, Dfb& out) {
         out.reserve_back(CT * RT);
         ckernel::tile_regs_acquire();
         for (std::uint32_t k = 0; k < KT; ++k) {
-            ex::matmul_block<CT, RT, KT>(in0.template front<I0>(), in1.template front<I1>(), k, k * CT, 0);
+            ex::matmul_block<CT, RT, KT, ROW_MOP>(in0.template front<I0>(), in1.template front<I1>(), k, k * CT, 0);
         }
         ckernel::tile_regs_commit();
         ckernel::tile_regs_wait();

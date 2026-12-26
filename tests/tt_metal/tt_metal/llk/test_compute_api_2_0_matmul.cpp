@@ -27,7 +27,7 @@ namespace {
 using namespace compute_api_2_0;
 
 struct MatmulCase {
-    std::uint32_t s;  // sync case S1..S13 (no S9)
+    std::uint32_t s;  // sync case S1..S14 (no S9; S14 = S10 with the row MOP, Blackhole only)
     bool full_sync;
     bool fp32;
     bool mix = false;                                 // Float32 copy source in2 (S6, S11; fp32 Dest only)
@@ -84,6 +84,7 @@ std::vector<MatmulCase> bh_matmul_cases() {
     for (std::uint32_t s : {6u, 11u}) {
         cases.push_back({s, false, true, false, tt::DataFormat::Float32, tt::DataFormat::Float32});
     }
+    cases.push_back({14, false, false});  // row MOP (Blackhole only)
     return cases;
 }
 
@@ -151,6 +152,13 @@ void run_matmul_case(distributed::MeshDevice& device, const MatmulCase& c) {
             kt = 4;
             n = 3 * cap;
             break;  // kt accumulation
+        case 14:
+            block = 2;
+            ct = blk_ct;
+            rt = blk_rt;
+            kt = 4;
+            n = 3 * cap;
+            break;  // S10 with matmul_block_init / matmul_block <..., row_mop = true>
         case 12:
             transpose = 1;
             n = 8;
