@@ -4,6 +4,8 @@ python test_k_attention.py [users: 1 | 16] [layer] [rot_lo: 1 | 0]
 Every round is one layer step at another position with its own ring in DRAM; what is not a valid entry of the ring is
 filled with large garbage. W cores are played by k_standin.cpp. Checks o per head, the ring after the run (the new token
 written, nothing else touched) and that inactive rows change nothing. Times are the chip's wall clock."""
+import faulthandler
+import functools
 import os
 import sys
 
@@ -15,6 +17,8 @@ from models.autoports.tencent_hy4_1_flash.ref import goldens
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
 from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
 
+print = functools.partial(print, flush=True)
+faulthandler.dump_traceback_later(45, exit=True)  # a stall shows where
 HERE = os.path.dirname(os.path.abspath(__file__))
 KD = os.path.join(os.path.dirname(HERE), "tt/kernels/")
 B = int(sys.argv[1]) if len(sys.argv) > 1 else 1
@@ -29,6 +33,7 @@ OFF_D = OFF_P + 16 * SLOT + 16 * 1024 + 2048 + 16 * 1024
 KBYTES = OFF_D + (16 * 2048 + UNIT if B == 1 else 16 * UNIT)
 PERIOD, LEAD = (54000, 5400) if B == 1 else (162000, 5400)
 MHZ = 1350
+NS = 4 if B == 1 else 16  # ring slots per round
 if B == 1:
     ROUNDS = [[("reason", p)] for p in (5, 300, 511, 900, 1023, 1024, 1500, 2026, 1055, 1056, 1071, 1073)] + [[("agentic", p)] for p in (400, 1633)]
 else:
@@ -92,8 +97,8 @@ def main():
     kvw, G = load()
     R = len(ROUNDS)
     rng = np.random.default_rng(0)
-    slots = [list(rng.permutation(16)[:B]) for _ in range(R)]  # a row's ring slot
-    ring = np.empty((R * 16, 1024, 640), np.uint16)
+    slots = [list(rng.permutation(NS)[:B]) for _ in range(R)]  # a row's ring slot
+    ring = np.empty((R * NS, 1024, 640), np.uint16)
     ring[:] = bf16(rng.standard_normal((1024, 640)) * 30)
     qin = np.zeros((4, 32, R, 12, B, 32), np.uint16)
     tok = np.zeros((R, B, 640), np.uint16)
@@ -108,7 +113,7 @@ def main():
             lat, kr, qs = G[e[0]]
             p = e[1]
             rows = np.concatenate([bf16(lat[max(0, p - 1023) : p + 1]), hi_lo(kr[max(0, p - 1023) : p + 1])], 1)
-            ring[r * 16 + slots[r][u], np.arange(max(0, p - 1023), p) % 1024] = rows[:-1]
+            ring[r * NS + slots[r][u], np.arange(max(0, p - 1023), p) % 1024] = rows[:-1]
             tok[r, u] = rows[-1]
             q = qs[p].numpy()  # [64, 256]
             qv = np.einsum("hd,hdl->hl", q[:, :192], kvw)
@@ -124,7 +129,7 @@ def main():
                     v = np.concatenate([row[(w % 2) * 256 :][:256], row[512:]])
                     qin[c, w, r, :, u] = v.reshape(12, 32)
     print(f"RES largest |S| {maxs:.1f}; rounds {R}, users {B}, layer {LAYER}, rot_lo {ROT_LO}, {FID}")
-    T32 = tiles(ring.reshape(R * 16, 32, 32, 640), 32).reshape(R * 16 * 32, -1).view(np.int32)  # pages of UNIT bytes
+    T32 = tiles(ring.reshape(R * NS, 32, 32, 640), 32).reshape(R * NS * 32, -1).view(np.int32)  # pages of UNIT bytes
     qt = qin.reshape(4, 32, R * 12, B, 32)
     qt = (qt if B == 1 else tiles(qt, B)).reshape(4, 32, -1)
     with mesh() as m:
@@ -141,7 +146,7 @@ def main():
         wo = l1(m, wl, np.full((4, 32, (16 + R * obytes) // 4), 0, np.uint32))
         wq = l1(m, wl, qt.copy().view(np.uint32))
         for r in range(R):
-            table[r, 0] = r * 16 * 32
+            table[r, 0] = r * NS * 32
             table[r, 1] = kv.buffer_address() + r * 1280
             table[r, 2] = wo.buffer_address() + 16 + r * obytes
         tab = l1(m, KC, np.broadcast_to(table.reshape(1, 1, -1), (4, 16, table.size)).copy().view(np.uint32))
@@ -168,11 +173,14 @@ def main():
             mine = [(i, c) for i, (c, k) in enumerate(WC) if k != n]
             ks.append(ttnn.KernelDescriptor(kernel_source=HERE + "/k_standin.cpp", source_type=FP, core_ranges=crs([c for _, c in mine]),
                 compile_time_args=ct + [PERIOD, LEAD], runtime_args=idx(mine), common_runtime_args=wa, config=dm(n)))  # fmt: skip
+        print('RES inputs on the device')
         ttnn.generic_op([dram, kblk, kv, wo, wq, tab, kres, wres], ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs))
+        print('RES program launched')
         ttnn.synchronize_device(m)
+        print('RES program done')
         got, kr, wr = back(wo).reshape(4, 32, -1), back(kres).reshape(4, 16, -1)[..., : R * 16].reshape(4, 16, R, 16), back(wres).reshape(4, 32, -1)
         bad = back(kblk).reshape(4, 16, -1)[..., (kb - kblk.buffer_address() + 96) // 4]
-        after = back(dram).reshape(4, R * 16 * 32, -1)
+        after = back(dram).reshape(4, R * NS * 32, -1)
     assert (wr[..., 0] == np.arange(32)).all(), "shard order is not the core order"
     fail = []
     # the rings
@@ -180,8 +188,8 @@ def main():
     for r, users in enumerate(ROUNDS):
         for u, e in enumerate(users):
             if e:
-                exp[r * 16 + slots[r][u], e[1] % 1024] = tok[r, u]
-    exp = tiles(exp.reshape(R * 16, 32, 32, 640), 32).reshape(R * 16 * 32, -1).view(np.uint32)
+                exp[r * NS + slots[r][u], e[1] % 1024] = tok[r, u]
+    exp = tiles(exp.reshape(R * NS, 32, 32, 640), 32).reshape(R * NS * 32, -1).view(np.uint32)
     n = int((after != exp).sum())
     print(f"RES ring words that differ from the expected state after the run: {n} of {after.size}")
     fail += ["ring"] * (n > 0)
