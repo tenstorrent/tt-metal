@@ -23,12 +23,19 @@ void kernel_main() {
         invalidate_l1_cache();
         T = *W(res + 16);
     } while (T == 0);
-    // tile t of q ([B x 32] at `src`) to slot q of the K cores: a user's row goes to the core that gathers it
-    auto send = [&](uint32_t src, uint32_t q, uint32_t c, uint32_t u) {
-        noc_async_write_one_packet_set_state(at(kxy(c), 0), 32);
-        const uint32_t s = src + u * 32, d = Q + q * SLOT + h * 32;
-        noc_async_write_one_packet_with_state(s, d);
-        noc_async_write_one_packet_with_state(s + B * 32, d + 512);
+    uint32_t xy[K];
+    for (uint32_t c = 0; c < K; ++c) xy[c] = kxy(c);
+    // n tiles of q ([B x 32] at `src`), row u, to slots q.. of K core c, then its count
+    auto send = [&](uint32_t src, uint32_t q, uint32_t n, uint32_t c, uint32_t u, uint32_t cnt) {
+        noc_async_write_one_packet_set_state(at(xy[c], 0), 32);
+        uint32_t s = src + u * 32, d = Q + q * SLOT + h * 32;
+        for (uint32_t t = 0; t < n; ++t) {
+            noc_async_write_one_packet_with_state(s, d);
+            noc_async_write_one_packet_with_state(s + B * 32, d + 512);
+            s += B * 64;
+            d += SLOT;
+        }
+        noc_semaphore_inc(at(xy[c], kb + cnt), 1);
     };
     for (uint32_t s = 0; s < NSEQ; ++s) {
         const uint32_t t0 = T + s * PERIOD, src = qin + s * 12 * B * 64;
@@ -36,21 +43,18 @@ void kernel_main() {
         if (w < K) noc_semaphore_inc(at(kxy(w), kb + CNT_KV), 1);
         if (part) {
             until(t0 - LEAD);
-            for (uint32_t u = 0; u < B; ++u) {
-                for (uint32_t t = 0; t < 4; ++t) {
-                    send(src + (8 + t) * B * 64, 16 + t, SPREAD ? t : u, u);
-                    if (SPREAD || t == 3) noc_semaphore_inc(at(kxy(SPREAD ? t : u), kb + CNT_ROT), 1);
-                }
+            if constexpr (SPREAD) {
+                for (uint32_t t = 0; t < 4; ++t) send(src + (8 + t) * 64, 16 + t, 1, t, 0, CNT_ROT);
+            } else {
+                for (uint32_t u = 0; u < B; ++u) send(src + 8 * B * 64, 16, 4, u, u, CNT_ROT);
             }
         }
         until(t0);
         st[0] = get_timestamp_32b();
-        for (uint32_t u = 0; u < B; ++u) {
-            for (uint32_t t = 0; t < 8; ++t) {
-                const uint32_t q = 8 * part + t, c = SPREAD ? q : u;
-                send(src + t * B * 64, q, c, u);
-                if (SPREAD || t == 7) noc_semaphore_inc(at(kxy(c), kb + CNT_Q), 1);
-            }
+        if constexpr (SPREAD) {
+            for (uint32_t t = 0; t < 8; ++t) send(src + t * 64, 8 * part + t, 1, 8 * part + t, 0, CNT_Q);
+        } else {
+            for (uint32_t u = 0; u < B; ++u) send(src, 8 * part, 8, u, u, CNT_Q);
         }
         st[1] = get_timestamp_32b();
         wait_count(cnt_o, (s + 1) * K);

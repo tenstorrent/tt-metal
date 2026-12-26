@@ -1,5 +1,5 @@
 // K core, data movement A: reads the window ahead, puts the new token into it and into DRAM, sends the partial sums of the
-// exponentials, sends o to the first W core of every head.
+// exponentials, sends o of heads 0-7.
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/k_dm.h"
 
 static uint32_t base, ring;
@@ -43,6 +43,8 @@ void kernel_main() {
     const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O), res = get_common_arg_val<uint32_t>(A_RES);
     const uint32_t L = base + OFF_L, D = base + OFF_D, T = base + OFF_T, SUM = base + OFF_SUM;
     const uint32_t user = SPREAD ? 0 : me;
+    uint32_t xy[K];
+    for (uint32_t c = 0; c < K; ++c) xy[c] = kxy(c);
     uint32_t act = 0;  // layers with an active row so far
     for (uint32_t s = 0; s < NSEQ; ++s) {
         const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4;
@@ -50,7 +52,7 @@ void kernel_main() {
         const uint32_t first = W(e)[0] + W(e)[4 + 2 * user] * 32, kv = W(e)[1], dst = W(e)[2];
         const int32_t pos = (int32_t)W(e)[5 + 2 * user];
         if (pos < 0) {
-            for (uint32_t h = 0; h < H; ++h) noc_semaphore_inc(at(wxy(h, 0), cnt_o), 1);
+            skip_out(0, cnt_o);
             continue;
         }
         act++;
@@ -69,7 +71,7 @@ void kernel_main() {
         }
         if constexpr (SPREAD) {  // latent column block d of my positions to core d
             for (uint32_t d = 0; d < K; ++d) {
-                const uint64_t c = at(kxy(d), 0);
+                const uint64_t c = at(xy[d], 0);
                 noc_async_write_one_packet(L + d * LT, c + D + me * LT, LT);
                 noc_semaphore_inc(c + base + CNT_D, 1);
             }
@@ -98,8 +100,12 @@ void kernel_main() {
                 const uint32_t a = base + OFF_Q + (16 + me) * SLOT;
                 wait_count(base + CNT_ROT, seq * H);
                 *W(a + 1024) = seq;
-                to_all(me, a, SLOT);
+                to_others(xy, me, a, SLOT, 1, K);
             }
+            // half of the exchange of the qv tiles, k_b does the other half
+            wait_count(base + CNT_Q, seq * H);
+            *W(base + OFF_Q + me * SLOT + 1024) = seq;
+            to_others(xy, me, base + OFF_Q + me * SLOT, SLOT, 8, K);
         }
         // partial sums of the exponentials (one row of 16 heads as bf16 high, one low, per window unit)
         uint32_t bad = 0;
@@ -116,19 +122,16 @@ void kernel_main() {
                 bad += ((x & 0x7f80) == 0x7f80) + ((y & 0x7f80) == 0x7f80);
             }
             cb_pop_front(SIG_A, 1);
-            if constexpr (SPREAD) {
-                for (uint32_t j = 0; j < K; ++j) {
-                    const uint64_t c = at(kxy((me - j) & (K - 1)), 0);
-                    if (j) noc_async_write_one_packet(a, c + a, 64);
-                    noc_semaphore_inc(c + base + CNT_T, 1);
-                }
-            }
+            o[15] |= 0x10000;  // the row's last word is never 0: the receiver's mark that it is there
+            if constexpr (SPREAD) to_others(xy, me, a, 64, 1, K);
         }
-        if constexpr (!SPREAD) *W(base + CNT_T) = act * K;
         if (bad) *W(base + BAD) += bad;
         st[2] = get_timestamp_32b();  // sums sent
         for (uint32_t d = 0; d < OUT_TILES; d += CT) {
             cb_wait_front(SIG_A, 1);
+            if (d == 0) {  // the sums are used up: clear their marks
+                for (uint32_t i = 0; i < K; ++i) *W(T + i * 64 + 60) = 0;
+            }
             send_out(0, base, dst, cnt_o, SPREAD ? me : d, CT, user, SPREAD ? 0 : d, d + CT == OUT_TILES);
             cb_pop_front(SIG_A, 1);
         }

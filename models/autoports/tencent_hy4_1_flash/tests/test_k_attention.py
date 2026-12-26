@@ -201,6 +201,16 @@ def main():
     same = (raw.reshape(4, 32, R, B, 512)[:, 0::2] == raw.reshape(4, 32, R, B, 512)[:, 1::2]).all()
     print("RES both W cores of a head hold the same o:", bool(same), "| non-finite partial sums:", int(bad.sum()), "| non-finite o:", int((~np.isfinite(o)).sum()))
     fail += ["halves"] * (not same) + ["non-finite"] * bool(bad.sum() or (~np.isfinite(o)).any())
+    # a user's o must not depend on the bucket: the runs leave their bits for each other
+    d = "/home/ttuser/bringup-hy41-opus56/work/goldens_k"
+    os.makedirs(d, exist_ok=True)
+    mine = {f"{e[0]}_{e[1]}": raw.reshape(4, 32, R, B, 512)[:, 0::2, r, u].reshape(64, 512) for r, users in enumerate(ROUNDS) for u, e in enumerate(users) if e}
+    np.savez(f"{d}/o_{B}_{LAYER}_{ROT_LO}_{FID}.npz", **mine)
+    f = f"{d}/o_{17 - B}_{LAYER}_{ROT_LO}_{FID}.npz"
+    if os.path.exists(f):
+        z = np.load(f)
+        c = {k: int((z[k] != v).sum()) for k, v in mine.items() if k in z.files}
+        print("RES values that differ from the last run of the other bucket:", c)
     allr = []
     for r, users in enumerate(ROUNDS):
         for u, e in enumerate(users):

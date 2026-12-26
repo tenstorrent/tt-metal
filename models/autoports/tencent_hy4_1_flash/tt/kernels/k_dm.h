@@ -12,21 +12,34 @@ inline void wait_count(uint32_t a, uint32_t v) {
         invalidate_l1_cache();
     } while ((int32_t)(*W(a) - v) < 0);
 }
-// a tile slot of this core to the same address on the other K cores, nearest consumer first: core c takes its tiles in the
-// order c, c + 1, ..., so step j of every sender lands on a different core
-inline void to_all(uint32_t me, uint32_t a, uint32_t len) {
-    for (uint32_t j = 1; j < K; ++j) noc_async_write_one_packet(a, at(kxy((me - j) & (K - 1)), a), len);
+// `len` bytes at `a` to the same address on other K cores: steps j0..j1-1, step j goes to core me - j, so that at every step
+// each core receives from a different sender
+inline void to_others(const uint32_t* xy, uint32_t me, uint32_t a, uint32_t len, uint32_t j0, uint32_t j1) {
+    for (uint32_t j = j0; j < j1; ++j) noc_async_write_one_packet(a, at(xy[(me - j) & (K - 1)], a), len);
 }
-// output tiles to the W cores that hold part `part` of each head: rows of 16 values, tile format [B x 32] at the receiver
-inline void send_out(uint32_t part, uint32_t base, uint32_t dst, uint32_t cnt, uint32_t d0, uint32_t n, uint32_t user, uint32_t l1d0, bool last) {
-    for (uint32_t h = 0; h < H; ++h) {
-        const uint32_t xy = wxy(h, part);
-        noc_async_write_one_packet_set_state(at(xy, 0), 32);
-        for (uint32_t t = 0; t < n; ++t) {
-            const uint32_t s = base + OFF_O + (l1d0 + t) * 1024 + h * 32, d = dst + (d0 + t) * B * 64 + user * 32;
+// the two W cores of a head are neighbours: one multicast serves both
+inline uint64_t pair_addr(uint32_t h, uint32_t a) {
+    const uint32_t p = wxy(h, noc_index ? 1 : 0), q = wxy(h, noc_index ? 0 : 1);
+    return get_noc_multicast_addr(p & 0xffff, p >> 16, q & 0xffff, q >> 16, a);
+}
+// o of heads h0..h0+7 from output tiles in L1 (first tile l1d0) to tile columns d0..d0+n-1 at the W cores, tile format
+// [B x 32] there: 2 rows of 16 values per tile; after the last tiles of the user the W cores' count goes up by one
+inline void send_out(uint32_t h0, uint32_t base, uint32_t dst, uint32_t cnt, uint32_t d0, uint32_t n, uint32_t user, uint32_t l1d0, bool last) {
+    for (uint32_t h = h0; h < h0 + H / 2; ++h) {
+        const uint64_t w = pair_addr(h, 0);
+        uint32_t s = base + OFF_O + l1d0 * 1024 + h * 32, d = dst + d0 * B * 64 + user * 32;
+        noc_async_write_multicast_one_packet(s, w | d, 32, 2);
+        noc_async_write_one_packet_with_state(s + 512, d + B * 32);  // same command registers: a multicast too
+        for (uint32_t t = 1; t < n; ++t) {
+            s += 1024;
+            d += B * 64;
             noc_async_write_one_packet_with_state(s, d);
             noc_async_write_one_packet_with_state(s + 512, d + B * 32);
         }
-        if (last) noc_semaphore_inc(at(xy, cnt), 1);
+        noc_nonposted_writes_acked[noc_index] += 2 * n - 1;  // the second receiver's acknowledgements
+        if (last) noc_semaphore_inc_multicast(w | cnt, 1, 2);
     }
+}
+inline void skip_out(uint32_t h0, uint32_t cnt) {  // inactive row: only the count
+    for (uint32_t h = h0; h < h0 + H / 2; ++h) noc_semaphore_inc_multicast(pair_addr(h, cnt), 1, 2);
 }
