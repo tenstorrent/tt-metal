@@ -325,6 +325,7 @@ void kernel_main() {
         st[9] = get_timestamp_32b();
         if (me < COLS) send_columns(B, me, 1);
         st[10] = get_timestamp_32b();
+        take(SB);
         noc_async_writes_flushed();
     }
     noc_async_full_barrier();

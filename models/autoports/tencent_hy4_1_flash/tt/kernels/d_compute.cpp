@@ -318,5 +318,6 @@ void kernel_main() {
             tell(SB);
         }
         PACK((ckernel::tensix_sync(), st[5] = now()));
+        tell(SB);  // done with the item's header and lists
     }
 }

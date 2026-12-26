@@ -58,7 +58,7 @@ struct Units {
     void run(uint32_t pos, bool mine, uint32_t other) {
         wait_for(B + C_L1, seq);
         const uint32_t n1 = *W(B + HDR1);
-        uint32_t from[3], k;
+        uint32_t k;
         auto part = [&](uint32_t u, uint32_t a, uint32_t b) {  // slots a..b-1 that are in my half of unit u
             for (uint32_t s = u * 8 + half * 4; s < u * 8 + half * 4 + 4; ++s) {
                 if (s >= a && s < b) read(*W(B + LST + 4 * s), s);
@@ -67,12 +67,12 @@ struct Units {
         for (k = 0; k < 3; ++k) part(me + k * K, 0, n1);
         wait_for(B + C_L2, seq);
         const uint32_t m = *W(B + HDR2), U = (m + 7) >> 3;
-        (void)from;
         for (k = 0; k < 3; ++k) part(me + k * K, n1, m);
         noc_async_read_barrier();
         if (mine && ((m - 1) >> 3) % K == me && ((m - 1) >> 2 & 1) == half) own_row(m - 1, pos & 3);
         *W(B + done) = seq;
         wait_for(B + other, seq);
+        wait_for(B + C_QI, seq);  // every core is done with the item before: the tiles there may be overwritten
         for (uint32_t u = me; u < U; u += K) {
             const uint32_t a = B + UNITS + u / K * UNIT;
             for (uint32_t t = half * 8; t < half * 8 + 8; ++t) {

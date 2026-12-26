@@ -146,7 +146,7 @@ def main():
     put(M.LATW, u32(G["nw"].astype(np.float32)))
     for i in range(N):
         put(M.ITD + i * 1024, u32(np.concatenate([G["rope"][0][i], G["rope"][1][i], G["rope4"][0][i], G["rope4"][1][i]]).astype(np.float32)))
-    PERIOD, LEAD = int(float(os.environ.get("PERIOD_US", 60 + T / 16384)) * 1350), int(3.2 * 1350)
+    GAP, LEAD = 20 * 1350, int(3.2 * 1350)
     P, NO, FP = ttnn.DataMovementProcessor, ttnn.NOC, ttnn.KernelDescriptor.SourceType.FILE_PATH
     with mesh("FABRIC_1D_RING") as m:
         dram = lambda a: ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
@@ -196,7 +196,7 @@ def main():
             add(KD + "d_b.cpp", KC, lambda i, c: [i], dm(1, 0))
             add(KD + "d_compute.cpp", KC, lambda i, c: [i], cc)
             for n in (0, 1):
-                add(HERE + "/d_standin.cpp", [c for c, k in WC if k != n], lambda i, c: [wl.index(c), wd.buffer_address(), res.buffer_address()], dm(n, 1 - n), ct=[PERIOD, LEAD])
+                add(HERE + "/d_standin.cpp", [c for c, k in WC if k != n], lambda i, c: [wl.index(c), wd.buffer_address(), res.buffer_address()], dm(n, 1 - n), ct=[GAP, LEAD])
             p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
             for h, c in enumerate(LC):
                 for d in (1, 3):
@@ -204,7 +204,19 @@ def main():
             k = ttnn.MeshCoordinate(0, chip)
             prog[ttnn.MeshCoordinateRange(k, k)] = p
 
-        def stalled():
+        def stalled():  # where every core is
+            rd = lambda chip, c, a, n: np.frombuffer(bytes(ttnn._ttnn.multi_device.read_core_l1(m, ttnn.MeshCoordinate(0, chip), ttnn.CoreCoord(*c), a, n * 4)), np.uint32)
+            try:
+                for chip in range(4):
+                    for j, c in enumerate(KC):
+                        h = rd(chip, c, kb.buffer_address(), 0x220 // 4)
+                        s = np.stack([rd(chip, c, kb.buffer_address() + M.STAMPS + i * 192, 48) for i in range(N)]).reshape(N, 3, 16) != 0
+                        last = ["%d:%s" % (s[:, r].any(1).sum() - 1, "".join(map(str, np.flatnonzero(s[max(0, s[:, r].any(1).sum() - 1), r])))) for r in range(3)]
+                        print("RES stall", chip, j, "a b t", *last, "| sum home W qi qi qv qv cut l1 l2 row hist", *h[0:48:4], "hx", *h[48:64:4], "amb", h[64], "ax", *h[68:84:4], "sel", h[84], "cmd", *h[92:95], "done", h[104], h[108], "cut", *h[128:136])
+                    for c in LC:
+                        print("RES stall lane", chip, c, rd(chip, c, lb.buffer_address(), 100)[::4].tolist())
+            except Exception as e:
+                print("RES dump failed", repr(e)[:300])
             faulthandler.dump_traceback()
             os._exit(125)
 
@@ -217,10 +229,10 @@ def main():
         tm.cancel()
         kg, rg_, lg = back(kb, 24), back(res, 32), back(lb, 2)
         after = [ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(pool * 16, -1) for x in ttnn.get_device_tensors(dl)]
-    check(G, layer, N, pos, T, pt, keyq, kg, rg_, lg, after, lat_pages, good, PERIOD)
+    check(G, layer, N, pos, T, pt, keyq, kg, rg_, lg, after, lat_pages, good)
 
 
-def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, PERIOD):
+def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good):
     fail = []
     # memory state after the run belongs to the last item: scores, lists
     p, own = int(pos[-1]), int(pos[-1]) // 4

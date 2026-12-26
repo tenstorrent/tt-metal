@@ -1,4 +1,4 @@
-// Stand-in for a W core in test_dsa: at agreed times delivers its parts of kv_a, of the index query and, LEAD later, of the
+// Stand-in for a W core in test_dsa: GAP after the item before (so the chips start within the skew of its end) delivers its parts of kv_a, of the index query and, LEAD later, of the
 // latent queries, then waits for the four chips' sums. Input per item: 736 + 64 fp32, then 128 + 64 bf16.
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/d_dm.h"
 using namespace dsa;
@@ -6,18 +6,19 @@ inline void until(uint32_t t) {
     while ((int32_t)(get_timestamp_32b() - t) < 0) {}
 }
 void kernel_main() {
-    constexpr uint32_t PERIOD = get_compile_time_arg_val(0), LEAD = get_compile_time_arg_val(1), IN = 3584;
+    constexpr uint32_t GAP = get_compile_time_arg_val(0), LEAD = get_compile_time_arg_val(1), IN = 3584;
     const uint32_t w = get_arg_val<uint32_t>(0), src0 = get_arg_val<uint32_t>(1), res = get_arg_val<uint32_t>(2), bank = w >> 2, r = w & 3;
     const uint32_t B = arg(A_B), L = arg(A_L), WB = arg(A_W), N = arg(A_N), chip = arg(A_CHIP);
-    if (w == 0) {  // common start on this chip
-        *W(res + 32) = (get_timestamp_32b() + 400000) | 1;
-        for (uint32_t i = 0; i < 32; ++i) noc_async_write_one_packet(res + 32, at(arg(A_WXY + i), res + 16), 4);
-        noc_async_write_barrier();
-    }
-    uint32_t T;
-    do { invalidate_l1_cache(); T = *W(res + 16); } while (T == 0);
+    uint32_t t0 = 0;
     for (uint32_t it = 0; it < N; ++it) {
-        const uint32_t s = src0 + it * IN, t0 = T + it * PERIOD, q = s + 3200;
+        if (w == 0) {  // common start on this chip
+            *W(res + 32) = (get_timestamp_32b() + (it ? GAP : 400000)) | 1;
+            for (uint32_t i = 0; i < 32; ++i) noc_async_write_one_packet(res + 32, at(arg(A_WXY + i), res + 16), 4);
+            noc_async_write_barrier();
+        }
+        const uint32_t before = t0;
+        do { invalidate_l1_cache(); t0 = *W(res + 16); } while (t0 == before);
+        const uint32_t s = src0 + it * IN, q = s + 3200;
         volatile tt_l1_ptr uint32_t* st = W(res + 64 + it * 16);
         until(t0);
         st[0] = get_timestamp_32b();
