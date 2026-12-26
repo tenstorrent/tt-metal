@@ -171,8 +171,9 @@ struct Rows { uint32_t nseg, pos[R], seg_of[R]; Seg seg[R]; } rows[NH];  // a ha
 
 #ifdef TRISC_PACK
 // exp of the scores: _sfpu_exp_21f_bf16_tti_ (exp_packthread_tile) bit for bit for |x| < 87, without its clamps of
-// t = x / ln2 + 127 to 0..255 (LOADI, SWAP, GT, AND). |q| <= 3.87 and |k| <= sqrt(128), so |x| <= 43.8. Stale K tiles behind
-// the last position are multiplied by zero afterwards. Two vectors interleaved, 12 instructions each: no latency stalls.
+// t = x / ln2 + 127 to 0..255 (LOADI, SWAP, GT, AND). |q| <= 3.87 and |k| <= sqrt(128), so |x| <= 43.8, for masked tokens
+// too: a chunk writes whole blocks (padding included) before they are read, and a row starts at a block boundary, so no score meets
+// old contents (tests/test_prefill_stale.py). Two vectors interleaved, 12 instructions each: no latency stalls.
 inline void score_exp_init() {  // ADDR_MOD_6 / 7: the pack thread's invariants, dest += 2 / 0
     sfpu::_sfpu_load_config32_(p_sfpu::LREG12, 0x3fb8, 0xaa3b);  // 1 / ln2
     sfpu::_sfpu_load_config32_(p_sfpu::LREG13, 0x27ac, 0xa418);  // c2
