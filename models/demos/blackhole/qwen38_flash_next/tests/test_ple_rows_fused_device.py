@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The verify rows' PLE on the fused lane programs (QWEN38_PLE_ROWS_FUSED) against the chain on checkpoint PLE layer
-1: bitwise on every device for R = 1..6 rows over several passes with nonzero histories: the R-row host tilize, a
-group norm, the conv window with its delta add, the end-to-end delta and the rows state's normalized rows (the
-commit's input), and the injected residual; the opt-in forms (DRAM-sharded linears, pair norms) are compared and
-reported without failing the test. Then forward_prepared_rows traced, chain vs fused variants.
+1 for R = 1..6 rows over several passes with nonzero histories. Bitwise on every device: the R-row host tilize and the conv
+window with its delta add. To rounding, as the chain rounds the norm to bf16 before its weight and the kernel does not: a
+group norm, the end-to-end delta and the rows state's normalized rows (the commit's input), and the injected residual. The
+opt-in forms (DRAM-sharded linears, pair norms) are compared and reported without failing the test. Then forward_prepared_rows traced, chain vs fused variants.
 Env: QWEN38_FUSED_DEVICE_TEST=1; QWEN38_PLR_ROWS (default 1,2,3,4,5,6); QWEN38_PLR_TIMING=0 skips the timing."""
 
 import os
@@ -28,6 +28,7 @@ TIMING = os.environ.get("QWEN38_PLR_TIMING", "1") != "0"
 TIMED_ROWS = (4, 2)
 VARIANTS = (fused_ple.ROWS_DRAM_SHARDED_ENV, fused_ple.ROWS_PAIR_ENV)  # opt-in forms: bitwise reported, timed
 PASSES = 3
+CLOSE = 0.005
 
 
 def _padded(tensor):
@@ -66,6 +67,13 @@ def test_ple_rows_fused(tp_harness, monkeypatch):
         if not _compare(label, got, expected):
             failures.append(label)
 
+    def check_close(label, got, expected):
+        pairs = [(g.double(), e.double()) for g, e in zip(got, expected, strict=True)]
+        worst = max(float((g - e).norm() / e.norm()) for g, e in pairs)
+        print(f"RESULT plr {label}: largest relative difference of a device {worst:.2e}")
+        if not worst < CLOSE:
+            failures.append(label)
+
     for rows in ROWS:
         chain_state = module.allocate_rows_state(rows)
         fused_state = module.allocate_rows_state(rows)
@@ -80,7 +88,7 @@ def test_ple_rows_fused(tp_harness, monkeypatch):
         x = _random_rows(harness, generator, token_shape, 3.0)
         chain_norm = module._distributed_group_norm_rows(x, module.weights.norm_key, rows)
         fused_norm = fused_ple._group_norm_lanes(module, x, module.weights.norm_key, rows)
-        check(f"R={rows} group norm", _host(fused_norm), _host(chain_norm))
+        check_close(f"R={rows} group norm", _host(fused_norm), _host(chain_norm))
         _free(x, chain_norm, fused_norm)
 
         for index in range(PASSES):
@@ -103,8 +111,8 @@ def test_ple_rows_fused(tp_harness, monkeypatch):
                 result = module.forward_prepared_rows(residual, prepared, state)
                 results[name] = (_host(result.residual_delta), _host(state.normalized))
                 _free(result.residual_delta)
-            check(f"R={rows} pass {index} delta", results["fused"][0], results["chain"][0])
-            check(f"R={rows} pass {index} normalized", results["fused"][1], results["chain"][1])
+            check_close(f"R={rows} pass {index} delta", results["fused"][0], results["chain"][0])
+            check_close(f"R={rows} pass {index} normalized", results["fused"][1], results["chain"][1])
             monkeypatch.setenv(fused_ple.ROWS_FUSED_ENV, "1")
             for variant in VARIANTS:
                 if variant == fused_ple.ROWS_DRAM_SHARDED_ENV and module.decode_activation_memory_config is None:
@@ -129,7 +137,7 @@ def test_ple_rows_fused(tp_harness, monkeypatch):
                 out = module.inject_rows(harness.upload_sharded(branch_host), prepared, state)
                 injected[name] = _host(out)
                 _free(out)
-            check(f"R={rows} pass {index} injected", injected["fused"], injected["chain"])
+            check_close(f"R={rows} pass {index} injected", injected["fused"], injected["chain"])
             prepared.release()
             prepared = _prepared(mesh, generator, rows)
 

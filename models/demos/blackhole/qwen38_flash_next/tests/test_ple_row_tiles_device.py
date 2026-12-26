@@ -180,3 +180,46 @@ def test_ple_pair_norms(mesh_device):
     finally:
         for tensor in owned:
             ttnn.deallocate(tensor)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_ple_norms_against_float(mesh_device):
+    """Every form of the group norm against its definition in float64, with a different weight row for each residual
+    branch: ``x / sqrt(mean(x^2) + eps) * weight[branch]``. Comparing the forms with each other does not
+    show a shared error."""
+
+    compute = ttnn.init_device_compute_kernel_config(  # Qwen38TTNNPLE.compute_config
+        mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    rng = torch.Generator().manual_seed(817)
+    rows = 4
+    hosts = [(torch.randn(1, rows, 4, HIDDEN, generator=rng) * 3).to(torch.bfloat16) for _ in range(2)]
+    scales = [1 + 0.4 * torch.randn(1, 1, 4, HIDDEN, generator=rng) for _ in range(2)]
+    want = []
+    for host, scale in zip(hosts, scales):
+        x = host.double()
+        want.append(x * torch.rsqrt((x * x).mean(-1, keepdim=True) + fused_ple.EPS) * scale.double())
+    blocks = [upload(mesh_device, host, ttnn.bfloat16, shard_dim=3) for host in hosts]
+    first = [upload(mesh_device, host[:, :1], ttnn.bfloat16, shard_dim=3) for host in hosts]
+    weights = [upload(mesh_device, scale, ttnn.float32, shard_dim=3) for scale in scales]
+
+    def check(label, out, expected):
+        got = torch.cat([ttnn.to_torch(shard).double() for shard in ttnn.get_device_tensors(out)], dim=3)
+        ttnn.deallocate(out)
+        error = (got - expected).norm(dim=-1) / expected.norm(dim=-1)
+        assert error.max() < 0.01, f"{label}: relative error by row and branch {error.tolist()}"
+
+    for x, w, expected in zip(first, weights, want):
+        gathered = _gather(fused_ple.stats(x), x)
+        check("normalize", fused_ple.normalize(x, gathered, w), expected[:, :1])
+        check("group_norm_composed", fused_ple.group_norm_composed(x, gathered, w, compute), expected[:, :1])
+    gathered = _gather(fused_ple.stats_pair(*first), first[0])
+    check("normalize_pair", fused_ple.normalize_pair(*first, gathered, *weights), torch.cat([e[:, :1] for e in want], 1))
+    gathered = _gather(fused_ple.stats_lanes(blocks[0], rows, second=blocks[1]), blocks[0])
+    out = fused_ple.normalize_lanes(blocks[0], gathered, weights[0], rows, second=blocks[1], second_weight=weights[1])
+    check("normalize_lanes", out, torch.cat(want, 1))

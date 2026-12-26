@@ -17,7 +17,7 @@ import ttnn
 
 from ...contracts import TP_SIZE
 from .. import program as fp
-from ..registry import BITWISE, FusedKernel, register
+from ..registry import COMPONENT, FusedKernel, register
 
 NAME = "ple"
 TP_AXIS = 1
@@ -165,9 +165,8 @@ def stats(x):
 
 
 def normalize(x, gathered_stats, weight):
-    """``rms_norm_post_all_gather(x, gathered, eps, weight=)`` of one row-block, then the chain's FUSE_GAMMA multiply.
-
-    ``weight`` fp32 TILE ``[1,1,4,640]``; its row 0 scales every row."""
+    """``rms_norm_post_all_gather(x, gathered, eps)`` of one row-block, then every residual branch times its own row of
+    ``weight``, fp32 TILE ``[1,1,4,640]``."""
 
     from .. import gr_read as gr
 
@@ -185,7 +184,7 @@ def normalize(x, gathered_stats, weight):
         fp.cb_descriptor(4, FP32, TILE_FP32, LOCAL_TILES, one),
         fp.cb_descriptor(5, FP32, TILE_FP32, 1, one),
         fp.cb_descriptor(6, FP32, TILE_FP32, 1, one),
-        fp.cb_descriptor(7, FP32, TILE_FP32, LOCAL_TILES, one),  # x_normed: fp32 under the op's fp32 dest (FUSE_GAMMA)
+        fp.cb_descriptor(7, FP32, TILE_FP32, LOCAL_TILES, one),  # x_normed: fp32 under the op's fp32 dest
         fp.cb_descriptor(16, BF16, TILE_BF16, LOCAL_TILES, one),
     ]
     reader = gr._reader(
@@ -212,17 +211,19 @@ def normalize(x, gathered_stats, weight):
 
 
 def group_norm_composed(x, gathered_stats, weight, compute_config, *, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-    """The chain's post-gather op of ``_distributed_group_norm``."""
+    """The chain's post-gather ops of ``_distributed_group_norm``."""
 
-    return ttnn.rms_norm_post_all_gather(
+    unit = ttnn.rms_norm_post_all_gather(
         x,
         gathered_stats,
         epsilon=EPS,
-        weight=weight,
         memory_config=memory_config,
         compute_kernel_config=compute_config,
         dtype=BF16,
     )
+    out = ttnn.multiply(unit, weight, dtype=BF16, memory_config=memory_config)
+    ttnn.deallocate(unit)
+    return out
 
 
 def stats_composed(x, compute_config, *, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -802,14 +803,12 @@ def stats_lanes(x, lanes: int, *, second=None):
     return fp.run_program([*inputs, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
 
-def normalize_lanes(
-    x, gathered_stats, weight, lanes: int, *, out=None, second=None, second_weight=None, branch_weights: bool = False
-):
+def normalize_lanes(x, gathered_stats, weight, lanes: int, *, out=None, second=None, second_weight=None):
     """``rms_norm_post_all_gather(x, gathered, eps, weight=)`` of the B row-blocks: ``gathered_stats`` ``[1,B,4,128]``
     (lane u's four devices' stats tiles), ``weight`` fp32 TILE ``[1,1,4,640]`` (every lane); one core per lane.
     ``out`` (bf16 TILE ``[1,B,4,640]``) is written in place instead of a new tensor. With ``second`` (and its
-    ``second_weight``) its B blocks follow x's: stats ``[1,2B,4,128]``, output ``[1,2B,4,640]``. ``branch_weights``: every
-    residual branch by its own row of the weight, instead of the op's row 0 for all."""
+    ``second_weight``) its B blocks follow x's: stats ``[1,2B,4,128]``, output ``[1,2B,4,640]``. Every residual
+    branch takes its own row of the weight."""
 
     from .. import gr_read as gr
 
@@ -857,10 +856,7 @@ def normalize_lanes(
             for u, c in enumerate(cores)
         ],
     )
-    defines = [("PLE_BRANCH_GAMMA", "1")] if branch_weights else []
-    compute = fp.compute_kernel(
-        NORM_COMPUTE, core_set, [LOCAL_TILES, STATS_TILES, NORM_BLOCK, 16], defines=defines, fp32_dest=True
-    )
+    compute = fp.compute_kernel(NORM_COMPUTE, core_set, [LOCAL_TILES, STATS_TILES, NORM_BLOCK, 16], fp32_dest=True)
     writer = gr._writer(
         core_set, [(out, 16)], [(c, [(LOCAL_TILES, u * LOCAL_TILES, 1, NORM_BLOCK)]) for u, c in enumerate(cores)]
     )
@@ -1083,7 +1079,7 @@ def conv_window(history, normalized, taps, gated, lanes: int = 1):
     return out
 
 
-def _group_norm_lanes(module, x, weight, lanes: int, *, out=None, branch_weights: bool = False):
+def _group_norm_lanes(module, x, weight, lanes: int, *, out=None):
     """``_distributed_group_norm_rows`` on the fused lane programs around the chain's stats all_gather (into ``out``
     when given)."""
 
@@ -1095,7 +1091,7 @@ def _group_norm_lanes(module, x, weight, lanes: int, *, out=None, branch_weights
     gathered = ttnn.all_gather(s, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.deallocate(s)
     module.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
-    out = normalize_lanes(x, gathered, weight, lanes, out=out, branch_weights=branch_weights)
+    out = normalize_lanes(x, gathered, weight, lanes, out=out)
     ttnn.deallocate(gathered)
     out.update_tensor_topology(x.tensor_topology())
     module._validate_rows_residual(out, lanes, label="PLE lanes group-norm output")
@@ -1190,7 +1186,7 @@ def _project_rows_dram_sharded(module, embedding_tile, rows: int):
     return key, value
 
 
-def _pair_norms_rows(module, key, query, rows: int, branch_weights: bool = False):
+def _pair_norms_rows(module, key, query, rows: int):
     """The R key and R query group norms as one stats program, one stats all_gather and one normalize program -> the
     local ``[1,2R,4,640]`` (blocks 0..R-1 the key's norms, R..2R-1 the query's)."""
 
@@ -1204,13 +1200,7 @@ def _pair_norms_rows(module, key, query, rows: int, branch_weights: bool = False
     module.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
     weights = module.weights
     norms = normalize_lanes(
-        key,
-        gathered,
-        weights.norm_key,
-        rows,
-        second=query,
-        second_weight=weights.norm_query,
-        branch_weights=branch_weights,
+        key, gathered, weights.norm_key, rows, second=query, second_weight=weights.norm_query
     )
     ttnn.deallocate(gathered)
     norms.update_tensor_topology(key.tensor_topology())
@@ -1221,9 +1211,10 @@ def _rows_dram_sharded(module) -> bool:
     return module.decode_activation_memory_config is not None and os.environ.get(ROWS_DRAM_SHARDED_ENV, "1") != "0"
 
 
-def _gated_rows(module, residual_rows, prepared, rows: int, normalized, *, branch_weights: bool = False):
+def _gated_rows(module, residual_rows, prepared, rows: int, normalized, *, device_dots: bool = False):
     """The body of the rows form in front of its convolution: returns the gated value rows ``[1,R,4,640]`` and leaves their
-    conv norm in ``normalized`` (the same shape). ``branch_weights``: :func:`normalize_lanes`'."""
+    conv norm in ``normalized`` (the same shape). ``device_dots``: every device sums its share of the gate's dot products
+    before the gather (:func:`dots_lanes`), instead of gathering the norms."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
 
@@ -1240,22 +1231,20 @@ def _gated_rows(module, residual_rows, prepared, rows: int, normalized, *, branc
     else:
         key, value = module._project_rows(embedding_tile, rows)
     if os.environ.get(ROWS_PAIR_ENV, "1") != "0" and fp.accessor_args(key) == fp.accessor_args(residual_rows):
-        norms = _pair_norms_rows(module, key, residual_rows, rows, branch_weights)
+        norms = _pair_norms_rows(module, key, residual_rows, rows)
         ttnn.deallocate(key)
-        local = dots_lanes(norms, rows) if branch_weights else norms  # the sum over the devices in another order
+        local = dots_lanes(norms, rows) if device_dots else norms  # the sum over the devices in another order
         local.update_tensor_topology(norms.tensor_topology())
         pair_global = ttnn.all_gather(local, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(norms)
         if local is not norms:
             ttnn.deallocate(local)
         module.mesh_contract.validate_tensor(pair_global, placement=TensorPlacement.REPLICATED)
-        gated = gate_lanes(pair_global, pair_global, value, rows, dots=pair_global if branch_weights else None)
+        gated = gate_lanes(pair_global, pair_global, value, rows, dots=pair_global if device_dots else None)
         ttnn.deallocate(pair_global)
     else:
-        key_norm = _group_norm_lanes(module, key, module.weights.norm_key, rows, branch_weights=branch_weights)
-        query_norm = _group_norm_lanes(
-            module, residual_rows, module.weights.norm_query, rows, branch_weights=branch_weights
-        )
+        key_norm = _group_norm_lanes(module, key, module.weights.norm_key, rows)
+        query_norm = _group_norm_lanes(module, residual_rows, module.weights.norm_query, rows)
         ttnn.deallocate(key)
         key_global = ttnn.all_gather(key_norm, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         query_global = ttnn.all_gather(query_norm, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -1269,7 +1258,7 @@ def _gated_rows(module, residual_rows, prepared, rows: int, normalized, *, branc
     ttnn.deallocate(value)
     gated.update_tensor_topology(residual_rows.tensor_topology())
     module._validate_rows_residual(gated, rows, label="PLE rows gated value")
-    _group_norm_lanes(module, gated, module.weights.norm_conv, rows, out=normalized, branch_weights=branch_weights)
+    _group_norm_lanes(module, gated, module.weights.norm_conv, rows, out=normalized)
     return gated
 
 
@@ -1295,13 +1284,13 @@ def ple_rows_fused(module, residual_rows, prepared, rows_state):
 
 def ple_lane_rows_fused(module, residual_rows, prepared, lanes_state):
     """``Qwen38TTNNPLE.forward_prepared_rows_lanes`` on the same programs: the B x R rows of B sequences, each with its own
-    conv window; the norms weigh every residual branch by its own row, as that method's chain does."""
+    conv window."""
 
     lanes, total = lanes_state.lanes, lanes_state.lanes * lanes_state.rows
     module._validate_prepared_rows(prepared.embedding_rows, total, label="prepared PLE lane rows")
     flat = lambda tensor, rows: ttnn.experimental.view(tensor, (1, rows, BRANCHES, LOCAL_HIDDEN))  # the same pages
     normalized, history = flat(lanes_state.normalized, total), flat(lanes_state.history, lanes * CONV_STATE_LENGTH)
-    gated = _gated_rows(module, residual_rows, prepared, total, normalized, branch_weights=True)
+    gated = _gated_rows(module, residual_rows, prepared, total, normalized, device_dots=True)
     output = conv_window(history, normalized, module.weights.conv_taps, gated, lanes)
     ttnn.deallocate(gated)
     output.update_tensor_topology(residual_rows.tensor_topology())
@@ -1318,7 +1307,9 @@ register(
         "forward_prepared_lanes runs the same 8 programs on the B row-blocks (one core per lane, the conv per column "
         "block); forward_prepared_rows (R <= 8) runs them with row j as lane j, the conv reading the [history | rows] "
         "window",
-        tolerance=BITWISE,
+        # the norm is rounded to bf16 after its weight, not before it too
+        tolerance=COMPONENT,
+        component_proof="tests/test_ple_row_tiles_device.py: every form of the norm against its definition in float64",
         fused=ple_fused,
         composed=ple_composed,
         gate=None,

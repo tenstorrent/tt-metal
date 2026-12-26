@@ -3,8 +3,8 @@
 //
 // PLE group norm, one row-block of local_tiles tiles on one core: gr_read's norm_compute.cpp unit
 // (rmsnorm_post_allgather's stats reduce, + eps, rsqrt, x * rsqrt), packed fp32 as the op's fp32-dest intermediates
-// are, then the op's FUSE_GAMMA stage: mul_tiles_bcast_rows with the fp32 gamma through SrcB (its row 0 over every
-// row), packed bf16. Define PLE_BRANCH_GAMMA: every row by its own row of the gamma (one per residual branch).
+// are, then every row times its own row of the fp32 gamma (one per residual branch) through SrcB, packed bf16. The op's
+// own FUSE_GAMMA stage would apply gamma row 0 to all four branches.
 // CBs: 0 x (bf16, local_tiles), 1 stats (bf16, stats_tiles), 2 scaler (bf16 or fp32, 1), 3 eps (bf16, 1), 4 gamma
 // (fp32, local_tiles), 5 variance (fp32, 1), 6 inverse_root (rsqrt, fp32, 1), 7 unit (fp32, local_tiles),
 // 16 normalized (bf16, local_tiles).
@@ -104,25 +104,17 @@ void kernel_main() {
     }
 
     {
-        // the chain's FUSE_GAMMA stage: unit (bf16, SrcA) x gamma (fp32, SrcB) on the FPU, gamma's row 0 broadcast
+        // unit (fp32, SrcA) x gamma (fp32, SrcB) on the FPU, row by row
         unit.wait_front(local_tiles);
         gamma.wait_front(local_tiles);
         reconfig_data_format(cb_unit, cb_gamma);
         pack_reconfig_data_format(cb_out);
-#if defined(PLE_BRANCH_GAMMA)
         mul_init(cb_unit, cb_gamma);
-#else
-        mul_bcast_rows_init(cb_unit, cb_gamma);
-#endif
         for (uint32_t block_start = 0; block_start < local_tiles; block_start += tiles_per_block) {
             out.reserve_back(tiles_per_block);
             dest_acquire_and_wait();
             for (uint32_t t = 0; t < tiles_per_block; ++t) {
-#if defined(PLE_BRANCH_GAMMA)
                 mul_tiles(cb_unit, cb_gamma, block_start + t, block_start + t, t);
-#else
-                mul_tiles_bcast_rows(cb_unit, cb_gamma, block_start + t, block_start + t, t);
-#endif
                 pack_tile(t, cb_out);
             }
             dest_commit_and_release();

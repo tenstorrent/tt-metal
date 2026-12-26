@@ -1693,16 +1693,18 @@ class Qwen38TTNNPLE:
         )
         _deallocate(stats)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
-        normalized = ttnn.rms_norm_post_all_gather(
+        # The op applies one weight row to every row of a tile; ``weight`` has one per branch (tile rows 0..3).
+        unit = ttnn.rms_norm_post_all_gather(
             tensor,
             gathered,
             epsilon=RMS_NORM_EPS,
-            weight=weight,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
             dtype=ttnn.bfloat16,
         )
         _deallocate(gathered)
+        normalized = ttnn.multiply(unit, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(unit)
         self._validate_residual(normalized, label="PLE group-norm output")
         return normalized
 
