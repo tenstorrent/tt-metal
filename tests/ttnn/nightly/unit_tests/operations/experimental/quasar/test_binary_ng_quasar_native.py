@@ -967,6 +967,7 @@ device = ttnn.open_device(device_id=0)
 try:
     for i, entry in enumerate(SHARDS):
         name, strategy, shard_shape, rng, shape = entry[:5]
+        print(f"RUN {name}", flush=True)
         opts = entry[5] if len(entry) > 5 else {}
         torch.manual_seed(i)
         mem = memory_config(strategy, shard_shape, rng)
@@ -2740,7 +2741,7 @@ def test_native_held_broadcast_matches_the_oracle(name, knobs):
     the binary op another row or slab, and fails the exact comparison. A pad slot beside a held operand would hide a
     change; the uneven shard must take the NoC path and stay exact.
     """
-    p = _run_shard_arm(_HELD, timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_HELD, timeout=1800, knobs={**knobs, "TT_METAL_LLK_ASSERTS": "1"})
     _check_arm(p, f"held broadcast, {name}")
 
 
@@ -2933,9 +2934,9 @@ def test_native_tensor_scalar_matches_the_oracle(name, knobs):
     _check_arm(p, f"tensor-scalar, {name}")
 
 
-# fp32 ROW, COL, SCALAR and mixed: the reader expands the tile in software and the SFPU kernel, at a batch of 2,
-# copies it. col_b_split and the _full_batches and _slabs cases have a
-# fill at entry 1 of a batch, so a fill must step one ring stride per entry: more than one entry where C >= 2.
+# fp32 ROW, COL, SCALAR and mixed use unary_bcast from a 32-bit DST. The SFPU batch is at most 2.
+# col_b_split, _full_batches and _slabs cover nonzero ring entries and held-page changes.
+# Keep the historical _FILLED name and test selector for existing callers.
 _FILLED = [
     _bcast(
         f"row_b/fp32/{op}",
@@ -2996,7 +2997,7 @@ _FILLED = [
         dtype="float32",
         walk=_ANCHORED_WALK,
     ),
-    # Both operands are filled: a ROW a on every tile and a COL b once per row, so a batch can take two locks.
+    # Broadcast both operands: a ROW a on every tile and a COL b once per row.
     _bcast(
         "row_a_col_b/fp32",
         [2, 1, 1, 160],
@@ -3006,7 +3007,7 @@ _FILLED = [
         dtype="float32",
         walk=_NOC_WALK,
     ),
-    # Both operands are filled: a COL a once per row and a ROW b on every tile, so a batch can take two locks.
+    # Broadcast both operands: a COL a once per row and a ROW b on every tile.
     _bcast(
         "row_b_col_a/fp32",
         [2, 3, 64, 1],
@@ -3056,7 +3057,7 @@ _FILLED = [
         dtype="float32",
         walk=_NOC_WALK,
     ),
-    # maximum and minimum beside a filled ROW b, COL a and SCALAR b.
+    # maximum and minimum beside a broadcast ROW b, COL a and SCALAR b.
     _bcast(
         "row_b/fp32/minimum",
         _OUTER_SHAPE,
@@ -3084,7 +3085,7 @@ _FILLED = [
         dtype="float32",
         walk=_NOC_WALK,
     ),
-    # Partial tiles beside a filled ROW b.
+    # Partial tiles beside a broadcast ROW b.
     _bcast(
         "row_b_partial/fp32",
         _PARTIAL_SHAPE,
@@ -3093,7 +3094,7 @@ _FILLED = [
         dtype="float32",
         walk=_NOC_WALK,
     ),
-    # With these four cases, add, subtract, multiply and divide each run beside every filled mode.
+    # With these four cases, add, subtract, multiply and divide each run beside every broadcast mode.
     _bcast(
         "col_b/fp32/subtract",
         _OUTER_SHAPE,
@@ -3130,13 +3131,13 @@ _FILLED = [
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("name, knobs", list(_PAIRING_CONFIGS.items()), ids=list(_PAIRING_CONFIGS))
 def test_native_filled_broadcast_matches_the_oracle(name, knobs):
-    """An fp32 ROW, COL or SCALAR operand must run native, expanded by the reader, and give the oracle's bits.
+    """An fp32 ROW, COL or SCALAR operand must run native through unary_bcast and give the oracle's bits.
 
-    A missed fill leaves one row, column or element of the tile, and a fill that the compute cannot see leaves the
-    bytes that the NoC wrote: either fails the exact comparison.
+    A missed broadcast leaves one row, column or element of the tile and fails the exact comparison.
+    Cases cover both operand slots, full batches, partial tiles and held-page changes.
     """
-    p = _run_shard_arm(_FILLED, timeout=1800, knobs=knobs)
-    _check_arm(p, f"filled broadcast, {name}")
+    p = _run_shard_arm(_FILLED, timeout=1800, knobs={**knobs, "TT_METAL_LLK_ASSERTS": "1"})
+    _check_arm(p, f"float32 broadcast, {name}")
 
 
 # One case per child, as above, and one case of each kind of anchor and walk. The thread counts tell the
@@ -3823,7 +3824,7 @@ _REFUSED_CASES = {
     "bias_gelu-bfloat16-to-float32": ("bias_gelu", "bfloat16", "float32", "tensor", (64, 64)),
     # The Metal 2.0 factory cannot build this on Quasar: remainder beside a tensor b.
     "remainder-bfloat16": ("remainder", "bfloat16", None, "tensor", (64, 64)),
-    # In fp32 the reader fills a broadcast a, and only the six base ops are validated on a filled a. The Metal 2.0
+    # Only the six base ops are validated on a broadcast fp32 a. The Metal 2.0
     # factory refuses this class on Quasar too.
     "rsub-float32-row_a": ("rsub", "float32", None, "tensor", (1, 64)),
 }
@@ -3849,7 +3850,7 @@ def test_native_refused_op_raises(device, expect_error, name):
 # The six base ops take one float32 and one bfloat16 operand, either way round, on the SFPU kernel in a 32-bit DST. A
 # bfloat16 value widens to float32 exactly, so the golden is the float32 op on the device operands, rounded to nearest
 # even into a bfloat16 output. The output dtype follows a, as in production. Only the float32 operand may take a
-# subtile broadcast: the reader fills it, and the compute copies it. Each operand takes the route its width allows: the
+# subtile broadcast, using unary_bcast from Dest. Each operand takes the route its width allows: the
 # float32 operand unpacks to Dest, and the bfloat16 operand goes through SrcA and the datacopy. The cases run both
 # orders.
 _MIXED_DTYPE_PAIRS = (("float32", "bfloat16"), ("bfloat16", "float32"))
@@ -4058,7 +4059,7 @@ def test_native_mixed_dtypes_on_the_tail_rings_match_the_oracle(name, knobs):
 def test_native_mixed_dtype_broadcast_matches_the_oracle(name, knobs):
     """A ROW, COL, SCALAR or one-element (VALUE) float32 operand beside a bfloat16 one, on a and on b, and an outer-dim
     broadcast of the bfloat16 operand, must run native and match the oracle."""
-    p = _run_shard_arm(_MIXED_DTYPE_BCAST, timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_MIXED_DTYPE_BCAST, timeout=1800, knobs={**knobs, "TT_METAL_LLK_ASSERTS": "1"})
     _check_arm(p, f"float32 and bfloat16 broadcast, {name}")
 
 
