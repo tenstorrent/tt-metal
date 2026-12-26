@@ -14,8 +14,8 @@
 
 namespace ckernel::unpacker
 {
-constexpr std::uint32_t TILE_DESC_SIZE = 2; // Unpacker descriptor size in dwords
-constexpr std::uint32_t CONFIG_SIZE    = 2; // Unpacker configuration size in dwords
+constexpr std::uint32_t TILE_DESC_SIZE = 4; // Unpacker descriptor size in dwords
+constexpr std::uint32_t CONFIG_SIZE    = 4; // Unpacker configuration size in dwords
 constexpr std::uint32_t NUM_UNPACKERS  = 2; // Number of unpackers
 
 // Unpack tile descriptor
@@ -897,8 +897,7 @@ inline void configure_unpack_AB(
     // config.f.shift_amount = 0;
     config.f.uncompress_cntx0_3 = 0xf;
     config.f.uncompress_cntx4_7 = 0xf;
-    // config.f.limit_addr = 0; // Set dynamically
-    // config.f.fifo_size = 0; // Set dynamically
+    // limit_addr = 0 and fifo_size = 0 disable the input address wraparound.
     for (std::uint32_t i = 0; i < CONFIG_SIZE; i++)
     {
         cfg[THCON_SEC0_REG2_Out_data_format_ADDR32 + i] = config.val[i];
@@ -911,6 +910,13 @@ inline void configure_unpack_AB(
     {
         cfg[THCON_SEC1_REG2_Out_data_format_ADDR32 + i] = config.val[i];
     }
+
+    // REG10 is a second input wraparound that context 1 applies when Unpack_limit_address_en is set.
+    // Zeroing the fifo_size word also clears the enable bit.
+    cfg[THCON_SEC0_REG10_Unpack_limit_address_ADDR32] = 0;
+    cfg[THCON_SEC0_REG10_Unpack_fifo_size_ADDR32]     = 0;
+    cfg[THCON_SEC1_REG10_Unpack_limit_address_ADDR32] = 0;
+    cfg[THCON_SEC1_REG10_Unpack_fifo_size_ADDR32]     = 0;
 
     // Program base address for all 2 sections (each section address is loaded to corresponding context)
     // Load dummy data to unused location if face height is 0
