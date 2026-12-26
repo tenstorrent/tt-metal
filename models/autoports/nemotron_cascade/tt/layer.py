@@ -38,6 +38,8 @@ class Weights:
 
 def upload(mesh, x, shard=False, *, dtype=ttnn.bfloat16):
     mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh)
+    if dtype == ttnn.bfloat8_b:
+        x = x.float()
     host = ttnn.from_torch(x.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
     return ttnn.to_device(host, mesh)
 
@@ -134,7 +136,7 @@ def run(
         specs[3] = (84, ttnn.bfloat16)
     if mode == "LM_HEAD":
         assert 1 <= head_workers <= 100 and head_depth in (84, 168, 252)
-        specs[3] = (head_depth, ttnn.bfloat16)
+        specs[3] = (head_depth, up.dtype)
         specs.pop(4)
         specs.pop(5)
     fp32_input = ids is None and x.dtype == ttnn.float32
@@ -153,7 +155,7 @@ def run(
             continue
         if (prompt_groups or reuse_up) and i == 5:
             continue
-        size = 2048 if dtype == ttnn.bfloat16 else 4096
+        size = 1088 if dtype == ttnn.bfloat8_b else (2048 if dtype == ttnn.bfloat16 else 4096)
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         formats = [fmt]
         if reuse_qkv and i == 2:
@@ -195,6 +197,8 @@ def run(
         defines.append(("STAGE_TIMES", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
+    if mode == "LM_HEAD" and up.dtype == ttnn.bfloat8_b:
+        defines.append(("BFP8_HEAD", "1"))
     if mode == "LM_HEAD" and x.shape[-2] > 32:
         defines.append(("HEAD_OFFSET", str((x.shape[-2] // 32 - 1) * 84)))
     if dual_expert:

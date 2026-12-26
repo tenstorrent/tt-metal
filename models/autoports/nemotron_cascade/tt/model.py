@@ -90,7 +90,11 @@ class Model:
             ttnn.synchronize_device(self.mesh)
             print(f"embedding shard {len(self.embeddings)} loaded", flush=True)
         self.norm = upload(self.mesh, weights["backbone.norm_f.weight"].expand(32, -1))
-        self.head = upload(self.mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True)
+        head_dtype = ttnn.bfloat8_b if os.environ.get("CASCADE_BFP8_HEAD", "0") == "1" else ttnn.bfloat16
+        self.head = upload(
+            self.mesh, weights["lm_head.weight"].view(4, 32768, 2688).transpose(1, 2), True, dtype=head_dtype
+        )
+        print("Cascade head", head_dtype, flush=True)
         for index, kind in enumerate(pattern):
             self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity + 1 + self.prefix_slots))
             if kind == "E":

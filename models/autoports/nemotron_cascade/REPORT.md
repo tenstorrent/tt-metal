@@ -1,4 +1,4 @@
-Current item — attention L1 overlap | 2026-12-26T03:23:39Z | Next — integrated prompt replay | B1 32768 DRAM 52.17% synthetic
+Current item — vocabulary weight precision | 2026-12-26T03:24:53Z | Next — expert wave scheduling | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -175,3 +175,4 @@ Full weights in BF16 on device, FP32 reference from original checkpoint, HiFi4, 
 
 FP32 residuals improve p95 in the two sensitive agent buckets. In aggregate the BF16 trial matched 124/128, 472/479 and 355/358 vs 124/128, 471/479 and 353/358 with FP32 residuals. Long top-1 and p95 remain inside the measured short range. Compare speed on both and check maximum context before finalizing precision.
 * 9bac52b8a51 joined FP32 T1024 test stopped at B1 decode warmup under TT_THROW. Static CB end 1219584 exceeded live buffer base 1204160 by 15424 B with sampler and collective present. Estimate 0.1 h. Alias the 40-tile QKV gather with the 84-tile normalized input after all QKV producers finish. Reclaims 81920 B without reducing the weight window. Verify with full buffers.
+* BFP8_B head estimate 0.3 h. A TP shard has 86016 tiles. With exponents included it would shrink from 176.16 MB to 93.59 MB, DRAM floor 344.06 to 182.78 µs. At 350 GB/s expected gain ~0.236 ms. CPU head-only control using original hidden states gave short KL 0.000232 mean and 0.000710 p95, 127/128. Agentic 0.000021 and 0.000124, 479/479. Check the combined path before selecting this precision. All trials use the original source weights.

@@ -120,6 +120,11 @@ void kernel_main() {
 #else
 #ifdef LM_HEAD
     const auto workers = get_arg_val<uint32_t>(16);
+#ifdef BFP8_HEAD
+    constexpr uint32_t head_bytes = 1088;
+#else
+    constexpr uint32_t head_bytes = 2048;
+#endif
 #else
     constexpr uint32_t workers = 100;
 #endif
@@ -127,11 +132,13 @@ void kernel_main() {
         for (uint32_t k = 0; k < 84; k += 12) {
 #ifdef LM_HEAD
             if (get_arg_val<uint32_t>(17)) {
-                fetch(3, get_arg_val<uint32_t>(3), col * 84 + k, 12);
+                fetch<head_bytes>(3, get_arg_val<uint32_t>(3), col * 84 + k, 12);
                 continue;
             }
-#endif
+            fetch<head_bytes>(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 12, WIDTH);
+#else
             fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 12, WIDTH);
+#endif
         }
     }
 #endif

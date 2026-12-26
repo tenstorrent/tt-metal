@@ -115,7 +115,18 @@ def run(mesh, options):
                         samples.append(elapsed)
                         union.append(counts(log, batch))
                 duration = statistics.median(samples)
-                floor = statistics.mean(sum(decode(batch, context, u).values()) for u in union) * 1000 / DRAM
+                floor = (
+                    statistics.mean(
+                        sum(
+                            decode(
+                                batch, context, u, head_tile=1088 if m.head.dtype == ttnn.bfloat8_b else 2048
+                            ).values()
+                        )
+                        for u in union
+                    )
+                    * 1000
+                    / DRAM
+                )
                 print(
                     json.dumps(
                         dict(
