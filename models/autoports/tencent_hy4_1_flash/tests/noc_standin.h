@@ -97,6 +97,15 @@ inline void add(uint32_t src, uint32_t dst, uint32_t len, bool multicast, bool o
     fly.push_back(w);
     if (policy == 0) while (!fly.empty()) land(0);
 }
+// a linked train: until its last multicast nothing else may be asked of the NoC, and all of it goes to one rectangle; else the NoC stops
+inline uint64_t open_box = 0;
+inline void ask(uint64_t box = 0, bool more = false) {  // box 0: any request that is no multicast
+    if (open_box && box != open_box) {
+        printf("a request inside an open linked train: %s\n", box ? "a multicast to another rectangle" : "no multicast");
+        exit(4);
+    }
+    open_box = more ? box : 0;
+}
 inline bool here(uint64_t a) { return (a >> 32 & 0xFF) == x && (a >> 40 & 0xFF) == y; }
 }  // namespace fake
 constexpr uint32_t noc_index = 1;
@@ -107,22 +116,24 @@ template <class T> T get_common_arg_val(int i) { return fake::common[i]; }
 inline uint64_t get_noc_addr(uint32_t x, uint32_t y, uint32_t a) { return (uint64_t)y << 40 | (uint64_t)x << 32 | a; }
 inline uint64_t get_noc_addr(uint32_t a) { return get_noc_addr(fake::x, fake::y, a); }
 template <bool> uint64_t get_noc_addr_from_bank_id(uint32_t, uint32_t a) { return get_noc_addr(200, 200, a); }
-inline uint64_t get_noc_multicast_addr(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t a) { return a; }
-inline void noc_async_write(uint32_t s, uint64_t d, uint32_t n) { fake::add(s, (uint32_t)d, n, false, fake::here(d)); }
+inline uint64_t get_noc_multicast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t a) { return (uint64_t)(1u << 31 | (x0 & 63) << 18 | (y0 & 63) << 12 | (x1 & 63) << 6 | (y1 & 63)) << 32 | a; }
+constexpr uint32_t read_cmd_buf = 0, write_cmd_buf = 1, write_reg_cmd_buf = 2, write_at_cmd_buf = 3;
+inline bool noc_cmd_buf_ready(uint32_t, uint32_t) { return true; }
+inline void noc_async_write(uint32_t s, uint64_t d, uint32_t n) { fake::ask(); fake::add(s, (uint32_t)d, n, false, fake::here(d)); }
 inline void noc_async_write_one_packet(uint32_t s, uint64_t d, uint32_t n) { noc_async_write(s, d, n); }
-inline void noc_async_write_multicast(uint32_t s, uint64_t d, uint32_t n, uint32_t, bool = false) { fake::add(s, (uint32_t)d, n, true, false); }
-inline void noc_async_write_multicast_loopback_src(uint32_t s, uint64_t d, uint32_t n, uint32_t, bool = false) { fake::add(s, (uint32_t)d, n, true, true); }
-inline void noc_semaphore_inc(uint64_t d, uint32_t v) { fake::add(0, (uint32_t)d, v, false, fake::here(d), true); }
+inline void noc_async_write_multicast(uint32_t s, uint64_t d, uint32_t n, uint32_t, bool more = false) { fake::ask(d >> 32, more); fake::add(s, (uint32_t)d, n, true, false); }
+inline void noc_async_write_multicast_loopback_src(uint32_t s, uint64_t d, uint32_t n, uint32_t, bool more = false) { fake::ask(d >> 32, more); fake::add(s, (uint32_t)d, n, true, true); }
+inline void noc_semaphore_inc(uint64_t d, uint32_t v) { fake::ask(); fake::add(0, (uint32_t)d, v, false, fake::here(d), true); }
 inline void noc_async_writes_flushed() {
     while (fake::policy == 2 && !fake::fly.empty() && fake::rnd(4)) fake::land_one();
     for (size_t i = 0; i < fake::fly.size(); ++i) fake::leave(fake::fly[i]);
 }
 inline void noc_async_write_barrier() { while (!fake::fly.empty()) fake::land_one(); }
 inline void noc_async_full_barrier() { noc_async_write_barrier(); }
-inline void noc_async_read(uint64_t, uint32_t, uint32_t) {}
+inline void noc_async_read(uint64_t, uint32_t, uint32_t) { fake::ask(); }
 inline void noc_async_read_barrier() {}
-inline void noc_async_read_one_packet_set_state(uint64_t, uint32_t) {}
-inline void noc_async_read_one_packet_with_state(uint32_t, uint32_t) {}
+inline void noc_async_read_one_packet_set_state(uint64_t, uint32_t) { fake::ask(); }
+inline void noc_async_read_one_packet_with_state(uint32_t, uint32_t) { fake::ask(); }
 inline void cb_wait_front(uint32_t, uint32_t) { if (fake::on_compute) fake::on_compute(); }
 inline void cb_pop_front(uint32_t, uint32_t) {}
 inline void cb_reserve_back(uint32_t, uint32_t) {}

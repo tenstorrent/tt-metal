@@ -245,6 +245,12 @@ of the first two texts. So a reply that mixes 1-row steps and passes can leave t
 
 With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
 
+### Before it is served
+
+- **Multicasts of the sparse layers** (`s_d_b.hpp`, NoC 1): four hubs, WCORE and HOME send to the K cores for several rows with nothing that
+  orders them, and most of their trees cross two or more hops out, which the path-reservation fault needs. The probe lost none in 5.4e8
+  expected overlaps of these senders, but the rule is broken. Fix: one token round the senders, or one casting core. See `tt/kernels/multicasts.md`.
+
 ### Sparse rows in one job: expected gain, written before building it
 Bound: extra rows that cost nothing save 3 x 14 x 12 = 0.5 ms below 2048 tokens and 3 x 33 x 12 = 1.2 ms past them, so 10.5 and **11.1 ms at best**: this step alone
 cannot bring the pass to 11 ms past 2048 tokens. A row's own work stays: the W cores send its inputs (about 3.5 us), 16-17 units are read, multiplied and passed

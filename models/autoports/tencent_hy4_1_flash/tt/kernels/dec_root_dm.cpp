@@ -29,8 +29,26 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* s = L(B + S_SRC);
         noc_async_writes_flushed();
         *s = v;
+        (void)*s;
         for (uint32_t o = 0; o < len; o += 8192) noc_async_write_multicast_loopback_src(B + from + o, box | (B + to + o), len - o < 8192 ? len - o : 8192, nd, true);
         noc_async_write_multicast_loopback_src(B + S_SRC, box | (B + sem), 4, nd, false);
+        noc_async_writes_flushed();
+    };
+    // two multicasts back to back as one linked train, both flags = v: the second must not start on its own while the first is under way
+    // (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE; table: multicasts.md).
+    // Nothing else leaves this NIU in between: this is the core's only RISC on NoC 1 and only issues these commands here
+    auto pair = [&](uint32_t a, uint32_t na, uint32_t sa, uint32_t b, uint32_t nb, uint32_t sb, uint32_t v) {
+        volatile tt_l1_ptr uint32_t* s = L(B + S_SRC);
+        noc_async_writes_flushed();
+        *s = v;
+        (void)*s;
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf) || !noc_cmd_buf_ready(noc_index, write_reg_cmd_buf) || !noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
+        auto part = [&](uint32_t at, uint32_t len, uint32_t sem, bool more) {
+            for (uint32_t o = 0; o < len; o += 8192) noc_async_write_multicast_loopback_src(B + at + o, box | (B + at + o), len - o < 8192 ? len - o : 8192, nd, true);
+            noc_async_write_multicast_loopback_src(B + S_SRC, box | (B + sem), 4, nd, more);
+        };
+        part(a, na, sa, true);
+        part(b, nb, sb, false);
         noc_async_writes_flushed();
     };
     // MoE items, attention items, boundaries' sums, messages to the owners, inputs, logits; ex: fabric exchanges
@@ -65,8 +83,7 @@ void kernel_main() {
             noc_async_read_barrier();
             give(H_P);
             take(H_STATS);
-            bcast(HDR, HDR, 64 + 1024, S_H, it + 1);
-            bcast(X, X, 6144, S_X, it + 1);
+            pair(HDR, 64 + 1024, S_H, X, 6144, S_X, it + 1);
             stamp(B, DM0, it, 9);
         } else if (kind == HEAD) {  // best of the chip, then of the four chips
             wait_for(B + S_BW, WS * ++heads);

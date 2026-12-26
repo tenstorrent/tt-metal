@@ -88,6 +88,7 @@ struct LaneTake {
                     for (uint32_t f = 0; f < 4; ++f) local(L + LX0 + c * 512 + f * 128, L + STG0 + f * 512 + c * 128, 128);
                     if (!t0) {
                         noc_async_write_barrier();
+                        // both lanes at once: their trees join at router (5, 0), at most one hop from the sender (multicasts.md)
                         to_k(L + STG0, B + QIDX + me * 2048, 2048, B + C_QI + 16 * me, seq, L + L_FLAG, false);
                         st[0] = get_timestamp_32b();
                     }

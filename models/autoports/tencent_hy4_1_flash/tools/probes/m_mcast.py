@@ -12,7 +12,8 @@ Cases, all with random gaps and random sizes:
   box        8 senders to a box of 8 x 8, each waits only for its own acknowledgements
   hubs       decode's senders on NoC 1 (use hubs.1): root to all cores; HUB, the three further hubs, WCORE, HOME in turn to the boxes K1 and K2,
              the second without waiting for the first (to_k)
-  lines_free  straight lines that cross, blocks of 64 KB and a flag, not linked, no acknowledgements awaited, WITHOUT path reservation
+  lines_free  straight lines that cross, blocks of 64 KB and a flag, not linked, no acknowledgements awaited, WITHOUT path reservation:
+             stops the boards within seconds (deadlock), so give it last
 Add .1 to a case for NoC 1. Overlaps are counted for a sender's own multicasts; for other senders' the expected number is printed: at the
 start of a multicast every other sender of its group has one under way for the measured part of its time."""
 import os, sys, threading
