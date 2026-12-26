@@ -30,7 +30,10 @@ def main(cases, sizes):
         arena = Arena(m, max(M.PM_TOP + 4 * M.PM_GEN, SIZE))
         u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=256, arena=arena)
         u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks))
+        taken = lambda: ttnn.get_memory_view(m, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 8
+        was = taken()
         p = Prefill(m, ck, W, tab, u.d, arena, sizes)
+        print(f"RES prefill's own DRAM: {(taken() - was) / 1e6:.0f} MB per chip, without traces", flush=True)
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
         u.force([120002] * 3, 0)
         u.step()
