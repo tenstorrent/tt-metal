@@ -285,14 +285,17 @@ the model's own was answered; 82 of the calibration requests too.
 run 7,200 steps of 16 users: too few for a fault this rare. SWE-bench short was cut off by it and has no result. From now on: the backend prints the host
 loop's state and its last 48 operations before it ends (HY41_TRIAGE: also a triage dump), and tests/test_soak.py mixes all served programs for as long as asked.
 
-**Likely cause (11:34Z, from the code and the reference's scores; not yet shown on the boards).** On the user cores the lists sent by the K cores share L1 with
-the same cores' histograms. List r counts as arrived when a word equals seq<<6 | r, and before it arrives that word holds two histogram counts. seq counts
-sparse layers since the program was loaded, so at seq 1024 (layer 9 of the 86th step) the counts (0, 1) are the flag. The user core then goes on without the
-list: groups missing in one selection, or a length of 65,536 words copied over its own L1. On the host, 68 places in 200 pairs of rows held the awaited flag, all
-at seq 1024 in layer 9. The server stopped about 85 steps after a program change.
-**Reproduced (11:40Z, test_soak on this build, log 1226_113118_soak): the 16-user step with feed 5610 gave no tokens after about 5,500 steps in 4 minutes. The
-host loop had answered every feed (5609 of 5609, no error), so the chips stopped, not the host;** L1 words read while it hung: soak1.triage.1.npz. Next: a test that fails on this build, then the fix; all other programs are
-searched for flags that old data can equal.
+**Cause (shown, 11:50Z).** On the 16-user program's user cores the lists sent by the K cores share L1 with the same cores' histograms. List r counted as arrived
+when a word equals seq<<6 | r, and before it arrives that word holds two histogram counts. seq counts sparse layers since the program was loaded, so at seq 1024
+(layer 9 of the 86th step) the counts (0, 1) are the flag. The user core then goes on without the list: groups missing in one selection, or a garbage length
+and a copy over its own L1, which stops the chips. Evidence:
+- Reproduced without a server (test_soak on this build, 11:40Z, log 1226_113118_soak): no tokens for feed 5610; the host loop had answered all 5,609 feeds.
+- L1 read while it hung (soak1.triage.1.npz): step 86 since the load, layer 9, seq 1024; one user core (row 0 at 17,085, chip 1) with its area overwritten 570 KB
+  behind the list's start; every other core waits for it.
+- tests/test_v_sel.py at seq 1024 stops on this build's kernels in the same way (log 1226_113655_v_sel).
+The qualification passed step 86 only with rows below 2048, where nothing is selected. Only HY41_SPARSE=2 (default since 36c5173fa85) is affected. Fix: a flag
+no count can equal, and the histograms' own flags cleared before the query goes out; it goes in together with a second hole found on the way (a K core without
+work did not wait for its compute threads). All other programs are being searched for flags that old data can equal.
 
 "batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
 be reset while requests run), so its chunks differ. Expected to explain the difference; to be checked with a cache key per run.

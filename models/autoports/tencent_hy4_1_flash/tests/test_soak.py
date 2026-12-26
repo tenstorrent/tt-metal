@@ -3,9 +3,9 @@
 """The served device model (tt/backend.py) without a server, for as long as asked: all programs in one process as under vLLM. 16 slots hold
 prompts of 130 to 38,000 tokens. Stretches of 2 to 400 greedy steps with changing sets of 1 to 16 of them, one step always submitted ahead;
 between them a slot is put back to its snapshot and the end of its prompt is read again, and the next stretch starts from the host's rows.
-Everything is repeated from the same state. The sets come from a fixed list and are compared with themselves: from position 2048 on a row's
-sums can be rounded differently beside other rows, but the same set must give the same tokens every time. The end also lists the slots
-whose tokens differ between sets.
+Everything is repeated from the same state, so a slot's tokens must be the same every time it runs in the same program, beside whatever others.
+A slot whose prompt ends inside a group of 4 tokens reads that end again before every stretch: the keys of its unfinished group have one place,
+which later groups use too.
 
 A stop is reported by name with HY41_BAIL (waits give up after so many cycles), else by the backend with HY41_TRIAGE.
 
@@ -65,10 +65,7 @@ def main(minutes, seed, most):
             b.snapshot_save(s, edge[s], s)
             first[s] = b.prefill(s, np.asarray(hist[s][edge[s] :]), edge[s], n, "token", GREEDY)
         print(f"RES {sum(LENGTHS)} prompt tokens read in {time.time() - t0:.1f} s, {page} pages", flush=True)
-        sizes = [min(most, k) for k in (1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 4, 5, 8, 12, 16)]
-        sets = [[int(v) for v in rng.permutation(16)[:k]] for k in sizes]
-        sets[2], sets[3] = [0, 1], [8, 1]  # both far behind 2048, as when the server stopped
-        other, differ = {}, {}  # slot -> tokens of its first stretch, slot -> {(set, first token that differs from those)}
+        moved = set()  # slots that ran since they were last read again
         ref, wrong, steps, stretches, prompts, slow, say, end = {}, 0, {1: 0, 16: 0}, 0, 0, 0.0, time.time() + 60, time.time() + 60 * minutes
 
         def again(s):
@@ -76,14 +73,18 @@ def main(minutes, seed, most):
             b.snapshot_load(s, s, edge[s])
             got = b.prefill(s, np.asarray(hist[s][edge[s] :]), edge[s], LENGTHS[s], "token", GREEDY)
             prompts += 1
+            moved.discard(s)
             if got != first[s]:
                 wrong += 1
                 print(f"RES WRONG first token of slot {s}: {got}, was {first[s]}, after {steps} steps", flush=True)
 
         while time.time() < end:
-            g = int(rng.integers(len(sets)))
-            rows = sets[g]
-            k = len(rows)
+            k = min(most, int(rng.choice([1, 2, 2, 2, 3, 3, 4, 5, 8, 12, 16])))
+            rows = [int(v) for v in rng.permutation(16)[:k]]
+            for s in rows:
+                if LENGTHS[s] % 4 and s in moved:
+                    again(s)
+            moved |= set(rows)
             n = int(rng.choice([2, 5, 20, 60, 150, MOST]))
             B = 1 if k == 1 else 16
             pos, last3, slot = np.full(B, -1, np.int32), np.full((B, 3), PAD_ID, np.int32), np.full(B, -1, np.int32)
@@ -105,18 +106,13 @@ def main(minutes, seed, most):
             steps[B] += n
             stretches += 1
             for i, s in enumerate(rows):
-                x, r = np.array([o[i] for o in out]), ref.get((g, s), np.zeros(0, np.int32))
+                x, r = np.array([o[i] for o in out]), ref.get((B, s), np.zeros(0, np.int32))
                 c = min(len(x), len(r))
                 if (x[:c] != r[:c]).any():
                     wrong += 1
                     print(f"RES WRONG slot {s} (position {LENGTHS[s]}) in the {B}-user program: token {int((x[:c] != r[:c]).argmax())} of the stretch differs, rows {rows}, after {steps} steps", flush=True)
                 elif len(x) > len(r):
-                    ref[g, s] = x
-                if B == 16:
-                    y = other.setdefault(s, x)
-                    d = min(len(x), len(y))
-                    if (x[:d] != y[:d]).any():
-                        differ.setdefault(s, set()).add((g, int((x[:d] != y[:d]).argmax())))
+                    ref[B, s] = x
             if rng.random() < 0.6:
                 for s in rng.permutation(16)[: int(rng.integers(1, 3))]:
                     again(int(s))
@@ -124,8 +120,6 @@ def main(minutes, seed, most):
                 say += 60
                 print(f"RES {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
         look("at the end")
-        for x, v in sorted(differ.items()):
-            print(f"RES slot {x} (position {LENGTHS[x]}): other tokens than in its first stretch, (set, token): {sorted(v)}")
         print(f"RES {'PASS' if not wrong else 'FAIL'} {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
         b.close()
     sys.exit(bool(wrong))
