@@ -56,8 +56,34 @@ from .pipelines.sfpu import (
     Where,
 )
 from .pipelines.sfpu_binary import BinarySfpu
+from .pipelines.sfpu_binary_bcast import SfpuBinaryBcast
+from .pipelines.sfpu_cumsum import Cumsum
+from .pipelines.sfpu_ema import Ema, EmaChain
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
+from .pipelines.sfpu_reshuffle_rows import ReshuffleRows
+from .pipelines.sfpu_topk import INDEX_FORMAT as TOPK_INDEX_FORMAT
+from .pipelines.sfpu_topk import TopKGolden, TopKStage
+from .pipelines.sfpu_unary import (
+    Abs,
+    Clamp,
+    Dropout,
+    Exp,
+    Extremum,
+    Lrelu,
+    MathFunction,
+    Negative,
+    ReluMax,
+    ReluMin,
+    Rounding,
+    RoundingOp,
+    Signbit,
+    UnaryFunction,
+    UnaryMaxMin,
+    ZeroComp,
+    ZeroCompare,
+)
+from .pipelines.sfpu_welfords import Welfords, WelfordsLayout, WelfordsSlot
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -68,6 +94,7 @@ from .specs import (
     OpSpec,
     ReduceSpec,
     SfpuSpec,
+    TopKSpec,
 )
 
 __all__ = [
@@ -84,6 +111,7 @@ __all__ = [
     "OpSpec",
     "ReduceSpec",
     "SfpuSpec",
+    "TopKSpec",
     "profile_for",
     "Add",
     "Addcdiv",
@@ -114,10 +142,38 @@ __all__ = [
     "SfpuGolden",
     "SfpuModel",
     "SfpuOp",
+    "SfpuBinaryBcast",
     "SfpuMaxPoolWithIndices",
     "SfpuReduce",
     "Square",
     "Swiglu",
+    "Cumsum",
+    "Ema",
+    "EmaChain",
+    "ReshuffleRows",
+    "TOPK_INDEX_FORMAT",
+    "TopKGolden",
+    "TopKStage",
+    "Abs",
+    "Clamp",
+    "Dropout",
+    "Exp",
+    "Extremum",
+    "Lrelu",
+    "MathFunction",
+    "Negative",
+    "ReluMax",
+    "ReluMin",
+    "Rounding",
+    "RoundingOp",
+    "Signbit",
+    "UnaryFunction",
+    "UnaryMaxMin",
+    "ZeroComp",
+    "ZeroCompare",
+    "Welfords",
+    "WelfordsLayout",
+    "WelfordsSlot",
     "Slot",
     "SrcS",
     "Op",

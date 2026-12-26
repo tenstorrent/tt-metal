@@ -26,26 +26,38 @@ from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
     OP_SPECS,
     QUASAR,
+    TOPK_INDEX_FORMAT,
     WORMHOLE,
+    Abs,
     Add,
     Addcdiv,
     Addcmul,
     BinarySfpu,
     BinopWithScalar,
     Chain,
+    Clamp,
+    Cumsum,
     DataCopyGolden,
     DataCopySpec,
+    Dropout,
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
     EltwiseBinarySpec,
+    Ema,
+    EmaChain,
+    Exp,
+    Extremum,
     Fill,
     FoldLayout,
     In,
     Lerp,
+    Lrelu,
     Mac,
+    MathFunction,
     MatmulGolden,
     MatmulLayout,
     MatmulSpec,
+    Negative,
     Op,
     OpConfig,
     Out,
@@ -53,20 +65,38 @@ from helpers.golden_generator.heavyweight.operations import (
     ReduceGolden,
     ReduceSpec,
     Registers,
+    ReluMax,
+    ReluMin,
+    ReshuffleRows,
     ReuseDestLayout,
+    Rounding,
+    RoundingOp,
+    SfpuBinaryBcast,
     SfpuMaxPoolWithIndices,
     SfpuModel,
     SfpuReduce,
     SfpuSpec,
     SnakeBeta,
+    Signbit,
     Square,
     Swiglu,
+    TopKSpec,
+    TopKStage,
     Typecast,
+    UnaryFunction,
+    UnaryMaxMin,
+    Welfords,
+    WelfordsLayout,
+    WelfordsSlot,
     Where,
+    ZeroComp,
+    ZeroCompare,
     get_golden,
     profile_for,
 )
 from helpers.llk_params import (
+    ApproximationMode,
+    BcastKernel,
     BroadcastType,
     DataCopyType,
     DataLayout,
@@ -78,6 +108,7 @@ from helpers.llk_params import (
     MathOperation,
     ReduceDimension,
     ReducePool,
+    TopKSortDirection,
     Transpose,
     VectorMode,
     format_dict,
@@ -2978,3 +3009,885 @@ def test_last_chain_and_dest_format_are_readable_before_any_run():
     golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
     assert golden.last_chain is None
     assert golden.last_dest_format is None
+
+
+def _welfords(op, rows, fmt, model):
+    """Tiles whose rows are `rows`, a [32 * tiles, 32] stack of tile rows, run
+    through `op` in a Dest of `fmt`, as [tile, row, column]."""
+    tiles = rows.shape[0] // 32
+    dest = (rows.reshape(tiles, 2, 16, 2, 16).permute(0, 1, 3, 2, 4).reshape(-1)).to(
+        format_dict[fmt]
+    )
+    out = (
+        get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+        .run(
+            dest,
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+    return (
+        out.reshape(tiles, 2, 2, 16, 16).permute(0, 1, 3, 2, 4).reshape(tiles, 32, 32)
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_welfords_row_layout_writes_mean_and_variance_to_row_0(model):
+    """Rows 0 to 63 of every column hold 0 to 63: mean 31.5, population
+    variance (64**2 - 1) / 12. Rows 1 to 3 of both tiles are zeroed."""
+    rows = torch.arange(64, dtype=torch.float64).reshape(64, 1).expand(64, 32)
+    out = _welfords(Welfords(), rows.clone(), DataFormat.Float32, model)
+    assert torch.equal(out[0, 0], torch.full((32,), 31.5, dtype=torch.float64))
+    assert torch.allclose(
+        out[1, 0], torch.full((32,), (64**2 - 1) / 12, dtype=torch.float64)
+    )
+    assert not out[:, 1:4].any()
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_welfords_folds_only_the_last_tiles_window(model):
+    """Of the second tile only rows 5 and 6 count, which hold 100."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[37:39] = 100.0
+    rows[39:] = 1e6
+    op = Welfords(last_tile_rows=range(5, 7))
+    out = _welfords(op, rows, DataFormat.Float32, model)
+    expected = torch.tensor(200.0 / 34, dtype=torch.float32).item()
+    assert torch.allclose(out[0, 0], torch.full((32,), expected, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_welfords_state_saved_to_a_float16_b_dest_truncates(model):
+    """The running mean passes through Dest at the save, so a Float16_b
+    Dest truncates it. One 1.375 among 64 rows of 1.0 puts it near
+    1 + 3 * 2**-9, which rounds up to 1 + 2**-7 but truncates to 1.0. The
+    saved lanes sit in group slot 2, at Dest rows 8 to 11, the even columns."""
+    rows = torch.ones(96, 32, dtype=torch.float64)
+    rows[0] = 1.375
+    op = Welfords(
+        layout=WelfordsLayout.FACE,
+        final=WelfordsSlot(dst=1),
+        save_after_tiles=2,
+        state=WelfordsSlot(dst=0, group=2),
+    )
+    out = _welfords(op, rows, DataFormat.Float16_b, model)
+    assert out[0, 8, 0].item() == 1.0
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize(
+    "op",
+    [
+        Welfords(),
+        Welfords(tiles_per_block=2, last_tile_rows=range(3, 29)),
+        Welfords(
+            layout=WelfordsLayout.FACE,
+            final=WelfordsSlot(dst=1, group=3),
+            save_after_tiles=3,
+            state=WelfordsSlot(dst=0, group=5),
+        ),
+    ],
+    ids=["row", "blocked_partial", "face_save"],
+)
+def test_welfords_models_agree(op, fmt):
+    generator = torch.Generator().manual_seed(11)
+    rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 8 - 2
+    granular = _welfords(op, rows, fmt, SfpuModel.Granular)
+    simplified = _welfords(op, rows, fmt, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
+_HALF_BITS, _ONE_BITS = 0x3F000000, 0x3F800000
+
+
+def _ema(op, rows, dest_acc, model):
+    """Float16_b tiles whose rows are `rows`, a [32 * tiles, 32] stack, run
+    through `op` from SrcA into a Float32 Dest with `dest_acc`, else a
+    Float16_b one, and packed in the Dest format, as [tile, row, column]."""
+    tiles = rows.shape[0] // 32
+    fmt = DataFormat.Float16_b
+    tilized = rows.reshape(tiles, 2, 16, 2, 16).permute(0, 1, 3, 2, 4).reshape(-1)
+    out = (
+        get_golden(SfpuSpec(op, unpack_to_dest=False), QUASAR)
+        .run(
+            tilized.to(torch.bfloat16),
+            fmt,
+            DataFormat.Float32 if dest_acc else fmt,
+            dest_acc=dest_acc,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+    return (
+        out.reshape(tiles, 2, 2, 16, 16).permute(0, 1, 3, 2, 4).reshape(tiles, 32, 32)
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_carries_the_chain_across_tiles(model):
+    """With alpha 0.5 and beta 1, a 2 in row 0 and zeros below halve down
+    every column, through the second tile too."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[0] = 2.0
+    out = _ema(Ema(_HALF_BITS, _ONE_BITS), rows, True, model).reshape(64, 32)
+    expected = (2.0 * 0.5 ** torch.arange(64, dtype=torch.float64)).reshape(64, 1)
+    assert torch.equal(out, expected.expand(64, 32))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_store_to_a_float16_b_dest_truncates(model):
+    """Row 1 is 0.5 * (1 + 3 * 2**-7) + 1 = 1.5 + 3 * 2**-8, which the store
+    truncates to 1.5 + 2**-7 where rounding would give 1.5 + 2**-6."""
+    rows = torch.zeros(32, 32, dtype=torch.float64)
+    rows[0] = 1 + 3 * 2.0**-7
+    rows[1] = 1.0
+    out = _ema(Ema(_HALF_BITS, _ONE_BITS), rows, False, model)
+    assert torch.equal(out[0, 1], torch.full((32,), 1.5 + 2.0**-7, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_transpose_dest_runs_down_the_input_rows(model):
+    """transpose_dest makes the chain run along each input row instead."""
+    generator = torch.Generator().manual_seed(5)
+    rows = (torch.rand(64, 32, generator=generator, dtype=torch.float64) * 8 - 4).to(
+        torch.bfloat16
+    )
+    transposed = rows.reshape(2, 32, 32).transpose(1, 2).reshape(64, 32)
+    op = Ema(_HALF_BITS, _ONE_BITS)
+    expected = _ema(op, transposed.double(), False, model)
+    out = _ema(
+        dataclasses.replace(op, transpose_dest=Transpose.Yes),
+        rows.double(),
+        False,
+        model,
+    )
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_chain_per_tile_restarts_the_carry(model):
+    """With the carry cleared at every tile, the halving from row 0 of the
+    first tile stops at its last row and the second tile is all zeros."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[0] = 2.0
+    out = _ema(Ema(_HALF_BITS, _ONE_BITS, chain=EmaChain.TILE), rows, True, model)
+    expected = (2.0 * 0.5 ** torch.arange(32, dtype=torch.float64)).reshape(32, 1)
+    assert torch.equal(out[0], expected.expand(32, 32))
+    assert torch.equal(out[1], torch.zeros(32, 32, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_cumsum_sums_down_each_column_of_each_tile(model):
+    """Ones in every row give 1 to 32 down each column, again from 1 in the
+    second tile."""
+    out = _ema(Cumsum(), torch.ones(64, 32, dtype=torch.float64), True, model)
+    expected = torch.arange(1, 33, dtype=torch.float64).reshape(32, 1)
+    assert torch.equal(out, expected.expand(2, 32, 32))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_cumsum_carry_keeps_its_width_past_the_float16_b_store(model):
+    """1 + 2**-8 is stored as 1 in a Float16_b Dest, but the carry keeps it,
+    so another 2**-8 reaches 1 + 2**-7."""
+    rows = torch.zeros(32, 32, dtype=torch.float64)
+    rows[0] = 1.0
+    rows[1:3] = 2.0**-8
+    out = _ema(Cumsum(), rows, False, model)
+    assert torch.equal(out[0, 1], torch.ones(32, dtype=torch.float64))
+    assert torch.equal(out[0, 2], torch.full((32,), 1 + 2.0**-7, dtype=torch.float64))
+
+
+_SKIP = 255
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_reshuffle_rows_adds_each_row_into_its_target(model):
+    """Row i of the input lands on row 31 - i of the accumulator, and a
+    skipped row adds nothing. The input tile comes back as it was."""
+    generator = torch.Generator().manual_seed(3)
+    rows = (torch.randint(-4, 5, (64, 32), generator=generator) / 2).double()
+    mask = tuple(_SKIP if i % 5 == 0 else 31 - i for i in range(32))
+    out = _ema(ReshuffleRows(mask), rows, True, model)
+    expected = rows[32:].clone()
+    for i, target in enumerate(mask):
+        if target != _SKIP:
+            expected[target] += rows[i]
+    assert torch.equal(out[0], rows[:32])
+    assert torch.equal(out[1], expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_reshuffle_rows_stores_between_adds_to_one_target(model):
+    """Two rows of 2**-8 into an accumulator row of 1.0: a Float16_b Dest
+    truncates 1 + 2**-8 back to 1 after each add, so the row stays 1."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[0:2] = 2.0**-8
+    rows[32] = 1.0
+    mask = (0, 0) + (_SKIP,) * 30
+    out = _ema(ReshuffleRows(mask), rows, False, model)
+    assert torch.equal(out[1, 0], torch.ones(32, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+def test_reshuffle_rows_models_agree(dest_acc):
+    generator = torch.Generator().manual_seed(19)
+    rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 8 - 4
+    rows = rows.to(torch.bfloat16).double()
+    mask = tuple(torch.randint(0, 40, (32,), generator=generator).tolist())
+    granular = _ema(ReshuffleRows(mask), rows, dest_acc, SfpuModel.Granular)
+    simplified = _ema(ReshuffleRows(mask), rows, dest_acc, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
+def test_reshuffle_rows_refuses_a_short_mask():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="32 entries"
+    ):
+        ReshuffleRows((0, 1))
+
+
+def _topk(rows, direction, stage, k=32, model=SfpuModel.Simplified, index_format=None):
+    """Top-k of the [32, 32 * n] matrix `rows` beside its column numbers, the
+    result tile of `stage` brought back from the kernel's transposed layout."""
+    n = rows.shape[1] // 32
+    index_format = index_format or TOPK_INDEX_FORMAT
+    ids = torch.arange(rows.shape[1], dtype=torch.int32).repeat(32, 1)
+    operands = [
+        tilize_block(rows.flatten(), [32, 32 * n], DataFormat.Float16_b).flatten(),
+        tilize_block(ids.flatten(), [32, 32 * n], index_format).flatten(),
+    ]
+    out_format = DataFormat.Float16_b if stage == TopKStage.VALUES else index_format
+    out = get_golden(TopKSpec(k, direction, stage), QUASAR).run(
+        operands,
+        [DataFormat.Float16_b, index_format],
+        out_format,
+        layout=FoldLayout(n),
+        sfpu_model=model,
+    )
+    return untilize_block(out, out_format, [32, 32]).reshape(32, 32).T
+
+
+@pytest.mark.parametrize("direction", list(TopKSortDirection), ids=lambda d: d.name)
+def test_topk_keeps_the_best_32_of_each_row_with_their_indices(direction):
+    """Four tiles of values per row: the 32 best, best first, and the column
+    each came from. Equal values keep their input order."""
+    generator = torch.Generator().manual_seed(23)
+    rows = torch.randint(-50, 50, (32, 128), generator=generator).to(torch.bfloat16)
+    descending = direction == TopKSortDirection.Descending
+    best = torch.sort(rows.float(), dim=1, descending=descending, stable=True)
+    values = _topk(rows, direction, TopKStage.VALUES)
+    indices = _topk(rows, direction, TopKStage.INDICES)
+    assert torch.equal(values.float(), best.values[:, :32])
+    assert torch.equal(indices.long(), best.indices[:, :32])
+
+
+def test_topk_is_modelled_simplified_only():
+    rows = torch.zeros(32, 64, dtype=torch.bfloat16)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _topk(
+            rows,
+            TopKSortDirection.Descending,
+            TopKStage.VALUES,
+            model=SfpuModel.Granular,
+        )
+
+
+def test_topk_refuses_a_k_that_is_not_one_tile():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="k is 32"
+    ):
+        get_golden(TopKSpec(16, TopKSortDirection.Descending, TopKStage.VALUES), QUASAR)
+
+
+def test_topk_refuses_index_tiles_of_another_format():
+    rows = torch.zeros(32, 64, dtype=torch.bfloat16)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="index tiles are"
+    ):
+        _topk(
+            rows,
+            TopKSortDirection.Descending,
+            TopKStage.VALUES,
+            index_format=DataFormat.Int32,
+        )
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+def test_cumsum_models_agree(dest_acc):
+    generator = torch.Generator().manual_seed(17)
+    rows = torch.rand(64, 32, generator=generator, dtype=torch.float64) * 8 - 4
+    rows = rows.to(torch.bfloat16).double()
+    granular = _ema(Cumsum(), rows, dest_acc, SfpuModel.Granular)
+    simplified = _ema(Cumsum(), rows, dest_acc, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+@pytest.mark.parametrize("transpose", [Transpose.No, Transpose.Yes])
+def test_ema_models_agree(dest_acc, transpose):
+    generator = torch.Generator().manual_seed(13)
+    rows = torch.rand(96, 32, generator=generator, dtype=torch.float64) * 8 - 4
+    rows = rows.to(torch.bfloat16).double()
+    op = Ema(0x3F19999A, 0x3ECCCCCC, transpose)
+    granular = _ema(op, rows, dest_acc, SfpuModel.Granular)
+    simplified = _ema(op, rows, dest_acc, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
+def _bcast(op, tiles, fmt, model):
+    """Row-major [32, 32] `tiles` unpacked straight into a Dest of `fmt` and
+    run through `op`, as a list of [32, 32] tiles."""
+    tilized = torch.cat(
+        [t.reshape(2, 16, 2, 16).permute(0, 2, 1, 3).reshape(-1) for t in tiles]
+    ).to(format_dict[fmt])
+    out = (
+        get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+        .run(
+            tilized,
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+    return list(
+        out.reshape(len(tiles), 2, 2, 16, 16).permute(0, 1, 3, 2, 4).reshape(-1, 32, 32)
+    )
+
+
+def _bcast_tiles(seed):
+    generator = torch.Generator().manual_seed(seed)
+    tiles = [
+        (torch.rand(32, 32, generator=generator, dtype=torch.float64) * 8 - 4)
+        .to(torch.bfloat16)
+        .double()
+        for _ in range(4)
+    ]
+    for tile in tiles[1:]:
+        tile[:, 0] = tile[:, 0].abs() + 0.25
+    return tiles
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_col_reads_only_column_0(model):
+    """An Inf or a NaN outside column 0 of the column tile never reaches
+    the result."""
+    tiles = _bcast_tiles(1)
+    tiles[1][:, 1::2] = float("inf")
+    tiles[1][:, 2::2] = float("nan")
+    out = _bcast(
+        SfpuBinaryBcast(BcastKernel.COL_FULL), tiles, DataFormat.Float32, model
+    )
+    expected = (tiles[0] * tiles[1][:, :1]).to(torch.float32).double()
+    assert torch.equal(out[0], expected)
+    assert torch.equal(out[2], tiles[2])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_col_band_writes_one_band(model):
+    """Data rows 8 to 11 take column 0 of rows 4 to 7 of the column tile,
+    and every other row comes back as it was."""
+    tiles = _bcast_tiles(2)
+    op = SfpuBinaryBcast(
+        BcastKernel.COL_BAND, MathOperation.SfpuElwadd, data_band=2, bcast_band=1
+    )
+    out = _bcast(op, tiles, DataFormat.Float32, model)
+    expected = tiles[0].clone()
+    expected[8:12] = (tiles[0][8:12] + tiles[1][4:8, :1]).to(torch.float32).double()
+    assert torch.equal(out[0], expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_normalize_scalar_reads_element_0_0(model):
+    tiles = _bcast_tiles(3)
+    tiles[1][1:, 0] = float("nan")
+    tiles[2][1:, 0] = float("inf")
+    out = _bcast(
+        SfpuBinaryBcast(BcastKernel.NORMALIZE_SCALAR), tiles, DataFormat.Float32, model
+    )
+    centred = (tiles[0] - tiles[1][0, 0]).to(torch.float32).double()
+    assert torch.equal(out[0], (centred * tiles[2][0, 0]).to(torch.float32).double())
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_store_to_a_float16_b_dest_truncates(model):
+    """1 + 3 * 2**-8 truncates to 1 + 2**-7, where rounding would give
+    1 + 2**-6."""
+    tiles = [torch.ones(32, 32, dtype=torch.float64) for _ in range(2)]
+    tiles[1][:, 0] = 3 * 2.0**-8
+    op = SfpuBinaryBcast(BcastKernel.COL_FULL, MathOperation.SfpuElwadd)
+    out = _bcast(op, tiles, DataFormat.Float16_b, model)
+    assert torch.equal(out[0], torch.full((32, 32), 1 + 2.0**-7, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize("kernel", list(BcastKernel), ids=lambda k: k.name)
+def test_bcast_models_agree(kernel, fmt):
+    tiles = _bcast_tiles(4)
+    bands = (3, 1) if kernel == BcastKernel.COL_BAND else (0, 0)
+    op = SfpuBinaryBcast(kernel, data_band=bands[0], bcast_band=bands[1])
+    granular = _bcast(op, tiles, fmt, SfpuModel.Granular)
+    simplified = _bcast(op, tiles, fmt, SfpuModel.Simplified)
+    assert all(torch.equal(g, s) for g, s in zip(granular, simplified))
+
+
+@pytest.mark.parametrize(
+    "build, match",
+    [
+        (
+            lambda: SfpuBinaryBcast(
+                BcastKernel.NORMALIZE_COL, MathOperation.SfpuElwadd
+            ),
+            "always runs the multiply",
+        ),
+        (
+            lambda: SfpuBinaryBcast(BcastKernel.COL_BAND, data_band=4),
+            "a band is 0 to 3",
+        ),
+        (
+            lambda: SfpuBinaryBcast(BcastKernel.COL_FULL, bcast_band=1),
+            "only COL_BAND",
+        ),
+        (
+            lambda: SfpuBinaryBcast(BcastKernel.COL_FULL, MathOperation.SfpuElwdiv),
+            "has no SfpuElwdiv",
+        ),
+    ],
+    ids=["fused_binop", "band_range", "band_on_full", "div"],
+)
+def test_bcast_refuses(build, match):
+    with pytest.raises(ValueError, match=match):  # allow-pytest.raises: host-only test
+        build()
+
+
+def test_bcast_refuses_too_few_tiles():
+    tiles = _bcast_tiles(5)[:2]
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="reads 4 Dest tiles"
+    ):  # allow-pytest.raises: host-only test
+        _bcast(
+            SfpuBinaryBcast(BcastKernel.RESIDUAL_NORMALIZE_COL),
+            tiles,
+            DataFormat.Float32,
+            SfpuModel.Granular,
+        )
+
+
+def _exp(op, values, fmt, model, srcs):
+    """`values`, one tile, through `op` on SrcS when `srcs`, else on a Dest
+    of `fmt` it was unpacked straight to."""
+    spec = SfpuSpec(op, unpack_to_dest=not srcs, unpack_to_srcs=srcs)
+    return (
+        get_golden(spec, QUASAR)
+        .run(
+            values.to(format_dict[fmt]),
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=None if srcs else fmt,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+
+
+@pytest.mark.parametrize("srcs", [False, True], ids=["dest", "srcs"])
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_exp_accurate_path_is_within_one_ulp(model, srcs):
+    """Float32 without APPROXIMATION_MODE takes the fp32 polynomial, which is
+    within one fp32 ulp of e**x, and keeps the kernel's edges: +Inf stays,
+    -Inf and an underflow give 0, an overflow gives +Inf and NaN passes."""
+    generator = torch.Generator().manual_seed(7)
+    x = (torch.rand(1024, generator=generator, dtype=torch.float64) * 170 - 85).to(
+        torch.float32
+    )
+    x[:6] = torch.tensor([float("inf"), -float("inf"), float("nan"), 89.0, -104.0, 0.0])
+    out = _exp(Exp(), x, DataFormat.Float32, model, srcs)
+    reference = torch.exp(x.double()).to(torch.float32).double()
+    finite = torch.isfinite(reference[6:]) & (reference[6:] > 2.0**-126)
+    ulp = (out[6:] - reference[6:]).abs() / (reference[6:].abs() * 2.0**-23)
+    assert bool((ulp[finite] <= 1).all())
+    assert out[0] == float("inf") and out[1] == 0.0 and out[2].isnan()
+    assert out[3] == float("inf") and out[4] == 0.0 and out[5] == 1.0
+
+
+@pytest.mark.parametrize("srcs", [False, True], ids=["dest", "srcs"])
+@pytest.mark.parametrize(
+    "fmt, approx",
+    [
+        (DataFormat.Float32, ApproximationMode.No),
+        (DataFormat.Float32, ApproximationMode.Yes),
+        (DataFormat.Float16_b, ApproximationMode.Yes),
+        (DataFormat.Float16_b, ApproximationMode.No),
+    ],
+)
+def test_exp_models_agree(fmt, approx, srcs):
+    generator = torch.Generator().manual_seed(8)
+    x = torch.rand(1024, generator=generator, dtype=torch.float64) * 20 - 10
+    granular = _exp(Exp(approx), x, fmt, SfpuModel.Granular, srcs)
+    simplified = _exp(Exp(approx), x, fmt, SfpuModel.Simplified, srcs)
+    assert torch.equal(granular, simplified)
+
+
+def test_exp_lut_path_without_approximation_on_a_16_bit_result():
+    """A 16-bit result always takes SFPNONLINEAR's exponential, whose table is
+    not modelled: e**x rounded to fp32, then truncated by the store."""
+    x = torch.tensor([1.0] * 1024, dtype=torch.float64)
+    out = _exp(Exp(), x, DataFormat.Float16_b, SfpuModel.Granular, srcs=False)
+    assert torch.equal(out, torch.full((1024,), 2.703125, dtype=torch.float64))
+
+
+def test_exp_refuses_an_int_dest():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="exp on a"
+    ):  # allow-pytest.raises: host-only test
+        _exp(Exp(), torch.ones(1024), DataFormat.Int32, SfpuModel.Granular, srcs=False)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+def test_negative_flips_the_sign(fmt, model):
+    """A sign flip, so +0.0 becomes -0.0."""
+    x = torch.tensor([1.5, -2.0, 0.0, 3.25] * 256, dtype=torch.float64)
+    out = (
+        get_golden(SfpuSpec(Negative(), unpack_to_dest=True), QUASAR)
+        .run(
+            x.to(format_dict[fmt]), fmt, fmt, dest_acc=fmt.is_32_bit(), sfpu_model=model
+        )
+        .to(torch.float64)
+    )
+    assert torch.equal(out, -x)
+    assert bool(torch.signbit(out[2]))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_negative_of_int32_wraps(model):
+    """0 - x as a 32-bit integer, so -2**31 stays."""
+    x = torch.tensor([5, -7, 0, -(2**31)] * 256, dtype=torch.int64).to(torch.int32)
+    out = get_golden(SfpuSpec(Negative(), unpack_to_dest=True), QUASAR).run(
+        x,
+        DataFormat.Int32,
+        DataFormat.Int32,
+        dest_acc=True,
+        sfpu_model=model,
+        twos_complement=True,
+    )
+    assert out[:4].tolist() == [-5, 7, 0, -(2**31)]
+
+
+# The edges every float unary op below is checked on: both zeros, both NaNs,
+# both infinities, and halves either side of an integer.
+_UNARY_EDGES = [0.0, -0.0, math.nan, -math.nan, math.inf, -math.inf, 2.5, -2.5]
+
+
+def _float_unary(op, values, fmt=DataFormat.Float32, model=SfpuModel.Granular):
+    """`op` on Dest from `values`, repeated to a tile, as float64."""
+    x = torch.tensor((values * 1024)[:1024], dtype=torch.float32)
+    return (
+        get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+        .run(
+            x.to(format_dict[fmt]), fmt, fmt, dest_acc=fmt.is_32_bit(), sfpu_model=model
+        )
+        .to(torch.float64)[: len(values)]
+    )
+
+
+def _bits_equal(a, b):
+    """Equal as values, NaN equal to NaN and -0.0 apart from +0.0."""
+    a, b = torch.as_tensor(a, dtype=torch.float64), torch.as_tensor(
+        b, dtype=torch.float64
+    )
+    same_nan = torch.isnan(a) & torch.isnan(b)
+    return bool((same_nan | ((a == b) & (torch.signbit(a) == torch.signbit(b)))).all())
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_abs_clears_the_sign_of_zero(model):
+    """SFPABS clears the sign bit, so -0.0 becomes +0.0."""
+    out = _float_unary(Abs(), _UNARY_EDGES, model=model)
+    assert _bits_equal(
+        out, [0.0, 0.0, math.nan, math.nan, math.inf, math.inf, 2.5, 2.5]
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_signbit_reads_the_sign_of_zero_and_nan(model):
+    """-0.0 and a negative NaN have their sign bit set."""
+    out = _float_unary(Signbit(), _UNARY_EDGES, model=model)
+    assert out.tolist() == [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "compare, expected",
+    [
+        (ZeroCompare.EQUAL, [1, 1, 0, 0, 0, 0, 0, 0]),
+        (ZeroCompare.NOT_EQUAL, [0, 0, 1, 1, 1, 1, 1, 1]),
+        (ZeroCompare.LESS, [0, 0, 0, 1, 0, 1, 0, 1]),
+        (ZeroCompare.GREATER, [0, 0, 1, 0, 1, 0, 1, 0]),
+        (ZeroCompare.LESS_EQUAL, [1, 1, 0, 1, 0, 1, 0, 1]),
+        (ZeroCompare.GREATER_EQUAL, [1, 1, 1, 0, 1, 0, 1, 0]),
+    ],
+    ids=lambda c: c.name if isinstance(c, ZeroCompare) else None,
+)
+def test_zero_comp_takes_a_nan_by_its_sign(model, compare, expected):
+    """-0.0 is zero, and a NaN is nonzero on the side of its sign."""
+    out = _float_unary(ZeroComp(compare), _UNARY_EDGES, model=model)
+    assert out.tolist() == [float(v) for v in expected]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "op, expected",
+    [
+        (RoundingOp.FLOOR, [0.0, -0.0, -1.0, 2.0, -3.0, 2.0]),
+        (RoundingOp.CEIL, [1.0, -0.0, -0.0, 3.0, -2.0, 3.0]),
+        (RoundingOp.TRUNC, [0.0, -0.0, -0.0, 2.0, -2.0, 2.0]),
+        (RoundingOp.FRAC, [0.5, 0.0, -0.5, 0.5, -0.5, 0.75]),
+        (RoundingOp.ROUND, [0.0, -0.0, -0.0, 2.0, -2.0, 3.0]),
+    ],
+    ids=lambda o: o.name if isinstance(o, RoundingOp) else None,
+)
+def test_rounding_keeps_the_sign_of_a_zero_result(model, op, expected):
+    """Trunc masks the fraction off, so -0.5 truncates to -0.0, and round
+    breaks a tie to even."""
+    out = _float_unary(Rounding(op), [0.5, -0.0, -0.5, 2.5, -2.5, 2.75], model=model)
+    assert _bits_equal(out, expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_rounding_passes_infinities_and_nan(model):
+    """An infinity and a NaN have no fraction bits, and frac of one is NaN."""
+    edges = [math.nan, math.inf, -math.inf]
+    for op in (RoundingOp.FLOOR, RoundingOp.CEIL, RoundingOp.TRUNC, RoundingOp.ROUND):
+        assert _bits_equal(
+            _float_unary(Rounding(op), edges, model=model), [math.nan] + edges[1:]
+        )
+    assert bool(
+        torch.isnan(_float_unary(Rounding(RoundingOp.FRAC), edges, model=model)).all()
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_relu_min_and_max_against_the_threshold(model):
+    """relu_min raises x to the threshold, relu_max caps it there and zeroes
+    a negative. A NaN is unordered and passes both."""
+    x = [-1.0, 3.0, 7.0, -0.0, math.nan]
+    assert _bits_equal(
+        _float_unary(ReluMin(5.0), x, model=model), [5.0, 5.0, 7.0, 5.0, math.nan]
+    )
+    assert _bits_equal(
+        _float_unary(ReluMax(5.0), x, model=model), [0.0, 3.0, 5.0, 0.0, math.nan]
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_lrelu_scales_by_the_sign_bit(model):
+    """x * 0.1 + 0.0 where the sign bit is set, rounded once to fp32, so
+    -0.0 comes out +0.0."""
+    out = _float_unary(Lrelu(), [-2.0, 3.0, -0.0], model=model)
+    slope = torch.tensor(0.1, dtype=torch.float32).to(torch.float64)
+    assert _bits_equal(out, [float((-2.0 * slope).to(torch.float32)), 3.0, 0.0])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_clamp_holds_the_high_bound_inclusive(model):
+    """x below -1 is -1, x at or above 1 is 1, and a NaN passes."""
+    out = _float_unary(Clamp(), [-3.0, -1.0, 0.25, 1.0, 4.0, math.nan], model=model)
+    assert _bits_equal(out, [-1.0, -1.0, 0.25, 1.0, 1.0, math.nan])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_dropout_at_probability_zero_scales_every_datum(model):
+    """x * 2.0 + 0.0, so -0.0 comes out +0.0."""
+    out = _float_unary(Dropout(), [-1.5, -0.0, 3.0], model=model)
+    assert _bits_equal(out, [-3.0, 0.0, 6.0])
+
+
+def test_lrelu_on_a_float16_b_dest_truncates():
+    """The fp32 product is cut to its top 16 bits by the store."""
+    out = _float_unary(Lrelu(), [-3.0], DataFormat.Float16_b)
+    product = torch.tensor(-3.0, dtype=torch.float32) * torch.tensor(
+        0.1, dtype=torch.float32
+    )
+    truncated = (product.view(torch.int32) & ~0xFFFF).view(torch.float32)
+    assert out.tolist() == [float(truncated)]
+
+
+_FLOAT_UNARY_OPS = [
+    Abs(),
+    Signbit(),
+    *(ZeroComp(c) for c in ZeroCompare),
+    *(Rounding(o) for o in RoundingOp),
+    ReluMin(),
+    ReluMax(),
+    Lrelu(),
+    Clamp(),
+]
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize("op", _FLOAT_UNARY_OPS, ids=repr)
+def test_float_unary_models_agree(op, fmt):
+    """Granular and Simplified give the same tile."""
+    torch.manual_seed(0)
+    values = (torch.randn(1024) * 8).tolist()
+    values[: len(_UNARY_EDGES)] = _UNARY_EDGES
+    granular = _float_unary(op, values, fmt, SfpuModel.Granular)
+    simplified = _float_unary(op, values, fmt, SfpuModel.Simplified)
+    assert _bits_equal(granular, simplified)
+
+
+def test_float_unary_refuses_an_int_dest():
+    """The float kernels are modelled on Float32 and Float16_b only."""
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Abs on a"
+    ):
+        get_golden(SfpuSpec(Abs(), unpack_to_dest=True), QUASAR).run(
+            torch.ones(1024, dtype=torch.int32),
+            DataFormat.Int32,
+            DataFormat.Int32,
+            dest_acc=True,
+        )
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize("function", list(UnaryFunction), ids=lambda f: f.name)
+def test_math_function_models_agree(function, fmt):
+    """Granular and Simplified give the same tile."""
+    torch.manual_seed(0)
+    values = (torch.rand(1024) * 1.8 - 0.9).tolist()
+    op = MathFunction(function)
+    granular = _float_unary(op, values, fmt, SfpuModel.Granular)
+    simplified = _float_unary(op, values, fmt, SfpuModel.Simplified)
+    assert _bits_equal(granular, simplified)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_math_function_is_the_correctly_rounded_fp32(model):
+    """sqrt(2) rounded once to fp32."""
+    out = _float_unary(MathFunction(UnaryFunction.SQRT), [2.0], model=model)
+    assert out.tolist() == [float(torch.tensor(2.0**0.5, dtype=torch.float32))]
+
+
+@pytest.mark.parametrize(
+    "function, nearest",
+    [(UnaryFunction.SQRT, False), (UnaryFunction.SIN, True)],
+    ids=lambda v: v.name if isinstance(v, UnaryFunction) else None,
+)
+def test_math_function_bf16_rounding_follows_the_kernel(function, nearest):
+    """On a Float16_b Dest a kernel that rounds to the nearest bf16 does, and
+    the others leave the store to truncate."""
+    x = float(torch.tensor(1.3).to(torch.bfloat16))
+    exact = {UnaryFunction.SQRT: x**0.5, UnaryFunction.SIN: math.sin(x)}[function]
+    fp32 = torch.tensor(exact, dtype=torch.float32)
+    truncated = float((fp32.view(torch.int32) & ~0xFFFF).view(torch.float32))
+    rounded = float(fp32.to(torch.bfloat16))
+    out = _float_unary(MathFunction(function), [x], DataFormat.Float16_b)
+    assert out.tolist() == [rounded if nearest else truncated]
+
+
+def test_math_function_i0_of_an_infinity_is_infinite():
+    """I0 is even and unbounded, where torch gives NaN."""
+    out = _float_unary(MathFunction(UnaryFunction.I0), [math.inf, -math.inf])
+    assert out.tolist() == [math.inf, math.inf]
+
+
+def test_math_function_hardmish_runs_the_kernel_mads():
+    """x * clamp(0.5 * x + 1, 0, 1): zero below -2, x above 0."""
+    out = _float_unary(MathFunction(UnaryFunction.HARDMISH), [-3.0, -1.0, 2.0])
+    assert out.tolist() == [-0.0, -0.5, 2.0]
+
+
+def test_math_function_refuses_an_int_dest():
+    """The float kernels are modelled on Float32 and Float16_b only."""
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="SQRT on a"
+    ):
+        get_golden(
+            SfpuSpec(MathFunction(UnaryFunction.SQRT), unpack_to_dest=True), QUASAR
+        ).run(
+            torch.ones(1024, dtype=torch.int32),
+            DataFormat.Int32,
+            DataFormat.Int32,
+            dest_acc=True,
+        )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_unary_max_min_orders_the_zeros(model):
+    """The compare is on the bits as sign and magnitude, so -0.0 is below
+    +0.0: max with 0.0 lifts -0.0 to +0.0, and min keeps -0.0."""
+    x = [-0.0, 0.0, -1.0, 2.0]
+    high = _float_unary(UnaryMaxMin(Extremum.MAX, 0.0), x, model=model)
+    low = _float_unary(UnaryMaxMin(Extremum.MIN, 0.0), x, model=model)
+    assert _bits_equal(high, [0.0, 0.0, 0.0, 2.0])
+    assert _bits_equal(low, [-0.0, 0.0, -1.0, 0.0])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_unary_max_min_puts_a_positive_nan_on_top(model):
+    """+NaN outranks every value, so max keeps it and min drops it."""
+    x = [math.nan, 1.0]
+    assert _bits_equal(
+        _float_unary(UnaryMaxMin(Extremum.MAX, 5.0), x, model=model), [math.nan, 5.0]
+    )
+    assert _bits_equal(
+        _float_unary(UnaryMaxMin(Extremum.MIN, 5.0), x, model=model), [5.0, 1.0]
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_unary_max_min_on_int32_is_an_integer_compare(model):
+    """The extremes of two's complement Int32 compare as integers."""
+    x = torch.tensor([-5, 7, -(2**31), 2**31 - 1] * 256, dtype=torch.int64).to(
+        torch.int32
+    )
+    out = get_golden(
+        SfpuSpec(UnaryMaxMin(Extremum.MIN, 1000), unpack_to_dest=True), QUASAR
+    ).run(
+        x,
+        DataFormat.Int32,
+        DataFormat.Int32,
+        dest_acc=True,
+        sfpu_model=model,
+        twos_complement=True,
+    )
+    assert out[:4].tolist() == [-5, 7, -(2**31), 1000]
+
+
+@pytest.mark.parametrize(
+    "fmt, values",
+    [
+        (DataFormat.Int32, [-5, 0, 7]),
+        (DataFormat.Int16, [-5, 0, 7]),
+        (DataFormat.Int8, [-5, 0, 7]),
+        (DataFormat.UInt16, [65535, 0, 7]),
+        (DataFormat.UInt8, [255, 0, 7]),
+    ],
+    ids=lambda v: v.name if isinstance(v, DataFormat) else None,
+)
+def test_zero_comp_and_signbit_on_an_integer_dest(fmt, values):
+    """An integer compare, 1 or 0 as an integer. An unsigned value is never
+    negative."""
+    x = torch.tensor((values * 1024)[:1024], dtype=torch.int64)
+    negative = [int(v < 0) for v in values]
+
+    def run(op):
+        return (
+            get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+            .run(x, fmt, fmt, dest_acc=fmt.is_32_bit())[: len(values)]
+            .tolist()
+        )
+
+    assert run(ZeroComp(ZeroCompare.LESS)) == negative
+    assert run(ZeroComp(ZeroCompare.EQUAL)) == [int(v == 0) for v in values]
+    assert run(Signbit()) == negative

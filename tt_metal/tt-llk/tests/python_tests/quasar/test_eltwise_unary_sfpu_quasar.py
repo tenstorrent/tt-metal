@@ -13,17 +13,34 @@ from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
+    Abs,
+    Clamp,
+    Cumsum,
+    Dropout,
+    Ema,
+    EmaChain,
+    Exp,
+    Extremum,
+    Lrelu,
+    MathFunction,
+    Negative,
+    ReluMax,
+    ReluMin,
+    ReshuffleRows,
+    Rounding,
+    RoundingOp,
+    SfpuModel,
     SfpuSpec,
+    Signbit,
+    Square,
     Typecast,
+    UnaryFunction,
+    UnaryMaxMin,
+    ZeroComp,
+    ZeroCompare,
     get_golden,
 )
-from helpers.golden_generators import (
-    ReshuffleRowsGolden,
-    TilizeGolden,
-    UnarySFPUGolden,
-    UntilizeGolden,
-    get_golden_generator,
-)
+from helpers.golden_generators import UnarySFPUGolden, get_golden_generator
 from helpers.llk_params import (
     ApproximationMode,
     DataCopyType,
@@ -53,6 +70,8 @@ from helpers.sfpu_dispatch_constants import (
     DROPOUT_PROBABILITY_MAX,
     DROPOUT_SCALE,
     DROPOUT_SEED,
+    EMA_ALPHA_BITS,
+    EMA_BETA_BITS,
     HARDSHRINK_LAMBDA,
     INT_MAXMIN_SCALAR,
     RELU_MAX_THRESHOLD,
@@ -111,6 +130,7 @@ from helpers.tile_constants import (
     MAX_FACE_R_DIM,
     MAX_NUM_FACES,
 )
+from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.ulp import ulp_distance, ulp_dtype
 from helpers.utils import passed_test, result_tensor
 
@@ -1823,6 +1843,183 @@ def typecast_golden(variant: QuasarSfpuVariant, src_A: torch.Tensor) -> torch.Te
     )
 
 
+# The float ops of the main family the heavyweight golden models, each as the kernel runs it.
+HEAVYWEIGHT_UNARY_OPS = {
+    MathOperation.Abs: Abs(),
+    MathOperation.Square: Square(),
+    MathOperation.Neg: Negative(),
+    MathOperation.Signbit: Signbit(),
+    MathOperation.EqualZero: ZeroComp(ZeroCompare.EQUAL),
+    MathOperation.NotEqualZero: ZeroComp(ZeroCompare.NOT_EQUAL),
+    MathOperation.LessThanZero: ZeroComp(ZeroCompare.LESS),
+    MathOperation.GreaterThanZero: ZeroComp(ZeroCompare.GREATER),
+    MathOperation.LessThanEqualZero: ZeroComp(ZeroCompare.LESS_EQUAL),
+    MathOperation.GreaterThanEqualZero: ZeroComp(ZeroCompare.GREATER_EQUAL),
+    MathOperation.Floor: Rounding(RoundingOp.FLOOR),
+    MathOperation.Ceil: Rounding(RoundingOp.CEIL),
+    MathOperation.Trunc: Rounding(RoundingOp.TRUNC),
+    MathOperation.Frac: Rounding(RoundingOp.FRAC),
+    MathOperation.Round: Rounding(RoundingOp.ROUND),
+    MathOperation.ReluMin: ReluMin(RELU_MIN_THRESHOLD),
+    MathOperation.ReluMax: ReluMax(RELU_MAX_THRESHOLD),
+    MathOperation.Lrelu: Lrelu(),
+    MathOperation.Clamp: Clamp(),
+    # p = 0, where the kernel keeps every datum and scales it.
+    MathOperation.Dropout: Dropout(DROPOUT_SCALE),
+    # Whole-tile ops, each tile with its own chain (first = true).
+    MathOperation.Cumsum: Cumsum(),
+    MathOperation.Ema: Ema(EMA_ALPHA_BITS, EMA_BETA_BITS, chain=EmaChain.TILE),
+    # relu_tile runs relu_min with a zero threshold.
+    MathOperation.Relu: ReluMin(0.0),
+    # The rest as the function each kernel approximates, rounded once to fp32.
+    MathOperation.Rsqrt: MathFunction(UnaryFunction.RSQRT),
+    MathOperation.Reciprocal: MathFunction(UnaryFunction.RECIPROCAL),
+    MathOperation.Sqrt: MathFunction(UnaryFunction.SQRT),
+    MathOperation.Log: MathFunction(UnaryFunction.LOG),
+    MathOperation.LogWithBase: MathFunction(UnaryFunction.LOG2),
+    MathOperation.Log10: MathFunction(UnaryFunction.LOG10),
+    MathOperation.Erfinv: MathFunction(UnaryFunction.ERFINV),
+    MathOperation.Tanh: MathFunction(UnaryFunction.TANH),
+    MathOperation.Sigmoid: MathFunction(UnaryFunction.SIGMOID),
+    MathOperation.Silu: MathFunction(UnaryFunction.SILU),
+    MathOperation.Hardmish: MathFunction(UnaryFunction.HARDMISH),
+    MathOperation.Mish: MathFunction(UnaryFunction.MISH),
+    MathOperation.Tanhshrink: MathFunction(UnaryFunction.TANHSHRINK),
+    MathOperation.Softplus: MathFunction(UnaryFunction.SOFTPLUS),
+    MathOperation.Softsign: MathFunction(UnaryFunction.SOFTSIGN),
+    MathOperation.I0: MathFunction(UnaryFunction.I0),
+    MathOperation.Erf: MathFunction(UnaryFunction.ERF),
+    MathOperation.Erfc: MathFunction(UnaryFunction.ERFC),
+    MathOperation.Digamma: MathFunction(UnaryFunction.DIGAMMA),
+    MathOperation.Sin: MathFunction(UnaryFunction.SIN),
+    MathOperation.Cos: MathFunction(UnaryFunction.COS),
+    MathOperation.Tan: MathFunction(UnaryFunction.TAN),
+    MathOperation.Acosh: MathFunction(UnaryFunction.ACOSH),
+    MathOperation.Asinh: MathFunction(UnaryFunction.ASINH),
+    MathOperation.Atanh: MathFunction(UnaryFunction.ATANH),
+    MathOperation.Atan: MathFunction(UnaryFunction.ATAN),
+    MathOperation.Asin: MathFunction(UnaryFunction.ASIN),
+    MathOperation.Acos: MathFunction(UnaryFunction.ACOS),
+    MathOperation.Gelu: MathFunction(UnaryFunction.GELU),
+}
+
+
+def _heavyweight_unary_op(mathop: MathOperation, approx_mode: ApproximationMode):
+    """The heavyweight op of `mathop`. Exp is the only one whose path the
+    approximation mode picks."""
+    if mathop == MathOperation.Exp:
+        return Exp(approx_mode)
+    return HEAVYWEIGHT_UNARY_OPS[mathop]
+
+
+def _variant_dest_format(variant: QuasarSfpuVariant) -> DataFormat:
+    """The Dest format the SFPU loads. A Float16_b input copied into a 32-bit
+    Dest lands there as fp32."""
+    if (
+        variant.sfpu_src == DataFormat.Float16_b
+        and variant.dest_acc == DestAccumulation.Yes
+    ):
+        return DataFormat.Float32
+    return variant.sfpu_src
+
+
+def _heavyweight_unary(mathop: MathOperation, variant: QuasarSfpuVariant) -> bool:
+    """Whether the heavyweight golden models this op on this route: a float
+    input and a Float32 or Float16_b Dest, or a comparison or signbit on an
+    integer Dest.
+
+    Signbit on a Float16_b Dest stays on UnarySFPUGolden. Its stimuli hold a
+    NaN of each sign, which a 16-bit Dest keeps, but the golden's bf16 casts
+    (the L1 decode, and torch's fp32 to bf16) give every NaN one sign.
+    """
+    dest_format = _variant_dest_format(variant)
+    if mathop in COMP_FORMAT_OPS and dest_format.is_integer():
+        # The comparisons and signbit on an integer Dest, which is 32-bit
+        # exactly when dest_acc is on.
+        return dest_format.is_32_bit() == (variant.dest_acc == DestAccumulation.Yes)
+    return (
+        (mathop in HEAVYWEIGHT_UNARY_OPS or mathop == MathOperation.Exp)
+        and format_dict[variant.formats.input_format].is_floating_point
+        and dest_format in (DataFormat.Float32, DataFormat.Float16_b)
+        and not (
+            mathop == MathOperation.Signbit and dest_format == DataFormat.Float16_b
+        )
+    )
+
+
+def unary_golden(
+    variant: QuasarSfpuVariant,
+    mathop: MathOperation,
+    approx_mode: ApproximationMode,
+    src_A: torch.Tensor,
+    input_dimensions: List[int],
+) -> torch.Tensor:
+    """The heavyweight golden for one main-family float variant: the copy into
+    Dest, the SFPU op, and the pack.
+
+    A layout-sensitive op runs on the tiles the device gets, and its result is
+    untilized as the device's is. Those are the chains down a tile's columns,
+    whose Simplified model is bit for bit the Granular one and much faster.
+    """
+    dest_format = _variant_dest_format(variant)
+    golden = get_golden(
+        SfpuSpec(
+            _heavyweight_unary_op(mathop, approx_mode),
+            unpack_to_dest=variant.unpack_to_dest,
+        ),
+        QUASAR,
+    )
+    formats = variant.formats
+    tiled = mathop in LAYOUT_SENSITIVE_OPS
+    result = golden.run(
+        _tilized(src_A, input_dimensions, formats.input_format) if tiled else src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        sfpu_model=SfpuModel.Simplified if tiled else SfpuModel.Granular,
+    )
+    if tiled:
+        return untilize_block(result, formats.output_format, input_dimensions).flatten()
+    return result
+
+
+def _tilized(
+    values: torch.Tensor, input_dimensions: List[int], fmt: DataFormat
+) -> torch.Tensor:
+    """`values`, row major, in the tile order the device reads from L1."""
+    return tilize_block(values, input_dimensions, fmt).flatten().to(format_dict[fmt])
+
+
+def unary_max_min_golden(
+    variant: QuasarSfpuVariant,
+    mathop: MathOperation,
+    scalar,
+    sign_magnitude: bool,
+    src_A: torch.Tensor,
+) -> torch.Tensor:
+    """The heavyweight golden for one unary max/min variant against `scalar`."""
+    extremum = (
+        Extremum.MAX
+        if mathop in (MathOperation.UnaryMax, MathOperation.UnaryMaxInt32)
+        else Extremum.MIN
+    )
+    dest_format = _variant_dest_format(variant)
+    golden = get_golden(
+        SfpuSpec(UnaryMaxMin(extremum, scalar), unpack_to_dest=variant.unpack_to_dest),
+        QUASAR,
+    )
+    formats = variant.formats
+    return golden.run(
+        src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        twos_complement=mathop in UNARY_MAX_MIN_INT32_OPS and not sign_magnitude,
+    )
+
+
 def _prepare_typecast_input(
     src_A: torch.Tensor,
     src_B: torch.Tensor,
@@ -2315,6 +2512,15 @@ def run_eltwise_unary_sfpu_quasar(
     _skip_ttsim_int32_to_int8(mathop, formats)
     if is_typecast and not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight typecast golden")
+    # The edge-case runs keep their own exact models.
+    heavyweight = (
+        _heavyweight_unary(mathop, format_variant)
+        and int32_case is None
+        and power_iterative_exponent is None
+        and not (inverse_trig_edges or zero_comp_edges or sigmoid_edges)
+    )
+    if (heavyweight or mathop in UNARY_MAX_MIN_OPS) and not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight unary golden")
 
     cfg = OP_CONFIG_BY_MATHOP.get(mathop)
     spec = (
@@ -2380,15 +2586,12 @@ def run_eltwise_unary_sfpu_quasar(
                 dtype=format_dict[formats.output_format],
             )
         elif is_max_min:
-            generate_golden = get_golden_generator(UnarySFPUGolden)
-            golden_tensor = generate_golden(
-                mathop,
-                src_A,
-                formats.output_format,
-                dest_acc,
-                formats.input_format,
-                input_dimensions,
-                max_min_scalar=scalar,
+            golden_tensor = (
+                unary_max_min_golden(
+                    format_variant, mathop, scalar, max_min_sign_magnitude, src_A
+                )
+                if should_compute_direct_golden()
+                else None
             )
         elif mathop == MathOperation.Heaviside:
             golden_tensor = heaviside_expected(src_A, format_variant)
@@ -2404,6 +2607,22 @@ def run_eltwise_unary_sfpu_quasar(
             )
         elif zero_comp_edges:
             golden_tensor = zero_comp_expected(mathop, src_A, format_variant)
+        elif heavyweight:
+            golden_tensor = (
+                unary_golden(
+                    format_variant,
+                    mathop,
+                    approx_mode,
+                    (
+                        _elwadd_datacopy_dest_image(src_A)
+                        if _drops_zero_and_nan_sign(mathop, format_variant)
+                        else src_A
+                    ),
+                    input_dimensions,
+                )
+                if should_compute_direct_golden()
+                else None
+            )
         elif format_dict[formats.input_format].is_floating_point:
             generate_golden = get_golden_generator(UnarySFPUGolden)
             golden_tensor = generate_golden(
@@ -2451,9 +2670,7 @@ def run_eltwise_unary_sfpu_quasar(
 
     is_layout_sensitive = mathop in LAYOUT_SENSITIVE_OPS
     device_src_A = (
-        get_golden_generator(TilizeGolden)(
-            src_A, input_dimensions, formats.input_format
-        )
+        _tilized(src_A, input_dimensions, formats.input_format)
         if is_layout_sensitive
         else src_A
     )
@@ -2568,9 +2785,9 @@ def run_eltwise_unary_sfpu_quasar(
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     if is_layout_sensitive:
-        res_tensor = get_golden_generator(UntilizeGolden)(
+        res_tensor = untilize_block(
             res_tensor, formats.output_format, input_dimensions
-        )
+        ).flatten()
 
     if sigmoid_edges:
         assert_sigmoid_edge_result(
@@ -3516,7 +3733,7 @@ def test_eltwise_unary_sfpu_signbit_fpu_route_quasar(
 # ---------------------------------------------------------------------------
 # Cumsum layout / face-boundary detector.
 #
-# The random sweep above proves cumsum against UnarySFPUGolden; this case proves the two
+# The random sweep above proves cumsum against the heavyweight golden. This case proves the two
 # properties that golden cannot name on its own, against an oracle that is exact rather
 # than tolerance-bounded:
 #   1. the kernel addresses Dest as the TILE-layout tile `copy_tile` puts there, not as an
@@ -3585,9 +3802,7 @@ def test_cumsum_tilized_dest_quasar(formats, dest_acc):
 
     # Layout::TILE in L1 — the discriminator. Feeding the row-major tensor instead would
     # make an untilized-Dest kernel pass.
-    device_src_A = get_golden_generator(TilizeGolden)(
-        src_A, input_dimensions, formats.input_format
-    )
+    device_src_A = _tilized(src_A, input_dimensions, formats.input_format)
 
     configuration = create_test_or_perf_config(
         is_perf=False,
@@ -3629,9 +3844,7 @@ def test_cumsum_tilized_dest_quasar(formats, dest_acc):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
-    res_tensor = get_golden_generator(UntilizeGolden)(
-        res_tensor, formats.output_format, input_dimensions
-    )
+    res_tensor = untilize_block(res_tensor, formats.output_format, input_dimensions)
     result = res_tensor.to(torch.float32).reshape(
         DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM
     )
@@ -4021,7 +4234,8 @@ def test_tiled_prod_bit_exact_quasar(mathop, format_variant):
 
 # reshuffle_rows: needs an L1 row mask (written to buffer_B) and (input, accumulator) tile pairs,
 # so it has its own stimulus and oracle instead of joining the random sweep.
-RESHUFFLE_NO_DESTINATION = ReshuffleRowsGolden.NO_DESTINATION
+# A mask entry of 32 or more skips its row.
+RESHUFFLE_NO_DESTINATION = 255
 
 
 def _reshuffle_mixed_mask() -> List[int]:
@@ -4055,6 +4269,27 @@ RESHUFFLE_MASKS = {
 
 # Two pairs, so the second runs at a non-zero Dest index.
 RESHUFFLE_DIMS = [64, 64]
+
+
+def reshuffle_rows_golden(
+    variant: QuasarSfpuVariant, mask: List[int], device_src_A: torch.Tensor
+) -> torch.Tensor:
+    """The heavyweight golden of reshuffle_rows on the tiles the device gets,
+    in their tile order. The Simplified model is bit for bit the Granular one
+    and about 10 times faster."""
+    dest_format = _variant_dest_format(variant)
+    formats = variant.formats
+    return get_golden(
+        SfpuSpec(ReshuffleRows(tuple(mask)), unpack_to_dest=variant.unpack_to_dest),
+        QUASAR,
+    ).run(
+        device_src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        sfpu_model=SfpuModel.Simplified,
+    )
 
 
 def _reshuffle_stimulus(dimensions) -> torch.Tensor:
@@ -4096,13 +4331,9 @@ def test_reshuffle_rows_quasar(reshuffle_variant_mask):
         input_dimensions[1] // DEFAULT_TILE_C_DIM
     )
 
-    expected = get_golden_generator(ReshuffleRowsGolden)(
-        src_A, mask, input_dimensions, formats.output_format
-    )
-
-    device_src_A = get_golden_generator(TilizeGolden)(
-        src_A, input_dimensions, formats.input_format
-    )
+    device_src_A = _tilized(src_A, input_dimensions, formats.input_format)
+    expected = reshuffle_rows_golden(format_variant, mask, device_src_A)
+    expected = untilize_block(expected, formats.output_format, input_dimensions)
 
     configuration = create_test_or_perf_config(
         is_perf=False,
@@ -4150,9 +4381,7 @@ def test_reshuffle_rows_quasar(reshuffle_variant_mask):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
-    res_tensor = get_golden_generator(UntilizeGolden)(
-        res_tensor, formats.output_format, input_dimensions
-    )
+    res_tensor = untilize_block(res_tensor, formats.output_format, input_dimensions)
 
     result = res_tensor.to(torch.float32).reshape(input_dimensions)
     expected = expected.to(torch.float32).reshape(input_dimensions)
