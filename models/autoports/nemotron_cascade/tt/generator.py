@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Own model state across prefills and decode on the same mesh and KV allocation."""
 
+import os
+
 import torch
 
 
@@ -14,6 +16,7 @@ class Generator:
         self.block = None
         self.ends = [0] * batch_size
         self.prefix = None
+        self.packed = {}
 
     def allocate_cache(self, pages, block):
         if self.block is not None:
@@ -26,7 +29,28 @@ class Generator:
 
     def prefill(self, chunks, positions, slots, page_table, *, histories=None, original_lens=None, readouts=None):
         logits = []
+        consumed = 0
         for i, (tokens, pos, slot) in enumerate(zip(chunks, positions, slots, strict=True)):
+            if i < consumed:
+                continue
+            if self.packed and i + 1 < len(chunks):
+                from .packed_prompt import eligible
+
+                for width, pack in self.packed.items():
+                    if eligible(width, i, chunks, positions, slots, page_table, histories, original_lens, readouts):
+                        consumed = i + width
+                        rows = slice(i, consumed)
+                        selected = None if readouts is None else readouts[rows]
+                        logits.extend(
+                            pack.prefill(
+                                self.prefix, histories[rows], slots[rows], page_table[rows, 0].tolist(), selected
+                            )
+                        )
+                        for dest in slots[rows]:
+                            self.ends[dest] = 128
+                        break
+                if consumed > i:
+                    continue
             if self.prefix is None and pos != 0 and pos != self.ends[slot]:
                 raise ValueError(f"Slot {slot} holds {self.ends[slot]} tokens, cannot resume at {pos}")
             end = pos + tokens.numel()
@@ -102,7 +126,15 @@ class DeviceGenerator(Generator):
         for batch in batches:
             self.model.warmup(batch, sample=sample)
         prompt = self.model.prompt
+        if self.prefix is not None and os.getenv("CASCADE_PACK_PROMPTS") == "1":
+            from .packed_prompt import PackedPrompt
+
+            for variant in (prompt.bulk, *prompt.intermediate):
+                if variant is not None and variant.length // 128 <= self.batch_size and self.context >= 128:
+                    self.packed[variant.length // 128] = PackedPrompt(variant)
         prompt.warmup()
+        for pack in self.packed.values():
+            pack.warmup()
         # Every decode and prefill kernel is now compiled and its backing
         # storage allocated. Capture both chunk endings before live traffic.
         for variant in (prompt, prompt.wide, getattr(prompt, "bulk", None), *getattr(prompt, "intermediate", ())):
@@ -110,6 +142,9 @@ class DeviceGenerator(Generator):
                 print(f"Cascade capturing prompt length {variant.length}", flush=True)
                 for head in (False, True):
                     variant.trace(head)
+        for pack in self.packed.values():
+            print(f"Cascade capturing {pack.clients} independent 128-token prompts", flush=True)
+            pack.capture()
 
 
 def build_generator(mesh_device, hf_config, batch_size, context):

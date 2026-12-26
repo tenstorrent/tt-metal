@@ -1538,3 +1538,50 @@ generator, actual 0.376 h device shared with the main run ledger.
   Against the ungrouped CPU simulation, both counted and row-table
   paths matched all 4,096 random rows exactly. The agentic and
   stress fixture matched the independent oracle on all 272 cases.
+
+### Sampler and batching trials
+
+* 14:54:52–14:55:50, 0ddb50ce072, 0.016 h device after a
+  0.62 h queue. Chaining the two sharded lanes gave B4/B6/B8
+  agentic means 196.90/260.35/327.76 µs versus controls
+  273.85/308.98/317.40 and counted 224.43/245.74/256.51.
+  Counted B16 was 475.72 vs 575.30. Counts now handled the
+  outlying maxima in the stress vectors. B16 full mixed replay
+  was 604.77 vs 778.85, repeated 720.40 vs 794.33.
+  All exactness checks passed. Consider B4 chained and larger
+  widths counted, pending singleton and group probes.
+* 14:57:30–14:57:57, estimated 0.025 h, actual 0.008 h.
+  Tested extending the singleton proof to a fixed top four on
+  CPU logits. At a tail cutoff of 16, the interval around the
+  full mass certified 219 vs 214 singletons or small nuclei
+  of 256 agentic rows. Sorting four candidates on every worker
+  could save at most another five ordinary draws in this sample.
+  Lowering the minimum peak from 24 to 16 added nine singleton
+  cases at the expense of 417 near-tail checks on the slowest
+  row worker vs 38 for peaks above 24. Leave both out.
+
+### Independent prompt packing
+
+* 14:58:16–15:06:10, estimate 0.30 h through standalone device
+  validation, 0.132 h host so far. A cold one-page prompt took
+  43.63 ms in db4ecd5fea7. A first T1024 chunk took ~150 ms,
+  compared with ~349 ms for eight independent prompts. Estimate
+  145–180 ms saved on eight clients after allowing separate
+  mixers and draws. This affects only multiple admissions within
+  a prefill step and cannot reduce one-user latency.
+* 38c9dbed21a adds independent row offsets inside both mixers
+  and gathers the last FP32 hidden rows directly inside the LM
+  head. Each request gets a private metadata tensor and page map.
+  Mamba offsets its 81-column projected input by tile index,
+  since four blocks need 324 tiles across eight DRAM banks.
+  Attention and mixed outputs take complete DRAM stripes.
+  All four SFPI compile checks passed.
+* `CASCADE_PACK_PROMPTS=1` opts into grouping 2/4/8 adjacent,
+  complete 128-token prompts, requiring separate active slots and
+  physical pages. Every other shape keeps its existing trace.
+  A complete one-page prompt has no strictly earlier full-page
+  snapshot, so it updates only its live recurrent slot. CPU
+  dispatch checks passed 640 mixed schedules and all exclusions.
+  `tt.test_packed` checks seeded IDs, every logit at prefill and
+  four permuted followups after poisoning prior states. At eight
+  clients it also compares every recurrent and KV cache byte.
