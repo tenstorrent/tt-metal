@@ -123,6 +123,9 @@ struct ReduceScatterFusedOpSignaler {
     std::vector<tt::tt_metal::CoreCoord> fused_op_receiver_cores_noc;
     std::vector<uint32_t> fused_op_receiver_signal_semaphores;
     FusedOpSignalerMode fused_op_signaler_mode = FusedOpSignalerMode::SINGLE;
+    // The producer signals once per (ring step, batch) instead of once per batch: the ring kernels make one traversal
+    // with every batch inside each step, and the reader waits for signal i * B + b before step i of batch b.
+    bool step_signals = false;
 
     bool initialized_reduce_scatter = false;
     bool initialized_fused_op = false;
