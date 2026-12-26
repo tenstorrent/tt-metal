@@ -113,7 +113,8 @@ The gap by part: time / the part's own FPU floor, seconds at 1350 MHz, from one 
 
 At the measured clock the sums are within 1 to 6 % of the measured totals. Not explained: a layer of the full program takes 965 to 1165 us at the start of a prompt,
 one of the 4-layer program about 850. 128 tokens, ms, time (FPU / DRAM floor): norms and all-reduce waits 6.0; gate, up 6.0 (2.9 / 7.2); down 4.6 (1.5 / 3.6);
-q, k, v, gate columns 1.2 (1.0 / 1.7); o 0.9 (0.45 / 0.7); attention and scatter 0.8; program start and clock, not split, about 4. Details and ideas not built: PREFILL.md.
+q, k, v, gate columns 1.2 (1.0 / 1.7); o 0.9 (0.45 / 0.7); attention and scatter 0.8; program start and clock, not split, about 4. A part can take less than its DRAM
+floor because its weights are read ahead into the L1 rings while the part before still runs (by design; the overlap was not measured). Details and ideas not built: PREFILL.md.
 
 ## Speculative decoding: decision (2026-12-26 04:03Z)
 Acceptance of the DFlash-2 drafter in fp32 on ten GPQA replies of b2, target sampled at the card's settings, steps after the first 300 reply
