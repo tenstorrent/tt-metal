@@ -80,6 +80,9 @@ def convert_pt_tensor_to_tt_tensor(pt_tensor, output_format):
     # Required as tt ops don't currently support float
     if pt_tensor.dtype == torch.float32:
         pt_tensor = pt_tensor.bfloat16()
+    # Fallback ops use torch.int16 for UINT16 because PyTorch has limited unsigned support.
+    if pt_tensor.dtype == torch.int16:
+        pt_tensor = pt_tensor.to(torch.uint16)
     tt_tensor = ttnn.Tensor(pt_tensor.reshape(output_shape))
 
     if output_format["layout"] == ttnn.TILE_LAYOUT:

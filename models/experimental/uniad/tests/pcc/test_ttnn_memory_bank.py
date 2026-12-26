@@ -55,7 +55,7 @@ def test_uniad_memory_bank(device, reset_seeds, model_location_generator):
     tt_track_instances.ref_pts = ttnn.from_torch(ref_pts, device=device)
     tt_track_instances.query = ttnn.from_torch(query, device=device, layout=ttnn.TILE_LAYOUT)
     tt_track_instances.output_embedding = ttnn.from_torch(output_embedding, dtype=ttnn.bfloat16, device=device)
-    tt_track_instances.obj_idxes = ttnn.from_torch(obj_idxes, device=device)
+    tt_track_instances.obj_idxes = ttnn.from_torch(obj_idxes, dtype=ttnn.int32, device=device)
     tt_track_instances.scores = ttnn.from_torch(scores, device=device)
     tt_track_instances.save_period = ttnn.from_torch(save_period, device=device, layout=ttnn.TILE_LAYOUT)
     tt_track_instances.mem_padding_mask = mem_padding_mask
