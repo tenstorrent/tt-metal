@@ -1,4 +1,4 @@
-Current item — HTTP point, session reuse, mixed admission, API and staggered replay on 65950df9335 | 2026-12-26T15:41:00Z | Next — GPQA-10 and short Pro | B1 32768 DRAM 61.34%
+Current item — GPQA-10 and short SWE-bench Pro on 65950df9335 | 2026-12-26T15:58:52Z | Next — inspect replies and measure prompt and sampler probes | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -6,10 +6,10 @@ Interim results. All release gates remain missed until demonstrated on a single 
 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
-| API parameter suite | 22/22 | 22/22, 430.89 s | Met in trial, final check pending | d6654d01b53 |
+| API parameter suite | 22/22 | 22/22, 365.68 s | Met in trial, final check pending | 65950df9335 |
 | DRAM, B1 at 32768 | ≥50% | 61.34% real prefix, 5.4114 ms | Met in trial, final check pending | db4ecd5fea7 |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
-| Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 212.91 tokens/s | Met in trial, final check pending | 65950df9335 |
+| Served first token, same point | ≤56 ms | 44.436 ms | Met in trial, final check pending | 65950df9335 |
 | GPQA Diamond | ≥159/198 | 198 prompts verified, scoring pending | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 15:35:11 UTC
+### Accounting through 2026-12-26 15:58:52 UTC
 
-$751.4778 API-equivalent · 1,450,583,401 tokens
+$757.9436 API-equivalent · 1,464,414,555 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -208,8 +208,10 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | relay contiguous activation runs at both prompt widths | 4788438 | 4741767 | 0 | 9795 | 4798233 | 2.6619 | 0.0759 |
 | batch the shared prompt projections inside each fused expert layer | 8610537 | 8548429 | 0 | 17239 | 8627776 | 4.6058 | 0.0915 |
 | send the first output rows during projection at T128 | 2254240 | 2243020 | 0 | 2890 | 2257130 | 1.1026 | 0.0554 |
-| separate prompt device completion and logits transfer | 5775641 | 5760623 | 0 | 5160 | 5780801 | 2.6308 | 0.1816 |
-| Total (elapsed) | 1448177582 | 1438245034 | 0 | 2405819 | 1450583401 | 751.4778 | 13.9210 |
+| separate prompt device completion and logits transfer | 5775641 | 5760623 | 0 | 5160 | 5780801 | 2.6308 | 0.1817 |
+| integrated fp32, layer and bucket replay on 65950df9335 | 2590856 | 2583383 | 0 | 2529 | 2593385 | 1.1943 | 0.0969 |
+| HTTP point, session reuse, mixed admission, API and staggered replay on 65950df9335 | 11225520 | 11187185 | 0 | 12249 | 11237769 | 5.2715 | 0.2978 |
+| Total (elapsed) | 1461993958 | 1452015602 | 0 | 2420597 | 1464414555 | 757.9436 | 14.3157 |
 
 <!-- cost end -->
 
@@ -1280,3 +1282,10 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 65950df9335, snapshot 20261226-153437, 205.036 s or .0570 h. Exact match to all 508559360 saved logits, cold and restored. Short 124/128 mean/p95 KL .0091844/.0172588, agent 471/479 .0151186/.0195624, 32768 353/358 .0023132/.0008259. Diagnostic Pro cropped and full turn 472/488 and 481/488. All bounds met. All 104 prompt/decode layer checks, worst branch PCC .9997141 and relative L2 .0239900 (E22), worst residual PCC .9999567 (attention). Active and padded batch comparisons passed.
 * 20261226-153802-65950df9335 bucket comparison 154.026 s or .0428 h. All 119275520 logits and 840 seeded draws matched at 4096 and 32768. At 32768, for 2 through 8 live users, B16 median ms 9.099/10.708/11.982/13.378/14.522/15.602/16.577 vs 7.740/9.585/10.932/12.499/13.686/14.982/16.005 in the smallest of widths 2/4/6/8. Savings .572–1.359 ms. All seven 4096 comparisons also faster, .543–1.332 ms. Keep all widths.
 * Served suite 20261226-154037-65950df9335 estimate .4 h. Compare the five 128/128 requests at the same prompt seed 1798290881678920142, then verify cold and cached sequences, mixed deadlines, all API parameters and staggered equivalence. Use this point for a matching route replay in a shorter physical comparison. Expect at least .27 ms per B1 decode from MoE scheduling. No additional acceleration assumed for the 128-token prompt. The long-prompt model savings measured at 1M from row overlap imply ~54 s per whole prompt before other improvements. Estimate .07 h to validate the 131072-token prefix including JIT and summing every program again.
+
+### First served validation of 65950df9335
+
+* 20261226-154037, 1065.156 s or .296 h against .4 h estimate. Exact prompt seed. HTTP first token 44.436 ms average, min/max 43.776/45.121. 212.911 tokens/s per user and total. 4.696793 ms per generated token after first vs 3.12357 DRAM, 66.50%. Same prompt IDs and identical arithmetic, observed reductions 54.401→44.436 ms and 5.266→4.697 ms compared with db4ecd5fea7. The adapter averaged 41.062 vs 43.634 ms with the CPU reference active both times. The other 7.393 ms of TTFT reduction came from outside the adapter. Under the separate COMPLETE convention 61.36% of 346.9904 tokens/s, 63.45% relative to 28.1946 ms, both above 50%. All 635 measured decode steps on device.
+* Warm cache test 4225 tokens took 21.281 ms vs cold 608.769 ms to first token, 16 concurrent repetitions and all eight independent seeded extensions passed, host 0/216. Mixed waves with 16 active users at the instant of submission, originally equal / staggered durations. Original per-user decode 52.218/42.667 tokens/s, aggregate 812.444/643.276, lowest 51.740/41.660. Incoming cold 32768 TTFT 24.041/15.994 s includes admission wait 19.119/9.281 s measured up to first finish. During admission only a few tokens remained for original clients in the equal test. Across all who were still active the minimum was 15.09/14.00 tokens/s respectively while the prefill was pending. No preemptions, host decode 0/2185. The 17th user waits for an active slot under the 16-user shipping limit.
+* 22/22 API tests passed in 365.68 s. No failures to classify. Thinking disabled on each API test request only. Host decode 8890/13955. Chat, cache, point, mixed and probe combined used 0/40766 host steps including warmup. Default thinking on the server. The staggered trial matched all 26720 greedy IDs against prior build, solo and independent generator, plus the two 192-ID extensions. The full event check recorded 46 host and 186 device prompt draws, 127 intermediate events, 144578 tokens computed, none recomputed and 150400 restored.
+* The first GPQA-10 and short Pro trial began at 15:58:22. Same build and ordinary shipping launch, harness f501db147e7. Estimate .25 h + .15 h. Launch all ten GPQA prompts concurrently. Keep the frozen shuffled options, default thinking, one reply each and 65536-token completion cap. Follow with the two Pro tasks in the same server.
