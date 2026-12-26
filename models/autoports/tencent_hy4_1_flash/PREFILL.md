@@ -43,7 +43,7 @@ Programs do not meet each other: each ends behind its acknowledgements. The disp
 | 512 | 19.91 | 17.4 | 17.29 | -437 us | 4.082e-02 / 4.082e-02 |
 | 2048 | 51.73 | 50.6 | 50.43 | -217 us | 3.846e-02 / 3.846e-02 |
 
-I had expected no gain at all: the fixes were made for safety. The matmuls gain because eleven senders no longer wait for each other's path.
+I had expected no gain at all: the fixes were made for safety. Probably the matmuls gain because eleven senders no longer wait for each other's path; not measured by itself.
 
 | Stage | Before | After | Checks |
 |---|---|---|---|
@@ -52,7 +52,7 @@ I had expected no gain at all: the fixes were made for safety. The matmuls gain 
 | Sliding-window attention, 2048 / 512 / 128, medians | 559 / 194 / 92 | 555 / 193 / 94 | equal bits in six cases |
 
 The runs before and after of the sparse attention come from different openings; p_dsarule0 repeats the old one with the same cases. Expected
-was no change; a sender now has its block ready at the casting core when the heads ask for it, instead of starting to send then.
+was no change. Probably it gains because a sender now has its block ready at the casting core when the heads ask for it, instead of starting to send then.
 
 p_swarule said FAIL for layer 2 from 256: the test ran the case six times on a ring that the first run had overwritten. Repeated with the
 ring written anew before each run (p_fswarule2): all four cases pass.
