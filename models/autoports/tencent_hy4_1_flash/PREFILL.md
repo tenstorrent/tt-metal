@@ -483,7 +483,7 @@ still being computed). test_p_prompt now looks for whole references before it lo
 
 **Sums of the experts' outputs, same bits in any order** (P4, by calculation, 26.12. 23:16Z; no board run yet). p_x_add.cpp rounds every contribution to 2^-21, so a chip's sums are exact and
 independent of the order as long as they stay below 8. An earlier note that no text comes near was wrong: in layer 8 about 1 % of the contributions are 2 or more, up to 7.0, and the
-largest bound on a sum is 6.27 (mixed4k and reason, the 160 tokens with the largest sums); 24 random orders changed 0 of 983,040 values on each. A text past 8 would change last bits between
+largest bound on a sum is 6.35 (all 9,656 tokens; 6.27 in the 160 tokens with the largest sums of mixed4k and of reason); 24 random orders changed 0 of 983,040 values on each. A text past 8 would change last bits between
 two runs, not accuracy. The build of the first round keeps the constant 6. The next one gets 12 (exact below 16, grid 2^-20), after P4's test of layers 8 and 1 with both constants and the paired KL.
 
 ### The chunk of 128 tokens once more: where the rest of the 66 ms could come from (26.12., on paper)
