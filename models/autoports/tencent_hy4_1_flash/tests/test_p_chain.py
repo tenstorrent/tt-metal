@@ -26,6 +26,8 @@ def residual(x, f, R):
 
 
 def main(first, last, T, text, used_tokens=None):
+    if os.environ.get("P_BAD_SUM"):  # the stage stops: what does the host get, and when? (read when ttnn is loaded)
+        os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "30")
     import ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
@@ -162,6 +164,15 @@ def main(first, last, T, text, used_tokens=None):
             if beat:
                 open(beat, "w").write(f"layer {l} {name}")
 
+        if beat:
+            t0 = time.time()
+            try:
+                c.run(None, before)
+                ttnn.synchronize_device(m)
+                print("RES FAIL a wrong sum went through")
+            except Exception as e:
+                print(f"RES PASS the host got {type(e).__name__} {time.time() - t0:.1f} s after the first program: {str(e)[:600]}", flush=True)
+            os._exit(3)  # the devices cannot be closed; djob resets them
         c.run(each, before)
         used = lambda: ttnn.get_memory_view(m, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank * 8
         t0, was = time.perf_counter(), used()
