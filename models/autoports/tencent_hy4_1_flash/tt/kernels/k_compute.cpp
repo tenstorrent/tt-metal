@@ -49,7 +49,7 @@ inline void pack_rows32(uint32_t dst, uint32_t a) {
     K_PACR(ADDR_MOD_2, 1);
     TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0011);
     TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
-    addr_mod_pack_t{.y_src = {.incr = 0, .clr = 1}, .z_src = {.incr = 0, .clr = 1}}.set(ADDR_MOD_2);  // as the tile pack has it
+    addr_mod_pack_t{.y_src = {.incr = 0, .clr = 1}, .z_src = {.incr = 1, .clr = 0}}.set(ADDR_MOD_2);  // back to the tile pack's
 }
 #endif
 

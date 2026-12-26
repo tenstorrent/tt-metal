@@ -72,10 +72,9 @@ void kernel_main() {
         }
         if constexpr (SPREAD) {  // latent column block d of my positions to core d
             for (uint32_t d = 0; d < K; ++d) {
-                const uint64_t c = at(kxy(d), 0);
-                noc_async_write_one_packet(L + d * LT, c + D + me * LT, LT);
-                noc_semaphore_inc(c + base + CNT_D, 1);
+                noc_async_write_one_packet(L + d * LT, at(kxy(d), D + me * LT), LT);
             }
+            for (uint32_t d = 0; d < K; ++d) count_up(at(kxy(d), base + CNT_D));
             wait_count(base + CNT_D, act * K);
         }
         st[0] = get_timestamp_32b();  // window in L1
@@ -104,9 +103,11 @@ void kernel_main() {
                 to_others(kcore, me, a, SLOT, 1, K);
             }
             // half of the exchange of the qv tiles, k_b does the other half
-            wait_count(base + CNT_Q, seq * H);
+            wait_q_tile(base + OFF_Q + me * SLOT);
             *W(base + OFF_Q + me * SLOT + 1024) = seq;
             to_others(kcore, me, base + OFF_Q + me * SLOT, SLOT, 8, K);
+            noc_async_writes_flushed();
+            *W(base + Q_DONE) = seq;
         }
         // partial sums of the exponentials (one row of 16 heads as bf16 high, one low, per window unit)
         uint32_t bad = 0;

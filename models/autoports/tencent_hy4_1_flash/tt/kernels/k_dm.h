@@ -35,6 +35,22 @@ struct Tx {
         n = 0;
     }
 };
+// A count may overtake the data written just before it (they leave from different command buffers on Blackhole): flush first.
+inline void count_up(uint64_t a) {
+    noc_async_writes_flushed();
+    noc_semaphore_inc(a, 1);
+}
+// Bucket 1: my q tile, 16 heads x 2 rows of 16 values. A head's rows come from one command buffer over one path, so they
+// arrive in order and the last word of the second one tells that both are there.
+inline void wait_q_tile(uint32_t a) {
+    for (uint32_t h = 0; h < H;) {
+        invalidate_l1_cache();
+        while (h < H && *W(a + 512 + h * 32 + 28) != EMPTY) ++h;
+    }
+}
+inline void clear_q_tile(uint32_t a) {
+    for (uint32_t h = 0; h < H; ++h) *W(a + 512 + h * 32 + 28) = EMPTY;
+}
 // `len` bytes at `a` to the same address on other K cores: steps j0..j1-1, step j goes to core me - j, so that at every step
 // each core receives from a different sender
 inline void to_others(const uint32_t* core, uint32_t me, uint32_t a, uint32_t len, uint32_t j0, uint32_t j1) {
@@ -73,7 +89,10 @@ inline void send_out(const uint32_t* wcore, uint32_t h0, uint32_t src, uint32_t 
                 s += 1024;
                 d += 1024;
             }
-            if (last) noc_semaphore_inc(at(wxy(h, 0), cnt), 1);
+            if (last) {
+                tx.end();
+                count_up(at(wxy(h, 0), cnt));
+            }
         }
         tx.end();
     }

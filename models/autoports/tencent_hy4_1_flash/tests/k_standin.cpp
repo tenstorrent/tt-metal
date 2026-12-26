@@ -23,6 +23,7 @@ void kernel_main() {
         invalidate_l1_cache();
         T = *W(res + 16);
     } while (T == 0);
+    constexpr uint32_t NONE = ~0u;
     uint32_t xy[K];
     for (uint32_t c = 0; c < K; ++c) xy[c] = kxy(c);
     // n tiles of q ([B x 32] at `src`), row u, to slots q.. of K core c, then its count
@@ -35,7 +36,7 @@ void kernel_main() {
             s += B * 64;
             d += SLOT;
         }
-        noc_semaphore_inc(at(xy[c], kb + cnt), 1);
+        if (cnt != NONE) count_up(at(xy[c], kb + cnt));
     };
     for (uint32_t s = 0; s < NSEQ; ++s) {
         const uint32_t t0 = T + s * PERIOD, src = qin + s * 12 * B * 64;
@@ -52,7 +53,7 @@ void kernel_main() {
         until(t0);
         st[0] = get_timestamp_32b();
         if constexpr (SPREAD) {
-            for (uint32_t t = 0; t < 8; ++t) send(src + t * 64, 8 * part + t, 1, 8 * part + t, 0, CNT_Q);
+            for (uint32_t t = 0; t < 8; ++t) send(src + t * 64, 8 * part + t, 1, 8 * part + t, 0, NONE);
         } else {
             for (uint32_t u = 0; u < B; ++u) send(src, 8 * part, 8, u, u, CNT_Q);
         }
@@ -67,7 +68,7 @@ void kernel_main() {
         } else if (part == 0) {
             wait_count(cnt_o, (s + 1) * K);
             noc_async_write(o, at(wxy(h, 1), o), 16 * 64 * B);
-            noc_semaphore_inc(at(wxy(h, 1), cnt_o), 1);
+            count_up(at(wxy(h, 1), cnt_o));
         } else {
             wait_count(cnt_o, s + 1);
         }

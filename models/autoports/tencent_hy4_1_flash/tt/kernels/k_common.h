@@ -23,7 +23,7 @@ constexpr uint32_t EMPTY = 0xFFFFFFFF;               // never a pair of packed b
 constexpr uint32_t SLOT = 1040;                     // a [16 heads x 32] bf16 tile and 16 B with its sequence number
 
 // offsets in the K block of L1 (64 B aligned base, the same on all K cores)
-constexpr uint32_t CNT_Q = 0, CNT_ROT = 16, CNT_D = 48, WIN = 64, CNT_KV = 80, BAD = 96;
+constexpr uint32_t CNT_Q = 0, CNT_ROT = 16, Q_DONE = 32, CNT_D = 48, WIN = 64, CNT_KV = 80, BAD = 96;
 constexpr uint32_t OFF_Q = 256, OFF_P = OFF_Q + NQ * SLOT, OFF_SUM = OFF_P + K * SLOT, OFF_T = OFF_SUM + K * 1024;
 constexpr uint32_t OFF_O = OFF_T + 2048, OFF_D = OFF_O + 16 * 1024, OFF_L = OFF_D + (SPREAD ? 16 * LT : 0);
 static_assert(OFF_L % 64 == 0 && OFF_D % 64 == 0);

@@ -9,6 +9,7 @@ void kernel_main() {
     uint32_t kcore[K], wcore[2 * H];
     for (uint32_t c = 0; c < K; ++c) kcore[c] = Tx::core(kxy(c));
     for (uint32_t w = 0; w < 2 * H; ++w) wcore[w] = Tx::core(wxy(w >> 1, w & 1));
+    if constexpr (SPREAD) clear_q_tile(Q + me * SLOT);
     for (uint32_t s = 0; s < NSEQ; ++s) {
         const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4, dst = W(e)[2];
         volatile tt_l1_ptr uint32_t* st = W(res + s * 64);
@@ -17,7 +18,7 @@ void kernel_main() {
             continue;
         }
         if constexpr (SPREAD) {
-            wait_count(base + CNT_Q, seq * H);
+            wait_q_tile(Q + me * SLOT);
             st[4] = get_timestamp_32b();  // my q tile gathered
             *W(Q + me * SLOT + 1024) = seq;
             to_others(kcore, me, Q + me * SLOT, SLOT, 1, 8);
@@ -39,6 +40,11 @@ void kernel_main() {
             cb_pop_front(SIG_B, 1);
         }
         st[7] = get_timestamp_32b();  // exponentials sent
+        if constexpr (SPREAD) {  // my q tile is used up here; ready it for the next layer once k_a has sent it too
+            wait_count(base + Q_DONE, seq);
+            noc_async_writes_flushed();
+            clear_q_tile(Q + me * SLOT);
+        }
         for (uint32_t d = 0; d < OUT_TILES; d += CT) {
             cb_wait_front(SIG_B, 1);
             if (d == 0) st[8] = get_timestamp_32b();  // first o tiles packed
