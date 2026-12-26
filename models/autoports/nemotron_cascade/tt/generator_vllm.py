@@ -132,6 +132,9 @@ class CascadeForCausalLM:
         self._check_cache(kv_cache)
         if can_sample_on_device or enable_trace:
             raise ValueError("Incompatible warmup mode")
+        self.generator.prepare_traces(
+            self.tt_supported_decode_batch_sizes, self.model_capabilities["supports_sample_on_device"]
+        )
         self.generator.warmup_prefill()
 
     def warmup_model_decode(self, kv_cache, can_sample_on_device, enable_trace, **kwargs):

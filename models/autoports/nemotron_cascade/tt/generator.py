@@ -49,6 +49,9 @@ class Generator:
                 self.ends[slot] = pos + 1
         return output.unsqueeze(1)
 
+    def prepare_traces(self, batches, sample):
+        """The host stand-in needs no device allocations."""
+
     def warmup_prefill(self):
         table = torch.tensor([1], dtype=torch.int32)
         self.model.prefill(torch.ones(self.block, dtype=torch.int32), 0, 0, table)
@@ -67,7 +70,18 @@ class Generator:
             self.model.close()
 
 
+class DeviceGenerator(Generator):
+    def prepare_traces(self, batches, sample):
+        # A new GenericOp shape can allocate permanent program-cache buffers.
+        # Populate every shape and the sampler before the very first capture.
+        if self.model.traces:
+            raise RuntimeError("Eager preparation must precede capture")
+        for batch in batches:
+            self.model.warmup(batch, sample=sample)
+        self.model.prompt.warmup()
+
+
 def build_generator(mesh_device, hf_config, batch_size, context):
     from .model import Model
 
-    return Generator(Model(mesh_device, batch_size, context), batch_size, context)
+    return DeviceGenerator(Model(mesh_device, batch_size, context), batch_size, context)
