@@ -29,6 +29,94 @@ C++ page (breathe-shaped parameter table)
       * - core_count
         - how many cores to use
 
+C++ page with a header row (Breathe's "Argument / Description" form)
+--------------------------------------------------------------------
+
+.. cpp:function:: void tt_metal_wait(int device_id, int timeout_ms)
+
+   Waits for the device.
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Argument
+        - Description
+      * - device_id
+        - the device to wait on
+      * - timeout_ms
+        - how long to wait, in milliseconds
+
+C++ page with a template parameter table and an argument table
+--------------------------------------------------------------
+
+.. cpp:function:: template<bool approx> void tt_metal_exp(int idst)
+
+   Computes the exponential of a tile.
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Template Parameter
+        - Description
+      * - approx
+        - use the approximate mode
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Argument
+        - Description
+      * - idst
+        - the tile's index in the destination register
+
+C++ page with a class whose member functions each have an argument table
+------------------------------------------------------------------------
+
+.. cpp:class:: TtMetalQueue
+
+   A command queue.
+
+   .. cpp:function:: void push(int command_id)
+
+      Pushes a command.
+
+      .. list-table::
+         :header-rows: 1
+
+         * - Argument
+           - Description
+         * - command_id
+           - the command to push
+
+   .. cpp:function:: void finish(int timeout_ms)
+
+      Waits for the queue to drain.
+
+      .. list-table::
+         :header-rows: 1
+
+         * - Argument
+           - Description
+         * - timeout_ms
+           - how long to wait, in milliseconds
+
+C++ page with a "Param Type | Name | Description" table
+-------------------------------------------------------
+
+.. cpp:function:: void tt_metal_pack(int icb)
+
+   Packs a tile.
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Param Type
+        - Name
+        - Description
+      * - Function
+        - icb
+        - the output circular buffer
+
 Returns field in the form the ttnn pages emit
 ----------------------------------------------
 
