@@ -48,6 +48,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReuseDestLayout,
     SfpuModel,
     SfpuSpec,
+    Square,
     Typecast,
     get_golden,
     profile_for,
@@ -1806,6 +1807,64 @@ def test_integer_fill_takes_an_int():
         ValueError, match="takes an int"
     ):  # allow-pytest.raises: host-only test
         Fill(5.0, DataFormat.Int32)
+
+
+# SFPU square
+
+
+def _square(values, dest_format, model=SfpuModel.Granular, out=None):
+    """`values` unpacked to Dest as `dest_format`, squared and packed."""
+    golden = get_golden(SfpuSpec(Square()), QUASAR)
+    return golden.run(
+        values,
+        dest_format,
+        out or dest_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        sfpu_model=model,
+    ).flatten()
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_square_into_a_float16_b_dest_truncates(model):
+    """1 + 2**-7 squared is 1 + 2**-6 + 2**-14, which the BF16 store cuts to
+    1 + 2**-6 where rounding would give the same, and 1 + 3 * 2**-7 squared
+    is 1 + 6 * 2**-7 + 9 * 2**-14, which it cuts to 1 + 6 * 2**-7."""
+    tile = _tile_repeating([1 + 2**-7, 1 + 3 * 2**-7], torch.bfloat16)
+    out = _square(tile, DataFormat.Float16_b, model)
+    assert out[:2].float().tolist() == [1 + 2**-6, 1 + 6 * 2**-7]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_square_rounds_in_a_float32_dest_and_flushes_what_underflows(model):
+    """The product rounds once to nearest even. Below 2**-63 the square falls
+    below the normal range, so it is 0, as it is of a denormal input. 2**-63
+    squares to 2**-126, the smallest normal."""
+    values = [1 + 2**-12, 2.0**-64, 1.5 * 2.0**-64, 2.0**-63, 1e-40, -3.0]
+    out = _square(_tile_repeating(values, torch.float32), DataFormat.Float32, model)
+    expected = [1 + 2**-11, 0.0, 0.0, 2.0**-126, 0.0, 9.0]
+    assert out[: len(values)].tolist() == expected
+
+
+def test_square_models_agree_on_random_tiles():
+    torch.manual_seed(3)
+    for dest_format, dtype in (
+        (DataFormat.Float32, torch.float32),
+        (DataFormat.Float16_b, torch.bfloat16),
+    ):
+        x = torch.randn(TILE, dtype=torch.float64) * torch.pow(
+            2.0, torch.randint(-70, 64, (TILE,)).double()
+        )
+        tile = x.to(dtype)
+        granular, simplified = (_square(tile, dest_format, m) for m in SfpuModel)
+        assert torch.equal(granular.float(), simplified.float())
+
+
+def test_square_of_an_integer_dest_is_refused():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="SRCB"
+    ):  # allow-pytest.raises: host-only test
+        _square(torch.ones(TILE, dtype=torch.int32), DataFormat.Int32)
 
 
 @pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)

@@ -38,7 +38,7 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast` and `Fill` |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill` and `Square` |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -761,6 +761,13 @@ runs `_calculate_fill_int_<int_format>`:
 Int32 fills only a 32-bit Dest and the narrower formats only a 16-bit one.
 Run it with `dest_format` set to the input format, which is what an unpack to
 Dest leaves.
+
+`Square()` runs `calculate_square`: SFPLOAD in mode SRCB, one SFPMUL by itself
+plus LReg[9], and SFPSTORE in mode SRCB, so it takes a Float32 or Float16_b
+Dest. The product rounds once to fp32, a denormal input and a result below
+the normal range are zero, which for a square is any input below 2**-63, and a
+Float16_b Dest keeps the top 16 bits. `Simplified` computes the same in torch
+straight on the tile.
 
 ## One factory, three registries
 
