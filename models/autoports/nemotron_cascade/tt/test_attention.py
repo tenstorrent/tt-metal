@@ -161,7 +161,6 @@ def main():
     parser.add_argument("--extra-cases", nargs="+", default=[], metavar="BATCH,POSITION")
     parser.add_argument("--profile", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=10)
-    parser.add_argument("--pair", action="store_true", help="Isolate eight-row and paired SFPU arithmetic")
     parser.add_argument("--against", help="A local ancestor with the same CB layout and compatible headers")
     args = parser.parse_args()
     if args.profile:
@@ -187,14 +186,6 @@ def main():
         if args.against and not (args.layers or args.positions or args.extra_cases):
             raise ValueError("Select at least one bitwise comparison")
         variants = [comparison_kernels(original, args.against), original] if args.against else [original]
-        if args.pair:
-            assert args.against is None and (args.layers or args.positions or args.extra_cases)
-            for i in (1, 3):
-                target = Path.cwd() / f"gqa-pair-{i}"
-                shutil.copytree(original, target)
-                kernel = target / "attention_compute.hpp"
-                kernel.write_text(f"#define CASCADE_GQA_PAIR {i}\n" + kernel.read_text())
-                variants.append(target)
         for variant in variants:
             layer.KERNELS = variant
             print("Mixer kernels", variant, flush=True)

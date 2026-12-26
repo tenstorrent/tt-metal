@@ -29,29 +29,14 @@ inline void probabilities(uint32_t maximum, uint32_t sum) {
         sdpa_load_fp32(scores, 1, 1);
         sdpa_load_fp32<BroadcastType::COL>(maximum, 0, 2);
         sub_binary_tile_init();
-#if (CASCADE_GQA_PAIR & 1)
         sub_binary_tile<ckernel::DstRoundingMode::Default, true, 4>(0, 2, 0, VectorMode::R);
         sub_binary_tile<ckernel::DstRoundingMode::Default, true, 4>(1, 2, 1, VectorMode::R);
-#else
-        sub_binary_tile(0, 2, 0, VectorMode::R);
-        sub_binary_tile(1, 2, 1, VectorMode::R);
-#endif
         binop_with_scalar_tile_init();
-#if (CASCADE_GQA_PAIR & 1)
         mul_unary_tile<true, 4>(0, scale, VectorMode::R);
         mul_unary_tile<true, 4>(1, scale, VectorMode::R);
-#else
-        mul_unary_tile(0, scale, VectorMode::R);
-        mul_unary_tile(1, scale, VectorMode::R);
-#endif
         exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
-#if (CASCADE_GQA_PAIR & 1)
         exp_tile<false, false, InputClamping::ClampToNegative, 4>(0, VectorMode::R);
         exp_tile<false, false, InputClamping::ClampToNegative, 4>(1, VectorMode::R);
-#else
-        exp_tile<false, false, InputClamping::ClampToNegative, 8>(0, VectorMode::R);
-        exp_tile<false, false, InputClamping::ClampToNegative, 8>(1, VectorMode::R);
-#endif
         tile_regs_commit();
         cb_pop_front(scores, 2);
         cb_reserve_back(scores, 2);
@@ -161,14 +146,7 @@ __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, 
         copy_tile(j ? child_o : child_l, tile, 2);
         copy_tile(child_f, 0, 3);
         sfpu_bcast_col_init();
-#if (CASCADE_GQA_PAIR & 2)
         ckernel::cascade_pair<true>();
-#else
-        sfpu_mul_bcast_col(0, 1, VectorMode::R);
-        sfpu_mul_bcast_col(2, 3, VectorMode::R);
-        add_binary_tile_init();
-        add_binary_tile(0, 2, 0, VectorMode::R);
-#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, j ? new_o : new_l);

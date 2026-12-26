@@ -436,3 +436,44 @@ Each rank needs the upper eight rows of a 32×128 score matrix per decode page. 
 ### Combining maximum reduction and centering
 
 The complete-page QK step compares four score tiles, runs a separate horizontal maximum, compares the previous state and broadcasts each row maximum across its 128 columns. Each binary maximum visits 32 vectors and needs two loads, one comparison and one store per vector. The three score comparisons alone cost 384 instructions. Replacing these, the horizontal reduction and the centering broadcasts with a single SFPU scope can save on the order of 300–600 cycles per head, 4–8 ms at 1M, before any new overhead for addressing. Process two four-row groups together. Compare all 128 columns down to eight values, then use the horizontal butterfly to broadcast the maximum to all eight lanes of each row. The previous state of a complete page also contains eight identical lanes. No complete page follows a masked one in that stripe. This allows comparison of the two sets of lanes as-is. Retain column 0 for the existing masked path, intercore merges and normalization. Derive the centered scores in the same scope without contracting subtract and multiply. Compare output bits across normal and high-gain cases. Estimate 0.15 h, design, test integration and static checks 13:13:24–13:15:40 (0.038 h).
+
+### Packing-thread replay measurements
+
+Run 7cbfa63371c in `20261226-133622-7cbfa63371c` via `python -m models.autoports.nemotron_cascade.tt.test_attention_exponential`. Device 13:36:22–13:37:10 (0.013 h), queue 0.455 h. All 30 rank groups matched the baseline in every output bit, including T128 with queries scaled by 40 and T1024 with queries scaled by 32,000. The normal cases also passed the FP32 SDPA sample. Times in ms.
+
+| Prefix | T | Baseline | One call | Replay | Centered replay | Baseline repeat |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32,768 | 128 | 0.995 | 0.992 | 0.981 | 0.982 | 0.986 |
+| 32,768 | 1,024 | 6.311 | 6.297 | 6.276 | 6.231 | 6.318 |
+| 131,072 | 1,024 | 21.279 | 21.214 | 21.189 | 21.000 | 21.313 |
+| 1,047,552 | 1,024 | 160.124 | 159.436 | 159.465 | 157.557 | 160.140 |
+
+The explicit replay of 24 instructions had little benefit over one call. The centered 22-instruction variant saves 1.908 ms over that replay and 2.567 ms over the original. Further verification combines it with the row maximum candidate. Prepare static headers and timing probe edits, estimate 0.04 h, actual 13:37:27–13:38:11 (0.012 h).
+
+### Uniform and adaptive assignments verified together
+
+Run 0b22e6d652a in `20261226-135017-0b22e6d652a` via `python -m models.autoports.nemotron_cascade.tt.test_attention_batch --sdpa 4096 32768 --mixed`. Device 13:50:17–13:51:48 UTC (0.025 h) plus 0.216 h in queue. The full tests passed again. All measured real-layer and synthetic rows matched B1 on all ranks, including permutations, sparse metadata, masked tails and worker-count boundaries. Keep the corrected assignment as the default.
+
+| B6 profile | Five live, µs | Saved vs static | Six live, µs | Saved vs static |
+|---|---:|---:|---:|---:|
+| Uniform 4,096 | 141.8 | 2.5 | 147.8 | 3.3 |
+| Uniform 32,768 | 373.4 | 2.2 | 397.6 | 1.5 |
+| Uniform 131,072 | 1,037.8 | 2.7 | 1,098.0 | −0.8 |
+| Mixed P25 | 613.7 | 341.3 | 659.0 | 314.8 |
+| Mixed P50 | 856.1 | 516.4 | 870.8 | 276.6 |
+| Mixed P75 | 1,171.3 | 201.6 | 1,161.6 | 165.2 |
+
+The spread check recovered 224.4 and 172.6 µs at 131,072 as expected. The measured mixed savings are below the original model predictions of 537–570 and 366–418 µs for the average five- and six-live workloads. Only three sample vectors per user count were measured on the isolated layer, so the corresponding average gain on a full agent workload still requires serving measurements.
+
+### Eight-head score and tree measurements
+
+Run 8c7162783fd in `20261226-141247-8c7162783fd` via `python -m models.autoports.nemotron_cascade.tt.test_attention --pair --layers 19 --tokens 32 --batch 16 --every-row --positions 0 127 128 4096 32768 --extra-cases 1,1048575 --profile 0 4096 32768 131072 --reps 3`. Device 14:12:47–14:14:33 (0.029 h), queue 0.159 h. Baseline and both candidates passed layer 19, FP32 synthetic tests and every B16 row against solo. Both variants also matched the original output bits on all those tests, including the last served position. Times in µs for the complete layer.
+
+| Context | B1 base | B1 eight rows | B1 both | B16 base | B16 eight rows | B16 both |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 77.258 | 76.844 | 78.882 | 121.991 | 119.370 | 120.540 |
+| 4,096 | 108.193 | 107.677 | 103.967 | 238.771 | 235.400 | 233.904 |
+| 32,768 | 159.361 | 157.873 | 153.685 | 848.219 | 836.298 | 818.013 |
+| 131,072 | 288.783 | 287.132 | 278.417 | 2,787.542 | 2,748.339 | 2,696.492 |
+
+At B1 32,768, the eight-row score saves 1.49 µs and the fused update a further 4.19 µs, compared with 2 and 7 µs estimated. Keep both. B1 at zero loses 1.62 µs with no merge or correction work, a cold case with no existing cache. Analysis and activation estimate 0.04 h, actual 14:19:37–14:20:42 UTC (0.018 h), overlapping GPQA preparation.

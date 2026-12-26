@@ -29,14 +29,8 @@ inline void accumulate(uint32_t prev, uint32_t factor, uint32_t next) {
             copy_tile(factor, h, 1);
             copy_tile(target, index, 2);
             sfpu_bcast_col_init();
-#if (CASCADE_GQA_PAIR & 2)
             static_assert(mode == VectorMode::R);
             ckernel::cascade_pair<false>();
-#else
-            sfpu_mul_bcast_col(0, 1, mode);
-            add_binary_tile_init();
-            add_binary_tile(0, 2, 0, mode);
-#endif
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, target);
