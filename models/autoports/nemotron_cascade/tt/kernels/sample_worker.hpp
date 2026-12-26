@@ -255,6 +255,9 @@ void kernel_main() {
     auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(7));
     noc_semaphore_wait(sem, BATCH_SIZE);
     noc_semaphore_set(sem, 0);
+    // A rank with no live rows must still wait for every rank to enter
+    // this program before its helper can send the ID completion packet.
+    barrier(core);
     const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {

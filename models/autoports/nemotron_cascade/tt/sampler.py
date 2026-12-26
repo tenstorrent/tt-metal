@@ -194,9 +194,11 @@ def probe(mesh):
     ids = ttnn.to_device(_host(mesh, torch.zeros(1, 16, dtype=torch.int32)), mesh)
     state = torch.stack((torch.arange(16), torch.arange(16) + 123), dim=1).int().reshape(1, -1)
     meta = ttnn.to_device(_host(mesh, state), mesh)
-    for batch in (1, 16):
+    for batch, active in ((1, 1), (16, 16), (16, 2), (16, 0)):
+        if active < batch:
+            state[0, 2 * active :] = -1
         for greedy in (True, False):
-            print(f"Testing sampler B{batch} greedy={greedy}")
+            print(f"Testing sampler B{batch} active={active} greedy={greedy}")
             temperatures = [0.0 if greedy else 1.0] * batch
             ps = [0.95] * batch
             seeds = [(1 << 60) + i for i in range(batch)]
@@ -208,7 +210,11 @@ def probe(mesh):
             def check(n):
                 gold = torch.tensor(
                     [
-                        oracle(rows[i], temperatures[i], ps[i], seeds[i], int(state[0, 2 * i + 1]) + n - 1)
+                        (
+                            oracle(rows[i], temperatures[i], ps[i], seeds[i], int(state[0, 2 * i + 1]) + n - 1)
+                            if i < active
+                            else 0
+                        )
                         for i in range(batch)
                     ]
                 )
@@ -218,7 +224,7 @@ def probe(mesh):
                     print(r, result.tolist())
                     torch.testing.assert_close(result, gold, rtol=0, atol=0)
                 target = state.clone()
-                target[0, 1 : batch * 2 : 2] += n
+                target[0, 1 : active * 2 : 2] += n
                 for dev in ttnn.get_device_tensors(meta):
                     torch.testing.assert_close(ttnn.to_torch(dev), target, rtol=0, atol=0)
 
@@ -234,7 +240,9 @@ def probe(mesh):
             start = time.perf_counter()
             for _ in range(20):
                 ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-            print(f"B{batch} greedy={greedy} blocking replay us={(time.perf_counter()-start)*50000:.2f}")
+            print(
+                f"B{batch} active={active} greedy={greedy} blocking replay us={(time.perf_counter()-start)*50000:.2f}"
+            )
             check(20)
             ttnn.release_trace(mesh, trace)
 
