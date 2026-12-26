@@ -2140,3 +2140,58 @@ packed probe remains within the prior estimate.
 The projection is less than half the estimated gain. The test
 includes a separate input and output alongside the TP exchange.
 Keep the reduction options off pending complete step measurements.
+
+### Joined multi-page tail results
+
+* 8fc1d5bce63, 21:24:14–21:27:16 UTC. The physical test ran
+  182.03 s after 0.40 h in queue. Estimated 0.24 h, actual
+  ~0.23 h active including coding, host and device tests and
+  analysis. The joined test used the mixed vocabulary and
+  compressed last five expert layers, FP32 residuals and the
+  width-specific dual projection defaults. Warm both the
+  original fixed-size kernels and the counted variants before
+  capturing either. Alternate traces on identical tokens, live
+  slots and shuffled pages, with both cold starts and restores
+  after 128 tokens. Between control and trial, poison
+  the slots and pages with unrelated tokens. Sample at the card
+  settings, time from metadata and input preparation to the
+  sampled ID read, and take each median of three interleaved runs.
+* The separate SSD, attention and expert probes are in the
+  corresponding kernel reports. The full model matched 20,316,160
+  logits over 31 cases, including three decode continuations
+  and a restore into another slot at the final completed page.
+  Six seeded draws per case agreed. All 4,127,916,032 bytes of
+  active, idle and guard state and KV matched in four comparisons.
+  Three independent one-page clients packed into four lanes
+  also matched their 393,216 individual logits.
+
+| Valid rows | Prior traces ms | Counted ms | Saved ms |
+|---|---|---|---|
+| 161 | 67.035 | 55.346 | 11.689 |
+| 255 | 78.661 | 59.906 | 18.754 |
+| 256 | 59.643 | 59.627 | 0.016 |
+| 289 | 87.015 | 73.609 | 13.406 |
+| 511 | 137.866 | 84.959 | 52.906 |
+| 512 | 84.753 | 84.752 | 0.001 |
+| 641 | 138.878 | 102.897 | 35.981 |
+| 1023 | 222.855 | 122.626 | 100.229 |
+| 1024 | 122.344 | 122.354 | −0.010 |
+
+All listed rows start after 128 tokens.
+Every tested partial width improved, including all six cold cases.
+The 1024-row control without vocabulary projection took 121.302
+vs 121.323 ms across eight different inputs, with exact continuation
+logits on each. Enable the tested crossovers. Below them, an
+additional trace can be as small as T32. Even deleting the second
+trace outright in the remaining 537 SWE30 opportunities would save
+only ~17.4 s at the earlier 23/43 ms estimates, under 0.13% of its
+wall. Do not change those thresholds without measurements.
+
+Using nearest observed savings within the same final 128-token
+page instead of the prior timing estimates, the replay projects
+82.44 s saved across 1,813 SWE30 replies, 8.03 s across 178
+Terminal replies, 43.67 s across 1,216 Tau replies and 2.53 s
+across 127 GPQA replies. These projections exclude unmeasured
+changes in scheduler overlap and route mix. The test predates
+the new expert schedules and does not replace their joined
+checks or final HTTP qualification.
