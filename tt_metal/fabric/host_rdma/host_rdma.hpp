@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -51,10 +50,11 @@ struct ServiceKernel;
 // through a HostRdmaClient, its own (write, drain) or one another process attaches with info(). Not thread safe.
 class HostRdmaService : public std::enable_shared_from_this<HostRdmaService> {
 public:
-    // Launches the service on every chip of `mesh_device` this process holds, one per chip, keyed by chip. On a DRAM
-    // core it takes the first one metal takes whose NIU is in stream mode on the NoC the fabric routers credit the
-    // service on (see TT_METAL_DRAM_KERNEL_SEATS). DRAM launches and stops are local to each chip. Tensix uses
-    // `tensix_core` and requires a single-device mesh in a single-process environment. Its queue must remain idle.
+    // Launches the service on every chip of `mesh_device` this process holds, one per chip, keyed by chip. Blackhole
+    // only: another architecture is an error. On a DRAM core it takes the first one metal takes whose NIU is in stream
+    // mode on the NoC the fabric routers credit the service on (see TT_METAL_DRAM_KERNEL_SEATS). DRAM launches and
+    // stops are local to each chip. Tensix uses `tensix_core` and requires a single-device mesh in a single-process
+    // environment. Its queue must remain idle.
     static std::map<ChipId, std::shared_ptr<HostRdmaService>> create(
         const std::shared_ptr<tt_metal::distributed::MeshDevice>& mesh_device,
         ServiceCore core = ServiceCore::Dram,
@@ -67,6 +67,7 @@ public:
     HostRdmaService& operator=(const HostRdmaService&) = delete;
 
     // Blocks while the queue is full. Returns once posted, not once the data has landed (see WriteRequest::flow).
+    // write_batch counts runs over the whole batch, as HostRdmaClient::write_batch does.
     void write(const WriteRequest& request);
     void write_batch(std::span<const WriteRequest> requests);
     void drain();
@@ -112,8 +113,6 @@ private:
     void channel_toward(FabricNodeId dst);
     uint32_t channel_on(chan_id_t eth_chan);
     uint32_t channel_addr(uint32_t entry) const;
-    uint32_t domain_addr(uint32_t entry) const;
-    void write_domain_entry(uint32_t entry, const service_abi::Domain& d);
     void clear_completions(uint32_t slot);
     uint32_t read_word(uint32_t addr) const;
     void publish_word(uint32_t addr, uint32_t value);
@@ -132,9 +131,8 @@ private:
     std::unique_ptr<ServiceKernel> kernel_;
     uint32_t layout_addr_ = 0;
     // The staging buffer's size: the core's L1 past the control blocks.
-    uint32_t staging_bytes_ = 0;
+    uint32_t slot_payload_ = 0;  // the payload a staging slot holds
     std::vector<Channel> channels_;
-    std::vector<std::optional<DomainId>> domain_entries_;
     std::unique_ptr<HostRdmaClient> client_;
 };
 

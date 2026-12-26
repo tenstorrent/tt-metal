@@ -55,6 +55,8 @@ struct Sink {
     uint32_t packets;
     std::vector<uint32_t> source;
     std::vector<host_rdma::WriteRequest> writes;
+    // Each descriptor's completion increment.
+    std::vector<uint8_t> increments;
 };
 
 uint32_t read_word(tt_metal::IDevice* device, CoreCoord core, uint32_t addr) {
@@ -95,6 +97,27 @@ int pin_to_numa_node(ChipId chip) {
 
 constexpr uint32_t kDescriptorCount = 8;
 
+// Each descriptor's completion increment. Batch counts as the host client does: within each batch, a run of writes to
+// one chip, domain and flow adds its count with its last write.
+std::vector<uint8_t> increments(const std::vector<host_rdma::WriteRequest>& writes, Completion mode, uint32_t batch) {
+    std::vector<uint8_t> out(writes.size(), mode == Completion::Request ? 1 : 0);
+    if (mode != Completion::Batch) {
+        return out;
+    }
+    const auto same_counter = [](const host_rdma::WriteRequest& a, const host_rdma::WriteRequest& b) {
+        return a.dst == b.dst && a.dst_domain == b.dst_domain && a.flow == b.flow;
+    };
+    for (size_t first = 0; first < writes.size();) {
+        size_t end = first + 1;
+        while (end < writes.size() && end % batch != 0 && same_counter(writes[first], writes[end])) {
+            ++end;
+        }
+        out[end - 1] = static_cast<uint8_t>(end - first);
+        first = end;
+    }
+    return out;
+}
+
 // Keep eight descriptors for batching even when eight distinct payloads would exceed worker L1.
 // Use the same source footprint for the DRAM comparison.
 constexpr uint32_t source_regions(uint32_t request_bytes) {
@@ -107,6 +130,10 @@ constexpr auto kTimeout = std::chrono::seconds(10);
 
 uint32_t channel_address(const host_rdma::ServiceInfo& info, uint32_t index) {
     return info.layout_addr + offsetof(abi::Layout, channels) + index * sizeof(abi::Channel);
+}
+
+uint32_t posted_address(const host_rdma::ServiceInfo& info, uint32_t index) {
+    return info.layout_addr + offsetof(abi::Layout, header) + offsetof(abi::Header, posted) + index;
 }
 
 // Only the attached client knows about synthetic channels. No real router
@@ -133,10 +160,15 @@ void install_sink(
     ch.connection_info_addr = spec.edm_worker_location_info_addr;
     ch.producer_cursor_addr = spec.buffer_index_semaphore_id;
     l1.write(addr, &ch, offsetof(abi::Channel, queue));
+    const uint8_t posted = 0;
+    l1.write(posted_address(info, index), &posted, sizeof(posted));
     tt_metal::MetalContext::instance().get_cluster().l1_barrier(chip);
-    const uint32_t active = 1;
+    const auto active_addr = info.layout_addr + offsetof(abi::Layout, header) + offsetof(abi::Header, active_channels);
+    uint32_t active = 0;
+    l1.read(active_addr, &active, sizeof(active));
+    active |= 1u << index;
     l1.fence();
-    l1.write(addr + offsetof(abi::Channel, active), &active, sizeof(active));
+    l1.write(active_addr, &active, sizeof(active));
     l1.fence();
     entries.push_back(index);
 }
@@ -206,8 +238,9 @@ void verify_sink(
         const auto header = std::bit_cast<HybridMeshPacketHeader>(words);
         const auto& write = sink.writes[slot];
         verify_route(header, write.dst, table);
-        // Every write counts its completion with its last packet.
-        const bool fused = part + 1 == packets_per_request;
+        // A write's last packet carries its completion increment, if it has one.
+        const auto increment = sink.increments[slot];
+        const bool fused = part + 1 == packets_per_request && increment != 0;
         TT_FATAL(
             header.payload_size_bytes == bytes &&
                 header.noc_send_type == (fused ? NOC_FUSED_UNICAST_ATOMIC_INC : NOC_UNICAST_WRITE),
@@ -224,7 +257,7 @@ void verify_sink(
             TT_FATAL(
                 hal.get_noc_ucast_addr_x(cmd.semaphore_noc_address) == completions.virtual_core.x &&
                     hal.get_noc_ucast_addr_y(cmd.semaphore_noc_address) == completions.virtual_core.y &&
-                    hal.get_noc_local_addr(cmd.semaphore_noc_address) == counter && cmd.val == 1 && cmd.flush,
+                    hal.get_noc_local_addr(cmd.semaphore_noc_address) == counter && cmd.val == increment && cmd.flush,
                 "Wrong completion command for flow {}",
                 write.flow);
         }
@@ -261,7 +294,8 @@ FabricNodeId neighbor(
 
 void validate(const InjectionCase& test, uint32_t packet_payload) {
     TT_FATAL(
-        !test.writes_per_sink.empty() && test.writes_per_sink.size() <= abi::MAX_CHANNELS && test.depth,
+        !test.writes_per_sink.empty() && test.writes_per_sink.size() + test.idle_channels <= abi::MAX_CHANNELS &&
+            test.depth,
         "Invalid sink count or depth");
     TT_FATAL(
         test.request_bytes && test.request_bytes <= (1u << 20) && test.request_bytes % abi::NOC_ALIGNMENT == 0,
@@ -348,16 +382,17 @@ void add_poster(
     for (uint32_t j = 0; j < sink.writes.size(); ++j) {
         const auto& w = sink.writes[j];
         abi::Request req{};
-        auto endpoint = [](CoreCoord core, uint32_t addr) {
-            return abi::Endpoint{addr, static_cast<uint16_t>(core.x), static_cast<uint16_t>(core.y)};
-        };
-        req.src = endpoint(w.src.virtual_core, w.src.addr);
-        req.dst = endpoint(w.dst_at.virtual_core, w.dst_at.addr);
-        req.dst_dev_id = w.dst.chip_id;
-        req.dst_mesh_id = *w.dst.mesh_id;
-        req.size = w.size;
-        req.domain = static_cast<uint8_t>(w.dst_domain.value_or(info.domains.at(info.domain)));
-        req.flow = static_cast<uint16_t>(w.flow);
+        const auto core = [](const CoreCoord& c) { return abi::noc_core(c.x, c.y); };
+        const auto counters = info.completions();
+        req.source = {.addr = w.src.addr, .core = core(w.src.virtual_core), .size = w.size};
+        req.target = {
+            .addr = w.dst_at.addr,
+            .node = abi::fabric_node(static_cast<uint16_t>(*w.dst.mesh_id), static_cast<uint16_t>(w.dst.chip_id)),
+            .core = core(w.dst_at.virtual_core),
+            .counter_core = core(counters.virtual_core),
+            .increment = sink.increments[j],
+            .counter_addr = static_cast<uint32_t>(
+                counters.addr + host_rdma::OWN_DOMAIN_SLOT * sizeof(abi::CompletionRow) + w.flow * sizeof(uint32_t))};
         std::memcpy(words.data() + (abi::LAYOUT_ALIGNMENT + j * sizeof(req)) / sizeof(uint32_t), &req, sizeof(req));
     }
     tt_metal::detail::WriteToDeviceL1(device, sink.poster, base, words);
@@ -387,7 +422,8 @@ void add_poster(
          count + test.warmup_per_sink,
          pause_after,
          test.calibration_delay,
-         test.dither_seed * 2654435761u + index});
+         test.dither_seed * 2654435761u + index,
+         posted_address(info, sink.entry)});
 }
 
 void post_host(
@@ -469,7 +505,8 @@ InjectionResult HostRdmaBenchmark::run(const InjectionCase& test) const {
     static_assert(2 * abi::MAX_CHANNELS <= abi::FLOWS_PER_DOMAIN);
     const auto channels = static_cast<uint32_t>(test.writes_per_sink.size());
     const auto grid = unit_->compute_with_storage_grid_size();
-    TT_FATAL(grid.x >= channels && grid.y >= 3, "Need independent poster, source and sink cores");
+    const uint32_t open_channels = channels + test.idle_channels;
+    TT_FATAL(grid.x >= open_channels && grid.y >= 3, "Need independent poster, source and sink cores");
     const uint32_t base = device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::L1);
     TT_FATAL(fabric.get_fabric_max_payload_size_bytes() == packet_payload_, "Unexpected payload size");
     FabricDrainer drainer(*unit_, test.depth, fabric.get_fabric_channel_buffer_size_bytes(), base);
@@ -527,6 +564,8 @@ InjectionResult HostRdmaBenchmark::run(const InjectionCase& test) const {
                 sink.writes.push_back(w);
             }
         }
+        sink.increments =
+            increments(sink.writes, test.poster == Poster::Host ? Completion::Batch : test.completion, test.batch_size);
     }
     auto& queue = unit_->mesh_command_queue(0);
     if (source.buffer) {
@@ -560,23 +599,27 @@ InjectionResult HostRdmaBenchmark::run(const InjectionCase& test) const {
             add_poster(program, device, sink, noc, base, info, c, test);
         }
     }
+    // An idle channel's sink only opens and closes its connection.
+    std::vector<CoreCoord> sink_cores;
+    for (uint32_t c = 0; c < open_channels; ++c) {
+        sink_cores.push_back(c < channels ? sinks[c].core : CoreCoord{c, 1});
+        if (c >= channels) {
+            drainer.reset(device, sink_cores[c]);
+            drainer.add_kernel(program, sink_cores[c], /*packets=*/0, noc);
+        }
+    }
     dist::MeshWorkload workload;
     workload.add_program(dist::MeshCoordinateRange(unit_->shape()), std::move(program));
     dist::EnqueueMeshWorkload(queue, workload, false);
     const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-    for (const auto& sink : sinks) {
-        while (read_word(device, sink.core, drainer.status_address()) != EDMStatus::READY_FOR_TRAFFIC) {
-            TT_FATAL(std::chrono::steady_clock::now() < deadline, "Sink {} never ready", sink.core.str());
+    for (uint32_t c = 0; c < open_channels; ++c) {
+        const auto& core = sink_cores[c];
+        while (read_word(device, core, drainer.status_address()) != EDMStatus::READY_FOR_TRAFFIC) {
+            TT_FATAL(std::chrono::steady_clock::now() < deadline, "Sink {} never ready", core.str());
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         install_sink(
-            info,
-            *l1,
-            chip,
-            dst,
-            sink.entry,
-            drainer.connection(unit_->worker_core_from_logical_core(sink.core)),
-            packet_payload_);
+            info, *l1, chip, dst, c, drainer.connection(unit_->worker_core_from_logical_core(core)), packet_payload_);
     }
     InjectionResult result;
     result.service_core = info.virtual_core;
@@ -585,6 +628,17 @@ InjectionResult HostRdmaBenchmark::run(const InjectionCase& test) const {
     result.host_numa_node = host_numa_node_;
     result.clock_mhz = context.get_cluster().get_device_aiclk(chip);
     TT_FATAL(result.clock_mhz > 0, "Missing device clock");
+    {
+        // The sinks advertise the full packet payload; the service would cap it to a staging slot instead.
+        host_rdma::UmdServiceL1 header_reader(*context.get_cluster().get_driver(), chip, info);
+        abi::Header header{};
+        header_reader.read(info.layout_addr, &header, sizeof(header));
+        TT_FATAL(
+            header.staging_stride >= fabric.get_fabric_packet_header_size_bytes() + packet_payload_,
+            "A {} B packet does not fit a {} B staging slot",
+            packet_payload_,
+            header.staging_stride);
+    }
     if (test.poster == Poster::Host) {
         auto& transport = *l1;
         host_rdma::HostRdmaClient client(std::move(l1), info);
@@ -599,7 +653,8 @@ InjectionResult HostRdmaBenchmark::run(const InjectionCase& test) const {
     reader.read(info.layout_addr, &layout, sizeof(layout));
     routing_l1_info_t table{};
     reader.read(layout.routing_table_addr, &table, sizeof(table));
-    result.staging_bytes = layout.staging_bytes;
+    result.staging_slots = layout.staging_slots;
+    result.staging_stride = layout.staging_stride;
     // Drainers terminate only after acknowledging the service's close requests.
     services.clear();
     dist::Finish(queue);

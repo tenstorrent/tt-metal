@@ -188,9 +188,6 @@ host_rdma::ServiceInfo service_info(const nlohmann::json& chip) {
     for (const auto& [node, entries] : service.at("entries").items()) {
         info.channels_toward[parse_node(node)] = entries.get<std::vector<uint32_t>>();
     }
-    for (const auto& [domain, entry] : service.at("domains").items()) {
-        info.domains[static_cast<uint32_t>(std::stoul(domain))] = entry.get<uint32_t>();
-    }
     for (const auto& [domain, slot] : service.at("sources").items()) {
         info.sources[static_cast<uint32_t>(std::stoul(domain))] = slot.get<uint32_t>();
     }

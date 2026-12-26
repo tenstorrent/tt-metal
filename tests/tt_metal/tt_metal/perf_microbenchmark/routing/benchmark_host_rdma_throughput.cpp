@@ -79,7 +79,8 @@ void measure(benchmark::State& state, HostRdmaBenchmark& program, const Injectio
         out["packets_s"] = packets / seconds;
         out["cycles_per_packet"] = static_cast<double>(result.elapsed_cycles) / packets;
         out["writes_s"] = bytes / static_cast<double>(test.request_bytes) / seconds;
-        out["staging_bytes"] = result.staging_bytes;
+        out["staging_slots"] = result.staging_slots;
+        out["staging_stride"] = result.staging_stride;
         out["host_numa_node"] = result.host_numa_node;
         for (size_t i = 0; i < channels; ++i) {
             const auto sink_bytes = uint64_t{test.writes_per_sink[i]} * test.request_bytes - first_bytes;
@@ -103,6 +104,7 @@ void measure(benchmark::State& state, HostRdmaBenchmark& program, const Injectio
     state.counters["window"] = host_rdma::service_abi::WINDOW;
     state.counters["queue_depth"] = host_rdma::service_abi::QUEUE_DEPTH;
     state.counters["sinks"] = channels;
+    state.counters["idle_channels"] = test.idle_channels;
     state.counters["slot_depth"] = test.depth;
     state.counters["batch"] = test.batch_size;
     state.counters["outstanding"] = test.outstanding;
@@ -115,6 +117,8 @@ void measure(benchmark::State& state, HostRdmaBenchmark& program, const Injectio
     state.counters["poster_dither_cycles"] = test.poster == Poster::Tensix ? test.poster_dither_cycles : 0;
     state.counters["credit_dither_cycles"] = test.credit_dither_cycles;
     state.counters["dither_seed"] = test.dither_seed;
+    // 0 none, 1 per batch, 2 per write; host posting always counts per batch.
+    state.counters["completion"] = static_cast<int>(test.poster == Poster::Host ? Completion::Batch : test.completion);
 }
 
 void register_cases(HostRdmaBenchmark& program) {
@@ -155,6 +159,14 @@ void register_cases(HostRdmaBenchmark& program) {
                 channels);
         }
     }
+    // Channels open but without requests, as most of a service's are: they must not slow the busy one. Compare with
+    // size/36864B, and with the credit case of the same hold.
+    for (uint32_t idle : {1u, 5u}) {
+        add("idle_channels/" + std::to_string(idle) + "/" + bytes(36864), with([&](auto& t) {
+                t.request_bytes = 36864;
+                t.idle_channels = idle;
+            }));
+    }
     // Closed loop: the poster waits for the service to consume one request before posting the next.
     for (uint32_t limit : {1u, 2u, 4u}) {
         add("in_flight/" + std::to_string(limit), with([&](auto& t) {
@@ -187,6 +199,14 @@ void register_cases(HostRdmaBenchmark& program) {
         }
     }
     credit(router_depth, {400, 2000});
+    // Reads that run ahead of late credits must not be held back by idle channels.
+    add("idle_channels/5/hold2000", with([&](auto& t) {
+            t.request_bytes = 36864;
+            t.idle_channels = 5;
+            t.depth = router_depth;
+            t.credit_rtt_per_sink = {2000};
+            t.credit_dither_cycles = kCreditDitherCycles;
+        }));
     // Report only: with one credit the service waits for every return, and its result switches between two regimes.
     credit(1, {400});
     // Route copies: the destination alternates so that a reused staging slot needs another route. Same requests as
@@ -199,6 +219,10 @@ void register_cases(HostRdmaBenchmark& program) {
                 }));
         }
     }
+    // What a write's completion costs: none, or one per batch, where the batch's writes to one counter add their count
+    // with the last of them, as the host client does. Every other device-posted case counts each write.
+    add("completion/none/" + bytes(4096), with([](auto& t) { t.completion = Completion::None; }));
+    add("completion/batch/" + bytes(4096), with([](auto& t) { t.completion = Completion::Batch; }));
     // The service's ceiling without a DRAM bank behind it.
     add("l1_source/" + bytes(kMiB), with([&](auto& t) {
             t.source = Source::L1;

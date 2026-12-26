@@ -43,10 +43,12 @@ GOLDEN_KEYS = [
     "source",
     "request_bytes",
     "channels",
+    "idle_channels",
     "depth",
     "in_flight",
     "batch",
     "credit_hold",
+    "completion",
 ]
 GOLDEN_FIELDS = GOLDEN_KEYS + ["bytes_per_cycle", "cycles_per_packet", "GB_s", "tolerance_percent"]
 
@@ -107,10 +109,12 @@ def summarize(data):
             source="l1" if first["l1_source"] else "dram",
             request_bytes=int(first["request_bytes"]),
             channels=channels,
+            idle_channels=int(first["idle_channels"]),
             depth=int(first["slot_depth"]),
             in_flight=int(first["outstanding"]),
             batch=int(first["batch"]),
             credit_hold="_".join(map(str, holds)) if any(holds) else "0",
+            completion=("none", "batch", "request")[int(first["completion"])],
             bytes_per_cycle=median(r["bytes_per_cycle"] for r in rows),
             cycles_per_packet=median(r["cycles_per_packet"] for r in rows),
             GB_s=median(r["payload_GB_s"] for r in rows),
