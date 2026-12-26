@@ -10,6 +10,10 @@ Not collected by default (no test_ prefix in the file name); run as
         scripts/run_safe_pytest.sh --no-precompile tests/ttnn/unit_tests/operations/matmul_reduce_scatter/perf_focus_measure.py -s
 
 Each case is checked bit-exact against stock (fp32) / its typecast (bf16) before it is timed.
+
+MRS_VARIANT=<path.py>: a Python file executed (runpy) before the first call, to measure a variant without touching
+the op — e.g. set knobs on the program-descriptor module (`pd.MM_LEAD = 0`) or point `pd.KERNEL_DIR` at a copy of
+the kernels. It receives `pd` (the program-descriptor module) in its globals.
 """
 
 import os
@@ -46,6 +50,15 @@ def perf_mesh():
 @pytest.mark.parametrize("K", CASES)
 def test_perf_focus(perf_mesh, K):
     from ttnn.operations.matmul_reduce_scatter import matmul_reduce_scatter
+    from ttnn.operations.matmul_reduce_scatter import matmul_reduce_scatter_program_descriptor as pd
+
+    if os.environ.get("MRS_VARIANT"):
+        import runpy
+
+        runpy.run_path(os.environ["MRS_VARIANT"], init_globals={"pd": pd})
+        import sys
+
+        sys.modules["ttnn.operations.matmul_reduce_scatter.matmul_reduce_scatter"]._DESC_CACHE.clear()
 
     m = perf_mesh
     rows, cols = tuple(m.shape)
