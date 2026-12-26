@@ -35,6 +35,42 @@ these patterns only. No stop of ours is traced to it.
 
 Programs do not meet each other: each ends behind its acknowledgements. The dispatcher's multicasts use another virtual channel.
 
+### What the rule's fixes did (pf-release, 3318ba07be2: matmuls, sliding-window and sparse attention; 2026-12-26 09:32-09:53)
+
+| Six layers 0-5, mixed4k from 0, traced, ms | Before (8c3ef958bc6) | Expected (stage times of p_rule1) | Measured | Per layer | Error of the residual, before / after |
+|---|---|---|---|---|---|
+| 128 | 13.06 | 10.2 | 10.22 | -473 us | 4.060e-02 / 4.060e-02 |
+| 512 | 19.91 | 17.4 | 17.29 | -437 us | 4.082e-02 / 4.082e-02 |
+| 2048 | 51.73 | 50.6 | 50.43 | -217 us | 3.846e-02 / 3.846e-02 |
+
+I had expected no gain at all: the fixes were made for safety. The matmuls gain because eleven senders no longer wait for each other's path.
+
+| Stage | Before | After | Checks |
+|---|---|---|---|
+| Sparse attention, layer 5, 2048-4096, four passes: attention alone / the whole layer's attention, us | 3712-3887 / 6709-6957 (twelve runs) | 2966 / 5957 (one run) | errors as before, equal bits on used memory and in traces |
+| the same, layer 1, 3072-3584 in a 512 chunk | 970-1014 / 1731-1777 | 794 / 1559 | the same |
+| Sliding-window attention, 2048 / 512 / 128, medians | 559 / 194 / 92 | 555 / 193 / 94 | equal bits in six cases |
+
+The runs before and after of the sparse attention come from different openings; p_dsarule0 repeats the old one with the same cases. Expected
+was no change; a sender now has its block ready at the casting core when the heads ask for it, instead of starting to send then.
+
+p_swarule said FAIL for layer 2 from 256: the test ran the case six times on a ring that the first run had overwritten. Repeated with the
+ring written anew before each run (p_fswarule2): all four cases pass.
+
+### Chunks that start at any 256 edge (p_edge, served build 6589ac86be5)
+
+As behind a cached prefix; until then only prompts with chunks from multiples of 2048 had been judged. All seven pass, repeats equal.
+
+| Prompt | A chunk starts at | KL to the golden, prefilled / forced | KL to forced |
+|---|---|---|---|
+| mixed4k 3150 | 256 | 0.0798 / 0.0826 | 0.0053 |
+| mixed4k 3150 | 2304 | 0.0880 / 0.0826 | 0.0046 |
+| mixed4k 3150 | 2816 | 0.0881 / 0.0826 | 0.0034 |
+| mixed4k 3150 | 3072 | 0.0814 / 0.0826 | 0.0036 |
+| agentic 1500 | 768 | 0.0145 / 0.0119 | 0.0028 |
+| code 641 | 256 | 0.0052 / 0.0056 | 0.0004 |
+| long32k 7019 | 4864, a full 2048 chunk | 0.0171 / 0.0186 | 0.0049 |
+
 ## Floors per chip (4 chips, 110 cores, 1.35 GHz, 512 GB/s; dense weights bfp8 at 3 phases, experts bfp4 at 2)
 
 | Chunk | SWA+MoE FPU / DRAM, us | DSA+MoE | DSA+dense | 42 layers, ms: FPU / DRAM / larger per layer |
