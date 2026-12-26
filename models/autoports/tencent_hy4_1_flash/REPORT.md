@@ -318,6 +318,10 @@ TTFT by prompt length: 128 0.082 s, 512 0.121, 2048 0.302, 4096 0.615, 8192 1.27
 the host's CPUs at the same time, effect not separated). 22 API tests: 22 passed. Determinism: rc 1, the seven known differences between a request alone and beside
 others (two programs), token by token those of the last session. Pair test: every figure as in the last session.
 
+Known limit, seen in this session: one running request with `logprobs` has the whole batch sampled on the host. 16 running requests then get 150-190 tok/s in total
+(93 ms per step) instead of 580-660. The repeat check beside 15 others did that to the SWE tasks and the calibration text from about 13:13 to 13:26Z; I stopped it
+without a result and it runs alone in the next session, on both ways (token chosen by the device, and with log probabilities).
+
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
 (found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
 (relative error against fp32, worst user):
