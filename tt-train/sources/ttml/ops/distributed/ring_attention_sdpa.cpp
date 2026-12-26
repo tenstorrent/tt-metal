@@ -7,6 +7,7 @@
 #include <functional>
 #include <mutex>
 #include <tt-logger/tt-logger.hpp>
+#include <vector>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
@@ -28,6 +29,7 @@ namespace ttml::ops::distributed {
 namespace {
 
 using ttml::metal::AttentionMaskType;
+using ttml::metal::ops::RingLoadBalancing;
 
 constexpr auto kRingFwDirection = ttml::metal::ops::ring_sdpa_fw::RingDirection::Backward;
 constexpr auto kRingBwDirection = ttml::metal::ops::ring_sdpa_bw::RingDirection::Backward;
@@ -57,6 +59,23 @@ struct RingGrads {
     ttnn::Tensor value;
 };
 
+// K/V handles kept from the forward for the backward pass.
+struct RingKV {
+    ttnn::Tensor k_current;
+    ttnn::Tensor v_current;
+    std::vector<ttnn::Tensor> k_steps;
+    std::vector<ttnn::Tensor> v_steps;
+};
+
+struct RingSaved {
+    RingTensors tensors;
+    ttnn::Tensor lse;
+    RingKV kv;
+    RingSpec ring;
+    AttentionMaskType mask_type = AttentionMaskType::Causal;
+    core::distributed::CpSharding cp_sharding = core::distributed::CpSharding::Contiguous;
+};
+
 // Step 0 attends to the device's own K/V, so every device writes every row of output and intermediates.
 // The running output is FP32: the online-softmax rescaling rewrites the whole accumulator every ring step, so a
 // bf16 accumulator compounds ~ring_size rounding errors into the saved O. Backward consumes that O in
@@ -71,7 +90,7 @@ ForwardAccum forward_step0(
     const ttnn::Tensor& output,
     const ttnn::Tensor& intermediates) {
     ttml::metal::ring_sdpa_fw(
-        {{.query = query, .key = key, .value = value, .output = output, .intermediates = intermediates}},
+        {.query = query, .key = key, .value = value, .output = output, .intermediates = intermediates},
         ring.ring_size,
         ring.cp_axis,
         /*step=*/0U,
@@ -80,6 +99,61 @@ ForwardAccum forward_step0(
     return {
         .output = ttnn::typecast(output, kFp32),
         .lse = slice_seq(intermediates, 0U, query.logical_shape()[2], /*width=*/1U)};
+}
+
+// Shifts full K/V around the ring for steps 1..ring_size-1 and invokes on_step(step, k, v).
+RingKV forward_ring_steps(
+    const ttnn::Tensor& key,
+    const ttnn::Tensor& value,
+    const RingSpec& ring,
+    const bool reuse_forward_kv,
+    const auto& on_step) {
+    using ttnn_fixed::distributed::RingShiftDirection;
+    RingKV kv{
+        .k_current = key,
+        .v_current = value,
+        .k_steps = std::vector<ttnn::Tensor>(reuse_forward_kv ? ring.ring_size : 0U),
+        .v_steps = std::vector<ttnn::Tensor>(reuse_forward_kv ? ring.ring_size : 0U)};
+    for (uint32_t step = 1U; step < ring.ring_size; ++step) {
+        kv.k_current = ttnn_fixed::distributed::ring_shift(kv.k_current, ring.cp_axis, RingShiftDirection::Backward);
+        kv.v_current = ttnn_fixed::distributed::ring_shift(kv.v_current, ring.cp_axis, RingShiftDirection::Backward);
+        if (reuse_forward_kv) {
+            kv.k_steps[step] = kv.k_current;
+            kv.v_steps[step] = kv.v_current;
+        }
+        on_step(step, kv.k_current, kv.v_current);
+    }
+    if (reuse_forward_kv) {
+        kv.k_current = ttnn::Tensor();
+        kv.v_current = ttnn::Tensor();
+    }
+    return kv;
+}
+
+// Walks ring steps ring_size-1..1 in reverse, invoking on_step(step, k, v, accum) and shifting dK/dV (and K/V when not
+// saved from forward). Summing the bf16 kernel outputs in FP32 avoids rounding the full running magnitude every step.
+RingGrads backward_ring_steps(const RingSaved& saved, const auto& on_step) {
+    using ttnn_fixed::distributed::RingShiftDirection;
+    RingGrads accum{
+        .query = ttnn::zeros_like(saved.tensors.query->get_value(), kFp32),
+        .key = ttnn::zeros_like(saved.tensors.key->get_value(), kFp32),
+        .value = ttnn::zeros_like(saved.tensors.value->get_value(), kFp32)};
+    const uint32_t cp_axis = saved.ring.cp_axis;
+    ttnn::Tensor k_current = saved.kv.k_current;
+    ttnn::Tensor v_current = saved.kv.v_current;
+    for (uint32_t step = saved.ring.ring_size - 1U; step >= 1U; --step) {
+        const ttnn::Tensor& k = saved.kv.k_steps.empty() ? k_current : saved.kv.k_steps[step];
+        const ttnn::Tensor& v = saved.kv.v_steps.empty() ? v_current : saved.kv.v_steps[step];
+        on_step(step, k, v, accum);
+
+        if (saved.kv.k_steps.empty() && step > 1U) {
+            k_current = ttnn_fixed::distributed::ring_shift(k_current, cp_axis, RingShiftDirection::Forward);
+            v_current = ttnn_fixed::distributed::ring_shift(v_current, cp_axis, RingShiftDirection::Forward);
+        }
+        accum.key = ttnn_fixed::distributed::ring_shift(accum.key, cp_axis, RingShiftDirection::Forward);
+        accum.value = ttnn_fixed::distributed::ring_shift(accum.value, cp_axis, RingShiftDirection::Forward);
+    }
+    return accum;
 }
 
 // Step 0 runs over the full local sequence, so it writes every grad row on every device.
@@ -93,15 +167,15 @@ RingGrads ring_backward_step0(
     const ttnn::Tensor& value = tensors.value->get_value();
     RingGrads grads{.query = ttnn::empty_like(query), .key = ttnn::empty_like(key), .value = ttnn::empty_like(value)};
     ttml::metal::ring_sdpa_bw(
-        {{.grad_output = tensors.out->get_grad(),
-          .attn_output = tensors.out->get_value(),
-          .query = query,
-          .key = key,
-          .value = value,
-          .intermediates = global_intermediates,
-          .grad_query = grads.query,
-          .grad_key = grads.key,
-          .grad_value = grads.value}},
+        {.grad_output = tensors.out->get_grad(),
+         .attn_output = tensors.out->get_value(),
+         .query = query,
+         .key = key,
+         .value = value,
+         .intermediates = global_intermediates,
+         .grad_query = grads.query,
+         .grad_key = grads.key,
+         .grad_value = grads.value},
         ring.ring_size,
         ring.cp_axis,
         /*step=*/0U,
@@ -120,480 +194,176 @@ void apply_ring_grads(const RingTensors& tensors, const RingGrads& accum, const 
         ttnn::typecast(ttnn::add(accum.value, ttnn::typecast(step0.value, kFp32)), tensors.value->get_value().dtype()));
 }
 
-// What the contiguous backward keeps from the forward.
-struct ContiguousSaved {
-    RingTensors tensors;
-    ttnn::Tensor lse;
-    ttnn::Tensor k_current;
-    ttnn::Tensor v_current;
-    std::vector<ttnn::Tensor> k_steps;
-    std::vector<ttnn::Tensor> v_steps;
-    RingSpec ring;
-    AttentionMaskType mask_type = AttentionMaskType::Causal;
-};
-
-// FP32 sum of the grads of ring steps >= 1. Summing the bf16 kernel outputs in bf16 would round the full running
-// magnitude every step.
-RingGrads contiguous_backward_ring_steps(const ContiguousSaved& saved, const ttnn::Tensor& global_intermediates) {
-    using ttnn_fixed::distributed::RingShiftDirection;
+RingGrads contiguous_backward_ring_steps(const RingSaved& saved, const ttnn::Tensor& global_intermediates) {
     const ttnn::Tensor& query = saved.tensors.query->get_value();
     const ttnn::Tensor& key = saved.tensors.key->get_value();
     const ttnn::Tensor& value = saved.tensors.value->get_value();
-    RingGrads accum{
-        .query = ttnn::zeros_like(query, kFp32),
-        .key = ttnn::zeros_like(key, kFp32),
-        .value = ttnn::zeros_like(value, kFp32)};
     const RingGrads zero{
         .query = ttnn::zeros_like(query), .key = ttnn::zeros_like(key), .value = ttnn::zeros_like(value)};
     const RingGrads step_grads{
         .query = ttnn::empty_like(query), .key = ttnn::empty_like(key), .value = ttnn::empty_like(value)};
 
-    const uint32_t cp_axis = saved.ring.cp_axis;
-    ttnn::Tensor k_current = saved.k_current;
-    ttnn::Tensor v_current = saved.v_current;
-    for (uint32_t step = saved.ring.ring_size - 1U; step >= 1U; --step) {
-        const ttnn::Tensor& k = saved.k_steps.empty() ? k_current : saved.k_steps[step];
-        const ttnn::Tensor& v = saved.v_steps.empty() ? v_current : saved.v_steps[step];
-        // Devices the causal schedule skips at this step do not run the kernels, so their step grads must be zero.
-        ttnn::copy(zero.query, step_grads.query);
-        ttnn::copy(zero.key, step_grads.key);
-        ttnn::copy(zero.value, step_grads.value);
-        ttml::metal::ring_sdpa_bw(
-            {{.grad_output = saved.tensors.out->get_grad(),
-              .attn_output = saved.tensors.out->get_value(),
-              .query = query,
-              .key = k,
-              .value = v,
-              .intermediates = global_intermediates,
-              .grad_query = step_grads.query,
-              .grad_key = step_grads.key,
-              .grad_value = step_grads.value}},
-            saved.ring.ring_size,
-            cp_axis,
-            step,
-            saved.mask_type,
-            kRingBwDirection);
-        accum.query = ttnn::add(accum.query, ttnn::typecast(step_grads.query, kFp32));
-        accum.key = ttnn::add(accum.key, ttnn::typecast(step_grads.key, kFp32));
-        accum.value = ttnn::add(accum.value, ttnn::typecast(step_grads.value, kFp32));
-
-        if (saved.k_steps.empty() && step > 1U) {
-            k_current = ttnn_fixed::distributed::ring_shift(k_current, cp_axis, RingShiftDirection::Forward);
-            v_current = ttnn_fixed::distributed::ring_shift(v_current, cp_axis, RingShiftDirection::Forward);
-        }
-        accum.key = ttnn_fixed::distributed::ring_shift(accum.key, cp_axis, RingShiftDirection::Forward);
-        accum.value = ttnn_fixed::distributed::ring_shift(accum.value, cp_axis, RingShiftDirection::Forward);
-    }
-    return accum;
+    return backward_ring_steps(
+        saved, [&](uint32_t step, const ttnn::Tensor& k, const ttnn::Tensor& v, RingGrads& accum) {
+            // Devices the causal schedule skips at this step do not run the kernels, so their step grads must be zero.
+            ttnn::copy(zero.query, step_grads.query);
+            ttnn::copy(zero.key, step_grads.key);
+            ttnn::copy(zero.value, step_grads.value);
+            ttml::metal::ring_sdpa_bw(
+                {.grad_output = saved.tensors.out->get_grad(),
+                 .attn_output = saved.tensors.out->get_value(),
+                 .query = query,
+                 .key = k,
+                 .value = v,
+                 .intermediates = global_intermediates,
+                 .grad_query = step_grads.query,
+                 .grad_key = step_grads.key,
+                 .grad_value = step_grads.value},
+                saved.ring.ring_size,
+                saved.ring.cp_axis,
+                step,
+                saved.mask_type,
+                kRingBwDirection);
+            accum.query = ttnn::add(accum.query, ttnn::typecast(step_grads.query, kFp32));
+            accum.key = ttnn::add(accum.key, ttnn::typecast(step_grads.key, kFp32));
+            accum.value = ttnn::add(accum.value, ttnn::typecast(step_grads.value, kFp32));
+        });
 }
 
-void contiguous_backward(const ContiguousSaved& saved) {
-    // Standard ring-flash-attention backward: every step gets the UNSCALED upstream gradient, the GLOBAL forward
-    // output, and the GLOBAL logsumexp. The sdpa_bw kernels recompute P = exp(scale*QK^T - lse) from the supplied lse,
-    // so the global lse yields the global attention weights restricted to this chunk's columns, and
-    // u = rowsum(dO * O_global) is the global softmax-backward correction. Per-chunk contributions then sum to the
-    // exact dQ/dK/dV. Feeding per-chunk O/lse here would bias dQ/dK (per-chunk u instead of global) — only dV would
-    // come out right.
+RingGrads zigzag_backward_ring_steps(const RingSaved& saved, const ttnn::Tensor& global_intermediates) {
+    static_assert(
+        kRingBwDirection == ttml::metal::ops::ring_sdpa_bw::RingDirection::Backward,
+        "Zig-zag backward relies on Backward ring direction so chunk 0 runs before chunk 1");
+    const ttnn::Tensor& query = saved.tensors.query->get_value();
+    const ttnn::Tensor& key = saved.tensors.key->get_value();
+    const ttnn::Tensor& value = saved.tensors.value->get_value();
+    const ttnn::Tensor zero_query = ttnn::zeros_like(query);
+    // Steps run N-1..1, so every device runs chunk 0 (writes dQ[0:S), dK/dV[0:half)) before switching to chunk 1
+    // (writes dQ[half:S), dK/dV[0:S)). Initializing dK/dV to zero once keeps [half:S) zero during chunk 0 and never
+    // needs a per-step reset; dQ needs a reset before later steps so stale chunk-0 [0:half) values do not leak into
+    // chunk 1.
+    const RingGrads step_grads{
+        .query = ttnn::zeros_like(query), .key = ttnn::zeros_like(key), .value = ttnn::zeros_like(value)};
+
+    return backward_ring_steps(
+        saved, [&](uint32_t step, const ttnn::Tensor& k, const ttnn::Tensor& v, RingGrads& accum) {
+            if (step < saved.ring.ring_size - 1U) {
+                ttnn::copy(zero_query, step_grads.query);
+            }
+            ttml::metal::ring_sdpa_bw(
+                {.grad_output = saved.tensors.out->get_grad(),
+                 .attn_output = saved.tensors.out->get_value(),
+                 .query = query,
+                 .key = k,
+                 .value = v,
+                 .intermediates = global_intermediates,
+                 .grad_query = step_grads.query,
+                 .grad_key = step_grads.key,
+                 .grad_value = step_grads.value},
+                saved.ring.ring_size,
+                saved.ring.cp_axis,
+                step,
+                AttentionMaskType::Causal,
+                kRingBwDirection,
+                RingLoadBalancing::ZigZag);
+            // binary_ng promotes bf16 step grads to FP32 in Dest when adding into the FP32 accumulators.
+            accum.query = ttnn::add(accum.query, step_grads.query);
+            accum.key = ttnn::add(accum.key, step_grads.key);
+            accum.value = ttnn::add(accum.value, step_grads.value);
+        });
+}
+
+void ring_backward(const RingSaved& saved) {
     const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(saved.lse);
-    const RingGrads accum = contiguous_backward_ring_steps(saved, global_intermediates);
+    const RingGrads accum = saved.cp_sharding == core::distributed::CpSharding::ZigZag
+                                ? zigzag_backward_ring_steps(saved, global_intermediates)
+                                : contiguous_backward_ring_steps(saved, global_intermediates);
     const RingGrads step0 = ring_backward_step0(saved.tensors, global_intermediates, saved.ring, saved.mask_type);
     apply_ring_grads(saved.tensors, accum, step0);
 }
 
-autograd::TensorPtr ring_attention_sdpa_contiguous(
+autograd::TensorPtr finish_ring_attention(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    ForwardAccum accum,
+    RingKV kv,
+    const RingSpec& ring,
+    const AttentionMaskType mask_type,
+    const core::distributed::CpSharding cp_sharding) {
+    auto out = autograd::create_tensor(ttnn::typecast(accum.output, query->get_value().dtype()));
+    autograd::GradFunction grad_fn = [saved = RingSaved{
+                                          .tensors = {.query = query, .key = key, .value = value, .out = out},
+                                          .lse = std::move(accum.lse),
+                                          .kv = std::move(kv),
+                                          .ring = ring,
+                                          .mask_type = mask_type,
+                                          .cp_sharding = cp_sharding}]() { ring_backward(saved); };
+    out->set_node(autograd::add_backward_node(std::move(grad_fn), out, query, key, value));
+    return out;
+}
+
+autograd::TensorPtr ring_attention_sdpa_forward(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
     const autograd::TensorPtr& value,
     const RingSpec& ring,
     const AttentionMaskType mask_type,
-    const bool reuse_forward_kv) {
-    using ttnn_fixed::distributed::RingShiftDirection;
+    const bool reuse_forward_kv,
+    const core::distributed::CpSharding cp_sharding) {
+    static_assert(
+        kRingFwDirection == ttml::metal::ops::ring_sdpa_fw::RingDirection::Backward,
+        "Copy-free forward assumes Backward ring direction so skipped / chunk-1 steps precede full-sequence steps");
     const auto& query_tensor = query->get_value();
     const uint32_t seq_len_local = query_tensor.logical_shape()[2];
-    ttnn::Tensor k_current = key->get_value();
-    ttnn::Tensor v_current = value->get_value();
-
-    // Backward at ring step s needs exactly the K/V the forward used at step s. Keeping those handles saves
-    // backward its 2 * (ring_size - 2) K/V shifts, at the cost of 2 * (ring_size - 2) extra K-sized tensors
-    // per device staying alive until this node's backward has run, or until this op returns when no backward
-    // node is registered.
-    std::vector<ttnn::Tensor> k_steps(reuse_forward_kv ? ring.ring_size : 0U);
-    std::vector<ttnn::Tensor> v_steps(reuse_forward_kv ? ring.ring_size : 0U);
+    const bool is_zigzag = cp_sharding == core::distributed::CpSharding::ZigZag;
+    if (is_zigzag) {
+        TT_FATAL(
+            seq_len_local % (2U * tt::constants::TILE_HEIGHT) == 0U,
+            "Zig-zag ring attention splits the local sequence ({} tokens) into two halves, so it must be a multiple of "
+            "{}",
+            seq_len_local,
+            2U * tt::constants::TILE_HEIGHT);
+    }
 
     ttnn::Tensor output_tensor = ttnn::empty_like(query_tensor);
-    ttnn::Tensor intermediate_tensor = make_intermediates(query_tensor, seq_len_local);
-    const ttnn::Tensor no_contrib_intermediate = make_no_contrib_intermediates(query_tensor, seq_len_local);
-    ForwardAccum accum =
-        forward_step0(query_tensor, k_current, v_current, ring, mask_type, output_tensor, intermediate_tensor);
-
-    for (uint32_t step = 1U; step < ring.ring_size; ++step) {
-        k_current = ttnn_fixed::distributed::ring_shift(k_current, ring.cp_axis, RingShiftDirection::Backward);
-        v_current = ttnn_fixed::distributed::ring_shift(v_current, ring.cp_axis, RingShiftDirection::Backward);
-        if (reuse_forward_kv) {
-            k_steps[step] = k_current;
-            v_steps[step] = v_current;
-        }
-        // Devices the causal schedule skips at this step keep the -inf lse, so the merge ignores this step.
-        if (mask_type == AttentionMaskType::Causal) {
-            ttnn::copy(no_contrib_intermediate, intermediate_tensor);
-        }
-        ttml::metal::ring_sdpa_fw(
-            {{.query = query_tensor,
-              .key = k_current,
-              .value = v_current,
-              .output = output_tensor,
-              .intermediates = intermediate_tensor}},
-            ring.ring_size,
-            ring.cp_axis,
-            step,
-            mask_type,
-            kRingFwDirection);
-        // A device that skips this step re-merges the finite output step 0 wrote, with weight 0.
-        online_softmax_merge(accum.output, accum.lse, output_tensor, intermediate_tensor);
-    }
-
-    auto out = autograd::create_tensor(ttnn::typecast(accum.output, query_tensor.dtype()));
-    if (reuse_forward_kv) {
-        // The backward reads k_steps / v_steps; do not hold a second reference to the last step's K/V.
-        k_current = ttnn::Tensor();
-        v_current = ttnn::Tensor();
-    }
-    autograd::GradFunction grad_fn = [saved = ContiguousSaved{
-                                          .tensors = {.query = query, .key = key, .value = value, .out = out},
-                                          .lse = std::move(accum.lse),
-                                          .k_current = std::move(k_current),
-                                          .v_current = std::move(v_current),
-                                          .k_steps = std::move(k_steps),
-                                          .v_steps = std::move(v_steps),
-                                          .ring = ring,
-                                          .mask_type = mask_type}]() { contiguous_backward(saved); };
-    out->set_node(autograd::add_backward_node(std::move(grad_fn), out, query, key, value));
-    return out;
-}
-
-// FP32 running output and logsumexp of each sequence half.
-struct ZigZagForwardAccum {
-    SeqHalves output;
-    SeqHalves lse;
-};
-
-struct ZigZagForwardBuffers {
-    ttnn::Tensor no_contrib_intermediates;
-    ttnn::Tensor cross_output;
-    ttnn::Tensor cross_intermediates;
-    std::array<ttnn::Tensor, 2> chunk_output;
-    std::array<ttnn::Tensor, 2> chunk_intermediates;
-};
-
-ZigZagForwardAccum zigzag_forward_step0(
-    const ttnn::Tensor& query, const ttnn::Tensor& key, const ttnn::Tensor& value, const RingSpec& ring) {
-    const ForwardAccum step0 = forward_step0(
-        query,
-        key,
-        value,
+    ForwardAccum accum = forward_step0(
+        query_tensor,
+        key->get_value(),
+        value->get_value(),
         ring,
-        AttentionMaskType::Causal,
-        ttnn::empty_like(query),
-        make_intermediates(query, query.logical_shape()[2]));
-    return {.output = split_seq(step0.output), .lse = split_seq(step0.lse)};
-}
+        mask_type,
+        output_tensor,
+        make_intermediates(query_tensor, seq_len_local));
 
-ZigZagForwardBuffers make_zigzag_forward_buffers(const ttnn::Tensor& query, const ttnn::Tensor& q_half) {
-    const uint32_t half = q_half.logical_shape()[2];
-    // Chunk outputs must be finite where a rank does not write them: the merge multiplies them by exp(-inf) = 0.
-    ZigZagForwardBuffers buffers{
-        .no_contrib_intermediates = make_no_contrib_intermediates(query, half),
-        .cross_output = ttnn::empty_like(q_half),
-        .cross_intermediates = make_intermediates(query, half),
-        .chunk_output = {ttnn::zeros_like(q_half), ttnn::zeros_like(q_half)},
-        .chunk_intermediates = {make_intermediates(query, half), make_intermediates(query, half)}};
-    ttnn::copy(buffers.no_contrib_intermediates, buffers.chunk_intermediates[0]);
-    return buffers;
-}
+    // With Backward ring direction, every device runs skipped / chunk-1 steps first and full-sequence steps second.
+    // Starting intermediate_tensor at -inf once (while output_tensor holds step 0's finite values) keeps untouched
+    // rows at weight 0 in online_softmax_merge with zero per-step copies.
+    const ttnn::Tensor intermediate_tensor = make_no_contrib_intermediates(query_tensor, seq_len_local);
+    const RingLoadBalancing load_balancing = is_zigzag ? RingLoadBalancing::ZigZag : RingLoadBalancing::None;
 
-void zigzag_forward_step(
-    const SeqHalves& q,
-    const SeqHalves& k,
-    const SeqHalves& v,
-    uint32_t step,
-    const RingSpec& ring,
-    ZigZagForwardBuffers& buffers,
-    ZigZagForwardAccum& accum) {
-    ttml::metal::ring_sdpa_fw(
-        {{.query = q.second,
-          .key = k.first,
-          .value = v.first,
-          .output = buffers.cross_output,
-          .intermediates = buffers.cross_intermediates}},
-        ring.ring_size,
-        ring.cp_axis,
-        step,
-        AttentionMaskType::None,
-        kRingFwDirection);
+    RingKV kv = forward_ring_steps(
+        key->get_value(),
+        value->get_value(),
+        ring,
+        reuse_forward_kv,
+        [&](uint32_t step, const ttnn::Tensor& k, const ttnn::Tensor& v) {
+            ttml::metal::ring_sdpa_fw(
+                {.query = query_tensor,
+                 .key = k,
+                 .value = v,
+                 .output = output_tensor,
+                 .intermediates = intermediate_tensor},
+                ring.ring_size,
+                ring.cp_axis,
+                step,
+                mask_type,
+                kRingFwDirection,
+                load_balancing);
+            online_softmax_merge(accum.output, accum.lse, output_tensor, intermediate_tensor);
+        });
 
-    // A rank computes chunk 1 for its first steps, then chunk 0. Reset chunk 1's lse to -inf every step so the
-    // merge ignores it after the switch; chunk 0 starts at -inf and is written at every step after the switch.
-    ttnn::copy(buffers.no_contrib_intermediates, buffers.chunk_intermediates[1]);
-    ttml::metal::ring_sdpa_fw(
-        {{.query = q.first,
-          .key = k.first,
-          .value = v.first,
-          .output = buffers.chunk_output[0],
-          .intermediates = buffers.chunk_intermediates[0]},
-         {.query = q.second,
-          .key = k.second,
-          .value = v.second,
-          .output = buffers.chunk_output[1],
-          .intermediates = buffers.chunk_intermediates[1]}},
-        ring.ring_size,
-        ring.cp_axis,
-        step,
-        AttentionMaskType::Causal,
-        kRingFwDirection,
-        ttml::metal::ops::RingLoadBalancing::ZigZag);
-
-    online_softmax_merge(accum.output.second, accum.lse.second, buffers.cross_output, buffers.cross_intermediates);
-    online_softmax_merge(accum.output.first, accum.lse.first, buffers.chunk_output[0], buffers.chunk_intermediates[0]);
-    online_softmax_merge(
-        accum.output.second, accum.lse.second, buffers.chunk_output[1], buffers.chunk_intermediates[1]);
-}
-
-// What the zig-zag backward keeps from the forward.
-struct ZigZagSaved {
-    RingTensors tensors;
-    SeqHalves lse;
-    SeqHalves k_current;
-    SeqHalves v_current;
-    std::vector<SeqHalves> k_steps;
-    std::vector<SeqHalves> v_steps;
-    RingSpec ring;
-};
-
-struct ZigZagBackwardInputs {
-    SeqHalves query;
-    SeqHalves attn_output;
-    SeqHalves grad_output;
-    SeqHalves intermediates;
-};
-
-struct ZigZagGradBuffers {
-    ttnn::Tensor zero_Q_half;
-    ttnn::Tensor zero_K_half;
-    ttnn::Tensor zero_V_half;
-    ttnn::Tensor grad_Q_cross;
-    ttnn::Tensor grad_K_cross;
-    ttnn::Tensor grad_V_cross;
-    std::array<ttnn::Tensor, 2> grad_Q_chunk;
-    std::array<ttnn::Tensor, 2> grad_K_chunk;
-    std::array<ttnn::Tensor, 2> grad_V_chunk;
-};
-
-// FP32 running grads of each sequence half.
-struct ZigZagGradAccum {
-    SeqHalves query;
-    SeqHalves key;
-    SeqHalves value;
-};
-
-ttnn::Tensor zeros_with_seq_len(const ttnn::Tensor& like, uint32_t seq_len) {
-    const auto& shape = like.logical_shape();
-    return ttnn::zeros(
-        ttnn::Shape{shape[0], shape[1], seq_len, shape[3]},
-        like.dtype(),
-        like.layout(),
-        std::ref(*like.device()),
-        like.memory_config());
-}
-
-ZigZagGradBuffers make_zigzag_grad_buffers(
-    const ttnn::Tensor& q_half, const ttnn::Tensor& key, const ttnn::Tensor& value) {
-    const uint32_t half = q_half.logical_shape()[2];
-    const ttnn::Tensor zero_Q = ttnn::zeros_like(q_half);
-    const ttnn::Tensor zero_K = zeros_with_seq_len(key, half);
-    const ttnn::Tensor zero_V = zeros_with_seq_len(value, half);
-    return {
-        .zero_Q_half = zero_Q,
-        .zero_K_half = zero_K,
-        .zero_V_half = zero_V,
-        .grad_Q_cross = ttnn::empty_like(zero_Q),
-        .grad_K_cross = ttnn::empty_like(zero_K),
-        .grad_V_cross = ttnn::empty_like(zero_V),
-        .grad_Q_chunk = {ttnn::empty_like(zero_Q), ttnn::zeros_like(zero_Q)},
-        .grad_K_chunk = {ttnn::empty_like(zero_K), ttnn::zeros_like(zero_K)},
-        .grad_V_chunk = {ttnn::empty_like(zero_V), ttnn::zeros_like(zero_V)}};
-}
-
-ZigZagGradAccum make_zigzag_grad_accum(const ZigZagGradBuffers& buffers) {
-    return {
-        .query =
-            {ttnn::zeros_like(buffers.zero_Q_half, ttnn::DataType::FLOAT32),
-             ttnn::zeros_like(buffers.zero_Q_half, ttnn::DataType::FLOAT32)},
-        .key =
-            {ttnn::zeros_like(buffers.zero_K_half, ttnn::DataType::FLOAT32),
-             ttnn::zeros_like(buffers.zero_K_half, ttnn::DataType::FLOAT32)},
-        .value = {
-            ttnn::zeros_like(buffers.zero_V_half, ttnn::DataType::FLOAT32),
-            ttnn::zeros_like(buffers.zero_V_half, ttnn::DataType::FLOAT32)}};
-}
-
-void zigzag_backward_step(
-    const ZigZagBackwardInputs& in,
-    const SeqHalves& k,
-    const SeqHalves& v,
-    uint32_t step,
-    const RingSpec& ring,
-    ZigZagGradBuffers& buffers) {
-    ttml::metal::ring_sdpa_bw(
-        {{.grad_output = in.grad_output.second,
-          .attn_output = in.attn_output.second,
-          .query = in.query.second,
-          .key = k.first,
-          .value = v.first,
-          .intermediates = in.intermediates.second,
-          .grad_query = buffers.grad_Q_cross,
-          .grad_key = buffers.grad_K_cross,
-          .grad_value = buffers.grad_V_cross}},
-        ring.ring_size,
-        ring.cp_axis,
-        step,
-        AttentionMaskType::None,
-        kRingBwDirection);
-
-    // Steps run backwards here, so a rank computes chunk 0 first, then chunk 1. Both chunks' grads are summed,
-    // so zero chunk 0 every step: after the switch it would add its last grads again.
-    ttnn::copy(buffers.zero_Q_half, buffers.grad_Q_chunk[0]);
-    ttnn::copy(buffers.zero_K_half, buffers.grad_K_chunk[0]);
-    ttnn::copy(buffers.zero_V_half, buffers.grad_V_chunk[0]);
-    ttml::metal::ring_sdpa_bw(
-        {{.grad_output = in.grad_output.first,
-          .attn_output = in.attn_output.first,
-          .query = in.query.first,
-          .key = k.first,
-          .value = v.first,
-          .intermediates = in.intermediates.first,
-          .grad_query = buffers.grad_Q_chunk[0],
-          .grad_key = buffers.grad_K_chunk[0],
-          .grad_value = buffers.grad_V_chunk[0]},
-         {.grad_output = in.grad_output.second,
-          .attn_output = in.attn_output.second,
-          .query = in.query.second,
-          .key = k.second,
-          .value = v.second,
-          .intermediates = in.intermediates.second,
-          .grad_query = buffers.grad_Q_chunk[1],
-          .grad_key = buffers.grad_K_chunk[1],
-          .grad_value = buffers.grad_V_chunk[1]}},
-        ring.ring_size,
-        ring.cp_axis,
-        step,
-        AttentionMaskType::Causal,
-        kRingBwDirection,
-        ttml::metal::ops::RingLoadBalancing::ZigZag);
-}
-
-// The cross block's grads go to Q's second half and K/V's first half; chunk c's grads go to half c of Q, K and V.
-void accumulate_zigzag_grads(const ZigZagGradBuffers& buffers, ZigZagGradAccum& accum) {
-    accum.query.first = ttnn::add(accum.query.first, ttnn::typecast(buffers.grad_Q_chunk[0], kFp32));
-    accum.query.second = ttnn::add(
-        accum.query.second,
-        ttnn::add(ttnn::typecast(buffers.grad_Q_cross, kFp32), ttnn::typecast(buffers.grad_Q_chunk[1], kFp32)));
-    accum.key.first = ttnn::add(
-        accum.key.first,
-        ttnn::add(ttnn::typecast(buffers.grad_K_cross, kFp32), ttnn::typecast(buffers.grad_K_chunk[0], kFp32)));
-    accum.key.second = ttnn::add(accum.key.second, ttnn::typecast(buffers.grad_K_chunk[1], kFp32));
-    accum.value.first = ttnn::add(
-        accum.value.first,
-        ttnn::add(ttnn::typecast(buffers.grad_V_cross, kFp32), ttnn::typecast(buffers.grad_V_chunk[0], kFp32)));
-    accum.value.second = ttnn::add(accum.value.second, ttnn::typecast(buffers.grad_V_chunk[1], kFp32));
-}
-
-void zigzag_backward(const ZigZagSaved& saved) {
-    using ttnn_fixed::distributed::RingShiftDirection;
-    const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(concat_seq(saved.lse));
-    const ZigZagBackwardInputs in{
-        .query = split_seq(saved.tensors.query->get_value()),
-        .attn_output = split_seq(saved.tensors.out->get_value()),
-        .grad_output = split_seq(saved.tensors.out->get_grad()),
-        .intermediates = split_seq(global_intermediates)};
-    ZigZagGradBuffers buffers =
-        make_zigzag_grad_buffers(in.query.first, saved.tensors.key->get_value(), saved.tensors.value->get_value());
-    ZigZagGradAccum accum = make_zigzag_grad_accum(buffers);
-
-    const uint32_t cp_axis = saved.ring.cp_axis;
-    SeqHalves k_current = saved.k_current;
-    SeqHalves v_current = saved.v_current;
-    for (uint32_t step = saved.ring.ring_size - 1U; step >= 1U; --step) {
-        const SeqHalves& k = saved.k_steps.empty() ? k_current : saved.k_steps[step];
-        const SeqHalves& v = saved.v_steps.empty() ? v_current : saved.v_steps[step];
-        zigzag_backward_step(in, k, v, step, saved.ring, buffers);
-        accumulate_zigzag_grads(buffers, accum);
-
-        if (saved.k_steps.empty() && step > 1U) {
-            k_current = ring_shift_halves(k_current, cp_axis, RingShiftDirection::Forward);
-            v_current = ring_shift_halves(v_current, cp_axis, RingShiftDirection::Forward);
-        }
-        accum.key = ring_shift_halves(accum.key, cp_axis, RingShiftDirection::Forward);
-        accum.value = ring_shift_halves(accum.value, cp_axis, RingShiftDirection::Forward);
-    }
-    const RingGrads step0 =
-        ring_backward_step0(saved.tensors, global_intermediates, saved.ring, AttentionMaskType::Causal);
-    apply_ring_grads(
-        saved.tensors,
-        {.query = concat_seq(accum.query), .key = concat_seq(accum.key), .value = concat_seq(accum.value)},
-        step0);
-}
-
-autograd::TensorPtr ring_attention_sdpa_zigzag(
-    const autograd::TensorPtr& query,
-    const autograd::TensorPtr& key,
-    const autograd::TensorPtr& value,
-    const RingSpec& ring,
-    const bool reuse_forward_kv) {
-    using ttnn_fixed::distributed::RingShiftDirection;
-    const auto& query_tensor = query->get_value();
-    const uint32_t seq_len_local = query_tensor.logical_shape()[2];
-    TT_FATAL(
-        seq_len_local % (2U * tt::constants::TILE_HEIGHT) == 0U,
-        "Zig-zag ring attention splits the local sequence ({} tokens) into two halves, so it must be a multiple of "
-        "{}",
-        seq_len_local,
-        2U * tt::constants::TILE_HEIGHT);
-
-    const SeqHalves q_halves = split_seq(query_tensor);
-    ZigZagForwardAccum accum = zigzag_forward_step0(query_tensor, key->get_value(), value->get_value(), ring);
-    ZigZagForwardBuffers buffers = make_zigzag_forward_buffers(query_tensor, q_halves.first);
-
-    std::vector<SeqHalves> k_steps(reuse_forward_kv ? ring.ring_size : 0U);
-    std::vector<SeqHalves> v_steps(reuse_forward_kv ? ring.ring_size : 0U);
-    SeqHalves k_current = split_seq(key->get_value());
-    SeqHalves v_current = split_seq(value->get_value());
-    for (uint32_t step = 1U; step < ring.ring_size; ++step) {
-        k_current = ring_shift_halves(k_current, ring.cp_axis, RingShiftDirection::Backward);
-        v_current = ring_shift_halves(v_current, ring.cp_axis, RingShiftDirection::Backward);
-        if (reuse_forward_kv) {
-            k_steps[step] = k_current;
-            v_steps[step] = v_current;
-        }
-        zigzag_forward_step(q_halves, k_current, v_current, step, ring, buffers, accum);
-    }
-
-    auto out = autograd::create_tensor(ttnn::typecast(concat_seq(accum.output), query_tensor.dtype()));
-    if (reuse_forward_kv) {
-        // The backward reads k_steps / v_steps; do not hold a second reference to the last step's K/V.
-        k_current = SeqHalves{ttnn::Tensor(), ttnn::Tensor()};
-        v_current = SeqHalves{ttnn::Tensor(), ttnn::Tensor()};
-    }
-
-    autograd::GradFunction grad_fn = [saved = ZigZagSaved{
-                                          .tensors = {.query = query, .key = key, .value = value, .out = out},
-                                          .lse = std::move(accum.lse),
-                                          .k_current = std::move(k_current),
-                                          .v_current = std::move(v_current),
-                                          .k_steps = std::move(k_steps),
-                                          .v_steps = std::move(v_steps),
-                                          .ring = ring}]() { zigzag_backward(saved); };
-    out->set_node(autograd::add_backward_node(std::move(grad_fn), out, query, key, value));
-    return out;
+    return finish_ring_attention(query, key, value, std::move(accum), std::move(kv), ring, mask_type, cp_sharding);
 }
 
 void warn_once_if_unbalanced(const RingSpec& ring, AttentionMaskType mask_type) {
@@ -643,12 +413,20 @@ autograd::TensorPtr ring_attention_sdpa(
     switch (cp_sharding) {
         case core::distributed::CpSharding::Contiguous:
             warn_once_if_unbalanced(ring, mask_type);
-            return ring_attention_sdpa_contiguous(query, key, value, ring, mask_type, reuse_forward_kv);
+            return ring_attention_sdpa_forward(
+                query, key, value, ring, mask_type, reuse_forward_kv, core::distributed::CpSharding::Contiguous);
         case core::distributed::CpSharding::ZigZag:
             TT_FATAL(
                 mask_type == AttentionMaskType::Causal,
                 "Zig-zag CP sharding balances causal attention; use contiguous CP sharding without a causal mask");
-            return ring_attention_sdpa_zigzag(query, key, value, ring, reuse_forward_kv);
+            return ring_attention_sdpa_forward(
+                query,
+                key,
+                value,
+                ring,
+                AttentionMaskType::Causal,
+                reuse_forward_kv,
+                core::distributed::CpSharding::ZigZag);
     }
     TT_THROW("Unknown CP sharding");
 }

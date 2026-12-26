@@ -427,6 +427,19 @@ TEST_F(Mesh1x2RingSDPATest, ZigZagGroupedQueryBackward) {
         /*kv_heads=*/2U);
 }
 
+// CP2 zig-zag with S_local = 64 (half = 32, one K/V tile -> Sk_chunk_t = 1 on rectangular chunks).
+TEST_F(Mesh1x2RingSDPATest, ZigZagSingleTileHalfBackward) {
+    TestRingAttention(
+        /*batch=*/2,
+        /*num_heads=*/4,
+        /*seq_len=*/128,
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag);
+}
+
 TEST_F(Mesh1x2RingSDPATest, ReuseMatchesReshiftBitExact) {
     ExpectReuseMatchesReshiftBitExact(/*seq_len=*/256, ttml::core::distributed::CpSharding::Contiguous);
 }

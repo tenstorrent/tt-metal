@@ -22,7 +22,6 @@
 #include "test_utils/random_data.hpp"
 #include "test_utils/relative_l2.hpp"
 #include "ttnn/operations/creation/creation.hpp"
-#include "ttnn/operations/data_movement/copy/copy.hpp"
 
 namespace {
 
@@ -32,7 +31,6 @@ using tt::constants::TILE_WIDTH;
 using ttml::metal::AttentionMaskType;
 using ttml::metal::ops::get_ring_step_work;
 using ttml::metal::ops::RingLoadBalancing;
-using ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVChunk;
 using ttml::test_utils::CacheExpectation;
 using ttml::test_utils::expect_cache;
 using ttml::test_utils::relative_l2;
@@ -48,7 +46,6 @@ constexpr size_t kB = 1, kH = 4, kG = 2, kC = 128, kD = 64;
 constexpr float kQScale = 3.0F;
 constexpr double kForwardRelTol = 2e-2;
 constexpr double kBackwardRelTol = 5e-2;
-// Absolute: a relative norm hides an LSE offset e, which scales every probability the backward recomputes by exp(e).
 constexpr float kLseAbsTol = 2e-2F;
 
 uint32_t ring_axis_of(const tt::tt_metal::distributed::MeshShape& shape) {
@@ -67,37 +64,43 @@ xt::xarray<float> uniform(const std::array<size_t, 4>& shape, float bound, uint3
     return ttml::test_utils::round_to_bf16(ttml::test_utils::make_uniform_xarray<float>(shape, -bound, bound, seed));
 }
 
-struct Chunk {
-    xt::xarray<float> q, k, v;
-    xt::xarray<float> o;
-    xt::xarray<float> d_o;
-    SdpaForward fw;
-    SdpaGrads bw;
+struct SubRangeData {
+    xt::xarray<float> q, k, v, o, d_o;
+    SdpaForward fw_full;
+    SdpaGrads bw_full;
+    // ZigZag chunk 0: Q[0:S) x K/V[0:half), chunk 1: Q[half:S) x K/V[0:S).
+    SdpaForward fw_c0, fw_c1;
+    SdpaGrads bw_c0, bw_c1;
 };
 
-// Inputs only, with a zero LSE: for calls whose outputs are not compared with the reference.
-std::array<Chunk, 2> make_chunk_inputs(uint32_t seed) {
-    std::array<Chunk, 2> chunks;
-    for (uint32_t i = 0; i < 2; ++i) {
-        auto& chunk = chunks[i];
-        const uint32_t s = seed + 100U * i;
-        chunk.q = uniform({kB, kH, kC, kD}, kQScale, s);
-        chunk.k = uniform({kB, kG, kC, kD}, 1.0F, s + 1);
-        chunk.v = uniform({kB, kG, kC, kD}, 1.0F, s + 2);
-        chunk.o = uniform({kB, kH, kC, kD}, 1.0F, s + 3);
-        chunk.d_o = uniform({kB, kH, kC, kD}, 1.0F, s + 4);
-        chunk.fw.lse = xt::zeros<float>({kB, kH, kC});
-    }
-    return chunks;
-}
+SubRangeData make_data(uint32_t seed) {
+    SubRangeData d;
+    d.q = uniform({kB, kH, kC, kD}, kQScale, seed);
+    d.k = uniform({kB, kG, kC, kD}, 1.0F, seed + 1);
+    d.v = uniform({kB, kG, kC, kD}, 1.0F, seed + 2);
+    d.o = uniform({kB, kH, kC, kD}, 1.0F, seed + 3);
+    d.d_o = uniform({kB, kH, kC, kD}, 1.0F, seed + 4);
 
-std::array<Chunk, 2> make_chunks(uint32_t seed) {
-    auto chunks = make_chunk_inputs(seed);
-    for (auto& chunk : chunks) {
-        chunk.fw = sdpa_forward(chunk.q, chunk.k, chunk.v);
-        chunk.bw = sdpa_backward(chunk.q, chunk.k, chunk.v, chunk.o, chunk.fw.probabilities, chunk.d_o);
-    }
-    return chunks;
+    d.fw_full = sdpa_forward(d.q, d.k, d.v);
+    d.bw_full = sdpa_backward(d.q, d.k, d.v, d.o, d.fw_full.probabilities, d.d_o);
+
+    constexpr size_t half = kC / 2;
+    const xt::xarray<float> k_first = xt::view(d.k, xt::all(), xt::all(), xt::range(0, half), xt::all());
+    const xt::xarray<float> v_first = xt::view(d.v, xt::all(), xt::all(), xt::range(0, half), xt::all());
+    d.fw_c0 = sdpa_forward(d.q, k_first, v_first);
+    // Both backward ranges read the same global LSE, so restrict the full probabilities without renormalizing.
+    const xt::xarray<float> p_first =
+        xt::view(d.fw_full.probabilities, xt::all(), xt::all(), xt::all(), xt::range(0, half));
+    d.bw_c0 = sdpa_backward(d.q, k_first, v_first, d.o, p_first, d.d_o);
+
+    const xt::xarray<float> q_second = xt::view(d.q, xt::all(), xt::all(), xt::range(half, kC), xt::all());
+    const xt::xarray<float> o_second = xt::view(d.o, xt::all(), xt::all(), xt::range(half, kC), xt::all());
+    const xt::xarray<float> do_second = xt::view(d.d_o, xt::all(), xt::all(), xt::range(half, kC), xt::all());
+    d.fw_c1 = sdpa_forward(q_second, d.k, d.v);
+    const xt::xarray<float> p_second =
+        xt::view(d.fw_full.probabilities, xt::all(), xt::all(), xt::range(half, kC), xt::all());
+    d.bw_c1 = sdpa_backward(q_second, d.k, d.v, o_second, p_second, do_second);
+    return d;
 }
 
 xt::xarray<float> lse_to_intermediates(const xt::xarray<float>& lse) {
@@ -139,7 +142,6 @@ float max_abs_diff(const xt::xarray<float>& a, const xt::xarray<float>& b) {
     return xt::amax(xt::abs(a - b))();
 }
 
-// xt::amax skips NaN, so closeness is checked with allclose, which fails on NaN.
 ::testing::AssertionResult lse_close(const xt::xarray<float>& lse, const xt::xarray<float>& reference) {
     if (xt::allclose(lse, reference, /*rtol=*/0.0, /*atol=*/kLseAbsTol)) {
         return ::testing::AssertionSuccess();
@@ -165,16 +167,6 @@ RingSetup ring_setup() {
     return RingSetup{mesh_shape, ring_axis, mesh_shape[ring_axis], static_cast<uint32_t>(mesh_shape.mesh_size())};
 }
 
-uint32_t active_chunk(uint32_t ring_id, uint32_t step, const RingSetup& ring, RingShiftDirection direction) {
-    const auto work = get_ring_step_work(
-        ring_id, step, ring.ring_size, AttentionMaskType::Causal, direction, RingLoadBalancing::ZigZag);
-    EXPECT_TRUE(work.execute);
-    EXPECT_EQ(work.mask_type, AttentionMaskType::None);
-    return work.chunk;
-}
-
-// Runs the op and checks the program cache. The count is read just before the op, after the pass's uploads and
-// fills, which add entries of their own.
 struct CheckedLaunch {
     CacheExpectation expectation;
 
@@ -186,7 +178,6 @@ struct CheckedLaunch {
     }
 };
 
-// keep_alive holds the first pass's tensors so the cache-hit pass binds new buffer addresses.
 template <typename Launch>
 void for_each_direction_step_and_pass(const RingSetup& ring, Launch&& launch) {
     ttml::autograd::ctx().get_device().clear_program_cache();
@@ -194,11 +185,12 @@ void for_each_direction_step_and_pass(const RingSetup& ring, Launch&& launch) {
         for (uint32_t step = 1; step < ring.ring_size; ++step) {
             std::vector<ttnn::Tensor> keep_alive;
             for (uint32_t pass = 0; pass < 2; ++pass) {
-                SCOPED_TRACE(fmt::format(
-                    "direction {} step {} pass {}",
-                    direction == RingShiftDirection::Backward ? "Backward" : "Forward",
-                    step,
-                    pass));
+                SCOPED_TRACE(
+                    fmt::format(
+                        "direction {} step {} pass {}",
+                        direction == RingShiftDirection::Backward ? "Backward" : "Forward",
+                        step,
+                        pass));
                 launch(
                     direction,
                     step,
@@ -210,195 +202,53 @@ void for_each_direction_step_and_pass(const RingSetup& ring, Launch&& launch) {
     }
 }
 
-ttml::metal::RingSDPAFwChunk upload_fw_chunk(const Chunk& chunk) {
+ttml::metal::RingSDPAFwChunk upload_fw(const SubRangeData& d) {
     auto* device = &ttml::autograd::ctx().get_device();
     return {
-        .query = to_device_bf16(chunk.q),
-        .key = to_device_bf16(chunk.k),
-        .value = to_device_bf16(chunk.v),
+        .query = to_device_bf16(d.q),
+        .key = to_device_bf16(d.k),
+        .value = to_device_bf16(d.v),
         .output = ttml::core::full(ttnn::Shape{kB, kH, kC, kD}, kSentinel, device),
         .intermediates =
             ttml::core::full(ttnn::Shape{kB, kH, kC, TILE_WIDTH}, kNegInf, device, ttnn::DataType::FLOAT32)};
 }
 
-ttml::metal::RingSDPABwChunk upload_bw_chunk(const Chunk& chunk) {
+ttml::metal::RingSDPABwChunk upload_bw(const SubRangeData& d, const xt::xarray<float>& lse) {
     auto* device = &ttml::autograd::ctx().get_device();
     return {
-        .grad_output = to_device_bf16(chunk.d_o),
-        .attn_output = to_device_bf16(chunk.o),
-        .query = to_device_bf16(chunk.q),
-        .key = to_device_bf16(chunk.k),
-        .value = to_device_bf16(chunk.v),
-        .intermediates = to_device_fp32(lse_to_intermediates(chunk.fw.lse)),
+        .grad_output = to_device_bf16(d.d_o),
+        .attn_output = to_device_bf16(d.o),
+        .query = to_device_bf16(d.q),
+        .key = to_device_bf16(d.k),
+        .value = to_device_bf16(d.v),
+        .intermediates = to_device_fp32(lse_to_intermediates(lse)),
         .grad_query = ttml::core::full(ttnn::Shape{kB, kH, kC, kD}, kSentinel, device),
         .grad_key = ttml::core::full(ttnn::Shape{kB, kG, kC, kD}, kSentinel, device),
         .grad_value = ttml::core::full(ttnn::Shape{kB, kG, kC, kD}, kSentinel, device)};
 }
 
-RingSDPABwKVChunk to_kv_chunk(const ttml::metal::RingSDPABwChunk& chunk) {
-    return {
-        .grad_output = chunk.grad_output,
-        .query = chunk.query,
-        .key = chunk.key,
-        .value = chunk.value,
-        .intermediates = chunk.intermediates,
-        .grad_key = chunk.grad_key,
-        .grad_value = chunk.grad_value};
+void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPAFwChunk& c) {
+    keep_alive.insert(keep_alive.end(), {c.query, c.key, c.value, c.output, c.intermediates});
 }
 
-void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPAFwChunk& chunk) {
-    keep_alive.insert(keep_alive.end(), {chunk.query, chunk.key, chunk.value, chunk.output, chunk.intermediates});
+void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPABwChunk& c) {
+    keep_alive.insert(keep_alive.end(), {c.grad_output, c.attn_output, c.query, c.key, c.value});
+    keep_alive.insert(keep_alive.end(), {c.intermediates, c.grad_query, c.grad_key, c.grad_value});
 }
 
-void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPABwChunk& chunk) {
-    keep_alive.insert(keep_alive.end(), {chunk.grad_output, chunk.attn_output, chunk.query, chunk.key, chunk.value});
-    keep_alive.insert(keep_alive.end(), {chunk.intermediates, chunk.grad_query, chunk.grad_key, chunk.grad_value});
+ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQChunk query_chunk(const ttml::metal::RingSDPABwChunk& c) {
+    return {c.grad_output, c.attn_output, c.query, c.key, c.value, c.intermediates, c.grad_query};
 }
 
-void expect_zigzag_forward_wrote_assigned_chunks(
-    const RingSetup& ring,
-    RingShiftDirection direction,
-    uint32_t step,
-    const std::array<Chunk, 2>& data,
-    const std::vector<ttml::metal::RingSDPAFwChunk>& fw_chunks) {
-    const std::array<std::vector<xt::xarray<float>>, 2> out_host{
-        per_device(fw_chunks[0].output), per_device(fw_chunks[1].output)};
-    const std::array<std::vector<xt::xarray<float>>, 2> inter_host{
-        per_device(fw_chunks[0].intermediates), per_device(fw_chunks[1].intermediates)};
-
-    for (uint32_t dev = 0; dev < ring.num_devices; ++dev) {
-        const uint32_t ring_id = ring_id_of(dev, ring.mesh_shape, ring.ring_axis);
-        const uint32_t active = active_chunk(ring_id, step, ring, direction);
-        const uint32_t idle = 1U - active;
-        SCOPED_TRACE(fmt::format("device {} (ring id {}) active chunk {}", dev, ring_id, active));
-
-        EXPECT_LT(relative_l2(out_host[active][dev], data[active].fw.output), kForwardRelTol);
-        EXPECT_TRUE(lse_close(lse_column(inter_host[active][dev]), data[active].fw.lse));
-        EXPECT_GT(relative_l2(out_host[active][dev], data[idle].fw.output), 10 * kForwardRelTol);
-        EXPECT_GT(max_abs_diff(lse_column(inter_host[active][dev]), data[idle].fw.lse), 5 * kLseAbsTol);
-
-        EXPECT_TRUE(all_equal(out_host[idle][dev], kSentinel)) << "wrote into the idle chunk's output";
-        EXPECT_TRUE(all_equal(lse_column(inter_host[idle][dev]), kNegInf))
-            << "wrote into the idle chunk's intermediates";
-    }
-}
-
-void expect_zigzag_backward_wrote_assigned_chunks(
-    const RingSetup& ring,
-    RingShiftDirection direction,
-    uint32_t step,
-    const std::array<Chunk, 2>& data,
-    const std::vector<ttml::metal::RingSDPABwChunk>& bw_chunks) {
-    const std::array<std::vector<xt::xarray<float>>, 2> dq_host{
-        per_device(bw_chunks[0].grad_query), per_device(bw_chunks[1].grad_query)};
-    const std::array<std::vector<xt::xarray<float>>, 2> dk_host{
-        per_device(bw_chunks[0].grad_key), per_device(bw_chunks[1].grad_key)};
-    const std::array<std::vector<xt::xarray<float>>, 2> dv_host{
-        per_device(bw_chunks[0].grad_value), per_device(bw_chunks[1].grad_value)};
-
-    for (uint32_t dev = 0; dev < ring.num_devices; ++dev) {
-        const uint32_t ring_id = ring_id_of(dev, ring.mesh_shape, ring.ring_axis);
-        const uint32_t active = active_chunk(ring_id, step, ring, direction);
-        const uint32_t idle = 1U - active;
-        SCOPED_TRACE(fmt::format("device {} (ring id {}) active chunk {}", dev, ring_id, active));
-        const auto& ref = data[active].bw;
-
-        EXPECT_LT(relative_l2(dq_host[active][dev], ref.dq), kBackwardRelTol);
-        EXPECT_LT(relative_l2(dk_host[active][dev], ref.dk), kBackwardRelTol);
-        EXPECT_LT(relative_l2(dv_host[active][dev], ref.dv), kBackwardRelTol);
-
-        EXPECT_TRUE(all_equal(dq_host[idle][dev], kSentinel)) << "wrote into the idle chunk's dQ";
-        EXPECT_TRUE(all_equal(dk_host[idle][dev], kSentinel)) << "wrote into the idle chunk's dK";
-        EXPECT_TRUE(all_equal(dv_host[idle][dev], kSentinel)) << "wrote into the idle chunk's dV";
-    }
-}
-
-void expect_contiguous_step(
-    const RingSetup& ring,
-    RingShiftDirection direction,
-    uint32_t step,
-    const Chunk& data,
-    const ttml::metal::RingSDPAFwChunk& fw_chunk,
-    const ttml::metal::RingSDPABwChunk& bw_chunk) {
-    const auto out_host = per_device(fw_chunk.output);
-    const auto inter_host = per_device(fw_chunk.intermediates);
-    const auto dq_host = per_device(bw_chunk.grad_query);
-    const auto dk_host = per_device(bw_chunk.grad_key);
-    const auto dv_host = per_device(bw_chunk.grad_value);
-
-    for (uint32_t dev = 0; dev < ring.num_devices; ++dev) {
-        const uint32_t ring_id = ring_id_of(dev, ring.mesh_shape, ring.ring_axis);
-        const auto work = get_ring_step_work(
-            ring_id, step, ring.ring_size, AttentionMaskType::Causal, direction, RingLoadBalancing::None);
-        SCOPED_TRACE(fmt::format("device {} (ring id {}) executes {}", dev, ring_id, work.execute));
-
-        if (work.execute) {
-            EXPECT_EQ(work.mask_type, AttentionMaskType::None);
-            EXPECT_LT(relative_l2(out_host[dev], data.fw.output), kForwardRelTol);
-            EXPECT_TRUE(lse_close(lse_column(inter_host[dev]), data.fw.lse));
-            EXPECT_LT(relative_l2(dq_host[dev], data.bw.dq), kBackwardRelTol);
-            EXPECT_LT(relative_l2(dk_host[dev], data.bw.dk), kBackwardRelTol);
-            EXPECT_LT(relative_l2(dv_host[dev], data.bw.dv), kBackwardRelTol);
-        } else {
-            EXPECT_TRUE(all_equal(out_host[dev], kSentinel)) << "skipped device wrote its output";
-            EXPECT_TRUE(all_equal(inter_host[dev], kNegInf)) << "skipped device wrote its intermediates";
-            EXPECT_TRUE(all_equal(dq_host[dev], kSentinel)) << "skipped device wrote its dQ";
-            EXPECT_TRUE(all_equal(dk_host[dev], kSentinel)) << "skipped device wrote its dK";
-            EXPECT_TRUE(all_equal(dv_host[dev], kSentinel)) << "skipped device wrote its dV";
-        }
-    }
-}
-
-auto launch_fw(
-    const RingSetup& ring,
-    std::vector<ttml::metal::RingSDPAFwChunk> chunks,
-    uint32_t step,
-    AttentionMaskType mask_type,
-    RingLoadBalancing load_balancing) {
-    return [ring, chunks = std::move(chunks), step, mask_type, load_balancing] {
-        ttml::metal::ring_sdpa_fw(
-            chunks, ring.ring_size, ring.ring_axis, step, mask_type, RingShiftDirection::Backward, load_balancing);
-    };
-}
-
-auto launch_bw(
-    const RingSetup& ring,
-    std::vector<ttml::metal::RingSDPABwChunk> chunks,
-    uint32_t step,
-    AttentionMaskType mask_type,
-    RingLoadBalancing load_balancing) {
-    return [ring, chunks = std::move(chunks), step, mask_type, load_balancing] {
-        ttml::metal::ring_sdpa_bw(
-            chunks, ring.ring_size, ring.ring_axis, step, mask_type, RingShiftDirection::Backward, load_balancing);
-    };
-}
-
-auto launch_bw_kv(
-    const RingSetup& ring,
-    std::vector<RingSDPABwKVChunk> chunks,
-    uint32_t step,
-    AttentionMaskType mask_type,
-    RingLoadBalancing load_balancing) {
-    const auto u_scaler = ttml::core::zeros(
-        ttnn::Shape{1, 1, kB * kH * kC, TILE_WIDTH}, &ttml::autograd::ctx().get_device(), ttnn::DataType::FLOAT32);
-    return [ring, chunks = std::move(chunks), u_scaler, step, mask_type, load_balancing] {
-        ttnn::prim::ttml_ring_sdpa_bw_kv(
-            chunks,
-            u_scaler,
-            ring.ring_size,
-            ring.ring_axis,
-            step,
-            mask_type,
-            RingShiftDirection::Backward,
-            load_balancing);
-    };
+ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVChunk kv_chunk(const ttml::metal::RingSDPABwChunk& c) {
+    return {c.grad_output, c.query, c.key, c.value, c.intermediates, c.grad_key, c.grad_value};
 }
 
 }  // namespace
 
-// ZigZag forward: each device writes only its assigned chunk, correct on cache miss and hit.
-TEST_F(SystemMeshRingSDPAChunkTest, ZigZagForwardBindsAssignedChunkPerDevice) {
+TEST_F(SystemMeshRingSDPAChunkTest, ZigZagForwardWritesAssignedSubRangePerDevice) {
     const auto ring = ring_setup();
+    constexpr size_t half = kC / 2;
     for_each_direction_step_and_pass(
         ring,
         [&](RingShiftDirection direction,
@@ -406,16 +256,13 @@ TEST_F(SystemMeshRingSDPAChunkTest, ZigZagForwardBindsAssignedChunkPerDevice) {
             uint32_t seed,
             std::vector<ttnn::Tensor>& keep_alive,
             const CheckedLaunch& run_op) {
-            const auto data = make_chunks(seed);
-            const std::vector<ttml::metal::RingSDPAFwChunk> fw_chunks{
-                upload_fw_chunk(data[0]), upload_fw_chunk(data[1])};
-            for (const auto& chunk : fw_chunks) {
-                keep(keep_alive, chunk);
-            }
+            const auto d = make_data(seed);
+            const auto fw = upload_fw(d);
+            keep(keep_alive, fw);
 
             run_op([&] {
                 ttml::metal::ring_sdpa_fw(
-                    fw_chunks,
+                    fw,
                     ring.ring_size,
                     ring.ring_axis,
                     step,
@@ -424,14 +271,37 @@ TEST_F(SystemMeshRingSDPAChunkTest, ZigZagForwardBindsAssignedChunkPerDevice) {
                     RingLoadBalancing::ZigZag);
             });
 
-            expect_zigzag_forward_wrote_assigned_chunks(ring, direction, step, data, fw_chunks);
+            const auto out_host = per_device(fw.output);
+            const auto inter_host = per_device(fw.intermediates);
+            for (uint32_t dev = 0; dev < ring.num_devices; ++dev) {
+                const uint32_t ring_id = ring_id_of(dev, ring.mesh_shape, ring.ring_axis);
+                const auto work = get_ring_step_work(
+                    ring_id, step, ring.ring_size, AttentionMaskType::Causal, direction, RingLoadBalancing::ZigZag);
+                SCOPED_TRACE(fmt::format("device {} (ring id {}) chunk {}", dev, ring_id, work.chunk));
+                if (work.chunk == 0U) {
+                    EXPECT_LT(relative_l2(out_host[dev], d.fw_c0.output), kForwardRelTol);
+                    EXPECT_TRUE(lse_close(lse_column(inter_host[dev]), d.fw_c0.lse));
+                } else {
+                    const xt::xarray<float> out_first =
+                        xt::view(out_host[dev], xt::all(), xt::all(), xt::range(0, half), xt::all());
+                    const xt::xarray<float> out_second =
+                        xt::view(out_host[dev], xt::all(), xt::all(), xt::range(half, kC), xt::all());
+                    const xt::xarray<float> inter_first =
+                        xt::view(inter_host[dev], xt::all(), xt::all(), xt::range(0, half), xt::all());
+                    const xt::xarray<float> lse_second =
+                        xt::view(lse_column(inter_host[dev]), xt::all(), xt::all(), xt::range(half, kC));
+                    EXPECT_TRUE(all_equal(out_first, kSentinel)) << "chunk 1 overwrote [0, half) output";
+                    EXPECT_TRUE(all_equal(inter_first, kNegInf)) << "chunk 1 overwrote [0, half) intermediates";
+                    EXPECT_LT(relative_l2(out_second, d.fw_c1.output), kForwardRelTol);
+                    EXPECT_TRUE(lse_close(lse_second, d.fw_c1.lse));
+                }
+            }
         });
 }
 
-// ZigZag backward: each device writes only its assigned chunk's grads, correct on cache miss and hit.
-TEST_F(SystemMeshRingSDPAChunkTest, ZigZagBackwardBindsAssignedChunkPerDevice) {
+TEST_F(SystemMeshRingSDPAChunkTest, ZigZagBackwardWritesAssignedSubRangePerDevice) {
     const auto ring = ring_setup();
-
+    constexpr size_t half = kC / 2;
     for_each_direction_step_and_pass(
         ring,
         [&](RingShiftDirection direction,
@@ -439,16 +309,12 @@ TEST_F(SystemMeshRingSDPAChunkTest, ZigZagBackwardBindsAssignedChunkPerDevice) {
             uint32_t seed,
             std::vector<ttnn::Tensor>& keep_alive,
             const CheckedLaunch& run_op) {
-            const auto data = make_chunks(seed);
-            const std::vector<ttml::metal::RingSDPABwChunk> bw_chunks{
-                upload_bw_chunk(data[0]), upload_bw_chunk(data[1])};
-            for (const auto& chunk : bw_chunks) {
-                keep(keep_alive, chunk);
-            }
-
+            const auto d = make_data(seed);
+            const auto bw = upload_bw(d, d.fw_full.lse);
+            keep(keep_alive, bw);
             run_op([&] {
                 ttml::metal::ring_sdpa_bw(
-                    bw_chunks,
+                    bw,
                     ring.ring_size,
                     ring.ring_axis,
                     step,
@@ -456,13 +322,42 @@ TEST_F(SystemMeshRingSDPAChunkTest, ZigZagBackwardBindsAssignedChunkPerDevice) {
                     direction,
                     RingLoadBalancing::ZigZag);
             });
-
-            expect_zigzag_backward_wrote_assigned_chunks(ring, direction, step, data, bw_chunks);
+            const auto dq_host = per_device(bw.grad_query);
+            const auto dk_host = per_device(bw.grad_key);
+            const auto dv_host = per_device(bw.grad_value);
+            for (uint32_t dev = 0; dev < ring.num_devices; ++dev) {
+                const uint32_t ring_id = ring_id_of(dev, ring.mesh_shape, ring.ring_axis);
+                const auto work = get_ring_step_work(
+                    ring_id, step, ring.ring_size, AttentionMaskType::Causal, direction, RingLoadBalancing::ZigZag);
+                SCOPED_TRACE(fmt::format("device {} (ring id {}) chunk {}", dev, ring_id, work.chunk));
+                if (work.chunk == 0U) {
+                    const xt::xarray<float> dk_first =
+                        xt::view(dk_host[dev], xt::all(), xt::all(), xt::range(0, half), xt::all());
+                    const xt::xarray<float> dk_second =
+                        xt::view(dk_host[dev], xt::all(), xt::all(), xt::range(half, kC), xt::all());
+                    const xt::xarray<float> dv_first =
+                        xt::view(dv_host[dev], xt::all(), xt::all(), xt::range(0, half), xt::all());
+                    const xt::xarray<float> dv_second =
+                        xt::view(dv_host[dev], xt::all(), xt::all(), xt::range(half, kC), xt::all());
+                    EXPECT_LT(relative_l2(dq_host[dev], d.bw_c0.dq), kBackwardRelTol);
+                    EXPECT_LT(relative_l2(dk_first, d.bw_c0.dk), kBackwardRelTol);
+                    EXPECT_LT(relative_l2(dv_first, d.bw_c0.dv), kBackwardRelTol);
+                    EXPECT_TRUE(all_equal(dk_second, kSentinel)) << "chunk 0 overwrote [half, S) dK";
+                    EXPECT_TRUE(all_equal(dv_second, kSentinel)) << "chunk 0 overwrote [half, S) dV";
+                } else {
+                    const xt::xarray<float> dq_first =
+                        xt::view(dq_host[dev], xt::all(), xt::all(), xt::range(0, half), xt::all());
+                    const xt::xarray<float> dq_second =
+                        xt::view(dq_host[dev], xt::all(), xt::all(), xt::range(half, kC), xt::all());
+                    EXPECT_TRUE(all_equal(dq_first, kSentinel)) << "chunk 1 overwrote [0, half) dQ";
+                    EXPECT_LT(relative_l2(dq_second, d.bw_c1.dq), kBackwardRelTol);
+                    EXPECT_LT(relative_l2(dk_host[dev], d.bw_c1.dk), kBackwardRelTol);
+                    EXPECT_LT(relative_l2(dv_host[dev], d.bw_c1.dv), kBackwardRelTol);
+                }
+            }
         });
 }
 
-// Contiguous causal: executing devices are correct, skipped devices leave caller outputs and grads untouched, on cache
-// miss and hit.
 TEST_F(SystemMeshRingSDPAChunkTest, ContiguousCausalSkippedDevicesKeepCallerOutputsAndGrads) {
     const auto ring = ring_setup();
     for_each_direction_step_and_pass(
@@ -472,212 +367,194 @@ TEST_F(SystemMeshRingSDPAChunkTest, ContiguousCausalSkippedDevicesKeepCallerOutp
             uint32_t seed,
             std::vector<ttnn::Tensor>& keep_alive,
             const CheckedLaunch& run_op) {
-            const auto data = make_chunks(seed)[0];
-            const auto fw_chunk = upload_fw_chunk(data);
-            const auto bw_chunk = upload_bw_chunk(data);
-            keep(keep_alive, fw_chunk);
-            keep(keep_alive, bw_chunk);
+            const auto d = make_data(seed);
+            const auto fw = upload_fw(d);
+            const auto bw = upload_bw(d, d.fw_full.lse);
+            keep(keep_alive, fw);
+            keep(keep_alive, bw);
 
             run_op([&] {
                 ttml::metal::ring_sdpa_fw(
-                    {fw_chunk}, ring.ring_size, ring.ring_axis, step, AttentionMaskType::Causal, direction);
+                    fw, ring.ring_size, ring.ring_axis, step, AttentionMaskType::Causal, direction);
                 ttml::metal::ring_sdpa_bw(
-                    {bw_chunk}, ring.ring_size, ring.ring_axis, step, AttentionMaskType::Causal, direction);
+                    bw, ring.ring_size, ring.ring_axis, step, AttentionMaskType::Causal, direction);
             });
 
-            expect_contiguous_step(ring, direction, step, data, fw_chunk, bw_chunk);
+            const auto out_host = per_device(fw.output);
+            const auto inter_host = per_device(fw.intermediates);
+            const auto dq_host = per_device(bw.grad_query);
+            const auto dk_host = per_device(bw.grad_key);
+            const auto dv_host = per_device(bw.grad_value);
+            for (uint32_t dev = 0; dev < ring.num_devices; ++dev) {
+                const uint32_t ring_id = ring_id_of(dev, ring.mesh_shape, ring.ring_axis);
+                const auto work = get_ring_step_work(
+                    ring_id, step, ring.ring_size, AttentionMaskType::Causal, direction, RingLoadBalancing::None);
+                if (work.execute) {
+                    EXPECT_LT(relative_l2(out_host[dev], d.fw_full.output), kForwardRelTol);
+                    EXPECT_TRUE(lse_close(lse_column(inter_host[dev]), d.fw_full.lse));
+                    EXPECT_LT(relative_l2(dq_host[dev], d.bw_full.dq), kBackwardRelTol);
+                    EXPECT_LT(relative_l2(dk_host[dev], d.bw_full.dk), kBackwardRelTol);
+                    EXPECT_LT(relative_l2(dv_host[dev], d.bw_full.dv), kBackwardRelTol);
+                } else {
+                    EXPECT_TRUE(all_equal(out_host[dev], kSentinel));
+                    EXPECT_TRUE(all_equal(inter_host[dev], kNegInf));
+                    EXPECT_TRUE(all_equal(dq_host[dev], kSentinel));
+                    EXPECT_TRUE(all_equal(dk_host[dev], kSentinel));
+                    EXPECT_TRUE(all_equal(dv_host[dev], kSentinel));
+                }
+            }
         });
 }
 
-// Each op rejects an empty list, a chunk count that does not match the mode, and ZigZag at step 0 or unmasked.
-TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsChunkListsThatDoNotFitTheCall) {
+TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsUnsupportedZigZagCalls) {
     const auto ring = ring_setup();
-    const auto data = make_chunk_inputs(4242U);
-    const std::vector<ttml::metal::RingSDPAFwChunk> fw_chunks{upload_fw_chunk(data[0]), upload_fw_chunk(data[1])};
-    const std::vector<ttml::metal::RingSDPABwChunk> bw_chunks{upload_bw_chunk(data[0]), upload_bw_chunk(data[1])};
+    const auto d = make_data(4242U);
+    const auto fw = upload_fw(d);
+    const auto bw = upload_bw(d, d.fw_full.lse);
 
     EXPECT_THAT(
-        launch_fw(ring, {}, 1U, AttentionMaskType::Causal, RingLoadBalancing::None),
-        ThrowsMessage<std::runtime_error>(HasSubstr("needs at least one chunk")));
-    EXPECT_THAT(
-        [&] { ttnn::prim::ttml_ring_sdpa_bw_q({}, ring.ring_size, ring.ring_axis, 1U, AttentionMaskType::Causal); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("needs at least one chunk")));
-    EXPECT_THAT(
-        launch_bw_kv(ring, {}, 1U, AttentionMaskType::Causal, RingLoadBalancing::None),
-        ThrowsMessage<std::runtime_error>(HasSubstr("needs at least one chunk")));
-    EXPECT_THAT(
-        launch_fw(ring, fw_chunks, 1U, AttentionMaskType::Causal, RingLoadBalancing::None),
-        ThrowsMessage<std::runtime_error>(HasSubstr("expects 1 chunks, got 2")));
-    EXPECT_THAT(
-        launch_bw(ring, {bw_chunks[0]}, 1U, AttentionMaskType::Causal, RingLoadBalancing::ZigZag),
-        ThrowsMessage<std::runtime_error>(HasSubstr("expects 2 chunks, got 1")));
-    EXPECT_THAT(
-        launch_fw(ring, fw_chunks, 0U, AttentionMaskType::Causal, RingLoadBalancing::ZigZag),
+        [&] {
+            ttml::metal::ring_sdpa_fw(
+                fw,
+                ring.ring_size,
+                ring.ring_axis,
+                0U,
+                AttentionMaskType::Causal,
+                RingShiftDirection::Backward,
+                RingLoadBalancing::ZigZag);
+        },
         ThrowsMessage<std::runtime_error>(HasSubstr("not defined for step 0")));
     EXPECT_THAT(
-        launch_bw(ring, bw_chunks, 1U, AttentionMaskType::None, RingLoadBalancing::ZigZag),
+        [&] {
+            ttml::metal::ring_sdpa_bw(
+                bw,
+                ring.ring_size,
+                ring.ring_axis,
+                1U,
+                AttentionMaskType::None,
+                RingShiftDirection::Backward,
+                RingLoadBalancing::ZigZag);
+        },
         ThrowsMessage<std::runtime_error>(HasSubstr("requires a causal mask")));
 }
 
-// A chunk whose shape or memory config differs from chunk 0 is rejected.
-TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsChunksWhoseSpecsDifferFromChunkZero) {
+TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalLengthsAndShortScaler) {
     const auto ring = ring_setup();
-    const auto data = make_chunk_inputs(4244U);
-    const auto fw_chunk = upload_fw_chunk(data[0]);
-    const auto bw_chunk = upload_bw_chunk(data[0]);
-
-    const auto q_short = to_device_bf16(uniform({kB, kH, kC / 2, kD}, kQScale, 7U));
-    const auto kv_short = to_device_bf16(uniform({kB, kG, kC / 2, kD}, 1.0F, 8U));
+    const auto data = make_data(4243U);
+    auto fw = upload_fw(data);
+    auto bw = upload_bw(data, data.fw_full.lse);
     auto* device = &ttml::autograd::ctx().get_device();
-    const ttml::metal::RingSDPAFwChunk fw_short_chunk{
-        .query = q_short,
-        .key = kv_short,
-        .value = kv_short,
-        .output = ttml::core::zeros(q_short.logical_shape(), device),
-        .intermediates = ttml::core::zeros(ttnn::Shape{kB, kH, kC / 2, TILE_WIDTH}, device, ttnn::DataType::FLOAT32)};
-    auto fw_l1_output_chunk = fw_chunk;
-    fw_l1_output_chunk.output = ttnn::to_memory_config(fw_chunk.output, ttnn::L1_MEMORY_CONFIG);
-    auto bw_l1_attn_output_chunk = bw_chunk;
-    bw_l1_attn_output_chunk.attn_output = ttnn::to_memory_config(bw_chunk.attn_output, ttnn::L1_MEMORY_CONFIG);
-    auto bw_kv_l1_grad_key_chunk = to_kv_chunk(bw_chunk);
-    bw_kv_l1_grad_key_chunk.grad_key = ttnn::to_memory_config(bw_chunk.grad_key, ttnn::L1_MEMORY_CONFIG);
+    const auto scaler = [&](uint32_t rows) {
+        constexpr uint32_t heads = kB * kH;
+        return ttml::core::zeros(ttnn::Shape{1, 1, heads * rows, TILE_WIDTH}, device, ttnn::DataType::FLOAT32);
+    };
+    const auto short_scaler = scaler(kC / 2);
+    constexpr auto causal = AttentionMaskType::Causal;
+    EXPECT_THAT(
+        [&] {
+            ttnn::prim::ttml_ring_sdpa_bw_kv(
+                kv_chunk(bw),
+                short_scaler,
+                ring.ring_size,
+                ring.ring_axis,
+                1U,
+                causal,
+                RingShiftDirection::Backward,
+                RingLoadBalancing::ZigZag);
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("U scaler shape")));
 
-    EXPECT_THAT(
-        launch_fw(ring, {fw_chunk, fw_short_chunk}, 1U, AttentionMaskType::Causal, RingLoadBalancing::ZigZag),
-        ThrowsMessage<std::runtime_error>(HasSubstr("Chunk 1 'query'")));
-    EXPECT_THAT(
-        launch_fw(ring, {fw_chunk, fw_l1_output_chunk}, 1U, AttentionMaskType::Causal, RingLoadBalancing::ZigZag),
-        ThrowsMessage<std::runtime_error>(HasSubstr("Chunk 1 'output'")));
-    EXPECT_THAT(
-        launch_bw(ring, {bw_chunk, bw_l1_attn_output_chunk}, 1U, AttentionMaskType::Causal, RingLoadBalancing::ZigZag),
-        ThrowsMessage<std::runtime_error>(HasSubstr("Chunk 1 'attn_output'")));
-    EXPECT_THAT(
-        launch_bw_kv(
-            ring,
-            {to_kv_chunk(bw_chunk), bw_kv_l1_grad_key_chunk},
-            1U,
-            AttentionMaskType::Causal,
-            RingLoadBalancing::ZigZag),
-        ThrowsMessage<std::runtime_error>(HasSubstr("Chunk 1 'grad_key'")));
+    const auto full_scaler = scaler(kC);
+    const auto mismatch = ThrowsMessage<std::runtime_error>(HasSubstr("must agree on batch, sequence length"));
+    constexpr auto direction = RingShiftDirection::Backward;
+    const auto expect_mismatch = [&](uint32_t step, AttentionMaskType mask, RingLoadBalancing mode) {
+        SCOPED_TRACE(step);
+        EXPECT_THAT(
+            [&] { ttml::metal::ring_sdpa_fw(fw, ring.ring_size, ring.ring_axis, step, mask, direction, mode); },
+            mismatch);
+        EXPECT_THAT(
+            [&] {
+                ttnn::prim::ttml_ring_sdpa_bw_q(
+                    query_chunk(bw), ring.ring_size, ring.ring_axis, step, mask, direction, mode);
+            },
+            mismatch);
+        EXPECT_THAT(
+            [&] {
+                ttnn::prim::ttml_ring_sdpa_bw_kv(
+                    kv_chunk(bw), full_scaler, ring.ring_size, ring.ring_axis, step, mask, direction, mode);
+            },
+            mismatch);
+    };
+    // kC - 1 pads to the same number of tiles as Q. An unmasked softmax would count the extra key.
+    for (const auto rows : {kC / 2, kC - 1}) {
+        SCOPED_TRACE(rows);
+        const ttnn::Shape short_shape{kB, kG, static_cast<uint32_t>(rows), kD};
+        fw.key = ttml::core::zeros(short_shape, device);
+        fw.value = ttml::core::zeros(short_shape, device);
+        bw.key = fw.key;
+        bw.value = fw.value;
+        bw.grad_key = ttml::core::zeros(short_shape, device);
+        bw.grad_value = ttml::core::zeros(short_shape, device);
+        expect_mismatch(0U, AttentionMaskType::None, RingLoadBalancing::None);
+        expect_mismatch(0U, causal, RingLoadBalancing::None);
+        expect_mismatch(1U, causal, RingLoadBalancing::None);
+        expect_mismatch(1U, causal, RingLoadBalancing::ZigZag);
+    }
 }
 
-namespace {
-
-tt::tt_metal::TensorTopology seq_sharded_label(const ttnn::Tensor& like, const RingSetup& ring) {
+TEST_F(SystemMeshRingSDPAChunkTest, CallerBuffersKeepTheirTopologyOnCacheMissAndHit) {
     using tt::tt_metal::distributed::MeshMapperConfig;
+    const auto ring = ring_setup();
     ttsl::SmallVector<MeshMapperConfig::Placement> placements(ring.mesh_shape.dims(), MeshMapperConfig::Replicate{});
     placements[ring.ring_axis] = MeshMapperConfig::Shard{2};
-    return tt::tt_metal::TensorTopology(ring.mesh_shape, placements, like.tensor_topology().mesh_coords());
-}
-
-void relabel(const tt::tt_metal::TensorTopology& label, std::vector<ttnn::Tensor> tensors) {
-    for (auto& tensor : tensors) {
-        tensor.update_tensor_topology(label);
-    }
-}
-
-void expect_fw_keeps_caller_labels(
-    const RingSetup& ring,
-    const std::array<Chunk, 2>& data,
-    std::vector<ttnn::Tensor>& keep_alive,
-    const CheckedLaunch& run_op) {
-    const std::vector<ttml::metal::RingSDPAFwChunk> chunks{upload_fw_chunk(data[0]), upload_fw_chunk(data[1])};
-    const auto label = seq_sharded_label(chunks[0].query, ring);
-    std::vector<tt::tt_metal::TensorTopology> before;
-    for (const auto& chunk : chunks) {
-        keep(keep_alive, chunk);
-        relabel(label, {chunk.query, chunk.key, chunk.value});
-        before.insert(before.end(), {chunk.output.tensor_topology(), chunk.intermediates.tensor_topology()});
-        ASSERT_NE(before.back(), label);
-    }
-    run_op([&] {
-        ttnn::prim::ttml_ring_sdpa_fw(
-            chunks,
-            ring.ring_size,
-            ring.ring_axis,
-            /*step=*/1U,
-            AttentionMaskType::Causal,
-            RingShiftDirection::Backward,
-            RingLoadBalancing::ZigZag);
-    });
-    for (uint32_t i = 0; i < 2; ++i) {
-        EXPECT_EQ(chunks[i].output.tensor_topology(), before[2 * i]) << "chunk " << i << " output";
-        EXPECT_EQ(chunks[i].intermediates.tensor_topology(), before[2 * i + 1]) << "chunk " << i << " intermediates";
-    }
-}
-
-std::vector<ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQChunk> to_q_chunks(
-    const std::vector<ttml::metal::RingSDPABwChunk>& chunks) {
-    std::vector<ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQChunk> q_chunks;
-    q_chunks.reserve(chunks.size());
-    for (const auto& chunk : chunks) {
-        q_chunks.push_back(
-            {.grad_output = chunk.grad_output,
-             .attn_output = chunk.attn_output,
-             .query = chunk.query,
-             .key = chunk.key,
-             .value = chunk.value,
-             .intermediates = chunk.intermediates,
-             .grad_query = chunk.grad_query});
-    }
-    return q_chunks;
-}
-
-void expect_bw_keeps_caller_labels(
-    const RingSetup& ring,
-    const std::array<Chunk, 2>& data,
-    std::vector<ttnn::Tensor>& keep_alive,
-    const CheckedLaunch& run_op) {
-    const std::vector<ttml::metal::RingSDPABwChunk> chunks{upload_bw_chunk(data[0]), upload_bw_chunk(data[1])};
-    const auto label = seq_sharded_label(chunks[0].query, ring);
-    std::vector<tt::tt_metal::TensorTopology> before;
-    for (const auto& chunk : chunks) {
-        keep(keep_alive, chunk);
-        relabel(
-            label, {chunk.grad_output, chunk.attn_output, chunk.query, chunk.key, chunk.value, chunk.intermediates});
-        before.insert(
-            before.end(),
-            {chunk.grad_query.tensor_topology(), chunk.grad_key.tensor_topology(), chunk.grad_value.tensor_topology()});
-        ASSERT_NE(before.back(), label);
-    }
-    constexpr auto kMask = AttentionMaskType::Causal;
-    constexpr auto kDirection = RingShiftDirection::Backward;
-    constexpr auto kBalancing = RingLoadBalancing::ZigZag;
-    ttnn::Tensor u_scaler;
-    run_op([&] {
-        const auto q_outputs = ttnn::prim::ttml_ring_sdpa_bw_q(
-            to_q_chunks(chunks), ring.ring_size, ring.ring_axis, /*step=*/1U, kMask, kDirection, kBalancing);
-        u_scaler = q_outputs.u_scaler;
-        ttnn::prim::ttml_ring_sdpa_bw_kv(
-            {to_kv_chunk(chunks[0]), to_kv_chunk(chunks[1])},
-            u_scaler,
-            ring.ring_size,
-            ring.ring_axis,
-            /*step=*/1U,
-            kMask,
-            kDirection,
-            kBalancing);
-    });
-    EXPECT_EQ(u_scaler.tensor_topology(), label) << "u_scaler follows the query";
-    for (uint32_t i = 0; i < 2; ++i) {
-        EXPECT_EQ(chunks[i].grad_query.tensor_topology(), before[3 * i]) << "chunk " << i << " grad_query";
-        EXPECT_EQ(chunks[i].grad_key.tensor_topology(), before[3 * i + 1]) << "chunk " << i << " grad_key";
-        EXPECT_EQ(chunks[i].grad_value.tensor_topology(), before[3 * i + 2]) << "chunk " << i << " grad_value";
-    }
-}
-
-}  // namespace
-
-// The ops return the caller's buffers: TTNN must not relabel them with the label it merges from the inputs.
-TEST_F(SystemMeshRingSDPAChunkTest, CallerBuffersKeepTheirTopologyOnCacheMissAndHit) {
-    const auto ring = ring_setup();
     ttml::autograd::ctx().get_device().clear_program_cache();
     std::vector<ttnn::Tensor> keep_alive;
     for (uint32_t pass = 0; pass < 2; ++pass) {
-        SCOPED_TRACE(fmt::format("pass {}", pass));
+        SCOPED_TRACE(pass);
         const CheckedLaunch run_op{pass == 0 ? CacheExpectation::Miss : CacheExpectation::Hit};
-        const auto data = make_chunk_inputs(500U + pass);
-        expect_fw_keeps_caller_labels(ring, data, keep_alive, run_op);
-        expect_bw_keeps_caller_labels(ring, data, keep_alive, run_op);
+        const auto data = make_data(500U + pass);
+        auto fw = upload_fw(data);
+        auto bw = upload_bw(data, data.fw_full.lse);
+        keep(keep_alive, fw);
+        keep(keep_alive, bw);
+
+        // Inputs are sequence-sharded, but the caller's preallocated outputs are replicated.
+        const auto sharded =
+            tt::tt_metal::TensorTopology(ring.mesh_shape, placements, fw.query.tensor_topology().mesh_coords());
+        for (auto* input :
+             {&fw.query,
+              &fw.key,
+              &fw.value,
+              &bw.grad_output,
+              &bw.attn_output,
+              &bw.query,
+              &bw.key,
+              &bw.value,
+              &bw.intermediates}) {
+            input->update_tensor_topology(sharded);
+        }
+        const auto replicated = fw.output.tensor_topology();
+        ASSERT_NE(replicated, sharded);
+        constexpr auto mask = AttentionMaskType::Causal;
+        constexpr auto direction = RingShiftDirection::Backward;
+        constexpr auto mode = RingLoadBalancing::ZigZag;
+        run_op([&] { ttml::metal::ring_sdpa_fw(fw, ring.ring_size, ring.ring_axis, 1U, mask, direction, mode); });
+        ttnn::Tensor scaler;
+        run_op([&] {
+            scaler = ttnn::prim::ttml_ring_sdpa_bw_q(
+                         query_chunk(bw), ring.ring_size, ring.ring_axis, 1U, mask, direction, mode)
+                         .u_scaler;
+        });
+        keep_alive.push_back(scaler);
+        run_op([&] {
+            ttnn::prim::ttml_ring_sdpa_bw_kv(
+                kv_chunk(bw), scaler, ring.ring_size, ring.ring_axis, 1U, mask, direction, mode);
+        });
+        EXPECT_EQ(scaler.tensor_topology(), sharded);
+        EXPECT_EQ(fw.output.tensor_topology(), replicated);
+        EXPECT_EQ(fw.intermediates.tensor_topology(), replicated);
+        EXPECT_EQ(bw.grad_query.tensor_topology(), replicated);
+        EXPECT_EQ(bw.grad_key.tensor_topology(), replicated);
+        EXPECT_EQ(bw.grad_value.tensor_topology(), replicated);
     }
 }

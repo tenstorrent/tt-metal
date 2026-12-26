@@ -37,7 +37,7 @@ struct RingSDPABwKVChunk {
 };
 
 struct RingSDPABwKVInputs {
-    std::vector<RingSDPABwKVChunk> chunks;
+    RingSDPABwKVChunk chunk;
     ttnn::Tensor u_scaler;  // Precomputed rowsum(dO * O) from Q kernel
 };
 
@@ -54,8 +54,8 @@ struct RingSDPABwKVChunkOutputSpecs {
 using operation_attributes_t = RingSDPABwKVParams;
 using tensor_args_t = RingSDPABwKVInputs;
 
-using tensor_return_value_t = std::vector<RingSDPABwKVChunkOutputs>;
+using tensor_return_value_t = RingSDPABwKVChunkOutputs;
 
-using spec_return_value_t = std::vector<RingSDPABwKVChunkOutputSpecs>;
+using spec_return_value_t = RingSDPABwKVChunkOutputSpecs;
 
 }  // namespace ttml::metal::ops::ring_sdpa_bw::kv

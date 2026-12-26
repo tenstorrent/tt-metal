@@ -2269,8 +2269,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_RingPrimitive_SingleDevice) {
                 core::zeros(ttnn::Shape{1U, 2U, 64U, tt::constants::TILE_WIDTH}, device, ttnn::DataType::FLOAT32);
             // Invoke the ring factory itself, including its runtime-argument override on the second call.
             ttnn::prim::ttml_ring_sdpa_fw(
-                {metal::ops::ring_sdpa_fw::RingSDPAFwChunk{
-                    .query = query, .key = key, .value = value, .output = output, .intermediates = intermediates}},
+                metal::ops::ring_sdpa_fw::RingSDPAFwChunk{
+                    .query = query, .key = key, .value = value, .output = output, .intermediates = intermediates},
                 /*ring_size=*/1U,
                 /*ring_axis=*/0U,
                 /*step=*/0U,

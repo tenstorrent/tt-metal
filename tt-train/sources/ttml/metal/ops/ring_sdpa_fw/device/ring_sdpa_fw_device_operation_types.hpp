@@ -35,7 +35,7 @@ struct RingSDPAFwChunk {
 };
 
 struct RingSDPAFwInputs {
-    std::vector<RingSDPAFwChunk> chunks;
+    RingSDPAFwChunk chunk;
 };
 
 struct RingSDPAFwChunkOutputs {
@@ -51,8 +51,8 @@ struct RingSDPAFwChunkOutputSpecs {
 using operation_attributes_t = RingSDPAFwParams;
 using tensor_args_t = RingSDPAFwInputs;
 
-using tensor_return_value_t = std::vector<RingSDPAFwChunkOutputs>;
+using tensor_return_value_t = RingSDPAFwChunkOutputs;
 
-using spec_return_value_t = std::vector<RingSDPAFwChunkOutputSpecs>;
+using spec_return_value_t = RingSDPAFwChunkOutputSpecs;
 
 }  // namespace ttml::metal::ops::ring_sdpa_fw

@@ -25,9 +25,9 @@ struct RingSDPABwChunk {
     ttnn::Tensor grad_value;
 };
 
-// Each device writes only the grads of the chunk get_ring_step_work assigns it; other grads keep their contents.
+// Each device writes only the sequence sub-range get_ring_step_work assigns it; untouched rows keep their contents.
 void ring_sdpa_bw(
-    std::vector<RingSDPABwChunk> chunks,
+    RingSDPABwChunk chunk,
     uint32_t ring_size,
     uint32_t ring_axis,
     uint32_t step,

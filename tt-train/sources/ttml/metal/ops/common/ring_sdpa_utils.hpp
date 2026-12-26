@@ -6,31 +6,39 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string_view>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/assert.hpp>
 #include <utility>
+#include <vector>
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/sdpa_seq_range.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
 
 namespace ttml::metal::ops {
 
-// ZigZag: with N = ring_size, device d holds global blocks [d | 2N-1-d]; chunks[0] = block d, chunks[1] = block 2N-1-d.
+// ZigZag: with N = ring_size, device d holds global blocks [d | 2N-1-d].
 // Same device layout as ttnn's ring_joint_sdpa is_balanced and ring_distributed_sdpa chunk_1 / chunk_2.
-// At step >= 1, with src = get_ring_source_device(d, step), the device computes chunk 0 if src < d, chunk 1 if src > d,
-// unmasked. At step 0 the caller makes one causal call with RingLoadBalancing::None; at each step >= 1 it adds an
-// unmasked call for Q chunk 1 x K/V chunk 0.
+// At step >= 1, with src = get_ring_source_device(d, step), the device computes:
+//   - src < d (chunk 0): Q[0..S) x K/V[0..S/2), unmasked
+//   - src > d (chunk 1): Q[S/2..S) x K/V[0..S), unmasked
+// At step 0 the caller makes one causal call with RingLoadBalancing::None.
 enum class RingLoadBalancing : uint8_t { None = 0, ZigZag = 1 };
 
-inline uint32_t get_ring_chunk_count(RingLoadBalancing load_balancing) {
-    switch (load_balancing) {
-        case RingLoadBalancing::None: return 1U;
-        case RingLoadBalancing::ZigZag: return 2U;
+inline SDPASequenceRange seq_range_for_work(
+    const RingLoadBalancing load_balancing, const uint32_t chunk, const uint32_t seq_tiles) {
+    if (load_balancing == RingLoadBalancing::None) {
+        return {};
     }
-    TT_THROW("Unknown load balancing {}", static_cast<int>(load_balancing));
+    const uint32_t half_tiles = seq_tiles / 2U;
+    if (chunk == 0U) {
+        return {.q_tile_offset = 0U, .q_num_tiles = seq_tiles, .k_tile_offset = 0U, .k_num_tiles = half_tiles};
+    }
+    return {.q_tile_offset = half_tiles, .q_num_tiles = half_tiles, .k_tile_offset = 0U, .k_num_tiles = seq_tiles};
 }
 
 inline uint32_t get_ring_source_device(
@@ -161,16 +169,10 @@ inline void validate_ring_attributes(const RingAttrs& attrs, const ttnn::Tensor&
 }
 
 template <typename RingAttrs>
-inline void validate_ring_load_balancing(const RingAttrs& attrs, size_t chunk_count) {
-    TT_FATAL(
-        chunk_count == get_ring_chunk_count(attrs.load_balancing),
-        "Load balancing {} expects {} chunks, got {}",
-        static_cast<int>(attrs.load_balancing),
-        get_ring_chunk_count(attrs.load_balancing),
-        chunk_count);
+inline void validate_ring_load_balancing(const RingAttrs& attrs, const ttnn::Tensor& query) {
     switch (attrs.load_balancing) {
         case RingLoadBalancing::None: return;
-        case RingLoadBalancing::ZigZag:
+        case RingLoadBalancing::ZigZag: {
             TT_FATAL(
                 attrs.mask_type == AttentionMaskType::Causal,
                 "Zig-zag load balancing requires a causal mask, got mask type {}",
@@ -179,22 +181,17 @@ inline void validate_ring_load_balancing(const RingAttrs& attrs, size_t chunk_co
                 attrs.step != 0U,
                 "Zig-zag load balancing is not defined for step 0 (every device holds its own K/V); run step 0 as "
                 "one causal call over the full local sequence");
+            const uint32_t seq_len = query.logical_shape()[2];
+            TT_FATAL(
+                seq_len % (2U * tt::constants::TILE_HEIGHT) == 0U,
+                "Zig-zag load balancing splits the local sequence ({} tokens) into two tile-aligned halves, so it must "
+                "be a multiple of {}",
+                seq_len,
+                2U * tt::constants::TILE_HEIGHT);
             return;
+        }
     }
     TT_THROW("Unknown load balancing {}", static_cast<int>(attrs.load_balancing));
-}
-
-// Each device builds its program from the chunk it computes, and chunk-sized buffers (u_scaler) serve every chunk.
-inline void validate_same_spec(
-    const ttnn::Tensor& tensor, const ttnn::Tensor& reference, std::string_view name, size_t c) {
-    check_same_device(tensor, reference, "RingSDPA", fmt::format("chunk {} '{}'", c, name), "chunk 0");
-    TT_FATAL(
-        tensor.tensor_spec() == reference.tensor_spec(),
-        "Chunk {} '{}' spec {} must match chunk 0's spec {}",
-        c,
-        name,
-        tensor.tensor_spec(),
-        reference.tensor_spec());
 }
 
 // Per-tensor device contract of the reused SDPA kernels: on device, allocated,
@@ -215,6 +212,7 @@ inline void validate_sdpa_tensor(
 
 // Q/K/V contract shared by the ring forward and backward operations: the per-tensor
 // device contract plus the shape consistency the reused SDPA kernels assume.
+// Zig-zag varies the active ranges, not the full lengths of the caller's tensors.
 inline void validate_ring_qkv(const ttnn::Tensor& query, const ttnn::Tensor& key, const ttnn::Tensor& value) {
     validate_sdpa_tensor(query, "Query", query);
     validate_sdpa_tensor(key, "Key", query);
