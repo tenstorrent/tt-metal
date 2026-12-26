@@ -232,8 +232,8 @@ Own kernels with tiles of 8 rows; the sparse attention still runs one job per ro
 written again (80 positions from 0 and 80 from 2440 on all layers, 110 around 2048 on layers 0-5). Latents and pooled keys of slots filled with 5 and with 8 rows per
 pass are the same bits. Against the fp32 reference it is as good as the one-user program (KL mean, verify / one-user): reason 0.0091 / 0.0091 (414 tokens),
 code 0.0184 / 0.0177 (512), mixed4k from 2440 0.0074 / 0.0080 (59). It is not bit-equal to the one-user program: the greedy token is the same in 922 of 926 cases
-of the first two texts. So a reply that mixes 1-row steps and passes can leave the text of the one-user program at near-ties; a loop that uses passes only
-(1 row costs 7.8 ms) does not have this.
+of the first two texts. So a reply that mixes 1-row steps and passes can leave the text of the one-user program at near-ties. **Accepted for now as a known limit**, of the same class as one user against the
+16-user program: other order of sums, same distance to fp32. A loop that uses passes only (1 row costs 7.8 ms) does not have it.
 
 **Stop rule:** below 2048 tokens the pass is at the limit of 11 ms, past them 1.3 ms above it, in the zone that asks for named latencies:
 
@@ -244,6 +244,17 @@ of the first two texts. So a reply that mixes 1-row steps and passes can leave t
 | Boundary: 24-26 us from the item's output to the next input, 84 items: scalars and messages | each 5 us saved is 0.4 ms |
 
 With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
+
+### Sparse rows in one job: expected gain, written before building it
+Bound: extra rows that cost nothing save 3 x 14 x 12 = 0.5 ms below 2048 tokens and 3 x 33 x 12 = 1.2 ms past them, so 10.5 and **11.1 ms at best**: this step alone
+cannot bring the pass to 11 ms past 2048 tokens. A row's own work stays: the W cores send its inputs (about 3.5 us), 16-17 units are read, multiplied and passed
+on (4-5 us), its histogram, cut and lists (6-8 us on one core, side by side if each row has a hub core of its own). So 5 us per extra row below 2048 and 9-10
+past them are expected: **0.3 ms and 0.85 ms saved, about 10.7 and 11.4 ms**.
+
+How: up to 4 rows form a batch (8 rows are two batches). Every stage runs over the rows of the batch before the next stage starts. Each row keeps its own list in its
+own order, so its sums have the same bits as alone. The rows' units are numbered one after the other over the 24 cores; if a batch's units do not fit, it is split.
+Rows of the batch that an earlier row's token or finished group concerns get the token's row from L1; the key of a group finished inside the batch is written before
+its block is scored.
 
 ## Hours (agent time, estimated; past items took a quarter to a half of their estimates)
 | Item | h |
