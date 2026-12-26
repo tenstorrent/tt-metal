@@ -1,11 +1,25 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
-Status: the verify pass is built and correct, not served. Acceptance is measured on the served model's own texts at temperature 0.9 with the device's weight formats, the
-drafter's reference agrees with the released code, and the loop is designed. The drafter's kernels are being written; its time on the device is still computed.
+Status: pass, drafter and loop run on the boards and give the tokens of single rows. **Not served:** a test stopped on the boards without a known cause, and the switches between all
+programs with the drafter have not been tested (see "Before it is served").
 
-**Result.** For one user at temperature 0.9, with measured pass times, at most 4 drafts and the confidence head: **244 tokens/s below 2048 tokens (1.52x) and 222 past them
-(1.39x)**, against 160 of the one-user step (6.24 ms; 154 served). The two steps on the pass that are under way would make it 257 and 233. By text 1.36-1.65x below 2048 and
-1.35-1.39x past them. "Past 2048" means positions up to about 4200: **acceptance at 32K and up is not measured.**
+**Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
+own_* texts at temperature 0.9 divided by the measured round.
+
+| Drafts | Round from position 700 / 2300, ms | Pass alone, ms | Tokens a round, below / past 2048 | Tokens/s below 2048 | past 2048 |
+|---|---|---|---|---|---|
+| 1 | 10.41 / 10.79 | 9.15 / 9.64 | 1.78 / 1.77 | 171 (+7 %) | 164 (+2 %) |
+| 2 | 11.56 / 11.92 | 10.10 / 10.82 | 2.32 / 2.32 | 200 (+25 %) | 194 (+21 %) |
+| **3** | 12.39 / 12.99 | 10.89 / 11.83 | 2.67 / 2.65 | **216 (+35 %)** | **204 (+27 %)** |
+| 4 | 13.17 / 14.19 | 11.55 / 13.00 | 2.88 / 2.89 | 219 (+36 %) | 204 (+27 %) |
+
+Streams through `tt/spec/loop.py`, own_chem, 400 tokens each, 3 drafts: at 0.9 with four seeds 207 tokens/s in the mean from 700 and 206 from 2300 (196 to 223); greedy 207 and 205, one stream each.
+The 30 streams with 2, 3 and 4 drafts all have the tokens of single rows. 3 drafts are the setting: 4 bring 1 % below 2048 and nothing past it, where the fifth row starts a second batch.
+"Past 2048" means up to about 4200: **acceptance at 32K and up is not measured.**
+
+The 244 / 222 tokens/s given here before were computed. Wrong in them: the drafter's time (1.0 to 1.6 ms measured as round less pass, 0.75 to 0.86 assumed), and the confidence head, which was counted
+in and is not built. The acceptance holds: 2.62 and 2.70 tokens a round in the streams with 3 drafts at 0.9. Bound of the confidence head: 4 % below and 6 % past 2048 with at most 4 drafts (replay
+with computed times, further down), so about 225 and 216 tokens/s; not built for now.
 
 ## How the drafter works
 Read from vLLM (`vllm/models/hy_v4/nvidia/dfly.py`, `common/dfly_speculator.py`, `common/dfly_inputs.py`, `hy_v4_flash/dfly_config.py`)
@@ -104,7 +118,7 @@ in bfp8, temperature 0.9. The seeds are not in the log, so the noise is drawn fr
 - bfp8 costs nothing visible: fp32 on every fourth batch gives 2.84 below (1760 positions), 2.52 past (1088).
 - 1, 2, 4, 8 neighbouring tokens use 16, 26, 42, 67 experts, past 2048 16, 26, 43, 69: as in the timed passes.
 
-Tokens/s, all four texts, replayed with the measured pass times (table "Sparse rows in one job: measured", between the row counts interpolated), the drafter at 0.72 ms + 0.035 per draft
+(Computed before the drafter ran; the table at the top replaces it.) Tokens/s, all four texts, replayed with the measured pass times (table "Sparse rows in one job: measured", between the row counts interpolated), the drafter at 0.72 ms + 0.035 per draft
 (computed), against a step of 6.24 ms. "Other time" is anything else per pass: sending kernels, host.
 
 | | other time, ms | 3 drafts | 4 drafts | confidence, at most 3 | **at most 4** | at most 7 |
@@ -369,8 +383,16 @@ With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
 
 ### Before it is served
 
+- **OPEN: a stop on the boards** (`tests/test_spec.py 0-41 mixed4k parts ram`, log 1226_142110, 14:39Z). Nothing printed for 150 s, ended by the watchdog, no dump. Either at the start (80 one-user steps, then
+  the first passes, with traces), as in a server, or in a one-user program cut short, which only this test runs. With stand-ins for the boards the test's own logic ends. The test now
+  prints every step, takes a dump, and repeats the start (`starts=20`). To be explained before anything is served.
+- **OPEN: `tests/test_spec_switch.py 2 drafter`.** Without the drafter, on 3 layers, 12 of 12 switches are right (1226_140008). With it, on 42 layers, the first run stopped while building the 16-user
+  program: the snapshot was older than that program's fix 67113f2b5e3.
 - **Multicasts of the sparse layers.** Four hubs, WCORE and HOME sent to the K cores for several rows with nothing that orders them, which the path-reservation fault needs
-  (`tt/kernels/multicasts.md`; the probe lost none in 5.4e8 overlaps). They now write to each core by itself (`to_each`). To be measured: bits as before, time of the pass.
+  (`tt/kernels/multicasts.md`; the probe lost none in 5.4e8 overlaps). They now write to each core by itself (`to_each`). It costs no time: mixed4k at 80, 4 rows 10.943 ms before (9af03cedda3), 10.935
+  after (51f439cd1e5); 8 rows 13.798 and 13.785. Bits: 80 of 80 positions as single rows, on 42 layers, at 0-79 and at 2440-2519.
+- **Times need the lookup tables in RAM.** From disk the pass of 4 rows took 13.54 ms at 2520 and a round with 4 drafts 23.5 ms. The backend's rounds use the ordinary step's host loop and its tables,
+  which are in RAM; the statistics have the mean and the longest ms per round.
 - **Failed checks of the item test** (`tests/test_spec_item.py`), limit 1e-2, worst of 32 heads. "Formats alone" (`format_share`) rounds the reference's own numbers as the devices hold them
   (from the layer's input on, bf16 values, bfp8 weights, to nearest) and nothing else; it is printed beside the checks and is not their limit. In brackets the largest over 21 positions around.
 
@@ -383,11 +405,22 @@ With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
   Cause as far as shown: the exponential (scores up to 13) turns the query's rounding into a head's error, and the formats alone are of the devices' size. An added check holds the sums to the
   position's own figure; from the numbers above it fails at 2047. Query on the latents: 7.8e-3 to 9.4e-3 in the last runs (ok), 1.3e-2 in an earlier one on layer 0 (FAIL); formats alone 0.74e-2 to 0.97e-2.
   - Layer 0's `o_proj` 1.3e-2 and streams 1.9e-2: FAIL. Bfp8 weights alone move them by 1.1e-2 and 1.7e-2; against the reference with these weights they are at 4.5e-3 and 7.8e-3.
-  - Sums from the device's own query, layer 5 at 1030: 1.2e-2, FAIL, **no cause yet**. This is the kernels' own part; to be found before the pass is served.
+  - Sums from the device's own query, layer 5 at 1030: 1.2e-2, FAIL. Cause: the reference took the rows that this pass writes itself from fp32; with the devices' own rows it is 2.2e-3 (layer 0: 9.7e-3 and
+    5.5e-3). Added as a check of its own; the old one stays and fails. Past 2048 the choice of groups comes on top, and the FPU's sums in lanes of 8, both found on the 16-user program.
 
-- **First run of the drafter (1226_135945): the second pass hung, before the drafter ran at all.** A launch found its first entry in the item table as item number mod table length. With the
-  drafter's 15 items behind the pass's, two passes with no drafter between them start in the wrong place: the second one at the drafter's items. Now the pass starts at the table's start and the
-  drafter behind the pass's items (`first_entry` in `s.hpp`). Not yet run.
+- **First run of the drafter (1226_135945): stopped before the drafter ran.** Explanation from the code: a launch found its first entry in the item table as item number mod table length, so the second of
+  two passes with no drafter between them started at the drafter's items. Since dd73cdf633f the pass starts at the table's start and the drafter behind the pass's items (`first_entry` in `s.hpp`).
+  The rerun wrote 95 positions by passes without a drafter between them and went through, as did two longer runs. No dump of the stop exists.
+- **The drafter against fp32** (`tests/test_dfly.py`, limit KL 0.02 + 2 x that of the bfp8 drafter, 24 anchors each, drafts 1 to 4):
+
+  | own_chem | KL | result |
+  |---|---|---|
+  | the model's own text, 600-715 | 0.0015, 0.0029, 0.0010, 0.0043 | ok |
+  | past 2048, 2200-2315 | 0.0013, 0.0025, 0.0056, 0.0040 | ok |
+  | 96-211, 20 of 24 in the prompt | 0.031, 0.020, 0.067, 0.041 | drafts 1, 3, 4 **FAIL** |
+
+  The test's line "below 2048" takes the first and the last row together and says ok; the last row counts as failed. No cause looked for: the pass decides every token, so it can only cost acceptance, and nothing is drafted in a prompt.
+- **The drafter's noise** is the target's: 128 of 128 drafts at 0.9 are the host's choice from the devices' logits with the noise of their position; in 28 of them the noise changed the token.
 
 - **Host path, checked without the boards** (`tests/spec_serve.sh`: real server and plugin, stand-in backend, the backend patch not committed yet): 99 replies with rounds against the plain
   server, 0 differ; 14,007 tokens from 4,132 rounds, 158 dropped, 103 rounds unread; stress with 1, 2 and 24 users without a stop. Structured output, logprobs, penalties, min_p, logit_bias,
@@ -429,6 +462,7 @@ Rows are bit for bit those of one row per pass in every run (0-79, 2440-2519, ow
 
 - mixed4k 2040-2149: KL 0.283, top-1 92.7 % (after the fix 88d229b476c; 0.43 and 91.8 % before). Output of a tool, where fp32 is wrong by 7.3 nats a token. From b82f47fe6f0 to 4b7b9495a55 the
   test did not judge this span; no run in between shows it as ok for its KL.
+- mixed4k 0-79: KL 0.044 (first judged at 9af03cedda3 and 51f439cd1e5, the same in both). Text of the prompt. Against fp32 the pass is 0.021 worse, standard error 0.022: no difference shown.
 - reason 0-79: KL 0.0212. Both programs are equally far from fp32 there, see the last line of the table. To be measured on the full texts.
 
 Not run yet: a batch whose units do not fit (`HY41_SPEC_UNITS=40`; happens when 4 rows choose more than about 144 groups each on one chip), all four programs in one process
@@ -456,7 +490,7 @@ Spent before this: 1.6 h (bound), about 3 h (pass), about 2 h (reference, accept
 API tests and the same-text check pass. It speeds up one user only: at 16 users the experts are most of the step and grow with every row.
 
 ## Uncertain
-- **The drafter's time** (0.72 ms + 0.035 per draft) is computed from DRAM rates and the pass's latencies. Each 0.3 ms more costs 3 %.
-- **Sending the other program's kernels** (0.03-0.1 ms a pass) is an estimate.
+- **One row of the pass costs 7.76 ms, the one-user step 6.24.** Where the 1.5 ms go is not measured. If all of it went away, 3 drafts would give about 230 tokens/s past 2048; that is the ceiling, not an expectation.
+- **own_quantum from 2048 on:** the pass's KL is 0.00116 higher than the one-user program's (0.00042 to 0.00190), without a cause yet. The four texts together are inside the bounds (KL 0.0169, top-1 95.69).
 - **32K and up**: acceptance is measured to about 4200 tokens. The drafter sees 2048 positions, chosen by the target, at any length. To be measured at 32768 on long32k's model-written part, with the pass time there.
 - **Texts**: four, all long science answers with thinking. The six short texts range from 2.2 (prose) to 4.1 (tool call) tokens per pass.
