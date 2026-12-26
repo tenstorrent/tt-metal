@@ -38,6 +38,8 @@ sdpa_bw(
         std::nullopt,  // out = sdpa(Q, K, V) * sigmoid(gate); gate shape (B, H, S, Dv)
     const std::optional<ttnn::Tensor>& preallocated_grad_gate =
         std::nullopt,  // grad_gate output buffer, shape (B, H, S, Dv); may alias attn_output; needs grads.gate
-    const SDPABackwardGrads& grads = {});
+    const SDPABackwardGrads& grads = {},
+    // Key-tile ranges per query tile, as given to sdpa_fw (4 values per query tile); empty visits every tile.
+    const std::vector<uint32_t>& kv_tile_ranges = {});
 
 }  // namespace ttml::metal
