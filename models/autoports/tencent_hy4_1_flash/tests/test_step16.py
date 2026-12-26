@@ -185,6 +185,41 @@ def repeat(layers, ram, rounds):
             at = b
             if stuck(six.d, f"positions {a}-{b - 1}"):
                 return
+        # Two long rows alone on the chips, so each lies on more than three K cores, each pair on a fresh image: the numbers of the sparse layers
+        # start again there, and the 1024th and the 2048th (steps 86 and 171) look like counts of a histogram. Ten steps, 18 times. The context
+        # is the row's own blocks over and over, but the block it writes stands there once. Round 0 only settles what the steps read of each other
+        rng, bad, seen = np.random.default_rng(11), 0, 0
+        for pair in range(12):
+            rows, where = rng.permutation(16)[:2], [4 * int(rng.integers(6000, 7500)), 4 * int(rng.integers(8800, 10300))]
+            where = [w - max(0, w % 256 - 244) for w in where]
+            pos = np.full(16, -1)
+            for u, w in zip(rows, where):
+                pos[u] = w
+                t = np.resize(1 + u * blocks + np.arange(15), w // 256 + 1)
+                t[w // 256] = 1 + u * blocks + 16
+                one.d.table[slot[u], : len(t)] = t
+            one.d._to_all(one.d.table, one.d.pool[3])
+            six.d.arena.now = None
+            first = None
+            for q in range(18):
+                x = []
+                for j in range(10):
+                    six.force([h[2000 + j : 2003 + j] if p >= 0 else [PAD_ID] * 3 for h, p in zip(hist, pos)], [int(p) + j if p >= 0 else -1 for p in pos], slot, greedy)
+                    six.step()
+                    x.append(six.read_logits()[rows].copy())
+                x = np.stack(x)
+                if q > 1:
+                    d = (x != first).any(2)
+                    bad, seen = bad + int(d.sum()), seen + d.size
+                    if d.any():
+                        print(f"RES   rows {rows.tolist()} at {where}, steps {10 * q + 1}-{10 * q + 10} after a load: differ in (step, row) {[(10 * q + 1 + int(i), int(rows[k])) for i, k in np.argwhere(d)]}", flush=True)
+                elif q == 1:
+                    first = x
+                    bad += int(not np.isfinite(x).all() or (np.abs(x).max(2) == 0).any())
+            print(f"RES step: pair {pair} of 12, rows {rows.tolist()} at {where}", flush=True)
+            if stuck(six.d, f"rows at {where}"):
+                return check("two long rows after a load of the image: no wait gave up", False)
+        check("12 pairs of long rows, each through sparse layers 1024 and 2048 after a load of the image: every logit bit for bit", bad == 0, f"{seen - bad} of {seen} rows equal")
         one.close()
 
 
