@@ -1,4 +1,4 @@
-Status: current: board checks of the sparse attention's sums by head and of the drafter's programs | started at: 2026-12-26T13:50:00Z | next: second server session (16-user speed sweep, mixed load, repeat check), prefill past 2048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: soak of the build with the drafter (6fa4716d2b4), then the 16-user options, then one qualification and one server session | started at: 2026-12-26T15:15:00Z | next: prefill past 2048, accuracy at 32K and 131K on the model's own text | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -361,7 +361,9 @@ of single rows:
 
 Changes between all five programs (one user, 16 users, prefill, pass, drafter): 40 of 40 without a differing logit (1226_145306). A stop of the boards in a test of
 single stages (14:39Z and again 14:59Z, dump dfly_1226_150003) came from the test: it cut the one-user program inside a layer, whose readers then wait for an item that
-is not there; complete programs end with a layer. Before it goes into the server: 20 repeated starts, then soak and session.
+is not there; complete programs end with a layer. 20 of 20 repeated starts gave the same logits (1226_150406). In the
+server's code since 6fa4716d2b4, HY41_SPEC=0 by default until a build with it has passed soak and server session. The 16-user sweep and the mixed load are measured on
+that build, not on 9ce1b20a885.
 
 One text only; the acceptance here (2.62 and 2.70 tokens a round with 3 drafts) is that of the four texts (2.67 and 2.65). Planned setting: 3 drafts.
 
