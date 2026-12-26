@@ -1034,3 +1034,16 @@ Study 23:47:45–23:51:52 UTC, 0.069 h after 0.287 h queued.
 Production opt-in implementation estimate 0.08 h source and
 0.07 h device. Use `CASCADE_FUSED_GQA=1` to select this trial.
 Source and analysis 23:50:50–23:53:34 UTC, about 0.046 h.
+
+Use `python verify_attention_stack.py` on a CPU. The fixture
+compiles the actual page traversal, published-bank selection and
+dyadic assignment functions against a checked array of circular
+buffer slots. It tracks ordered intervals and verifies every
+occupied bank, parent/child alignment, final active bank and
+consumption. All 1,516,605 valid worker assignments in each
+arithmetic layout passed, including every 1..8193 page count
+and every dyadic group size. This is a host traversal test.
+It does not simulate the Tensix arithmetic. The five generated
+study sources still matched the 9aa1e408a00 snapshot byte for
+byte after moving the header. Source and CPU checks
+23:57:40–23:58:40 UTC (0.017 h, estimated 0.04 h).
