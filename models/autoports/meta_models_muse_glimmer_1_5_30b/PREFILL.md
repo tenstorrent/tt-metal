@@ -3,7 +3,7 @@
 Status: the served version is tt/prefill.py, the ring version (section "Design"): traces, buckets of 128, 256 and 512
 tokens, the last hidden row for decode's head; attention at HiFi3, feed-forward at HiFi2. It replaced the multicast version
 (last commit with it: f883f2d7c6f), whose measurements are under "Multicast version" at the end. Goals still missed: 128 tokens
-below 20 ms, 32768 below 2.5 s. Not measured: prompts above 32768 tokens. Times in "us" from kernel stamps are cycles / 1350 MHz.
+below 20 ms, 32768 below 2.5 s. Times in "us" from kernel stamps are cycles / 1350 MHz.
 
 ## Before and after the change (measured, snapshot f883f2d7c6f, `tests/test_prefill_serve.py`)
 
@@ -20,6 +20,67 @@ mean AICLK of the four chips (range over the chips) while 32768-token prompts ru
 
 Through tt/generator.py, 128 tokens to the first token: 37.2-38.8 ms before, 24.6-24.8 now. The ring runs at a 19 % lower clock
 than multicast at the same mean board power (about 130 W), so the power limit probably holds it back (not proven).
+
+## All lengths, and the gap by part (`tests/test_prefill_long.py`, `test_prefill_serve.py`; prefill code of 79feb21b193)
+
+Traced, no head, cold prompt. FPU floor: attention's matmuls at HiFi3, feed-forward at HiFi2, 110 cores.
+
+| tokens | seconds | clock, MHz | FPU floor at 1350 MHz, s | FPU utilization at 1350 MHz | at the measured clock |
+|---|---|---|---|---|---|
+| 128 | 0.0230 | not sampled | 0.0058 (DRAM floor 0.0132) | 25 % | |
+| 4096 | 0.505 | not sampled | 0.193 | 38 % | |
+| 32768 | 4.58 | 1043 | 1.68 | 37 % | 48 % |
+| 131072 | 24.1-24.3 | 1120-1127 | 8.42 | 35 % | 42 % |
+| 1048576 | 619 (estimate) | 1310 | 193.7 | 31 % | 32 % |
+
+1048576 is an estimate: the time of 512-token chunks at 17 starts, integrated. The same estimate for 131072 gives 24.4 s, 1 %
+above the full run.
+
+Seconds by part = stage stamps of a 4-layer program (3 sliding layers, 1 global) at six starts, times 13, interpolated over the
+starts, cycles / 1350 MHz. Floor = the part's own tile matmuls on 110 cores.
+
+| part | 4096: time / floor | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|
+| global attention | 0.011 / 0.002 | 0.52 / 0.14 | 7.99 / 2.26 | 502.8 / 144.4 |
+| sliding attention | 0.014 / 0.005 | 0.20 / 0.05 | 1.08 / 0.21 | 9.3 / 1.7 |
+| q, k, v, gate columns | 0.038 / 0.032 | 0.31 / 0.26 | 1.23 / 1.03 | 9.9 / 8.2 |
+| scatter to the attention cores | 0.010 / - | 0.11 / - | 0.57 / - | 5.5 / - |
+| o | 0.028 / 0.014 | 0.23 / 0.11 | 0.92 / 0.46 | 7.3 / 3.7 |
+| gate, up | 0.107 / 0.093 | 0.86 / 0.74 | 3.43 / 2.98 | 27.5 / 23.8 |
+| down | 0.086 / 0.047 | 0.69 / 0.37 | 2.75 / 1.49 | 21.9 / 11.9 |
+| norms, waits for the all-reduce | 0.037 / - | 0.29 / - | 1.18 / - | 9.3 / - |
+| sum at 1350 MHz | 0.33 | 3.19 | 19.2 | 594 |
+| sum at the measured clock | 0.43 (at 1043) | 4.13 | 23.1 | 612 |
+| measured | 0.505 | 4.58 | 24.1 | 619 |
+
+Not explained by the parts: 15, 10, 4 and 1 % of the measured time.
+
+One chunk behind a cached prefix (agent turns), traced, median of 9 from an idle device, ms; floor = max(FPU at 1350 MHz, DRAM):
+
+| start | 256 tokens | floor | 512 tokens | floor |
+|---|---|---|---|---|
+| 0 | 33.5 | 13.2 | 60.4 | 23.4 |
+| 4096 | 37.4 | 13.3 | 64.1 | 24.7 |
+| 32768 | 43.9 | 14.3 | 75.6 | 28.5 |
+| 131072 | 68.0 | 20.9 | 118.5 | 41.8 |
+| end of 1048576 | 281.4 | 82.5 | 545.1 | 165.1 |
+
+## Attention at late starts: what binds (`tests/test_prefill_attend.py`)
+
+Global attention stage of layer 3, one half-chunk of 256 tokens at start 1048064 (8188 KV blocks), ms at 1350 MHz. FPU floor
+5.4 on 110 cores, 6.2 on the 96 that do it. KV reads: 285 MB, 0.56 at 510 GB/s.
+
+| ablation (8538636aecd) | ms |
+|---|---|
+| as built | 18.85 |
+| without exp | 12.03 |
+| without exp and scores | 9.96 |
+| without exp, value sums, row sums | 9.94 |
+| without any compute, blocks still waited for one by one | 9.73 |
+| blocks only received | 9.57 |
+
+The broadcast alone takes half of the time: one core sends 34816 B per 1577 cycles, 30 GB/s, where a NoC link carries 64 B per
+cycle (544 cycles). The rest adds to it instead of hiding under it. My first guess, that the exp alone was the limit, was wrong.
 
 ## Design
 
