@@ -49,6 +49,24 @@ constexpr uint32_t decay_base = 81;
 inline bool decay_worker(uint32_t core) { return core >= decay_base && core < decay_base + 16; }
 #endif
 
+// The B16 bank sweep reuses the B1 gather schedule field.
+// A separate RISC can drain the single-producer CB11 while the
+// writer gathers the next vectors and transposes the prior readout.
+#if BATCH_SIZE == 16 && (MAMBA_PROBE & (1 << 18))
+#define MAMBA_READER_DRAIN 1
+#endif
+inline uint32_t mamba_bank_order(uint32_t core, uint32_t index, bool write) {
+#if BATCH_SIZE == 16 && defined(MAMBA_PROBE)
+    constexpr uint32_t mode = (MAMBA_PROBE >> 16) & 3;
+    if (mode & (write ? 2u : 1u)) {
+        // Every state spans four consecutive banks. Vary the first
+        // bank of the burst across workers, keeping state order intact.
+        return (index + core / 2) % 4;
+    }
+#endif
+    return index;
+}
+
 #ifdef COUNTED_SCAN
 // Older fused-post descriptors use a boolean for the T128 program.
 constexpr uint32_t counted_tokens = COUNTED_SCAN == 1 ? 128 : COUNTED_SCAN;

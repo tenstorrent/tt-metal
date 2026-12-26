@@ -180,8 +180,10 @@ inline void mixer(uint32_t core) {
 #endif
     cb_reserve_back(21, 32);
     if (core < ssm_workers) {
+#ifndef MAMBA_READER_DRAIN
         const uint32_t buf = get_read_ptr(24);
         auto* slots = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buf);
+#endif
         const uint32_t local = get_write_ptr(28);
         auto gather_vectors = [&](uint32_t j) {
             cb_reserve_back(18, 10);
@@ -210,6 +212,7 @@ inline void mixer(uint32_t core) {
             if (j + ssm_slices < BATCH_SIZE) {
                 gather_vectors(j + ssm_slices);
             }
+#ifndef MAMBA_READER_DRAIN
 #if (MAMBA_PROBE & 8192) && BATCH_SIZE == 16
             // Keep the previous four-page write in flight while the
             // compute engine fills the second half of CB11. Never
@@ -228,12 +231,22 @@ inline void mixer(uint32_t core) {
 #ifdef MAMBA_DEFER_STATE
                 save = slots[2 * j] + 1;
 #else
-                for (uint32_t t = 0; t < 4; ++t) {
+                for (uint32_t k = 0; k < 4; ++k) {
+                    const uint32_t t = mamba_bank_order(core, k, true);
                     noc_async_write_page(((slots[2 * j] + 1) * 32 + lane) * 4 + t, state, get_read_ptr(11) + 4096 * t);
                 }
 #endif
             }
+#endif
             cb_wait_front(20, 1);
+#ifdef MAMBA_READER_DRAIN
+            if (j == mamba_first_user(core)) {
+                stamp(12);
+            }
+#endif
+#if BATCH_SIZE == 16
+            stamp(20 + j / ssm_slices);
+#endif
             mamba_transpose<false>(get_read_ptr(20), local + j * 32);
             cb_pop_front(20, 1);
             if constexpr (publish) {
@@ -245,7 +258,7 @@ inline void mixer(uint32_t core) {
                 noc_async_write(y, peer_addr(lane, y), 32);
                 noc_async_write(y + 512, peer_addr(lane, y + 512), 32);
             }
-#ifndef MAMBA_DEFER_STATE
+#if !defined(MAMBA_DEFER_STATE) && !defined(MAMBA_READER_DRAIN)
 #if (MAMBA_PROBE & 8192) && BATCH_SIZE == 16
             if (j + ssm_slices >= BATCH_SIZE)
 #endif
@@ -256,9 +269,11 @@ inline void mixer(uint32_t core) {
 #endif
         }
     }
+#ifndef MAMBA_READER_DRAIN
     if (core < 48 || core < ssm_workers) {
         cb_pop_front(24, 2);
     }
+#endif
     if (core < 48) {
         cb_pop_front(14, 1);
     } else if (core == 48) {

@@ -112,7 +112,8 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
 #else
         for (uint32_t j = mamba_first_user(core); j < mamba_users; j += ssm_slices) {
             cb_reserve_back(10, 4);
-            for (uint32_t t = 0; t < 4; ++t) {
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t t = mamba_bank_order(core, k, false);
                 noc_async_read_page((active[j] * 32 + core % 32) * 4 + t, state, get_write_ptr(10) + t * 4096);
             }
             noc_async_read_barrier();
@@ -121,3 +122,41 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
 #endif
     }
 }
+
+#ifdef MAMBA_READER_DRAIN
+inline void mamba_writeback(uint32_t core) {
+    if (core >= ssm_workers) {
+        return;
+    }
+    const InterleavedAddrGen<true> state = {
+        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 3), .page_size = 4096};
+    // Mixer input metadata stays resident. The writer uses it only
+    // before the first barrier. The first packed state follows it.
+    cb_wait_front(24, 2);
+    const auto* slots = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_read_ptr(24));
+#if MAMBA_PROBE & (1 << 19)
+    constexpr uint32_t group = 2;
+#else
+    constexpr uint32_t group = 1;
+#endif
+    for (uint32_t j = mamba_first_user(core); j < BATCH_SIZE; j += ssm_slices * group) {
+        const uint32_t n = group == 2 && j + ssm_slices < BATCH_SIZE ? 2 : 1;
+        cb_wait_front(11, 4 * n);
+        for (uint32_t item = 0; item < n; ++item) {
+            const uint32_t offset = 2 * (j + ssm_slices * item);
+            const int32_t slot = slots[offset];
+            if (slot < 0 || slots[offset + 1] < 0) {
+                continue;
+            }
+            const uint32_t page = ((slot + 1) * 32 + (core % 32)) * 4;
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t t = mamba_bank_order(core, k, true);
+                noc_async_write_page(page + t, state, get_read_ptr(11) + (item * 4 + t) * 4096);
+            }
+        }
+        noc_async_write_barrier();
+        cb_pop_front(11, 4 * n);
+    }
+    cb_pop_front(24, 2);
+}
+#endif

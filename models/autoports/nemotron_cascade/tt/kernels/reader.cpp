@@ -284,6 +284,9 @@ void kernel_main() {
         }
         fetch(3, get_arg_val<uint32_t>(4), 24 * 84 + core, 8, 84);
     }
+#if defined(MAMBA_READER_DRAIN) && !defined(POST_ONLY)
+    mamba_writeback(core);
+#endif
 #endif
 #if defined(TP_REDUCE) && !defined(READ_RESIDUAL_L1)
 #ifdef EMBED

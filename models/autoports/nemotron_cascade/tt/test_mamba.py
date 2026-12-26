@@ -179,6 +179,11 @@ def exercise(
         if live_state:
             for begin in (0, 32, 64):
                 lanes = ts[:, begin : begin + 32]
+                if not (probe >> 20):
+                    for j in range(6 if begin == 0 else 5):
+                        prev = 11 if j == 0 else 19 + j
+                        d = (lanes[:, :, 20 + j] - lanes[:, :, prev]) % 2**32
+                        print(f"SSM workers {begin} readout {j} median {d.median()} max {d.max()}")
                 for a, b in ((3, 10), (10, 11), (11, 12), (12, 16), (16, 17), (10, 16)):
                     d = ((lanes[:, :, b] - lanes[:, :, a]) % 2**32).float()
                     print(f"SSM workers {begin} stage {a}..{b} median {d.median().item():.0f} max {d.max().item():.0f}")
@@ -252,6 +257,7 @@ def main():
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--bank-sweep", action="store_true", help="Compare B16 state DRAM order and reader writeback.")
     parser.add_argument(
         "--partition-sweep", action="store_true", help="Compare assignment of live B16 rows to 96 recurrent workers."
     )
@@ -305,7 +311,7 @@ def main():
         or args.probe != [None]
     ):
         parser.error("Bucket sweep requires a solo layer-0 dump and 8..128 steps, without other probes")
-    if args.partition_sweep:
+    if args.partition_sweep or args.bank_sweep:
         if (
             args.probe != [None]
             or args.batch != 16
@@ -323,7 +329,12 @@ def main():
             parser.error(
                 "Partition sweep requires live --batch 16 --stagger --against <batch> --solo <solo> --benchmark, without other probes"
             )
-        args.probe = [496 | (schedule << 20) for schedule in range(6)]
+        if args.bank_sweep and args.partition_sweep:
+            parser.error("Run each B16 sweep separately")
+        if args.bank_sweep:
+            args.probe = [496 | (mask << 16) for mask in (*range(8), *range(12, 16))]
+        else:
+            args.probe = [496 | (schedule << 20) for schedule in range(6)]
     if args.face_gather_sweep:
         if (
             args.probe != [None]
@@ -396,7 +407,7 @@ def main():
                     args.against,
                     args.solo,
                     probe,
-                    live_state=args.partition_sweep,
+                    live_state=args.partition_sweep or args.bank_sweep,
                 )
                 if args.also_stagger and (probe is None or (probe & 7) in (0, 1)):
                     exercise(
