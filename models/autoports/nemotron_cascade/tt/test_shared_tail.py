@@ -14,7 +14,9 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=False, finish=False, separate=False):
+def test(
+    mesh, carry=False, repeat=False, packets=False, runs=False, grouped=False, finish=False, separate=False, joint=False
+):
     hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
     weights = Weights()
     out = upload(mesh, torch.zeros(4, 128, 2688), True)
@@ -37,13 +39,15 @@ def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=Fal
                 prompt_groups=True,
                 shared_tail=(0 if mask else 3) if separate else 3 if carry or packets or grouped or finish else mask,
                 independent_rows=bool(separate and mask),
-                local_relay=2 if separate and mask >= 2 else 0,
+                local_relay=2 if separate and (mask >= 2 or joint and mask) else 0,
                 row_offsets=3 if separate and mask else 0,
-                share_up=3 if separate and mask else 0,
-                reader_gather=3 if separate and mask == 3 else 0,
-                ring_finish=mask if finish else 0,
+                share_up=3 if separate and mask and layer["aux"][0].dtype == ttnn.bfloat16 else 0,
+                reader_gather=3 if separate and (mask == 3 or joint and mask) else 0,
+                early_scatter=int(joint and mask >= 2),
+                packed_rank=joint and mask == 3,
+                ring_finish=3 if joint else mask if finish else 0,
                 grouped_shared=mask if grouped else 0,
-                relay_packet=mask + 3 if runs and mask else mask if packets else 0,
+                relay_packet=2 if joint else mask + 3 if runs and mask else mask if packets else 0,
                 carry_expert=mask if carry else 0,
                 timing=stamps,
                 **layer,
@@ -127,11 +131,14 @@ if __name__ == "__main__":
     parser.add_argument("--carry", action="store_true")
     parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--packets", action="store_true")
+    parser.add_argument("--joint", action="store_true")
     parser.add_argument("--separate", action="store_true")
     parser.add_argument("--finish", action="store_true")
     parser.add_argument("--runs", action="store_true")
     parser.add_argument("--grouped", action="store_true")
     args = parser.parse_args()
+    if args.joint:
+        args.separate = True
     if args.separate and (args.finish or args.grouped or args.carry or args.packets or args.runs):
         parser.error("Compare independent row lists separately")
     if args.finish and (args.grouped or args.carry or args.packets or args.runs):
@@ -150,6 +157,8 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        test(dev, args.carry, args.repeat, args.packets, args.runs, args.grouped, args.finish, args.separate)
+        test(
+            dev, args.carry, args.repeat, args.packets, args.runs, args.grouped, args.finish, args.separate, args.joint
+        )
     finally:
         ttnn.close_mesh_device(dev)

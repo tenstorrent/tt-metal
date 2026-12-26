@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Validate token assignment/scatter and FMA order on 1024-row expert waves."""
+"""Validate token assignment/scatter and FMA order on multi-page expert waves."""
 
 import argparse
 import statistics
@@ -19,13 +19,15 @@ def exercise(mesh, weights, data, index, fp32, repeated):
     a = load_layer(mesh, weights, index, "E", 16)
     x = data["hidden"][index]
     if repeated:
-        x = x[0].expand(1024, -1)
+        x = x[0].expand(args.length, -1)
     else:
         # Preserve an unmodified golden block, and vary the others to
         # cover token tails and tiny expert loads.
-        x = torch.cat([x] + [x[torch.randperm(128)] + x.std() * torch.randn_like(x) * 0.12 for _ in range(7)])
+        x = torch.cat(
+            [x] + [x[torch.randperm(128)] + x.std() * torch.randn_like(x) * 0.12 for _ in range(args.length // 128 - 1)]
+        )
     inp = upload(mesh, x, dtype=dtype)
-    out = upload(mesh, torch.zeros((4, 1024, 2688)), True)
+    out = upload(mesh, torch.zeros((4, args.length, 2688)), True)
     timing = ttnn.to_device(host_tensor(mesh, torch.zeros((100, 32), dtype=torch.int32)), mesh)
 
     def step(clock=None):
@@ -68,7 +70,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
     for stages in [[0, 1, 2, 3, 4, 5], [2, 7, 8, 9, 10, 3]]:
         cycles = [((ts[:, :84, k] - ts[:, :84, j]) % 2**32).median().item() for j, k in zip(stages, stages[1:])]
         print("tiles", ts[0, 0, 20].item(), "stages", stages, "cycles", cycles, flush=True)
-    actual = [ttnn.to_torch(t).view(1024, -1).clone() for t in ttnn.get_device_tensors(out)]
+    actual = [ttnn.to_torch(t).view(args.length, -1).clone() for t in ttnn.get_device_tensors(out)]
     assert all(v.isfinite().all() for v in actual)
     ref = upload(mesh, torch.zeros((4, 128, 2688)), True)
     for b, rows in enumerate(x.split(128)):
@@ -76,7 +78,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
         for rank, v in enumerate(ttnn.get_device_tensors(ref)):
             target = ttnn.to_torch(v).view(128, -1)
             torch.testing.assert_close(actual[rank][b * 128 : b * 128 + 128], target, atol=0, rtol=0)
-    print("equals eight T128 calls", flush=True)
+    print("equals", args.length // 128, "T128 calls", flush=True)
     step()
     ttnn.synchronize_device(mesh)
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -94,11 +96,12 @@ def exercise(mesh, weights, data, index, fp32, repeated):
     ttnn.release_trace(mesh, trace)
     print("long expert ms", statistics.median(samples), samples, flush=True)
     for rank, t in enumerate(ttnn.get_device_tensors(out)):
-        torch.testing.assert_close(ttnn.to_torch(t).view(1024, -1), actual[rank], atol=0, rtol=0)
+        torch.testing.assert_close(ttnn.to_torch(t).view(args.length, -1), actual[rank], atol=0, rtol=0)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
+    p.add_argument("--length", type=int, choices=(256, 512, 1024), default=1024)
     p.add_argument("--lines", type=int, choices=[0, 3, 4, 5, 6, 7, 8], default=0)
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--split", type=int, default=0)
