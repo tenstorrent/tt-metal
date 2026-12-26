@@ -73,7 +73,7 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
-          UnpackToDestEn>(icb)));
+          UnpackToDestEn>(icb, block_ct_dim)));
 #endif
     pack_untilize_dest_init_impl<
         block_ct_dim,
@@ -258,8 +258,8 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
     for (uint32_t r = 0; r < block_rt_dim; ++r) {
         MATH((llk_math_wait_for_dest_available()));
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        for (uint32_t c = 0; c < block_ct_dim; ++c) {
 #ifndef ARCH_QUASAR
+        for (uint32_t c = 0; c < block_ct_dim; ++c) {
             UNPACK((llk_unpack_A<
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
@@ -268,19 +268,19 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
             MATH((
                 llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
                     c, icb)));
-#else
-            UNPACK((llk_unpack_A<
-                    BroadcastType::NONE,
-                    false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE,
-                    UnpackToDestEn>(icb, c, c /*dst_tile_index*/)));
-            MATH((llk_math_eltwise_unary_datacopy<
-                  DataCopyType::A2D,
-                  is_fp32_dest_acc_en,
-                  BroadcastType::NONE,
-                  UnpackToDestEn>(c, icb)));
-#endif
         }
+#else
+        UNPACK((llk_unpack_A_block<
+                BroadcastType::NONE,
+                false /*acc_to_dest*/,
+                EltwiseBinaryReuseDestType::NONE,
+                UnpackToDestEn>(icb, 0, block_ct_dim, 0 /*start_dst_tile_index*/)));
+        MATH((llk_math_eltwise_unary_datacopy_block_mop<
+              DataCopyType::A2D,
+              is_fp32_dest_acc_en,
+              BroadcastType::NONE,
+              UnpackToDestEn>(0 /*start_dst_index*/, icb)));
+#endif
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
         PACK((llk_packer_wait_for_math_done()));

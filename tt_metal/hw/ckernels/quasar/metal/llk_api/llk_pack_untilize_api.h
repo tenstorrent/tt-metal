@@ -33,7 +33,7 @@
  * @note Use a non-MX output format for tiles other than 32x32.
  */
 template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim>
-inline void llk_pack_untilize_init(std::uint32_t pack_output) {
+inline void llk_pack_untilize_init(std::uint32_t pack_output, const std::uint32_t block_rt_dim_mop = 1) {
     const std::uint32_t output_id = get_output_id(pack_output);
 
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
@@ -50,7 +50,7 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output) {
     } else {
         llk_pack_program_bfd(output_id);
     }
-    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape);
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape, block_rt_dim_mop);
 }
 
 /**
@@ -75,7 +75,8 @@ inline void llk_pack_untilize(
     std::uint32_t block_rt_dim,
     std::uint32_t pack_output,
     const std::uint32_t block_c_index = 0,
-    const std::uint32_t tile_dst_rt_offset = 0) {
+    const std::uint32_t tile_dst_rt_offset = 0,
+    const std::uint32_t block_rt_dim_mop = 1) {
     static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
     LLK_TDMA_GUARD_NOTE_TDMA(pack_output);  // TEN-4746: real pack (PACR) disarms this dfb
     LLK_REINIT_GUARD_ASSERT_MATCHES(
@@ -103,10 +104,11 @@ inline void llk_pack_untilize(
     const std::uint32_t base_l1 =
         local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].wr_entry_idx * l1_index_per_entry;
 
-    for (std::uint32_t block_rt = 0; block_rt < block_rt_dim; block_rt++) {
+    LLK_ASSERT(block_rt_dim % block_rt_dim_mop == 0, "block_rt_dim must be divisible by block_rt_dim_mop");
+    for (std::uint32_t block_rt = 0; block_rt < block_rt_dim; block_rt += block_rt_dim_mop) {
         const std::uint32_t dest_idx = block_rt * block_ct_dim + tile_dst_rt_offset;
         const std::uint32_t l1_tile_idx = base_l1 + block_rt * y_stride + block_c_index * block_ct_dim;
-        _llk_pack_untilize_(dest_idx, l1_tile_idx, tensor_shape);
+        _llk_pack_untilize_<full_ct_dim, block_ct_dim>(dest_idx, l1_tile_idx, tensor_shape, block_rt_dim_mop);
     }
 }
 

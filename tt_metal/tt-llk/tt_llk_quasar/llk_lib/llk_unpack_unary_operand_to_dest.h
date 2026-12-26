@@ -69,10 +69,11 @@ constexpr std::uint32_t _llk_unpack_to_dest_src_tile_counter_(const TensorShape&
  *        the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param tensor_shape: Tile shape the descriptor was programmed with
  */
-inline void _llk_unpack_unary_operand_to_dest_mop_config_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape)
+inline void _llk_unpack_unary_operand_to_dest_mop_config_(
+    const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles = 1)
 {
-    constexpr std::uint32_t MOP_OUTER_LOOP = 1;
-    const std::uint32_t MOP_INNER_LOOP     = tensor_shape.total_num_faces() == NUM_FACES ? 1 : tensor_shape.total_num_faces();
+    const std::uint32_t MOP_OUTER_LOOP = num_tiles;
+    const std::uint32_t MOP_INNER_LOOP = tensor_shape.total_num_faces() == NUM_FACES ? 1 : tensor_shape.total_num_faces();
 
     const std::uint32_t unpack_tile_instrn =
         TT_OP_UNPACR_DEST_TILE_INC(tiny_face_stride(tensor_shape) /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
@@ -105,14 +106,15 @@ inline void _llk_unpack_unary_operand_to_dest_mop_config_(const std::uint32_t bu
  *       the software bank offset at zero. Do not call @ref _llk_unpack_dest_section_advance_, since Dest dvalid
  *       switches the bank in hardware. Finish each section with @ref _llk_unpack_dest_dvalid_section_done_.
  */
-inline void _llk_unpack_unary_operand_to_dest_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
+inline void _llk_unpack_unary_operand_to_dest_init_(
+    const std::uint32_t buf_desc_id, const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE, const std::uint32_t num_tiles = 1)
 {
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0 /*TRANSPOSE_EN forced false for UNP_DEST*/);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
-    _llk_unpack_unary_operand_to_dest_mop_config_(buf_desc_id, tensor_shape);
+    _llk_unpack_unary_operand_to_dest_mop_config_(buf_desc_id, tensor_shape, num_tiles);
 }
 
 /**
