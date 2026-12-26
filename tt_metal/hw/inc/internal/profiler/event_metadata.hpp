@@ -67,8 +67,11 @@ struct alignas(uint64_t) KernelProfilerNocEventMetadata {
     enum class NocType : unsigned char { UNDEF = 0, NOC_0 = 1, NOC_1 = 2 };
     using NocVirtualChannel = int8_t;
     static constexpr uint32_t PAYLOAD_CHUNK_SIZE = 32;
-    static constexpr uint32_t PAYLOAD_CHUNKS_BITS = 12;
-    static constexpr uint32_t MAX_PAYLOAD_CHUNKS = (1u << PAYLOAD_CHUNKS_BITS) - 1;
+    static constexpr uint32_t PAYLOAD_CHUNKS_LOW_BITS = 12;
+    static constexpr uint32_t PAYLOAD_CHUNKS_HIGH_BITS = 3;
+    static constexpr uint32_t PAYLOAD_CHUNKS_LOW_MASK = (1u << PAYLOAD_CHUNKS_LOW_BITS) - 1;
+    // The all-ones count reports a clamped size (1,048,544 bytes), not an exact length.
+    static constexpr uint32_t CLAMPED_PAYLOAD_CHUNKS = (1u << (PAYLOAD_CHUNKS_LOW_BITS + PAYLOAD_CHUNKS_HIGH_BITS)) - 1;
 
     // New struct for local NOC events
     struct LocalNocEvent {
@@ -77,19 +80,28 @@ struct alignas(uint64_t) KernelProfilerNocEventMetadata {
         int8_t dst_y;
         int8_t mcast_end_dst_x;
         int8_t mcast_end_dst_y;
-        NocType noc_type : 4;
+        NocType noc_type : 2;
+        uint8_t extended_payload_size : 1;
+        uint8_t reserved : 1;
         NocVirtualChannel noc_vc : 4;
-        uint16_t payload_chunks : PAYLOAD_CHUNKS_BITS;
+        uint16_t payload_chunks_low : PAYLOAD_CHUNKS_LOW_BITS;
         uint8_t posted : 1;
-        uint8_t reserved : 3;
+        uint8_t payload_chunks_high : PAYLOAD_CHUNKS_HIGH_BITS;
 
         void setAttributes(uint32_t num_bytes, bool p) {
-            uint32_t bytes_rounded_up = (num_bytes + PAYLOAD_CHUNK_SIZE - 1) / PAYLOAD_CHUNK_SIZE;
-            payload_chunks = std::min(MAX_PAYLOAD_CHUNKS, bytes_rounded_up);
+            const uint32_t chunks = num_bytes / PAYLOAD_CHUNK_SIZE + (num_bytes % PAYLOAD_CHUNK_SIZE != 0);
+            const uint32_t encoded = std::min(CLAMPED_PAYLOAD_CHUNKS, chunks);
+            payload_chunks_low = encoded & PAYLOAD_CHUNKS_LOW_MASK;
+            payload_chunks_high = encoded >> PAYLOAD_CHUNKS_LOW_BITS;
+            extended_payload_size = 1;
             posted = p;
         }
-        uint32_t getNumBytes() const { return payload_chunks * PAYLOAD_CHUNK_SIZE; }
+        uint32_t getNumBytes() const {
+            const uint32_t high = extended_payload_size ? uint32_t{payload_chunks_high} : 0;
+            return ((high << PAYLOAD_CHUNKS_LOW_BITS) | payload_chunks_low) * PAYLOAD_CHUNK_SIZE;
+        }
     };
+    static_assert(sizeof(LocalNocEvent) == sizeof(uint64_t));
 
     // Expected to come after a LocalNocEvent when NoC Debug Mode is enabled.
     struct LocalNocEventDstTrailer {
