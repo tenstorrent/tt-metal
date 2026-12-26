@@ -25,7 +25,7 @@ void kernel_main() {
         load(B + dec::ROPE, 0);
         load(B + dec::LNW + t[dec::T_SUB] * 2048, 1);
         BSFPU(lat_norm);
-        BSFPU((rope_split<112, 0, 80>));
+        BSFPU(rope_split_lat);
         tile_regs_commit();
         tile_regs_wait();
         wr_at(C_B32, B + dec::LTOK);

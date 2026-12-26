@@ -51,5 +51,7 @@ inline void lat_norm() {
     s = rsqrt(s * (1.0f / 512) + RMS_EPS);
     for (int p = 0; p < 16; ++p) dst_reg[64 + p] = to16(vFloat(dst_reg[96 + p]) * s * dst_reg[32 + p]);
 }
+inline void rope_split_q() { rope_split<0, 32, 64>(); }  // BSFPU takes a name without commas
+inline void rope_split_lat() { rope_split<112, 0, 80>(); }
 }  // namespace ckernel::sfpu
 #endif

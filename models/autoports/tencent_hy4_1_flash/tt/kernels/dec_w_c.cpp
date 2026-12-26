@@ -379,7 +379,7 @@ void kernel_main() {
                 copy_tile(D16, 0, 0);
                 rd(D16, B + ROPE);
                 copy_tile(D16, 0, 1);
-                BSFPU((rope_split<0, 32, 64>));
+                BSFPU(rope_split_q);
                 tile_regs_commit();
                 tile_regs_wait();
                 wr(B16, B + OQR);
