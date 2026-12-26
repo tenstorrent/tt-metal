@@ -86,6 +86,8 @@ def pack_streams(phases: list, lens: list) -> torch.Tensor:
             x = t[:, c0 : c0 + c].reshape(-1, T, T)
             pad = pad_group(len(x)) - len(x)
             parts.append(torch.cat([x, torch.zeros(pad, T, T, dtype=x.dtype)]) if pad else x)
+        if not lens[s]:
+            continue
         x = torch.cat(parts)
         assert len(x) == lens[s], (s, len(x), lens[s])
         b, r = place(lens, s, torch.arange(len(x)))

@@ -17,7 +17,7 @@ try:
     for a in [0] + list(range(0, n, C)):
         pf.write(prog, [(torch.arange(C).numpy() + 1000, a, table)])
         ttnn.synchronize_device(mesh); t0 = time.time()
-        ttnn.generic_op(prog["io"], prog["mpd"]); ttnn.synchronize_device(mesh)
+        pf.launch(prog); ttnn.synchronize_device(mesh)
         wall = time.time() - t0
     d = ttnn.to_torch(ttnn.get_device_tensors(pf.sync)[0]).to(torch.int64).reshape(110, 512) & 0xFFFFFFFF
     d = d[d[:, 16] > 0]; k = int(d[0, 16]); t = d[:, 256 : 256 + 2 * k].reshape(-1, k, 2)
@@ -33,7 +33,7 @@ try:
             out.append((r("power1_input") // 10**6, r("temp1_input") // 1000))
         return [open(f).read().strip() for f in sorted(glob.glob("/sys/class/tenstorrent/*/tt_aiclk"))], out
 
-    tid = ttnn.begin_trace_capture(mesh, cq_id=0); ttnn.generic_op(prog["io"], prog["mpd"]); ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0); pf.launch(prog); ttnn.end_trace_capture(mesh, tid, cq_id=0)
 
     def stamp():
         ttnn.synchronize_device(mesh); h = time.time()

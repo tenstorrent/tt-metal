@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import glob
 import os
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -139,10 +141,76 @@ class Plan:
         return 128 * self.R * self.NH
 
 
+class CtxPlan(Plan):
+    """L1 of the drafter's context program behind a bucket of the layers' plan `of`: its half-chunks in one go"""
+
+    def __init__(self, of: Plan):
+        self.of, self.R, self.NH, self.in_slots, self.kv_half, self.limit = of, of.R * of.NH, 1, 3, 0, of.limit
+        R, o, off = self.R, 0, {}
+        for n, b in [("X", 8 * R * T32), ("P", 4 * R * T32), ("AGR", 8 * R * T16), ("XN", 8 * R * T16), ("CST", 12 * T16), ("SQ", R * T32),
+                     ("BC", R * T32), ("CS", 4 * R * T16), ("U", T32), ("WT", T32), ("RED", 26 * T32), ("CTRL", 4096), ("GN", 4 * T32),
+                     ("NUM", 4 * R * T32)]:  # fmt: skip
+            off[n] = o
+            o += -(-b // T32) * T32
+        off |= {"Q": off["P"], "ARO": off["AGR"], "RSI": off["AGR"]}
+        self.regions, self.arena = off, o
+        self.w_slots = min(40, (self.limit - (o + 3 * 8 * R * T16 + 4 * R * 1088 + 4096)) // (24 * 1088))
+        assert self.w_slots >= 4
+
+
 CB = {n: i for i, n in enumerate(["W", "IN", "KV", "TD", "TC", "TP", "A32", "D32", "A16", "KO"])}
 SEM = {n: i for i, n in enumerate(["WARR", "WCRD", "RARR", "RCRD", "RED", "NF", "Q", "MRDY", "MRG", "KVN"])}
 SEM |= {"KACK0": 0, "KACK1": 1, "KVW": 2}  # on the broadcaster core only
 N_SEM = 10
+
+# ---- the drafter's context (kernels/prefill/ctx_*.cpp): DFlash reads k and v of c = hidden_norm(fc(taps)) at every position
+TAP_LAYERS = (1, 13, 25, 37, 49)
+FC_LENS, CTX_KV_LENS = [5 * 624] * 26, [1248] * 20 + [0] * 6  # tiles per stream
+
+
+def draft_matrices(path=None) -> dict:
+    """host tensors of the context weights: fc, kv [4 chips, 1, rows * 32, 256] in the streams' order, gain [20, 1, 32, 32]"""
+    if path is None:
+        root = os.path.join(os.environ["HF_HOME"], "hub/models--meta-models--Muse-Glimmer-1.5-30B-assistant/snapshots/*")
+        path = sorted(glob.glob(root))[0]
+    f = L.safe_open(os.path.join(path, "model.safetensors"), framework="pt")
+    w = lambda n: f.get_tensor(n + ".weight").float()  # noqa: E731
+    attn = lambda i, n: w(f"layers.{i}.self_attn.{n}")  # noqa: E731
+    fc, g, kv = L.tiles_of(w("fc").T), w("hidden_norm")[:, None], []
+    for i in range(5):  # stream 4 i + 2 h + (0: k, 1: v) of KV head 2 chip + h
+        kv.append([L.tiles_of(attn(i, p).T * g).reshape(L.HT, 8, 4, 32, 32) for p in ("k_proj", "v_proj")])
+    out = {"fc": [], "kv": []}
+    for c in range(L.CHIPS):
+        ph = []
+        for t in range(5):  # columns 8 s + 2 c, + 1 of stream s, and a zero column: 8 K-tiles to a group of 24
+            x = torch.zeros(L.HT, 26, 3, 32, 32)
+            x[:, :, :2] = fc[t * L.HT : (t + 1) * L.HT].reshape(L.HT, 26, 4, 2, 32, 32)[:, :, c]
+            ph.append((x.reshape(L.HT, 78, 32, 32), 3, 26))
+        out["fc"].append(L.pack_streams(ph, FC_LENS))
+        x = torch.zeros(L.HT, 20, 6, 32, 32)  # 4 columns and 2 zero ones: 4 K-tiles to a group
+        for s in range(20):
+            x[:, s, :4] = kv[s // 4][s % 2][:, 2 * c + s // 2 % 2]
+        out["kv"].append(L.pack_streams([(x.reshape(L.HT, 120, 32, 32), 6, 20)], CTX_KV_LENS))
+    gain = torch.stack([attn(i, "k_norm") for i in range(5)]).reshape(20, 1, 1, 32).expand(20, 1, 32, 32).contiguous()
+    return {"fc": torch.stack(out["fc"])[:, None], "kv": torch.stack(out["kv"])[:, None], "gain": gain}
+
+
+def draft_weights(mesh, cache=None, path=None) -> dict:
+    """the context weights on the device; cache: file name prefix of the packed copies"""
+    host = {}
+    make = lambda n: lambda: (host or host.update(draft_matrices(path)) or host)[n]  # noqa: E731
+    up = lambda n: L.upload(mesh, make(n), "bfp8", f"{cache}.{n}" if cache else None)  # noqa: E731
+    out = {n: up(n) for n in ("fc", "kv")}
+    f = f"{cache}.gain.pt" if cache else None
+    if f and os.path.exists(f):
+        gain = torch.load(f)
+    else:
+        gain = make("gain")()
+        if f:
+            torch.save(gain, f)
+    out["gain"] = ttnn.from_torch(gain, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+    return out
 
 
 class Prefill:
@@ -150,10 +218,12 @@ class Prefill:
 
     BUCKETS = ((1, 1), (2, 1), (2, 2))  # (tile rows per core, half-chunks): 128, 256, 512 tokens
 
-    def __init__(self, mesh, ck: L.Checkpoint, weights, kv, *, embed=None, last=None, max_pos=8192, layers=None, dtypes=None, fid=None):
+    def __init__(self, mesh, ck: L.Checkpoint, weights, kv, *, embed=None, last=None, max_pos=8192, layers=None, dtypes=None, fid=None, draft=None):
         """weights: list or dict by layer of {"A": tensor, "M": tensor}; kv: list or dict by layer; embed: the raw bf16
         embedding rows (or decode's (rows, scales)); last: interleaved row-major fp32 DRAM tensor [1, 1, 1, 6656], where
         submit() leaves the hidden state of the row asked for; max_pos: positions served (multiple of 128).
+        draft: also fill the drafter's context: draft_weights(...) | {"cache": [5 layers][2] KV tensors (kv.py), tensor h of
+        a layer holding KV head 2 c + h of 8 on chip c}, addressed by the same physical blocks.
         With `last` every bucket is built here; otherwise the tests call build()."""
         by_layer = lambda x: x if isinstance(x, dict) else dict(enumerate(x))  # noqa: E731
         weights, kv = by_layer(weights), by_layer(kv)
@@ -187,6 +257,12 @@ class Prefill:
         self.sync = ttnn.from_torch(torch.zeros(1, 1, 110, 512, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                     device=mesh, mesh_mapper=rep,
                                     memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec))  # fmt: skip
+        self.draft = draft
+        if draft is not None:
+            assert not {l for l in TAP_LAYERS if l in self.layers and l + 1 not in self.layers}, "a tap needs the layer behind it"
+            t = 5 * max(4 * r * n for r, n in self.BUCKETS)
+            self.taps = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t * 32, L.H]), ttnn.float32, ttnn.TILE_LAYOUT, mesh,
+                                                       ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         self.xy = {c: self._v(c) for c in ALL}
         self.buckets = [128 * r * n for r, n in self.BUCKETS]
         self.max_tokens = self.buckets[-1]
@@ -256,9 +332,11 @@ class Prefill:
         lst = self.rm(torch.zeros(1, 1, 1, self.list_words(plan), dtype=torch.int32), ttnn.uint32)
         d = {"PF_R": R, "NH": plan.NH, "NL": nl, "PF_L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
              "KV_SLOTS": 2 * plan.kv_half, "CTRL_BYTES": plan.ctrl_bytes, "LIST_BYTES": self.list_words(plan) * 4, "PROF": int(prof),
-             "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
+             "PF_CTX": 0, "TAPS": int(self.draft is not None), "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
+        if self.draft is not None:
+            d["TAP_MASK"] = f"{sum(1 << l for l in TAP_LAYERS)}ull"
         d |= {"EXP_FAST": self.fid["EXP"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
               "W_FWD": int(os.environ.get("PF_FWD", 1))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
         defs = [(k, str(v)) for k, v in d.items()]
@@ -272,11 +350,7 @@ class Prefill:
                ttnn.CBDescriptor(plan.w_slots * 24 * 1088, grid, [fmt("W", ttnn.bfloat8_b, 1088)])]  # fmt: skip
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in range(N_SEM)]
         cores = list(CORES.values())
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False,
-                                          bfp8_pack_precise=True)  # fmt: skip
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[CB["D32"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        cc = self.compute_config()
         rects = self.rects()
         kvb = [self.kv[l].buffer_address() for l in self.layers]
         tb = [L.TILE_BYTES[self.dtypes[l][t]] for l in self.layers for t in "AM"]
@@ -284,6 +358,8 @@ class Prefill:
         dm_common = kvb + [self.nw.buffer_address(), ctrl.buffer_address(), self.cst.buffer_address(), self.rope.buffer_address(),
                            (x_in if x_in is not None else self.embed).buffer_address(), x_out.buffer_address() if x_out is not None else 0,
                            self.last.buffer_address() if self.last is not None else 0]  # fmt: skip
+        if self.draft is not None:
+            dm_common.append(self.taps.buffer_address())
         mpd = ttnn.MeshProgramDescriptor()
         for chip in range(4):
             rw, rd, rc, rf, rk, rs = (ttnn.RuntimeArgs() for _ in range(6))
@@ -299,10 +375,7 @@ class Prefill:
                                   *[self.xy[CORES[q, t]] for q in range(26)], ROLE[s], self.xy[CORES[up, t]], self.xy[CORES[dn, t]],
                                   int(ROLE[dn] < 24 and ROLE[dn] % 3 == 0), *[STREAM_OF_ROLE[r] for r in range(24)]]  # fmt: skip
                 rc[c[0]][c[1]] = [s, t, chip, ROLE[s], first_head(s)]
-            for f, c in enumerate(FABRIC):
-                h, dr = divmod(f, 2)
-                clients = [self.xy[CORES[i % 26, i // 26]] for i in range(104) if i % 2 == h]
-                rf[c[0]][c[1]] = [self.sync.buffer_address(), chip, dr, self.xy[FABRIC[f ^ 1]], *clients]
+            self.fabric_args(rf, chip)
             rk[KVCAST[0]][KVCAST[1]] = []
             a, b = self.xy[(0, 0)], self.xy[(10, 9)]
             rs[KVCAST[0]][KVCAST[1]] = [a & 0xFF, a >> 8, b & 0xFF, b >> 8]
@@ -313,17 +386,84 @@ class Prefill:
                 mk("fabric.cpp", FABRIC, rf, NOC1), mk("weights.cpp", cores, rw, NOC0, wb + tb), mk("dm.cpp", cores, rd, NOC1, dm_common),
                 mk("compute.cpp", cores, rc, cc), mk("kv_read.cpp", [KVCAST], rk, NOC0, kvb + [lst.buffer_address()]),
                 mk("kv_send.cpp", [KVCAST], rs, NOC1, [lst.buffer_address()])], semaphores=sems, cbs=cbs)  # fmt: skip
-            node = lambda i: mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))  # noqa: E731
-            for f, c in enumerate(FABRIC):
-                h, dr = divmod(f, 2)
-                prog.kernels[0].runtime_args[c[0]][c[1]].extend(
-                    ttnn.setup_fabric_connection(mesh, node(chip), node(chip + (1 if dr == 0 else 3)), h, prog, CC(*c)))  # fmt: skip
+            self.fabric_connect(prog, chip)
             m = ttnn.MeshCoordinate(0, chip)
             mpd[ttnn.MeshCoordinateRange(m, m)] = prog
         io = [t for l in self.layers for t in (self.weights[l]["A"], self.weights[l]["M"], self.kv[l])]
         io += [self.sync, self.nw, self.cst, self.rope, ctrl, lst] + [t for t in (self.embed, x_in, self.last) if t is not None]
         io.append(x_out if x_out is not None else self.sync)
-        return {"mpd": mpd, "io": io, "ctrl": ctrl, "lst": lst, "plan": plan}
+        prog = {"ops": [(io, mpd)], "ctrl": ctrl, "lst": lst, "plan": plan}
+        if self.draft is not None:
+            io.insert(0, self.taps)
+            prog["ops"].append(self.build_ctx(plan, ctrl, prof=prof))
+        return prog
+
+    def build_ctx(self, of: Plan, ctrl, *, prof=False):
+        """the drafter's context program behind the layers' program of plan `of` -> (tensors, program)"""
+        plan, mesh, w = CtxPlan(of), self.mesh, self.draft
+        R = plan.R
+        d = {"PF_CTX": 1, "PF_R": R, "TR": of.R, "TNH": of.NH, "NH": 1, "NL": 1, "PF_L0": 0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots,
+             "CTRL_BYTES": of.ctrl_bytes, "PROF": int(prof), "AR_PKTS": -(-2 * R * T16 // 8192), "DBG": 0, "W_TRIDS": 4, "W_VC": 0, "W_FWD": 1,
+             "CTX_FID": self.fid.get("CTX", "HIFI3")}  # fmt: skip
+        d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()} | {f"O_{k}": v for k, v in plan.regions.items()}
+        defs = [(k, str(v)) for k, v in d.items()]
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
+        fmt = lambda n, dt, pg: ttnn.CBFormatDescriptor(CB[n], dt, pg)  # noqa: E731
+        cbs = [ttnn.CBDescriptor(plan.arena, grid, [fmt("A32", ttnn.float32, T32), fmt("D32", ttnn.float32, T32), fmt("A16", ttnn.bfloat16, T16)]),
+               ttnn.CBDescriptor(plan.in_slots * 8 * R * T16, grid, [fmt("IN", ttnn.bfloat16, T16)]),
+               ttnn.CBDescriptor(4 * R * 1088, grid, [fmt("KO", ttnn.bfloat8_b, 1088)]),
+               *[ttnn.CBDescriptor(16 * 64, grid, [fmt(n, ttnn.uint32, 64)]) for n in ("TD", "TC", "TP")],
+               ttnn.CBDescriptor(plan.w_slots * 24 * 1088, grid, [fmt("W", ttnn.bfloat8_b, 1088)])]  # fmt: skip
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in range(N_SEM)]
+        cc, rects, cores = self.compute_config(), self.rects(), list(CORES.values())
+        cache = [t for pair in w["cache"] for t in pair]
+        assert len(cache) == 10
+        common = [t.buffer_address() for t in (ctrl, self.cst, self.rope, self.taps, w["gain"], *cache)]
+        mpd = ttnn.MeshProgramDescriptor()
+        for chip in range(4):
+            rw, rd, rc, rf = (ttnn.RuntimeArgs() for _ in range(4))
+            for (s, t), c in CORES.items():
+                ch = chain(GROUP_OF_STREAM[s])
+                i, h = ch.index(c), (t * 26 + s) % 2
+                rw[c[0]][c[1]] = [s, int(i == 0), int(i < 3), self.xy[ch[i - 1]] if i else 0, self.xy[ch[i + 1]] if i < 3 else 0, 0, *seen(s)]
+                r = [x for q in rects[t] for x in (*q[0], q[1] | (0x100 if c in q[2] else 0))]
+                up, dn = RING[RPOS[s] - 1], RING[(RPOS[s] + 1) % 26]
+                rd[c[0]][c[1]] = [s, t, self.sync.buffer_address(), self.xy[FABRIC[2 * h]], self.xy[FABRIC[2 * h + 1]],
+                                  self.xy[CORES[up, t]], self.xy[CORES[dn, t]], *r, *[self.xy[CORES[q, t]] for q in range(26)]]  # fmt: skip
+                rc[c[0]][c[1]] = [s, t, chip]
+            self.fabric_args(rf, chip)
+            mk = lambda f, cs, rt, cfg, common=(): ttnn.KernelDescriptor(  # noqa: E731
+                kernel_source=self.source(f), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=crs(cs),
+                opt_level=OptLevel.O2 if cfg is cc else None, compile_time_args=[], defines=defs, runtime_args=rt, common_runtime_args=list(common), config=cfg)  # fmt: skip
+            prog = ttnn.ProgramDescriptor(kernels=[
+                mk("fabric.cpp", FABRIC, rf, NOC1), mk("weights.cpp", cores, rw, NOC0, [w["fc"].buffer_address(), w["kv"].buffer_address(), 1088, 1088]),
+                mk("ctx_dm.cpp", cores, rd, NOC1, common), mk("ctx_compute.cpp", cores, rc, cc)], semaphores=sems, cbs=cbs)  # fmt: skip
+            self.fabric_connect(prog, chip)
+            m = ttnn.MeshCoordinate(0, chip)
+            mpd[ttnn.MeshCoordinateRange(m, m)] = prog
+        return [ctrl, self.cst, self.rope, self.taps, w["gain"], w["fc"], w["kv"], self.sync, *cache], mpd
+
+    @staticmethod
+    def compute_config():
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False,
+                                          bfp8_pack_precise=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[CB["D32"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        return cc
+
+    def fabric_args(self, rf, chip):
+        for f, c in enumerate(FABRIC):
+            h, dr = divmod(f, 2)
+            clients = [self.xy[CORES[i % 26, i // 26]] for i in range(104) if i % 2 == h]
+            rf[c[0]][c[1]] = [self.sync.buffer_address(), chip, dr, self.xy[FABRIC[f ^ 1]], *clients]
+
+    def fabric_connect(self, prog, chip):  # kernel 0 is fabric.cpp
+        node = lambda i: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))  # noqa: E731
+        for f, c in enumerate(FABRIC):
+            h, dr = divmod(f, 2)
+            prog.kernels[0].runtime_args[c[0]][c[1]].extend(
+                ttnn.setup_fabric_connection(self.mesh, node(chip), node(chip + (1 if dr == 0 else 3)), h, prog, CC(*c)))  # fmt: skip
 
     def rects(self):
         """per team: three multicast rectangles ((x1, y1, x0, y0) in NoC1 order, cores, the logical cores)"""
@@ -339,8 +479,8 @@ class Prefill:
 
     @staticmethod
     def source(name):
-        rd = lambda n: open(os.path.join(KDIR, n)).read()  # noqa: E731
-        return rd(name).replace('#include "dm.hpp"', rd("dm.hpp").replace("#pragma once", ""))
+        rd = lambda n: open(os.path.join(KDIR, n)).read().replace("#pragma once", "")  # noqa: E731
+        return re.sub(r'#include "((?:dm|team|compute)\.hpp)"', lambda m: rd(m[1]), rd(name))
 
     def write(self, prog, rows, last_row=None):
         ctrl, lst, last = self.control(prog["plan"], rows, last_row)
@@ -351,8 +491,13 @@ class Prefill:
 
     def run(self, prog, rows, last_row=None):
         last = self.write(prog, rows, last_row)
-        ttnn.generic_op(prog["io"], prog["mpd"])
+        self.launch(prog)
         return last
+
+    @staticmethod
+    def launch(prog):
+        for io, mpd in prog["ops"]:
+            ttnn.generic_op(io, mpd)
 
     # ---- serving
     def warmup(self, trace: bool):
@@ -366,7 +511,7 @@ class Prefill:
             for r, prog in self.progs.items():
                 if r not in self.traces:
                     t = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                    ttnn.generic_op(prog["io"], prog["mpd"])
+                    self.launch(prog)
                     ttnn.end_trace_capture(self.mesh, t, cq_id=0)
                     self.traces[r] = t
 

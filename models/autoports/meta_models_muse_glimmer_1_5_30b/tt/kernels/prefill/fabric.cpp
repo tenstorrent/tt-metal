@@ -6,6 +6,7 @@
 // quarter is multicast to the other chips), straight from the clients' L1 to the consumers' L1. A client raises its
 // word here when its data is ready (once per phase); this core pulls the data into a small ring and hands it to the
 // router. Every packet carries an increment of the consumer's arrival counter.
+// GATHER (ctx_dm.cpp): the all-gather alone, one raise per round.
 #include "dm.hpp"
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
@@ -14,6 +15,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
 using Hdr = tt::tt_fabric::LowLatencyPacketHeader;
+constexpr bool GATHER = PF_CTX;
 constexpr uint32_t NCL = 52, NB = 8, PKT = 8192, QB = 2 * R * 2048;  // clients, ring slots, packet, quarter bytes
 
 void kernel_main() {
@@ -48,7 +50,7 @@ void kernel_main() {
     uint8_t st[NCL], pk[NCL];  // job index within the current all-reduce; packet within the job
     uint16_t round[NCL];
     for (uint32_t i = 0; i < NCL; ++i) st[i] = pk[i] = 0, round[i] = 0;
-    const uint32_t rounds = 2 * NL * NH;
+    const uint32_t rounds = GATHER ? 1 : 2 * NL * NH;
     uint32_t done = 0, cur = 0, rd = 0, sent = 0, freed = 0;  // packets read / sent / left L1
     const uint32_t up1 = dir == 0 ? (me + 1) & 3 : (me + 3) & 3, up2 = (me + 2) & 3;
     while (done < NCL * rounds || sent < rd) {
@@ -59,9 +61,9 @@ void kernel_main() {
                 const uint32_t c = cur;
                 if (round[c] == rounds) continue;
                 const bool two = (c & 1) == dir;
-                if (st[c] == 1 && !two) st[c] = 2;
+                if (GATHER || (st[c] == 1 && !two)) st[c] = 2;
                 invalidate_l1_cache();
-                if (rd_word(sync + 16 * (8 + c)) < 2u * round[c] + (st[c] == 2 ? 2 : 1)) continue;
+                if (rd_word(sync + 16 * (8 + c)) < (GATHER ? 1u : 2u * round[c] + (st[c] == 2 ? 2 : 1))) continue;
                 const uint32_t q = st[c] == 0 ? up1 : up2, off = pk[c] * PKT;
                 const uint32_t len = QB - off < PKT ? QB - off : PKT, k = rd % NB;
                 const uint32_t hf = round[c] & (NH - 1), set = hf * 4 * QB;  // the half-chunk's buffers

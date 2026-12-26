@@ -16,15 +16,24 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(CB_W);
     vu32* arr = sem_ptr(SEM_WARR);
     vu32* crd = sem_ptr(SEM_WCRD);
+#if PF_CTX
+    const uint32_t full[2] = {3120, 1248};  // drafter's context: fc / k and v
+#else
     const uint32_t full[2] = {888, 3744};  // tiles per bank region of tensor A / M
+#endif
     // The order of the groups follows the activation ring: ord[j] is the K block this core sees at step j of a matmul
     // over the 26 blocks, h0 the first of the 8 blocks of o_proj (4 K-tiles each, 3 to a group: the first group comes
     // again at the end when a block starts inside it).
     uint32_t ord[26];
     for (uint32_t i = 0; i < 26; ++i) ord[i] = get_arg_val<uint32_t>(6 + i);
     const uint32_t h0 = get_arg_val<uint32_t>(5), nq = s < 24 ? 26 : 0, no = (4 * h0) % 3 ? 12 : 11;
+#if PF_CTX
+    const uint32_t gn[2] = {130, s < 20 ? 52u : 0u};  // 5 taps; two groups per K block of k or v
+#else
     const uint32_t gn[2] = {nq + no, 156u};  // groups per half-chunk and layer
+#endif
     auto group = [&](uint32_t t, uint32_t i) -> uint32_t {
+        if (PF_CTX) return t == 0 ? i / 26 * 26 + ord[i % 26] : 2 * ord[i / 2] + (i & 1);
         if (t == 0) return i < nq ? ord[i] : nq + (4 * h0 / 3 + i - nq) % 11;
         if (i < 104) return (i & 2 ? 52 : 0) + 2 * ord[i / 4] + (i & 1);  // gate, up of the same block
         return 104 + 2 * ord[(i - 104) / 2] + (i & 1);
