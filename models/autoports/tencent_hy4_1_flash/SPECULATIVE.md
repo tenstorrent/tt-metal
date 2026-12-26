@@ -653,7 +653,7 @@ Of the 0.76 ms of one row: K cores 0.32, way back 0.30, gate and o_proj 0.08, no
 | Way back on 4 rows instead of 8 (guess) | 0.5 | 212 (+4 %) |
 | The 19 us, if they can be had at all | at most 0.58 | at most 214 (+5 %) |
 
-## Two users in turns (tt/spec/turns.py), built, not run on the boards yet
+## Two users in turns (tt/spec/turns.py): right and 26 % faster on the boards; soak and server still to come
 
 `HY41_SPEC_USERS=2` (default 1: as before) serves two running users by whole rounds in turns; no kernel differs. The loop can do three, the backend does not allow it: no gain. Reason: the 16-user program gives two users about 82 tokens/s each,
 a round of one user 2.65 to 3.19 tokens in 12.96 ms.
@@ -666,7 +666,19 @@ a round of one user 2.65 to 3.19 tokens in 12.96 ms.
 - **A single row at the end of the page table** replaces the header. Another slot whose round is under way then starts from the host's rows as well. The stand-in found this in 1 of
   60 runs with three slots; it cannot happen with two.
 - **Ordinary steps instead:** more running users than the switch says, a step sampled on the host, and any step while a slot's prompt has been read only in part (few steps between two calls).
-- **Expected** (calculation, equal acceptance): 105 to 122 tokens/s each for two users, 68 to 82 for three.
+- **Expected** before it was built (calculation, equal acceptance): 105 to 122 tokens/s each for two users, 68 to 82 for three.
+
+**Measured** (45c2d316280, `1226_204031_spec.log`, `tests/test_spec_duo.py`: real text at 4K, 400 tokens a user at 0.9, no server):
+
+| | Tokens/s each, mean (runs) | Tokens a round | ms a round |
+|---|---|---|---|
+| 2 users, rounds in turns | 110.3 (104.2 to 117.1) | 2.93 | 13.22 |
+| 2 users, 16-user program | 87.7 (87.6 to 87.7) | | |
+| 1 user, switch at 1 | 221.4 (204.0 to 240.4) | 2.94 | 13.21 |
+| 1 user, switch at 2 | 221.4 (203.8 to 240.5) | 2.94 | 13.21 |
+
+All tokens of both slots are those of single rows run alone, in 16 cases (4 pairs, both at 0.9 and greedy beside 0.9, whole and cut three times with the rows swapped). Three users get 79.6
+each from the 16-user program (`1226_202511_spec.log`), more than the 75 that turns would give.
 
 | Check, no boards | Result |
 |---|---|
