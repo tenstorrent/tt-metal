@@ -544,3 +544,54 @@ All runs use the fixed ten items, answer order, 65,536 cap and server-default th
 | db4ecd5fea7 | f501db147e7 | 9/10, 59.585–98.212% | 207,089 | 591.819 | 86.047 / 350.399 | 34.992 / 349.920 | 490.94 | 0/56,259 |
 
 Snapshot `20261226-164922-db4ecd5fea7` has ten valid final lines with reasoning. The only miss at zero-based task 4 stopped normally after 40,067 tokens. No cap, transport, text or repetition flags. All 1,959 prompt IDs were fresh and processed once. No host sampling on any of ten final prompt rows, no preemptions, no missing events and zero generation delta. Prefill/decode 0.765/590.950 s, prefill share 0.1293%, no overlap, idle 0.103 s and mean uncovered host gap 0.000538 ms. Device job 0.215 h including startup vs estimated 0.25–0.75 h. Grading audit and documentation 17:02:54–17:03:39 UTC, 0.013 h vs 0.03 h estimated.
+
+## GPQA Diamond trial on 65950df9335
+
+Snapshot `20261226-172756-65950df9335` ran harness d3996274d7d using all 198 fixed prompts, fourteen clients, the original 65,536 response limit and one attempt per question. The [Cascade 3 card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md) reports 84.8%. **152/198, 76.77%, 95% Wilson interval 70.41–82.11%. The gate of 159 is missed by seven.** This is 8.03 percentage points below the card, outside the interval. The 46 misses consist of 34 wrong options in the accepted format, three violations of the final-line format and nine generation limits. Even perfect answers for all 12 missing-format and capped records would leave four fewer correct than 168/198, the nearest integral count to the card. No regrading, supplementation or selective retry was applied.
+
+| Subset | Passed | 95% Wilson interval |
+|---|---:|---:|
+| Physics | 75/86 | 78.53–92.71% |
+| Chemistry | 66/93 | 61.06–79.21% |
+| Biology | 11/19 | 36.28–76.86% |
+| Easy undergraduate | 42/52 | 68.10–89.20% |
+| Hard undergraduate | 53/62 | 74.66–92.17% |
+| Hard graduate | 55/82 | 56.34–76.28% |
+| Post-graduate | 1/1 | 20.65–100% |
+| Unrated | 1/1 | 20.65–100% |
+
+The grading audit reconstructed the answer key from the fixed option shuffles, checked prompt hashes, sampled settings and every grade. All 198 responses returned HTTP 200 and reasoning, 189 stopped and nine reached the generation limit. Zero-based task numbers below refer to the fixed long permutation.
+
+- 24, 26, 75, 90, 95, 128, 139, 173 and 187 reached the cap without final content. In 95 a six-character period extends for 74,063 trailing characters after 44,712 characters. The approximate token reconstruction repeats every four IDs. No other cap has that pattern. Task 26 has a repeated 44-character suffix at offset 258, with no sustained exact repetition at that period. For the other seven even the trailing 32 characters have no exact match in the preceding 32,768-character window.
+- 79 supplied a bare choice. 83 and 123 included prose on the answer line. All three fail the fixed extraction rule. No reasoning content was graded.
+- 8, 66 and 144 contained 70, five and one Cyrillic runs of at least six letters respectively. 154 had one Unicode replacement character. All four flags were confined to reasoning, with valid final-format content. 66 and 154 passed and the other two failed.
+- The original prompt of 143 contains U+2028 inside a JSON string. Its hash matched the frozen prompt. File iteration in scoring and grading handled the character intact. e0faf4824fe changed four ancillary JSONL readers to use physical lines as well. The disconnect fixture passed with raw U+2028, U+2029 and U+0085 in one record. The score reconstruction initially compared in-memory tuples against JSON arrays for review flags. 1179e17b150 emits the same two elements as a list at source. Exact saved-score equality passed on unchanged artifacts. All checks remain active.
+
+### Served accounting
+
+| Metric | Measured |
+|---|---:|
+| Evaluation wall s | 5,190.967 |
+| Generated tokens | 2,994,400 |
+| Active output tokens/s per user / total | 44.263 / 579.412 |
+| Wall output tokens/s per slot / total | 41.203 / 576.848 |
+| Mean TTFT ms | 185.684 |
+| Prompt / cached / computed | 48,163 / 0 / 48,163 |
+| Host-sampled decode steps | 0 / 244,265 |
+| Host-sampled final prompt rows | 0 / 198 |
+| Prefill / decode seconds | 16.155 / 5,166.552 |
+| Prefill share of active union | 0.312% |
+| Overlap / idle seconds | 0.275 / 8.535 |
+| Mean uncovered host gap ms | 0.004509 |
+
+No preemptions, repeated prompt work, regenerated history, missing ready events, client/server generation difference or timeouts. The timing marker counts 2,994,391 active decode rows. The difference of nine matches the count of capped replies. The wire and server generation counts agree. Device job 1.495 h including startup, answer wall 1.442 h vs 1.7–2.9 h initial median estimate. The higher-than-estimated aggregate rate offsets the longer outputs. JSONL checks 18:31:30–18:33:03 UTC, 0.026 h vs 0.03 h. Audit, flag classification, comparison and source research 18:57:55–19:00:08 UTC, 0.037 h vs 0.10 h.
+
+## New fixed Diamond protocol from 14794e973b1
+
+The Cascade 3 card provides no GPQA response limit. Its documented same-base predecessor is Cascade 2. The [NVIDIA Cascade 2 report, Appendix A.3, p. 21](https://arxiv.org/pdf/2603.19220#page=21) explicitly uses 128K maximum response length for this exact benchmark with thinking, temperature 1.0 and top-p 0.95. We use that as the closest documented protocol for new builds. It is a prior-family reference and does not establish how Cascade 3's 84.8% was obtained. The original Cascade 3 prompt wording, choice permutation per problem, sampling seed, concurrency, precision, extraction rule, stop budget, repetitions and score aggregation remain unpublished or unmatched. Our frozen client choices are one zero-shot attempt per question, fixed prompt and letter shuffle, no explicit sampling seed, default thinking, temperature 1, top-p 0.95, disabled top-k and strict final-line grading without a judge. The subset and order are unchanged. Requests stream locally over the OpenAI-compatible API.
+
+Both GPQA-10 and the full 198 now run from scratch at 131,072 maximum response tokens with seven clients. Seven worst-case outputs leave 131,072 tokens of the shared pool for prompts and alignment. The server continues to support 16 users. No other suite changes length or concurrency. Explicit run label `cascade2-a3-128k-stream-ids` enforces this setting and exact streamed token-ID coverage in the scorer and audit. Earlier unversioned runs are checked against 65,536 and their original 10 or 14 clients. Both paths check the same template, sampling and grading conditions. Previously queued immutable jobs retain their archived protocol.
+
+The vLLM request uses `return_token_ids=True` on the GPQA readiness probe and every task. The first chunk supplies prompt IDs. All emitted IDs are concatenated in order, including empty text deltas and the stop-bearing chunk. The original messages and extracted text remain present. Prompt and output ID counts must match both usage counters. Read local streams using `relay.read_replay` on the resulting `replies.jsonl`. The prior 65950df9335 long run has text and usage only. Its raw token sequence is unavailable.
+
+Run `HF_HUB_OFFLINE=1 python check_gpqa_stream.py --bench 16384` in this directory with the authorized dataset cached. The CPU loopback exercised all 208 requests against the actual manifest and option shuffles, including hidden deltas and stop IDs. Five negative controls rejected a wrong client count, absent protocol on 128K records, old request limit, dropped ID and altered temperature. All old scores still matched under exact reconstruction. The postcommit loopback medians were 11.447 µs/event without metadata and 12.591 µs/event with IDs. A precommit trial gave 12.954 and 14.667 µs/event. The added 1.14–1.71 µs/event is about 0.07–0.10% of the old aggregate generation period. This estimate covers CPU loopback with a synthetic prebuilt response. Live vLLM serialization and scheduling are measured with the next served trials. The fixture's repeated three-digit IDs added 82,062 bytes per 16,384 events. Actual JSON size depends on the sampled IDs. Setup and testing 19:00:19–19:03:55 UTC, 0.060 h vs 0.12 h estimated.
