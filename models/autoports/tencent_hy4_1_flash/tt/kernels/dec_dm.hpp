@@ -34,6 +34,16 @@ struct Counts {  // running counts of one RISC, kept in L1 between launches
 inline volatile tt_l1_ptr uint32_t* entry(uint32_t base, uint32_t item, uint32_t ntab) { return L(base + TABLE + item % ntab * 32); }
 inline void stamp(uint32_t base, uint32_t who, uint32_t item, uint32_t k) { *L(base + stamp_at(who, item, k)) = get_timestamp_32b(); }
 inline uint64_t at(uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 0xFF, xy >> 8, addr); }
+// the sampler's two seeds for the token at `pos`; prefill uses the same
+inline uint32_t fmix(uint32_t h) {
+    h ^= h >> 16; h *= 0x85ebca6b;
+    h ^= h >> 13; h *= 0xc2b2ae35;
+    return h ^ h >> 16;
+}
+inline void seeds(uint32_t seed0, uint32_t seed1, uint32_t pos, uint32_t& s0, uint32_t& s1) {
+    s0 = fmix(seed0 ^ fmix(pos));
+    s1 = fmix(seed1 ^ (s0 * 0x9E3779B9u + pos));
+}
 // CB handshakes with the compute kernel: one page = one event
 inline void give(uint32_t cb) { cb_reserve_back(cb, 1); cb_push_back(cb, 1); }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }

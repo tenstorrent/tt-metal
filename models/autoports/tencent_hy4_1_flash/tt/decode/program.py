@@ -23,6 +23,9 @@ def _offsets():
         for part in body.split(","):
             k, v = part.split("=")
             env[k.strip()] = eval(v, {}, env)
+    for body in re.findall(r"enum \w+ : uint32_t \{([^}]*)\}", src):
+        for i, k in enumerate(x.strip() for x in body.split(",") if x.strip() and "=" not in x):
+            env[k] = i
     return type("M", (), env)
 
 
@@ -38,6 +41,16 @@ def tile(rows):
 
 def word_of(p):
     return p // 32 * 1024 + p % 32 // 8 * 256 + p % 8 // 2 * 64 + p % 2
+
+
+def rope_table():
+    """[1, 1, 2048, 256] fp32: pages 0-1023 the angles of 1024 p, then of p. cos, sin (each value twice) at 1e4, then at 1e7"""
+    p = np.concatenate([np.arange(1024) * 1024.0, np.arange(1024)])[:, None]
+    out = []
+    for theta in (1e4, 1e7):
+        a = p * theta ** (-np.arange(0, 64, 2) / 64)
+        out += [np.cos(a).repeat(2, 1), np.sin(a).repeat(2, 1)]
+    return np.ascontiguousarray(np.concatenate(out, 1), np.float32)[None, None]
 
 
 def crs(cores):
@@ -110,7 +123,8 @@ class Decode:
     def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0):
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
-        self.size = M.RINGS + slots[0] * BURST + APRON + slots[1] * BURST
+        assert M.RINGS + (slots[0] + slots[1]) * BURST + APRON <= M.EVR
+        self.size = M.EVR + 4 * M.EVS
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
         self.ix = {c: i for i, c in enumerate(GRID)}
         self.weights, self.off = {}, {}
@@ -123,6 +137,28 @@ class Decode:
             e = ck.raw("model.embed_tokens.weight").float().numpy()
             self.emb = ttnn.from_torch(torch.from_numpy(bf16(e).view(np.int16).reshape(1, 1, -1, 3072).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
         self._constants(ck)
+        self.host_page = 0  # TokenLoop.host_addr(0): where chip 0 publishes the sampled tokens
+        one = lambda n: torch.zeros((1, n), dtype=torch.int32)
+        kw = dict(dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs([self.r.root]), [1, 16], ttnn.ShardOrientation.ROW_MAJOR))
+        self.mbox = ttnn.from_torch(one(16), memory_config=mc, **kw)
+        self.reloads = 0
+        self.logits = ttnn.from_torch(torch.zeros((1, 1, 32, 960), dtype=torch.int32), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
+        self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
+
+    def reload(self, token, pos, feed, slot=0, temperature=0.0, seed=0):
+        """the next step consumes `token` at `pos` with the engram rows of `feed`; later steps go on by themselves"""
+        self.reloads += 1
+        a = np.zeros(16, np.uint32)
+        inv = np.float32(1 / temperature if temperature > 0 else 1).view(np.uint32)
+        a[: M.MB_WORDS] = [self.reloads, token, pos, feed, slot, inv, int(temperature > 0), seed & 0xFFFFFFFF, seed >> 32 & 0xFFFFFFFF]
+        h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
+        ttnn.copy_host_to_device_tensor(h, self.mbox)
+
+    def read_logits(self):
+        """[120832] of the last step"""
+        x = [ttnn.to_torch(t).numpy().reshape(-1)[:30208] for t in ttnn.get_device_tensors(self.logits)]
+        return np.concatenate(x).astype(np.int64).astype(np.uint32).view(np.float32)
 
     def at(self, chip, core, off, dtype=np.float32):
         return self.mem[chip, self.ix[core]].view(dtype)[off // np.dtype(dtype).itemsize :]
@@ -204,6 +240,17 @@ class Decode:
     def read(self):
         return np.stack([ttnn.to_torch(x).numpy().reshape(110, -1).astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(self.l1)])
 
+    def last(self, off, n=1, core=None):
+        """words of one core of chip 0 (the root by default)"""
+        w = self.read()[0, self.ix[core or self.r.root], off // 4 :][:n].copy()
+        return int(w[0]) if n == 1 else w
+
+    def stuck_report(self):
+        k = self.stuck(self.read())
+        if k:
+            print(f"RES STUCK {len(k)} waits; first 12: {k[:12]}")
+        return bool(k)
+
     def stuck(self, mem):
         """waits that gave up: (chip, core, role, RISC, counter, wanted, had)"""
         names = {v: k for k, v in vars(M).items() if k.startswith("S_")}
@@ -244,7 +291,8 @@ class Decode:
     def program(self, chip, n):
         r, m, P, N = self.r, self.m, ttnn.DataMovementProcessor, ttnn.NOC
         B = self.l1.buffer_address()
-        common = [B, 0, n, len(self.items), chip, self.xy(r.root), self.xy(r.topk)]
+        page = self.host_page if chip == 0 else 0
+        common = [B, self.mbox.buffer_address(), n, len(self.items), chip, self.xy(r.root), self.xy(r.topk), self.logits.buffer_address(), self.ropet.buffer_address(), page & 0xFFFFFFFF, page >> 32]
         ks, K = [], ttnn.KernelDescriptor
 
         def add(src, cores, args, config, ct=(), defs=()):
@@ -293,4 +341,4 @@ class Decode:
         for c in range(4):
             k = ttnn.MeshCoordinate(0, c)
             d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n or len(self.items))
-        ttnn.generic_op([self.l1, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
+        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)

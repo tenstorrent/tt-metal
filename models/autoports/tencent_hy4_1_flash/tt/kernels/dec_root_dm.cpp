@@ -1,6 +1,7 @@
 // root, data movement (NoC 1): the only sender of multicasts on the chip. Args: grid corners, number of cores
 #include "dec_dm.hpp"
 #include "bnd.hpp"
+#include "engram_loop.hpp"
 using namespace dec;
 using bnd::H_K; using bnd::H_P; using bnd::H_STATS; using bnd::word_of;
 using bnd::PL_AA; using bnd::PL_BASE; using bnd::PL_FD; using bnd::PL_K; using bnd::PL_M; using bnd::PL_OO; using bnd::PL_POST; using bnd::PL_POST2; using bnd::PL_SA; using bnd::PL_SCALE; using bnd::PL_U;
@@ -26,9 +27,29 @@ void kernel_main() {
         if (kind != HEAD) ex += kind == START ? 0 : kind == ENG ? 5 : kind == MOE ? 3 : 1;
         if (kind == START) {  // the token's row of the embedding table, to all owners
             invalidate_l1_cache();
-            const uint32_t tok = *L(B + TOK);
+            volatile tt_l1_ptr uint32_t *h = L(B + HDR), *mb = L(get_common_arg_val<uint32_t>(A_MBOX));
+            if (mb[MB_RELOAD] != h[H_RELOAD]) {
+                h[H_RELOAD] = mb[MB_RELOAD];
+                h[H_POS] = mb[MB_POS]; h[H_FEED] = mb[MB_FEED]; h[H_SLOT] = mb[MB_SLOT];
+                h[H_INVT] = mb[MB_INVT]; h[H_NOISE] = mb[MB_NOISE]; h[H_SEED0] = mb[MB_SEED0]; h[H_SEED1] = mb[MB_SEED1];
+                *L(B + TOK) = mb[MB_TOKEN];
+            } else {
+                h[H_POS] = h[H_POS] + 1;
+                h[H_FEED] = h[H_FEED] + 1;
+            }
+            const uint32_t tok = *L(B + TOK), pos = h[H_POS], table = get_common_arg_val<uint32_t>(A_ROPET);
             noc_async_read(get_noc_addr_from_bank_id<true>(tok & 7, e[T_EXPERTS] + (tok >> 3) * 6144), B + X, 6144);
+            for (uint32_t j = 0; j < 2; ++j) {
+                const uint32_t pg = j ? 1024 + (pos & 1023) : pos >> 10;
+                noc_async_read(get_noc_addr_from_bank_id<true>(pg & 7, table + (pg >> 3) * 1024), B + RT + j * 1024, 1024);
+            }
+            uint32_t s0, s1;
+            seeds(h[H_SEED0], h[H_SEED1], pos + 1, s0, s1);
+            h[H_S0] = s0; h[H_S1] = s1;
             noc_async_read_barrier();
+            give(H_P);
+            take(H_STATS);
+            bcast(HDR, HDR, 64 + 1024, S_H, it + 1);
             bcast(X, X, 6144, S_X, it + 1);
         } else if (kind == HEAD) {  // best of the chip, then of the four chips
             wait_for(B + S_BW, WS * ++heads);
@@ -49,6 +70,8 @@ void kernel_main() {
             wait_for(B + S_BEST, 4 * heads);
             invalidate_l1_cache();
             *L(B + TOK) = L(pick(B + BESTS, 4, 16))[1];
+            const uint32_t plo = get_common_arg_val<uint32_t>(A_PLO), phi = get_common_arg_val<uint32_t>(A_PHI);
+            if (plo | phi) engram::publish(B + LINE, L(B + TOK), 1, L(B + HDR)[H_FEED] + 1, plo, phi);
             stamp(B, DM0, it, 0);
             ++ex;
             continue;

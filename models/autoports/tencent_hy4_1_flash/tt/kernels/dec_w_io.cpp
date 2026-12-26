@@ -40,6 +40,8 @@ void kernel_main() {
             b[64] = b[best];
             noc_async_write(B + OBEST + 256, at(root, B + BW + 16 * w), 16);
             noc_semaphore_inc(at(root, B + S_BW), 1);
+            // the host reads the logits only when it samples itself
+            noc_async_write(B + OHD, get_noc_addr_from_bank_id<true>(w & 7, get_common_arg_val<uint32_t>(A_LOGITS) + (w >> 3) * 3840), 3840);
             noc_async_writes_flushed();
             continue;
         } else if (kind == MOE) {

@@ -2,7 +2,7 @@
 #include "bnd_compute.hpp"
 #include "dec.hpp"
 using namespace bnd;
-constexpr uint32_t C_B32 = 13;  // bf16 32x32
+constexpr uint32_t C_F16 = 12, C_B32 = 13;  // bf16 32x32
 inline void next(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
 inline void readback() {
     PACK((ckernel::tensix_sync()));
@@ -30,6 +30,21 @@ void kernel_main() {
         volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(B + dec::TABLE + item % ntab * 32);
         const uint32_t kind = t[dec::T_KIND];
         if (kind == dec::HEAD) continue;
+        if (kind == dec::START) {  // rotary values of this position
+            next(H_P);
+            begin_sfpu(C_F16);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < 2; ++j) {
+                rd_at(C_F16, B + dec::RT + j * 1024);
+                copy_tile(C_F16, 0, j);
+            }
+            BSFPU(rope_step);
+            pack_reconfig_data_format<true>(C_F16);
+            out(0, C_F16, B + dec::ROPE);
+            pack_reconfig_data_format<true>(C_O32);
+            begin_sfpu();
+            done();
+        }
         if (kind == dec::ENG) {  // the engram layer's gates
             next(H_P);
             tile_regs_acquire();

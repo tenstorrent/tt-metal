@@ -94,6 +94,12 @@ inline void wait_sem(uint32_t s, uint32_t v) {
     }
 #endif
 }
+inline void wait_feed(uint32_t s, uint32_t v) {  // the host sets all bits to release everyone
+#ifdef TRISC_UNPACK
+    invalidate_l1_cache();
+    if (*L(B + s) != 0xffffffff) wait_sem(s, v);
+#endif
+}
 uint32_t item;
 #define STAMP_U(k) UNPACK((*L(B + dec::stamp_at(dec::TR, item, k)) = now()))
 #define STAMP_P(k) PACK((ckernel::tensix_sync(), *L(B + dec::stamp_at(dec::TR, item, k)) = now()))
@@ -288,7 +294,7 @@ void kernel_main() {
     const uint32_t item0 = state[7], items = get_common_arg_val<uint32_t>(A_ITEMS), ntab = get_common_arg_val<uint32_t>(A_TABLE);
     const uint32_t w = get_arg_val<uint32_t>(0), part = w & 1, chip = get_common_arg_val<uint32_t>(A_CHIP);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CIN, W8, OUT);
-    uint32_t moe = state[0], att = state[1], eng = state[2];
+    uint32_t moe = state[0], att = state[1];
     round_ = moe;
     for (item = item0; item < item0 + items; ++item) {
         volatile uint32_t* t = L(B + TABLE + item % ntab * 32);
@@ -392,8 +398,8 @@ void kernel_main() {
             STAMP_P(5);
             ++att;
         } else if (kind == ENG) {
-            wait_sem(S_EV, ++eng);
-            mm<12, 15, 4>(EV + 768 * t[T_SUB], OEG);
+            wait_feed(EVR + EVS * t[T_SUB], L(B + HDR)[H_FEED]);
+            mm<12, 15, 4>(EVR + EVS * t[T_SUB] + 64 + 768 * chip, OEG);
             ready();
         } else if (kind == DENSE) {
             mm<96, 7, 4>(X, OPR);
@@ -423,7 +429,7 @@ void kernel_main() {
             copy_tile(D32, 0, 0);
             MATH(({
                 invalidate_l1_cache();
-                volatile uint32_t* s = L(B + SAMP);
+                volatile uint32_t* s = L(B + HDR + 4 * H_INVT);
                 const uint32_t it = s[0], noise = s[1], s0 = s[2], s1 = s[3];
                 SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, sample_best, 0, VectorMode::RC_custom, it, noise, s0, s1, chip * 30208 + w * 960, w == 31 ? 448 : 960);
             }));
@@ -436,5 +442,5 @@ void kernel_main() {
         }
         if (t[T_FLAGS] & 1) S.align();
     }
-    PACK((state[0] = moe, state[1] = att, state[2] = eng, state[7] = item0 + items));
+    PACK((state[0] = moe, state[1] = att, state[7] = item0 + items));
 }

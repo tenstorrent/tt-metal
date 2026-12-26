@@ -284,6 +284,15 @@ inline void rms_norm() {
     s = rsqrt(s * (1.0f / n) + RMS_EPS);
     for (int p = 0; p < n / 32; ++p) dst_reg[p] = vFloat(dst_reg[p]) * s * dst_reg[32 + p];
 }
+// ---- rotary values of a position: tile 0 = angles of its high part, 1 = of its low part (16x16: cos, sin at two bases)
+template <int p>
+sfpi_inline void rope_add() {
+    vFloat ch = dst_reg[p], sh = dst_reg[p + 2], cl = dst_reg[32 + p], sl = dst_reg[34 + p];
+    dst_reg[p] = ch * cl - sh * sl;
+    dst_reg[p + 2] = sh * cl + ch * sl;
+}
+inline void rope_step() { rope_add<0>(); rope_add<1>(); rope_add<4>(); rope_add<5>(); }
+
 // ---- START: tile 1, first group = the owner's 64 embedding values; tile 0 = V: every stream starts as the embedding
 template <int f, int row>
 sfpi_inline void start_face() {

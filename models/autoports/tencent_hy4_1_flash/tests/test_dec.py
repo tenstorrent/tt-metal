@@ -83,7 +83,7 @@ def head(tok):
         seeds = [(1.0, 0, 0, 0)] + [(1 / 0.9, 1, 7 * i, 12345 + i) for i in range(1, 6)]
         for inv, noise, s0, s1 in seeds:
             d.put(D.GRID, M.S_X, np.array([1], np.uint32))
-            d.put(r.W, M.SAMP, np.array([np.float32(inv).view(np.uint32), noise, s0, s1], np.uint32))
+            d.put(r.W, M.HDR + 4 * M.H_INVT, np.array([np.float32(inv).view(np.uint32), noise, s0, s1], np.uint32))
             d.upload()
             d.run(1)
             got = d.read()
@@ -135,15 +135,14 @@ def main(l, what, tok, chain):
         d.put(D.GRID, M.S_X, np.array([int(kind != D.START)], np.uint32))
         d.put([r.root], M.TOK, np.array([int(g.tokens[tok])], np.uint32))
         if kind == D.ENG:
-            for c in range(4):
-                d.put(r.W, M.EV, D.bf16(st("engram_vec")[384 * c :][:384]), c)
-            d.put(r.W, M.S_EV, np.array([1000], np.uint32))
+            d.put(r.W, M.EVR, np.array([1000], np.uint32))
+            d.put(r.W, M.EVR + 64, D.bf16(st("engram_vec")))
         for i in range(4):
             d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
         if kind == D.SWA:  # stand-in for the K cores
             ol, qv = latents_out(g, ck, l, tok)
             inv = 1e4 ** (-np.arange(0, 64, 2) / 64) * tok
-            d.put(r.W, M.ROPE, np.concatenate([np.cos(inv).repeat(2), np.sin(inv).repeat(2)]).astype(np.float32))
+            d.put(D.GRID, M.ROPE, np.concatenate([np.cos(inv).repeat(2), np.sin(inv).repeat(2)]).astype(np.float32))
             for c in range(4):
                 for k, core in enumerate(r.W):
                     d.put([core], M.OL, D.bf16(ol[16 * c + k // 2]), c)
