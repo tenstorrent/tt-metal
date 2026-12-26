@@ -151,3 +151,28 @@ retained even when later checks succeed.
   and all presence-penalty cases. Non-uniform seed determinism still failed.
   The 240 s client deadline interrupted the remaining 6 penalty tests. This
   diagnostic build preceded the accumulation-order and RMS fixes.
+* 02:44:47–02:47:48, local HTTP loopback check, 0.050 h (estimate 0.1).
+  All ten staggered requests overlapped, including 10,400-token generations.
+  A second run matched the first. The harness compared solo and batched IDs,
+  a warm session and an independent cold replay, and caught an injected mismatch.
+  All 16 decoders had received tokens when the 32k prompt arrived. These are
+  client checks only. No device measurements are inferred.
+* 02:47:54, the first two-core sampler attempt 3eceb0fa72f returned an impossible
+  0x40583d82 for token 1,048. A scalar in front of the NoC page buffers had shifted
+  their offsets by eight bytes. Moved it after the pages and added compile-time
+  32-byte alignment assertions in 3d75c9c7bb3. Retest pending.
+* 02:48:33, plugin route audit, 0.027 h alongside the previous check (estimate 0.05).
+  At plugin 2162f95499e, model_runner.py check_perform_device_sampling selects one
+  sampler for each submitted step. Prefill is host-only in decode_only mode. With
+  this model a stochastic bounded top-k above 1, active penalties, grammar, logprobs,
+  allowed or forbidden tokens, min-p, logit bias and other active logits processors
+  force host sampling. Unset top-k, explicit top-k 1 and normal top-p stay on device.
+  The same applies with request seeds and default seeded_sampling_policy=auto.
+  Penalty history uses -1 padding in input_batch.py and precludes the steady overlap
+  path in async_decode.py. Device support would need all three penalties. Rebuild
+  a prompt-membership bit and generated count per token and row on request reset
+  (8 MiB/chip for 16 full rows), then advance counts once per draw. vLLM 0.32
+  applies sign-sensitive repetition over prompt and output before frequency times
+  output count and presence times output membership. Preserve FP32 adjusted scores
+  through selection. Estimate 0.8 h to implement, 0.3 h to check. The card uses
+  none of these penalties, bounding the expected card-speed gain at zero.

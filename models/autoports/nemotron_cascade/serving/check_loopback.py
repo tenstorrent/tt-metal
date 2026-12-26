@@ -1,0 +1,144 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the complete client on loopback without importing the TT runtime."""
+
+import contextlib
+import io
+import json
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from . import measure
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 32
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Completion)
+        self.prefixes = {}
+        self.lock = threading.Lock()
+        self.arrived = threading.Event()
+        self.staggered = threading.Barrier(10)
+        self.active = self.peak = self.mixed_at = 0
+        self.calls = 0
+
+    def admit(self, payload):
+        p = payload["prompt"]
+        salt = payload.get("cache_salt")
+        with self.lock:
+            self.calls += 1
+            self.active += 1
+            self.peak = max(self.active, self.peak)
+            if len(p) == 32768:
+                self.mixed_at = self.active - 1
+                self.arrived.set()
+            snapshots = self.prefixes.setdefault(salt, [])
+            hit = max((len(k) for k in snapshots if p[: len(k)] == k), default=0)
+            n = (len(p) - 1) // 128 * 128
+            if n > hit:
+                snapshots.append(p[:n])
+            return hit, self.calls <= 10
+
+
+class Completion(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            body = json.dumps({"data": [{"id": measure.SERVED, "max_model_len": 1048576}]}).encode()
+        elif self.path == "/metrics":
+            body = b"vllm:num_preemptions_total 0.0\n"
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def event(self, payload):
+        data = b"data: " + payload + b"\n\n"
+        self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+
+    def do_POST(self):
+        assert self.path == "/v1/completions"
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert payload["return_token_ids"] and payload["ignore_eos"] and payload["stream"]
+        assert payload["stream_options"]["include_usage"] and not payload["add_special_tokens"]
+        prompt = payload["prompt"]
+        n = payload["max_tokens"]
+        cached, stagger = self.server.admit(payload)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for j in range(n):
+            token = (prompt[-1] + j + 1) % 131072
+            self.event(json.dumps({"choices": [{"token_ids": [token]}]}).encode())
+            if j == 0:
+                if n == 1024 and len(prompt) == 128:
+                    assert self.server.arrived.wait(timeout=20), "No long prompt joined the 16 decoders"
+                elif stagger:
+                    assert payload["temperature"] == 0
+                    self.server.staggered.wait(timeout=20)
+        usage = dict(prompt_tokens=len(prompt), completion_tokens=n, prompt_tokens_details=dict(cached_tokens=cached))
+        self.event(json.dumps({"choices": [], "usage": usage}).encode())
+        self.event(b"[DONE]")
+        self.wfile.write(b"0\r\n\r\n")
+        with self.server.lock:
+            self.server.active -= 1
+
+
+def check(directory, server):
+    (directory / "sampling_counts.bin").write_bytes(bytes(16))
+
+    def case(mode, name, *extra):
+        path = directory / (name + ".jsonl")
+        argv = ["measure.py", mode, str(directory), str(path), *extra]
+        with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            measure.main()
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    rows = case("probe", "first")
+    assert server.peak == 10
+    assert len(rows[0]["rows"]) == 10 and rows[0]["rows"][0]["requested"] == 10400
+    starts = [r["start"] for r in rows[0]["rows"]]
+    assert max(starts) - min(starts) > 0.3
+    assert rows[-2]["rows"][0]["cached"] == 29952
+    assert rows[-1]["rows"][0]["cached"] == 0
+    case("probe", "repeat", "--baseline", str(directory / "first.jsonl"))
+    rows = case("cache", "cache")
+    assert rows[1]["rows"][0]["cached"] == 4224
+    (mixed,) = case("mixed", "mixed")
+    assert mixed["active_on_arrival"] == server.mixed_at == 16
+    assert len(mixed["rows"]) == 17 and mixed["rows"][-1]["prompt"] == 32768
+    assert len(mixed["tps_after_arrival"]) == 16
+    assert mixed["min_tps"] == min(mixed["tps_each"]) > 0
+    try:
+        measure.compare([dict(tokens=[4, 2])], [dict(tokens=[4, 3])])
+    except AssertionError as exc:
+        assert "token 1" in str(exc)
+    else:
+        raise AssertionError("Deliberate token corruption was missed")
+    print(
+        "Loopback passed: staggered 10, solo, accepted replay, cache, cold extension, mixed 16+1 and corrupt-ID detection"
+    )
+
+
+if __name__ == "__main__":
+    with Server() as server, tempfile.TemporaryDirectory() as directory:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with patch.object(measure, "API", f"http://127.0.0.1:{server.server_port}/v1"):
+                check(Path(directory), server)
+        finally:
+            server.shutdown()
+            thread.join()

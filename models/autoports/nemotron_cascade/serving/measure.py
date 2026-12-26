@@ -31,7 +31,7 @@ def counters(directory):
     return dict(host=host, steps=total, preemptions=sum(map(float, preemptions)))
 
 
-def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=None):
+def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=None, salt=None):
     payload = dict(
         model=model,
         prompt=prompt,
@@ -44,6 +44,8 @@ def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=N
     )
     if greedy:
         payload["temperature"] = 0
+    if salt is not None:
+        payload["cache_salt"] = salt
     body = json.dumps(payload, separators=(",", ":")).encode()
     if barrier is not None:
         barrier.wait(timeout=60)
@@ -98,6 +100,7 @@ def summarize(rows):
         wall_s=wall,
         tps_per_user=sum(intervals) / sum(durations) if sum(durations) else None,
         tps_each=per_user,
+        min_tps=min(per_user, default=None),
         tps_total=sum(intervals) / span if span else None,
         tps_with_prefill=sum(len(r["tokens"]) for r in rows) / wall,
     )
@@ -108,13 +111,21 @@ def prompt(length, seed):
     return random.Random(seed).choices(range(1000, 31000), k=length)
 
 
-def submit(model, cases, greedy=False, stagger=False, mixed=False):
+def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None):
     gate = threading.Barrier(len(cases))
     events = [threading.Event() for _ in cases]
     with ThreadPoolExecutor(max_workers=len(cases) + 1) as pool:
         jobs = [
             pool.submit(
-                stream, model, p, n, greedy=greedy, first=event, barrier=gate, delay=i * 0.045 if stagger else 0
+                stream,
+                model,
+                p,
+                n,
+                greedy=greedy,
+                first=event,
+                barrier=gate,
+                salt=salt,
+                delay=i * 0.045 if stagger else 0,
             )
             for i, ((p, n), event) in enumerate(zip(cases, events, strict=True))
         ]
@@ -128,7 +139,7 @@ def submit(model, cases, greedy=False, stagger=False, mixed=False):
                         raise TimeoutError("Not all mixed load clients received their first token")
             if any(job.done() for job in jobs):
                 raise RuntimeError("Mixed load clients ended before the new prompt")
-            jobs.append(pool.submit(stream, model, prompt(32768, 91117), 128))
+            jobs.append(pool.submit(stream, model, prompt(32768, 91117), 128, salt=salt))
         return [j.result() for j in jobs]
 
 
@@ -151,12 +162,26 @@ def main():
 
         def record(name, cases, **opts):
             before = counters(args.directory)
+            if args.mode in ("probe", "mixed", "cache"):
+                opts.setdefault("salt", f"cascade-{seed}")
             rows = submit(model, cases, **opts)
             after = counters(args.directory)
             delta = {k: after[k] - before[k] for k in before}
             result = dict(name=name, model=model, seed=seed, **delta, **summarize(rows[: len(cases)]))
             if opts.get("mixed"):
                 result["arrival"] = summarize(rows[-1:])
+                arrival = rows[-1]["start"]
+                result["tps_after_arrival"] = [
+                    (
+                        sum(t >= arrival for t in r["times"]) / (r["times"][-1] - arrival)
+                        if r["times"][-1] > arrival
+                        else 0.0
+                    )
+                    for r in rows[:-1]
+                ]
+                result["max_gap_ms"] = [
+                    1000 * max(t - prev for prev, t in zip(r["times"], r["times"][1:])) for r in rows[:-1]
+                ]
                 result["active_on_arrival"] = sum(
                     r["times"][0] <= rows[-1]["start"] < r["times"][-1] for r in rows[:-1]
                 )
@@ -223,6 +248,10 @@ def main():
             compare(concurrent, solo)
             extended = cases[0][0] + concurrent[0]["tokens"][:128]
             continuation = record("continued", [(extended, 192)], greedy=True)[0]
+            cold = record("fresh", [(extended, 192)], greedy=True, salt=f"cascade-fresh-{seed}")[0]
+            if not continuation["cached"] or cold["cached"] not in (0, None):
+                raise AssertionError("Session test requires a real hit and a cold prefill")
+            compare([continuation], [cold])
             if continuation["tokens"] != concurrent[0]["tokens"][128:320]:
                 raise AssertionError("Session extension differs from continuous decode")
 
