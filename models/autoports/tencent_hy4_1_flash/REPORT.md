@@ -295,13 +295,18 @@ Standing checks from here on: repeats of the same steps past 2048 (test_repeat.p
 2048-token chunks, first numbers of the whole model: 8193 tokens 1514.8 ms, 7019 tokens 1483.9 ms, 3150 tokens 716.6 ms, 1500 tokens 352.1 ms (417.7
 with 512); 816 MB per chip with traces.
 
-## Risk: overlapping multicasts (found by reading 2026-12-26 09:20Z, no hang traced to it, open)
+## Risk: overlapping multicasts (found by reading 2026-12-26 09:20Z, no hang traced to it; fixes for the next build)
 
 Blackhole's NoC can lose a flit and hang if a multicast with path reservation (tt-metal's default) is refused two or more hops from its sender because
 another multicast holds the virtual channel there (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md; tt-metal's cq_dispatch.cpp:762 works around it).
 Our prefill matmuls do overlap ('I have room', 11 cores of a row at once); in decode there are candidates. 1,200 soaked chunks ran without a hang. A
 hang would end in the 30 s timeout and a reset, not in wrong output. Decision: test sessions run; the release build keeps the rule everywhere (one
-multicast at a time on the same routers, acknowledged before the next). Audit of all kernels and a probe for the rate are under way.
+multicast at a time on the same routers, acknowledged before the next). All kernels are audited (table beside the kernels and in PREFILL.md).
+Probe (09:27Z, commit 9b3ced467ee, all four chips, 20 s per pattern, no model): 0 lost in 4.1e9 successive multicasts of one sender, 1.4e10 overlaps of
+11 senders in a row (prefill's matmuls), 6.6e8 of 8 senders into one box, 1.0e8 of the two lanes. It never provoked the fault, so it bounds the rate for
+these patterns and refutes nothing; overlaps with other senders are expected numbers, not counted. Prefill breaks the rule in three stages (matmuls,
+sliding and sparse attention), each with a fix of about no cost; in decode the same sender's pairs get linked and two sends get an order (under 10 us per
+step); the two lanes stay as they are, their trees join at the first router.
 
 ## Better rounding of the bfp4 experts: bound (08:00Z, host simulation)
 
