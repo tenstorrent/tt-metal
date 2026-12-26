@@ -590,3 +590,19 @@ At a stationary maximum, the observed LLK polynomial's rounded constant is 0x3f8
 Independently, index all addresses in the ordinary rescaling path using the same advancing row counter as the maximum. Five tiles by eight bands by eight dynamic current-state loads and stores is 320 addresses per head. Removing two issue cycles per address could save up to 9.04 ms and a single broadcast initialization instead of three may save a further 1–2 ms. Target a combined 4–8 ms. This path uses no data-dependent condition.
 
 Estimated setup and testing 0.10 h. Design 19:28:38–19:29:48 UTC and implementation plus generated-source checks to 19:31:37 (0.050 h). Use `test_attention_exponential --against 845e86d6bb7 --reps 1 --options indexed indexed_once fixed fixed_early`. None of these paths are selected in the model by this study.
+
+### Counted tails beyond T128, 19:52 UTC
+
+Opt-in `CASCADE_LONG_TAILS=1` reads metadata word 2 as the valid length
+129 through capacity when word 6 equals 1 on T256, T512 and T1024.
+Shorter calls retain the ordinary T32 or T128 path. A single T1024
+at context 32,768 previously took 5.96 ms compared with approximately
+0.96 ms for T128. Replacing seven or eight separate launches could save
+0.76 to 1.72 ms per mixer near that point. Padding and the two serial
+worker assignments can reduce that gain, particularly for shorter tails.
+The inactive tile write loop covers every unused whole tile exactly once
+for every supported tail size on both grids in a host enumeration.
+The device probe compares active output bits and full shuffled KV bytes
+across all four ranks against T128 launches, checks NaN-padded inputs
+produce zeroed inactive outputs and measures dense FP32 agreement.
+Implementation estimate 0.05 h, initial implementation 0.046 h.

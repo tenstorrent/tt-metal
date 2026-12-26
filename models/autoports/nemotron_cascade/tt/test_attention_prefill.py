@@ -3,6 +3,7 @@
 """Compare paged prefill with dense FP32 causal SDPA and time the traced kernel."""
 
 import argparse
+import os
 import statistics
 import time
 
@@ -95,10 +96,13 @@ def sweep(mesh, reps, lengths, wide=True):
             layer.check(targets[0][rows], expected)
 
 
-def test(mesh, start, length, reps, real=None, tail=None, wide=True):
-    print(f"Attention prefill start={start} length={length} real={real} tail={tail}", flush=True)
+def test(mesh, start, length, reps, real=None, tail=None, wide=True, tail_capacity=128):
+    print(
+        f"Attention prefill start={start} length={length} real={real} tail={tail} tail_capacity={tail_capacity}",
+        flush=True,
+    )
     total = start + length
-    padded = 128 if tail is not None else (length + 31) // 32 * 32
+    padded = tail_capacity if tail is not None else (length + 31) // 32 * 32
     if real is not None:
         assert (start, length) == (0, 128)
         hidden = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)["hidden"]
@@ -130,7 +134,7 @@ def test(mesh, start, length, reps, real=None, tail=None, wide=True):
 
     def step():
         attention_prefill.run(
-            mesh, uploaded, out, cache, meta, block_table, 128 if tail is not None else max(length, 32), wide=wide
+            mesh, uploaded, out, cache, meta, block_table, padded if tail is not None else max(length, 32), wide=wide
         )
 
     measure(mesh, step, reps)
@@ -139,7 +143,7 @@ def test(mesh, start, length, reps, real=None, tail=None, wide=True):
     if tail is not None:
         assert torch.count_nonzero(result[:, length:]) == 0
     if (length in (128, 256, 512, 1024) and real is None) or tail is not None:
-        stride = 32 if tail is not None or length == 128 else 128
+        stride = 32 if (tail is not None and padded == 128) or length == 128 else 128
         # Compare the resident program with separately launched
         # shorter programs on a fresh shuffled cache. This includes ranks and
         # rows omitted by the long FP32 sample.
@@ -148,7 +152,7 @@ def test(mesh, start, length, reps, real=None, tail=None, wide=True):
             valid = min(stride, length - i)
             pos[0, 1] = start + i
             pos[0, 2] = valid
-            pos[0, 6] = 0
+            pos[0, 6] = int(stride == 128 and valid < 128)
             short = layer.upload(mesh, qkv[i : i + stride])
             target = layer.upload(mesh, torch.zeros(stride, 1024))
             attention_prefill.run(mesh, short, target, short_cache, metadata(mesh, pos), block_table, stride)
@@ -190,6 +194,7 @@ if __name__ == "__main__":
         nargs="*",
         default=["0,128", "127,129", "0,256", "127,512", "3141,31", "0,1536", "0,4096", "32768,4096"],
     )
+    parser.add_argument("--long-tails", action="store_true")
     parser.add_argument("--tails", action="store_true")
     parser.add_argument("--layers", type=int, nargs="*", default=[5, 12, 19, 26, 33, 42])
     parser.add_argument("--sweep-lengths", nargs="+", type=int)
@@ -207,6 +212,18 @@ if __name__ == "__main__":
     try:
         if args.sweep_lengths:
             sweep(mesh, args.reps, args.sweep_lengths, args.wide)
+        if args.long_tails:
+            os.environ["CASCADE_LONG_TAILS"] = "1"
+            for capacity, lengths in (
+                (256, (129, 161, 192, 255, 256)),
+                (512, (129, 289, 320, 383, 511, 512)),
+                (1024, (129, 641, 672, 767, 896, 929, 1023, 1024)),
+            ):
+                for i, length in enumerate(lengths):
+                    start = (0, 128, 4096, 32768)[i % 4]
+                    test(mesh, start, length, args.reps, tail=(length, 1), wide=args.wide, tail_capacity=capacity)
+                for tail in [(128, 1), (capacity + 1, 1), (161, 0), (161, 2)]:
+                    test(mesh, 128, capacity, args.reps, tail=tail, wide=args.wide, tail_capacity=capacity)
         if args.tails:
             for i, length in enumerate((1, 17, 32, 33, 63, 64, 65, 80, 95, 96, 97, 117, 127, 128)):
                 start = (0, 127, 128, 4096, 32768, 3173)[i % 6]

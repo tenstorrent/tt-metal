@@ -102,15 +102,17 @@ void kernel_main() {
     prefill_barrier(core);
     cb_push_back(0, 1);
 
-    // The output projection always reads all 128 rows on this trace.
+    // The output projection always reads the full traced capacity.
     // Erase inactive whole tiles while the active queries are computing.
-    const bool tail = capacity == 128 && length < 128;
+    const bool tail = capacity >= 128 && length < capacity;
     if (tail) {
-        const uint32_t tile = ((length + 31) / 32) * 32 + core;
-        if (tile < 128) {
+        const uint32_t first_tile = ((length + 31) / 32) * 32 + core;
+        if (first_tile < capacity) {
             zero_after(buf, 0);
             noc_async_read_barrier();
-            noc_async_write_page(tile, out, buf);
+            for (uint32_t tile = first_tile; tile < capacity; tile += worker_count) {
+                noc_async_write_page(tile, out, buf);
+            }
             noc_async_write_barrier();
         }
     }

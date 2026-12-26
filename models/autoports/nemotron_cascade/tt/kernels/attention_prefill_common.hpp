@@ -27,6 +27,13 @@ static_assert(wave % lanes == 0);
 // A traced T32 uses metadata[2] directly. A traced T128 opts in
 // with metadata[6] so existing call sites keep their static extent.
 constexpr uint32_t valid_length(uint32_t length, uint32_t valid, uint32_t dynamic) {
+#ifdef CASCADE_LONG_TAILS
+    // At least two pages ensure the helper workers and main groups
+    // agree on a striped traversal independently of the query count.
+    if ((length == 256 || length == 512 || length == 1024) && dynamic == 1 && valid > 128 && valid <= length) {
+        return valid;
+    }
+#endif
     const bool tail = length == 32 || (length == 128 && dynamic == 1);
     return tail && valid > 0 && valid <= length ? valid : length;
 }
