@@ -19,7 +19,7 @@ def l1_map(R, pages=1):
     team, perq = shape(R)
     pi = max(80 // team, 1)  # score tiles of each member in a portion
     port = pi * team
-    d = dict(PD_R=R, PD_PI=pi, PD_SCR=SCR)
+    d = dict(PD_R=R, PD_PI=pi, PD_SCR=SCR, PD_SORT=-(-10 * (PRIOR + port * 32) // 64) * 64)
 
     def lay(at, regions):
         for name, size in regions:
@@ -33,7 +33,7 @@ def l1_map(R, pages=1):
     c = lay(4096, [("P_SHUF", pages * 16384 + 16 * 4096)])
     e = lay(max(a, b, c), [("P_IQ", 64 * T16), ("P_ONES", 16 * T16), ("P_HW", T32), ("P_WT", 16 * T32), ("P_PT", 8192), ("P_KRAW", 4 * KEYPAGE), ("P_KEYS", KSLOTS * 4 * T8)])
     lay(max(a, b, c), [("P_LIST", perq * LISTPAGE)])  # second program
-    return d, lay(e, [("P_SORT", 10 * (PRIOR + port * 32)), ("P_EX", 4 * perq * XS)])
+    return d, lay(e, [("P_SORT", 2 * d["PD_SORT"]), ("P_EX", 4 * perq * XS)])
 
 
 def weights(src, layer):
@@ -68,7 +68,8 @@ def programs(st, base, defs, t, pool, stride, sub, row0=0):
         rt = {x: [i, c] for i, x in enumerate(D.GRID)}
         k = lambda src, cfg: D.kernel(src, D.FULL, cfg, rt, common, defs.items())
         if second:
-            return ttnn.ProgramDescriptor(kernels=[k("p_d2_m.cpp", D.dm(0, 1))], semaphores=[], cbs=[])
+            half = lambda w, cfg: D.kernel("p_d2_m.cpp", D.FULL, cfg, {x: [*v, w] for x, v in rt.items()}, common, defs.items())
+            return ttnn.ProgramDescriptor(kernels=[half(0, D.dm(0, 1)), half(1, D.dm(1, 0))], semaphores=[], cbs=[])
         return ttnn.ProgramDescriptor(kernels=[k("p_d2_a.cpp", D.dm(1, 0)), k("p_d2_b.cpp", D.dm(0, 1)), k("p_d2_c.cpp", D.compute("HiFi4", dst32=(3,)))], semaphores=[], cbs=cbs)
 
     return [D.per_chip(lambda c: build(c, False)), D.per_chip(lambda c: build(c, True))]

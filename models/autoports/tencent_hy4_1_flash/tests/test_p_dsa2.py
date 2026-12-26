@@ -12,6 +12,63 @@ import numpy as np
 from models.autoports.tencent_hy4_1_flash.tests.test_p_dsa import print, stalled
 
 
+def bfp8(x):
+    """fp64 values of x in bfp8, 16 neighbours of the last axis share an exponent"""
+    v = x.astype(np.float64).reshape(*x.shape[:-1], -1, 16)
+    e = np.floor(np.log2(np.maximum(np.abs(v).max(-1, keepdims=True), 1e-30)))
+    return (np.sign(v) * np.clip(np.rint(np.abs(v) * 2.0 ** (6 - e)), 0, 127) * 2.0 ** (e - 6)).reshape(x.shape)
+
+
+# What lies between a score computed in the device's formats without other error, and the device's: roundings, whose sizes are known.
+# (tt-isa-documentation, MatrixUnitArithmetic.md) A matmul adds 8 products at a time, each rounded to nearest to 2^-10 of the lane's
+# largest one's exponent; that one is exact, the other 7 are off by at most half a step, in the square by at most 1/8 step^2 (one bit
+# dropped: 0 or 1/2). Phases after the first are smaller by 2^-5 and more. DEST and the sums in L1 are fp32.
+STEP2 = 7 / 8 * 2.0**-20 * 1.001
+SIGMAS = 6  # 2e-9 per score, 1e-3 for the 4e5 scores of a run: a limit from the arithmetic, set before the first run that printed it
+
+
+def lanes(a, b):
+    """variance of the sum over the last axis of a * b (broadcast) as the matmul makes it"""
+    import torch
+
+    ex = lambda x: torch.where(x == 0, -500, torch.frexp(x)[1] - 1).float()
+    e = (ex(a) + ex(b)).unflatten(-1, (-1, 8)).amax(-1)
+    return STEP2 * torch.exp2(2 * e).sum(-1)
+
+
+def queries(layer, qn, start):
+    """[n, 16, 128]: index queries as the device's formats have them (bf16 inputs, bfp8 weights, bf16 result), and the variance of what
+    the device's own may be off by"""
+    import torch
+    from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+    from models.autoports.tencent_hy4_1_flash.tt.decode.program import bf16
+
+    near = lambda x: torch.from_numpy((bf16(x.float().numpy()).astype(np.uint32) << 16).view(np.float32).astype(np.float64))
+    w = Checkpoint().raw(f"model.layers.{layer}.self_attn.compressed_indexer.query_projection.weight").float().numpy()
+    x, w = near(torch.from_numpy(qn)), torch.from_numpy(bfp8(w.T))
+    q = (x @ w).reshape(-1, 16, 128)
+    v = torch.cat([lanes(y[:, None].float(), w.T[None].float()) for y in x.split(8)]).double().reshape(q.shape)
+    a = (start + torch.arange(len(q), dtype=torch.float64))[:, None, None] * 1e7 ** (-torch.arange(0, 64, 2, dtype=torch.float64) / 64)
+    C, S = a.cos(), a.sin()
+    for t, f in ((q, lambda e, o: (e * C - o * S, o * C + e * S)), (v, lambda e, o: (e * C**2 + o * S**2, o * C**2 + e * S**2))):
+        t[..., 64::2], t[..., 65::2] = f(t[..., 64::2].clone(), t[..., 65::2].clone())
+    # both are rounded to bf16 after that: an error d turns into a whole step u with probability d / u; never more than d^2 + u^2 / 4
+    u = torch.exp2(torch.frexp(q)[1].double() - 8)
+    return near(q), v + torch.minimum(0.8 * v.sqrt() * u, u**2 / 4)
+
+
+def limit(q, vq, k, w):
+    """scores [g] of one query [16, 128] and keys [g, 128] in bfp8 in the device's formats, and how far the device's may be off"""
+    import torch
+
+    dot = q @ k.T
+    v = lanes(q[:, None].float(), k[None].float()).double() + vq @ (k**2).T
+    on = dot > -5 * v.sqrt()
+    y = dot.clamp(min=0) * w[:, None]
+    # the head's weight enters a matmul with 10 mantissa bits, + 96 costs half a step of 2^-17
+    return y.sum(0), SIGMAS * ((w[:, None] ** 2 * v * on).sum(0)).sqrt() + 2.0**-10 * y.abs().sum(0) + 2.0**-18
+
+
 def main(layer, T, start, end, text):
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -89,6 +146,8 @@ def main(layer, T, start, end, text):
         C, Sn, e, o = a.cos().float(), a.sin().float(), iq[..., 64::2].clone(), iq[..., 65::2].clone()
         iq[..., 64::2], iq[..., 65::2] = e * C - o * Sn, o * C + e * Sn
         kt, near, wrong, diff, far = torch.from_numpy(k[:G]), 0, 0, [], 0.0
+        (fq, vq), fk, fdiff, ffar, odd = queries(layer, qn, start), torch.from_numpy(bfp8(k[:G])), [], (0.0, 0.0), 0
+        fq32, fk32 = fq.float(), fk.float()
         for q in range(n):
             own_ = int(own[q])
             y = torch.einsum("h,hg->g", torch.from_numpy(hw[q].copy()), (iq[q] @ kt[:own_].T).relu())
@@ -101,7 +160,21 @@ def main(layer, T, start, end, text):
             far = max(far, float(d.max()) if len(d) else 0.0)
             wrong += int((d > 0.1).sum())
             near += int(((y - cut).abs() < 0.1).sum())
+            # the same in the device's formats: another choice only as near to the cut as the roundings reach
+            z = torch.einsum("h,hg->g", torch.from_numpy(hw[q].copy()), (fq32[q] @ fk32[:own_].T).relu())
+            zt = z.topk(min(511, own_))
+            fb = torch.zeros(own_, dtype=torch.bool)
+            fb[zt.indices] = True
+            fdiff.append(int((fb & ~mine).sum()))
+            close = torch.nonzero(((z - zt.values[-1]).abs() < 0.05) | (mine != fb)).flatten()
+            zs, lim = limit(fq[q], vq[q], fk[close], torch.from_numpy(hw[q].astype(np.float64)))
+            off = (zs - float(zt.values[-1])).abs()[(mine != fb)[close]] / (lim[(mine != fb)[close]] + lim.max())
+            odd += int((off > 1).sum())
+            if len(off) and float(off.max()) > ffar[0]:
+                ffar = float(off.max()), float((zs - float(zt.values[-1])).abs()[(mine != fb)[close]].max())
         print(f"RES {start} tokens before: {np.mean(diff):.2f} of 511 groups differ from the host's choice, at most {max(diff)}; the farthest of them is {far:.3f} from the cut (limit 0.1); groups within 0.1 of the cut: {near / n:.0f} per token")
+        print(f"RES against the host's choice in the device's formats: {np.mean(fdiff):.2f} of 511 groups differ, at most {max(fdiff)}; distance from the cut at most {ffar[0]:.2f} of the limit ({ffar[1]:.4f}); beyond the limit: {odd}")
+        fails += ["choice in the same formats"] * bool(odd)
         fails += ["choice"] * bool(wrong)
     s = np.full((n, G), -1, np.int64)
     rows = [] if shift else [r for r in range(R) if start + r * 32 < end and (start + r * 32 + 31) // 4 > 511]
@@ -122,6 +195,27 @@ def main(layer, T, start, end, text):
         ok = s >= 0
         e = np.abs(dev - ref)[ok]
         print(f"RES scores: error mean {e.mean():.1e} max {e.max():.1e}, spread of the scores {ref[ok].std():.2f}; equal neighbours in rank: {sum(int((np.diff(np.sort(v[v >= 0])) == 0).sum()) for v in s[q0:])}")
+        (fq, vq), fk = queries(layer, qn, start), torch.from_numpy(bfp8(ik))
+        two = [limit(fq[q], vq[q], fk, torch.from_numpy(iw[q])) for q in range(n)]
+        fmt, lim = (torch.stack(x).numpy() for x in zip(*two))
+        d = np.abs(dev - fmt)
+        print(f"RES the formats alone (host): score error max {np.abs(fmt - ref)[ok].max():.3f}, over 0.1: {int((np.abs(fmt - ref)[ok] > 0.1).sum())} (device {int((e > 0.1).sum())}) of {ok.sum()}")
+        print(f"RES device against the same formats: mean {d[ok].mean():.1e} max {d[ok].max():.1e}; limit from the arithmetic {np.median(lim[ok]):.1e} median, {lim[ok].max():.1e} max; error / limit at most {(d / lim)[ok].max():.2f}")
+        fails += ["scores in the same formats"] * bool((d / lim)[ok].max() > 1)
+        # the choice by these scores: another group only as near to the cut as the roundings reach
+        odd, fdiff = 0, []
+        for q in range(q0, n):
+            k_ = int(own[q])
+            if k_ <= 511:
+                continue
+            o = np.lexsort((np.arange(k_), -fmt[q, :k_]))
+            w, c_ = np.zeros(k_, bool), fmt[q, o[510]]
+            w[o[:511]] = True
+            x = np.flatnonzero(w != pick[q, :k_])
+            fdiff.append(len(x) // 2)
+            odd += int((np.abs(fmt[q, x] - c_) > lim[q, x] + lim[q, :k_][np.abs(fmt[q, :k_] - c_) < 0.05].max()).sum())
+        print(f"RES choice against the host's in the same formats: {np.mean(fdiff):.2f} of 511 groups differ, at most {max(fdiff)}; farther from the cut than the limit: {odd}")
+        fails += ["choice in the same formats"] * bool(odd)
         wrong, off = 0, []
         for q in range(q0, n):
             k_ = int(own[q])
@@ -133,7 +227,7 @@ def main(layer, T, start, end, text):
                 gs = g.stage(layer, "index_selected")[start + q].numpy()
                 off.append(511 - int(pick[q, gs[gs >= 0]].sum()))
         print(f"RES chosen sets that are not the exact choice from the device's scores: {wrong} groups; against the golden's choice {np.mean(off):.2f} of 511 differ, at most {max(off)} ({len(off)} tokens)")
-        fails += ["choice"] * bool(wrong) + ["scores"] * bool(e.max() > 0.1)  # bfp8 weights and keys alone give up to 0.098 on layer 1 (host)
+        fails += ["choice"] * bool(wrong) + ["scores"] * bool(e.max() > 0.1)  # known miss: the formats alone give up to 0.16 (PREFILL.md), see the line above
     st_ = got[:, :, 0x140 // 4 : 0x200 // 4].astype(np.int64)
     on = np.zeros(110, bool)
     on[: len(range(0, n, 32)) * team] = True

@@ -23,6 +23,7 @@ void kernel_main() {
         read(0);
         for (uint32_t k = 0; k < 4; ++k) {
             noc_async_read_barrier();
+            W32(B + STAMP_B)[2 + k] = get_timestamp_32b();
             if (k == 0) cb_push_back(H_Q, 1);
             if (k & 1) cb_push_back(H_W, 1);
             for (uint32_t s = 1; s < SETS; ++s)
@@ -33,9 +34,11 @@ void kernel_main() {
         }
     } else {
         noc_async_read_barrier();
+        W32(B + STAMP_B)[2] = get_timestamp_32b();
         cb_push_back(H_Q, 1);
         for (uint32_t k = 2; k <= 4; k += 2) {
             wait_ge(B + C_W, k);
+            W32(B + STAMP_B)[1 + k] = get_timestamp_32b();
             cb_push_back(H_W, 1);
         }
     }

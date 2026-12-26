@@ -5,7 +5,7 @@ In: fp32 outputs of the first matmul; golden state of the tokens before `start`,
 values against the golden and against fp64 math on the device's own choice, the choice against the golden's, and that a second run
 over used memory (only the control block and the inputs are new, as in the chain) gives the same bits, and so do runs as a trace,
 which are timed."""
-import sys, threading, time
+import os, sys, threading, time
 from types import SimpleNamespace
 import numpy as np
 
@@ -92,8 +92,7 @@ def case(m, fixed, layer, T, start, end, text):
     im, tab = D.dram(m, mem[:, :, B // 4 : B // 4 + pages * 4096], 16384), D.dram(m, S.tables([[], [], [], []], [A.xy[q] for q in D.GRID]), 16384)
     load = ("load", D.shuffle_program(st, tab, 1, 0, B + pages * 16384, [(im, pages, B)]), [tab, im, st.l1])
     ttnn.generic_op(load[2], load[1])  # a trace may only hold programs that are on the boards already
-    took = {}
-    for what, ps in (("load", [load]), ("all", [load, *progs])):
+    def timed(ps):
         tid = ttnn.begin_trace_capture(m, cq_id=0)
         for _, p, io in ps:
             ttnn.generic_op(io, p)
@@ -104,8 +103,14 @@ def case(m, fixed, layer, T, start, end, text):
             for _ in range(reps):
                 ttnn.execute_trace(m, tid, cq_id=0, blocking=False)
             ttnn.synchronize_device(m)
-            took[what] = (time.perf_counter() - t0) / reps * 1e6
         ttnn.release_trace(m, tid)
+        return (time.perf_counter() - t0) / 50 * 1e6
+
+    # the first k programs; the last trace holds all of them
+    ks = range(len(progs) + 1) if len(progs) < 8 else (0, 1, 7, len(progs))
+    at = [timed([load, *progs[:k]]) for k in ks]
+    took = dict(load=at[0], all=at[-1])
+    print("RES us per program:", ", ".join(f"{progs[k - 1][0]} {b - a:.0f}" for k, a, b in zip(ks[1:], at, at[1:])) if len(progs) < 8 else f"stage 1 {at[1] - at[0]:.0f}, first pass {at[2] - at[1]:.0f}, the other passes {at[3] - at[2]:.0f}")
     outs.append(output(st.read()))
     print(f"RES as a trace: {took['all'] - took['load']:.0f} us per layer (50 runs, without the load of {took['load']:.0f} us)")
     sel = np.stack([ttnn.to_torch(q).numpy().reshape(T, -1) for q in ttnn.get_device_tensors(A.t["sel"])]).astype(np.int64).astype(np.uint32)
@@ -119,6 +124,8 @@ def case(m, fixed, layer, T, start, end, text):
             ids = np.ascontiguousarray(sel[c, q, 1:]).view(np.uint16)[: int(sel[c, q, 0])].astype(int) * 4 + c
             pick[q, ids[ids < G]] = True
     count = pick.sum(1)
+    if os.environ.get("DSA_PICKS"):  # against decode's choice, saved by test_dsa.py
+        np.savez(f"{os.environ['DSA_PICKS']}/prefill_{layer}_{start}.npz", pick=pick, start=start)
     off = [511 - int(pick[q, gs[q][gs[q] >= 0]].sum()) for q in range(n) if own[q] > 511]
     pick[np.arange(n), own] = True
     # fp64 on the device's choice, from the golden's queries and latents
