@@ -30,9 +30,9 @@ if __name__ == "__main__":
         kv = [G.KV.allocate(mesh, 256) for _ in range(G.L.LAYERS)]
         kw = dict(**g.w, kv=kv, max_blocks=8192)
         v = G.Lane(mesh, 16, None, groups=True, **kw); one = G.Lane(mesh, 1, v.sampler, **kw)
+        acc = Accept(mesh, v.dec, v.sampler, G.SAMPLER_HUB)  # before the programs: they take the L1 that is left
         for l in (v, one):
             l.warmup()
-        acc = Accept(mesh, v.dec, v.sampler, G.SAMPLER_HUB)  # before the traces: they would overwrite it
         for l in (v, one):
             l.capture()
         nb = N // 128 + 1; blocks = 1 + np.random.default_rng(0).permutation(200)[:8 * nb].reshape(8, nb)  # a copy per group
