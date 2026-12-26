@@ -1,4 +1,4 @@
-**Status:** current item: serve build b6 (16-row speculation lane only), all short checks; first token at 128/128 | started: 2026-12-26T10:28Z | next: the 8-row lane's wrong drafts, then the gated evals | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: serve build b7 (both speculation lanes, first-token fix), all short checks | started: 2026-12-26T11:01Z | next: the gated evals | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -41,6 +41,13 @@ Class: the test asks more than the API promises on this text. It still counts as
   multiplied mask and 0 of 16 with zeros written instead; the stored K, V before the first wrong row were right. Inferred from the code, not observed
   directly: the infinite score comes from a masked row that one core reads while the core of the group's last row is writing it back. Earlier
   checks missed it: test_speculator stays below 4096 tokens and test_verify runs every case once. tests/test_spec_deep.py is now in the check set.
+- **Wrong drafts in the 8-row speculation lane, build b5** (texts right, 60 tok/s instead of 113; found when served 2026-12-26 09:30Z, fixed in 4bd46b12519). The
+  drafter packed its keys as 32-row tiles although only 8 rows were written; the rest held what the last decode step had left in the math unit's registers, and
+  exp(score) overflowed. Shown: decode alone turned 7 of 7 right drafts into 0, and only the unwritten halves of two key tiles differed. Now 5.15 tokens per
+  cycle on a 9000-token prompt (1.09 before; the 16-row lane 6.88). test_lanes checked only the texts, which speculation keeps right whatever the drafts are;
+  it now fails when a lane accepts too little. The drafter's mask, too, is an assignment and no longer a product (2887f782b88, a safeguard).
+- **18 ms late first token after a reply cut off by `max_tokens`** (b5 and b6 in part; fixed in 736fe28504d and d60b4b51e38): vLLM submits one more step before it has the
+  last token, and a whole cycle ran for its unwanted answer. Traced in the server: 29 ms without, 45 ms with such a cycle.
 - Reads were counted as landed without waiting for the read command buffer, against the rule in tt-metal's dataflow_api.h (decode streams, prefill weights,
   KV reads, fabric). No failure was traced to it (2 of 8 trials above still failed with only this fixed); corrected in ecc99491f32.
 - A request group whose last rows are idle did not store its new K, V in block 0 (positions below 128). Not reachable from the server; fixed in 34d0fe80ae8.
@@ -91,7 +98,7 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
   this test cannot resolve less than about 0.0002, and a loss of that size cannot be ruled out. Short texts (5443 positions): 0.00258 -> 0.00240,
   p95 0.00552 -> 0.00573, top-1 98.92 -> 98.97 %. The 32K bounds in DESIGN.md are the worst values of those three reorderings; they were written
   after the measurement and are wider than the old code's own numbers.
-- **Second speculation lane of 8 rows: on in b5, off since b6** (cdaa2eaae23; its drafts are wrong after any cycle with live rows, the texts stay right; cause being traced): a cycle takes 17.8 / 17.9 / 20.0 / 36.0 ms at 4K / 32K / 131K / 1M against 20.1 / 20.6 / 25.0 / 56.0 with 16
+- **Second speculation lane of 8 rows: on** (off in b6 only, see Defects): a cycle takes 17.8 / 17.9 / 20.0 / 36.0 ms at 4K / 32K / 131K / 1M against 20.1 / 20.6 / 25.0 / 56.0 with 16
   rows; the speculator takes the lane that promised more tokens per ms by the last cycles. Texts equal plain decoding in 15 of 15 runs with random changes.
 - **First token with speculation:** 128 tokens take 24 ms on the device with and without it. vLLM submits the first decode step before it sends the
   first token, and the adapter waited there for a whole cycle (about 22 ms); now it waits where the answer is read. This needs plugin commit 3022e08 (a model
@@ -138,3 +145,4 @@ but the worst of five versions on the short texts (KL mean 0.00302, p95 0.00611)
 - current item: build b5: 8-row attention tiles, 8-row speculation lane | started: 2026-12-26T08:07Z
 - current item: serve build b5, all short checks | started: 2026-12-26T09:16Z
 - current item: the 8-row speculation lane accepts almost no drafts (served build b5) | started: 2026-12-26T09:30Z
+- current item: serve build b6 (16-row speculation lane only), all short checks; first token at 128/128 | started: 2026-12-26T10:28Z
