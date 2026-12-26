@@ -158,7 +158,7 @@ ALWI void mm_batch(uint32_t ks, uint32_t cols, const Blk (&blk)[BB], uint32_t le
     for (uint32_t i = 0; i < R; ++i) {
         for (uint32_t c = 0; c < cols; c += ct) {
             tile_regs_acquire();
-            for (const Blk& q : blk) {
+            if (!(DBG & 1)) for (const Blk& q : blk) {  // DBG: bounds for PREFILL.md, 1 no products, 2 no weight stream
                 for (uint32_t k = 0; k < ks;) {
                     const uint32_t kk = q.k + k, o = kk % kg, n = kg - o < ks - k ? kg - o : ks - k;
                     mm<F>(CB_IN, CB_W, q.in + i * ks + k, at_group(kk / kg, left) + o * cols + c, 0, ct, 1, ks, n, cols);
@@ -181,7 +181,7 @@ void mm_ring(uint32_t ks, uint32_t cols, uint32_t sets) {
     pack_reconfig_l1_acc(0);
     for (uint32_t b = 0; b < 26; b += BB) {
         cb_wait_front(CB_IN, BB * 8 * R);
-        cb_wait_front(CB_W, BB * sets * gb * 24);
+        if (!(DBG & 2)) cb_wait_front(CB_W, BB * sets * gb * 24);
         const uint32_t left = groups_left();
         for (uint32_t m = 0; m < sets; ++m) {
             Blk blk[BB];
@@ -190,7 +190,7 @@ void mm_ring(uint32_t ks, uint32_t cols, uint32_t sets) {
         }
         if (b == 0) pack_reconfig_l1_acc(1);
         cb_pop_front(CB_IN, BB * 8 * R);
-        cb_pop_front(CB_W, BB * sets * gb * 24);
+        if (!(DBG & 2)) cb_pop_front(CB_W, BB * sets * gb * 24);
     }
     pack_reconfig_l1_acc(0);
 }
@@ -211,12 +211,12 @@ void mm_o() {
             k += (h0 + b + q) % 8 == 7 ? 5 : 4;
         }
         cb_wait_front(CB_IN, BB * 8 * R);
-        cb_wait_front(CB_W, need * 24);
+        if (!(DBG & 2)) cb_wait_front(CB_W, need * 24);
         mm_batch<F>(4, 8, blk, groups_left(), 0);
         if (b == 0) pack_reconfig_l1_acc(1);
         const uint32_t full = b + BB == 8 ? n : k / 3;
         cb_pop_front(CB_IN, BB * 8 * R);
-        cb_pop_front(CB_W, (full - popped) * 24);
+        if (!(DBG & 2)) cb_pop_front(CB_W, (full - popped) * 24);
         popped = full;
     }
     pack_reconfig_l1_acc(0);

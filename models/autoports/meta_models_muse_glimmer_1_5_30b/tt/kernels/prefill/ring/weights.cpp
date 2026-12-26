@@ -9,6 +9,7 @@
 constexpr uint32_t SLOT = 24 * 1088, NS = W_SLOTS, TRIDS = 4, BURST = 16384;
 
 void kernel_main() {
+    if (DBG & 2) return;
     const uint32_t s = get_arg_val<uint32_t>(0);
     const bool reader = get_arg_val<uint32_t>(1), has_dn = get_arg_val<uint32_t>(2);
     const uint32_t up = get_arg_val<uint32_t>(3), dn = get_arg_val<uint32_t>(4);
