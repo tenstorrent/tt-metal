@@ -41,14 +41,20 @@ def test_only_glm54_takes_media():
     assert not GLM53Adapter.supports_media
 
 
-def _runner_globals(monkeypatch, **env):
+def _runner_globals(monkeypatch, tmp_path, **env):
+    from models.demos.common.prefill import adapter as prefill_adapter
     from models.demos.common.prefill.runners import prefill_runner
 
-    monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
+    for key in ("PREFILL_MANIFEST", "GLM54_HF_MODEL", "PREFILL_HF_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    # a fresh adapter that reads this environment, not one an earlier test cached
+    monkeypatch.setattr(prefill_adapter, "_ADAPTER_INSTANCES", {})
+    monkeypatch.setattr(prefill_adapter, "_ADAPTERS_OF_CONFIG", {})
     env = {
         "PREFILL_TTNN_CACHE": "",  # the runner's defaults, set here so the test undoes them
         "TT_METAL_FABRIC_DISABLE_INTERMESH_VC": "1",
         "PREFILL_MODEL": "glm_5_4",
+        "GLM53_HF_MODEL": str(tmp_path),  # the legacy checkpoint: the released one takes no media
         "PREFILL_MTP_LEVELS": "1",
         "PREFILL_MEDIA_MAX_REFS": "4",
         **env,
@@ -58,9 +64,10 @@ def _runner_globals(monkeypatch, **env):
     return runpy.run_path(prefill_runner.__file__)
 
 
-def test_runner_starts_glm54_with_media_and_mtp(monkeypatch):
-    runner = _runner_globals(monkeypatch)
+def test_runner_starts_glm54_with_media_and_mtp(monkeypatch, tmp_path):
+    runner = _runner_globals(monkeypatch, tmp_path)
     assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (1, 4)
+    assert runner["ADAPTER"]._release_path is None
 
 
 @pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL", None])
