@@ -98,6 +98,7 @@ def run(
     local_relay=0,
     early_scatter=0,
     peer_retire=False,
+    launch_tiles=0,
     overlap_prefix=0,
     share_up=0,
     shared_tail=0,
@@ -254,6 +255,10 @@ def run(
             line_exchange = 8 if split is None else 4
             if split is None:
                 split = 4 if read_noc0 else 0
+    if launch_tiles:
+        assert long_prompt and abs(launch_tiles) in (16, 32) and dense_tiles == 3
+        assert local_relay == 2 and early_scatter == 2 and ring_finish == 3 and ablation is None
+        specs[59] = (abs(launch_tiles), ttnn.bfloat16)
     if prompt_groups:
         assert x.shape[-2] in (128, 256, 512, 1024)
         assert mode == "MOE" and batch == 32 and not route_union and collective is None
@@ -598,6 +603,10 @@ def run(
             assert long_prompt and retain_down == 2 and parallel_bucket and not pipe_gather
             assert overlap_prefix in (1, 2, 3) and ablation is None
             defines.append(("OVERLAP_PREFIX", str(overlap_prefix)))
+        if launch_tiles:
+            defines.append(("LAUNCH_TILES", str(abs(launch_tiles))))
+            if launch_tiles < 0:
+                defines.append(("DIRECT_PREFIX", "1"))
         if peer_retire:
             assert early_scatter == 1 and ring_finish == 3 and local_relay == 2
             assert specs[7] == (12, ttnn.float32)

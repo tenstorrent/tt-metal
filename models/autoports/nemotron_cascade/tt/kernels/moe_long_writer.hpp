@@ -159,7 +159,7 @@ inline void bucket(uint32_t addr) {
     noc_async_write_barrier();
 }
 
-#ifdef ROW_MULTICAST
+#if defined(ROW_MULTICAST) || defined(LAUNCH_TILES)
 // Each 15-core up projection spans a full row and a half row. Build
 // both rectangles from the translated worker coordinates, including
 // loopback only when the producer belongs to this destination set.
@@ -193,7 +193,12 @@ inline void row_send(uint32_t core, uint32_t src, uint32_t dst, uint32_t first, 
 // worker transmits once per group. Receivers redistribute contiguous
 // K ranges, without changing the per-tile offsets used by matmul.
 constexpr uint32_t group_width = LOCAL_RELAY == 3 ? 15 : 5;
-constexpr uint32_t group_span = (84 + group_width - 1) / group_width;
+#ifdef LAUNCH_TILES
+constexpr uint32_t leading = LAUNCH_TILES;
+#else
+constexpr uint32_t leading = 0;
+#endif
+constexpr uint32_t group_span = (84 - leading + group_width - 1) / group_width;
 #ifdef EARLY_SCATTER
 inline uint32_t staging_base(uint32_t begin) {
 #if EARLY_SCATTER == 1 && (RING_FINISH & 1)
@@ -223,12 +228,12 @@ inline void relay_input(uint32_t core, uint32_t begin) {
     // segment directly while placing its own local copy into CB2.
     static_assert(group_span <= 17 && group_width == 5);
     const auto initial = staging_base(begin);
-    const auto offset = lane * group_span;
+    const auto offset = leading + lane * group_span;
     const auto size = 84 - offset > group_span ? group_span : 84 - offset;
     noc_async_read(get_noc_addr(initial), base + offset * 2048, size * 2048);
 #endif
     auto send = [&](uint32_t index, uint32_t peer) {
-        const auto first = index * group_span;
+        const auto first = leading + index * group_span;
         if (first < 84) {
             const auto n = 84 - first > group_span ? group_span : 84 - first;
             const auto tile = base + 2048 * first;
@@ -286,13 +291,29 @@ inline void assign_tile(uint32_t core, uint32_t index, uint32_t src, uint32_t be
     }
 #endif
 #ifdef EARLY_SCATTER
-    const uint32_t dst = staging_base(begin) + 2048 * (core % group_span);
+#ifdef LAUNCH_TILES
+    if (core < leading) {
+        const auto first = 15 * index;
+        const auto dst = get_write_ptr(59) + 2048 * core;
+#ifdef DIRECT_PREFIX
+        for (uint32_t i = 0; i < 15; ++i) {
+            noc_async_write(src, peer_addr(first + (i + core) % 15, dst), 2048);
+        }
+#else
+        const auto cut = (index & 1) ? 5u : 10u;
+        row_send(core, src, dst, first, cut);
+        row_send(core, src, dst, first + cut, 15 - cut);
+#endif
+        return;
+    }
+#endif
+    const uint32_t dst = staging_base(begin) + 2048 * ((core - leading) % group_span);
 #else
     const uint32_t dst = get_write_ptr(2) + 2048 * core;
 #endif
 #ifdef LOCAL_RELAY
     for (uint32_t j = 0; j < 15; j += group_width) {
-        const auto owner = index * 15 + j + core / group_span;
+        const auto owner = index * 15 + j + (core - leading) / group_span;
         noc_async_write(src, peer_addr(owner, dst), 2048);
     }
 #elif defined(ROW_MULTICAST)
@@ -557,6 +578,12 @@ inline void long_writer(uint32_t core) {
 #endif
 #ifdef LOCAL_RELAY
         if (core < n * 15) {
+#ifdef LAUNCH_TILES
+            // The scatter was acknowledged before the previous barrier.
+            // CB59 is disjoint from down, and remains live through up.
+            cb_reserve_back(59, leading);
+            cb_push_back(59, leading);
+#endif
             relay_input(core, begin);
         }
         // The last incoming hop completes this local column. All writers

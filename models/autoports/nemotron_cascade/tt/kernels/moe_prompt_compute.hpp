@@ -68,6 +68,38 @@ inline void shared_projection(uint32_t core, uint32_t count, bool pad) {
 }
 #endif
 
+#ifdef LAUNCH_TILES
+template <bool hold>
+inline void early_up() {
+    cb_wait_front(59, LAUNCH_TILES);
+    reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
+    tile_regs_acquire();
+    matmul_init(2, expert_up);
+    if constexpr (hold) {
+        cb_wait_front(expert_up, 84);
+    }
+    // Both activation buffers have identical unpack format. Issue
+    // four FMAs per weight burst and retain the same DST accumulator.
+    auto range = []<uint32_t input>(uint32_t start, uint32_t stop) {
+        for (uint32_t k = start; k < stop; k += 4) {
+            if constexpr (!hold) {
+                cb_wait_front(expert_up, 4);
+            }
+            for (uint32_t j = 0; j < 4; ++j) {
+                matmul_tiles(input, expert_up, k + j, hold ? k + j : j, 0);
+            }
+            if constexpr (!hold) {
+                cb_pop_front(expert_up, 4);
+            }
+        }
+    };
+    range.template operator()<59>(0, LAUNCH_TILES);
+    cb_pop_front(59, LAUNCH_TILES);
+    cb_wait_front(2, 90);
+    range.template operator()<2>(LAUNCH_TILES, 84);
+}
+#endif
+
 inline void prompt_compute(uint32_t core) {
 #ifdef LONG_PROMPT
     constexpr uint32_t blocks = LONG_PROMPT;
@@ -147,6 +179,13 @@ inline void prompt_compute(uint32_t core) {
 #else
         if (core < width) {
 #endif
+#ifdef LAUNCH_TILES
+            if (read_tile_value(18, 0, 96 + g)) {
+                early_up<true>();
+            } else {
+                early_up<false>();
+            }
+#else
             cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
 #ifdef ABLATE_EXPERT
@@ -193,6 +232,7 @@ inline void prompt_compute(uint32_t core) {
                     product<2, expert_up, 84, 4>();
                 }
             }
+#endif
             relu_tile_init();
             relu_tile(0);
             mul_binary_tile_init();

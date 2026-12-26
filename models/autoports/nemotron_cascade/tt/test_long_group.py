@@ -50,6 +50,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             local_relay=args.local_relay,
             early_scatter=args.early_scatter,
             peer_retire=args.peer_retire,
+            launch_tiles=args.launch_tiles,
             overlap_prefix=args.overlap_prefix,
             packed_rank=args.packed_rank,
             pipe_gather=args.gather,
@@ -110,6 +111,7 @@ if __name__ == "__main__":
     p.add_argument("--overlap-gate", type=int, default=0)
     p.add_argument("--share-up", type=int, default=0)
     p.add_argument("--peer-retire", action="store_true")
+    p.add_argument("--launch-tiles", type=int, default=0, choices=[-32, -16, 0, 16, 32])
     p.add_argument("--packed-rank", action="store_true")
     p.add_argument("--overlap-prefix", type=int, choices=range(4), default=0)
     p.add_argument("--early-scatter", type=int, choices=(0, 1, 2), default=0)
