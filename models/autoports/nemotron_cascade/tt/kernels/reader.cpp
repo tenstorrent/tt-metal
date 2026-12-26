@@ -23,25 +23,68 @@ inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_
 #include "moe_reader.hpp"
 #endif
 
+#ifdef TP_REDUCE
+#include "collective_reader.hpp"
+#endif
+#ifdef EMBED
+// Each embedding is a 5376-byte interleaved stick. Read just the two
+// 16-element faces for the rows this worker normalizes or residual-adds.
+inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
+    const InterleavedAddrGen<true> table = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 5376};
+    const auto* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9));
+    cb_reserve_back(cb, n);
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t row = 0; row < BATCH_SIZE; row++) {
+            const auto src = get_noc_addr(ids[row], table) + (start + i) * 64;
+            const auto dst = get_write_ptr(cb) + 2048 * i + row * 32;
+            noc_async_read(src, dst, 32);
+            noc_async_read(src + 32, dst + 512, 32);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb, n);
+}
+#endif
+
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef EMBED
+    if (core < 84) {
+        const InterleavedAddrGen<true> tokens = {.bank_base_address = get_arg_val<uint32_t>(14), .page_size = 64};
+        noc_async_read_page(0, tokens, get_write_ptr(9));
+        noc_async_read_barrier();
+    }
+#endif
     if (core < 12) {
+#ifdef EMBED
+        embeddings(0, core * 7, 7);
+#else
         fetch(0, get_arg_val<uint32_t>(1), 7 * core, 7);
+#endif
         fetch(1, get_arg_val<uint32_t>(2), 7 * core, 7);
     }
-    if (core < WIDTH) {
+    for (uint32_t col = core; col < WIDTH; col += 100) {
         for (uint32_t k = 0; k < 84; k += 4) {
-            fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + core, 4, WIDTH);
+            fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 4, WIDTH);
         }
     }
 #if defined(MOE)
     experts(core);
-#elif !defined(PROJECTION_ONLY)
+#elif !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
     mixer(core);
     if (core < 84) {
         for (uint32_t k = 0; k < 32; k += 4) {
             fetch(3, get_arg_val<uint32_t>(4), k * 84 + core, 4, 84);
         }
     }
+#endif
+#ifdef TP_REDUCE
+#ifdef EMBED
+    if (core < 84) {
+        embeddings(35, core, 1);
+    }
+#else
+    collective_residual(core);
+#endif
 #endif
 }

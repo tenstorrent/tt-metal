@@ -62,5 +62,13 @@ inline void expert_math(uint32_t core) {
             cb_pop_front(5, 120);
         }
     }
+    if (core < 84) {
+        cb_wait_front(16, 1);
+        tile_regs_acquire();
+        copy_init(16);
+        copy_tile(16, 0, 0);
+        emit();
+        cb_pop_front(16, 1);
+    }
     cb_pop_front(2, 84);
 }

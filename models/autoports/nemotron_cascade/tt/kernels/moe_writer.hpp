@@ -65,6 +65,9 @@ inline void expert_exchange(uint32_t core) {
         cb_pop_front(10, 1);
     }
     barrier(core);
+    if (core < 84) {
+        cb_reserve_back(16, 1);
+    }
     for (uint32_t row = 0; row < BATCH_SIZE; row++) {
         cb_reserve_back(14, 1);
         // All readers must have retired the previous list before it is overwritten.
@@ -102,8 +105,6 @@ inline void expert_exchange(uint32_t core) {
         }
     }
     if (core < 84) {
-        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
-        noc_async_write_page(core, dst, get_write_ptr(16));
-        noc_async_write_barrier();
+        cb_push_back(16, 1);
     }
 }

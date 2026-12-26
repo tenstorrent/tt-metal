@@ -98,13 +98,18 @@ inline void project(uint32_t input, uint32_t kt) {
         cb_pop_front(3, 4);
     }
     emit();
+#ifndef LM_HEAD
     cb_pop_front(input, kt);
+#endif
 }
 
 #ifdef MOE
 #include "moe_compute.hpp"
 #endif
 
+#ifdef TP_REDUCE
+#include "collective_compute.hpp"
+#endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(0, 1, 6);
@@ -112,14 +117,17 @@ void kernel_main() {
 #ifdef MOE
     expert_math(core);
 #else
-    if (core < WIDTH) {
+    for (uint32_t col = core; col < WIDTH; col += 100) {
         project(2, 84);
     }
-#ifndef PROJECTION_ONLY
+#if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
     mixer(core);
     if (core < 84) {
         project(5, 32);
     }
 #endif
+#endif
+#ifdef TP_REDUCE
+    collective_sum(core);
 #endif
 }

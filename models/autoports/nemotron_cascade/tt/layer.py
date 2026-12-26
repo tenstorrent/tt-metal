@@ -43,15 +43,33 @@ def upload(mesh, x, shard=False):
 
 
 def run(
-    mesh, batch, mode, width, x, gamma, up, down, output, metadata=None, pages=None, aux=(), extra_cbs=None, modes=None
+    mesh,
+    batch,
+    mode,
+    width,
+    x,
+    gamma,
+    up,
+    down,
+    output,
+    metadata=None,
+    pages=None,
+    aux=(),
+    extra_cbs=None,
+    modes=None,
+    collective=None,
+    site=0,
+    ids=None,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         return c.x + c.y * 256
 
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
-    sizes = [7, 7, 84, 16, width, 32, 8, 12, 1]
+    sizes = [7, 7, 84, 16, min(width, 81), 32, 8, 12, 1]
     specs = {i: (n, ttnn.bfloat16) for i, n in enumerate(sizes)}
+    if ids is not None:
+        specs[9] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
     cbs = []
     for i, (n, dtype) in specs.items():
@@ -59,12 +77,16 @@ def run(
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=[fmt]))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
-    args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 6 + list(aux)
+    args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, 0] + list(aux)
     addresses = [0 if t is None else (t if isinstance(t, int) else t.buffer_address()) for t in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):
         rt[i % 10][i // 10] = [i, *addresses]
     defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    if ids is not None:
+        defines.append(("EMBED", "1"))
+    if collective is not None:
+        defines.append(("TP_REDUCE", "1"))
     configs = {
         "reader": ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
@@ -92,6 +114,8 @@ def run(
     ]
     desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
+    if collective is not None:
+        desc = collective.program(desc, site)
     ttnn.generic_op(tensors + [output], desc)
 
 

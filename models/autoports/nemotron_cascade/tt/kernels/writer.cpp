@@ -24,26 +24,33 @@ inline void collect(uint32_t core, uint32_t active, uint32_t n, uint32_t dst) {
 #include "moe_writer.hpp"
 #endif
 
+#ifdef TP_REDUCE
+#include "collective_writer.hpp"
+#endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     collect(core, 12, 1, 7);
     collect(core, 12, 7, 2);
 #ifdef MOE
     expert_exchange(core);
+    constexpr uint32_t width = 84;
 #else
-#ifndef PROJECTION_ONLY
+#if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
     collect(core, WIDTH, 1, 4);
     mixer(core);
     constexpr uint32_t width = 84;
 #else
     constexpr uint32_t width = WIDTH;
 #endif
-    if (core < width) {
+#endif
+#ifdef TP_REDUCE
+    collective_write(core);
+#endif
+    for (uint32_t col = core; col < width; col += 100) {
         const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
         cb_wait_front(6, 1);
-        noc_async_write_page(core, dst, get_read_ptr(6));
+        noc_async_write_page(col, dst, get_read_ptr(6));
         noc_async_write_barrier();
         cb_pop_front(6, 1);
     }
-#endif
 }
