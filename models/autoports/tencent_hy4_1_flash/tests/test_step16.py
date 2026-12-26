@@ -9,7 +9,7 @@ different times.
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
   python tests/test_step16.py 0-41 few ram     two long rows alone on the chips (more than three K cores each): long32k behind 32768 against the reference, twice
   python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
-  python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
+  python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the assistant's tokens (written by hand, ref/texts.py), then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
 import json, os, sys, time, zlib
 from pathlib import Path
@@ -23,6 +23,7 @@ from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+from models.autoports.tencent_hy4_1_flash.tt.decode.snapshots import Snapshots
 from models.autoports.tencent_hy4_1_flash.tt.decode16.program import MOE, M as D16
 from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
@@ -150,26 +151,34 @@ def values(x):
 
 def few(layers, ram):
     """two long rows alone on the chips, so each lies on more than three K cores. Row 3 goes on with long32k at 32768 behind its real context and
-    is scored against the reference; row 10 is the same text at 24000. Twice over the same positions, the image loaded before step 0 and
+    is scored against the reference; row 10 is the same text at 24000, with the one-user step's scores at the same positions beside it. Twice over the same positions, the image loaded before step 0 and
     then before step 40 as well: so the sparse layers' numbers differ, and the logits must not"""
     ck, tab, g = Checkpoint(), tables(ram), Golden("long32k")
     pos, rrows = scored(g, 1 << 20)
-    n0, n1, warm, blocks, greedy = 32768, 24000, 704, 130, [GREEDY] * 16
+    n0, n1, fork, blocks, greedy = 32768, 24000, 93, 130, [GREEDY] * 16
     n = min(480, len(g.tokens) - n0)  # with the window's 511 positions inside the ring of 1024
     h = np.r_[120002, 120002, g.tokens]
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=blocks + 8, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
         six = SixteenUsers(one, bail=300_000_000)
-        own, t0 = 1 + np.arange(blocks), time.time()
+        own, t0, snaps, alone = 1 + np.arange(blocks), time.time(), Snapshots(one.d, 1), {}
         one.d.write_table(7, 0, own)
-        other = own.copy()
-        first = (n1 - warm) // 256  # from here on blocks of its own
-        other[first : first + 6] = 1 + blocks + np.arange(6)
+        other = own.copy()  # row 10 shares the blocks before `fork` and goes on from a copy of the rings there: the same context as row 3 had
+        other[fork : fork + 3] = 1 + blocks + np.arange(3)
         one.d.write_table(12, 0, other)
-        for s, r in ((7, range(n0)), (12, range(first * 256, n1))):
+        want = set(pos[(pos >= n1) & (pos < n1 + n)].tolist())
+        for s, r in ((7, range(n0)), (12, range(fork * 256, n1))):
             for i in r:
+                if s == 7 and i == fork * 256:
+                    ttnn.synchronize_device(m)
+                    snaps.save(7, 0)
+                if s == 12 and i == r[0]:
+                    ttnn.synchronize_device(m)
+                    snaps.load(0, 12)
                 one.force(h[i : i + 3], i, s)
                 one.step()
+                if s == 7 and i in want:
+                    alone[i] = one.d.read_logits().reshape(-1).copy()
                 if i == r[0] and one.d.stuck_report():
                     return check("one user's first step", False)
                 if i == 0:
@@ -208,6 +217,11 @@ def few(layers, ram):
             if w.any():
                 kl, top1 = metrics.compare(np.asarray(g.logits()[rrows[w]]), got[0][pos[w] - a, r])
                 print(f"RES row {(3, 10)[r]} against the reference: {metrics.summary(kl, top1)}", flush=True)
+                if r == 1:
+                    kl1, top11 = metrics.compare(np.asarray(g.logits()[rrows[w]]), np.stack([alone[int(v)] for v in pos[w]]))
+                    print(f"RES the one-user step at the same positions: {metrics.summary(kl1, top11)}", flush=True)
+                    for v, a1, b1, c1, d1 in sorted(zip(pos[w].tolist(), kl.tolist(), kl1.tolist(), top1.tolist(), top11.tolist()), key=lambda t: -t[1])[:12]:
+                        print(f"RES   position {v}: KL {a1:.4f} in row 10, {b1:.4f} for one user; first token right: {bool(c1)}, {bool(d1)}", flush=True)
                 if r == 0:
                     check("row 3, long32k behind 32768 with one companion: KL mean at most 0.030, top-1 at least 93 (beside 15 others it was 0.0183, 95.56)", kl.mean() <= 0.030 and top1.mean() >= 0.93)
         one.close()
