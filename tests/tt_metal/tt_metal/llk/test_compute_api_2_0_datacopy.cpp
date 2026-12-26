@@ -18,7 +18,8 @@
 // kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _l1acc case is Quasar-only for
 // now (not yet run on Blackhole).
 // _relu / _l1acc: S2 with the pack features: ReLU (negatives -> 0 in the first half of the tiles; the second half is
-// packed after a plain pack_init, which turns the ReLU off) and L1 accumulation (each section packed twice,
+// packed after a plain pack_init, which turns the ReLU off; _relumax / _relumin: the threshold modes at 0.5, clamp to
+// [0, 0.5] and x <= 0.5 -> 0) and L1 accumulation (each section packed twice,
 // out = 2 x in).
 // _loop: S2 through a compute self-loop DFB (compute -> compute: in -> compute -> mid -> compute -> out), mid one
 // section deep so it wraps every section. _scratch: S2 (two sections) copied out of a compute Scratchpad the unpack
@@ -120,6 +121,10 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
         name += "_lta";
     } else if (c.variant == 20) {
         name += "_relu";
+    } else if (c.variant == 22) {
+        name += "_relumax";
+    } else if (c.variant == 23) {
+        name += "_relumin";
     } else if (c.variant == 21) {
         name += "_l1acc";
     } else if (c.variant == 40) {
@@ -167,7 +172,7 @@ std::vector<CopyCase> copy_cases() {
             cases.push_back({.s = 0, .full_sync = false, .fp32 = false, .family = f, .r = t[0], .c = t[1], .w = t[2]});
         }
     }
-    for (std::uint32_t variant : {20u, 21u, 40u}) {
+    for (std::uint32_t variant : {20u, 21u, 22u, 23u, 40u}) {
         cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = variant});
     }
     cases.push_back({.s = 2, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 40});
@@ -181,8 +186,8 @@ std::vector<CopyCase> copy_cases() {
 std::vector<CopyCase> bh_copy_cases() {
     std::vector<CopyCase> cases;
     for (const CopyCase& c : copy_cases()) {
-        if (c.family < 0 && c.s != 7 && (c.variant == 0 || c.variant == 20) && !c.loop &&
-            !c.scratch) {  // (also drops S7_*_mix)
+        if (c.family < 0 && c.s != 7 && (c.variant == 0 || c.variant == 20 || c.variant == 22 || c.variant == 23) &&
+            !c.loop && !c.scratch) {  // (also drops S7_*_mix)
             cases.push_back(c);
         }
     }
@@ -443,8 +448,12 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
             }
             for (std::size_t i = 0; i < want.size(); ++i) {
                 std::uint16_t& v = want[i];
-                if (c.variant == 20 && i < want.size() / 2 && (v & 0x8000)) {
-                    v = 0;  // ReLU
+                const bool relu = (c.variant == 20 || c.variant == 22 || c.variant == 23) && i < want.size() / 2;
+                constexpr std::uint16_t HALF = 0x3F00;  // 0.5: positive bf16 patterns order like their values
+                if (relu && ((v & 0x8000) || (c.variant == 23 && v <= HALF))) {
+                    v = 0;  // ReLU; the min threshold also zeroes x <= 0.5
+                } else if (relu && c.variant == 22 && v > HALF) {
+                    v = HALF;  // the max threshold clamps
                 } else if (c.variant == 21) {
                     v = float_to_bf16(2.0f * bf16_to_float(v));  // exact: a doubling
                 }

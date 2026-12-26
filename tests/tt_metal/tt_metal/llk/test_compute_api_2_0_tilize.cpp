@@ -12,7 +12,7 @@
 // pack_untilize_src_to_dest_block (unpack, copy and pack in one call). _rt<n>_off<k>: one pack_untilize_dest_block
 // packs n tile rows (block_rt_dim) from Dest tile 2 * k (both Dest offsets are k). _idx: every tile row is reserved
 // (untilize_src: and waited for) at once and each block is picked by the block op's input / output tile index.
-// _relu: the untilize init's packer ReLU (negatives -> 0).
+// _relu: the untilize init's packer ReLU, Relu::MaxThreshold at 0.5 (clamp to [0, 0.5]).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -33,7 +33,7 @@ struct TilizeCase {
     std::uint32_t off = 0;    // untilize only: tile_dst_ct_offset and tile_dst_rt_offset
     bool src = false;         // untilize only, Blackhole: pack_untilize_src_to_dest_block
     bool at_once = false;  // untilize only: one reserve (src: and one wait) for all rows; tile indices pick the block
-    bool relu = false;     // untilize only: the init's Relu::Zero
+    bool relu = false;     // untilize only: the init's Relu::MaxThreshold at 0.5
 };
 
 std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
@@ -104,7 +104,10 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
                     const std::uint32_t src =
                         untilize_in_tile(c, row / 32, col / 32) * TILE_ELEMS + tile_elem(row % 32, col % 32);
                     const std::uint16_t v = in[src * h + k];
-                    want[rm * h + k] = c.relu && (v & 0x8000) ? 0 : v;  // ReLU cases are Float16_b
+                    want[rm * h + k] = v;
+                    if (c.relu) {  // ReLU cases are Float16_b: negatives -> 0, above 0.5 (0x3F00) -> 0.5.
+                        want[rm * h + k] = (v & 0x8000) ? 0 : std::min<std::uint16_t>(v, 0x3F00);
+                    }
                 } else {
                     want[tiled * h + k] = in[rm * h + k];
                 }

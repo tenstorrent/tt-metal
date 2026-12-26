@@ -12,9 +12,9 @@
 #include "experimental/2_0/llk_hw_configure.h"
 
 /**
- * @brief Init for packing: Pack0 descriptor at `l1_base`, packer input format, ReLU (zero) or none, L1 accumulation
- * off, MOP for `num_tiles` tiles.
- * @tparam relu_zero: true = packer ReLU (max(x, 0)), false = none.
+ * @brief Init for packing: Pack0 descriptor at `l1_base`, packer input format, ReLU, L1 accumulation off, MOP for
+ * `num_tiles` tiles.
+ * @tparam relu_config: packer ReLU as ReluConfig::from_packed takes it (0 = none).
  * @param l1_base: Buffer-descriptor base (16B units); tile indices of @ref llk_pack are relative to it.
  */
 template <
@@ -24,7 +24,7 @@ template <
     bool zero_output = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false,
-    bool relu_zero = false>
+    std::uint32_t relu_config = 0>
 __attribute__((noinline)) void llk_pack_init(const std::uint32_t num_tiles = 1, const std::uint32_t l1_base = 0) {
     static_assert(
         pack_mode == PackMode::Default && !zero_output && !skip_addrmod_config && !skip_packer_strides,
@@ -38,7 +38,7 @@ __attribute__((noinline)) void llk_pack_init(const std::uint32_t num_tiles = 1, 
     constexpr std::uint8_t bfd = ckernel::trisc::BFD_ID_PACK0;
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
         ckernel::experimental::llk_detail::pack_src_format<DESC, is_fp32_dest_acc_en>(),
-        relu_zero ? ckernel::ReluConfig::zero() : ckernel::ReluConfig::none());
+        ckernel::ReluConfig::from_packed(relu_config));
     _llk_pack_init_(bfd, DESC.shape, num_tiles);  // _llk_pack_hw_configure_ turned L1 accumulation off
     ckernel::experimental::llk_detail::tdma_guard_set_base<ckernel::experimental::llk_detail::PACK0>(l1_base);
 }

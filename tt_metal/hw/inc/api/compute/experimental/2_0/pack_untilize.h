@@ -34,6 +34,7 @@ template <
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim,
     Relu relu,
+    std::uint32_t relu_threshold,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
@@ -68,15 +69,15 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
     // PACK: (re)configure the DEST remap (Blackhole), then the packer output formats, untilize MOP/strides and the
     // untilize dest-offset registers (all inside llk_pack_untilize_init).
     MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
-    PACK(
-        (llk_pack_untilize_init < LLKOperand<OutFormat, OutShape>::descriptor,
-         DST_ACCUM_MODE,
-         block_ct_dim,
-         full_ct_dim,
-         false /*narrow_row*/,
-         TILE_C_DIM /*row_num_datums*/,
-         false /*dense*/,
-         relu == Relu::Zero > (out.l1_address)));
+    PACK((llk_pack_untilize_init<
+          LLKOperand<OutFormat, OutShape>::descriptor,
+          DST_ACCUM_MODE,
+          block_ct_dim,
+          full_ct_dim,
+          false /*narrow_row*/,
+          TILE_C_DIM /*row_num_datums*/,
+          false /*dense*/,
+          detail::relu_config<relu, relu_threshold>()>(out.l1_address)));
 }
 
 template <
@@ -145,7 +146,7 @@ ALWI void pack_untilize_block(
  * | Param Type | Name                     | Description                               | Type       | Valid Range | Required |
  * |------------|--------------------------|-------------------------------------------|------------|-------------|----------|
  * | Template   | block_ct_dim/full_ct_dim | Block width / full input width in tiles   | uint32_t   |             | False    |
- * | Template   | relu                     | Packer ReLU                               | Relu       | None, Zero  | False    |
+ * | Template   | relu / relu_threshold    | Packer ReLU and its threshold, as pack_init | Relu / uint32_t |      | False    |
  * | Function   | in                       | Input operand (tilized; format+geometry)  | LLKOperand |             | True     |
  * | Function   | out                      | Output operand (row-major destination)    | LLKOperand |             | True     |
  */
@@ -154,12 +155,13 @@ template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
     Relu relu = Relu::None,
+    std::uint32_t relu_threshold = 0,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out) {
-    detail::pack_untilize_init<block_ct_dim, full_ct_dim, relu>(in, out);
+    detail::pack_untilize_init<block_ct_dim, full_ct_dim, relu, relu_threshold>(in, out);
 }
 
 // clang-format off
@@ -220,7 +222,8 @@ ALWI void pack_untilize_src_to_dest_block(
  * | Template   | narrow_row    | Whether the provided input is narrow              | bool       | true/false                | False                 |
  * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1; <= 16 if narrow_row | False                 |
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
- * | Template   | relu          | Packer ReLU                                       | Relu       | None, Zero                | False (default None)  |
+ * | Template   | relu          | Packer ReLU, as pack_init                         | Relu       | None, Zero, MinThreshold, MaxThreshold | False (default None) |
+ * | Template   | relu_threshold| Threshold of the threshold modes, as pack_init    | uint32_t   | 0 unless a threshold mode | False (default 0)     |
  * | Function   | out           | Output operand (row-major destination; format+geometry) | LLKOperand |                     | True                  |
  */
 // clang-format on
@@ -232,6 +235,7 @@ template <
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false,
     Relu relu = Relu::None,
+    std::uint32_t relu_threshold = 0,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
@@ -241,15 +245,15 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_init: full_ct_dim must be a positive multiple of block_ct_dim.");
     MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
-    PACK(
-        (llk_pack_untilize_init < LLKOperand<OutFormat, OutShape>::descriptor,
-         DST_ACCUM_MODE,
-         block_ct_dim,
-         full_ct_dim,
-         narrow_row,
-         row_num_datums,
-         dense,
-         relu == Relu::Zero > (out.l1_address)));
+    PACK((llk_pack_untilize_init<
+          LLKOperand<OutFormat, OutShape>::descriptor,
+          DST_ACCUM_MODE,
+          block_ct_dim,
+          full_ct_dim,
+          narrow_row,
+          row_num_datums,
+          dense,
+          detail::relu_config<relu, relu_threshold>()>(out.l1_address)));
 }
 
 // clang-format off

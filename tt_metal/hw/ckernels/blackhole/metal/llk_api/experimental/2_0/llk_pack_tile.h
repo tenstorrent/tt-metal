@@ -20,8 +20,8 @@
  * LLK. Both overloads forward to the same unified cores as the CB-id API. The runtime write address
  * comes from the caller via cb_operand_helpers.h::cb_write_address (absolute/out-of-order) -- no fifo bookkeeping.
  *
- * Packer ReLU: every 2.0 pack / untilize init programs it (zero or none), as the Quasar inits do, so the ReLU of
- * one init never carries into the next op.
+ * Packer ReLU: every 2.0 pack / untilize init programs it (relu_config as ReluConfig::from_packed takes it, 0 =
+ * none), as the Quasar inits do, so the ReLU of one init never carries into the next op.
  *************************************************************************/
 
 template <
@@ -31,11 +31,11 @@ template <
     bool zero_output = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false,
-    bool relu_zero = false>
+    std::uint32_t relu_config = 0>
 inline void llk_pack_init(
     const std::uint32_t num_tiles = 1,
     [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
-    llk_pack_relu_config(relu_zero ? ckernel::ReluConfig::zero() : ckernel::ReluConfig::none());
+    llk_pack_relu_config(ckernel::ReluConfig::from_packed(relu_config));
     static_assert(
         pack_mode != PackMode::Tilize,
         "single-descriptor llk_pack_init cannot do PackMode::Tilize -- the 8-bit tilize workaround needs the "
