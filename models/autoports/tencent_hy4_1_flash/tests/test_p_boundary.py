@@ -73,6 +73,18 @@ def main(l, Ts):
                     for t in range(32):
                         P1[r, :, t] = w[:, t // 8 * 4 + t % 4, t // 4 % 2]
             e = rel(np.stack([untile(x) for x in S1], 1), want[0]), rel(untile(H), want[1]), rel(P1.transpose(0, 2, 1).reshape(T, 4), want[2])
+            if len(gr[0]) == 24 and max(x.max() for x in e) > 1e-2:  # members 12.. of the mix reduction are still in the root's slots
+                sl = got[0, gr[0][0], (defs["B_S"] + 7 * 4096) // 4 :][: 24 * 512].view(np.float32).reshape(24, 2, 16, 16)
+                fn = c[1].reshape(8, 4, 3072)
+                for j in (12, 13, 23):
+                    v = want[0][:32, :, j * n * 32 : (j + 1) * n * 32]
+                    mix = np.einsum("tih,kih->tk", v, fn[:, :, j * n * 32 : (j + 1) * n * 32])
+                    mine = np.concatenate([sl[j, 0], sl[j, 1]])
+                    print("RES member", j, "token 0 products", np.round(mine[0, :8], 3), "want", np.round(mix[0], 3), "squares", mine[0, 8:10], (v[0] ** 2).sum())
+                    a, b = mine[:, :8], mix
+                    print("RES   ratio", np.round((a * b).sum(0) / (b * b).sum(0), 3), "error", np.round(np.linalg.norm(a - b) / np.linalg.norm(b), 4), "squares error", np.abs(mine[:, 8] / (v**2).sum((1, 2)) - 1).max())
+                pre = got[0, gr[0][1], defs["B_S"] // 4 :][:1024].view(np.float32).reshape(4, 16, 16)
+                print("RES pre of token 0", pre[:, 0, 0], "constants", got[0, gr[0][0], defs["B_K"] // 4 :][:1024].view(np.float32).reshape(4, 16, 16)[0, [0, 4], :9], c[3], c[2])
             used = [i for q in gr for i in q]
             w = got[:, used, (CTL + 0x140) // 4 :][:, :, :4].astype(np.int64)
             t0 = w[:, :, 0].min(1)[:, None]
