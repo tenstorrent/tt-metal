@@ -366,6 +366,33 @@ def test_cut_piece_keys(monkeypatch):
     assert PT.key_of(25600, 29696, 5120, 32, False, last=False) is None
 
 
+def test_cut_piece_live_switch(monkeypatch, tmp_path):
+    """DSV41_PFINT_CUTTRACE_FILE: the file (0 / 1) wins over the environment while it is readable; unreadable or any other content falls back to the
+    environment; unset = the plain environment flag"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    monkeypatch.delenv("DSV41_PFINT_CUTTRACE_FILE", raising=False)
+    monkeypatch.setenv("DSV41_PFINT_CUTTRACE", "1")
+    assert PT.cut_trace_on()
+    f = tmp_path / "cuttrace"
+    monkeypatch.setenv("DSV41_PFINT_CUTTRACE_FILE", str(f))
+    assert PT.cut_trace_on()  # (no file yet: the environment)
+    f.write_text("0\n")
+    assert not PT.cut_trace_on()
+    assert PT.key_of(25600, 29696, 5120, 32, False, last=False) is None  # (switched off: eager)
+    f.write_text("1")
+    assert PT.key_of(25600, 29696, 5120, 32, False, last=False).kind == "cont_p"
+    f.write_text("junk")
+    assert PT.cut_trace_on()
+    monkeypatch.setenv("DSV41_PFINT_CUTTRACE", "0")
+    assert not PT.cut_trace_on()
+    f.write_text("1")
+    assert (
+        PT.cut_trace_on()
+    )  # (the file turns it on while the environment is off; the keys then do not exist unless captured at boot)
+
+
 class _Ring:
     def __init__(self):
         self.planned = {}

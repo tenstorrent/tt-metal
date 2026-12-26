@@ -88,7 +88,19 @@ def start_class_on(chunk: int | None = None) -> bool:
 def cut_trace_on() -> bool:
     """DSV41_PFINT_CUTTRACE=1 (default off, read per chunk; trace B): a partial chunk that is not in the zone (the piece the tail's split
     cuts in front of the zone, PONE_TAIL_STAIR=split) gets a key ("cont_p" / "cold_p"), so it replays instead of running eager. Its pad
-    rows are handled as a partial zone chunk's (the chunk's real end is a chunk-scalar word, trace B)."""
+    rows are handled as a partial zone chunk's (the chunk's real end is a chunk-scalar word, trace B).
+    DSV41_PFINT_CUTTRACE_FILE (default unset): a file holding 0 / 1, read at every chunk, wins over the environment while it is readable (a live
+    switch for in-boot A/B; the keys are captured only when the environment flag is on at boot, a chunk whose switch reads 0 runs eager).
+    """
+    f = os.environ.get("DSV41_PFINT_CUTTRACE_FILE")
+    if f:
+        try:
+            with open(f) as fh:
+                v = fh.read().strip()
+            if v in ("0", "1"):
+                return v == "1"
+        except OSError:
+            pass
     return os.environ.get("DSV41_PFINT_CUTTRACE", "0") == "1"
 
 
