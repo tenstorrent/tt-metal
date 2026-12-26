@@ -239,6 +239,9 @@ fp32), found no reference logits on disk, so that path is not judged yet; it is 
 of 512 that needs a second portion of scores (from 39,936). One token repeated 120 and 2,100 times ran without a stop and with equal repeats, but its next token is certain whatever is attended to, so equal scores at the cut
 are not judged by it. No kernel counts its paths yet: that a case takes its path is concluded from its lengths. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
 
+Prefill's sparse attention with memory filled with garbage first (d16a5624f62, 1226_203751_p_dsafresh3, one layer, chunk of 2048): 8 runs, alone and behind another chunk, all the same bits, 0 words written outside the
+chunks' blocks, no value that is not finite; per token against fp64 on the device's choice median 0.0071, max 0.011. This was the first pass of this test on the present kernels.
+
 Prefill branch pf-rel (empty lists skipped, change B, shuffled outputs in bf8), against today's build: without bf8 bit equal in all 19 prompts, 0.7 to 2.2 ms a 2048 chunk (3 asked for). With bf8: KL to fp32 paired over
 11,619 positions +0.00006 (95% -0.00019 to +0.00033; allowed +0.001), top-1 -0.06 points; the whole branch 6.9 ms a chunk faster at 32K, bf8 alone 4.7 to 6.1 ms by prompt, one run each, where 5 ms measured in the chain were
 asked for. That measurement (p_rel_ch16/ch8) and the garbage-first test decide whether it goes into the first round's build.
