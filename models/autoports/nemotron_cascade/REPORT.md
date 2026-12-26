@@ -1,4 +1,4 @@
-Current item — B1 joined gather and retirement comparison | 2026-12-26T05:21:08Z | Next — SWE2 audit and queued prompt measurements | B1 32768 DRAM 59.93%
+Current item — short-prompt expert scheduling | 2026-12-26T05:23:38Z | Next — validate SWE2 scores and queue paired replay | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -864,3 +864,6 @@ Mean marker interval 0.904 µs.
 * Pipeline estimate 0.4 h. T1024 uses 84 cores each gathering 8192 BF16 rows across 54 waves at E1. For an up projection the hardware executes at least 84 × 64 cycles of HiFi4 math per active core. Hiding 80% of the 4.0 µs compute span by gathering the next wave in the existing six-tile staging area saves 0.17 ms per E layer or 3.9 ms per 1024. Probe separate deferred read completion and overlapping the initial FP32 prefix lookup. Add accumulated timestamps for all waves, since first-wave timing includes filling the reader queues.
 
 * B1 joined comparison estimate 0.15 h. Check all logits from 128 teacher-forced decode positions for each issue pattern, with the same reserve for sampling and the full TP pool. Profile the no-retirement change separately, 29 layers at one 1 µs barrier each for ~0.029 ms potential saving on M and attention. Keep the post-projection rendezvous on re-used memory.
+
+* d6654d01b53 served probe. All ten staggered requests agreed with solo and with an independent generator, 26720 generated IDs including two 10400-token continuations. Reuse after 29952 cached tokens, cold prefill and uninterrupted generation agreed for 192 IDs. Probe took 313.837 s, host 0/37491, complete validation job 1189.172 s through the cold comparisons. All 54711 submitted steps had corresponding completions. The 243 prompt start and end events also paired. Exposed per-step gaps in ms were .0123 chat, .0050 point with warmup, .1408 cache, .0335 mixed, 14.7138 API, .0013 greedy probe.
+* T128 schedule estimate 0.45 h. The serial schedule consumes 1.999 ms across 23 layers. CPU simulation on short goldens gives 28.391 waves per layer with one scheduler, 29.478 with two independent contiguous ranges of IDs, 30.870 with four and 33.261 with eight. All read 118.522 slices, preserving the order of contributions to every row. At 10 µs extra transfer cost per wave, predict a net gain near 0.5 ms after parallelizing the assignment over two to four workers, allowing 10–15 µs per layer for extra communication. Eight is unlikely to improve. Keep the original bounded path for overflow and leave the device settings unchanged for the evals.
