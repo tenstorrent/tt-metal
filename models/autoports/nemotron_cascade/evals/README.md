@@ -494,3 +494,43 @@ Run `python residual_tau.py /tmp/nemotron-cascade-qb2/20261226-141753-db4ecd5fea
 CPU fixture adapter and validation 14:27:26–14:28:39 and 14:31:59–14:32:21 UTC, 0.026 h against 0.05 h estimated. CPU model execution is accounted for separately under reference work. Protocol diagnosis, replay capture and offline testing 14:32:31–14:34:50 UTC, 0.039 h against 0.08 h estimated.
 
 The original time estimate for the text rollout was 0.25–0.58 h. Actual measurement 0.564 h, inside a 0.616 h device job beginning at 14:17:53 UTC. The server closed cleanly after the shutdown signal at 14:54:45. The outer runner exited 1 because of incomplete simulation rewards. The original pre-restart launch was replaced before acquiring the device. Monitoring and post-run diagnosis 14:20:43–14:55:35 UTC (0.581 h, overlapping the run and attention work). The postprocessing audit script and table preparation took 0.043 h of that period against 0.08 h estimated.
+
+## GPQA-10 and short Pro on 65950df9335
+
+Run `python models/autoports/nemotron_cascade/evals/launch.py --rev 65950df9335 --harness f501db147e7 gpqa10 swe2`. Server snapshot `20261226-155822-65950df9335` began at 15:58:22 UTC, closed cleanly and exited 0 in 981.208 s including startup, probe, both suites and shutdown. Both suites use default thinking. All 101 responses completed without transport errors, truncation or suspect text flags.
+
+**GPQA Diamond 9/10, 90.0% [59.58, 98.21].** `review_gpqa.py` independently verifies the seeded choice order, prompt hashes, live sampling parameters and grades from the logged content. All ten prompts had reasoning text, a natural stop and one matching final answer line. The one miss was a wrong choice for problem 0, a hard undergraduate chemistry question. Problem 4 ended correctly after 63,133 generated IDs. `gpqa10/grading_audit.json` contains the diagnostics, with no question or response text. The 84.8% card benchmark is the target for the full set. These short results have high uncertainty. All intervals below are Wilson 95%.
+
+| Group | Result | Interval, % |
+|---|---:|---:|
+| Easy undergraduate | 3/3 | 43.85–100 |
+| Hard undergraduate | 2/3 | 20.77–93.85 |
+| Hard graduate | 4/4 | 51.01–100 |
+| Chemistry | 4/5 | 37.55–96.38 |
+| Physics | 4/4 | 51.01–100 |
+| Biology | 1/1 | 20.65–100 |
+
+**SWE-bench Pro 2/2 clean, 100% [34.24, 100].** Each size stratum was 1/1 [20.65, 100]. All 91 calls matched the executed trajectories, with exact prompt and answer lengths in `read_replay`. No fetched fixes or external packages. The evaluation container for each submitted patch started fresh with the original tests. The audit and recomputed score are in `swe2/audit.json` and `swe2/audited_score.json`.
+
+* OpenLibrary submitted only `openlibrary/catalog/marc/parse.py`. During debugging, the agent wrote a local expected JSON in its own isolated workspace, then restored the original twice with path-only git checkout at zero-based commands 54 and 58. The submitted patch excluded that file. The verifier passed all 59 required tests. There were 64 calls.
+* Vuls submitted only `config/os.go`. Its one git checkout at command 16 restored that local file before a new edit. The agent ran local Go tests. The verifier passed all 60 required tests. There were 27 calls.
+
+| Metric | GPQA-10 | Pro pair |
+|---|---:|---:|
+| Wall seconds | 523.181 | 271.274 |
+| Users | 10 | 1 |
+| Active output tokens/s per user / total | 95.516 / 330.766 | 195.545 / 195.408 |
+| Wall output tokens/s per slot / total | 33.028 / 330.277 | 102.966 / 102.966 |
+| Mean TTFT ms | 565.16 | 265.81 |
+| Prompt / cached / fresh IDs | 1,959 / 0 / 1,959 | 2,482,067 / 2,393,088 / 88,979 |
+| Generated IDs | 172,795 | 27,932 |
+| Host-sampled decode steps | 0 / 63,136 | 0 / 27,932 |
+| Host-sampled final prompt rows | 0 / 10 | 0 / 91 |
+| Prefill / decode seconds | 0.757 / 522.350 | 19.455 / 142.408 |
+| Prefill share | 0.145% | 12.019% |
+| Overlap / idle seconds | 0 / 0.074 | 0 / 109.412 |
+| Mean uncovered host gap ms | 0.000440 | 0.002451 |
+
+All fresh IDs were processed exactly once. The 72 logged Pro chunks spanned 57,018 IDs in 27 calls without gaps or repetitions. Neither suite had preemptions, regenerated history or unmatched decode events. Client and server token counts agree.
+
+The GPQA-10 estimate was 0.25–0.75 h including JIT, with 0.145 h spent answering. Short Pro took 0.075 h against 0.08 expected. Total device job 0.273 h. Monitoring and postprocessing 15:59:05–16:15:25 UTC, 0.272 h overlapping the run. The grading audit and tests occupied 0.023 h of that period, against 0.05 h estimated.
