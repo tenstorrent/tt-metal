@@ -1,4 +1,4 @@
-Status: current: soak of the build with the drafter (6fa4716d2b4), then the 16-user options, then one qualification and one server session | started at: 2026-12-26T15:15:00Z | next: prefill past 2048, accuracy at 32K and 131K on the model's own text | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: large single-step differences between the one-user program, the 16-user program and the verify pass behind prefilled prompts (80 of 4,800 steps): fault or precision | started at: 2026-12-26T16:46:00Z | next: router's scores with the shorter sums (16 users), then soak and server session of the merged build | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -192,7 +192,12 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 
 ## Open
 
-- Drafter: sampled replies part from the one-user program's about twice as early as precision predicts; test of sampler and logits queued. Default stays off until then.
+- **Large single-step differences behind prefilled prompts (found 16:45Z, 1226_160142_spec).** 16 prompts (documents cut at arbitrary places), 300 forced steps each: in 80 of 4,800
+  steps the verify pass or the 16-user program is more than KL 1 from the one-user program, up to 27; the one-user program is on the odd side most often. On the own_* texts,
+  written by decode from position 0, KL to fp32 is above 1 in 5 of 11,188. Fault or precision on such text: being decided with crossed states and fp32. The drafter's default stays off until then.
+- Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
+  is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
+- 16 users, new defaults (HY41_SUM=1, HY41_ROT=4): the layer 2 check "experts chosen as the reference" gives 14 of 16 users and FAILS (15 needed; 15 in five runs before). Being compared with the old sums.
 - Sums per head and others in the table above fail at their first limits.
 - Better rounding of the bfp4 experts (same size and speed; KL 0.0169 -> 0.0125 in a test fit): fit for shipping waits for the references' CPUs; it changes accuracy only.
 
