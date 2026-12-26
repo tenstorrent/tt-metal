@@ -136,7 +136,7 @@ class Chain:
             for l, t in self.vec.items():
                 self.put(t, F.engram_input(self.start.f, rows[L.ENGRAM.index(l)], ids))
         for k in self.A:
-            self.att[k].inputs(start)
+            self.att[k].inputs(start, end)
 
     def run(self, each=None, before=None):
         """untraced; each(layer, name): called behind every program, before(layer, name): in front of it"""
