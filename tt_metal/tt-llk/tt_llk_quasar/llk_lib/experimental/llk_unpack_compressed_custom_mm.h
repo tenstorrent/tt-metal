@@ -1,0 +1,265 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+
+#include "ckernel_template.h"
+#include "experimental/llk_compressed_custom_mm_common.h"
+#include "llk_sync.h"
+#include "llk_unpack_common.h"
+#include "llk_unpack_matmul.h"
+#include "tt_t6_trisc_map.h"
+
+// Unpack side of compressed_custom_mm, see experimental/llk_compressed_custom_mm_common.h.
+//
+// As in llk_unpack_matmul.h, Input0 goes to SrcB through UNPACR1 and Input1 (the weights) to SrcA through UNPACR0.
+// The weight tiles differ in format and size, so UNPACR0 runs with its ARG FIFO in mode 1: for every stored tile
+// the RISC-V pushes one entry with the tile's L1 address and format, and the UNPACR0_TILE that unpacks the tile
+// waits for that entry. A zero tile has no data in L1, so SrcA is cleared for it instead.
+//
+// Replay buffer:
+//   [0]          UNPACR0_TILE, one weight tile -> SrcA
+//   [1, 1 + len) one Input0 tile -> SrcB, run by the MOP
+
+constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX = 0;
+constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN = 1;
+constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_B_REPLAY_IDX = COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX + COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN;
+
+// ARG FIFO mode in which every entry holds the L1 address and the format for one unpack instruction.
+constexpr std::uint32_t COMPRESSED_MM_ARG_FIFO_MODE = 1;
+// Number of weight tiles whose metadata words the execute loop loads before it uses the first of them.
+constexpr std::uint32_t COMPRESSED_MM_GROUP = 8;
+
+// Byte offsets in the ARG mailbox of an unpacker. A store at offset 16 * n pushes 4 - n entries, so the store at the
+// first offset pushes exactly one. A load from the second one returns 1 when the ARG FIFO is empty.
+constexpr std::uint32_t COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET = 0x30;
+constexpr std::uint32_t COMPRESSED_MM_ARG_MAILBOX_FIFO_EMPTY_OFFSET     = 0x80;
+
+/**
+ * @brief Waits until the unpacker has taken every entry pushed into the UNPACR0 ARG FIFO.
+ *
+ * @note An entry is taken by an UNPACR0_TILE, so issue the UNPACR0_TILE of every pushed entry before this call.
+ */
+inline void _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_()
+{
+    volatile std::uint32_t* const arg_fifo_empty =
+        reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_FIFO_EMPTY_OFFSET);
+    while (*arg_fifo_empty == 0)
+    {
+    }
+}
+
+/**
+ * @brief Turns the UNPACR0 ARG FIFO on in mode 1 (L1 address and format per instruction), or back off.
+ *
+ * @tparam ENABLE: true to turn the ARG FIFO on, false to turn it off.
+ * @note The RISC-V does not have to wait for the enable to land before it pushes entries. The FIFO takes a store
+ *       whether it is on or off, and the UNPACR0_TILEs that take the entries are behind the enable in the instruction
+ *       stream.
+ * @note Turning the FIFO off and on again keeps the entries that are queued in it. The op can therefore be called
+ *       again right after its uninit, even when the new call pushes entries before the disable of the old one has
+ *       landed.
+ */
+template <bool ENABLE>
+inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
+{
+    // The UNPACR0 instructions issued so far have to finish before the mode changes.
+    _llk_stall_cfg_on_<ckernel::p_stall::UNPACK0>();
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO_RMW, ENABLE /*val*/);
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ARG_FIFO_MODE_RMW, ENABLE ? COMPRESSED_MM_ARG_FIFO_MODE : 0 /*val*/);
+}
+
+/**
+ * @brief Initializes the unpacker for compressed matrix multiply: Input0 -> SrcB, compressed Input1 -> SrcA.
+ *
+ * @param buf_desc_id_0: Buffer descriptor ID for Input 0/SrcB, values = 0 - 16.
+ * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe a full 32x32 tile.
+ *        Its address and format are not used, the ARG FIFO supplies them for every tile.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
+ * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_ (T1); on the pack thread, pair with
+ *       @ref _llk_pack_matmul_init_ (T2).
+ * @note @ref _llk_unpack_compressed_custom_mm_ is the matching execute call on this thread.
+ * @note The init leaves the UNPACR0 ARG FIFO on, and no other init turns it off. Call
+ *       @ref _llk_unpack_compressed_custom_mm_uninit_ after the last execute call and before the init of the next
+ *       unpack op, and run no other unpack op in between. The uninit says what happens otherwise.
+ */
+inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
+{
+    LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
+
+    _llk_unpack_compressed_custom_mm_arg_fifo_cfg_<true /*ENABLE*/>();
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0 /*val*/);
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0 /*val*/);
+    // Neither operand is transposed, whatever the op before left set.
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0 /*val*/);
+    ckernel::cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0 /*val*/);
+
+    ckernel::load_replay_buf<COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX, COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN>(
+        [buf_desc_id_1]
+        {
+            // Src_Tile_Idx is not used: the tile address comes from the ARG FIFO.
+            TT_UNPACR0_TILE(0 /*Dst_Tile_Idx*/, 0 /*Src_Tile_Idx*/, buf_desc_id_1, 1 /*SetDatValid*/);
+        });
+
+    // Every run of this replay unpacks the next Input0 tile.
+    const std::uint32_t src_b_replay_len = _llk_unpack_matmul_load_tile_replay_<ckernel::p_unpacr::UNP_B>(
+        COMPRESSED_MM_UNPACK_SRC_B_REPLAY_IDX, buf_desc_id_0, src_b_shape, true /*advance_to_next_tile*/);
+
+    constexpr std::uint32_t MOP_OUTER_LOOP = 1;
+    constexpr std::uint32_t MOP_INNER_LOOP = 1;
+    ckernel::ckernel_template temp(
+        MOP_OUTER_LOOP,
+        MOP_INNER_LOOP,
+        TT_OP_REPLAY(COMPRESSED_MM_UNPACK_SRC_B_REPLAY_IDX, src_b_replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.program_bank0_sw_cntl(ckernel::instrn_buffer);
+}
+
+/**
+ * @brief Unpacks operands for compressed matrix multiply: Input0 [1, kt_dim] -> SrcB, Input1 [kt_dim, ct_dim] -> SrcA.
+ *
+ * For every k, unpacks Input0 tile k once and then the ct_dim weight tiles of row k. A zero weight tile is not read
+ * from L1, SrcA is cleared for it instead.
+ *
+ * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
+ * @param base_address_meta: Byte address of the metadata, one word per weight tile. Not L1_ADDRESS(): the RISC-V
+ *        reads it.
+ * @param kt_dim: Number of tiles in the common dimension, values >= 1.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.
+ * @param src_b_shape: Input 0/SrcB tile shape, the one the init was called with.
+ * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function. Until
+ *       @ref _llk_unpack_compressed_custom_mm_uninit_ only this function may issue unpack instructions.
+ * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
+ */
+inline void _llk_unpack_compressed_custom_mm_(
+    const std::uint32_t base_address_in1,
+    const std::uint32_t base_address_meta,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim,
+    const std::uint32_t start_l1_tile_idx_0,
+    const ckernel::TensorShape src_b_shape)
+{
+    LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
+    LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
+
+    const std::uint32_t* const meta = reinterpret_cast<const std::uint32_t*>(base_address_meta);
+    const std::uint32_t num_tiles   = kt_dim * ct_dim;
+    // A store to this address pushes one entry into the UNPACR0 ARG FIFO.
+    volatile std::uint32_t* const arg_fifo_push =
+        reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
+
+    // Weight tiles always unpack to Dst tile 0, from the address the ARG FIFO gives. The unpacker still adds its face
+    // and row counters on both sides, so every counter of UNPACR0 is cleared and none is left to the op before.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    // The same for UNPACR1: the Input0 replay only sets its Dst tile counter, and the unpacker adds its face and row
+    // counters as well.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
+    // so the index is scaled as in _llk_unpack_matmul_.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(
+        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
+
+    const auto unpack_src_a = [&](const std::uint32_t entry) __attribute__((always_inline))
+    {
+        // Zero tiles are the rare case, so the stored tile gets the fall-through path.
+        if (__builtin_expect(_llk_compressed_custom_mm_is_zero_tile_(entry), 0 /*c*/))
+        {
+            // Nothing to read from L1: give math a zeroed SrcA bank. Like an unpack, the clear waits for the bank it
+            // writes, so it does not have to wait for math to finish the previous tile.
+            // The clear leaves the format tag of the bank as it was (TEN-4935). The multiply still reads zeros when an
+            // earlier op left the bank tagged as packed 2x, so the bank does not have to be retagged first.
+            TTI_UNPACR_NOP(
+                ckernel::p_unpacr::UNP_A,
+                1 /*Set_Dvalid*/,
+                ckernel::p_unpacr::UNP_STALL_UNP_WR,
+                0 /*Bank_Clr_Ctrl*/,
+                ckernel::p_unpacr::UNP_CLRSRC_ZERO,
+                ckernel::p_unpacr::UNP_CLRSRC);
+        }
+        else
+        {
+            // The UNPACR0_TILE goes first and waits in the unpacker for its entry.
+            TTI_REPLAY(
+                COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX,
+                COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN,
+                0 /*last*/,
+                0 /*set_mutex*/,
+                0 /*execute_while_loading*/,
+                0 /*load_mode*/);
+            // An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the format field.
+            *arg_fifo_push = entry + base_address_in1;
+        }
+    };
+
+    // Unpacks one weight tile, and Input0 tile k in front of the first weight tile of row k.
+    std::uint32_t c        = 0;
+    const auto unpack_tile = [&](const std::uint32_t entry) __attribute__((always_inline))
+    {
+        if (ct_dim == 1)
+        {
+            // Every tile starts a row, so there is nothing to count.
+            ckernel::ckernel_template::run_bank0_sw_cntl(ckernel::instrn_buffer);
+        }
+        else
+        {
+            if (c == 0)
+            {
+                ckernel::ckernel_template::run_bank0_sw_cntl(ckernel::instrn_buffer);
+            }
+            if (++c == ct_dim)
+            {
+                c = 0;
+            }
+        }
+        unpack_src_a(entry);
+    };
+
+    // Tiles are taken in groups of COMPRESSED_MM_GROUP: the metadata words of a group are loaded back to back before
+    // any of them is used. That is faster than loading and using one word at a time, where every tile waits for its
+    // load from L1.
+    //
+    // Nothing here waits for space in the ARG FIFO: the hardware holds a store into a full FIFO until the unpacker
+    // has taken an entry.
+    std::uint32_t i = 0;
+    for (; i + COMPRESSED_MM_GROUP <= num_tiles; i += COMPRESSED_MM_GROUP)
+    {
+        std::uint32_t entries[COMPRESSED_MM_GROUP];
+        for (std::uint32_t j = 0; j < COMPRESSED_MM_GROUP; j++)
+        {
+            entries[j] = meta[i + j];
+        }
+        for (std::uint32_t j = 0; j < COMPRESSED_MM_GROUP; j++)
+        {
+            unpack_tile(entries[j]);
+        }
+    }
+    // The tiles that do not fill a group, fewer than COMPRESSED_MM_GROUP per call, take one word at a time. Loading
+    // each word one tile ahead of its use was measured and did not make the call faster: it gains a little when
+    // ct_dim > 1 and loses a little when ct_dim == 1, where the Input0 unpack already sits between the load of a word
+    // and its use.
+    for (; i < num_tiles; i++)
+    {
+        unpack_tile(meta[i]);
+    }
+}
+
+/**
+ * @brief Turns the UNPACR0 ARG FIFO back off, so that later ops unpack from their buffer descriptors again.
+ *
+ * Without this call a later op hangs as soon as it issues an UNPACR0 or UNPACR_DEST instruction without an index
+ * increment (TILE, FACE, ROW): with the ARG FIFO on, such an instruction waits for an entry that nobody pushes.
+ *
+ * @note Call after the last @ref _llk_unpack_compressed_custom_mm_, then call the next unpack op's init.
+ */
+inline void _llk_unpack_compressed_custom_mm_uninit_()
+{
+    // The unpacker must take the last entries before the ARG FIFO is turned off.
+    _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
+    _llk_unpack_compressed_custom_mm_arg_fifo_cfg_<false /*ENABLE*/>();
+}
