@@ -49,6 +49,7 @@ from helpers.param_config import (
     input_output_formats,
     max_dest_tiles,
     parametrize,
+    quasar_bfp8_analog,
     quasar_dest_sync_modes,
     quasar_mx_smoke,
     runtime,
@@ -287,6 +288,7 @@ MATMUL_FORMAT = (
     + [InputOutputFormat(DataFormat.Int8, DataFormat.Int32)]
     + ([] if is_4row_arch() else MATMUL_2X_FORMATS)
     + quasar_mx_smoke(DataFormat.MxInt8, DataFormat.Float16_b)
+    + quasar_bfp8_analog()
 )
 
 FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]

@@ -12,7 +12,12 @@ from helpers.llk_params import (
     ReduceDimension,
     ReducePool,
 )
-from helpers.param_config import parametrize, quasar_dest_sync_modes, quasar_mx_smoke
+from helpers.param_config import (
+    parametrize,
+    quasar_bfp8_analog,
+    quasar_dest_sync_modes,
+    quasar_mx_smoke,
+)
 from helpers.reduce_perf_matrix import (
     BLOCK_LENGTH_REPRESENTATIVE,
     BLOCK_LENGTH_TILE_COUNTS,
@@ -36,11 +41,13 @@ from quasar.test_reduce_quasar import (
 )
 from quasar.test_reduce_quasar import test_reduce_quasar as run_reduce_quasar
 
-# Quasar has no Bfp8_b, so its extension is the shared pairs plus the MX smoke pair.
+# Quasar has no Bfp8_b, so its extension is the shared pairs, the MX smoke pair and
+# MxFp8P, the Bfp8_b porting analog.
 REDUCE_PERF_FORMATS = (
     CORE_FORMATS
     + SHARED_EXTENSION_FORMATS
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
+    + quasar_bfp8_analog()
 )
 
 PERF_MEASUREMENT = dict(

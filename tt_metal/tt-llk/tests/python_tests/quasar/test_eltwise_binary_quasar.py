@@ -26,6 +26,7 @@ from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
+    quasar_bfp8_analog,
     quasar_dest_sync_modes,
     quasar_mx_smoke,
     runtime,
@@ -237,6 +238,7 @@ ELTWISE_FORMATS = (
         InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
     ]
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
+    + quasar_bfp8_analog()
 )
 
 
