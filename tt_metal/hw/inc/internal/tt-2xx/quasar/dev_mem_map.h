@@ -46,7 +46,7 @@
 
 /////////////
 // Firmware/kernel code holes
-#define MEM_DM_FIRMWARE_SIZE (1024 * 12)
+#define MEM_DM_FIRMWARE_SIZE (1024 * 16)
 #define MEM_TRISC_FIRMWARE_SIZE (1024 * 5)
 #define MEM_DM_KERNEL_SIZE (1024 * 48)
 #define MEM_DM_GLOBAL_SIZE (1024 * 4)  // the DM .data section also holds .rodata (the ATT map tables)

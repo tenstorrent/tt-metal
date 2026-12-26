@@ -145,6 +145,8 @@
 # - MeshWatcherTileCounterFixture.TestWatcherTileCounterLogRemapper: #66330.
 # - MeshWatcherFixture.TensixTestWatcherSanitizeMulticastWithinSemaphoreIncrement: multicast semaphore increments
 #   need a ttsim newer than v1.17.1.
+# The watcher adds the most firmware code under fast dispatch, so one device open also runs with the watcher on fast
+# dispatch (the job otherwise runs slow dispatch): it fails when the DM firmware outgrows its code region.
 - name: runtime_sim_quasar_debug_tools
   cmd: >-
     b=$PWD/build/test/tt_metal/unit_tests_debug_tools;
@@ -152,6 +154,11 @@
     x=$x:MeshWatcherTileCounterFixture.TestWatcherTileCounterLogRemapper;
     x=$x:MeshWatcherFixture.TensixTestWatcherSanitizeMulticastWithinSemaphoreIncrement;
     mkdir -p generated;
+    env -u TT_METAL_SLOW_DISPATCH_MODE TT_METAL_WATCHER=1 TT_METAL_LOGS_PATH=$PWD/generated/watcher_fd
+    TT_METAL_CACHE=$PWD/generated/watcher_fd_cache timeout 300 ./build/test/tt_metal/unit_tests_legacy
+    --gtest_filter=QuasarMeshDeviceSingleCardFixture.DmLoopback > generated/watcher_fd.log 2>&1 &&
+    grep -q 'PASSED.*1 test' generated/watcher_fd.log || { cat generated/watcher_fd.log;
+    echo "FAILED: fast dispatch + watcher DmLoopback" | tee -a generated/debug_tools_failed.txt; };
     $b --gtest_list_tests --gtest_filter="-$x" | awk '/^[^ ]/ {s = $1; next} {print s $1}' > generated/debug_tools_tests.txt;
     for k in 0 1 2 3; do
     awk -v k=$k 'NR % 4 == k' generated/debug_tools_tests.txt | while read -r t; do
