@@ -83,13 +83,14 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
         "Strided pack untilize steps into the second face row only when it follows the first in Dest");
     const std::uint32_t num_outer_loops = tensor_shape.num_faces_r_dim * num_row_groups;
 
-    // Packs one 4-row group of a face, then steps L1 one face column right and Dest to the next face along the output row.
-    const auto pack_face_rows = [buf_desc_id](const std::uint32_t dest_rows_to_next_face)
+    // Packs one 4-row group of a face, then steps L1 by 2^l1_inc_log2 face columns and Dest by dest_rows_to_next_face
+    // (0 resets the Src row counter instead of stepping it).
+    const auto pack_face_rows = [buf_desc_id](const std::uint32_t dest_rows_to_next_face, const std::uint32_t l1_inc_log2 = 0)
     {
         return TT_OP_PACR_STRIDE(
             dest_rows_to_next_face / PACR_STRIDE_ROWS /*Src_Row_Idx_or_Inc_Mul4*/,
             1 /*Src_Row_Idx_Inc*/,
-            0 /*L1_Tile_Idx_or_Tile_Idx_Inc, encodes +1*/,
+            l1_inc_log2 /*L1_Tile_Idx_or_Tile_Idx_Inc: 0->+1, 1->+2, ..., 7->+128*/,
             1 /*Tile_Idx_Inc*/,
             0 /*L1_16datums_Row_Index*/,
             buf_desc_id,
@@ -97,14 +98,37 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
             0 /*ClrDatValid*/);
     };
 
+    // With one tile per block and one face column (16x16, 32x16), PACR_STRIDE can step both Dest (+4 rows) and L1
+    // (+4 * FULL_CT_DIM) directly whenever the L1 row-group stride is a power of two <= 128, eliminating all start and end ops.
+    constexpr std::uint32_t MAX_PACR_STRIDE_L1_INC = 128;
+    const std::uint32_t group_l1_step              = PACR_STRIDE_ROWS * l1_row_stride;
+    const bool fold_single_col_step =
+        (BLOCK_CT_DIM == 1) && (tensor_shape.num_faces_c_dim == 1) && (num_outer_loops > 1) &&
+        (group_l1_step <= MAX_PACR_STRIDE_L1_INC) && ((group_l1_step & (group_l1_step - 1)) == 0);
+
+    if (fold_single_col_step)
+    {
+        const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step));
+        ckernel_template temp(num_outer_loops, 1, pack_face_rows(PACR_STRIDE_ROWS, l1_inc_log2));
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
     // With two face columns the second face of a tile is followed by the first face of the next tile.
+    // The last PACR of every row group resets the Src row index (increment 0), so no start op is needed.
     ckernel_template temp = (tensor_shape.num_faces_c_dim == 1)
                                 ? ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(next_tile_dest_rows))
                                 : ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(face_dest_rows), pack_face_rows(next_tile_dest_rows));
-    temp.set_start_op(TT_OP_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_pacr::PACK0, 0));
-    temp.set_end_ops(
-        TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS * l1_row_stride - block_face_columns),
-        TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS));
+    const std::uint32_t reset_row_idx = pack_face_rows(0 /*dest_rows_to_next_face*/);
+    temp.set_last_inner_loop_instr(reset_row_idx);
+    temp.set_last_outer_loop_instr(reset_row_idx);
+    if (num_outer_loops > 1)
+    {
+        temp.set_end_ops(
+            TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, group_l1_step - block_face_columns),
+            TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS));
+    }
 
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
@@ -169,10 +193,13 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
     // Rows of a 4-row group past face_r_dim belong to the next face: mask them and skip their L1 writes.
     constexpr std::uint32_t row_group_mask = (1u << ckernel::pack::PACR_STRIDE_ROWS) - 1;
     const std::uint32_t row_mask           = (row_group_mask << tensor_shape.face_r_dim) & row_group_mask;
-    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_RMW, 0); // row k goes to start + k * STRIDE_OFFSET_0
-    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_COL_MASK_RMW, 0);
-    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_RMW, row_mask);
-    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_RMW, row_mask != 0);
+    // Program all four stride control fields in THCON_PACKER0_REG3 (word 60, bits [23:2]) together while preserving RELU_MODE (bits [1:0]).
+    constexpr std::uint32_t PACK_STRIDE_CTRL_MASK = THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_MASK | THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_MASK |
+                                                    THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_MASK | THCON_PACKER0_REG3_PACK_STRIDE_COL_MASK_MASK;
+    const std::uint32_t stride_ctrl_val =
+        ((row_mask != 0 ? 1u : 0u) << (THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_SHAMT - THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_SHAMT)) |
+        (row_mask << (THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_SHAMT - THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_SHAMT));
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_ADDR32, THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_SHAMT, PACK_STRIDE_CTRL_MASK, stride_ctrl_val);
 
     _llk_pack_untilize_strided_mop_config_<FULL_CT_DIM, BLOCK_CT_DIM>(buf_desc_id, tensor_shape);
 }
