@@ -8,6 +8,7 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -67,6 +68,15 @@ void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
         output_mem_config);
 }
 
+ttsl::hash::hash_t AllBroadcastDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const Tensor& input) {
+    if (all_broadcast_program_is_row_free(operation_attributes, input)) {
+        return tt::tt_metal::operation::hash_operation<AllBroadcastDeviceOperation>(
+            operation_attributes, ttnn::operations::common::hash_spec_without_rows(input));
+    }
+    return tt::tt_metal::operation::hash_operation<AllBroadcastDeviceOperation>(operation_attributes, input);
+}
+
 std::vector<tt::tt_metal::TensorSpec> AllBroadcastDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const Tensor& input) {
     const auto& input_tensor = input;
@@ -116,7 +126,8 @@ std::vector<ttnn::Tensor> all_broadcast(
     const ttnn::MemoryConfig& output_mem_config,
     uint32_t num_links,
     tt::tt_fabric::Topology topology,
-    bool use_l1_small_for_semaphores) {
+    bool use_l1_small_for_semaphores,
+    bool runtime_rows) {
     const auto& tensor_topology = input_tensor.tensor_topology();
     const auto& tensor_topology_shape = tensor_topology.distribution_shape();
 
@@ -145,7 +156,8 @@ std::vector<ttnn::Tensor> all_broadcast(
             .cluster_axis = cluster_axis,
             .sub_device_id = sub_device_id,
             .topology = topology,
-            .use_l1_small_for_semaphores = use_l1_small_for_semaphores},
+            .use_l1_small_for_semaphores = use_l1_small_for_semaphores,
+            .runtime_rows = runtime_rows},
         input_tensor);
 }
 }  // namespace ttnn::prim
