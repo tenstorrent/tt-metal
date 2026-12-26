@@ -9,7 +9,7 @@ Passes if the prefilled run is within 0.05 nats of the forced one and not more t
 Prefill comes first, when the state holds what the captures left (pad tokens), so a part of the state that it does not write shows
 as a difference; then the forced run, which overwrites it; then prefill again: the logits must be the first ones bit for bit.
 stress=N: then N chunks of mixed sizes, texts, starts and lengths (one in five starts at token 2048) with decode steps between some,
-for hangs that come once in many chunks, the steps for one user or for 16 (15 users in slots 1 .. 15). After every 50 chunks, for the
+for hangs that come once in many chunks, the steps for one user or for 16 (15 users in slots 1 .. 15). After every 50 chunks (or a sixth of them), for the
 first case's prompt and for prompts of 2048, 2049 and 2460 tokens: the slot's state becomes garbage (two kinds, in turns), then a
 16-user step and directly behind it the prompt and one decode step. Its logits and its whole state in DRAM must be those from before
 the chunks bit for bit, and so must the tokens of the 16-user step and all state that is not the slot's. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang."""
@@ -114,6 +114,7 @@ def stress(m, u, six, p, text, n, sizes, rounds):
         nonlocal turn, others
         for text, n in prompts:
             kind, turn = turn % 2, turn + 1
+            say(f"check behind {i} chunks: {text} {n}")
             whole = st.read()
             for x, at, v in zip(whole, mine, JUNK[kind]):
                 x[:, at] = v
@@ -139,6 +140,7 @@ def stress(m, u, six, p, text, n, sizes, rounds):
 
     check(0)
     check(0)  # with the other garbage
+    every = max(50, rounds // 6)  # a check reads the state of all slots eight times
     for i in range(rounds):
         T, w, edge = int(rng.choice(sizes)), int(rng.integers(4)), rng.random() < 0.2
         w = 0 if edge or T == 2048 else w  # the other texts are shorter
@@ -159,7 +161,7 @@ def stress(m, u, six, p, text, n, sizes, rounds):
         if rng.random() < 0.5:  # the others follow each other without the host waiting, as chunks of a long prompt do
             ttnn.synchronize_device(m)
             say(line)
-        if i % 50 == 49:
+        if i % every == every - 1:
             print(f"stress: {i + 1} chunks, {time.time() - t0:.0f} s; {line}", flush=True)
             check(i + 1)
             say(line)
