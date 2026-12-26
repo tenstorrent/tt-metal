@@ -1642,3 +1642,18 @@ generator, actual 0.376 h device shared with the main run ledger.
 * At 15:58:21 all 26,720 IDs also matched an independent cold
   generator after the server released the mesh. Combined job
   exit 0 after 1,065.16 s, 0.296 h device.
+
+### Whole-decode TP and sampling comparison
+
+* 16:20:29–16:20:42 UTC, 82f641adc7e. All 432 rank checks exact.
+  Including probe I/O, per-layer median µs at B2/4/6/8 dropped
+  from 16.391/16.993/17.698/18.342 to 14.560/14.931/15.348/16.027
+  via mode 2. B16 mode 1 gave 20.329 vs 21.158. Project 95, 107,
+  122, 120 and 43 µs saved over 52 layers before overlap. Device
+  time 0.004 h after 1.80 h queue.
+* 16:21:04 UTC, estimate 0.11 h, actual 0.015 h preparation.
+  `tt.test_joint_decode` compares control, TP alone and TP plus
+  selected sampler flags on common 4,096- and 32,768-token
+  contexts. Compare every active logit and all four token outputs,
+  including padded B6 and B16. Expected additional sampler gains
+  ~50–120 µs at B4 and above on agentic streams.
