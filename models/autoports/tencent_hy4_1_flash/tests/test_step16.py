@@ -6,6 +6,7 @@ different times.
   python tests/test_step16.py 0-5 12           from layer 0: also both programs' logits against the reference's residual behind the last layer
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
   python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
+                                               HY41_BITS_OUT / HY41_BITS_REF: a checksum of every row after every step, kept / compared with another setting's
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
   python tests/test_step16.py 0-41 swe ram     own_swe32k, 36864 tokens of an agent's run, in two rows from different steps on, beside 14 rows of other texts: KL and top-1 from 8K to 36K
   python tests/test_step16.py 0-41 few ram     two long rows alone on the chips (more than three K cores each): long32k behind 32768 against the reference, twice
@@ -44,6 +45,39 @@ def check(name, good, note="", of=None, asked=False):
         return print(f"RES {name}: nothing compared{'' if asked else ', WRONG'} {note}", flush=True)
     ok &= bool(good)
     print(f"RES {name}: {'ok' if good else 'WRONG'} {note}", flush=True)
+
+
+class Bits:
+    """HY41_BITS_OUT=FILE.npy keeps a checksum of every row's logits after every step, HY41_BITS_REF=FILE.npy compares with those of another build
+    or setting that must agree bit for bit. Also counts the experts read and, with HY41_GUESS, the guesses that were needed (every 128th step)"""
+
+    def __init__(self, six, steps):
+        self.out, self.ref, self.six = os.environ.get("HY41_BITS_OUT"), os.environ.get("HY41_BITS_REF"), six
+        self.on, self.sums, self.seen = bool(self.out or self.ref), np.zeros((steps, 16), np.uint32), []
+        self.old = np.load(self.ref) if self.ref else None  # a missing file shows before the run
+
+    def step(self, k, x):
+        self.sums[k] = [zlib.crc32(np.ascontiguousarray(v)) for v in x]
+        if k % 128 == 127:
+            d = self.six.d
+            mem = d.read()[0, d.ix[d.r.hub]]
+            i = [j for j, (kind, _) in enumerate(d.items) if kind == MOE]
+            self.seen.append(([int(mem[D16.ULOG // 4 + j]) for j in i], [int(mem[D16.GHITS // 4 + j]) for j in i]))
+
+    def report(self, used):
+        """used [steps, 16]: rows in use"""
+        if not self.on:
+            return
+        if self.seen:
+            n, g = (np.array(v, float) for v in zip(*self.seen))
+            print(f"RES experts read per layer, {len(n)} steps with different texts: mean {n.mean():.1f}; guesses that were needed: mean {g.mean():.2f}, per layer {np.round(g.mean(0), 1).tolist()}", flush=True)
+        if self.out:
+            np.save(self.out, self.sums)
+        if self.ref:
+            alike = self.old.shape == self.sums.shape
+            differ = (self.old != self.sums) & used if alike else used
+            check("every logit of every row in use after every step as in the other run, bit for bit", alike and not differ.any(),
+                  f"{int(used.sum() - differ.sum())} of {int(used.sum())} rows; first differences [step, row]: {np.argwhere(differ)[:5].tolist()}", of=int(used.sum()))
 
 
 def stuck(d, what):
@@ -352,7 +386,7 @@ def texts(layers, ram, long):
         if one.d.stuck_report():
             return check("one user's first step", False)
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
-        got, t0 = [{} for _ in names], time.time()
+        got, t0, bits = [{} for _ in names], time.time(), Bits(six, int(size.max()))
         for k in range(int(size.max())):
             p = np.where(k < size, k, -1)
             six.force([hist[u][k : k + 3] if p[u] >= 0 else [PAD_ID] * 3 for u in range(16)], p.tolist(), slot, greedy)
@@ -362,8 +396,10 @@ def texts(layers, ram, long):
                     return
                 one.capture()
                 six.capture()
-            if any(k in x for x in keep):
+            if bits.on or any(k in x for x in keep):
                 x = six.read_logits()
+                if bits.on:
+                    bits.step(k, x)
                 for u in range(len(names)):
                     if k in keep[u]:
                         got[u][k] = x[u].copy()  # a view would keep all 16 rows of the step alive: 33 GB in place of 6
@@ -373,6 +409,7 @@ def texts(layers, ram, long):
         print(f"RES forced {k + 1} steps in {time.time() - t0:.1f} s", flush=True)
         if stuck(six.d, "forced steps"):
             return
+        bits.report(np.arange(len(bits.sums))[:, None] < size)
 
         def score(name, ref, pos, rows, have):
             check(f"{name}: logits finite", all(np.isfinite(v).all() and np.abs(v).max() > 0 for v in have.values()), of=len(have))

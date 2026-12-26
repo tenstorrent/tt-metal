@@ -249,10 +249,11 @@ Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
   than the 222 ms after which waits give up in tests; served builds wait without a limit.
   Why it was late: the test read the lookup tables from the disk. The rows of just these steps read again past the page cache: 125-223 ms a
   feed over 48 steps, the 6th 223 (238 measured on the day).
-- 1226_074220_step16: **not shown**. Same test, same guesses, tables also from the disk, also silent within the first 256 steps after step 1. No dump. The test is
-  shown to be able to stop itself this way, not that it did. Runs without guesses read from the disk too and did not stop (85-116 s for 3840 steps, so most of
-  their rows were in the page cache). What can decide it on boards: the same commit and arguments with the tables in RAM, where the inputs of the
-  first steps are the same, 10 times 3840 steps.
+- 1226_074220_step16: **not shown**. Same test, same guesses, tables also from the disk, no dump. The queue's watchdog ended it after 150 s without a line
+  (last kernel compiled 08:13:14, killed 08:15:46). It is not certain that it stood: that version of the test printed nothing during its 3840 steps. On an empty
+  page cache these touch 986,000 different pages of the tables: 153 s at the 0.155 ms a page measured today, about 30 s on an idle disk, and the steps
+  themselves take 31 s. So about 185 s of silence are possible, and 85 s were seen that hour without guesses (1226_073823). Decided by a run of the same commit and arguments with
+  the tables pushed out of the page cache and longer limits (work/hang/runcold.sh): explained only if it ends right after more than 150 s of silence.
 Until 3e6128d0a11 the hub's scores of the experts lay partly outside the image that a change of program restores, so after a prefill they began as
 foreign data.
 
