@@ -20,6 +20,8 @@ The model is `nemotron-cascade-3` at `http://127.0.0.1:8394/v1`. The vLLM proces
 
 Each decode layer is one Metal program with a dedicated reader, compute and writer on the 10×10 worker grid and fabric helpers on the remaining column. The program performs normalization, projections, the layer-specific operations, TP reduction and the residual update. `tt/model.py` captures token and logit traces. `tt/prompt.py` groups prompt rows, manages state checkpoints and chooses the final logit. `tt/generator_vllm.py` connects the mesh to vLLM. See [Mamba](tt/MAMBA.md) and [attention](tt/ATTENTION.md) for their state and arithmetic checks.
 
+The serving defaults keep the residual stream and Mamba state in FP32. Attention KV uses BF16. The expert matrices after the last attention block (layers 43, 45, 47, 49 and 51) use BFP8_B, with BF16 for earlier experts. On each rank the vocabulary projection keeps 2,048 columns in BF16 and 30,720 in BFP8_B. The device uses one shared pool for up to 16 requests.
+
 ## Reproduce measurements
 
 The [reference instructions](reference/README.md) produce the CPU fixtures used by the following commands. The device runner replaces `@` with the committed model folder. Run each measurement under its own device lock. For full-length measurements use a token fixture longer than the endpoint, including a probe token. The server observes the normal sequence limit.

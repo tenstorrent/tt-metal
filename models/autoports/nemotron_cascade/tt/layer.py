@@ -579,7 +579,7 @@ def run(
         defines.append(("GROUP_PROMPT", "1"))
         if batch_router:
             defines.append(("BATCH_ROUTER", "1"))
-            if os.getenv("CASCADE_EXPERT_FACES", "0") == "1":
+            if os.getenv("CASCADE_EXPERT_FACES", "1") == "1":
                 defines.append(("EXPERT_FACES", "1"))
         if overlap_gate:
             assert long_prompt and batch_router and overlap_gate in (1, 2)

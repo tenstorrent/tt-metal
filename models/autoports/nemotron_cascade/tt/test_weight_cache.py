@@ -68,7 +68,7 @@ def measure(mesh, weights, layer, precision, root):
 
     # Capture the actual pre-upload TTNN shard tensors in this isolated test.
     with patch.dict(os.environ, CASCADE_EXPERT_PRECISION=precision), patch.object(moe, "upload", record):
-        _, up, down, _ = moe.prepare(mesh, state)
+        _, up, down, _ = moe.prepare(mesh, state, index=layer)
     for kind, expected in (("up", up), ("down", down)):
         host = packed.pop(kind)
         path = root / (key(weights.path, layer, kind, expected.dtype) + ".tensorbin")
@@ -111,7 +111,7 @@ def persistent(mesh, weights, index, precision):
     """Require a real cache hit on a second lookup with assembly disabled."""
     _, state = weights.layer(index)
     with patch.dict(os.environ, CASCADE_EXPERT_PRECISION=precision):
-        baseline = moe.prepare(mesh, state)
+        baseline = moe.prepare(mesh, state, index=index)
         ttnn.synchronize_device(mesh)
         for attempt in (1, 2):
             started = time.monotonic()

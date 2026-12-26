@@ -18,7 +18,7 @@ def exercise(mesh, batch, index, pos, union):
     weights = Weights()
     gamma, w = weights.layer(index)
     print("packing", index)
-    gate, *aux = moe.prepare(mesh, w)
+    gate, *aux = moe.prepare(mesh, w, index=index)
     gamma = upload(mesh, gamma.expand(32, -1))
     inp = upload(mesh, torch.nn.functional.pad(x, (0, 0, 0, 32 - batch)))
     out = upload(mesh, torch.zeros(4, 32, 2688), True)
