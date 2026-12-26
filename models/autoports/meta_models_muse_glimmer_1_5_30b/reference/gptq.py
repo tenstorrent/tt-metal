@@ -13,6 +13,7 @@ weights, HF orientation [out, in]. Use them without the gains, and pack them as 
 """
 
 import argparse
+import ctypes
 import json
 import time
 from pathlib import Path
@@ -39,7 +40,23 @@ def inv_chol(H, damp=0.1):
     return torch.from_numpy(P).flip(0, 1).triu().contiguous()
 
 
-def gptq(w, U, bits=3, blk=256, sub=16, mse=False):
+def gptq(w, U, bits=3, mse=False):
+    """w: [out, in]; U: inv_chol(H). Returns the quantized weight."""
+    if mse:
+        return gptq_torch(w, U, bits, mse=True)
+    W = w.T.contiguous().float()
+    n, m = W.shape
+    assert m % 16 == 0
+    Rt = (U / U.diagonal()[:, None]).T.contiguous()
+    Q = torch.empty_like(W)
+    ptr = [ctypes.c_void_p(t.data_ptr()) for t in (W, Rt, Q)]
+    ref.native("gptq").gptq(
+        *ptr, ctypes.c_long(n), ctypes.c_long(m), ctypes.c_int(bits), ctypes.c_int(torch.get_num_threads())
+    )
+    return Q.T.contiguous()
+
+
+def gptq_torch(w, U, bits=3, blk=256, sub=16, mse=False):
     """w: [out, in]; U: inv_chol(H). Returns the quantized weight."""
     W = w.T.contiguous().float()  # [in, out]: one row per input feature, the block runs along the row
     n = W.shape[0]
@@ -118,7 +135,7 @@ def main():
                 break
             nw = W.final_norm()
             X = torch.cat([ref.rms(x, ref.CFG.eps) for x in xs])
-            q = gptq(W.lm_head() * nw[None], inv_chol(X.T @ X, a.damp), a.bits, mse=a.bits == 3)
+            q = gptq(W.lm_head() * nw[None], inv_chol(ref.matmul_t(X.T, X.T), a.damp), a.bits, mse=a.bits == 3)
             save_file({"lm_head": q.bfloat16()}, str(out / "lm_head.safetensors"))
             break
         w = W.layer(i)

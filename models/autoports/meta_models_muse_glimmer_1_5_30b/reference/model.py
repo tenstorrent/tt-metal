@@ -206,15 +206,14 @@ def attention_torch(q, k, v, q0, k0, window=None, qblk=128, kblk=1024):
     return out
 
 
-_attn_lib = None
+_libs = {}
 
 
-def attention(q, k, v, q0, k0, window=None):
-    """attention_torch with the AVX-512 kernel of attn.cpp (compiled on first use, cached by source and CPU)."""
-    global _attn_lib
-    if _attn_lib is None:
-        src = Path(__file__).with_name("attn.cpp")
-        so = BUILD / f"attn_{hashlib.sha1(src.read_bytes()).hexdigest()[:12]}.so"
+def native(name):
+    """The C++ file name.cpp of this folder as a library, compiled on first use and cached by its source."""
+    if name not in _libs:
+        src = Path(__file__).with_name(f"{name}.cpp")
+        so = BUILD / f"{name}_{hashlib.sha1(src.read_bytes()).hexdigest()[:12]}.so"
         so.parent.mkdir(parents=True, exist_ok=True)
         if not so.exists():
             tmp = so.with_suffix(f".{os.getpid()}")
@@ -232,13 +231,18 @@ def attention(q, k, v, q0, k0, window=None):
             ]
             subprocess.run(cmd, check=True)
             tmp.rename(so)
-        _attn_lib = ctypes.CDLL(str(so))
+        _libs[name] = ctypes.CDLL(str(so))
+    return _libs[name]
+
+
+def attention(q, k, v, q0, k0, window=None):
+    """attention_torch with the AVX-512 kernel of attn.cpp."""
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     (H, T, D), (G, N, _) = q.shape, k.shape
     out = torch.empty(T, H, D)
     ptr = [ctypes.c_void_p(t.data_ptr()) for t in (q, k, v, out)]
     dims = [ctypes.c_long(x) for x in (H, T, G, N, q0, k0, window or 0)]
-    _attn_lib.attention(*ptr, *dims, ctypes.c_int(torch.get_num_threads()))
+    native("attn").attention(*ptr, *dims, ctypes.c_int(torch.get_num_threads()))
     return out
 
 
