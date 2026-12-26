@@ -1,4 +1,4 @@
-Status: current: server session on 9ce1b20a885, the build with the fix (speed, 22 API tests, SWE short, GPQA-10, calibration text) | started at: 2026-12-26T13:01:00Z | next: served 16-user speed sweep and mixed load, drafter, prefill past 2048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: board checks of the sparse attention's sums by head and of the drafter's programs | started at: 2026-12-26T13:50:00Z | next: second server session (16-user speed sweep, mixed load, repeat check), prefill past 2048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -313,7 +313,7 @@ the test itself had made by reading a block nobody had written; corrected). Text
 every digit as on 6ccbcdf5d03. Speed (1226_120931): 23.33 / 21.64 / 22.39 / 32.89 ms per step at 4K / 32K / 128K / 1M, as before. Open: the speed test's checksums
 beyond 4K differ from the old build's; suspected is the test (its rows write blocks that they also read at older places), corrected and queued on both builds.
 
-**Server session on 9ce1b20a885 (13:01Z on, running).** 100 requests of 128/128 in a row: 161.5 tok/s, TTFT 80.4 ms; the 128/128 point: 161.6 tok/s, TTFT 81.4 ms.
+**Server session on 9ce1b20a885 (13:01-13:49Z).** 100 requests of 128/128 in a row: 161.5 tok/s, TTFT 80.4 ms; the 128/128 point: 161.6 tok/s, TTFT 81.4 ms.
 TTFT by prompt length: 128 0.082 s, 512 0.121, 2048 0.302, 4096 0.615, 8192 1.275, 32768 5.701 (1-9% above the session on 6ccbcdf5d03; the fp32 reference ran on
 the host's CPUs at the same time, effect not separated). 22 API tests: 22 passed. Determinism: rc 1, the seven known differences between a request alone and beside
 others (two programs), token by token those of the last session. Pair test: every figure as in the last session.
@@ -323,6 +323,10 @@ its snapshots (figure of the whole session), 49,515 tokens written, 1,798 s of w
 that forced host sampling. Too few tasks for a statement on the gate. Calibration text: 87 sequences, 624,805 tokens, 525,940 the model's own, none from an eval.
 Steps sampled on the host in the session up to 13:43Z: 19,959 of 88,378 = 22.6%, 18,025 of them by 13:25Z from the checks that ask for log probabilities (API tests,
 pair, repeat); from 13:26Z on almost none.
+
+GPQA-10 (gpqa10_c, 13:43-13:49Z, 10 at once): 10 of 10, 87,532 tokens, none cut off, 358 s of wall time; 0 of 37,564 steps sampled on the host. The session ended at
+13:49Z without a stop: 9ce1b20a885 is the first build with prefill and 16 users that passed all of it, and the one to go back to. Not run in it: the repeat check
+beside 15 others, the 16-user speed sweep and the mixed load (next session).
 
 Known limit, seen in this session: one running request with `logprobs` has the whole batch sampled on the host. 16 running requests then get 150-190 tok/s in total
 (93 ms per step) instead of 580-660. The repeat check beside 15 others did that to the SWE tasks and the calibration text from about 13:13 to 13:26Z; I stopped it
