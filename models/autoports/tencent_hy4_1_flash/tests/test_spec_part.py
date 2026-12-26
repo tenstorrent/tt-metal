@@ -5,9 +5,13 @@
 1 forced: the one-user step runs freely, pass (one row) and 16-user program get its tokens. KL (one-user step || other) by step behind the prefill, so that a wrong start would show;
   every token given against the one that the host's copy of the sampler (ref/sampler.cpp) draws from the same program's logits with (seed, position + 1), 1 / 0.9 as fp32
 2 rows: passes of four rows, each row's token against the host's draw from its logits
-3 rounds: pass and drafter as served, each stream started twice: every accepted row's token against the host's draw from its logits
-4 free: other seeds from the same state, both programs on their own tokens, until they part; against the rate that 1's logits give with the same noise on both"""
-import ctypes, os, sys, time
+3 rounds: each stream started twice, as served (one trace), and with pass and drafter submitted apart, since the drafter writes its logits over the pass's: the lines have to be
+  the same, and every accepted row's token the host's draw from the pass's logits
+4 free: other seeds from the same state, both programs on their own tokens, until they part; against the rate that 1's logits give with the same noise on both
+
+  ... tests/test_spec_part.py again     from part.npz: 3, and every step with KL above 1 in either program three times in each of the three (bit for bit?), all pairs of KL, and the
+  one-user step behind a prefill of the whole text (is it the step, or the state that decode wrote?). Full logits to part_jumps.npz, the texts to jumps/slot<n>.json"""
+import ctypes, json, os, sys, time
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
 from models.autoports.tencent_hy4_1_flash.tests.test_soak import LENGTHS, MOST, prompt_ids
@@ -67,6 +71,68 @@ def against(a, b):
     return float((p.exp() * (p - q)).sum()), float(a.argmax() != b.argmax()), float(a[a.argmax()] - a[b.argmax()])
 
 
+def jumps(b, again, hist, first, how, sync, repeats=3):
+    z = np.load(OUT)
+    k, tok, n = z["res"][..., 0], z["tokens"], z["res"].shape[2]
+    at = [(int(s), int(i)) for s, i in zip(*np.where(k.max(0) > 1))]
+    want, u, v, six = {s: [i for q, i in at if q == s] for s in range(16)}, b.u, b.verify, b.sixteen
+    text = {}
+    x = np.zeros((4, len(at), repeats, 120832), np.float32)  # one-user step, pass, 16 users, one-user step behind a prefill of the whole text
+    os.makedirs(os.path.dirname(OUT) + "/jumps", exist_ok=True)
+    for s in range(16):
+        again(s)
+        L, last = LENGTHS[s], max(want[s], default=-1)
+        text[s] = hist[s] + [first[s]] + [int(t) for t in tok[s]]
+        json.dump(dict(slot=s, prompt=L, steps=want[s], ids=text[s][2:]), open(f"{os.path.dirname(OUT)}/jumps/slot{s}.json", "w"))
+        for w in range(repeats):
+            for p in (0, 1):
+                again(s)
+                for i in range(last + 1):
+                    if p == 0:
+                        if i == 0:
+                            u.force(text[s][L : L + 3], L, s, how[s])
+                        t = u.token(u.step())
+                        assert t == tok[s][i], f"slot {s} step {i}: the one-user step gives {t}, before {tok[s][i]}"
+                    else:
+                        v.block(text[s][L + i : L + i + 3], L + i, s, how[s])
+                        v.tokens(v.step())
+                    if i in want[s]:
+                        sync()
+                        x[p, at.index((s, i)), w] = u.d.read_logits() if p == 0 else v.read_logits()[0]
+            for i in want[s]:
+                b.snapshot_load(s, s, 256 * ((L - 1) // 256))
+                e = 256 * ((L - 1) // 256)
+                x[3, at.index((s, i)), w] = b.prefill(s, np.asarray(text[s][e : L + i + 3]), e, L + i + 1, "logits", GREEDY)
+        again(s)
+        print(f"slot {s}: {len(want[s])} steps", flush=True)
+    for w in range(repeats):
+        if w:
+            for s in range(16):
+                again(s)
+        for i in range(max(i for _, i in at) + 1):
+            six.force([text[s][LENGTHS[s] + i : LENGTHS[s] + i + 3] for s in range(16)], [q + i for q in LENGTHS], list(range(16)), how)
+            six.tokens(six.step())
+            if any(i == q for _, q in at):
+                sync()
+                y = six.read_logits()
+                for j, (s, q) in enumerate(at):
+                    if q == i:
+                        x[2, j, w] = y[s]
+    np.savez(OUT.replace(".npz", "_jumps.npz"), at=at, logits=x[:, :, 0])
+    names = ("one user", "pass", "16 users", "one user behind a prefill")
+    same = np.array([[all(np.array_equal(x[p, j, 0], x[p, j, w]) for w in range(repeats)) for j in range(len(at))] for p in range(4)])
+    print(f"RES {len(at)} steps with KL above 1, {repeats} times: bit for bit the same in", ", ".join(f"{n} {int(q.sum())}" for n, q in zip(names, same)), flush=True)
+    P = torch.from_numpy(x[:, :, 0]).double().log_softmax(-1)
+    kl = lambda p, q: ((P[p].exp() * (P[p] - P[q])).sum(-1) + (P[q].exp() * (P[q] - P[p])).sum(-1)).numpy() / 2  # the same both ways
+    pairs = {(p, q): kl(p, q) for p in range(4) for q in range(p + 1, 4)}
+    for (p, q), y in pairs.items():
+        print(f"RES {names[p]} and {names[q]}: KL (mean of both ways) mean {y.mean():.3f}, median {np.median(y):.3f}, above 1: {int((y > 1).sum())}", flush=True)
+    alone = [sum(all(pairs[tuple(sorted((p, q)))][j] > 1 for q in range(4) if q != p) and all(pairs[a, c][j] < 0.5 for a in range(4) for c in range(a + 1, 4) if p not in (a, c)) for j in range(len(at))) for p in range(4)]
+    print("RES alone against the three others, which agree:", ", ".join(f"{n} {a}" for n, a in zip(names, alone)), flush=True)
+    for j, (s, i) in enumerate(at):
+        print(f"RES slot {s} step {i} position {LENGTHS[s] + i}: " + ", ".join(f"{p}-{q} {y[j]:.2f}" for (p, q), y in pairs.items()) + " | best, probability: " + "; ".join(f"{int(P[p, j].argmax())} {float(P[p, j].max().exp()):.3f}" for p in range(4)), flush=True)
+
+
 def rate(k, n):
     """events in n steps, with the exact 95% interval of a Poisson count"""
     from scipy.stats import chi2
@@ -75,7 +141,7 @@ def rate(k, n):
     return f"{k} in {n} steps, {100 * k / n:.2f} % ({100 * lo / n:.2f} to {100 * hi / n:.2f})"
 
 
-def main(n, nseeds):
+def main(n, nseeds, only=False):
     torch.set_num_threads(4)
     assert n <= MOST and FREE <= MOST
     ids, how, host = prompt_ids(), [Sampling(0.9, 1000 + s) if s % 2 else GREEDY for s in range(16)], Host()
@@ -112,8 +178,45 @@ def main(n, nseeds):
                 if v.trace is None:
                     v.capture()
 
+        def rounds():
+            for s in range(16):
+                L, sampling, seen = LENGTHS[s], Sampling(0.9, 3000 + s), []
+                for start in range(3):  # 0: as served
+                    again(s)
+                    v.block((hist[s] + [first[s]])[-3:], L, s, sampling, drafts=DRAFTS, limit=256 * (-(-(L + MOST + 2) // 256)))
+                    anchor, drafted, lines = L, [], []
+                    for k in range(ROUNDS):
+                        if start:
+                            feed = v.step()
+                            sync()
+                            y = v.read_logits().copy()
+                            v.draft()
+                        else:
+                            feed = v.round()
+                        t = v.line(feed)
+                        acc = int(t[8])
+                        assert (anchor + acc + 1) & 0xFFFF == int(t[9]), (s, start, k, anchor, list(t))
+                        lines.append([int(x) for x in t[2:10]])
+                        if start:
+                            for i, x in enumerate(drafted[:acc] + [int(t[2])]):  # the results of rows 0 .. acc
+                                host.check(f"rounds, {'first' if k == 0 else 'later'} round of start {start}, row {i}", y[i], sampling, anchor + i, x, (s, k))
+                        drafted, anchor = [int(x) for x in t[3 : 3 + DRAFTS]], anchor + acc + 1
+                    sync()
+                    seen.append(lines)
+                other = [next((k for k, (a, c) in enumerate(zip(seen[0], x)) if a != c), None) for x in seen[1:]]
+                lines_ok[s] = other == [None, None]
+                print(f"RES slot {s}: {ROUNDS} rounds as served and apart, twice: {'the same lines ok' if lines_ok[s] else f'WRONG: other lines from round {other}'}, {anchor - L} tokens", flush=True)
+
+        t0, lines_ok = time.time(), {}
+        if only:
+            rounds()
+            jumps(b, again, hist, first, how, sync)
+            bad = host.report() + sum(not x for x in lines_ok.values())
+            print(f"RES {'PASS' if not bad else 'FAIL'} rounds: the tokens given are the sampler's draws from the pass's own logits; {time.time() - t0:.0f} s", flush=True)
+            b.close()
+            sys.exit(bool(bad))
         # 1
-        t0, one, text = time.time(), np.empty((16, n, 120832), np.float32), {}
+        one, text = np.empty((16, n, 120832), np.float32), {}
         res = np.zeros((2, 16, n, 4))  # pass, 16 users | slot | step | KL, top-1 differs, the one-user step's lead there, token differs
         drawn = np.zeros((16, n))  # share of EXTRA other seeds with which pass and one-user step draw different tokens
         best = np.zeros((2, 16, n, KEEP, 2), np.float32), np.zeros((2, 16, n, KEEP), np.int32), np.zeros((2, 16, n))  # one-user step, pass: [own, other's] logits of the own best ids; ids; logsumexp
@@ -170,20 +273,8 @@ def main(n, nseeds):
                 y = v.read_logits()
                 for r in range(4):
                     host.check(f"pass of 4, row {r}", y[r], sampling, L + i + r, int(x[r]), (s, i))
-            for start in range(2):
-                again(s)
-                v.block((hist[s] + [first[s]])[-3:], L, s, sampling, drafts=DRAFTS, limit=256 * (-(-(L + MOST + 2) // 256)))
-                anchor, drafted = L, []
-                for k in range(ROUNDS):
-                    t = v.line(v.round())
-                    sync()
-                    y, acc = v.read_logits(), int(t[8])
-                    given = drafted[:acc] + [int(t[2])]  # the results of rows 0 .. acc
-                    assert (anchor + acc + 1) & 0xFFFF == int(t[9]), (s, start, k, anchor, list(t))
-                    for r, x in enumerate(given):
-                        host.check(f"rounds, {'first' if k == 0 else 'later'} round of start {start + 1}, row {r}", y[r], sampling, anchor + r, x, (s, k))
-                    drafted, anchor = [int(x) for x in t[3 : 3 + DRAFTS]], anchor + acc + 1
             print(f"slot {s}: rows and rounds, {time.time() - t0:.0f} s", flush=True)
+        rounds()
         print(f"RES rows and rounds: {time.time() - t0:.1f} s", flush=True)
         # 4
         free = []
@@ -203,7 +294,7 @@ def main(n, nseeds):
         stuck = [(name, d.stuck(d.read())[:4]) for name, d in (("one", u.d), ("verify", v.d), ("sixteen", six.d)) if b.arena.now == name]
         print("RES waits that gave up in the program loaded last:", stuck, flush=True)
 
-        bad = host.report()
+        bad = host.report() + sum(not x for x in lines_ok.values())
         long = np.array(LENGTHS) >= 2048
         for k, name in enumerate(("pass", "16 users")):
             r = res[k]
@@ -227,4 +318,6 @@ def main(n, nseeds):
 
 
 if __name__ == "__main__":
+    if "again" in sys.argv:
+        main(300, 0, True)
     main(int(sys.argv[1]) if len(sys.argv) > 1 else 300, int(sys.argv[2]) if len(sys.argv) > 2 else 5)
