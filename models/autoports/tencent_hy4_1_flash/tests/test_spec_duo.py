@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Two and three running users by rounds in turns (tt/spec/turns.py) on the boards, through the backend as the plugin calls it.
 
-  HY41_SPEC=3 HY41_SPEC_USERS=3 tools/djob.sh -n spec_duo -- python -u tests/test_spec_duo.py [tokens]
+  HY41_SPEC=3 HY41_SPEC_USERS=3 tools/djob.sh -n spec_duo -- python -u tests/test_spec_duo.py [tokens] [repeats of part 2]
 
 1. Bits: every token of every slot must be that of single rows of the pass run alone. Prompts of 4096 to 4099 tokens of real text (the raw keys of an open group), greedy
    and at 0.9, blocks given to a slot only when it needs them, other rows' order in every run, a run cut short and taken up again in another order.
@@ -19,7 +19,7 @@ AT = [0, 9000, 17000, 25000]  # where the prompts start in own_swe32k
 LEN = [4096, 4097, 4098, 4099]
 
 
-def main(n):
+def main(n, repeats):
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SPEC_USERS", "3")
     os.environ.setdefault("HY41_POOL_TOKENS", str(1 << 18))
@@ -131,7 +131,7 @@ def main(n):
             return (n - 1) / t, g / max(r, 1), 1e3 * t / max(r, 1)
 
         table = {}
-        for rep in range(3):
+        for rep in range(repeats):
             for k in range(1, most + 1):
                 for at in range(4):
                     slots = [(at + i) % 4 for i in range(k)]
@@ -148,4 +148,4 @@ def main(n):
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 400)
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 400, int(sys.argv[2]) if len(sys.argv) > 2 else 1)
