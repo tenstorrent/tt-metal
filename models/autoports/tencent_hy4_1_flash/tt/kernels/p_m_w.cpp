@@ -20,8 +20,8 @@ void kernel_main() {
         if (j > i) {
             wait_ge(B + C_RDY1, (GX - 1) * (s + 1));
             for (uint32_t k = i; k < j; ++k) noc_async_write_multicast(to + t[4 * k + 3], row | (to + t[4 * k + 3]), t[4 * k + 2], GX - 1);
+            noc_async_write_barrier();  // an atomic may overtake the data written before it
             noc_semaphore_inc_multicast(row | (B + C_ARR1), j - i, GX - 1);
-            noc_async_write_barrier();
         }
         others += nc - (j - i);
         i = j;

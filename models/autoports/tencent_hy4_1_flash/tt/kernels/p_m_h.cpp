@@ -14,8 +14,8 @@ void kernel_main() {
             ++own;
             wait_ge(B + C_RDY0, (GY - 1) * own);
             noc_async_write_multicast_loopback_src(B + M_HOME + (own - 1) * bytes, col | to, bytes, GY);
+            noc_async_write_barrier();  // an atomic may overtake the data written before it
             noc_semaphore_inc_multicast(col | (B + C_ARR0), 1, GY - 1);
-            noc_async_write_barrier();
         } else {
             noc_semaphore_inc(get_noc_addr(x, W32(B + XYS)[o], B + C_RDY0), 1);
             wait_ge(B + C_ARR0, ++got);
