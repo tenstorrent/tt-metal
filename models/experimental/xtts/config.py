@@ -143,6 +143,10 @@ DEFAULT_LANGUAGE = "en"
 SENTENCE_FINAL_PUNCT_RE = r"[.!?]+\s*$"
 SENTENCE_SPLIT_RE = r"(?<=[.!?])\s+"
 CLAUSE_SPLIT_RE = r"(?<=[,;:])\s+"
+# A separator inside a number (3.14, 1,000, 12:30) is not a boundary.
+CJK_SENTENCE_SPLIT_RE = r"(?<=[。！？!?])|(?<=\.)(?!\d)"
+CJK_CLAUSE_SPLIT_RE = r"(?<=[、，；：;])|(?<=[,:])(?!\d)"
+CJK_CHAR_RE = r"\d+(?:[.,:]\d+)*|."
 COQUI_CLIP_RE = r"^LJ\d{3}-\d{4}\.wav$"
 
 
