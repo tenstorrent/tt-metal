@@ -126,5 +126,5 @@ void kernel_main() {
         d::mark(SYNC, 4);
     }
     noc_async_full_barrier();
-    st[0] = n, st[4] = n_inv;
+    st[0] = n, st[4] = n_inv + HEAD;  // the head's norm is multicast here too
 }
