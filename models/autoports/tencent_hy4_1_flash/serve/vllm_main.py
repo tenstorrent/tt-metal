@@ -27,7 +27,7 @@ def parse():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--max-model-len", type=int, default=1048576)
-    ap.add_argument("--interleave", default="1,1", help="prefill steps, decode steps while a prompt is waiting")
+    ap.add_argument("--interleave", default="1,3", help="prefill steps, decode steps while a prompt is waiting; a chunk of 2048 is 0.35 s, a step of 16 users about 0.03 s: 3 keep the others above 5 tokens/s")
     ap.add_argument("--pid-file")
     ap.add_argument("--dry-run", action="store_true", help="print the vLLM command line and environment, then exit")
     return ap.parse_known_args()  # the rest goes to vLLM unchanged

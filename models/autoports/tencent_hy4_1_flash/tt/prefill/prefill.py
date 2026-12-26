@@ -60,10 +60,11 @@ class Prefill:
         if self.arena.load("prefill"):
             ttnn.synchronize_device(self.m)
 
-    def take(self, left, most=None):
+    def take(self, left):
         """how many of a prompt's `left` tokens the next chunk should take, so that all of them take the least time (not simply as many
-        as fit: 641 tokens are 346 ms in one 2048 chunk, 224 as 512 + 128). most: no chunk above this size, for when others decode"""
-        sizes = [T for T in self.sizes if T <= (most or T)] or self.sizes[:1]
+        as fit: 641 tokens are 346 ms in one 2048 chunk, 224 as 512 + 128). The same while others decode: a call's chunks run back to
+        back, so small ones would only make the pause longer (4 x 138 ms); the server's decode steps between calls bound it"""
+        sizes = self.sizes
         cost = lambda n: next(MS[T] for T in sizes if n <= T)  # a chunk costs what its size costs, however full it is
 
         def best(n):  # -> (ms, first chunk) of the last n tokens; chunks before the last one are whole and end on a block's edge
