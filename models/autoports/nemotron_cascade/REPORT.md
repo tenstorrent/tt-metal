@@ -1,4 +1,4 @@
-Current item — verify the new short-context schedules and prepare Tau3 trial | 2026-12-26T14:13:34Z | Next — measure physical context through 1048576 | B1 32768 DRAM 61.05%
+Current item — integrate recurrent expert scheduling and run Tau3 | 2026-12-26T14:18:19Z | Next — profile physical context through 1048576 | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -10,7 +10,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | DRAM, B1 at 32768 | ≥50% | 61.05% real prefix, 5.4375 ms | Met in trial, final check pending | 713e9e17892 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
 | Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
-| GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
+| GPQA Diamond | ≥159/198 | No score yet, Hugging Face library access under test | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
@@ -1211,3 +1211,8 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 2f27a3dce1a, 35.01 s. B1 24-call natural ms for contiguous primary worker cuts 48/50/52/54/56/58/60/62/64 with deferral 2.5544/2.4903/2.4740/2.4485/2.4529/2.4501/2.4600/2.4767/2.4560 vs original 2.7551. Second set, contiguous 45/60/65/70 2.6258/2.4558/2.4937/2.5277. Spatial patterns 4:3, columns 6:4, columns 5:5, rows 6:4, rows 5:5 respectively 2.5165/2.5819/2.7819/2.4444/2.7115 vs 2.7509. Best full-row assignment gained 11.4 µs over 60-primary here vs up to 46 µs estimate. All 24 rank results identical. Test best two and 60 on the recurrent path.
 * b40b88fe58a, 27.01 s, all outputs exact before and after capture. 128 natural rows with shared reuse, E1/E8/E51 ms 1.63610/1.53211/1.61844→1.63986/1.53732/1.61600 with both routed reuse directions. No savings in slice reads on these three layers. The scheduler assigns whole 32-token pieces to the earliest eligible wave, so repeats need not be consecutive. Identical-row stress reduced both reads 26→23/17/23 but times .63498/.71644/.62142→.62980/.71191/.62487. Leave off.
 * db4ecd5fea7 paired control with the entire vocabulary BF16, 434.06 s job, test 256.402 s. Teacher draws on host 83 prefill and 19366/19366 decode, no replayed computation, identical cache hits. Across the 19449 model IDs BF16 and mixed agreed 19420 times (99.851%), mean KL .00010915, p95 .00053037, max .030984. 14 of 29 disagreements were ties in BF16, maximum BF16 margin .25. All 159326208 values in the 2048 retained columns per rank matched exactly. On 488 fp32 targets, BF16 482/488, mean/p95 KL .00074916/.00367399 vs mixed 481/488, .00076841/.00401925. The teacher replay audit verified all 16657 restored pages came from prompt processing (2132096/2224292 cached IDs, 81 hits), as did all 17181 pages of the live SWE2 run.
+
+### Recovery and recurrent expert placement
+
+* Planned session restart at 14:14:33 UTC. The previous job exited cleanly at 14:14:32. No job log or device launch in the next snapshot. Slurm allocation, all four firmware versions, host memory, disk and idle nodes rechecked. No reset indicated. The 1048576-token CPU reference resumed from the checkpoint after layer 19, reporting layer 20 and 351 scored rows at 14:17. No duplicate reference. Requeued the network test, Tau3 and sampler. The user confirmed that GPQA access is available through the normal Hugging Face library. Test that path without inspecting credentials, retaining the original seeded selection.
+* 18a07db7675, .01250 h on device. Every one of 16777216 logits identical across all seven recurrent 128-step runs. Median ms 4.83457 baseline. With immediate / deferred shared reads, six complete rows on NoC0 gave 4.55959/4.57421, contiguous cuts at 54 and 60 gave 4.58281/4.56014 and 4.59168/4.56385. Adopt complete rows with immediate shared reads at B1. This avoids an additional semaphore and saved .27498 ms vs .2865 estimated. The marked step's expert total fell 2591.1→2293.3 µs. Verify with all five completed fp32 fixtures, every batch, the served workloads and the fixed comparison prompts. Estimate .42 h validation before short evals.

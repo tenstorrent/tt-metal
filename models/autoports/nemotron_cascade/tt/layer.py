@@ -249,6 +249,10 @@ def run(
     reuse_up = full_columns and early_shared
     if dual_expert is None:
         dual_expert = int(reuse_up)
+    # Separate whole worker rows by primary network. Keep the secondary
+    # reader on the opposite network for the 36-tile routed tail.
+    if early_shared and dual_expert == 1 and read_noc0 and split is None and not shared_io:
+        split = 4
     if reuse_up:
         specs[2] = (120, ttnn.bfloat16)
         specs[3] = (84, ttnn.bfloat16)
