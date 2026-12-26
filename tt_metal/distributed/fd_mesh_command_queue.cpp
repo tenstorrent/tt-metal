@@ -492,8 +492,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(
         }
         trace_nodes_.push_back(MeshTraceNode{});
         auto& trace_node = trace_nodes_.back();
-        bool use_prefetcher_cache =
-            mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
+        // As in MeshWorkloadImpl::generate_dispatch_commands: a workload with no kernel binary bytes (a mock) has no
+        // kernel binary buffer, so it cannot use the prefetcher cache.
+        const uint32_t kernels_sizeB = mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB;
+        bool use_prefetcher_cache = kernels_sizeB && kernels_sizeB <= this->prefetcher_cache_sizeB_;
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
@@ -1146,6 +1148,12 @@ void FDMeshCommandQueue::read_shard_from_device(
     if (tt::tt_metal::GraphTracker::instance().hook_read_from_device(&buffer)) {
         return;
     }
+    // Without dispatch firmware no device answers a read: nothing would drain its read descriptors, and once their
+    // queue is full the next read waits for ever. Its destination is left as it is, as for a core read
+    // (enqueue_read_shard_from_core).
+    if (!this->runs_dispatch_firmware()) {
+        return;
+    }
 
     in_use_ = true;
     TT_FATAL(!trace_id_.has_value(), "Reads are not supported during trace capture.");
@@ -1217,6 +1225,10 @@ void FDMeshCommandQueue::submit_memcpy_request(
     std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
     bool blocking,
     std::vector<MemoryPin> memory_pins) {
+    // Without dispatch firmware no completion reader drains these descriptors. Fast-dispatch Emule does run one.
+    if (!this->runs_dispatch_firmware()) {
+        return;
+    }
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
         std::in_place_type<MeshBufferReadDescriptor>,
         std::move(num_txns_per_device),
@@ -1234,6 +1246,10 @@ void FDMeshCommandQueue::submit_core_data_memcpy_request(
     Device* device,
     bool blocking,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
+    // As in submit_memcpy_request: without dispatch firmware no completion reader drains these descriptors.
+    if (!this->runs_dispatch_firmware()) {
+        return;
+    }
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
         std::in_place_type<MeshCoreDataReadDescriptor>, read_descriptor, device));
     this->increment_num_entries_in_completion_queue();
