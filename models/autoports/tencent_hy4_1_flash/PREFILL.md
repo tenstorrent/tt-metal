@@ -288,15 +288,19 @@ Changes by gain per hour (branch prefill-fast; bounds from the table, not result
 Expected from merging prefill-fast, written before it was measured in the chain (512 tokens; from one layer's times above; the
 measured column comes from the chain of layers 0-5 on both builds, tests/test_p_time.py chain):
 
-| Stage | Now, ms of 42 layers | Expected, ms | Why this much | Measured |
-|---|---|---|---|---|
-| Choice of 16 experts | 10.9 | 1 | 110 cores with three threads each instead of 32 cores with one | |
-| o_proj | 12.0 | 4 | reads from all banks at once instead of one: 244 of 293 us were its reads | |
-| Matmul 1 | 5.0 | 2.5 | the same change; half of the gap assumed | |
-| Shuffles between the layers | 12.1 | 8 | half of the gap to the links assumed | |
-| Shuffles inside the MLP | 7.3 | 4.5 | the same | |
-| Boundaries | 3.2 | 1.5 | constants come during the shuffle before; half assumed | |
-| Together | 50.5 | 21.5 | 138.9 ms would become about 110 | |
+| Stage | Now, ms of 42 layers | First expectation, ms | Why this much | After one layer's profile of the branch (p_flay5, layer 2) | Measured in the chain |
+|---|---|---|---|---|---|
+| Choice of 16 experts | 10.9 | 1 | 110 cores with three threads each instead of 32 cores with one | 2.6 (267 -> 63 us a layer) | |
+| o_proj | 12.0 | 4 | reads from all banks at once instead of one | 12: no gain (293 -> 304 us) | |
+| Matmul 1 | 5.0 | 2.5 | the same change; half of the gap assumed | 5: no gain | |
+| Shuffles between the layers and shuffle 2 | 12.1 + 2.5 | 8 + 1.5 | half of the gap to the links assumed | 13.5 (359 -> 332 us) | |
+| Shuffle 1 | 4.8 | 3 | the same | 3.0 (119 -> 74 us) | |
+| Boundaries | 3.2 | 1.5 | constants come during the shuffle before; half assumed | 3.2: no gain at 512 | |
+| Together | 50.5 | 21.5 | 138.9 ms would become 110 | 39.3: about 128 ms | |
+
+The first expectation was wrong for o_proj. I took its time for DRAM time because each step's weights lie in one bank; with all weights
+asked for at once, and then with the first reads spread over all banks, it still takes about 300 us at 128, 512 and 2048 tokens. The
+cause is not known yet (P4's probe p_fmm1).
 
 ## The chain (tt/prefill/chain.py, prefill.py)
 
