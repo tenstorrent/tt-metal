@@ -32,6 +32,7 @@ import secrets
 import shutil
 import struct
 import warnings
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Sequence, TypeVar
@@ -391,11 +392,28 @@ def _scalar_from_json(value: dict) -> Any:
 _DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>\d+)$")
 
 
+def validate_prefix(prefix: str) -> str:
+    """Validate a checkpoint directory *prefix*: must be a ``str`` without path separators, control characters, or DCP
+    staging markers."""
+    if not isinstance(prefix, str):
+        raise TypeError(f"prefix must be str, got {type(prefix).__name__}")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in prefix):
+        raise ValueError(f"prefix must not contain control characters, got {prefix!r}")
+    if os.sep in prefix or (os.altsep and os.altsep in prefix):
+        raise ValueError(f"prefix must not contain path separators, got {prefix!r}")
+    if PARTIAL_MARK in prefix or REPLACED_MARK in prefix:
+        raise ValueError(
+            f"prefix must not contain reserved markers {PARTIAL_MARK!r} or {REPLACED_MARK!r}, got {prefix!r}"
+        )
+    return prefix
+
+
 def step_dir_name(step: int, prefix: str = "") -> str:
     """``step_0001000``, or ``<prefix>_step_0001000``. ``step`` must not be negative: ``parse_dir_name`` and
     ``find_latest`` would not recognize the name."""
     if int(step) < 0:
         raise ValueError(f"step_dir_name: step must not be negative, got {step}")
+    validate_prefix(prefix)
     name = f"step_{int(step):07d}"
     return f"{prefix}_{name}" if prefix else name
 
@@ -496,21 +514,46 @@ def begin_staging(final_dir: str, nonce: int) -> str:
     return staging
 
 
+def check_target_dir(final_dir: str, overwrite: bool) -> None:
+    """Verify *final_dir* can be committed by a save.
+
+    Without *overwrite*, any existing entry (including a dangling symlink) is refused. With *overwrite*, only a
+    complete checkpoint (``is_complete``) or an empty directory may be replaced — symlinks, regular files, and
+    non-empty non-checkpoint directories are refused so a misdirected path cannot be wiped.
+    """
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
+    if not os.path.lexists(final_dir):
+        return
+    if not overwrite:
+        raise CheckpointError(f"{final_dir} already exists; pass overwrite=True to replace it")
+    if os.path.islink(final_dir) or not os.path.isdir(final_dir):
+        raise CheckpointError(
+            f"{final_dir} exists and is not a checkpoint directory; refusing to overwrite a file or symlink"
+        )
+    if is_complete(final_dir):
+        return
+    with os.scandir(final_dir) as entries:
+        if any(entries):
+            raise CheckpointError(
+                f"{final_dir} is a non-empty directory that is not a complete checkpoint; refusing to overwrite it"
+            )
+
+
 def finalize_staging(staging: str, final_dir: str, overwrite: bool = False) -> None:
     """Rename the staging directory to its final name after fsyncing it, then fsync the parent.
 
-    Without ``overwrite``, a final directory that exists is refused, and the rename that commits the checkpoint is
+    Without ``overwrite``, an existing destination is refused, and the rename that commits the checkpoint is
     itself the last check: renaming onto a directory that is not empty fails, so a checkpoint another save commits
-    meanwhile is refused here rather than replaced. With ``overwrite`` an existing final directory is first moved aside
-    to ``<final>.replaced-<nonce>`` and deleted once the new one is in place; if it cannot be deleted (busy files on
-    NFS), a warning names it. If moving the new one in fails, the old one is moved back before the error is raised, so
-    a failed overwrite leaves the previous checkpoint where it was."""
-    final_dir = final_dir.rstrip("/")
-    if os.path.exists(final_dir) and not overwrite:
-        raise CheckpointError(f"{final_dir} already exists; pass overwrite=True to replace it")
+    meanwhile is refused here rather than replaced. With ``overwrite`` an existing complete checkpoint (or empty
+    directory) is first moved aside to ``<final>.replaced-<nonce>`` and deleted once the new one is in place; symlinks,
+    regular files, and non-empty non-checkpoint directories are refused. If the replaced directory cannot be deleted
+    (busy files on NFS), a warning names it. If moving the new one in fails, the old one is moved back before the error
+    is raised, so a failed overwrite leaves the previous checkpoint where it was."""
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
+    check_target_dir(final_dir, overwrite)
     _fsync_dir(staging)
     replaced = None
-    if overwrite and os.path.exists(final_dir):
+    if overwrite and os.path.lexists(final_dir):
         replaced = f"{final_dir}{REPLACED_MARK}{secrets.randbits(31)}"
         os.rename(final_dir, replaced)
     try:
@@ -565,7 +608,7 @@ def check_json(name: str, value: Any) -> Any:
             if not math.isfinite(node):
                 raise CheckpointError(f"{name} at {where}: {node} is not finite and has no JSON form")
             return float(node)
-        if isinstance(node, dict):
+        if isinstance(node, Mapping):
             out = {}
             for key, child in node.items():
                 if not isinstance(key, str):

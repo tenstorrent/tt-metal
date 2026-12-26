@@ -1281,6 +1281,200 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
     assert not os.path.exists(target)
 
 
+def test_validate_header_fails_collectively_before_any_device_work(tmp_path, monkeypatch):
+    """Collective pre-load/pre-save validation: ``validate_header`` failure or non-callable hook, bad/empty/reserved
+    ``ckpt_dir`` paths, unsafe ``overwrite=True`` targets, and bad or disagreeing ``trainer.step`` in
+    ``DcpCheckpointing.save`` all fail every rank with ``CheckpointError`` before FSDP resharding or staging.
+    Passing a header validator that mutates top-level or nested fields does not mutate ``LoadResult.header``."""
+    _, path, _, _, shards, load_body = _four_rank_load(tmp_path, monkeypatch)
+    header_path = os.path.join(path, "header.json")
+    raw_header = json.loads(open(header_path, encoding="utf-8").read())
+    raw_header["user"] = {"step": 5, "nested": {"k": 1}}
+    with open(header_path, "w", encoding="utf-8") as f:
+        json.dump(raw_header, f)
+
+    resharded: list[int] = []
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: (resharded.append(1), [])[1])
+
+    def fail_on_rank_2(rank: int):
+        def _check(header):
+            if rank == 2:
+                raise ValueError("bad step in header")
+
+        return _check
+
+    _, errors = _run_ranks(4, lambda group, fake: load_body(group, fake, validate_header=fail_on_rank_2(group.rank)))
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert (
+            "reading the index and the train state failed on rank(s) [2] of 4: rank 2: ValueError: bad step in header"
+            in str(err)
+        ), (rank, str(err))
+    assert isinstance(errors[2].__cause__, ValueError)
+    assert resharded == [], "no rank resharded FSDP modules when validate_header failed on one rank"
+    assert shards == {}, "no rank placed tensors when validate_header failed on one rank"
+
+    _, errors = _run_ranks(
+        4, lambda group, fake: load_body(group, fake, validate_header="not-callable" if group.rank == 1 else None)
+    )
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "checking the arguments failed on rank(s) [1] of 4" in str(err), (rank, str(err))
+        assert "validate_header must be callable or None" in str(err), (rank, str(err))
+    assert resharded == [] and shards == {}
+
+    # A bytes path on one rank also fails collectively inside checking the arguments instead of crashing crc31
+    # (in both load() and save()).
+    this = threading.local()
+    monkeypatch.setattr(_load, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_save, "current_group", lambda ranks=None: this.group)
+
+    def _load_bytes_on_rank_1(group, _fake):
+        this.group = group
+        return _load.load(path.encode() if group.rank == 1 else path, model=object())
+
+    _, errors = _run_ranks(4, _load_bytes_on_rank_1)
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "checking the arguments failed on rank(s) [1] of 4" in str(err), (rank, str(err))
+        assert "ckpt_dir must be str or os.PathLike[str]" in str(err), (rank, str(err))
+
+    save_resharded: list[int] = []
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda _m: save_resharded.append(1) or [])
+    save_path = str(tmp_path / "save_bytes_check")
+
+    def _save_bytes_on_rank_2(group, _fake):
+        this.group = group
+        return _save.save(save_path.encode() if group.rank == 2 else save_path, model=object())
+
+    _, save_errors = _run_ranks(4, _save_bytes_on_rank_2)
+    assert set(save_errors) == {0, 1, 2, 3}, save_errors
+    for rank, err in save_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "checking the arguments failed on rank(s) [2] of 4" in str(err), (rank, str(err))
+        assert "ckpt_dir must be str or os.PathLike[str]" in str(err), (rank, str(err))
+    assert save_resharded == []
+
+    # Reserved staging/replaced markers and unsafe target paths ("" / "." / ".." / multi-level "..") fail collectively.
+    for bad_target, expected_msg in (
+        (str(tmp_path / "run.partial-1"), "reserved markers"),
+        (str(tmp_path / "run.replaced-1"), "reserved markers"),
+        ("", "must name a checkpoint directory"),
+        (".", "must name a checkpoint directory"),
+        ("..", "must name a checkpoint directory"),
+        ("../..", "must name a checkpoint directory"),
+        (str(tmp_path / "sub" / ".."), "must name a checkpoint directory"),
+        ("/", "filesystem root"),
+    ):
+
+        def _save_bad_on_rank_1(group, _fake, bad=bad_target):
+            this.group = group
+            return _save.save(bad if group.rank == 1 else save_path, model=object())
+
+        _, bad_errors = _run_ranks(4, _save_bad_on_rank_1)
+        assert set(bad_errors) == {0, 1, 2, 3}, (bad_target, bad_errors)
+        for rank, err in bad_errors.items():
+            assert type(err) is CheckpointError, (bad_target, rank, type(err))
+            assert "checking the arguments failed on rank(s) [1] of 4" in str(err), (bad_target, rank, str(err))
+            assert expected_msg in str(err), (bad_target, rank, str(err))
+    assert save_resharded == []
+
+    # Empty ckpt_dir also fails collectively on load instead of silently resolving to CWD.
+    def _load_empty_on_rank_2(group, _fake):
+        this.group = group
+        return _load.load("" if group.rank == 2 else path, model=object())
+
+    _, empty_load_errors = _run_ranks(4, _load_empty_on_rank_2)
+    assert set(empty_load_errors) == {0, 1, 2, 3}, empty_load_errors
+    for rank, err in empty_load_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "checking the arguments failed on rank(s) [2] of 4" in str(err), (rank, str(err))
+        assert "ckpt_dir must not be empty" in str(err), (rank, str(err))
+
+    # overwrite=True refuses a non-empty non-checkpoint directory collectively on all ranks before staging.
+    non_ckpt_dir = tmp_path / "user_logs"
+    non_ckpt_dir.mkdir()
+    (non_ckpt_dir / "keep.txt").write_text("important", encoding="utf-8")
+    monkeypatch.setattr(_save, "collect_model", lambda _m: [])
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
+
+    def _save_overwrite_non_ckpt(group, _fake):
+        this.group = group
+        return _save.save(str(non_ckpt_dir), model=object(), overwrite=True, rng=False)
+
+    _, ow_errors = _run_ranks(4, _save_overwrite_non_ckpt)
+    assert set(ow_errors) == {0, 1, 2, 3}, ow_errors
+    for rank, err in ow_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "non-empty directory that is not a complete checkpoint" in str(err), (rank, str(err))
+    assert (non_ckpt_dir / "keep.txt").read_text(encoding="utf-8") == "important"
+    assert not [p for p in tmp_path.iterdir() if ".partial-" in p.name]
+
+    # DcpCheckpointing.save() validates trainer.step and checks cross-rank agreement before calling dcp.save().
+    from ttml.trainers import DcpCheckpointing
+
+    monkeypatch.setattr(_coordinator, "current_group", lambda ranks=None: this.group)
+    dcp_save_called: list[int] = []
+    monkeypatch.setattr(dcp, "save", lambda *a, **kw: dcp_save_called.append(this.group.rank))
+    io = DcpCheckpointing()
+
+    def _dcp_save_bad_step_on_rank_3(group, _fake):
+        this.group = group
+        tr = SimpleNamespace(
+            model=object(),
+            optimizer=None,
+            train_dataloader=None,
+            step=-1 if group.rank == 3 else 2,
+        )
+        return io.save(tr, save_path)
+
+    _, step_errors = _run_ranks(4, _dcp_save_bad_step_on_rank_3)
+    assert set(step_errors) == {0, 1, 2, 3}, step_errors
+    for rank, err in step_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "preparing the checkpoint failed on rank(s) [3] of 4" in str(err), (rank, str(err))
+        assert "trainer.step must be non-negative" in str(err), (rank, str(err))
+
+    def _dcp_save_disagreeing_step(group, _fake):
+        this.group = group
+        tr = SimpleNamespace(
+            model=object(),
+            optimizer=None,
+            train_dataloader=None,
+            step=3 if group.rank == 1 else 2,
+        )
+        return io.save(tr, save_path)
+
+    _, disagree_errors = _run_ranks(4, _dcp_save_disagreeing_step)
+    assert set(disagree_errors) == {0, 1, 2, 3}, disagree_errors
+    for rank, err in disagree_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "disagree on trainer.step" in str(err), (rank, str(err))
+    assert dcp_save_called == []
+
+    # Re-bind load_body's current_group for the deep-copy isolation check.
+    _, path2, _, _, _, load_body2 = _four_rank_load(tmp_path / "copy_check", monkeypatch)
+    header_path2 = os.path.join(path2, "header.json")
+    raw_header2 = json.loads(open(header_path2, encoding="utf-8").read())
+    raw_header2["user"] = {"step": 5, "nested": {"k": 1}}
+    with open(header_path2, "w", encoding="utf-8") as f:
+        json.dump(raw_header2, f)
+
+    def mutate_header(header):
+        assert header == {"step": 5, "nested": {"k": 1}}
+        header["step"] = 999
+        header["mutated"] = True
+        header["nested"]["k"] = 999
+
+    results, errors = _run_ranks(4, lambda group, fake: load_body2(group, fake, validate_header=mutate_header))
+    assert errors == {}, errors
+    for rank, res in results.items():
+        assert res.header == {"step": 5, "nested": {"k": 1}}, (rank, res.header)
+
+
 def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(tmp_path, monkeypatch):
     """With ranks=, save, load, assign_canonical, and assign_canonical_stream check that the listed ranks hold their
     meshes whole before any device work: four listed ranks of a context of five, each holding one device of an

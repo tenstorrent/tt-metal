@@ -257,6 +257,17 @@ def get_tt_metal_runtime_root() -> str:
     )
 
 
+def tt_metal_version() -> str:
+    """Return the installed ``ttnn`` package version (``X.Y.Z.devN`` on clean builds, with ``+g<hash>`` on dirty
+    trees), or ``"unknown"`` when package metadata is unavailable."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("ttnn")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def round_up_to_tile(value: int, tile: int = 32) -> int:
     """Round up value to nearest multiple of tile size.
 
@@ -384,6 +395,14 @@ def validate_non_empty_str(value: Any, *, name: str) -> str:
     if not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
     return value
+
+
+def resolve_str_path(value: Any, name: str = "path") -> str:
+    """Return ``os.fspath(value)`` as a ``str``, rejecting ``bytes`` and ``os.PathLike[bytes]``."""
+    resolved = os.fspath(value)
+    if not isinstance(resolved, str):
+        raise TypeError(f"{name} must be str or os.PathLike[str], got {type(resolved).__name__}")
+    return resolved
 
 
 def validate_rope_shape(
