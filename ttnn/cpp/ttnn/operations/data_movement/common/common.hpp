@@ -18,8 +18,10 @@
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 
 namespace tt::tt_metal {
+class BufferDistributionSpec;
 struct ProgramDescriptor;
 struct TileDescriptor;
+struct UncompressedBufferPageMapping;
 }  // namespace tt::tt_metal
 
 namespace ttnn::operations::data_movement {
@@ -579,6 +581,16 @@ std::pair<uint32_t, std::array<uint32_t, 2>> tensor_coord_to_height_sharded_coor
     const std::span<const uint32_t>& tensor_coord);
 
 uint32_t get_num_pages(const ttnn::Tensor& tensor);
+
+// Non-padding blocks in shards start_shard_id, start_shard_id + stride, ... of an ND-sharded buffer, i.e. the
+// blocks a core reads when it walks those shards. A block is num_tiles_per_block consecutive pages of a shard.
+uint32_t count_nd_shard_blocks(
+    const tt::tt_metal::UncompressedBufferPageMapping& page_mapping,
+    const tt::tt_metal::BufferDistributionSpec& distribution_spec,
+    uint32_t num_tiles_per_block,
+    uint32_t num_blocks_per_shard,
+    uint32_t start_shard_id,
+    uint32_t stride);
 
 // B/W-sh → shard_W*E (feeds split branch); other sharded → buffer->aligned_page_size() (16-aligned L1 stride).
 uint32_t per_shard_page_size_bytes(const ttnn::Tensor& tensor, uint32_t row_bytes);
