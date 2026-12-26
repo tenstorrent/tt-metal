@@ -407,9 +407,3 @@ SECTIONS
         *(.got.plt) *(.igot.plt) *(.got) *(.igot)
   }
 }
-
-#if defined(COMPILE_FOR_TRISC) || defined(COMPILE_FOR_BRISC)
-/* Tensix memory mapped devices (also visible from brisc). */
-/* TODO delete when transition complete  */
-PROVIDE(__instrn_buffer = 0xFFE40000);
-#endif
