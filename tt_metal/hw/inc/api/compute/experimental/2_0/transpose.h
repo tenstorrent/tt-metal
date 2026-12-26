@@ -64,14 +64,19 @@ constexpr void transpose_check() {
  * experimental::tile_regs_borrow, then transpose_dest (see the file header). 32x32 or 16x16 tiles only (16-row
  * faces, 1 or 4 faces).
  *
+ * transpose_of_faces = false: every 16x16 face is transposed in place and the faces keep their positions (the legacy
+ * copy_init(cb, transpose = 0, transpose_within_16x16_face = true)). transpose_tile / transpose_block then run
+ * that form; the next init of unpacker A ends it.
+ *
  * | Param Type | Name                | Description                                                  | Type        | Valid Range                | Required |
  * |------------|---------------------|--------------------------------------------------------------|-------------|----------------------------|----------|
+ * | Template   | transpose_of_faces  | Also swap the faces (the full tile transpose)                | bool        | {true, false}              | False    |
  * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | Register format not 32-bit | True     |
  * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)         | TensorShape | 32x32, 16x16               | True     |
  * | Function   | src                 | The source L1 operand (format + shape; address unused here)  | LLKOperand  | N/A                        | True     |
  */
 // clang-format on
-template <DataFormat Format, TensorShape Shape>
+template <bool transpose_of_faces = true, DataFormat Format, TensorShape Shape>
 ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
     detail::transpose_check<Format, Shape>();
     // Low-nibble compare intentionally matches both signed Int8 (14) and unsigned UInt8 (30 -> low nibble
@@ -83,7 +88,7 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
             DST_ACCUM_MODE,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE>(true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/)));
+            EltwiseBinaryReuseDestType::NONE>(transpose_of_faces, true /*within_face_16x16_transpose*/)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,

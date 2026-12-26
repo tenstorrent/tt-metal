@@ -22,6 +22,7 @@
 // transposes each tile (tiles_per_section 1): transpose_init / transpose_tile, or for a Float32 input at a 32-bit Dest
 // the copy to Dest followed by the legacy Dest-only transpose_dest. 43 = one run with the packer first set up for a
 // 16-row output tile; pack_reconfig_data_format<DST_ACCUM_MODE, true>(out0) brings it back to out0's shape.
+// 44 = 42 with transpose_init<false /*transpose_of_faces*/>: every 16x16 face transposed in place.
 // LTA (host define): in0 / out0 are resident L1 tensors read through LocalTensorAccessor, with no DFBs and no DM
 // kernels; one run of num_tiles / tiles_per_section full sections (mode is ignored).
 // 30 (host define MID) = compute -> compute: per section, in0 -> copy -> pack -> the self-loop DFB mid, then
@@ -53,7 +54,7 @@ namespace ex = ckernel::experimental;
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t MODE = get_arg(args::mode);
 #ifdef ARCH_QUASAR
-static_assert(MODE < 41 || MODE > 43, "modes 41 to 43 are Blackhole-only: their bodies are empty on Quasar");
+static_assert(MODE < 41 || MODE > 44, "modes 41 to 44 are Blackhole-only: their bodies are empty on Quasar");
 #endif
 
 // N tiles of `in` into Dest[0 .. N): the block copy, or what MODE 40 - 42 put in its place.
@@ -78,9 +79,10 @@ void copy_to_dest(In in) {
 #ifndef ARCH_QUASAR
     if constexpr (MODE == 41) {
         ex::reconfig_data_format_srca(in);
-    } else if constexpr (MODE == 42) {
+    } else if constexpr (MODE == 42 || MODE == 44) {
         static_assert(N == 1);
         if constexpr (DIRECT<In>) {
+            static_assert(MODE == 42);
             // A 32-bit register format does not fit SrcA: unpack to Dest, then transpose there. transpose_dest_init
             // reprograms math, so the copy is re-inited per tile.
             copy_init(in);
@@ -134,9 +136,9 @@ template <
     typename DfbOut>
 void copy_sections(DfbIn& in, DfbOut& out) {
     static_assert(NumTiles % TPS == 0, "no tails: the section divides the run");
-    if constexpr (MODE == 42 && !DIRECT<In>) {
+    if constexpr ((MODE == 42 || MODE == 44) && !DIRECT<In>) {
 #ifndef ARCH_QUASAR
-        ex::transpose_init(in.template front<In>());
+        ex::transpose_init<MODE == 42 /*transpose_of_faces*/>(in.template front<In>());
 #endif
     } else {
         copy_init(in.template front<In>());
@@ -269,12 +271,11 @@ void kernel_main() {
 #ifndef ARCH_QUASAR
         // Without the tile-dimension part the pack MOP stays at two faces and half of every output tile is not packed.
         using Half = ex::LLKOperand<Out0::descriptor.format, ckernel::TensorShape{16, 16, 1, 2}>;
-        constexpr std::uint32_t B = block<num_tiles>();
         copy_init(in0.template front<In0>());
         ex::pack_init(Half{out0.template back<Out0>().l1_address});
         ex::pack_reconfig_data_format<DST_ACCUM_MODE, true /*is_tile_dim_reconfig_en*/>(out0.template back<Out0>());
-        for (std::uint32_t i = 0; i < num_tiles / B; ++i) {
-            copy_section<B, In0, Out0>(in0, out0);
+        for (std::uint32_t i = 0; i < num_tiles / TPS; ++i) {
+            copy_section<TPS, In0, Out0>(in0, out0);
         }
 #endif
     } else {

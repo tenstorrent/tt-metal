@@ -37,7 +37,7 @@
 //     survive).
 //   * _transpose: S1 with every tile transposed: transpose_init / transpose_tile; _fp32in (a 32-bit register
 //     format does not fit SrcA): copy_direct_to_dest_block under one Dest borrow, then the legacy Dest-only
-//     transpose_dest.
+//     transpose_dest. _inface: transpose_init<false>, every 16x16 face transposed in place (bf16 at a 32-bit Dest).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -60,7 +60,7 @@ struct CopyCase {
     bool fp32_in = false;  // Float32 L1 in and out (fp32 Dest only)
     bool lta = false;      // operands via LocalTensorAccessor instead of DFBs
     // kernel mode of a one-run variant: 20 = ReLU, 21 = L1 accumulation, 40 = tile forms, 41 = reconfig, 42 =
-    // transpose, 43 = pack tile-dimension reconfig
+    // transpose, 43 = pack tile-dimension reconfig, 44 = transpose within the faces only
     std::uint32_t variant = 0;
     bool loop = false;     // through a compute self-loop DFB (kernel mode 30)
     bool scratch = false;  // source: a compute Scratchpad (no in DFB)
@@ -136,6 +136,8 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
         name += "_transpose";
     } else if (c.variant == 43) {
         name += "_packdim";
+    } else if (c.variant == 44) {
+        name += "_inface";
     } else if (c.loop) {
         name += "_loop";
     } else if (c.scratch) {
@@ -208,6 +210,7 @@ std::vector<CopyCase> bh_copy_cases() {
     }
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 41});
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 43});
+    cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .variant = 44});
     cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = 42});
     cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 42});
     return cases;
@@ -436,14 +439,16 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
                 }
                 want = hi;
             }
-            if (c.variant == 42) {  // every tile transposed
+            if (c.variant == 42 || c.variant == 44) {  // every tile transposed (44: each 16x16 face in place)
                 Tiles t(want.size());
                 for (std::size_t tile = 0; tile < want.size() / h / TILE_ELEMS; ++tile) {
                     for (std::uint32_t r = 0; r < 32; ++r) {
                         for (std::uint32_t col = 0; col < 32; ++col) {
                             for (std::uint32_t k = 0; k < h; ++k) {
+                                const std::uint32_t sr = c.variant == 42 ? col : (r & 16) | (col & 15);
+                                const std::uint32_t sc = c.variant == 42 ? r : (col & 16) | (r & 15);
                                 t[(tile * TILE_ELEMS + tile_elem(r, col)) * h + k] =
-                                    want[(tile * TILE_ELEMS + tile_elem(col, r)) * h + k];
+                                    want[(tile * TILE_ELEMS + tile_elem(sr, sc)) * h + k];
                             }
                         }
                     }
