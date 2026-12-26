@@ -81,6 +81,14 @@ def with_template_cache(tokenizer, capacity=16):
     if not eligible(tokenizer):
         return tokenizer
     original = settings(tokenizer)
+
+    def unchanged(current):
+        try:
+            return settings(current) == original
+        except (AttributeError, TypeError, ValueError):
+            # A replacement backend may have a different model API.
+            return False
+
     entries = OrderedDict()
     lock = RLock()
     hits = 0
@@ -113,7 +121,7 @@ def with_template_cache(tokenizer, capacity=16):
                 or kwargs.get("enable_thinking", True) is not True
                 or kwargs.get("truncate_history_thinking", False) is not False
                 or kwargs.get("chat_template") not in (None, template)
-                or settings(self) != original
+                or not unchanged(self)
             ):
                 return plain(conversation, *args, **kwargs)
 
@@ -138,8 +146,14 @@ def with_template_cache(tokenizer, capacity=16):
                 if match is not None:
                     saved = entries[match][1]
                     entries.move_to_end(match)
+            identical = match is not None and len(match) == len(data)
             if match is None:
                 ids = self.encode(text, add_special_tokens=False)
+            elif identical:
+                # An exact hit already ended with the verified delimiter.
+                # Do not re-tokenize it or refresh the retention clock.
+                ids = saved.tolist()
+                ids.append(12)
             else:
                 # Re-encode the delimiter so the suffix sees exactly the
                 # same tokenizer boundary as in a full call.
@@ -150,13 +164,13 @@ def with_template_cache(tokenizer, capacity=16):
                 ids = saved.tolist()
                 ids.extend(tail)
 
-            if settings(self) != original or not ids or ids[-1] != 12:
+            if not unchanged(self) or not ids or ids[-1] != 12:
                 return plain(conversation, **kwargs)
             with lock:
                 if match is not None:
                     hits += 1
-                    reused_ids += len(saved)
-                if len(ids) <= MAX_IDS:
+                    reused_ids += len(saved) + int(identical)
+                if not identical and len(ids) <= MAX_IDS:
                     # A fresh array is independent of the returned list.
                     entries[data] = monotonic(), array("I", ids[:-1])
                     entries.move_to_end(data)

@@ -624,17 +624,20 @@ and the combined sample. Preserve the accepted output for future pairs.
 
 ## Repeated chat tokenization
 
-`CASCADE_CACHE_CHAT_TOKENS=1` opts into the registered Cascade
-tokenizer with the original vLLM HF renderer on `serve.sh --prefix`.
-It is off by default. Normal and diagnostic control launches are
-unchanged. The cache compares the complete rendered UTF-8 text of an
-earlier request with the new prefix. It re-encodes the explicit
-`<think>` delimiter and suffix. Responses, future messages, names and
+The default `serve.sh --prefix` uses the registered Cascade tokenizer
+with the original vLLM HF renderer. Set `CASCADE_CACHE_CHAT_TOKENS=0`
+to disable the in-process chat cache. Diagnostic launches use the
+original tokenizer. Each chat is rendered in full. The cache compares
+the complete UTF-8 text of an earlier request with the new prefix.
+An exact match returns a fresh list without BPE work. An extension
+re-encodes the explicit `<think>` delimiter and suffix. Responses, future messages, names and
 hashes cannot supply any unmatched token. The API cannot inspect the
 cache. Each returned list is independent. The cache holds up to 16
 entries of at most 512 KiB of UTF-8 and 131,072 int32 IDs per entry
-in the serving process. It evicts expired entries after five minutes
-on the next access and never includes them in serialized copies.
+in each tokenizer instance, at most 16 MiB plus container overhead.
+Entries expire five minutes after insertion, with no extension on a
+hit. Expired data is purged on the next eligible lookup. Idle instances
+can therefore retain it longer. Entries never enter serialized copies.
 As with other prefix caching, timing can reflect prior matching work.
 Use the ordinary uncached tokenizer where such reuse is undesirable.
 
@@ -769,3 +772,22 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   clipped 16 entries, published 32 different snapshots, verified
   eviction of exactly the cold keys tested, then restored the 16
   protected positions after their live rows had been overwritten.
+
+### Default chat tokenizer on the next candidate
+
+* 05:48:32–05:52:31. Estimate 0.10 h, actual 0.066 h.
+  The previous CPU prototype saved about 59 ms per recorded SWE turn.
+  The new exact-match path copies verified IDs, skips suffix BPE and
+  keeps the original expiry. The extension path re-encodes the delimiter
+  and suffix. Unsupported calls, changed settings, thinking-off requests
+  and alternate templates use the ordinary renderer and tokenizer.
+  The new CPU control matched the unmodified renderer and all 2,224,292
+  independently captured server prompt IDs from the 83 d6654d01b53 SWE
+  turns. Rendering and encoding took 6.163 s with HF vs 0.382 s with
+  reuse, about 70 ms saved per turn. Eight repetitions of the longest
+  prompt (56,546 tokens) averaged 131.43 vs 3.31 ms. A test that raises
+  on BPE verified the exact-match path. Other controls cover adjacent
+  or escaped markers, Unicode, oversized entries, independent returned
+  lists and expiration even if an exact hit occurred at 299 s. Live
+  performance still requires server measurements. For an ordinary
+  uncached control use `CASCADE_CACHE_CHAT_TOKENS=0` before the runner.

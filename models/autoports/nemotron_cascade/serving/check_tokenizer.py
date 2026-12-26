@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only exact controls for the optional rendered-chat tokenizer cache."""
+"""CPU-only exact controls for the rendered-chat tokenizer cache."""
 
 import inspect
 import json
@@ -58,6 +58,23 @@ def check(reference, cached):
     fresh = [dict(role="user", content="A different question")]
     exact(fresh)
     assert info()["hits"] == 1
+    before = info()
+    with patch.object(cached, "encode", side_effect=AssertionError("Exact hit called BPE")):
+        a = exact(first)
+        a[-1] = 99
+        b = exact(first)
+    assert b[-1] == 12 and info()["hits"] == before["hits"] + 2
+    assert info()["reused_ids"] == before["reused_ids"] + 2 * len(b)
+    for suffix in ("<think>", "</think>", "<think></think>", "\\<think>", "🙂", "   ", "\n", "\u00a0", "e\u0301"):
+        exact(
+            first
+            + [dict(role="assistant", reasoning_content=suffix, content="answer"), dict(role="user", content="next")]
+        )
+    for limit, value in (("MAX_BYTES", 3), ("MAX_IDS", 1)):
+        before = info()
+        with patch.object(prompt_tokenizer, limit, value):
+            exact([dict(role="user", content=f"outside {limit}")])
+        assert info() == before
     for option in (
         dict(truncation=True, max_length=8),
         dict(tokenizer_kwargs={"truncation": True, "max_length": 9}),
@@ -98,6 +115,12 @@ def check(reference, cached):
         exact(first)
         assert info()["entries"] == 1 and info()["hits"] == before["hits"]
 
+    before = info()
+    for elapsed in (0, 299, 300):
+        with patch.object(prompt_tokenizer, "monotonic", return_value=2e11 + elapsed):
+            exact(first)
+    # The warm hit at +299 did not defer expiration at +300.
+    assert info()["hits"] == before["hits"] + 1
     expected = reference.apply_chat_template(first + reply, **defaults)
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda _: cached.apply_chat_template(first + reply, **defaults), range(12)))
@@ -137,10 +160,12 @@ def swe(reference, cached, source):
     from .replay import messages
 
     cases = []
+    captured = False
     for line in source.read_text().splitlines():
         row = json.loads(line)
         if row["task"] != "probe":
             request = row["request"]
+            captured |= "prompt_suffix_ids" in row
             options = dict(
                 conversation=messages(request["messages"]),
                 tools=request["tools"],
@@ -158,6 +183,12 @@ def swe(reference, cached, source):
     trial = [cached.apply_chat_template(**case) for case in cases]
     end = perf_counter()
     assert baseline == trial
+    if captured:
+        from ..evals.relay import read_replay
+
+        for (_, prompt, _), encoded in zip(read_replay(source), trial, strict=True):
+            assert prompt == encoded
+        print("Captured server prompt IDs also matched", sum(map(len, trial)))
     print(
         len(cases),
         "exact chats, baseline and cached seconds",
@@ -165,6 +196,28 @@ def swe(reference, cached, source):
         end - middle,
         cached.cascade_cache_info(),
     )
+    longest = max(range(len(cases)), key=lambda i: len(baseline[i]))
+    args, expected = cases[longest], baseline[longest]
+    if len(expected) <= 131072:
+        text = reference.apply_chat_template(**dict(args, tokenize=False))
+        if len(text.encode("utf-8")) <= 512 * 1024:
+            assert cached.apply_chat_template(**args) == expected
+            before = cached.cascade_cache_info()
+            start = perf_counter()
+            for _ in range(8):
+                assert reference.apply_chat_template(**args) == expected
+            middle = perf_counter()
+            for _ in range(8):
+                assert cached.apply_chat_template(**args) == expected
+            end = perf_counter()
+            assert cached.cascade_cache_info()["hits"] == before["hits"] + 8
+            print(
+                "Longest repeated chat",
+                len(expected),
+                "baseline and warm ms",
+                (middle - start) * 125,
+                (end - middle) * 125,
+            )
 
 
 def main():
