@@ -34,8 +34,9 @@ inline uint64_t at(uint32_t base, uint32_t i, uint32_t addr) {  // i: 0.. home c
     return get_noc_addr(c & 0xff, c >> 8, addr);
 }
 constexpr uint32_t RD = NHOME, WK = NHOME + NR;
-inline void wait_eq(uint32_t a, uint32_t v) {
-    while (*W32(a) != v) invalidate_l1_cache();
+inline void wait_eq(uint32_t a, uint32_t v) {  // also drops what the cache holds of the data behind the word
+    do invalidate_l1_cache();
+    while (*W32(a) != v);
 }
 // adds 1 at `to`; the value before lands in this core's L1 at ret, before the atomics' barrier passes. `to` must be on a core that has
 // no atomic of its own under way on this NoC: the write of that one's answer into its L1 is an atomic too, and a request served in the
