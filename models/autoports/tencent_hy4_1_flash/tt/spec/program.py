@@ -83,6 +83,7 @@ class Program:
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in s.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
         self.defs += [("SV_NU", os.environ["HY41_SPEC_UNITS"])] if "HY41_SPEC_UNITS" in os.environ else []  # tests of a batch in parts
+        self.defs += [("SV_LOOPS", "1")] if "HY41_SPEC_LOOPS" in os.environ else []  # stamps in the choice of the groups (tests/test_spec.py stages)
         self.defs += [("HAS_DSA", str(int(any(k == DSA for k, _ in items))))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows

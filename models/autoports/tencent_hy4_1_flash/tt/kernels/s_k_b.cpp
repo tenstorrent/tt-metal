@@ -36,6 +36,10 @@ void kernel_main() {
 #if HAS_DSA
         dsa::Batch b{j.seq, j.before, j.first, j.n, j.slot, j.layer, {}};
         for (uint32_t i = 0; i < j.n; ++i) b.pos[i] = j.pos[i];
+#ifdef SV_LOOPS
+        dsa::loops_at = B + stamp_at(DM0, j.item, 0);
+        for (uint32_t& x : dsa::loops_sum) x = 0;
+#endif
         dsa::item(b);
         // Done means that nothing of this job can arrive any more: the window layers use the same space. A short text needs no selection, so
         // nobody has waited for the index query and the head weights

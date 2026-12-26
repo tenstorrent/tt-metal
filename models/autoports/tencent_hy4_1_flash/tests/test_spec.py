@@ -7,7 +7,7 @@
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
 one-user program. 1 and 2 must equal 0 bit for bit; the one-user program computes in another order, so there the distributions are
 compared. long: the same around position 2048 and later, where the sparse layers choose; model: the same where that text has tokens of the model. time: ms per pass by rows. stages: where the time of an item goes."""
-import sys, time
+import os, sys, time
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -346,11 +346,19 @@ def stages(v, tok, pos, r, kinds):
                  ("owner: input sent", c.own, 0, 8), ("hub: input sent", [c.hub], 0, 7)]  # fmt: skip
         n = {MOE: "experts", SWA: "window", DSA: "sparse", ENG: "engram", DENSE: "dense"}[kind]
         print(f"RES {r} rows, {n} item of layer {it[k][1]}: {us(S(c.W, 2, 0, k + 1).min()):.1f} us to the next input | " + ", ".join(f"{name} {us(S(cs, who, j)).max():.1f} ({np.median(us(S(cs, who, j))):.1f})" for name, cs, who, j in rows), flush=True)
+        if kind == DSA and "HY41_SPEC_LOOPS" in os.environ:
+            K, (hist, more, lists) = c.d, (S(c.d, 0, j) / 1350 for j in (10, 11, 12))
+            at = lambda cs, j: f"{us(S(cs, 0, j)).max():.1f} ({np.median(us(S(cs, 0, j))):.1f})"
+            hubs = [K[SB.hub_of(i)] for i in range(min(r, SB.NB))]
+            print(f"RES   the last batch's choice: sums passed on {at(K, 1)}, first histograms sent {at(K, 4)}, all lists sent {at(K, 5)}, batch done {at(K, 9)}; row's hub (cut known, own list sent, chosen groups sent): "
+                  + ", ".join("/".join(f"{us(S([h], 0, j))[0]:.1f}" for j in (6, 7, 8)) for h in hubs) + f"; in the loops, max (median) us of a core: first histograms {hist.max():.1f} ({np.median(hist):.1f}), further ones {more.max():.1f} ({np.median(more):.1f}), lists {lists.max():.1f} ({np.median(lists):.1f})", flush=True)
     d.arena.now = None
 
 
 if __name__ == "__main__":
     lo, hi = (int(x) for x in sys.argv[1].split("-"))
+    if "stages" in sys.argv:
+        os.environ["HY41_SPEC_LOOPS"] = "1"
     known = ("reason", "code", "agentic", "mixed4k", "long32k", "own_bio", "own_chem", "own_phys", "own_quantum")
     texts = next((x.split(",") for x in sys.argv[2:] if set(x.split(",")) <= set(known)), ["mixed4k" if {"long", "model"} & set(sys.argv) else "reason"])
     main(list(range(lo, hi + 1)), texts, sys.argv[2:])

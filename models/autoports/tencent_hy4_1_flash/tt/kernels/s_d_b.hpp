@@ -6,6 +6,19 @@ namespace dsa {
 
 static uint32_t B, me, chip, seq;
 static uint32_t cuts[NB], hists = 0, rounds = 0, cmds = 0, ambs = 0, axs = 0, sels = 0;  // counters that go on over the items; the last six: of a hub's row
+// SV_LOOPS (tests: stages): when the choice's parts end, and the time spent in its loops. Without it nothing is compiled in
+#ifdef SV_LOOPS
+static uint32_t loops_at, loops_sum[3];  // the item's stamps; cycles in first histograms, further ones, lists
+inline void mark(uint32_t k) { W(loops_at)[k] = get_timestamp_32b(); }
+struct Spent {
+    uint32_t i, t0 = get_timestamp_32b();
+    ~Spent() { loops_sum[i] += get_timestamp_32b() - t0; }
+};
+#define SPENT(i) Spent spent_{i}
+#else
+#define mark(k)
+#define SPENT(i)
+#endif
 struct Win { uint32_t lo, hi, sh, fin, n, need, tie, v; };
 
 // the scores of this core: batches of 4 blocks, word w of a batch: block 2 (w & 1) + (w >> 5), key (w & 14) + (w >> 4 & 1)
@@ -19,6 +32,7 @@ inline volatile tt_l1_ptr uint32_t* batch(uint32_t row, uint32_t i) { return W(B
 inline volatile tt_l1_ptr uint32_t* hown(uint32_t row) { return W(B + fb(row) + FHOWN); }
 
 inline void hist_first(uint32_t row, uint32_t i, const Mine& m) {
+    SPENT(0);
     volatile tt_l1_ptr uint32_t *p = batch(row, i), *h = hown(row);
     const bool last = i + 1 == m.batches;
     for (uint32_t w = 0; w < 64; ++w) {
@@ -38,6 +52,7 @@ D_ONCE inline bool value(const Win& c, uint32_t y, uint32_t g, uint32_t& x) {
     return x >= c.lo;
 }
 D_ONCE inline void hist_again(uint32_t row, const Win& c, const Mine& m) {
+    SPENT(1);
     volatile tt_l1_ptr uint32_t* h = hown(row);
     for (uint32_t i = 0; i < 256; ++i) h[i] = 0;
     for (uint32_t i = 0; i < m.batches; ++i) {
@@ -190,6 +205,7 @@ void header(uint32_t row, uint32_t m, uint32_t own) {
 }
 // the row's lists on this core: certainly chosen (group in the pool), candidates (order value, group in the pool)
 void lists(uint32_t row, const Win& c) {
+    SPENT(2);
     volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + PT);
     volatile tt_l1_ptr uint32_t *so = W(B + fb(row) + FSO), *ao = W(B + fb(row) + FAO);
     const Mine& m = mine_of[row];
@@ -413,6 +429,7 @@ void item(const Batch& J) {
     if (me == J.sub)
         for (uint32_t i = 0; i < J.n; ++i)
             if (own[i] != ~0u) keys(J, i, own[i] >> 4);
+    mark(1);
     if (open_rows) {
         const uint32_t sel = open_rows;
         for (uint32_t b0 = 0; b0 < mine_of[J.n - 1].batches; b0 += RINGP / 4) {  // in the compute kernel's order
@@ -426,17 +443,26 @@ void item(const Batch& J) {
         }
         for (uint32_t i = 0; i < J.n; ++i)
             if (sel >> i & 1) send_hist(i);
+        mark(4);
         for (uint32_t i = 0; i < J.n; ++i) {
             if (!(sel >> i & 1) || me != hub_of(i)) continue;
             hub_cut(i);
+            mark(6);
             look_until_closed(1u << i);  // the cut has come back to this core
+            mark(7);
             hub_lists(i, own[i]);
+            mark(8);
         }
         look_until_closed(~0u);
+        mark(5);
     }
     Units u{B, me, 1, DONE_B, lat, J};
     u.run(own);
     take(SB);  // the compute threads are done with this batch
     noc_async_write_barrier();
+    mark(9);
+#ifdef SV_LOOPS
+    for (uint32_t i = 0; i < 3; ++i) W(loops_at)[10 + i] = loops_sum[i];
+#endif
 }
 }  // namespace dsa
