@@ -11,12 +11,13 @@ result on the Dest tile with torch, which is faster but checks nothing about
 the instructions.
 """
 
+import struct
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable, ClassVar, Optional, Sequence, Tuple, Union
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import format_dict
+from helpers.llk_params import MathOperation, format_dict
 from helpers.tile_constants import MAX_FACE_R_DIM
 
 from ...data_transfer_blocks.data_transfer_blocks import (
@@ -583,6 +584,165 @@ class Square:
         return _simplified_store(product, dest_format)
 
 
+#: The float modes of ``calculate_binop_with_scalar``, and the Int32 ops.
+_FLOAT_SCALAR_BINOPS = frozenset(
+    {
+        MathOperation.ScalarAdd,
+        MathOperation.ScalarSub,
+        MathOperation.ScalarMul,
+        MathOperation.ScalarDiv,
+        MathOperation.ScalarRsub,
+    }
+)
+_INT32_SCALAR_BINOPS = frozenset({MathOperation.AddInt32, MathOperation.SubInt32})
+
+# SFPIADD's immediate is a signed 12-bit field.
+_IMM12_MIN, _IMM12_MAX = -(2**11), 2**11 - 1
+
+
+@dataclass(frozen=True)
+class BinopWithScalar:
+    """``calculate_binop_with_scalar``, and ``calculate_add_int32`` and
+    ``calculate_sub_int32``: x op s on each Dest tile.
+
+    `value_bits` is the 32 bits the kernel is given: an fp32 for a float op,
+    where DIV gets 1 / divisor and multiplies, and an int32 for an integer
+    op. The test kernel takes it as a template argument, so the compiler
+    folds it into an immediate: BF16 for SFPADDI and SFPMULI, signed 12-bit
+    for SFPIADD. `Granular` refuses a scalar that does not fit, as the
+    kernel would then load it into an LReg.
+    """
+
+    mathop: MathOperation
+    value_bits: int
+
+    def __post_init__(self) -> None:
+        if self.mathop not in _FLOAT_SCALAR_BINOPS | _INT32_SCALAR_BINOPS:
+            raise ValueError(f"{self.mathop} is not a binop with a scalar")
+
+    @property
+    def runs_on_sfpu(self) -> bool:
+        """Always."""
+        return True
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest held, which the store keeps."""
+        return dest_format
+
+    @property
+    def _is_int32(self) -> bool:
+        return self.mathop in _INT32_SCALAR_BINOPS
+
+    @property
+    def _scalar(self) -> float:
+        """The scalar, as an fp32 or an int32."""
+        bits = self.value_bits & 0xFFFFFFFF
+        if self._is_int32:
+            return float(bits - 2**32 if bits & 0x80000000 else bits)
+        return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """x op s on one Dest tile holding `dest_format`, as the new Dest."""
+        formats = {DataFormat.Int32} if self._is_int32 else _FLOAT_FORMATS
+        if dest_format not in formats:
+            raise ValueError(
+                f"{self.mathop.name} on a {dest_format} Dest is not modelled"
+            )
+        if model == SfpuModel.Simplified:
+            return self._simplified(dest_values, dest_format)
+        dst, vu, addr = _start(
+            blocks, dest_values, dest_format, geometry, "binop with a scalar"
+        )
+        if self._is_int32:
+            vu.sfpload(_L0, Mod0.INT32, addr)
+            vu.sfpiadd(
+                self._int_immediate(), _L0, _L0, IaddMod1.ARG_IMM | IaddMod1.CC_NONE
+            )
+            vu.sfpstore(_L0, Mod0.INT32, addr)
+            return dst.read_values(dest_format, dest_values.numel())
+        imm = self._bf16_immediate()
+        vu.sfpload(_L0, Mod0.SRCB, addr)
+        if self.mathop == MathOperation.ScalarAdd:
+            vu.sfpaddi(imm, _L0)
+        elif self.mathop == MathOperation.ScalarSub:
+            # The compiler adds -s.
+            vu.sfpaddi(imm ^ 0x8000, _L0)
+        elif self.mathop == MathOperation.ScalarRsub:
+            vu.sfpmov(_L0, _L0, MovMod1.NEGATE)
+            vu.sfpaddi(imm, _L0)
+            if dest_format == DataFormat.Float16_b:
+                vu.sfpstochrnd(
+                    RoundingMode.NEAREST,
+                    0,
+                    _ZERO,
+                    _L0,
+                    _L0,
+                    StochRndMod1.FP32_TO_FP16B,
+                )
+        else:
+            vu.sfpmuli(imm, _L0)
+        vu.sfpstore(_L0, Mod0.SRCB, addr)
+        return dst.read_values(dest_format, dest_values.numel())
+
+    def _bf16_immediate(self) -> int:
+        """The fp32 scalar as the BF16 immediate the compiler folds it into."""
+        bits = self.value_bits & 0xFFFFFFFF
+        if bits & 0xFFFF:
+            raise ValueError(
+                f"a scalar of {self._scalar} is not a BF16 immediate, which is not "
+                f"modelled by SfpuModel.Granular. Use SfpuModel.Simplified."
+            )
+        return bits >> 16
+
+    def _int_immediate(self) -> int:
+        """The signed 12-bit SFPIADD immediate: s, or -s for SUB."""
+        scalar = int(self._scalar)
+        imm = -scalar if self.mathop == MathOperation.SubInt32 else scalar
+        if not _IMM12_MIN <= imm <= _IMM12_MAX:
+            raise ValueError(
+                f"an Int32 scalar of {scalar} is not a 12-bit immediate, which is "
+                f"not modelled by SfpuModel.Granular. Use SfpuModel.Simplified."
+            )
+        return imm & 0xFFF
+
+    def _simplified(
+        self, dest_values: torch.Tensor, dest_format: DataFormat
+    ) -> torch.Tensor:
+        """x op s in torch. An Int32 result wraps. A float one rounds once to
+        fp32, with a denormal input or result taken as zero, and RSUB rounds
+        to Float16_b to nearest even before a 16-bit store."""
+        x = dest_values.to(torch.float64)
+        s = self._scalar
+        if self._is_int32:
+            total = x - s if self.mathop == MathOperation.SubInt32 else x + s
+            total = torch.remainder(total + 2.0**31, 2.0**32) - 2.0**31
+            return _simplified_store(total, dest_format)
+        x = torch.where(x.abs() < 2.0**-126, x * 0.0, x)
+        if self.mathop == MathOperation.ScalarAdd:
+            result = x + s
+        elif self.mathop == MathOperation.ScalarSub:
+            result = x - s
+        elif self.mathop == MathOperation.ScalarRsub:
+            result = s - x
+        else:
+            result = x * s
+        result = result.to(torch.float32)
+        result = torch.where(result.abs() < 2.0**-126, result * 0.0, result)
+        if (
+            self.mathop == MathOperation.ScalarRsub
+            and dest_format == DataFormat.Float16_b
+        ):
+            result = result.to(torch.bfloat16).to(torch.float32)
+        return _simplified_store(result, dest_format)
+
+
 @dataclass(frozen=True)
 class Add:
     """``op::Add<>`` on SrcS, in0 + in1: one SFPADD of two floats, or a
@@ -640,11 +800,11 @@ class Add:
 
 
 #: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast, Fill, Square, Add]
+SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Add]
 
 #: The ops `SfpuGolden` runs on SrcS, and the ones it runs on Dest.
 _SRCS_OPS = (Square, Add)
-_DEST_OPS = (Typecast, Fill, Square)
+_DEST_OPS = (Typecast, Fill, Square, BinopWithScalar)
 
 
 class SfpuGolden(Golden):
@@ -780,6 +940,7 @@ class SfpuGolden(Golden):
 
 __all__ = [
     "Add",
+    "BinopWithScalar",
     "Fill",
     "SfpuGolden",
     "SfpuOp",

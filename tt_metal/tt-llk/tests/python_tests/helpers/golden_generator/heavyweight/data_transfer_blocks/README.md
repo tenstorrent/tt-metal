@@ -983,6 +983,7 @@ loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 | `sfploadi`, `sfpconfig` | A constant into an LReg. SFPCONFIG of LReg[11..14], and the reset of LaneConfig |
 | `sfpencc`, `sfpgt`, `sfpmov`, `sfpabs` | Lane predication without the flag stack. SFPMOV without the special sources |
 | `sfpmad`, `sfpmul`, `sfpadd` | fp32 `a * b + c`, rounded once. Both negate modifiers, no indirect VA or VD. SFPADD is SFPMAD with VA 10, which holds 1.0 |
+| `sfpaddi`, `sfpmuli` | The same MAD with a BF16 immediate: `VD + imm` and `VD * imm`. A zero product keeps its sign. Mod1 0 only |
 | `sfpiadd` | 32-bit integer add, subtract or add of a signed immediate, wrapping. Sets the lane flags on the sign unless CC_NONE |
 | `sfpcast` | Every deterministic mode |
 | `sfpstochrnd` | All three flavours, to nearest even or toward zero, except to FP16A |
