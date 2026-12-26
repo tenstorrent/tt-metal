@@ -446,6 +446,13 @@ chunk is 87.1 ms. So the matmuls are about 40 % of the time to the first token o
 tokens o_proj and matmuls 1 to 3 are 21.8 ms of 138.9; the attention matmul is not measured there. At 2048 they matter least (gap 14.6 ms).
 P4 found what they wait for: the handshake of every step, and in the attention matmul the multicasts along the rows too.
 
+P4's plan (branch, not built; estimates): what costs is the number of multicasts in a row, about 0.5 us each (matmul 1: 240 in 126 us;
+attention: 464 in 330 us), not their bytes. Weights in batches of several steps, one count at the end of each batch, no asking for room
+where the buffer is free from the start, only the columns that have tokens. Expected at 128 tokens, us a layer: attention matmul 330 ->
+120, o_proj 296 -> 100, matmul 1 131 -> 40, matmuls 2 and 3 87 -> 35: 844 -> about 300, 23 ms of the chunk's 87. The floor above is that
+of the weights; with tokens in only 4 of 11 columns the FPU of the busiest cores needs 129 us a layer, 5.4 ms for 42 layers, so that
+is the floor of this split. The model's test: p_fmm2, one core per row asking for room should take about 80 us off both matmuls.
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
