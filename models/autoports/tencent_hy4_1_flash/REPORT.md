@@ -234,7 +234,8 @@ prompts, compared with the first pass. One wrong token or a wait that gives up f
 
 Prefill's paths that no test had judged one by one (125cdc9e685, 1226_215557_p_paths; the kernels read for them, list in PREFILL.md): prompts of 6 to 135 tokens, last chunks with 6 to 64 real tokens, chunks of 128
 and 512 behind 32,768, starts at 256, 6,400, 7,168 and 7,936 as behind a cached prefix, one repeated token. Prefilled against forced decode KL 0.0000 to 0.0035, against fp32 as close as decode (0.0006 to 0.031 on
-code, 0.0031 to 0.0070 on own_swe32k), repeats bit for bit equal. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
+code, 0.0031 to 0.0070 on own_swe32k), repeats bit for bit equal where a prompt ran more than once (the five own_swe32k prompts ran once). The job ended with rc 1, not complete: its last case, own_131k at 130,304 (later portions of scores, wrap of the score ring, against
+fp32), found no reference logits on disk, so that path is not judged yet; it is repeated when the reference is there. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
 
 ## Changes outside the model folder
 
