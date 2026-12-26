@@ -178,7 +178,45 @@ Built, 16 rows, ms per step without the sampler, blocks of every row contiguous 
 
 Accuracy, before -> after, same 5443 positions (test_decode_model.py acc, 2048 steps): KL mean 0.00258 -> 0.00240, p95 0.00552 -> 0.00573, top-1
 98.92 -> 98.97 %; served (test_served_accuracy.py, 2790 positions): 0.00206 -> 0.00210, 0.00397 -> 0.00395, 99.18 -> 99.25 %. p95 is a little
-above the 0.0055 of the program before; resampled over the text, the difference is within the noise.
+above the 0.0055 of the program before; resampled over the text, the difference is within the noise. At 8K to 32K (test_long_accuracy.py) see the bounds
+below: the change is as large as that of changes that lose no precision.
+
+#### Accuracy bounds
+From the program before the 8-row tiles (425f99a9c64). The same version gives the same numbers in every run; another version does not, even at equal
+precision. The spread comes from that program with the partial sums added in reversed order (at the leaders, at the prep cores, at both).
+
+| test | positions | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| short: test_decode_model.py acc (2048 steps), reference | 5443 | 0.00258 | 0.00552 | 98.92 |
+| 32K: test_long_accuracy.py, reference | 2080 | 0.00135 | 0.00551 | 99.09 |
+| 32K, reversed at leaders / prep cores / both | 2080 | 0.00143 / 0.00154 / 0.00142 | 0.00587 / 0.00615 / 0.00568 | 99.09 / 99.09 / 98.94 |
+
+Rule at 32K: KL mean at most 0.00154, p95 at most 0.00615, top-1 at least 98.94 %; the test cannot resolve less. Beyond that, compare with the
+reference position by position and find the cause. At short positions no such spread was measured: a value worse than the reference needs that
+paired comparison (32-position blocks resampled; the attention in 8-row tiles: p95 +0.0002, interval -0.0005 to +0.0006).
+
+| exp of the attention, products in halves | 32K KL mean | p95 | top-1 % | 16 rows at 4K / 32K / 131K | speculation lane |
+|---|---|---|---|---|---|
+| cubic, relative error 1e-4 (built) | 0.00145 | 0.00597 | 99.09 | 16.59 / 20.10 / 31.27 | 16.93 / 17.69 / 20.79 |
+| quartic, 1e-5 | 0.00140 | 0.00620 | 99.13 | 16.58 / 20.11 / 31.28 | 16.94 / 17.72 / 20.92 |
+| LLK's exp in fp32 | 0.00125 | 0.00511 | 99.13 | not measured | not measured |
+
+What separates 16 rows from the DRAM floor, worked out from the times above and the probe's rates, not measured part by part (7594f94443e):
+
+| ms | 131K, contiguous / random blocks | 1M, contiguous / random blocks |
+|---|---|---|
+| floor: weights 13.8 + KV 15.2 / 116.6 at 512 GB/s | 29.0 / 29.0 | 130.4 / 130.4 |
+| the rest of the step that no read hides, taken as the gap at 4K | 1.6 / 1.9 | 1.6 / 1.9 |
+| KV slower than 512 GB/s: remainder | 0.6 / 1.8 | 18.7 / 11.1 |
+| KV rate that this means, GB/s | 491 / 459 | 441 / 468 |
+| KV rate of the probe, GB/s (32 blocks per row and core) | 502 / 470 | 502 / 470 |
+| step | 31.3 / 32.7 | 150.7 / 143.3 |
+
+With random blocks the program reads as fast as the probe: the loss is banks and NoC. With contiguous blocks at 1M it is 16 ms slower than the
+probe predicts, cause unknown; the time test repeats 256 blocks, and a core stays on one bank for 128 blocks where the probe has 32.
+
+Fault found on the way (four groups, 7 of 24 trials wrong on bringup): masked tokens were multiplied by 0 after the exp, and inf * 0 = NaN. Tokens
+outside a row's range must be written as 0. That the inf came from a tail block read while another core rewrote it is inferred.
 
 KV reads alone (tests/probe/kv_seq.py: 64 cores, 16 users, the program's order), GB/s with contiguous / random blocks: NoC0 only 371 / 387;
 every second block over NoC1, 4 packets in flight (as before) 424 / 444, 8 in flight 402 / 441; the NoC with fewer in flight, 4 packets
