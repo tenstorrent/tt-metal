@@ -1,4 +1,4 @@
-Current item — reconcile job durations, failed launches and cost ledger | 2026-12-26T12:19:17Z | Next — isolate expert latency in the joined profile | B1 32768 DRAM 61.05%
+Current item — precompute packed row addresses during routing | 2026-12-26T12:21:40Z | Next — compare row packet counts and measured contention | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1077,3 +1077,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 8480d3df57f adds the in-program TP switch to Prompt for individually selected grouped lengths and checks the event count against each traced configuration. Defaults stay separate for the comparison. The same report reader must reproduce previous trial tables. 64938068204 and c9245ccd693 are waiting for the serialized mesh.
 * Audit estimate 0.25 h. Reconcile the actual duration of every immutable device snapshot with the task accounting. Keep failures and resets in the record, count concurrent work once and distinguish device time from the elapsed hours for design, deployment, testing and analysis.
 * First ledger, through the last completed trial before 12:13:18 UTC. [Device jobs](DEVICE_JOBS.md) sums 224 nonoverlapping commands, 9.9474 h of device jobs within 10.56 h elapsed. 35 commands had nonzero status, including interrupted diagnostics and the incomplete Tau3 suite. Two reset notices under the current runner format, two earlier signal terminations and eight other TT error markers under older formats. The empty archive at 01:43:41 has no measurement and the first actual invocation of 5a44ebaba03 started 7 s later. The profile reader at 8480d3df57f reproduced all 713e9e17892 trial tables byte for byte.
+
+* Precomputed row offsets estimate 0.35 h. At 1024 rows, each of 84 workers moves 8192 rows at least three times for BF16 gather and FP32 gather/scatter. The aligned shared tail already skips 2048 of those rows. Moving five address instructions per remaining row into the distributed planner could save ~92160 cycles per worker or 1.57 ms per prompt across 23 layers at single issue. Store tile offsets in the existing 16-bit field. Additional trial with one documented NoC issued-count increment per list in place of two per row, up to another 36864 increments per worker. Compare with the baseline at both ordinary and constant routing.

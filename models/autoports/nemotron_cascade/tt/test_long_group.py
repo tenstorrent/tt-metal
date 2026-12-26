@@ -44,6 +44,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             dense_tiles=args.dense,
             share_up=args.share_up,
             row_multicast=args.row_multicast,
+            row_offsets=args.row_offsets,
             pipe_gather=args.gather,
             overlap_gate=args.overlap_gate,
             partial_layout=args.partial,
@@ -97,6 +98,7 @@ if __name__ == "__main__":
     p.add_argument("--local", type=int, default=0)
     p.add_argument("--overlap-gate", type=int, default=0)
     p.add_argument("--share-up", type=int, default=0)
+    p.add_argument("--row-offsets", type=int, default=0)
     p.add_argument("--row-multicast", type=int, default=0)
     p.add_argument("--gather", type=int, default=0)
     p.add_argument("--dense", type=int, default=0)

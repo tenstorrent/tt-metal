@@ -88,6 +88,7 @@ def run(
     down_depth=30,
     dense_tiles=None,
     row_multicast=0,
+    row_offsets=0,
     share_up=0,
     shared_tail=0,
     pipe_gather=0,
@@ -432,6 +433,9 @@ def run(
             assert long_prompt and dense_tiles == 3 and share_up in (1, 2, 3)
             assert aux[0].dtype == ttnn.bfloat16
             defines.append(("SHARE_UP", str(share_up)))
+        if row_offsets:
+            assert long_prompt and local_moves & 1 and row_offsets in (1, 2, 3)
+            defines.append(("ROW_OFFSETS", str(row_offsets)))
         if row_multicast:
             assert long_prompt and row_multicast in (1, 2)
             defines.append(("ROW_MULTICAST", str(row_multicast)))

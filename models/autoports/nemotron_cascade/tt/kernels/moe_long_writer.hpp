@@ -4,6 +4,24 @@
 #include "moe_prompt_plan.hpp"
 
 namespace prompt_moe {
+// Tokens range from 0 to 1023. Their row offsets in a stack of
+// face-major tiles fit in the original 16-bit slot alongside each gate.
+inline uint32_t token_field(uint32_t token) {
+#ifdef ROW_OFFSETS
+    static_assert(blocks * 1024 * 2 <= 65536);
+    return offset(token) * 2;
+#else
+    return token;
+#endif
+}
+template <uint32_t bytes>
+inline uint32_t row_bytes(uint32_t entry) {
+#ifdef ROW_OFFSETS
+    return (entry >> 16) * (bytes / 2);
+#else
+    return offset(entry >> 16) * bytes;
+#endif
+}
 #ifdef PARALLEL_BUCKET
 // Each histogram worker receives 64 rows in token order. Exchange
 // histograms before assigning disjoint per-expert output ranges. This
@@ -72,10 +90,10 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
         for (uint32_t t = 0; t < 64; t++) {
             auto row = decisions + 16 * t;
             const uint32_t token = core * 64 + t;
-            plan[base + token] = (token << 16) | 0x3f80;
+            plan[base + token] = (token_field(token) << 16) | 0x3f80;
             for (uint32_t j = 0; j < 6; j++) {
                 const uint32_t e = row[j], pos = cursor[e]++;
-                plan[pos] = (token << 16) | row[8 + j];
+                plan[pos] = (token_field(token) << 16) | row[8 + j];
                 if (core) {
                     noc_async_write(addr + pos * 4, root + pos * 4, 4);
                 }
@@ -130,7 +148,7 @@ inline void bucket(uint32_t addr) {
         auto row = decisions + 16 * t;
         for (uint32_t j = 0; j < 8; j++) {
             const uint32_t e = row[j], end = ends[e];
-            plan[end] = (t << 16) | row[8 + j];
+            plan[end] = (token_field(t) << 16) | row[8 + j];
             ends[e] = end + 1;
         }
     }
@@ -148,7 +166,11 @@ inline bool contiguous_tile(Words entries, uint32_t n) {
         return false;
     }
     const uint32_t first = entries[0] >> 16;
+#ifdef ROW_OFFSETS
+    return !(first & 2047) && ((entries[31] >> 16) == first + 2 * offset(31));
+#else
     return !(first & 31) && ((entries[31] >> 16) == first + 31);
+#endif
 }
 #endif
 template <uint32_t bytes, bool scatter, bool defer = false>
@@ -162,7 +184,7 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
     auto entries = plan + (record & 65535);
 #if DENSE_TILES & 1
     if (contiguous_tile(entries, n)) {
-        const uint32_t delta = offset(entries[0] >> 16) * bytes;
+        const uint32_t delta = row_bytes<bytes>(entries[0]);
         noc_async_read(get_noc_addr(src + (scatter ? 0 : delta)), dst + (scatter ? delta : 0), bytes * 1024);
         if constexpr (!defer) {
             noc_async_read_barrier();
@@ -173,18 +195,30 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
 #if LOCAL_MOVES & 1
     noc_async_read_one_packet_set_state(get_noc_addr(0), 16 * bytes);
 #endif
+#if ROW_OFFSETS == 3
+#pragma GCC unroll 4
+#endif
     for (uint32_t r = 0; r < n; r++) {
-        const uint32_t t = entries[r] >> 16;
-        auto from = src + offset(scatter ? r : t) * bytes;
-        auto to = dst + offset(scatter ? t : r) * bytes;
+        const auto address = row_bytes<bytes>(entries[r]);
+        const auto packed = (r + (r & 16)) * (16 * bytes);
+        const auto from = src + (scatter ? packed : address);
+        const auto to = dst + (scatter ? address : packed);
 #if LOCAL_MOVES & 1
+#if ROW_OFFSETS >= 2
+        noc_async_read_one_packet_with_state<false>(from, to);
+        noc_async_read_one_packet_with_state<false>(from + 256 * bytes, to + 256 * bytes);
+#else
         noc_async_read_one_packet_with_state(from, to);
         noc_async_read_one_packet_with_state(from + 256 * bytes, to + 256 * bytes);
+#endif
 #else
         noc_async_read(get_noc_addr(from), to, 16 * bytes);
         noc_async_read(get_noc_addr(from + 256 * bytes), to + 256 * bytes, 16 * bytes);
 #endif
     }
+#if ROW_OFFSETS >= 2
+    noc_async_read_inc_num_issued(n * 2);
+#endif
     if constexpr (!defer) {
         noc_async_read_barrier();
     }
@@ -391,7 +425,7 @@ inline void long_writer(uint32_t core) {
                 const uint32_t record = list[slice];
                 auto entries = plan + (record & 65535);
                 if (contiguous_tile(entries, (record >> 16) & 255)) {
-                    assign_tile(core, slice, get_read_ptr(50) + 2 * offset(entries[0] >> 16));
+                    assign_tile(core, slice, get_read_ptr(50) + row_bytes<2>(entries[0]));
                     continue;
                 }
 #endif
