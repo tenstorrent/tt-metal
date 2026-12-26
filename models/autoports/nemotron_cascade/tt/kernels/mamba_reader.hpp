@@ -97,7 +97,7 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
 #if (MAMBA_PROBE & 16384) && BATCH_SIZE == 16
         // Up to six states need 24 pages. Publish two states per
         // burst, ending with one on the workers assigned five rows.
-        for (uint32_t j = core / 32; j < mamba_users; j += 2 * ssm_slices) {
+        for (uint32_t j = mamba_first_user(core); j < mamba_users; j += 2 * ssm_slices) {
             const uint32_t n = j + ssm_slices < mamba_users ? 2 : 1;
             cb_reserve_back(10, 4 * n);
             for (uint32_t i = 0; i < n; ++i) {
@@ -110,7 +110,7 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
             cb_push_back(10, 4 * n);
         }
 #else
-        for (uint32_t j = core / 32; j < mamba_users; j += ssm_slices) {
+        for (uint32_t j = mamba_first_user(core); j < mamba_users; j += ssm_slices) {
             cb_reserve_back(10, 4);
             for (uint32_t t = 0; t < 4; ++t) {
                 noc_async_read_page((active[j] * 32 + core % 32) * 4 + t, state, get_write_ptr(10) + t * 4096);

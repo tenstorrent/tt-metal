@@ -402,7 +402,7 @@ inline void mixer(uint32_t core) {
     cb_wait_front(17, 2);
     if (core < ssm_workers) {
         cb_wait_front(13, 7);
-        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
+        for (uint32_t j = mamba_first_user(core); j < BATCH_SIZE; j += ssm_slices) {
             cascade_ssm::step(core % 32, j);
         }
     }

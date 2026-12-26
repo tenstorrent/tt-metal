@@ -54,3 +54,23 @@ inline bool decay_worker(uint32_t core) { return core >= decay_base && core < de
 constexpr uint32_t counted_tokens = COUNTED_SCAN == 1 ? 128 : COUNTED_SCAN;
 static_assert(counted_tokens % 32 == 0);
 #endif
+
+// Assign every user to exactly one worker for each half-head. The
+// six-user stripe may rotate, but the physical state indices do not.
+inline uint32_t mamba_first_user(uint32_t core) {
+    const uint32_t stripe = core / 32;
+#if BATCH_SIZE == 16 && (MAMBA_PROBE >> 20)
+    constexpr uint32_t schedule = MAMBA_PROBE >> 20;
+    const uint32_t lane = core % 32;
+    if constexpr (schedule == 1 || schedule == 2) {
+        return (stripe + schedule) % 3;
+    } else if constexpr (schedule == 3) {
+        return (stripe + lane) % 3;
+    } else if constexpr (schedule == 4) {
+        return (stripe + lane / 2) % 3;
+    } else if constexpr (schedule == 5) {
+        return (stripe + lane / 8) % 3;
+    }
+#endif
+    return stripe;
+}

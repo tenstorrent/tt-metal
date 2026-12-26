@@ -50,6 +50,7 @@ def exercise(
     solo=None,
     probe=0,
     active_math=None,
+    live_state=False,
 ):
     import ttnn
 
@@ -119,10 +120,11 @@ def exercise(
         check(residual, target)
 
     if benchmark:
-        # Replay the same layer at position zero, including both TP projections.
+        # Probe actual DRAM slots on partition tests. Ordinary runs
+        # replay position zero. Both include the two TP projections.
         inp = upload(mesh, x[:32])
         slots = ttnn.from_torch(
-            torch.stack((torch.arange(16), torch.zeros(16)), dim=1).int().reshape(1, 32),
+            torch.stack((torch.arange(16), torch.full((16,), int(live_state))), dim=1).int().reshape(1, 32),
             device=mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
@@ -174,6 +176,12 @@ def exercise(
             d = ((ts[:, :32, k] - ts[:, :32, prev]) % 2**32).float()
             print(f"SSM stage {prev}..{k} median cycles {d.median().item():.0f}, maximum {d.max().item():.0f}")
             prev = k
+        if live_state:
+            for begin in (0, 32, 64):
+                lanes = ts[:, begin : begin + 32]
+                for a, b in ((3, 10), (10, 11), (11, 12), (12, 16), (16, 17), (10, 16)):
+                    d = ((lanes[:, :, b] - lanes[:, :, a]) % 2**32).float()
+                    print(f"SSM workers {begin} stage {a}..{b} median {d.median().item():.0f} max {d.max().item():.0f}")
     for pos in range(steps):
         replay(pos)
     if dump or against or solo:
@@ -245,6 +253,9 @@ def main():
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument(
+        "--partition-sweep", action="store_true", help="Compare assignment of live B16 rows to 96 recurrent workers."
+    )
+    parser.add_argument(
         "--face-gather-sweep",
         action="store_true",
         help="Compare paired packets and one contiguous read for B1 state vectors, group and down inputs.",
@@ -294,6 +305,25 @@ def main():
         or args.probe != [None]
     ):
         parser.error("Bucket sweep requires a solo layer-0 dump and 8..128 steps, without other probes")
+    if args.partition_sweep:
+        if (
+            args.probe != [None]
+            or args.batch != 16
+            or args.bucket_sweep
+            or args.carry_sweep
+            or args.face_gather_sweep
+            or args.overlap_sweep
+            or not args.against
+            or not args.stagger
+            or not args.solo
+            or args.dump
+            or args.also_stagger
+            or not args.benchmark
+        ):
+            parser.error(
+                "Partition sweep requires live --batch 16 --stagger --against <batch> --solo <solo> --benchmark, without other probes"
+            )
+        args.probe = [496 | (schedule << 20) for schedule in range(6)]
     if args.face_gather_sweep:
         if (
             args.probe != [None]
@@ -366,6 +396,7 @@ def main():
                     args.against,
                     args.solo,
                     probe,
+                    live_state=args.partition_sweep,
                 )
                 if args.also_stagger and (probe is None or (probe & 7) in (0, 1)):
                     exercise(

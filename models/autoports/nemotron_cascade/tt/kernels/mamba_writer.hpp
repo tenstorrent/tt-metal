@@ -201,12 +201,12 @@ inline void mixer(uint32_t core) {
             mamba_transpose<true>(projected + j * 32, base + 2048);
             noc_async_read_barrier();
             cb_push_back(18, 10);
-            if (j == 0) {
+            if (j == mamba_first_user(core)) {
                 stamp(11);
             }
         };
-        gather_vectors(core / 32);
-        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
+        gather_vectors(mamba_first_user(core));
+        for (uint32_t j = mamba_first_user(core); j < BATCH_SIZE; j += ssm_slices) {
             if (j + ssm_slices < BATCH_SIZE) {
                 gather_vectors(j + ssm_slices);
             }
@@ -221,7 +221,7 @@ inline void mixer(uint32_t core) {
             }
 #endif
             cb_wait_front(11, 4);
-            if (j == 0) {
+            if (j == mamba_first_user(core)) {
                 stamp(12);
             }
             if (slots[2 * j] >= 0 && slots[2 * j + 1] >= 0) {
