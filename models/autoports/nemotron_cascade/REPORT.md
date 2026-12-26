@@ -1,4 +1,4 @@
-Current item — compare staggered and single-request generation on db4ecd5fea7 | 2026-12-26T13:24:18Z | Next — triage queued kernel and short Pro validation | B1 32768 DRAM 61.05%
+Current item — measure recurrent RMS, host readout and shared expert changes | 2026-12-26T13:33:50Z | Next — assess SWE2 and prefix history on db4ecd5fea7 | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1157,3 +1157,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * db4ecd5fea7 API suite passed all 22, no failures to classify. Pytest 495.81 s, wrapper 496.679 s, 8889/13949 host steps (63.725%). The different request parameters in the suite trigger CPU sampling. Thinking off in those test requests only. Staggered and concurrent deterministic probe started 13:23:59.
 * Keep 3:1 interleave. At 19.4 ms per decode and 31 bursts before a staggered new prefill finishes, 2:1 saves at most .601 s from 17.292 s and reduces estimated overlap rate 13.13→9.61 tokens/s. At 131072 prior tokens a measured 323.76 ms chunk plus observed 16 ms host overhead and conservative 34.23 ms steps give 4.90 tokens/s at 2:1 vs 6.78 at 3:1. Historical Pro time movable by shifting one decode past each eligible chunk is 77.68 s out of 13852.16 and that decode still needs to run. No change. aef94a32529 adds a client seed option for matched prompts on a later server.
+
+* db4ecd5fea7 probe 238.261 s, 0/37491 host. All 26720 greedy IDs identical across the previous server, staggered run, solo and the independent generator. All 192 continuation tokens identical with reused and cold history. Concurrent wall time 162.367→92.900 s, 97.175 tokens/s/user and 303.281 total. 9350 two-user decode periods improved from 14.473→7.663 ms for ~63.67 s of the 69.47 s saved. Overall server job including JIT and the separate generator 1352.296 s. Host 8889/54713, all in the API suite. The smaller traces materially improved concurrent speed despite single-request jitter. Keep them. SWE2 queued at 13:33:33 with harness a4140bf052e.
