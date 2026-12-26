@@ -126,6 +126,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P1 experts stage (scheme C) on layer 2, real routes | 3 | 0.6 | 1.43 ms simulated at 2048, 0.86 at 128 | 1.77 ms, 0.96 ms |
 | P2 2D matmul engine reading the decode image; router, pre, shared gate and up done, post, down, o_proj, dense MLP open | 3 | 0.4 so far | 85 % of FPU floor | 81 % attention set, 54 % MLP set |
 | P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | 0.5 | errors at bf16 rounding; shuffles 7.6 + 5.7 us at 128 tokens (wire) | both correct, not yet chained; boundary 35 us, shuffles 34-51 us at 128 |
+| P6a chain of all layers, traces, interface, prompt test at 128 tokens | 2 | 1.1 | 48 ms estimated, 200 ms target | 88.3 ms, correct |
 | P4 SWA attention and its rings | 3 | | | |
 | P5 DSA index, selection, attention, state | 4 | | | |
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
@@ -165,6 +166,9 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | same | 512 | 75-78 / 72-74 us | 30 / 23 | same | byte-exact |
 | same | 2048 | 310-318 / 262-265 us | 121 / 91 | same | byte-exact |
 | Chain of layers 0-5 with their attentions (151 programs) | 128 | 13.6 ms as a trace | | 50cf1ea9230 | residual against the golden, mean: 1.3e-2 behind layer 0, 1.5e-2 behind 2, 4.6e-2 behind 5 (max 0.16) |
+| same | 512 | 20.5 ms as a trace | | fa93ace3c20 | residual behind 5: 4.2e-2 mean, 0.10 max |
+| **Whole model, prompt of 129 tokens** (990 programs), then decode | 128 | **88.3 ms; with the first token 95.8 ms** | DRAM 34.8 ms | fa93ace3c20 | KL 0.0039 mean against the prompt forced through decode; against the golden 0.0303, forced 0.0315 (text code, 201 positions); repeats bit-equal |
+| same, prompt of 100 tokens | 128 | 87.0 ms; 94.4 ms | | same | 0.0041; 0.0307, forced 0.0289 (101 positions) |
 | Start of the model: ids to streams, first normed input | 128 | | | same | streams exact, input 1.7e-3 mean |
 
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
@@ -183,7 +187,7 @@ L1 is one block; every stage names its regions with the steps it needs them for,
 (tests/test_p_map.py checks all of it on the host). At 2048 tokens the MLP needs the residual's place: it waits in DRAM meanwhile
 (24.6 MB each way). The engram layer runs its five projections one after the other at 2048.
 
-Six layers' trace takes 0.8 MB per chip at 128 tokens.
+The trace of all 42 layers takes 5 MB per chip at 128 tokens.
 
 DRAM per chip, counted by the same test: shared by all chunk sizes 137 MB (boundary constants 47, second copy of the down
 projections 64), per chunk size 16 MB (128), 18 (512), 55 (2048). Before the tables, images and constants were stored without their
@@ -191,9 +195,12 @@ unused parts it was 232 + 67 + 70 + 140. The attentions' own weight copies (abou
 
 Repeated runs must agree bit for bit (a cached prefix has to give what a cold run gives). Two causes of differences so far: the
 order in which rows reach an adder core (fixed by a grid of 2^-21, as in decode) and the order in which a worker adds the eight
-slices of an expert in bf16, which followed from the worker instead of the task. Whether that was all is not measured yet.
+slices of an expert in bf16, which followed from the worker instead of the task. That was all: the whole model
+gives the same logits bit for bit in four runs (128 tokens).
 
 What the simulation and I got wrong:
+- My first prompt test scored positions 128-189 of mixed4k, which are not the assistant's: there forced decode is 0.60 nats from fp32
+  too, so the test said nothing about prefill. It now scores the assistant's tokens only, like tests/test_model.py.
 - The first chain gave NaN: one matmul table for all layers of a kind, though layer 0, the engram layers (1, 21 and 11, 31) and the
   others have the same matrices at different places in the decode image. Now a table per set of addresses (6 MB per chunk size), and an
   error if two sets differ in more than addresses. The single-layer tests could not show it: each used its own layer's addresses.
