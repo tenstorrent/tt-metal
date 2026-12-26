@@ -4,7 +4,8 @@
 #   python3 boolq/boolq_training_example.py \
 #     --config ${TT_METAL_RUNTIME_ROOT}/tt-train/configs/training_configs/grpo_boolq_llama_1b_ddp_32dev.yaml
 #
-# per_device_train_batch_size * num_devices (2*32=64) must be divisible by num_generations (8).
+# per_device_train_batch_size * num_devices * gradient_accumulation_steps (2*32*8=512) must be divisible by
+# num_generations (8): the generation batch holds whole prompt groups.
 
 training_config:
   model_config: "${TT_METAL_RUNTIME_ROOT}/tt-train/configs/model_configs/llama3_2_1B.yaml"

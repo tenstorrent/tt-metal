@@ -6,15 +6,12 @@
 import argparse
 import logging
 import os
-from datetime import datetime, timezone
 from typing import List
 
 from datasets import load_dataset
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root, set_seed
-from ttml.trainers import GRPOTrainer, get_grpo_config
-
-from gsm8k_utils import (
+from ttml.datasets.gsm8k import (
     ANSWER_CLOSE,
     ANSWER_OPEN,
     FORMAT_RE,
@@ -25,6 +22,7 @@ from gsm8k_utils import (
     extract_tag_answer,
     format_prompt,
 )
+from ttml.trainers import GRPOTrainer, get_grpo_config
 
 
 def correctness_reward(completions, answer, **kwargs) -> List[float]:
@@ -103,18 +101,12 @@ if __name__ == "__main__":
             remove_columns=ds.column_names,
         )
 
-    output_dir = os.path.join(
-        tt_metal_root,
-        "generated/tt-train/grpo_gsm8k_run",
-        datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-    )
-
     grpo_trainer = GRPOTrainer(
         transformer_config=get_model_config(training_config.model_config),
         device_config=device_config,
         model_source=raw["training_config"]["model_source"],
         dataset_func=make_dataset,
-        config=get_grpo_config(raw, output_dir=output_dir),
+        config=get_grpo_config(raw),
         reward_funcs=REWARD_FUNCS,
         optimizer_dict=raw["training_config"]["optimizer"],
     )

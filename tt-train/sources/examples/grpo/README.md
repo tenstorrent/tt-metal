@@ -131,8 +131,96 @@ python3 eval_gsm8k.py --models Qwen/Qwen3-0.6B-Base=base ichovpanTT/qwen3-0.6b-b
 HuggingFace format first, then pass the output directory to `--models`:
 
 ```bash
-python3 convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
+python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
 ```
+
+### calc-gsm8k with tool calling (Qwen3-1.7B, remote rollouts)
+
+[`calc_gsm8k/calc_gsm8k_grpo.py`](calc_gsm8k/calc_gsm8k_grpo.py) trains with multi-turn rollouts that call a
+calculator tool (see [Multi-turn tool calling](../../../docs/GRPO_TRAINER.md#multi-turn-tool-calling)). It starts
+from a tool-calling SFT checkpoint of `Qwen/Qwen3-1.7B-Base` (40 steps on the same data) and trains on the
+`MU-NLPC/Calc-gsm8k` train split, with a correctness reward (1.0), a tool-use reward (0.1: the rollout called
+the calculator, no call failed, and no step was computed inline), and two penalties: -0.3 if the final turn has no
+answer, and -0.05 for each tool call that repeats an earlier call. The model writes each step as
+`<think>…</think>` + `<tool_call>{"name": "calculator", …}</tool_call>`, and the final answer as
+`<answer>N</answer>`.
+
+[`grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml`](../../../configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml):
+8 prompts x 8 rollouts per optimizer step, 300 steps, lr 1e-6, 1,024 tokens for all turns and tool responses,
+up to 16 turns. Rank 0 trains on 1 chip, rank 1 generates on 1 chip (`split_1_1`):
+
+```bash
+./tt-train/sources/examples/grpo/run_remote_rollout.sh --example calc_gsm8k
+# asynchronous rollouts:
+./tt-train/sources/examples/grpo/run_remote_rollout.sh --example calc_gsm8k \
+    --config tt-train/configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_async.yaml
+```
+
+[`calc_gsm8k/eval_calc_gsm8k.py`](calc_gsm8k/eval_calc_gsm8k.py) prints the pass@k tables on the Calc-gsm8k
+test split and on all of `reasoning-machines/gsm-hard` (eval only), with 16 samples, T 1.0, the same tool loop,
+on 4 chips. Convert the GRPO checkpoints first:
+
+```bash
+cd tt-train/sources/examples/grpo/calc_gsm8k
+python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_300 <out dir>
+python3 eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40=sft <out dir>=grpo300
+```
+
+#### Results
+
+All runs start from the same 40-step SFT checkpoint. pass@1\* on all 1,319 questions of each dataset, 16 samples per
+question, T 1.0, at most 1,024 tokens and 16 turns per sample. `eval_calc_gsm8k.py` counts a sample as correct only
+if it has exactly one `<answer></answer>` pair and that number is the gold answer. The training reward reads the
+`<answer>` of the final turn. The TT sampler uses top-k 32; the GPU reference (vLLM) uses no top-k.
+
+![pass@1 per checkpoint](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/pass1_vs_step.png)
+
+| Checkpoint | Calc-gsm8k test: TT, decoupled TIS | GPU reference | TT, PPO-IS seed 42 | TT, PPO-IS seed 43 | gsm-hard: TT, decoupled TIS\* | GPU reference | TT, PPO-IS seed 42\* | TT, PPO-IS seed 43\* |
+|---|---|---|---|---|---|---|---|---|
+| SFT | 39.6% | 39.6% | 39.4% | 39.4% | 22.5% | 22.8% | 22.6% | 22.6% |
+| GRPO step 50 | 57.9% | 51.3% | 48.6% | 49.0% | 36.2% | 30.7% | 27.4% | 28.6% |
+| GRPO step 100 | 71.6% | 65.4% | 51.9% | 58.2% | 44.8% | 41.9% | 28.9% | 35.8% |
+| GRPO step 150 | 74.3% | 73.3% | 55.7% | 68.9% | 48.4% | 47.2% | 30.9% | 41.3% |
+| GRPO step 200 | 75.5% | 74.6% | 62.0% | 70.4% | 47.9% | 48.2% | 35.5% | 42.0% |
+| GRPO step 250 | 78.4% | 76.7% | 64.4% | 69.8% | 48.9% | 49.5% | 36.3% | 41.0% |
+| GRPO step 300 | **78.6%** | 76.7% | 68.5% | 69.0% | **48.6%** | 49.4% | 40.3% | 39.7% |
+
+\* Eval flaws. These numbers come from the earlier eval, which has two flaws:
+1. When a sample has no `<answer>`, the eval uses the last number in the text (tool calls and tool responses
+   included). This gives credit to a sample that does not give its answer in the correct place, and it helps the base
+   model most. These numbers use the earlier rule; they are not recomputed with the strict rule.
+2. gsm-hard, TT columns: the eval compared the answer and the gold as text, so 26 of the 1,319 golds with small
+   values (for example 0.000002, written as 2e-06) could never match. These numbers are not recomputed with the
+   fixed compare.
+
+- TT, decoupled TIS: the async config with `importance_sampling: "decoupled-tis"`, seed 100, on 2 Blackhole p150b
+  chips (1 trainer + 1 rollout). The step-300 checkpoint is
+  [ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300).
+- TT, PPO-IS seeds 42 and 43: `importance_sampling: "ppo-is"`, before the no-answer and repeated-call penalties.
+- GPU reference: TRL, LoRA r 32 / alpha 64, lr 2e-5, Dr. GRPO loss, epsilon 0.2, colocated vLLM. Qwen3-1.7B-Base with
+  the tool prompt and no training scores 28.3% / 12.1%\*.
+
+PPO-IS against decoupled TIS ([Importance sampling](../../../docs/GRPO_TRAINER.md#importance-sampling)): 20 runs on
+one Blackhole Galaxy, 2 chips per run, {async, sync} rollouts × {PPO-IS, decoupled TIS} × seeds 1–5. Thin line: each
+step; thick line: 10-step mean; "end": mean of the last 10 steps.
+
+![total reward per step, 20 runs](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/galaxy_reward_curves_20runs.png)
+
+| | PPO-IS | decoupled TIS |
+|---|---|---|
+| Runs that collapsed (reward stuck at about −0.3: no answer) | **4 of 10** (async s2, sync s3, s4, s5) | **0 of 10** |
+| End reward, mean | 0.81 (6 runs that did not collapse) | **0.94** (10 runs) |
+
+The training-inference mismatch of the same runs: for each step, the mean and the max over the completion tokens of
+|trainer log-prob − rollout log-prob|. With decoupled TIS the mean falls from about 0.05 to 0.02–0.03 in every run.
+
+![logprob mismatch mean per step, 20 runs](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/galaxy_logprob_mismatch_mean_20runs.png)
+
+![logprob mismatch max per step, 20 runs](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/galaxy_logprob_mismatch_max_20runs.png)
+
+Settings of the 20 runs: the calc-gsm8k configs with epsilon 0.4 (the committed configs have 0.2), `tis_cap: 2.0`,
+`training_config.seed` = `remote_rollout_config.seed` = 1..5; async: `weight_sync_every: 1`, `max_staleness: 1`,
+`rollout_queue_capacity: 2`.
 
 ---
 
@@ -208,8 +296,9 @@ until rank 0 pushes its weights as version 0, before the first batch.
 | `grpo_config.weight_sync_every` | Push the policy weights to rank 1 at a generation-batch boundary once *N* optimizer steps have passed since the last push (default 1). |
 | `remote_rollout_config.mesh_shape` | Rank 1's parent mesh `[rows, cols]`, split into `rows * cols` `[1, 1]` submeshes that generate data-parallel. |
 | `remote_rollout_config.max_batch_size` | Per-submesh decode capacity. One tt-transformers call serves `max_batch_size * num_submeshes` completions; larger batches are split into several calls. |
-| `remote_rollout_config.max_seq_len` | Max prompt + completion length. A prompt longer than `max_seq_len - max_completion_length` raises `ValueError`; prompts are never truncated. |
+| `remote_rollout_config.max_seq_len` | Max prompt + completion length. A prompt longer than `max_seq_len - max_completion_length` raises `ValueError`; prompts are never truncated. With `multi_turn`, it must hold the longest prompt + 2 × `max_completion_length`. |
 | `remote_rollout_config.top_k` / `top_p` | On-device sampling settings (defaults 32 / 1.0). |
+| `remote_rollout_config.seed` | Seed of the on-device sampling (default `training_config.seed`; `null` for a random seed). With the same seeds, a `ttt_remote_sync` run repeats; a `ttt_remote_async` run does not, because the weight version of each batch depends on timing. |
 
 ### Adapting the rank bindings to other hardware
 
