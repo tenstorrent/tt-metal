@@ -137,13 +137,14 @@ class Layer:
         return cg, sweep(self.dn[e], Ha, o["dn_damp"])
 
 
-def sequences(d=None):
-    return json.load(open(f"{d or CALIB}/sources.json"))["sequences"]
+def sequences(d=None, l=0):
+    """The set's sequences; one with a `last_layer` is not carried beyond that layer (`calib` drops it, so later layers have fewer tokens)."""
+    return [s for s in json.load(open(f"{d or CALIB}/sources.json"))["sequences"] if s.get("last_layer", 99) >= l]
 
 
 def calib_all(l, d=None):
     """moe_in, top_ids, top_w, roles of a layer, and the sequence number of each token"""
-    d, src = d or CALIB, sequences(d)
+    d, src = d or CALIB, sequences(d, l)
     with safe_open(f"{d}/layer_{l:02d}.safetensors", "pt") as f:
         x = [f.get_tensor(n) for n in ("moe_in", "top_ids", "top_w")]
     roles = torch.cat([torch.from_numpy(np.load(f"{d}/{s['seq']:02d}/roles.npy")) for s in src])
@@ -163,8 +164,14 @@ def calib_data(l, dirs=None):
 def calib(layers=None, every=2):
     """Resumes from <calib>/state.safetensors."""
     t0 = time.time()
-    src = json.load(open(f"{CALIB}/sources.json"))["sequences"]
+    state, start = f"{CALIB}/state.safetensors", 0
+    if os.path.exists(state):
+        with safe_open(state, "pt") as f:
+            start = int(f.get_tensor("next"))
+    src = sequences(l=start)
     seqs = [hy_ref.Seq(np.load(f"{CALIB}/{s['seq']:02d}/tokens.npy")) for s in src]
+    for q, s in zip(seqs, src):
+        q.no, q.last = s["seq"], s.get("last_layer", 99)
     ref = hy_ref.HyRef(log=lambda *a: print(time.strftime("%H:%M:%S"), *a, flush=True))
     inner = ref.moe
 
@@ -177,18 +184,17 @@ def calib(layers=None, every=2):
         return out
 
     ref.moe = moe
-    state, start = f"{CALIB}/state.safetensors", 0
-    if os.path.exists(state):
+    if start:
         with safe_open(state, "pt") as f:
-            start = int(f.get_tensor("next"))
-            for i, s in enumerate(seqs):
-                s.x = f.get_tensor(f"x{i}")
+            for s in seqs:
+                s.x = f.get_tensor(f"x{s.no}")
                 assert s.x.shape[0] == s.T, "the state belongs to another set"
-        print("resume at layer", start, flush=True)
+        print("resume at layer", start, "with", len(seqs), "sequences,", sum(s.T for s in seqs), "tokens", flush=True)
 
     def done(l, ss):
+        ss[:] = [s for s in ss if s.last > l]
         if (l + 1) % every == 0:
-            save_file({f"x{i}": s.x for i, s in enumerate(ss)} | {"next": torch.tensor(l + 1)}, state + ".tmp")
+            save_file({f"x{s.no}": s.x for s in ss} | {"next": torch.tensor(l + 1)}, state + ".tmp")
             os.replace(state + ".tmp", state)
 
     fin = ref.run(seqs, layers, on_layer_done=done, start=start)
