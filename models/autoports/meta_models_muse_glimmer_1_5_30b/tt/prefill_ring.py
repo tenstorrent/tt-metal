@@ -104,7 +104,7 @@ class Plan:
     R: int  # tile rows per core of a half-chunk of 128 R tokens
     NH: int = 1  # half-chunks in flight: the all-reduce of one runs under the matmuls of the other
     w_slots: int = 0
-    in_slots: int = 3
+    in_slots: int = 4  # even: compute takes the ring blocks in pairs
     kv_half: int = 2
     limit: int = 1_250_000  # CB bytes: leaves 200 KB at the top of L1 to decode and the sampler
     regions: dict = field(default_factory=dict)
@@ -122,10 +122,8 @@ class Plan:
                 "P4": off["XN"] + 4 * R * T16}  # fmt: skip
         self.regions, self.arena = off, o
         rest = lambda: self.limit - (o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096)  # noqa: E731
-        if rest() < 6 * 24 * 1088:
-            self.in_slots = 2
         self.w_slots = self.w_slots or min(40, rest() // (24 * 1088))
-        assert self.w_slots >= 4, (R, N, rest())
+        assert self.w_slots >= 9, (R, N, rest())
 
     @property
     def ctrl_bytes(self):
