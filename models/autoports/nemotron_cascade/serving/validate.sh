@@ -41,6 +41,9 @@ status=0
 for test_name in "$@"; do
     kill -0 "$server" 2>/dev/null || { wait "$server"; exit 1; }
     cmd=("$python" "$here/measure.py" "$test_name" "$PWD" "$PWD/$test_name.jsonl")
+    if [[ -n ${CASCADE_POINT_SEED:-} && $test_name =~ ^(point|quick-sweep|sweep)$ ]]; then
+        cmd+=(--prompt-seed "$CASCADE_POINT_SEED")
+    fi
     if [[ $test_name == chat ]]; then
         cmd=("$python" -m models.autoports.nemotron_cascade.serving.check_chat)
     elif [[ $test_name == probe && -n ${CASCADE_PROBE_BASELINE:-} ]]; then

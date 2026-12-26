@@ -175,7 +175,12 @@ def check(directory, server):
         assert lookup["B1-P1535-one-output"]["tps_per_user"] is None
         from .summary import report
 
-        quick = case("quick-sweep", "quick")
+        seed = sweep[0]["seed"]
+        quick = case("quick-sweep", "quick", "--prompt-seed", str(seed))
+        assert all(req["seed"] == seed and "sampling_seed" not in req for req in quick)
+        for i, row in enumerate(quick[:6]):
+            assert row["rows"][0]["tokens"] == sweep[i]["rows"][0]["tokens"]
+            assert row["rows"][0]["tokens"][0] == (measure.prompt(128, seed + i)[-1] + 1) % 131072
         assert [r["name"] for r in quick] == ["warmup", *(["128x128"] * 5), "B16-P128"]
         data = list(report(directory / "sweep.jsonl", {}, 1350))
         assert data[0]["name"] == "128x128" and data[-1]["host"] == 0

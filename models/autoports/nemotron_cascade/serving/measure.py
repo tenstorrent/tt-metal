@@ -183,7 +183,10 @@ def main():
     parser.add_argument("directory", type=Path, help="job directory containing sampling_counts.bin")
     parser.add_argument("out", type=Path, help="new JSONL results file")
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--prompt-seed", type=int, help="Regenerate the same cold prompts without fixing sampling")
     args = parser.parse_args()
+    if args.prompt_seed is not None and args.mode not in ("point", "sweep", "quick-sweep"):
+        parser.error("Only point and sweep trials support a prompt seed")
     model = "cascade-standin" if args.mode == "standin" else SERVED
     response = requests.get(API + "/models", timeout=10)
     response.raise_for_status()
@@ -191,7 +194,7 @@ def main():
     if info["id"] != model:
         raise ValueError(f"Unexpected server {info['id']}")
     limit = info["max_model_len"]
-    seed = time.time_ns()
+    seed = time.time_ns() if args.prompt_seed is None else args.prompt_seed
     with args.out.open("x") as out:
 
         def record(name, cases, **opts):

@@ -1185,3 +1185,36 @@ These are sampler-only effects. Recheck integrated under real requests.
   and helpers. Five SFPI builds passed. The hardware test is
   `tt.sampler --small-batches`, including independent padding, greedy,
   singleton-nucleus and full nucleus branches on both rows.
+* 13:15:44–13:16:26 UTC, estimate 0.04 h, actual 0.012 h plus
+  review. `CASCADE_POINT_SEED=1798290881678920142` with
+  `validate.sh sweep` on a fresh server reproduces db4ecd5fea7's
+  warmup and five measured cold prompt token arrays, preserving native
+  sampling and independently measured prefill, decode and transport
+  times. Use only one of point, sweep or quick-sweep per server when
+  setting the seed. Repeating the same prompts in one process would
+  prime the prefix cache and trip the cold-prompt assertion. Unset
+  selects a fresh seed per invocation. Loopback compared all six
+  array-derived responses at the same seed across quick and full sweeps.
+* 13:17:48–13:19:06 UTC, interleave estimate 0.04 h, actual 0.022 h.
+  Keep three decodes per 1,024-token prompt chunk. In the equal-length
+  db4ecd5fea7 wave only the first two chunk intervals had any active
+  decodes, three then two. Two per gap would spread those five steps
+  over three intervals. On staggered finishes there were 31 intervals
+  of three each. At 19.40 ms/step measured before the first finish,
+  shifting 31 steps past prompt completion could save 0.601 s (3.48%
+  of total TTFT), dropping active service from 13.13 to about 9.61
+  tokens/s. For a long suffix at position 131,072, 713e9e17892 recorded
+  a 323.76 ms T1024 prompt and a 34.23 ms B16 decode. These are
+  separate measurements, since 16 requests that long cannot share the
+  pool. Assuming these durations together, k/(prompt+k×decode) gives
+  7.03 and 5.10 tokens/s for k=3 and k=2. Just 8 ms more scheduling per
+  chunk puts k=2 below 5. Uneven arrivals can also incur a longer wait
+  to release the next active slot with fewer interleaved decode steps.
+  In d6654d01b53 timing records there were 2,923, 478 and 196 pairs of
+  consecutive prefill submissions with three intervening decodes for
+  Pro, Terminal and Tau respectively. Pricing each possible shift at
+  one step from the last uninterrupted eight-step interval before a
+  prefill (requiring 14 or more intervening steps, median fallback)
+  moves 77.68, 9.41 and 3.46 s of work, 0.56%, 0.26% and 0.10% of wall
+  time. The shifted work is still needed, so those figures give no
+  reason to expect a material whole-eval throughput benefit.
