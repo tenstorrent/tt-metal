@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from gpt_oss/tt/fused_decode/kernels/boundary_sender.cpp.
+// One helper and Ethernet link per half of the hidden vector. Launch alongside
+// the layer, so connection opening and header construction overlap its compute.
+#include "api/dataflow/dataflow_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+
+void kernel_main() {
+    constexpr uint32_t payload = 42 * 64 * BATCH_SIZE;
+    constexpr uint32_t chunk = get_compile_time_arg_val(0);
+    constexpr uint32_t chunks = (payload + chunk - 1) / chunk;
+    const uint32_t buffer = get_arg_val<uint32_t>(0);
+    const uint32_t recv = get_arg_val<uint32_t>(1);
+    const uint32_t x = get_arg_val<uint32_t>(2);
+    const uint32_t y = get_arg_val<uint32_t>(3);
+    const uint32_t link = get_arg_val<uint32_t>(4);
+    const uint32_t lo = get_arg_val<uint32_t>(5);
+    const uint32_t hi = get_arg_val<uint32_t>(6);
+    size_t arg = 7;
+    auto fabric = FabricConnectionManager::build_from_args<
+        FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
+
+    // Split the two-hop route evenly between the two physical links.
+    PacketHeaderPool::reset();
+    constexpr uint32_t depth = chunks < 4 ? chunks : 4;
+    volatile PACKET_HEADER_TYPE* forward[depth];
+    volatile PACKET_HEADER_TYPE* backward[depth];
+    auto prepare = [&](uint32_t c, uint32_t h) {
+        const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
+        const uint64_t dest = safe_get_noc_addr(x, y, buffer + chunk * c, 0);
+        const uint64_t sem = safe_get_noc_addr(x, y, recv, 0);
+        const uint8_t hops = (link + c) % 2 ? 1 : 2;
+        forward[h]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
+        backward[h]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(3 - hops)});
+        const auto cmd = tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dest, sem, 1, true};
+        forward[h]->to_noc_fused_unicast_write_atomic_inc(cmd, size);
+        backward[h]->to_noc_fused_unicast_write_atomic_inc(cmd, size);
+    };
+    for (uint32_t i = 0; i < depth; ++i) {
+        forward[i] = PacketHeaderPool::allocate_header();
+        backward[i] = PacketHeaderPool::allocate_header();
+        prepare(i, i);
+    }
+    fabric.open_finish();
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6)), 42);
+    for (uint32_t c = 0; c < chunks; ++c) {
+        uint32_t h = c % depth;
+        if (c >= depth) {
+            noc_async_writes_flushed();
+            prepare(c, h);
+        }
+        const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
+        auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* header) {
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(buffer + chunk * c, size);
+            conn.send_payload_flush_non_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+        };
+        send(fabric.get_forward_connection(), forward[h]);
+        send(fabric.get_backward_connection(), backward[h]);
+    }
+
+    auto* received = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv);
+    noc_semaphore_wait(received, chunks * 3);
+    noc_semaphore_set(received, 0);
+    const uint32_t notify = get_semaphore(7 + link);
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(notify), 1);
+    noc_semaphore_set_multicast(notify, get_noc_multicast_addr(lo & 255, lo >> 8, hi & 255, hi >> 8, notify), 100);
+    noc_async_write_barrier();
+    fabric.close();
+}

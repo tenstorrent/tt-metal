@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "api/dataflow/dataflow_api.h"
+
+// Each of two links gathers 42 adjacent output columns at its own L1 helper.
+// Only the first BATCH_SIZE rows of each face carry data (B <= 16).
+inline void collective_write(uint32_t core) {
+    if (core >= 84) {
+        return;
+    }
+    constexpr uint32_t face = 32 * BATCH_SIZE;
+    constexpr uint32_t bytes = 2 * face;
+    constexpr uint32_t payload = 42 * bytes;
+    const uint32_t link = core / 42;
+    const uint32_t xy = get_arg_val<uint32_t>(11 + link);
+    const uint32_t slots = get_arg_val<uint32_t>(10) + (core % 42) * bytes;
+    const uint32_t local = get_arg_val<uint32_t>(13);
+    const auto helper = [xy](uint32_t p) { return get_noc_addr(xy & 255, xy >> 8, p); };
+    cb_wait_front(6, 1);
+    const uint32_t src = get_read_ptr(6);
+    const uint32_t target = slots + local * payload;
+    if constexpr (BATCH_SIZE == 16) {
+        noc_async_write(src, helper(target), bytes);
+    } else {
+        noc_async_write(src, helper(target), face);
+        noc_async_write(src + 512, helper(target + face), face);
+    }
+    noc_async_write_barrier();
+    cb_pop_front(6, 1);
+    noc_semaphore_inc(helper(get_semaphore(6)), 1);
+
+    cb_reserve_back(34, 4);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link)), 1);
+    const uint32_t out = get_write_ptr(34);
+    for (uint32_t rank = 0; rank < 4; ++rank) {
+        const uint32_t offset = slots + rank * payload;
+        if constexpr (BATCH_SIZE == 16) {
+            noc_async_read(helper(offset), out + 2048 * rank, bytes);
+        } else {
+            noc_async_read(helper(offset), out + 2048 * rank, face);
+            noc_async_read(helper(offset + face), out + 2048 * rank + 512, face);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(34, 4);
+}

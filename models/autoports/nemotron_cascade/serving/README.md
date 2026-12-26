@@ -42,3 +42,14 @@ sampling are available.
   15/15 decode steps sampled on host. The engine clamped the card's max_logprobs of 32 to 20,
   so the launcher explicitly sets 20. This was an HTTP scheduling check using host computation.
 * 01:46:29, measurement and corruption probes, estimate 0.15 agent-hours.
+* 01:49:09, measurements tested on the stand-in, actual 0.044 h. Commit 6170783f846, runner
+  elapsed 34.0 s. Streaming counts, timestamps and host step deltas were captured. A local warmup,
+  five timed 128/128 requests and staggered concurrent requests completed. No Cascade speed claim.
+* 01:48:47, TP4 fabric tail, estimate 1.0 h. Reading all BF16 faces of 84 tiled contributions
+  would send 172,032 bytes per rank. Only 5,376 B (B1) or 86,016 B (B16) are live. Two helpers
+  gather half each, then multicast over separate ring links in both directions. Payload per link
+  is 2,688 or 43,008 bytes, each travelling three hops in aggregate. The busiest link direction
+  carries 5,376 B at B1. Relative to the stock 18–23 µs all-reduce in the hardware notes, the
+  hoped-for saving is 8–13 µs per layer if the fused B1 tail finishes within 10 µs. This is a
+  bound for planning, pending a QB2 measurement. Compute consumes all four BF16 contributions in
+  the same rank order on every device, then adds the residual in FP32 before a single BF16 pack.

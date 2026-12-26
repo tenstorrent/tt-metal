@@ -1,0 +1,213 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Attach TP4 multicast and reduction to the last projection of a Cascade block.
+
+Each worker publishes its active BF16 faces to one of two x=10 helpers. Each
+helper sends its local slot to its three ring peers while receiving their slots
+at the same addresses. A separate global semaphore counts arriving packets on
+each helper, including packets that beat the destination program's launch.
+Alternate site 0 and 1 across the 52 layers. Before a sender can reuse site 0
+it must have received a site 1 packet from every peer, which those peers can
+only have sent after consuming site 0. Retain the Collective across traces.
+"""
+
+import time
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+KERNELS = Path(__file__).parent / "kernels"
+
+
+def _grid(x0, y0, x1, y1):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
+
+
+def _cb(index, count):
+    fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=2048)
+    return ttnn.CBDescriptor(total_size=2048 * count, core_ranges=_grid(0, 0, 9, 9), format_descriptors=[fmt])
+
+
+class Collective:
+    def __init__(self, mesh, batch):
+        if tuple(mesh.shape) != (1, 4) or not 1 <= batch <= 16:
+            raise ValueError("Expected a 1x4 TP mesh with 1..16 active rows")
+        self.mesh = mesh
+        self.batch = batch
+        self.payload = 42 * 64 * batch
+        self.chunk = min(self.payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 32 * 32)
+        self.helpers = [ttnn.CoreCoord(10, y) for y in range(2)]
+        self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
+        self.workers = _grid(0, 0, 9, 9)
+        self.all_cores = self.workers.merge(_grid(10, 0, 10, 1))
+        pages = (4 * self.payload + 2047) // 2048
+        memory = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(_grid(10, 0, 10, 1), (32, 32 * pages), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        self.sites = [
+            (
+                ttnn.empty(
+                    [1, 1, 32, 2 * pages * 32],
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=memory,
+                ),
+                ttnn.create_global_semaphore(mesh, _grid(10, 0, 10, 1), 0),
+            )
+            for _ in range(2)
+        ]
+
+    def _sender(self, program, rank, link, slot, sem, corners):
+        core = self.helpers[link]
+        target = self.targets[link]
+        args = ttnn.RuntimeArgs()
+        args[core.x][core.y] = [slot, sem, target.x, target.y, link, *corners]
+        sender = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "collective_sender.hpp"),
+            core_ranges=_grid(core.x, core.y, core.x, core.y),
+            compile_time_args=[self.chunk],
+            defines=[("BATCH_SIZE", str(self.batch))],
+            runtime_args=args,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        program.kernels = [*program.kernels, sender]
+        fabric = []
+        for delta in (1, -1):
+            fabric.append(1)
+            fabric.extend(
+                ttnn.setup_fabric_connection(
+                    mesh_device=self.mesh,
+                    src_fabric_node_id=self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, rank)),
+                    dst_fabric_node_id=self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, (rank + delta) % 4)),
+                    link_idx=link,
+                    program_descriptor=program,
+                    worker_core=core,
+                )
+            )
+        program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
+
+    def program(self, desc, site):
+        buf, sem = self.sites[site]
+        base, gate = buf.buffer_address(), ttnn.get_global_semaphore_address(sem)
+        mesh_program = ttnn.MeshProgramDescriptor()
+        semaphores = list(desc.semaphores) + [
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in (6, 7, 8)
+        ]
+        cbs = [*desc.cbs, _cb(34, 4), _cb(35, 1)]
+        for rank in range(4):
+            program = ttnn.ProgramDescriptor(kernels=list(desc.kernels), cbs=cbs, semaphores=semaphores)
+            writer = program.kernels[1].runtime_args
+            for i in range(84):
+                rt = writer[i % 10][i // 10]
+                rt[10] = base
+                for link, target in enumerate(self.targets):
+                    rt[11 + link] = target.x + (target.y << 8)
+                rt[13] = rank
+            corners = list(writer[0][0])[6:8]
+            for link in range(2):
+                self._sender(program, rank, link, base + rank * self.payload, gate, corners)
+            coord = ttnn.MeshCoordinate(0, rank)
+            mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
+        return mesh_program
+
+
+def probe(mesh, batch):
+    """Inject known producer tiles, check each chip and time alternating sites under trace."""
+    collective = Collective(mesh, batch)
+    print(f"B{batch} payload={collective.payload} chunk={collective.chunk}")
+    torch.manual_seed(721)
+    x = torch.randn(32, 2688, dtype=torch.bfloat16)
+    partial = torch.randn(4, 32, 2688, dtype=torch.bfloat16)
+    expected = partial[0].float()
+    for p in partial[1:]:
+        expected += p.float()
+    expected = (expected + x.float()).bfloat16()[:batch]
+
+    def upload(tensor, shard):
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh)
+        return ttnn.from_torch(tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=mapper)
+
+    residual = upload(x, False)
+    inputs = upload(partial, True)
+    output = upload(torch.zeros_like(partial), True)
+    rt = ttnn.RuntimeArgs()
+
+    def xy(pos):
+        p = mesh.worker_core_from_logical_core(ttnn.CoreCoord(pos, pos))
+        return p.x + (p.y << 8)
+
+    for i in range(100):
+        rt[i % 10][i // 10] = [
+            i,
+            residual.buffer_address(),
+            inputs.buffer_address(),
+            0,
+            0,
+            output.buffer_address(),
+            xy(0),
+            xy(9),
+        ] + [0] * 8
+    configs = {
+        "READER": ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+        "WRITER": ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        "COMPUTE": ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
+    }
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "collective_probe.hpp"),
+            core_ranges=collective.workers,
+            defines=[(role, "1"), ("BATCH_SIZE", str(batch))],
+            config=config,
+            runtime_args=rt,
+        )
+        for role, config in configs.items()
+    ]
+    desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=[_cb(6, 2), _cb(0, 1)], semaphores=[])
+    programs = [collective.program(desc, site) for site in range(2)]
+
+    def step():
+        for program in programs:
+            ttnn.generic_op([residual, inputs, output], program)
+
+    def check():
+        for rank, tensor in enumerate(ttnn.get_device_tensors(output)):
+            got = ttnn.to_torch(tensor).reshape(32, 2688)[:batch]
+            print(
+                f"rank={rank} maxerr={(got.float()-expected).abs().max().item()} matched={(got==expected).sum().item()}/{expected.numel()}"
+            )
+            torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+    step()
+    check()
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    step()
+    ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    ttnn.synchronize_device(mesh)
+    start = time.perf_counter()
+    for _ in range(100):
+        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh)
+    print(f"B{batch} us per layer including test input/output {(time.perf_counter()-start)*5000:.2f}")
+    check()
+    ttnn.release_trace(mesh, trace)
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(2)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    device = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+        l1_small_size=24576,
+        trace_region_size=16000000,
+    )
+    try:
+        for batch_size in (1, 16):
+            probe(device, batch_size)
+    finally:
+        ttnn.close_mesh_device(device)

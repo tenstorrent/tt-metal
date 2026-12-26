@@ -15,6 +15,8 @@ export VLLM_PLUGINS=tt,tt_model_registry MESH_DEVICE=P300x2 TT_METAL_TRACE_ALLOC
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false
 export CASCADE_SAMPLING_COUNTS="$PWD/sampling_counts.bin"
 export TT_MODEL_CLASS_OVERRIDES="TTNemotronHForCausalLM=models.autoports.nemotron_cascade.$class"
+worker_l1=$("$root/python_env/bin/python" -c "import ttnn; print(ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024)" | tail -1)
+[[ $worker_l1 =~ ^[0-9]+$ ]]
 exec "$root/python_env/bin/python" -m vllm.entrypoints.openai.api_server \
     --model "$ckpt" --served-model-name "$name" --host 127.0.0.1 --port 8394 \
     --tensor-parallel-size 1 --dtype bfloat16 --max-model-len 1048576 --block-size 128 \
@@ -24,4 +26,4 @@ exec "$root/python_env/bin/python" -m vllm.entrypoints.openai.api_server \
     --reasoning-parser nano_v3 --reasoning-parser-plugin "$ckpt/scripts/nano_v3_reasoning_parser.py" \
     --enable-auto-tool-choice --tool-call-parser qwen3_coder --max-logprobs 20 --enable-prompt-tokens-details \
     --generation-config vllm --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":-1}' \
-    --additional-config '{"tt":{"fabric_config":"FABRIC_1D","trace_mode":"none","dispatch_core_axis":"col"}}'
+    --additional-config '{"tt":{"fabric_config":"FABRIC_1D_RING","worker_l1_size":'"$worker_l1"',"trace_mode":"none","dispatch_core_axis":"col"}}'
