@@ -314,9 +314,16 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         if rel_worst(o1.reshape(16, -1), oref.reshape(16, -1)) > 1e-2:
             sink = np.exp(d.hc.w(f"model.layers.{l}.self_attn.learnable_sink_param").reshape(-1))
             fit = lambda a, b: round(float((a @ b) / (b @ b)), 2)
-            for v in (u, 0):
-                for k in range(4):
-                    print(f"RES   core {k} of head 1, user {v}", [fit(ol[0, 4 + k, v, 16 * p :][:16], oref[v, 1, 16 * p :][:16]) for p in range(32)])
+            for i in (0, 1, 9):  # where does each piece of 16 values come from: the raw sums of (chip, piece), by correlation
+                raw = got[0][i // 8, :, i % 8].reshape(4, 32, 16)
+                raw5 = np.concatenate([raw, raw.sum(0)[None]])  # 4: all chips
+                out = []
+                for p in range(32):
+                    x = o1[u, i, 16 * p :][:16]
+                    c = (raw5 @ x) / (np.linalg.norm(raw5, axis=2) * np.linalg.norm(x) + 1e-30)
+                    b = np.unravel_index(np.abs(c).argmax(), c.shape)
+                    out.append((int(b[0]), int(b[1]), round(float(c[b]), 3), round(float((x @ raw5[b]) / (raw5[b] @ raw5[b])), 4)))
+                print(f"RES   head {i} (1 / divisor {1 / (den[i] + sink[i]):.4f}): piece <- chip, piece, correlation, factor", out)
             for v in ():
                 for i in (0, 1, 4, 9, 31):
                     print(f"RES   user {v} head {i}: device / reference by 16 values", [fit(o1[v, i, 16 * p :][:16], oref[v, i, 16 * p :][:16]) for p in range(32)])

@@ -167,7 +167,6 @@ void kernel_main() {
                 };
                 auto result = [&](uint32_t u) {  // a user's o, 32 pieces of 16 values, to row u of the next product's input
                     d16::take(H);
-                    if (r == 2) { const uint32_t t0 = get_timestamp_32b(); while (get_timestamp_32b() - t0 < 27000) {} }  // EXPERIMENT
                     for (uint32_t f = 0; f < 32; ++f) one(B + OLU + u * 1024 + f * 32, get_noc_addr(B + OL + f * 512 + u * 32), 32);
                 };
                 uint32_t last = U;

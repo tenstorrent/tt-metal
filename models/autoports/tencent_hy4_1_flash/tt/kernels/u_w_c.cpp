@@ -427,10 +427,7 @@ void kernel_main() {
                     copy_tile(B32, 0, 0);
                     copy_tile(B32, 1, 1);
                     MATH(({ SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, u_dsa_out, 0, VectorMode::RC_custom, t[T_BIG]); }));
-                    if (r == 1) MATH((ckernel::tensix_sync()));  // EXPERIMENT
                     to_pack();
-                    if (r == 1) PACK((ckernel::tensix_sync()));
-                    if (r == 3) pack_reconfig_data_format<true>(B32);
                     wr(B32, B + OLU + u * 1024);
                     pack_tile<true>(0, B32, 0);
                     tile_regs_release();

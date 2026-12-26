@@ -138,3 +138,9 @@ Floor per chip in us, 16 users of the same length (paper):
 | = list of the certain groups (latents can be read from here on) | 5.5 | 13.1 | 39 |
 | candidates: exchange 1.8, choice 0.8 | 2.6 | 2.6 | 2.6 |
 | = final list | 8.1 | 15.7 | 42 |
+
+While a user's scores come in, a core notes those probably above the cut (about twice its fair share of the 511 best, by the histogram so
+far); after the cut only they are looked at. If the cut lies lower than that, or groups are chosen by number (ties), all scores are.
+
+New tokens' keys (v_kb.hpp, v_kc.hpp): K core 16 + layer % 8 of the owner chip of a user's group norms the token's key, writes it to the slot's
+list, and with a group's last token pools the four and writes the pooled key into the index page, after the selection of the same layer.
