@@ -203,7 +203,7 @@ def run_compressed_custom_mm(
     perf_report=None,
     run_types=None,
     loop_factor=1,
-    source="sources/quasar/compressed_custom_mm_quasar_test.cpp",
+    kernel_templates=(),
     pack_in1=pack_compressed_in1,
     requires_vector_ext=False,
     ttsim_skip_reason=TTSIM_SKIP_REASON,
@@ -214,7 +214,7 @@ def run_compressed_custom_mm(
     test source implements the L1_TO_L1 run type only, see there.
 
     The other keyword arguments select the kernel. Their defaults are the tile version of this
-    module; test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing, the
+    module; test_face_compressed_custom_mm_quasar.py passes the template parameter, the in1 packing, the
     build option and the ttsim skip reason of the face version.
     """
     if is_perf and perf_report is None:
@@ -266,12 +266,13 @@ def run_compressed_custom_mm(
     in0_faces = pack_in0_faces(in0_buffer, in0_buffer_tiles, FORMATS.input_format)
 
     test_config_kwargs = dict(
-        test_name=source,
+        test_name="sources/quasar/compressed_custom_mm_quasar_test.cpp",
         formats=FORMATS,
         templates=[
             LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(FIDELITY),
             DEST_SYNC(dest_sync),
+            *kernel_templates,
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
