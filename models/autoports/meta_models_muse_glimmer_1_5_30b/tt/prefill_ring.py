@@ -23,14 +23,18 @@ NOC0 = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RI
 
 # ---- cores (logical): 4 teams of 26 (stream s of team t), chains of 4 for a weight stream, 6 helpers
 PAIR = [0, 2, 7, 9]  # first column of team t's column pair
-# groups 0..9: columns 0, 2, 7, 9 of row g; 10..19: columns 8, 10, 1, 3 of row g - 10; 20..25: columns 4..6, rows p, p+2, ..
+# groups 0..9: columns 0, 2, 7, 9 of row g; 10..19: columns 8, 10, 1, 3 of row g - 10; 20..25: columns 4..6, every second row
 FABRIC = [(4, 8), (5, 8), (6, 8), (4, 9)]  # (link 0, +), (link 0, -), (link 1, +), (link 1, -)
 KVCAST = (5, 9)
 ALL = [(x, y) for x in range(11) for y in range(10)]
-# streams by DRAM bank: 0-3 sit left (NoC column 0), 4-7 right; the reader is the first core of the chain
-LEFT = [1, 9, 17, 3, 11, 19, 24, 2, 10, 0]  # rows 0..9 at column 0 (bank 1 enters at row 0, 3 at 3, 2 at 7, 0 at 9)
-RIGHT = [12, 5, 13, 21, 7, 15, 6, 14, 22, 4]  # rows 0..9 at column 8 (bank 5 at row 1, 7 at 4, 6 at 6, 4 at 9)
-MID = [18, 8, 16, 20, 23, 25]
+# Streams by DRAM bank, so that no NoC0 link carries much more than the 3.25 streams of one bank (tests/test_prefill_stream.py).
+# NoC0 runs +x, then +y; a bank's traffic enters at row 9, 0, 7, 3 (banks 0-3, column 0) and 9, 1, 6, 4 (banks 4-7, column 8).
+# The side columns take a bank's streams from its row downwards; one stream of banks 1, 2, 5, 7 is read in the middle columns,
+# in the bank's own row; 24 and 25 (four banks each) sit there too.
+LEFT = [8, 16, 1, 9, 3, 11, 19, 2, 10, 0]  # rows 0..9 at column 0
+RIGHT = [12, 20, 5, 13, 7, 15, 6, 14, 22, 4]  # rows 0..9 at column 8
+MID = [17, 23, 24, 18, 21, 25]
+MID_ROW = [0, 4, 2, 7, 1, 3]  # row of the reader
 
 
 def chain(g: int) -> list:
@@ -39,8 +43,7 @@ def chain(g: int) -> list:
         return [(x, g) for x in (0, 2, 7, 9)]
     if g < 20:
         return [(x, g - 10) for x in (8, 10, 1, 3)]
-    x, p = 4 + (g - 20) % 3, (g - 20) // 3
-    return [(x, p + 2 * i) for i in range(4)]
+    return [(4 + (g - 20) % 3, (MID_ROW[g - 20] + 2 * i) % 8) for i in range(4)]
 
 
 STREAM_OF_GROUP = LEFT + RIGHT + MID

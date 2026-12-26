@@ -1,5 +1,4 @@
-"""The prefill's weight stream alone (PF_DBG=8): GB/s per chip over 4 layers. Usage: [RxN,..]; options: PF_TRIDS, PF_VC, PF_FWD=0
-(the first core of each chain only; the others never start: a bound, run it last)"""
+"""The prefill's weight stream alone (PF_DBG=8): GB/s per chip over 4 layers. Usage: [RxN,..] [trids,..] [vc,..]"""
 import itertools, os, sys
 
 os.environ["PF_DBG"] = "8"
@@ -13,7 +12,7 @@ try:
     ck, nl = L.Checkpoint(), 4
     w = {l: {k: L.upload(mesh, lambda: 1 / 0, "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"} for l in range(nl)}
     kv = {l: kv_tensor(mesh, 64) for l in range(nl)}
-    for b, trids, vc in itertools.product((sys.argv[1] if len(sys.argv) > 1 else "2x2,1x1").split(","), (3, 4, 6), (0, 1)):
+    for b, trids, vc in itertools.product((sys.argv[1] if len(sys.argv) > 1 else "2x2,1x1").split(","), *[map(int, sys.argv[i].split(",")) if len(sys.argv) > i else (d,) for i, d in ((2, 4), (3, 1))]):
         os.environ["PF_TRIDS"], os.environ["PF_VC"] = str(trids), str(vc)
         pf = P.Prefill(mesh, ck, w, kv)
         plan = P.Plan(*map(int, b.split("x")))
@@ -21,9 +20,16 @@ try:
         prog = pf.build(plan, x_in=x, prof=True)
         for _ in range(2):
             pf.run(prog, []); ttnn.synchronize_device(mesh)
-        d = ttnn.to_torch(ttnn.get_device_tensors(pf.sync)[0]).to(torch.int64).reshape(110, 512) & 0xFFFFFFFF
-        t = d[d[:, 16] == 2][:, 256:260].reshape(-1, 2, 2)[..., 1]
-        us = (t[:, 1] - t[:, 0].min()).float() / 1350
+        order = [(int(c.x), int(c.y)) for c in ttnn.corerange_to_cores(P.crs(P.ALL), None, True)]
+        for chip in (0, 1):
+            d = ttnn.to_torch(ttnn.get_device_tensors(pf.sync)[chip]).to(torch.int64).reshape(110, 512) & 0xFFFFFFFF
+            at = {c: d[order.index(c)] for c in P.CORES.values()}
+            assert all(int(v[16]) == 2 for v in at.values()), [c for c, v in at.items() if int(v[16]) != 2]
+            t0 = min(int(v[257]) for v in at.values())
+            end = {k: (int(at[c][259]) - t0) / 1350 for k, c in P.CORES.items()}
+            by = {u: max(end[u, t] for t in range(4)) for u in range(26)}
+            print(f"STREAM chip {chip} ends by stream (us): " + " ".join(f"{u}(b{u % 8 if u < 24 else '*'} {P.chain(P.GROUP_OF_STREAM[u])[0]}):{v:.0f}" for u, v in sorted(by.items(), key=lambda q: q[1])))
+        us = torch.tensor(list(end.values()))
         n = nl * plan.NH * (24 * (156 + 37) + 2 * (156 + 11)) * 26112
         print(f"STREAM {b} slots {plan.w_slots} trids {trids} vc {vc}: last core {us.max():.0f} us, median {us.median():.0f}, first {us.min():.0f}; "
               f"{n / us.max() / 1e3:.0f} GB/s by the last core, {n / us.median() / 1e3:.0f} by the median", flush=True)
