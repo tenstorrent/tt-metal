@@ -1,8 +1,7 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
 Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. In the backend since 6fa4716d2b4, **off by default**
-(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until the groups on own_quantum are compared, and soak and server session with the final build
-have passed.
+(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until soak and server session with the final build have passed.
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -660,6 +659,12 @@ Spent before this: 1.6 h (bound), about 3 h (pass), about 2 h (reference, accept
 API tests and the same-text check pass. It speeds up one user only: at 16 users the experts are most of the step and grow with every row.
 
 ## Uncertain
-- **own_quantum from 2048 on:** the pass's KL is 0.00116 higher than the one-user program's (0.00042 to 0.00190), without a cause yet. The four texts together are inside the bounds (KL 0.0169, top-1 95.69).
+- **own_quantum from 2048 on:** the pass's KL is 0.00116 higher than the one-user program's (+-0.00061; 0.01952 against 0.01836, 2,048 positions). **Cause not found.** The four texts together are inside the bounds
+  (KL 0.0169, top-1 95.69). What is known (3e0a69de436, `1226_172255_spec.log`):
+  - Not the choice of groups, as far as it was looked at (layer 41, every 20th position, 103 positions; reference: fp32 arithmetic with the devices' weight formats): of its 511 groups the pass misses 4.01, the one-user step
+    4.62 (difference -0.61 +-0.33). Whether the pass misses more groups at a position has nothing to do with its KL there (correlation -0.04). The other 11 sparse layers were not compared.
+  - It sits in few positions: the median difference is 0, the pass is worse at 53.8 %, and 50 of the 2,048 positions make 76 % of the sum. They are positions where both programs are far from fp32.
+  - It does not come back on own_swe32k: +0.00011 over 17,509 positions, and no stretch of 2,048 scored positions there exceeds +0.00072.
+  - The run ended with exit code 1 after these results: its second text, mixed4k, has no stored reference for the groups any more, so that control is missing.
 - **32K and up**: acceptance is measured on one text (long32k, 954 anchors). The drafter sees 2048 positions, chosen by the target, at any length. The time of a pass there is to be measured from a current commit.
 - **Texts**: four, all long science answers with thinking. The six short texts range from 2.2 (prose) to 4.1 (tool call) tokens per pass.
