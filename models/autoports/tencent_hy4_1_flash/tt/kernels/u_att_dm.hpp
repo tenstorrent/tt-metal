@@ -59,6 +59,7 @@ struct Attend {
             if (b * 64 + 64 >= n1) all();
             const bool last = b * 64 + 64 >= m;
             noc_async_read_barrier();
+            stamp(B, half ? DM1 : DM0, item, (half ? 4 : 13) + (b != 0));
             if (last && (int32_t)pos >= 0 && (pos >> 2 & 3) == chip && ((m - 1) >> 2 & 1) == half) own_row(l[m - 1], m - 1);
             if (!half) {
                 volatile tt_l1_ptr uint32_t* d = L(B + UBD + (b & 1) * 16);
