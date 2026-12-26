@@ -5,9 +5,24 @@
 from typing import Union
 
 
+def dot_access_getattr(dictionary: dict, name: str):
+    # __getattr__ has to raise AttributeError: hasattr, getattr with a default and copy.deepcopy rely on it.
+    try:
+        return dict.__getitem__(dictionary, name)
+    except KeyError:
+        raise AttributeError(f"'{type(dictionary).__name__}' object has no attribute '{name}'") from None
+
+
+def dot_access_delattr(dictionary: dict, name: str) -> None:
+    try:
+        dict.__delitem__(dictionary, name)
+    except KeyError:
+        raise AttributeError(f"'{type(dictionary).__name__}' object has no attribute '{name}'") from None
+
+
 class DotAccessDict(dict):
-    __getattr__ = dict.__getitem__
-    __delattr__ = dict.__delitem__
+    __getattr__ = dot_access_getattr
+    __delattr__ = dot_access_delattr
 
 
 def make_dot_access_dict(dictionary: Union[dict, DotAccessDict], *, ignore_types=None) -> DotAccessDict:
