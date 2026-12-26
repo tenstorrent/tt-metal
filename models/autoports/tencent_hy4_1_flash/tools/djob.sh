@@ -11,16 +11,28 @@ export TT_METAL_HOME=$CK PYTHONPATH=$CK${PYTHONPATH:+:$PYTHONPATH} ARCH_NAME=bla
 export TT_METAL_CACHE=${TT_METAL_CACHE:-/home/ttuser/bringup-hy41-opus56/.cache/tt-metal-cache}
 LOG=$WORK/logs/$(date -u +%m%d_%H%M%S)_$N.log
 exec 9>$WORK/jobs/device.lock
-# DJOB_FIRST=1: goes before the others that wait (for the job the most work depends on; not for routine runs)
-[ -n "$DJOB_FIRST" ] && { FIRST=$WORK/jobs/first.$$; : >"$FIRST"; trap 'rm -f "$FIRST"' EXIT; }
-others_first() { for f in $WORK/jobs/first.*; do [ -e "$f" ] || continue; kill -0 "${f##*.}" 2>/dev/null && return 0; rm -f "$f"; done; return 1; }
+# The queue: a ticket per waiting job, class.arrival.pid, taken in that order. Class 0: DJOB_FIRST=1 (for the job the most work
+# depends on; not for routine runs), and every job that has waited 15 minutes. Class 1: the others.
+Q=$WORK/jobs/queue; mkdir -p "$Q"; TICKET=$Q/$([ -n "$DJOB_FIRST" ] && echo 0 || echo 1).$(date +%s%N).$$
+: >"$TICKET"; trap 'rm -f "$TICKET"' EXIT
+head_of_queue() {  # -> the pid whose turn it is
+  local f b c t p old=$(( ($(date +%s) - 900) * 1000000000 ))
+  for f in "$Q"/*; do
+    b=${f##*/}; c=${b%%.*}; p=${b##*.}; t=${b#*.}; t=${t%.*}
+    kill -0 "$p" 2>/dev/null || { rm -f "$f"; continue; }
+    [ "$t" -lt "$old" ] && c=0
+    echo "$c $t $p"
+  done | sort -k1,1n -k2,2n | head -1 | cut -d' ' -f3
+}
 while :; do
+  [ "$(head_of_queue)" = $$ ] || { sleep 1; continue; }
   flock 9
-  if [ -z "$FIRST" ] && others_first; then flock -u 9; sleep 2; continue; fi
-  break
+  [ "$(head_of_queue)" = $$ ] && break  # nobody with precedence came meanwhile
+  flock -u 9
 done
+rm -f "$TICKET"
 if lsof /dev/tenstorrent/* >/dev/null 2>&1; then echo "djob: boards busy with a process outside the queue:"; lsof /dev/tenstorrent/* | head -5; exit 97; fi
-S=$(date +%s); [ -n "$FIRST" ] && rm -f "$FIRST"; echo "djob[$N] start $(date -u +%FT%TZ) log $LOG"
+S=$(date +%s); echo "djob[$N] start $(date -u +%FT%TZ) log $LOG"
 setsid "$@" >"$LOG" 2>&1 9>&- &
 P=$!; RC=; WHY=
 trap 'kill -TERM -- -$P 2>/dev/null; WHY=signal' TERM INT
