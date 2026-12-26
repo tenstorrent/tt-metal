@@ -126,7 +126,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P1 experts stage (scheme C) on layer 2, real routes | 3 | 0.6 | 1.43 ms simulated at 2048, 0.86 at 128 | 1.77 ms, 0.96 ms |
 | P2 2D matmul engine reading the decode image; router, pre, shared gate and up done, post, down, o_proj, dense MLP open | 3 | 0.4 so far | 85 % of FPU floor | 81 % attention set, 54 % MLP set |
 | P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | 0.5 | errors at bf16 rounding; shuffles 7.6 + 5.7 us at 128 tokens (wire) | both correct, not yet chained; boundary 35 us, shuffles 34-51 us at 128 |
-| P4 SWA attention and its rings | 3 | | | |
+| P4 SWA attention and its rings | 3 | 3.7 (0.8 of them waiting for the boards) | | correct at 128, 512, 2048 tokens; 92-130, 177-200, 556-565 us |
 | P5 DSA index, selection, attention, state | 4 | 3.0 so far (01:31-04:31, more than one of them waiting for the boards) | floors in the table below | correct at 128, 512, 2048 tokens; choice of groups up to 1M tokens before the chunk; 3 to 9 times the floor |
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
 | P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 so far (02:36-03:34, 128 tokens) | about 48 ms estimated at 128, target 200 | 88.3 ms at 128 tokens, correct |
@@ -204,7 +204,65 @@ order in which rows reach an adder core (fixed by a grid of 2^-21, as in decode)
 slices of an expert in bf16, which followed from the worker instead of the task. That was all: the whole model
 gives the same logits bit for bit in four runs (128 tokens).
 
+### The experts stage stopped now and then: a wrong answer from an atomic
+
+What happened. A test with 128 and 512 tokens stopped once in a trace run, and a server on 128 tokens stopped once after minutes of work.
+In the first dump all 8 readers with number 0 were short of requests while two workers waited. In the second, read from the stopped chip:
+48 tasks, 126 draws, all counted; the last answers of the 78 workers were 48 .. 125 without 119; the worker that should have had 119 held
+0xffffffff.
+
+Cause. Workers took their next task with an atomic add on a counter on worker 0, which draws from it too. Quoted from
+https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/NoC/Atomics.md (shared with Blackhole), section "Hardware bug
+(Blackhole): a response can carry the wrong `Result`":
+
+> The value that a request with `NOC_CMD_RESP_MARKED` writes back to `NOC_RET_ADDR_LO` is sometimes not its own `Result`. The atomic
+> operation itself is always performed correctly at the target, and the response is still counted [...] This happens at the target tile,
+> when another atomic that sends no response is still being performed against the target's L1, by the same NIU (so on the same NoC), as
+> the request's own operation starts. Such atomics are: Atomic requests without `NOC_CMD_RESP_MARKED`, from any tile, unicast or
+> broadcast. The writes of `Result` for atomic requests that the target tile itself issued with `NOC_CMD_RESP_MARKED` on that NoC [...]
+> The value written back is then either a 32-bit word from the 16 bytes that the other atomic operated on [...] or that word
+> bitwise-ORed with the correct `Result`. [...] Limiting the initiating tile to one outstanding atomic request is not sufficient.
+
+So a worker could be given worker 0's last ticket again: one task twice, another never. A version that put a mark (0xffffffff) into the
+answer's word first, because I took the answer to be late, was given the mark and waited for ever.
+
+Probe (tests/test_p_draw.py: 78 cores draw at once, rows as in the stage beside it, 4 chips):
+
+| Task counter on | Task numbers wrong | of | Row numbers wrong | of |
+|---|---|---|---|---|
+| worker 0, which draws too | 383 | 37,440,000 | 0 | 99,840,000 |
+| reader 0, which does not | 0 | 37,440,000 | 0 | 99,840,000 |
+
+Fix. The counter is on reader 0. Atomics that a core with a counter whose answers are used can issue or receive while draws are under way:
+
+| Core, NoC | Who | Atomics |
+|---|---|---|
+| reader 0, NoC 0 (tasks) and all 32 readers, NoC 1 (rows): issued | p_x_read, p_x_send, p_x_serve | none: DRAM reads, plain writes, flags as plain writes |
+| | p_x_add (compute) | none, no NoC |
+| | firmware at a kernel's end | none: a plain inline write to the dispatcher's stream register (firmware_common.h, notify_dispatch_core_done) |
+| | kernels of earlier programs on these cores | none left: every p_ kernel with atomics ends behind an atomics' barrier, and an answer is written before it is counted |
+| reader 0, NoC 0: received | p_x_work on 78 workers | draws; at a worker's end its two sums and one count: all answered, and answered requests are served one at a time |
+| 32 readers, NoC 1: received | p_x_out on 78 workers | draws of rows, answered |
+| all, either NoC: received | fabric routers (arrivals of the shuffle before) | answered: Blackhole's noc_fast_atomic_increment turns every unanswered request into an answered one; and a core waits for all its arrivals before that program ends |
+| workers | semaphores of the index phase, draws | answered, written into the workers' own L1; no worker holds a counter whose answers are used |
+
+No other kernel of prefill uses the value an atomic returns.
+
+Check that stays: every worker adds up its tickets and their squares; reader 0 compares with the sums for 0 .. n - 1 and holds the stage if
+they differ. A count would not do, it is right when one task is done twice and one never. The adders need none: each takes slots
+0 .. n - 1 one after the other, so a slot number given twice leaves another slot empty and the adder waits.
+
+Were wrong tokens possible before the fix? Yes. The stage could end with wrong sums if the task done twice (a) and the one never done (b)
+needed the same reader (a = b mod 4) and had the same number of tokens for each of the 32 adders. On the real routes of four texts
+(layers 2, 5 and 11 where there are stage files) this holds for 4.6e-4 of the pairs at 128 tokens and 4.7e-5 at 512: about one silent error
+in 2,000 stops at 128 tokens. Assumed: a is any of the 156 tickets before b (up to two rounds of the workers), all equally likely. Not
+covered: answers that are two numbers OR-ed. Stops seen at 128 tokens so far: one, in the version with the mark, where the wrong answer
+was the mark and could not end in wrong sums. Results at 128 tokens measured before the fix (below and in the served figures) carry
+this doubt; those of the whole model agreed with forced decode and, repeated, bit for bit.
+
 What the simulation and I got wrong:
+- I called the lost task a late answer, from reading the code, and told the others so before a test had shown it. The count of late
+  answers was 0 in half a million; the ISA documentation had the cause. Look there first when a primitive misbehaves.
 - My first prompt test scored positions 128-189 of mixed4k, which are not the assistant's: there forced decode is 0.60 nats from fp32
   too, so the test said nothing about prefill. It now scores the assistant's tokens only, like tests/test_model.py.
 - The first chain gave NaN: one matmul table for all layers of a kind, though layer 0, the engram layers (1, 21 and 11, 31) and the
