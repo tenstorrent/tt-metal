@@ -1,4 +1,4 @@
-Status: current: server session on 6ccbcdf5d03 (speed, 22 API tests, SWE short, GPQA-10, calibration text) | started at: 2026-12-26T10:58:00Z | next: served 16-user speed sweep and mixed load, drafter, prefill past 2048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: the server on 6ccbcdf5d03 stopped in a 16-user step after 18 min: cause (soak test with named waits) | started at: 2026-12-26T11:17:00Z | next: fix and qualification, server session again (SWE short, GPQA-10), 16-user speed sweep | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -271,6 +271,19 @@ not yet (corrected test queued).
 Six-layer chains 9.41 / 14.42 / 37.85 ms at 128 / 512 / 2048 (13.06 / 19.91 / 51.73 before), every accuracy line as before. All seven jobs passed: experts
 right in 36 cases, seven prompts behind a cached prefix with the same KL as before, a wrong sum ends in an exception after 31.0 s, soak of 600 chunks in
 490 s with both kinds of garbage, 40 of 40 repeats of logits and state equal. Traces 24.5 MB per chip.
+
+### Server session on 6ccbcdf5d03 (10:58-11:17Z, log 1226_105738_serve8000): stopped, build not released
+
+128 in / 128 out at one user: first token 75.2 ms, 159.7 tokens/s (5 requests; 100 requests: 76.0 ms, 159.6). First token by prompt length, two requests
+each: 128 0.075 s, 512 0.118, 2048 0.282, 4096 0.586, 8192 1.231, 32768 5.601. API parameter tests 22 of 22. The 131,072-token prompt with 640 tokens of
+the model's own was answered; 82 of the calibration requests too.
+**Defect, open: at 11:16:50Z, about 30,000 16-user steps into the session, a step gave no tokens** (feed 61909, 10 s; two rows in use at about 38,162 and
+27,278, plain decode) and the server ended. The process left no dump, so it is not known whether the chips or the host's loop stopped. The qualification had
+run 7,200 steps of 16 users: too few for a fault this rare. SWE-bench short was cut off by it and has no result. From now on: the backend prints the host
+loop's state and its last 48 operations before it ends (HY41_TRIAGE: also a triage dump), and tests/test_soak.py mixes all served programs for as long as asked.
+
+"batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
+be reset while requests run), so its chunks differ. Expected to explain the difference; to be checked with a cache key per run.
 
 ### One user on 6ccbcdf5d03 (10:58Z, logs 1226_100101_repeat, 1226_105042_model)
 
