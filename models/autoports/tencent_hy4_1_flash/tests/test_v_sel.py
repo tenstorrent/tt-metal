@@ -10,7 +10,7 @@ slow: a K core that has no batches in item 3 has a compute thread that comes 100
 miss, copy, list (context 40960): two rows only, chosen by the host's own count so that a word of L1 that is awaited as the end of a message
 holds that value already, from other data. miss: two counts of a histogram (0, 1) equal the number of a core's list at item 1024, the 86th
 step after the counters began; its groups would be missing. copy: the same, and what would be taken for the list's length is 65536 or more.
-list: a word of a core's list equals the number of a histogram of the next item, whose core comes 30 us late.
+list: a word of a core's list equals the number of a histogram of the next item, whose core comes 100 us late.
 Items: all 16 users; the same in other rows; user 0 alone; user 0 between users with other positions (unused rows, short and long
 contexts); the first again `repeats` times. Checks: scores against fp64; every list against the exact choice from the device's own
 scores (last item) or from fp64 (every item, but for groups within the error of the cut); every user's list the same in all items,

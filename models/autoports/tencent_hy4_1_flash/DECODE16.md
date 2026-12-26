@@ -299,6 +299,52 @@ Not taken, open: counting and lists on both data-movement RISCs (even batches on
 comes after 39 instead of 45 us (both with the interleaved scorer), mostly because each RISC makes half of the lists; at 4K nothing changes, and
 at 128K it takes 100 instead of 94 us, as A counts instead of asking for key pages. It would pay between those, for about 4 KB more code.
 
+### Defect: a tag met by data (found 2026-12-26, in all builds with this selection up to 6ccbcdf5d03)
+Messages end in a tag, `item << 6 | round or place`. On a user core the K cores' lists (SEL, 15 places of 3088 B) and their histograms (HIN, 24 of
+1024 B) share the same memory: the histograms are summed before the lists come. The header of list r (r <= 6) lies in the histogram of the user's K core 3 (r + 1), and the
+word that carries the list's tag is a pair of its counts, buckets 8 r + 7 (upper half) and 8 r + 6. The item number counts the sparse layers since the program's image was loaded, so item 1024 (step 86, layer
+9) has the tags 0x10000, 0x10001, ...: "one score in the upper bucket, r in the lower". The user core then takes the histogram for the list:
+- the counts before it are small: a few groups from anywhere instead of up to 511: wrong tokens;
+- the first pair has a count in its upper half: 65,536 or more words are copied over the core's L1: the program stops.
+Items 1024 k + s have the tags of counts (k, 64 s + r), so it is not only item 1024. It needs a user on at least four K cores: few rows, long ones. 16 rows of the same length never
+have that, so none of the tests did. The other way round is possible too, a word of a list that equals a histogram's tag.
+
+Seen: the soak of 11:34Z on 6ccbcdf5d03, 9 rows with wrong tokens (another 10 were the test's own, see below) and then a stop in step 86 after a load (L1 of all cores in
+work/logs/soak1.triage.1.npz: one core at item 1024 with more than 142,000 words copied). tests/test_v_sel.py `miss`, `copy` and `list` choose rows for it on the host.
+Every accuracy figure of this program past position 2048 from builds before the fix may contain a few wrongly chosen groups.
+
+Fixed by: the list's tag has its top bit set, which a count (at most 96 x 64 on one core) never has; the histograms' tag words are cleared before
+the query goes out. They cannot be chosen freely instead, a list's order value can be any number. Nothing late lands behind the clearing: all lists
+of the row's item before have been waited for, each is one packet, its header last; and a histogram is made from the query. Rows below 2048 and rows not in use take no part.
+
+**Second hole**: a K core without batches in an item did not wait for its compute threads, and the table's tag could be overwritten by the next item before a
+thread saw it, which then waited for ever. Seen in a run that stood for another reason (1226_112107_g8). Number of segments, "last pass" and
+item are one word now, and a thread that finds a later one knows that there was nothing for it. Test: `slow`, a compute thread that comes late to such an item.
+
+Tags that are waited for, what else can lie there, and why the next one cannot come first:
+
+| Word | Who waits | Other data there | The next writer |
+|---|---|---|---|
+| HIN, last word | user core | lists: any value, so cleared first | needs the query |
+| SEL, header | user core | histogram counts: top bit | needs the query |
+| SEGH + 8 | the K core's compute threads | none | does not wait: later numbers are accepted |
+| SEGH + 12 | K core, B | none | waits for BUSY = 0, which B writes |
+| Q, QTAG; V_IN | K core; user core | none | the next item's query needs this item's result |
+| CUT; CMD | K core; user core's compute | none | needs the next histogram; its answer |
+| HX, AX | user core | none | needs this core's packet of the same round, sent after the read |
+| LDESC, LSLOT, LCAND; LIQ, LQV, LOC | lane | none | needs the other chips' packets, which need these |
+| C_L1, C_L2, URDY, UBD, UCL | user core's other threads | none | needs the thread's own work |
+| UIP, UQST, UCH | user core | none | needs this chip's part of the same item |
+| S_KWIN, KQ | window K core | none | needs the item's output |
+| KIN (a new token's key) | K cores 16-23 | none | **by time only**: the same core's turn comes at the earliest 4 sparse layers later (layers 33, 37, 41 and then 1, 5, 9 of the next step): 10 layers, about 5 ms at 0.5 ms each, against 10-20 us of work |
+
+KIN is checked in builds with wait limits: a key that was replaced while it was in use is noted like a wait that gave up.
+
+Do companions matter? No. A user's list has the order of its batches wherever the split between K cores falls, and the cuts come from summed histograms. In the
+soak's log 91 of 91 comparisons between different sets of rows are equal, for slots past 2048 restarted with their own state and without item 1024 k in between.
+Restarting a slot needs its state: the keys of an unfinished group of 4 tokens lie once per slot, layer and chip and are overwritten 4 groups later. The
+server restarts only at multiples of 256 and from snapshots.
+
 Measured (commit 45bf14fdbc9), slowest of 16 users of about the same length, us from the start of the item (list of the certain groups / final
 list): 4K 15.6 / 17.5, 32K 41.9 / 44.5, 128K 83.6 / 86.5, 256K in two passes 163.8 / 168.0. Many equal scores at 32K 70.9 / 73.4, scores outside
 the histogram at 4K 43.1 / 44.6.
