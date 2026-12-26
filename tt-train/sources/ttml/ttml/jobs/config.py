@@ -482,7 +482,7 @@ def _multi_rank_active() -> bool:
     return False
 
 
-def read_device(yaml_config: Mapping[str, Any]) -> Any:
+def read_device(yaml_config: Mapping[str, Any], *, _check_runtime_env: bool = True) -> Any:
     """``device_config``, validated with :class:`DeviceConfigBlock` and converted to ``ttml.common.config.DeviceConfig``:
     data parallel (``enable_ddp``), with tensor parallel (``enable_tp``) or not, or FSDP (``enable_fsdp``, with
     ``fsdp_replicate_params``). Unsupported parallelisms are refused here before constructing C++ ``DeviceConfig`` or
@@ -498,7 +498,7 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
         "device_config.enable_cp": parsed.enable_cp or parsed.cp_sharding is not None or parsed.cp_reuse_forward_kv,
         "device_config.enable_sp": parsed.enable_sp,
         "device_config.moe_axis": parsed.moe_axis >= 0,
-        "multi-rank distributed context": _multi_rank_active(),
+        "multi-rank distributed context": _check_runtime_env and _multi_rank_active(),
     }
     if on := [key for key, value in refused.items() if value]:
         raise ValueError(f"ttml.jobs doesn't run {', '.join(on)} yet")

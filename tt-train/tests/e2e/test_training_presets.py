@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The built-in training presets of this machine's device type, each run at its limits: a short SST-2 job as long
-and as wide as the preset allows, whose validation loss must fall. What a preset's limits claim is what this ran, on
-a local model directory whose ``config.json`` matches the preset's ``hf_config``.
+"""The built-in training presets of this machine's device type, each run at its limits: a short SST-2 job at the
+preset's max sequence length (and LoRA limits, when applicable), whose validation loss must fall. What a preset's
+limits claim is what this ran, on a local model directory whose ``config.json`` matches the preset's ``hf_config``.
 
     TT_TRAINING_DEVICE_TYPE=p150 python -m pytest tt-train/tests/e2e/test_training_presets.py
 
@@ -56,11 +56,10 @@ def _job(preset, hf_dir: str) -> dict:
     batch = devices
     sft: dict = {"data": {"provider": "sst2", "options": {"max_validation_examples": max(2, 2 * batch)}}}
     if preset.method == "lora":
-        lora_limits = preset.limits.model.lora if preset.limits.model is not None else None
-        rank = min(8, lora_limits.max_rank) if lora_limits and lora_limits.max_rank is not None else 8
+        rank = preset.max_lora_rank if preset.max_lora_rank is not None else 8
         targets = (
-            list(lora_limits.target_modules)
-            if lora_limits and lora_limits.target_modules is not None
+            list(preset.allowed_lora_targets)
+            if preset.allowed_lora_targets is not None
             else ["q_proj", "k_proj", "v_proj", "o_proj"]
         )
         sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}

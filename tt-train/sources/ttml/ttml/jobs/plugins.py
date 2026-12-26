@@ -11,7 +11,8 @@ A plug-in is a Python module that registers components when it is imported:
 - a dataset: ``ttml.jobs.register_dataset_provider``;
 - a loss: ``ttml.jobs.register_loss``;
 - an optimizer: ``ttml.optimizers.register_optimizer``;
-- a preset: ``ttml.jobs.register_preset`` (``python -m ttml.jobs --preset``, a service's deployment).
+- a trainable model and its presets: ``ttml.jobs.register_trainable_model`` and ``ttml.jobs.register_preset``
+  (``python -m ttml.jobs --preset``, a service's deployment).
 
 ``load_plugins`` imports them from three places, each module once per process (relying on Python's per-module import
 lock for re-entrancy and cross-thread synchronization):
