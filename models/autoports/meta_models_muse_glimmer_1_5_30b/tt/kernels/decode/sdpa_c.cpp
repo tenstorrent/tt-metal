@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// SDPA core C compute. Per user: e = exp(Q @ K^T) (scores are bounded by 43.8, no max needed), e @ V and the row sums of the
+// SDPA core P compute. Per user: e = exp(Q @ K^T) (scores are bounded by 43.8, no max needed), e @ V and the row sums of the
 // same rounded e, over this core's KV blocks; then the sums of its group for the users it leads, members in order.
 #include <cstdint>
 
@@ -123,11 +123,11 @@ void attend(uint32_t u, uint32_t nb, bool mask_first, bool tail, bool mask_last)
 }  // namespace
 void kernel_main() {
     d::await_inputs();
-    const uint32_t C = get_arg_val<uint32_t>(0), me = C % 8, grp = C / 8;
+    const uint32_t P = get_arg_val<uint32_t>(0), me = P % 8, grp = P / 8;
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
     for (uint32_t l = 0; l < LAYERS; ++l) {
         for (uint32_t u = 0; u < NV; ++u) {
-            const uint32_t pos = d::position(u);
+            const uint32_t pos = d::position(u), C = d::logical(P, u);
             const d::Range r = d::range(l, pos);
             const uint32_t nb = d::n_blocks(r, C);
             if (nb) {

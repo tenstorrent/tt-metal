@@ -59,7 +59,10 @@ inline Range range(uint32_t layer, uint32_t pos) {
     const bool global = (layer < 32 ? GLOBAL_LO >> layer : GLOBAL_HI >> (layer - 32)) & 1;
     return {global || pos < WINDOW ? 0 : (pos - WINDOW + 1) / BLOCK, pos / BLOCK};
 }
-// SDPA core c: its first block of the range and how many it has (every 64th)
+// Core P plays logical core (P - 4 u) % 64 for user u, so users at the same position load different cores; blocks and the order
+// of the sums go by the logical core.
+inline uint32_t logical(uint32_t P, uint32_t u) { return (P - 4 * u) & (SDPA - 1); }
+// logical SDPA core c: its first block of the range and how many it has (every 64th)
 inline uint32_t first_block(Range r, uint32_t c) { return r.lo + ((c - r.lo) & (SDPA - 1)); }
 inline uint32_t n_blocks(Range r, uint32_t c) {
     const uint32_t j = first_block(r, c);

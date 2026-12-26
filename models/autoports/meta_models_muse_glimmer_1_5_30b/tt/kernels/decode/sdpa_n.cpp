@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// SDPA core C, NCRISC (NoC1): hands the queries over (the owner of the tail block first inserts the new K, V row, in L1 and
+// SDPA core P, NCRISC (NoC1): hands the queries over (the owner of the tail block first inserts the new K, V row, in L1 and
 // in DRAM), sends this core's partial sums to the user's leader in its group of 8, and, as leader, the group's sum to the
 // user's prep core. An event loop: nothing waits behind another user.
 #include "api/dataflow/dataflow_api.h"
@@ -24,13 +24,13 @@ void mask(uint32_t from, uint32_t to) {
 }  // namespace
 void kernel_main() {
     uint32_t a = 0;
-    const uint32_t C = get_arg_val<uint32_t>(a++);
+    const uint32_t P = get_arg_val<uint32_t>(a++);
     const uint32_t kv = a;
     a += LAYERS;
-    const uint32_t group = a;  // NoC (x, y) of the 8 cores of this group
-    a += 16;
+    const uint32_t cores = a;  // NoC (x, y) of the SDPA cores
+    a += 2 * d::SDPA;
     const uint32_t prep = a;  // of the users' prep cores
-    const uint32_t me = C % 8, grp = C / 8;
+    const uint32_t me = P % 8, grp = P / 8;  // as leader: users u % 8 == me, logical cores 8 grp .. 8 grp + 7
     d::check(d::Q, A_Q);
     d::check(d::R1, A_R1);
     volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
@@ -45,7 +45,7 @@ void kernel_main() {
         ++n;
         uint32_t q = 0, o = 0, li = me, lo = me;  // next user to: get its query, send its sum, reduce, send the reduction
         bool given = false;  // user q's query is with the compute kernel, its tail block is not
-        auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), C); };
+        auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), d::logical(P, u)); };
         auto any = [&](uint32_t u) {
             const d::Range r = d::range(l, d::position(u));
             bool x = false;
@@ -57,7 +57,7 @@ void kernel_main() {
         while (q < NV || o < NV || li < NV || lo < NV) {
             invalidate_l1_cache();
             if (q < NV) {
-                const uint32_t pos = d::position(q);
+                const uint32_t pos = d::position(q), C = d::logical(P, q);
                 const d::Range r = d::range(l, pos);
                 const uint32_t nb = d::n_blocks(r, C);
                 const bool tail = r.hi % d::SDPA == C;
@@ -111,8 +111,9 @@ void kernel_main() {
                 if (!mine(o)) {
                     ++o;
                 } else if (cb_pages_available_at_front(d::R_OUT, 5)) {
-                    const uint32_t x = get_arg_val<uint32_t>(group + 2 * (o % 8)), y = get_arg_val<uint32_t>(group + 2 * (o % 8) + 1);
-                    const uint32_t slot = o / 8 * 8 + me;
+                    const uint32_t C = d::logical(P, o), to = cores + 2 * (C / 8 * 8 + o % 8);
+                    const uint32_t x = get_arg_val<uint32_t>(to), y = get_arg_val<uint32_t>(to + 1);
+                    const uint32_t slot = o / 8 * 8 + C % 8;
                     noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + slot * 5 * d::T32), 5 * d::T32);
                     // a word of my own as the source: F_R1 + slot is another member's landing place on a leader
                     volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 2);

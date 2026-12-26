@@ -57,6 +57,7 @@ class Output:
     event: object
     logits: bool
     rows: int
+    live: list | None = None  # rows that hold a request
 
 
 class Lane:
@@ -204,7 +205,9 @@ class Generator:
             s = step.sampling
             lane.sampler.set_params([RowParams.make(float(t), int(k), float(p), int(d))
                                      for t, k, p, d in zip(s.temperature, s.top_k, s.top_p, s.seed)])  # fmt: skip
-        return lane.step(step.device_sampling)
+        out = lane.step(step.device_sampling)
+        out.live = np.flatnonzero(np.asarray(step.inputs[1]) >= 0).tolist() if step.inputs is not None else None
+        return out
 
     def read_start(self, out: Output):
         return out, [out.event]
@@ -212,7 +215,8 @@ class Generator:
     def read_finish(self, out: Output) -> np.ndarray:
         ttnn.event_synchronize(out.event)
         if out.logits:
-            return self.head.dec.host_logits(out.host).numpy()
+            dec = self.head.dec if out.live is None else self.lanes[out.rows].dec
+            return dec.host_logits(out.host, out.live).numpy()
         t = ttnn.to_torch(ttnn.get_device_tensors(out.host)[0]).reshape(-1)[: out.rows]
         return t.numpy().astype(np.int64)
 

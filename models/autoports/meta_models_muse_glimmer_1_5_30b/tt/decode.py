@@ -19,7 +19,7 @@ KD = "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/"
 CC = ttnn.CoreCoord
 HUBS = [(5, 0), (6, 0)]
 PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
-SDPA, KVB = 64, 34816  # KV block j is handled by SDPA core j % 64
+SDPA, KVB = 64, 34816  # KV block j of user u is handled by SDPA core (j + 4 u) % 64
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
 FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54)
@@ -241,7 +241,7 @@ class Decode:
                 pc[c[0]][c[1]] = [u]
             for i, c in enumerate(self.sd):
                 sb[c[0]][c[1]] = [i, self.table.buffer_address()] + kv
-                sn[c[0]][c[1]] = [i] + kv + xy(self.sd[i // 8 * 8 : i // 8 * 8 + 8]) + xy(PREP[: self.valid])
+                sn[c[0]][c[1]] = [i] + kv + xy(self.sd) + xy(PREP[: self.valid])
                 sc[c[0]][c[1]] = [i]
         dm = lambda n: ttnn.DataMovementConfigDescriptor(  # noqa: E731
             processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[n],
@@ -295,21 +295,26 @@ class Decode:
         """queue the copy of the raw logits to `self.out` in DRAM"""
         R = self.rows
         if not hasattr(self, "out"):
-            self.out = ttnn.from_torch(torch.zeros(1, 1, R, L.VOCAB_CHIP), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile,
+            self.out = ttnn.from_torch(torch.zeros(1, 1, R, L.VOCAB_CHIP), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                        device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         rt = ttnn.RuntimeArgs()
         for s, c in enumerate(self.st):
-            rt[c[0]][c[1]] = [self.logits_address(), self.out.buffer_address(), L.head_first_col(s), L.head_cols(s), R * 128]
+            rt[c[0]][c[1]] = [self.logits_address(), self.out.buffer_address(), L.head_first_col(s), L.head_cols(s), R, L.VOCAB_CHIP * 4]
         k = ttnn.KernelDescriptor(kernel_source=KD + "export.cpp", source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                   core_ranges=crs(self.st), compile_time_args=[], runtime_args=rt,
                                   config=ttnn.WriterConfigDescriptor())  # fmt: skip
         ttnn.generic_op([self.sync, self.out], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]))
 
-    def host_logits(self, out=None) -> torch.Tensor:
-        """[rows, vocab] final logits (softcap applied)"""
-        x = torch.cat([ttnn.to_torch(s)[0, 0] for s in ttnn.get_device_tensors(out or self.out)], dim=-1)[:, : L.VOCAB]
-        return 20 * torch.tanh(x.double() * (0.19611613513818404 / 20)).float()
+    def host_logits(self, out=None, live=None) -> torch.Tensor:
+        """[rows, vocab] final logits (softcap applied); rows not in `live` are zero"""
+        parts = [ttnn.to_torch(s)[0, 0] for s in ttnn.get_device_tensors(out or self.out)]
+        live = list(range(self.rows)) if live is None else list(live)
+        x = torch.zeros(self.rows, L.VOCAB)
+        for r in live:
+            y = torch.cat([p[r] for p in parts])
+            x[r] = torch.tanh_(y[: L.VOCAB].mul_(0.19611613513818404 / 20)).mul_(20)
+        return x
 
     # ---------------------------------------------------------------- inputs
     def set_pos(self, pos: list):
@@ -327,7 +332,9 @@ class Decode:
         """blocks [users, n]: the physical block of every logical one"""
         t = torch.zeros(self.valid, self.pt_w * SDPA, dtype=torch.int32)
         t[: len(blocks), : blocks.shape[1]] = blocks.int()
-        t = t.reshape(self.valid, self.pt_w, SDPA).permute(2, 0, 1).reshape(1, 1, SDPA, -1)
+        t = t.reshape(self.valid, self.pt_w, SDPA)
+        t = torch.stack([t[u].roll(4 * u, -1) for u in range(self.valid)])  # core P is logical core (P - 4 u) % 64
+        t = t.permute(2, 0, 1).reshape(1, 1, SDPA, -1)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(t.contiguous(), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), self.table)  # fmt: skip
 
