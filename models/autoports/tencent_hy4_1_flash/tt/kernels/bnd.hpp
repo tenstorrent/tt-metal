@@ -225,3 +225,64 @@ inline void root_math() {
 }
 }  // namespace ckernel::sfpu
 #endif
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// owner: IN2 = 8 rows of senders (shared expert, one per bank) and one row of two halves (post): 9 groups in tile 0 -> tile 2
+inline void owner_sum9() {
+    dst_reg[64] = 0.0f;
+    dst_reg[65] = 0.0f;
+    using S = std::make_integer_sequence<int, 9>;
+    sum_g_tile<64, 0, 0>(S{});
+    sum_g_tile<64, 0, 1>(S{});
+}
+// owner: tile 1 = P, the four chips' parts -> their sum in tile 2
+inline void owner_sum4() {
+    dst_reg[64] = 0.0f;
+    dst_reg[65] = 0.0f;
+    using S = std::make_integer_sequence<int, 4>;
+    sum_g_tile<64, 1, 0>(S{});
+    sum_g_tile<64, 1, 1>(S{});
+}
+// owner of routing scores: tile 2 = logits (64), tile 3 = their biases -> sigmoid + bias
+inline void owner_scores() {
+    vFloat a = sigmoid32(vFloat(dst_reg[64]));
+    dst_reg[64] = a + dst_reg[96];
+    a = sigmoid32(vFloat(dst_reg[65]));
+    dst_reg[65] = a + dst_reg[97];
+}
+// topk: planes 0-15 score + bias of the chosen, 16-31 their biases, one value per user (lane) -> 0-15 the routing weights
+template <int... p>
+sfpi_inline void top_w(std::integer_sequence<int, p...>) {
+    vFloat s = 0.0f;
+    ((dst_reg[p] = vFloat(dst_reg[p]) - vFloat(dst_reg[16 + p]), s = s + dst_reg[p]), ...);
+    vFloat y = approx_recip(s);
+    y = y * (2.0f - s * y);
+    y = y * (2.0f - s * y);
+    y = y * 3.998f;
+    ((dst_reg[p] = y * dst_reg[p]), ...);
+}
+inline void topk_weights() { top_w(std::make_integer_sequence<int, 16>{}); }
+// root: tile 0 = 1024 values, tile 1 = the norm's weight -> tile 0 = x rsqrt(mean x^2 + eps) w
+template <int n, int... p>
+sfpi_inline void rms_planes(std::integer_sequence<int, p...>) {
+    vFloat a = 0.0f, e = 0.0f;
+    ((a = vFloat(dst_reg[2 * p]) * vFloat(dst_reg[2 * p]) + a), ...);
+    ((e = vFloat(dst_reg[2 * p + 1]) * vFloat(dst_reg[2 * p + 1]) + e), ...);
+    a = a + e;
+    e = 0.0f;
+    rowsum2(a, e);
+    dst_reg[96] = a;
+}
+template <int n>
+inline void rms_norm() {
+    rms_planes<n>(std::make_integer_sequence<int, n / 64>{});
+    vFloat a = dst_reg[96], s = a;
+    for (int i = 0; i < 7; ++i) {  // the eight columns
+        a = subvec_shflror1(a);
+        s = s + a;
+    }
+    s = rsqrt(s * (1.0f / n) + RMS_EPS);
+    for (int p = 0; p < n / 32; ++p) dst_reg[p] = vFloat(dst_reg[p]) * s * dst_reg[32 + p];
+}
+}  // namespace ckernel::sfpu
+#endif

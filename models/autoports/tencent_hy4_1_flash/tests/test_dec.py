@@ -1,0 +1,126 @@
+"""Items of the resident decode program against the fp32 goldens, all 4 chips, one user.
+
+  python tests/test_dec.py 2 mlp [token] [chain]    one item from golden inputs, then `chain` items of the same table for time"""
+import sys, time
+import numpy as np, ttnn
+from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+from models.autoports.tencent_hy4_1_flash.tt.decode import program as D
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+
+ok = True
+
+
+def rep(name, a, b, lim):
+    global ok
+    a, b = np.asarray(a, np.float64).reshape(4, -1), np.asarray(b, np.float64).reshape(1, -1)
+    e = np.linalg.norm(a - b, axis=1) / np.linalg.norm(b)
+    good = bool(np.isfinite(a).all() and (e < lim).all())
+    ok &= good
+    print(f"RES {name:30s} rel err per chip {' '.join(f'{v:.1e}' for v in e)}  limit {lim:.0e} {'ok' if good else 'BAD'}")
+
+
+def hc_ref(s, start):
+    """[4, 3072] streams -> pre, post weights and the next input"""
+    fn, base, scale, n = start
+    m = fn.reshape(8, 12288) @ (s.reshape(-1) / np.sqrt((s.astype(np.float64) ** 2).mean() + 1e-5))
+    sg = lambda z: 1 / (1 + np.exp(-z))
+    pre, post = sg(m[:4] * scale[0] + base[:4]) + 1e-6, 2 * sg(m[4:] * scale[1] + base[4:]) + 1e-6
+    x = (pre[:, None] * s).sum(0)
+    return post, x / np.sqrt((x**2).mean() + 1e-5) * n
+
+
+def main(l, what, tok, chain):
+    g, ck = Golden("reason"), Checkpoint()
+    st = lambda n: g.stage(l, n)[tok].numpy()
+    hc = D.Hc(ck)
+    kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE}[what]
+    if what == "mlp":
+        s, x, post = st("resid_mid"), st("ffn_in"), st("ffn_hc_post_w")
+        s1, nxt = g.resid_in(l + 1)[tok].numpy(), hc.start(l + 1, True)
+    else:
+        s, x, post = g.resid_in(l)[tok].numpy(), st("attn_in"), st("attn_hc_post_w")
+        if l in (1, 11, 21, 31):
+            s = s + st("engram_add")
+        s1, nxt = st("resid_mid"), hc.start(l, False)
+    with mesh("FABRIC_1D_RING") as m:
+        t0 = time.time()
+        d = D.Decode(m, ck, [(kind, l)])
+        r = d.r
+        for k, c in enumerate(r.own):
+            for j in range(2):
+                d.put([c], M.V + j * 4096, D.tile(s[:, 64 * k + 32 * j : 64 * k + 32 * j + 32]))
+        d.put(D.GRID, M.X, D.bf16(x))
+        d.put(D.GRID, M.S_X, np.array([1], np.uint32))
+        for i in range(4):
+            d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
+        d.upload()
+        print(f"RES set up in {time.time() - t0:.1f} s")
+        d.run(0, 1)
+        got = d.read()
+        d.upload()
+        d.run(0, chain)
+        tm = d.read()
+    f = lambda c, off, n, dt=np.float32: got[:, d.ix[c]].copy().view(dt)[:, off // np.dtype(dt).itemsize :][:, :n]
+    h = lambda c, off, n: (f(c, off, n, np.uint16).astype(np.uint32) << 16).view(np.float32)
+    parts = lambda cs, off, n: np.stack([f(c, off, n) for c in cs], 1).astype(np.float64)  # [chip, core, n]
+    if kind == D.MOE:
+        w0 = r.W[0]
+        rep("latent (moe_in)", h(w0, M.MX, 1536), st("moe_in"), 5e-3)
+        ids = f(w0, M.ID, 16, np.uint16)
+        want = dict(zip(st("top_ids").tolist(), st("top_w").tolist()))
+        same = [set(i.tolist()) == set(want) for i in ids]
+        print("RES experts chosen as the reference:", same)
+        if all(same):
+            rep("routing weights", f(w0, M.ID + 32, 16), [want[i] for i in ids[0].tolist()], 5e-3)
+        ex = parts(r.W, M.OEX, 1536).sum((0, 1))
+        rep("moe_sum (bfp4 experts)", np.repeat(ex[None], 4, 0), st("moe_sum"), 0.2)
+        rep("moe_sum as used", np.repeat(h(w0, M.MS, 384).reshape(1, -1), 4, 0), ex, 5e-3)
+        sd = parts(r.W, M.OSD, 768).reshape(4, 8, 4, 768).sum((0, 1)).reshape(-1)
+        rep("shared expert", np.repeat(sd[None], 4, 0), st("shared_out"), 1e-2)
+        up = parts(r.W, M.OPO, 96).sum(0).reshape(-1)
+        rep("moe_up", np.repeat(up[None], 4, 0), st("moe_up"), 0.2)
+    v = np.zeros((4, 4, 3072), np.float32)
+    for k, c in enumerate(r.own):
+        for j in range(2):
+            v[:, :, 64 * k + 32 * j :][:, :, :32] = f(c, M.V + j * 4096, 1024).reshape(4, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(4, 32, 32)[:, :4]
+    lim = 0.05 if kind == D.MOE else 5e-3
+    rep("streams after", v, s1, lim)
+    xs = got[:, :, M.X // 4 : M.X // 4 + 1536]
+    same = (xs == xs[:1, :1]).all()
+    ok_x = bool(same)
+    print("RES next input identical on all cores and chips:", ok_x)
+    _, want = hc_ref(s1, nxt)
+    rep("next input", h(r.W[0], M.X, 3072), want, 2 * lim)
+    times(d, tm, chain, kind)
+    print("RES", "PASS" if ok and ok_x else "FAIL")
+    sys.exit(not (ok and ok_x))
+
+
+def times(d, tm, chain, kind):
+    r = d.r
+    S = lambda cs, who, it, k: tm[:, [d.ix[c] for c in cs], (M.STAMPS + who * 256 + (it % 4) * 64) // 4 + k].astype(np.int64)
+    it = chain - 1
+    z = S(r.W, 2, it, 0).min(1)
+    if chain > 1:
+        z1 = S(r.W, 2, it - 1, 0).min(1)
+        print(f"RES time per item (chained): {np.round((z - z1) / 1350, 2)} us")
+    rows = {
+        D.MOE: [("W: gate|up of shared sent", r.W, 2, 1), ("W io: latent, router sent", r.W, 1, 0), ("lane: latent, scores out", r.lanes, 1, 0), ("root: latent sent", [r.root], 0, 0), ("topk: scores here", [r.topk], 0, 0),
+                ("topk: chosen", [r.topk], 0, 1), ("topk: weights sent", [r.topk], 0, 2), ("root: ids sent", [r.root], 0, 1), ("reader: ids here", r.W, 0, 0), ("W: shared expert done", r.W, 2, 2),
+                ("W: first expert starts", r.W, 2, 3), ("W: experts done", r.W, 2, 4), ("owner: experts' sums here", r.own[:24], 0, 1), ("lane: sum out", r.lanes, 1, 1), ("root: sum sent", [r.root], 0, 2),
+                ("W: sum here", r.W, 2, 5), ("W: up done", r.W, 2, 6)],
+        D.SWA: [("W: q_a, kv_a, gate done", r.W, 2, 1), ("root: q sent", [r.root], 0, 0), ("W: q here", r.W, 2, 2), ("W: scores' input done", r.W, 2, 3), ("W: latents here", r.W, 2, 4), ("W: o_proj done", r.W, 2, 5)],
+    }.get(kind, [])
+    rows += [("owner: sums here", r.own, 0, 3), ("owner: chip sum sent", r.own, 0, 4), ("owner: chips' sums here", r.own, 0, 5), ("owner: products done", r.own, 0, 6), ("root: all arrived", [r.root], 0, 3),
+             ("root: summed", [r.root], 0, 4), ("root: scalars", [r.root], 0, 5), ("root: scalars sent", [r.root], 0, 6), ("owner: input sent", r.own, 0, 8), ("root: input sent", [r.root], 0, 7)]
+    print("RES us after the item's input reached the first W core, last core of each chip (chip 0: first, median, last)")
+    for n, cs, who, k in rows:
+        v = (S(cs, who, it, k) - z[:, None]) / 1350
+        print(f"RES   {n:28s} {np.round(v.max(1), 2)}   ({v[0].min():.2f}, {np.median(v[0]):.2f}, {v[0].max():.2f})")
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 1000, int(a[3]) if len(a) > 3 else 8)
