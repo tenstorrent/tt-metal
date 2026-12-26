@@ -7,11 +7,13 @@
 #include "tt-metalium/vocabulary/core_coord.hpp"
 #include "tt-metalium/vocabulary/shape.hpp"
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ttnn::operations::experimental::matmul_decode {
@@ -20,7 +22,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 // Full width-sharded: B/output are width(N)-sharded; reader gathers full A onto every core.
-ProgramDescriptor MatmulDecodeDeviceOperation::FullWidthSharded::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MatmulDecodeDeviceOperation::FullWidthSharded::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
@@ -38,11 +40,6 @@ ProgramDescriptor MatmulDecodeDeviceOperation::FullWidthSharded::create_descript
     const uint32_t in0_tile_size = inputA_tile.get_tile_size(in0_data_format);
     const uint32_t in1_tile_size = inputB_tile.get_tile_size(in1_data_format);
     const uint32_t out_tile_size = output_tile.get_tile_size(out_data_format);
-
-    // Tiny tiles can give in0/in1/out different geometries; each CB needs its own tile descriptor.
-    const TileDescriptor in0_tile_desc{inputA_tile};
-    const TileDescriptor in1_tile_desc{inputB_tile};
-    const TileDescriptor out_tile_desc{output_tile};
 
     log_debug(
         tt::LogOp,
@@ -123,72 +120,61 @@ ProgramDescriptor MatmulDecodeDeviceOperation::FullWidthSharded::create_descript
         inputB_shard_shape[1] % tt::constants::TILE_WIDTH == 0,
         "Input tensor B must have a width that is divisible by the tile width");
     uint32_t inB_N_tiles_per_core = inputB_shard_shape[1] / tt::constants::TILE_WIDTH;
-    ProgramDescriptor desc;
 
-    constexpr uint32_t in0_cb_index = CBIndex::c_0;
-    constexpr uint32_t in1_cb_index = CBIndex::c_1;
-    constexpr uint32_t out_cb_index = CBIndex::c_2;
-    constexpr uint32_t full_in0_cb_index = CBIndex::c_3;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = M_tiles * inA_K_tiles_per_core * in0_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = in0_cb_index,
-            .data_format = in0_data_format,
-            .page_size = in0_tile_size,
-            .tile = in0_tile_desc,
-        }}},
-        .buffer = input_tensor_a.buffer(),
-    });
+    const TensorParamName INPUT_A{"input_a"};
+    const TensorParamName INPUT_B{"input_b"};
+    const TensorParamName OUTPUT{"output"};
+    const DFBSpecName IN1{"in1"};
+    const DFBSpecName OUT{"out"};
+    const DFBSpecName FULL_IN0{"full_in0"};
+    const SemaphoreSpecName STAGE_SEM{"stage"};
+    const SemaphoreSpecName DONE_SEM{"done"};
+    const KernelSpecName READER_NOC0{"reader_noc0"};
+    const KernelSpecName READER_NOC1{"reader_noc1"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName COMPUTE_IDLE{"compute_idle"};
 
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = K_tiles * inB_N_tiles_per_core * in1_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = in1_cb_index,
-            .data_format = in1_data_format,
-            .page_size = in1_tile_size,
-            .tile = in1_tile_desc,
-        }}},
-        .buffer = input_tensor_b.buffer(),
-    });
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = M_tiles * inB_N_tiles_per_core * out_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = out_cb_index,
-            .data_format = out_data_format,
-            .page_size = out_tile_size,
-            .tile = out_tile_desc,
-        }}},
-        .buffer = output_tensor.buffer(),
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = M_tiles * K_tiles * in0_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = full_in0_cb_index,
-            .data_format = in0_data_format,
-            .page_size = in0_tile_size,
-            .tile = in0_tile_desc,
-        }}},
-    });
+    ProgramSpec spec;
+    spec.name = "matmul_decode_full_width_sharded";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_A, .spec = input_tensor_a.tensor_spec()},
+        TensorParameter{.unique_id = INPUT_B, .spec = input_tensor_b.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()},
+    };
+    // Tiny tiles can give in0/in1/out different geometries; each DFB carries its own tile format.
+    spec.dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = IN1,
+            .entry_size = in1_tile_size,
+            .num_entries = K_tiles * inB_N_tiles_per_core,
+            .data_format_metadata = in1_data_format,
+            .tile_format_metadata = inputB_tile,
+            .borrowed_from = INPUT_B,
+        },
+        DataflowBufferSpec{
+            .unique_id = OUT,
+            .entry_size = out_tile_size,
+            .num_entries = M_tiles * inB_N_tiles_per_core,
+            .data_format_metadata = out_data_format,
+            .tile_format_metadata = output_tile,
+            .borrowed_from = OUTPUT,
+        },
+        // The hubs multicast into full_in0 at their own address: one DFB over the rectangle has one address.
+        DataflowBufferSpec{
+            .unique_id = FULL_IN0,
+            .entry_size = in0_tile_size,
+            .num_entries = M_tiles * K_tiles,
+            .data_format_metadata = in0_data_format,
+            .tile_format_metadata = inputA_tile,
+        },
+    };
     // stage: senders bump owning hub after slice write; done: each hub bumps all cores after its mcast half.
     const uint32_t num_senders = inputA_core_range_set.num_cores();
-    constexpr uint32_t stage_sem_id = 0;
-    constexpr uint32_t done_sem_id = 1;
     log_debug(tt::LogOp, "MatmulDecode: num_senders: {}", num_senders);
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = stage_sem_id,
-        .core_ranges = all_compute_cores_with_bbox,
-        .initial_value = 0,
-    });
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = done_sem_id,
-        .core_ranges = all_compute_cores_with_bbox,
-        .initial_value = 0,
-    });
+    spec.semaphores = {
+        SemaphoreSpec{.unique_id = STAGE_SEM, .target_nodes = all_compute_cores_with_bbox},
+        SemaphoreSpec{.unique_id = DONE_SEM, .target_nodes = all_compute_cores_with_bbox},
+    };
 
     const CoreRange mcast_bbox = all_compute_cores_with_bbox.bounding_box();
     const CoreCoord hub0_logical = mcast_bbox.start_coord;
@@ -203,26 +189,21 @@ ProgramDescriptor MatmulDecodeDeviceOperation::FullWidthSharded::create_descript
         num_receivers >= 2 && hub0_logical != hub1_logical,
         "full_width_sharded matmul_decode two-hub broadcast requires a compute rectangle of at least 2 cores");
 
-    const KernelDescriptor::CompileTimeArgs reader_compile_time_args = {
-        in0_cb_index,
-        full_in0_cb_index,
-        shard_num_tiles,
-        in0_tile_size,
-        num_senders,
-        num_receivers,
-        static_cast<uint32_t>(mcast_start_phys.x),
-        static_cast<uint32_t>(mcast_start_phys.y),
-        static_cast<uint32_t>(mcast_end_phys.x),
-        static_cast<uint32_t>(mcast_end_phys.y),
-        stage_sem_id,
-        done_sem_id,
-        static_cast<uint32_t>(mcast_start_phys.x),
-        static_cast<uint32_t>(mcast_start_phys.y),
-        static_cast<uint32_t>(mcast_end_phys.x),
-        static_cast<uint32_t>(mcast_end_phys.y),
-        split_H,
-        in1_cb_index,
-        K_tiles * inB_N_tiles_per_core,
+    const KernelSpec::CompileTimeArgs reader_compile_time_args = {
+        {"shard_num_tiles", shard_num_tiles},
+        {"tile_size_bytes", in0_tile_size},
+        {"num_senders", num_senders},
+        {"num_receivers", num_receivers},
+        {"mcast_x_start", static_cast<uint32_t>(mcast_start_phys.x)},
+        {"mcast_y_start", static_cast<uint32_t>(mcast_start_phys.y)},
+        {"mcast_x_end", static_cast<uint32_t>(mcast_end_phys.x)},
+        {"mcast_y_end", static_cast<uint32_t>(mcast_end_phys.y)},
+        {"hub0_noc_x", static_cast<uint32_t>(mcast_start_phys.x)},
+        {"hub0_noc_y", static_cast<uint32_t>(mcast_start_phys.y)},
+        {"hub1_noc_x", static_cast<uint32_t>(mcast_end_phys.x)},
+        {"hub1_noc_y", static_cast<uint32_t>(mcast_end_phys.y)},
+        {"split_H", split_H},
+        {"in1_num_tiles", K_tiles * inB_N_tiles_per_core},
     };
 
     const std::vector<CoreCoord> sender_cores = corerange_to_cores(inputA_core_range_set, std::nullopt, true);
@@ -241,74 +222,6 @@ ProgramDescriptor MatmulDecodeDeviceOperation::FullWidthSharded::create_descript
         return HubRole::Plain;
     };
 
-    const std::vector<CoreCoord> all_reader_cores = corerange_to_cores(all_compute_cores_with_bbox, std::nullopt, true);
-
-    auto build_reader_kernel = [&](const std::vector<CoreCoord>& cores, NOC noc) {
-        log_debug(tt::LogOp, "MatmulDecode: building reader kernel for cores: {} on noc: {}", cores, noc);
-        std::vector<CoreRange> ranges;
-        ranges.reserve(cores.size());
-        for (const auto& core : cores) {
-            ranges.emplace_back(core, core);
-        }
-
-        KernelDescriptor reader_kernel_desc;
-        reader_kernel_desc.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/dataflow/reader_full_width_sharded.cpp";
-        reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reader_kernel_desc.core_ranges = CoreRangeSet(ranges);
-        reader_kernel_desc.compile_time_args = reader_compile_time_args;
-        reader_kernel_desc.config = DataMovementConfigDescriptor{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = noc,
-        };
-
-        reader_kernel_desc.runtime_args.reserve(cores.size());
-        for (const auto& core : cores) {
-            const auto it = sender_id_by_core.find(core);
-            const bool is_sender = it != sender_id_by_core.end();
-            const uint32_t sender_id = is_sender ? it->second : 0;
-            reader_kernel_desc.runtime_args.emplace_back(
-                core,
-                KernelDescriptor::CoreRuntimeArgs{
-                    static_cast<uint32_t>(is_sender), sender_id, static_cast<uint32_t>(role_of(core))});
-        }
-        return reader_kernel_desc;
-    };
-
-    // Pick NOC by traffic direction: hub0 mcasts on NOC0, hub1 on NOC1; senders use the NOC toward their hub.
-    std::vector<CoreCoord> noc0_cores;
-    std::vector<CoreCoord> noc1_cores;
-    std::vector<CoreCoord> default_noc_cores;
-    for (const auto& core : all_reader_cores) {
-        const HubRole role = role_of(core);
-        if (role == HubRole::Hub0) {
-            noc0_cores.push_back(core);
-            continue;
-        }
-        if (role == HubRole::Hub1) {
-            noc1_cores.push_back(core);
-            continue;
-        }
-        const auto it = sender_id_by_core.find(core);
-        if (it == sender_id_by_core.end()) {
-            default_noc_cores.push_back(core);
-        } else if (it->second < split_H) {
-            noc1_cores.push_back(core);
-        } else {
-            noc0_cores.push_back(core);
-        }
-    }
-
-    if (!noc0_cores.empty()) {
-        desc.kernels.push_back(build_reader_kernel(noc0_cores, NOC::NOC_0));
-    }
-    if (!noc1_cores.empty()) {
-        desc.kernels.push_back(build_reader_kernel(noc1_cores, NOC::NOC_1));
-    }
-    if (!default_noc_cores.empty()) {
-        desc.kernels.push_back(build_reader_kernel(default_noc_cores, NOC::RISCV_1_default));
-    }
-
     TT_FATAL(
         M_tiles <= 8,
         "full_width_sharded matmul_decode requires out_block_h (= M_tiles) <= 8 so it fits in DST, but got M_tiles={} "
@@ -324,24 +237,104 @@ ProgramDescriptor MatmulDecodeDeviceOperation::FullWidthSharded::create_descript
         K_tiles,
         inB_N_tiles_per_core,
         inA_K_tiles_per_core);
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/compute/compute_full_width_sharded.cpp";
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = output_core_range_set;
-    compute_kernel_desc.compile_time_args = {
-        M_tiles,
-        K_tiles,
-        inB_N_tiles_per_core,
-        inA_K_tiles_per_core,
-    };
-    compute_kernel_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = MathFidelity::HiFi4,
-        .math_approx_mode = false,
-    };
-    desc.kernels.push_back(std::move(compute_kernel_desc));
 
-    return desc;
+    const std::string kernel_dir = "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/";
+    ProgramRunArgs run_args;
+
+    // Pick NOC by traffic direction: hub0 mcasts on NOC0, hub1 on NOC1; senders use the NOC toward their hub.
+    KernelRunArgs reader_noc0_run_args{.kernel = READER_NOC0};
+    KernelRunArgs reader_noc1_run_args{.kernel = READER_NOC1};
+    // A node's kernels: its reader, and the compute (a node off the output grid only drains the gathered A).
+    std::map<std::vector<KernelSpecName>, std::vector<CoreRange>> nodes_by_kernels;
+    for (const auto& core : corerange_to_cores(all_compute_cores_with_bbox, std::nullopt, true)) {
+        const HubRole role = role_of(core);
+        const auto it = sender_id_by_core.find(core);
+        const bool is_sender = it != sender_id_by_core.end();
+        const uint32_t sender_id = is_sender ? it->second : 0;
+        const bool on_noc0 = role == HubRole::Hub0 || (role == HubRole::Plain && is_sender && sender_id >= split_H);
+        AddRuntimeArgsForNode(
+            (on_noc0 ? reader_noc0_run_args : reader_noc1_run_args).runtime_arg_values,
+            core,
+            {{"is_sender", static_cast<uint32_t>(is_sender)},
+             {"sender_id", sender_id},
+             {"role", static_cast<uint32_t>(role)}});
+        const bool is_output_core = output_core_range_set.contains(core);
+        nodes_by_kernels[{on_noc0 ? READER_NOC0 : READER_NOC1, is_output_core ? COMPUTE : COMPUTE_IDLE}].emplace_back(
+            core, core);
+    }
+
+    auto add_reader = [&](const KernelSpecName& name, NOC noc, KernelRunArgs& reader_run_args) {
+        if (reader_run_args.runtime_arg_values.empty()) {
+            return;
+        }
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = name,
+            .source = kernel_dir + "dataflow/reader_full_width_sharded.cpp",
+            .dfb_bindings = {ProducerOf(IN1, "in1"), ProducerOf(FULL_IN0, "full_in0")},
+            .semaphore_bindings =
+                {SemaphoreBinding{.semaphore_spec_name = STAGE_SEM, .accessor_name = "stage"},
+                 SemaphoreBinding{.semaphore_spec_name = DONE_SEM, .accessor_name = "done"}},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_A, .accessor_name = "in0"}},
+            .compile_time_args = reader_compile_time_args,
+            .runtime_arg_schema = {.runtime_arg_names = {"is_sender", "sender_id", "role"}},
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_1, .noc = noc}},
+        });
+        run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    };
+    add_reader(READER_NOC0, NOC::NOC_0, reader_noc0_run_args);
+    add_reader(READER_NOC1, NOC::NOC_1, reader_noc1_run_args);
+
+    // Legacy compute kernels compile at -O3. compute binds out as producer and consumer: nothing else drains it.
+    const KernelSpec::CompileTimeArgs compute_compile_time_args = {
+        {"M_tiles", M_tiles},
+        {"K_tiles", K_tiles},
+        {"N_tiles_per_core", inB_N_tiles_per_core},
+        {"inA_K_tiles_per_core", inA_K_tiles_per_core},
+    };
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = COMPUTE,
+        .source = kernel_dir + "compute/compute_full_width_sharded.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {ConsumerOf(FULL_IN0, "full_in0"), ConsumerOf(IN1, "in1"), ProducerOf(OUT, "out"), ConsumerOf(OUT, "out")},
+        .compile_time_args = compute_compile_time_args,
+        .hw_config = ComputeHardwareConfig{},
+    });
+
+    bool has_idle_cores = false;
+    for (const auto& [kernels, ranges] : nodes_by_kernels) {
+        std::string name;
+        for (const auto& kernel : kernels) {
+            name += (name.empty() ? "" : "+") + *kernel;
+            has_idle_cores |= kernel == COMPUTE_IDLE;
+        }
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = std::move(name),
+            .kernels = kernels,
+            .target_nodes = CoreRangeSet(ranges),
+        });
+    }
+    if (has_idle_cores) {
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = COMPUTE_IDLE,
+            .source = kernel_dir + "compute/compute_full_width_sharded.cpp",
+            .compiler_options = {.defines = {{"DRAIN_ONLY", "1"}}, .opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings = {ConsumerOf(FULL_IN0, "full_in0"), ConsumerOf(IN1, "in1")},
+            .compile_time_args = compute_compile_time_args,
+            .hw_config = ComputeHardwareConfig{},
+        });
+    }
+
+    run_args.tensor_args = {
+        {INPUT_A, input_tensor_a.mesh_tensor()},
+        {INPUT_B, input_tensor_b.mesh_tensor()},
+        {OUTPUT, output_tensor.mesh_tensor()},
+    };
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::matmul_decode

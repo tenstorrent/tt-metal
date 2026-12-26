@@ -7,11 +7,13 @@
 #include "tt-metalium/vocabulary/core_coord.hpp"
 #include "tt-metalium/vocabulary/shape.hpp"
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ttnn::operations::experimental::matmul_decode {
@@ -20,7 +22,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 // Partial width-sharded: B is sharded along K and N; K-partials reduce onto base cores.
-ProgramDescriptor MatmulDecodeDeviceOperation::PartialWidthSharded::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MatmulDecodeDeviceOperation::PartialWidthSharded::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
@@ -38,10 +40,6 @@ ProgramDescriptor MatmulDecodeDeviceOperation::PartialWidthSharded::create_descr
     const uint32_t in0_tile_size = inputA_tile.get_tile_size(in0_data_format);
     const uint32_t in1_tile_size = inputB_tile.get_tile_size(in1_data_format);
     const uint32_t out_tile_size = output_tile.get_tile_size(out_data_format);
-
-    const TileDescriptor in0_tile_desc{inputA_tile};
-    const TileDescriptor in1_tile_desc{inputB_tile};
-    const TileDescriptor out_tile_desc{output_tile};
 
     log_debug(
         tt::LogOp,
@@ -165,93 +163,82 @@ ProgramDescriptor MatmulDecodeDeviceOperation::PartialWidthSharded::create_descr
         K_blocks,
         N_blocks);
 
-    ProgramDescriptor desc;
-
-    constexpr uint32_t in0_cb_index = CBIndex::c_0;       // this core's A slice (gather source)
-    constexpr uint32_t in1_cb_index = CBIndex::c_1;       // this core's B block (resident)
-    constexpr uint32_t out_cb_index = CBIndex::c_2;       // final output shard (base cores)
-    constexpr uint32_t full_in0_cb_index = CBIndex::c_3;  // gathered full A
-    constexpr uint32_t partial_cb_index = CBIndex::c_4;   // this core's partial product
-    constexpr uint32_t reduce_cb_index = CBIndex::c_5;    // gathered K_blocks partials (base cores)
-
     const uint32_t block_num_tiles = M_tiles * Nc_tiles;  // tiles in one (partial / output) shard
 
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = M_tiles * inA_K_tiles_per_core * in0_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = in0_cb_index,
-            .data_format = in0_data_format,
-            .page_size = in0_tile_size,
-            .tile = in0_tile_desc,
-        }}},
-        .buffer = input_tensor_a.buffer(),
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = Kc_tiles * Nc_tiles * in1_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = in1_cb_index,
-            .data_format = in1_data_format,
-            .page_size = in1_tile_size,
-            .tile = in1_tile_desc,
-        }}},
-        .buffer = input_tensor_b.buffer(),
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = block_num_tiles * out_tile_size,
-        .core_ranges = output_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = out_cb_index,
-            .data_format = out_data_format,
-            .page_size = out_tile_size,
-            .tile = out_tile_desc,
-        }}},
-        .buffer = output_tensor.buffer(),
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = M_tiles * K_tiles * in0_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = full_in0_cb_index,
-            .data_format = in0_data_format,
-            .page_size = in0_tile_size,
-            .tile = in0_tile_desc,
-        }}},
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = block_num_tiles * out_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = partial_cb_index,
-            .data_format = out_data_format,
-            .page_size = out_tile_size,
-            .tile = out_tile_desc,
-        }}},
-    });
-    // reduce_cb is at the same L1 offset on every core (writers use local write ptr as remote dst).
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = K_blocks * block_num_tiles * out_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = reduce_cb_index,
-            .data_format = out_data_format,
-            .page_size = out_tile_size,
-            .tile = out_tile_desc,
-        }}},
-    });
+    const TensorParamName INPUT_A{"input_a"};
+    const TensorParamName INPUT_B{"input_b"};
+    const TensorParamName OUTPUT{"output"};
+    const DFBSpecName IN1{"in1"};            // this core's B block (resident)
+    const DFBSpecName OUT{"out"};            // final output shard (base cores)
+    const DFBSpecName FULL_IN0{"full_in0"};  // gathered full A
+    const DFBSpecName PARTIAL{"partial"};    // this core's partial product
+    const DFBSpecName REDUCE{"reduce"};      // gathered K_blocks partials (base cores)
+    const SemaphoreSpecName STAGE_SEM{"stage"};
+    const SemaphoreSpecName DONE_SEM{"done"};
+    const SemaphoreSpecName REDUCE_SEM{"reduce"};
+    const KernelSpecName READER_NOC0{"reader_noc0"};
+    const KernelSpecName READER_NOC1{"reader_noc1"};
+    const KernelSpecName WRITER_NOC0{"writer_noc0"};
+    const KernelSpecName WRITER_NOC1{"writer_noc1"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName COMPUTE_IDLE{"compute_idle"};
 
-    // stage/done: two-hub A gather (see reader). reduce_sem: partial count on base core.
+    ProgramSpec spec;
+    spec.name = "matmul_decode_partial_width_sharded";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_A, .spec = input_tensor_a.tensor_spec()},
+        TensorParameter{.unique_id = INPUT_B, .spec = input_tensor_b.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()},
+    };
+    spec.dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = IN1,
+            .entry_size = in1_tile_size,
+            .num_entries = Kc_tiles * Nc_tiles,
+            .data_format_metadata = in1_data_format,
+            .tile_format_metadata = inputB_tile,
+            .borrowed_from = INPUT_B,
+        },
+        DataflowBufferSpec{
+            .unique_id = OUT,
+            .entry_size = out_tile_size,
+            .num_entries = block_num_tiles,
+            .data_format_metadata = out_data_format,
+            .tile_format_metadata = output_tile,
+            .borrowed_from = OUTPUT,
+        },
+        // The hubs multicast into full_in0 at their own address: one DFB over the rectangle has one address.
+        DataflowBufferSpec{
+            .unique_id = FULL_IN0,
+            .entry_size = in0_tile_size,
+            .num_entries = M_tiles * K_tiles,
+            .data_format_metadata = in0_data_format,
+            .tile_format_metadata = inputA_tile,
+        },
+        DataflowBufferSpec{
+            .unique_id = PARTIAL,
+            .entry_size = out_tile_size,
+            .num_entries = block_num_tiles,
+            .data_format_metadata = out_data_format,
+            .tile_format_metadata = output_tile,
+        },
+        // reduce is at the same L1 offset on every B core (writers use their local write ptr as the remote dst).
+        DataflowBufferSpec{
+            .unique_id = REDUCE,
+            .entry_size = out_tile_size,
+            .num_entries = K_blocks * block_num_tiles,
+            .data_format_metadata = out_data_format,
+            .tile_format_metadata = output_tile,
+        },
+    };
+
+    // stage/done: two-hub A gather (see reader). reduce: partial count on base core.
     const uint32_t num_senders = inputA_core_range_set.num_cores();
-    constexpr uint32_t stage_sem_id = 0;
-    constexpr uint32_t done_sem_id = 1;
-    constexpr uint32_t reduce_sem_id = 2;
-    desc.semaphores.push_back(
-        SemaphoreDescriptor{.id = stage_sem_id, .core_ranges = all_compute_cores_with_bbox, .initial_value = 0});
-    desc.semaphores.push_back(
-        SemaphoreDescriptor{.id = done_sem_id, .core_ranges = all_compute_cores_with_bbox, .initial_value = 0});
-    desc.semaphores.push_back(
-        SemaphoreDescriptor{.id = reduce_sem_id, .core_ranges = all_compute_cores_with_bbox, .initial_value = 0});
+    spec.semaphores = {
+        SemaphoreSpec{.unique_id = STAGE_SEM, .target_nodes = all_compute_cores_with_bbox},
+        SemaphoreSpec{.unique_id = DONE_SEM, .target_nodes = all_compute_cores_with_bbox},
+        SemaphoreSpec{.unique_id = REDUCE_SEM, .target_nodes = inputB_core_range_set},
+    };
 
     const CoreRange mcast_bbox = all_compute_cores_with_bbox.bounding_box();
     const CoreCoord hub0_logical = mcast_bbox.start_coord;
@@ -266,26 +253,21 @@ ProgramDescriptor MatmulDecodeDeviceOperation::PartialWidthSharded::create_descr
         num_receivers >= 2 && hub0_logical != hub1_logical,
         "partial_width_sharded matmul_decode two-hub broadcast requires a compute rectangle of at least 2 cores");
 
-    const KernelDescriptor::CompileTimeArgs reader_compile_time_args = {
-        in0_cb_index,
-        full_in0_cb_index,
-        shard_num_tiles,
-        in0_tile_size,
-        num_senders,
-        num_receivers,
-        static_cast<uint32_t>(mcast_start_phys.x),
-        static_cast<uint32_t>(mcast_start_phys.y),
-        static_cast<uint32_t>(mcast_end_phys.x),
-        static_cast<uint32_t>(mcast_end_phys.y),
-        stage_sem_id,
-        done_sem_id,
-        static_cast<uint32_t>(mcast_start_phys.x),
-        static_cast<uint32_t>(mcast_start_phys.y),
-        static_cast<uint32_t>(mcast_end_phys.x),
-        static_cast<uint32_t>(mcast_end_phys.y),
-        split_H,
-        in1_cb_index,
-        Kc_tiles * Nc_tiles,
+    const KernelSpec::CompileTimeArgs reader_compile_time_args = {
+        {"shard_num_tiles", shard_num_tiles},
+        {"tile_size_bytes", in0_tile_size},
+        {"num_senders", num_senders},
+        {"num_receivers", num_receivers},
+        {"mcast_x_start", static_cast<uint32_t>(mcast_start_phys.x)},
+        {"mcast_y_start", static_cast<uint32_t>(mcast_start_phys.y)},
+        {"mcast_x_end", static_cast<uint32_t>(mcast_end_phys.x)},
+        {"mcast_y_end", static_cast<uint32_t>(mcast_end_phys.y)},
+        {"hub0_noc_x", static_cast<uint32_t>(mcast_start_phys.x)},
+        {"hub0_noc_y", static_cast<uint32_t>(mcast_start_phys.y)},
+        {"hub1_noc_x", static_cast<uint32_t>(mcast_end_phys.x)},
+        {"hub1_noc_y", static_cast<uint32_t>(mcast_end_phys.y)},
+        {"split_H", split_H},
+        {"in1_num_tiles", Kc_tiles * Nc_tiles},
     };
 
     const std::vector<CoreCoord> sender_cores = corerange_to_cores(inputA_core_range_set, std::nullopt, true);
@@ -293,7 +275,6 @@ ProgramDescriptor MatmulDecodeDeviceOperation::PartialWidthSharded::create_descr
     for (uint32_t id = 0; id < sender_cores.size(); id++) {
         sender_id_by_core[sender_cores[id]] = id;
     }
-    const std::vector<CoreCoord> all_reader_cores = corerange_to_cores(all_compute_cores_with_bbox, std::nullopt, true);
 
     auto role_of = [&](const CoreCoord& core) -> HubRole {
         if (core == hub0_logical) {
@@ -305,179 +286,126 @@ ProgramDescriptor MatmulDecodeDeviceOperation::PartialWidthSharded::create_descr
         return HubRole::Plain;
     };
 
-    auto build_reader_kernel = [&](const std::vector<CoreCoord>& cores, NOC noc) {
-        std::vector<CoreRange> ranges;
-        ranges.reserve(cores.size());
-        for (const auto& core : cores) {
-            ranges.emplace_back(core, core);
-        }
-        KernelDescriptor reader_kernel_desc;
-        reader_kernel_desc.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/dataflow/"
-            "reader_partial_width_sharded.cpp";
-        reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reader_kernel_desc.core_ranges = CoreRangeSet(ranges);
-        reader_kernel_desc.compile_time_args = reader_compile_time_args;
-        reader_kernel_desc.config = DataMovementConfigDescriptor{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = noc,
-        };
-        reader_kernel_desc.runtime_args.reserve(cores.size());
-        for (const auto& core : cores) {
-            const auto it = sender_id_by_core.find(core);
-            const bool is_sender = it != sender_id_by_core.end();
-            const uint32_t sender_id = is_sender ? it->second : 0;
-            reader_kernel_desc.runtime_args.emplace_back(
-                core,
-                KernelDescriptor::CoreRuntimeArgs{
-                    static_cast<uint32_t>(is_sender), sender_id, static_cast<uint32_t>(role_of(core))});
-        }
-        return reader_kernel_desc;
-    };
-
-    // Pick NOC by traffic direction (same rules as full-width reader).
-    std::vector<CoreCoord> noc0_cores;
-    std::vector<CoreCoord> noc1_cores;
-    std::vector<CoreCoord> default_noc_cores;
-    for (const auto& core : all_reader_cores) {
-        const HubRole role = role_of(core);
-        if (role == HubRole::Hub0) {
-            noc0_cores.push_back(core);
-            continue;
-        }
-        if (role == HubRole::Hub1) {
-            noc1_cores.push_back(core);
-            continue;
-        }
-        const auto it = sender_id_by_core.find(core);
-        if (it == sender_id_by_core.end()) {
-            default_noc_cores.push_back(core);
-        } else if (it->second < split_H) {
-            noc1_cores.push_back(core);
-        } else {
-            noc0_cores.push_back(core);
-        }
-    }
-    if (!noc0_cores.empty()) {
-        desc.kernels.push_back(build_reader_kernel(noc0_cores, NOC::NOC_0));
-    }
-    if (!noc1_cores.empty()) {
-        desc.kernels.push_back(build_reader_kernel(noc1_cores, NOC::NOC_1));
-    }
-    if (!default_noc_cores.empty()) {
-        desc.kernels.push_back(build_reader_kernel(default_noc_cores, NOC::RISCV_1_default));
-    }
-
-    // Writer uses the NOC opposite the reader on the same core.
-    std::map<CoreCoord, NOC> reader_noc_by_core;
-    for (const auto& core : noc0_cores) {
-        reader_noc_by_core[core] = NOC::NOC_0;
-    }
-    for (const auto& core : noc1_cores) {
-        reader_noc_by_core[core] = NOC::NOC_1;
-    }
-    for (const auto& core : default_noc_cores) {
-        reader_noc_by_core[core] = NOC::RISCV_1_default;
-    }
-
     const std::vector<CoreCoord> b_cores = corerange_to_cores(inputB_core_range_set, std::nullopt, true);
     log_debug(tt::LogOp, "b_cores: {}", b_cores);
     log_debug(tt::LogOp, "output_core_range_set: {}", output_core_range_set);
     log_debug(tt::LogOp, "inputB_core_range_set: {}", inputB_core_range_set);
     log_debug(tt::LogOp, "inputA_core_range_set: {}", inputA_core_range_set);
-    std::vector<CoreRange> b_core_ranges;
-    b_core_ranges.reserve(b_cores.size());
-    for (const auto& core : b_cores) {
-        b_core_ranges.emplace_back(core, core);
-    }
-
-    auto build_writer_kernel = [&](const std::vector<uint32_t>& core_indices, NOC noc) {
-        std::vector<CoreRange> ranges;
-        ranges.reserve(core_indices.size());
-        for (const uint32_t idx : core_indices) {
-            ranges.emplace_back(b_cores[idx], b_cores[idx]);
-        }
-        KernelDescriptor writer_kernel_desc;
-        writer_kernel_desc.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/dataflow/"
-            "writer_partial_width_sharded.cpp";
-        writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        writer_kernel_desc.core_ranges = CoreRangeSet(ranges);
-        writer_kernel_desc.compile_time_args = {
-            partial_cb_index,
-            reduce_cb_index,
-            block_num_tiles,
-            out_tile_size,
-            K_blocks,
-            reduce_sem_id,
-        };
-        writer_kernel_desc.config = DataMovementConfigDescriptor{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = noc,
-        };
-        writer_kernel_desc.runtime_args.reserve(core_indices.size());
-        for (const uint32_t idx : core_indices) {
-            const uint32_t k_idx = idx / N_blocks;
-            const uint32_t n_idx = idx % N_blocks;
-            const CoreCoord base_logical = b_cores[n_idx];
-            const CoreCoord base_phys = device->worker_core_from_logical_core(base_logical);
-            const bool is_base = (k_idx == 0);
-            log_trace(
-                tt::LogOp,
-                "Writer core {}, idx {}, k_idx: {}, n_idx: {}, base_logical: {}, base_phys: {}, is_base: {}",
-                b_cores[idx],
-                idx,
-                k_idx,
-                n_idx,
-                base_logical,
-                base_phys,
-                is_base);
-            writer_kernel_desc.runtime_args.emplace_back(
-                b_cores[idx],
-                KernelDescriptor::CoreRuntimeArgs{
-                    k_idx,
-                    static_cast<uint32_t>(base_phys.x),
-                    static_cast<uint32_t>(base_phys.y),
-                    static_cast<uint32_t>(is_base)});
-        }
-        return writer_kernel_desc;
-    };
-
-    std::vector<uint32_t> writer_noc0_indices;
-    std::vector<uint32_t> writer_noc1_indices;
+    std::map<CoreCoord, uint32_t> b_idx_by_core;
     for (uint32_t idx = 0; idx < b_cores.size(); idx++) {
-        NOC reader_noc = NOC::RISCV_1_default;
-        const auto it = reader_noc_by_core.find(b_cores[idx]);
-        if (it != reader_noc_by_core.end()) {
-            reader_noc = it->second;
-        }
-        log_trace(tt::LogOp, "core {}, idx: {}, reader_noc: {}", b_cores[idx], idx, reader_noc);
-        if (reader_noc == NOC::NOC_0) {
-            writer_noc1_indices.push_back(idx);
-        } else {
-            writer_noc0_indices.push_back(idx);
-        }
-    }
-    if (!writer_noc0_indices.empty()) {
-        desc.kernels.push_back(build_writer_kernel(writer_noc0_indices, NOC::NOC_0));
-    }
-    if (!writer_noc1_indices.empty()) {
-        desc.kernels.push_back(build_writer_kernel(writer_noc1_indices, NOC::NOC_1));
+        b_idx_by_core[b_cores[idx]] = idx;
     }
 
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/compute/compute_partial_width_sharded.cpp";
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = CoreRangeSet(b_core_ranges);
-    compute_kernel_desc.compile_time_args = {
-        M_tiles,
-        K_tiles,
-        Kc_tiles,
-        Nc_tiles,
-        K_blocks,
-        inA_K_tiles_per_core,
+    const std::string kernel_dir = "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/";
+    ProgramRunArgs run_args;
+
+    // Pick NOC by traffic direction (same rules as full-width reader); the writer uses the NOC opposite the reader on
+    // the same core.
+    KernelRunArgs reader_noc0_run_args{.kernel = READER_NOC0};
+    KernelRunArgs reader_noc1_run_args{.kernel = READER_NOC1};
+    KernelRunArgs writer_noc0_run_args{.kernel = WRITER_NOC0};
+    KernelRunArgs writer_noc1_run_args{.kernel = WRITER_NOC1};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    // A node's kernels: its reader, plus writer and compute on B cores (a node off B only drains the gathered A).
+    std::map<std::vector<KernelSpecName>, std::vector<CoreRange>> nodes_by_kernels;
+    for (const auto& core : corerange_to_cores(all_compute_cores_with_bbox, std::nullopt, true)) {
+        const HubRole role = role_of(core);
+        const auto it = sender_id_by_core.find(core);
+        const bool is_sender = it != sender_id_by_core.end();
+        const uint32_t sender_id = is_sender ? it->second : 0;
+        const bool on_noc0 = role == HubRole::Hub0 || (role == HubRole::Plain && is_sender && sender_id >= split_H);
+        AddRuntimeArgsForNode(
+            (on_noc0 ? reader_noc0_run_args : reader_noc1_run_args).runtime_arg_values,
+            core,
+            {{"is_sender", static_cast<uint32_t>(is_sender)},
+             {"sender_id", sender_id},
+             {"role", static_cast<uint32_t>(role)}});
+
+        const auto b_it = b_idx_by_core.find(core);
+        if (b_it == b_idx_by_core.end()) {
+            nodes_by_kernels[{on_noc0 ? READER_NOC0 : READER_NOC1, COMPUTE_IDLE}].emplace_back(core, core);
+            continue;
+        }
+        const uint32_t idx = b_it->second;
+        const uint32_t k_idx = idx / N_blocks;
+        const uint32_t n_idx = idx % N_blocks;
+        const CoreCoord base_logical = b_cores[n_idx];
+        const CoreCoord base_phys = device->worker_core_from_logical_core(base_logical);
+        const bool is_base = (k_idx == 0);
+        if (is_base) {
+            TT_FATAL(output_core_range_set.contains(core), "Base core {} is not in output core range set", core);
+        }
+        log_trace(
+            tt::LogOp,
+            "core {}, idx {}, k_idx: {}, n_idx: {}, base_logical: {}, base_phys: {}, is_base: {}",
+            core,
+            idx,
+            k_idx,
+            n_idx,
+            base_logical,
+            base_phys,
+            is_base);
+        AddRuntimeArgsForNode(
+            (on_noc0 ? writer_noc1_run_args : writer_noc0_run_args).runtime_arg_values,
+            core,
+            {{"k_idx", k_idx},
+             {"base_noc_x", static_cast<uint32_t>(base_phys.x)},
+             {"base_noc_y", static_cast<uint32_t>(base_phys.y)},
+             {"is_base", static_cast<uint32_t>(is_base)}});
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core, {{"k_idx", k_idx}, {"is_base", static_cast<uint32_t>(is_base)}});
+        nodes_by_kernels[{on_noc0 ? READER_NOC0 : READER_NOC1, on_noc0 ? WRITER_NOC1 : WRITER_NOC0, COMPUTE}]
+            .emplace_back(core, core);
+    }
+
+    auto add_reader = [&](const KernelSpecName& name, NOC noc, KernelRunArgs& reader_run_args) {
+        if (reader_run_args.runtime_arg_values.empty()) {
+            return;
+        }
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = name,
+            .source = kernel_dir + "dataflow/reader_partial_width_sharded.cpp",
+            .dfb_bindings = {ProducerOf(IN1, "in1"), ProducerOf(FULL_IN0, "full_in0")},
+            .semaphore_bindings =
+                {SemaphoreBinding{.semaphore_spec_name = STAGE_SEM, .accessor_name = "stage"},
+                 SemaphoreBinding{.semaphore_spec_name = DONE_SEM, .accessor_name = "done"}},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_A, .accessor_name = "in0"}},
+            .compile_time_args = reader_compile_time_args,
+            .runtime_arg_schema = {.runtime_arg_names = {"is_sender", "sender_id", "role"}},
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_1, .noc = noc}},
+        });
+        run_args.kernel_run_args.push_back(std::move(reader_run_args));
     };
+    add_reader(READER_NOC0, NOC::NOC_0, reader_noc0_run_args);
+    add_reader(READER_NOC1, NOC::NOC_1, reader_noc1_run_args);
+
+    auto add_writer = [&](const KernelSpecName& name, NOC noc, KernelRunArgs& writer_run_args) {
+        if (writer_run_args.runtime_arg_values.empty()) {
+            return;
+        }
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = name,
+            .source = kernel_dir + "dataflow/writer_partial_width_sharded.cpp",
+            .dfb_bindings = {ConsumerOf(PARTIAL, "partial"), ProducerOf(REDUCE, "reduce")},
+            .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = REDUCE_SEM, .accessor_name = "reduce"}},
+            .compile_time_args =
+                {{"block_num_tiles", block_num_tiles}, {"tile_size_bytes", out_tile_size}, {"K_blocks", K_blocks}},
+            .runtime_arg_schema = {.runtime_arg_names = {"k_idx", "base_noc_x", "base_noc_y", "is_base"}},
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_0, .noc = noc}},
+        });
+        run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    };
+    add_writer(WRITER_NOC0, NOC::NOC_0, writer_noc0_run_args);
+    add_writer(WRITER_NOC1, NOC::NOC_1, writer_noc1_run_args);
+
     log_debug(
         tt::LogOp,
         "M_tiles: {}, K_tiles: {}, Kc_tiles: {}, Nc_tiles: {}, K_blocks: {}",
@@ -486,33 +414,62 @@ ProgramDescriptor MatmulDecodeDeviceOperation::PartialWidthSharded::create_descr
         Kc_tiles,
         Nc_tiles,
         K_blocks);
-    compute_kernel_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = MathFidelity::HiFi4,
-        .math_approx_mode = false,
+    // Legacy compute kernels compile at -O3. compute binds out as producer and consumer: nothing else drains it.
+    const KernelSpec::CompileTimeArgs compute_compile_time_args = {
+        {"M_tiles", M_tiles},
+        {"K_tiles", K_tiles},
+        {"Kc_tiles", Kc_tiles},
+        {"Nc_tiles", Nc_tiles},
+        {"K_blocks", K_blocks},
+        {"inA_K_tiles_per_core", inA_K_tiles_per_core},
     };
-    compute_kernel_desc.runtime_args.reserve(b_cores.size());
-    for (uint32_t idx = 0; idx < b_cores.size(); idx++) {
-        const uint32_t k_idx = idx / N_blocks;
-        const bool is_base = (k_idx == 0);
-        if (is_base) {
-            TT_FATAL(
-                output_core_range_set.contains(b_cores[idx]),
-                "Base core {} is not in output core range set",
-                b_cores[idx]);
-        }
-        log_trace(
-            tt::LogOp,
-            "core {}, idx {}, k_idx: {}, is_base: {}",
-            b_cores[idx],
-            idx,
-            k_idx,
-            static_cast<uint32_t>(is_base));
-        compute_kernel_desc.runtime_args.emplace_back(
-            b_cores[idx], KernelDescriptor::CoreRuntimeArgs{k_idx, static_cast<uint32_t>(is_base)});
-    }
-    desc.kernels.push_back(std::move(compute_kernel_desc));
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = COMPUTE,
+        .source = kernel_dir + "compute/compute_partial_width_sharded.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {ConsumerOf(FULL_IN0, "full_in0"),
+             ConsumerOf(IN1, "in1"),
+             ProducerOf(PARTIAL, "partial"),
+             ConsumerOf(REDUCE, "reduce"),
+             ProducerOf(OUT, "out"),
+             ConsumerOf(OUT, "out")},
+        .compile_time_args = compute_compile_time_args,
+        .runtime_arg_schema = {.runtime_arg_names = {"k_idx", "is_base"}},
+        .hw_config = ComputeHardwareConfig{},
+    });
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
 
-    return desc;
+    bool has_idle_cores = false;
+    for (const auto& [kernels, ranges] : nodes_by_kernels) {
+        std::string name;
+        for (const auto& kernel : kernels) {
+            name += (name.empty() ? "" : "+") + *kernel;
+            has_idle_cores |= kernel == COMPUTE_IDLE;
+        }
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = std::move(name),
+            .kernels = kernels,
+            .target_nodes = CoreRangeSet(ranges),
+        });
+    }
+    if (has_idle_cores) {
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = COMPUTE_IDLE,
+            .source = kernel_dir + "compute/compute_partial_width_sharded.cpp",
+            .compiler_options = {.defines = {{"DRAIN_ONLY", "1"}}, .opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings = {ConsumerOf(FULL_IN0, "full_in0"), ConsumerOf(IN1, "in1")},
+            .compile_time_args = compute_compile_time_args,
+            .hw_config = ComputeHardwareConfig{},
+        });
+    }
+
+    run_args.tensor_args = {
+        {INPUT_A, input_tensor_a.mesh_tensor()},
+        {INPUT_B, input_tensor_b.mesh_tensor()},
+        {OUTPUT, output_tensor.mesh_tensor()},
+    };
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::matmul_decode

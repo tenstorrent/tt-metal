@@ -1483,6 +1483,28 @@ def _make_prim_inputs(device, rows, nc, seed):
     )
 
 
+@_fast_dispatch_only
+def test_fused_recording_is_rejected(device, expect_error):
+    """The fused prim reserves its hand-off arena per call and releases it when the call returns, so a command list,
+    which would replay the arena's addresses later, cannot record it. Calls the prim directly: the public op's
+    preprocessing runs other ops first."""
+    from ttnn._ttnn.operations import transformer as _t
+
+    rows, nc = 2, 2
+    _skip_unless_fused_fits(device, rows)
+    q, k, v, g, beta, s0 = _make_prim_inputs(device, rows, nc, seed=20261222)
+    eye, tril, ones, masks = _const_tiles(device)
+    builder = ttnn.CommandListBuilder(device)
+    try:
+        with builder:
+            with expect_error(RuntimeError, "cannot run while a CommandListBuilder is recording"):
+                _t.chunk_gdn_fused(q, k, v, g, beta, eye, tril, ones, masks, s0, chunk_size=CHUNK)
+    finally:
+        if builder.is_recording:
+            builder.__exit__(None, None, None)
+        builder.deallocate()
+
+
 def test_fused_prim_head_range_on_own_outputs(device):
     """A fused prim call for heads [head_offset, head_offset + num_heads) WITHOUT preallocated outputs returns
     compact [num_heads, ...] outputs holding exactly that head range at rows 0..num_heads-1: the inputs are read

@@ -6,15 +6,17 @@
 
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <numeric>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,17 +25,8 @@ namespace ttnn::operations::experimental::deepseek::moe::moe_gate_mm {
 
 namespace {
 
-using tt::tt_metal::CBDescriptor;
-using tt::tt_metal::CBFormatDescriptor;
-using tt::tt_metal::ComputeConfigDescriptor;
-using tt::tt_metal::CoreRangeSet;
-using tt::tt_metal::KernelDescriptor;
-using tt::tt_metal::ReaderConfigDescriptor;
-using tt::tt_metal::SemaphoreDescriptor;
-using tt::tt_metal::WriterConfigDescriptor;
+using namespace tt::tt_metal;
 
-constexpr uint32_t kPartialSemaphoreId = 0;
-constexpr uint32_t kCollectorSemaphoreId = 1;
 // Senders are every 3rd ring position (0, 3, 6, 9); the last ring position is the collector.
 constexpr uint32_t kSenderRingStride = 3;
 
@@ -45,29 +38,21 @@ bool is_group_mask_receiver(uint32_t ring_pos, uint32_t num_cores) {
     return !is_sender_ring_pos(ring_pos) && !is_collector_ring_pos(ring_pos, num_cores);
 }
 
-CBDescriptor make_cb(
-    tt::CBIndex index,
-    tt::DataFormat data_format,
-    bool is_tile,
-    uint32_t tiles_per_cb,
-    const CoreRangeSet& core_ranges,
-    tt::tt_metal::Buffer* buffer) {
-    const uint32_t bytes_per_tile = is_tile ? tt::tile_size(data_format) : tt::datum_size(data_format);
-    CBDescriptor cb_desc;
-    cb_desc.total_size = tiles_per_cb * bytes_per_tile;
-    cb_desc.core_ranges = core_ranges;
-    cb_desc.format_descriptors.push_back(CBFormatDescriptor{
-        .buffer_index = static_cast<uint8_t>(index),
-        .data_format = data_format,
-        .page_size = bytes_per_tile,
-    });
-    cb_desc.buffer = buffer;
-    return cb_desc;
+const TensorParamName kInputTensor{"input"};
+const TensorParamName kWeightTensor{"w"};
+const TensorParamName kOutputTensor{"output"};
+
+decltype(ProgramRunArgs::tensor_args) moe_gate_mm_tensor_run_args(const tensor_args_t& tensor_args) {
+    return {
+        {kInputTensor, tensor_args.input_tensor.mesh_tensor()},
+        {kWeightTensor, tensor_args.w_tensor.mesh_tensor()},
+        {kOutputTensor, tensor_args.output_tensor.mesh_tensor()},
+    };
 }
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor MoEGateMMDeviceOperation::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MoEGateMMDeviceOperation::ProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, tensor_return_value_t&) {
     // Get the cores for the program
     const auto dram_bank2core_coords =
@@ -85,53 +70,9 @@ tt::tt_metal::ProgramDescriptor MoEGateMMDeviceOperation::create_descriptor(
         num_cores);
     auto all_cores = CoreRangeSet(dram_bank2core_coords);
 
-    // CBs used in the MoE Gate MM operation
-    /*
-        ------------------------------------------------------------------------------------
-        |     Name       |   CB Index    |   Dtype    | Tile? | Tiles/CB |  Total size (B) |
-        ------------------------------------------------------------------------------------
-        | cb_r2c_w       | CBIndex::c_0  | Float16_b  | true  |    32*3  |      196608     |
-        | cb_s2c_in(sh)  | CBIndex::c_1  | Float16_b  | true  |    224   |      458752     |
-        | cb_c2w_rdy     | CBIndex::c_2  | Float32    | false |    1     |      4          |
-        | cb_w2c_in2     | CBIndex::c_3  | Float32    | true  |    1     |      2048       |
-        | cb_s2c_out(sh) | CBIndex::c_4  | Float16_b  | true  |    1     |      2048       |
-        | cb_w2c_in3     | CBIndex::c_5  | Float16_b  | true  |    1     |      2048       |
-        | cb_w2c_in4     | CBIndex::c_6  | Float16_b  | true  |    1     |      2048       |
-        | cb_w2c_in5     | CBIndex::c_7  | Float16_b  | true  |    1     |      2048       |
-        | cb_w2c_in6     | CBIndex::c_8  | Float16_b  | true  |    4     |      8192       |
-        | cb_w2c_in7     | CBIndex::c_9  | Float16_b  | true  |    4     |      8192      |
-        ------------------------------------------------------------------------------------
-    */
-
-    auto* input_buffer = tensor_args.input_tensor.buffer();
-    auto* weight_buffer = tensor_args.w_tensor.buffer();
-    auto* output_buffer = tensor_args.output_tensor.buffer();
-    TT_FATAL(input_buffer != nullptr, "moe_gate_mm input tensor buffer is null");
-    TT_FATAL(weight_buffer != nullptr, "moe_gate_mm weight tensor buffer is null");
-    TT_FATAL(output_buffer != nullptr, "moe_gate_mm output tensor buffer is null");
-
-    tt::tt_metal::ProgramDescriptor program_desc;
-    // Buffer* runtime args and CBDescriptor::buffer are patched on a program-cache hit.
-    program_desc.cbs = {
-        make_cb(tt::CBIndex::c_0, tt::DataFormat::Float16_b, true, 32 * 3, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_2, tt::DataFormat::Float32, false, 1, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_3, tt::DataFormat::Float32, true, 1, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_5, tt::DataFormat::Float16_b, true, 1, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_6, tt::DataFormat::Float16_b, true, 1, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_7, tt::DataFormat::Float16_b, true, 1, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_8, tt::DataFormat::Float16_b, true, 4, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_9, tt::DataFormat::Float16_b, true, 4, all_cores, nullptr),
-        make_cb(tt::CBIndex::c_1, tt::DataFormat::Float16_b, true, 224, all_cores, input_buffer),
-        make_cb(tt::CBIndex::c_4, tt::DataFormat::Float16_b, true, 1, all_cores, output_buffer),
-    };
-
-    // Create compile args for the program
-    const auto tensors = std::vector<tt::tt_metal::Buffer*>{input_buffer, weight_buffer, output_buffer};
-
-    std::vector<uint32_t> compile_args;
-    for (const auto* buffer : tensors) {
-        tt::tt_metal::TensorAccessorArgs(*buffer).append_to(compile_args);
-    }
+    TT_FATAL(tensor_args.input_tensor.buffer() != nullptr, "moe_gate_mm input tensor buffer is null");
+    TT_FATAL(tensor_args.w_tensor.buffer() != nullptr, "moe_gate_mm weight tensor buffer is null");
+    TT_FATAL(tensor_args.output_tensor.buffer() != nullptr, "moe_gate_mm output tensor buffer is null");
 
     // Create optimal ring ordering for NOC1 to minimize traffic conflicts
     // NOC1 routes: decreasing y (top) first, then decreasing x (left)
@@ -153,7 +94,7 @@ tt::tt_metal::ProgramDescriptor MoEGateMMDeviceOperation::create_descriptor(
         });
 
     // For every third core, figure out the physical coords of the two cores after it.
-    std::unordered_map<uint32_t, std::array<uint32_t, 5>> dram_bank2neighbors;
+    std::unordered_map<uint32_t, std::array<uint32_t, 4>> dram_bank2neighbors;
     for (uint32_t ring_pos = 0; ring_pos < num_cores; ring_pos += kSenderRingStride) {
         auto bank_id = ring_pos2bank_id[ring_pos];
         auto bank_id_next1 = ring_pos2bank_id[ring_pos + 1];
@@ -162,7 +103,7 @@ tt::tt_metal::ProgramDescriptor MoEGateMMDeviceOperation::create_descriptor(
         const auto& core_next1 = device->worker_core_from_logical_core(dram_bank2core_coords[bank_id_next1]);
         const auto& core_next2 = device->worker_core_from_logical_core(dram_bank2core_coords[bank_id_next2]);
 
-        dram_bank2neighbors[bank_id] = {1, core_next1.x, core_next1.y, core_next2.x, core_next2.y};
+        dram_bank2neighbors[bank_id] = {core_next1.x, core_next1.y, core_next2.x, core_next2.y};
     }
 
     // We also need the reverse mapping for bank_id to N tile_id
@@ -175,12 +116,18 @@ tt::tt_metal::ProgramDescriptor MoEGateMMDeviceOperation::create_descriptor(
         bank2tile_id[ring_pos2bank_id[core_id]] = tile_id++;
     }
 
-    uint32_t num_mask_receivers = 0;
+    // The collector unicasts the group masks to each receiver: a dispatch core inside the ring rectangle would
+    // consume one multicast destination.
+    std::vector<uint32_t> mask_receiver_xy;
     for (uint32_t ring_pos = 0; ring_pos < num_cores; ++ring_pos) {
-        if (is_group_mask_receiver(ring_pos, num_cores)) {
-            ++num_mask_receivers;
+        if (!is_group_mask_receiver(ring_pos, num_cores)) {
+            continue;
         }
+        const auto& receiver = device->worker_core_from_logical_core(dram_bank2core_coords[ring_pos2bank_id[ring_pos]]);
+        mask_receiver_xy.push_back(receiver.x);
+        mask_receiver_xy.push_back(receiver.y);
     }
+    const uint32_t num_mask_receivers = mask_receiver_xy.size() / 2;
     const uint32_t expected_mask_receivers = num_cores - (num_cores / kSenderRingStride) - 1;
     TT_FATAL(
         num_mask_receivers == expected_mask_receivers,
@@ -190,77 +137,126 @@ tt::tt_metal::ProgramDescriptor MoEGateMMDeviceOperation::create_descriptor(
 
     const auto collector_logical = dram_bank2core_coords[ring_pos2bank_id[num_cores - 1]];
     const auto& collector_core = device->worker_core_from_logical_core(collector_logical);
-    const auto& first_core = device->worker_core_from_logical_core(dram_bank2core_coords[ring_pos2bank_id[0]]);
 
-    const KernelDescriptor::NamedCompileTimeArgs named_compile_time_args = {
-        {"layer_id", operation_attributes.layer_id},
-        {"num_cores", num_cores},
-        {"collector_physical_x", collector_core.x},
-        {"collector_physical_y", collector_core.y},
-        {"first_physical_x", first_core.x},
-        {"first_physical_y", first_core.y},
-        {"column_id", operation_attributes.column_id},
+    const KernelSpecName kDm0{"dm0"};
+    const KernelSpecName kDm1{"dm1"};
+    const KernelSpecName kCompute{"compute"};
+    const SemaphoreSpecName kPartialSem{"partial"};
+    const SemaphoreSpecName kCollectorSem{"collector"};
+
+    ProgramSpec spec{.name = "moe_gate_mm"};
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = kInputTensor, .spec = tensor_args.input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = kWeightTensor, .spec = tensor_args.w_tensor.tensor_spec()},
+        TensorParameter{.unique_id = kOutputTensor, .spec = tensor_args.output_tensor.tensor_spec()},
     };
 
-    const std::string dm0_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/moe_gate_mm/device/kernels/dm0.cpp";
-    const std::string dm1_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/moe_gate_mm/device/kernels/dm1.cpp";
-    const std::string compute_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/moe_gate_mm/device/kernels/compute.cpp";
+    // The input shard is the [32, 7168] activation row block: 224 tiles.
+    constexpr uint32_t num_in_tiles = 224;
+    const std::string kernel_dir = "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/moe_gate_mm/device/kernels/";
 
-    KernelDescriptor dm0_kernel{
-        .kernel_source = dm0_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .config = ReaderConfigDescriptor{},
+    KernelSpec dm0{
+        .unique_id = kDm0,
+        .source = kernel_dir + "dm0.cpp",
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = kWeightTensor, .accessor_name = "w"}},
+        .compile_time_args = {{"num_in_tiles", num_in_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"dram_bank_id", "vchannel", "is_send_core"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    KernelDescriptor dm1_kernel{
-        .kernel_source = dm1_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .config = WriterConfigDescriptor{},
+    KernelSpec dm1{
+        .unique_id = kDm1,
+        .source = kernel_dir + "dm1.cpp",
+        .semaphore_bindings =
+            {
+                SemaphoreBinding{.semaphore_spec_name = kPartialSem, .accessor_name = "partial"},
+                SemaphoreBinding{.semaphore_spec_name = kCollectorSem, .accessor_name = "collector"},
+            },
+        .compile_time_args =
+            {
+                {"collector_physical_x", collector_core.x},
+                {"collector_physical_y", collector_core.y},
+                {"num_mask_receivers", num_mask_receivers},
+            },
+        .compile_time_array_args = {{"mask_receiver_xy", mask_receiver_xy}},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"vchannel",
+                  "is_send_core",
+                  "neighbor1_physical_x",
+                  "neighbor1_physical_y",
+                  "neighbor2_physical_x",
+                  "neighbor2_physical_y",
+                  "core_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
-    dm1_kernel.named_compile_time_args.emplace_back("num_mask_receivers", num_mask_receivers);
 
-    KernelDescriptor compute_kernel{
-        .kernel_source = compute_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .config =
-            ComputeConfigDescriptor{
-                .math_fidelity = tt::tt_metal::MathFidelity::LoFi,
-                .fp32_dest_acc_en = false,
-                .dst_full_sync_en = false,
-                .bfp8_pack_precise = false,
-                .math_approx_mode = true,
+    KernelSpec compute{
+        .unique_id = kCompute,
+        .source = kernel_dir + "compute.cpp",
+        // Legacy compute kernels built at O3; a KernelSpec defaults to O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compile_time_args = {{"column_id", operation_attributes.column_id}, {"num_in_tiles", num_in_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"is_send_core", "core_id"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::LoFi,
+                .sfpu_precision_mode = Precision::Approximate,
+                .enable_32_bit_dest = false,
+                .double_buffer_dest = true,
             },
     };
 
-    // Create semaphores to wait for the partial to arrive from the other core
-    // There will be 8 cores, each waiting for partial to come from 4 other cores.
-    // The 4 cores will send partial to two cores each.
-    program_desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = kPartialSemaphoreId,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = all_cores,
-        .initial_value = 0,
-    });
-    // The collector core counts the group-score and top8 partial arrivals from the other 7 cores here.
-    program_desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = kCollectorSemaphoreId,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = all_cores,
-        .initial_value = 0,
-    });
+    // Every buffer exists on every core: the kernels write a peer's buffer at their own buffer's address.
+    auto add_dfb = [&](const char* name,
+                       uint32_t num_entries,
+                       KernelSpec& producer,
+                       KernelSpec& consumer,
+                       std::optional<TensorParamName> borrowed_from = std::nullopt,
+                       tt::DataFormat format = tt::DataFormat::Float16_b) {
+        const DFBSpecName dfb_name{name};
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = dfb_name,
+            .entry_size = tt::tile_size(format),
+            .num_entries = num_entries,
+            .data_format_metadata = format,
+            .borrowed_from = std::move(borrowed_from),
+        });
+        producer.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = dfb_name, .accessor_name = name, .endpoint_type = DFBEndpointType::PRODUCER});
+        consumer.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = dfb_name, .accessor_name = name, .endpoint_type = DFBEndpointType::CONSUMER});
+    };
+    constexpr uint32_t num_w_tiles_per_dfb = 32 * 3;
+    add_dfb("r2c_w", num_w_tiles_per_dfb, dm0, compute);
+    add_dfb("s2c_in", num_in_tiles, dm0, compute, kInputTensor);
+    // Partials (senders), group scores (others), the done flag (collector).
+    add_dfb("c2w_rdy", 1, compute, dm1);
+    add_dfb("w2c_in2", 1, dm1, compute, std::nullopt, tt::DataFormat::Float32);
+    // The adjusted scores, then the final top8 on the collector.
+    add_dfb("s2c_out", 1, compute, compute, kOutputTensor);
+    add_dfb("w2c_in3", 1, compute, compute);
+    add_dfb("w2c_in4", 1, dm1, compute);
+    add_dfb("w2c_in5", 1, dm1, compute);
+    add_dfb("w2c_in6", 4, dm1, compute);
+    // The receivers' top8 partials and the collector's group masks, on their way out.
+    add_dfb("c2w_top8", 1, compute, dm1);
+    add_dfb("c2w_mask", 1, compute, dm1);
 
+    // partial: the sender's partial (on its two neighbors), then the group masks (on the receivers).
+    // collector: the receivers' group-score and top8 arrivals on the collector.
+    spec.semaphores.push_back(SemaphoreSpec{.unique_id = kPartialSem, .target_nodes = all_cores});
+    spec.semaphores.push_back(SemaphoreSpec{.unique_id = kCollectorSem, .target_nodes = all_cores});
+
+    spec.kernels.push_back(std::move(dm0));
+    spec.kernels.push_back(std::move(dm1));
+    spec.kernels.push_back(std::move(compute));
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "moe_gate_mm", .kernels = {kDm0, kDm1, kCompute}, .target_nodes = all_cores});
+
+    KernelRunArgs dm0_run_args{.kernel = kDm0};
+    KernelRunArgs dm1_run_args{.kernel = kDm1};
+    KernelRunArgs compute_run_args{.kernel = kCompute};
     std::vector<uint32_t> vchannels;
     vchannels.reserve(dram_bank2core_coords.size());
     uint32_t dram_bank = 0;
@@ -283,56 +279,45 @@ tt::tt_metal::ProgramDescriptor MoEGateMMDeviceOperation::create_descriptor(
         vchannels.push_back(vchannel);
 
         const bool is_sender = dram_bank2neighbors.contains(dram_bank);
-        const auto neighbors = is_sender ? dram_bank2neighbors[dram_bank] : std::array<uint32_t, 5>{};
+        const auto neighbors = is_sender ? dram_bank2neighbors[dram_bank] : std::array<uint32_t, 4>{};
         const uint32_t core_id = is_sender ? 0u : bank2tile_id[dram_bank];
+        const uint32_t is_send_core = is_sender ? 1u : 0u;
 
-        KernelDescriptor::RTArgList runtime_args;
-        runtime_args.reserve(13);
-        runtime_args.push_back(dram_bank);
-        runtime_args.push_back(vchannel);
-        runtime_args.push_back(input_buffer);
-        runtime_args.push_back(weight_buffer);
-        runtime_args.push_back(output_buffer);
-        runtime_args.push_back(kPartialSemaphoreId);
-        runtime_args.push_back(is_sender ? neighbors[0] : 0u);
-        runtime_args.push_back(is_sender ? neighbors[1] : 0u);
-        runtime_args.push_back(is_sender ? neighbors[2] : 0u);
-        runtime_args.push_back(is_sender ? neighbors[3] : 0u);
-        runtime_args.push_back(is_sender ? neighbors[4] : 0u);
-        runtime_args.push_back(core_id);
-        runtime_args.push_back(kCollectorSemaphoreId);
-        // Unicast targets: a dispatch core inside the ring rectangle would consume one multicast slot.
-        if (core == collector_logical) {
-            uint32_t pushed_receivers = 0;
-            for (uint32_t ring_pos = 0; ring_pos < num_cores; ++ring_pos) {
-                if (!is_group_mask_receiver(ring_pos, num_cores)) {
-                    continue;
-                }
-                const auto& receiver =
-                    device->worker_core_from_logical_core(dram_bank2core_coords[ring_pos2bank_id[ring_pos]]);
-                runtime_args.push_back(receiver.x);
-                runtime_args.push_back(receiver.y);
-                ++pushed_receivers;
-            }
-            TT_FATAL(
-                pushed_receivers == num_mask_receivers,
-                "moe_gate_mm pushed {} group-mask receivers, expected {}",
-                pushed_receivers,
-                num_mask_receivers);
-        }
-
-        dm0_kernel.emplace_runtime_args(core, runtime_args);
-        dm1_kernel.emplace_runtime_args(core, runtime_args);
-        compute_kernel.emplace_runtime_args(core, runtime_args);
+        AddRuntimeArgsForNode(
+            dm0_run_args.runtime_arg_values,
+            core,
+            {{"dram_bank_id", dram_bank}, {"vchannel", vchannel}, {"is_send_core", is_send_core}});
+        AddRuntimeArgsForNode(
+            dm1_run_args.runtime_arg_values,
+            core,
+            {{"vchannel", vchannel},
+             {"is_send_core", is_send_core},
+             {"neighbor1_physical_x", neighbors[0]},
+             {"neighbor1_physical_y", neighbors[1]},
+             {"neighbor2_physical_x", neighbors[2]},
+             {"neighbor2_physical_y", neighbors[3]},
+             {"core_id", core_id}});
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core, {{"is_send_core", is_send_core}, {"core_id", core_id}});
 
         dram_bank++;
     }
 
-    program_desc.kernels.reserve(3);
-    program_desc.kernels.push_back(std::move(dm0_kernel));
-    program_desc.kernels.push_back(std::move(dm1_kernel));
-    program_desc.kernels.push_back(std::move(compute_kernel));
-    return program_desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(dm0_run_args), std::move(dm1_run_args), std::move(compute_run_args)};
+    run_args.tensor_args = moe_gate_mm_tensor_run_args(tensor_args);
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
+}
+
+ProgramRunArgs MoEGateMMDeviceOperation::ProgramFactory::override_runtime_arguments(
+    const operation_attributes_t&,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t&,
+    const std::optional<ttnn::MeshCoordinate>&) {
+    // The output is a caller tensor that is also the return value: bind every tensor by name.
+    ProgramRunArgs run_args;
+    run_args.tensor_args = moe_gate_mm_tensor_run_args(tensor_args);
+    return run_args;
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::moe::moe_gate_mm

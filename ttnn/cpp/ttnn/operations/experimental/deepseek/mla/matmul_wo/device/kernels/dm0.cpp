@@ -4,10 +4,11 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "matmul_wo_ring_common.h"
 
 // Triple buffering constants
@@ -29,33 +30,17 @@
 
 void kernel_main() {
     // Compile time arguments
-    constexpr uint32_t layer_id = get_named_compile_time_arg_val("layer_id");
-    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t reduce_semaphore_id = get_named_compile_time_arg_val("reduce_semaphore_id");
-
-    constexpr auto in_args = TensorAccessorArgs<0>();
-    constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    constexpr auto out_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    constexpr uint32_t layer_id = get_arg(args::layer_id);
 
     // Run-time arguments
-    uint32_t argidx = 0;
-    const auto dram_bank_id = get_arg_val<uint32_t>(argidx++);
-    const auto vchannel = get_arg_val<uint32_t>(argidx++);
-    const auto in_addr = get_arg_val<uint32_t>(argidx++);
-    const auto w_addr = get_arg_val<uint32_t>(argidx++);
-    const auto out_addr = get_arg_val<uint32_t>(argidx++);
+    const uint32_t dram_bank_id = get_arg(args::dram_bank_id);
+    const uint32_t vchannel = get_arg(args::vchannel);
 
-    // CBs
-    constexpr auto cb_r2c_w_id = tt::CBIndex::c_0;
-    constexpr auto cb_s2c_in_id = tt::CBIndex::c_1;
-    constexpr auto cb_c2w_out_id = tt::CBIndex::c_2;
-
-    CircularBuffer cb_r2c_w(cb_r2c_w_id);
+    // DFBs
+    DataflowBuffer cb_r2c_w(dfb::r2c_w);
 
     // Tile sizes
-    constexpr uint32_t in_tile_size = get_tile_size(cb_s2c_in_id);
-    constexpr uint32_t w_tile_size = get_tile_size(cb_r2c_w_id);
-    constexpr uint32_t out_tile_size = get_tile_size(cb_c2w_out_id);
+    constexpr uint32_t w_tile_size = get_tile_size(dfb::r2c_w);
 
     // Constants for the kernel
     constexpr uint32_t num_w_tiles_w = matmul_wo_ring::NUM_W_TILES_W;
@@ -87,7 +72,7 @@ void kernel_main() {
     constexpr uint32_t w_layer_offset = layer_id * w_size_per_layer;
 
     // This core reads its own DRAM bank of w, by byte offset into the tensor's region of that bank
-    const auto w_accessor = TensorAccessor(w_args, w_addr);
+    const auto w_accessor = TensorAccessor(tensor::w);
     const BankView w_bank(w_accessor);
     uint32_t w_read_offset = w_layer_offset;
 

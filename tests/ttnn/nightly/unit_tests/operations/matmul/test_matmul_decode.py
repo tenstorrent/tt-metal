@@ -410,3 +410,130 @@ def test_matmul_decode_batched_width_sharded(device, d0, d1, m, k, n, b_blocks, 
 
     out = ttnn.to_torch(output_tensor).float().reshape(batch, m, n)
     assert_with_pcc(ref, out, 0.99)
+
+
+def _matmul_decode_inputs(device, mode, seed):
+    """Inputs, op kwargs and torch reference for one matmul_decode program-cache case."""
+    torch.manual_seed(seed)
+    num_inputA_cores = 32
+    if mode in ("full", "full_a_outside_b"):
+        # full_a_outside_b: B (and the output) on 16 cores, A on 32, so half of the broadcast rectangle holds no output.
+        m, k, n = (8, 1024, 4096) if mode == "full" else (8, 1024, 1024)
+        num_inputB_cores = n // 64
+        a = torch.randn((m, k), dtype=torch.bfloat16)
+        b = torch.randn((k, n), dtype=torch.bfloat16)
+        ref = a.float() @ b.float()
+        a_mem = ttnn.create_sharded_memory_config(
+            (m, k // num_inputA_cores),
+            core_grid=num_cores_to_rectangle_core_range_set(num_inputA_cores, device),
+            strategy=ttnn.ShardStrategy.WIDTH,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        b_mem = ttnn.create_sharded_memory_config(
+            (k, n // num_inputB_cores),
+            core_grid=num_cores_to_rectangle_core_range_set(num_inputB_cores, device),
+            strategy=ttnn.ShardStrategy.WIDTH,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        tt_a = ttnn.from_torch(
+            a, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((get_tile_height(m), 32)), device=device, memory_config=a_mem
+        )
+        tt_b = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=b_mem)
+        return tt_a, tt_b, {}, ref
+
+    if mode in ("partial", "partial_a_outside_b"):
+        # partial_a_outside_b: B on 16 cores, A on 32, so half of the broadcast rectangle holds no B block.
+        m, k, n, k_blocks, n_blocks = (8, 4096, 1024, 2, 32) if mode == "partial" else (8, 4096, 1024, 2, 8)
+        kc, nc = k // k_blocks, n // n_blocks
+        m_padded = ((m + 31) // 32) * 32
+        a = torch.randn((m, k), dtype=torch.bfloat16)
+        b = torch.randn((k, n), dtype=torch.bfloat16)
+        ref = a.float() @ b.float()
+        b_folded = torch.permute(b.reshape(k_blocks, kc, n), (1, 0, 2)).reshape(kc, n * k_blocks)
+        a_mem = ttnn.create_sharded_memory_config(
+            (m_padded, k // num_inputA_cores),
+            core_grid=num_cores_to_rectangle_core_range_set(num_inputA_cores, device),
+            strategy=ttnn.ShardStrategy.WIDTH,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        b_mem = ttnn.create_sharded_memory_config(
+            (kc, nc),
+            core_grid=num_cores_to_rectangle_core_range_set(k_blocks * n_blocks, device),
+            strategy=ttnn.ShardStrategy.WIDTH,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        out_mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                num_cores_to_rectangle_core_range_set(n_blocks, device), [m_padded, nc], ttnn.ShardOrientation.ROW_MAJOR
+            ),
+        )
+        tt_a = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, device=device, memory_config=a_mem, dtype=ttnn.bfloat16)
+        tt_b = ttnn.from_torch(
+            b_folded, layout=ttnn.TILE_LAYOUT, device=device, memory_config=b_mem, dtype=ttnn.bfloat16
+        )
+        return tt_a, tt_b, {"partial_width_sharded": True, "output_mem_config": out_mem}, ref
+
+    d0, d1, m, k, n, b_blocks, n_blocks = 1, 8, 32, 4096, 1024, 8, 8
+    batch = d0 * d1
+    bc, nc = batch // b_blocks, n // n_blocks
+    a = torch.randn((batch, m, k), dtype=torch.bfloat16)
+    b = torch.randn((batch, k, n), dtype=torch.bfloat16)
+    ref = torch.matmul(a.float(), b.float())
+    b_folded = torch.permute(b.reshape(b_blocks, bc, k, n), (1, 2, 0, 3)).reshape(1, 1, bc * k, b_blocks * n)
+    a_mem = ttnn.create_sharded_memory_config(
+        (batch * m, k // num_inputA_cores),
+        core_grid=num_cores_to_rectangle_core_range_set(num_inputA_cores, device),
+        strategy=ttnn.ShardStrategy.WIDTH,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    b_mem = ttnn.create_sharded_memory_config(
+        (bc * k, nc),
+        core_grid=_rectangle_core_range_set(n_blocks, b_blocks, device),
+        strategy=ttnn.ShardStrategy.WIDTH,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    tt_a = ttnn.from_torch(
+        a.reshape(d0, d1, m, k),
+        layout=ttnn.TILE_LAYOUT,
+        tile=ttnn.Tile((get_tile_height(m), 32)),
+        device=device,
+        memory_config=a_mem,
+        dtype=ttnn.bfloat16,
+    )
+    tt_b = ttnn.to_memory_config(
+        ttnn.from_torch(
+            b_folded,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=ttnn.bfloat4_b,
+        ),
+        b_mem,
+    )
+    return tt_a, tt_b, {}, ref
+
+
+@pytest.mark.parametrize("mode", ["full", "full_a_outside_b", "partial", "partial_a_outside_b", "batched"])
+def test_matmul_decode_program_cache(device, mode):
+    """The second call hits the program cache with new inputs at new addresses (the first call's stay allocated)."""
+    if device.compute_with_storage_grid_size().x < 8 or device.compute_with_storage_grid_size().y < 8:
+        pytest.skip("needs an 8x8 compute grid")
+    calls = []
+    for seed in (0, 1):
+        tt_a, tt_b, kwargs, ref = _matmul_decode_inputs(device, mode, seed)
+        out = ttnn.experimental.matmul_decode(tt_a, tt_b, **kwargs)
+        calls.append((tt_a, tt_b, out, ref))
+        if seed == 0:
+            num_entries = device.num_program_cache_entries()
+    assert device.num_program_cache_entries() == num_entries
+    assert calls[0][0].buffer_address() != calls[1][0].buffer_address()
+    for _, _, out, ref in calls:
+        assert_with_pcc(ref, ttnn.to_torch(out).float().reshape(ref.shape), 0.99)
