@@ -78,8 +78,8 @@ class Decode16:
     def __init__(self, m, ck, items, slots=(38, 16), fly=3, bail=0, weights=None, arena=None, rings=16, ring=None, big=None, pool_blocks=64, share=None, sparse=None):
         """rings: slots of latents per sliding-window layer. ring: the one-user program's rings (Decode.ring, same layout), to share them.
         share: the one-user program (Decode), whose rings, pool and page tables are used; else pool_blocks blocks of 256 tokens of its own.
-        sparse: 1 = the users of a sparse layer one after the other on the one-user kernels, 2 = all at once (u_dsa.hpp)"""
-        self.sparse = int(sparse or os.environ.get("HY41_SPARSE", 1))
+        sparse: 1 = the users of a sparse layer one after the other on the one-user kernels, 2 = all at once (u_dsa.hpp), the default"""
+        self.sparse = int(sparse or os.environ.get("HY41_SPARSE", 2))
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in u.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []

@@ -69,7 +69,7 @@ A user's arithmetic is that of a job alone, so rows and neighbours cannot matter
 Time: head about 20 us, 16 jobs of about 28 us (one-user block at position 4095: input to columns sent), tail about 62 us (window layer:
 o to next input): **about 530 us per item**, 6.4 ms per step for 12.
 
-**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; off by default, on with `sparse=2` or `HY41_SPARSE=2`). Selection is the block
+**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; the default; the first version with `sparse=1` or `HY41_SPARSE=1`). Selection is the block
 `v_*` (below). Behind it user core u attends for user u: the list is made there, and in a sparse item the core has 900 KB of L1 to spare. What goes round
 between the chips, every packet with the item's number as its last word, so nobody counts and no lane RISC has to hand things out:
 
@@ -162,6 +162,20 @@ repeat a user's own blocks in its page table: all keys are read and scored, the 
 
 Experts are counted in one step, the times are means of 100. 32K is faster than 4K because its text needs fewer experts. Copies of a text in several rows
 need fewer experts still: the accuracy runs' times are not speeds.
+
+**Accuracy and repeatability of the second version**, 42 layers, 16 different texts, no wait gave up. One user in brackets; its figures behind position
+2048 come from before 88d229b476c.
+
+| Text | Positions | KL mean | Top-1 |
+|---|---|---|---|
+| own_chem / own_quantum / own_phys / own_bio (the served model's replies) | 4046 / 3908 / 2023 / 1211 | 0.0144 / 0.0178 / 0.0123 / 0.0301 | 95.55 / 95.39 / 96.89 / 95.13 |
+| the four together; bounds 0.020 and 95.0 | 11188 | 0.0169 (0.0168) | 95.69 (95.6) |
+| the four below position 2048 / from 2048 on | 6764 / 4424 | | 95.86 / 95.43: -0.43 points, 95% interval -1.20 to +0.35 |
+| long32k at 32768-33150, the first 32768 by the one-user step | 383 | 0.0183 (0.019) | 95.56 (95.6) |
+| mixed4k | 186 | 0.0352 | 94.09 |
+
+Log 1226_084527_step16 (`texts long ram`, 8dac547f319). The same steps again and again (`repeat 16 ram`, ab2c16bd21f, log 1226_084254_step16): every
+logit of every row equal to the first round, 12800 of 12800 rows at positions 1000-1199, 51200 of 51200 at 2060-2259 and at 3700-3899.
 
 ## The gap to the floor, part by part (32K, ms per step; items timed on the hub, output sent to output sent)
 | Items | Measured | Floor | Gap | us per item |
