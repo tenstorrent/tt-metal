@@ -324,7 +324,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   |---|---|---|---|
   | real, 8K and 32K, parts forced (limit 40) | 3,680 of 3,680 | 37 to 64 of 64 in every case | 0 of 64 in every case |
   | page table that repeats a prompt, 8K to 1M | 5,674 of 22,080 | wrong from 32K on | 0 of 64 in all 48 cases |
-  | real, 8K to 1,047,808 at 8 lengths, not forced | not counted | 0 of 64, and 200 tokens by rounds as single rows | - |
+  | real, 8K to 1,047,808 at 8 lengths, not forced | 179 of 14,720 with the fix (1.2 %; not counted without) | 0 of 64, and 200 tokens by rounds as single rows | the same (bf654be3850, 1226_212812_spec; its rc 1 is only the wrong count of groups) |
 
   The one-user and 16-user programs do not contain the code. The served figures of 0c4763cf7d0 with the drafter were taken with this fault in the build; they are repeated on the build with the fix.
 - **Second fault at the end of a 1M context, in every build so far:** a cached start inside the last 2,048 tokens that is no multiple of 2048, with a long rest behind it, chose a chunk whose size reaches past 1,048,576; an
