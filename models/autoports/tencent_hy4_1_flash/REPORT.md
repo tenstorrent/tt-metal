@@ -285,7 +285,7 @@ the model's own was answered; 82 of the calibration requests too.
 run 7,200 steps of 16 users: too few for a fault this rare. SWE-bench short was cut off by it and has no result. From now on: the backend prints the host
 loop's state and its last 48 operations before it ends (HY41_TRIAGE: also a triage dump), and tests/test_soak.py mixes all served programs for as long as asked.
 
-**Cause (shown, 11:50Z).** On the 16-user program's user cores the lists sent by the K cores share L1 with the same cores' histograms. List r counted as arrived
+**Cause (shown, 11:44Z).** On the 16-user program's user cores the lists sent by the K cores share L1 with the same cores' histograms. List r counted as arrived
 when a word equals seq<<6 | r, and before it arrives that word holds two histogram counts. seq counts sparse layers since the program was loaded, so at seq 1024
 (layer 9 of the 86th step) the counts (0, 1) are the flag. The user core then goes on without the list: groups missing in one selection, or a garbage length
 and a copy over its own L1, which stops the chips. Evidence:
