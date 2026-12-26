@@ -227,6 +227,11 @@ without value sums 2691, without row sums 2798, exp alone 2076, packs and inits 
 | a + b + c | 2038 | 220 | 3.51 |
 | FPU alone | 1600 | 173 | 2.75 |
 
+b, the simple half of it, written before building: scores and exp in sections of 2 tiles (`PF_SCT=2`), order within a block unchanged. Exposed
+at a block's start are then 384 cycles of scores instead of 768: 192 cycles per row, 2982 -> 2790 (compute alone), 322 -> 301 s at
+1048576. Same products in the same order, so the same bits. a, after reading the in-tree users of SFPLOADMACRO: 9 slots, not 8, because
+SETEXP reads the register that a macro's load overwrites: about 300-380 cycles per row.
+
 Carrying value sums over without the halves gives nothing: DEST has two banks, so an exp hides one FPU section wherever it stands.
 
 Decode's stall does not occur here, by LLK's order and by the ablation above (2045 cycles without the exp): an MVMUL waits when it adds to the DEST rows of the one
