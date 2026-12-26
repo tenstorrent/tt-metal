@@ -1,6 +1,6 @@
 # Device jobs
 
-254 completed wrappers, 36 nonzero exits, 3 reset notices, 11.3939 h inside the job command.
+268 completed wrappers, 36 nonzero exits, 3 reset notices, 11.9490 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -263,4 +263,19 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261226-133711 | a1d54f58267 | tt.test_union_tp | 0.04418 | 0 | — |
 | 20261226-133950 | 22c75a2db4f | tt.test_mamba_prefill | 0.03112 | 0 | — |
 | 20261226-134142 | b0b950db478 | tt.test_union_tp | 0.00389 | 0 | — |
-| 20261226-134156 | db4ecd5fea7 | evals.serve_eval | — | — | — |
+| 20261226-134156 | db4ecd5fea7 | evals.serve_eval | 0.13114 | 0 | — |
+| 20261226-134949 | ec156f0a4d8 | tt.sampler | 0.00778 | 0 | — |
+| 20261226-135017 | 0b22e6d652a | tt.test_attention_batch | 0.02528 | 0 | — |
+| 20261226-135148 | 3c66bfd92d7 | tt.sampler | 0.01028 | 0 | — |
+| 20261226-135225 | bb115340ec4 | tt.test_mamba_prefill | 0.03501 | 0 | — |
+| 20261226-135432 | 0b21472cc21 | tt.test_union_tp | 0.00861 | 0 | — |
+| 20261226-135503 | 79f73597e89 | tt.sampler | 0.00972 | 0 | — |
+| 20261226-135538 | db4ecd5fea7 | serving.validate | 0.12058 | 0 | — |
+| 20261226-140253 | 80ca778c29f | tt.test_mamba_prefill | 0.02695 | 0 | — |
+| 20261226-140430 | 2f27a3dce1a | tt.test_union_tp | 0.00972 | 0 | — |
+| 20261226-140505 | db4ecd5fea7 | serving.validate | 0.12057 | 0 | — |
+| 20261226-141219 | b40b88fe58a | tt.test_shared_tail | 0.00750 | 0 | — |
+| 20261226-141247 | 8c7162783fd | tt.test_attention | 0.02945 | 0 | — |
+| 20261226-141433 | 0ddb50ce072 | no job log | — | — | — |
+| 20261226-141708 | 18a07db7675 | tt.test_pair_read | 0.01250 | 0 | — |
+| 20261226-141753 | db4ecd5fea7 | evals.serve_eval | — | — | — |

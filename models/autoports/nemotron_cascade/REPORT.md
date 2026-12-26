@@ -1,4 +1,4 @@
-Current item — bound precision changes after the final attention layer | 2026-12-26T14:33:27Z | Next — profile physical context through 1048576 | B1 32768 DRAM 61.05%
+Current item — review Tau3 residual failures and verify benchmark evidence | 2026-12-26T14:36:03Z | Next — profile physical context through 1048576 | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 13:45:22 UTC
+### Accounting through 2026-12-26 14:36:03 UTC
 
-$665.5207 API-equivalent · 1,285,729,129 tokens
+$717.8759 API-equivalent · 1,385,340,173 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -190,8 +190,19 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | measure recurrent RMS, host readout and shared expert changes | 10240802 | 10170622 | 0 | 22433 | 10263235 | 5.5270 | 0.1052 |
 | integrate shared expert overlap across occupancy buckets | 4787400 | 4761093 | 0 | 9384 | 4796784 | 2.4903 | 0.0509 |
 | defer bandwidth-heavy shared reads until RMS inputs arrive | 5364235 | 5340534 | 0 | 11017 | 5375252 | 2.7665 | 0.0348 |
-| audit short Pro runs and attribute simulated user failures | 135066 | 134750 | 0 | 690 | 135756 | 0.0840 | -0.0000 |
-| Total (elapsed) | 1283587616 | 1274847464 | 0 | 2141513 | 1285729129 | 665.5207 | 12.0908 |
+| audit short Pro runs and attribute simulated user failures | 5242704 | 5226173 | 0 | 4302 | 5247006 | 2.3948 | 0.0802 |
+| compare served and cold logits on the original SWE trajectory | 10080687 | 10034434 | 0 | 16379 | 10097066 | 5.0390 | 0.0934 |
+| refine B1 network assignment and measure a full recurrent trace | 8465399 | 8398029 | 0 | 12865 | 8478264 | 4.4128 | 0.0610 |
+| retain split experts across adjacent short prompt waves | 6293520 | 6279182 | 0 | 6635 | 6300155 | 2.8918 | 0.0721 |
+| compare recurrent network cuts and recorded conversation logits | 7265819 | 7240424 | 0 | 8125 | 7273944 | 3.4243 | 0.1634 |
+| verify the new short-context schedules and prepare Tau3 trial | 7594524 | 7528357 | 0 | 8101 | 7602625 | 4.3514 | 0.0792 |
+| integrate recurrent expert scheduling and run Tau3 | 9021276 | 8922143 | 0 | 18065 | 9039341 | 5.0845 | 0.0504 |
+| overlap token packing with expert weights during Tau3 | 8901617 | 8829170 | 0 | 19730 | 8921347 | 4.9004 | 0.0519 |
+| reduce synchronization during expert activation exchange | 15911787 | 15740211 | 0 | 22935 | 15934722 | 8.5861 | 0.0657 |
+| measure real routed unions under changing server load | 8528455 | 8431446 | 0 | 17310 | 8545765 | 4.8411 | 0.0556 |
+| reconcile physical and served timing records | 5599228 | 5548535 | 0 | 8181 | 5607409 | 2.9522 | 0.0285 |
+| bound precision changes after the final attention layer | 6685423 | 6641032 | 0 | 13733 | 6699156 | 3.5609 | 0.0431 |
+| Total (elapsed) | 1383042989 | 1373531850 | 0 | 2297184 | 1385340173 | 717.8759 | 12.9353 |
 
 <!-- cost end -->
 
@@ -1228,3 +1239,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * Evidence tools estimate .22 h. 8bb7acd9a02 checked 104 isolated layers from db4ecd5fea7 plus the 713e9e17892 timing trial. The cold T128 summary now takes its own marker when five distinct served prompts follow. Group markers by benchmark too, since the final T1024 at 1047552 is both the end of a full trajectory and a separate restored-suffix trial. Cross-check restored timing keys and report every restored stage. Measured 0.083 h to this point including the union logger, accounting and tests after 14:26. CPU union check of B1 and a three-live B4 matched direct roofline calculations for both, 7.607623 ms combined. Reload tests passed padding, signed seeds, new ownership, cancellation and compaction.
 
 * Post-attention precision trial estimate .4 h. The independent local perturbation ranking did not predict the effect on later routing. Try a structural constraint instead. Only change layers 43/45/47/49/51 after the last attention, so all KV stays identical. Use BFP8_B up and down, FP32 skip, same mixed head. Saves 5 × 8 × 1260 × 2 × 960 = 96768000 B or .189 ms per B1 step. At a 91-expert prompt, ~2.20 ms of read floor at T128. Earlier E1 savings predict .148 ms decode and 1.85 ms first token before overlap. Restore the exact prefix and check every original fp32 bound without ranking candidates on evaluation data. This remains a diagnostic until accuracy at both long positions, all layer tests and a served advantage are demonstrated. Precision changes that fail any bound are rejected.
+
+* 6a097d70506 cross-checks the gate table. Component tests read 22 distinct passes and 189.88818 tokens/s on db4ecd5fea7, re-scored and verified 2/2 audited Pro short, and independently recovered .61046823 utilization from the real B1 32768 sample on 713e9e17892. A final table requires a single commit across the clean device, validation, serving and evaluator logs. Estimate .15 h, actual .025 h including hooks.
+* At 14:35 UTC in the report-only Tau3 trial, the stock text runner used deterministic trial seeds, including the identical seed on malformed-message retries. First residual error retail/18 stopped after one generated ID with the entire preceding conversation restored. First four attempts generated the same sequence at seed 44973. Retail/64 was a stock miss. On a long farewell another simulated user stopped inside apparent reasoning at ID 93 after 46 restored user turns. Keep the unchanged retry protocol and use 95c28b2c010 to record raw IDs on the next run. CPU checks of these first two malformed answers in progress.
