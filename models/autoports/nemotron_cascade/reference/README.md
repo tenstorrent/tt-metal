@@ -329,3 +329,105 @@ The live suffix run used elapsed wall time from its log's creation and
 modification timestamps. The repetition index had overwritten the
 start time used by the printed timer, with no effect on model inputs,
 windows or logits. Active scripting and verification took 0.07 h.
+
+The device replay uses the frozen d6654d01b53 adapter twice. The
+58955cfdda0 fixture preparation and scoring scripts compare every logit
+of a fresh request against reusing that request's prefix. They also
+check that both heads produced identical logits for the first 2048
+vocabulary entries per rank. All 20 cold-to-cache comparisons and all
+ten comparisons of 8192 logits across head configurations passed.
+
+```bash
+python "$M/job.py" --rev d6654d01b53 --idle 180 --timeout 900 -- bash -ec '
+  umask 077
+  D=/tmp/cascade-reference
+  for mode in mixed 0; do
+    CASCADE_BFP8_HEAD="$mode" python -m models.autoports.nemotron_cascade.reference.compare \
+      --cached --logits-dir "$D/tau-head-$mode" "$D"/tau-input/tau-*.pt
+  done'
+python -m models.autoports.nemotron_cascade.reference.tau_compare score "$Q" "$D"
+```
+
+The following values cover the first output position alone. KL is
+FP32 to device, in nats. Probabilities are computed by FP32 softmax.
+Both head choices returned the same first-ranked ID in every case.
+
+| Row | Prompt | FP32 ID | Device ID | Mixed EOS | BF16 EOS | Mixed KL | BF16 KL |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 5 | native | 1267 | 1010 | .071923 | .071925 | .156573 | .156566 |
+| 5 | restored | 1784 | 1784 | 1.09e-9 | 1.09e-9 | .00000962 | .00000964 |
+| 10 | native | 1784 | 11 | .338505 | .338588 | .147993 | .147923 |
+| 10 | restored | 1784 | 1784 | 3.03e-11 | 3.03e-11 | .00000184 | .00000184 |
+| 14 | native | 13 | 13 | 1.20e-5 | 1.20e-5 | .000896 | .000896 |
+| 14 | restored | 1073 | 1073 | 5.05e-8 | 5.05e-8 | .034187 | .034187 |
+| 103 | native | 11 | 11 | .508117 | .507998 | .030180 | .030233 |
+| 103 | restored | 1784 | 13 | 5.63e-6 | 5.63e-6 | .048146 | .048146 |
+| 617 | native | 1784 | 1784 | 3.97e-6 | 3.97e-6 | .003145 | .003144 |
+| 617 | restored | 1784 | 1784 | 3.29e-8 | 3.23e-8 | .003363 | .002604 |
+
+Row 5 had an exact device tie at 18.875 between 1010 and 1267.
+Row 10 had a genuine preference reversal. Both device heads scored
+ID 11 at 20.000 and 1784 at 19.625. The reversal is present on
+the cold path before sampling, and the BF16 control reproduces it.
+Estimated 0.05 h for this replay. Actual 128.03 s (0.036 h), plus
+0.44 h queued and about 0.03 h of preparation and verification.
+
+### Layer attribution for the two native user responses
+
+Run the capture script from `f97934de583` in the frozen adapter job.
+This adds observation of the projections, mixers, routes, and residuals
+at each 128-token boundary. It checks all 262,144 logits against the
+unmodified cold adapter. The following two commands are CPU only.
+
+```bash
+python "$M/job.py" --idle 180 --timeout 600 --rev d6654d01b53 -- bash -ec '
+  umask 077
+  git -C "$TT_METAL_HOME" show f97934de583:models/autoports/nemotron_cascade/reference/tau_capture.py > tau_capture.py
+  python tau_capture.py /tmp/cascade-reference'
+nice -n19 python -m models.autoports.nemotron_cascade.reference.tau_layers "$W" "$D" --threads 2
+nice -n19 python -m models.autoports.nemotron_cascade.reference.tau_intervene "$W" "$D" --threads 2
+```
+
+The table shows independent CPU controls from `59c6efd5e1f` and the
+actual device. Positive margin means ID 1784 scores above stop ID 11
+on row 10. Each KL shown here is from the variant to the TT logits.
+The previous table measured KL
+from the unmodified FP32 trajectory to each device variant. These
+controls evaluate log-softmax and probabilities in FP64.
+
+| Control | Row 10 top | Margin | Row 10 EOS | Row 10 KL | Row 5 top | Row 5 KL |
+|---|---:|---:|---:|---:|---:|---:|
+| FP32 | 1784 | +.32475 | .22376 | .147993 | 1267 | .156573 |
+| Round layer RMS outputs to BF16 | 1784 | +.32235 | .20858 | .071766 | 1267 | .286305 |
+| Round Mamba input and QKV projections only | 1784 | +.05308 | .30765 | .093857 | 1267 | .735976 |
+| SSD operand and gated RMS rounding only | 1784 | +.75340 | .17697 | .236535 | 1267 | .421926 |
+| FP32 with TT expert sets at each position | 11 | −.47864 | .34003 | .004393 | 1267 | .023054 |
+| TT final residual through FP32 head | 11 | −.46508 | .35244 | .000623 | 1267 | .000387 |
+| TT mixed | 11 | −.37500 | .33850 | 0 | 1010 | 0 |
+
+Keeping all math in FP32 while replacing only the expert sets
+reproduced the empty-response choice. The weights of those experts
+were recomputed on the CPU trajectory. Relative to the unmodified
+reference, the device selected a different set at 2,588 of 13,271
+position-layer pairs for row 10 and 2,631 of 13,708 for row 5.
+Re-evaluating the router on the actual incoming TT residuals reduced
+the discrepant counts to 96 and 111. Using BF16-rounded normalized
+operands reduced them to 28 and 22, with the largest missed sixth vs
+seventh score margins .000134 and .000153. No last-position choices
+differed on the same incoming residuals, even with FP32 norms.
+
+The last prompt position changed expert set relative to the unmodified
+FP32 trajectory at layers 36, 43, 49 and 51 on row 10. The corresponding
+sixth vs seventh score margins were .000973, .003391, .005356 and
+.007313. Row 5 changed at layers 40, 47, 49 and 51 with margins
+.002716, .008663, .007000 and .005474. These choices amplify earlier
+precision differences. The largest per-layer relative RMS error on
+the same residual was 1.45% at attention layer 19, where using the
+actual projected QKV for the FP32 attention narrowed the discrepancy
+to about 0.24%. Mamba layers came within 0.38% on the same residuals.
+These are targeted diagnostic prompts. The sample size and nonlinear
+routing preclude interpreting individual KL differences as additive.
+
+Capture estimate 0.10 h, 36.01 s on device plus 0.15 h in queue.
+CPU controls estimate 0.25 h, 721.65 s measured. Preparation,
+verification and analysis took about 0.14 h.

@@ -90,7 +90,7 @@ def probe(weights, path, output, side=None, suffix=False):
     inputs = {}
     labels = {}
     ranges = {}
-    for _, form, ids, sample in cases(path, side, suffix):
+    for i, form, ids, sample in cases(path, side, suffix):
         if sample["eos"] != eos:
             raise ValueError("EOS mismatch with checkpoint")
         tokens = torch.tensor(ids, dtype=torch.int64)
