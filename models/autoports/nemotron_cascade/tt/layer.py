@@ -71,6 +71,8 @@ def run(
     full_columns=True,
     active_math=None,
     split=None,
+    head_workers=100,
+    head_depth=84,
     full_cache=False,
     routes=None,
 ):
@@ -121,6 +123,11 @@ def run(
         specs[15] = (90, ttnn.bfloat16)
     if full_columns and mode in ("ATTENTION", "LM_HEAD"):
         specs[3] = (84, ttnn.bfloat16)
+    if mode == "LM_HEAD":
+        assert 1 <= head_workers <= 100 and head_depth in (84, 168, 252)
+        specs[3] = (head_depth, ttnn.bfloat16)
+        specs.pop(4)
+        specs.pop(5)
     fp32_input = ids is None and x.dtype == ttnn.float32
     fp32_output = collective is not None and output.dtype == ttnn.float32
     if fp32_input:
@@ -142,6 +149,9 @@ def run(
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
+    if mode == "LM_HEAD":
+        assert len(args) == 15
+        args += [head_workers, int(up.shape[-1] == 32)]
     if routes is not None:
         assert mode == "MOE" and len(args) == 18
         args += [routes]

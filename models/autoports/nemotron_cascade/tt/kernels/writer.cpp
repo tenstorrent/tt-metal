@@ -151,7 +151,12 @@ void kernel_main() {
 #else
     constexpr uint32_t result = 6, bytes_per_tile = 2048;
 #endif
-    for (uint32_t col = core; col < width; col += 100) {
+#ifdef LM_HEAD
+    const auto workers = get_arg_val<uint32_t>(16);
+#else
+    constexpr uint32_t workers = 100;
+#endif
+    for (uint32_t col = core; core < workers && col < width; col += workers) {
         const InterleavedAddrGen<true> dst = {
             .bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes_per_tile};
         cb_wait_front(result, 1);

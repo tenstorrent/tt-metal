@@ -118,8 +118,19 @@ void kernel_main() {
         }
     }
 #else
-    for (uint32_t col = core; col < WIDTH; col += 100) {
+#ifdef LM_HEAD
+    const auto workers = get_arg_val<uint32_t>(16);
+#else
+    constexpr uint32_t workers = 100;
+#endif
+    for (uint32_t col = core; core < workers && col < WIDTH; col += workers) {
         for (uint32_t k = 0; k < 84; k += 12) {
+#ifdef LM_HEAD
+            if (get_arg_val<uint32_t>(17)) {
+                fetch(3, get_arg_val<uint32_t>(3), col * 84 + k, 12);
+                continue;
+            }
+#endif
             fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 12, WIDTH);
         }
     }

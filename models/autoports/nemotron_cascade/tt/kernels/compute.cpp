@@ -167,7 +167,12 @@ void kernel_main() {
 #ifdef MOE
     expert_math(core);
 #else
-    for (uint32_t col = core; col < WIDTH; col += 100) {
+#ifdef LM_HEAD
+    const auto workers = get_arg_val<uint32_t>(16);
+#else
+    constexpr uint32_t workers = 100;
+#endif
+    for (uint32_t col = core; core < workers && col < WIDTH; col += workers) {
         project(2, 84);
     }
 #if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
