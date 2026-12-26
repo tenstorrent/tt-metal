@@ -13,7 +13,7 @@ void kernel_main() {
         if (o == me) {
             ++own;
             wait_ge(B + C_RDY0, (GY - 1) * own);
-            noc_async_write_multicast_loopback_src(B + M_HOME + (own - 1) * bytes, col | to, bytes, GY);
+            if (bytes) noc_async_write_multicast_loopback_src(B + M_HOME + (own - 1) * bytes, col | to, bytes, GY);
             noc_async_write_barrier();  // an atomic may overtake the data written before it
             noc_semaphore_inc_multicast(col | (B + C_ARR0), 1, GY - 1);
         } else {
