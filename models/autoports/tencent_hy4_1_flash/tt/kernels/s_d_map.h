@@ -10,8 +10,12 @@
 #ifndef SV_NU
 #define SV_NU 72
 #endif
+#ifndef SV_YLO
+#define SV_YLO 0x42A00000
+#endif
 namespace dsa {
 constexpr uint32_t NB = 4, NU = 72, NUSE = SV_NU;  // NUSE: smaller only in tests of the parts. A row has 65 at most
+constexpr uint32_t YLO = SV_YLO;  // Y_LO, where the first histogram's window begins; another one only in tests of scores outside it
 #ifdef DFLY
 constexpr bool HAS_INDEX = false;  // the drafter's layers: the groups are given, and nothing of the target's state is written
 #else
@@ -35,7 +39,7 @@ constexpr uint32_t pin(uint32_t n) { return PINS + n * TS; }
 constexpr uint32_t lin(uint32_t n) { return n < NLA ? LINA + n * TS : LINB + (n - NLA) * TS; }
 constexpr uint32_t qv_of(uint32_t i, uint32_t t) { return fb(i) + FQV + qv_at(t) - QV; }
 static_assert(FS % 64 == 0 && FHDR + 16 + 2064 <= FSO && FSO + SELS <= FAO && FAO + AMBS <= FOUT && FOUT + 2048 <= FS && LINA < PT && B_END <= 0x142400 + 0x8000 - DBLK);
-static_assert(PINS % 64 == 0 && UNIT4 % 64 == 0 && NUSE <= NU);
+static_assert(PINS % 64 == 0 && UNIT4 % 64 == 0 && NUSE <= NU && Y_LO == 0x42A00000);
 constexpr uint32_t units_of(uint32_t m) { return (m + 7) >> 3; }
 // the rows from i on whose units fit together: the first row that does not belong to the part
 template <class M>

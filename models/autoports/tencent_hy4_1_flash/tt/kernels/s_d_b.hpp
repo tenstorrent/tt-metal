@@ -37,7 +37,7 @@ inline void hist_first(uint32_t row, uint32_t i, const Mine& m) {
     const bool last = i + 1 == m.batches;
     for (uint32_t w = 0; w < 64; ++w) {
         if (last && m.local(i, w) >= m.n) continue;
-        int32_t b = (int32_t)(p[w] - Y_LO) >> Y_SH;
+        int32_t b = (int32_t)(p[w] - YLO) >> Y_SH;
         if ((uint32_t)b > 255) b = b < 0 ? 0 : 255;
         ++h[b];
     }
@@ -114,7 +114,7 @@ inline void command(uint32_t type, uint32_t gen) {
 }
 // hub of the row: one histogram of all chips -> the next window. Returns when the cut is known to CAP candidates
 void hub_cut(uint32_t row) {
-    Win c{Y_LO, 0xFFFFFFFF, Y_SH, 0, 0, PRIOR, 0, 0};
+    Win c{YLO, 0xFFFFFFFF, Y_SH, 0, 0, PRIOR, 0, 0};
     uint32_t said = cuts[row];
     for (bool first = true;; first = false) {
         look_until(B + C_HIST, hists += K);

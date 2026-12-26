@@ -19,6 +19,9 @@ Now and then the whole of a long prompt is read again in calls of 2048 tokens, a
 two steps of 16 users go between two calls, read when the next call has been submitted. The logits behind the prompt must be, bit for bit, those of
 the same calls with a wait after each and nothing between them, and the steps' tokens those of the other stretches.
 
+Batches of rows that run in parts (more groups than there is room for) must have been among them: counted on the device in some of the stretches, 0 is a failure.
+HY41_SPEC_UNITS=40 makes nearly all of them run in parts.
+
 A stop is reported by name with HY41_BAIL (waits give up after so many cycles), else by the backend with HY41_TRIAGE.
 
   HY41_BAIL=300000000 tools/djob.sh -n soak -t 2400 -- python -u tests/test_soak.py MINUTES [seed] [most rows of a stretch]"""
@@ -171,6 +174,7 @@ def main(minutes, seed, most):
                         wrong += 1
                         print(f"RES WRONG slot {s} (position {LENGTHS[s]}): token {i}, read late, after {steps} steps", flush=True)
 
+        count, seen = time.time() + 20, []  # batches in parts (s_d_map.h NU), read after a stretch now and then
         duo = 0  # steps of several users by rounds, also counted among those of 16
         far, wholes, between = {}, 0, 0  # slot -> logits behind its whole prompt; prompts read whole; steps between their calls
         while time.time() < end:
@@ -231,6 +235,10 @@ def main(minutes, seed, most):
                         sys.exit("RES FAIL stopped")
             steps[B] += n
             duo += n * (by_rounds and k > 1)
+            if by_rounds and n >= 20 and time.time() > count and b.arena.now == "verify":
+                ttnn.synchronize_device(m)
+                seen.append(int(b.verify.d.parts(b.verify.d.read()).sum()))
+                count = time.time() + 30
             R = 1 if by_rounds else B  # whose tokens they must be
             stretches += 1
             for i, s in enumerate(rows):
@@ -252,6 +260,8 @@ def main(minutes, seed, most):
         if spec:
             c = b.stats()
             print("RES rounds:", {k: v for k, v in c.items() if k.startswith("spec_")}, f"; {c['spec_tokens_read'] / max(1, c['spec_rounds_read']):.2f} tokens a round; {duo} steps of 2 to {turns} users in turns", flush=True)
+            print(f"RES batches in parts: {sum(seen)} further parts in {len(seen)} stretches looked at, {sum(v > 0 for v in seen)} of them with some{'' if sum(seen) else ': WRONG, not tested'}", flush=True)
+            wrong += not sum(seen)
             print(f"RES the one-user program chooses another token within {MOST} in {len(parted)} of {sum(k[0] == 1 for k in ref)} slots, first at (slot: token) {parted}", flush=True)
         print(f"RES {'PASS' if not wrong else 'FAIL'} {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wholes} whole ones with {between} steps between their calls, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
         b.close()

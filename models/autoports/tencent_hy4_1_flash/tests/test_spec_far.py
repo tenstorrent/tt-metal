@@ -11,7 +11,10 @@ differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
   text:     the 1,048,576 tokens of real text of test_long.py, read once
   forks:    the tokens that the one-user program wrote behind each fork of test_long.py's 1M text go through passes of 4 rows; their logits to W/long/long1m/pass_P.npy, for
             its `score`: the pass against fp32 on model-written tokens
+  edge:     from 1792 tokens of text on, 300 positions in passes of 4 rows that lie over 2048 in all three ways: rows that attend to all groups and rows that choose
+  ties:     the page table repeats 16 blocks up to 255 times: more equal scores at the cut than candidates are kept (CAP), so the choice goes on by group number
   most=P:   with text: no length beyond P
+  save=F, against=F: the logits of the single rows to a file, or compared with those of another run (HY41_SPEC_UNITS and HY41_SPEC_YLO must not change them)
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
 import json, os, sys, time
 import numpy as np, ttnn
@@ -31,10 +34,12 @@ TEXT = [8192, 32768, 65280, 65536, 131072, 262144, 524288, 1047808]
 
 def main(what):
     most = next((int(w[5:]) for w in what if w.startswith("most=")), 1 << 20)
+    save, against = (next((w.split("=", 1)[1] for w in what if w.startswith(k)), None) for k in ("save=", "against="))
+    known, kept = dict(np.load(against)) if against else {}, {}
     share = np.zeros(2, np.int64)  # of the passes of 4 rows, layers 25 to 41, chips: in parts, all
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SIXTEEN", "0")
-    os.environ["HY41_POOL_TOKENS"] = str((1 << 20) + 8192 if {"text", "forks"} & set(what) else 1 << 20)
+    os.environ["HY41_POOL_TOKENS"] = str((1 << 20) + 8192 if {"text", "forks", "edge"} & set(what) else 1 << 20)
     with mesh("FABRIC_1D_RING", trace=300_000_000) as m:
         plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
         b = DeviceBackend(m, SNAP, None, plan)
@@ -70,20 +75,33 @@ def main(what):
                 i += k
             return np.concatenate(x), np.concatenate(l, 1)
 
-        def ordinary(seq, P, slot):
+        def ordinary(seq, P, slot, count=N):
             b.snapshot_load(1, slot, P)
             x = []
-            for i in range(N):
+            for i in range(count):
                 u.force([int(q) for q in seq[i : i + 3]], P + i, slot, GREEDY)
                 u.step()
                 ttnn.synchronize_device(m)
                 x.append(u.d.read_logits().reshape(-1)[:120832].copy())
             return np.stack(x)
 
-        def compare(name, P, seq, slot):
+        def compare(name, P, seq, slot, plans=None, N=N):
             """slot's state behind P is in snapshot 1"""
-            one, l1 = passes(seq, P, slot, [1])
-            runs = {"single rows again": passes(seq, P, slot, [1]), "4 rows": passes(seq, P, slot, [4]), "2, then 4 rows": passes(seq, P, slot, [2, 4]), "row 0 before 3 wrong drafts": passes(seq, P, slot, [4], True)}
+            plans = plans or {"4 rows": [4], "2, then 4 rows": [2, 4]}
+            one, l1 = passes(seq, P, slot, [1], count=N)
+            runs = {"single rows again": passes(seq, P, slot, [1], count=N)} | {k: passes(seq, P, slot, s, count=N) for k, s in plans.items()}
+            runs["row 0 before 3 wrong drafts"] = passes(seq, P, slot, [4], wrong=True, count=N)
+            kept[f"{name}_{P}"] = one
+            if against:
+                d = (known[f"{name}_{P}"].view(np.uint32) != one.view(np.uint32)).any(1)
+                print(f"RES {'WRONG' if d.any() else 'ok   '} {name} {P}: single rows against the other run's: {int(d.sum())} of {N} positions differ", flush=True)
+                bad.extend([(name, P, "against")] if d.any() else [])
+            far = np.arange(N) + P >> 2 > 511  # these choose 511 groups, and have their own one
+            for what_, l in {"single rows": l1, **{k: v[1] for k, v in runs.items()}}.items():
+                n = l[:, far, :, 0].sum(0)
+                if (n != 512).any():
+                    print(f"RES WRONG {name} {P}: {what_}: {sorted(set(n.ravel().tolist()))[:6]} groups instead of 512", flush=True)
+                    bad.append((name, P, what_, "groups"))
             for what_, (x, l) in runs.items():
                 d = (x.view(np.uint32) != one.view(np.uint32)).any(1)
                 text = f"{int(d.sum())} of {N} positions differ"
@@ -102,8 +120,8 @@ def main(what):
                     text += f"; position {i}: " + ("lists equal" if not seen else "; ".join(seen[:4]))
                     bad.append((name, P, what_))
                 print(f"RES {'WRONG' if d.any() else 'ok   '} {name} {P}: {what_}: {text}", flush=True)
-            o = ordinary(seq, P, slot)
-            for n_, x in (("single rows", one), ("4 rows", runs["4 rows"][0])):
+            o = ordinary(seq, P, slot, N)
+            for n_, x in (("single rows", one), (next(iter(plans)), runs[next(iter(plans))][0])):
                 kl, top = metrics.compare(o, x)
                 print(f"RES       {name} {P}: one-user program || {n_}: KL {np.mean(kl):.5f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top):.1f} [{time.time() - t0:.0f} s]", flush=True)
 
@@ -135,6 +153,24 @@ def main(what):
             for i, P in enumerate(FAR):
                 b.write_pages(1, 0, np.r_[np.resize(base, P // 256), 100 + 2 * i, 101 + 2 * i, 0][:4096])
                 compare("repeated", P, ids[BASE:], 1)
+        if "ties" in what:
+            ids, base, B = np.r_[[PAD_ID, PAD_ID], np.asarray(Golden("own_swe32k").tokens[: BASE + N + 8])].astype(np.int32), np.arange(1, 17), 4096
+            b.write_pages(0, 0, np.r_[base, 0])
+            for at in range(0, B, 2048):
+                b.prefill(0, ids[at : at + 2050], at, at + 2048, "none", None)
+            b.snapshot_save(0, B, 1)
+            for i, P in enumerate([160 * B, 256 * B - 512]):
+                b.write_pages(1, 0, np.r_[np.resize(base, P // 256), 100 + 2 * i, 101 + 2 * i, 0][:4096])
+                compare("ties", P, ids[B:], 1)
+        if "edge" in what:
+            ids, P = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][:4096]].astype(np.int32), 1792
+            b.write_pages(0, 0, np.r_[np.arange(1, 11), 0])
+            b.prefill(0, ids[: P + 2], 0, P, "none", None)
+            b.snapshot_save(0, P, 1)
+            b.write_pages(1, 0, np.r_[np.arange(1, 8), 20, 21, 22, 0])
+            compare("edge", P, ids[P:], 1, {f"{k}, then 4 rows": [k, 4] for k in (1, 2, 3)}, 300)
+            if "rounds" in what:
+                rounds("edge", P, ids[P:], 1, 400)
         if "text" in what:
             z = np.load(LONG)
             ids, table = np.r_[[PAD_ID, PAD_ID], z["body"]].astype(np.int32), np.arange(1, 4097)
@@ -171,7 +207,14 @@ def main(what):
                 kl, top = metrics.compare(np.load(f"{d}/dev_{P}.npy", mmap_mode="r")[: n - 1], x[first : first + n - 1])
                 print(f"RES fork {P}: {n - 1} model-written positions, one-user program || pass of 4 rows: KL {np.mean(kl):.5f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top):.2f}; {share[0] - before[0]} of {share[1] - before[1]} batches in parts [{time.time() - t0:.0f} s]", flush=True)
         print(f"RES batches in parts (more than {NU} units on the chip): {share[0]} of {share[1]}", flush=True)
-        stuck = v.d.stuck(v.d.read())
+        ttnn.synchronize_device(m)
+        mem = v.d.read()
+        print(f"RES parts behind the first since the last change of programs, by chip, all sparse layers and the drafter's: {v.d.parts(mem).tolist()}", flush=True)
+        if not share[0]:
+            bad.append("no batch ran in parts: not tested")
+        if save:
+            np.savez(save, **kept)
+        stuck = v.d.stuck(mem)
         print("RES waits that gave up:", stuck[:4], flush=True)
         b.close()
     print("RES", f"FAIL {bad}" if bad else "PASS")

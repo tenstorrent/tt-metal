@@ -39,7 +39,7 @@ DRAFTER = [(FSTART, 0), (FUSE, 0)] + [(k, j) for j in range(DW.LAYERS) for k in 
 
 def _batch_offsets():
     """the constants of s_d_map.h (the sparse layers' batches of rows), on top of those of d_map.h"""
-    src, env = re.sub(r"static_assert.*|#define.*", "", re.sub(r"//.*", "", open(KD + "s_d_map.h").read())), {k: v for k, v in vars(S).items() if not k.startswith("__")} | {"SV_NU": 72}
+    src, env = re.sub(r"static_assert.*|#define.*", "", re.sub(r"//.*", "", open(KD + "s_d_map.h").read())), {k: v for k, v in vars(S).items() if not k.startswith("__")} | {"SV_NU": 72, "SV_YLO": 0}
     for body in re.findall(r"constexpr uint32_t ([^;{]*);", src):
         for part in re.split(r",(?![^()]*\))", body):
             k, v = part.split("=", 1)
@@ -109,6 +109,7 @@ class Program:
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in s.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
         self.defs += [("SV_NU", os.environ["HY41_SPEC_UNITS"])] if "HY41_SPEC_UNITS" in os.environ else []  # tests of a batch in parts
+        self.defs += [("SV_YLO", os.environ["HY41_SPEC_YLO"])] if "HY41_SPEC_YLO" in os.environ else []  # tests of scores outside the first histogram
         self.defs += [("SV_LOOPS", "1")] if "HY41_SPEC_LOOPS" in os.environ else []  # stamps in the choice of the groups (tests/test_spec.py stages)
         self.defs += [("HAS_DSA", str(int(any(k == DSA for k, _ in items))))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
@@ -318,6 +319,10 @@ class Program:
         for n, cs in (("W", r.W), ("own", r.own), ("user", r.user), ("lane", r.lanes), ("hub", [r.hub]), ("K", r.d)):
             if c in cs:
                 return f"{n}{cs.index(c)}"
+
+    def parts(self, mem):
+        """[4 chips] parts behind the first one of batches of rows that did not fit (s_d_map.h NU), since the image was loaded; the drafter's among them"""
+        return mem[:, self.ix[self.r.d[SB.HUB]], (SB.DBLK + SB.SAVE) // 4 + 12].astype(np.int64) // (2 * SB.K)
 
     def stuck(self, mem):
         """waits that gave up: (chip, core's role, RISC, counter, wanted, had)"""
