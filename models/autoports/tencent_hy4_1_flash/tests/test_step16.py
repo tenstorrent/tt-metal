@@ -7,6 +7,7 @@ different times.
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
   python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on four of them, three the served model's own replies
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
+  python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
 import json, sys, time, zlib
@@ -121,6 +122,54 @@ def speed(layers, ram):
             x = six.read_logits()
             print(f"RES context {ctx}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
             if stuck(six.d, f"context {ctx}, same step"):
+                return
+        one.close()
+
+
+def repeat(layers, ram, rounds):
+    """tests/test_repeat.py for 16 users: does the same step always give the same bits? A message that comes before its data shows between rounds, not
+    between rows of one step. A round rewrites the state it reads later with the same values. Ranges: nothing to select (control), then two
+    behind position 2048; each shorter than the 512 positions that a window layer's ring holds besides its window"""
+    ck, tab = Checkpoint(), E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
+    ranges, blocks, greedy, slot = [(1000, 1200, max(2, rounds // 4)), (2060, 2260, rounds), (3700, 3900, rounds)], 17, [GREEDY] * 16, np.random.default_rng(5).permutation(16).tolist()
+    hist = [np.r_[120002, 120002, ids[8000 * u : 8000 * u + ranges[-1][1] + 1]] for u in range(16)]
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        for u in range(16):
+            one.d.write_table(slot[u], 0, 1 + u * blocks + np.arange(blocks))
+
+        def step(k):
+            six.force([h[k : k + 3] for h in hist], [k] * 16, slot, greedy)
+            six.step()
+
+        step(0)
+        if stuck(six.d, "step 0"):
+            return
+        six.capture()
+        at = 1
+        for a, b, n in ranges:
+            for k in range(at, a):
+                step(k)
+            first, bad, t0 = np.zeros((b - a, 16, 120832), np.float32), 0, time.time()
+            for q in range(n + 1):
+                diff = np.zeros((b - a, 16), bool)
+                for k in range(a, b):
+                    step(k)
+                    x = six.read_logits()
+                    if q == 0:
+                        first[k - a] = x
+                    else:
+                        diff[k - a] = (x != first[k - a]).any(1)
+                if diff.any():
+                    k, u = np.argwhere(diff)[0]
+                    print(f"RES   round {q}: {diff.sum()} of {diff.size} rows differ, {diff.any(1).sum()} steps, the first at position {a + k} row {u}; rows {np.flatnonzero(diff.any(0)).tolist()}", flush=True)
+                bad += int(diff.sum())
+                print(f"RES step: positions {a}-{b - 1}, round {q} of {n}, {time.time() - t0:.0f} s", flush=True)
+            check(f"positions {a}-{b - 1}, {n} rounds against the first: every logit of 16 different texts bit for bit", bad == 0 and np.isfinite(first).all() and (np.abs(first).max(2) > 0).all(), f"{n * (b - a) * 16 - bad} of {n * (b - a) * 16} rows")
+            at = b
+            if stuck(six.d, f"positions {a}-{b - 1}"):
                 return
         one.close()
 
@@ -333,6 +382,8 @@ if __name__ == "__main__":
     layers = list(range(a, b + 1))
     if sys.argv[2] == "speed":
         speed(layers, "ram" in sys.argv)
+    elif sys.argv[2] == "repeat":
+        repeat(layers, "ram" in sys.argv, int(sys.argv[3]))
     elif sys.argv[2] == "texts":
         texts(layers, "ram" in sys.argv, "long" in sys.argv)
     else:

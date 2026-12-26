@@ -145,26 +145,58 @@ The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts 
 first of the next: the banks have only 92 us of static weights to read in it. Now: MoE tail 45, attention 95 without the K cores'
 stage, MoE head 28. Everything above 92 us costs 1:1, about 0.04 ms per step for each us.
 
-Reading popular experts before the ids are known: popularity taken from three texts, 16 users of the fourth: 0.45-0.6 of the N most
-popular are needed, for any N from 32 to 128 (layers 1, 2, 5, 11; the union of the step before: 0.45-0.57). It could fill what
-is left of the gap at half efficiency, needs ring space, and keeps batch invariance if the order of an expert's sum is a fixed
-permutation. Not built: shorter latencies gain twice as much per us.
-
 ## Whole step, 42 layers, 16 different texts
-`tests/test_step16.py 0-41 speed ram` at 3931465b735 (first sparse version): 16 parts of one long text, 3840 tokens each, then 100 free-running
-steps per context, one run. Contexts above 4K repeat a user's own blocks in its page table: all keys are read and scored, the text is not a real long one.
+`tests/test_step16.py 0-41 speed ram`: 16 parts of one long text, 3840 tokens each, then 100 free-running steps per context. Contexts above 4K
+repeat a user's own blocks in its page table: all keys are read and scored, the text is not a real long one. Second sparse version at ec9c1931a0c
+(log 1226_065558_step16), first at 3931465b735.
 
 | Tokens per user | 4K | 32K | 128K | 1M |
 |---|---|---|---|---|
-| ms per step | 30.46 | 29.63 | 32.88 | 117.5 |
-| tokens/s, 16 users | 525 | 540 | 487 | 136 |
-| roofline.py's floor, 204 experts per layer | 20.5 | 20.7 | 21.3 | 26.8 |
-| distinct experts, last layer, last step | 152 | 140 | 145 | 154 |
+| ms per step, first sparse version | 30.46 | 29.63 | 32.88 | 117.5 |
+| **ms per step, second** | **23.36** | **21.75** | **22.53** | **33.07** |
+| tokens/s, 16 users | 685 | 736 | 710 | 484 |
+| distinct experts per layer in the last step, mean of 41 layers | 159.3 | 132.8 | 126.6 | 130.3 |
+| floor with these experts (roofline.py's bytes, layer by layer) | 16.96 | 15.02 | 15.11 | 20.91 |
+| floor / measured | 0.73 | 0.69 | 0.67 | 0.63 |
 
-- 24.0 ms (600 tokens) and 26.4 ms (4096) of the accuracy runs are too good: their rows are copies of 4 texts, so fewer experts are read.
-- Real routes: 4 rows of each of the 4 golden texts need 194 / 187 / 181 / 189 distinct experts in layers 1 / 2 / 5 / 11, not the 204 of uniform
-  routing. If all layers are like that, the floor is about 1.2 ms lower than in the table.
-- 1M: the first version selects for one user after the other. The second is estimated to save 4.5 ms per step at 4K (12 items, 530 -> 155 us).
+Experts are counted in one step, the times are means of 100. 32K is faster than 4K because its text needs fewer experts. Copies of a text in several rows
+need fewer experts still: the accuracy runs' times are not speeds.
+
+## The gap to the floor, part by part (32K, ms per step; items timed on the hub, output sent to output sent)
+| Items | Measured | Floor | Gap | us per item |
+|---|---|---|---|---|
+| experts, 41 | 13.83 | 11.15 | 2.68 | 1.92 per distinct expert + 83 |
+| sparse attention, 12 | 2.69 | 0.88 | 1.82 | 224 |
+| window attention, 30 | 4.19 | 2.69 | 1.51 | 140 (118 before a sparse layer, 151 before a window layer) |
+| engram, 4 | 0.34 | 0.05 | 0.29 | 85 |
+| dense, 1 | 0.08 | 0.07 | 0.02 | 84 |
+| start, head, between steps | 0.62 | 0.19 | 0.43 | |
+
+**The experts' fixed part.** The router and shared weights are read ahead (13 us of the banks' time); the rest is latency, during which the banks have nothing to read:
+
+| Stage, us (layers 2-4 chained, last item, log 1226_023239_dec16) | Takes | Ends at |
+|---|---|---|
+| router and shared input products | 3.5 | 3.5 |
+| latents and scores summed on the chip, then over the chips | 9.1 | 12.6 |
+| multicast of both; 16 best of 512 on two RISCs per user | 8.3 | 20.9 |
+| union, multicast of the set, readers' lists, first burst | 3.5 | 24.4 |
+| *experts: 1.94 each* | | |
+| last sums to the owners, over the chips, back to all W cores | 12 | |
+| up projection, sums on the chip and over the chips | 13 | |
+| connection products, 14 scalars per user, next input, multicast | 20 | 45 behind the last expert |
+
+What can overlap: nothing in the tail with the same layer's experts (it needs the last of them), and the head needs the tail before. Bounds per layer and step:
+- experts read before their ids are known, in the time the banks idle anyway (about 80 us per layer): see below, up to 24 + 45 us of the fixed part, limited by ring space
+  (8 experts today = 15.5 us = 0.64 ms per step at best) and by the matmuls (9.1k of the reads' 10.6k cycles per expert: 14 % of the experts' time);
+- every us off the latency chain: 0.041 ms per step. Halving the 16-best stage: 0.17 ms. Halving both exchanges of the tail: about 0.3 ms.
+
+Guessing, on real routes (16 users = 4 places in each of the 4 golden texts, 260 steps, the ranking learned while running: s = s - s / 16 + users that chose it):
+
+| Needed among the first | 8 | 16 | 24 |
+|---|---|---|---|
+| layers 1 / 2 / 5 / 11 | 0.77 / 0.92 / 0.96 / 0.84 | 0.70 / 0.85 / 0.90 / 0.81 | 0.67 / 0.79 / 0.87 / 0.78 |
+
+Eight guesses are 7 experts: expected 13.6 us per layer, 0.56 ms per step.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
