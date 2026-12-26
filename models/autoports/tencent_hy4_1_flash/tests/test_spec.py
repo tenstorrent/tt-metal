@@ -1,7 +1,7 @@
 """The verify pass (tt/spec): consecutive positions of one user as rows of one pass, against the same tokens one by one.
 
   python tests/test_spec.py 0-4 [text] [long|model] [one] [twice] [time] [stages] [pool] [ram]     these layers between embedding and LM head
-  python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N]     several texts; layers: the N worst positions layer by layer
+  python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N] [at=p,q]     several texts; layers: the N worst positions, or these, layer by layer
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
 
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
@@ -149,6 +149,8 @@ def one_text(one, v, text, layers, span, a):
             against_reference(g, span, ref, got, kl)
         for w in [int(x[7:]) for x in a if x.startswith("layers=")]:
             by_layer(one, v, g, tok, span, sorted(np.argsort(-kl)[:w].tolist()), ref, got)
+        for w in [x[3:].split(",") for x in a if x.startswith("at=")]:
+            by_layer(one, v, g, tok, span, sorted(int(p) - span[0] for p in w), ref, got)
     if "time" in a:
         end = span[1]
         for r in (1, 2, 4, 8):
