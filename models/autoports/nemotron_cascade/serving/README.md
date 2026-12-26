@@ -1191,8 +1191,8 @@ These are sampler-only effects. Recheck integrated under real requests.
   warmup and five measured cold prompt token arrays, preserving native
   sampling and independently measured prefill, decode and transport
   times. Use only one of point, sweep or quick-sweep per server when
-  setting the seed. Repeating the same prompts in one process would
-  prime the prefix cache and trip the cold-prompt assertion. Unset
+  setting the seed. A repeated sweep can prime the prefix cache for
+  prompts longer than one block. Unset
   selects a fresh seed per invocation. Loopback compared all six
   array-derived responses at the same seed across quick and full sweeps.
 * 13:17:48–13:19:06 UTC, interleave estimate 0.04 h, actual 0.022 h.
@@ -1218,3 +1218,78 @@ These are sampler-only effects. Recheck integrated under real requests.
   moves 77.68, 9.41 and 3.46 s of work, 0.56%, 0.26% and 0.10% of wall
   time. The shifted work is still needed, so those figures give no
   reason to expect a material whole-eval throughput benefit.
+
+### Integrated server validation db4ecd5fea7
+
+The 13:11:00 UTC job used `validate.sh chat point cache mixed api probe`,
+the production prefix-enabled defaults, asynchronous scheduling, prompt
+and decode sampling, and optional tracing counters. Logs are under
+`/tmp/nemotron-cascade-qb2/20261226-131100-db4ecd5fea7`. Trace occupancy
+was 38,404,096 bytes at the end of prefill warmup. Host-logit and device
+decode traces used exactly 1,507,328 bytes per bucket each at 1, 2, 4,
+6, 8, and 16 rows. Total 56,492,032 bytes used of 256,000,000. Repeat
+warmups did not increase usage.
+
+* Default thinking, tool and stop checks passed, 0/112 host. Point
+  128/128 with a warmup and five independent cold requests used the
+  seed above, 0/635 measured host steps, 0/762 including warmup.
+  189.888 tokens/s and 54.401 ms TTFT. At 3.124 ms DRAM and 34.508 ms
+  TTFT floors (all experts estimate), shares 59.31% and 63.43%.
+  COMPLETE on the separate BF16 convention (54.72% and 51.83%).
+  Trial TTFTs were 51.245, 56.474, 61.248, 50.993 and 52.046 ms.
+  Adapter mean 43.634 ms, other prefill 4.486, queue 0.050, other
+  engine 2.366 and HTTP/client 3.866. CPU reference generation
+  ran concurrently. A same-seed independent sweep is appropriate
+  to measure the effect of reducing CPU load.
+* Prefix reuse restored 88,192 tokens over 25 hits. 4,225-token
+  request 632.98 ms cold, 31.20 ms warm and exact output on 16
+  concurrent repetitions. A second 2,065-token request emitted the
+  same 64-token seeded result on all eight staggered warm clients.
+  No preemptions and 0/214 host steps.
+* With 16 active users and a seventeenth submitting a cold 32,768-token
+  prompt, equal-length and staggered original workloads delivered
+  51.91 and 39.65 tokens/s per original user (804.24 and 597.35 in
+  total). Worst original user 51.34 and 38.74. Incoming TTFT 24.295
+  and 17.292 s includes 19.152 and 10.133 s to the first original
+  finish. Measured minimum rate for active users from that finish
+  until the incoming draw or their own completion was 12.15 and
+  13.13 tokens/s. No preemptions, host 0/1,156 and 0/1,029.
+* API 22/22 in 495.81 s (496.679 s with wrapper). Unchanged suite
+  b823d3c0b83b8836fdeed6e8a475a9fd9bdf9b5f. Two cases each for n,
+  max_tokens and stop. One each for seed, verbatim echo, non-uniform
+  seeds and logprobs, three determinism and nine penalty cases.
+  8,889/13,949 decode steps sampled on host (63.725%). Only these
+  suite requests disabled thinking.
+* All 26,720 concurrent greedy IDs matched d6654d01b53. Ten requests
+  included two 10,400-token replies and a 30,000-token input. Wall time
+  fell from 162.367 to 92.900 s. 97.175 tokens/s per user, 303.281
+  total, 0/10,399 host. Timings below show adapter inter-submit periods
+  excluding prompt interruptions. Comparing builds captures all
+  changes together. Of the 69.47 s reduction, 63.67 s came during
+  intervals with two active decoders.
+
+| Active rows | Period samples | d6654 ms | db4 ms | db4 bucket |
+|---:|---:|---:|---:|---:|
+| 2 | 9,350 | 14.473 | 7.663 | 2 |
+| 3 | 83 | 15.438 | 9.375 | 4 |
+| 4 | 82 | 16.553 | 10.675 | 4 |
+| 5 | 83 | 17.610 | 12.647 | 6 |
+| 6 | 80 | 18.334 | 13.466 | 6 |
+| 7 | 82 | 18.753 | 14.194 | 8 |
+| 8 | 163 | 19.150 | 14.549 | 8 |
+| 9 | 82 | 19.851 | 17.665 | 16 |
+| 10 | 390 | 19.971 | 17.811 | 16 |
+
+The 238.261 s HTTP probe included all ten solo repetitions and two
+192-token session extensions. Every solo ID matched its concurrent
+request. Restoring 29,952 cached tokens and forcing an entirely fresh
+prefill each produced the same 192 IDs as continuous decode after
+128 generated tokens. Host 0/37,491 probe steps. All phases together
+restored 150,400 tokens at 36 hits, prefilled 144,578 original tokens
+and replayed zero decode tokens. There were 46 host and 186 device
+prefill draws, plus 127 intermediate rows. All 8,889 of 54,713 host
+decode steps belonged to the parameter suite. Timing records covered
+every decode step in every phase. After server teardown an independent
+cold, logits-only generator matched all 26,720 HTTP IDs one at a time.
+Exit 0 at 13:33:32 UTC, wall 1,352.296 s. Estimate 0.4 h including
+generator, actual 0.376 h device shared with the main run ledger.
