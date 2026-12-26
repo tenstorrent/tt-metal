@@ -43,14 +43,14 @@ Every CI perf run sets `TT_LLK_DISABLE_ASSERTS=1`. Do the same when you compare 
 | Test list | Used by | Legs | Leg timeout |
 |---|---|---|---|
 | `llk_perf_tests.yaml` | nightlies, PR gate | 5 per arch | 150 min WH, 240 min BH |
-| `llk_perf_merge_gate_tests.yaml` | merge gate | 3 WH, 4 BH | 15 min |
+| `llk_perf_merge_gate_tests.yaml` | merge gate | 4 BH | 15 min |
 | `llk_perf_placement_tests.yaml` | PR gate stage 2 | 1 per arch | 60 min |
 
 Each leg runs `tests/run_llk_perf_wormhole.sh` or `tests/run_llk_perf_blackhole.sh` with its group number. The script runs pytest twice: a compile pass (`--compile-producer`) and a run pass (`--compile-consumer`). The run pass uses `-x`, so the first failing perf test stops the leg. Outside the merge gate, group 1 then runs one short test of the harness counters.
 
 ## Splitting the suite into legs
 `--perf-splits N --perf-group G` cuts the collected tests, in collection order, into N contiguous chunks of equal estimated time. The estimate for a test is its measured duration from the last run of the same kind, or, when there is none, its module's cost from `tests/perf_split_costs.json` (`perf_split_costs_sol.json` for SoL).
-The durations come from the `test-durations-*` artifacts of a previous run, summed by `perf/sum_split_durations.py`. `llk-perf-impl.yaml` takes them from the run that measures the same way: the SoL nightly for SoL, the merge gate for `L1_TO_L1` only, and the non-SoL nightly for the rest.
+The durations come from the `test-durations-*` artifacts of a previous run, summed by `perf/sum_split_durations.py`. `llk-perf-impl.yaml` takes them from the run that measures the same way: the SoL nightly for SoL, the merge gate for Blackhole `L1_TO_L1` only, the branch-point legs of the PR gate for Wormhole `L1_TO_L1` only (the non-SoL nightly when no recent PR gate run measured Wormhole), and the non-SoL nightly for the rest.
 
 ## Compile offload
 The SoL nightly compiles each leg on a CPU runner (`llk-perf-shadow-compile`) and the board only runs the ELFs. If a board cannot use the CPU build, it compiles the leg itself and the fallback is reported to the LLK CI status channel.
@@ -125,7 +125,7 @@ The code positions decide the outcome. The fingerprint only separates `review` f
 
 # Merge gate
 
-The merge gate is part of `merge-gate.yaml`. It runs for a merge queue entry only if the entry changes an LLK perf input. `.github/scripts/llk-perf-inputs-changed.sh` decides that from the entry's own diff (`base_sha..HEAD`). Wormhole and Blackhole LLK code, `tt_metal/hw/ckernels`, the test infra, SFPI version files, `tt-llk/perf/` and the perf workflows count. Quasar-only paths, docs, accuracy tests and functional tests that no `perf_*.py` imports do not.
+The merge gate is part of `merge-gate.yaml`. It measures Blackhole only; to measure Wormhole, use the [PR gate](#pr-gate) with the `llk-wormhole-perf-gate` label. It runs for a merge queue entry only if the entry changes an LLK perf input. `.github/scripts/llk-perf-inputs-changed.sh` decides that from the entry's own diff (`base_sha..HEAD`). Blackhole LLK code, shared LLK code, the test infra, SFPI version files, `tt-llk/perf/` and the perf workflows count. Quasar-only and Wormhole-only paths, docs, accuracy tests and functional tests that no `perf_*.py` imports do not.
 
 ## Merge baseline
 The merge gate measures the queue head and uploads it as `merge_baseline`. The entry behind it in the queue has that commit as its base, so it finds a baseline measured on exactly the code it merges onto.
@@ -147,12 +147,12 @@ The gate job (`llk-perf-gate-impl.yaml`) then collects the stage-2 results of ev
 - a leg compared against a different baseline commit than the gate.
 
 ## What blocks the merge
-For both architectures the gate job fails when a measuring leg did not complete, when there is no baseline, or when the comparison did not finish. A regression confirmed by stage 2 fails the job on Blackhole only; on Wormhole it is reported. A Blackhole regression does not fail the job when the PR has an [accepted regression](#accepting-a-regression); the gate then shows the regression under the name "LLK perf merge gate (regression accepted with the llk-perf-accept-regression label)".
-`llk-perf-merge-gate-notify` posts one Slack message for both architectures when the gate finds a regression or could not run. It does not post when the gate passes.
+The gate job fails when a measuring leg did not complete, when there is no baseline, or when the comparison did not finish. A regression confirmed by stage 2 also fails the job. A regression does not fail the job when the PR has an [accepted regression](#accepting-a-regression); the gate then shows the regression under the name "LLK perf merge gate (regression accepted with the llk-perf-accept-regression label)".
+`llk-perf-merge-gate-notify` posts one Slack message when the gate finds a regression or could not run. It does not post when the gate passes.
 
 # PR gate
 
-Add the `llk-perf-gate` label to a PR to run it. It runs again on every push while the label is on. PRs from forks do not run it.
+Add the `llk-perf-gate` label to a PR to run it on Blackhole, and the `llk-wormhole-perf-gate` label to run it on Wormhole. With both labels it runs on both. It runs again on every push while a label is on. PRs from forks do not run it.
 
 The PR gate measures the PR head and its branch point (`git merge-base` with the base branch) in the same workflow run, on the same runner pool, with the full `llk_perf_tests.yaml` suite in non-SoL mode and `L1_TO_L1` only. The branch point is the baseline, so the comparison shows only what the PR changed, and is not affected by what landed on main after it.
 
