@@ -31,7 +31,21 @@ def comparison_kernels(original, revision):
     return directory
 
 
-OPTIONS = ("direct", "sum", "late", "group", "add", "delta", "early", "immediate", "combined")
+OPTIONS = (
+    "direct",
+    "sum",
+    "late",
+    "group",
+    "add",
+    "delta",
+    "early",
+    "immediate",
+    "combined",
+    "fixed",
+    "fixed_early",
+    "indexed",
+    "indexed_once",
+)
 
 
 def inline_delta(target, data):
@@ -114,6 +128,19 @@ def direct_pack(original, mode):
         # The production kernel now uses the same offsets as this probe.
         assert "TTI_INCRWC" in (directory / "attention_max.hpp").read_text()
         return directory
+    if mode in ("indexed", "indexed_once"):
+        path = directory / "attention_prefill_fused.hpp"
+        code = path.read_text()
+        code = (
+            Path(__file__).with_name("test_attention_indexed.hpp").read_text()
+            + code[code.index('#include "attention_prefill_overlap.hpp"') :]
+        )
+        if mode == "indexed_once":
+            assert code.count("sfpu_bcast_col_init();") == 2
+            code = code.replace("sfpu_bcast_col_init();", "")
+            code = code.replace("copy_tile(factor, h, 4);", "copy_tile(factor, h, 4); sfpu_bcast_col_init();")
+        path.write_text(code)
+        return directory
     p = directory / "attention_prefill_compute.cpp"
     body = p.read_text()
     assert body.count("output_page<scores, v, f>(state, next, initial);") == 1
@@ -138,20 +165,38 @@ def direct_pack(original, mode):
     flags = dict(
         direct_sum=mode != "direct",
         delayed=mode not in ("direct", "sum"),
-        add_only=mode == "add",
+        add_only=mode in ("add", "fixed", "fixed_early"),
         all_pv=mode in ("group", "delta", "early", "combined"),
     )
     options = "".join(f"constexpr bool {name} = {int(value)};\n" for name, value in flags.items())
     update = Path(__file__).with_name("test_attention_pack.hpp").read_text()
+    if mode in ("fixed", "fixed_early"):
+        begin = update.index("                add_binary_tile_init();")
+        end = update.index("            } else if (direct && direct_sum)", begin)
+        update = (
+            update[:begin]
+            + """
+                add_binary_tile_init();
+                ckernel::cascade_fixed_add<4, 0, 4>();
+                copy_tile(state + 1, h, 5);
+                copy_tile(next + 1, h, 6);
+                ckernel::cascade_fixed_add<5, 6, 1>();
+"""
+            + update[end:]
+        )
+        fixed = Path(__file__).with_name("test_attention_fixed.hpp").read_text()
+        body = fixed + body
+        a += len(fixed)
+        b += len(fixed)
     overlap = directory / "attention_prefill_overlap.hpp"
     src = overlap.read_text()
-    if mode in ("early", "combined"):
+    if mode in ("early", "combined", "fixed_early"):
         src = early_product(src)
         update = update.replace("    cb_wait_front(v, 16);", "    if (!early_pv) { cb_wait_front(v, 16); }")
         begin = update.index("        reconfig_data_format(v, scores);")
         end = update.index("        if (!initial &&", begin)
         update = update[:begin] + "        if (!early_pv || h) {\n" + update[begin:end] + "        }\n" + update[end:]
-    if mode in ("delta", "combined"):
+    if mode in ("delta", "combined", "fixed_early"):
         src = inline_delta(directory, src)
     elif flags["delayed"]:
         idx = src.index("            exp_tile_init<false>();")
