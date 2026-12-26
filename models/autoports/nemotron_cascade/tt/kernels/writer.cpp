@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "fabric.hpp"
+
+#ifdef MAMBA
+#include "mamba_writer.hpp"
+#elif defined(ATTENTION)
+#include "attention_writer.hpp"
+#endif
+
+inline void collect(uint32_t core, uint32_t active, uint32_t n, uint32_t dst) {
+    cb_reserve_back(dst, active * n);
+    if (core < active) {
+        cb_wait_front(6, n);
+        exchange(core, get_read_ptr(6), get_write_ptr(dst) + core * n * 2048, n * 2048);
+        noc_async_write_barrier();
+        cb_pop_front(6, n);
+    }
+    barrier(core);
+    cb_push_back(dst, active * n);
+}
+
+void kernel_main() {
+    const uint32_t core = get_arg_val<uint32_t>(0);
+    collect(core, 12, 1, 7);
+    collect(core, 12, 7, 2);
+#ifndef PROJECTION_ONLY
+    collect(core, WIDTH, 1, 4);
+    mixer(core);
+    constexpr uint32_t width = 84;
+#else
+    constexpr uint32_t width = WIDTH;
+#endif
+    if (core < width) {
+        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
+        cb_wait_front(6, 1);
+        noc_async_write_page(core, dst, get_read_ptr(6));
+        noc_async_write_barrier();
+        cb_pop_front(6, 1);
+    }
+}

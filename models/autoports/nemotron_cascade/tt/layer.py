@@ -1,0 +1,131 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Cascade TP4 fused block descriptor and checkpoint access."""
+
+import json
+import os
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+
+import ttnn
+
+KERNELS = Path(__file__).parent / "kernels"
+
+
+class Weights:
+    def __init__(self, path=None):
+        if path is None:
+            path = next(
+                (Path(os.environ["TT_METAL_HOME"]).parent / "hf/hub").glob(
+                    "models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B/snapshots/382ac0c*"
+                )
+            )
+        self.path = Path(path)
+        self.index = json.loads((self.path / "model.safetensors.index.json").read_text())["weight_map"]
+        self.files = {s: safe_open(self.path / s, framework="pt") for s in set(self.index.values())}
+
+    def __getitem__(self, key):
+        return self.files[self.index[key]].get_tensor(key)
+
+    def layer(self, index):
+        prefix = f"backbone.layers.{index}."
+        return self[prefix + "norm.weight"], {
+            k[len(prefix) + 6 :]: self[k] for k in self.index if k.startswith(prefix + "mixer.")
+        }
+
+
+def upload(mesh, x, shard=False):
+    mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh)
+    host = ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+    return ttnn.to_device(host, mesh)
+
+
+def run(
+    mesh, batch, mode, width, x, gamma, up, down, output, metadata=None, pages=None, aux=(), extra_cbs=None, modes=None
+):
+    def xy(x, y):
+        c = mesh.get_device(0).worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+        return c.x + c.y * 256
+
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
+    sizes = [7, 7, 84, 16, width, 32, 8, 12, 1]
+    specs = {i: (n, ttnn.bfloat16) for i, n in enumerate(sizes)}
+    specs.update(extra_cbs or {})
+    cbs = []
+    for i, (n, dtype) in specs.items():
+        size = 2048 if dtype == ttnn.bfloat16 else 4096
+        fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
+        cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=[fmt]))
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+    args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 6 + list(aux)
+    addresses = [0 if t is None else (t if isinstance(t, int) else t.buffer_address()) for t in args]
+    rt = ttnn.RuntimeArgs()
+    for i in range(100):
+        rt[i % 10][i // 10] = [i, *addresses]
+    defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    configs = {
+        "reader": ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+        ),
+        "writer": ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+        ),
+        "compute": ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+            math_approx_mode=False,
+            **({"unpack_to_dest_mode": modes} if modes else {}),
+        ),
+    }
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / (name + ".cpp")),
+            core_ranges=cores,
+            defines=defines,
+            runtime_args=rt,
+            config=config,
+        )
+        for name, config in configs.items()
+    ]
+    desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
+    tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
+    ttnn.generic_op(tensors + [output], desc)
+
+
+def check(y, gold):
+    y = y.float().flatten()
+    gold = gold.float().flatten()
+    gain = y.dot(gold) / gold.dot(gold)
+    pcc = torch.corrcoef(torch.stack([y, gold]))[0, 1]
+    rel = (y - gold).norm() / gold.norm()
+    print(f"pcc={pcc:.8f} gain={gain:.7f} rel={rel:.7f} maxerr={(y-gold).abs().max():.6f}")
+    assert pcc > 0.999 and rel < 0.03
+
+
+def test_projection(mesh):
+    weights = Weights()
+    hidden = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)["hidden"][0, :32]
+    gamma, w = weights.layer(0)
+    # Include all 64 dt channels. Pad the final rank to match the 81-tile physical projection.
+    matrix = torch.nn.functional.pad(w["in_proj.weight"].T, (0, 64))
+    up = upload(mesh, matrix.reshape(2688, 4, 2592).transpose(0, 1), True)
+    g = upload(mesh, gamma.expand(32, -1))
+    x = upload(mesh, hidden)
+    out = upload(mesh, torch.zeros(4, 32, 2592), True)
+    print("Launching fused prologue")
+    run(mesh, 1, "PROJECTION_ONLY", 81, x, g, up, None, out)
+    result = torch.cat([ttnn.to_torch(t).view(32, -1) for t in ttnn.get_device_tensors(out)], 1)
+    gold = torch.nn.functional.rms_norm(hidden, (2688,), gamma.float(), 1e-5) @ matrix.float()
+    print(result[0, :8], gold[0, :8])
+    check(result, gold)
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(2)
+    dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=16000000)
+    try:
+        test_projection(dev)
+    finally:
+        ttnn.close_mesh_device(dev)

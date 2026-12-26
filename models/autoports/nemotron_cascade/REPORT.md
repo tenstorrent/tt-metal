@@ -1,4 +1,4 @@
-Current item — QB2 bandwidth and dispatch probe | 2026-12-26T01:42:36Z | Next — fused layer projection and routing | B1 32768 DRAM unmeasured
+Current item — fused projection and RMSNorm | 2026-12-26T01:47:24Z | Next — MoE dispatch and reduction | B1 32768 DRAM unmeasured
 
 ## Starting point
 
@@ -8,3 +8,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 
 * Host and fusion survey, estimate 0.05 h. Studied DeepSeek B1 decoder_block/op.py and its unified kernel. Carry forward its use of compile-time phase selection, separate data movement and compute, L1 tile exchange and shared CB lifetimes. Cascade has no RoPE, two KV heads, and interleaves 23 Mamba, 23 MoE and 6 GQA layers. Four-way TP needs replicated KV pairs. CPU goldens, stand-in serving and seeded eval preparation run concurrently.
 * Platform probe, estimate 0.2 h. Measure trace replay on each chip concurrently. A 64 MiB read takes at least 131.07 µs at 512 GB/s. Compare reader populations and separate empty dispatch cost. Goal is sizing weight streams for 84-tile K and 84 output columns.
+* Probe db6e4230748 (4.0 s job). Trace median of 7 runs of 200 programs. 32 / 80 / 110 NoC0 readers with 16 outstanding 2 KiB reads each delivered 329.13 / 401.19 / 413.31 GB/s, including 2.711 / 4.228 / 5.129 µs empty program cost. 5a44ebaba03 first failed generic_op's two-buffer check. Corrected it and reset on TT_FATAL. Pin 100 workers to keep an even grid close to the observed high end. The probe uses a different stride than projections.
+* Stand-in 05da1b3d4e9, host recurrence on the pinned four-chip vLLM worker. 115/115 exact tokens for 10 concurrent requests including a chunked 4200-token input in a 43 s job. 15/15 host steps. No Cascade inference is included.
+* Fused projection estimate 0.5 h. Plan per rank at BF16. Twelve norm workers read seven tiles each, multicast squared partials then scaled activations. 81 Mamba workers each stream 84 tiles alongside norm, then multicast to state workers. 13,934,592 bytes of padded input weights, 27.216 µs minimum. The 16 local heads use 524,288 bytes FP32 state per user (1.024 µs). Project back on 84 workers with 32 K tiles, 5,505,024 bytes (10.752 µs). For GQA the first stage is 40 columns (13.44 µs), then one replicated KV head, 512 bytes per cached token, and the same output projection. Input-dependent attention and recurrence must precede the second matmul. Project-only builds are ablations of this kernel.
