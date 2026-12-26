@@ -69,3 +69,21 @@ sampling are available.
   position for each draw. The expected gain is to avoid 262,144 bytes of logits per user per host
   readback plus host sampling, conditional on device selection being faster. Profile the critical
   path before integrating.
+* 02:11:43, sampler completed, 0.241 h including queue. Probe 5a633454a3e exposed a
+  second-face offset error in the logits relay. Fixed in b917cb4ec5d. Replay at 073db3b0545
+  passed both greedy and temperature 1, p=.95 selection against the FP64 oracle on BF16
+  logits. Checks include all four chips, initial and 20th traced draws, large seeds,
+  all-equal logits and ties across shards. B1 blocking replay was 90.05 µs greedy and
+  652.62 µs nucleus. B16 took 787.53 and 9327.16 µs. The resident adapter in 7d0b0aefffe
+  implements the plugin's v1 reload contract including page-only changes and compaction.
+  Host-only fake backend checks passed for that contract. End-to-end verification pending.
+* 02:12:23, sampler distribution, estimate 0.15 h. For B16 partition the draws by row
+  across chips. Compute would be 4× faster absent communication. Target 2.6 ms or about
+  6.7 ms saved on a B16 nucleus step. Replicate the 64-byte result from each rank by
+  fabric and merge the four disjoint selections before updating IDs and positions.
+* 02:13:10–02:17:30, shared TP collective pool for B32, estimate 0.10 h, actual 0.072 h
+  including the commit queue. Disjoint helpers for the two alternating sites avoid
+  allocating 688,128 B per helper at 32 rows. A shared 344,064 B per helper supports
+  decode and prefill at the same L1 reservation. At 99cc6e4345b all four ranks passed
+  the exact FP32-to-BF16 sum check, including after 200 alternating launches. Per-layer
+  trace replay including test IO took 16.10 / 21.31 / 31.37 µs for B1 / B16 / B32.

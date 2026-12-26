@@ -11,7 +11,9 @@ void kernel_main() {
     const uint32_t buffer = get_arg_val<uint32_t>(0);
     const uint32_t recv = get_arg_val<uint32_t>(1);
     const uint32_t y = get_arg_val<uint32_t>(2);
-    size_t arg = 11;
+    const uint32_t link = get_arg_val<uint32_t>(11);
+    const uint32_t rank = get_arg_val<uint32_t>(12);
+    size_t arg = 16;
     auto fabric = FabricConnectionManager::build_from_args<
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
     PacketHeaderPool::reset();
@@ -50,6 +52,35 @@ void kernel_main() {
     noc_async_write_barrier();
     for (uint32_t i = 0; i < 8; ++i) {
         noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(3 + i), y, recv), BATCH_SIZE);
+    }
+    // By the time any chip can finish its local sample, every source has
+    // opened this program and published logits. CB1 and semaphore 4 are
+    // consequently live on every helper until this final exchange completes.
+    if (BATCH_SIZE > 1 && !link) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 1);
+        const uint32_t base = get_write_ptr(1);
+        const uint32_t src = base + rank * 64;
+        const uint32_t mx = get_arg_val<uint32_t>(14), my = get_arg_val<uint32_t>(15);
+        auto emit = [&](auto& conn, volatile PACKET_HEADER_TYPE* hdr, uint8_t hops) {
+            hdr->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
+            hdr->to_noc_fused_unicast_write_atomic_inc(
+                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                    safe_get_noc_addr(mx, my, src, 0), safe_get_noc_addr(mx, my, get_semaphore(4), 0), 1, true},
+                64);
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(src, 64);
+            conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
+        };
+        emit(fabric.get_forward_connection(), fwd[0], 2);
+        emit(fabric.get_backward_connection(), bwd[0], 1);
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 3);
+        auto* blocks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+        for (uint32_t i = 0; i < 16; ++i) {
+            blocks[64 + i] = i < BATCH_SIZE ? blocks[(i % 4) * 16 + i] : 0;
+        }
+        const InterleavedAddrGen<true> ids = {.bank_base_address = get_arg_val<uint32_t>(13), .page_size = 64};
+        noc_async_write_page(0, ids, base + 256);
+        noc_async_write_barrier();
     }
     fabric.close();
     noc_async_atomic_barrier();

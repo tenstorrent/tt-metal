@@ -258,14 +258,24 @@ void kernel_main() {
     const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {
-            row_sample(core, row, s, data + row * N);
+            if (BATCH_SIZE == 1 || (row % 4) == get_arg_val<uint32_t>(18)) {
+                row_sample(core, row, s, data + row * N);
+            }
             ++s->meta[2 * row + 1];
         } else if (!core) {
             s->ids[row] = 0;
         }
     }
     if (!core) {
-        noc_async_write_page(0, ids, addr(s->ids));
+        if constexpr (BATCH_SIZE == 1) {
+            noc_async_write_page(0, ids, addr(s->ids));
+        } else {
+            uint32_t helper = get_arg_val<uint32_t>(16);
+            uint32_t rank = get_arg_val<uint32_t>(18);
+            noc_async_write(addr(s->ids), get_noc_addr(helper & 255, helper >> 8, get_write_ptr(1) + rank * 64), 64);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(helper & 255, helper >> 8, get_semaphore(3)), 1);
+        }
         noc_async_write_page(0, meta, addr(s->meta));
         noc_async_write_barrier();
     }

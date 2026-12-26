@@ -3,8 +3,8 @@
 """Full-vocabulary TP4 nucleus sampling on the device.
 
 One 8x8 worker grid per chip, 2,048 contiguous token IDs per worker. Two
-fabric links replicate active logits. All ranks use the same counter-based
-draw and deterministic lower-ID tie policy. The next decode cannot multicast
+fabric links replicate active logits. Each rank draws one quarter of the rows with
+a counter-based RNG and stable ID ordering, then multicasts the selected IDs. The next decode cannot multicast
 new logits into the receiver until its preceding layers have synchronized all
 four ranks. Standalone tests synchronize after each launch for the same reason.
 """
@@ -68,7 +68,7 @@ class Sampler:
     def set_params(self, temperature, top_p, seeds):
         ttnn.copy_host_to_device_tensor(_host(self.mesh, _params(temperature, top_p, seeds)), self.params)
 
-    def _sender(self, program, rank, link, batch):
+    def _sender(self, program, rank, link, batch, ids):
         core = self.helpers[link]
         rt = ttnn.RuntimeArgs()
         rt[core.x][core.y] = [
@@ -76,6 +76,11 @@ class Sampler:
             ttnn.get_global_semaphore_address(self.sem),
             self.coords[rank * 2 + link].y,
             *[p.x for p in self.coords],
+            link,
+            rank,
+            ids.buffer_address(),
+            self.targets[0].x,
+            self.targets[0].y,
         ]
         program.kernels = [
             *program.kernels,
@@ -109,8 +114,8 @@ class Sampler:
             fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=2048)
             return ttnn.CBDescriptor(total_size=1024 * kb, core_ranges=grid, format_descriptors=[fmt])
 
-        cbs = [cb(0, self.all_cores, 32 * batch), cb(1, self.workers, 128)]
-        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(3)]
+        cbs = [cb(0, self.all_cores, 32 * batch), cb(1, self.all_cores, 128)]
+        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(5)]
         args = [x.buffer_address() for x in [logits, ids, meta, self.params, self.lut, self.recv]]
         args.append(ttnn.get_global_semaphore_address(self.sem))
         args.extend(p.x + (p.y << 8) for p in self.coords + self.targets)
@@ -127,8 +132,10 @@ class Sampler:
         mesh_program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
             program = ttnn.ProgramDescriptor(kernels=[worker], semaphores=sem, cbs=cbs)
+            for i in range(64):
+                program.kernels[0].runtime_args[i % 8][i // 8].append(rank)
             for link in range(2):
-                self._sender(program, rank, link, batch)
+                self._sender(program, rank, link, batch, ids)
             coord = ttnn.MeshCoordinate(0, rank)
             mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
         return mesh_program
