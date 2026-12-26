@@ -1,4 +1,4 @@
-Current item — skip inactive routes in partially filled decode batches | 2026-12-26T05:43:40Z | Next — paired trajectory score and B1 probes | B1 32768 DRAM 59.93%
+Current item — overlap gate decisions with next normalization | 2026-12-26T05:45:49Z | Next — paired HTTP replay and expert benchmarks | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -926,3 +926,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * 954eff2c053, 38.01 s for 24 expert calls (23 plus first repeat for alternating mailboxes). Full B16 with 4:3 direct reads 16.3249 ms. Prior default 6:4 direct 16.8009. Horizontal relay 16.3752, plus centralized publication 15.9301, with four-way selection instead 16.3856, both 15.9371, both and active rows 15.9198. This last choice improved five nonzero rows from 10.1935 to 9.2295 ms, and all zeros from 4.6376 to 3.5901. All seven routes through the program agreed exactly on every active row, every layer and every rank for the full, sparse and zero inputs. Keep relay, centralized publication, four-way selection and active-row math. Projected savings for 23 expert layers 0.844 ms at full B16 vs 0.38–0.61 expected.
 
 * Sparse batch estimate 0.4 h. Decode uses buckets 1 and 16. At two or more active requests the 16-row router has been including expert choices of inactive rows when forming the union. Even if those rows are identical, up to six unnecessary routed matrices × 23 × 1260 × 4096 bytes cost 1.39 ms of peak DRAM time per step. Remove those bits while preserving both shared slices and every active route in ascending expert order. Measure B16 with shuffled active slots, including two, five and sixteen users. Require identical active rows. Keep an all-inactive warmup test.
+
+* Gate overlap estimate 0.4 h. T1024 normalization and routing on E1 take ~526k cycles, 390 µs per layer or 8.97 ms total. After publishing a 128-row block to the 16 gate workers, start the next 48 partial norms. Hold the previous scores until 64 selectors have finished both decisions, overlapping one with the four inverses and one with the four scale multiplies. At 4 µs overlapped per selector phase × 7 transitions × 23 layers the opportunity is 1.29 ms per chunk plus up to 0.2 ms in saved barriers. Measure a second schedule concentrating both decisions during scaling, preserving exact rank data.
