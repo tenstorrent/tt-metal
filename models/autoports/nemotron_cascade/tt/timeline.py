@@ -10,13 +10,14 @@ import torch
 
 import ttnn
 
+from . import model as model_module
 from . import prompt as prompt_module
 from .layer import KERNELS
 from .model import host_tensor
 
 
 class Timeline:
-    def __init__(self, m, mhz):
+    def __init__(self, m, mhz, *, detail=False):
         self.mesh = m.mesh
         self.mhz = mhz
         self.kinds = [layer["mode"] for layer in m.layers]
@@ -27,6 +28,47 @@ class Timeline:
             for k in self.kinds
             if k == "MOE"
         ]
+
+        self.decode_clocks = []
+        if detail:
+            self.decode_clocks = [
+                ttnn.to_device(host_tensor(self.mesh, torch.zeros((100, 32), dtype=torch.int32)), self.mesh)
+                for _ in range(len(self.kinds) + 1)
+            ]
+
+    def decode_markers(self, forward):
+        if not self.decode_clocks:
+            return forward()
+        stamps = iter(self.decode_clocks)
+        original = model_module.run
+
+        def measure(*args, **kwargs):
+            return original(*args, timing=next(stamps), **kwargs)
+
+        with patch.object(model_module, "run", measure):
+            forward()
+        assert next(stamps, None) is None
+
+    def decode_report(self, batch, context):
+        # Relative wall-clock readings are comparable on one chip. Take the
+        # final worker at each milestone, then average intervals over chips.
+        # Projection and DRAM reads may overlap earlier writer intervals.
+        stages = {
+            "MOE": [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 8, 9],
+            "ATTENTION": [0, 1, 2, 3, 4, 7, 5, 6, 8, 9],
+            "MAMBA": [0, 1, 2, 3, 4, 7, 5, 6, 8, 9],
+            "head": [0, 1, 2, 9],
+        }
+        records = defaultdict(list)
+        for kind, data in zip([*self.kinds, "head"], self.decode_clocks, strict=True):
+            stamps = torch.stack([ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(data)])
+            clocks = stamps[:, : 64 if kind == "head" else 84, stages[kind]]
+            rel = (clocks - clocks[:, :1, :1] + 2**31) % 2**32 - 2**31
+            intervals = rel.amax(dim=1).diff(dim=1)
+            assert (intervals >= 0).all(), (kind, intervals)
+            records[kind].append(intervals.double().mean(dim=0))
+        us = {kind: (torch.stack(rows).sum(0) / self.mhz).tolist() for kind, rows in records.items()}
+        print(json.dumps(dict(context=context, batch=batch, writer_us=us, milestones=stages)), flush=True)
 
     def tick(self):
         core = ttnn.CoreCoord(0, 0)
@@ -86,7 +128,7 @@ class Timeline:
                 if prompt:
                     self.with_expert_counts(run)
                 else:
-                    run()
+                    self.decode_markers(run)
             assert self.index == len(list(self.programs(prompt))) + 1
             for _ in range(16):
                 self.tick()
@@ -95,6 +137,8 @@ class Timeline:
         return trace
 
     def report(self, batch, context, length=0):
+        if not length and self.decode_clocks:
+            self.decode_report(batch, context)
         events = list(self.programs(bool(length)))
         end = len(events)
         clocks = torch.stack([ttnn.to_torch(t)[: end + 17, 0].long() for t in ttnn.get_device_tensors(self.records)])

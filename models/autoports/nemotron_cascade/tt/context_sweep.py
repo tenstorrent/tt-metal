@@ -48,7 +48,10 @@ def prepare(m, batches, append_guard, timeline=None):
         m.warmup(b, sample=True)
     instrument(True)
     for b in batches:
-        m.warmup(b)
+        if timeline:
+            timeline.decode_markers(lambda batch=b: m.warmup(batch))
+        else:
+            m.warmup(b)
     m.prompt.warmup()
     if timeline:
         timeline.warmup(m)
@@ -130,7 +133,7 @@ def run(mesh, options):
     assert tokens.numel() > options.length
     m = Model(mesh, 16, 1048576, prefix_slots=128)
     try:
-        timeline = Timeline(m, options.mhz) if options.breakdown else None
+        timeline = Timeline(m, options.mhz, detail=options.detail) if options.breakdown or options.detail else None
         if timeline:
             assert m.bulk and m.grouped
         print(json.dumps(dict(mhz=options.mhz, storage=weight_tiles(m), breakdown=bool(timeline))), flush=True)
@@ -200,6 +203,7 @@ if __name__ == "__main__":
     p.add_argument("--batch", nargs="+", type=int, default=SPEC["batch_sizes"])
     p.add_argument("--mhz", type=float, required=True)
     p.add_argument("--breakdown", action="store_true")
+    p.add_argument("--detail", action="store_true", help="Include writer milestones for all decode layers")
     p.add_argument("--reps", type=int, default=5)
     options = p.parse_args()
     torch.set_num_threads(6)

@@ -1,4 +1,4 @@
-Current item — align activation rings with DRAM networks | 2026-12-26T04:21:56Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
+Current item — in-kernel attribution across decode contexts | 2026-12-26T04:23:31Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -370,3 +370,6 @@ An additional per-bucket p95 ceiling of .085 applies, based on the worst control
 
 * CPU check of merging shared experts into the remaining whole-expert waves, 0.05 h estimated. A row can only receive shared contributions when every routed contribution is complete. Filling complete 32-token cohorts reduced 28.391 to 27.565 waves at 118.522 slices on average. At 16 rows minimum, waves fell to 26.739 but slices rose to 120.348. The complete groups can save ~0.6 ms across the stack before counting the additional scheduling pass.
 * Mixed network relay estimate 0.25 h. The 4:3 read pattern helped T128 expert projection by 428 µs but cannot forward using the local NoC direction along a ring since it changes with worker. Keep whole columns or rows on one network, either 6:4 or 5:5. At 133 slices the DRAM floor is 1.34 ms vs E1 1.77 ms, so recovering one fifth of the gap saves ~2 ms for T128.
+
+* b603d6351a9 overlapping expert transfers. E1/8 T128 unicast 2.129/2.050 ms, split unicast 1.887/1.807 ms, column multicast 2.101/1.970, split column multicast 1.746/1.625. Outputs exact. Best E1 gain vs corresponding dense 1.771 was 25 µs per layer, or 0.57 ms across 23. Check L1 space before adoption.
+* Decode attribution estimate 0.2 h. Capture writer clocks at each boundary on every active worker per layer of the instrumented trace. Use differences of last-worker times per chip, then average the four chips and sum each family. Compare logits to the uninstrumented calls which supply the end-to-end numbers. The intervals show when work completes, including stalls. Weight reads overlap those intervals.
