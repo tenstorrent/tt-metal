@@ -2,7 +2,7 @@
   TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR=work/ptime python -m ...tests.test_p_time layer:T:text ...      (tools/djob.sh)
   python -m ...tests.test_p_time read file.csv layer:T:text ...   (host; the cases in the order in which they ran)
 Each case is tests/test_p_layer.py as it is (from gate x values on), all under one mesh. The table is of the last replay of the trace."""
-import contextlib, os, sys
+import contextlib, gc, os, sys
 import numpy as np
 
 EDGE = ["shuffle out", "boundary", "shuffle in"]
@@ -27,6 +27,7 @@ def run(cases):
                 test_p_layer.main(int(layer), int(T), text, 1)
             except SystemExit as e:
                 rc |= int(e.code or 0)
+            gc.collect()
     log = os.environ.get("TT_METAL_PROFILER_DIR", "") + "/.logs/profile_log_device.csv"  # written when the mesh closes
     if os.path.exists(log):
         read(log, cases)

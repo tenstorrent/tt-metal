@@ -149,6 +149,7 @@ def main(layer, T, text, repeats, parts=False):
         if parts:
             ts = [traced(progs[: k + 1])[0] for k in range(len(progs))]
             print("RES parts, us: " + ", ".join(f"{p[0]} {b - a:.0f}" for p, a, b in zip(progs, [0, *ts], ts)), flush=True)
+        f.st.free()  # a caller may go on with another case under the same mesh
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
