@@ -1,5 +1,5 @@
 """Prefill, the MLP half of a layer with experts: golden normed input in, output before its norm out, every step on the boards.
-  python -m ...tests.test_p_mlp layers T texts [cap]      (tools/djob.sh)   layers, texts: with commas; layers with stage files (2, 5, 11)"""
+  python -m ...tests.test_p_mlp layers T texts [cap]      (tools/djob.sh)   layers, T, texts: with commas; layers with stage files (2, 5, 11)"""
 import sys, time
 import numpy as np
 
@@ -14,14 +14,15 @@ rel = lambda a, r: np.linalg.norm(a - r, axis=-1) / np.linalg.norm(r, axis=-1)
 wide = lambda b: (np.ascontiguousarray(b).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
-def main(layers, T, texts, cap):
+def main(layers, sizes, texts, cap):
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 
     bad = []
     with mesh("FABRIC_1D_RING") as m:
-        for l in layers:
-            for t in texts:
-                bad += [(l, t, b) for b in one(m, l, T, t, cap)]
+        for T in sizes:
+            for l in layers:
+                for t in texts:
+                    bad += [(T, l, t, b) for b in one(m, l, T, t, cap)]
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
@@ -149,4 +150,4 @@ def look(name, f, M, gold, T):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    main([int(x) for x in a[0].split(",")], int(a[1]), a[2].split(","), int(a[3]) if len(a) > 3 else 64)
+    main([int(x) for x in a[0].split(",")], [int(x) for x in a[1].split(",")], a[2].split(","), int(a[3]) if len(a) > 3 else 64)
