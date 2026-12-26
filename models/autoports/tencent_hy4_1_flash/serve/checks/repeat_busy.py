@@ -40,7 +40,7 @@ async def run(a):
             for n in a.cuts:
                 if len(ids) <= n:
                     continue
-                runs = [await ask(http, a.port, ids[:n], a.tokens, f"{f} {n} {i}") for i in range(a.repeat)]
+                runs = [await ask(http, a.port, ids[:n], a.tokens, f"{Path(f).stem} {n} {i}") for i in range(a.repeat)]
                 differ = []
                 for i, r in enumerate(runs[1:], 1):
                     at = [j for j in range(a.tokens) if r[0][j] != runs[0][0][j] or r[1][j] != runs[0][1][j]]
