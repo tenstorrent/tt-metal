@@ -1,7 +1,18 @@
 **Status:** current item: odd replies in the question evals against fp32; device checks of the faster prefill attention | started: 2026-12-26T14:06Z | next: build b8 (all short checks), accuracy at 262K, speed sweep | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
-Work in progress; the gates table goes here.
+## Gates
+Measured on build b7 (91acb4cd8a9), the current ship candidate; measured again on the build that ships.
+
+| gate | needed | measured | | commit |
+|---|---|---|---|---|
+| API parameter tests | 22/22, no waivers | 22/22 | **met** | 91acb4cd8a9 |
+| Decode DRAM utilization, batch 1, context 32768 | at least 50 % | 98.6 % (14.32 ms per step) | **met** | same decode program as 91acb4cd8a9, measured offline |
+| Served 128/128, 1 user: tokens/s | at least 21.1 | 123.2 | **met** | 91acb4cd8a9 |
+| Served 128/128, 1 user: first token | at most 94 ms | 30.2 ms (28.5 to 31.3) | **met** | 91acb4cd8a9 |
+| DeepSWE v1.1, 20 tasks | at least 11 | 15, the same after the audit | **met** | 91acb4cd8a9 |
+| Terminal-Bench 2.1, 10 tasks | at least 3 | 9, the same after the audit | **met** | 91acb4cd8a9 |
+
 
 ## Served builds
 | build | commit | API tests | GPQA-10 | SWE-bench Pro short | 128/128, 1 user | note |
