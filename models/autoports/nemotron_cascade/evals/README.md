@@ -46,3 +46,20 @@ One sample per task. Use default thinking, retaining prior reasoning in the serv
 - `python preflight.py <new-log-path>` launched 42 distinct images, 32 Pro and 10 Terminal. Each had a usable shell, each Pro base commit was addressable, and task scripts were present. The local image IDs are in [images.jsonl](images.jsonl). Two concurrent preflight workers ran from 02:15:10 to 02:22:46 UTC. Estimated 0.25 h, actual 0.127 h concurrent with attention work. Remaining local disk was 716 GiB.
 - Both short Pro verifiers passed with their reference patches applied in fresh containers. The public question file remains unavailable. The pinned upstream metadata indicates gated access. The HTTP 401 response states that access is restricted and authentication required.
 - A local loopback fixture terminated a τ³ session with the user stop signal in each of airline, retail and telecom. All three reached the evaluator and returned binary rewards. The short Pro fixture exercised two sequential turns with tool execution and retained assistant reasoning. This validates plumbing only.
+
+## Before the first model eval
+
+`python plan.py /path/to/fixture/replies.jsonl --suite swe30 --users 6` uses the loopback transcript from `validate.py --docker`, substituting each frozen issue into the agent template. It renders both turns with the original checkpoint tokenizer and verifies exact reuse of all tokens through the previous prompt's last eligible 128-token boundary. The shell tool argument string is decoded as JSON, as in the installed vLLM renderer. All 32 frozen prompts retained that boundary. These are measured prompt lengths and simulated wall times. They are not model generations.
+
+Use the kit's SWE Verified statistics only as a proxy for Pro. Model a linearly growing history per task with 45 calls, one million summed input and 13,000 output tokens at the median. For a stress case give every task the p90 values of 100 calls, four million summed input and 33,000 output. This p90 scenario is not a percentile of the aggregate wall time. Assume one retained Mamba snapshot per prior turn aligned to 128 tokens. Never assume previous generated output is in that snapshot. The 128-slot pool exceeds one current turn per active agent. Avoid evaluation concurrency greater than six until live cache stats and long-tail task sizes are known. Six times a conservative 100,000-token history and 65,536-token generation allowance fits into 1,048,576 shared KV positions.
+
+Use 459.4 prefill tokens/s from 36e17092431, which took 9.19634 s with 4,225 cold tokens and 0.05534 s with 4,224 tokens reused. Use 84.81 tokens/s solo from a5f2b6bce90. Multi-user planning assumes 60.759 ms per step from 06091bead75 at B16 and 32,768 positions plus 1825ec5a843 nucleus sampling. This is a conservative estimate for six active users in the 16-user bucket. The model and serving stack are changing. Update these rates after the short eval and time the live verifier, which is excluded here.
+
+| Plan | Aligned hit % | Prefill s | Decode s | Reuse h | Cold h |
+|---|---:|---:|---:|---:|---:|
+| SWE2 one agent median | 95.443 | 198 | 307 | 0.140 | 1.294 |
+| SWE2 one agent stress | 97.882 | 369 | 778 | 0.319 | 5.053 |
+| SWE30 six agents median | 95.483 | 2,949 | 3,949 | 1.916 | 19.236 |
+| SWE30 six agents stress | 97.893 | 5,503 | 10,025 | 4.314 | 75.340 |
+
+Plan 25 minutes plus verification for the short set, then five hours plus verification for Pro if the measured short runs support the extrapolation. The serial short run avoids padding just two active users to the 16-user bucket. Keep the server's prefix mode and default thinking. Compare cached token counts with the aligned estimate after the short run. Estimate for this planning study 0.1 h, actual 02:39:53–02:42:10 (0.038 h).
