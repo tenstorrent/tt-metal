@@ -1,4 +1,4 @@
-Current item — audit the 30-task Pro trial and monitor Terminal-Bench | 2026-12-26T10:00:58Z | Next — Tau3 simulation and queued device jobs | B1 32768 DRAM 59.93%
+Current item — monitor Tau3 and prepare the fixed scheduler validation | 2026-12-26T11:01:28Z | Next — process staged prefill, token equality and collective diagnostics | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -12,7 +12,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
-| Terminal-Bench 2.1 | ≥3/10 | No score yet | Missed | — |
+| Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
 Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The d6654d01b53 trial passed accuracy at 32768 and sustained at least 10.70 tokens/s for existing users during overlapping prompt admission. The maximum-context fp32 run is in progress.
 
@@ -1016,3 +1016,6 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * Layer 12 of the maximum fp32 reference completed near 09:59:33 UTC. The second attention pass took 13027.89 s (~3.62 h). The projected remaining four attention passes at that rate account for 14.48 h plus the remaining 35 recurrent and expert layers.
 
 * Snapshot audit over all 2580 requests took 321 s on one CPU, overlapping verification and Terminal. All 221083703 prompt IDs accounted for by length, and every LRU hit count reproduced. Four missed prefixes were 54016, 77440, 104576 and 111872 tokens. Replay with 13a6138670b and 128 slots achieved the unlimited simulation's 217341824 total hits (3741879 fresh tokens, 8.51% fewer than measured). Every restored sequence was checked against the corresponding input. This simulation does not include device time or KV evictions.
+
+* Terminal-Bench 2.1, d6654d01b53 with bf5e5444f77, four concurrent agents. 5/10, Wilson 95% interval 23.66–76.34%, vs 85.3% on card. Medium 5/8, hard 0/2. Above the 3/10 count on the diagnostic build. Tasks 1, 5 and 7 submitted passing fixes. Tasks 0 and 3 passed verification of work present at the deadline under the Harbor timeout policy. Tasks 2, 4, 6, 8, 9 timed out without the required output file. Slow responses under four-way concurrency are a plausible contributor to the gap to card. For the repeat, use one active agent at a time and retain every original deadline. No waiver or retry. Planning time 3.73 h, sum of all agent and verifier timeouts 7.17 h plus setup. b851078bbc0 also cancels an outstanding request on the agent disconnect, tested on loopback, and reconciles prompt and generation counts against server metrics.
+* Terminal 3649.395 s, 534176 output IDs by server counters, 146.37 total and 36.59 per slot wall tokens/s, 44.25 active per user, TTFT 1043.99 ms. No preemptions and 0/173367 host decode. 11948672/12581847 IDs cached. 633175 prefilled. The initial harness lost replies on six closed sockets plus a final outstanding worker. Client-visible 405138 complete IDs (111.02 total and 27.75 per slot wall), 129038 fewer than the server-side counter. Tau3 started 11:01:02 UTC.
