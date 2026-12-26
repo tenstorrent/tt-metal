@@ -5,7 +5,14 @@
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-    const uint32_t blocks = get_arg_val<uint32_t>(1);
+    uint32_t blocks = get_arg_val<uint32_t>(1);
+#ifdef COUNTED_SCAN
+    cb_wait_front(24, 2);
+    const auto* control = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
+    if (control[6] == 1 && control[2] >= 1 && control[2] <= 128) {
+        blocks = (control[2] + 31) / 32;
+    }
+#endif
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
     const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
     bool saved = false;
@@ -39,7 +46,11 @@ void kernel_main() {
             // Setting dt=0 and carrying forward the prefix makes every
             // padded row an identity step for the chunk-boundary state.
             const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24));
+#ifdef COUNTED_SCAN
+            const uint32_t count = meta[6] == 1 ? meta[2] % 32 : meta[2];
+#else
             const uint32_t count = meta[2];
+#endif
             const uint32_t live = (b + 1 == blocks && count > 0 && count < 32) ? count : 32;
             uint32_t p = 0;
             for (uint32_t i = 0; i < 32; ++i) {
@@ -76,6 +87,14 @@ void kernel_main() {
             cb_wait_front(27, 1);
             stamp(6);
             noc_async_write_page(b * 32 + core, out, get_read_ptr(27));
+#ifdef COUNTED_SCAN
+            // Avoid stale padded operands downstream when skipping full blocks.
+            if (b + 1 == blocks) {
+                for (uint32_t extra = blocks; extra < 4; ++extra) {
+                    noc_async_write_page(extra * 32 + core, out, get_read_ptr(27));
+                }
+            }
+#endif
             // CB27 is pushed after scan finishes updating this block's
             // FP32 carry. The next block cannot consume it until the
             // writer has crossed the two following barriers.
@@ -114,4 +133,7 @@ void kernel_main() {
         stamp(8);
         flush_stamps(core);
     }
+#ifdef COUNTED_SCAN
+    cb_pop_front(24, 2);
+#endif
 }

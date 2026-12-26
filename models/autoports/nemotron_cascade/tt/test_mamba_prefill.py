@@ -10,7 +10,7 @@ import torch
 
 
 @torch.inference_mode()
-def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compact=False):
+def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compact=False, counted=False):
     from transformers import DynamicCache
 
     import ttnn
@@ -126,6 +126,41 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compa
             assert not slots[:, 0].any() and not slots[:, 2].any()
             assert torch.equal(slots[:, 4], snap)
         print(f"Prefix restore at {split} exactly agrees with cold prefill", flush=True)
+    if counted:
+        if length != 128:
+            raise ValueError("Counted scan requires a complete 128-token projection")
+        # Prime slot 1 (physical slot 2), restore from physical slot 3
+        # into slot 0. The fourth slot captures the final or interior state.
+        saved = mamba.prepare(mesh, w, 4)
+        small_in = [upload(mesh, projected[:, j : j + 32].contiguous(), True) for j in range(0, 128, 32)]
+        small_out = upload(mesh, torch.zeros(4, 32, 1024), True)
+
+        def call(source, target, physical, fields):
+            labels = torch.zeros(1, 32, dtype=torch.int32)
+            labels[0, : len(fields)] = torch.tensor(fields)
+            tags = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            mamba_prefill.run(mesh, source, target, saved, tags, physical, read_noc0=read_noc0, compact=compact)
+            return download(target).reshape(4, physical, 1024)
+
+        for n in (1, 2, 31, 32, 33, 63, 64, 65, 66, 79, 95, 96, 97, 127, 128):
+            call(small_in[3], small_out, 32, [1, 0, 0, -1, 3])
+            reference_rows = []
+            split = 32 if n in (65, 97) else 0
+            for start in range(0, n, 32):
+                tail = min(32, n - start)
+                reference_rows.append(
+                    call(small_in[start // 32], small_out, 32, [1, 32 + start, tail])[:, :tail].clone()
+                )
+                if split == start + 32:
+                    interior = [download(c).reshape(4, 5, -1)[:, 2].clone() for c in saved[2:]]
+            observed = call(inp, out, 128, [0, 32, n, 3, 4, split, 1])
+            torch.testing.assert_close(observed[:, :n], torch.cat(reference_rows, dim=1), atol=0, rtol=0)
+            for j, c in enumerate(saved[2:]):
+                slots = download(c).reshape(4, 5, -1)
+                assert torch.equal(slots[:, 1], slots[:, 2])
+                assert torch.equal(slots[:, 4], interior[j] if split else slots[:, 2])
+                assert not slots[:, 0].any()
+            print(f"Counted T128 live={n} matched T32 output, history, state and snapshot", flush=True)
     if benchmark:
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         try:
@@ -163,6 +198,7 @@ def main():
     p.add_argument("--layer", nargs="+", type=int, default=[0])
     p.add_argument("--benchmark", action="store_true")
     p.add_argument("--prefix", action="store_true")
+    p.add_argument("--counted", action="store_true")
     p.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-noc", action="store_true")
     p.add_argument("--compare-compact", action="store_true")
@@ -178,10 +214,10 @@ def main():
         for i in args.layer:
             for n in args.length:
                 print("SSD NoC", int(not args.read_noc0), flush=True)
-                first = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0)
+                first = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, counted=args.counted)
                 if args.compare_compact:
                     print("SSD compact", flush=True)
-                    second = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, True)
+                    second = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, True, args.counted)
                     for a, b in zip(first, second, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
                 if args.compare_noc:

@@ -17,6 +17,9 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=True, compa
     changing the live destination. A positive rows field specifies a
     local multiple-of-32 snapshot boundary before the last block.
     Otherwise snapshot the final state. Reserve both slots at model load.
+    For physical T128, metadata[6]==1 selects a full live count (1..128)
+    in metadata[2]. Only ceil(count/32) blocks update the cache. Omitted
+    blocks repeat the final output block and must be ignored.
     """
     import ttnn
 
@@ -35,6 +38,8 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=True, compa
     if compact:
         # Two input columns per worker, double buffered with their lags.
         bf.update({4: 4, 12: 6})
+    if length == 128:
+        bf[9] = 1
     if timing is not None:
         bf[36] = 1
     cbs = []
@@ -90,6 +95,7 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=True, compa
                 defines=[("BATCH_SIZE", "1")]
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
+                + ([("COUNTED_SCAN", "1")] if length == 128 else [])
                 + ([("STAGE_TIMES", "1")] if timing is not None else []),
                 compile_time_args=[xy(i, i) for i in range(10)] if name == "writer" else [],
                 runtime_args=runtime,

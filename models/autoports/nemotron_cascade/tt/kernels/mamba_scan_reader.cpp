@@ -5,23 +5,51 @@
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-    const uint32_t blocks = get_arg_val<uint32_t>(1);
+    uint32_t blocks = get_arg_val<uint32_t>(1);
     const InterleavedAddrGen<true> in = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 2048};
     const InterleavedAddrGen<true> hist = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 192};
+    const uint32_t buf = get_write_ptr(24);
+    mixer<true>(core);  // Existing decoder state, immutable constants and three history rows.
+    const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
+#ifdef COUNTED_SCAN
+    // Every writer must observe the same loop bound for the grid barriers.
+    // Workers 48..99 have no convolution state and need only the metadata.
+    if (core >= 48) {
+        const InterleavedAddrGen<true> labels = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
+        cb_reserve_back(24, 2);
+        noc_async_read_page(0, labels, buf);
+        noc_async_read_barrier();
+        cb_push_back(24, 2);
+    }
     if (core > 48) {
         return;
     }
-    mixer<true>(core);  // Existing decoder state, immutable constants and three history rows.
+    if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= 128) {
+        blocks = (meta[2] + 31) / 32;
+    }
+    cb_reserve_back(9, 1);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9)) = blocks;
+    cb_push_back(9, 1);
+#else
+    if (core > 48) {
+        return;
+    }
+#endif
     uint32_t history = 0, slot = 0, tail = 32;
     int32_t save = -1, rows = -1;
     if (core < 48) {
+#ifndef COUNTED_SCAN
         cb_wait_front(24, 2);
-        history = get_read_ptr(24) + 128;
-        const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
+#endif
+        history = buf + 128;
         slot = 1 + meta[0];
         save = static_cast<int32_t>(meta[4]);
         rows = static_cast<int32_t>(meta[5]);
+#ifdef COUNTED_SCAN
+        const uint32_t count = meta[6] == 1 ? meta[2] % 32 : meta[2];
+#else
         const uint32_t count = meta[2];
+#endif
         tail = count > 0 && count < 32 ? count : 32;
         if (core < 32) {
             cb_reserve_back(19, 1);
@@ -108,6 +136,8 @@ void kernel_main() {
             noc_async_write_page(static_cast<uint32_t>(save) * 48 + core, hist, history);
         }
         noc_async_write_barrier();
+#ifndef COUNTED_SCAN
         cb_pop_front(24, 2);
+#endif
     }
 }

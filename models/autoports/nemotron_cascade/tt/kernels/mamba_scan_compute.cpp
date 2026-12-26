@@ -191,11 +191,18 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-    const uint32_t blocks = get_arg_val<uint32_t>(1);
+
     compute_kernel_hw_startup(4, 13, 14);
     if (core > 48) {
         return;
     }
+#ifdef COUNTED_SCAN
+    cb_wait_front(9, 1);
+    const uint32_t blocks = read_tile_value(9, 0, 0);
+    cb_pop_front(9, 1);
+#else
+    const uint32_t blocks = get_arg_val<uint32_t>(1);
+#endif
     if (core < 32) {
         cb_wait_front(19, 1);
     }
