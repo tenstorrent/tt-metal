@@ -4,16 +4,41 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "ckernel.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpi.h"
-#include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_recip.h"
 
 namespace ckernel::sfpu {
 
 constexpr float SNAKE_BETA_ONE_OVER_PI = 0.318309886183791f;
 constexpr float SNAKE_BETA_PI = 3.141592653589793f;
+
+// An fp32 literal as two separate SFPLOADI instructions. sfpi::vFloat(float) emits the same two instructions,
+// but always next to each other; split, each one can sit between a multiply-add and the instruction that reads
+// its result, where the hardware would otherwise hold the reader for one cycle.
+// Low half: LReg = {0, bits[15:0]}, writes the whole register.
+sfpi_inline sfpi::vFloat snake_beta_literal_low(float literal) {
+    return __builtin_rvtt_sfploadi(
+        ckernel::instrn_buffer,
+        __builtin_bit_cast(std::uint32_t, literal) & 0xFFFFu,
+        0 /*insn*/,
+        0 /*id*/,
+        sfpi::SFPLOADI_MOD0_USHORT);
+}
+// High half: LReg[31:16] = bits[31:16], LReg[15:0] kept. `low` is the value snake_beta_literal_low returned for
+// the same literal.
+sfpi_inline sfpi::vFloat snake_beta_literal_high(sfpi::vFloat low, float literal) {
+    return __builtin_rvtt_sfploadi_lv(
+        ckernel::instrn_buffer,
+        low.get(),
+        __builtin_bit_cast(std::uint32_t, literal) >> 16,
+        0 /*insn*/,
+        0 /*id*/,
+        sfpi::SFPLOADI_MOD0_UPPER);
+}
 
 // SnakeBeta activation: y = x + sin²(α·x) / β.
 // Range-reduces α·x to (-π/2, π/2] then evaluates sin(a) via the calculate_sine() minimax
@@ -43,30 +68,54 @@ inline void calculate_snake_beta(uint dst_index_x, uint dst_index_alpha, uint ds
     // reciprocal's 2.0f), the highest sine coefficient is loaded once here and kept in the one free LReg.
     // sfpi (through 7.89.0) never hoists a literal out of a loop by itself: each costs an SFPLOADI pair per row.
     sfpi::vFloat c_top = is_fp32_dest_acc_en ? fp32_C3 : bf16_C2;
+    // The other coefficients of the Horner chain, highest order first: c_hi is added in its first step, c_lo in
+    // the next one. fp32 has one more (fp32_C0), named in its branch below.
+    constexpr float c_hi = is_fp32_dest_acc_en ? fp32_C2 : bf16_C1;
+    constexpr float c_lo = is_fp32_dest_acc_en ? fp32_C1 : bf16_C0;
 
+    // Order of the row body. The arithmetic is one chain of multiply-adds in which every step reads the result
+    // of the step before, and a multiply-add result is written one cycle late: an instruction that reads it
+    // directly behind is held for a cycle. The instructions that do not depend on the chain (the two halves of
+    // each coefficient, the load of beta, a³, the reciprocal of beta) are therefore placed between the steps,
+    // one per step, and the compiler keeps this order. The values and the operations are those of
+    //   r = c * PolynomialEvaluator::eval(s, C0, C1, ..., c_top) + a;   result = x + r² * (1 / beta).
+    // The row ends with the store, which steps Dest through ADDR_MOD_6 (Dest += 2) instead of dst_reg++.
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[dst_index_x * dst_tile_size_sfpi];
         sfpi::vFloat alpha = sfpi::dst_reg[dst_index_alpha * dst_tile_size_sfpi];
-        sfpi::vFloat beta = sfpi::dst_reg[dst_index_beta * dst_tile_size_sfpi];
 
         sfpi::vFloat ax = alpha * x;
+        sfpi::vFloat k_hi = snake_beta_literal_low(c_hi);
 
         // a = (ax/π - round(ax/π)) * π, single-stage reduction via convert<vSMag16>.
         sfpi::vFloat ax_over_pi = ax * sfpi::vConstFloatPrgm1;
+        k_hi = snake_beta_literal_high(k_hi, c_hi);
         sfpi::vSMag16 k = sfpi::convert<sfpi::vSMag16>(ax_over_pi, sfpi::RoundMode::Nearest);
         sfpi::vFloat k_f = sfpi::convert<sfpi::vFloat>(k, sfpi::RoundMode::Nearest);
-        sfpi::vFloat a = (ax_over_pi - k_f) * sfpi::vConstFloatPrgm2;
+        sfpi::vFloat a = ax_over_pi - k_f;
+        sfpi::vFloat k_lo = snake_beta_literal_low(c_lo);
+        a = a * sfpi::vConstFloatPrgm2;
+        k_lo = snake_beta_literal_high(k_lo, c_lo);
 
-        // sin(a) = a + a·s·poly(s), s = a².  PolynomialEvaluator::eval expands to a Horner chain.
+        // sin(a) = a + a·s·poly(s), s = a².  poly(s) is a Horner chain from c_top down.
         sfpi::vFloat s = a * a;
-        sfpi::vFloat c = a * s;  // a³
-        sfpi::vFloat r;
+        sfpi::vFloat c;
+        sfpi::vFloat poly;
         if constexpr (is_fp32_dest_acc_en) {
-            r = c * PolynomialEvaluator::eval(s, fp32_C0, fp32_C1, fp32_C2, c_top) + a;
+            sfpi::vFloat k_0 = snake_beta_literal_low(fp32_C0);
+            poly = k_hi + s * c_top;
+            c = a * s;  // a³
+            poly = k_lo + s * poly;
+            k_0 = snake_beta_literal_high(k_0, fp32_C0);
+            poly = k_0 + s * poly;
         } else {
-            r = c * PolynomialEvaluator::eval(s, bf16_C0, bf16_C1, c_top) + a;
+            poly = k_hi + s * c_top;
+            c = a * s;  // a³
+            poly = k_lo + s * poly;
         }
+        sfpi::vFloat beta = sfpi::dst_reg[dst_index_beta * dst_tile_size_sfpi];
+        sfpi::vFloat r = c * poly + a;
 
         sfpi::vFloat sin2_ax = r * r;
         sfpi::vFloat inv_beta = sfpu_reciprocal_iter<RECIP_ITER>(beta);
@@ -76,16 +125,15 @@ inline void calculate_snake_beta(uint dst_index_x, uint dst_index_alpha, uint ds
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode(ADDR_MOD_6) = result;
     }
 }
 
 template <bool APPROXIMATE>
 inline void snake_beta_init() {
     // Common SFPU init (SFPU config register + counter reset), then the op-specific
-    // reciprocal setup below -- one self-contained init, matching exp_init. snake_beta uses only
-    // ADDR_MOD_7, at its zero-advance invariant.
+    // reciprocal setup below -- one self-contained init, matching exp_init. snake_beta uses ADDR_MOD_7 for
+    // its loads and ADDR_MOD_6 for its store, at their invariants (zero advance, Dest += 2).
     sfpu::_init_sfpu_config_reg();
     math::reset_counters(p_setrwc::SET_ABD_F);
     // The body runs sfpu_reciprocal_iter's Newton step in every mode, so program its 2.0 constant in every mode:
