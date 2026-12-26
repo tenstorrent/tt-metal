@@ -1,4 +1,4 @@
-**Status:** current item: wrong text in build b4 (speculation, 4 users far into their contexts) | started: 2026-12-26T06:03Z | next: 8-row attention tiles merged, then serve build b5 with all short checks | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
+**Status:** current item: build b5 (8-row attention tiles, 8-row speculation lane): device checks, 32K accuracy | started: 2026-12-26T08:07Z | next: serve build b5 with all short checks | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -82,6 +82,12 @@ Expected cycle 22-23 ms (verify of 16 rows 19.5 measured, drafter 2.65 from its 
 "models/autoports/...hpp" took them from the working tree, so until 2af886df0f5 a job could mix a commit's kernels with later headers. Fixed in
 tools/snapshot.sh. Every number of the final tables is measured again on the final build from a sealed snapshot.
 
+## Incidents
+- 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
+  reset the boards as it does after an unclean exit; that `tt-smi -r` hung past its 300 s limit and device 3 dropped off PCIe. One more
+  whole-board reset under the job lock brought all four chips back (44 s). Four queued jobs failed for this reason only and were run again
+  or replaced. Since then running device jobs are left to end by themselves.
+
 ## Work items (the status lines so far, for bringup/run_cost.py)
 - current item: design and platform probe, reference, vLLM stand-in and eval harness in parallel | started: 2026-12-25T22:50Z
 - current item: fused decode program, weight streams and FFN half | started: 2026-12-25T22:57Z
@@ -94,3 +100,4 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
 - current item: DFlash-2 speculation, drafter program and served path | started: 2026-12-26T03:58Z
 - current item: serve build b4 with speculation, all short checks | started: 2026-12-26T05:43Z
 - current item: wrong text in build b4 (speculation, 4 users far into their contexts) | started: 2026-12-26T06:03Z
+- current item: build b5: 8-row attention tiles, 8-row speculation lane | started: 2026-12-26T08:07Z
