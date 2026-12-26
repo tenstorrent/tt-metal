@@ -1,7 +1,8 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
 Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. In the backend since 6fa4716d2b4, **off by default**
-(`HY41_SPEC=3` turns it on). Not run as a server yet: soak (`tests/test_soak.py`) and server session with it are to come.
+(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until the pass is measured on own_swe32k, the engram rows are checked at the steps with large differences, the
+groups on own_quantum are compared, and soak and server session with the final build have passed.
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -15,7 +16,8 @@ own_* texts at temperature 0.9 divided by the measured round.
 
 Streams through `tt/spec/loop.py`, own_chem, 400 tokens each, 3 drafts: at 0.9 with four seeds 207 tokens/s in the mean from 700 and 206 from 2300 (196 to 223); greedy 207 and 205, one stream each.
 The 30 streams with 2, 3 and 4 drafts all have the tokens of single rows. 3 drafts are the setting: 4 bring 1 % below 2048 and nothing past it, where the fifth row starts a second batch.
-"Past 2048" means up to about 4200: **acceptance at 32K and up is not measured.**
+"Past 2048" means up to about 4200. **At 32K** (long32k, 954 anchors from position 32,000 on, drafter in bfp8) the acceptance is about the same: 1.72 / 2.20 / 2.43 / 2.63 tokens a round with 1 to 4 drafts at 0.9, greedy
+1.55 / 1.83 / 1.98 / 2.07. One text; the time of a pass at 32K is not measured from a current commit yet, so there are no tokens/s for it.
 
 The gain depends on the step it is set against: 6.24 ms is the average used so far; on mixed4k the one-user step took 6.60 ms at 80 and 6.08 at 2520 (e75c20fb1a6). Against 6.08 ms, 3 drafts past 2048 are +24 %.
 
@@ -513,8 +515,62 @@ The one-user program chooses another token within 400 in 15 of 16 slots. What th
 - 103 of the 126 are near ties: fp32's two best logits are less than 0.5 apart (15 % of all positions are).
 - Greedy slots: 7 partings in 586 steps, 1.2 % a step. As expected.
 - Slots at temperature 0.9: 8 in 273 steps, 2.9 % a step. Expected about 1.4-2.0 %, if the difference of the two programs has the shape of the one-user step's error against fp32, scaled to the share above. As early as
-  this by chance: 4 to 13 %. **Not settled.**
-- The pass's logits were not kept (`own_pass.npz` has KL and top-1 only), so the KL between the two programs and the 422 positions need a run.
+  this by chance: 4 to 13 %. The next section settles it: the sampler is right, and on these prompts the programs' logits differ more than on the own texts.
+- The pass's logits were not kept (`own_pass.npz` has KL and top-1 only), so the KL between the two programs on the own texts and the 422 positions need a run (queued).
+
+### Large single-step differences behind the soak's prompts
+Texts: the soak's 16 prompts (130 to 38,076 tokens of documentation cut at arbitrary places, no chat template) and the 300 tokens that the one-user program wrote behind each. The other programs get the same tokens.
+The outputs drift into repetition, and KLs are about ten times those of the own texts; none of this is an acceptance figure.
+
+**1. The sampler is not the cause** (7d5121fe705, `1226_160142_spec.log`; rounds: 55cdfded805, `1226_164407_spec.log`). All 14,400 tokens of single rows, 4 x 320 of passes of 4 and all tokens of 80 rounds a slot are the
+host's draws from the program's own logits. With the same noise on both programs' logits 3.48 % of steps part (95 %: 2.72 to 4.28), measured in free runs at 0.9 2.70 % (2.13 to 3.38).
+The first of the two runs ended with FAIL: its check of the rounds read the drafter's logits, which lie in the same buffer as the pass's. Corrected, it passes in all 16 slots.
+
+**2. 80 of the 4,800 steps have a KL above 1 from the one-user step** in the pass or the 16-user program; from 2048 on 1.6 % of the steps, below 0.27 %. Each of these steps three times, and the one-user step a
+fourth way, behind a prefill of the whole text: all repeat bit for bit. KL here is the mean of both directions:
+
+| Pair | above 1, of 80 | median |
+|---|---|---|
+| one user / pass | 57 | 1.84 |
+| one user / 16 users | 38 | 0.89 |
+| the one-user step on the state decode wrote / on the state prefill wrote | 38 | 0.88 |
+| pass / 16 users | 34 | 0.66 |
+| pass / one-user step on prefill's state | 35 | 0.86 |
+| 16 users / one-user step on prefill's state | 30 | 0.50 |
+
+- The steps were chosen by their distance from the one-user program, so its rows are biased upwards. Alone against three that agree: one user 5, pass 6, 16 users 3, prefill's state 0; the other 66 have no single outlier.
+- The third row is one program on two states. Slot 7 step 94 is the clearest case: pass, 16 users and the one-user step on prefill's state give the same token with 99 %, the one-user step on its own state another.
+- Rounding alone moves such steps: between the two runs the 16-user program got HY41_ROT=4 and HY41_SUM=1, and of its 54 steps above 1 only 30 stayed there.
+- Where the last three tokens had occurred before: nowhere 1,392 steps, 0.22 % of them jumps; only in the prompt 443, 0.90 % (4 jumps); only in what decode wrote 2,263, 2.78 %; both 654, 1.53 %. This does not show which
+  positions the attention used.
+
+**3. Against fp32: the weight formats alone do the same** (slots 10, 15 and 3; 900 steps; variant A of `ref/quant_sim.py` on the CPU: experts bfp4, other weights bfp8, all arithmetic fp32)
+
+| | KL mean | above 0.3 | above 1 | above 3 | top-1 |
+|---|---|---|---|---|---|
+| variant A, no board | 0.196 | 62 | 25 | 14 | 94.0 % |
+| one-user step | 0.177 | 58 | 27 | 16 | 93.7 % |
+| pass | 0.188 | 66 | 30 | 16 | 93.9 % |
+
+- Of the one-user step's 27 steps above 1, 20 are above 1 in variant A as well, of the pass's 30 22; by chance about 1.
+- Pass less one-user step +0.011 (95 %: -0.036 to +0.061); top-1 right alone: one user 7, pass 9.
+- The jumps grow in number over the 300 steps in variant A too, which has neither a decode state nor a prefill boundary.
+
+| Slot / step | variant A | one user | pass | 16 users | one-user step on prefill's state |
+|---|---|---|---|---|---|
+| 10 / 292 | 7.31 | 0.01 | 7.62 | 1.66 | 1.51 |
+| 15 / 77 | 4.11 | 0.01 | 0.00 | 2.81 | 1.03 |
+| 15 / 105 | 10.28 | 11.15 | 11.08 | 11.74 | 13.35 |
+| 15 / 235 | 29.19 | 0.47 | 9.60 | 0.61 | 0.13 |
+| 3 / 77 | 2.17 | 3.06 | 2.53 | 3.06 | 5.01 |
+| 3 / 134 | 0.09 | 0.24 | 1.91 | 0.93 | 1.07 |
+
+So in these slots there is no sign of a fault in either program. It does not rule one out:
+- The device figures of the first fp32 table are lower bounds (256 best logits, the rest as one class). The second table has full logits.
+- 7 steps of the one-user program and 8 of the pass are above 1 where variant A is not. The boards' arithmetic may be the reason; not shown.
+- 16 users have fp32 figures at the six steps only.
+- The three slots end at 1,801 tokens. Past 2048, where the choice of groups starts and jumps are six times as frequent, nothing here is compared with fp32; own_swe32k takes that place (`tests/test_spec_long.py`).
+- Whether decode writes the right state is open until every program has run on every program's state (`tests/test_spec_part.py cross`), with the engram rows in L1 against the tables.
 
 ### Bound for the window attention (on paper, nothing built)
 Stamps, us after the item's input: one-user step layer 6 at position 1000 (`1226_014948_dec.log`), pass with 4 rows layer 40 (`1226_140943_spec.log`). No stamps with one row exist yet; up to 4 rows
@@ -559,5 +615,5 @@ API tests and the same-text check pass. It speeds up one user only: at 16 users 
 
 ## Uncertain
 - **own_quantum from 2048 on:** the pass's KL is 0.00116 higher than the one-user program's (0.00042 to 0.00190), without a cause yet. The four texts together are inside the bounds (KL 0.0169, top-1 95.69).
-- **32K and up**: acceptance is measured to about 4200 tokens. The drafter sees 2048 positions, chosen by the target, at any length. To be measured at 32768 on long32k's model-written part, with the pass time there.
+- **32K and up**: acceptance is measured on one text (long32k, 954 anchors). The drafter sees 2048 positions, chosen by the target, at any length. The time of a pass there is to be measured from a current commit.
 - **Texts**: four, all long science answers with thinking. The six short texts range from 2.2 (prose) to 4.1 (tool call) tokens per pass.
