@@ -84,6 +84,22 @@ OUTPUT_ARCH(riscv)
 
 LD_FEATURE(SANE_EXPR)
 
+/* Compute kernels: the compiler can generate the start-up code that initialises a kernel's static
+   objects (sfpi: calls to functions declared [[gnu::rvtt_init_data]] and [[gnu::rvtt_init_tdata]],
+   see firmware/src/tt-2xx/trisck.cc). Those objects are in sections named .sbss.tt_init_code*,
+   .bss.tt_init_code* and .tbss.tt_init_code*, with no load image; what is too large to initialise
+   with a few stores is copied from an image in .tt_init_image*. They are kept apart from the rest of
+   the kernel's data (.tt_init_data, .tt_init_image, the front of .tbss), so that what the compiler
+   did not handle can be measured and the kernel build can deal with it
+   (jit_build/kernel_init_leftover.cpp). A compiler without the feature produces none of these input
+   sections, and the output sections stay empty.  */
+#if defined(TYPE_KERNEL) && defined(COMPILE_FOR_TRISC)
+#define KERNEL_INIT_CODE 1
+#define IF_KERNEL_INIT_CODE(...) __VA_ARGS__
+#else
+#define IF_KERNEL_INIT_CODE(...)
+#endif
+
 ENTRY(_start)
 
 PHDRS {
@@ -135,7 +151,21 @@ SECTIONS {
     *(.gnu.warning)
     . = ALIGN(4);
    } :text
+#if defined(KERNEL_INIT_CODE)
+  /* Read-only images that compiler-generated start-up code copies from. Read where the kernel is
+     loaded, like the images of .tdata and .data.  */
+  .tt_init_image : ALIGN(4)
+  {
+    *(.tt_init_image .tt_init_image.*)
+  } :text
+  /* The loader relocates references to this symbol only if it belongs to a section of the text
+     segment (llrt/tt_elffile.cpp), so nothing here assigns to the location counter between
+     sections: the linker would then give the symbol to the section that follows. The alignment
+     is in the symbol's value instead.  */
+   __tdata_lma = ALIGN(., 4);
+#else
    IF_KERNEL(__tdata_lma = .;)
+#endif
 
   .tdata TLS_START
   : IF_KERNEL(AT(__tdata_lma))
@@ -146,14 +176,19 @@ SECTIONS {
     *-crt0-tls.o(.tdata.start) /* define __tdata_start as TLS symbol) */
     *(.tdata EXCLUDE_FILE (*-crt0-tls.o) .tdata.* .gnu.linkonce.td.*)
     . = ALIGN(4);
+    IF_KERNEL_INIT_CODE(__kernel_tdata_end = .;)
     *-crt0-tls.o(.tdata.end)
   } :tdata :tls
   .tbss
   : IF_KERNEL(LOAD_AFTER_ALIGN(.tbss, .tdata))
   {
     *-crt0-tls.o(.tbss.start) /* define __tbss_start as TLS symbol) */
+    /* Thread-local objects that compiler-generated start-up code initialises, first.  */
+    IF_KERNEL_INIT_CODE(*(.tbss.tt_init_code .tbss.tt_init_code.*))
+    IF_KERNEL_INIT_CODE(__kernel_tbss_rest = .;)
     *(.tbss EXCLUDE_FILE (*-crt0-tls.o) .tbss.* .gnu.linkonce.tb.* .tcommon)
     . = ALIGN(4);
+    IF_KERNEL_INIT_CODE(__kernel_tbss_end = .;)
     *-crt0-tls.o(.tbss.end)
   } :tdata :tls
 
@@ -205,8 +240,20 @@ SECTIONS {
     KEEP (*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
     KEEP (*(.fini_array))
   } :data
+#if defined(KERNEL_INIT_CODE)
+  /* Shared objects that compiler-generated start-up code initialises. Nothing is loaded for them.
+     The load address continues .data's as .bss's does: the loader requires that of the segment when
+     .data is empty.  */
+  .tt_init_data (NOLOAD)
+  : LOAD_AFTER_ALIGN(.tt_init_data, .empty.init_array.fini_array) ALIGN(4)
+  {
+    *(.sbss.tt_init_code .sbss.tt_init_code.*)
+    *(.bss.tt_init_code .bss.tt_init_code.*)
+  } :data
+#endif
   .bss
-  : LOAD_AFTER_ALIGN(.bss, .empty.init_array.fini_array)
+  /* Starts on a word even if .tt_init_data ends off one.  */
+  : LOAD_AFTER_ALIGN(.bss, .empty.init_array.fini_array) IF_KERNEL_INIT_CODE(ALIGN(4))
   {
     __ldm_bss_start = .;
     *(.sbss2 .sbss2.* .gnu.linkonce.sb2.*)
@@ -238,6 +285,21 @@ SECTIONS {
     LONG(ADDR(.data)) LONG(__ldm_data_start) LONG(DATA_SIZE - (__ldm_data_start - ADDR(.data)))
     IF_KERNEL(LONG(ADDR(.firmdata)) LONG(ADDR(.firmdata) + SIZEOF(.firmdata)) LONG(0))
   }
+
+#if defined(KERNEL_INIT_CODE)
+  /* For the kernel build (jit_build/kernel_init_leftover.cpp), not loaded: the layout of this section
+     (2), then the bytes of .data, of .bss, of the kernel's own .tdata and of its .tbss less the
+     objects initialised by generated code, none of which compiler-generated start-up code sets up.
+     trisck.cc adds one more word when the kernel's start-up code is of that kind.  */
+  .tt_init_info 0 (INFO)
+  :
+  {
+    LONG(2)
+    LONG(__ldm_data_end - __ldm_data_start) LONG(__ldm_bss_end - __ldm_bss_start)
+    LONG(__kernel_tdata_end - __ldm_tdata_init) LONG(__kernel_tbss_end - __kernel_tbss_rest)
+    KEEP(*(.tt_init_info))
+  }
+#endif
 
   .riscv.attributes 0 : { *(.riscv.attributes) } :attributes
 
