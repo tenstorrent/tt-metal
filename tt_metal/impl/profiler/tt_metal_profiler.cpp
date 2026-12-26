@@ -180,14 +180,40 @@ void syncDeviceHost(
     DeviceAddr control_vector_addr = profiler_msg_addr + dev_msgs_factory.offset_of<dev_msgs::profiler_msg_t>(
                                                              dev_msgs::profiler_msg_t::Field::control_vector);
     DeviceAddr control_addr = control_vector_addr + (kernel_profiler::FW_RESET_L * sizeof(uint32_t));
+    auto& cluster = env.get_cluster();
+    const tt_cxy_pair target(device_id, core);
+    constexpr auto sample_timeout = std::chrono::seconds(30);
     for (int i = 0; i < sampleCount; i++) {
         ZoneScopedC(tracy::Color::Tomato2);
         std::this_thread::sleep_for(std::chrono::milliseconds(millisecond_wait));
         int64_t writeStart = TracyGetCpuTime();
         uint32_t sinceStart = writeStart - hostStartTime;
+        // Zero is reserved for the device acknowledgment.
+        sinceStart = std::max(sinceStart, uint32_t{1});
 
-        env.get_cluster().write_reg(&sinceStart, tt_cxy_pair(device_id, core), control_addr);
+        cluster.write_reg(&sinceStart, target, control_addr);
         writeTimes[i] = (TracyGetCpuTime() - writeStart);
+
+        const auto deadline = std::chrono::steady_clock::now() + sample_timeout;
+        auto poll_interval = std::chrono::microseconds(100);
+        uint32_t control_word;
+        do {
+            cluster.read_reg(&control_word, target, control_addr);
+            if (control_word == 0) {
+                break;
+            }
+            TT_FATAL(
+                std::chrono::steady_clock::now() < deadline,
+                "Profiler sync timed out after {} s waiting for device {} core {} to consume sample {} (control word {})",
+                sample_timeout.count(),
+                device_id,
+                core.str(),
+                i,
+                control_word);
+            std::this_thread::sleep_for(poll_interval);
+            // Back off so that a slow device is not flooded with register reads
+            poll_interval = std::min(poll_interval * 2, std::chrono::microseconds(5000));
+        } while (true);
     }
     tt_metal::slow_dispatch::WaitProgramDone(*device, sync_program);
     std::vector<CoreCoord> cores = {core};
