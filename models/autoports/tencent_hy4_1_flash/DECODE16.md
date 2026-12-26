@@ -37,10 +37,29 @@ rounded to multiples of 2^(m-23) by `(x + c) - c`, c = 1.5 x 2^m (T_BIG, 6.0: gr
 smallest rms of a layer 0.002). fp32 sums of such numbers are exact in any order as long as no partial sum reaches 2^(m+1), 8 for 6.0. **Shown on the boards for layers 1, 2, 5 and 11 only. By
 calculation it does not hold for layer 8** (found 2026-12-26 by the prefill side; work/logs/experts_order8.txt, experts_contributions_layers.txt): over 768 tokens each of code, reason and agentic a whole expert
 output reaches 2 or more in layers 7, 8, 9, 16, 29, 34, 37, 39, 40 and 41, in layer 8 up to 7.0, and layer 8's whole sums reach 9.5. With 24 random groupings of its 160 largest tokens 7 of 983,040 sums depended on
-the grouping. That count rounds a chip's whole part of an output; here each of its 8 banks' parts is rounded by itself, so it is an indication, not this program's number. Builds up to d5da20123ad have 6.0 in all layers.
+the grouping. That count rounds a chip's whole part of an output and adds in fp32 to the end; this program does
+not (next paragraph). Builds up to d5da20123ad have 6.0 in all layers.
 Outside the range nothing stops or overflows. With 6.0 (checked on 100,000 random values each): from +2 on a value is rounded twice as coarsely, which still lies on the grid; from -4 downwards fp32 itself is no
-finer than the grid; only between -4 and -2 does a value keep half a grid step, and then a sum can be rounded in its last bit, depending on the order. The same happens to any partial sum from 8 on. The sums go on as bf16, so most such differences vanish there; one that does not changes a user's last bits with its
-neighbours. The rounding runs on the pack thread's SFPU beside the
+finer than the grid; only between -4 and -2 does a value keep half a grid step, and then a sum can be rounded in its last bit, depending on the order. The same happens to any partial sum from 8 on.
+
+What can reach a user: every one of a chip's 8 banks' parts is rounded by itself, a chip's 32 cores are added in fp32, and the owners hand that sum on as **bf16**; the four chips' sums then always come in
+the same order. So the neighbours can change the last fp32 bit of a chip's sum at most, and bf16 drops 16 of those bits. By calculation (work/grid/sim.py, packed weights, layer 8's 48 riskiest tokens, each in 200
+sets of neighbours, 58.7M values of a chip's sum compared; largest part 6.16, a chip's sums up to 6.22):
+
+| Constant (range of a part) | differ in fp32 | differ in bf16 | rounding error of a chip's sum, rms (the sum's own 0.74) |
+|---|---|---|---|
+| 6 (+-2) | 824, by one bit, in 7 tokens | 0 | 1.6e-6 |
+| 12 (+-4) | 0 | 0 | 3.1e-6 |
+| 24 (+-8) | 0 | 0 | 6.2e-6 |
+| 48 (+-16) | 0 | 0 | 1.2e-5 |
+| 96 (+-32) | 0 | 0 | 2.5e-5 |
+
+So with 6.0 the sums do depend on the neighbours, but no value that a user gets did. That it never happens is not shown: a sum may lie next to a rounding edge of bf16, about one of those 824 differences in 65,000 would.
+Next build: a constant per layer (one word per item in the table, no kernel changes), its range at least 2.5 times the largest part found, never below 6.0, from work/grid/parts.jsonl (9,656 tokens of four
+texts; layer 8: parts to 6.25, so 48; the other layers are still being counted). One large constant for all would cost layer 1, whose sums have an rms of 0.002, 0.6 %.
+Test: tests/test_dec16_grid.py, layer 8 on the boards with 6.0 and the new constant, not run yet.
+
+The rounding runs on the pack thread's SFPU beside the
 matmuls and costs no time. Starting the accumulation from c instead, without rounding each term, is not enough: the packer rounds
 ties to even, so a tie depends on the sum so far (24956 values differed; mean error +25 +- 14 grid steps, truncation would give -64).
 
@@ -144,6 +163,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
 | Selection: bound of every list by reading; count of groups in the whole program | not estimated | 0.1 so far, boards not included | none: a check | by reading no list can overflow; tests queued |
+| Experts' sums and neighbours: range of all layers, constant per layer, board test | not estimated | 0.4 so far, boards not included | none: equal bits beside other users | by calculation 6.0 lets a chip's fp32 sum depend on them in layer 8, bf16 hides it in all 58.7M values |
 | Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
