@@ -3998,11 +3998,13 @@ class ModelArgs:
         return 1  # Fallback to 1 if no divisor found
 
     def get_dram_sharded_matmul_num_workers(self, tensor_group: TensorGroup, n: int) -> int:
-        """Return the validated P150 reader count for a Llama 3.1 8B decode projection."""
-        if self.base_model_name != "Llama-3.1-8B" or self.device_name != "P150":
-            return 1
-
-        if tensor_group not in (TensorGroup.FF1_FF3, TensorGroup.FF2, TensorGroup.WQKV, TensorGroup.WO):
+        """Return the validated Blackhole reader count for a decode projection."""
+        validated = {
+            ("Llama-3.1-8B", "P150"): (TensorGroup.FF1_FF3, TensorGroup.FF2, TensorGroup.WQKV, TensorGroup.WO),
+            ("Llama-3.3-70B", "P150x4"): (TensorGroup.FF1_FF3, TensorGroup.FF2),
+            ("Qwen3-32B", "P150x4"): (TensorGroup.FF2,),
+        }
+        if tensor_group not in validated.get((self.base_model_name, self.device_name), ()):
             return 1
 
         num_workers = 2
