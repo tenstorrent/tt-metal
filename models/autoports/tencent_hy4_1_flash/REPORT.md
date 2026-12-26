@@ -352,7 +352,8 @@ Never run until now: for a sparse item alone, test_dec16 returned before "stream
 The bounds that decide what is served, KL and top-1 on own_* against fp32, were not changed by any of this.
 
 **What the 32K accuracy stands on:** long32k's assistant turns are written by hand (ref/texts.py), not by the model. Behind about 4,200 tokens there is no figure
-on the model's own text yet. Coming: 640 own tokens behind 130,432 (own_131k, fp32 reference running) and the logs of the SWE tasks around 32K.
+on the model's own text yet. Coming: 640 own tokens behind 130,432 (own_131k, fp32 reference running) and own_swe32k, 36,864 tokens of one agent run of
+swe-short-2 with 17,509 own tokens, 15,820 of them between 16K and 36K (reference running since 13:46Z; for measuring only, not for the weights' fit).
 
 "batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
 be reset while requests run), so its chunks differ. Expected to explain the difference; to be checked with a cache key per run.
