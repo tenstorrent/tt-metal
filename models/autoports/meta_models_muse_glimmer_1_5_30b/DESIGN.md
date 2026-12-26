@@ -134,3 +134,26 @@ The chips keep their clock in decode (1343 of 1350 MHz mean at 16 rows, ~90 W pe
 Timeline of a middle layer at 16 rows, context 128 (us after the layer's activations leave the stream cores; test_decode_model.py with
 MUSE_MARKS=24): activations gathered 18, QKVG out 24, queries ready 35, sums done 56 (latest 94), attention output gathered 104,
 all-reduce landed 134, post norm 149, activations gathered 174, gate and up out 227, gathered 245, down out 287, landed 301, end 324.
+
+## Speculative decoding with the DFlash-2 drafter (design; built only if the measured acceptance pays)
+Semantics of the drafter: reference/DRAFTER.md. Estimate at 1 user, K = 15: verify 17.9 ms (16 rows) + accept 0.1 + drafter 3 ms, one
+host exchange per cycle; at an acceptance length A the time per token is about 21 / A ms against 14.2 now.
+
+One cycle, one trace, no host in between:
+1. **Verify**: the decode program with GROUPS: rows of a request are its last committed token and its drafts, at consecutive positions,
+   over the request's own blocks. Row r sees the K, V rows of its group up to itself, because the core that holds the last block inserts
+   them before the query runs (sdpa_n.cpp). The bytes are the ones a one-row step would have stored, so the logits must be those of
+   one-row steps bit for bit (tests/test_verify.py). K, V of rejected rows stay behind and are overwritten by the next cycle.
+2. **Draw**: the device sampler as it is. A draw depends on (seed, token index) only, so row r draws what plain decoding would draw at
+   that index: the text of a speculated request equals its plain text, token for token, sampled or greedy.
+3. **Accept** (one RISC on the sampler's hub): drafts equal to the draws in a row, + 1. New anchor = the draw after them.
+4. **Draft**: context K, V of the accepted rows from the taps (outputs of layers 1, 13, 25, 37, 49, written to DRAM by the verify),
+   then 16 rows (anchor + masks) through 5 layers, the target's head, the best 16 per row, the pair selector and the walk.
+   Writes the next cycle's tokens and positions where the verify reads them.
+5. The host reads draws, counts and the next drafts: 48 words.
+
+Rows: 16 = users x (1 + K): K = 15 for 1 user, 7 for 2, 3 for 3-4; from 5 users on the plain lanes. Requests that the host must sample
+(penalties, logprobs, grammars) decode plainly, as now. Drafter K, V: paged beside the target's (same block ids, 5 layers x 2 heads per
+chip), so prefix reuse and preemption need nothing new; a position without them only costs acceptance.
+Plugin contract: custom_class drafter, accept_modes argmax_ids + logits, spec_ids_are_sampled, supports_narrow_decode, k_by_rows
+((1, 15), (2, 7), (4, 3)); the verify is answered from the result computed at proposal time (section 4a).
