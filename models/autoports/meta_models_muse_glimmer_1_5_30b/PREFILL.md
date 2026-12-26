@@ -248,7 +248,7 @@ The default since then (`PF_SCT=4`: as before): the 14 texts are bit-equal too a
 Totals with the short exp and 4 tiles, served L1 limit (095cfb22727): 131072 tokens in 22.34 and 22.46 s at 1045 MHz (24.1-24.3 before), FPU
 utilization 37.6 % at 1350 MHz, 48.5 % at the measured clock.
 
-#### The exp in 8 issue slots (`PF_EXP=2`) and KV chains (`PF_CHAIN=3`): built, off by default, not run on a device yet
+#### The exp in 8 issue slots (`PF_EXP=2`) and KV chains (`PF_CHAIN=3`): the default since 2026-12-26
 
 Schedule: 12 operations per vector, 8 slots. Two vectors share a loop of 16 slots; per pair 4 SFPLOADMACROs carry the exponent, shift, polynomial and
 rounding operations and the stores (table in kernels/prefill/score_exp.hpp). Found by a constraint solver over slots, registers and macro
@@ -275,6 +275,25 @@ Chains: the broadcaster sends a block every 1567 cycles, 2350 per row of a core,
 all blocks of a ring half that are ready (up to 3) needs no more L1 (ring of 6 as now). Interpolated between the earlier rings (4 with
 chains of 2: about 1750, 8 with chains of 4: 1440): about 1600. Alone it gains nothing, as measured before; with the short exp gone it
 removes the second limit. At 32768 tokens both together are worth about 0.05 s of 4.38, at 131072 about 0.8 of 22.3 at the measured clock.
+
+Measured (2690d65a2d6), 2 score tiles per section, cycles per block and row at 1048064, and us per 256 tokens there and at 131072:
+
+| | cycles | at 1048064 | at 131072 |
+|---|---|---|---|
+| before | 2818 | 11395 | 1439 |
+| exp in 8 slots | 2486 | 10050 | 1276 |
+| chains | 2815 | 11383 | 1440 |
+| both | 2343 | 9472 | 1202 |
+| exp in 8 slots, compute alone | 2337 | 9448 | 1189 |
+| blocks only received / with chains | 2355 / 1534 | 9522 / 6203 | 1203 / 791 |
+
+17 % less, where 2420 cycles (14 %) were expected; compute is the only limit again. One core: 9.42 cycles per vector in sections of 2 tiles against 13.47 and 19.2 for
+the in-tree exp (loop start and end included), same bits on all four chips for every bf16 value up to 43.8 and 97000 random ones. Same bits too: the checksums at 4796, 33468
+and 131772 tokens with every suffix case, stale KV, the 14 texts; test_generator and test_prefill_serve pass. 131072 tokens in 21.5 s (22.3 before), 32768 in 4.29 s (4.38).
+The one-core test first failed because its math thread used the SFPU while the pack thread's exp still ran; the attention waits there (gate_sigmoid). Whoever adds an SFPU
+operation of the math thread behind the exp needs packed() before it.
+
+Weights read once per 512 tokens ("joint", test_prefill_power.py): 31.9 J per chunk against 30.4, so slower at the power limit. Dropped.
 
 Carrying value sums over without the halves gives nothing: DEST has two banks, so an exp hides one FPU section wherever it stands.
 
