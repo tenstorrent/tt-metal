@@ -11,10 +11,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 
 #include "impl/context/metal_context.hpp"
 #include "internal/disaggregation/kv_chunk_table_cache.hpp"
+#include "llrt/get_platform_architecture.hpp"
+#include "llrt/tt_cluster.hpp"
 
 namespace tt::tt_metal::internal::disaggregation {
 namespace {
@@ -28,10 +29,19 @@ std::string read_file(const fs::path& path) {
     return contents.str();
 }
 
+// Probed without creating a MetalContext: CPU_DefaultDirFollowsTtMetalCache only runs when none exists.
+tt::ARCH platform_arch() {
+    if (MetalContext::instance_exists()) {
+        return MetalContext::instance().get_cluster().arch();
+    }
+    static const tt::ARCH arch = get_platform_architecture(llrt::RunTimeOptions{});
+    return arch;
+}
+
 class KvChunkTableCache : public ::testing::Test {
 protected:
     void SetUp() override {
-        if (const char* arch = std::getenv("ARCH_NAME"); arch == nullptr || std::string_view(arch) != "blackhole") {
+        if (platform_arch() != tt::ARCH::BLACKHOLE) {
             GTEST_SKIP() << "Blackhole-only";
         }
         const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
