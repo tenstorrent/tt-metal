@@ -2252,7 +2252,10 @@ std::vector<Tensor> prod_bw(
     const bool all_dimensions = !dim.has_value();
     const bool keepdim = !all_dimensions;
     Tensor is_zero = ttnn::eqz(input, output_mem_config);
-    Tensor safe_input = ttnn::add(input, is_zero, std::nullopt, output_mem_config);
+    // Replace zeros with 1 to avoid recip(0) = +inf in gradient computation
+    // Cast is_zero to input dtype to ensure boolean true -> 1.0 (not 0.0)
+    Tensor is_zero_float = ttnn::type_cast(is_zero, input.dtype());
+    Tensor safe_input = ttnn::add(input, is_zero_float, std::nullopt, output_mem_config);
     Tensor prod_result = ttnn::prod(safe_input, dim, keepdim, output_mem_config);
 
     if (prod_result.layout() == Layout::ROW_MAJOR && prod_result.storage_type() == StorageType::DEVICE) {
