@@ -1025,10 +1025,11 @@
 # Measured at the PR head before the review trim, on one BH Galaxy at this leg's environment (CI=true, torus_xy
 # profile), one pytest process, warm JIT:
 # 21 items in 1531 s (25.5 min; free-running stack 7.2 with its two CPU reference stacks, stage 4.3, loop 4.7, two-bank
-# 7.6, damp gate + handoff + output checks 1.2 min of it); the tier-1 reference stack adds ~2 min of CPU. The 40 min
-# bound covers a cold JIT; it is the shield team's first bh_sc1 leg (120 min budget, none used before).
+# 7.6, damp gate + handoff + output checks 1.2 min of it). Allow ~2 min CPU for the tier-1 reference stack.
 # On one Blackhole Galaxy, six transfer cases and the traced writer took ~26 s on 8x4 and ~24 s on 4x4
 # including mesh setup. The previous five cases took ~110 s per mesh. JIT and mesh reuse affect the total.
+# Image coverage adds ~7 min locally (rotations 12 s, scaled_fp8 ~100 s, four stages 304 s, mixed JIT).
+# A stack-reference cache miss can add ~3 min more. Allow 45 min inside the 50 min job for JIT variation.
 - name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement and loop handoff accuracy 5k"
   fabric_profile: torus_xy
   cmd: |
@@ -1037,7 +1038,7 @@
     # everything it depends on (stack_floor.stack_reference_streams). CI only reads it: a miss or a missing
     # directory computes the reference and writes nothing.
     export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
-    timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 45m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-scalar]" \
@@ -1048,11 +1049,14 @@
           "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_dense_attention_and_sliding_window_cache_reuse_distinct_semaphores" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_list[blackhole-8x4-torus-xy]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_mrope.py::test_glm54_mrope_eager_and_trace[blackhole-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-images]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_matches_dense_gather" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_image_stages[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache_perf.py::test_read_padded_kv_cache_handoff_performance[blackhole-fabric2d-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_beta_on_glm53_activations" \
@@ -1069,7 +1073,7 @@
   test_group: module
   skus:
     bh_sc1:
-      timeout: 45
+      timeout: 50
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
@@ -1090,6 +1094,7 @@
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-bf16-two_slots]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-bf16-images]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-bf16]" \
           -vvv --tb=short
     '
