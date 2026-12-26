@@ -8,7 +8,7 @@ import numpy as np
 
 COLS, ROWS = 11, 10
 PKT = int(os.environ.get("P_PKT", 4096))  # the fabric's largest payload has to be at least this
-LANES = ((5, 0), (6, 0))
+LANES = ((5, 0), (6, 0), (4, 0), (7, 0))  # link 0 and 1 to the right, link 0 and 1 to the left
 PAGE = 16384
 
 
@@ -103,18 +103,20 @@ def tables(runs, xy, lanes=LANES):
     for c in range(4):
         n = 0
         # a chip's runs in an order that mixes sources, destinations and directions
-        for s, so, d, do, hop, size in sorted(runs[c], key=lambda a: (a[1] // PKT, a[0], a[4])):
+        for s, so, to, do, hop, size in sorted(runs[c], key=lambda a: (a[1] // PKT, a[0], a[4])):
             assert so % 64 == 0 and do % 64 == 0
-            w = [xy[s][0] | xy[s][1] << 8 | xy[d][0] << 16 | xy[d][1] << 24, so // 64 | do // 64 << 16]
+            w = [xy[s][0] | xy[s][1] << 8 | xy[to][0] << 16 | xy[to][1] << 24, so // 64 | do // 64 << 16]
             if hop == 0:
-                lists[c][d][1].append(w + [size, 0])
+                lists[c][to][1].append(w + [size, 0])
                 continue
             two = n & 2  # range | first hop << 4, right and left
             r, l = {1: (0x11, 0), 3: (0, 0x11), 2: (0x21, 0) if two else (0, 0x21), ALL: (0x12, 0x11) if two else (0x11, 0x12)}[hop]
-            lists[c][lane[n % len(lane)]][0].append(w + [size | r << 16 | l << 24, 0])
+            for d, route in enumerate((r, l)):
+                if route:
+                    lists[c][lane[n % 2 + 2 * d]][0].append(w + [size | route << 16, 0])
             n += 1
             for q in ((c + hop) % 4,) if hop != ALL else [p for p in range(4) if p != c]:
-                lists[q][d][2] += 1
+                lists[q][to][2] += 1
     words = max(4 + 4 * (len(a) + len(b)) for ch in lists for a, b, _ in ch)
     pages = -(-words * 4 // PAGE)
     t = np.zeros((4, 110, pages * PAGE // 4), np.uint32)

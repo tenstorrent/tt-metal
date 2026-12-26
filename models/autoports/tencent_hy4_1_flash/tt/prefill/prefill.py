@@ -11,7 +11,7 @@ import numpy as np, ttnn
 from . import frame as F
 from .chain import Chain, Fixed
 from .device import dram
-from .dsa import Dsa
+from . import dsa as sparse
 from .swa import Swa
 
 BLOCK = 256
@@ -26,13 +26,14 @@ class Prefill:
         fixed = Fixed(mesh, ck, weights, layers, stop=41)
         self.page = dram(mesh, np.zeros((4, F.PAGE), np.uint8), F.PAGE)
         swa, dsa = [l for l in layers if l not in F.L.DSA], [l for l in layers if l in F.L.DSA]
+        dfix = sparse.Fixed(mesh, ck, dsa) if dsa else None  # weights, shared by all sizes
         self.chains = {}
         for T in self.sizes:
             att = {}
             if swa:
                 att["swa"] = Swa(mesh, ck, T, arena.l1, F.IMG, swa, (decode.ring, decode.rings), self.page)
             if dsa:
-                att["dsa"] = Dsa(mesh, ck, T, arena.l1, F.IMG, dsa, (decode.pool, decode.pool_stride), self.page)
+                att["dsa"] = sparse.Dsa(mesh, ck, T, arena.l1, F.IMG, dsa, decode, self.page, fixed=dfix)
             self.chains[T] = Chain(mesh, fixed, weights, T, arena.l1, arena.size, att, self.page)
         # counters start from zero whenever another program has used the block
         arena.put("prefill", np.zeros((4, 110, F.PAGE // 4), np.uint32), F.PAGE)

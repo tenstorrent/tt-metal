@@ -61,10 +61,10 @@ def per_chip(build):
     return d
 
 
-def connect(m, prog, core, c, link, ki):
-    """connections of chip c's `core` to the right and to the left on `link`, appended to kernel ki's arguments"""
+def connect(m, prog, core, c, link, ki, ways=(1, 3)):
+    """connections of chip c's `core` on `link` to the right (1) and to the left (3), appended to kernel ki's arguments"""
     nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
-    for d in (1, 3):
+    for d in ways:
         prog.kernels[ki].runtime_args[core[0]][core[1]].extend(ttnn.setup_fabric_connection(m, nid(c), nid(c + d), link, prog, ttnn.CoreCoord(*core)))
 
 
@@ -82,7 +82,7 @@ def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None):
               kernel("p_s_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in rest}, common, pkt)]  # fmt: skip
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=[])
         for i, x in enumerate(lanes):
-            connect(st.m, p, x, c, i, 0)
+            connect(st.m, p, x, c, i % 2, 0, (1 + i // 2 * 2,))
         return p
 
     return per_chip(build)
