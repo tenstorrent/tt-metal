@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -77,7 +78,14 @@ def replay(adapter, cache, golden, chunk=4096, resume_at=None, *, restore=0, seq
         while pos < boundary:
             end = min(boundary, pos + chunk)
             out = adapter.prefill_forward(
-                tokens[:, :end], [pos], [end], table, cache, empty_slots=[0], original_prompt_lens=[start + 1]
+                tokens[:, :end],
+                [pos],
+                [end],
+                table,
+                cache,
+                empty_slots=[0],
+                original_prompt_lens=[start + 1],
+                prefill_sampling_mask=[end == start + 1],
             )
             pos = end
             print(f"Prefill through {pos} of {start + 1}", flush=True)
@@ -97,7 +105,7 @@ def main():
 
     import ttnn
 
-    from ..tt.generator_vllm import CachedCascadeForCausalLM, CascadeForCausalLM
+    from ..tt.generator_vllm import CachedCascadeForCausalLM, CascadeForCausalLM, PromptCascadeForCausalLM
     from ..tt.layer import Weights
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -109,14 +117,29 @@ def main():
         help="Use the cached adapter and replay each eligible prefix via a second request",
     )
     parser.add_argument("--logits-dir", type=Path, help="Save logits for per-position analysis")
+    parser.add_argument(
+        "--exact-directory",
+        type=Path,
+        help="Require every logit to equal a previous --logits-dir run, including tool rows",
+    )
     parser.add_argument("--serial-probe", action="store_true", help="Additionally replay using only one prompt token")
     args = parser.parse_args()
+    if args.exact_directory and not args.exact_directory.is_dir():
+        parser.error("Expected an existing replay directory")
+    if args.logits_dir and args.exact_directory and args.logits_dir.resolve() == args.exact_directory.resolve():
+        parser.error("Choose a separate output directory for candidate logits")
     if args.logits_dir:
         args.logits_dir.mkdir(parents=True, exist_ok=True)
 
     def record(path, mode, logits):
+        name = f"{path.stem}-{mode}.pt"
         if args.logits_dir:
-            torch.save(logits, args.logits_dir / f"{path.stem}-{mode}.pt")
+            torch.save(logits, args.logits_dir / name)
+        if args.exact_directory:
+            previous = args.exact_directory / name
+            expected = torch.load(previous, mmap=True, weights_only=True)
+            torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+            print(f"Exact replay of {previous} ({logits.numel()} logits)", flush=True)
 
     if args.chunk <= 0:
         parser.error("Chunk size must be positive")
@@ -130,7 +153,13 @@ def main():
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
-        adapter_type = CachedCascadeForCausalLM if args.cached else CascadeForCausalLM
+        # Mirror serving/serve.sh --prefix. Incomplete chunks omit the
+        # vocabulary projection. Final chunks request full host logits.
+        cached_type = (
+            PromptCascadeForCausalLM if os.getenv("CASCADE_DEVICE_PREFILL", "1") == "1" else CachedCascadeForCausalLM
+        )
+        adapter_type = cached_type if args.cached else CascadeForCausalLM
+        print(f"Replay adapter {adapter_type.__name__}", flush=True)
         adapter = adapter_type.initialize_vllm_model(cfg, mesh, 16, 1048576)
         cache = adapter.allocate_kv_cache((8193, 1, 128, 128), None, 6)
         adapter.generator.prepare_traces([1], sample=False)
