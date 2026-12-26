@@ -982,7 +982,7 @@ def test_fp32_input_uint16_preallocated_index_rejected(device, expect_error):
         shape, dtype=ttnn.uint16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
-    with expect_error(RuntimeError, "must be UINT32 when input dtype is FLOAT32"):
+    with expect_error(RuntimeError, "must be UINT32 or INT32 when input dtype is FLOAT32"):
         ttnn.sort(x, dim=-1, out=(out_v, out_i))
 
 
@@ -1000,7 +1000,7 @@ def test_bf16_input_uint16_preallocated_index_rejected_for_wide_sort_dim(shape, 
         shape, dtype=ttnn.uint16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
-    with expect_error(RuntimeError, "must be UINT32 when the sort dimension has more than 65536 elements"):
+    with expect_error(RuntimeError, "must be UINT32 or INT32 when the sort dimension has more than 65536 elements"):
         ttnn.sort(x, dim=dim, out=(out_v, out_i))
 
 
@@ -1524,14 +1524,14 @@ def test_sort_early_exit_out_wrong_values_dtype_raises(shape, dim, device, expec
 
 @pytest.mark.parametrize("shape, dim", EARLY_EXIT_CASES)
 def test_sort_early_exit_out_wrong_indices_dtype_raises(shape, dim, device, expect_error):
-    """out= indices must be UINT16 or UINT32 on every early-exit path."""
+    """out= indices must be UINT16, UINT32 or INT32 on every early-exit path."""
     ttnn_input = _early_exit_input(shape, device)
     values, _ = _early_exit_out_pair(shape, device)
     bad_indices = ttnn.from_torch(
         torch.zeros(shape, dtype=torch.bfloat16), ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device
     )
 
-    with expect_error(RuntimeError, "indices tensor dtype must be UINT16 or UINT32"):
+    with expect_error(RuntimeError, "indices tensor dtype must be UINT16, UINT32 or INT32"):
         ttnn.sort(ttnn_input, dim=dim, out=(values, bad_indices))
 
 
@@ -1541,7 +1541,7 @@ def test_sort_early_exit_fp32_input_uint16_indices_raises(shape, dim, device, ex
     ttnn_input = _early_exit_input(shape, device, dtype=ttnn.float32, torch_dtype=torch.float32)
     values, indices = _early_exit_out_pair(shape, device, values_dtype=ttnn.float32, indices_dtype=ttnn.uint16)
 
-    with expect_error(RuntimeError, "must be UINT32 when input dtype is FLOAT32"):
+    with expect_error(RuntimeError, "must be UINT32 or INT32 when input dtype is FLOAT32"):
         ttnn.sort(ttnn_input, dim=dim, out=(values, indices))
 
 
@@ -1884,3 +1884,65 @@ def test_sort_docstring_supported_index_outputs(index_dtype, layout, device):
 
     assert indices.dtype == index_dtype
     assert_sorted(ttnn.to_torch(input_tensor), ttnn.to_torch(values), ttnn.to_torch(indices))
+
+
+def _sort_into_preallocated(device, x, dtype, input_layout, output_layout, index_dtype, dim, memory_config=None):
+    memory_config = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    tt_x = ttnn.from_torch(x, dtype=dtype, layout=input_layout, device=device)
+    values = ttnn.from_torch(
+        torch.zeros_like(x), dtype=dtype, layout=output_layout, device=device, memory_config=memory_config
+    )
+    indices = ttnn.from_torch(
+        torch.zeros(x.shape, dtype=torch.int32),
+        dtype=index_dtype,
+        layout=output_layout,
+        device=device,
+        memory_config=memory_config,
+    )
+    returned = ttnn.sort(tt_x, dim=dim, out=(values, indices))
+    x = x.to(torch.int32) if dtype == ttnn.uint16 else x  # torch.gather takes no uint16
+    for tensor in (indices, returned[1]):
+        assert tensor.dtype == index_dtype
+        assert tensor.layout == output_layout
+        assert tensor.memory_config() == memory_config
+        positions = ttnn.to_torch(tensor).to(torch.int64)
+        assert torch.equal(
+            positions.sort(dim).values, torch.arange(x.shape[dim]).expand(x.movedim(dim, -1).shape).movedim(-1, dim)
+        )
+        assert_equal(x.sort(dim).values, torch.gather(x, dim, positions))
+    assert_equal(x.sort(dim).values, ttnn.to_torch(values).to(x.dtype))
+
+
+@pytest.mark.parametrize("index_dtype", [ttnn.uint16, ttnn.uint32, ttnn.int32], ids=["uint16", "uint32", "int32"])
+@pytest.mark.parametrize("input_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["in_tile", "in_rm"])
+@pytest.mark.parametrize("output_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["out_tile", "out_rm"])
+@pytest.mark.parametrize("shape, dim", [([1, 1, 64, 96], -1), ([2, 64, 128], -1), ([1, 1, 96, 64], -2), ([70, 40], 0)])
+def test_sort_keeps_the_preallocated_index_dtype(device, shape, dim, input_layout, output_layout, index_dtype):
+    """The caller's index tensor keeps its dtype, also when its layout differs from the input's."""
+    torch.manual_seed(0)
+    x = torch.randn(shape).bfloat16()
+    _sort_into_preallocated(device, x, ttnn.bfloat16, input_layout, output_layout, index_dtype, dim)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.uint16], ids=["float32", "uint16"])
+@pytest.mark.parametrize("width", [64, 2048, 8192])
+def test_sort_int32_preallocated_indices_for_32_bit_sorts(device, dtype, width):
+    torch.manual_seed(0)
+    x = torch.randn([1, 1, 32, width]) if dtype == ttnn.float32 else torch.randint(1, 65535, [1, 1, 32, width])
+    x = x if dtype == ttnn.float32 else x.to(torch.uint16)
+    _sort_into_preallocated(device, x, dtype, ttnn.TILE_LAYOUT, ttnn.TILE_LAYOUT, ttnn.int32, -1)
+
+
+def test_sort_int32_preallocated_indices_sharded(device):
+    torch.manual_seed(0)
+    x = torch.randn([1, 1, 64, 128]).bfloat16()
+    sharded = ttnn.create_sharded_memory_config([1, 1, 64, 128], ttnn.CoreGrid(x=1, y=2), ttnn.ShardStrategy.HEIGHT)
+    _sort_into_preallocated(device, x, ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.TILE_LAYOUT, ttnn.int32, -1, sharded)
+
+
+@pytest.mark.parametrize("shape, dim", EARLY_EXIT_CASES)
+def test_sort_early_exit_int32_preallocated_indices(device, shape, dim):
+    values, indices = _early_exit_out_pair(shape, device, indices_dtype=ttnn.int32)
+    returned = ttnn.sort(_early_exit_input(shape, device), dim=dim, out=(values, indices))
+    assert indices.dtype == returned[1].dtype == ttnn.int32
+    assert not ttnn.to_torch(indices).any()
