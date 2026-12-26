@@ -73,7 +73,8 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     const tt::DataFormat max_scaler_cb_data_format =
         in0_cb_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const std::uint32_t max_scaler_tile_size = tt::tile_size(max_scaler_cb_data_format);
-    const std::uint32_t fused_attention_scale_tile_size = tt::tile_size(tt::DataFormat::Float16_b);
+    const tt::DataFormat fused_attention_scale_cb_data_format = max_scaler_cb_data_format;
+    const std::uint32_t fused_attention_scale_tile_size = tt::tile_size(fused_attention_scale_cb_data_format);
 
     const tt::DataFormat out0_cb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
     const std::uint32_t out0_tile_size = tt::tile_size(out0_cb_data_format);
@@ -321,7 +322,7 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
             .unique_id = FUSED_SCALE,
             .entry_size = fused_attention_scale_tile_size,
             .num_entries = in3_t,
-            .data_format_metadata = tt::DataFormat::Float16_b});
+            .data_format_metadata = fused_attention_scale_cb_data_format});
         dfbs.push_back(DataflowBufferSpec{
             .unique_id = FUSED_ATTN,
             .entry_size = mask_tile_size,
@@ -533,7 +534,7 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         add_unpack(EXPS, im_cb_data_format, fp32_sfpu_post_exp);
         add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, fp32_sfpu_post_exp);
         if (has_mask) {
-            add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b);
+            add_unpack(FUSED_SCALE, fused_attention_scale_cb_data_format, fp32_sfpu_pre_exp);
             add_unpack(FUSED_ATTN, mask_cb_data_format, fp32_sfpu_pre_exp);
             add_unpack(SCALE_MASK, im_cb_data_format, fp32_sfpu_pre_exp);
         }
