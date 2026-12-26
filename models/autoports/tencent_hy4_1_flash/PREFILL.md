@@ -87,6 +87,34 @@ With a chunk edge as in p_edge (n1_edge), old -> X: 3150 from 256 832.6 -> 601.2
 800.3 -> 583.7; 1500 from 768 685.0 -> 511.4; 641 from 256 272.7 -> 199.9; 7019 from 4864 1566.9 -> 1157.3. KL as in the table below, to
 every digit.
 
+### Where the time of a 2048 chunk goes on X (p_n1_prof2048, 2026-12-26 15:13, one run)
+
+Six layers 36.94 ms (0.49 of them gaps, 225 programs), counted up to 42 layers 231.7 ms. "Before": the old build's profile further down (ee330d86fab).
+
+| Part | Before, ms | X, ms | Floor, ms | Gap on X, ms |
+|---|---|---|---|---|
+| Sparse attention (11 layers x about 3.3 ms: attention 1860, parts 570-790, lists 400-440, sum 213, keys 145) | 44.5 | 36.7 | 5.1 (with links) | 31.6 |
+| Experts | 73.2 | 73.1 | 39.8 | 33.3 |
+| Shuffles out and in | 53.2 | 31.7 | 17.0 | 14.7 |
+| Sliding attention (30 x 540 us) | 16.3 | 16.2 | 6.6 | 9.6 |
+| Shuffles 1 and 2 | 26.5 | 13.3 | 6.6 | 6.7 |
+| Boundaries | 9.6 | 7.4 | 1.6 | 5.8 |
+| Choice of 16 experts (glue 2) | 42.5 | 5.3 | 0.2 | 5.1 |
+| Attention matmul | 16.3 | 15.0 | 9.9 | 5.1 |
+| o_proj, matmuls 1 to 3 | 22.3 | 17.7 | 14.1 | 3.6 |
+| Engram, start, layer 0's MLP, conversions, other glue | about 23 | 15.3 | 0.5 (engram, layer 0: no floor) | 14.8 |
+| Sum | about 327 | 231.7 | about 101 | about 130 |
+
+So 44 % of the floor of all three limits (FPU alone 49.1 ms: 21 %). Of the 37 ms the merge promised for the choice of experts all came, for the
+shuffles about 34 ms of 24.5 expected. Experts and sparse attention are now half of the gap.
+
+**The host's share.** A prompt with one such chunk takes 256 ms in the whole model, 24 more than the profile. Before the chunk is submitted
+the host looks up the engram rows of 2048 tokens and lays them out: 6.6-8.5 ms for the lookup, 12.5-21 for the layout, 5-6 per copy of the
+26 MB (measured on the host alone, tables mapped from files, other jobs beside it). Later chunks of a prompt hide it behind the device's work, the first
+cannot: it adds to the time to the first token. At 512 tokens it is about 5 ms, at 128 about 3. On pf-next (not run yet): one copy
+less, the padding mask once instead of per layer (13.5 -> 7.8 ms), and the trace in two parts, so that the device starts as soon as layer 1's
+rows are there. Expected: 15-20 ms less for a first chunk of 2048, 1-3 ms for 512, the same bits.
+
 ### Where the time of a 512 chunk goes on X (p_n1_prof512, 2026-12-26 14:06, one run)
 
 Profile of layers 0-5 (mixed4k from 0, traced, 14.38 ms, of which 0.30 are gaps between 151 programs), counted up to 42 layers by kind:
