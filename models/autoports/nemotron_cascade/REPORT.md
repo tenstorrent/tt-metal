@@ -1,4 +1,4 @@
-Current item — d6654d01b53 service qualification | 2026-12-26T05:01:17Z | Next — short SWE and per-layer controls | B1 32768 DRAM 59.93%
+Current item — dense shared expert tiles while d6654d01b53 serves | 2026-12-26T05:02:55Z | Next — audit live qualification and SWE2 | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -846,3 +846,6 @@ TP and residual include 22.89 µs to publish, 821.67 µs waiting, 135.74 µs to 
 | Total | 24743.79 | 17575.06 | 7168.73 |
 
 Mean marker interval 0.904 µs.
+
+* d6654d01b53 adapter passed --exact-directory against all 252182528 logits at 3b38f6eebf7, including the two cache restores (33024 restored tokens). PromptCascadeForCausalLM, masks skipping all intermediate heads, on every fixture. Host logits requested for all 1919 teacher-forced decode steps. Integrated context and accuracy job 172.03 s including compilation.
+* Contiguous shared tiles estimate 0.3 h. T1024 E1 after down reuse, 320 slices, first wave spent 62368 cycles in packing plus initial reads, and 27162 cycles on the down stage. The two shared experts account for 64 complete dense records. Those 64 records allow direct sends of the input tile and a pair of contiguous 4096-byte moves instead of 192 small local reads per record. With 1/5 of waves dense, a 10 µs reduction for each dense wave saves ~2.3 ms over the 23 expert layers. Additionally the same up projection column is consumed in the next wave at least 52 times, a DRAM opportunity of 52 × 1260 × 2048 bytes or 262 µs per layer. Try keeping such columns in the existing 84-tile CB. The full 6.03 ms per prompt benefit may overlap transfers. Estimate 0.35 h. Neither change enters the frozen service candidate.
