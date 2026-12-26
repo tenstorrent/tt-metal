@@ -1,4 +1,4 @@
-Status: current: build of the first eval round (prefill branch merged; its paths, the drafter's remaining paths, soak) | started at: 2026-12-26T22:41:00Z | next: accuracy at 131072, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: wrong number of chosen groups in the drafter's pass when more than 128 scores are equal; the other programs checked for the same | started at: 2026-12-26T23:00:00Z | next: prefill paths, soak of the build, session 6 with the gated evals, accuracy at 131072 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -307,6 +307,9 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - **Defect in 0c4763cf7d0 with drafts on (HY41_SPEC), found by reading at 19:51Z, fixed in 24d9962187c, shown on the boards (1226_202538_spec):** a reply that reaches position 1,048,573 makes the drafter read 64 bytes past the slot's page table into L1 where weights lie
   (sparse layer 0's latent norm, pooled-key matrices); from then on other requests' tokens can be wrong as well, until the program is loaded again. Not possible with `--max-model-len` below 1,048,576. No session has come
   near it (longest prompt 131,072). Fix: rounds stop at 1,048,572, the last tokens come from single rows of the pass. On the host's stand-in 60 of 60 runs at the table's end are wrong without it, 0 of 100 with it. On the boards with it the words behind the table and a second user's tokens are unchanged; without it 52 of 96 cores' words and 75 of the second user's 100 tokens change.
+- **Open, found 22:58Z: the drafter's pass chooses a wrong number of groups when more than 128 scores are exactly equal** (d5da20123ad and every build before; `tests/test_spec_far.py ties`, 1226_212811_spec): lists of 144 to
+  3,477 groups instead of 512, on a page table that repeats 16 blocks 160 and 256 times. Every pass did the same, so comparing rows or repeats showed nothing; only a count of the groups did. Cause not known yet; a list may run
+  over its place in memory. The one-user program, the 16-user program and prefill have code for equal scores too and are being checked. No evals on a build with this open.
 - **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
   has more than 72 units of the rows' chosen groups; the next part was read into the memory from which the last one was still being sent, so a row's tokens depended on what the other rows contain. Now nobody reads before all
   cores have finished the part. Same tokens, logits of 4 rows against single rows, positions that differ (`tests/test_spec_far.py`):
