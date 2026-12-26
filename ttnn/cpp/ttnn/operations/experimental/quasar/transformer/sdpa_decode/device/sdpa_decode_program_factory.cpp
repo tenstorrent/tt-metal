@@ -818,13 +818,14 @@ ttnn::device_operation::ProgramArtifacts SdpaDecodeDeviceOperation::SdpaDecodePr
         bind(compute_dfb, name, accessor, DFBEndpointType::PRODUCER);
         bind(compute_dfb, name, std::move(accessor), DFBEndpointType::CONSUMER);
     };
-    // Quasar tree correction holds the child sum and its factor in adjacent QK ring blocks.
-    const auto qk_intermediate_tiles =
-        device->arch() == tt::ARCH::QUASAR ? std::max(qk_tiles, 2 * statistics_tiles) : qk_tiles;
-    add_compute_intermediate(DFB_QK_IM, "qk_im", im_tile_size, qk_intermediate_tiles, im_df, &im_tile);
+    // A shortened dynamic last chunk takes its exact tile count and packs its in-place exp right behind its QK, so
+    // qk_im holds two chunks then (shorten_k_tail and get_tail_Sk_chunk_t in kernels/rt_args_common.hpp).
+    const bool exact_k_tail = Sk_chunk_t == 0 && !has_block_padding && PNHt == 1 && num_heads_per_core == 1 &&
+                              sliding_window_size == 0 && is_causal && !use_attention_mask;
+    add_compute_intermediate(DFB_QK_IM, "qk_im", im_tile_size, exact_k_tail ? 2 * qk_tiles : qk_tiles, im_df, &im_tile);
     add_compute_intermediate(DFB_OUT_IM, "out_im", im_tile_size, out_tiles, im_df, &im_tile);
     add_compute_intermediate(DFB_OUT_ACC_IM, "out_accumulate_im", im_tile_size, out_tiles, im_df, &im_tile);
-    // Max ping-pong: two separate depth-statistics_tiles buffers (cur/prev), swapped by move_block.
+    // Max ping-pong: two separate depth-statistics_tiles buffers (cur/prev) whose roles alternate by pointer swap.
     add_compute_intermediate(DFB_MAX_1, "max_1", stats_tile_size, statistics_tiles, stats_df, &stats_tile);
     add_compute_intermediate(DFB_MAX_2, "max_2", stats_tile_size, statistics_tiles, stats_df, &stats_tile);
     // Merged sum buffer: depth 2*statistics_tiles holds the prev block (front) + cur block (behind).
@@ -833,9 +834,9 @@ ttnn::device_operation::ProgramArtifacts SdpaDecodeDeviceOperation::SdpaDecodePr
         DFB_EXP_MAX_DIFF, "exp_max_diff", stats_tile_size, statistics_tiles, stats_df, &stats_tile);
     // Tile-counter budget (Quasar cap 8). The 7 compute self-loop DFBs are: qk_im, out_im,
     // out_accumulate_im, max_1, max_2, sum, exp_max_diff. Two levers keep the count under 8:
-    //   (1) the 3 tree-reduction temps are NOT allocated: the compute kernel reuses qk_im for
-    //       prev_sum_2 followed by exp_max_diff_2, and out_im for out_accumulate_im_2. Both buffers
-    //       are compute-local and no longer needed by the flash loop (would be 10 -> 7); and
+    //   (1) the 3 tree-reduction temps are NOT allocated: the compute kernel reads the child sum in
+    //       place from l_in, reuses qk_im for exp_max_diff_2 and accumulates the child output into the
+    //       running output buffer (would be 10 -> 7); and
     //   (2) SUM is merged into one depth-2*statistics_tiles DFB (its fma re-bases the ring each chunk).
     //       MAX is kept split (max_1/max_2) — merging it desyncs multi-chunk and hits the reduce_c
     //       prev==out hazard. See the kernel. (QK^T uses the native matmul SrcA transpose, so no kt DFB.)

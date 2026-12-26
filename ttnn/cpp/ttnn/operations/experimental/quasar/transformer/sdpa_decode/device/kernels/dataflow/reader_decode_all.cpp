@@ -201,6 +201,18 @@ void kernel_main() {
     uint32_t k_chunk_tiles = Sk_chunk_t_dynamic * DHt;
     uint32_t v_chunk_tiles = Sk_chunk_t_dynamic * vDHt;
     uint32_t mask_chunk_tiles = PNHt * Sk_chunk_t_dynamic;
+#ifdef USE_ATTENTION_MASK
+    constexpr bool use_attention_mask = true;
+#else
+    constexpr bool use_attention_mask = false;
+#endif
+    // The last K chunk is read only over its tiles that hold positions <= cur_pos (compute agrees).
+    constexpr bool shorten_tail =
+        shorten_k_tail(PNHt, num_heads_per_core, sliding_window_size, is_causal, use_attention_mask);
+    const uint32_t tail_chunk = shorten_tail ? k_num_chunks - 1 : UINT32_MAX;
+    const uint32_t Sk_tail_t = shorten_tail
+                                   ? get_tail_Sk_chunk_t<Sk_chunk_t, has_block_padding>(cur_pos, Sk_chunk_t_dynamic)
+                                   : Sk_chunk_t_dynamic;
 
     constexpr uint32_t onetile = 1;
 #ifdef TILIZE_Q
@@ -357,6 +369,7 @@ void kernel_main() {
 #ifdef IS_PAGED_ATTENTION
         for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
             const uint32_t k_chunk_start_row_num = k_chunk * Sk_chunk_t_dynamic;
+            const uint32_t Sk_cur = k_chunk == tail_chunk ? Sk_tail_t : Sk_chunk_t_dynamic;
             uint64_t k_base_read_ptr;
 
             // Read K chunk - supports both multicast and non-multicast paths
@@ -370,9 +383,9 @@ void kernel_main() {
                 use_k_mcast,
                 capacity_t>(
                 k_dfb,
-                k_chunk_tiles,
+                Sk_cur * DHt,
                 cur_head,
-                Sk_chunk_t_dynamic,
+                Sk_cur,
                 k_chunk_start_row_num,
                 k_reader,
                 page_table_ptr_u16,
@@ -396,9 +409,9 @@ void kernel_main() {
                 reuse_k,
                 capacity_t>(
                 v_dfb,
-                v_chunk_tiles,
+                Sk_cur * vDHt,
                 cur_head,
-                Sk_chunk_t_dynamic,
+                Sk_cur,
                 k_chunk_start_row_num,
 #ifdef REUSE_K
                 k_reader,  // unused under reuse_k (V rides on K's L1); pass k_reader as a placeholder accessor
@@ -470,7 +483,9 @@ void kernel_main() {
 #endif
                 k_tile_bytes,
                 v_tile_bytes,
-                PSt);
+                PSt,
+                tail_chunk,
+                Sk_tail_t);
         }
 #endif
     }
