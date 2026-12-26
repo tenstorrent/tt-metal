@@ -334,18 +334,19 @@ def stages(v, tok, pos, r, kinds):
         mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)
         S = lambda cs, who, j, i=k: mem[[d.ix[x] for x in cs], (SM.STAMPS + who * 256 + (i % 4) * 64) // 4 + j].astype(np.int64)
         z = S(c.W, 2, 0).min()
+        kc = [x for i, x in enumerate(c.k) if (i if r > 4 else i % 4) < r]  # up to 4 rows: two cores a row
         us = lambda x: ((x - z + 2**31) % 2**32 - 2**31) / 1350
         rows = {
             MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("W io: latents sent", c.W, 1, 0), ("owner: latents summed, sent", c.own[:16], 0, 0), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: chosen", c.user, 0, 1), ("hub: set sent", [c.hub], 0, 1), ("user: weights sent", c.user, 0, 2),
                   ("hub: weights sent", [c.hub], 0, 5), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3), ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
-            SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k[:r], 1, 0), ("K: token rows here", c.k[:r], 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k[:r], 0, 0), ("K: first o packed", c.k[:r], 0, 2), ("K: o sent", c.k[:r], 0, 3),
+            SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", kc, 1, 0), ("K: token rows here", kc, 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", kc, 0, 0), ("K: halves exchanged", kc if r <= 4 else kc[:0], 0, 1), ("K: first o packed", kc, 0, 2), ("K: o sent", kc, 0, 3),
                   ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
             DSA: [("hub: q sent", [c.hub], 0, 0), ("W: query on latents done", c.W, 2, 1), ("W io: ready for the first job", c.W, 1, 0), ("W: gate done", c.W, 2, 3), ("W: first row's sums here", c.W, 2, 6), ("W io: last job sent", c.W, 1, 1), ("W: all o in place", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
         }.get(kind, [])  # fmt: skip
         rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("lane: output out", c.lanes, 0, 2), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3), ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3),
                  ("owner: input sent", c.own, 0, 8), ("hub: input sent", [c.hub], 0, 7)]  # fmt: skip
         n = {MOE: "experts", SWA: "window", DSA: "sparse", ENG: "engram", DENSE: "dense"}[kind]
-        print(f"RES {r} rows, {n} item of layer {it[k][1]}: {us(S(c.W, 2, 0, k + 1).min()):.1f} us to the next input | " + ", ".join(f"{name} {us(S(cs, who, j)).max():.1f} ({np.median(us(S(cs, who, j))):.1f})" for name, cs, who, j in rows), flush=True)
+        print(f"RES {r} rows, {n} item of layer {it[k][1]}: {us(S(c.W, 2, 0, k + 1).min()):.1f} us to the next input | " + ", ".join(f"{name} {us(S(cs, who, j)).max():.1f} ({np.median(us(S(cs, who, j))):.1f})" for name, cs, who, j in rows if len(cs)), flush=True)
         if kind == DSA and "HY41_SPEC_LOOPS" in os.environ:
             K, (hist, more, lists) = c.d, (S(c.d, 0, j) / 1350 for j in (10, 11, 12))
             at = lambda cs, j: f"{us(S(cs, 0, j)).max():.1f} ({np.median(us(S(cs, 0, j))):.1f})"

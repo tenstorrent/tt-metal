@@ -323,7 +323,7 @@ class Program:
             c.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
             return c
 
-        kc, kw = [self.xy(c) for c in r.k], common + [self.ring.buffer_address(), self.rings] + [self.xy(c) for c in r.W[::2]]
+        kc, kw = [self.xy(c) for c in r.k], common + [self.ring.buffer_address(), self.rings] + [self.xy(c) for c in r.W[::2]] + [self.xy(c) for c in r.k]
         own, user = [self.xy(c) for c in r.own], [self.xy(c) for c in r.user]
         a, b = self.xy((0, 0)), self.xy((10, 9))
         # the lanes first: the fabric connections are appended to kernel 0's arguments

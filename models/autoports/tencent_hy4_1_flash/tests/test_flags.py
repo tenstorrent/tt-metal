@@ -44,7 +44,7 @@ int main() {
             bool unit = false;
             for (uint32_t u = 0; u < 16; ++u) unit |= w + 8 > sv::kl(u) && w < sv::kl(u) + sv::KUNIT;
             units += unit;
-            if (unit || (w + 8 > sv::KO && w < sv::KEND)) covered.push_back(a);
+            if (unit || (w + 8 > sv::KO && w < sv::KEND) || (w + 8 > sv::KSUM2 && w < sv::KSUM2 + sv::T32)) covered.push_back(a);
         }
     printf("flags of %u tiles, %zu under other data, %u of them under window units\n", 2 * NU, covered.size(), units);
     if (covered.empty()) return printf("nothing lies over them any more: the map has changed, look at this test again\n"), 2;

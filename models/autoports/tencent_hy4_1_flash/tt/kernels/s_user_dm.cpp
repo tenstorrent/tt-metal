@@ -47,7 +47,9 @@ void kernel_main() {
             give(H_P);
             take(H_STATS);
             auto k = [&](uint32_t c, uint32_t to) { return at(get_arg_val<uint32_t>(1 + c), B + to); };
-            noc_async_write(B + UQK, k(me, KTOK + KTOKEN), 16);
+            const bool two = halved(L(B + HDR));
+            if (!two || me < 4) noc_async_write(B + UQK, k(me, KTOK + KTOKEN), 16);
+            if (two && me < 4) noc_async_write(B + UQK, k(me + 4, KTOK + KTOKEN), 16);  // it waits for this core's token too
             for (uint32_t c = me; c < U; ++c) noc_async_write(B + UTOK, k(c, KTOKS + me * KTOKEN), KTOKEN);
             noc_async_writes_flushed();
             for (uint32_t c = me; c < U; ++c) noc_semaphore_inc(k(c, S_KTOK), 1);

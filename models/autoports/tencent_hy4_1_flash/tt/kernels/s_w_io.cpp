@@ -35,13 +35,14 @@ void kernel_main() {
                 [&](uint32_t i) { return owner(o + i, S_IN); });
         }
     };
-    // n half tiles bf16, rows = users: every user's row to its K core, there row `head` of the query tiles q.., then a count
+    // n half tiles bf16, rows = users: every user's row to its K core or cores, there row `head` of the query tiles q.., then a count
     auto to_k = [&](uint32_t src, uint32_t q, uint32_t n, uint32_t sem) {
         Tx tx;
         tx.begin(32);
+        const uint32_t rows = halved(L(B + HDR)) ? 3 : 7;
         for (uint32_t i = 0; i < U; ++i) {
             const uint32_t u = (i + w) % U, core = Tx::core(kcore(u));
-            uint32_t s = B + src + u * 32, d = B + KQ + q * KSLOT + (w >> 1) * 32;
+            uint32_t s = B + src + (u & rows) * 32, d = B + KQ + q * KSLOT + (w >> 1) * 32;
             for (uint32_t t = 0; t < n; ++t, s += H16, d += KSLOT) {
                 tx.send(core, s, d);
                 tx.send(core, s + H16 / 2, d + 512);

@@ -1,5 +1,5 @@
 // K core, data movement A (NoC 0): reads the window ahead, puts the new token into it and into the ring in DRAM, sends o of
-// heads 0-7. The latents of the rows before it in the same pass go into the window too. Args: row
+// heads 0-7. The latents of the rows before it in the same pass go into the window too. Args: core
 #include "s_k_dm.hpp"
 #if HAS_DSA
 #include "s_d_a.hpp"
@@ -40,7 +40,13 @@ void kernel_main() {
         for (uint32_t k = 0; k < K_UNITS; ++k) {  // users start at different banks. The unit of p: the older page (or zeros)
             const uint32_t i = (me + k) & 15, back = ((p >> 5) - i) & 15;
             const int32_t a = (int32_t)(p >> 5) - (int32_t)(back ? back : 16);
-            if (a >= 0) noc_async_read(page(y.first + (a & 31), 0), B + kl(i), KUNIT); else zero_unit(B + kl(i));
+            if (a < 0) {
+                zero_unit(B + kl(i));
+            } else if (y.whole || i >> 3 == y.half) {
+                noc_async_read(page(y.first + (a & 31), 0), B + kl(i), KUNIT);
+            } else {  // of the other half's units only the values this half puts out
+                noc_async_read(page(y.first + (a & 31), y.from() * K_LT), B + kl(i) + y.from() * K_LT, 8 * K_LT);
+            }
         }
         noc_async_read_barrier();
         if (r) {  // its rows that are already of the current page
@@ -53,26 +59,26 @@ void kernel_main() {
             noc_async_read_barrier();
         }
         stamp(B, DM1, y.item, 0);
-        wait_for(B + S_KTOK, y.seq * (me + 1));  // the new tokens of rows 0 to this one: 40 pieces of 16 values each
+        wait_for(B + S_KTOK, y.seq * (me + 1));  // the tokens of rows 0 to me (a half: also of idle rows), 40 pieces of 16 values each
         stamp(B, DM1, y.item, 1);
         const volatile tt_l1_ptr uint32_t* h = L(B + HDR);
-        for (uint32_t j = 0; j <= me; ++j) {
+        for (uint32_t j = 0; j <= y.row; ++j) {
             const int32_t q = h[H_POS + j];
-            if (j != me && (h[H_SLOT + j] != h[H_SLOT + me] || q < 0 || q >= y.pos || q <= y.pos - 512)) continue;
+            if (j != y.row && (h[H_SLOT + j] != h[H_SLOT + y.row] || q < 0 || q >= y.pos || q <= y.pos - 512)) continue;
             const uint32_t to = B + kl(((uint32_t)q >> 5) & 15);
             for (uint32_t t = 0; t < KNQ; ++t) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t src = B + KTOKS + j * KTOKEN + t * 64 + f * 32, o = face_row(t, f, q & 31);
                     noc_async_write_one_packet(src, get_noc_addr(to + o), 32);
-                    if (j == me) noc_async_write_one_packet(src, page(pg, o), 32);  // the ring: each row its own
+                    if (j == y.row && y.half == 0) noc_async_write_one_packet(src, page(pg, o), 32);  // the ring: each row its own
                 }
             }
         }
         noc_async_write_barrier();
         *L(B + S_KWIN) = y.seq;
-        for (uint32_t d = 0; d < 16; d += K_CT) {
+        for (uint32_t d = y.from(); d < y.to(); d += K_CT) {
             cb_wait_front(SIG_A, 1);
-            send_out(B, wcore, me, 0, d, d + K_CT == 16);
+            send_out(B, wcore, y.row, 0, d, d + K_CT == y.to());
             cb_pop_front(SIG_A, 1);
         }
         stamp(B, DM1, y.item, 3);

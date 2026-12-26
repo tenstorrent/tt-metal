@@ -24,10 +24,20 @@ void kernel_main() {
         wait_for(B + S_KQ, y.seq * WS);
         for (uint32_t t = 0; t < 16; ++t) *L(B + KQ + t * KSLOT + 1024) = y.seq;
         stamp(B, DM0, y.item, 0);
-        for (uint32_t d = 0; d < 16; d += K_CT) {
+        if (!y.whole) {  // this half's exponentials and their sums to the core with the other half; the tiles' last words tell that all is there
             cb_wait_front(SIG_B, 1);
-            if (d == 0) stamp(B, DM0, y.item, 2);
-            send_out(B, wcore, me, 8, d, d + K_CT == 16);
+            const uint32_t peer = get_common_arg_val<uint32_t>(KA_K + (me ^ 4)), p = B + KP + y.from() * KSLOT, s = B + (y.half ? KSUM2 : KSUM);
+            for (uint32_t t = 0; t < 8; ++t) *L(p + t * KSLOT + 1024) = y.seq;
+            (void)*L(p + 7 * KSLOT + 1024);
+            noc_async_write_one_packet(s, at(peer, s), T32);
+            noc_async_write_one_packet(p, at(peer, p), 8 * KSLOT);
+            cb_pop_front(SIG_B, 1);
+            stamp(B, DM0, y.item, 1);
+        }
+        for (uint32_t d = y.from(); d < y.to(); d += K_CT) {
+            cb_wait_front(SIG_B, 1);
+            if (d == y.from()) stamp(B, DM0, y.item, 2);
+            send_out(B, wcore, y.row, 8, d, d + K_CT == y.to());
             cb_pop_front(SIG_B, 1);
         }
         stamp(B, DM0, y.item, 3);

@@ -93,12 +93,17 @@ constexpr uint32_t GI = PRIV, GS = GI + WS * H16, UT = GS + T32, UO = UT + 4 * T
                    TBIAS = HCB + 128 * 64;
 // attention: the token's latent and rotary part (fp32, 576 values in order), its cos and sin, the row the K core keeps (640 bf16), the latent norms
 constexpr uint32_t LATS = 18, ULAT = TBIAS + 42 * 2048, UROT = ULAT + T32, UTOK = UROT + T32, UQS = UTOK + 2048, UQK = UQS + T32, LNW = UQK + T32, UW = LNW + 42 * 2048;  // UW: weights on their way, 16 B apart. UQS: sums of squares of the query [32], then zeros; UQK: log2(e) / 16 / rms
-// K cores (s_k.hpp), core c serves row c. Constants: KSINK exp(sink) of the 16 heads per attention layer, fp32. State: none, the rings are in DRAM
+// K cores (s_k.hpp). A pass with more than 4 rows: core c serves row c. Up to 4 rows: cores c and c + 4 serve row c, half h the scores of
+// units 8 h.. and the values 256 h.. of the output; they exchange exponentials and sums. The order of every sum is the same in both ways. Constants: KSINK exp(sink) of the 16 heads per attention layer, fp32. State: none, the rings are in DRAM
 constexpr uint32_t KUNIT = 40960, KSLOT = 1040, KNQ = 20, KTOKEN = 1280;
 constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + T32;
 // the block of the sparse layers' kernels (d_map.h) lies at 0x42000, its counters first, its constants from 0xE0000 to 0xFF800. The window
 // shares its working space: units 0-11 at KL, 12-15 at KL2. KROPE: cos, sin of a job's position
 constexpr uint32_t DBLK = 0x42000, KL = 0x42400, KROPE = 0x102000, KL2 = 0x10A800, KO = KL2 + 4 * KUNIT, KTOKS = KO + 16 * 1024, KEND = KTOKS + U * KTOKEN;  // KTOKS: the latents of rows 0 to own row; S_KTOK counts them
+constexpr uint32_t KSUM2 = 0x139000;  // the sums over units 8-15; KSUM: those over units 0-7
+static_assert(KEND <= KSUM2 && KSUM2 + T32 <= HIGH);
+template <class P>
+inline bool halved(const P* h) { return (int32_t)h[H_POS + 4] < 0; }  // h: the pass's header
 constexpr uint32_t kl(uint32_t i) { return i < 12 ? KL + i * KUNIT : KL2 + (i - 12) * KUNIT; }
 // hub
 constexpr uint32_t RHI = PRIV, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,

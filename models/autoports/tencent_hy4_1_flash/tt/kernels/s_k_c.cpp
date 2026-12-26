@@ -46,10 +46,10 @@ inline void set_rd(uint32_t cb, uint32_t a) { get_local_cb_interface(cb).fifo_rd
 
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_exp.h"
-inline void recip_all(float bias) {  // 1 / (bias + sum + exp(sink)) of 16 heads to LREG4-7, which nothing else here uses. Tile 0 faces 2, 3 sums, tile 1 sinks
+inline void recip_all(float bias) {  // 1 / (bias + sum + exp(sink)) of 16 heads to LREG4-7, which nothing else here uses. Tiles 0 and 2, face 2: sums over units 0-7, 8-15. Tile 1: sinks
     for (uint32_t g = 0; g < 4; ++g) {
-        sfpi::vFloat a = sfpi::dst_reg[16], b = sfpi::dst_reg[32];
-        a = a + b + bias;
+        sfpi::vFloat a = sfpi::dst_reg[16], b = sfpi::dst_reg[32], c = sfpi::dst_reg[80];
+        a = a + c + b + bias;
         sfpi::vFloat y = sfpi::approx_recip(a);
         y = y * (2.0f - a * y);
         y = y * (2.0f - a * y);
@@ -166,11 +166,11 @@ void kernel_main() {
         UNPACK((wait_eq(B + sv::S_KWIN, seq)));
         PACK((wait_eq(B + sv::S_KWIN, seq), k_factor = *W(B + sv::KTOK + sv::KTOKEN)));
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, exp_init)));
-        for (uint32_t i = 0; i < K_UNITS; i += K_CT) {
+        for (uint32_t i = y.from(); i < y.to(); i += K_CT) {
             tile_regs_acquire();
             for (uint32_t j = 0; j < NROT + 16; ++j) {
                 const uint32_t n = j - NROT, q = j < NROT ? RQ[j] : (n >> 1) + 8 * (n & 1), l = j < NROT ? RL[j] : q;
-                if (i == 0) UNPACK((wait_eq(Q + q * sv::KSLOT + 1024, seq)));
+                if (i == y.from()) UNPACK((wait_eq(Q + q * sv::KSLOT + 1024, seq)));
                 UNPACK((set_rd(CB_IN0, Q + q * sv::KSLOT)));
                 UNPACK((set_rd(CB_IN1, B + sv::kl(i) + l * K_LT)));
                 matmul_block(CB_IN0, CB_IN1, 0, 0, 0, 1, K_CT, 1, 1);
@@ -182,8 +182,8 @@ void kernel_main() {
                 pack_tile<true>(t, CB_OUT, 0);
             }
             pack_reconfig_data_format<true>(CB_SUM);
-            pack_reconfig_l1_acc(i > 0);
-            PACK((get_local_cb_interface(CB_SUM).fifo_wr_ptr = (B + sv::KSUM) >> 4));
+            pack_reconfig_l1_acc((i & 7) > 0);
+            PACK((get_local_cb_interface(CB_SUM).fifo_wr_ptr = (B + (i < 8 ? sv::KSUM : sv::KSUM2)) >> 4));
             pack_tile<true>(0, CB_SUM, 0);
             pack_reconfig_l1_acc(0);
             pack_reconfig_data_format<true>(CB_OUT);
@@ -195,6 +195,10 @@ void kernel_main() {
         cb_push_back(HL, 1);
         cb_wait_front(HL, 1);
         cb_pop_front(HL, 1);
+        if (!y.whole) {
+            cb_push_back(SIG_B, 1);
+            for (uint32_t k = 0; k < 8; ++k) UNPACK((wait_eq(P + (k + 8 - y.from()) * sv::KSLOT + 1024, seq)));  // the other half's
+        }
         tile_regs_acquire();
         reconfig_full_operand_srca(CB_SUM);
         copy_init(CB_SUM);
@@ -202,6 +206,8 @@ void kernel_main() {
         copy_tile(CB_SUM, 0, 0);
         UNPACK((set_rd(CB_SUM, B + sv::KT)));
         copy_tile(CB_SUM, 0, 1);
+        UNPACK((set_rd(CB_SUM, B + sv::KSUM2)));
+        copy_tile(CB_SUM, 0, 2);
         // uses LREG0, so not before the pack thread's last exponentials: the tiles above come after them
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         MATH((_llk_math_eltwise_unary_sfpu_params_(recip_all, 0, VectorMode::None, bias)));
@@ -210,7 +216,7 @@ void kernel_main() {
         tile_regs_release();
         reconfig_full_operand<SrcOrder::Reverse>(CB_IN0, CB_IN1);
         matmul_block_init(CB_IN0, CB_IN1, 0, K_CT, 1, 1);
-        for (uint32_t d = 0; d < 16; d += K_CT) {
+        for (uint32_t d = y.from(); d < y.to(); d += K_CT) {
             tile_regs_acquire();
             for (uint32_t j = 0; j < 16; ++j) {
                 const uint32_t k = (d + j) & 15;

@@ -1,11 +1,19 @@
-// K cores of the verify pass: attention over the sliding window of 512 latents, one row per core (u_k.hpp).
+// K cores of the verify pass: attention over the sliding window of 512 latents, one row per core, or half a row (KLayer).
 // A window unit is 32 positions x 640 values as 20 bf16 tiles: 16 latent, 2 krot high, 2 krot low. The user's DRAM ring is 32 units
 // (1024 positions), a page each; position p is at window slot p % 512, so only the unit of p is merged from two pages.
 #pragma once
 #include "s.hpp"
 constexpr uint32_t K_HEADS = 16, K_UNITS = 16, K_CT = 4, K_LT = 2048;
-enum KArg : uint32_t { KA_RING = 11, KA_RINGS, KA_W };  // after the common arguments: ring buffer, slots per layer, the first W core of each head
-struct KLayer { uint32_t seq, item, first, sub; int32_t pos; uint32_t jobs; };  // seq: layers so far, from 1; first: first page of the user's ring; jobs: batches so far
+enum KArg : uint32_t { KA_RING = 11, KA_RINGS, KA_W, KA_K = KA_W + K_HEADS };  // after the common arguments: ring buffer, slots per layer, the first W core of each head, the 8 cores
+// seq: layers so far, from 1; first: first page of the user's ring; jobs: batches so far; row: the row this core serves, whole or only its `half`
+struct KLayer {
+    uint32_t seq, item, first, sub;
+    int32_t pos;
+    uint32_t jobs, row, half;
+    bool whole;
+    inline uint32_t from() const { return 8 * half; }  // its units, and its tiles of the output: [from, to)
+    inline uint32_t to() const { return whole ? 16 : 8 * half + 8; }
+};
 struct KJob { uint32_t seq, item, before, first, n, slot, layer; const volatile uint32_t* pos; };  // up to 4 rows of a sparse layer, a batch (s_d_map.h); layer: number among the sparse ones
 // The rows in use are the first ones, all in one slot.
 // f(layer) for every sliding-window item, g(job) for every batch of every sparse one. State of the RISC `who`: word 0 layers, 1 batches, 2 rows of them, 7 items
@@ -25,7 +33,11 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
             wait(B + sv::S_H, 2 * it + 1);
             invalidate();
         }
-        if (kind == sv::SWA) f(KLayer{++seq, it, (swa++ * rings + h[sv::H_SLOT + user]) * 32, tab(i)[sv::T_SUB], (int32_t)h[sv::H_POS + user], jobs});
+        if (kind == sv::SWA) {
+            const bool two = sv::halved(h);
+            const uint32_t row = two ? user & 3 : user;
+            f(KLayer{++seq, it, (swa++ * rings + h[sv::H_SLOT + row]) * 32, tab(i)[sv::T_SUB], (int32_t)h[sv::H_POS + row], jobs, row, two ? user >> 2 & 1 : 0, !two});
+        }
         if (kind == sv::DSA) {
             uint32_t n = 0;
             while (n < sv::U && (int32_t)h[sv::H_POS + n] >= 0) ++n;
