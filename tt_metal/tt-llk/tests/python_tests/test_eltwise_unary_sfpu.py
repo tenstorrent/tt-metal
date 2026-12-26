@@ -95,6 +95,7 @@ from helpers.test_variant_parameters import (
     SFPU_SCAN_CHAIN,
     SFPU_SHIFT_AMOUNT,
     SFPU_SOFTPLUS_PARAMS,
+    SFPU_UNARY_COMP_INT_SCALAR,
     STABLE_SORT,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -2353,6 +2354,7 @@ def eltwise_unary_sfpu(
     polygamma_order=None,
     softplus_beta=None,
     softplus_threshold=None,
+    unary_comp_int_scalar=None,
     twos_complement=False,
     gate_on_step_budget=False,
     *,
@@ -2509,6 +2511,7 @@ def eltwise_unary_sfpu(
         polygamma_order=polygamma_order,
         softplus_beta=softplus_beta,
         softplus_threshold=softplus_threshold,
+        unary_comp_int_scalar=unary_comp_int_scalar,
         twos_complement=twos_complement,
         clamp_negative=clamp_negative,
         iterations=iterations,
@@ -2590,6 +2593,7 @@ def build_eltwise_unary_sfpu_config(
     polygamma_order=None,
     softplus_beta=None,
     softplus_threshold=None,
+    unary_comp_int_scalar=None,
     twos_complement=False,
     clamp_negative=True,
     iterations=32,
@@ -2659,6 +2663,11 @@ def build_eltwise_unary_sfpu_config(
                         softplus_threshold=softplus_threshold,
                     )
                 ]
+            ),
+            *(
+                []
+                if unary_comp_int_scalar is None
+                else [SFPU_UNARY_COMP_INT_SCALAR(unary_comp_int_scalar)]
             ),
             *([] if mm_throttle is None else [MM_THROTTLE(mm_throttle)]),
             SFPU_SCAN_CHAIN(scan_chain),
@@ -2796,3 +2805,59 @@ def test_exponential_clamp_negative(clamp_negative: bool):
     assert torch.all(
         is_valid
     ), f"Test failed: {(~is_valid).sum()} elements outside tolerance (atol={atol}, rtol={rtol})"
+
+
+# UnaryEq / UnaryNe on Int32 against several scalars: equality boundaries, zero and sign, power-of-two
+# edges, INT_MIN and INT_MAX. Exact integer comparison, with matching and non-matching lanes
+# in every row.
+_COMP_UNARY_INT_SCALARS = [5, 0, -1, -(2**31), 2**31 - 1]
+_COMP_UNARY_INT_BASE_VALUES = {
+    v
+    for c in (0, 5, -5, 1 << 15, 1 << 16, 1 << 30, -(1 << 16), -(1 << 30))
+    for v in (c - 1, c, c + 1)
+} | {2**31 - 1, 2**31 - 2, -(2**31), -(2**31) + 1, -1, 1}
+
+
+def _comp_unary_int_values(scalar):
+    around = {scalar - 1, scalar, scalar + 1}
+    around |= {scalar + (1 << k) for k in (8, 16, 24, 30)}
+    around |= {scalar - (1 << k) for k in (8, 16, 24, 30)}
+    return sorted(
+        v for v in _COMP_UNARY_INT_BASE_VALUES | around if -(2**31) <= v < 2**31
+    )
+
+
+@parametrize(
+    mathop=[MathOperation.UnaryEq, MathOperation.UnaryNe],
+    scalar=_COMP_UNARY_INT_SCALARS,
+    input_dimensions=[[64, 64]],
+)
+def test_eltwise_unary_sfpu_comp_int32_edges(mathop, scalar, input_dimensions):
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    n = input_dimensions[0] * input_dimensions[1]
+    vals = torch.tensor(_comp_unary_int_values(scalar), dtype=torch.int32)
+    src_A = vals.repeat(n // vals.numel() + 1)[:n]
+    x = src_A.to(torch.int64)
+    golden = ((x == scalar) if mathop == MathOperation.UnaryEq else (x != scalar)).to(
+        torch.int64
+    )
+    res = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        unary_comp_int_scalar=scalar,
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+    got = torch.tensor(res, dtype=torch.int64)
+    bad = torch.nonzero(got != golden).flatten()
+    assert bad.numel() == 0, f"{bad.numel()} mismatches, first: " + ", ".join(
+        f"{int(src_A[i])} -> {int(got[i])} want {int(golden[i])}"
+        for i in bad[:8].tolist()
+    )
