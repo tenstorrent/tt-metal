@@ -2654,3 +2654,20 @@ three follow-up logits, state after selected lengths, prefix
 restoration, and packed clients including guard rows. Compare
 each packed call against independent unmodified serial traces
 on noncontiguous slots, with four forced continuations.
+
+### Pace the owner transfers, 23:45 UTC
+
+Estimate 0.15 agent-hours. At 7d495cba25f the two-threshold
+owner path saved 33.6 µs per T1024 direct kernel over waiting
+for every worker. A residual quarter of that benefit is
+8.4 µs per layer or 0.44 ms per T1024. Reuse the weighted
+packet block permit at both owner gates. For T128, local
+BF16 deposition of three partials takes at least 5.97 µs per
+sender. Try publishing each as produced to overlap two thirds
+of it, and separately packing all four at once. Aim for
+0.05–0.12 ms per T128. Test both alternative placements and
+the unmodified owner settings. These are experimental switches.
+All eight nonzero block sizes passed the C++ threshold checks
+(7,240,000 randomized updates and 958 missing-source checks)
+and sender mocks (75,264 payloads, 107,520 directed hops).
+Fifteen SFPI compiles included grouped and standalone writers.

@@ -1,20 +1,43 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#if TP_OWNER_STEP
+#include "prompt_admission.hpp"
+#endif
 
 // Each rank owns one result row. Slots 0/1/2 in x10 stage our
 // BF16 inputs for the next, previous and opposite rank. Slot 3
 // and then the released slot 0 stage the FP32 outputs we own.
 inline void owner_exchange(uint32_t core, uint32_t group) {
     constexpr uint32_t payload = 42 * 2048;
-    constexpr uint32_t lead = TP_OWNER > 1 ? 16 : 42;
+
     const uint32_t link = core / 42;
     const uint32_t col = core % 42;
     const uint32_t rank = get_arg_val<uint32_t>(13);
     const uint32_t base = get_arg_val<uint32_t>(10);
     const uint32_t sender = get_arg_val<uint32_t>(29 + link);
+#if TP_OWNER_STEP
+    const uint32_t permit = prompt_admission::ticket(col / 2);
+#else
+    constexpr uint32_t lead = TP_OWNER > 1 ? 16 : 42;
     const uint32_t permit = col < lead ? 64 : 1;
+#endif
     auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link));
+#if TP_OWNER_EARLY && (defined(EXPERT_TP) || POST_GRANULE == 1)
+    // The producer emits one tile at a time. Keep the read pointer
+    // at row zero until all three remote inputs have been staged.
+#ifndef EXPERT_TP
+    stamp(6);
+#endif
+    for (uint32_t row = 0; row < 4; ++row) {
+        cb_wait_front(6, row + 1);
+        if (row != rank) {
+            const uint32_t delta = (row - rank) & 3;
+            const uint32_t step = delta == 1 ? 0 : delta == 3 ? 1 : 2;
+            noc_async_write(get_read_ptr(6) + row * 2048, helper(sender, base + step * payload + col * 2048), 2048);
+        }
+    }
+#else
     cb_wait_front(6, 4);
 #ifndef EXPERT_TP
     stamp(6);
@@ -24,6 +47,7 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
         const uint32_t source = get_read_ptr(6) + ((rank + delta) % 4) * 2048;
         noc_async_write(source, helper(sender, base + step * payload + col * 2048), 2048);
     }
+#endif
     noc_async_write_barrier();
     noc_semaphore_inc(helper(sender, get_semaphore(6)), permit);
 

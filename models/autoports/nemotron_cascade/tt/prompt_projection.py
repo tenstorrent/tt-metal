@@ -104,9 +104,20 @@ def _ring(
     else:
         owner = int(dict(kernels[1].defines).get("TP_OWNER", "0"))
     if owner:
-        if not worker_gates or sender_schedule != 2 or dual or sender_flags or writer_flags:
+        if not worker_gates or sender_schedule != 2 or any((dual, order, cycles, balance, lead, chunk, store)):
             raise ValueError("Owner transport requires the default two senders and worker pairs")
         sender_flags.append(("TP_OWNER", str(owner)))
+        step = int(os.getenv("CASCADE_TP_OWNER_STEP", "0"))
+        early = int(os.getenv("CASCADE_TP_OWNER_EARLY", "0"))
+        if step:
+            if owner != 2 or step not in range(3, 11):
+                raise ValueError("Use owner mode 2 with TP_OWNER_STEP=3..10")
+            sender_flags.append(("TP_OWNER_STEP", str(step)))
+            writer_flags.append(("TP_OWNER_STEP", str(step)))
+        if early:
+            if early != 1:
+                raise ValueError("Use TP_OWNER_EARLY=1 for row publication")
+            writer_flags.append(("TP_OWNER_EARLY", "1"))
     rotate = groups > 1 and groups % 2 == 0 and int(os.getenv("CASCADE_TP_ROTATE", "0"))
     if rotate:
         if rotate != 1 or not worker_gates or sender_schedule != 2 or dual or owner or store & 4:

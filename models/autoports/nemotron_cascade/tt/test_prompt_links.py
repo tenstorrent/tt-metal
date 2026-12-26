@@ -67,7 +67,10 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     valid(length)
     trials = []
     for label in settings:
-        owner = int(label.removeprefix("owner")) if label.startswith("owner") else 0
+        spec = label.removeprefix("owner").split(",") if label.startswith("owner") else ["0"]
+        if len(spec) not in (1, 4, 6):
+            raise ValueError("Expected ownerMODE[,step,early,granule[,first,second]]")
+        owner, step, early, granule, s0, s1 = list(map(int, spec)) + [0, 0, 1, 8, 9][len(spec) - 1 :]
         fields = [0, 0, 0] if owner else list(map(int, label.split(",")))
         if len(fields) not in (3, 4, 5, 7):
             raise ValueError("Expected lead,balance,store[,chunk[,rotate[,first,second]]]")
@@ -75,12 +78,15 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
         trials.append(
             dict(
                 CASCADE_TP_OWNER=str(owner),
+                CASCADE_TP_OWNER_STEP=str(step),
+                CASCADE_TP_OWNER_EARLY=str(early),
+                CASCADE_POST_GRANULE=str(granule),
                 CASCADE_TP_LEAD=str(lead),
                 CASCADE_TP_BALANCE=str(phase),
                 CASCADE_TP_STORE=str(mode),
                 CASCADE_TP_CHUNK=str(chunk),
                 CASCADE_TP_ROTATE=str(rotate),
-                CASCADE_TP_HELPERS=f"{first},{second}",
+                CASCADE_TP_HELPERS=f"{s0},{s1}" if owner else f"{first},{second}",
             )
         )
     # Warm the complete program cache before capturing the first variant.

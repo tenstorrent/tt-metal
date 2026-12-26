@@ -1,13 +1,18 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#if TP_OWNER_STEP
+#include "prompt_admission.hpp"
+#endif
 
 // Gather one BF16 row per peer, then broadcast our FP32 row.
 void kernel_main() {
     static_assert(SENDER && WORKER_PAIRS && PAIRED && !TP_DUAL);
     constexpr uint32_t payload = 42 * 2048;
+#if !TP_OWNER_STEP
     constexpr uint32_t lead = TP_OWNER > 1 ? 16 : 42;
     constexpr uint32_t total = lead * 64 + (42 - lead);
+#endif
     const uint32_t base = get_arg_val<uint32_t>(7);
     const uint32_t rank = (get_arg_val<uint32_t>(0) - base) / 4096;
     const uint32_t link = get_arg_val<uint32_t>(4);
@@ -46,11 +51,23 @@ void kernel_main() {
     auto& fwd = fabric.get_forward_connection();
     auto& bwd = fabric.get_backward_connection();
     for (uint32_t group = 0; group < GROUPS; ++group) {
+#if TP_OWNER_STEP
+        prompt_admission::Window pair_window;
+        noc_semaphore_wait_min(inputs, pair_window.required);
+#else
         noc_semaphore_wait_min(inputs, lead * 64);
+#endif
         for (uint32_t pair = 0; pair < 21; ++pair) {
+#if TP_OWNER_STEP
+            if (pair == 1 * pair_window.end) {
+                pair_window.advance();
+                noc_semaphore_wait_min(inputs, pair_window.required);
+            }
+#else
             if (pair == lead / 2) {
                 noc_semaphore_wait(inputs, total);
             }
+#endif
             const uint32_t off = (pair % 4) * 3;
             if (pair && off == 0) {
                 noc_async_writes_flushed();
@@ -74,11 +91,23 @@ void kernel_main() {
         noc_semaphore_set(inputs, 0);
         announce(2 * group + 1);
 
+#if TP_OWNER_STEP
+        prompt_admission::Window col_window;
+        noc_semaphore_wait_min(outputs, col_window.required);
+#else
         noc_semaphore_wait_min(outputs, lead * 64);
+#endif
         for (uint32_t col = 0; col < 42; ++col) {
+#if TP_OWNER_STEP
+            if (col == 2 * col_window.end) {
+                col_window.advance();
+                noc_semaphore_wait_min(outputs, col_window.required);
+            }
+#else
             if (col == lead) {
                 noc_semaphore_wait(outputs, total);
             }
+#endif
             const uint32_t off = (col % 6) * 2;
             if (col && off == 0) {
                 noc_async_writes_flushed();

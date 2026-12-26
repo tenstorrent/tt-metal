@@ -3,24 +3,29 @@
 #pragma once
 
 namespace prompt_admission {
+#if TP_OWNER_STEP
+constexpr uint32_t width = TP_OWNER_STEP;
+#else
+constexpr uint32_t width = TP_CHUNK;
+#endif
 constexpr uint32_t packets = 21;
-static_assert(TP_CHUNK >= 3 && TP_CHUNK <= 10);
-constexpr uint32_t last = (packets - 1) / TP_CHUNK;
-constexpr uint32_t bits = TP_CHUNK < 8 ? 4 : 5;
-static_assert(2 * TP_CHUNK < (1u << bits) && bits * (last + 1) < 32);
+static_assert(width >= 3 && width <= 10);
+constexpr uint32_t last = (packets - 1) / width;
+constexpr uint32_t bits = width < 8 ? 4 : 5;
+static_assert(2 * width < (1u << bits) && bits * (last + 1) < 32);
 
 // Both source workers for a packet increment the same digit. No
 // lower-order arrivals can compensate for a missing earlier one.
-inline constexpr uint32_t ticket(uint32_t packet) { return 1u << (bits * (last - packet / TP_CHUNK)); }
+inline constexpr uint32_t ticket(uint32_t packet) { return 1u << (bits * (last - packet / width)); }
 
 struct Window {
-    uint32_t end = TP_CHUNK;
-    uint32_t step = 2 * TP_CHUNK * ticket(0);
+    uint32_t end = width;
+    uint32_t step = 2 * width * ticket(0);
     uint32_t required = step;
 
     inline void advance() {
         const uint32_t available = packets - end;
-        end += TP_CHUNK;
+        end += width;
         step >>= bits;
         required += (end < packets) ? step : 2 * available;
     }
