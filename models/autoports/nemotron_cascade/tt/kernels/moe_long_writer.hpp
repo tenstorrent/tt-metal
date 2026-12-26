@@ -190,20 +190,64 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
     }
 }
 
+#ifdef ROW_MULTICAST
+// Each 15-core up projection spans a full row and a half row. Build
+// both rectangles from the translated worker coordinates, including
+// loopback only when the producer belongs to this destination set.
+inline void row_send(uint32_t core, uint32_t src, uint32_t dst, uint32_t first, uint32_t n) {
+    constexpr uint32_t xy[] = {
+        get_compile_time_arg_val(0),
+        get_compile_time_arg_val(1),
+        get_compile_time_arg_val(2),
+        get_compile_time_arg_val(3),
+        get_compile_time_arg_val(4),
+        get_compile_time_arg_val(5),
+        get_compile_time_arg_val(6),
+        get_compile_time_arg_val(7),
+        get_compile_time_arg_val(8),
+        get_compile_time_arg_val(9)};
+    const uint32_t y = xy[first / 10] >> 8;
+    const uint32_t x0 = xy[first % 10] & 255;
+    const uint32_t x1 = xy[(first + n - 1) % 10] & 255;
+    const auto target =
+        noc_index ? get_noc_multicast_addr(x1, y, x0, y, dst) : get_noc_multicast_addr(x0, y, x1, y, dst);
+    if (core >= first && core < first + n) {
+        noc_async_write_multicast_loopback_src(src, target, 2048, n);
+    } else {
+        noc_async_write_multicast(src, target, 2048, n);
+    }
+}
+#endif
+
 inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
 #ifdef ABLATE_EXPERT
     if (get_arg_val<uint32_t>(19) & 2) {
         return;
     }
 #endif
-    uint32_t peer = core % 15;
     const uint32_t dst = get_write_ptr(2) + 2048 * core;
+#ifdef ROW_MULTICAST
+    const auto first = 15 * index;
+    const auto cut = (index & 1) ? 5u : 10u;
+#if ROW_MULTICAST == 2
+    if ((core ^ index) & 1) {
+        row_send(core, src, dst, first + cut, 15 - cut);
+        row_send(core, src, dst, first, cut);
+    } else
+#endif
+    {
+        row_send(core, src, dst, first, cut);
+        row_send(core, src, dst, first + cut, 15 - cut);
+    }
+#else
+    uint32_t peer = core % 15;
     for (uint32_t i = 0; i < 15; i++) {
         noc_async_write(src, peer_addr(index * 15 + peer, dst), 2048);
         if (++peer == 15) {
             peer = 0;
         }
     }
+#endif
 #if !(LOCAL_MOVES & 2)
     noc_async_writes_flushed();
 #endif

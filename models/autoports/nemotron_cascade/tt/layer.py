@@ -86,6 +86,7 @@ def run(
     retain_down=None,
     down_depth=30,
     dense_tiles=None,
+    row_multicast=0,
     pipe_gather=0,
     overlap_gate=0,
     buffer_wave=True,
@@ -380,6 +381,9 @@ def run(
         if overlap_gate:
             assert long_prompt and batch_router and overlap_gate in (1, 2)
             defines.append(("OVERLAP_GATE", str(overlap_gate)))
+        if row_multicast:
+            assert long_prompt and row_multicast in (1, 2)
+            defines.append(("ROW_MULTICAST", str(row_multicast)))
         if pipe_gather:
             assert long_prompt and (local_moves & 2) and retain_down == 2 and pipe_gather in (1, 2, 3)
             defines.append(("PIPE_GATHER", str(pipe_gather)))
