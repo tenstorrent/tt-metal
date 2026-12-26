@@ -1,10 +1,9 @@
 # Prefill
 
-Status: the served version is tt/prefill.py, the ring version (section "Ring version"): traces, buckets of 128, 256 and 512
-tokens, the last hidden row for decode's head; attention at HiFi3, feed-forward at HiFi2. It replaced the multicast version,
-which the sections "Full model", "Design", "Serving interface" and the stage tables still describe (last commit with it:
-f883f2d7c6f). Goals still missed: 128 tokens below 20 ms, 32768 below 2.5 s. Not measured: prompts above 32768 tokens. Times
-in "us" from kernel stamps are cycles / 1350 MHz.
+Status: the served version is tt/prefill.py, the ring version (section "Design"): traces, buckets of 128, 256 and 512
+tokens, the last hidden row for decode's head; attention at HiFi3, feed-forward at HiFi2. It replaced the multicast version
+(last commit with it: f883f2d7c6f), whose measurements are under "Multicast version" at the end. Goals still missed: 128 tokens
+below 20 ms, 32768 below 2.5 s. Not measured: prompts above 32768 tokens. Times in "us" from kernel stamps are cycles / 1350 MHz.
 
 ## Before and after the change (measured, snapshot f883f2d7c6f, `tests/test_prefill_serve.py`)
 
@@ -22,7 +21,194 @@ mean AICLK of the four chips (range over the chips) while 32768-token prompts ru
 Through tt/generator.py, 128 tokens to the first token: 37.2-38.8 ms before, 24.6-24.8 now. The ring runs at a 19 % lower clock
 than multicast at the same mean board power (about 130 W), so the power limit probably holds it back (not proven).
 
-## Full model (measured, `tests/test_prefill_model.py`, commit 0ae70cef2ca)
+## Design
+
+One program per chip loops over all layers for a chunk. Buckets (R tile rows per core, half-chunks NH): 1x1, 2x1, 2x2 = 128,
+256, 512 tokens. All traced.
+
+- 104 matmul cores = 4 teams x 26 weight streams. A stream's tiles are read from DRAM once per half-chunk, by the first core
+  of a chain of four (one core per team), and forwarded core to core. Same DRAM tensors as decode, no second copy.
+- A team holds R tile rows of each half-chunk; core s holds 8 of the 208 residual columns (fp32).
+- Matmuls: the 26 blocks of activations go round the team's ring by unicast; every core multiplies each block that passes with
+  its own weight columns. The weight stream brings the K-tiles in the order in which that core meets the blocks. Gate and up
+  share one pass.
+- Two half-chunks are in flight: one half's all-reduce runs under the other half's matmuls.
+- Norms: per-core sums of squares, reduced and multicast within the team.
+- Attention: 24 cores of a team, three to a head; share q of a head takes the KV blocks with logical position % 3 == q. All KV,
+  the chunk's own included, is written to DRAM first and comes back through one broadcaster core, so a resumed prefill runs
+  the same arithmetic as a full one. The other two cores make K and V.
+- All-reduce over the chips: bf16 reduce-scatter + all-gather through 4 fabric cores (2 links x 2 directions).
+- Remaining cores: 4 fabric, 1 KV broadcaster, 1 unused.
+
+| stage (per layer) | cores | tile matmuls per tile row | bytes from DRAM (bfp8) |
+|---|---|---|---|
+| q, k, v, gate columns | 96 | 14976 | 16.3 MB |
+| attention | 96 (+ 1 broadcaster) | 64 per visible KV tile row | 34816 B per KV block |
+| o_proj | 104 | 6656 | 7.2 MB |
+| gate + up | 104 | 64896 | 70.6 MB |
+| down | 104 | 32448 | 35.3 MB |
+| 2 all-reduces | 4 fabric cores | - | - |
+
+## Serving interface
+
+`Prefill.warmup(trace)`, `submit(rows, last_row)`: see the docstrings. Checked by `tests/test_prefill_serve.py` and
+`tests/test_generator.py`: traced and untraced runs, any chunking, and rows alone or together give the same bits. The rope
+table for 1M positions takes 268 MB of DRAM per chip.
+
+## Ring version: acceptance against the multicast version
+
+Measured, commits d6471808165 to 60bd97f3657: test_prefill_serve.py passes (traced = untraced bits, chunks of 128 = 512, two
+rows = alone, chips equal); buckets bit-identical (final x, KV of layers 0, 3, 51); 100 repeated chunks per bucket, 0 differ.
+Traced wall time from tokens to the hidden row, ms (best of 5 up to 512 tokens, else one run; clock not sampled):
+
+| tokens | multicast | ring, fast exp | ring, accurate exp |
+|---|---|---|---|
+| 128 | 35.3 | 22.5 | 21.7 |
+| 256 | 48.5 | 31.0 | 30.7 |
+| 512 | 88.5 | 54.2 | 54.6 |
+| 4096 | 746 | 466 | 480 |
+| 32768 | 6563 | 4188 | 4306 |
+
+KL against fp32 (final norm and head on the host in fp32), mean / p95 / top-1:
+
+| text | multicast | ring, fast exp | ring, accurate exp |
+|---|---|---|---|
+| short golden, 256 positions | 5.5e-4 / 2.1e-3 / 0.996 (rerun at R = 2) | 1.0e-3 / 1.7e-3 / 0.988 | 3.8e-4 / 1.5e-3 / 1.000 |
+| long golden, last 512 of 3008 | 0.183 / 1.02 / 0.895 | 0.125-0.136 / 0.52-0.60 / 0.932 | 0.201 / 1.17 / 0.906 |
+| 14 short texts, 5477 positions | 3.69e-3 / 8.13e-3 / 0.9883 | 3.03e-3 / 7.61e-3 / 0.9892 | 3.10e-3 / 7.86e-3 / 0.9879 |
+
+The first bound was 4.6e-4 / 0.996 on the short and 0.183 on the long golden: the fast exp misses the short one, the accurate
+exp the long one, multicast its own mean on the short one. The two texts rank the variants in opposite order. The ring was
+promoted once with the fast exp (f0cf6315eb4) against that bound and taken back (10e08c99eda).
+
+Variant and rule since then (the lead's decision, made before the runs it applies to): accurate exp, because it is closer to
+fp32; the two golden texts are diagnostics. The ring replaces multicast if (a) on the 14 texts and (b) in
+test_long_accuracy.py on long32k KL mean and p95 are at most 10 % above multicast's and top-1 at most 0.2 points below, and
+(c) test_generator.py passes, resumed = full bit for bit, and K and V after 32768 tokens are no worse than multicast's per
+layer. The ring at HiFi2 meets (a) with the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points).
+Candidate, fixed before the runs: attention (q, k, v, gate columns, scores and values, o) at HiFi3, feed-forward at HiFi2; the
+ring at HiFi2 runs along for comparison, HiFi3 everywhere only if the candidate misses the rule. Runs from snapshots of
+7276fcdc7cd or later (prefill sources as in d4d273ecfd2).
+
+(b), multicast, written down before any run of the ring (test_long_accuracy.py, long32k, prefill + decode, 7276fcdc7cd):
+
+| positions | n | KL mean | KL p95 | KL max | top-1 % |
+|---|---|---|---|---|---|
+| 8853.. | 703 | 0.00075 | 0.00429 | 0.029 | 99.29 |
+| 17069.. | 636 | 0.00115 | 0.00457 | 0.039 | 98.58 |
+| 32768.. | 741 | 0.00249 | 0.01227 | 0.250 | 98.11 |
+| all | 2080 | 0.00149 | 0.00659 | 0.250 | 98.65 |
+
+Limits from it: KL mean <= 0.00164, p95 <= 0.00725, top-1 >= 98.45.
+
+Results (KL mean / p95 / top-1 %). The ring with HiFi3 attention meets every condition and replaced multicast:
+
+| condition | multicast | limit | ring, attention HiFi3 | ring, HiFi2 |
+|---|---|---|---|---|
+| (a) 14 short texts, 5477 positions | 0.00369 / 0.00813 / 98.83 | 0.00406 / 0.00894 / 98.63 | 0.00260 / 0.00629 / 98.65 | 0.00310 / 0.00786 / 98.79 |
+| (b) long32k, 2080 positions | 0.00149 / 0.00659 / 98.65 | 0.00164 / 0.00725 / 98.45 | 0.00135 / 0.00551 / 99.09 | 0.00161 / 0.00633 / 98.85 |
+| (c) test_generator.py | pass | pass | pass | not run |
+| (c) resumed = full, bit for bit | yes | yes | yes | yes |
+| (c) K, V after 32768 tokens, layers worse than multicast | - | 0 of 52 | 0 of 52 (error 11-12 % lower on average) | 19-22 of 52 |
+
+Close to a limit: top-1 in (a), 10 positions fewer than multicast where 10.95 are allowed. Diagnostics, not conditions, HiFi3
+attention: short golden 6.3e-4 / 1.9e-3 / 99.61 (multicast 5.5e-4 / 2.1e-3 / 99.61), long golden 0.164 / 0.939 / 89.26
+(multicast 0.183 / 1.02 / 89.5).
+
+## Floors (computed, `tt/prefill_floor.py`)
+
+Per chip, 52 layers, bfp8 weights, feed-forward at HiFi2 (32 cycles per tile matmul), attention's matmuls at HiFi3 (48), 110
+cores at 1350 MHz, 510 GB/s (measured rate), weights read once per 512-token chunk (128-token chunk for the first line).
+floor = max(FPU, DRAM), ms. The program itself reads the weights once per half-chunk, so twice for 512 tokens.
+
+| tokens | floor, as built | floor, HiFi2 everywhere |
+|---|---|---|
+| 128 | 13.2 (DRAM) | 13.2 |
+| 4096 | 193.3 | 175.4 |
+| 32768 | 1681.9 | 1493.6 |
+| 131072 | 8424.5 | 7105.6 |
+| 1048576 | 193740.6 | 141074.6 |
+
+Parts at HiFi2:
+
+| tokens | FPU weights matmuls | FPU attention | weight reads | KV reads | floor = max(FPU, DRAM) |
+|---|---|---|---|---|---|
+| 128 | 5.3 | 0.0 | 13.2 | 0.0 | 13.2 |
+| 4096 | 170.6 | 4.8 | 105.6 | 0.3 | 175.4 |
+| 32768 | 1365.2 | 128.4 | 844.7 | 9.8 | 1493.6 |
+| 131072 | 5460.7 | 1644.9 | 3378.8 | 126.7 | 7105.6 |
+| 1048576 | 43685.4 | 97389.2 | 27030.3 | 7528.1 | 141074.6 |
+
+LoFi halves the FPU columns and HiFi4 doubles them. The exp of the attention weights (8 tiles per query row and KV tile
+row) is not in the table. The program has 104 matmul cores, so its own FPU bound is 110/104 = 1.06x the floor.
+
+## Ethernet link (measured, `tests/test_prefill_link.py`)
+
+GB/s per direction and link, one worker core per direction.
+
+| packet | write only | write + atomic, flush=0 | write + atomic, flush=1 |
+|---|---|---|---|
+| 8 KB | 21.5-22.7 | 22.4 | 14.7 |
+| 4 KB | ~18 | 15.5 | 9.1 |
+
+One worker driving both directions gets ~18 GB/s each. Multicasting whole partials costs 3 units of traffic per link
+against 1.75 for reduce-scatter + all-gather, hence the choice above.
+
+## Clock (measured, `tests/test_prefill_clock.py`, commit 499432b1142, ring version)
+
+512-token chunks back to back, traced: device stamps against the host clock give 0.98-1.16 GHz by chip, the driver's readings
+931-1275 MHz, against 1350 at idle. Power samples 53-198 W with a stated maximum of 125 W, 60-66 C of 90. Probably the power
+limit; the cause is not proven. Decode runs at 1343 MHz and about 90 W (the lead's measurement). FPU floors in this file are at
+1350 MHz; at 1050 MHz they are 1.29x higher.
+
+## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
+
+Simulated: bfp8 weights and KV as tt_metal packs them, bf16 activations into every weight matmul, at HiFi2 with the lowest of
+their 8 mantissa bits cut (srcB takes 7), the all-reduce in bf16. Not simulated: norms, rope, activation functions and the
+attention's own q and e, all exact here. The simulation with everything in fp32 gives the reference to 2e-7. Output rel. error:
+
+| layer | HiFi2, bf16 all-reduce (as built) | device | HiFi3/4 | HiFi3/4 and exact all-reduce |
+|---|---|---|---|---|
+| 0 | 4.99e-3 | 5.26e-3 | 4.63e-3 | 4.11e-3 |
+| 3 | 4.50e-3 | 4.50e-3 to 4.55e-3 | 4.17e-3 | 3.96e-3 |
+
+So in these layers the formats explain the device's error, and bfp8 weights and KV are most of it. The cut bit shrinks each
+product by 0.28 %: V has gain -2.7e-3 to -3.1e-3 on the device. The post norms remove most of it. Layer 0's remaining
+difference (about 1.7e-3 if independent) is not attributed. Predicted before the run: HiFi4 everywhere lowers layer 3 to
+about 4.17e-3 and layer 0 by about 0.36e-3. Measured (f883f2d7c6f, output error x 1e-3, 2560 tokens of the long text):
+
+| layer | multicast | ring, HiFi2 | HiFi3 attention | HiFi3 everywhere | HiFi4 everywhere |
+|---|---|---|---|---|---|
+| 0 | 5.25 | 5.24 | 4.94 | 4.63 | 4.61 |
+| 3 | 4.52 | 4.52 | 4.29 | 4.12 | 4.13 |
+| 7 | 4.49 | 4.48 | 4.30 | 4.12 | 4.13 |
+| 27 | 6.66 | 6.66 | 6.38 | 6.23 | 6.22 |
+| 51 | 6.60 | 6.60 | 6.31 | 6.10 | 6.10 |
+
+Layer 3 came out as predicted. Layer 0 improved by 0.63e-3, not 0.36e-3: the simulation misses something there. HiFi4 gives
+nothing over HiFi3.
+
+## Attempts
+
+| what | expected | measured |
+|---|---|---|
+| compute kernel at O2 instead of O3 | fits the 69 KB kernel-config ring (O3: 80 KB program) | fits; speed at O3 unknown |
+| linked multicasts behind a barrier | no hang | no hang; R = 4: 135 -> 93 ms, R = 2: 79 -> 51, R = 1: 56 -> 37 per chunk |
+| ring of unicasts instead of multicasts, gate and up in one pass, two half-chunks in flight (R = 2 x 2) | 512 tokens: about 770 us per layer | layer 0: 1184 us per 512 tokens (from about 1780 at R = 4), same accuracy |
+| two ring blocks per DEST section (fewer fp32 packs) | down from 133 to about 90 us | 121-128 us: the pack is not the limit |
+| exp of the attention on the pack thread, 21-bit exp | attention from 57 to about 35 us | 46-49 us |
+| 10-instruction exp (quadratic, 2.1e-3 rms after bf16) | less | 42-43 us, output error unchanged (5.27e-3) |
+| bound: no products, no weights | - | q, k, v, gate columns still 80 us: the ring's hops are the limit. Eight flows (two hops of each team) shared one NoC row |
+| bound: no products | - | the feed-forward half still 294 us: the weight stream runs at about 360 GB/s there, not 510 |
+| teams of one left and one right column, turned by a row per team; ring order without shared links | weight stream near 510 GB/s, shorter waits | stream alone 455 GB/s by the last core (388 before); 4 layers of 512 tokens: 3945 -> 3489 us |
+| trids 6, vc 1 | faster stream | 448-455 GB/s in all of them |
+| down in pairs of ring blocks per DEST section | fewer packs | down 95-100 -> 108-111 us: reverted |
+
+## Multicast version (replaced; last commit f883f2d7c6f)
+
+Buckets R = 1, 2, 4 in one piece. The owner of a K block multicast it to its team; gate and up were separate passes.
+
+### Full model (measured, `tests/test_prefill_model.py`, commit 0ae70cef2ca)
 
 Seconds are host wall time of the warmed-up program without trace, 1 user, no LM head, 512-token chunks (128 for the
 first line).
@@ -53,7 +239,7 @@ Checks: buckets R = 1, 2, 4 give the same bits (final x, KV of layers 0, 3, 51),
 two rows of different length and start in one call equal the same rows alone (R = 2 and 4); 300 repeated chunks per
 bucket: no hang, no differing bit.
 
-## Hang on multicasts (fixed)
+### Hang on multicasts (fixed)
 
 The first version hung with full chunks (R = 4 within 6 chunks, once R = 2): multicast writes never acknowledged on NoC1.
 Cause: several unlinked multicasts in flight from one sender (64 KB = 4 packets, then the second rectangle, then the
@@ -62,59 +248,7 @@ rectangle, a write barrier before each chain (activations, norms, KV broadcaster
 at a time did not cure it alone; it is still in. R = 4 went from 135 to 93 ms per chunk. Unexplained: in the first of the
 three hangs the triage tool also reported 14 differing bytes in one core's kernel text; not seen in the other two.
 
-## Floors (computed, `tt/prefill_floor.py`)
-
-Per chip, 52 layers, bfp8 weights, HiFi2 (32 cycles per tile matmul), 110 cores at 1.35 GHz, 510 GB/s (measured rate),
-weights read once per 512-token chunk (128-token chunk for the first line). ms.
-
-| tokens | FPU weights matmuls | FPU attention | weight reads | KV reads | floor = max(FPU, DRAM) |
-|---|---|---|---|---|---|
-| 128 | 5.3 | 0.0 | 13.2 | 0.0 | 13.2 |
-| 4096 | 170.6 | 4.8 | 105.6 | 0.3 | 175.4 |
-| 32768 | 1365.2 | 128.4 | 844.7 | 9.8 | 1493.6 |
-| 131072 | 5460.7 | 1644.9 | 3378.8 | 126.7 | 7105.6 |
-| 1048576 | 43685.4 | 97389.2 | 27030.3 | 7528.1 | 141074.6 |
-
-LoFi halves the FPU columns and HiFi4 doubles them. The exp of the attention weights (8 tiles per query row and KV tile
-row) is not in the table. The program has 104 matmul cores, so its own FPU bound is 110/104 = 1.06x the floor.
-
-## Design
-
-One program per chip loops over all layers for a chunk of 128 R tokens (R tile rows per core; buckets R = 1, 2, 4).
-
-- 104 matmul cores = 4 teams x 26 weight streams. A stream's tiles are read from DRAM once, by the first core of a chain
-  of four (one core per team), and forwarded core to core. Same DRAM tensors as decode, no second copy.
-- A team holds R tile rows; core s holds 8 of the 208 residual columns (fp32). Each matmul is a SUMMA: the owner of a
-  K block multicasts it to its team, every core multiplies it with its own weight columns.
-- Norms: per-core sums of squares, reduced and multicast within the team.
-- Attention: core s < 24 has head s / 3 and the KV blocks with logical position % 3 == s % 3. All KV, the chunk's own
-  included, is written to DRAM first and comes back through one broadcaster core, so a resumed prefill runs the same
-  arithmetic as a full one.
-- All-reduce over the ring: bf16 reduce-scatter + all-gather through 4 fabric cores (2 links x 2 directions).
-- Remaining cores: 4 fabric, 1 KV broadcaster, 1 unused.
-
-| stage (per layer) | cores | tile matmuls per tile row | bytes from DRAM (bfp8) |
-|---|---|---|---|
-| q, k, v, gate columns | 96 | 14976 | 16.3 MB |
-| attention | 96 (+ 1 broadcaster) | 64 per visible KV tile row | 34816 B per KV block |
-| o_proj | 104 | 6656 | 7.2 MB |
-| gate + up | 104 | 64896 | 70.6 MB |
-| down | 104 | 32448 | 35.3 MB |
-| 2 all-reduces | 4 fabric cores | - | - |
-
-## Ethernet link (measured, `tests/test_prefill_link.py`)
-
-GB/s per direction and link, one worker core per direction.
-
-| packet | write only | write + atomic, flush=0 | write + atomic, flush=1 |
-|---|---|---|---|
-| 8 KB | 21.5-22.7 | 22.4 | 14.7 |
-| 4 KB | ~18 | 15.5 | 9.1 |
-
-One worker driving both directions gets ~18 GB/s each. Multicasting whole partials costs 3 units of traffic per link
-against 1.75 for reduce-scatter + all-gather, hence the choice above.
-
-## Accuracy of one layer (measured, `tests/test_prefill_layer.py`)
+### Accuracy of one layer (measured, `tests/test_prefill_layer.py`)
 
 bfp8 weights and KV, HiFi2 matmuls, fp32 residual, bf16 activations, input = the reference's layer input. The four chips
 return identical bits. "Update" is output minus input. K and V are read back from DRAM, worst of chips 0 and 2.
@@ -132,7 +266,23 @@ return identical bits. "Update" is output minus input. K and V are read back fro
 
 Not separated yet: how much of this comes from bfp8 weights and how much from HiFi2 and bf16.
 
-## Stage times, before the multicast fix (measured, layer 0, median over the cores, us)
+### Serving interface (measured, `tests/test_prefill_serve.py`, commit 46f6126acc7)
+
+`Prefill.warmup(trace)`, `submit(rows, last_row)`. Traced and untraced runs give the same bits, chunks of 128 and 512
+tokens too, and two rows in one call equal each row alone. Logits of decode's head-only program on the hidden row:
+
+| prompt | KL against the reference | top-1 |
+|---|---|---|
+| short, 100 tokens | 4.5e-4 | right |
+| short, 256 tokens | 6.4e-5 | right |
+| long, 2777 tokens | 6.3e-5 | right |
+| long, 3008 tokens | 8.6e-4 | right |
+
+Wall time from tokens to the hidden row on the device, traced, no head: 128 tokens 35.3 ms, 256: 48.5, 512: 88.5,
+4096: 746, 32768: 6563. K of layer 0 at positions 1048064 to 1048575: rel. error 9.7e-3 (logits near 1M not checked).
+The rope table for 1M positions takes 268 MB of DRAM per chip.
+
+### Stage times, before the multicast fix (measured, layer 0, median over the cores, us)
 
 R = 4: last chunk of 3008 tokens. R = 1: second chunk of 256 tokens. FPU = the stage's tile matmuls per core x 32 cycles.
 
@@ -152,23 +302,7 @@ R = 4: last chunk of 3008 tokens. R = 1: second chunk of 256 tokens. FPU = the s
 | post norm + output write | 57 | - | 14 | - |
 | layer | about 2620 | | about 1019 | |
 
-## Serving interface (measured, `tests/test_prefill_serve.py`, commit 46f6126acc7, multicast version)
-
-`Prefill.warmup(trace)`, `submit(rows, last_row)`. Traced and untraced runs give the same bits, chunks of 128 and 512
-tokens too, and two rows in one call equal each row alone. Logits of decode's head-only program on the hidden row:
-
-| prompt | KL against the reference | top-1 |
-|---|---|---|
-| short, 100 tokens | 4.5e-4 | right |
-| short, 256 tokens | 6.4e-5 | right |
-| long, 2777 tokens | 6.3e-5 | right |
-| long, 3008 tokens | 8.6e-4 | right |
-
-Wall time from tokens to the hidden row on the device, traced, no head: 128 tokens 35.3 ms, 256: 48.5, 512: 88.5,
-4096: 746, 32768: 6563. K of layer 0 at positions 1048064 to 1048575: rel. error 9.7e-3 (logits near 1M not checked).
-The rope table for 1M positions takes 268 MB of DRAM per chip.
-
-## Stage times after the multicast fix (measured, layer 0, last chunk of the long text, median over the cores, us)
+### Stage times after the multicast fix (measured, layer 0, last chunk of the long text, median over the cores, us)
 
 | stage | R = 4 | FPU | R = 2 | FPU |
 |---|---|---|---|---|
@@ -184,117 +318,3 @@ The rope table for 1M positions takes 268 MB of DRAM per chip.
 | down | 250 | 118 | 163 | 59 |
 | all-reduce | 239 | - | 73 | - |
 | post norm + output write | 64 | - | 26 | - |
-
-## Attempts
-
-| what | expected | measured |
-|---|---|---|
-| compute kernel at O2 instead of O3 | fits the 69 KB kernel-config ring (O3: 80 KB program) | fits; speed at O3 unknown |
-| linked multicasts behind a barrier | no hang | no hang; R = 4: 135 -> 93 ms, R = 2: 79 -> 51, R = 1: 56 -> 37 per chunk |
-| ring of unicasts instead of multicasts, gate and up in one pass, two half-chunks in flight (R = 2 x 2) | 512 tokens: about 770 us per layer | layer 0: 1184 us per 512 tokens (from about 1780 at R = 4), same accuracy |
-| two ring blocks per DEST section (fewer fp32 packs) | down from 133 to about 90 us | 121-128 us: the pack is not the limit |
-| exp of the attention on the pack thread, 21-bit exp | attention from 57 to about 35 us | 46-49 us |
-| 10-instruction exp (quadratic, 2.1e-3 rms after bf16) | less | 42-43 us, output error unchanged (5.27e-3) |
-| bound: no products, no weights | - | q, k, v, gate columns still 80 us: the ring's hops are the limit. Eight flows (two hops of each team) shared one NoC row |
-| bound: no products | - | the feed-forward half still 294 us: the weight stream runs at about 360 GB/s there, not 510 |
-| teams of one left and one right column, turned by a row per team; ring order without shared links | weight stream near 510 GB/s, shorter waits | stream alone 455 GB/s by the last core (388 before); 4 layers of 512 tokens: 3945 -> 3489 us |
-| trids 6, vc 1 | faster stream | 448-455 GB/s in all of them |
-| down in pairs of ring blocks per DEST section | fewer packs | down 95-100 -> 108-111 us: reverted |
-
-## Ring version (tt/prefill.py)
-
-Activations go round a ring of the 26 cores of a team by unicast instead of multicasts; gate and up share one pass; two half
-chunks are in flight, so one half's all-reduce runs under the other half's matmuls. Buckets (R, halves): 1x1, 2x1, 2x2 = 128,
-256, 512 tokens. Same weights, KV format and interface.
-
-Measured, commits d6471808165 to 60bd97f3657: test_prefill_serve.py passes (traced = untraced bits, chunks of 128 = 512, two
-rows = alone, chips equal); buckets bit-identical (final x, KV of layers 0, 3, 51); 100 repeated chunks per bucket, 0 differ.
-Traced wall time from tokens to the hidden row, ms (best of 5 up to 512 tokens, else one run; clock not sampled):
-
-| tokens | multicast | ring, fast exp | ring, accurate exp |
-|---|---|---|---|
-| 128 | 35.3 | 22.5 | 21.7 |
-| 256 | 48.5 | 31.0 | 30.7 |
-| 512 | 88.5 | 54.2 | 54.6 |
-| 4096 | 746 | 466 | 480 |
-| 32768 | 6563 | 4188 | 4306 |
-
-KL against fp32 (final norm and head on the host in fp32), mean / p95 / top-1:
-
-| text | multicast | ring, fast exp | ring, accurate exp |
-|---|---|---|---|
-| short golden, 256 positions | 5.5e-4 / 2.1e-3 / 0.996 (rerun at R = 2) | 1.0e-3 / 1.7e-3 / 0.988 | 3.8e-4 / 1.5e-3 / 1.000 |
-| long golden, last 512 of 3008 | 0.183 / 1.02 / 0.895 | 0.125-0.136 / 0.52-0.60 / 0.932 | 0.201 / 1.17 / 0.906 |
-| 14 short texts, 5477 positions | 3.69e-3 / 8.13e-3 / 0.9883 | 3.03e-3 / 7.61e-3 / 0.9892 | 3.10e-3 / 7.86e-3 / 0.9879 |
-
-The first bound was 4.6e-4 / 0.996 on the short and 0.183 on the long golden: the fast exp misses the short one, the accurate
-exp the long one, multicast its own mean on the short one. The two texts rank the variants in opposite order. The ring was
-promoted once with the fast exp (f0cf6315eb4) against that bound and taken back (10e08c99eda).
-
-Variant and rule since then (the lead's decision, made before the runs it applies to): accurate exp, because it is closer to
-fp32; the two golden texts are diagnostics. The ring replaces multicast if (a) on the 14 texts and (b) in
-test_long_accuracy.py on long32k KL mean and p95 are at most 10 % above multicast's and top-1 at most 0.2 points below, and
-(c) test_generator.py passes, resumed = full bit for bit, and K and V after 32768 tokens are no worse than multicast's per
-layer. The ring at HiFi2 meets (a) with the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). 
-Candidate, fixed before the runs: attention (q, k, v, gate columns, scores and values, o) at HiFi3, feed-forward at HiFi2; the
-ring at HiFi2 runs along for comparison, HiFi3 everywhere only if the candidate misses the rule. Runs from snapshots of
-7276fcdc7cd or later (prefill sources as in d4d273ecfd2).
-
-(b), multicast, written down before any run of the ring (test_long_accuracy.py, long32k, prefill + decode, 7276fcdc7cd):
-
-| positions | n | KL mean | KL p95 | KL max | top-1 % |
-|---|---|---|---|---|---|
-| 8853.. | 703 | 0.00075 | 0.00429 | 0.029 | 99.29 |
-| 17069.. | 636 | 0.00115 | 0.00457 | 0.039 | 98.58 |
-| 32768.. | 741 | 0.00249 | 0.01227 | 0.250 | 98.11 |
-| all | 2080 | 0.00149 | 0.00659 | 0.250 | 98.65 |
-
-Limits from it: KL mean <= 0.00164, p95 <= 0.00725, top-1 >= 98.45.
-
-Results (KL mean / p95 / top-1 %). The ring with HiFi3 attention meets every condition and replaced multicast:
-
-| condition | multicast | limit | ring, attention HiFi3 | ring, HiFi2 |
-|---|---|---|---|---|
-| (a) 14 short texts, 5477 positions | 0.00369 / 0.00813 / 98.83 | 0.00406 / 0.00894 / 98.63 | 0.00260 / 0.00629 / 98.65 | 0.00310 / 0.00786 / 98.79 |
-| (b) long32k, 2080 positions | 0.00149 / 0.00659 / 98.65 | 0.00164 / 0.00725 / 98.45 | 0.00135 / 0.00551 / 99.09 | 0.00161 / 0.00633 / 98.85 |
-| (c) test_generator.py | pass | pass | pass | not run |
-| (c) resumed = full, bit for bit | yes | yes | yes | yes |
-| (c) K, V after 32768 tokens, layers worse than multicast | - | 0 of 52 | 0 of 52 (error 11-12 % lower on average) | 19-22 of 52 |
-
-Close to a limit: top-1 in (a), 10 positions fewer than multicast where 10.95 are allowed. Diagnostics, not conditions, HiFi3
-attention: short golden 6.3e-4 / 1.9e-3 / 99.61 (multicast 5.5e-4 / 2.1e-3 / 99.61), long golden 0.164 / 0.939 / 89.26
-(multicast 0.183 / 1.02 / 89.5).
-
-## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
-
-Simulated: bfp8 weights and KV as tt_metal packs them, bf16 activations into every weight matmul, at HiFi2 with the lowest of
-their 8 mantissa bits cut (srcB takes 7), the all-reduce in bf16. Not simulated: norms, rope, activation functions and the
-attention's own q and e, all exact here. The simulation with everything in fp32 gives the reference to 2e-7. Output rel. error:
-
-| layer | HiFi2, bf16 all-reduce (as built) | device | HiFi3/4 | HiFi3/4 and exact all-reduce |
-|---|---|---|---|---|
-| 0 | 4.99e-3 | 5.26e-3 | 4.63e-3 | 4.11e-3 |
-| 3 | 4.50e-3 | 4.50e-3 to 4.55e-3 | 4.17e-3 | 3.96e-3 |
-
-So in these layers the formats explain the device's error, and bfp8 weights and KV are most of it. The cut bit shrinks each
-product by 0.28 %: V has gain -2.7e-3 to -3.1e-3 on the device. The post norms remove most of it. Layer 0's remaining
-difference (about 1.7e-3 if independent) is not attributed. Predicted before the run: HiFi4 everywhere lowers layer 3 to
-about 4.17e-3 and layer 0 by about 0.36e-3. Measured (f883f2d7c6f, output error x 1e-3, 2560 tokens of the long text):
-
-| layer | multicast | ring, HiFi2 | HiFi3 attention | HiFi3 everywhere | HiFi4 everywhere |
-|---|---|---|---|---|---|
-| 0 | 5.25 | 5.24 | 4.94 | 4.63 | 4.61 |
-| 3 | 4.52 | 4.52 | 4.29 | 4.12 | 4.13 |
-| 7 | 4.49 | 4.48 | 4.30 | 4.12 | 4.13 |
-| 27 | 6.66 | 6.66 | 6.38 | 6.23 | 6.22 |
-| 51 | 6.60 | 6.60 | 6.31 | 6.10 | 6.10 |
-
-Layer 3 came out as predicted. Layer 0 improved by 0.63e-3, not 0.36e-3: the simulation misses something there. HiFi4 gives
-nothing over HiFi3.
-
-## Clock (measured, `tests/test_prefill_clock.py`, commit 499432b1142, ring version)
-
-512-token chunks back to back, traced: device stamps against the host clock give 0.98-1.16 GHz by chip, the driver's readings
-931-1275 MHz, against 1350 at idle. Power samples 53-198 W with a stated maximum of 125 W, 60-66 C of 90. Probably the power
-limit; the cause is not proven. Decode runs at 1343 MHz and about 90 W (the lead's measurement). FPU floors in this file are at
-1350 MHz; at 1050 MHz they are 1.29x higher.
