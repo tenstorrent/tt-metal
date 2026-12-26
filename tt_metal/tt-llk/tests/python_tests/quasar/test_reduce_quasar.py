@@ -15,13 +15,15 @@ from helpers.constraints import (
     get_valid_dest_accumulation_modes,
     get_valid_math_fidelities,
 )
+from helpers.data_format_inference import infer_data_formats
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import (
-    ReduceGapoolGolden,
-    ReduceGolden,
-    get_golden_generator,
-    truncate_to_bfloat16,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    FoldLayout,
+    ReduceSpec,
+    get_golden,
 )
+from helpers.golden_generators import ReduceGapoolGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
@@ -30,7 +32,6 @@ from helpers.llk_params import (
     PerfRunType,
     ReduceDimension,
     ReducePool,
-    format_dict,
 )
 from helpers.param_config import (
     DEST_DEPTH_BLOCK_COUNTS,
@@ -46,6 +47,10 @@ from helpers.perf.core import create_test_or_perf_config
 from helpers.reduce_perf_matrix import reduce_to_one_modes
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DENSE_TILES,
     DEST_SYNC,
@@ -263,47 +268,41 @@ def test_reduce_quasar(
 
     output_tile_cnt = 1 if is_reduce_to_one else tile_cnt
 
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
     if not is_perf:
-        if pool_type == ReducePool.Max:
-            generate_golden = get_golden_generator(ReduceGolden)
-            golden_src_A = src_A
-            if (
-                formats.input_format == DataFormat.Float32
-                and dest_acc == DestAccumulation.No
-            ):
-                # A 16-bit Dest truncates the Float32 datum; the golden would round it.
-                golden_src_A = truncate_to_bfloat16(src_A)
-            golden_tensor = generate_golden(
-                golden_src_A,
-                reduce_dim,
-                pool_type,
-                formats.output_format,
-                tile_cnt,
-                reduce_to_one=is_reduce_to_one,
-                tile_shape=tile_shape,
-                input_format=formats.input_format,
-            )
-        else:
-            generate_golden = get_golden_generator(ReduceGapoolGolden)
-            golden_tensor = generate_golden(
-                src_A,
-                src_B,
-                formats.output_format,
-                reduce_dim,
-                math_fidelity,
-                tile_cnt,
-                tile_shape=tile_shape,
-                input_format=formats.input_format,
-                dest_acc=dest_acc,
-            )
-            if is_reduce_to_one:
-                # Sum the fidelity-masked per-tile results so the golden still tracks fidelity.
-                golden_tensor = (
-                    golden_tensor.to(torch.float32)
-                    .view(tile_cnt, -1)
-                    .sum(dim=0)
-                    .to(format_dict[formats.output_format])
-                )
+        skip_if_direct_golden_unsupported("the heavyweight reduce golden")
+    if not is_perf and should_compute_direct_golden():
+        golden = get_golden(ReduceSpec(reduce_dim, pool_type, math_fidelity), QUASAR)
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=tile_shape.total_num_faces(),
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = golden.run(
+            [stimuli_A, stimuli_B],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=dest_acc,
+            # A Float32 input does not name its own register family, so a
+            # 16-bit Dest needs the format the harness configured.
+            dest_format=(
+                None
+                if dest_acc == DestAccumulation.Yes
+                else infer_data_formats(
+                    formats.input_format, formats.output_format, dest_acc
+                ).unpack_A_dst
+            ),
+            num_faces=tile_shape.total_num_faces(),
+            face_r_dim=tile_shape.face_r_dim,
+            num_faces_r_dim=tile_shape.num_faces_r_dim,
+            layout=FoldLayout(tile_cnt if is_reduce_to_one else 1),
+        )
 
         if dense_tiles:
             tiles = golden_tensor.view(
@@ -360,9 +359,9 @@ def test_reduce_quasar(
             NUM_FACES(tile_shape.total_num_faces()),
         ],
         "variant_stimuli": DenseReduceStimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             res_tile_dimensions=out_tile_dimensions,

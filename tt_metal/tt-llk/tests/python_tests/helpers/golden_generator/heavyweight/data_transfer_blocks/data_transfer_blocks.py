@@ -298,6 +298,10 @@ class DataTransferBlocks:
         """One matrix multiply, accumulated wider than its operands."""
         return self.arch.fpu.sum_of_products(srcB_rows, srcA_cols)
 
+    def fpu_column_max(self, srcA_face: torch.Tensor) -> torch.Tensor:
+        """GMPOOL, one SrcA face pooled to the maximum of each column."""
+        return self.arch.fpu.column_max(srcA_face)
+
     def fpu_models_fidelity(self, in_format: DataFormat) -> bool:
         """Whether a multiply on `in_format` decomposes into fidelity phases."""
         return self.arch.fpu.models_fidelity(in_format)
