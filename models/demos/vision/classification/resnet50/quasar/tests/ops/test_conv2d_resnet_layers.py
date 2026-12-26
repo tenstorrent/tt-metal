@@ -3,9 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Wider per-op conv2d coverage: the layer2 / layer3 / layer4 bottleneck convs that test_conv2d.py intentionally
-omits (its header notes the layer3/4 BLOCK_SHARDED convs overflow the uint16_t weights-DFB ring and the large
-layer4 shapes need a bigger grid). These mirror what models/.../tt/ttnn_functional_resnet50.py actually issues:
+Wider per-op conv2d coverage: the layer2 / layer3 / layer4 bottleneck convs that test_conv2d.py omits. These
+mirror what models/.../tt/ttnn_functional_resnet50.py actually issues:
 
   conv2 = 3x3 (stride 2 on the downsample/module1 block, else 1), act_block_h_override=32  -> TILIZE path
   conv1 / conv3 / downsample = 1x1                                                          -> MATMUL path
@@ -16,17 +15,17 @@ Inputs are pre-sharded to L1 height-sharded (as the model feeds conv1 the fold o
 residual) so conv2d takes the L1 path — NOT the DRAM path, whose single-slice writeback hits the unported
 Quasar slice_write (UNPAD_INPUT_WIDTH). Golden = torch.nn.functional.conv2d (+bias).
 
-CURRENT EXPECTATIONS (2026-07-15):
-  * The 3x3 conv2 cases exercise the Quasar tilize (conv_bmm_tilize) — they hit the tilize 0x19 (FPU
-    dest-dvalid ring leak) and will FAIL until the UnpackToDestEn tilize fix is the Quasar default (or until
-    the two-program split lands and becomes the routing for tilize convs). Kept here so the coverage exists
-    and flips green the moment the fix lands.
-  * The layer3/4 BLOCK_SHARDED cases (and the large 1x1 expansions 512->2048 / 1024->2048) may FATAL at DFB
-    creation on the 2-core emulator (weights-DFB ring / grid too small even with reshard). They are full-model
-    coverage for a real (many-core) Quasar; on the emulator expect the small height-sharded layer2 cases to be
-    the ones that actually fit.
-  * The 1x1 conv1/conv3/downsample cases use the matmul path (no tilize) — they are the ones most likely to
-    run on the emulator today (subject to the ring/grid caveat above).
+EXPECTATIONS:
+  * Every case runs to a PCC check, is a check of the host L1 error, or is skipped with the reason; none is an
+    expected fail.
+  * Host L1 error (_MIN_NODES): weights that do not fit a node's L1 on a small grid. HEIGHT_SHARDED keeps the
+    whole output width N on every node; BLOCK_SHARDED splits N over the grid columns.
+  * Skip: a 56x56 activation of 256 channels does not fit one node's L1.
+  * Skip on one node: the block-sharded 1x1 512 -> 2048, whose weights block (16 x 64 tiles) is more than one
+    compute buffer op moves. Nothing on the host checks that: the device assert stops it in a build with asserts,
+    and without them the program does not finish.
+  * The bias is as large as the outputs and every conv has the model's ReLU, so a wrong or mis-ordered bias
+    fails the PCC.
 
 Run (craq-sim / emulator, slow dispatch + forced JIT):
   TT_METAL_SIMULATOR=~/sim/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_FORCE_JIT_COMPILE=1 \
@@ -47,6 +46,14 @@ PCC = 0.97  # bf16 + MathFidelity.LoFi (matches the model's batch-1 LoFi config)
 HS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
 BS = ttnn.TensorMemoryLayout.BLOCK_SHARDED
 
+L1_ERROR = "exceeds Tensix unreserved L1 size"
+# Case id -> smallest number of compute nodes whose L1 holds the conv's weights. Below it the host rejects the conv.
+_MIN_NODES = {
+    "3x3_512to512_s2_14x14_asHS": 2,  # one node runs several height blocks: all three kernel rows stay resident
+    "3x3_512to512_s1_7x7_asHS": 2,
+    "1x1_1024to2048_s2_14x14_B": 2,  # one node holds all of N: 32 x 64 weight tiles, 4 MB
+}
+
 
 def _run_conv2d_l1(
     mesh_device,
@@ -61,6 +68,7 @@ def _run_conv2d_l1(
     shard_layout,
     reshard_if_not_optimal,
     act_block_h_override,
+    min_nodes=1,
     pcc=PCC,
 ):
     torch.manual_seed(0)
@@ -73,39 +81,31 @@ def _run_conv2d_l1(
     stride = (stride, stride) if isinstance(stride, int) else stride
     padding = (padding, padding) if isinstance(padding, int) else padding
 
-    # --- Sweep guards (all arches): imperatively xfail the known-failing buckets so the run stays green
-    # instead of FATAL-ing / asserting / hanging. All three are pre-existing, arch-general quasar conv2d
-    # limitations (they fail the same way on WH and the Quasar emulator), not the split routing, and none is
-    # on the model's on-device path (downsamples are host-fallbacked; layer4's big weights ride the K-spill
-    # split covered by test_conv2d_layer4_l1_fit.py).
-    k_tiles = math.ceil(in_channels * kh * kw / 32)  # per-core resident weight height (HS: N not split)
     n_tiles = math.ceil(out_channels / 32)
     is_1x1 = tuple(kernel_size) == (1, 1)
-    if is_1x1 and shard_layout == BS:
-        pytest.xfail(
-            "BLOCK_SHARDED 1x1 with non-tile-aligned NHW: this test pre-shards row-major at exact NHW "
-            "(e.g. 784/196, not multiples of 32), so block-sharding splits it to a sub-tile shard height "
-            "(14/4) that tensor_layout rejects. Pre-existing block-shard limitation for un-padded shapes."
-        )
-    if k_tiles * n_tiles >= 1024:
-        pytest.xfail(
-            f"whole-weight footprint {k_tiles}x{n_tiles}={k_tiles * n_tiles} tiles (~{k_tiles * n_tiles * 2 // 1024} "
-            "MB/core) overflows L1 without K-spill; this forced-HS/L1 path does not K-spill (layer4 K-spill "
-            "is covered by test_conv2d_layer4_l1_fit.py)."
+    grid = device.compute_with_storage_grid_size()
+    max_cores = grid.x * grid.y
+    nhw = batch_size * input_height * input_width
+
+    act_bytes_per_node = nhw * in_channels * 2 // max_cores  # bfloat16
+    if act_bytes_per_node > 1_500_000:
+        pytest.skip(
+            f"activation of {act_bytes_per_node} B per node on {max_cores} node(s): input and output shards do not "
+            "fit one node's L1; run on a larger grid."
         )
 
     torch_input_nchw = torch.randn((batch_size, in_channels, input_height, input_width), dtype=torch.bfloat16).float()
     torch_weight = torch.randn((out_channels, in_channels, kh, kw), dtype=torch.bfloat16).float()
-    torch_bias = torch.randn((1, 1, 1, out_channels), dtype=torch.bfloat16).float()
-    torch_golden = torch.nn.functional.conv2d(
-        torch_input_nchw, torch_weight, bias=torch_bias.reshape(-1), stride=stride, padding=padding
+    # As large as the outputs (std sqrt(fan-in)), so a missing, misplaced or mis-ordered bias fails the PCC.
+    torch_bias = torch.randn((1, 1, 1, out_channels), dtype=torch.bfloat16).float() * math.sqrt(in_channels * kh * kw)
+    torch_golden = torch.relu(
+        torch.nn.functional.conv2d(
+            torch_input_nchw, torch_weight, bias=torch_bias.reshape(-1), stride=stride, padding=padding
+        )
     )
 
     # --- pre-shard activation into L1 (height-sharded) so conv2d takes the L1 path (not DRAM slicing) ---
-    nhw = batch_size * input_height * input_width
     flat = torch.permute(torch_input_nchw, (0, 2, 3, 1)).reshape(1, 1, nhw, in_channels).contiguous()
-    grid = device.compute_with_storage_grid_size()
-    max_cores = grid.x * grid.y
     num_cores = max(c for c in range(1, max_cores + 1) if nhw % c == 0)
     shard_h = nhw // num_cores
     core_grid = ttnn.num_cores_to_corerangeset(num_cores, grid, True)
@@ -117,6 +117,22 @@ def _run_conv2d_l1(
         use_height_and_width_as_shard_shape=True,
     )
     tt_input = ttnn.from_torch(flat, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(device, in_mem)
+    if is_1x1 and shard_layout == BS and stride == (1, 1):
+        # The block-sharded 1x1 stride-1 conv runs as a matmul straight from its input shards, so give it what the
+        # model gives it: the tile-layout, BLOCK_SHARDED tensor the model builds before layer 4 with
+        # to_memory_config (ttnn_functional_resnet50.py, block_mem_config: shard =
+        # [nearest_32(NHW // grid.y), C // grid.x]) and that every conv after it hands on. A row-major shard
+        # that is not tile high (the height-sharded input above) cannot be tilized by the original
+        # ttnn.to_layout either.
+        in_mem = ttnn.create_sharded_memory_config_(
+            [32 * math.ceil(nhw / grid.y / 32), in_channels // grid.x],
+            ttnn.CoreGrid(x=grid.x, y=grid.y),
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            ttnn.ShardOrientation.ROW_MAJOR,
+            tile_layout=True,
+            use_height_and_width_as_shard_shape=True,
+        )
+        tt_input = ttnn.from_torch(flat, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT).to(device, in_mem)
     tt_weight = ttnn.from_torch(torch_weight, dtype=ttnn.bfloat16)
     tt_bias = ttnn.from_torch(torch_bias, dtype=ttnn.bfloat16)
 
@@ -125,12 +141,13 @@ def _run_conv2d_l1(
         shard_layout=shard_layout,
         reshard_if_not_optimal=reshard_if_not_optimal,
         act_block_h_override=act_block_h_override,
+        activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
     )
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, packer_l1_acc=True
     )
 
-    out, [oh, ow], [tt_weight, tt_bias] = ttnn.experimental.quasar.conv2d(
+    conv_kwargs = dict(
         input_tensor=tt_input,
         weight_tensor=tt_weight,
         bias_tensor=tt_bias,
@@ -151,6 +168,11 @@ def _run_conv2d_l1(
         return_weights_and_bias=True,
         dtype=ttnn.bfloat16,
     )
+    if max_cores < min_nodes:
+        with pytest.raises(RuntimeError, match=L1_ERROR):
+            ttnn.experimental.quasar.conv2d(**conv_kwargs)
+        return
+    out, [oh, ow], [tt_weight, tt_bias] = ttnn.experimental.quasar.conv2d(**conv_kwargs)
 
     tt_out = ttnn.to_torch(ttnn.from_device(out)).reshape(batch_size, oh, ow, -1)[:, :, :, :out_channels]
     tt_out = torch.permute(tt_out, (0, 3, 1, 2))
@@ -191,7 +213,7 @@ def _id(cfg):
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize("cfg", _LAYER_CONV2_3x3, ids=[_id(c) for c in _LAYER_CONV2_3x3])
 def test_quasar_conv2d_layer_conv2_3x3(mesh_device, cfg):
-    """layer2/3/4 conv2 (3x3) — the TILIZE path. Blocked on the tilize 0x19 fix (see module docstring)."""
+    """layer2/3/4 conv2 (3x3) — the conv kernel (tilize + matmul)."""
     ic, oc, h, w, k, s, p, shard, reshard, abh = cfg
     _run_conv2d_l1(
         mesh_device,
@@ -205,6 +227,7 @@ def test_quasar_conv2d_layer_conv2_3x3(mesh_device, cfg):
         shard_layout=shard,
         reshard_if_not_optimal=reshard,
         act_block_h_override=abh,
+        min_nodes=_MIN_NODES.get(_id(cfg), 1),
     )
 
 
@@ -214,6 +237,9 @@ def test_quasar_conv2d_layer_conv2_3x3(mesh_device, cfg):
 def test_quasar_conv2d_layer_conv_1x1(mesh_device, cfg):
     """layer2/3/4 conv1 / conv3 / downsample (1x1) — the MATMUL path (no tilize)."""
     ic, oc, h, w, k, s, p, shard, reshard, abh = cfg
+    grid = mesh_device.compute_with_storage_grid_size()
+    if _id(cfg) == "1x1_512to2048_s1_7x7_B" and grid.x * grid.y < 2:
+        pytest.skip("one node holds all of N: a weights block of 16 x 64 tiles is more than one buffer op moves")
     _run_conv2d_l1(
         mesh_device,
         in_channels=ic,
@@ -226,15 +252,14 @@ def test_quasar_conv2d_layer_conv_1x1(mesh_device, cfg):
         shard_layout=shard,
         reshard_if_not_optimal=reshard,
         act_block_h_override=abh,
+        min_nodes=_MIN_NODES.get(_id(cfg), 1),
     )
 
 
 # ---------------------------------------------------------------------------------------------------------
-# [#48552] layer3/4 forced to HEIGHT_SHARDED instead of the model's default BLOCK_SHARDED. On the 2-core
-# emulator block-sharding buys nothing and hits the block-sharded fused conv's ERROR_TRISC1 0x0119;
-# HEIGHT_SHARDED runs them like layer1/2.
-# Earlier this hit the uint16 weights-DFB ring limit -> main commit 6079b5f widened ring_size to uint32, so
-# they should now fit. If these PASS, gate the model's height_sharding=True for layer3/4 on Quasar.
+# Layer 3/4 shapes forced to HEIGHT_SHARDED instead of the model's BLOCK_SHARDED. The layer 4 downsample
+# (1x1 1024->2048 stride 2) is not here: height-sharded it fits no grid, and test_conv2d_layer4_l1_fit.py checks
+# that host error.
 # Run just these:  -k as_hs
 # fmt: off
 _LAYER34_AS_HS_3x3 = [
@@ -249,7 +274,6 @@ _LAYER34_AS_HS_1x1 = [
     (512, 1024, 28, 28, (1, 1), 2, 0, HS, True, 32),  # layer3 downsample (28->14)
     (1024, 512, 14, 14, (1, 1), 1, 0, HS, True, 32),  # layer4 conv1
     (512, 2048, 7,  7,  (1, 1), 1, 0, HS, True, 32),   # layer4 conv3
-    (1024, 2048, 14, 14, (1, 1), 2, 0, HS, True, 32),  # layer4 downsample (14->7)
 ]
 # fmt: on
 
@@ -263,7 +287,7 @@ def _id_hs(cfg):
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize("cfg", _LAYER34_AS_HS_3x3, ids=[_id_hs(c) for c in _LAYER34_AS_HS_3x3])
 def test_quasar_conv2d_layer34_as_hs_3x3(mesh_device, cfg):
-    """layer3/4 conv2 (3x3) forced HEIGHT_SHARDED (vs the model's BLOCK_SHARDED) to dodge the fused 0x19."""
+    """layer3/4 conv2 (3x3) forced HEIGHT_SHARDED (vs the model's BLOCK_SHARDED)."""
     ic, oc, h, w, k, s, p, shard, reshard, abh = cfg
     _run_conv2d_l1(
         mesh_device,
@@ -277,6 +301,7 @@ def test_quasar_conv2d_layer34_as_hs_3x3(mesh_device, cfg):
         shard_layout=shard,
         reshard_if_not_optimal=reshard,
         act_block_h_override=abh,
+        min_nodes=_MIN_NODES.get(_id_hs(cfg), 1),
     )
 
 
@@ -298,4 +323,5 @@ def test_quasar_conv2d_layer34_as_hs_1x1(mesh_device, cfg):
         shard_layout=shard,
         reshard_if_not_optimal=reshard,
         act_block_h_override=abh,
+        min_nodes=_MIN_NODES.get(_id_hs(cfg), 1),
     )

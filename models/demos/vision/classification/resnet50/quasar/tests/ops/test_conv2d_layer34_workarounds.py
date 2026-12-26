@@ -3,41 +3,26 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Pre-full-model validation for the layer3/layer4 bring-up workarounds on the 2-core Quasar emulator (#48552).
+Layer 3 / layer 4 convs on Quasar in the shard layouts the model does not use by default, one conv at a time.
 
-Two independent workarounds are exercised here so they can be validated in ISOLATION before the e2e model run:
+  1. LAYER 3 -> HEIGHT_SHARDED (test_quasar_conv2d_layer3_hs, _tiled_input): every distinct layer 3 conv shape
+     forced HEIGHT_SHARDED, with a row-major input and with the tile-layout input the model feeds the 3x3 convs.
+  2. LAYER 3 downsample BLOCK_SHARDED (test_quasar_conv2d_layer3_downsample_bs): the model's routing for it.
+  3. LAYER 4 -> DRAM output-height slicing (test_quasar_conv2d_layer4_dram_sliced). Slicing shrinks the
+     activation a node holds per slice, not the weights: HEIGHT_SHARDED keeps the whole output width on every
+     node. A case whose weights do not fit a small grid is a check of the host error, not an expected fail.
 
-  1. LAYER 3 -> HEIGHT_SHARDED (test_quasar_conv2d_layer3_hs).
-     Layer3 block-sharded conv2 hits the fused conv_bmm_tilize_metal2 0x0119 hang (first DEST bank reuse). Layer3
-     weights are small enough to fit HEIGHT_SHARDED (per-core N * act_block_w(per-filter-row K) stays under the
-     DFB/L1 budget -- unlike layer4), so HEIGHT_SHARDED both fits AND routes off the fused path. These cases
-     should PASS.
-
-  2. LAYER 4 -> DRAM height-slicing (test_quasar_conv2d_layer4_dram_sliced).
-     Layer4 cannot be HEIGHT_SHARDED (full-N weights ~4.7 MB > the 4 MB L1 bank) and block-sharded on 2 cores hits
-     the same fused 0x0119 hang. This test routes layer4 convs through the DRAM output-height-slicing path
-     (slice_config = Conv2dSliceConfig(Conv2dDRAMSliceHeight, num_slices)), which re-enters conv2d_L1 per
-     output-height slice.
-     CAVEAT (this is the open question this test answers): DRAM HEIGHT-slicing shrinks the per-slice ACTIVATION
-     footprint, NOT the weights (full-N x K resident in every slice) and NOT the per-slice sub-conv's shard
-     scheme. So if layer4's blocker is the weights fit or the fused-conv hang, height-slicing will NOT resolve it
-     (expect FATAL or hang), and layer4 needs a larger grid (num_cores_c >= 4) or the fused-hang LLK fix instead.
-     If it PASSES, DRAM slicing is a viable layer4 route and we wire it into the model.
-
-Run (craq-sim / emulator, forced JIT):
-  TT_METAL_FORCE_JIT_COMPILE=1 \
-  TTNN_CONFIG_OVERRIDES='{"enable_fast_runtime_mode": false, "enable_logging": true}' \
+Run (ttsim or emulator, slow dispatch):
   pytest -q models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer34_workarounds.py
-
-  -k layer3_hs           # just the layer3 HEIGHT_SHARDED workaround
-  -k layer4_dram_sliced  # just the layer4 DRAM-slicing experiment
+  -k layer3_hs           # just the layer 3 HEIGHT_SHARDED cases
+  -k layer4_dram_sliced  # just the layer 4 DRAM-slicing cases
 """
 
 import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_quasar, is_wormhole_b0
+from models.common.utility_functions import is_wormhole_b0
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.999
@@ -179,13 +164,12 @@ def _run_conv(
 # fmt: off
 _LAYER3_HS = [
     (512, 256, 28, 28, (1, 1), 1, 0),   # layer3_module1.conv1
-    (256, 256, 28, 28, (3, 3), 2, 1),   # layer3_module1.conv2 (28->14)  <- the fused-0x19 case, dodged by HS
+    (256, 256, 28, 28, (3, 3), 2, 1),   # layer3_module1.conv2 (28->14)
     (256, 1024, 14, 14, (1, 1), 1, 0),  # layer3.conv3 (expand)
     (1024, 256, 14, 14, (1, 1), 1, 0),  # layer3.conv1 (modules 2-6)
     (256, 256, 14, 14, (3, 3), 1, 1),   # layer3.conv2 (modules 2-6)
-    # NOTE: layer3_module1.downsample (512->1024 s2 @28x28) is NOT here -- HEIGHT_SHARDED N-HALVES it (device out
-    # = 512 ch, not 1024): the stride-2 1x1 downsample N-halving bug (NOT a DFB-ring overflow; ring is uint32 and
-    # its weights are ~1MB). It stays BLOCK_SHARDED in the model; validated separately below.
+    # layer3_module1.downsample (512->1024 s2 @28x28) HEIGHT_SHARDED: test_conv2d_layer3_downsample_split.py.
+    # BLOCK_SHARDED (the model's routing): test_quasar_conv2d_layer3_downsample_bs below.
 ]
 # fmt: on
 
@@ -199,7 +183,7 @@ def _id3(cfg):
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize("cfg", _LAYER3_HS, ids=[_id3(c) for c in _LAYER3_HS])
 def test_quasar_conv2d_layer3_hs(mesh_device, cfg):
-    """Layer3 convs forced HEIGHT_SHARDED (the workaround that both fits and dodges the fused conv_bmm 0x19)."""
+    """Layer3 convs forced HEIGHT_SHARDED."""
     ic, oc, h, w, k, s, p = cfg
     # The no-spill 3x3 path keeps one full weight block (K = 72 tiles x 8 output tiles, ~1.2 MB bf16) in L1, which
     # does not fit next to the activation buffers in Wormhole's 1.5 MB L1.
@@ -252,10 +236,8 @@ def test_quasar_conv2d_layer3_hs_tiled_input(mesh_device, cfg):
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_quasar_conv2d_layer3_downsample_bs(mesh_device):
-    """layer3_module1 downsample (512->1024 s2 @28x28) BLOCK_SHARDED -- the ONLY layer3 conv that can't be HS
-    (HS N-halves it). Its weights fit block-sharded on 2 cores (~512 KB). This validates whether block-sharded
-    produces CORRECT output (1024 ch) without hitting the fused conv_bmm 0x19. If it PASSES, layer3 is fully
-    functional (5 HS convs + this 1 block downsample). If it hangs/N-halves, the downsample needs option A."""
+    """layer3_module1 downsample (512->1024 s2 @28x28) BLOCK_SHARDED, the model's routing for it: all 1024 output
+    channels, PCC against torch."""
     _run_conv(
         mesh_device,
         in_channels=512,
@@ -271,69 +253,40 @@ def test_quasar_conv2d_layer3_downsample_bs(mesh_device):
 
 
 # ---------------------------------------------------------------------------
-# Workaround 2: LAYER 4 -> DRAM height-slicing (EXPERIMENT; see module docstring caveat)
-#   (in_ch, out_ch, H, W, kernel, stride, pad, num_slices, shard_layout)
+# LAYER 4 -> DRAM height-slicing
+#   (in_ch, out_ch, H, W, kernel, stride, pad, num_slices, shard_layout, min_nodes)
+#   min_nodes: smallest number of compute nodes whose L1 holds the conv's weights (slicing does not shrink them).
+#   The 1x1 stride-2 downsample (1024 -> 2048) fits no grid HEIGHT_SHARDED; test_conv2d_layer4_l1_fit.py checks
+#   that host error, so it is not repeated here.
 # ---------------------------------------------------------------------------
 # fmt: off
 _LAYER4_DRAM = [
-    (512,  512,  14, 14, (3, 3), 2, 1, 2, HS),   # layer4_module1.conv2 (14->7)
-    (512,  512,  7,  7,  (3, 3), 1, 1, 2, HS),   # layer4.conv2 (modules 2-3)
-    (1024, 512,  14, 14, (1, 1), 1, 0, 2, HS),   # layer4.conv1
-    (512,  2048, 7,  7,  (1, 1), 1, 0, 2, HS),   # layer4.conv3 (expand)
-    (1024, 2048, 14, 14, (1, 1), 2, 0, 2, HS),   # layer4_module1.downsample (14->7)
+    (512,  512,  14, 14, (3, 3), 2, 1, 2, HS, 4),   # layer4_module1.conv2 (14->7)
+    (512,  512,  7,  7,  (3, 3), 1, 1, 2, HS, 4),   # layer4.conv2 (modules 2-3)
+    (1024, 512,  14, 14, (1, 1), 1, 0, 2, HS, 1),   # layer4.conv1
+    (512,  2048, 7,  7,  (1, 1), 1, 0, 2, HS, 1),   # layer4.conv3 (expand)
 ]
 # fmt: on
 
+L1_ERROR = "exceeds Tensix unreserved L1 size"
+
 
 def _id4(cfg):
-    ic, oc, h, w, k, s, p, ns, _ = cfg
+    ic, oc, h, w, k, s, p, ns, _, _ = cfg
     return f"{k[0]}x{k[1]}_{ic}to{oc}_s{s}_{h}x{w}_dram{ns}"
-
-
-# DRAM slicing doesn't shrink the weights. On a grid smaller than the full 32-core Quasar part these layer4 weight
-# buffers don't fit in L1 (TT_FATAL ring_bytes <= unreserved_l1_size). The 3x3 convs fit on the full part; the
-# 1x1 stride-2 downsample does not fit on any Quasar grid.
-_FULL_QUASAR_GRID_CORES = 32
-_DRAM_SLICE_L1_XFAIL = pytest.mark.xfail(
-    condition=is_quasar(),
-    reason="Expected: DRAM slicing doesn't shrink layer4 weights; they overflow L1",
-    strict=False,
-)
-
-
-def _weights_overflow_small_grid(cfg):
-    return cfg[4] == (3, 3)
-
-
-def _dram_param(cfg):
-    ic, oc, h, w, k, s, p, ns, _ = cfg
-    weights_overflow = (ic, oc, s) == (1024, 2048, 2)
-    return pytest.param(cfg, id=_id4(cfg), marks=[_DRAM_SLICE_L1_XFAIL] if weights_overflow else [])
 
 
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-@pytest.mark.parametrize("cfg", [_dram_param(c) for c in _LAYER4_DRAM])
+@pytest.mark.parametrize("cfg", _LAYER4_DRAM, ids=[_id4(c) for c in _LAYER4_DRAM])
 def test_quasar_conv2d_layer4_dram_sliced(mesh_device, cfg):
-    """Layer4 convs via the DRAM output-height-slicing path. See the module docstring: this ANSWERS whether DRAM
-    slicing is a viable layer4 route (it only helps activation footprint, not the weights fit or the fused hang)."""
-    # 2-core Quasar-emulator experiment: DRAM slicing only trims the activation footprint, NOT the layer4 weight
-    # residency, which overflows WH's ~1.5 MB/core L1 (DFB region 2.3-4.6 MB > 1.5 MB max). WH runs layer4 via
-    # mainline conv2d resharded across the full grid. Quasar-emulator-scoped -> skip on WH (run on Quasar).
+    """Layer4 convs via the DRAM output-height-slicing path: PCC against torch where the weights fit, the host L1
+    error where they do not."""
+    # Sized for Quasar's L1 (about 3.7 MB per node); the weights do not fit Wormhole's 1.5 MB.
     if is_wormhole_b0():
-        pytest.skip(
-            "2-core Quasar-emulator layer4 DRAM-slicing experiment; layer4 weight residency overflows WH L1. Run on Quasar."
-        )
-    grid = mesh_device.compute_with_storage_grid_size()
-    if is_quasar() and _weights_overflow_small_grid(cfg) and grid.x * grid.y < _FULL_QUASAR_GRID_CORES:
-        pytest.xfail(
-            "DRAM slicing doesn't shrink layer4 3x3 weights; they overflow L1 on a grid smaller than the full "
-            "32-core Quasar part"
-        )
-    ic, oc, h, w, k, s, p, num_slices, shard = cfg
-    slice_config = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=num_slices)
-    _run_conv(
-        mesh_device,
+        pytest.skip("Sized for Quasar L1; the layer4 weights overflow Wormhole's 1.5 MB per core.")
+    ic, oc, h, w, k, s, p, num_slices, shard, min_nodes = cfg
+    conv = dict(
         in_channels=ic,
         out_channels=oc,
         input_height=h,
@@ -343,5 +296,11 @@ def test_quasar_conv2d_layer4_dram_sliced(mesh_device, cfg):
         padding=p,
         shard_layout=shard,
         input_in_dram=True,
-        slice_config=slice_config,
+        slice_config=ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=num_slices),
     )
+    grid = mesh_device.compute_with_storage_grid_size()
+    if grid.x * grid.y < min_nodes:
+        with pytest.raises(RuntimeError, match=L1_ERROR):
+            _run_conv(mesh_device, **conv)
+        return
+    _run_conv(mesh_device, **conv)
