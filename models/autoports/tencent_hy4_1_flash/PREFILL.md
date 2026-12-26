@@ -327,6 +327,27 @@ What holds the matmuls back (P4, p_fmm1, 128 tokens, layer 2, one run each): att
 sending the weights 154, without both 155 (FPU floor 22). Matmul 1: 126, 128, 107, 104 (floor 5). So DRAM is not the limit, but the
 multicasts along the rows and the handshake of every step. o_proj and matmuls 2 and 3 are not measured this way.
 
+### Same bits every time? Fill and decode asked apart (tests/test_p_repeat.py, p_fillrep, ee330d86fab, 26.12. 08:27-08:33)
+
+p_big2048 had failed on "repeats differ" for a prompt of 2460 tokens. That test compared logits behind fill plus 52 decode steps, so it
+could not say which of the two differs; my first report suspected the 512 chunk at 2048 without proof. Asked apart, 42 layers:
+
+| Prompt, tokens per chunk | Prefill's state, 6 fills, garbage first | Decode, 8 times 52 steps from one state |
+|---|---|---|
+| mixed4k 2460, 512 | equal | 2 of 7 differ from the first |
+| mixed4k 2460, 2048 (+ 411 in a 512 chunk) | equal | 6 of 7 differ, all to the same second outcome |
+| mixed4k 3150, 2048 | equal | equal |
+| mixed4k 2049, 512 | equal | all 8 different |
+| code 1500, 512 | equal | equal |
+
+So the fault was in one-user decode past 2048 tokens (sparse layers' list of chosen groups; found by a3ba5884bfddab64e, fixed by the
+main session in 88d229b476c, its test still to run). Garbage of two kinds is written over latents, keys, open groups and rings before
+every fill, so a read that comes before its write would show. What this does not cover: L1 and the DRAM between the attention's steps
+(P5's p_p_dsafresh), other texts, chunks between other users' steps (the soak below).
+
+The soak (test_p_prompt.py stress=N) now does the same between its chunks: prompts of 2048, 2049 and 2460 tokens besides the first case's,
+garbage first, logits and the slot's whole state compared, and all state that is not the slot's; one chunk in five starts at 2048.
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,

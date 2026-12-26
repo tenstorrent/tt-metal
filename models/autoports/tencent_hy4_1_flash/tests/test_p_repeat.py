@@ -31,7 +31,7 @@ class State:
 
     def read(self):
         ttnn.synchronize_device(self.m)
-        return [np.stack([ttnn.to_torch(x).numpy().reshape(x.shape[-2], x.shape[-1]).astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(t)]) for t in self.t]
+        return [np.stack([ttnn.to_torch(x).numpy().reshape(x.shape[-2], x.shape[-1]).astype(np.uint32, copy=False) for x in ttnn.get_device_tensors(t)]) for t in self.t]
 
     def write(self, arrays):
         ttnn.synchronize_device(self.m)
@@ -43,8 +43,16 @@ class State:
     def junk(self, kind):
         self.write([np.full((4, t.shape[-2], t.shape[-1]), v, np.uint32) for v, t in zip(JUNK[kind], self.t)])
 
-    def compare(self, a, ka, b, kb, end):
-        """a, b: states that began as garbage ka, kb -> (differing words of real tokens, of tokens behind the end, lines)"""
+    def pages(self, slot):
+        """page numbers of a slot in each tensor: all its blocks in every layer, its open groups, its rings"""
+        d, n = self.d, max(len(self.d.dsa), 1)
+        blocks = np.unique(d.table[slot][d.table[slot] > 0]).astype(int)
+        return [(np.arange(n)[:, None, None] * d.pool_blocks * 16 + blocks[None, :, None] * 16 + np.arange(16)).reshape(-1), (np.arange(n)[:, None] * d.key_pages + blocks).reshape(-1),
+                np.arange(n) * 16 + slot, ((np.arange(len(d.swa)) * d.rings + slot)[:, None] * 32 + np.arange(32)).reshape(-1)]  # fmt: skip
+
+    def compare(self, a, ka, b, kb, end, at=None):
+        """a, b: states that began as garbage ka, kb -> (differing words of real tokens, of tokens behind the end, lines). at: they
+        hold only these pages (pages(0))"""
         real = behind = 0
         lines, d = [], self.d
         col = {int(b): i for i, b in reversed(list(enumerate(d.table[0]))) if b}
@@ -52,8 +60,8 @@ class State:
             diff = (x != y) & ~((x == JUNK[ka][k]) & (y == JUNK[kb][k]))
             if not diff.any():
                 continue
-            for chip, page in np.argwhere(diff.any(-1)):
-                w = np.flatnonzero(diff[chip, page])
+            for chip, i in np.argwhere(diff.any(-1)):
+                w, page = np.flatnonzero(diff[chip, i]), i if at is None else at[k][i]
                 if k == 0:
                     layer, rest = divmod(int(page), d.pool_blocks * 16)
                     toks = {col.get(rest // 16, -1) * 256 + rest % 16 * 16 + int(chip) * 4 + int(v) // 8 % 4 for v in w}

@@ -8,16 +8,18 @@ Only the assistant's tokens are scored, as in test_model.py: in other text (mixe
 Passes if the prefilled run is within 0.05 nats of the forced one and not more than 0.01 further from the golden than that one is.
 Prefill comes first, when the state holds what the captures left (pad tokens), so a part of the state that it does not write shows
 as a difference; then the forced run, which overwrites it; then prefill again: the logits must be the first ones bit for bit.
-stress=N: then N chunks of mixed sizes, texts, starts and lengths with decode steps between some, for hangs that come once in many
-chunks, the steps for one user or for 16 (15 users in slots 1 .. 15). After every 50 chunks a 16-user step, and directly behind it the
-first case's prompt: its logits must be those from before the chunks bit for bit, and so must the tokens of the 16-user step, whose
-users' state no chunk may touch. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang."""
+stress=N: then N chunks of mixed sizes, texts, starts and lengths (one in five starts at token 2048) with decode steps between some,
+for hangs that come once in many chunks, the steps for one user or for 16 (15 users in slots 1 .. 15). After every 50 chunks, for the
+first case's prompt and for prompts of 2048, 2049 and 2460 tokens: the slot's state becomes garbage (two kinds, in turns), then a
+16-user step and directly behind it the prompt and one decode step. Its logits and its whole state in DRAM must be those from before
+the chunks bit for bit, and so must the tokens of the 16-user step and all state that is not the slot's. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang."""
 import os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tests import p_dump
+from models.autoports.tencent_hy4_1_flash.tests.test_p_repeat import JUNK, State
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY
@@ -38,7 +40,7 @@ def main(cases, sizes):
         t0 = time.time()
         W = Weights(m, ck)
         arena = Arena(m, max(M.PM_TOP + 4 * M.PM_GEN, SIZE))
-        blocks = max(256, max(n + k for _, n, k in cases) // 256 + 18)
+        blocks = max(48 if n else 256, max(n + k for _, n, k in cases) // 256 + 18)  # stress reads the whole state often
         u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=blocks, arena=arena, slots=16 if n else 1)
         six = SixteenUsers(u, bail=300_000_000) if n else None
         u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks - 15)[: u.d.table.shape[1]])
@@ -83,14 +85,14 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     say("start")
     dump = p_dump.start(c, u.d.arena.l1, beat)
 
-    def first():
+    def first(text, n):
         ids = texts[names.index(text)]
         for at in range(0, n - 1, sizes[-1]):
             k = min(sizes[-1], n - 1 - at)
             p.chunk(0, ids[at : at + k + 2], at, k)
         u.force(ids[n - 1 : n + 2], n - 1)
         u.step()
-        return u.d.read_logits()
+        return u.d.read_logits().copy()
 
     def users(q):
         """a step of 15 users at position q, each in its text from another place on"""
@@ -104,20 +106,44 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     users(P)
     t16 = np.asarray(six.tokens(six.one.feed)).copy()
     l16 = six.read_logits()[1:].copy()
-    a, t0, count, wrong = first(), time.time(), dict.fromkeys(sizes, 0), []
+    st, prompts = State(m, u.d), list(dict.fromkeys([(text, n), ("mixed4k", 2048), ("mixed4k", 2049), ("mixed4k", 2460)]))
+    mine, turn, ref, others = st.pages(0), 0, {}, None
+    t0, count, wrong = time.time(), dict.fromkeys(sizes, 0), []
 
     def check(i):
-        feed = users(P)
-        same = np.array_equal(a, first())  # its first chunk is submitted while the 16-user step runs
-        same16 = np.array_equal(t16, np.asarray(six.tokens(feed)))
-        print(f"RES stress, behind {i} chunks: the prompt directly behind a 16-user step: logits {'equal' if same else 'DIFFERENT'}; tokens of that step {'equal' if same16 else 'DIFFERENT'}", flush=True)
-        wrong.extend(["prompt"] * (not same) + ["16 users"] * (not same16))
+        nonlocal turn, others
+        for text, n in prompts:
+            kind, turn = turn % 2, turn + 1
+            whole = st.read()
+            for x, at, v in zip(whole, mine, JUNK[kind]):
+                x[:, at] = v
+            st.write(whole)
+            feed = users(P)
+            a = first(text, n)  # its first chunk is submitted while the 16-user step runs
+            same16 = np.array_equal(t16, np.asarray(six.tokens(feed)))
+            whole = st.read()
+            part = [x[:, at].copy() for x, at in zip(whole, mine)]
+            for x, at in zip(whole, mine):
+                x[:, at] = 0
+            if others is None:
+                others = whole
+            rest = all(np.array_equal(x, y) for x, y in zip(whole, others))
+            a0, part0, kind0 = ref.setdefault((text, n), (a, part, kind))
+            same = np.array_equal(a, a0)
+            real, behind, lines = st.compare(part0, kind0, part, kind, n, mine)
+            w = [f"{text} {n}: {x}" for x, bad in (("logits", not same), ("state", real), ("tokens of 16 users", not same16), ("state of others", not rest), ("not finite", not np.isfinite(a).all())) if bad]
+            wrong.extend(w)
+            print(f"RES stress, behind {i} chunks, {text} {n}, garbage {kind} first, directly behind a 16-user step: {'DIFFERENT ' + str(w) if w else 'all equal'}; {real} words of its state differ, {behind} behind its end", flush=True)
+            for line in lines[:6]:
+                print("RES    ", line, flush=True)
 
     check(0)
+    check(0)  # with the other garbage
     for i in range(rounds):
-        T, w = int(rng.choice(sizes)), int(rng.integers(4))
+        T, w, edge = int(rng.choice(sizes)), int(rng.integers(4)), rng.random() < 0.2
+        w = 0 if edge or T == 2048 else w  # the other texts are shorter
         ids = texts[w]
-        at = int(rng.integers((len(ids) - 6 - T) // 256 + 1)) * 256
+        at = 2048 if edge and T < 2048 else int(rng.integers((len(ids) - 6 - T) // 256 + 1)) * 256
         k = T if rng.random() < 0.5 else int(rng.integers(max(sizes[sizes.index(T) - 1] if sizes.index(T) else 0, 0) + 1, T + 1))
         steps = int(rng.integers(1, 5)) if rng.random() < 0.3 else 0
         many = rng.random() < 0.5
