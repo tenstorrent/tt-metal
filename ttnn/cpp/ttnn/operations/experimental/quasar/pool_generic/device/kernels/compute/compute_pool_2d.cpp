@@ -25,7 +25,6 @@
 #include "api/compute/experimental/2_0/hw_startup.h"
 #include "api/compute/experimental/2_0/pack_untilize.h"
 #include "api/compute/experimental/2_0/reduce.h"
-#include "api/compute/experimental/2_0/tile_move_copy.h"
 #include "api/compute/experimental/2_0/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
@@ -37,8 +36,9 @@
 
 namespace ex = ckernel::experimental;
 
-// in_cb, the scaler and scratch entries hold several contiguous tiles (a channel block, a full tile of the 1x16 scaler
-// face, a whole stick) on rings STRIDED over the compute threads. front()/back() cannot name such an entry: an operand
+// in_cb, the per-stick scaler and scratch entries hold several contiguous tiles (a channel block, a full tile of the
+// 1x16 scaler face, a whole stick) on rings STRIDED over the compute threads. front()/back() cannot name such an
+// entry: an operand
 // has one tile stride, and the ring's stride counts entries. So name the entry at the cursor by its L1 address
 // ({addr, 0, 1}) on the thread that uses it, and init after the wait / reserve so the init's buffer descriptor sits on
 // that entry.
@@ -65,7 +65,6 @@ void kernel_main() {
     constexpr std::uint32_t max_out_sticks_per_core = get_arg(args::max_out_sticks_per_core);
     constexpr std::uint32_t in_nblocks_c = get_arg(args::in_nblocks_c);
     constexpr std::uint32_t max_sticks_for_reduction = get_arg(args::max_sticks_for_reduction);
-    constexpr bool one_scalar_per_core = get_arg(args::one_scalar_per_core);
     // The host resolves the Dest capacity and equal-width channel blocks into this value.
     constexpr std::uint32_t MAX_TILES = get_arg(args::max_tiles_per_reduction);
     constexpr std::uint32_t BLK = in_ntiles_c < MAX_TILES ? in_ntiles_c : MAX_TILES;  // tiles per channel block
@@ -74,9 +73,25 @@ void kernel_main() {
     static_assert(REDUCE_OP == PoolType::MAX || REDUCE_OP == PoolType::AVG, "pool: MAX or AVG only");
 
     using In = LLKOperandFrom<dfb::in_cb_0>;
-    using Sc = LLKOperandFrom<dfb::in_scalar_cb_0>;
     DataflowBuffer in(dfb::in_cb_0);
+#ifdef HAS_CONFIG
+    // A scaler per stick: the reader pushes one entry for each.
+    using Sc = LLKOperandFrom<dfb::in_scalar_cb_0>;
     DataflowBuffer scal(dfb::in_scalar_cb_0);
+    auto sc = [&]() { return front_entry<Sc>(scal); };
+#else
+    // One scaler for every stick: a 16-value face in a scratchpad that only this kernel touches. Each thread's unpack
+    // thread writes the same values before its first reduce.
+    using Sc = LLKOperandFrom<scratch::scalar>;
+    Scratchpad<std::uint16_t> scalar_pad(scratch::scalar);
+#ifdef UCK_CHLKC_UNPACK
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        scalar_pad[i] = get_arg(args::bf16_scalar) >> 16;
+    }
+    asm volatile("fence" ::: "memory");  // the stores land before the unpacker reads them
+#endif
+    auto sc = [&]() { return scalar_pad.operand<Sc>(); };
+#endif
 #ifdef OUTPUT_TILED
     // The untilize target: two tile rows of whole tiles per thread (the last stick's pack spills into the second),
     // each stick a row offset from the start.
@@ -100,11 +115,8 @@ void kernel_main() {
 #endif
     };
 
-    ckernel::compute_kernel_hw_startup(front_entry<In>(in), front_entry<Sc>(scal), pk_back());
+    ckernel::compute_kernel_hw_startup(front_entry<In>(in), sc(), pk_back());
 
-    if constexpr (one_scalar_per_core) {
-        scal.wait_front(1);
-    }
     // This thread's share of the node's sticks: every T-th stick, or every T-th run of 32 for TILE output (the last
     // run may be short).
     const std::uint32_t sticks_this_cluster =
@@ -122,9 +134,9 @@ void kernel_main() {
 
     std::uint32_t row = 0;  // TILE output: stick row within the current tile row
     for (std::uint32_t n = 0; n < sticks; ++n) {
-        if constexpr (!one_scalar_per_core) {
-            scal.wait_front(1);
-        }
+#ifdef HAS_CONFIG
+        scal.wait_front(1);
+#endif
 #ifdef OUTPUT_TILED
         if (row == 0) {
             PACK((packed.wait_not_full()));  // the tilize has read the previous tile row
@@ -136,8 +148,8 @@ void kernel_main() {
             ckernel::tile_regs_acquire();
             for (std::uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
                 in.wait_front(1);
-                ex::reduce_tilize_init<REDUCE_OP, BLK>(front_entry<In>(in), front_entry<Sc>(scal));
-                ex::reduce_tilize_block<REDUCE_OP, BLK>(front_entry<In>(in), front_entry<Sc>(scal), 0, 0);
+                ex::reduce_tilize_init<REDUCE_OP, BLK>(front_entry<In>(in), sc());
+                ex::reduce_tilize_block<REDUCE_OP, BLK>(front_entry<In>(in), sc(), 0, 0);
                 in.pop_front(1);
             }
             ckernel::tile_regs_commit();
@@ -161,12 +173,8 @@ void kernel_main() {
 #else
         pk.push_back(1);  // the DM reader copies row 0 of the stick into the output shard
 #endif
-        if constexpr (!one_scalar_per_core) {
-            scal.pop_front(1);
-        }
-    }
-    if constexpr (one_scalar_per_core) {
-        ex::unpack_nop(front_entry<Sc>(scal));  // the reduces read it, but there may have been no stick
+#ifdef HAS_CONFIG
         scal.pop_front(1);
+#endif
     }
 }

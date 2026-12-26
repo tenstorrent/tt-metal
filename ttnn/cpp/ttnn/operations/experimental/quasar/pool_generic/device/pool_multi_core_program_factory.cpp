@@ -350,6 +350,8 @@ const DFBSpecName DFB_OUT{"out_cb"};
 // self-loop DFB: the kernel orders its PACK and UNPACK threads with the compute semaphore SEM_PACKED.
 const ScratchpadSpecName SCRATCH_PRE_TILIZE{"pre_tilize"};
 const SemaphoreSpecName SEM_PACKED{"packed"};
+// compute_pool_2d.cpp, one scalar for every stick: the kernel fills this 16-value face itself (no reader, no DFB).
+const ScratchpadSpecName SCRATCH_SCALAR{"scalar"};
 const DFBSpecName DFB_OUT_IDX{"out_idx_cb"};
 const DFBSpecName DFB_CONFIG{"config_cb"};
 // [DEBUG] Scratch pack-untilize target, read out (DPRINT'd) from the DM reader — only DM-core
@@ -786,8 +788,19 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     dfbs.reserve(
         num_mandatory_dfbs + (return_indices ? 9 : 0) + (cb_sizes.has_out_idx ? 1 : 0) + (one_scalar_per_core ? 0 : 1));
 
-    dfbs.push_back(local_dfb(
-        DFB_IN_SCALAR_0, cb_sizes.scalar_cb_pagesize, cb_sizes.scalar_cb_npages, params.data_format, scalar_tile));
+    // The reader produces the scalar DFB only for per-stick scalars and for max pool with indices.
+    const bool scalar_in_scratchpad = one_scalar_per_core && !return_indices;
+    if (scalar_in_scratchpad) {
+        spec.scratchpads.push_back(ScratchpadSpec{
+            .unique_id = SCRATCH_SCALAR,
+            .size_per_node = tt::constants::FACE_WIDTH * params.nbytes,
+            .data_format_metadata = params.data_format,
+            .tile_format_metadata = scalar_tile,
+        });
+    } else {
+        dfbs.push_back(local_dfb(
+            DFB_IN_SCALAR_0, cb_sizes.scalar_cb_pagesize, cb_sizes.scalar_cb_npages, params.data_format, scalar_tile));
+    }
     // clear value CB (one entry per reader thread: each lane fills and reads its own copy)
     dfbs.push_back(
         local_dfb(DFB_CLEAR_VALUE, cb_sizes.clear_value_cb_size, cb_sizes.clear_value_cb_npages, params.data_format));
@@ -1091,13 +1104,15 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
                     .endpoint_type = DFBEndpointType::PRODUCER});
             }
         } else {
-            // pool2d: the reader produces the input + scalar streams (compute consumes them).
+            // pool2d: the reader produces the input stream and the per-stick scalars (compute consumes them).
             b.push_back(DFBBinding{
                 .dfb_spec_name = DFB_IN_0, .accessor_name = "in_cb", .endpoint_type = DFBEndpointType::PRODUCER});
-            b.push_back(DFBBinding{
-                .dfb_spec_name = DFB_IN_SCALAR_0,
-                .accessor_name = "in_scalar_cb",
-                .endpoint_type = DFBEndpointType::PRODUCER});
+            if (!scalar_in_scratchpad) {
+                b.push_back(DFBBinding{
+                    .dfb_spec_name = DFB_IN_SCALAR_0,
+                    .accessor_name = "in_scalar_cb",
+                    .endpoint_type = DFBEndpointType::PRODUCER});
+            }
             b.push_back(DFBBinding{
                 .dfb_spec_name = DFB_CLEAR_VALUE,
                 .accessor_name = "clear_value_cb",
@@ -1232,13 +1247,17 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         .accessor_name = "in_cb_0",
         .endpoint_type = DFBEndpointType::CONSUMER,
         .access_pattern = DFBAccessPattern::STRIDED});
-    compute_bindings.push_back(DFBBinding{
-        .dfb_spec_name = DFB_IN_SCALAR_0,
-        .accessor_name = "in_scalar_cb_0",
-        .endpoint_type = DFBEndpointType::CONSUMER,
-        // Should be ALL (broadcast scalar), but ALL under-allocates consumer tile counters when
-        // consumer threads > producer threads (issue #54505); reader pushes one copy per thread instead.
-        .access_pattern = DFBAccessPattern::STRIDED});
+    if (scalar_in_scratchpad) {
+        compute_cta["bf16_scalar"] = bf16_scalar;
+    } else {
+        compute_bindings.push_back(DFBBinding{
+            .dfb_spec_name = DFB_IN_SCALAR_0,
+            .accessor_name = "in_scalar_cb_0",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+            // Should be ALL (broadcast scalar), but ALL under-allocates consumer tile counters when
+            // consumer threads > producer threads (issue #54505); reader pushes one copy per thread instead.
+            .access_pattern = DFBAccessPattern::STRIDED});
+    }
     if (!return_indices) {
         // Census partners for the reader's raw-view DFBs: Gen2 forbids DM self-loops, so the
         // single multi-threaded reader takes only the producer face and compute carries these
@@ -1352,6 +1371,9 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     if (is_output_tiled) {
         compute_defines.insert({"OUTPUT_TILED", "1"});
     }
+    if (!one_scalar_per_core) {
+        compute_defines.insert({"HAS_CONFIG", "1"});  // per-stick scalars: the reader produces in_scalar_cb_0
+    }
 
     auto device_arch = input.device()->arch();
     auto device_compute_kernel_config = init_device_compute_kernel_config(
@@ -1394,9 +1416,14 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     compute.compiler_options.defines = std::move(compute_defines);
     if (compute_only_tiled_out) {
         compute.semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = SEM_PACKED, .accessor_name = "packed"}};
-        compute.scratchpad_bindings = {
-            ScratchpadBinding{.scratchpad_spec_name = SCRATCH_PRE_TILIZE, .accessor_name = "pre_tilize"}};
+        compute.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = SCRATCH_PRE_TILIZE, .accessor_name = "pre_tilize"});
         compute.tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"}};
+    }
+
+    if (scalar_in_scratchpad) {
+        compute.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = SCRATCH_SCALAR, .accessor_name = "scalar"});
     }
 
     spec.kernels = {reader0};

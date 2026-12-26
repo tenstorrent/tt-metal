@@ -177,7 +177,6 @@ void kernel_main() {
 
     constexpr uint32_t reader_id = get_arg(args::reader_id);
 
-    constexpr uint32_t bf16_scalar = get_arg(args::bf16_scalar);
     // Lane identity: reader thread i and compute thread i form a private (DM, NEO) lane — symmetric
     // STRIDED pairs producer thread i with consumer thread i, so this thread's pushes feed NEO i only.
     const uint32_t my_lane = get_my_thread_id();
@@ -202,7 +201,6 @@ void kernel_main() {
     constexpr uint32_t out_row_bytes = get_arg(args::out_row_bytes);
     constexpr uint32_t in_shard_cb_id = dfb::in_shard_cb;
     constexpr uint32_t in_reader_indices_cb_id = dfb::reader_indices_cb;
-    constexpr uint32_t in_scalar_cb_id = dfb::in_scalar_cb;
     constexpr uint32_t clear_value_cb_id = dfb::clear_value_cb;
     constexpr bool is_avg_pool = (bool)get_arg(args::pool_type_is_avg);
     constexpr bool one_scalar_per_core = get_arg(args::one_scalar_per_core);
@@ -211,6 +209,7 @@ void kernel_main() {
     // tensor::config reference: `if constexpr (!one_scalar_per_core)` is not enough since the
     // discarded branch still name-looks-up the (then-undeclared) tokens.
 #ifdef HAS_CONFIG
+    constexpr uint32_t in_scalar_cb_id = dfb::in_scalar_cb;  // per-stick scalars
     constexpr uint32_t config_cb_id = dfb::config_cb;
     constexpr uint32_t config_page_size = get_arg(args::config_page_size);
 #endif
@@ -247,13 +246,13 @@ void kernel_main() {
 
     DataflowBuffer in_cb(in_cb_id);
     DataflowBuffer clear_value_cb(clear_value_cb_id);
-    DataflowBuffer in_scalar_cb(in_scalar_cb_id);
     DataflowBuffer in_shard_cb(in_shard_cb_id);
     DataflowBuffer scratch_cb(scratch_cb_id);      // [DEBUG scratch->DM]
     DataflowBuffer out_shard_cb(out_shard_cb_id);  // [DEBUG scratch->out] borrowed OUTPUT view (NoC dest)
     constexpr uint32_t scratch_npages = get_arg(args::scratch_npages);
     DataflowBuffer reader_indices_cb(in_reader_indices_cb_id);
 #ifdef HAS_CONFIG
+    DataflowBuffer in_scalar_cb(in_scalar_cb_id);
     DataflowBuffer config_cb(config_cb_id);
 #endif
 
@@ -285,14 +284,6 @@ void kernel_main() {
         noc.async_read_barrier();
     }
 
-    // initialize the scalar CB: each reader thread pushes one copy into its lane (feeds its NEO).
-    if constexpr (one_scalar_per_core) {
-        // Fill only the first FACE_WIDTH, since we set reload_srcB = true in unpack_tilizeA_B_block, meaning the
-        // values for the remaining faces will be reused from the first one. This is safe here because there’s no
-        // difference between the first and second face.
-        fill_with_val(in_scalar_cb.get_write_ptr(), FACE_WIDTH, bf16_scalar >> 16);
-        in_scalar_cb.push_back(1);
-    }
     const uint32_t core_nhw_index = get_arg(args::core_nhw_index);
 
     // Shared raw views (reader holds the PRODUCER face only; compute closes the census): each
@@ -417,10 +408,10 @@ void kernel_main() {
                 stick_idx++;
                 continue;
             }
-            if constexpr (!one_scalar_per_core) {
-                fill_scalar<one_scalar_per_core, in_scalar_cb_id, reader_nindices>(
-                    in_scalar_cb, scalar_start, scalar_end, scalar_value, scalar_index, stick_idx, config_ptr);
-            }
+#ifdef HAS_CONFIG
+            fill_scalar<one_scalar_per_core, in_scalar_cb_id, reader_nindices>(
+                in_scalar_cb, scalar_start, scalar_end, scalar_value, scalar_index, stick_idx, config_ptr);
+#endif
             read_kernel_with_top_left_index<
                 in_nblocks_c,
                 in_cb_id,
