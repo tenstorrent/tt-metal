@@ -83,7 +83,7 @@ def _fabric():
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = 32
-    spec_rows, spec_groups = 16, (1, 2, 4)
+    spec_lanes = {16: ((1, 2, 4), ((0, 21.5),)), 8: ((1, 2), ((0, 17.4),))}
     fabric_config = _fabric()
 
     @classmethod
@@ -201,8 +201,8 @@ class Generator:
 
     # ---- speculation: the device's side of tt/speculator.py
     def spec_start(self, size, tokens, positions, leaders, starts, table, params):
-        n = self.spec_rows
-        assert n // size in self.spec_groups and (leaders == np.arange(n) // size * size).all()
+        n = len(tokens)
+        assert n // size in self.spec_lanes[n][0] and len(table) == len(params) == n and (leaders == np.arange(n) // size * size).all()
         self.s_size, self.s_table, self.s_params = size, table.copy(), list(params)
         self.s_pos = positions.astype(np.int64)
         self.s_tok = np.full(n, 201818, np.int64)
@@ -246,7 +246,7 @@ class Generator:
 
     def spec_cycle(self):
         assert self.resident == "spec", "a cycle on a state another program has disturbed"
-        n, size = self.spec_rows, self.s_size
+        n, size = len(self.s_pos), self.s_size
         rec = np.zeros(64, np.int32)
         rec[32:48], rec[48:64] = -1, 201818
         for r in range(0, n, size):

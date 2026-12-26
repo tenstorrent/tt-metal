@@ -199,7 +199,8 @@ class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = L.BLOCK
     fabric_config = FABRIC
-    spec_rows, spec_groups = 16, (1, 2, 4)
+    # speculation: rows of a lane -> (request groups it can hold, ms per cycle at a position of the longest one, measured: DESIGN.md)
+    spec_lanes = {16: ((1, 2, 4), ((4096, 21.5), (32768, 22.6), (131072, 27.1), (1048576, 68.1)))}
 
     @classmethod
     def build(cls, hf_config, mesh_device, *, max_batch, max_seq_len):

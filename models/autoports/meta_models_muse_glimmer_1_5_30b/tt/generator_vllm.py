@@ -88,7 +88,7 @@ class Stats:
             "prefill_rows prefill_tokens realigned_tokens host_sampled_prefills "
             # cycles on the device, requests in them, tokens they gave; the plugin's steps they answered; starts from host state;
             # verifies done one position at a time
-            "spec_cycles spec_users spec_tokens spec_steps spec_reloads spec_by_steps".split(),
+            "spec_cycles spec_users spec_tokens spec_steps spec_reloads spec_by_steps spec_switches spec_narrow".split(),
             0,
         )
         self.prefill_s = 0.0

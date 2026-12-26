@@ -9,7 +9,10 @@ a proposal offers what the stream already knows plus the drafts the running cycl
 cycle was started, and the next cycle starts as soon as the last one's record has arrived, while the plugin still handles it.
 
 The device writes K, V at the positions of all rows of a cycle: a cycle starts only if the blocks for them are allocated, and never on its
-own once anything else was submitted after the last one (the blocks may belong to another request by then)."""
+own once anything else was submitted after the last one (the blocks may belong to another request by then).
+
+A cycle has 16 rows or, where the generator has that lane, 8: shorter, with fewer drafts. The device's state is only the KV cache, so any
+cycle may be the other lane's. Widths chooses by the tokens the last cycles committed."""
 
 from __future__ import annotations
 
@@ -50,12 +53,58 @@ class Coverage:
         return max(at, floor)
 
 
+class Widths:
+    """Which lane commits more tokens per ms. For a stream whose last cycles committed n tokens each, a narrower cycle would have committed
+    min(n, its size); a wider one more only where n reached the size: then `tail` more on average, learned from the wide cycles."""
+
+    KEEP, GAIN, FADE = 12, 1.04, 1 / 24  # cycles between two changes; what a change must promise; weight of the newest cycle
+
+    def __init__(self, lanes: dict):
+        self.lanes = lanes  # rows -> (request groups, ms per cycle at [(position, ms), ...])
+        self.since, self.tail = 0, {}
+
+    def fits(self, rows: int, users: int) -> bool:
+        return users <= max(self.lanes[rows][0])
+
+    def size(self, rows: int, users: int) -> int:
+        return rows // next(g for g in sorted(self.lanes[rows][0]) if g >= users)
+
+    def ms(self, rows: int, position: int) -> float:
+        at = self.lanes[rows][1]
+        return float(np.interp(position, [p for p, _ in at], [t for _, t in at]))
+
+    def saw(self, stream, n: int, size: int):
+        f = self.FADE
+        for k in stream.mean:  # what a cycle of k tokens would have committed
+            x = min(n, k)
+            if n == size < k:
+                x += self.tail.get((size, k), (k - size) / 2)
+            elif size == k:
+                for j in stream.mean:
+                    if j < k and n >= j:
+                        self.tail[j, k] = (1 - f) * self.tail.get((j, k), (k - j) / 2) + f * (n - j)
+            stream.mean[k] += f * (x - stream.mean[k])
+        self.since += 1
+
+    def best(self, rows: int, streams: list) -> int:
+        """the lane for the next cycle; `rows`: the one running"""
+        users, able = len(streams), [r for r in self.lanes if self.fits(r, len(streams))]
+        rate = lambda r: sum(s.mean[self.size(r, users)] for s in streams) / self.ms(r, max(s.end for s in streams))  # noqa: E731
+        if rows not in able:
+            return max(able, key=rate)
+        if self.since < self.KEEP:
+            return rows
+        r = max(able, key=rate)
+        return r if rate(r) > self.GAIN * rate(rows) else rows
+
+
 class Stream:
     """The text of one request from position `pos` on: tokens[0] sits at `pos`; the last one is the next cycle's anchor."""
 
     def __init__(self, pos: int, token: int, params: tuple):
         self.pos, self.tokens, self.params = pos, [token], params
         self.drafts: list = []  # the device's drafts after the last token
+        self.mean = {2: 1.9, 4: 2.9, 8: 3.9, 16: 4.5}  # tokens a cycle of so many rows commits, lately
         self.blocks = None
 
     @property
@@ -84,13 +133,14 @@ class Answer:
 class Speculator:
     def __init__(self, gen, num_blocks: int, block: int, width: int, max_seq_len: int, stats):
         self.gen, self.block, self.width, self.max_seq_len, self.stats = gen, block, width, max_seq_len, stats
-        self.rows, self.max_users = gen.spec_rows, max(gen.spec_groups)
+        self.widths = Widths(gen.spec_lanes)
+        self.rows, self.max_users = max(gen.spec_lanes), max(max(g) for g, _ in gen.spec_lanes.values())
         self.cover = Coverage(num_blocks, block)
         self.lock = threading.RLock()  # the plugin reads outputs on a thread of its own; every device call goes through here
         self.streams: list[Stream] = []
         self.flight = None  # (handle, streams, rows per group)
         self.resident = False  # the device can go on from its own state
-        self.table = np.zeros((self.rows, width), np.int32)
+        self.table = np.zeros((self.rows, width), np.int32)  # its first `rows` rows are the running lane's
 
     # ---------------------------------------------------------------- the device
     def disturbed(self):
@@ -98,18 +148,22 @@ class Speculator:
         self.resident = False
 
     def _size(self) -> int:
-        return self.rows // next(g for g in sorted(self.gen.spec_groups) if g >= len(self.streams))
+        return self.widths.size(self.rows, len(self.streams))
 
-    def _room(self, streams=None) -> bool:
-        """may a cycle write all its rows?"""
-        size = self._size()
-        for s in streams or self.streams:
+    def _room(self, rows=None) -> bool:
+        """may a cycle (of the lane with `rows`) write all its rows?"""
+        size = self.widths.size(rows or self.rows, len(self.streams))
+        for s in self.streams:
             last = s.end + size - 1
             if last >= self.max_seq_len or (s.blocks[s.end // self.block : last // self.block + 1] == 0).any():
                 return False
         return True
 
     def _cycle(self):
+        rows = self.widths.best(self.rows, self.streams)
+        if rows != self.rows and self._room(rows=rows):
+            self.stats.add(spec_switches=1)
+            self.rows, self.resident, self.widths.since = rows, False, 0
         size = self._size()
         if not self.resident:
             tokens, pos = np.zeros(self.rows, np.int32), np.full(self.rows, -1, np.int32)
@@ -121,11 +175,11 @@ class Speculator:
                 starts[r] = self.cover.start(s.blocks, s.end)
                 params[r : r + size] = [s.params] * size
             self._table()
-            self.gen.spec_start(size, tokens, pos, leaders, starts, self.table, params)
+            self.gen.spec_start(size, tokens, pos, leaders, starts, self.table[: self.rows], params)
             self.resident = True
             self.stats.add(spec_reloads=1)
         elif self._table():
-            self.gen.spec_table(self.table)
+            self.gen.spec_table(self.table[: self.rows])
         self.flight = (self.gen.spec_cycle(), list(self.streams), size)
         self.stats.add(spec_cycles=1)
 
@@ -151,7 +205,8 @@ class Speculator:
             self.cover.fill(s.blocks, s.end, s.end + n)
             s.tokens += [int(t) for t in rec[r : r + n]]
             s.drafts = [int(t) for t in rec[48 + r + 1 : 48 + r + size]]
-            self.stats.add(spec_tokens=n, spec_users=1)
+            self.widths.saw(s, n, size)
+            self.stats.add(spec_tokens=n, spec_users=1, **({} if self.rows == 16 else {"spec_narrow": 1}))
         if go_on and self.resident and streams == self.streams and self._room():
             self._cycle()
 
@@ -175,6 +230,8 @@ class Speculator:
                 if self.flight is not None and any(s in new for s in self.flight[1]):
                     self._resolve(False)  # what it found out stays true
                 self.streams, self.resident = new, False
+                if not self.widths.fits(self.rows, len(new)):
+                    self.rows = max(self.widths.lanes)
             for i, s in enumerate(new):
                 s.forget(int(positions[i]))
             if self.flight is None or self.flight[1] != new:
