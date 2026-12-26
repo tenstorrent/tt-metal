@@ -265,126 +265,8 @@ unsupported_format_cases = [
     ),
 ]
 
-"""cases which violate typecast rules codified in TTNN C++"""
-typecast_issue_cases = [
-    (default_tensor_data, np.float32, None, ttnn.Layout.ROW_MAJOR),
-    (
-        default_tensor_data,
-        np.float32,
-        ttnn.DataType.FLOAT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        np.int32,
-        ttnn.DataType.FLOAT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        np.uint32,
-        ttnn.DataType.FLOAT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.FLOAT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    # Row-major typecast requires padded_shape()[-1] to be a multiple of 32.
-    # default_tensor_data is 3x3, so these are expected runtime failures.
-    (
-        default_tensor_data,
-        np.float32,
-        ttnn.DataType.BFLOAT16,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        np.int32,
-        ttnn.DataType.BFLOAT16,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        np.uint32,
-        ttnn.DataType.BFLOAT16,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.BFLOAT16,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        None,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-]
-
-"""TODO: multiplication cases which get the wrong answer"""
-multiplication_issue_cases = [
-    (default_tensor_data, np.float32, ttnn.DataType.UINT32, None),
-    (
-        default_tensor_data,
-        np.float32,
-        ttnn.DataType.UINT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.float32, ttnn.DataType.UINT32, ttnn.Layout.TILE),
-    (default_tensor_data, np.int32, ttnn.DataType.UINT32, None),
-    (
-        default_tensor_data,
-        np.int32,
-        ttnn.DataType.UINT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.int32, ttnn.DataType.UINT32, ttnn.Layout.TILE),
-    (default_tensor_data, np.uint32, None, None),
-    (default_tensor_data, np.uint32, None, ttnn.Layout.ROW_MAJOR),
-    (default_tensor_data, np.uint32, None, ttnn.Layout.TILE),
-    (default_tensor_data, np.uint32, ttnn.DataType.UINT32, None),
-    (
-        default_tensor_data,
-        np.uint32,
-        ttnn.DataType.UINT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.uint32, ttnn.DataType.UINT32, ttnn.Layout.TILE),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.UINT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.UINT32,
-        ttnn.Layout.TILE,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.UINT32,
-        None,
-    ),
-]
-
 """TODO: division cases which get the wrong answer"""
 division_issue_cases = [
-    (default_tensor_data, np.float32, ttnn.DataType.INT32, None),
-    (
-        default_tensor_data,
-        np.float32,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.float32, ttnn.DataType.INT32, ttnn.Layout.TILE),
     (default_tensor_data, np.float32, ttnn.DataType.UINT32, None),
     (
         default_tensor_data,
@@ -393,17 +275,6 @@ division_issue_cases = [
         ttnn.Layout.ROW_MAJOR,
     ),
     (default_tensor_data, np.float32, ttnn.DataType.UINT32, ttnn.Layout.TILE),
-    (default_tensor_data, np.int32, None, None),
-    (default_tensor_data, np.int32, None, ttnn.Layout.ROW_MAJOR),
-    (default_tensor_data, np.int32, None, ttnn.Layout.TILE),
-    (default_tensor_data, np.int32, ttnn.DataType.INT32, None),
-    (
-        default_tensor_data,
-        np.int32,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.int32, ttnn.DataType.INT32, ttnn.Layout.TILE),
     (default_tensor_data, np.int32, ttnn.DataType.UINT32, None),
     (
         default_tensor_data,
@@ -415,14 +286,6 @@ division_issue_cases = [
     (default_tensor_data, np.uint32, None, None),
     (default_tensor_data, np.uint32, None, ttnn.Layout.ROW_MAJOR),
     (default_tensor_data, np.uint32, None, ttnn.Layout.TILE),
-    (default_tensor_data, np.uint32, ttnn.DataType.INT32, None),
-    (
-        default_tensor_data,
-        np.uint32,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.uint32, ttnn.DataType.INT32, ttnn.Layout.TILE),
     (default_tensor_data, np.uint32, ttnn.DataType.UINT32, None),
     (
         default_tensor_data,
@@ -447,24 +310,6 @@ division_issue_cases = [
         default_tensor_data,
         ml_dtypes.bfloat16,
         ttnn.DataType.UINT32,
-        None,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.INT32,
-        ttnn.Layout.TILE,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.INT32,
         None,
     ),
 ]
@@ -478,9 +323,6 @@ def test_numpy_autograd_conversion(tensor_data, numpy_type, autograd_type, layou
     # Skip unsupported format cases
     if (tensor_data, numpy_type, autograd_type, layout) in unsupported_format_cases:
         pytest.skip("Unsupported format combination")
-    # Skip typecast issue cases
-    if (tensor_data, numpy_type, autograd_type, layout) in typecast_issue_cases:
-        pytest.skip("Known typecast issue")
 
     return do_test_numpy_autograd_conversion(
         tensor_data=tensor_data,
@@ -504,21 +346,6 @@ def test_numpy_autograd_conversion_expecting_type_error(tensor_data, numpy_type,
         layout=layout,
         expect_type_exception=True,
         expect_runtime_exception=False,
-    )
-
-
-@pytest.mark.parametrize(
-    "tensor_data, numpy_type, autograd_type, layout",
-    typecast_issue_cases,
-)
-def test_numpy_autograd_conversion_expecting_runtime_error(tensor_data, numpy_type, autograd_type, layout):
-    return do_test_numpy_autograd_conversion(
-        tensor_data=tensor_data,
-        numpy_type=numpy_type,
-        autograd_type=autograd_type,
-        layout=layout,
-        expect_type_exception=False,
-        expect_runtime_exception=True,
     )
 
 
@@ -566,9 +393,6 @@ def test_binary_operators_add(tensor_data, numpy_type, autograd_type, layout):
     # Skip unsupported format cases
     if (tensor_data, numpy_type, autograd_type, layout) in unsupported_format_cases:
         pytest.skip("Unsupported format combination")
-    # Skip typecast issue cases
-    if (tensor_data, numpy_type, autograd_type, layout) in typecast_issue_cases:
-        pytest.skip("Known typecast issue")
 
     numpy_tensor, autograd_tensor = make_tensors(tensor_data, numpy_type, autograd_type, layout)
 
@@ -584,9 +408,6 @@ def test_binary_operators_diff(tensor_data, numpy_type, autograd_type, layout):
     # Skip unsupported format cases
     if (tensor_data, numpy_type, autograd_type, layout) in unsupported_format_cases:
         pytest.skip("Unsupported format combination")
-    # Skip typecast issue cases
-    if (tensor_data, numpy_type, autograd_type, layout) in typecast_issue_cases:
-        pytest.skip("Known typecast issue")
 
     numpy_tensor, autograd_tensor = make_tensors(tensor_data, numpy_type, autograd_type, layout)
 
@@ -603,12 +424,6 @@ def test_binary_operators_mul(tensor_data, numpy_type, autograd_type, layout):
     # Skip unsupported format cases
     if (tensor_data, numpy_type, autograd_type, layout) in unsupported_format_cases:
         pytest.skip("Unsupported format combination")
-    # Skip typecast issue cases
-    if (tensor_data, numpy_type, autograd_type, layout) in typecast_issue_cases:
-        pytest.skip("Known typecast issue")
-    # Skip multiplication issue cases
-    if (tensor_data, numpy_type, autograd_type, layout) in multiplication_issue_cases:
-        pytest.skip("Known multiplication issue")
 
     numpy_tensor, autograd_tensor = make_tensors(tensor_data, numpy_type, autograd_type, layout)
 
@@ -627,9 +442,6 @@ def test_binary_operators_div(tensor_data, numpy_type, autograd_type, layout):
     # Skip unsupported format cases
     if (tensor_data, numpy_type, autograd_type, layout) in unsupported_format_cases:
         pytest.skip("Unsupported format combination")
-    # Skip typecast issue cases
-    if (tensor_data, numpy_type, autograd_type, layout) in typecast_issue_cases:
-        pytest.skip("Known typecast issue")
     # Skip division issue cases
     if (tensor_data, numpy_type, autograd_type, layout) in division_issue_cases:
         pytest.skip("Known division issue")

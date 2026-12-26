@@ -607,7 +607,6 @@ class TestUpdateCacheWithKVPE:
         assert eq, output
 
 
-@skip_for_blackhole("Mismatching on BH, see #12349")
 @pytest.mark.parametrize("num_users", [3, 31, 32, 33, 34, 40, 63, 64])
 @pytest.mark.parametrize("num_heads", [1, 2])
 @pytest.mark.parametrize("cache_idx", [0, 5])
@@ -627,7 +626,6 @@ def test_update_cache_decode_non_tile_batch(num_users, num_heads, cache_idx, dev
     assert torch.equal(ttnn.to_torch(cache_tt), expected)
 
 
-@skip_for_blackhole("Mismatching on BH, see #12349")
 @pytest.mark.parametrize("num_users", [33, 34, 97, 98])
 def test_update_cache_decode_non_tile_batch_sharded(num_users, device):
     """Sharded odd/even tail tiles must agree across cores and on program-cache hits."""

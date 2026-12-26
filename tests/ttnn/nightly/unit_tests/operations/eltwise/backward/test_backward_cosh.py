@@ -9,8 +9,8 @@ from tests.ttnn.nightly.unit_tests.operations.eltwise.backward.utility_funcs imp
     data_gen_with_range,
     compare_pcc,
 )
-from tt_py_test_utils_common.utility_functions import is_wormhole_b0, is_blackhole, run_for_wormhole_b0_or_blackhole
-from tests.ttnn.utils_for_testing import assert_with_pcc, generate_all_bfloat16_bitpatterns
+from tt_py_test_utils_common.utility_functions import run_for_wormhole_b0_or_blackhole
+from tests.ttnn.utils_for_testing import assert_allclose, assert_with_pcc, generate_all_bfloat16_bitpatterns
 
 
 @pytest.mark.parametrize(
@@ -80,7 +80,6 @@ def test_bw_cosh_neg_inf(input_shapes, device):
     "input_shapes",
     ((torch.Size([1, 1, 32, 32])),),
 )
-@pytest.mark.skipif(is_wormhole_b0() or is_blackhole(), reason="Unsupported on WH and BH")
 def test_bw_cosh_nan_test1(input_shapes, device):
     in_data, input_tensor = data_gen_with_range(input_shapes, 86, 89, device, True)
     grad_data, grad_tensor = data_gen_with_range(input_shapes, 35, 50, device)
@@ -90,15 +89,13 @@ def test_bw_cosh_nan_test1(input_shapes, device):
     golden_function = ttnn.get_golden_function(ttnn.cosh_bw)
     golden_tensor = golden_function(grad_data, in_data)
 
-    comp_pass = compare_pcc(tt_output_tensor_on_device, golden_tensor)
-    assert comp_pass
+    assert_allclose(golden_tensor[0], ttnn.to_torch(tt_output_tensor_on_device[0]))
 
 
 @pytest.mark.parametrize(
     "input_shapes",
     ((torch.Size([1, 1, 32, 32])),),
 )
-@pytest.mark.skipif(is_wormhole_b0() or is_blackhole(), reason="Unsupported on WH and BH")
 def test_bw_cosh_nan_test2(input_shapes, device):
     in_data, input_tensor = data_gen_with_range(input_shapes, 86, 89, device, True)
     grad_data, grad_tensor = data_gen_with_range(input_shapes, -50, -35, device)
@@ -108,8 +105,7 @@ def test_bw_cosh_nan_test2(input_shapes, device):
     golden_function = ttnn.get_golden_function(ttnn.cosh_bw)
     golden_tensor = golden_function(grad_data, in_data)
 
-    comp_pass = compare_pcc(tt_output_tensor_on_device, golden_tensor)
-    assert comp_pass
+    assert_allclose(golden_tensor[0], ttnn.to_torch(tt_output_tensor_on_device[0]))
 
 
 # Exhaustive BF16 accuracy of ttnn.cosh_bw: every BF16 bit pattern with each gradient in COSH_BW_GRADS.
