@@ -29,13 +29,9 @@ void kernel_main() {
         for (uint32_t o = 0; o < g; o += part) {
             const uint32_t end = g - o < part ? g : o + part;
             [[maybe_unused]] const uint32_t was = s.idle;
-            if (t == 0 ? HELPQ : HELP && t == 1) {  // without the helpers' groups: OWN .. KGRP - 1 of gate and of up, AOWN .. AGRP - 1 of QKVG
-                const uint32_t m[4] = {0, d::OWN, d::KGRP, d::KGRP + d::OWN}, q[2] = {0, g > d::AGRP ? d::AOWN : 0};
-                const uint32_t* at = t ? m : q;
-                const uint32_t n = t ? 3 : 2, last = t ? 2 * d::KGRP : g > d::AGRP ? d::AGRP : 0;
-                for (uint32_t p = 0; p < n; ++p) {
-                    const uint32_t l = p + 1 == n ? last : at[2 * p], h = p + 1 == n ? g : at[2 * p + 1];
-                    const uint32_t lo = l > o ? l : o, hi = h < end ? h : end;
+            if (HELP && t == 1) {  // the helpers read groups OWN .. KGRP - 1 of gate and of up
+                for (uint32_t p = 0; p < 3; ++p) {
+                    const uint32_t lo = p * d::KGRP > o ? p * d::KGRP : o, hi_ = p * d::KGRP + (p < 2 ? d::OWN : d::KGRP), hi = hi_ < end ? hi_ : end;
                     if (lo < hi) {
                         run(a, lo, hi - lo, gb);
                     }

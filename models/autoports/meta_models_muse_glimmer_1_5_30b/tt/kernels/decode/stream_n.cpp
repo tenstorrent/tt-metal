@@ -48,27 +48,6 @@ void send_sums() {
     cb_pop_front(d::S, 1);
     ++n_sum;
 }
-// The helpers may read the next layer's weights and KV: not before the last all-reduce has landed, their reads slow the fabric's
-// traffic (16 -> 47 us measured)
-void release_helpers(uint32_t args) {
-    if constexpr (HELP) {
-        volatile tt_l1_ptr uint32_t* go = d::word(sync, d::STATE + 5);
-        noc_async_writes_flushed();
-        *go = *go + 1;
-        for (uint32_t h = 0; h < 2; ++h) {
-            noc_async_write(reinterpret_cast<uint32_t>(go), get_noc_addr(get_arg_val<uint32_t>(args + 2 * h), get_arg_val<uint32_t>(args + 2 * h + 1), sync + 16 * d::F_GO), 4);
-        }
-    }
-}
-// the helpers' partial sums have landed
-void partials(uint32_t n) {
-    if constexpr (HELP) {
-        d::wait_ge(d::word(sync, d::F_GH), n);
-        d::wait_ge(d::word(sync, d::F_GH + 1), n);
-        cb_reserve_back(d::T_GH, 1);
-        cb_push_back(d::T_GH, 1);
-    }
-}
 void recv_inv() {
     ++n_inv;
     d::wait_ge(d::word(sync, d::F_INV), n_inv);
@@ -184,8 +163,6 @@ void kernel_main() {
     prep_xy = a;
     a += 2 * NV;
     const uint32_t rows_addr = get_arg_val<uint32_t>(a++), scale_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t helpers = a;
-    a += HELP ? 4 : 0;
     *d::word(sync, d::F_BASE) = A_LAND;
     d::check(d::INV, A_INV);
     d::check(d::ACT_H, A_ACT_H);
@@ -202,19 +179,14 @@ void kernel_main() {
         read_x(rows_addr);
     }
     uint32_t half = 0;
-    release_helpers(helpers);
     for (uint32_t l = 0; l < LAYERS; ++l) {
         d::mark_layer(l);
         if constexpr (HALVES & 1) {
             exchange(d::ACT_H, d::T_H, d::HC, 11);
             send_sums();
             collect(d::ACT_H, d::HC, 12);
-            ++n_att;
-            if (HELPQ && me < 24) {
-                partials(2 * n_att - 1);
-            }
-            d::mark(sync, 20);
             read_w(half++);
+            ++n_att;
             send_qkvg();
             d::mark(sync, 13);
             recv_inv();
@@ -234,13 +206,15 @@ void kernel_main() {
             read_w(half++);
             recv_inv();
             d::mark(sync, 3);
-            partials(2 * n_att);
+            if constexpr (HELP) {
+                d::wait_ge(d::word(sync, d::F_GH), n_att);
+                d::wait_ge(d::word(sync, d::F_GH + 1), n_att);
+                cb_reserve_back(d::T_GH, 1);
+                cb_push_back(d::T_GH, 1);
+            }
             exchange(d::ACT_F, d::T_F, d::FC, 4);
             collect(d::ACT_F, d::FC, 5);
             all_reduce(6);
-            if (l + 1 < LAYERS) {
-                release_helpers(helpers);
-            }
             send_sums();
             d::mark(sync, 8);
             recv_inv();

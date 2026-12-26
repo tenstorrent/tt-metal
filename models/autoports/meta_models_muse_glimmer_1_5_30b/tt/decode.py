@@ -21,7 +21,6 @@ HUBS = [(5, 0), (6, 0)]
 PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
 SDPA, KVB = 64, 34816  # KV block j of user u is handled by SDPA core (j + 4 u) % 64
 PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two helpers compute (HA, HB of common.hpp)
-QPARTS = (8, 10)  # the same for groups of 8 K rows of QKVG (AA, AB)
 WIDE = 16  # activation slices from this one on go to every core
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
@@ -86,7 +85,6 @@ class Decode:
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
         # the SDPA cores compute part of the FFN's first matmuls while DRAM would idle (common.hpp): needs whole layers
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
-        self.helpq = self.help and os.environ.get("HELPQ", "1") == "1"
         self.kv_ring = kv_ring or (6 if self.help else 10)
         self.maxb = self.kv_ring // 2  # KV blocks per accumulation: the rest of the ring fills meanwhile
         self.ring_kb = ring_kb
@@ -211,7 +209,7 @@ class Decode:
             strip = [c for c in sd if c in sc]
             rest = [c for c in self.cores if c not in sc]
             pad = lambda size, cores: cb(size, cores, fd(63, ttnn.uint8, 64)) if size and cores else None  # noqa: E731
-            hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m), fd(44, FMT[self.dtypes[0]], a))  # noqa: E731
+            hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))  # noqa: E731
             q32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc)
             inner = [c for c in sd if c not in sc]
             if self.rows == 16:  # beside ACT_H's first slices; they need more than smaller batches leave there
@@ -260,7 +258,7 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
-                ("HELP", str(int(bool(self.help)))), ("HELPQ", str(int(bool(self.helpq)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("MAXB", str(self.maxb)),
+                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("MAXB", str(self.maxb)),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54, GH=60).items()]  # fmt: skip
@@ -270,7 +268,7 @@ class Decode:
             defs.append(("DUMP", "1"))
         if os.environ.get("MUSE_STALL"):  # tests: DRAM idle time of the stream cores (stream_b.cpp)
             defs.append(("STALL", "1"))
-        if os.environ.get("MUSE_MARKS"):
+        if os.environ.get("MUSE_MARKS"):  # tests: stage times of one layer
             defs.append(("MARKL", os.environ["MUSE_MARKS"]))
         if os.environ.get("MUSE_NOKV"):  # tests: the attention's compute without its DRAM reads (sdpa_b.cpp)
             defs.append(("NOKV", "1"))
@@ -288,8 +286,6 @@ class Decode:
             rn[c[0]][c[1]] = [sync, s, col.x, col.y, h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(),
                               self.w.buffer_address()] + xy((PREP * 2)[: self.valid]) + (
                               [t.buffer_address() for t in self.embed] if self.embed else [self.x_from.buffer_address(), 0] if self.x_from is not None else [0, 0])  # fmt: skip
-            if self.help:
-                rn[c[0]][c[1]].extend(xy([h[s] for h in self.helpers]))
             if self.dump is not None:
                 rn[c[0]][c[1]].append(self.dump.buffer_address())
             rc[c[0]][c[1]] = [sync, s, self.launches * self.norms & 1]
@@ -318,12 +314,10 @@ class Decode:
                         continue
                     s = self.helpers[h].index(c)
                     g0, bk = 52 - PARTS[0] - PARTS[1] + (PARTS[0] if h else 0), [b for b, _ in banks_of(s)]
-                    row = {t: int(L.place(lens[t], s, torch.tensor([0]))[1][0]) * tb[t] for t in "AM"}
-                    qkvg, k0 = int(self.helpq and s < 24), 0 if c in self.strip_cores else 8 * WIDE
-                    sb[c[0]][c[1]].extend([PARTS[h], g0, len(bk), i & 3, h, qkvg] + (bk + [0] * 4)[:4]
-                                          + [w[t].buffer_address() + row[t] for t in "AM" for w in self.weights])  # fmt: skip
-                    sn[c[0]][c[1]].extend([h, v(st[s]).x, v(st[s]).y, qkvg])
-                    sc[c[0]][c[1]].extend([PARTS[h], 4 * g0 - k0, qkvg * QPARTS[h], 8 * (26 - QPARTS[0] - QPARTS[1] + (QPARTS[0] if h else 0)) - k0])
+                    row = int(L.place(lens["M"], s, torch.tensor([0]))[1][0]) * tb["M"]
+                    sb[c[0]][c[1]].extend([PARTS[h], g0, len(bk), i & 3] + (bk + [0] * 4)[:4] + [w["M"].buffer_address() + row for w in self.weights])
+                    sn[c[0]][c[1]].extend([h, v(st[s]).x, v(st[s]).y])
+                    sc[c[0]][c[1]].extend([PARTS[h], 4 * g0 - (0 if c in self.strip_cores else 8 * WIDE)])
         dm = lambda n: ttnn.DataMovementConfigDescriptor(  # noqa: E731
             processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[n],
             noc=(ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default)[n])  # fmt: skip
