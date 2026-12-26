@@ -1,4 +1,4 @@
-Status: current: soak of the fixed prefill (128 and 512 tokens) | started at: 2026-12-26T05:46:00Z | next: prefill on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: prefill at 128 and 512 tokens, two faults fixed, proof on one build | started at: 2026-12-26T05:52:00Z | next: prefill on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -139,3 +139,14 @@ their probabilities on 13 prompts, 64 tokens each or up to the first difference:
   context is still to be made.
 
 Known limit until then, and the check stays as it is and FAILS: a greedy reply can differ with whether other requests run at the same time.
+
+## Defect: prefill's choice of experts could be wrong for some tokens (found by reading 2026-12-26 05:50Z, fix 7d3d05222f9 not yet run)
+
+At 128 and 512 tokens (not 2048) one program cleared the experts' inbox flags in memory from which the same program still read router keys
+and scores. At 128 tokens experts 192-207 could drop out of the choice for tokens 0-7 and 32-39 of a chunk; at 512 a chosen expert could get
+weight 0 in 6 of 16 tile rows. It gives no stop and no error, and repeated runs can agree bit for bit. How many tokens were hit is being measured.
+
+Results with prefill on before the fix, to be repeated: KL 0.0039 of prefilled against forced prompts, the chains at 128 and 512 tokens, first
+token 97.6 ms and 157.3 tokens/s (times, hardly affected), the determinism probe of build f50a6c64a34, the hung session of 04:41Z.
+Not affected, because prompts went through decode: all accuracy figures of decode against fp32, the 22 API tests of build 41ae96b7858, GPQA-10
+(gpqa10_a), the comparison of both decode programs.
