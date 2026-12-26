@@ -633,7 +633,7 @@ def test_tied_llama_defaults_to_vocab_parallel_under_tp(tied_hf_dir, expect_erro
     [
         (
             lambda c: c.update(device_config={"mesh_shape": [1, 2], "enable_fsdp": True}),
-            "doesn't run device_config.enable_fsdp yet",
+            "LoRA under FSDP isn't supported yet",
         ),
         (
             lambda c: c.update(device_config={"mesh_shape": [1, 2], "enable_cp": True}),
@@ -655,7 +655,7 @@ def test_tied_llama_defaults_to_vocab_parallel_under_tp(tied_hf_dir, expect_erro
         ),
     ],
     ids=[
-        "fsdp",
+        "lora under fsdp",
         "context parallel",
         "sequence parallel",
         "moe_axis",
@@ -690,6 +690,7 @@ def test_active_multi_rank_world_is_refused_before_a_device_opens(monkeypatch, e
     assert read_config(_config()).run.max_steps == 4
 
 
+@pytest.mark.parametrize("flag", ["enable_ddp", "enable_fsdp"], ids=["ddp", "fsdp"])
 @pytest.mark.parametrize(
     "batches,message",
     [
@@ -699,9 +700,9 @@ def test_active_multi_rank_world_is_refused_before_a_device_opens(monkeypatch, e
     ids=["training", "validation"],
 )
 def test_a_batch_the_data_parallel_devices_cannot_split_is_refused_before_a_device_opens(
-    hf_dir, batches, message, expect_error
+    hf_dir, flag, batches, message, expect_error
 ):
-    config = {**_config(hf_dir), "device_config": {"mesh_shape": [1, 2], "enable_ddp": True}}
+    config = {**_config(hf_dir, lora=(flag == "enable_ddp")), "device_config": {"mesh_shape": [1, 2], flag: True}}
     config["training_config"].update(batches)
     _refused_before_a_device_opens(config, ValueError, message, expect_error)
 
