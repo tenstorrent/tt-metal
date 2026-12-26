@@ -1,4 +1,4 @@
-Status: current: accuracy at 32K behind prefilled prompts, with 16 users and through the verify pass; where the shorter sums may stay | started at: 2026-12-26T17:20:00Z | next: soak, repeat and server session of the merged build | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: which 16-user settings stay (pairs of old and new on the same texts), then repeat past position 2048 and the soak of that build | started at: 2026-12-26T18:10:00Z | next: server session 5 (drafter on and off) | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
