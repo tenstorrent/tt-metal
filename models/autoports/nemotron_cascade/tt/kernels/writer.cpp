@@ -183,6 +183,21 @@ void kernel_main() {
     }
     cb_push_back(7, 12);
     stamp(1);
+#if SHARED_IO == 1 || SHARED_IO == 2 || SHARED_IO == 4
+    if (core >= 30 && core < 84) {
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
+    }
+#endif
+#if SHARED_IO >= 3
+    if (core < 84) {
+        const InterleavedAddrGen<true> shared_down = {
+            .bank_base_address = get_arg_val<uint32_t>(17), .page_size = expert_down_bytes};
+        cb_reserve_back(54, 15);
+        for (uint32_t k = 0; k < 15; k++) {
+            noc_async_read_page(129 * 1260 + k * 84 + core, shared_down, get_write_ptr(54) + k * expert_down_bytes);
+        }
+    }
+#endif
 #ifdef MAMBA_DUAL_UP
     // Use this processor's NoC while the math core applies the scale.
     // The peer-pull collector drains outstanding reads before releasing CB2.
@@ -195,6 +210,12 @@ void kernel_main() {
     }
 #endif
     collect<50, 84, 2>(core);
+#if SHARED_IO >= 3
+    // The unconditional NoC read barrier in collect also retires CB54.
+    if (core < 84) {
+        cb_push_back(54, 15);
+    }
+#endif
 #ifdef MAMBA_DUAL_UP
     if (core < WIDTH) {
 #ifdef DECODE_RING

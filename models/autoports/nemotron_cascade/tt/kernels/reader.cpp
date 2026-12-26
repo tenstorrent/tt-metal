@@ -174,7 +174,19 @@ void kernel_main() {
         }
     }
     if (core < 84) {
-        for (uint32_t e = 128; e < 130; e++) {
+#if SHARED_IO >= 3
+        constexpr uint32_t end = 129;
+#else
+        constexpr uint32_t end = 130;
+#endif
+        for (uint32_t e = 128; e < end; e++) {
+#if SHARED_IO == 1 || SHARED_IO == 2 || SHARED_IO == 4
+            // The peer writer releases the local heavy reads only
+            // after obtaining all twelve partial sums.
+            if (core >= 30 && e == (SHARED_IO == 2 ? 129 : 128)) {
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
+            }
+#endif
             fetch<expert_down_bytes>(51, get_arg_val<uint32_t>(17), e * 1260 + core, 15, 84);
         }
     }

@@ -111,6 +111,7 @@ def run(
     compact_io=None,
     norm_group=None,
     shared_depth=48,
+    shared_io=0,
     decode_ring=None,
     ablation=None,
     full_cache=False,
@@ -262,6 +263,11 @@ def run(
         if late:
             specs[15] = (90 - late, ttnn.bfloat16)
             specs[54] = (late, ttnn.bfloat16)
+    if shared_io:
+        assert shared_io in (1, 2, 3, 4) and early_shared and dual_expert == 1 and not decode_ring
+        if shared_io >= 3:
+            specs[51] = (15, ttnn.bfloat16)
+            specs[54] = (15, ttnn.bfloat16)
     if mode == "MOE":
         if aux[0].dtype == ttnn.bfloat8_b:
             # Router weights are BF16. Keep its FIFO separate from the experts.
@@ -335,7 +341,7 @@ def run(
             # selected expert activations arrive at the same addresses.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
-    sem_count = 3 if line_exchange >= 6 or decode_ring or union_wave == 3 else 2
+    sem_count = 3 if line_exchange >= 6 or decode_ring or union_wave == 3 or shared_io else 2
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(6 if share_up else sem_count)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
@@ -443,6 +449,8 @@ def run(
         defines.append(("PARTIAL_PAGE", "1"))
     if mode == "LM_HEAD" and x.shape[-2] > 32:
         defines.append(("HEAD_OFFSET", str((x.shape[-2] // 32 - 1) * 84)))
+    if shared_io:
+        defines.append(("SHARED_IO", str(shared_io)))
     if dual_expert:
         defines.append(("DUAL_DOWN", str(late)))
     if early_shared:

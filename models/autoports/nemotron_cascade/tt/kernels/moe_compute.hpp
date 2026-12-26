@@ -25,6 +25,11 @@ inline void product(bool continuing = false, bool routed = false, uint32_t limit
     for (uint32_t k = 0; k < limit; k += block) {
 #ifdef EARLY_SHARED
         uint32_t weight = K == 120 && k >= 90 ? 51 : B;
+#if SHARED_IO >= 3
+        if (K == 120 && k >= 105) {
+            weight = 54;
+        }
+#endif
 #ifdef DUAL_DOWN
         if (routed && K == 84 && k >= 48) {
             weight = 53;

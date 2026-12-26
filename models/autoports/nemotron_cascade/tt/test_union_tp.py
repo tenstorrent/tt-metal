@@ -16,7 +16,7 @@ from .model import host_tensor, load_layer
 from .sampler import Sampler
 
 
-def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=False, diagnose=False):
+def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=False, diagnose=False, down=False):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
@@ -43,6 +43,8 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
     ]
     if batch == 1:
         cases = [48, 60, 72, 84] if depth else list(range(5))
+    if down:
+        cases = [(i, 0) for i in range(5)] + [(0, 1), (0, 60), (0, 72), (1, 60)]
     if shared:
         assert batch > 1
         cases = [0, 1, 2, 3]
@@ -61,7 +63,9 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
     traces = []
 
     def step(cfg, profile=False):
-        if diagnose:
+        if down:
+            tuning = dict(shared_io=cfg[0], split=cfg[1])
+        elif diagnose:
             tuning = dict(decode_cut=cfg)
         elif shared:
             tuning = dict(union_shared=cfg, omit_padding=True, metadata=metadata)
@@ -215,7 +219,10 @@ if __name__ == "__main__":
     parser.add_argument("--depth", action="store_true")
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--diagnose", action="store_true")
+    parser.add_argument("--down", action="store_true")
     args = parser.parse_args()
+    if args.down and (args.batch != 1 or args.padding or args.transport or args.depth or args.shared or args.diagnose):
+        parser.error("Shared down study requires --batch 1 and no other options")
     if args.diagnose and (args.batch != 1 or args.padding or args.transport or args.depth or args.shared):
         parser.error("Decode diagnostics require --batch 1 and no other options")
     if args.shared:
@@ -235,6 +242,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev, args.batch, args.padding, args.transport, args.depth, args.shared, args.diagnose)
+        test(dev, args.batch, args.padding, args.transport, args.depth, args.shared, args.diagnose, args.down)
     finally:
         ttnn.close_mesh_device(dev)
