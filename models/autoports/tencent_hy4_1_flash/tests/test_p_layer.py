@@ -33,7 +33,7 @@ def main(layer, T, text, repeats):
     gr, n = S.groups(R)
     with mesh("FABRIC_1D_RING") as m:
         wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
-        down = F.dram(m, F.down_pages(layer), 16384)
+        down = F.dram(m, F.shared_down(layer), 16384)
         hc = Hc(ck)
         two = np.stack([F.boundary_constants(*hc.after(layer, a)) for a in (True, False)])
         consts = F.dram(m, np.repeat(two[None], 4, 0), 16384)

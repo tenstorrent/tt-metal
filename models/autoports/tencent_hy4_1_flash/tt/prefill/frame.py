@@ -9,7 +9,7 @@
   shuffle 2  each quarter of the inputs of `post` to the chip that has them; glue 4 adds the four parts
   matmul 2   sums -> output (post); matmul 3: shared y -> added to it (shared_down)
   glue 5     output to bf16"""
-import numpy as np, ttnn
+import numpy as np, torch, ttnn
 
 from ...tools.probes.common import crs, noc
 from ..cores import w_cores
@@ -28,20 +28,29 @@ EXPERT, NI, NR, NHOME = 124416, 32, 32, 110
 PAGE = 16384
 
 
-def down_pages(layer):
-    """shared_down as whole tiles, uint8 [4 chips, 12 input tiles / 3, 24 output groups of 4, PAGE]: 3 x 4 bfp8 tiles per page"""
-    w = np.array(Source()(f"model.layers.{layer}.mlp.shared_experts.down_proj.weight"))
-    out = np.zeros((4, 4, 24, PAGE), np.uint8)
+def down_pages(w, ins):
+    """a matrix [3072, inputs] (bf16 bits) as whole tiles, uint8 [4 chips, input tiles / 3, 24 output groups of 4, PAGE]: 3 x 4 bfp8 tiles
+    per page. ins [4, 32 n]: the inputs of each chip, -1 = none"""
+    n = ins.shape[1] // 32
+    out = np.zeros((4, n // 3, 24, PAGE), np.uint8)
     for c in range(4):
-        t = pack(w, np.arange(3072), np.arange(384) + 384 * c, "bfp8", 32)  # [12, 96, 1088]
-        for i in range(4):
-            for o in range(24):
-                out[c, i, o, : 12 * 1088] = t[3 * i : 3 * i + 3, 4 * o : 4 * o + 4].reshape(-1)
+        t = pack(w, np.arange(3072), ins[c], "bfp8", 32)  # [n, 96, 1088]
+        out[c, :, :, : 12 * 1088] = t.reshape(n // 3, 3, 24, 4, 1088).transpose(0, 2, 1, 3, 4).reshape(n // 3, 24, -1)
     return out
 
 
-def down_plan(P, kb):
-    """the same output places as `post` (P), weights from down_pages"""
+def shared_down(layer):
+    return down_pages(np.array(Source()(f"model.layers.{layer}.mlp.shared_experts.down_proj.weight")), np.arange(1536).reshape(4, 384))
+
+
+def dense_down():
+    """layer 0: 7 half tiles of 16 per W core (108 intermediates and 4 empty), 112 tiles, padded to 114"""
+    j = np.stack([np.concatenate([np.r_[3456 * c + 108 * k + np.arange(108), np.full(4, -1)] for k in range(32)] + [np.full(64, -1)]) for c in range(4)])
+    return down_pages(np.array(Source()("model.layers.0.mlp.down_proj.weight")), j)
+
+
+def down_plan(P, kb, kin=12):
+    """weights from down_pages; the same output places as P, a plan with all 3072 outputs"""
     out = []
     for _, cols, _ in P:
         chunks, ofs, j = [], 0, 0
@@ -51,12 +60,12 @@ def down_plan(P, kb):
             while j + n < len(cols) and cols[j + n][1] // 32 == hf + n and (hf + n) // 4 == hf // 4:
                 n += 1
             for q in range(kb // 3):
-                addr = [((s * kb // 3 + q) * 24 + hf // 4) for s in range(12 // kb)]
-                chunks.append(Chunk("shared_down", "bfp8", n, 3, 3 * q, 0, j, ofs, q == 0, 4, hf % 4, [(p & 7, (p >> 3) * PAGE) for p in addr]))
+                addr = [((s * kb // 3 + q) * 24 + hf // 4) for s in range(kin // kb)]
+                chunks.append(Chunk("down", "bfp8", n, 3, 3 * q, 0, j, ofs, q == 0, 4, hf % 4, [(p & 7, (p >> 3) * PAGE) for p in addr]))
                 ofs += chunks[-1].bytes
             j += n
         out.append((chunks, cols, ofs))
-    return out, 12 // kb
+    return out, kin // kb
 
 
 class Matmul:
@@ -167,7 +176,7 @@ def constants(hc, m):
 
 class Edge:
     """between two halves of a layer: the output's parts to the tokens' owners, the boundary, the next normed input to every chip.
-    out_at: layout of the output (bf16), ending at `end`; home: of the next matmul's inputs (6 tiles per step); images: its tables; t: step number"""
+    out_at: layout of the output (bf16), ending at `end`, None at the start of the model; home: of the next matmul's inputs (6 tiles per step); images: its tables; t: step number"""
 
     def __init__(self, f, out_at, end, home, images, t):
         self.f, R = f, f.R
@@ -181,15 +190,16 @@ class Edge:
         f.region(f"scratch {t}", self.scratch, PAGE + 65536, t, t)
         f.region(f"scratch {t + 2}", self.scratch, PAGE + 65536, t + 2, t + 2)
         f.region(f"next home {t}", home, -(-16 // S.ROWS) * S.per(R) * 6 * 2048, t + 2, t + 3)
-        self.d = d
-        self.out, self.tab1, a = f.shuffle(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)), self.scratch)
+        self.d, self.out, a = d, None, 0
+        if out_at:
+            self.out, self.tab1, a = f.shuffle(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)), self.scratch)
         self.into, self.tab2, b = f.shuffle(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)), self.scratch, images)
         self.images = [i[0] for i in images]
         assert max(a, b) <= PAGE + 65536
 
     def programs(self, consts, index):
         l1 = self.f.st.l1
-        return [("shuffle out", self.out, [self.tab1, l1]), ("boundary", boundary_program(self.f.st, self.f.R, self.d, CTL, consts, index), [consts, l1]), ("shuffle in", self.into, [self.tab2, *self.images, l1])]
+        return [("shuffle out", self.out, [self.tab1, l1])] * bool(self.out) + [("boundary", boundary_program(self.f.st, self.f.R, self.d, CTL, consts, index), [consts, l1]), ("shuffle in", self.into, [self.tab2, *self.images, l1])]
 
 
 class Oproj:
@@ -211,6 +221,78 @@ class Oproj:
     def programs(self, weights):
         l1 = self.f.st.l1
         return [("o_proj", self.f.matmul(self.m, weights), [weights, l1]), ("o_proj to bf16", self.glue, [l1, l1])]
+
+
+class Start:
+    """token ids -> four equal streams; then an Edge without output shuffle, with the constants of index 84"""
+
+    def __init__(self, f, edge, emb, t):
+        self.f, self.emb, R = f, emb, f.R
+        g, n = S.groups(R)
+        rm = edge.d["B_PART"] + 4 * n * 2048
+        f.region(f"embedding rows {t}", rm, n * 2048, t, t)
+        self.ids = dram(f.m, np.zeros((4, PAGE // 4), np.uint32), PAGE)
+        rows = {GRID[i]: [r, j * n] for r, q in enumerate(g) for j, i in enumerate(q)}
+        at, d = crs(list(rows)), [("BN", n), ("B_PART", edge.d["B_PART"]), ("B_PP", f.pp), ("B_RES", f.res)]
+        ks = [kernel("p_t_dm.cpp", at, dm(0, 0), rows, [f.B(), self.ids.buffer_address(), emb.buffer_address()], d), kernel("p_t_c.cpp", at, compute("HiFi4"), {}, [], d)]
+        self.program = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=[f.cb(0, rm, n * 2048, B16, cores=at), f.cb(1, f.res, n * 4096, F32, cores=at)])
+
+    def tokens(self, ids):
+        """[T] ids, padded; chip q has rows q T / 4 .."""
+        a = np.zeros((4, 1, 1, PAGE // 4), np.int32)
+        a[:, 0, 0, : self.f.T // 4] = np.asarray(ids).reshape(4, -1)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(a), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.f.m, dim=0)), self.ids)
+
+    def programs(self):
+        return [("start", self.program, [self.ids, self.emb, self.f.st.l1])]
+
+
+class Dense:
+    """the MLP of layer 0: gate, up -> y = silu(gate) up -> down"""
+
+    def __init__(self, f, offs, t):
+        self.f, R = f, f.R
+        p, l1 = S.per(R), f.st.l1
+        P1, s1 = plan(0, ["dense_gu"], 6, offs)
+        h, o, c = Matmul.sizes(R, P1, s1, 6)
+        home1 = IMG + MIMG
+        out1 = home1 + h
+        f.region("tables d1", IMG, MIMG, t - 1, t); f.region("home d1", home1, h, t - 1, t); f.region("out d1", out1, o, t, t + 1); f.region("buffers d1", out1 + o, c, t, t)  # fmt: skip
+        self.m1 = Matmul(R, P1, s1, 6, IMG, home1, out1, out1 + o, f.xy)
+        cols = self.m1.cols
+        g1 = f.top - p * cols * 2048
+        scratch = g1 - 2 * PAGE - 65536
+        f.region("glue d1", g1, p * cols * 2048, t + 1, t + 2); f.region("scratch d", scratch, 2 * PAGE + 65536, t + 2, t + 2)  # fmt: skip
+        self.glue1 = f.glue({i: [(1, self.m1.rows[x], out1 + j * 4096, cols * 4096, g1 + p * j * 2048, 2048, 0, 0) for j in range(len(P1[y][1]))] for i, (x, y) in enumerate(GRID) if self.m1.rows[x]})
+        # any plan with all 3072 outputs gives the places of the second product: o_proj's of this layer
+        self.P2, s2 = down_plan(plan(0, ["o_proj"], 8, offs)[0], 6, 114)
+        h2, o2, c2 = Matmul.sizes(R, self.P2, s2, 6)
+        home2 = IMG + MIMG
+        out2 = home2 + h2
+        f.region("tables d2", IMG, MIMG, t + 2, t + 3); f.region("home d2", home2, h2, t + 2, t + 3); f.region("out d2", out2, o2, t + 3, t + 4); f.region("buffers d2", out2 + o2, c2, t + 3, t + 3)  # fmt: skip
+        self.m2 = Matmul(R, self.P2, s2, 6, IMG, home2, out2, out2 + o2, f.xy)
+        self.img1, self.img2 = f.image(self.m1.image), f.image(self.m2.image)
+        to, y = S.mm_home(R, 6, home2), []
+        for i, (x, gy) in enumerate(GRID):
+            for q in range(self.m1.rows[x]):
+                for j, (_, hf) in enumerate(P1[gy][1]):
+                    half = hf // 108 * 7 + hf % 108 // 16
+                    for k in [half // 2] + ([112 + half // 2] if half < 4 else []):  # tiles 112, 113 have no weights: any finite inputs
+                        core, off = to(x * p + q, k)
+                        y += [(i, g1 + (p * j + q) * 2048 + v * 1024, core, off + half % 2 * 512 + v * 1024, 0) for v in (0, 1)]
+        self.shuffle, self.tab, n = f.shuffle([S.merge(y, 512)] * 4, scratch, [(*self.img2, IMG)])
+        assert n <= 2 * PAGE + 65536
+        self.out = out2 + o2
+        self.end = f.region("out d", self.out, o2 // 2, t + 4, t + 5)
+        self.glue2 = f.glue({i: [(0, self.m2.rows[x] * self.m2.cols, out2, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m2.rows[x]})
+        self.out_at = S.mm_out(R, self.P2, self.m2.cols, "o_proj", self.out)
+
+    def images(self):
+        return [(*self.img1, IMG)]
+
+    def programs(self, weights, down):
+        f, l1 = self.f, self.f.st.l1
+        return [("dense 1", f.matmul(self.m1, weights), [weights, l1]), ("glu", self.glue1, [l1, l1]), ("shuffle y", self.shuffle, [self.tab, self.img2[0], l1]), ("dense 2", f.matmul(self.m2, down), [down, l1]), ("dense to bf16", self.glue2, [l1, l1])]
 
 
 class Mlp:

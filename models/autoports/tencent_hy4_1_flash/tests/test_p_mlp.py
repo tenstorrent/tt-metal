@@ -26,7 +26,7 @@ def main(layer, T, text, cap):
     R, bad = T // 32, []
     with mesh("FABRIC_1D_RING") as m:
         wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
-        down = F.dram(m, F.down_pages(layer), 16384)
+        down = F.dram(m, F.shared_down(layer), 16384)
         f = F.Frame(m, T, cap=cap)
         f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
         M = F.Mlp(f, layer, off)  # programs name the block they run on, so it is filled in place below
