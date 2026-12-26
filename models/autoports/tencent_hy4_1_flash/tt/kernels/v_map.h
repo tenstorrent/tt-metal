@@ -20,6 +20,7 @@ using dsa::CAP; using dsa::KEYPAGE; using dsa::PRIOR; using dsa::PTPAGE;
 constexpr uint32_t K = 24, U = 16, BINS = 504, YLO = 0x42B00000, YSH = 12;  // scores -8 .. 7.75 in steps of 1/32; the ends take the rest
 constexpr uint32_t CHUNK = 96, CAPT = K * CHUNK, RINGP = 24, ADRP = 8;      // batches a core keeps; key pages; bucket tiles
 constexpr uint32_t OFFB = 0x40000000;                                       // bucket tiles hold OFFB + 2 x bucket (a plain float for the packer)
+constexpr uint32_t GID = 0x7FFFF;  // a group in the pool; above it K cores keep batch * 64 + word
 constexpr uint32_t tag(uint32_t seq, uint32_t k) { return seq << 6 | k; }
 // common runtime args from V_ARG0 on. KEYS: bytes per bank and layer of the keys
 enum Arg : uint32_t { A_VB, A_VU, A_VL, A_CHIP, A_KEY, A_KEYS, A_PT, A_KXY, A_UXY = A_KXY + K, A_LXY = A_UXY + U, A_PART = A_LXY + 2, A_VK, A_END };

@@ -194,12 +194,12 @@ void item(const Job& J) {
         s -= s[2] / 4;
         for (uint32_t i = 0; i + 4 <= ns; i += 4) {
             const uint32_t p = s[i], q = s[i + 1], y = s[i + 2], v = s[i + 3];
-            l[n + i] = p, l[n + i + 1] = q, l[n + i + 2] = y, l[n + i + 3] = v;
+            l[n + i] = p & GID, l[n + i + 1] = q & GID, l[n + i + 2] = y & GID, l[n + i + 3] = v & GID;
         }
-        for (uint32_t i = ns & ~3u; i < ns; ++i) l[n + i] = s[i];
+        for (uint32_t i = ns & ~3u; i < ns; ++i) l[n + i] = s[i] & GID;
         n += ns;
         s += ns;
-        for (uint32_t i = 0; i < na && k < CAP; ++i) x[1 + k] = s[2 * i], mineG[k++] = s[2 * i + 1];
+        for (uint32_t i = 0; i < na && k < CAP; ++i) x[1 + k] = s[2 * i], mineG[k++] = s[2 * i + 1] & GID;
         if (r + SELN < u.cores) u.cut_to(r + SELN);
     }
     noc_async_writes_flushed();
