@@ -22,9 +22,8 @@ struct RecvAsyncH2DParams {
 
     explicit RecvAsyncH2DParams(const tt::tt_metal::distributed::H2DSocket& h2d_socket) : h2d_socket(&h2d_socket) {}
 
-    // Reflection: surface a small set of stable, hashable properties of the H2D socket.
-    // These uniquely identify the socket from a program-cache perspective: same device,
-    // same config buffer address and same mode produces the same program.
+    // Reflection: a small set of stable properties of the H2D socket. The program hash does not use them
+    // (see compute_program_hash).
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;

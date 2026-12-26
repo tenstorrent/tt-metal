@@ -254,14 +254,14 @@ SocketReceiverInterface create_receiver_socket_interface(uint32_t config_addr) {
 }
 
 #ifndef COMPILE_FOR_TRISC
-// Builds the sender interface of the MeshSocket bound as `token` (Metal 2.0 kernels).
-// precondition: the MeshSocket supplied for the binding is a sender socket.
+// Builds the sender interface of the socket bound as `token` (Metal 2.0 kernels).
+// precondition: the socket supplied for the binding is a sender MeshSocket or a D2HSocket.
 SocketSenderInterface create_sender_socket_interface(const MeshSocketBindingToken& token) {
     return create_sender_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
 }
 
-// Builds the receiver interface of the MeshSocket bound as `token` (Metal 2.0 kernels).
-// precondition: the MeshSocket supplied for the binding is a receiver socket.
+// Builds the receiver interface of the socket bound as `token` (Metal 2.0 kernels).
+// precondition: the socket supplied for the binding is a receiver MeshSocket or an H2DSocket.
 SocketReceiverInterface create_receiver_socket_interface(const MeshSocketBindingToken& token) {
     return create_receiver_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
 }

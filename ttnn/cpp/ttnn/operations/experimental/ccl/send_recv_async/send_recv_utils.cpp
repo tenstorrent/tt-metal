@@ -27,6 +27,19 @@ tt::tt_metal::IDevice* resolve_target_device(
     return tt::tt_metal::internal::get_device(*tensor.device(), *coord);
 }
 
+std::vector<tt::tt_metal::distributed::SocketConnection> get_connections_at(
+    const tt::tt_metal::distributed::MeshSocket& mesh_socket, const ttnn::MeshCoordinate& coord) {
+    const bool is_sender = mesh_socket.get_socket_endpoint_type() == tt::tt_metal::distributed::SocketEndpoint::SENDER;
+    std::vector<tt::tt_metal::distributed::SocketConnection> connections;
+    for (const auto& connection : mesh_socket.get_config().socket_connection_config) {
+        const auto& local_core = is_sender ? connection.sender_core : connection.receiver_core;
+        if (local_core.device_coord == coord) {
+            connections.push_back(connection);
+        }
+    }
+    return connections;
+}
+
 uint32_t socket_max_alignment(const ttnn::Tensor& tensor, const tt::tt_metal::distributed::MeshSocket& mesh_socket) {
     return std::max(
         tensor.buffer()->allocator()->get_alignment(mesh_socket.get_config().socket_mem_config.socket_storage_type),

@@ -20,8 +20,8 @@ void RecvAsyncDeviceOperation::validate_on_program_cache_miss(
     send_recv_utils::validate<tt::tt_metal::distributed::SocketEndpoint::RECEIVER>(
         output_tensors, mesh_socket, "recv_async");
 
-    // The program factory builds per mesh coordinate and emits an empty descriptor (no program) for
-    // devices that hold no receiver core. Catch a socket that misses the tensor's coordinates entirely
+    // The program factory builds per mesh coordinate and builds no program for devices that hold no
+    // receiver core. Catch a socket that misses the tensor's coordinates entirely
     // here, otherwise it would dispatch an empty workload instead of reporting the mismatch.
     ttnn::MeshCoordinateRangeSet tensor_coords;
     for (const auto& coord : output_tensor.device_storage().get_coords()) {

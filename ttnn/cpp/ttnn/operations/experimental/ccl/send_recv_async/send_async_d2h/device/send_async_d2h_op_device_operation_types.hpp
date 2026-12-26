@@ -22,9 +22,8 @@ struct SendAsyncD2HParams {
 
     explicit SendAsyncD2HParams(const tt::tt_metal::distributed::D2HSocket& d2h_socket) : d2h_socket(&d2h_socket) {}
 
-    // Reflection: surface a small set of stable, hashable properties of the D2H socket.
-    // These uniquely identify the socket from a program-cache perspective: same device
-    // and same config buffer address produces the same program.
+    // Reflection: a small set of stable properties of the D2H socket. The program hash does not use them
+    // (see compute_program_hash).
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;

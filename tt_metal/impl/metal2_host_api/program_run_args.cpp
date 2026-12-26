@@ -21,10 +21,14 @@
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
+#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt_stl/fmt.hpp>
 #include "impl/sram_arena/sram_arena_impl.hpp"
+#include "impl/buffers/d2h_socket_internal.hpp"
+#include "impl/buffers/h2d_socket_internal.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/metal2_host_api/sram_arena_support.hpp"
 #include "impl/metal2_host_api/tensor_binding_crtas.hpp"
@@ -487,20 +491,53 @@ uint32_t GlobalSemaphoreAddressWord(const GlobalSemaphoreParamName& param_name, 
 
 using MeshSocketArgs = Table<experimental::MeshSocketParamName, experimental::MeshSocketArgument>;
 
-// The CRTA word that holds the config buffer address of `socket`, the argument for parameter `param_name`.
+// The CRTA word that holds the config buffer address of the socket in `arg`, the argument for parameter `param_name`.
 uint32_t MeshSocketAddressWord(
-    const experimental::MeshSocketParamName& param_name, const distributed::MeshSocket& socket) {
-    return CrtaAddressWord("MeshSocket", param_name.get(), socket.get_config_buffer_address());
+    const experimental::MeshSocketParamName& param_name, const experimental::MeshSocketArgument& arg) {
+    const DeviceAddr address =
+        std::visit([](const auto& socket) -> DeviceAddr { return socket.get().get_config_buffer_address(); }, arg);
+    return CrtaAddressWord("MeshSocket", param_name.get(), address);
 }
 
-// Checks that `socket`, supplied for parameter `param_name`, has an endpoint core at every node of every kernel that
-// binds the parameter, on every device of the Program.
+// The class name of a socket, for error messages.
+std::string_view SocketClassName(const distributed::MeshSocket&) { return "MeshSocket"; }
+std::string_view SocketClassName(const distributed::H2DSocket&) { return "H2DSocket"; }
+std::string_view SocketClassName(const distributed::D2HSocket&) { return "D2HSocket"; }
+
+// Checks that `socket`, supplied for parameter `param_name`, was allocated on this rank.
+void ValidateSocketEndpoint(
+    const experimental::MeshSocketParamName& param_name, const distributed::MeshSocket& socket) {
+    TT_FATAL(
+        socket.get_config_buffer() != nullptr,
+        "MeshSocketArgument for '{}' supplies a MeshSocket that was not allocated on this rank.",
+        param_name);
+}
+
+// Checks that the host socket `socket`, supplied for parameter `param_name`, is not a connector and has its endpoint on
+// a Tensix core.
+template <typename HostSocket>
+void ValidateSocketEndpoint(const experimental::MeshSocketParamName& param_name, const HostSocket& socket) {
+    TT_FATAL(
+        socket.get_mesh_device() != nullptr,
+        "MeshSocketArgument for '{}': the supplied {} is a connector to a socket of another process. Supply the socket "
+        "that was created on the Program's MeshDevice.",
+        param_name,
+        SocketClassName(socket));
+    TT_FATAL(
+        experimental::detail::has_tensix_endpoint(socket),
+        "MeshSocketArgument for '{}': the endpoint of the supplied {} is not a Tensix core.",
+        param_name,
+        SocketClassName(socket));
+}
+
+// Checks that `endpoint_cores`, the endpoint cores of the socket supplied for parameter `param_name`, include every
+// node of every kernel that binds the parameter, on every device of the Program.
 void ValidateMeshSocketEndpointCores(
     const detail::ProgramImpl& program_impl,
     const experimental::MeshSocketParamName& param_name,
     const distributed::MeshCoordinateRange& devices,
-    const distributed::MeshSocket& socket) {
-    const std::vector<distributed::MeshCoreCoord> endpoint_cores = socket.get_active_cores();
+    std::string_view socket_class_name,
+    const std::vector<distributed::MeshCoreCoord>& endpoint_cores) {
     for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
         std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
         const bool binds_parameter =
@@ -515,11 +552,12 @@ void ValidateMeshSocketEndpointCores(
                 TT_FATAL(
                     std::ranges::find(endpoint_cores, distributed::MeshCoreCoord(device, node)) != endpoint_cores.end(),
                     "Kernel '{}' binds MeshSocketParameter '{}', but node {} on device {} is not an endpoint core of "
-                    "the supplied MeshSocket.",
+                    "the supplied {}.",
                     kernel_name,
                     param_name,
                     node.str(),
-                    device);
+                    device,
+                    socket_class_name);
             }
         }
     }
@@ -528,21 +566,25 @@ void ValidateMeshSocketEndpointCores(
 // Validates a MeshSocketArgument list against the Program's MeshSocketParameters.
 void ValidateMeshSocketArgs(const Program& program, const MeshSocketArgs& mesh_socket_args, bool require_all) {
     const detail::ProgramImpl& program_impl = program.impl();
-    for (const auto& [param_name, arg] : mesh_socket_args) {
+    for (const auto& entry : mesh_socket_args) {
+        const experimental::MeshSocketParamName& param_name = entry.first;
         const detail::ProgramImpl::RegisteredMeshSocketParameter* parameter =
             program_impl.get_mesh_socket_parameter(param_name.get());
         TT_FATAL(parameter != nullptr, "MeshSocketArgument references unknown MeshSocketParameter '{}'.", param_name);
-        const distributed::MeshSocket& socket = arg.get();
-        TT_FATAL(
-            socket.get_config_buffer() != nullptr,
-            "MeshSocketArgument for '{}' supplies a MeshSocket that was not allocated on this rank.",
-            param_name);
-        TT_FATAL(
-            socket.get_mesh_device() == parameter->device,
-            "MeshSocketArgument for '{}' supplies a MeshSocket created on a different MeshDevice than the one this "
-            "Program was built for.",
-            param_name);
-        ValidateMeshSocketEndpointCores(program_impl, param_name, parameter->devices, socket);
+        std::visit(
+            [&](const auto& socket_ref) {
+                const auto& socket = socket_ref.get();
+                ValidateSocketEndpoint(param_name, socket);
+                TT_FATAL(
+                    socket.get_mesh_device() == parameter->device,
+                    "MeshSocketArgument for '{}': the supplied {} was created on a different MeshDevice than the one "
+                    "this Program was built for.",
+                    param_name,
+                    SocketClassName(socket));
+                ValidateMeshSocketEndpointCores(
+                    program_impl, param_name, parameter->devices, SocketClassName(socket), socket.get_active_cores());
+            },
+            entry.second);
     }
     if (require_all) {
         for (const std::string& declared : program_impl.get_registered_mesh_socket_parameter_names()) {
@@ -575,7 +617,7 @@ void PatchMeshSocketCrtas(const detail::ProgramImpl& program_impl, const MeshSoc
                 "Program::update_program_run_args: kernel '{}' CRTA buffer not allocated; cannot patch "
                 "MeshSocket bindings. Call Program::set_program_run_args at least once before a partial update.",
                 kernel_name);
-            kernel->common_runtime_args_data()[handle.addr_crta_word] = MeshSocketAddressWord(param_name, arg->get());
+            kernel->common_runtime_args_data()[handle.addr_crta_word] = MeshSocketAddressWord(param_name, *arg);
         }
     }
 }
@@ -1252,7 +1294,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
                 "Internal error: MeshSocket binding '{}' has no MeshSocketArgument (validation should have caught "
                 "this).",
                 param_name);
-            out.push_back(MeshSocketAddressWord(param_name, arg->get()));
+            out.push_back(MeshSocketAddressWord(param_name, *arg));
         }
     };
 
@@ -2138,7 +2180,7 @@ ProgramRunArgs MergeProgramRunArgs(
         }
 
         // MeshSocket args: union by parameter name (disjoint). Same insert-not-[] reasoning as
-        // tensor_args: reference_wrapper is not default-constructible.
+        // tensor_args: a variant of reference_wrappers is not default-constructible.
         for (const auto& [name, arg] : other.advanced_options.mesh_socket_args) {
             if (validation == ValidationMode::FULL) {
                 TT_FATAL(

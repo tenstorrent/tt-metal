@@ -2,17 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <cstddef>
 #include <cstdint>
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/endpoints.h"
 #include "api/socket_api.h"
-
-///////////////////////////////////////////////////
-// COMPILE TIME ARGS
-///////////////////////////////////////////////////
-constexpr uint32_t fabric_packet_header_cb_id = get_compile_time_arg_val(0);
-constexpr uint32_t handshake_page_size = get_compile_time_arg_val(1);
+#include "api/tensor/tensor_accessor.h"
+#include "experimental/kernel_args.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
 // direct_dest_info layout (must match send_direct_async/device/kernels/sender_direct_writer.cpp).
 constexpr uint32_t DEST_VALID_OFFSET = 0;
@@ -32,29 +31,30 @@ FORCE_INLINE void fabric_inline_write_upstream(
 }
 
 void kernel_main() {
-    ///////////////////////////////////////////////////
-    // ARGS
-    ///////////////////////////////////////////////////
-    size_t rt_args_idx = 0;
-    uint32_t socket_config_addr = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t output_base_addr = get_arg_val<uint32_t>(rt_args_idx++);
+    constexpr uint32_t handshake_page_size = get_arg(args::handshake_page_size);
 
-    tt::tt_fabric::WorkerToFabricEdmSender fabric_connection =
-        tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(rt_args_idx);
+    const auto output = TensorAccessor(tensor::output);
+    const uint32_t output_base_addr = tensor_accessor::detail::TransferAccess::bank_base(output);
+    // The sender writes the output through this address, so record the access here.
+    tt_buf_rw::note_read_write<decltype(output)::DSpec::binding_id>();
 
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* socket_packet_header_addr =
-        reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(get_write_ptr(fabric_packet_header_cb_id));
+    auto fabric_connection = tt::tt_fabric::WorkerToFabricEdmSender::build_from_binding(fabric::to_sender);
+    auto* socket_packet_header_addr = PacketHeaderPool::allocate_header();
     fabric_connection.open();
 
-    // Create Socket Interface
-    SocketReceiverInterface receiver_socket = create_receiver_socket_interface(socket_config_addr);
+    SocketReceiverInterface receiver_socket = create_receiver_socket_interface(mesh_socket::from_sender);
     set_receiver_socket_page_size(receiver_socket, handshake_page_size);
 
     //////////////////////////////////////////////////
     // STEP 1: receive the sender's advertised handshake-buffer address
     //////////////////////////////////////////////////
     socket_wait_for_pages(receiver_socket, 1);
-    uint32_t sender_handshake_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receiver_socket.read_ptr)[0];
+    uint32_t sender_handshake_addr = 0;
+    {
+        const CoreLocalMem<volatile uint32_t> advertised(receiver_socket.read_ptr);
+        const auto lock = advertised.scoped_lock(1);
+        sender_handshake_addr = advertised[0];
+    }
     socket_pop_pages(receiver_socket, 1);
     fabric_socket_notify_sender(receiver_socket, fabric_connection, socket_packet_header_addr);
 
@@ -69,13 +69,15 @@ void kernel_main() {
         receiver_socket,
         fabric_connection,
         socket_packet_header_addr,
-        get_noc_addr(upstream_noc_x, upstream_noc_y, sender_handshake_addr + DEST_OUTPUT_ADDR_OFFSET),
+        UnicastEndpoint{}.get_noc_unicast_addr(
+            upstream_noc_x, upstream_noc_y, sender_handshake_addr + DEST_OUTPUT_ADDR_OFFSET, noc_index),
         output_base_addr);
     fabric_inline_write_upstream(
         receiver_socket,
         fabric_connection,
         socket_packet_header_addr,
-        get_noc_addr(upstream_noc_x, upstream_noc_y, sender_handshake_addr + DEST_VALID_OFFSET),
+        UnicastEndpoint{}.get_noc_unicast_addr(
+            upstream_noc_x, upstream_noc_y, sender_handshake_addr + DEST_VALID_OFFSET, noc_index),
         1);
 
     //////////////////////////////////////////////////
