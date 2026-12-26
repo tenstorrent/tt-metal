@@ -232,3 +232,4 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 - current item: the 8-row speculation lane accepts almost no drafts (served build b5) | started: 2026-12-26T09:30Z
 - current item: serve build b6 (16-row speculation lane only), all short checks; first token at 128/128 | started: 2026-12-26T10:28Z
 - current item: serve build b7 (both speculation lanes, first-token fix), all short checks | started: 2026-12-26T11:01Z
+- current item: long evals on build b7: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300) | started: 2026-12-26T11:33Z
