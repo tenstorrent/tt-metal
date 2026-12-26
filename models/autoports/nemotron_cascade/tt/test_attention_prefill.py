@@ -27,6 +27,74 @@ def sdpa(qkv, kv, start, rows):
     return torch.cat(result)
 
 
+def metadata(mesh, value):
+    return ttnn.from_torch(
+        value,
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        device=mesh,
+    )
+
+
+def measure(mesh, step, reps):
+    step()
+    ttnn.synchronize_device(mesh)
+    if reps:
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            step()
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        samples = []
+        for _ in range(3):
+            ttnn.synchronize_device(mesh)
+            begin = time.perf_counter()
+            for _ in range(reps):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            samples.append((time.perf_counter() - begin) * 1e6 / reps)
+        ttnn.release_trace(mesh, trace)
+        print("traced us", statistics.median(samples), samples, flush=True)
+
+
+def sweep(mesh, reps, lengths):
+    """Profile the same live cache across chunk sizes at two long prefixes."""
+    total = 1048576
+    pages = total // 128
+    prior = torch.randn(2, total, 128, dtype=torch.bfloat16)
+    table = torch.zeros(16, pages, dtype=torch.int32)
+    order = torch.randperm(pages)
+    table[0] = order
+    inverse = order.argsort()
+    print("Populate one million cached rows", flush=True)
+    cache = [layer.upload(mesh, z.view(pages, 128, 128)[inverse]) for z in prior]
+    block_table = metadata(mesh, table)
+    for end_at_limit in (False, True):
+        for length in lengths:
+            assert length % 32 == 0 and 0 < length <= 4096
+            start = total - length if end_at_limit else 131072
+            print(f"Long prefix={start} length={length}", flush=True)
+            pos = torch.full((1, 32), -1, dtype=torch.int32)
+            pos[0, :2] = torch.tensor([11, start])
+            meta = metadata(mesh, pos)
+            qkv = torch.randn(length, 1280, dtype=torch.bfloat16)
+            uploaded = layer.upload(mesh, qkv)
+            out = layer.upload(mesh, torch.zeros(length, 1024))
+
+            def step():
+                attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, length)
+
+            measure(mesh, step, reps)
+            prior[:, start : start + length] = qkv[:, 1024:].view(length, 2, 128).transpose(0, 1)
+            rows = torch.linspace(0, length - 1, 4).round().long()
+            expected = sdpa(qkv, prior[:, : start + length], start, rows)
+            targets = [ttnn.to_torch(t).view(length, 1024) for t in ttnn.get_device_tensors(out)]
+            assert all(torch.equal(t, targets[0]) for t in targets)
+            assert torch.isfinite(targets[0]).all()
+            layer.check(targets[0][rows], expected)
+
+
 def test(mesh, start, length, reps, real=None):
     print(f"Attention prefill start={start} length={length} real={real}", flush=True)
     total = start + length
@@ -55,39 +123,13 @@ def test(mesh, start, length, reps, real=None):
     prior[:, start:] = float("nan")
     cache = [layer.upload(mesh, z.view(pages, 128, 128)[order.argsort()]) for z in prior]
 
-    def metadata(value):
-        return ttnn.from_torch(
-            value,
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-            device=mesh,
-        )
-
-    meta = metadata(pos)
-    block_table = metadata(table)
+    meta = metadata(mesh, pos)
+    block_table = metadata(mesh, table)
 
     def step():
         attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, max(length, 32))
 
-    step()
-    ttnn.synchronize_device(mesh)
-    if reps:
-        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-        try:
-            step()
-        finally:
-            ttnn.end_trace_capture(mesh, trace, cq_id=0)
-        samples = []
-        for _ in range(3):
-            ttnn.synchronize_device(mesh)
-            begin = time.perf_counter()
-            for _ in range(reps):
-                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
-            ttnn.synchronize_device(mesh)
-            samples.append((time.perf_counter() - begin) * 1e6 / reps)
-        ttnn.release_trace(mesh, trace)
-        print("traced us", statistics.median(samples), samples, flush=True)
+    measure(mesh, step, reps)
     result = torch.stack([ttnn.to_torch(t).view(padded, 1024).float() for t in ttnn.get_device_tensors(out)])
     assert torch.isfinite(result).all()
     sample_count = min(length, max(16, 16000000 // total))
@@ -114,6 +156,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", nargs="*", default=["0,128", "127,129", "3141,31", "0,1536", "0,4096", "32768,4096"])
     parser.add_argument("--layers", type=int, nargs="*", default=[5, 12, 19, 26, 33, 42])
+    parser.add_argument("--sweep-lengths", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=5)
     args = parser.parse_args()
     torch.set_num_threads(4)
@@ -125,6 +168,8 @@ if __name__ == "__main__":
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
+        if args.sweep_lengths:
+            sweep(mesh, args.reps, args.sweep_lengths)
         for case in args.cases:
             start, length = map(int, case.split(","))
             test(mesh, start, length, args.reps)
