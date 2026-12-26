@@ -50,16 +50,21 @@ def _ring(
     if lead not in range(21) or balance not in range(4):
         raise ValueError("Use TP_LEAD=0..20 and TP_BALANCE=0..3")
     sender_flags = []
-    if lead or balance:
+    chunk = int(os.getenv("CASCADE_TP_CHUNK", "0"))
+    if chunk and (chunk not in range(3, 11) or lead):
+        raise ValueError("Use TP_CHUNK=3..10 with TP_LEAD=0")
+    if lead or balance or chunk:
         if not worker_gates or sender_schedule != 2 or dual:
             raise ValueError("Packet admission requires worker pairs with early sends and one RISC")
         sender_flags = [("TP_LEAD", str(lead)), ("TP_BALANCE", str(balance))]
+    if chunk:
+        sender_flags.append(("TP_CHUNK", str(chunk)))
     order = int(os.getenv("CASCADE_TP_ORDER", "0"))
     slots = tuple(map(int, os.getenv("CASCADE_TP_HELPERS", "8,9").split(",")))
     if len(slots) != 2 or len(set(slots)) != 2 or not all(0 <= i < 10 for i in slots):
         raise ValueError("Use two distinct sender rows from 0 to 9")
-    if order not in range(4) or order and lead:
-        raise ValueError("Packet ordering requires TP_LEAD=0 and TP_ORDER=0..3")
+    if order not in range(4) or order and (lead or chunk):
+        raise ValueError("Packet ordering requires TP_CHUNK=TP_LEAD=0 and TP_ORDER=0..3")
     cycles = int(os.getenv("CASCADE_TP_CYCLES", "0")) if sender_timer is not None else 0
     if order or cycles or slots != (8, 9):
         if not worker_gates or sender_schedule != 2 or dual:
@@ -68,9 +73,11 @@ def _ring(
             raise ValueError("Use TP_CYCLES=0..2, at most 8 groups and a [100,32] timer")
         sender_flags.extend([("TP_ORDER", str(order)), ("TP_CYCLES", str(cycles))])
     writer_flags = [("TP_LEAD", str(lead))] if lead else []
+    if chunk:
+        writer_flags.append(("TP_CHUNK", str(chunk)))
     store = int(os.getenv("CASCADE_TP_STORE", "0"))
-    if store not in range(8) or store & 4 and lead:
-        raise ValueError("Use TP_STORE=0..7 with TP_LEAD=0 if priming rows")
+    if store not in range(8) or store & 4 and dual:
+        raise ValueError("Use TP_STORE=0..7 with TP_DUAL=0 if priming rows")
     if store:
         if not worker_gates or sender_schedule != 2:
             raise ValueError("Store overlap requires worker pairs with early sends")
@@ -82,6 +89,9 @@ def _ring(
             writer_flags.append(("POST_GRANULE", "1"))
         if store & 4 and groups > 1 and "PIPE_POST" in dict(kernels[1].defines):
             writer_flags.append(("TP_PRIME", "1"))
+            if lead or chunk:
+                writer_flags.append(("TP_ALT_GATE", "1"))
+                sender_flags.append(("TP_ALT_GATE", "1"))
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     helpers = list(pool.helpers)
     if worker_gates:

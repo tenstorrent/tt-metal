@@ -4,6 +4,9 @@
 // One connection per link stays open throughout. Each sender gathers 42
 // columns locally and targets alternating helper pairs on its ring peers.
 #include "api/dataflow/dataflow_api.h"
+#if TP_CHUNK
+#include "prompt_admission.hpp"
+#endif
 #if SENDER
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
@@ -56,7 +59,7 @@ void kernel_main() {
 #endif
 #if TP_ORDER
     // Every packet must be visible before permuting the order.
-#if TP_LEAD
+#if TP_LEAD || TP_CHUNK
 #error "Prompt order is incompatible with partial packet release"
 #endif
     static_assert(!TP_DUAL);
@@ -133,7 +136,10 @@ void kernel_main() {
 #endif
         // In the four-row schedule, row 1 uses the row 0 signal.
         // Rows 2 and 3 each require the corresponding earlier receive.
-#if TP_LEAD
+#if TP_CHUNK
+        prompt_admission::Window window;
+#endif
+#if TP_LEAD || TP_CHUNK
         volatile tt_l1_ptr uint32_t* release = nullptr;
 #endif
         if (EARLY_ROWS || !PAIRED || row % 2 == 0 || (OVERLAP_ROWS && row % 4 == 3)) {
@@ -141,6 +147,13 @@ void kernel_main() {
                              ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4))
                              : local;
 #if WORKER_PAIRS
+#if TP_ALT_GATE
+            // The first few workers can publish the next row zero
+            // before the current row's permit reaches its full count.
+            if (row % 8 == 4) {
+                gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+            }
+#endif
             // Incoming packets can beat our local launch. Keep row 1 ACKs
             // on another counter so they cannot masquerade as deposits.
             if (row % 4 == 3) {
@@ -160,6 +173,9 @@ void kernel_main() {
             const uint32_t round = row / 4;
             const uint32_t occurrences = (!WORKER_PAIRS && gate == local) ? 2 * round + 1 + (row % 4 == 3) : round + 1;
             noc_semaphore_wait_min(gate, 42 * occurrences);
+#elif TP_CHUNK
+            release = gate;
+            noc_semaphore_wait_min(gate, window.required);
 #elif TP_LEAD
             // Each of the first TP_LEAD packets requires both of its
             // workers. The other arrivals total less than 64. The same
@@ -183,7 +199,17 @@ void kernel_main() {
         conn.setup_stateful_send_cmd_bufs();
 #endif
         for (uint32_t c = 0; c < chunks; ++c) {
-#if TP_LEAD
+#if TP_CHUNK
+            if (c == window.end) {
+                window.advance();
+                if (window.end >= chunks) {
+                    noc_semaphore_wait(release, window.required);
+                    noc_semaphore_set(release, 0);
+                } else {
+                    noc_semaphore_wait_min(release, window.required);
+                }
+            }
+#elif TP_LEAD
             if (c == TP_LEAD) {
                 noc_semaphore_wait(release, 2 * TP_LEAD * 64 + (42 - 2 * TP_LEAD));
                 noc_semaphore_set(release, 0);

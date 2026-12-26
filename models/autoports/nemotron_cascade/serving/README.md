@@ -2445,3 +2445,61 @@ local sender fence through the writer's program order. All 37,632
 source and inbox reuse checks passed. Twelve Blackhole SFPI
 compiles passed with and without embedded input and store overlap
 for T256, 512 and 1024.
+
+### Results with two admission thresholds
+
+* ae67310ba9e, 23:05:28–23:06:21 UTC, 0.015 h device after
+  0.276 h queue. Host design, implementation and analysis 0.125 h,
+  0.140 h total active versus 0.24 h estimated. Two routing planes
+  confirmed. Both lengths passed all FP32 checks, repeated traces,
+  exact rank and control comparisons. The reference times below
+  average two controls. Seven trace medians per schedule, twelve
+  calls per trace. Direct is the BF16 partials to FP32 residual
+  program, a proxy for the transfer cost inside an expert. M and
+  attention include output projection. Estimated total gain over
+  23 direct, 23 M and six attention calls. Only stages 6 through 12
+  are valid for pipelined T1024, where reader gather skips writer
+  stamps 4 and 5.
+
+| Length | Early packet count | Balance | Direct µs | M µs | Attention µs | Estimated gain ms |
+|---:|---:|---:|---:|---:|---:|---:|
+|128|0|0|71.309|87.395|87.817|0|
+|128|0|1|71.406|87.157|87.050|0.008|
+|128|0|3|70.798|87.104|87.303|0.022|
+|128|8|1|70.644|86.553|86.669|0.042|
+|128|12|1|70.136|87.282|86.790|0.036|
+|1024|0|0|481.416|517.240|517.228|0|
+|1024|0|1|481.426|513.830|514.195|0.096|
+|1024|4|0|466.667|499.975|499.870|0.840|
+|1024|8|0|460.549|494.064|494.485|1.149|
+|1024|12|0|466.752|495.833|495.799|0.958|
+|1024|16|0|477.431|506.753|507.804|0.389|
+|1024|8|1|456.779|489.983|489.808|1.358|
+|1024|12|1|464.722|494.591|494.185|1.043|
+
+### Multiple packet thresholds, 23:08 UTC
+
+Estimate 0.15 agent-hours. At T1024 issuing the first eight
+packets early recovered about 24.6 µs per direct exchange,
+0.77 µs per 32-token row. Split the last thirteen packets into
+smaller consecutive blocks too. Even half as much remaining idle
+time would cost 12.3 µs per exchange, about 0.64 ms per 52
+layers. Target 3–10 µs over the best two thresholds, with no
+T128 regression. For `CASCADE_TP_CHUNK=k`, 3 ≤ k ≤ 10, allocate a
+base 16 or 32 digit in the 32-bit arrival counter per contiguous
+block. Earlier blocks have higher significance and a full block
+contributes 2k increments. Every digit fits separately and even
+seven base-16 digits fit the word. A second counter alternating
+between groups permits primed row 0 deposits before all preceding
+packets have issued. Row 1 deposits and row 2/3 ACKs still follow
+the outgoing fence. Keep the previous release control available.
+
+* C++ checks used the same threshold implementation as the chip.
+  958 missing-worker cases and 7,240,000 randomized arrivals
+  or threshold checks passed. The largest full count was
+  107,374,182. A separate causal graph allowed packets to
+  issue immediately upon receipt of just their own two workers,
+  independently within each row. It checked 13,696 events per
+  link. All 37,632 transfer reuse checks and 9,072 counter
+  reuse checks passed. Descriptor probes checked 96,768 worker
+  assignments. Twenty-one SFPI compiles passed.

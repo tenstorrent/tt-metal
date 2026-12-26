@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#if TP_CHUNK
+#include "prompt_admission.hpp"
+#endif
 inline uint64_t helper(uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 255, xy >> 8, addr); }
 
 #ifdef PAIRED
@@ -12,7 +15,9 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
     const uint32_t sender = get_arg_val<uint32_t>(29 + link);
     const uint32_t slots = get_arg_val<uint32_t>(10) + (core % 42) * 2048;
     const uint32_t rank = get_arg_val<uint32_t>(13);
-#if TP_LEAD
+#if TP_CHUNK
+    const uint32_t arrival = prompt_admission::ticket((core % 42) / 2);
+#elif TP_LEAD
     // A packet belongs to the same pair on every chip and every row.
     // Encode early contributions in units larger than the 42 senders.
     const uint32_t arrival = (core % 42) < 2 * TP_LEAD ? 64 : 1;
@@ -24,8 +29,8 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
     // read pointer is four-tile aligned even when it also carries output.
     if (pair == 0) {
 #ifdef TP_PRIME
-#if !defined(PIPE_POST) || !defined(EARLY_ROWS) || !defined(WORKER_PAIRS) || TP_LEAD
-#error "Primed rows require a pipelined post, paired workers and full admission."
+#if !defined(PIPE_POST) || !defined(EARLY_ROWS) || !defined(WORKER_PAIRS) || ((TP_LEAD || TP_CHUNK) && !TP_ALT_GATE)
+#error "Primed rows require paired workers and separate gates when publishing early."
 #endif
         const uint32_t first = group ? 1 : 0;
 #else
@@ -145,7 +150,12 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
             const uint32_t next = group & 1 ? here - 7 * 2048 : here + 2048;
             noc_async_write(next, helper(sender, slots), 2048);
             noc_async_write_barrier();
-            noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
+#if TP_ALT_GATE
+            const uint32_t next_gate = group & 1 ? 6 : 1;
+#else
+            constexpr uint32_t next_gate = 6;
+#endif
+            noc_semaphore_inc(helper(sender, get_semaphore(next_gate)), arrival);
 #endif
         } else if (r == 1) {
             auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link));

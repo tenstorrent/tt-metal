@@ -67,8 +67,16 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     valid(length)
     trials = []
     for label in settings:
-        lead, phase, mode = map(int, label.split(","))
-        trials.append(dict(CASCADE_TP_LEAD=str(lead), CASCADE_TP_BALANCE=str(phase), CASCADE_TP_STORE=str(mode)))
+        fields = list(map(int, label.split(",")))
+        lead, phase, mode, chunk = fields + [0] if len(fields) == 3 else fields
+        trials.append(
+            dict(
+                CASCADE_TP_LEAD=str(lead),
+                CASCADE_TP_BALANCE=str(phase),
+                CASCADE_TP_STORE=str(mode),
+                CASCADE_TP_CHUNK=str(chunk),
+            )
+        )
     # Warm the complete program cache before capturing the first variant.
     for i, knobs in enumerate(trials):
         with patch.dict(os.environ, knobs):
@@ -153,7 +161,7 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, nargs="+", default=[0, 5, 1, 51])
     parser.add_argument("--lengths", type=int, nargs="+", choices=[128, 256, 512, 1024], default=[128, 1024])
     parser.add_argument(
-        "--settings", nargs="+", required=True, help="lead,balance,store triples to compare to the control"
+        "--settings", nargs="+", required=True, help="lead,balance,store[,chunk] schedules to compare to the control"
     )
     parser.add_argument("--reps", type=int, default=9)
     options = parser.parse_args()
