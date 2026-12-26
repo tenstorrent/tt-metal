@@ -26,6 +26,8 @@ _STUBBED_CLASSES = {
         "Mistral3ProcessingInfo",
     ],
     "vllm.model_executor.models.qwen3_5": [
+        "Qwen3_5Config",
+        "Qwen3_5MoeConfig",
         "Qwen3_5ProcessingInfo",
         "Qwen3VLDummyInputsBuilder",
         "Qwen3VLMultiModalProcessor",

@@ -575,6 +575,24 @@ def test_processor_info_serves_images_and_video():
     assert CLS._PER_ROW_ROPE_DELTA and not Qwen36ForCausalLM._PER_ROW_ROPE_DELTA
 
 
+@pytest.mark.parametrize("config_name", ["Qwen3_5Config", "Qwen3_5MoeConfig"])
+def test_processor_accepts_dense_and_moe_configs(config_name):
+    """The multimodal processor accepts dense and MoE configurations."""
+    from vllm.model_executor.models import qwen3_5
+    from vllm.multimodal.processing.context import InputProcessingContext
+
+    config = getattr(qwen3_5, config_name)()
+    model_config = SimpleNamespace(
+        hf_config=config,
+        multimodal_config=None,
+        get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=False),
+    )
+    info = TT_Qwen3_5ProcessingInfo(InputProcessingContext(model_config=model_config, tokenizer=None))
+
+    assert info.get_hf_config() is config, f"{config_name} configuration was not preserved"
+    assert info.get_data_parser() is not None, f"{config_name} parser was not created"
+
+
 def test_plugin_admission_accepts_class(hf_config):
     """The plugin's resolve_speculative_plan admits the class with effective_k 3."""
     plan = resolve_speculative_plan(_vcfg(hf_config), CLS, CLS.model_capabilities, 1)
