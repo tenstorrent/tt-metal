@@ -4,6 +4,95 @@
 #include "moe_prompt_plan.hpp"
 
 namespace prompt_moe {
+#ifdef PARALLEL_BUCKET
+// Each of sixteen workers receives 64 rows in token order. Exchange
+// histograms before assigning disjoint per-expert output ranges. This
+// preserves the original order of every (token, gate) record while
+// distributing the 6144 routed writes. The two unit-weight shared
+// slices consume the same dense token list.
+inline void parallel_bucket(uint32_t core, uint32_t addr) {
+    auto plan = words(addr);
+    const auto decisions = words(get_write_ptr(16));
+    const auto scratch = get_write_ptr(2);
+    auto histograms = words(scratch);
+    if (core < 16) {
+        const auto local = scratch + core * 512;
+        clear(local, 512);
+        auto bins = words(local);
+        for (uint32_t t = 0; t < 64; ++t) {
+            auto row = decisions + 16 * t;
+            for (uint32_t j = 0; j < 6; ++j) {
+                bins[row[j]]++;
+            }
+        }
+        for (uint32_t i = 1; i < 16; ++i) {
+            noc_async_write(local, peer_addr((core + i) % 16, local), 512);
+        }
+    }
+    barrier(core);
+    if (core < 16) {
+        auto cursor = histograms + 16 * 128;
+        uint32_t base = 512, count = 0;
+#ifdef STAGE_TIMES
+        uint32_t touched = 0;
+#endif
+        for (uint32_t e = 0; e < 128; e++) {
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < core; i++) {
+                n += histograms[128 * i + e];
+            }
+            cursor[e] = base + n;
+            for (uint32_t i = core; i < 16; i++) {
+                n += histograms[128 * i + e];
+            }
+            if (core == 0) {
+#ifdef STAGE_TIMES
+                touched += n != 0;
+#endif
+                for (uint32_t i = 0; i < n; i += 32) {
+                    uint32_t rows = n - i > 32 ? 32 : n - i;
+                    plan[++count] = (e << 24) | (rows << 16) | (base + i);
+                }
+            }
+            base += n;
+        }
+        if (core == 0) {
+#ifdef STAGE_TIMES
+            words(get_write_ptr(36))[22] = touched;
+#endif
+            for (uint32_t e = 128; e < 130; e++) {
+                for (uint32_t i = 0; i < 1024; i += 32) {
+                    plan[++count] = (e << 24) | (32 << 16) | (base + i);
+                }
+            }
+            plan[0] = count;
+        }
+        const auto root = peer_addr(0, addr);
+        for (uint32_t t = 0; t < 64; t++) {
+            auto row = decisions + 16 * t;
+            const uint32_t token = core * 64 + t;
+            plan[base + token] = (token << 16) | 0x3f80;
+            for (uint32_t j = 0; j < 6; j++) {
+                const uint32_t e = row[j], pos = cursor[e]++;
+                plan[pos] = (token << 16) | row[8 + j];
+                if (core) {
+                    noc_async_write(addr + pos * 4, root + pos * 4, 4);
+                }
+            }
+        }
+        if (core) {
+            const uint32_t offset = (base + core * 64) * 4;
+            noc_async_write(addr + offset, root + offset, 256);
+        }
+    }
+    barrier(core);
+    if (core == 0) {
+        exchange(0, addr, addr, 7680 * 4);
+        noc_async_write_barrier();
+    }
+}
+#endif
+
 // Each record describes 1..32 tokens of one expert. The low 16 bits
 // index packed (token, gate) pairs. The remaining bytes give length and
 // expert ID. There are at most floor((8192+130*31)/32) = 381 records.
@@ -104,9 +193,13 @@ inline void long_writer(uint32_t core) {
     stamp(1);
     cb_reserve_back(14, 18);
     auto addr = get_write_ptr(14);
+#ifdef PARALLEL_BUCKET
+    parallel_bucket(core, addr);
+#else
     if (core == 0) {
         bucket(addr);
     }
+#endif
     if (core < 84) {
         cb_reserve_back(16, 32);
         clear(get_write_ptr(16), 32 * 4096);

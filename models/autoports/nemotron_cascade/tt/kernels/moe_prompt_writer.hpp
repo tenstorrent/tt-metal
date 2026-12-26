@@ -233,7 +233,11 @@ inline void select_block(uint32_t core, uint32_t b) {
 #else
     constexpr uint32_t choices_cb = 17;
 #endif
+#ifdef PARALLEL_BUCKET
+    noc_async_write(get_write_ptr(9), peer_addr(b / 2, get_write_ptr(choices_cb) + (b % 2 * 32 + core) * 64), 64);
+#else
     noc_async_write(get_write_ptr(9), peer_addr(0, get_write_ptr(choices_cb) + (b * 32 + core) * 64), 64);
+#endif
 }
 
 inline void route_pipeline(uint32_t core) {

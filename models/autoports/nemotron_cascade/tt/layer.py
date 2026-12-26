@@ -75,6 +75,7 @@ def run(
     sparse_exchange=0,
     lookahead=False,
     local_moves=None,
+    parallel_bucket=False,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -292,6 +293,9 @@ def run(
             defines.append(("SPLIT_GATE", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if parallel_bucket:
+            assert long_prompt and route_pipeline
+            defines.append(("PARALLEL_BUCKET", "1"))
         if local_moves:
             assert local_moves == 1 or long_prompt and local_moves in (2, 3)
             defines.append(("LOCAL_MOVES", str(local_moves)))

@@ -37,6 +37,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             prompt_groups=True,
             route_pipeline=args.pipeline,
             local_moves=args.local,
+            parallel_bucket=args.parallel,
             partial_layout=args.partial,
             line_exchange=args.lines,
             split=args.split,
@@ -85,6 +86,7 @@ if __name__ == "__main__":
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--split", type=int, default=0)
     p.add_argument("--local", type=int, default=0)
+    p.add_argument("--parallel", action="store_true")
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--fp32", action="store_true")
