@@ -53,15 +53,15 @@ void bind_upsample(nb::module_& mod) {
 
         Examples:
             >>> # Integer scale (optimized path)
-            >>> output = ttnn.upsample(input, 2)
-            >>> output = ttnn.upsample(input, [2, 3])
+            >>> output = ttnn.upsample(input, scale_factor=2)
+            >>> output = ttnn.upsample(input, scale_factor=[2, 3])
 
             >>> # Float scale (general path)
-            >>> output = ttnn.upsample(input, 1.5)
-            >>> output = ttnn.upsample(input, [1.5, 2.5])
+            >>> output = ttnn.upsample(input, scale_factor=1.5)
+            >>> output = ttnn.upsample(input, scale_factor=[1.5, 2.5])
 
             >>> # Bilinear mode (integer scales only)
-            >>> output = ttnn.upsample(input, 2, mode="bilinear")
+            >>> output = ttnn.upsample(input, scale_factor=2, mode="bilinear")
 
         )doc";
 

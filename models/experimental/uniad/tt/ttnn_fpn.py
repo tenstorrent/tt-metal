@@ -79,7 +79,7 @@ class TtFPN:
             laterals_reshaped = ttnn.reshape(
                 laterals[i], (inp_dim.batch, inp_dim.height, inp_dim.width, laterals[i].shape[-1])
             )
-            laterals_upsample = ttnn.upsample(laterals_reshaped, 2)
+            laterals_upsample = ttnn.upsample(laterals_reshaped, scale_factor=2)
             laterals_sliced = laterals_upsample[:, :, : (laterals_upsample.shape[2] - 1), :]
             laterals_sliced = ttnn.reshape(
                 laterals_sliced,

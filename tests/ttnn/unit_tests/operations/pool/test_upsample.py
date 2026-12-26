@@ -100,11 +100,11 @@ def test_upsample_nearest_interleaved(device, input_shapes, scale_h, scale_w, me
         mode="nearest",
     )
 
-    output_tensor = ttnn.upsample(input_tensor, scale_factor)
+    output_tensor = ttnn.upsample(input_tensor, scale_factor=scale_factor)
 
     if run_twice:
         ttnn.deallocate(output_tensor, True)
-        output_tensor = ttnn.upsample(input_tensor, scale_factor)
+        output_tensor = ttnn.upsample(input_tensor, scale_factor=scale_factor)
 
     output_tensor = ttnn.to_torch(output_tensor)
 
@@ -226,7 +226,7 @@ def upsample_multicore_common(
         )
         output_tensor = ttnn.upsample(
             input_tensor,
-            scale_factor,
+            scale_factor=scale_factor,
             mode="bilinear",
             compute_kernel_config=compute_kernel_config,
         )
@@ -234,15 +234,15 @@ def upsample_multicore_common(
             ttnn.deallocate(output_tensor, True)
             output_tensor = ttnn.upsample(
                 input_tensor,
-                scale_factor,
+                scale_factor=scale_factor,
                 mode="bilinear",
                 compute_kernel_config=compute_kernel_config,
             )
     else:
-        output_tensor = ttnn.upsample(input_tensor, scale_factor)
+        output_tensor = ttnn.upsample(input_tensor, scale_factor=scale_factor)
         if run_twice:
             ttnn.deallocate(output_tensor, True)
-            output_tensor = ttnn.upsample(input_tensor, scale_factor)
+            output_tensor = ttnn.upsample(input_tensor, scale_factor=scale_factor)
     output_tensor = ttnn.to_memory_config(output_tensor, memory_config=ttnn.L1_MEMORY_CONFIG)
     output_tensor = ttnn.to_torch(output_tensor)
 
@@ -527,11 +527,11 @@ def test_nearest_upsample_with_uneven_input_shards(
     input_mem_config = ttnn.MemoryConfig(shard_strategy, ttnn.BufferType.L1, input_shard_spec)
 
     tt_input_tensor = ttnn.from_torch(input_nhw_c, device=device, memory_config=input_mem_config)
-    output_tensor = ttnn.upsample(tt_input_tensor, (scale_h, scale_w), mode="nearest")
+    output_tensor = ttnn.upsample(tt_input_tensor, scale_factor=(scale_h, scale_w), mode="nearest")
 
     if run_twice:
         ttnn.deallocate(output_tensor, True)
-        output_tensor = ttnn.upsample(tt_input_tensor, (scale_h, scale_w), mode="nearest")
+        output_tensor = ttnn.upsample(tt_input_tensor, scale_factor=(scale_h, scale_w), mode="nearest")
 
     output_tensor = ttnn.to_torch(output_tensor)
 
@@ -588,7 +588,7 @@ def test_upsample_nearest_float_interleaved(device, input_shape, scale_factor_h,
         device=device,
     )
 
-    output_tensor = ttnn.upsample(input_tensor, [scale_factor_h, scale_factor_w], mode="nearest")
+    output_tensor = ttnn.upsample(input_tensor, scale_factor=[scale_factor_h, scale_factor_w], mode="nearest")
     output_torch = ttnn.to_torch(output_tensor)
 
     assert list(output_torch.shape) == list(
@@ -636,7 +636,7 @@ def test_upsample_nearest_float_mixed_memory(
     )
 
     output_tensor = ttnn.upsample(
-        input_tensor, [scale_factor, scale_factor], mode="nearest", memory_config=output_memory_config
+        input_tensor, scale_factor=[scale_factor, scale_factor], mode="nearest", memory_config=output_memory_config
     )
     assert output_tensor.memory_config().buffer_type == output_memory_config.buffer_type
     output_torch = ttnn.to_torch(output_tensor)
@@ -650,7 +650,7 @@ def test_upsample_nearest_float_rejects_empty_output(device, expect_error):
         torch.randn(1, 2, 2, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
     )
     with expect_error(RuntimeError, "output shape must be non-empty"):
-        ttnn.upsample(input_tensor, [0.25, 1.0], mode="nearest")
+        ttnn.upsample(input_tensor, scale_factor=[0.25, 1.0], mode="nearest")
 
 
 def test_upsample_nearest_float_rejects_uint32_overflow(device, expect_error):
@@ -658,7 +658,7 @@ def test_upsample_nearest_float_rejects_uint32_overflow(device, expect_error):
         torch.randn(1, 2, 2, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
     )
     with expect_error(RuntimeError, "overflows uint32"):
-        ttnn.upsample(input_tensor, [1e10, 1.0], mode="nearest")
+        ttnn.upsample(input_tensor, scale_factor=[1e10, 1.0], mode="nearest")
 
 
 # Bilinear mode builds a halo from the scale factors before the device operation validates them.
@@ -677,4 +677,4 @@ def test_upsample_bilinear_rejects_invalid_scale(device, expect_error, scale_fac
         torch.randn(1, 4, 4, 32, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
     )
     with expect_error(RuntimeError, message):
-        ttnn.upsample(input_tensor, scale_factor, mode="bilinear")
+        ttnn.upsample(input_tensor, scale_factor=scale_factor, mode="bilinear")
