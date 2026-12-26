@@ -1,4 +1,4 @@
-Current item — 128-token expert grouping by distinct rows | 2026-12-26T16:46:05Z | Next — verify physical floors on 65950df9335 | B1 32768 DRAM 61.34%
+Current item — verify physical floors on 65950df9335 | 2026-12-26T16:48:10Z | Next — compare joint T1024 transports and served traffic | B1 32768 DRAM 65.56%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 365.68 s | Met in trial, final check pending | 65950df9335 |
-| DRAM, B1 at 32768 | ≥50% | 61.34% real prefix, 5.4114 ms | Met in trial, final check pending | db4ecd5fea7 |
+| DRAM, B1 at 32768 | ≥50% | 65.56% real prefix, 5.0632 ms | Met in trial, final check pending | 65950df9335 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 212.91 tokens/s | Met in trial, final check pending | 65950df9335 |
 | Served first token, same point | ≤56 ms | 44.436 ms | Met in trial, final check pending | 65950df9335 |
 | GPQA Diamond | ≥159/198 | 9/10 smoke only, 198 pending | Missed | — |
@@ -1323,3 +1323,8 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 4ba23e660ea, 23.004 s, exact. Grouping the shared projections and pulling their activations hurt E1/8/51 from 1.63205/1.52962/1.61059 to 1.72517/1.61483/1.69605 ms, pairing those pulls 1.73933/1.62664/1.71473, pushing the input 1.68651/1.57747/1.66466. All slower on identical tokens too. Reject, ~1.2 ms slower at best vs .30–.55 ms expected gain.
 * 637bf7b8f26, 19.003 s, exact. T128 Mamba output µs default 94.699, one tile as soon as ready 87.448, two 90.059, four again 95.381. With embedding 94.050/87.909/89.801/93.945. Attention output 94.853/87.308/89.686/94.700. Projected 23×7.251+6×7.545 = 212 µs vs 80–120 expected, exceeding isolated compute overlap. One tile default for T128. Keep the grouped pipeline for longer lengths.
 * Try independent expert row lists on T128. Estimate .45 h. Four scheduler workers need ~31 waves to fit the union of activated rows in 32 slots at each wave. Separate ascending lists pack ~90 routed experts plus 8 shared records and any overflows into ~17 waves. At 60 µs/wave from T1024 and ~115 µs startup, predict 1.135 ms/layer vs ~1.58. DRAM limits this to at least .927 ms for 92 experts, assuming perfect reuse. Target 5–9 ms overall. Test each shortened tail including 1 token with untouched rows required to remain equal as well. Use only if exact, including accumulation order and TP.
+
+### Physical prefixes on 65950df9335
+
+* 7d83c6734a6 queued the independent row grouping experiment. The original T128 and all three alternative transfers will run on eight live lengths and two input distributions. Separate histogram lists honor the final page boundary and keep empty workers in every synchronization.
+* Physical sweep at 20261226-164526. The actual 128/128 prompts from 20261226-154037 yielded 25.7971 ms first-token floor, 58.05% of observed. At B1 32768, 65.56% of peak from 1699537920 bytes in 5.0632 ms vs 5.4114 ms before. No precision change in this comparison.
