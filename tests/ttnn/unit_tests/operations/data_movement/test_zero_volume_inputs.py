@@ -179,3 +179,153 @@ def test_pad_zero_volume_uint16_rounds_like_native_pad(device):
     x = ttnn.from_torch(torch.zeros((1, 1, 0, 64), dtype=torch.int32), dtype=ttnn.uint16, layout=TILE, device=device)
     out = ttnn.pad(x, [(0, 0), (0, 0), (0, 32), (0, 0)], 1.75)
     assert torch.equal(ttnn.to_torch(out).to(torch.int32), torch.full((1, 1, 32, 64), 2, dtype=torch.int32))
+
+
+L1 = ttnn.L1_MEMORY_CONFIG
+_repeat_native = ttnn._ttnn.operations.data_movement.repeat_force_native
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [[4, 0], [0, 32], [2, 0, 32, 32], [0, 0], [1, 1, 32, 0]],
+    ids=["4x0", "0x32", "2x0x32x32", "0x0", "w0"],
+)
+@pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
+def test_clone_zero_volume(device, shape, layout):
+    # The row-major clone factory divides by the last logical dim.
+    out = ttnn.clone(_to_device(device, _ints(shape), layout))
+    ttnn.synchronize_device(device)
+    assert list(out.shape) == shape
+    assert out.layout == layout
+
+
+def test_clone_zero_volume_keeps_requested_dtype_and_memory_config(device):
+    out = ttnn.clone(_to_device(device, _ints([2, 0, 32, 32])), dtype=ttnn.float32, memory_config=L1)
+    assert list(out.shape) == [2, 0, 32, 32]
+    assert out.dtype == ttnn.float32
+    assert out.memory_config().buffer_type == ttnn.BufferType.L1
+
+
+def test_clone_zero_volume_keeps_sharding(device):
+    x = _to_device(device, _ints([1, 1, 0, 64]), TILE, HEIGHT_SHARDED)
+    out = ttnn.clone(x)
+    assert list(out.shape) == [1, 1, 0, 64]
+    assert out.memory_config() == x.memory_config()
+
+
+# ttnn.repeat sends most empty inputs to codegen, which already skips them, so force the native implementation too.
+@pytest.mark.parametrize("repeat", [ttnn.repeat, _repeat_native], ids=["routed", "native"])
+@pytest.mark.parametrize(
+    "shape, repeats, layout",
+    [
+        ([4, 0], [1, 2], RM),
+        ([4, 0], [2, 1], RM),
+        ([0, 32], [2, 1], RM),
+        ([4, 0], [1, 1], RM),
+        ([1, 1, 1, 4, 0], [1, 1, 1, 1, 2], RM),
+        ([2, 0, 32, 32], [2, 1, 1, 1], TILE),
+        ([2, 0, 32, 32], [1, 1, 2, 2], TILE),
+        ([0, 29], [2, 2], TILE),
+        ([1, 1, 1, 0, 32], [2, 1, 1, 1, 1], TILE),
+        ([0], [1], TILE),
+    ],
+    ids=[
+        "4x0_w",
+        "4x0_h",
+        "0x32_h",
+        "4x0_ones",
+        "rank5",
+        "tile",
+        "tile_hw",
+        "tile_unaligned",
+        "tile_rank5",
+        "tile_rank1",
+    ],
+)
+def test_repeat_zero_volume(device, repeat, shape, repeats, layout):
+    out = repeat(_to_device(device, _ints(shape), layout), repeats)
+    ttnn.synchronize_device(device)
+    assert list(out.shape) == list(_ints(shape).repeat(*repeats).shape)
+    assert out.layout == layout
+    assert out.dtype == ttnn.bfloat16
+
+
+@pytest.mark.parametrize("repeat", [ttnn.repeat, _repeat_native], ids=["routed", "native"])
+@pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
+@pytest.mark.parametrize("repeats", [[2, 1, 1, 1], [1, 1, 1, 1]], ids=["batch", "ones"])
+def test_repeat_zero_volume_keeps_requested_memory_config(device, repeat, layout, repeats):
+    x = _to_device(device, _ints([2, 0, 32, 32]), layout)
+    out = repeat(x, repeats, memory_config=L1)
+    assert list(out.shape) == [2 * repeats[0], 0, 32, 32]
+    assert out.layout == layout
+    assert out.memory_config().buffer_type == ttnn.BufferType.L1
+
+
+# A sharded request without a shard spec has no spec to derive for an empty output, so it lands interleaved.
+@pytest.mark.parametrize("repeat", [ttnn.repeat, _repeat_native], ids=["routed", "native"])
+def test_repeat_zero_volume_sharded_request_without_shard_spec(device, repeat):
+    x = _to_device(device, _ints([2, 0, 32, 32]))
+    requested = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1)
+    out = repeat(x, [2, 1, 1, 1], memory_config=requested)
+    assert list(out.shape) == [4, 0, 32, 32]
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    assert out.memory_config().buffer_type == ttnn.BufferType.L1
+
+
+@pytest.mark.parametrize("repeat", [ttnn.repeat, _repeat_native], ids=["routed", "native"])
+def test_repeat_zero_volume_sharded_input(device, repeat):
+    out = repeat(_to_device(device, _ints([1, 1, 0, 64]), TILE, HEIGHT_SHARDED), [2, 1, 1, 1])
+    assert list(out.shape) == [2, 1, 0, 64]
+
+
+@pytest.mark.parametrize(
+    "shape, repeats, out_shape, layout",
+    [
+        ([4, 0], [2, 1], [8, 0], RM),
+        ([2, 0, 32, 32], [2, 1, 1, 1], [4, 0, 32, 32], TILE),
+        ([1, 1, 1, 4, 0], [1, 1, 1, 1, 2], [1, 1, 1, 4, 0], RM),
+        ([4, 0], [1, 1], [4, 0], RM),
+    ],
+    ids=["rm", "tile", "rank5", "ones"],
+)
+def test_repeat_zero_volume_preallocated_output(device, shape, repeats, out_shape, layout):
+    output = _to_device(device, _ints(out_shape), layout, L1)
+    result = ttnn.repeat(_to_device(device, _ints(shape), layout), repeats, optional_output_tensor=output)
+    ttnn.synchronize_device(device)
+    assert list(result.shape) == out_shape
+    assert result.memory_config().buffer_type == ttnn.BufferType.L1
+
+
+# All-ones repeats and preallocated outputs end in to_memory_config or ttnn.copy.
+@pytest.mark.parametrize("repeat", [ttnn.repeat, _repeat_native], ids=["routed", "native"])
+@pytest.mark.parametrize("shape", [[4, 0], [0, 32]], ids=["4x0", "0x32"])
+def test_repeat_zero_volume_uint8_row_major_ones(device, repeat, shape):
+    x = ttnn.from_torch(torch.zeros(shape, dtype=torch.uint8), dtype=ttnn.uint8, layout=RM, device=device)
+    for memory_config in (DRAM, L1):
+        out = repeat(x, [1, 1], memory_config=memory_config)
+        assert list(out.shape) == shape
+        assert out.dtype == ttnn.uint8
+        assert out.memory_config().buffer_type == memory_config.buffer_type
+
+
+@pytest.mark.parametrize("repeat", [ttnn.repeat, _repeat_native], ids=["routed", "native"])
+@pytest.mark.parametrize("repeats", [[2, 1, 1, 1], [1, 1, 1, 1]], ids=["batch", "ones"])
+def test_repeat_zero_volume_row_major_sharded_output(device, repeat, repeats):
+    x = _to_device(device, _ints([1, 1, 0, 64]), RM)
+    out = repeat(x, repeats, memory_config=HEIGHT_SHARDED)
+    ttnn.synchronize_device(device)
+    assert list(out.shape) == [repeats[0], 1, 0, 64]
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 1 << 20}], indirect=True)
+def test_clone_and_repeat_zero_volume_under_trace(device):
+    x = _to_device(device, _ints([4, 0]), RM)
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    cloned = ttnn.clone(x)
+    routed = ttnn.repeat(x, [2, 1])
+    native = _repeat_native(x, [2, 1])
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+    ttnn.release_trace(device, trace_id)
+    assert [list(t.shape) for t in (cloned, routed, native)] == [[4, 0], [8, 0], [8, 0]]
