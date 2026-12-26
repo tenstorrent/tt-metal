@@ -9,14 +9,21 @@ namespace prompt_moe {
 inline void schedule(uint32_t addr) {
     auto plan = words(addr);
     auto decisions = words(get_write_ptr(17));
-    auto counts = words(get_write_ptr(23));
+    // All four router matmuls completed before schedule(). The packed
+    // activation window stays free until the plan has been published.
+    auto counts = words(get_write_ptr(2));
     auto seen = counts + 144;
     auto entries = seen + 128;
     clear(addr, 18 * 2048);
-    clear(get_write_ptr(23), 272 * 4);
+    clear(get_write_ptr(2), 272 * 4);
+#ifdef PAIR_SHARED
+    constexpr uint32_t choices = 6, experts = 128;
+#else
+    constexpr uint32_t choices = 8, experts = 130;
+#endif
     for (uint32_t t = 0; t < 128; ++t) {
         auto row = decisions + t * 16;
-        for (uint32_t j = 0; j < 8; ++j) {
+        for (uint32_t j = 0; j < choices; ++j) {
             uint32_t expert = row[j], n = counts[expert];
             entries[expert * 128 + n] = (t << 16) | row[8 + j];
             counts[expert] = n + 1;
@@ -24,7 +31,7 @@ inline void schedule(uint32_t addr) {
     }
     uint32_t group = 0, used = 0, n = 0;
     auto w = plan + header;
-    for (uint32_t e = 0; e < 130; ++e) {
+    for (uint32_t e = 0; e < experts; ++e) {
         uint32_t l = 0;
         while (l < counts[e]) {
             uint32_t first = l;
@@ -57,6 +64,28 @@ inline void schedule(uint32_t addr) {
             }
         }
     }
+#ifdef PAIR_SHARED
+    if (used) {
+        w[0] = used;
+        w[1] = n;
+        ++group;
+        w += stride;
+    }
+    // Four pairs of shared contributions. Every row consumes both, in
+    // order, after all routed experts. No change in the accumulation.
+    for (uint32_t b = 0; b < 4; b++) {
+        w[0] = 2;
+        w[1] = 32;
+        w[2] = 128;
+        w[3] = 129;
+        for (uint32_t t = 0; t < 32; ++t) {
+            w[8 + t] = b * 32 + t;
+            w[40 + t] = 0x3f803f80;
+        }
+        ++group;
+        w += stride;
+    }
+#endif
     // Every wave except the last finishes six slices or covers 32
     // distinct assignments. At most 32 spills plus ceil(162/6) waves.
     plan[0] = group;
@@ -70,6 +99,15 @@ inline void pull_columns(uint32_t core, uint32_t base, uint32_t width, uint32_t 
         noc_async_read(peer_addr(peer, base), dest + 2048 * peer, 2048);
     }
     noc_async_read_barrier();
+}
+inline void push_column(uint32_t core, uint32_t src, uint32_t peers, uint32_t dst) {
+    uint32_t peer = core % peers;
+    for (uint32_t i = 0; i < peers; ++i) {
+        noc_async_write(src, peer_addr(peer, dst + core * 2048), 2048);
+        if (++peer == peers) {
+            peer = 0;
+        }
+    }
 }
 inline void norm_router(uint32_t core) {
     if (core < 32) {
@@ -171,6 +209,9 @@ inline void prompt_writer(uint32_t core) {
             cb_reserve_back(19, 1);
             rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
             cb_push_back(19, 1);
+#ifdef PUSH_WAVE
+            push_column(core, get_write_ptr(22), width, get_write_ptr(2));
+#endif
         }
         barrier(core);
         if (!g) {
@@ -178,7 +219,9 @@ inline void prompt_writer(uint32_t core) {
         }
         if (core < width) {
             cb_reserve_back(2, 90);
+#ifndef PUSH_WAVE
             pull_columns(core, get_write_ptr(22), 84, get_write_ptr(2));
+#endif
             cb_push_back(2, 90);
             cb_reserve_back(13, 1);
             auto gate = halves(get_write_ptr(13));
@@ -198,7 +241,18 @@ inline void prompt_writer(uint32_t core) {
                 stamp(9);
             }
             cb_reserve_back(5, 90);
+        }
+#ifdef PUSH_WAVE
+        // The barrier above protects the alias of up and down inputs.
+        if (core < width) {
+            push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
+        }
+        barrier(core);
+#endif
+        if (core < 84) {
+#ifndef PUSH_WAVE
             pull_columns(core, get_read_ptr(21), width, get_write_ptr(5));
+#endif
             cb_push_back(5, 90);
             if (!g) {
                 stamp(10);

@@ -168,7 +168,7 @@ if __name__ == "__main__":
     parser.add_argument("--reps", type=int, default=40)
     parser.add_argument("--union", action="store_true")
     parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--full-columns", action="store_true")
+    parser.add_argument("--full-columns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--active-math", action="store_true")
     parser.add_argument("--split", type=int, default=0, choices=[0, 1, 50, 60, 70])
     opts = parser.parse_args()

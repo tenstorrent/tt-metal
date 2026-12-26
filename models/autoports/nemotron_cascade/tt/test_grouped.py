@@ -35,6 +35,8 @@ def test(mesh, weights, data, index, buffer):
             routes=routes if clock is not None else None,
             read_noc0=options.noc0,
             split=options.split,
+            push_wave=options.push,
+            pair_shared=options.pair,
             **a,
         )
 
@@ -130,6 +132,9 @@ if __name__ == "__main__":
     p.add_argument("--noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-buffer", action="store_true")
     p.add_argument("--split", type=int, default=0, choices=[0, 1, 50, 60, 70])
+    p.add_argument("--push", action="store_true")
+    p.add_argument("--pair", action="store_true")
+    p.add_argument("--buffer", action="store_true")
     options = p.parse_args()
     torch.set_num_threads(4)
     dev = ttnn.open_mesh_device(
@@ -142,7 +147,7 @@ if __name__ == "__main__":
         weights = Weights()
         data = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
         for index in options.layers:
-            test(dev, weights, data, index, False)
+            test(dev, weights, data, index, options.buffer)
             if options.compare_buffer:
                 test(dev, weights, data, index, True)
     finally:

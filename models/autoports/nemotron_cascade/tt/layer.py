@@ -65,8 +65,10 @@ def run(
     route_union=False,
     read_noc0=True,
     prompt_groups=False,
-    buffer_wave=False,
-    full_columns=False,
+    buffer_wave=True,
+    push_wave=False,
+    pair_shared=False,
+    full_columns=True,
     active_math=False,
     split=0,
     full_cache=False,
@@ -100,7 +102,7 @@ def run(
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     if prompt_groups:
         assert mode == "MOE" and batch == 32 and not route_union and collective is None
-        bf = {2: 90, 5: 90, 14: 18, 17: 4, 18: 1, 21: 1, 22: 1, 23: 34, 50: 4}
+        bf = {2: 90, 5: 90, 14: 18, 17: 4, 18: 1, 21: 1, 22: 1, 50: 4}
         if buffer_wave:
             bf[3] = 84
             bf[15] = 90
@@ -166,6 +168,10 @@ def run(
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if push_wave:
+            defines.append(("PUSH_WAVE", "1"))
+        if pair_shared:
+            defines.append(("PAIR_SHARED", "1"))
     if full_cache:
         assert mode == "ATTENTION"
         defines.append(("BENCHMARK_FULL_CACHE", "1"))
