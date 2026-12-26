@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Fused paged append and causal SDPA for one row of a chunked prefill."""
+
+from pathlib import Path
+
+import ttnn
+
+KERNELS = Path(__file__).parent / "kernels"
+
+
+def run(mesh, projected, output, aux, metadata, page_table, length):
+    """Use the first position of metadata and row zero of page_table.
+
+    Per-rank BF16 tile shapes are [T,1280], [T,1024] and two
+    [pages,128,128] cache buffers, with T = ceil(length/32)*32.
+    """
+    tiles = (length + 31) // 32
+    if length < 1 or projected.shape[-1] != 1280 or output.shape[-1] != 1024:
+        raise ValueError("Expected nonempty prefill with 8 Q heads and one local KV head")
+    # Share each 128-token KV read across as many heads as possible while
+    # maintaining enough independent work to fill the grid.
+    heads = 4 if tiles >= 96 else 2 if tiles >= 48 else 1
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
+    n = heads
+    bf = {0: 1, 1: 16, 2: 8, 3: 1, 4: 8 * n, 5: 32, 6: 32, 7: 8 * n, 8: 8 * n}
+    fp = {9: 4 * n, 10: n, 11: n, 12: 4 * n, 13: n, 14: n, 15: 4 * n, 16: n}
+    cbs = []
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for mapping, dtype, size in ((bf, ttnn.bfloat16, 2048), (fp, ttnn.float32, 4096)):
+        for i, count in mapping.items():
+            fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
+            cbs.append(ttnn.CBDescriptor(total_size=count * size, core_ranges=cores, format_descriptors=[fmt]))
+            if i in fp and i != 9:
+                modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+
+    def xy(i):
+        c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i))
+        return c.x + c.y * 256
+
+    tensors = [projected, output, *aux, metadata, page_table]
+    args = [t.buffer_address() for t in tensors]
+    args[5:5] = [xy(0), xy(9)]
+    rt = ttnn.RuntimeArgs()
+    for i in range(100):
+        rt[i % 10][i // 10] = [i, *args, length]
+    configs = {
+        "reader": ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+        ),
+        "writer": ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+        ),
+        "compute": ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        ),
+    }
+    configs["compute"].unpack_to_dest_mode = modes
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / ("attention_prefill_" + name + ".cpp")),
+            core_ranges=cores,
+            defines=[("Q_HEADS", str(heads))],
+            runtime_args=rt,
+            config=config,
+        )
+        for name, config in configs.items()
+    ]
+    desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
+    ttnn.generic_op(tensors, desc)
+    return output
