@@ -95,6 +95,8 @@ def look(name, f, M, gold, T):
         t = np.stack([np.stack([wide(x[0, r, M.u + k * 2048 :][:2048]) for k in range(48)]) for r in range(f.R)])
         s = np.stack([np.stack([f32(0, r, M.u + 48 * 2048 + 65536 + k * 4096) for k in range(16)]) for r in range(f.R)])
         print(f"RES shuffle 1: pre {worst(untile(t), gold['moe_in'])}; score {worst(untile(s), 1 / (1 + np.exp(-gold['router_logits'].astype(np.float32))))}", flush=True)
+        k = np.stack([np.stack([[f32(h, r, M.u + 48 * 2048 + j * 4096) for j in range(16)] for r in range(f.R)]) for h in range(4)])
+        M.seen = [np.sort(np.argsort(-untile(v), 1, kind="stable")[:, :16], 1) for v in k]  # what glue 2 has to choose, from what it is given
     elif name == "glue 2":
         X, n = M.X, T // 32
         c = [y * 11 + a for a, y in M.workers[:32]]
@@ -105,6 +107,8 @@ def look(name, f, M, gold, T):
         same = np.array([len(set(p) & set(q)) for p, q in zip(ids[0].tolist(), gold["top_ids"].tolist())])
         print(f"RES top 16: chips equal {(ids == ids[:1]).all() and (wts == wts[:1]).all()}, tokens with the golden set {(same == 16).mean():.3f}, experts in common {same.mean():.2f} of 16, weights' error where the sets agree {rel(a, b)[same == 16].max(initial=0):.1e}")
         v = np.stack([wide(x[:, t % 110, X + 0x12000 + t // 110 * 3072 :][:, :3072]) for t in range(T)], 1)
+        off = [(h, t) for h in range(4) for t in range(T) if not np.array_equal(np.sort(ids[h, t]), M.seen[h][t])]
+        print(f"RES top 16 against the keys that arrived: {len(off)} of {4 * T} tokens differ {'FAIL' if off else 'PASS'}; chip, token: {off[:12]}")
         print(f"RES routed input rows: chips equal {(v == v[:1]).all()}, error against the golden mean {rel(v[0], gold['moe_in']).mean():.2e} max {rel(v[0], gold['moe_in']).max():.2e}", flush=True)
     else:
         at = S.mm_home(f.R, 6, M.m2.home)

@@ -627,7 +627,7 @@ class Mlp:
         self.ximg = f.image(xim)
         self.shuffle1, self.tab1, n = f.shuffle(runs, self.scratch, [(*self.ximg, X)])
         assert n <= 2 * PAGE + 65536
-        self.glue2 = self._glue2(ukey, usc, urow)
+        self.glue2, self.clear = self._glue2(ukey, usc, urow), self._clear()
         # glue 3: sums to bf16 rows on the adder cores, then tiles on core r
         self.sum16 = X + PINB
         f.region("sums", X + PACC, T // NR * 6144, 6, 6); f.region("sums bf16", self.sum16, T // NR * 3072, 6, 6)  # fmt: skip
@@ -683,9 +683,13 @@ class Mlp:
         f, X, at = self.f, self.X, crs(self.workers[:NI])
         p = self._rows("G_PUSH", rows, self.u)
         ks = [*p.kernels,
-              kernel("p_g_topk.cpp", at, dm(1, 0), {c: [i] for i, c in enumerate(self.workers[:NI])}, [f.B() + X, key - X, score - X], self.xdefs.items()),
-              kernel("p_g_zero.cpp", crs(self.readers), dm(1, 0), {}, [f.B() + X + self.xdefs["PINB"] + 32 * 3072, 128])]  # fmt: skip
+              kernel("p_g_topk.cpp", at, dm(1, 0), {c: [i] for i, c in enumerate(self.workers[:NI])}, [f.B() + X, key - X, score - X], self.xdefs.items())]  # fmt: skip
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=list(p.cbs))
+
+    def _clear(self):
+        """the experts' inbox trailers. A program of its own: at 128 and 512 tokens they lie on the keys and scores that glue 2 reads"""
+        k = kernel("p_g_zero.cpp", crs(self.readers), dm(1, 0), {}, [self.f.B() + self.X + self.xdefs["PINB"] + 32 * 3072, 128])
+        return ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
 
     def experts(self, weights, base):
         """base: byte offset of the experts in a bank"""
@@ -713,6 +717,6 @@ class Mlp:
     def programs(self, weights, down, expert_base, layer=None, offs=None):
         """[(name, program, tensors)] for a layer: its image and its shared_down pages in DRAM"""
         f, l1, img2 = self.f, self.f.st.l1, self.img2(layer, offs)
-        return [("matmul 1", f.matmul(self.m1, weights), [weights, l1]), ("glue 1", self.glue1, [l1, l1]), ("shuffle 1", self.shuffle1, [self.tab1, self.ximg[0], l1]), ("glue 2", self.glue2, [l1, l1]),
+        return [("matmul 1", f.matmul(self.m1, weights), [weights, l1]), ("glue 1", self.glue1, [l1, l1]), ("shuffle 1", self.shuffle1, [self.tab1, self.ximg[0], l1]), ("glue 2", self.glue2, [l1, l1]), ("clear inboxes", self.clear, [l1, l1]),
                 ("experts", self.experts(weights, expert_base), [weights, l1]), ("sums to bf16", self.glue3a, [l1, l1]), ("tilize", self.glue3b, [l1, l1]), ("shuffle 2", self.shuffle2(img2), [self.tab2, img2[0], self.img3[0], l1]),
                 ("add parts", self.glue4, [l1, l1]), ("matmul 2", f.matmul(self.m2, weights), [weights, l1]), ("matmul 3", f.matmul(self.m3, down), [down, l1]), ("glue 5", self.glue5, [l1, l1])]  # fmt: skip
