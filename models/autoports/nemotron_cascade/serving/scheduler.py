@@ -12,7 +12,7 @@ class CascadeScheduler(TTScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.short_burst = os.getenv("CASCADE_SHORT_BURST", "0") == "1" and self._decode_interleave._decode_steps == 3
+        self.short_burst = os.getenv("CASCADE_SHORT_BURST", "1") == "1" and self._decode_interleave._decode_steps == 3
         if not self.kv_cache_manager.enable_caching:
             return
         # The pinned vLLM calls this coordinator from both allocate_slots and

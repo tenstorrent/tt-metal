@@ -238,6 +238,11 @@ if __name__ == "__main__":
     if "--bursts" in sys.argv:
         from unittest.mock import patch
 
+        with patch.dict(os.environ):
+            os.environ.pop("CASCADE_SHORT_BURST", None)
+            assert scheduler(3).short_burst
+            assert not scheduler(4).short_burst
+
         for length, expected in [(4096, (307, 307)), (32768, (1567, 2032)), (131072, (2032, 2032))]:
             for policy, decodes in enumerate(expected):
                 with patch.dict(os.environ, CASCADE_SHORT_BURST=str(policy)):

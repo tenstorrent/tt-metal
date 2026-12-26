@@ -2012,3 +2012,68 @@ generator, actual 0.376 h device shared with the main run ledger.
   With the switch off all schedules matched the prior code. With
   it on 3,204 schedules used fewer traces. Invalid alignment,
   lengths and partial-page snapshot requests were rejected.
+
+### Adaptive interleave result
+
+* 4fd63d77aeb, 20:22:27–20:35:28 UTC. The two validations took
+  387.09 and 393.11 s after the first queued for 0.67 h. Total
+  active time including implementation and analysis 0.35 h vs
+  0.36 h estimated. Both used the same model and settings, with
+  fast sampler, TP readback, residual handoff 1, packed prompts
+  and padding 3/6/7 enabled. Only CASCADE_SHORT_BURST changed.
+  The paired burst suite had identical fixed-seed outputs in all
+  1,369 positions. The 16-user rounds used normal sampling. All
+  46 prompts in each run matched the first streamed prompt IDs
+  exactly. Both runs computed 544,310 prompt tokens, zero replay,
+  517 intermediate chunks and 46 device prompt draws, without
+  preemption or a host decode draw (0/3379 and 0/3495).
+* The adaptive schedule is now the default with the shipped 3:1
+  policy. No server flags are required. At the end of a prefill
+  chunk with exactly one active decode and one partial prompt,
+  compare remaining maximum output tokens with six times the
+  remaining full 1024-token chunks, after cache clipping. If
+  positive and at most this bound, run up to 12 decode steps
+  before the next prefill. Recheck at each insertion. Waiting
+  requests do not qualify until admitted. With any other mix
+  retain three steps. Slot limits, cancellation, output budgets
+  and prefix handling are unchanged. CASCADE_SHORT_BURST=0
+  selects the original three throughout.
+
+For each pair, the new request arrived after the incumbent's first
+token. Rates use the requested output tokens after the first divided
+by the observed first-to-last span. Each cell shows control → adaptive.
+
+| Incumbent input/output | Incoming input/output | Incumbent tok/s | Incoming TTFT ms | Incoming tok/s | Both complete s |
+|---|---|---|---|---|---|
+| 257/92 | 24901/73 | 22.575 → 59.802 | 3929.22 → 3906.11 | 194.919 → 207.640 | 4.397 → 4.353 |
+| 617/157 | 50173/103 | 18.415 → 61.643 | 8460.56 → 8233.02 | 215.083 → 198.968 | 9.072 → 8.882 |
+| 348/128 | 5166/48 | 91.121 → 90.467 | 792.76 → 798.98 | 150.199 → 147.955 | 1.496 → 1.509 |
+
+| Simultaneous inputs, 128 out | Tok/s/user | Mean TTFT ms | Wall s |
+|---|---|---|---|
+| 4 × 32768 | 25.425 → 72.249 | 12514 → 12437 | 21.173 → 20.917 |
+| 2 × 131072 | 32.690 → 90.770 | 35716 → 35610 | 48.591 → 48.305 |
+
+The profiler recorded seven and twelve full 12-step insertions
+on the two long incoming prompts, zero on the short one, and
+30/10 on the simultaneous waves. Decode rows overlapped less
+often, so the number of steps rose 1194→1310 even as suite wall
+fell 85.079→84.308 s. Every one of the 92 total requests completed.
+The usual mixed stress test took 2185 steps in both builds.
+
+| Mixed case | Incumbent tok/s/user | Slowest survivor during admission | Incoming TTFT s | Incoming tok/s |
+|---|---|---|---|---|
+| 16 equal | 54.548 → 55.740 | 15.690 → 15.914 | 23.055 → 22.653 | 210.751 → 210.578 |
+| 16 staggered | 42.409 → 42.156 | 14.271 → 14.207 | 15.926 → 16.133 | 45.627 → 46.888 |
+
+The two mixed runs packed 30/31 active one-page prompts and
+2/3 guard rows. The small changes in mixed timings include this
+admission jitter. The large incumbent gains on brief replies,
+matched IDs, and similar or slightly shorter wave wall times
+support enabling the bounded policy. The diagnostic measurements
+do not replace final sweeps.
+
+The default and override CPU scheduler checks passed again after
+changing the setting. They cover cancellation, prompt-only cache
+publication, prefix clipping, saturated and primed capacity, the
+largest inputs, long-running decode, and the active 16-user limit.
