@@ -17,7 +17,7 @@ KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
 WORK = "/home/ttuser/bringup-hy41-opus56/work/xref"
 EXPERT, NI, NR, NHOME, SLOTS = 124416, 32, 32, 110, 3
 PLACE = os.environ.get("PLACE", "model")  # NoC the readers forward on: model (tt/prefill/place.py), 0 (all on NoC 0)
-COMPUTE = os.environ.get("COMPUTE", "p_x_c.cpp")
+COMPUTE = os.environ.get("COMPUTE", "p_x_c2.cpp")
 IDS, WTS, COORD, C_ONE, XH = 0xC000, 0xE000, 0x7400, 0x60, 0x12000
 
 
