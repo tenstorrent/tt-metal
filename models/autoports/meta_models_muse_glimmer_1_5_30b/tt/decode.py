@@ -72,7 +72,7 @@ def embed_tensors(mesh, ck, rows=None):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
-                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi4", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=640, kv_ring=10, window=4, dump=False):  # fmt: skip
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=640, kv_ring=10, window=4, dump=False):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
         embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
