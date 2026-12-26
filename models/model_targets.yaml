@@ -537,8 +537,10 @@ targets:
             seq_len: null
             status: active
             perf:
-              decode_t/s/u: 15.9
-              decode_t/s: 15.9
+              # Mean of the 9 scheduled runs 12-02..12-11 on f10cs05/06/07/08/09 (17.57-17.83 t/s up to 12-08,
+              # 18.37 t/s on 12-10 / 12-11). 18.37 was above the old 15.9 band (upper 18.285).
+              decode_t/s/u: 17.88
+              decode_t/s: 17.88
               # Means of the 7 scheduled runs 11-19..11-25 on f10cs05/07/08/09
               # (prefill 412-622 t/s, TTFT 0.133-0.201 s). 622 t/s on 11-25 was above the old 449.7 band.
               prefill_t/s: 509.87
