@@ -1107,3 +1107,53 @@ across even and odd columns. Expect to recover about 2.5k cycles
 or 0.43 ms/T1024. The shorter queue frees 44 KiB per core.
 Use `CASCADE_PROMPT_FACES=1` on RMS mode 5 only. Estimate 0.15 h,
 active 0.04 h.
+
+The packed inverse trial aee2e164c29 took 88.02 s after
+0.45 h queued. Under the selected SPAN=28, DUAL=15 for M and
+7 for GQA, the trace medians in µs were
+
+| Projection | Original | Packed |
+|---|---:|---:|
+| T128 M | 65.361 | 65.151 |
+| T128 GQA | 55.535 | 52.812 |
+| T1024 M | 402.354 | 384.451 |
+| T1024 GQA | 372.761 | 351.088 |
+| T128 M embedding | 104.923 | 101.299 |
+
+The final T1024 M inverse marker fell from 6,947 to 2,921
+cycles, and local partial production increased 7,886 → 8,194.
+Estimated net model gain 0.542 ms/T1024. At T128 the Mamba
+projection still waited on weights during the first gather.
+The exact checks covered both DUAL=7 and 15, both lengths and
+the embedding path. Reproduce with `CASCADE_PROMPT_SPAN=28
+CASCADE_PROMPT_DUAL=15 CASCADE_PROMPT_FACES=0` and
+`tt.test_prompt_projection --fp32 --cases project --length 128
+--benchmark --profile --face-sweep 1`. Repeat for T1024 and
+DUAL=7. Also repeat DUAL=15 T128 with `--embed` in place of
+`--fp32` for BF16. Keep the schedule opt-in for joined tests.
+
+#### Long tail state and snapshot equivalence
+
+At n=1023, replacing 512+256+128+128 scans with a single counted
+T1024 can remove about 41 µs per layer or 0.94 ms across all
+Mamba layers, plus projection and expert overhead. Trade 2 KiB
+of local storage and a metadata read on otherwise idle workers
+against those saved launches. Estimate 0.15 h, active 0.04 h.
+The prefill control flag `CASCADE_LONG_TAILS=1` extends the existing
+T128 count protocol to physical T256, T512 and T1024. Carry
+updates stop after the live length and the final block's prefix
+holds constant through padded rows. Copy its output into any
+skipped whole tile. Only active outputs are logically consumed.
+
+53141b4aaa8 ran 74.01 s after 0.72 h queued. For each of the
+unsplit and fast split schedules, 15 T128, 9 T256, 13 T512 and
+20 T1024 lengths exactly matched all active outputs and both
+caches from T32 launches. The tests also checked the zero slot,
+final and interior saved prefixes, resumption from another slot,
+all skipped output tiles and agreement with FP32. Full-physical
+fast medians were 58.232, 103.007, 192.608 and 373.616 µs.
+At T1024 vs 512+256+128+128 this forecasts 38.463 µs per layer
+or 0.885 ms before full-model measurement. Reproduce with
+`CASCADE_LONG_TAILS=1` and `tt.test_mamba_prefill --layer 0
+--length 128 256 512 1024 --counted --prefix --compare-decay
+2 --benchmark`.
