@@ -261,7 +261,7 @@ void kernel_main() {
                 rd(F16, q);
                 rd(F8, P_K);
                 mm<M2>(F16, F8, 0, s * 6, 0, n, 1, 6, 6, 1);
-                mm_init<M4>(F32S, F32S, 0, n, 1, 2, 2);
+                mm_init<M4>(F32S, F32S, 1, n, 1, 2, 2);  // keys lie as [tokens][values]
                 UNPACK(({ for (uint32_t k = 0; k < 2; ++k) {
                     get_local_cb_interface(F32S).fifo_rd_ptr = B >> 4;
                     llk_unpack_AB_matmul(F32S, F32S, (q + 6 * T16) / T32 + k, P_KR / T32 + s * 2 + k, n, 1, 2);
