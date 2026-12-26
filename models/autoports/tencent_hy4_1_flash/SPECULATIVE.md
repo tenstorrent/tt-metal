@@ -1,7 +1,7 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
-Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. **Not served yet:** 20 repeated starts are still to run, then the
-backend's part is committed (see "Before it is served").
+Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. In the backend since 6fa4716d2b4, **off by default**
+(`HY41_SPEC=3` turns it on). Not run as a server yet: soak (`tests/test_soak.py`) and server session with it are to come.
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -16,6 +16,8 @@ own_* texts at temperature 0.9 divided by the measured round.
 Streams through `tt/spec/loop.py`, own_chem, 400 tokens each, 3 drafts: at 0.9 with four seeds 207 tokens/s in the mean from 700 and 206 from 2300 (196 to 223); greedy 207 and 205, one stream each.
 The 30 streams with 2, 3 and 4 drafts all have the tokens of single rows. 3 drafts are the setting: 4 bring 1 % below 2048 and nothing past it, where the fifth row starts a second batch.
 "Past 2048" means up to about 4200: **acceptance at 32K and up is not measured.**
+
+The gain depends on the step it is set against: 6.24 ms is the average used so far; on mixed4k the one-user step took 6.60 ms at 80 and 6.08 at 2520 (e75c20fb1a6). Against 6.08 ms, 3 drafts past 2048 are +24 %.
 
 The 244 / 222 tokens/s given here before were computed. Wrong in them: the drafter's time (1.0 to 1.6 ms measured as round less pass, 0.75 to 0.86 assumed), and the confidence head, which was counted
 in and is not built. The acceptance holds: 2.62 and 2.70 tokens a round in the streams with 3 drafts at 0.9. Bound of the confidence head: 4 % below and 6 % past 2048 with at most 4 drafts (replay
@@ -387,7 +389,9 @@ With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
   run with its first 4 of 90 items, ending on layer 1's engram item. A layer's consecutive items have their weights read as one stretch, booked on the first of them (`tt/decode/program.py`), so the
   readers (`dec_read.cpp`, line 74) waited for room for weights that no item took; all other kernels of the program had finished. A complete program ends with a layer. Since e75c20fb1a6 the test cuts at
   layer ends. The first stop left no dump; same code, same first cut.
-- **To run: the start of a server 20 times** (`parts starts=20`, e75c20fb1a6): traces and cached programs dropped, L1 loaded anew, 80 one-user steps, 10 passes, the same logits every time. Once it went through.
+- **The start of a server 20 times** (`parts starts=20`, e75c20fb1a6, log 1226_150406): traces and cached programs dropped, L1 loaded anew, 80 one-user steps, 10 passes: 20 of 20 went through with the
+  same logits. The weights stay loaded, so it is a server's start only from there on.
+- **A program cut short** inside a layer whose weights do not fit the readers' ring is refused with a sentence since b455f520212 (`no_cut` in `tt/decode/program.py`; one user and pass, not the 16-user program).
 - **Switches between the programs** (`tests/test_spec_switch.py 2 drafter`, ba6ac390bca, log 1226_145306): one user, 16 users, prefill, pass, pass with drafter, 42 layers: 40 of 40 switches, no logit different.
 - **Multicasts of the sparse layers.** Four hubs, WCORE and HOME sent to the K cores for several rows with nothing that orders them, which the path-reservation fault needs
   (`tt/kernels/multicasts.md`; the probe lost none in 5.4e8 overlaps). They now write to each core by itself (`to_each`). It costs no time: mixed4k at 80, 4 rows 10.943 ms before (9af03cedda3), 10.935
@@ -477,6 +481,22 @@ Not run yet: a batch whose units do not fit (`HY41_SPEC_UNITS=40`; happens when 
 | Past 2048: histograms and lists of rows 2 and 3 on the K core's other RISC, idle there. Guess: these loops are not stamped yet | 16 us per extra row x 3 x 12 = 0.58 ms | 0.25 ms, to be stamped first |
 | Both | | **about 11.3 ms at 2520, 10.2 at 80** |
 
+### Where one row costs more than the one-user step (e75c20fb1a6, mixed4k at 2520, tables in RAM)
+us from an item's input to the next one's, mean; ms per step in brackets.
+
+| Item | One-user step | Pass, 1 row | 2 rows | 4 rows |
+|---|---|---|---|---|
+| window, 30 | 51.3 (1.54) | 76.7 (2.30) | 82.7 (2.48) | 94.1 (2.82) |
+| sparse, 12 | 76.7 (0.92) | 107.7 (1.29) | 133.1 (1.60) | 185.5 (2.23) |
+| experts, 41 | 75.9 (3.11) | 85.9 (3.52) | 114.8 (4.71) | 153.7 (6.30) |
+| engram, 4, and the dense MLP | (0.24) | (0.36) | (0.36) | (0.36) |
+| start and head | (0.27) | (0.37) | (0.23) | (0.02) |
+| **step** | **6.08 ms** | **7.85 ms** | **9.37** | **11.73** |
+
+At 80 the step takes 6.60 and the pass with one row 7.77 ms. So one row costs 1.77 ms more at 2520: window 0.76, experts 0.41, sparse 0.37, engram and dense 0.12, start and head 0.10. Bound: a round with 3 drafts
+without all of the 1.77 ms would take 11.2 ms, 236 instead of 204 tokens/s past 2048. That is a ceiling: how much of it several rows need is not measured. Start and head are what is left after subtracting items measured
+in cut programs from a free run, so they carry both errors (0.02 ms with 4 rows cannot be right). By design the one-user step spreads a row's window attention over 16 K cores, the pass over two at most.
+
 ## Hours left (agent time)
 | Item | h |
 |---|---|
@@ -491,7 +511,6 @@ Spent before this: 1.6 h (bound), about 3 h (pass), about 2 h (reference, accept
 API tests and the same-text check pass. It speeds up one user only: at 16 users the experts are most of the step and grow with every row.
 
 ## Uncertain
-- **One row of the pass costs 7.76 ms, the one-user step 6.24.** Where the 1.5 ms go is not measured. If all of it went away, 3 drafts would give about 230 tokens/s past 2048; that is the ceiling, not an expectation.
 - **own_quantum from 2048 on:** the pass's KL is 0.00116 higher than the one-user program's (0.00042 to 0.00190), without a cause yet. The four texts together are inside the bounds (KL 0.0169, top-1 95.69).
 - **32K and up**: acceptance is measured to about 4200 tokens. The drafter sees 2048 positions, chosen by the target, at any length. To be measured at 32768 on long32k's model-written part, with the pass time there.
 - **Texts**: four, all long science answers with thinking. The six short texts range from 2.2 (prose) to 4.1 (tool call) tokens per pass.

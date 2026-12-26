@@ -448,9 +448,9 @@ def parts(one, v, name):
             ttnn.synchronize_device(m)
             ms = (time.perf_counter() - t0) / 40 * 1e3
             kinds = {n: [took[i] for i in range(len(took)) if it[i][0] == k] for n, k in (("window", SWA), ("sparse", DSA), ("experts", MOE), ("dense", DENSE), ("engram", ENG))}
-            other = [it[i][0] for i in range(len(took)) if it[i][0] not in (SWA, DSA, MOE, DENSE, ENG)]
-            print(f"RES at {pos}, {'one-user step' if rows == 0 else f'pass, {rows} rows'}: {ms:.3f} ms; items {took.sum() / 1e3:.3f} ms, outside them {ms - took.sum() / 1e3:.3f}; "
-                  + ", ".join(f"{k} {len(x)} x {np.mean(x):.1f} us (median {np.median(x):.1f}) = {np.sum(x) / 1e3:.3f} ms" for k, x in kinds.items() if x) + (f", other kinds {other}" if other else ""), flush=True)
+            total = sum(np.sum(x) for x in kinds.values()) / 1e3  # without START, whose input has no stamp
+            print(f"RES at {pos}, {'one-user step' if rows == 0 else f'pass, {rows} rows'}: {ms:.3f} ms; items {total:.3f} ms, start and head {ms - total:.3f}; "
+                  + ", ".join(f"{k} {len(x)} x {np.mean(x):.1f} us (median {np.median(x):.1f}) = {np.sum(x) / 1e3:.3f} ms" for k, x in kinds.items() if x), flush=True)
 
 
 def starts(one, v, name, times):
