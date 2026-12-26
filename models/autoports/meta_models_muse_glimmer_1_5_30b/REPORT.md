@@ -111,8 +111,10 @@ tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in
 | all | 4075 | 0.00142 | 0.00601 | 98.99 |
 
 The attention before the 8-row tiles (f17f9e0fad7), same text and prefill: KL mean 0.00147, p95 0.00589, top-1 99.07 % over all 4075. The means are
-level, but the p95 of the new code is higher in all six ranges (3 to 22 %), as in all three of the 32K test. So its shorter exp probably costs a little
-accuracy, inside the bounds; an exp with the exact one's bits at the same cost is being tried.
+level; the p95 of the new code is higher in all six ranges (3 to 22 %). That is not evidence of a loss: the old code with its partial sums added in
+another order is higher than itself in five of the six ranges (0.00591 over all), and the new tiles with the exact exp also in five (0.00593). The old code's result
+lies on the low side of chance here. An exp ten times more exact at the same cost (quartic, 14 instructions) was built and not taken: level at 131K and 32K,
+but the worst of five versions on the short texts (KL mean 0.00302, p95 0.00611). These texts do not separate the exps; tables in DESIGN.md.
 
 ## Incidents
 - 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
