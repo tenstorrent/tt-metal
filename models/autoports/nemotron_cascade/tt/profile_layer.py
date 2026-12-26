@@ -119,6 +119,13 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
         root = [3, 10, *range(11, 11 + 2 * depth), 25, 26, 4]
         dt = (ts[:, 0, root[1:]] - ts[:, 0, root[:-1]]) % 2**32
         print("GQA root cycles", root, dt.median(dim=0).values.tolist())
+        count = ts[..., 27]
+        valid = count > 0
+        if valid.any():
+            for column, key in ((28, "issue and read"), (29, "wait for free CB")):
+                avg = ts[..., column][valid] / count[valid]
+                peak = ts[..., column + 2][valid].max()
+                print(f"GQA cycles per full page {key}, median {avg.median():.0f}, maximum {peak}")
 
 
 if __name__ == "__main__":

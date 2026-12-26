@@ -79,6 +79,12 @@ inline void mixer(uint32_t core) {
     writer[1] = live ? map[pages - 1] : 0;
     cb_push_back(12, 1);
 
+#ifdef STAGE_TIMES
+    // The writer flushes this CB after attention, on the same worker.
+    // Warm two banks first and omit the partially valid final page.
+    auto* counters = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(36));
+    uint32_t reads = 0, blocked = 0, reads_max = 0, blocked_max = 0, full = 0;
+#endif
     for (uint32_t leaf = lane * span(pages); leaf < stop(pages, lane); ++leaf) {
         for (uint32_t page = leaf; page < pages; page += 96) {
             const bool tail = page == pages - 1;
@@ -91,8 +97,14 @@ inline void mixer(uint32_t core) {
                 // retains Q until this last cache block has been consumed.
                 cb_wait_front(11, 4);
             }
+#ifdef STAGE_TIMES
+            const auto begin = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
             cb_reserve_back(13, 16);
             cb_reserve_back(14, 16);
+#ifdef STAGE_TIMES
+            const auto issuing = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
             const uint32_t base = map[page] * 16;
             for (uint32_t i = 0; i < 16; ++i) {
                 const uint32_t tr = i / 4, tc = i % 4;
@@ -108,8 +120,25 @@ inline void mixer(uint32_t core) {
                 }
             }
             noc_async_read_barrier();
+#ifdef STAGE_TIMES
+            const auto done = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+            if (!tail && ++full > 2) {
+                const uint32_t rd = done - issuing, stall = issuing - begin;
+                reads += rd;
+                blocked += stall;
+                reads_max = reads_max > rd ? reads_max : rd;
+                blocked_max = blocked_max > stall ? blocked_max : stall;
+            }
+#endif
             cb_push_back(13, 16);
             cb_push_back(14, 16);
         }
     }
+#ifdef STAGE_TIMES
+    counters[27] = full > 2 ? full - 2 : 0;
+    counters[28] = reads;
+    counters[29] = blocked;
+    counters[30] = reads_max;
+    counters[31] = blocked_max;
+#endif
 }
