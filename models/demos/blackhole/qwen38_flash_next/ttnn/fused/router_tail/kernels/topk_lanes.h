@@ -8,9 +8,9 @@
 // the complete bitonic network for eight of the tile's 32 token columns on disjoint DST rows. Skipping a pass leaves
 // its columns unsorted and every other column bit for bit as the four-pass sort leaves it.
 //
-// `_bitonic_topk_phases_steps_lanes` is the LLK function copied verbatim plus the guard
+// `_bitonic_topk_phases_steps_lanes` is the LLK function as it was before #68891 plus the guard
 // `if (pass_mask & (1u << (face * 2 + col)))` around each pass's phase loop (bit p = pass p = face p / 2, col p % 2).
-// tests/test_fused_router_tail_static.py regenerates the copy from the LLK source and pins it.
+// tests/test_fused_router_tail_static.py checks the guard.
 
 #pragma once
 

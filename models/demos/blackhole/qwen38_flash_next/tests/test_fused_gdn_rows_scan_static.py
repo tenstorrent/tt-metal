@@ -339,6 +339,10 @@ def test_the_fused_body_is_the_wraps_frame_around_one_program():
     assert [c for c in calls if c.startswith("gdn._")] == [
         "gdn._project_rows_linear",
         "gdn._land_rows_qkv",
+        # the solve form
+        "gdn._reduce_scatter_tile",
+        "gdn._rows_output_tile",
+        # the scan form, with and without the folded out-projection
         "gdn._reduce_scatter_tile",
         "gdn._out_proj_tile",
         "gdn._rows_output_tile",

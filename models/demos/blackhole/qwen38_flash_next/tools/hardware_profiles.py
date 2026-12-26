@@ -157,9 +157,9 @@ P150_X8 = ResidentHardwareProfile(
 
 
 def _quietbox_2_instance(instance: int) -> ResidentHardwareProfile:
-    """UNTESTED: a p300-based box.  Each p300 card is two Blackhole dies (two KMD nodes); the QuietBox 2 (2x p300c,
+    """A p300-based box (instance 0 is verified on a QuietBox 2).  Each p300 card is two Blackhole chips (two KMD nodes); the QuietBox 2 (2x p300c,
     nodes 0-3) is one ring and one instance, a four-card host two instances of four consecutive nodes.  ttnn refuses
-    a p300 cluster that is not exactly 2 or 4 dies without a mesh graph descriptor, so the launcher always exports
+    a p300 cluster that is not exactly 2 or 4 chips without a mesh graph descriptor, so the launcher always exports
     one.  The route is derived at start from the fabric's embedding of the LINE descriptor and recorded."""
 
     first = 4 * instance
@@ -176,7 +176,7 @@ def _quietbox_2_instance(instance: int) -> ResidentHardwareProfile:
         system_mesh_local_shape=(1, 4),
         lan_serving=True,
         mesh_graph_descriptor="qb2_p300_1x4_line_mesh_graph_descriptor.textproto",
-        tested=False,
+        tested=instance == 0,
     )
 
 

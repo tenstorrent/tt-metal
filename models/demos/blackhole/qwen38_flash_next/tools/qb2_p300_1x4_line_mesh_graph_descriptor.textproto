@@ -1,4 +1,4 @@
-# UNTESTED: QuietBox 2 (2x p300c = 4 Blackhole dies in one ring: the two on-card
+# QuietBox 2 (2x p300c = 4 Blackhole chips in one ring: the two on-card
 # links and the two Warp400 links).  One 1x4 LINE mesh over three of the four
 # ring links, the logical shape the model's Linear collectives assume.  The
 # channel count follows the upstream p300_x2 descriptor (2 per link).  Exported

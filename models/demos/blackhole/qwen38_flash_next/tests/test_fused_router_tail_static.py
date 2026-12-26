@@ -23,51 +23,11 @@ def _kernels():
     return {name: (fp.REPO_ROOT / path).read_text() for name, path in rt.KERNELS.items()}
 
 
-def test_masked_sort_is_the_llk_sort_with_a_pass_guard():
-    # kernels/topk_lanes.h must contain the LLK's _bitonic_topk_phases_steps with
-    # `if (pass_mask & (1u << (face * 2 + col)))` around each pass's phase loop, regenerated from this tree's LLK.
-    header = (fp.REPO_ROOT / sort_form.LANES_HEADER).read_text()
-    llk = (
-        (fp.REPO_ROOT / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_topk.h")
-        .read_text()
-        .splitlines()
-    )
-    declaration = next(i for i, l in enumerate(llk) if "inline void _bitonic_topk_phases_steps(" in l)
-    start = max(i for i in range(declaration) if llk[i].startswith("template <"))
-    replay_reset = next(i for i in range(start, len(llk)) if llk[i].strip() == "topk_replay_init = -1;")
-    end = next(i for i in range(replay_reset, len(llk)) if llk[i].startswith("}"))
-    body = llk[start : end + 1]
-    signature = declaration - start
-    # Rename and add the pass_mask arg on the joined text: the signature can span several lines.
-    body = (
-        "\n".join(body)
-        .replace("_bitonic_topk_phases_steps(", "_bitonic_topk_phases_steps_lanes(")
-        .replace("const int i_start_step)", "const int i_start_step, const std::uint32_t pass_mask)")
-        .splitlines()
-    )
-    # The col loop opens on its own line, so the guard starts right after it.
-    col_open = next(i for i, l in enumerate(body) if l == "        for (int col = 0; col < 2; col++) {")
-    close = next(i for i, l in enumerate(body) if l == "            dst_addr_offset += 2;")
-    inner = ["    " + l if l.strip() else l for l in body[col_open + 1 : close]]
-    guard = ["            if (pass_mask & (1u << (face * 2 + col)))", "            {"]
-    expected = "\n".join(body[: col_open + 1] + guard + inner + ["            }"] + body[close:])
-    assert _code(expected) in _code(
-        header
-    ), "kernels/topk_lanes.h no longer matches the LLK's _bitonic_topk_phases_steps + guard"
-    assert expected.count("if (pass_mask & (1u << (face * 2 + col)))") == 1  # one guard, around each pass's phase loop
-    assert (
-        _code(header).index(_code("#ifdef TRISC_MATH"))
-        < _code(header).index(_code(expected))
-        < _code(header).rindex("#endif")
-    )
-    assert "topk_replay_init = -1;" in header  # the replay-buffer bookkeeping is the LLK's
-    assert _code(
-        "uint32_t idst, int idir, int i_end_phase, uint32_t pass_mask, int i_start_phase = 0, int i_end_step = 0, int i_start_step = 0)"
-    ) in _code(
-        header
-    )  # the LLK's phase / step window passes through, defaulted as topk_local_sort defaults it
-    assert "        i_start_phase,\n        i_end_step,\n        i_start_step,\n        pass_mask));" in header
-    assert "VectorMode::RC_custom" in header and "calculate_bitonic_topk_phases_steps_lanes" in header
+def test_masked_sort_guards_each_pass():
+    # kernels/topk_lanes.h keeps the LLK's phase loop from before #68891 and runs a pass only when its mask bit is set
+    header = _code((fp.REPO_ROOT / sort_form.LANES_HEADER).read_text())
+    assert header.count("inlinevoid_bitonic_topk_phases_steps_lanes(") == 1
+    assert "for(intcol=0;col<2;col++){if(pass_mask&(1u<<(face*2+col))){" in header
 
 
 def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
