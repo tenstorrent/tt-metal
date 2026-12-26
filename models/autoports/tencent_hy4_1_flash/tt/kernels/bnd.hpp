@@ -34,6 +34,14 @@ namespace ckernel::sfpu {
 using namespace sfpi;
 constexpr float HC_EPS = 1e-6f, RMS_EPS = 1e-5f;
 
+sfpi_inline vFloat colsum_(vFloat a) {  // sum over the eight lanes of a row, in all of them
+    vFloat s = a;
+    for (int i = 0; i < 7; ++i) {
+        a = subvec_shflror1(a);
+        s = s + a;
+    }
+    return s;
+}
 // a, e: sum over the four rows, repeated in all four rows. SFPTRANSP works on all eight registers: nothing else may be live.
 sfpi_inline void rowsum2(vFloat& a, vFloat& e) {
     vFloat b = 0.0f, c = 0.0f, d = 0.0f, f = 0.0f, g = 0.0f, h = 0.0f;
@@ -227,6 +235,46 @@ inline void root_math() {
 #endif
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+// root: tiles 0-2 = F products, two rows (s.F, a.F) of 32 columns per owner -> their sums in rows 0-1 of tile 3
+template <int q, int... p>
+sfpi_inline vFloat f2_sum(std::integer_sequence<int, p...>) {
+    vFloat s = 0.0f;
+    ((s = s + dst_reg[q + p / 8 * 32 + p % 8 / 4 * 16 + p % 4 * 2]), ...);
+    return s;
+}
+template <int f>
+sfpi_inline void f2_face() {
+    using S = std::make_integer_sequence<int, 24>;
+    dst_reg[96 + f] = f2_sum<f>(S{});
+    vFloat e = f2_sum<f + 1>(S{});
+    vFloat a = dst_reg[96 + f], b = 0.0f, c = 0.0f, d = 0.0f, i = 0.0f, g = 0.0f, h = 0.0f;
+    subvec_transp(a, b, c, d, e, i, g, h);
+    a = a + c; b = b + d; e = e + g; i = i + h;
+    c = 0.0f; d = 0.0f; g = 0.0f; h = 0.0f;
+    subvec_transp(a, b, c, d, e, i, g, h);
+    dst_reg[96 + f] = a;
+    dst_reg[97 + f] = e;
+}
+inline void root_sum_f2() { f2_face<0>(); f2_face<8>(); }
+// root, after root_math: tile 2 = the owners' message for one user: rows 0-3 u_i, rows 4-7 k_i in all 32 columns;
+// planes 4-7 of it, first value: the next post weights
+template <int p>
+sfpi_inline void spread() {  // the first value to all columns of row 0, the rest 0
+    vFloat a = dst_reg[p];
+    v_if(vConstTileId != 0) { a = 0.0f; }
+    v_endif;
+    dst_reg[p] = colsum_(a);
+}
+inline void root_message() {
+    spread<U>(); spread<U + 1>(); spread<U + 2>(); spread<U + 3>();
+    spread<KK>(); spread<KK + 1>(); spread<KK + 2>(); spread<KK + 3>();
+    vFloat a = dst_reg[U], b = dst_reg[U + 1], c = dst_reg[U + 2], d = dst_reg[U + 3], e = dst_reg[KK], f = dst_reg[KK + 1], g = dst_reg[KK + 2], h = dst_reg[KK + 3];
+    subvec_transp(a, b, c, d, e, f, g, h);
+    dst_reg[64] = a; dst_reg[65] = a; dst_reg[72] = a; dst_reg[73] = a;
+    dst_reg[66] = e; dst_reg[67] = e; dst_reg[74] = e; dst_reg[75] = e;
+    dst_reg[68] = vFloat(dst_reg[bnd::PL_POST2]); dst_reg[69] = vFloat(dst_reg[bnd::PL_POST2 + 1]);
+    dst_reg[70] = vFloat(dst_reg[bnd::PL_POST2 + 2]); dst_reg[71] = vFloat(dst_reg[bnd::PL_POST2 + 3]);
+}
 // owner: IN2 = 8 rows of senders (shared expert, one per bank) and one row of two halves (post): 9 groups in tile 0 -> tile 2
 inline void owner_sum9() {
     dst_reg[64] = 0.0f;

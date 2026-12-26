@@ -22,6 +22,8 @@ void kernel_main() {
     };
 #else
     const uint32_t root = get_common_arg_val<uint32_t>(A_ROOT), topk = get_common_arg_val<uint32_t>(A_TOPK);
+    const uint64_t box = get_noc_multicast_addr(get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4), 0);
+    const uint32_t cores = get_arg_val<uint32_t>(5);
     // use(c, src): hand out chip c's packet
     auto exchange = [&](uint32_t n, auto use) {
         own += n;
@@ -40,10 +42,10 @@ void kernel_main() {
         noc_async_writes_flushed();
         ++ex;
     };
-    auto to_owners = [&](uint32_t c, uint32_t src, uint32_t k0, uint32_t n) {
-        write_and_count(
-            n, [&](uint32_t k) { noc_async_write(src + (k0 + k) * PART, at(get_arg_val<uint32_t>(1 + k0 + k), B + P + ex % GENS * 512 + c * PART), PART); },
-            [&](uint32_t k) { return at(get_arg_val<uint32_t>(1 + k0 + k), B + S_P); });
+    auto to_all = [&](uint32_t c, uint32_t src, uint32_t len) {  // chip c's packet to every core, then the count of this lane and chip
+        *L(B + FLG_SRC + 16 * me + 4 * c) = ex + 1;
+        noc_async_write_multicast_loopback_src(src, box | (B + pm_at(ex % GENS) + (4 * me + c) * PKT), len, cores, true);
+        noc_async_write_multicast_loopback_src(B + FLG_SRC + 16 * me + 4 * c, box | (B + FLG + 16 * me + 4 * c), 4, cores, false);
     };
 #endif
     for (it = item0; it < item0 + items; ++it) {
@@ -68,7 +70,7 @@ void kernel_main() {
                 exchange(OWNERS / LANES, 128);
 #else
                 exchange(OWNERS / LANES, [&](uint32_t c, uint32_t src) {
-                    to_owners(c, src, 0, OWNERS / LANES);
+                    to_all(c, src, OWNERS / LANES * PART);
                 });
 #endif
             }
@@ -87,7 +89,7 @@ void kernel_main() {
             });
             stamp(B, DM1, it, 0);
             exchange(12, [&](uint32_t c, uint32_t src) {
-                to_owners(c, src, 3 * chip, 3);
+                to_all(c, src, 12 * PART);
             });
             stamp(B, DM1, it, 1);
 #endif
@@ -96,7 +98,7 @@ void kernel_main() {
         exchange(OWNERS / LANES, 128);
 #else
         exchange(OWNERS / LANES, [&](uint32_t c, uint32_t src) {
-            to_owners(c, src, 0, OWNERS / LANES);
+            to_all(c, src, OWNERS / LANES * PART);
         });
         stamp(B, DM1, it, 2);
 #endif

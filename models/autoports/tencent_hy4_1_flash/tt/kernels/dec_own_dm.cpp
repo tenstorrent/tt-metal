@@ -7,11 +7,19 @@ void kernel_main() {
     DEC_ARGS;
     DEC_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), lane = get_arg_val<uint32_t>(1), root = get_common_arg_val<uint32_t>(A_ROOT);
-    uint32_t &in = cnt[0], &in2 = cnt[1], &ei = cnt[2], &p = cnt[3], &ex = cnt[4], &k = cnt[5];
+    uint32_t &in = cnt[0], &in2 = cnt[1], &ei = cnt[2], &ex = cnt[4], &k = cnt[5];
     auto to_lane = [&](uint32_t from, uint32_t len, uint32_t slot) {
         noc_async_write(B + from, at(lane, B + LS + (ex % GENS * 4 + chip) * PKT + (me >> 1) * slot), len);
         count_up(at(lane, B + S_O));
         ++ex;
+    };
+    // the four chips' parts of n exchanges ending with the last one sent: waits, then lays them side by side
+    auto from_chips = [&](uint32_t n) {
+        for (uint32_t c = 0; c < 4; ++c) wait_for(B + FLG + 16 * (me & 1) + 4 * c, ex);
+        for (uint32_t e = ex - n; e != ex; ++e)
+            for (uint32_t c = 0; c < 4; ++c)
+                noc_async_read(get_noc_addr(B + pm_at(e % GENS) + (4 * (me & 1) + c) * PKT + (me >> 1) * PART), B + P + e % GENS * 512 + c * PART, PART);
+        noc_async_read_barrier();
     };
     auto group = [&](uint32_t region) { return at(root, B + region + me / 16 * T32 + me % 16 / 4 * 1024 + me % 4 * 256); };  // 256 B of 48
     for (uint32_t it = item0; it < item0 + items; ++it) {
@@ -31,7 +39,7 @@ void kernel_main() {
             take(H_STATS);
             for (uint32_t m = 0; m < 5; ++m) to_lane(ES + 128 * m, 128, 128);
             noc_async_writes_flushed();
-            wait_for(B + S_P, p += 20);
+            from_chips(5);
             give(H_P);
             take(H_STATS);
             noc_async_write(B + ES + 2048, group(GI), 256);
@@ -58,7 +66,7 @@ void kernel_main() {
                     take(H_STATS);
                     to_lane(PO, 128, 128);
                     if (me / 6 == chip) {
-                        wait_for(B + S_P, p += 4);
+                        from_chips(1);
                         give(H_P);
                         take(H_STATS);
                         noc_async_write(B + XO, at(root, B + MSG + me % 6 * 128), 128);
@@ -78,7 +86,7 @@ void kernel_main() {
             take(H_STATS);
             to_lane(PO, 128, 128);
             stamp(B, DM0, it, 4);
-            wait_for(B + S_P, p += 4);
+            from_chips(1);
             stamp(B, DM0, it, 5);
             give(H_P);
         }
@@ -89,9 +97,9 @@ void kernel_main() {
         g[8] = g[4 * 16 + 4];  // <a, a>
         g[9] = g[8 * 16 + 8];  // <o, o>
         noc_async_write(B + G, group(GI), 256);
-        const uint32_t fd = B + FI + me / 8 * T32 + me % 8 / 4 * 2048 + me % 4 * 256;
-        noc_async_write(B + FO, at(root, fd), 256);
-        noc_async_write(B + FO + 1024, at(root, fd + 1024), 256);
+        const uint32_t fd = B + FI + me / 16 * T32 + me % 16 / 8 * 2048 + me % 8 * 128;  // 2 rows of 32 per owner
+        noc_async_write(B + FO, at(root, fd), 128);
+        noc_async_write(B + FO + 1024, at(root, fd + 1024), 128);
         count_up(at(root, B + S_G));
         wait_for(B + S_K, ++k);
         stamp(B, DM0, it, 7);

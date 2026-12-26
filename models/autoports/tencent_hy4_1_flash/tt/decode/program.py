@@ -137,7 +137,7 @@ class Decode:
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
         assert M.RINGS + (slots[0] + slots[1]) * BURST + APRON <= M.EVR
-        self.size = M.EVR + 4 * M.EVS
+        self.size = M.PM_TOP + 4 * M.PM_GEN
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
         self.ix = {c: i for i, c in enumerate(GRID)}
         self.w = (weights or Weights(m, ck)).layers(sorted({l for k, l in items if k != START}))
@@ -347,9 +347,10 @@ class Decode:
 
         own = [self.xy(c) for c in r.own]
         kl = [self.xy(c) for c in r.k + [r.lat]]
+        a, b = self.xy((0, 0)), self.xy((10, 9))
         # lanes first: the fabric connections are appended to kernel 0's arguments
         add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)], dm(1, 0), defs=[("SEND", "1")])
-        add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)] + own[r.lanes.index(c) :: 2], dm(0, 1), defs=[("SEND", "0")])
+        add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)] + [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110], dm(0, 1), defs=[("SEND", "0")])
         for n in (0, 1):  # NoC of the bank reads
             cs = [c for c in r.W if r.noc[c] == n]
             add("dec_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
@@ -358,9 +359,8 @@ class Decode:
         add("dec_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])], dm(1, 0))
         add("dec_own_prep.cpp", r.own, lambda c: [], dm(0, 1))
         add("dec_own_c.cpp", r.own, lambda c: [r.own.index(c)], cc([0, 12]))
-        a, b = self.xy((0, 0)), self.xy((10, 9))
         add("dec_root_dm.cpp", [r.root], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
-        add("dec_root_c.cpp", [r.root], lambda c: [], cc([0]))
+        add("dec_root_c.cpp", [r.root], lambda c: [], cc([0, 12]))
         add("dec_topk_dm.cpp", [r.topk], lambda c: [], dm(1, 0))
         add("dec_topk_half.cpp", [r.topk], lambda c: [], dm(0, 1))
         add("dec_topk_c.cpp", [r.topk], lambda c: [], cc([0]))

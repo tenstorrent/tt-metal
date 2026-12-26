@@ -24,7 +24,7 @@ enum Tab : uint32_t { T_KIND, T_CONST, T_SUB, T_STATIC, T_BURSTS, T_EXPERTS, T_F
 // semaphores (16 B apart), by who waits on them. Every core: X
 constexpr uint32_t S_X = 0;
 constexpr uint32_t S_Q = 32, S_PAIR = 48, S_OL = 64, S_GU = 80, S_MX = 96, S_ID = 112, S_MS = 128;                                        // W (OL: none, see dec_w_c)
-constexpr uint32_t S_K = 16, S_IN = 144, S_IN2 = 160, S_P = 176, S_EI = 416, S_NX = 432, S_ITEM = 448;                     // owner
+constexpr uint32_t S_K = 16, S_IN = 144, S_IN2 = 160, S_EI = 416, S_NX = 432, S_ITEM = 448;                     // owner
 constexpr uint32_t S_O = 192, S_FAB = 208;                                                                               // lane (FAB: 4 chips)
 constexpr uint32_t S_G = 272, S_XG = 288, S_QIN = 304, S_LX = 320, S_IDS = 336, S_MSG = 352, S_BW = 384, S_BEST = 464;     // root
 constexpr uint32_t S_SC = 368, S_HALF = 384;                                                                                         // topk
@@ -41,6 +41,8 @@ constexpr uint32_t HDR = 0x700, ROPE = HDR + 64;
 enum Hdr : uint32_t { H_POS, H_FEED, H_SLOT, H_INVT, H_NOISE, H_S0, H_S1, H_RELOAD, H_SEED0, H_SEED1 };
 enum Mbox : uint32_t { MB_RELOAD, MB_TOKEN, MB_POS, MB_FEED, MB_SLOT, MB_INVT, MB_NOISE, MB_SEED0, MB_SEED1, MB_WORDS };
 // ROPE: fp32 16x16 tile: rows 0-3 cos, 4-7 sin of the 64 values at theta 1e4 (sliding window), 8-15 the same at 1e7 (sparse)
+// lanes to all cores: [lane][chip] exchanges handed out so far, and the lanes' copies to send from
+constexpr uint32_t FLG = 0xB40, FLG_SRC = 0xB80;
 constexpr uint32_t STAMPS = 0x400;     // [who 0-3][item % 4][16]
 enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
 constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return STAMPS + who * 256 + (item & 3) * 64 + k * 4; }
@@ -53,6 +55,10 @@ constexpr uint32_t QP = 0x5600, OL = 0x5800, GUIN = 0x5C00, AO = 0x6400, OQA = 0
                    OGU = 0x8800, OPO = 0x8A00, META = 0x8C00, OPR = 0x8E00, OSD = 0x9600, OEX = 0xA200, OOP = 0xBA00, OEG = 0xF800, RINGS = 0x10000;
 // written by the host (tt/engram): per engram layer 64 B (word 0: feed number), then the normalised rows, 1536 bf16 per user
 constexpr uint32_t EVR = 0x112000, EVS = 49216;
+// The chips' packets as the lanes multicast them: generation g (exchange number % GENS) [lane][chip][PKT]. One user's rows
+// leave most of the four engram regions free: generations 0-3 lie there, 4-7 behind them.
+constexpr uint32_t PM_GEN = 2 * 4 * 3072, PM_TOP = EVR + 4 * EVS;
+constexpr uint32_t pm_at(uint32_t g) { return g < 4 ? EVR + g * EVS + 4096 : PM_TOP + (g - 4) * PM_GEN; }
 constexpr uint32_t OHD = OOP, OBEST = OSD;                                     // LM head: 30 tiles of logits; best per lane
 constexpr uint32_t DGI = OSD;                                                  // layer 0: gated activations, 16x16 tiles
 // owners (48 x 64 hidden values)

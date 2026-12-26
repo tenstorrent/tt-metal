@@ -5,6 +5,21 @@
 using namespace dec;
 using bnd::H_K; using bnd::H_P; using bnd::H_STATS; using bnd::word_of;
 using bnd::PL_AA; using bnd::PL_BASE; using bnd::PL_FD; using bnd::PL_K; using bnd::PL_M; using bnd::PL_OO; using bnd::PL_POST; using bnd::PL_POST2; using bnd::PL_SA; using bnd::PL_SCALE; using bnd::PL_U;
+// n consecutive words to the first values of planes p...: all loads first, a load's result takes several cycles
+template <uint32_t... p>
+inline void lay(volatile tt_l1_ptr uint32_t* t, const volatile tt_l1_ptr uint32_t* s) {
+    constexpr uint32_t n = sizeof...(p), at[n] = {word_of(p)...};
+    const uint32_t v0 = s[0], v1 = s[1], v2 = n > 2 ? s[2] : 0, v3 = n > 3 ? s[3] : 0, v4 = n > 4 ? s[4] : 0;
+    t[at[0]] = v0; t[at[1]] = v1;
+    if constexpr (n > 2) t[at[2]] = v2;
+    if constexpr (n > 3) t[at[3]] = v3;
+    if constexpr (n > 4) t[at[4]] = v4;
+}
+template <uint32_t p>
+inline void lay8(volatile tt_l1_ptr uint32_t* t, const volatile tt_l1_ptr uint32_t* s) {
+    lay<p, p + 1, p + 2, p + 3>(t, s);
+    lay<p + 4, p + 5, p + 6, p + 7>(t, s + 4);
+}
 void kernel_main() {
     DEC_ARGS;
     DEC_WHO(DM0);
@@ -20,7 +35,7 @@ void kernel_main() {
     };
     // MoE items, attention items, boundaries' sums, messages to the owners, inputs, logits; ex: fabric exchanges
     uint32_t &moe = cnt[0], &att = cnt[1], &g = cnt[2], &km = cnt[3], &xg = cnt[4], &heads = cnt[5], &ex = cnt[6];
-    volatile tt_l1_ptr uint32_t *t = L(B + T), *o = L(B + O), *k = L(B + K), *gs = L(B + GS), *fs = L(B + FS);
+    volatile tt_l1_ptr uint32_t *t = L(B + T), *o = L(B + O), *gs = L(B + GS), *fs = L(B + FS);
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
@@ -109,33 +124,27 @@ void kernel_main() {
         take(H_STATS);
         stamp(B, DM0, it, 4);
         invalidate_l1_cache();
-        for (uint32_t i = 0; i < 4; ++i) {
-            for (uint32_t j = 0; j < 4; ++j) t[word_of(4 * i + j)] = gs[16 * i + j];
-            t[word_of(PL_SA + i)] = gs[16 * i + 4];
-        }
-        t[word_of(PL_AA)] = gs[8];
-        t[word_of(PL_OO)] = gs[9];
-        for (uint32_t c = 0; c < 32; ++c) {
-            const uint32_t w = c < 16 ? c : 256 + c - 16;
-            t[word_of(PL_M + c)] = fs[w];
-            t[word_of(PL_FD + c)] = fs[w + 16];
-        }
+        lay<0, 1, 2, 3, PL_SA>(t, gs);
+        lay<4, 5, 6, 7, PL_SA + 1>(t, gs + 16);
+        lay<8, 9, 10, 11, PL_SA + 2>(t, gs + 32);
+        lay<12, 13, 14, 15, PL_SA + 3>(t, gs + 48);
+        lay<PL_AA, PL_OO>(t, gs + 8);
+        lay8<PL_M>(t, fs);
+        lay8<PL_M + 8>(t, fs + 8);
+        lay8<PL_M + 16>(t, fs + 256);
+        lay8<PL_M + 24>(t, fs + 264);
+        lay8<PL_FD>(t, fs + 16);
+        lay8<PL_FD + 8>(t, fs + 24);
+        lay8<PL_FD + 16>(t, fs + 272);
+        lay8<PL_FD + 24>(t, fs + 280);
+        (void)t[word_of(PL_FD + 31)];
         give(H_K);
         take(H_STATS);
         stamp(B, DM0, it, 5);
-        invalidate_l1_cache();
-        for (uint32_t i = 0; i < 4; ++i) {
-            const uint32_t u = o[word_of(PL_U + i - 96)], q = o[word_of(PL_K + i - 96)];
-            for (uint32_t c = 0; c < 16; ++c) {
-                k[16 * i + c] = u;
-                k[256 + 16 * i + c] = u;
-                k[64 + 16 * i + c] = q;
-                k[320 + 16 * i + c] = q;
-            }
-        }
-        bcast(K, K, 1536, S_K, ++km);
+        bcast(O, K, 1536, S_K, ++km);
         stamp(B, DM0, it, 6);
-        for (uint32_t i = 0; i < 4; ++i) t[word_of(PL_POST + i)] = o[word_of(PL_POST2 + i - 96)];
+        invalidate_l1_cache();
+        for (uint32_t i = 0; i < 4; ++i) t[word_of(PL_POST + i)] = o[word_of(4 + i)];
         wait_for(B + S_XG, xg += OWNERS);
         bcast(X, X, 6144, S_X, it + 2);
         stamp(B, DM0, it, 7);

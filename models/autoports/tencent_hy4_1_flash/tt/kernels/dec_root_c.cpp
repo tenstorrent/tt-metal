@@ -78,20 +78,15 @@ void kernel_main() {
         out(3, C_O32, B + dec::GS);
         tile_regs_acquire();
         for (uint32_t t = 0; t < 3; ++t) load(B + dec::FI + t * T32, t);
-        BSFPU(root_sum_f<true>);
-        out(3, C_O32, B + dec::FS);
-        readback();
-        tile_regs_acquire();
-        for (uint32_t t = 0; t < 3; ++t) load(B + dec::FI + (3 + t) * T32, t);
-        load(B + dec::FS, 3);
-        BSFPU(root_sum_f<false>);
+        BSFPU(root_sum_f2);
         out(3, C_O32, B + dec::FS);
         done();
         next(H_K);  // the RISC has laid the sums out by planes
         tile_regs_acquire();
         for (uint32_t t = 0; t < 4; ++t) load(B + dec::T + t * T32, t);
         BSFPU(root_math);
-        out(3, C_O32, B + dec::O);
+        BSFPU(root_message);
+        out(2, C_O32, B + dec::O);
         done();
     }
     PACK((state[7] = item0 + items));
