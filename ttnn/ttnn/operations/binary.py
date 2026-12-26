@@ -8,7 +8,7 @@ import sys
 
 import ttnn
 from ttnn.operations import integer_golden
-from ttnn.operations.golden_common import golden_to_output_dtype, make_aliasing_preprocess
+from ttnn.operations.golden_common import golden_to_output_dtype, make_aliasing_preprocess, with_binary_activations
 
 __all__ = []
 
@@ -334,6 +334,7 @@ def apply_activations(tensor, activations, reference_tensor=None):
             # The API accepts either a bare enum or a parameter descriptor for fused activations.
             # Normalize both forms before dispatching so comparison goldens match device-side overloads.
             activation_type = getattr(activation, "op_type", activation)
+            dtype_before_activation = tensor.dtype
             if activation_type == ttnn.UnaryOpType.TYPECAST:
                 params = getattr(activation, "params", ())
                 if len(params) < 2:
@@ -372,6 +373,10 @@ def apply_activations(tensor, activations, reference_tensor=None):
             else:
                 activation_function = act_func_map[activation_type]
                 tensor = activation_function(tensor)
+                if tensor.dtype == torch.bool:
+                    # Torch comparisons return bool. The device keeps 0 and 1 in the operand dtype, which matters
+                    # to what follows: bool + bool is a logical or, and bool has no neg or subtract.
+                    tensor = tensor.to(dtype_before_activation)
     return tensor
 
 
@@ -589,7 +594,7 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.eq,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -602,7 +607,7 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.ne,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -618,7 +623,7 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.gt,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -634,7 +639,7 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.ge,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -650,7 +655,7 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.lt,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -666,7 +671,7 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.le,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -681,7 +686,9 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.logical_and_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.logical_and_, golden_function=_golden_function)
+ttnn.attach_golden_function(
+    ttnn.logical_and_, golden_function=with_binary_activations(_golden_function, mutates_first_operand=True)
+)
 
 
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -694,7 +701,9 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.logical_or_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.logical_or_, golden_function=_golden_function)
+ttnn.attach_golden_function(
+    ttnn.logical_or_, golden_function=with_binary_activations(_golden_function, mutates_first_operand=True)
+)
 
 
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -707,7 +716,9 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.logical_xor_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.logical_xor_, golden_function=_golden_function)
+ttnn.attach_golden_function(
+    ttnn.logical_xor_, golden_function=with_binary_activations(_golden_function, mutates_first_operand=True)
+)
 
 
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -718,10 +729,12 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.ldexp,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
-ttnn.attach_golden_function(ttnn.ldexp_, golden_function=_make_inplace_golden_function(_golden_function))
+ttnn.attach_golden_function(
+    ttnn.ldexp_, golden_function=_make_inplace_golden_function(with_binary_activations(_golden_function))
+)
 
 
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -732,10 +745,12 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.logaddexp,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
-ttnn.attach_golden_function(ttnn.logaddexp_, golden_function=_make_inplace_golden_function(_golden_function))
+ttnn.attach_golden_function(
+    ttnn.logaddexp_, golden_function=_make_inplace_golden_function(with_binary_activations(_golden_function))
+)
 
 
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -746,10 +761,12 @@ def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.logaddexp2,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
-ttnn.attach_golden_function(ttnn.logaddexp2_, golden_function=_make_inplace_golden_function(_golden_function))
+ttnn.attach_golden_function(
+    ttnn.logaddexp2_, golden_function=_make_inplace_golden_function(with_binary_activations(_golden_function))
+)
 
 
 def _golden_function_divide(
@@ -867,12 +884,15 @@ def _golden_function(a, b, *args, fast_and_approximate_mode=False, **kwargs):
     return output_tensor
 
 
+# The scalar overload runs on the unary path, which accepts activations but never applies them.
+_golden_function_bias_gelu = with_binary_activations(_golden_function, scalar_overload_applies=False)
+
 ttnn.attach_golden_function(
     ttnn.bias_gelu,
-    golden_function=_with_binary_output_dtype(_golden_function),
+    golden_function=_with_binary_output_dtype(_golden_function_bias_gelu),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
-ttnn.attach_golden_function(ttnn.bias_gelu_, golden_function=_make_inplace_golden_function(_golden_function))
+ttnn.attach_golden_function(ttnn.bias_gelu_, golden_function=_make_inplace_golden_function(_golden_function_bias_gelu))
 
 
 def _golden_function_squared_difference(
@@ -956,7 +976,7 @@ def _golden_function_xlogy(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.xlogy,
-    golden_function=_with_binary_output_dtype(_golden_function_xlogy),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function_xlogy)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -1053,7 +1073,7 @@ def _golden_function_logical_xor(input_tensor_a, input_tensor_b, *args, **kwargs
 
 ttnn.attach_golden_function(
     ttnn.logical_xor,
-    golden_function=_with_binary_output_dtype(_golden_function_logical_xor),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function_logical_xor)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -1069,7 +1089,7 @@ def _golden_function_logical_and(input_tensor_a, input_tensor_b, *args, **kwargs
 
 ttnn.attach_golden_function(
     ttnn.logical_and,
-    golden_function=_with_binary_output_dtype(_golden_function_logical_and),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function_logical_and)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -1085,7 +1105,7 @@ def _golden_function_logical_or(input_tensor_a, input_tensor_b, *args, **kwargs)
 
 ttnn.attach_golden_function(
     ttnn.logical_or,
-    golden_function=_with_binary_output_dtype(_golden_function_logical_or),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function_logical_or)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -1277,7 +1297,9 @@ def _golden_function_gt_(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.gt_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.gt_, golden_function=_golden_function_gt_)
+ttnn.attach_golden_function(
+    ttnn.gt_, golden_function=with_binary_activations(_golden_function_gt_, mutates_first_operand=True)
+)
 
 
 def _golden_function_le_(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -1290,7 +1312,9 @@ def _golden_function_le_(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.le_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.le_, golden_function=_golden_function_le_)
+ttnn.attach_golden_function(
+    ttnn.le_, golden_function=with_binary_activations(_golden_function_le_, mutates_first_operand=True)
+)
 
 
 def _golden_function_lt_(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -1303,7 +1327,9 @@ def _golden_function_lt_(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.lt_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.lt_, golden_function=_golden_function_lt_)
+ttnn.attach_golden_function(
+    ttnn.lt_, golden_function=with_binary_activations(_golden_function_lt_, mutates_first_operand=True)
+)
 
 
 def _golden_function_ge_(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -1316,7 +1342,9 @@ def _golden_function_ge_(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.ge_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.ge_, golden_function=_golden_function_ge_)
+ttnn.attach_golden_function(
+    ttnn.ge_, golden_function=with_binary_activations(_golden_function_ge_, mutates_first_operand=True)
+)
 
 
 def _golden_function_eq_(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -1325,7 +1353,9 @@ def _golden_function_eq_(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.eq_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.eq_, golden_function=_golden_function_eq_)
+ttnn.attach_golden_function(
+    ttnn.eq_, golden_function=with_binary_activations(_golden_function_eq_, mutates_first_operand=True)
+)
 
 
 def _golden_function_ne_(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -1334,7 +1364,9 @@ def _golden_function_ne_(input_tensor_a, input_tensor_b, *args, **kwargs):
     return input_tensor_a.ne_(input_tensor_b)
 
 
-ttnn.attach_golden_function(ttnn.ne_, golden_function=_golden_function_ne_)
+ttnn.attach_golden_function(
+    ttnn.ne_, golden_function=with_binary_activations(_golden_function_ne_, mutates_first_operand=True)
+)
 
 
 def _golden_function_gcd(input_tensor_a, input_tensor_b, *args, **kwargs):
@@ -1345,7 +1377,7 @@ def _golden_function_gcd(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.gcd,
-    golden_function=_with_binary_output_dtype(_golden_function_gcd),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function_gcd)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -1358,7 +1390,7 @@ def _golden_function_lcm(input_tensor_a, input_tensor_b, *args, **kwargs):
 
 ttnn.attach_golden_function(
     ttnn.lcm,
-    golden_function=_with_binary_output_dtype(_golden_function_lcm),
+    golden_function=_with_binary_output_dtype(with_binary_activations(_golden_function_lcm)),
     preprocess_golden_function_inputs=_preprocess_binary_golden_function_inputs,
 )
 
@@ -1386,6 +1418,8 @@ def _golden_function_logical_right_shift(input_tensor_a, shift_amt, *args, **kwa
     return result
 
 
-ttnn.attach_golden_function(ttnn.logical_right_shift, golden_function=_golden_function_logical_right_shift)
+ttnn.attach_golden_function(
+    ttnn.logical_right_shift, golden_function=with_binary_activations(_golden_function_logical_right_shift)
+)
 
 __all__ = []

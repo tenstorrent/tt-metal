@@ -5,7 +5,7 @@
 import ttnn
 import functools
 from ttnn.operations import integer_golden
-from ttnn.operations.golden_common import golden_to_output_dtype
+from ttnn.operations.golden_common import golden_to_output_dtype, with_binary_activations
 
 
 @functools.lru_cache(maxsize=1)
@@ -513,14 +513,18 @@ def _golden_function_i1(input_tensor, *args, **kwargs):
 ttnn.attach_golden_function(ttnn.i1, golden_function=_golden_function_i1)
 
 
-def _golden_function_pow(input_tensor, exponent, *args, dtype=None, _ttnn_output_tensor_dtype=None, **kwargs):
+@with_binary_activations
+def _golden_function_pow_with_activations(input_tensor, exponent, **kwargs):
     import torch
 
     if torch.is_tensor(input_tensor) and integer_golden.is_unsigned_dtype(input_tensor.dtype):
         # Evaluate unsupported unsigned power in int64 and restore TT wraparound.
-        output_tensor = integer_golden.power(input_tensor, exponent)
-    else:
-        output_tensor = torch.pow(input_tensor, exponent)
+        return integer_golden.power(input_tensor, exponent)
+    return torch.pow(input_tensor, exponent)
+
+
+def _golden_function_pow(input_tensor, exponent, *args, dtype=None, _ttnn_output_tensor_dtype=None, **kwargs):
+    output_tensor = _golden_function_pow_with_activations(input_tensor, exponent, **kwargs)
     return golden_to_output_dtype(output_tensor, dtype if dtype is not None else _ttnn_output_tensor_dtype)
 
 
@@ -761,9 +765,13 @@ def _golden_function_bitwise_left_shift(input_tensor, shift_amt, *args, **kwargs
     return torch.bitwise_left_shift(input_tensor, shift_amt)
 
 
-ttnn.attach_golden_function(ttnn.bitwise_left_shift, golden_function=_golden_function_bitwise_left_shift)
+ttnn.attach_golden_function(
+    ttnn.bitwise_left_shift, golden_function=with_binary_activations(_golden_function_bitwise_left_shift)
+)
 
-ttnn.attach_golden_function(ttnn.logical_left_shift, golden_function=_golden_function_bitwise_left_shift)
+ttnn.attach_golden_function(
+    ttnn.logical_left_shift, golden_function=with_binary_activations(_golden_function_bitwise_left_shift)
+)
 
 
 def _golden_function_bitwise_right_shift(input_tensor, shift_amt, *args, **kwargs):
@@ -775,7 +783,9 @@ def _golden_function_bitwise_right_shift(input_tensor, shift_amt, *args, **kwarg
     return torch.bitwise_right_shift(input_tensor, shift_amt)
 
 
-ttnn.attach_golden_function(ttnn.bitwise_right_shift, golden_function=_golden_function_bitwise_right_shift)
+ttnn.attach_golden_function(
+    ttnn.bitwise_right_shift, golden_function=with_binary_activations(_golden_function_bitwise_right_shift)
+)
 
 
 def _golden_function_bitwise_and(input_tensor_a, value, *args, **kwargs):
@@ -784,7 +794,7 @@ def _golden_function_bitwise_and(input_tensor_a, value, *args, **kwargs):
     return torch.bitwise_and(input_tensor_a, value)
 
 
-ttnn.attach_golden_function(ttnn.bitwise_and, golden_function=_golden_function_bitwise_and)
+ttnn.attach_golden_function(ttnn.bitwise_and, golden_function=with_binary_activations(_golden_function_bitwise_and))
 
 
 def _golden_function_bitwise_or(input_tensor_a, value, *args, **kwargs):
@@ -793,7 +803,7 @@ def _golden_function_bitwise_or(input_tensor_a, value, *args, **kwargs):
     return torch.bitwise_or(input_tensor_a, value)
 
 
-ttnn.attach_golden_function(ttnn.bitwise_or, golden_function=_golden_function_bitwise_or)
+ttnn.attach_golden_function(ttnn.bitwise_or, golden_function=with_binary_activations(_golden_function_bitwise_or))
 
 
 def _golden_function_bitwise_xor(input_tensor_a, value, *args, **kwargs):
@@ -802,7 +812,7 @@ def _golden_function_bitwise_xor(input_tensor_a, value, *args, **kwargs):
     return torch.bitwise_xor(input_tensor_a, value)
 
 
-ttnn.attach_golden_function(ttnn.bitwise_xor, golden_function=_golden_function_bitwise_xor)
+ttnn.attach_golden_function(ttnn.bitwise_xor, golden_function=with_binary_activations(_golden_function_bitwise_xor))
 
 
 def _golden_function_bitwise_not(input_tensor_a, *args, **kwargs):
