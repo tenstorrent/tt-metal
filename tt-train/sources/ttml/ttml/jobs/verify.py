@@ -363,11 +363,10 @@ def verify_model(
             if model_block:
                 sft["model"] = model_block
             if p.method == "lora":
-                lora_limits = p.limits.model.lora if p.limits.model is not None else None
-                rank = min(8, lora_limits.max_rank) if lora_limits and lora_limits.max_rank is not None else 8
-                if lora_limits and lora_limits.target_modules is not None:
-                    allowed = set(lora_limits.target_modules)
-                    targets = [t for t in resolved_lora_targets if t in allowed] or list(lora_limits.target_modules)
+                rank = min(8, p.max_lora_rank) if p.max_lora_rank is not None else 8
+                if p.allowed_lora_targets is not None:
+                    allowed = set(p.allowed_lora_targets)
+                    targets = [t for t in resolved_lora_targets if t in allowed] or list(p.allowed_lora_targets)
                 else:
                     targets = list(resolved_lora_targets) or ["q_proj"]
                 sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
@@ -388,6 +387,17 @@ def verify_model(
                 check_optimizer(settings.optimizer)
                 check_sft(settings)
                 check_model_options(settings.model)
+            if p.allowed_lora_targets is not None:
+                p_mesh = plan_mesh(read_device({"training_config": {}, "device_config": _thaw(p.device_config)}))
+                build_model_provider(
+                    replace(
+                        settings.model,
+                        name=hf_dir,
+                        max_sequence_length=max_sequence_length,
+                        lora=LoraConfig(target_modules=list(p.allowed_lora_targets)),
+                    ),
+                    p_mesh,
+                )
         return ", ".join(p.name for p in covering)
 
     _run(checks, "its presets apply to a job", presets_apply)
