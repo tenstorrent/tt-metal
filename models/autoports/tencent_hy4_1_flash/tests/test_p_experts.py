@@ -10,12 +10,14 @@ import numpy as np
 
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.tests.test_image import decode
+from models.autoports.tencent_hy4_1_flash.tt.prefill.place import send_nocs
 from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt/kernels/")
 WORK = "/home/ttuser/bringup-hy41-opus56/work/xref"
 EXPERT, NI, NR, NHOME, SLOTS = 124416, 32, 32, 110, 3
-SERVE = int(os.environ.get("SERVE", 1))  # NoC 0 readers forward on NoC 0 too
+PLACE = os.environ.get("PLACE", "model")  # NoC the readers forward on: model (tt/prefill/place.py), 0 (all on NoC 0)
+COMPUTE = os.environ.get("COMPUTE", "p_x_c.cpp")
 IDS, WTS, COORD, C_ONE, XH = 0xC000, 0xE000, 0x7400, 0x60, 0x12000
 
 
@@ -72,6 +74,7 @@ def run(layer, T, text, cap, SLOTS):
     readers = [c for bank in W for c, _ in bank]
     home = [(i, j) for j in range(10) for i in range(11)]
     workers = [c for c in home if c not in readers]
+    send = send_nocs(readers, workers) if PLACE == "model" else [0] * 32
     nw, per = len(workers), -(-T // NHOME)
     PACC = XH + per * 3072
     PINB = PACC + (T // NR) * 6144
@@ -103,7 +106,7 @@ def run(layer, T, text, cap, SLOTS):
 
         H, F, B4 = ttnn.bfloat16, (32, 32), ttnn.bfloat4_b
         cbs = [cb(cw, [(0, H, F)], 48), cb(cw, [(1, H, F)], cap // 32 * 48), cb(cw, [(5, H, F)], cap // 32 * 48), cb(cw, [(7, H, F)], 48),
-               cb(cw, [(2, B4, F)], 1), cb(cw, [(9, B4, (32, 16))], 2), cb(cw, [(10, H, F)], 2), cb(cr, [(1, H, (16, 32))], 1), cb(cr, [(2, ttnn.float32, (16, 32))], 1),
+               cb(cw, [(2, B4, F)], 1), cb(cw, [(9, B4, (32, 16))], 2), cb(cw, [(10, H, F)], 4), cb(cr, [(1, H, (16, 32))], 1), cb(cr, [(2, ttnn.float32, (16, 32))], 1),
                ttnn.CBDescriptor(total_size=16 * 16384, core_ranges=cr, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=16384)])]  # fmt: skip
         defs = [(k, str(v)) for k, v in dict(PT=T, PCAP=cap, PNI=NI, PW=nw, PSLOTS=SLOTS, PXH=XH, PACC=PACC, PINB=PINB, PRING=PRING).items()]
         P, N, K = ttnn.DataMovementProcessor, ttnn.NOC, ttnn.KernelDescriptor
@@ -121,15 +124,20 @@ def run(layer, T, text, cap, SLOTS):
 
             kern("p_x_work.cpp", cw, cfg(1, 0), {c: [i] for i, c in enumerate(workers)}, [base, *xy[home[0]], *xy[home[-1]]])
             kern("p_x_out.cpp", cw, cfg(0, 1), {}, [base])
-            kern("p_x_c.cpp", cw, comp(), {}, [base])
+            kern(COMPUTE, cw, comp(), {}, [base])
+            reads = [W[k // 4][k % 4][1] for k in range(32)]
             for no in (0, 1):
-                mine = [k for k in range(32) if W[k // 4][k % 4][1] == no]
-                at = crs([readers[k] for k in mine])
-                if no == 0 and SERVE:
-                    kern("p_x_serve.cpp", at, cfg(1, 0), {readers[k]: [k // 4, k % 4] for k in mine}, [base, wt.buffer_address() + off["expert_base"]])
-                    continue
-                kern("p_x_read.cpp", at, cfg(1 - no, no), {readers[k]: [k // 4, k % 4] for k in mine}, [base, wt.buffer_address() + off["expert_base"]])
-                kern("p_x_send.cpp", at, cfg(no, 1 - no), {}, [base])
+                for same in (True, False):
+                    mine = [k for k in range(32) if reads[k] == no and (send[k] == no) == same]
+                    if not mine:
+                        continue
+                    at, ra = crs([readers[k] for k in mine]), {readers[k]: [k // 4, k % 4] for k in mine}
+                    common = [base, wt.buffer_address() + off["expert_base"]]
+                    if same:
+                        kern("p_x_serve.cpp", at, cfg(1 - no, no), ra, common)
+                    else:
+                        kern("p_x_read.cpp", at, cfg(1 - no, no), ra, common)
+                        kern("p_x_send.cpp", at, cfg(no, 1 - no), {}, [base])
             kern("p_x_add.cpp", cr, comp(), {c: [len(range(k, T, NR)) * 16] for k, c in enumerate(readers)}, [base])
             return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
 
@@ -174,7 +182,7 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
     f = lambda v: f"{v.mean():.0f}/{v.max():.0f}"
     end = np.maximum(us(sr[:, :, 18] - t0).max(1), us(sw[:, :, 8] - t0).max(1))
     print(f"RES us, mean/max over cores and chips: ids sorted {f(us(sw[:, :, 1] - t0))}, task list {f(us(sw[:, :, 2] - t0))}, first slice {f(us(sw[:, :, 10] - t0))}, last slice used {f(us(sw[:, :, 12] - t0))},"
-          f" readers done {f(us(sr[:, :, 16] - t0))}, adders done {f(us(sr[:, :, 18] - t0))}")  # fmt: skip
+          f" readers done {f(us(sr[:, :, 16] - t0))}, adders done {f(us(sr[:, :, 18] - t0))}, adders idle {f(us(sr[:, :, 19]))}")  # fmt: skip
     print(f"RES   tasks {sw[0, 0, 6]}, per worker {sw[:, :, 4].min()}-{sw[:, :, 4].max()}, compute waits for weights {f(us(sw[:, :, 11]))}, gather {f(us(sw[:, :, 5]))}, send {f(us(sw[:, :, 9]))}; slices per reader {sr[:, :, 17].min()}-{sr[:, :, 17].max()}")
     print("RES   compute, us: " + ", ".join(f"{a} {f(us(sw[:, :, 28 + i]))}" for i, a in enumerate(("no inputs", "tilize", "slices", "output")))
           + f"; {sw[0, :, 32].sum()} units of 32 rows, {us(sw[:, :, 30].sum() / sw[:, :, 32].sum()) / 8:.2f} us per slice and unit")  # fmt: skip
