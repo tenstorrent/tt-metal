@@ -56,7 +56,12 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
 
     _llk_unpack_reduce_init_<pool_type, reduce_dim>(
-        bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
+        bfd_a,
+        bfd_b,
+        tensor_shape,
+        ckernel::trisc::NUM_TILES,
+        src_2x /*clear_data_src*/,
+        static_cast<DataFormat>(get_operand_src_format(operandB_id)));
 
     if (src_2x) {
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(
