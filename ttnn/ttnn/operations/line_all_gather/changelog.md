@@ -49,3 +49,44 @@
   carries the 3 -> 0 hop through the middle chips on the other link plane), 8/8 exact incl. repeated calls; ValueError
   on the box's line. Unit dir 56/56; golden slice (regression + 256x1024 cells) 23/23.
 - **Not checkable here**: Ring over a physical wrap link (no wrap on this box; golden Ring cells are pruned).
+
+## Perf 1
+
+- **Reference** (before any experiment; eval/ccl_perf.py, 5 experiments, zone-instrumented op at ae85085fc6c, (1,4)
+  FABRIC_2D, 14,400 B payload): focus [1,1,1408,1536] bf8b dim 2 — fastest 148.4 us, slowest 148.7 us, not
+  dispatch-bound (max gap 0.67 us). Guards: [1408,7680] bf8b 718.0; [1792,1408] bf8b d3 232.8; [1408,512] bf16 93.6;
+  [384,1408] bf8b 42.1 (all fastest chip, us).
+- **Breakdown** (reused from Stage 3, op kernels unchanged): TRANSPORT-bound. End-hop ports send 3 shards back to back
+  at ~49 us per shard per link (~24 GB/s per link per direction); ready wait 0.8-3 us; own-shard DRAM read paced by
+  the sender (46-49 us per port, part SOL ~3 us); copy 28-31 us (off the critical path). Gap to the 24 GB/s floor
+  143.7 us: 4.7 us (fixed cost); gap to the rated 50 GB/s SOL 69 us: 79 us (link rate).
+- **Ranked bottleneck**: TRANSPORT at the link rate on dim 2 (no fixed-cost gap above ~3%); dim 3 1.33x its floor
+  (packet-rate: ~6 KB packets). OVERLAP: none (no local work).
+- **Portfolio (3 ideas, all TRANSPORT)** and verdicts (eval/ccl_perf.py, 5 experiments, fastest / slowest us):
+  1. `link_rate_knobs` — is ~24 GB/s/link the wire or a per-packet cost? **NULL on the link rate**: a bare one-hop
+     stream (L1 -> L1, no DRAM) reaches 24.2 GB/s per link one direction, 23.2 both directions, at 14,144 B; time per
+     packet scales with bytes down to 8.7 KB (wire/router-bound, ~15 ns per packet overhead), below ~8 KB a ~300 ns
+     packet floor. The same bytes as a bare stream take 143.5 / 147.6 us vs the op's 148.4: the op is at the fabric
+     limit. Knobs on the focus case: run_pages 10 -> 151.5, 8 -> 162.4 (slower); group 6 / 8 -> 148.8 / 149.4 (slower);
+     INC_EVERY 16 -> 148.10 (win, small), 32 -> 147.83 but +2.3-5.6% on small shards (needs a guard; not taken).
+     Domain of INC_EVERY 16: everywhere measured (bf8b/bf16, dim 2/3, 64-1792 rows), no exception.
+  2. `multicast_transport` — chip-level multicast toward each end instead of the relay: **REGRESSION** (bit-exact, also
+     on FABRIC_1D): focus 149.07 / 149.42 (+0.63), biggest 719.90 (+1.86, misses the 718.0 guard). The end hop carries
+     the same bytes; multicast handling on the intermediate routers costs ~0.25%. Rejected.
+  3. `dim3_scatter_packets` — pack the same bank's runs of up to 4 consecutive tile rows into one scatter-write packet
+     (fused scatter + inc for 2 runs, scatter + header-only inc for 3-4): **WIN**: dim 3 232.85 -> 172.57 us
+     (1.35x); domain sweep dim 3 [1792,704] bf8b 203.0 -> 93.9, [256,1024] bf8b 32.9 -> 23.6, [1792,704] bf16 229.2 ->
+     164.0; one-row walks unchanged.
+- **Graduated**: (3) as the one path (walk packs rows wherever a bank's row run fits a packet twice, else the one-row
+  walk; the multi-row code is compiled only under `LAG_MULTI_ROW`, set by the host from the same rule, so dim-2
+  kernels are the old code) + (1)'s INC_EVERY = 16 everywhere. No carve-outs.
+- **Whole op, before -> after (fastest / slowest us)**: focus 148.43 / 148.73 -> **148.10 / 148.42** (compare: win);
+  dim 3 [1792,1408] 232.81 -> **171.40** (win, now 0.91x stock 188.9, 0.98x its 174.7 floor at 24 GB/s ... the SOL
+  rounding of sol.py); biggest [1408,7680] 718.01 -> 717.88 (win); [1408,512] bf16 93.6 -> 93.3; [384,1408] 42.1 ->
+  42.2 (flat); every other case flat or better; no slowest-chip regression. Golden: 201 passed, 1 skipped.
+- **Data-movement estimates**: no data-movement schedule was the bottleneck (the reader shortlist in dm_estimates.json
+  is 25 us against a 144 us link floor), so nothing was swept or measured against it this round
+  (`estimate.py report`: 0 built and measured).
+
+### Helper bypasses — none
+(The op has no compute; its raw fabric sender predates this round and no kernel_lib helper covers fabric packets.)

@@ -39,7 +39,7 @@ NOC0 = ttnn.NOC.RISCV_0_default
 NOC1 = ttnn.NOC.RISCV_1_default
 
 # Block knobs (single source of truth).
-INC_EVERY = 8  # arrival increment on every INC_EVERY-th packet (and each entry's last)
+INC_EVERY = 16  # arrival increment on every INC_EVERY-th packet (and each entry's last)
 CB_BYTES = 112 * 1024  # per port / copy core: 2 batches of `group` chunks
 MAX_GROUP = 8  # chunks per batch at most
 
@@ -355,25 +355,40 @@ class Plan:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+MAX_RUNS = 4  # kMaxRuns in kernels/line_all_gather_walk.hpp (NOC_SCATTER_WRITE_MAX_CHUNKS)
+
+
+def rows_per_chunk(rows, row_pages, num_banks, run_pages):
+    """Replica of rows_per_chunk() in the walk: rows packed per chunk (scatter packets) when a row's run fits twice."""
+    max_per_bank = -(-row_pages // num_banks)
+    k = min(MAX_RUNS, run_pages // max_per_bank, rows)
+    return k if k >= 2 else 1
+
+
 def chunks_per_shard(rows, row_pages, first_bank, stride, num_banks, run_pages, part=0):
     """Chunks the kernel walk visits for one shard (replica of for_each_chunk)."""
     banks = list(range(first_bank, num_banks, stride))
     nb = len(banks)
+    in_part = lambda slot: not (part == 1 and slot >= nb // 2 or part == 2 and slot < nb // 2)
+    per_bank = lambda b, r: (
+        (row_pages - (b - r * row_pages) % num_banks + num_banks - 1) // num_banks
+        if (b - r * row_pages) % num_banks < row_pages
+        else 0
+    )
+    k = rows_per_chunk(rows, row_pages, num_banks, run_pages)
     total = 0
+    if k > 1:
+        for r0 in range(0, rows, k):
+            for slot, b in enumerate(banks):
+                if in_part(slot) and any(per_bank(b, r) > 0 for r in range(r0, min(rows, r0 + k))):
+                    total += 1
+        return total
     per_rowbank = {}
     for r in range(rows):
         rb = (r * row_pages) % num_banks
-        key = rb
-        if key not in per_rowbank:
-            cnt = 0
-            for slot, b in enumerate(banks):
-                if part == 1 and slot >= nb // 2 or part == 2 and slot < nb // 2:
-                    continue
-                off = (b - rb) % num_banks
-                per_bank = (row_pages - off + num_banks - 1) // num_banks if off < row_pages else 0
-                cnt += (per_bank + run_pages - 1) // run_pages
-            per_rowbank[key] = cnt
-        total += per_rowbank[key]
+        if rb not in per_rowbank:
+            per_rowbank[rb] = sum(-(-per_bank(b, r) // run_pages) for slot, b in enumerate(banks) if in_part(slot))
+        total += per_rowbank[rb]
     return total
 
 
@@ -413,6 +428,9 @@ def build_mesh_descriptor(plan, input_tensor, output_tensor, dim, sig_key):
     out_ct = list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     in_addr, out_addr = int(input_tensor.buffer_address()), int(output_tensor.buffer_address())
     ct = [CB_CHUNKS, page_bytes, run_pages, num_banks, group, INC_EVERY]
+    # Several shard rows per chunk (scatter packets) only where a row's bank run fits a packet twice (narrow dim-3
+    # shards); the one-row kernels compile without that code.
+    defines = [("LAG_MULTI_ROW", "1")] if rows_per_chunk(rows, row_pages, num_banks, run_pages) > 1 else []
     virt = lambda c: mesh_device.worker_core_from_logical_core(c)
     node = lambda coord: mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
     dm = lambda risc, noc: ttnn.DataMovementConfigDescriptor(
@@ -501,6 +519,7 @@ def build_mesh_descriptor(plan, input_tensor, output_tensor, dim, sig_key):
                 core_ranges=port_set,
                 compile_time_args=ct + in_ct + out_ct,
                 runtime_args=reader_rt,
+                defines=defines,
                 config=dm("RISCV_1", NOC0),
             ),
             ttnn.KernelDescriptor(
@@ -508,6 +527,7 @@ def build_mesh_descriptor(plan, input_tensor, output_tensor, dim, sig_key):
                 core_ranges=port_set,
                 compile_time_args=ct + out_ct,
                 runtime_args=sender_rt,
+                defines=defines,
                 config=dm("RISCV_0", NOC1),
             ),
             ttnn.KernelDescriptor(
@@ -515,6 +535,7 @@ def build_mesh_descriptor(plan, input_tensor, output_tensor, dim, sig_key):
                 core_ranges=copy_set,
                 compile_time_args=ct + in_ct + out_ct,
                 runtime_args=copy_reader_rt,
+                defines=defines,
                 config=dm("RISCV_1", NOC0),
             ),
             ttnn.KernelDescriptor(
@@ -522,6 +543,7 @@ def build_mesh_descriptor(plan, input_tensor, output_tensor, dim, sig_key):
                 core_ranges=copy_set,
                 compile_time_args=ct + out_ct,
                 runtime_args=copy_writer_rt,
+                defines=defines,
                 config=dm("RISCV_0", NOC1),
             ),
         ]

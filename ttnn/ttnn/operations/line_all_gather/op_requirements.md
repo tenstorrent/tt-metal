@@ -38,7 +38,7 @@ runs as a line). Verified bit-exact on hardware through the test-only routed wra
 (test_line_all_gather_ring_debug.py: 8 cells, (1,4) axis 1 and 4x1 axis 0, dims 2/3, bf16/bf8b/fp32, two calls each,
 under --dev) and the ValueError on the box's line. Golden Ring cells stay pruned on this box.
 
-### [ ] Refinement 2 — dim-3 gathers: full packets across tile rows
+### [x] Refinement 2 — dim-3 gathers: full packets across tile rows
 
 **Type**: perf
 
@@ -47,6 +47,9 @@ under --dev) and the ValueError on the box's line. Golden Ring cells stay pruned
 **Type note**: catalog `ttnn/ttnn/operations/examples/master.md` T3 `fabric_all_gather` (payload is the dominant knob: 4,352 B payloads were 1.8-2.1x slower at size).
 
 **Calculator**: `opgraph.py perf_model/dim3_problem.json perf_model/line_all_gather_graph.py --opt pattern=relay --opt chunk_tiles=6` 182.2 us vs `chunk_tiles=12` 180.4 us: a tie (the Galaxy preset has no measured per-packet connection floor, so the model cannot see the packet-rate bound the device shows); roofline 174.7 us.
+
+**Outcome**: done in Perf 1 (perf tournament round 1, `dim3_scatter_packets`): 232.8 -> 171.4 us fastest chip (with
+INC_EVERY 16), guards flat or better, golden green, bit-exact.
 
 **Done when**: measured device-ns (eval/ccl_perf.py, fastest chip) improves on [1,1,1792,1408] bfloat8_b dim 3 beyond noise, golden suite green (bit-exact), and no regression on the guard set: the perf-focus case [1,1,1408,1536] bf8b dim 2, the biggest call [1,1,1408,7680] bf8b dim 2, [1,1,1408,512] bf16 dim 2, [1,1,384,1408] bf8b dim 2.
 

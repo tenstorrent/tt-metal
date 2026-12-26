@@ -63,20 +63,22 @@ void kernel_main() {
             bank_stride,
             run_pages,
             part,
-            [&](uint32_t in_page, uint32_t out_rel, uint32_t n, uint32_t idx) {
+            [&](const auto& chk, uint32_t idx) {
                 if (batch == 0) {
                     need = group - pos % group;
                     cb_reserve_back(cb, run_pages * need);
                     wptr = get_write_ptr(cb);
                 }
-                uint64_t src;
-                if (k == 0) {
-                    src = in.get_noc_addr(in_page);  // my own shard
-                } else {
+                if (k != 0) {
                     noc_semaphore_wait_min(arrived, (up_base + idx) / inc_every + ends + 1);  // landed in my output
-                    src = out.get_noc_addr(slot_base + out_rel);
                 }
-                noc_async_read(src, wptr + batch * chunk_bytes, n * page_bytes);
+                uint32_t dst = wptr + batch * chunk_bytes;
+                for (uint32_t j = 0; j < chk.runs; ++j) {  // the chunk's runs, back to back in one slot
+                    const uint64_t src =
+                        k == 0 ? in.get_noc_addr(chk.in_page[j]) : out.get_noc_addr(slot_base + chk.out_rel[j]);
+                    noc_async_read(src, dst, chk.n[j] * page_bytes);
+                    dst += chk.n[j] * page_bytes;
+                }
                 --chunks_left;
                 if (++batch == need || chunks_left == 0) {
                     noc_async_read_barrier();

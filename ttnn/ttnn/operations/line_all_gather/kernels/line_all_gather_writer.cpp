@@ -80,6 +80,16 @@ void kernel_main() {
             hdrs[h] = PacketHeaderPool::allocate_header();
             route_one_hop(hdrs[h], dst_chip_id, dst_mesh_id);
         }
+        // Standalone arrival increment after a 3- or 4-run scatter packet (the fused scatter + increment carries
+        // exactly 2 writes); sent blocking, so the header is free again on return.
+        // Allocated (and routed) only when the walk packs 3+ rows a chunk: the setup is not free on the one-row path.
+        volatile tt_l1_ptr PACKET_HEADER_TYPE* inc_hdr = nullptr;
+#if defined(LAG_MULTI_ROW)
+        if (rows_per_chunk(rows, row_pages, num_banks, run_pages) > 2) {
+            inc_hdr = PacketHeaderPool::allocate_header();
+            route_one_hop(inc_hdr, dst_chip_id, dst_mesh_id);
+        }
+#endif
         conn.open();
         // Fence between calls: this program running means everything before it on this chip is done, so the peer may
         // write into my (new) output. Say so, then send nothing until the downstream peer has said the same.
@@ -114,22 +124,52 @@ void kernel_main() {
                 bank_stride,
                 run_pages,
                 part,
-                [&](uint32_t, uint32_t out_rel, uint32_t n, uint32_t) {
+                [&](const auto& chk, uint32_t) {
                     cb_wait_front(cb, run_pages * (unflushed + 1));
                     const uint32_t src = get_read_ptr(cb) + unflushed * chunk_bytes;
-                    const uint32_t bytes = n * page_bytes;
-                    const uint64_t dst = out.get_noc_addr(slot_base + out_rel, 0, 0);
                     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[h];
                     h = (h + 1 == num_headers) ? 0 : h + 1;
                     ++entry_sent;
-                    if ((++sent % inc_every) == 0 || entry_sent == entry_total) {
-                        hdr->to_noc_fused_unicast_write_atomic_inc(
-                            NocUnicastAtomicIncFusedCommandHeader{dst, arrival_noc, 1, true}, bytes);
+                    const bool inc = (++sent % inc_every) == 0 || entry_sent == entry_total;
+                    bool inc_after = false;
+                    uint32_t bytes;
+                    if (chk.runs == 1) {
+                        bytes = chk.n[0] * page_bytes;
+                        const uint64_t dst = out.get_noc_addr(slot_base + chk.out_rel[0], 0, 0);
+                        if (inc) {
+                            hdr->to_noc_fused_unicast_write_atomic_inc(
+                                NocUnicastAtomicIncFusedCommandHeader{dst, arrival_noc, 1, true}, bytes);
+                        } else {
+                            hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
+                        }
                     } else {
-                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
+                        uint64_t dsts[kMaxRuns];
+                        uint16_t sizes[kMaxRuns];
+                        bytes = 0;
+                        for (uint32_t j = 0; j < chk.runs; ++j) {
+                            dsts[j] = out.get_noc_addr(slot_base + chk.out_rel[j], 0, 0);
+                            sizes[j] = static_cast<uint16_t>(chk.n[j] * page_bytes);
+                            bytes += sizes[j];
+                        }
+                        if (inc && chk.runs == 2) {
+                            hdr->to_noc_fused_unicast_scatter_write_atomic_inc(
+                                NocUnicastScatterAtomicIncFusedCommandHeader{
+                                    {dsts[0], dsts[1]}, arrival_noc, {sizes[0]}, 1, true},
+                                bytes);
+                        } else {
+                            hdr->to_noc_unicast_scatter_write(
+                                NocUnicastScatterCommandHeader(dsts, sizes, static_cast<uint8_t>(chk.runs)), bytes);
+                            inc_after = inc;
+                        }
                     }
                     conn.wait_for_empty_write_slot();
                     conn.send_current_slot_non_blocking(src, bytes, reinterpret_cast<uint32_t>(hdr));
+                    if (inc_after) {
+                        inc_hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{arrival_noc, 1, true});
+                        conn.wait_for_empty_write_slot();
+                        conn.send_payload_flush_blocking_from_address(
+                            reinterpret_cast<uint32_t>(inc_hdr), sizeof(PACKET_HEADER_TYPE));
+                    }
                     --chunks_left;
                     if (++unflushed == group || chunks_left == 0) {
                         noc_async_writes_flushed();  // sources + headers of the in-flight chunks have left L1

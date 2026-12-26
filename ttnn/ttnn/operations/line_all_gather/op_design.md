@@ -39,7 +39,7 @@ Per device (1,1,G*H,W) (dim 2) or (1,1,H,G*W) (dim 3), same dtype / layout, DRAM
 | CB | Depth knob | Phase 0 value | What the depth buys |
 |---|---|---|---|
 | c_0 chunks (port + copy cores) | `group` = min(MAX_GROUP, CB_BYTES // (2 chunk)) | 4 chunks per batch, 2 batches (112 KiB) | reader fills batch b+1 while the sender flushes batch b; example measured 4/batch best or within 10% at every size |
-| arrival counter interval | `INC_EVERY` | 8 | relays wake every 8 chunks; fewer fused increments (each stalls the receiving router) |
+| arrival counter interval | `INC_EVERY` | 16 (Perf 1; 8 in Phase 0) | relays wake every 8 chunks; fewer fused increments (each stalls the receiving router) |
 
 ### Mechanism caps
 | Mechanism | Cap on which extent | Clamp | What happens unclamped |
@@ -53,7 +53,7 @@ Per device (1,1,G*H,W) (dim 2) or (1,1,H,G*W) (dim 3), same dtype / layout, DRAM
 | Regime | Status | Predicate | Block | Data movement vs. minimum | What a bigger block buys |
 |---|---|---|---|---|---|
 | Linear store-and-forward relay, DRAM landing | built | topology == Linear | chunk = run_pages pages | each input read 1x per direction (2x, local DRAM, ~25 us estimated vs 144 us link floor); output written once; each relayed shard read back once from DRAM per relay hop (G-2 relays) — above the DRAM minimum (S + G S) but off the binding Ethernet cut; Ethernet: end hop carries (G-1) S = the line bound | fewer packets (router pays per packet below ~8 KB) and fewer fused increments |
-| Fabric multicast (routers forward, no worker relay) | deferred: ties relay in the calculator (157 vs 157 us); kept reachable — same chunk walk, ports, fences; the sender becomes a multicast sender and the relay entries disappear | Linear | same | no relay DRAM reads | same |
+| Fabric multicast (routers forward, no worker relay) | rejected (Perf 1, measured): bit-exact but +0.4% on the focus case and +0.26% on the biggest call; the end hop carries the same bytes and the routers pay for the multicast | Linear | same | no relay DRAM reads | same |
 | Relay from L1 (receiver lands in L1 ring, forwards from L1, writes DRAM locally) | deferred: needs credit flow control (unmeasured round trip); perf idea | Linear | same | removes relay DRAM read-back | — |
 | Ring (both ring directions, balanced far shard) | deferred: Ring cells pruned on this box (no wrap); the walk's `part` field and the schedule are the ring's (refinement) | topology == Ring | same | busiest link (G/2 - 1/2) S | — |
 
@@ -80,7 +80,7 @@ Fence: ready inc to the peer port that writes into me, wait my ready (one per ca
 | Lamp | Why the default may be wrong here | Nearby alternative to measure |
 |---|---|---|
 | relay reads from DRAM | adds DRAM latency + NoC traffic on the port core in the relay chain | multicast / L1 forwarding |
-| dim 3 chunk = within one row | Wt/8 pages per chunk (5-6 tiles for W=1408) — packet-rate bound below ~8 KB | scatter_write (2-4 rows per packet) |
+| dim 3 chunk = within one row | resolved in Perf 1: a chunk packs the same bank's runs of up to 4 rows as one scatter packet when a row run fits twice (`rows_per_chunk`, `LAG_MULTI_ROW`) | — |
 | ready fence round trip | ~one hop latency per call on mid-size cells | fold the fence into the first data packet |
 
 ## Bounds (perf-focus case: per chip [1,1,1408,1536] bf8b, G=4, (1,4) FABRIC_2D, 2 links)
@@ -89,7 +89,9 @@ Fence: ready inc to the peer port that writes into me, wait my ready (one per ca
 | SOL (rated 50 GB/s/link) | ~69,000 | feature_spec extras `sol_ns_blackhole_galaxy` (eth: 3 x 2.30 MB / (2 x 50)) |
 | SOL / roofline (measured 24 GB/s/link) | 143,740 | `sol_ns_blackhole_galaxy_measured_links` |
 | Chosen design estimate | 157,280 | opgraph (below), relay, rank tie with multicast |
-| Measured (Phase 0) | see Stage 3 baseline in changelog.md | eval/ccl_perf.py |
+| Measured (Phase 0) | 148,435 | eval/ccl_perf.py, fastest chip |
+| Measured (after Perf 1) | 148,095 | same |
+| Bare one-hop stream, same bytes (link limit on this box) | 143,500 | perf_experiments/link_rate_knobs |
 
 Calculator runs (Planner):
 - `pipeline_spec.py pipeline_spec.json --sweep` -> 58.7 us, 0.409x SOL: **refused in substance** — the spec format has

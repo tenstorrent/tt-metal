@@ -30,17 +30,13 @@ void kernel_main() {
     MaybeDeviceZoneScope("LAG-COPY");
     uint32_t pending = 0;
     for_each_chunk<num_banks>(
-        rows,
-        row_pages,
-        out_row_stride,
-        first_bank,
-        bank_stride,
-        run_pages,
-        0,
-        [&](uint32_t, uint32_t out_rel, uint32_t n, uint32_t) {
+        rows, row_pages, out_row_stride, first_bank, bank_stride, run_pages, 0, [&](const auto& chk, uint32_t) {
             cb_wait_front(cb, run_pages * (pending + 1));
-            noc_async_write(
-                get_read_ptr(cb) + pending * chunk_bytes, out.get_noc_addr(slot_base + out_rel), n * page_bytes);
+            uint32_t src = get_read_ptr(cb) + pending * chunk_bytes;
+            for (uint32_t j = 0; j < chk.runs; ++j) {
+                noc_async_write(src, out.get_noc_addr(slot_base + chk.out_rel[j]), chk.n[j] * page_bytes);
+                src += chk.n[j] * page_bytes;
+            }
             --chunks_left;
             if (++pending == group || chunks_left == 0) {
                 noc_async_write_barrier();
