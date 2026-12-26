@@ -263,9 +263,18 @@ def run(
         specs[3] = (84, ttnn.bfloat16)
     if fp32_output:
         specs[52] = (1, ttnn.float32)
+    worker_gates = []
+    sender_schedule = 0
     if prompt_tp is not None:
         assert prompt_groups and fp32_input and output.dtype == ttnn.float32 and not share_up
-        assert prompt_tp.pool.prompt_pairs and not prompt_tp.pool.worker_gates
+        assert prompt_tp.pool.prompt_pairs
+        if prompt_tp.pool.worker_gates:
+            assert len(prompt_tp.pool.worker_gates) == 4 and prompt_tp.pool.partner_sem is None
+            assert embeddings is None and prompt_tp.pool.rows == 32
+            worker_gates = [ttnn.get_global_semaphore_address(s) for s in prompt_tp.pool.worker_gates]
+            sender_schedule = int(os.getenv("CASCADE_TP_SENDER_SCHEDULE", "0"))
+            if sender_schedule not in (0, 1, 2):
+                raise ValueError("Unknown expert TP packet schedule")
         fp32_output = True
         specs.update({6: (4, ttnn.bfloat16), 34: (4, ttnn.bfloat16), 35: (4, ttnn.float32), 52: (4, ttnn.float32)})
     # Every QKV producer has retired its normalized input before the
@@ -311,6 +320,11 @@ def run(
         args += [0] * (29 - len(args)) + embeddings
     if prompt_tp is not None:
         args += [0] * (32 - len(args))
+        if worker_gates:
+            # Keep 31/32 for alternate receivers. Worker gates use
+            # the same arguments 35–38 as the standalone projection.
+            assert len(args) == 32
+            args.extend([0, 0, *worker_gates])
     addresses = [0 if t is None else (t if isinstance(t, int) else t.buffer_address()) for t in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):
@@ -390,6 +404,10 @@ def run(
     if prompt_groups:
         if prompt_tp is not None:
             defines.extend([("EXPERT_TP", "1"), ("PAIRED", "1"), ("OVERLAP_ROWS", "1")])
+            if worker_gates:
+                defines.append(("WORKER_PAIRS", "1"))
+                if sender_schedule >= 2:
+                    defines.append(("EARLY_ROWS", "1"))
             if prompt_tp.pool.partner_sem is not None:
                 defines.append(("STRIPE_PAIRS", "1"))
         defines.append(("GROUP_PROMPT", "1"))
@@ -552,8 +570,8 @@ def run(
             x.shape[-2] // 128,
             True,
             prompt_tp.pool.partner_sem is not None,
-            [],
-            0,
+            worker_gates,
+            sender_schedule,
             expert_writers=writers or [1] * 100,
         )
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]

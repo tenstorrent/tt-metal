@@ -1025,3 +1025,27 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   `tt.test_prompt_projection --fp32 --cases post --pipeline-sweep
   --benchmark --length 1024`, including both reader NoCs and exact
   comparison to the current output on all four ranks.
+
+### Prompt TP results
+
+* 11:59:35–12:00:36 UTC. 5cc78879f88 device 0.017 h after
+  6.065 h queued behind the long evals. Every transfer variant and
+  repeated trace matched the control on four chips and passed the
+  FP32 checks. T128 direct expert TP, Mamba post and GQA post were
+  79.368 / 99.798 / 99.912 µs. Moving the packet destinations to even
+  workers, with each pair reading one 4 KiB packet, gave 71.199 /
+  96.367 / 95.351. A grouped flush gave 71.335 / 96.284 / 96.797.
+  Signalling the first two rows individually in addition gave 71.347 /
+  95.150 / 94.497. At T1024 the same four cases were 537.173 /
+  718.135 / 717.738, 485.533 / 684.043 / 683.391, 484.032 /
+  683.380 / 683.774 and 482.340 / 678.513 / 679.483 µs. The last
+  configuration projects to 0.323 and 2.40 ms saved per T128 and
+  T1024 over all 52 layers. Striping receiver traffic across two
+  helper rows improved direct T128 only 1.98 µs, slowed M/GQA by
+  0.84/0.66 µs and T1024 M/GQA by 13.23/10.10 µs. Do not enable.
+* 12:00–12:01 UTC, estimated 0.08 h with device, actual 0.02 h
+  preparation. Carry the same four worker gates into the grouped expert
+  TP path, preserving both writer subsets. The opt-in flags remain
+  CASCADE_TP_WORKER_PAIRS=1 and CASCADE_TP_SENDER_SCHEDULE=2.
+  Expected reduction 8/55 µs per T128/T1024 if the direct TP gain
+  carries to the fused path. Recheck with tt.test_group_tp.
