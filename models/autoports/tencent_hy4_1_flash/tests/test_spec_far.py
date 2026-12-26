@@ -113,7 +113,7 @@ def main(what):
                     i, w = np.divmod(np.arange(64 * k), 64)
                     g = (me + ((i << 2) + ((w & 1) << 1) + (w >> 5)) * K << 4) + (w & 14) + (w >> 4 & 1)
                     ok = g < n
-                    ids.append(4 * g[ok] + c), val.append(sc[c, me, : 64 * k][ok]), pool.append(b.u.d.table[slot][g[ok] >> 4] * 16 + (g[ok] & 15))
+                    ids.append(4 * g[ok] + c), val.append(sc[c, me, : 64 * k][ok]), pool.append(b.u.d.table[slot][g[ok] >> 4].astype(np.int64) * 16 + (g[ok] & 15))  # the table has 16 bits, 4096 * 16 does not fit
             ids, val, pool = (np.concatenate(q).astype(np.int64) for q in (ids, val, pool))
             assert len(ids) == own and (np.sort(ids) == np.arange(own)).all()
             order = np.lexsort((ids, -val))
@@ -145,7 +145,7 @@ def main(what):
                 for r in range(4):
                     own = P + i + r >> 2
                     h = mem[:, K[0], base + (SB.fb(r) + SB.FHDR) // 4 :][:, : 4 + 512].astype(np.int64)
-                    at = b.u.d.table[slot][own >> 6] * 16 + (own >> 2 & 15)  # the row's own group, the last one of its chip's list
+                    at = int(b.u.d.table[slot][own >> 6]) * 16 + (own >> 2 & 15)  # the row's own group, the last one of its chip's list
                     l = [h[c, 4 : 4 + h[c, 0] - (c == own % 4)] for c in range(4)]
                     assert h[own % 4, 3 + h[own % 4, 0]] == at
                     res["pass"].append((mem[:, K, base + (SB.SCO + r * SB.SCO1) // 4 :][:, :, : words(own)].copy(), own, l))
