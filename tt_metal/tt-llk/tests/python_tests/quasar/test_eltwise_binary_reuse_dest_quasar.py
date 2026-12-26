@@ -7,6 +7,7 @@ import copy
 
 import pytest
 import torch
+from helpers.chip_architecture import is_4row_arch
 from helpers.constraints import (
     REUSE_DEST_MATH_OPS,
     get_valid_math_fidelities,
@@ -41,6 +42,7 @@ from helpers.param_config import (
     quasar_mx_smoke,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import DistributionKind, StimuliSpec, generate_stimuli
@@ -58,6 +60,9 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
+    REUSE_DEST_AFTER_MXFP4_MATMUL,
+    REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY,
+    REUSE_DEST_AFTER_PACKED_SRCB,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -173,6 +178,15 @@ def _dest_to_srca_unnarrowed(cfg, source=Dest(), into=Reg.SRC_A, src_format=None
     return Step("dest_to_srcA(unnarrowed)", run, reads=(source,), writes=(into,))
 
 
+def _dest_to_srcb_unnarrowed(cfg, source=Dest(), into=Reg.SRC_B, src_format=None):
+    """A golden Dest-to-SrcB step that keeps every Dest bit, where the move keeps what a source register holds."""
+
+    def run(regs):
+        regs[into] = regs[source]
+
+    return Step("dest_to_srcB(unnarrowed)", run, reads=(source,), writes=(into,))
+
+
 # Fraction of datums that must sit more than 8 Float32 steps (2^-20 relative) from the unnarrowed chain for a result to count as narrowed.
 NARROWING_MIN_FRACTION = 0.5
 NARROWING_REL_GAP = 2.0**-20
@@ -211,6 +225,9 @@ def test_eltwise_binary_reuse_dest_quasar(
     is_perf=False,
     perf_report=None,
     dest_acc=DestAccumulation.No,
+    packed_srcb_write_first=False,
+    mxfp4_matmul_first=False,
+    mxfp4_matmul_srca_only=False,
     spec_A=None,
     spec_B=None,
     require_narrowing=False,
@@ -332,9 +349,12 @@ def test_eltwise_binary_reuse_dest_quasar(
             **golden_kwargs,
         )
         if require_narrowing:
-            # The same chain with the Dest-to-SrcA step passing Dest through unrounded: what a Dest operand that skipped the move's narrowing would give.
+            # The same chain with the Dest-to-source step passing Dest through unrounded: what a Dest operand that skipped the move's narrowing would give.
             unnarrowed_golden = copy.copy(generate_golden)
-            unnarrowed_golden.dest_to_srcA = _dest_to_srca_unnarrowed
+            if reuse_dest_type == EltwiseBinaryReuseDestType.DEST_TO_SRCA:
+                unnarrowed_golden.dest_to_srcA = _dest_to_srca_unnarrowed
+            else:
+                unnarrowed_golden.dest_to_srcB = _dest_to_srcb_unnarrowed
             unnarrowed_tensor = unnarrowed_golden.run(
                 [stimuli_A, stimuli_B],
                 formats.input_format,
@@ -394,6 +414,20 @@ def test_eltwise_binary_reuse_dest_quasar(
         "dest_acc": dest_acc,
     }
 
+    if packed_srcb_write_first:
+        # Appended, not listed above: compile-only, so it adds no perf column, and the perf column gate cannot read a conditional entry in that list.
+        test_config_kwargs["templates"].append(
+            compile_only(REUSE_DEST_AFTER_PACKED_SRCB())
+        )
+    if mxfp4_matmul_first:
+        test_config_kwargs["templates"].append(
+            compile_only(REUSE_DEST_AFTER_MXFP4_MATMUL())
+        )
+    if mxfp4_matmul_srca_only:
+        test_config_kwargs["templates"].append(
+            compile_only(REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY())
+        )
+
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
@@ -426,7 +460,7 @@ def test_eltwise_binary_reuse_dest_quasar(
             reference.abs() * NARROWING_REL_GAP
         )
         assert gap.float().mean().item() >= NARROWING_MIN_FRACTION, (
-            f"only {gap.float().mean().item():.3f} of the datums differ from the chain that keeps Dest unrounded, so the Dest-to-SrcA narrowing did not "
+            f"only {gap.float().mean().item():.3f} of the datums differ from the chain that keeps Dest unrounded, so the Dest-to-source narrowing did not "
             f"happen (need {NARROWING_MIN_FRACTION})"
         )
     assert passed_test(
@@ -559,7 +593,7 @@ def test_eltwise_binary_reuse_dest_wide_dest_quasar(
 
 
 # Operands for the Float32 add and subtract below. Seed A is 128..1024 and the operand B of every reuse step is 1..8, so each step adds a value about seven
-# binades under the running Dest: the sum carries mantissa bits far below the 10 bits a source register keeps, and the Dest-to-SrcA move narrows them away.
+# binades under the running Dest: the sum carries mantissa bits far below the 10 bits a source register keeps, and the Dest-to-source move narrows them away.
 # A Dest operand that skipped the narrowing would differ by up to 2^-10 of its magnitude per step. The tolerance (0.05 absolute and relative) does not see
 # that, and the golden does not match the device to a Float32 step either, so these ids also require the device to sit away from the chain that never narrows.
 WIDE_DEST_ADD_SUB_SPEC_A = StimuliSpec(
@@ -570,14 +604,18 @@ WIDE_DEST_ADD_SUB_SPEC_B = StimuliSpec(
 )
 
 
-# Add and subtract into a 32-bit Dest. With DEST_TO_SRCA they keep the Dest-to-SrcA move (the move-free path is for a 16-bit Dest only): the move narrows the
-# Dest operand to the source register format, which the golden models, and a move-free add would not.
+# Add and subtract into a 32-bit Dest. With DEST_TO_SRCA, and Elwadd with DEST_TO_SRCB, they keep the Dest-to-source move (the move-free path is for a 16-bit
+# Dest only): the move narrows the Dest operand to the source register format, which the golden models, and a move-free add would not. The unpack of these
+# ids keeps the dummy dvalid (32-bit Dest), so a source register left zeroed or stale by a mismatch between the unpack and the math gate shows as a wrong sum.
 @pytest.mark.quasar
 @parametrize(
     formats=REUSE_DEST_WIDE_DEST_FORMATS,
     mathop=[MathOperation.Elwadd, MathOperation.Elwsub],
     math_fidelity=[MathFidelity.LoFi],
-    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCA],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     dest_acc=[DestAccumulation.Yes],
     tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
@@ -595,7 +633,12 @@ def test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar(
     input_dimensions,
     output_dimensions,
 ):
-    narrowing_sensitive = formats.input_format == DataFormat.Float32
+    # Elwsub with DEST_TO_SRCB subtracts Dest from the operand, so the narrowed bits of the running Dest are not what the result keeps: the check needs the
+    # chains where they are (every DEST_TO_SRCA id and Elwadd with DEST_TO_SRCB).
+    narrowing_sensitive = formats.input_format == DataFormat.Float32 and (
+        reuse_dest_type == EltwiseBinaryReuseDestType.DEST_TO_SRCA
+        or mathop == MathOperation.Elwadd
+    )
     test_eltwise_binary_reuse_dest_quasar(
         formats,
         mathop,
@@ -654,4 +697,140 @@ def test_eltwise_binary_reuse_dest_run_twice_quasar(
         [PerfRunType.L1_TO_L1],
         2,
         dest_acc=dest_acc,
+    )
+
+
+# Two MxFp4 tiles are unpacked into SrcB as MxFp4_2x_B first (one per bank), a packed register format that a clear does not undo: a Src bank keeps the format of
+# its last write, so the zero-cleared SrcB of the move-free Elwadd with DEST_TO_SRCB on a 16-bit Dest decodes as packed and reads non-zero unless the unpack
+# retags it. The golden is the one of the plain ids. MxFp4 input is the only format whose L1 data can be unpacked that way.
+@pytest.mark.quasar
+@parametrize(
+    formats=quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b),
+    mathop=[MathOperation.Elwadd],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCB],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
+    output_dimensions=runtime(valid_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_after_packed_srcb_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    """Sweep and smoke id for the packed SrcB write before the reuse-Dest Elwadd; not a regression guard for the retag (TEN-4935).
+
+    It passes with the retag removed from the reuse-Dest unpack, so a failure here does not point at the retag and a pass does not show it works.
+    test_eltwise_binary_reuse_dest_after_mxfp4_matmul_quasar is the id that runs the real 2x matmul before the Elwadd.
+    """
+    if is_4row_arch():
+        pytest.skip("MxFp4_2x_B is an 8-row format")
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        packed_srcb_write_first=True,
+    )
+
+
+# A real 2x MxFp4 matmul (one output tile, two K steps) runs first and writes SrcB as MxFp4_2x_B in both banks, then the move-free Elwadd with DEST_TO_SRCB on a
+# 16-bit Dest follows. The golden is the one of the plain ids, because the test proper overwrites the matmul tile.
+@pytest.mark.quasar
+@parametrize(
+    formats=quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b),
+    mathop=[MathOperation.Elwadd],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCB],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
+    output_dimensions=runtime(valid_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_after_mxfp4_matmul_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    """Runs a real 2x MxFp4 matmul, then the move-free Elwadd with DEST_TO_SRCB on a 16-bit Dest: the sequence TEN-4935 describes.
+
+    Not a regression guard for the retag. On the emulator it passes with the retag removed from the reuse-Dest unpack as well, so TEN-4935 does not reproduce
+    on this path there, and a failure here does not point at the retag.
+    """
+    if is_4row_arch():
+        pytest.skip("MxFp4_2x_B is an 8-row format")
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        mxfp4_matmul_first=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b),
+    mathop=[MathOperation.Elwadd],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCB],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
+    output_dimensions=runtime(valid_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_after_mxfp4_matmul_srca_only_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    """The real 2x MxFp4 matmul, then only SrcA (unpacker 0) is reconfigured and the move-free Elwadd with DEST_TO_SRCB runs.
+
+    Unpacker 1 keeps the MxFp4_2x_B output format of the matmul, and the retag takes the output format of unpacker 1, so the reuse-Dest init has to point it at
+    an unpacked format for the retag and put it back after the first tile; otherwise the retag tags the bank packed again. The id runs that sequence. On the
+    emulator it passes with the retag removed as well, so there it is not a regression guard for the retag.
+    """
+    if is_4row_arch():
+        pytest.skip("MxFp4_2x_B is an 8-row format")
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        mxfp4_matmul_first=True,
+        mxfp4_matmul_srca_only=True,
     )

@@ -30,7 +30,16 @@ ALWI void binary_dest_reuse_broadcast_tiles_init(uint32_t icb0) {
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_A_init<broadcast_type, acc_to_dest, binary_reuse_dest>(false, false, icb0)));
+#else
+    UNPACK((llk_unpack_A_init<
+            broadcast_type,
+            acc_to_dest,
+            binary_reuse_dest,
+            false /*unpack_to_dest*/,
+            eltwise_binary_type>(false, false, icb0)));
+#endif
     MATH((llk_math_eltwise_binary_init<eltwise_binary_type, broadcast_type, MATH_FIDELITY, binary_reuse_dest>(
         icb0, icb0, false /* acc_to_dest */)));
 }

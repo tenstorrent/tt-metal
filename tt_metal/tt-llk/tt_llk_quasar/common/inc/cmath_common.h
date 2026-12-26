@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel_trisc_common.h"
+#include "tensor_shape.h"
 
 namespace ckernel::math
 {
@@ -332,24 +333,24 @@ inline void _set_dst_write_addr_by_rows_(const std::uint32_t tile_index)
  * @brief Check whether a face holds the FPU row group that starts at a given dest row.
  *
  * @param row: First dest row of the FPU row group, relative to the face.
- * @param face_dest_rows: Dest rows one face occupies, including the sparse 8-row minimum of short faces.
+ * @param face_rows: Rows of the face; a face shorter than MAX_FPU_ROWS still spans MAX_FPU_ROWS dest rows.
  * @return True when the row group lies inside the face; every face spans at least MAX_FPU_ROWS dest rows.
  */
-constexpr bool face_row_group_present(const std::uint32_t row, const std::uint32_t face_dest_rows)
+constexpr bool face_row_group_present(const std::uint32_t row, const std::uint32_t face_rows)
 {
-    return row < MAX_FPU_ROWS || row < face_dest_rows;
+    return row < MAX_FPU_ROWS || row < face_rows;
 }
 
 /**
  * @brief Copy one face of the reused dest register into SrcA ahead of an FPU pass over the face.
  *
  * @param addrmod: Address-mod slot the MOVD2A issues.
- * @param face_dest_rows: Dest rows one face occupies, including the sparse 8-row minimum of short faces.
+ * @param face_rows: Rows of the face (face_r_dim); see @ref face_row_group_present.
  * @note MOVD2A dst is the dest row relative to dest_section_base + dest_counter and src the SrcA row; the dest
  *       counter handles face progression, so each MOV copies one FPU row group of the face into the matching
  *       SrcA rows.
  */
-inline void move_d2a_fixed_face(const std::uint8_t addrmod, const std::uint32_t face_dest_rows)
+inline void move_d2a_fixed_face(const std::uint8_t addrmod, const std::uint32_t face_rows)
 {
     static_assert(ELTWISE_MATH_ROWS == 8 || ELTWISE_MATH_ROWS == 4, "move_d2a_fixed_face supports MATH_ROWS of 8 (Quasar) or 4 (4row_arch)");
     // MATH drains the preceding math instructions so their source-bank release has landed before
@@ -358,7 +359,7 @@ inline void move_d2a_fixed_face(const std::uint8_t addrmod, const std::uint32_t 
 #pragma GCC unroll 4
     for (const auto row : fpu_row_offsets<MAX_FACE_R_DIM>())
     {
-        if (face_row_group_present(row, face_dest_rows))
+        if (face_row_group_present(row, face_rows))
         {
             TTI_MOVD2A(p_mov::DEST_NORM, row, addrmod, FPU_MOV_ROWS, row);
         }
@@ -369,12 +370,12 @@ inline void move_d2a_fixed_face(const std::uint8_t addrmod, const std::uint32_t 
  * @brief Copy one face of the reused dest register into SrcB ahead of an FPU pass over the face.
  *
  * @param addrmod: Address-mod slot the MOVD2B issues.
- * @param face_dest_rows: Dest rows one face occupies, including the sparse 8-row minimum of short faces.
+ * @param face_rows: Rows of the face (face_r_dim); see @ref face_row_group_present.
  * @note MOVD2B dst is the dest row relative to dest_section_base + dest_counter and src the SrcB row; the dest
  *       counter handles face progression, so each MOV copies one FPU row group of the face into the matching
  *       SrcB rows.
  */
-inline void move_d2b_fixed_face(const std::uint8_t addrmod, const std::uint32_t face_dest_rows)
+inline void move_d2b_fixed_face(const std::uint8_t addrmod, const std::uint32_t face_rows)
 {
     static_assert(ELTWISE_MATH_ROWS == 8 || ELTWISE_MATH_ROWS == 4, "move_d2b_fixed_face supports MATH_ROWS of 8 (Quasar) or 4 (4row_arch)");
     // MATH drains the preceding math instructions so their source-bank release has landed before
@@ -383,7 +384,7 @@ inline void move_d2b_fixed_face(const std::uint8_t addrmod, const std::uint32_t 
 #pragma GCC unroll 4
     for (const auto row : fpu_row_offsets<MAX_FACE_R_DIM>())
     {
-        if (face_row_group_present(row, face_dest_rows))
+        if (face_row_group_present(row, face_rows))
         {
             TTI_MOVD2B(p_mov::DEST_NORM, row, addrmod, FPU_MOV_ROWS, p_movd2b::TRANSPOSE_OFF, row);
         }
@@ -394,21 +395,76 @@ inline void move_d2b_fixed_face(const std::uint8_t addrmod, const std::uint32_t 
  * @brief Copy one face of the reused dest register into the source register the binary op reads next.
  *
  * @tparam binary_reuse_dest: Which source register dest reuses, values = <DEST_TO_SRCA/DEST_TO_SRCB>.
- * @param face_dest_rows: Dest rows one face occupies, including the sparse 8-row minimum of short faces.
+ * @param face_rows: Rows of the face (face_r_dim); see @ref face_row_group_present.
  * @note Call @ref _llk_math_eltwise_binary_init_ with the same reuse type and tile shape before this function;
  *       it programs the ADDR_MOD_3 slot the moves issue.
  */
 template <EltwiseBinaryReuseDestType binary_reuse_dest>
-inline void eltwise_binary_reuse_dest_as_src(const std::uint32_t face_dest_rows)
+inline void eltwise_binary_reuse_dest_as_src(const std::uint32_t face_rows)
 {
     if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA)
     {
-        move_d2a_fixed_face(ADDR_MOD_3, face_dest_rows);
+        move_d2a_fixed_face(ADDR_MOD_3, face_rows);
     }
     else if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
     {
-        move_d2b_fixed_face(ADDR_MOD_3, face_dest_rows);
+        move_d2b_fixed_face(ADDR_MOD_3, face_rows);
+    }
+}
+
+/**
+ * @brief Copy a whole four-face tile of 16-row faces of the reused dest register into the source register the binary op reads next, after one drain.
+ *
+ * @tparam binary_reuse_dest: Which source register dest reuses, values = <DEST_TO_SRCA/DEST_TO_SRCB>.
+ * @tparam ADDRMOD: Address-mod slot the moves issue; it must step no counter, so the dest counter stays at the tile start.
+ * @note Call @ref _llk_math_eltwise_binary_init_ with the same reuse type and a four-face tile shape before this function.
+ */
+template <EltwiseBinaryReuseDestType binary_reuse_dest, std::uint8_t ADDRMOD>
+inline void eltwise_binary_reuse_dest_tile_as_src(const std::uint32_t tile_rows = ckernel::trisc::NUM_FACES * MAX_FACE_R_DIM)
+{
+    static_assert(ELTWISE_MATH_ROWS == 8 || ELTWISE_MATH_ROWS == 4, "eltwise_binary_reuse_dest_tile_as_src supports MATH_ROWS of 8 (Quasar) or 4 (4row_arch)");
+    constexpr std::uint32_t MAX_TILE_ROWS = ckernel::trisc::NUM_FACES * MAX_FACE_R_DIM;
+    if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA)
+    {
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::MATH, p_stall::SRCA_VLD);
+#pragma GCC unroll 16
+        for (const auto row : fpu_row_offsets<MAX_TILE_ROWS>())
+        {
+            if (row < tile_rows)
+            {
+                TTI_MOVD2A(p_mov::DEST_NORM, row, ADDRMOD, FPU_MOV_ROWS, row);
+            }
+        }
+    }
+    else if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
+    {
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::MATH, p_stall::SRCB_VLD);
+#pragma GCC unroll 16
+        for (const auto row : fpu_row_offsets<MAX_TILE_ROWS>())
+        {
+            if (row < tile_rows)
+            {
+                TTI_MOVD2B(p_mov::DEST_NORM, row, ADDRMOD, FPU_MOV_ROWS, p_movd2b::TRANSPOSE_OFF, row);
+            }
+        }
     }
 }
 
 } // namespace ckernel::math
+
+namespace ckernel
+{
+
+/**
+ * @brief Dvalids the unpack side of a reuse-Dest binary op gives per tile, which the math side consumes through its Dest to source moves.
+ *
+ * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @return 1 for a four-face tile, the number of faces otherwise.
+ */
+constexpr std::uint32_t eltwise_binary_reuse_dest_dvalids_per_tile(const TensorShape& tensor_shape)
+{
+    (void)tensor_shape;
+    return 1u;
+}
+
+} // namespace ckernel
