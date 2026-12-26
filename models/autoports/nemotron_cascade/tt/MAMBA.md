@@ -1283,3 +1283,46 @@ at 6 users per worker or 0.079 ms across 23 layers at B16.
 Also try the same operation to combine two half-Dst passes
 at B1. Estimate 0.15 h, active 0.05 h. Require identical
 FP32 caches, convolution history and all four rank outputs.
+
+#### State traffic and SFPU register products
+
+18839678421 measured after 0.44 h queued and 156.03 s of
+device work. Recreate SOLO and MULTI under this revision as
+above. Use `--bank-sweep` on MULTI, then `--register-sweep`
+on MULTI and on SOLO with `--benchmark`. All passed the exact
+checks and FP32 comparisons, including each staggered B16
+row against the solo trajectory.
+
+| B16 state writeback | Fixed bank order | Rotate read | Rotate write | Rotate both |
+|---|---:|---:|---:|---:|
+| Writer |118.502|118.364|117.686|117.577|
+| Reader, one state |142.177|141.952|141.513|141.540|
+| Reader, two states |140.368|140.237|140.388|140.785|
+
+Moving state writes to the reader lost time despite achieving
+early overlap. At fixed order, workers 0–31 delivered the
+first readout in median 5,879 cycles after their local gather
+versus 9,602 on the writer. The third readout interval grew
+from 5,571 to 41,075. At that point both halves of CB11 held
+state writes awaiting retirement.
+
+| Pre-TP layer µs | Baseline | Products in registers |
+|---|---:|---:|
+| B1 half Dst |58.420|57.760|
+| B1 full Dst |58.987|58.118|
+| B16 writer |118.614|116.565|
+| B16 reader |141.827|140.035|
+| B16 reader, both banks rotated |141.614|139.936|
+
+This removes 1,035 cycles from the first B16 arithmetic
+interval (5,726 → 4,691) and 781 from B1 (4,373 → 3,592).
+The end-to-end pre-TP gain predicts 0.047 ms across B16
+and 0.015 ms across B1. Retain the controls until joined
+tests. The B16 primary workers still waited a median 16,861
+cycles at the readout barrier. Try 24 instead of 8 CB11
+tiles so each of the 5–6 users can write to a distinct
+buffer. No new allocation in the default path. Test all
+writes on either RISC or share by user or worker, while
+timing state and down-weight arrivals. Target 4–8k cycles
+of the remaining wait, 0.068–0.136 ms per B16 step.
+Estimate 0.18 h, active 0.05 h.

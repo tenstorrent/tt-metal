@@ -65,6 +65,9 @@ def exercise(
     g = upload(mesh, gamma.expand(32, -1))
     out = upload(mesh, torch.zeros(4, 32, 2688), True)
     aux = mamba.prepare(mesh, w, batch)
+    buffers = mamba.cbs()
+    if batch == 16 and probe and probe & (7 << 24):
+        buffers[11] = (24, ttnn.float32)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for index in (10, 19, 25):
         modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -102,7 +105,7 @@ def exercise(
             out,
             metadata=slots,
             aux=aux,
-            extra_cbs=mamba.cbs(),
+            extra_cbs=buffers,
             modes=modes,
             mamba_probe=probe,
             active_math=active_math,
@@ -143,7 +146,7 @@ def exercise(
                 metadata=slots,
                 timing=timing,
                 aux=aux,
-                extra_cbs=mamba.cbs(),
+                extra_cbs=buffers,
                 modes=modes,
                 mamba_probe=probe,
                 active_math=active_math,
@@ -179,6 +182,10 @@ def exercise(
         if live_state:
             for begin in (0, 32, 64):
                 lanes = ts[:, begin : begin + 32]
+                if (probe >> 24) & 7:
+                    for stage in (26, 27, 28, 29, 30, 31):
+                        d = (lanes[:, :, stage] - lanes[:, :, 10] + 2**31) % 2**32 - 2**31
+                        print(f"SSM workers {begin} reader {stage} from 10 median {d.median()} max {d.max()}")
                 if not ((probe >> 20) & 7):
                     for j in range(6 if begin == 0 else 5):
                         prev = 11 if j == 0 else 19 + j
@@ -258,6 +265,9 @@ def main():
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument(
+        "--window-sweep", action="store_true", help="Vary B16 state ownership with a full-size output queue."
+    )
+    parser.add_argument(
         "--register-sweep", action="store_true", help="Test state arithmetic without temporary Dst products."
     )
     parser.add_argument("--bank-sweep", action="store_true", help="Compare B16 state DRAM order and reader writeback.")
@@ -336,7 +346,7 @@ def main():
             )
         schedules = (1033, 1288) if args.batch == 1 else (496, 496 | (4 << 16), 496 | (7 << 16))
         args.probe = [mode | carry for mode in schedules for carry in (0, 1 << 23)]
-    if args.partition_sweep or args.bank_sweep:
+    if args.partition_sweep or args.bank_sweep or args.window_sweep:
         if (
             args.probe != [None]
             or args.batch != 16
@@ -354,9 +364,12 @@ def main():
             parser.error(
                 "Partition sweep requires live --batch 16 --stagger --against <batch> --solo <solo> --benchmark, without other probes"
             )
-        if args.bank_sweep and args.partition_sweep:
+        if sum([args.bank_sweep, args.partition_sweep, args.window_sweep]) > 1:
             parser.error("Run each B16 sweep separately")
-        if args.bank_sweep:
+        if args.window_sweep:
+            args.probe = [496, 496 | (1 << 23)]
+            args.probe.extend((496 | (1 << 23) | (3 << 16) | (mode << 24)) for mode in range(8))
+        elif args.bank_sweep:
             args.probe = [496 | (mask << 16) for mask in (*range(8), *range(12, 16))]
         else:
             args.probe = [496 | (schedule << 20) for schedule in range(6)]
@@ -432,7 +445,10 @@ def main():
                     args.against,
                     args.solo,
                     probe,
-                    live_state=args.partition_sweep or args.bank_sweep or (args.register_sweep and args.batch == 16),
+                    live_state=args.partition_sweep
+                    or args.bank_sweep
+                    or args.window_sweep
+                    or (args.register_sweep and args.batch == 16),
                 )
                 if args.also_stagger and (probe is None or (probe & 7) in (0, 1)):
                     exercise(

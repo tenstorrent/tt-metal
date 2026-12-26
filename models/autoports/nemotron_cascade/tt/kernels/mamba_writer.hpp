@@ -238,6 +238,9 @@ inline void mixer(uint32_t core) {
 #endif
             }
 #endif
+#ifdef MAMBA_STATE_WINDOW
+            mamba_drain_item<false>(core, j);
+#endif
             cb_wait_front(20, 1);
 #ifdef MAMBA_READER_DRAIN
             if (j == mamba_first_user(core)) {

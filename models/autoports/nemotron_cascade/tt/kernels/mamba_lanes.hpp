@@ -52,7 +52,10 @@ inline bool decay_worker(uint32_t core) { return core >= decay_base && core < de
 // The B16 bank sweep reuses the B1 gather schedule field.
 // A separate RISC can drain the single-producer CB11 while the
 // writer gathers the next vectors and transposes the prior readout.
-#if BATCH_SIZE == 16 && (MAMBA_PROBE & (1 << 18))
+#if BATCH_SIZE == 16 && (MAMBA_PROBE & (7 << 24))
+#define MAMBA_STATE_WINDOW 1
+#endif
+#if BATCH_SIZE == 16 && ((MAMBA_PROBE & (1 << 18)) || defined(MAMBA_STATE_WINDOW))
 #define MAMBA_READER_DRAIN 1
 #endif
 inline uint32_t mamba_bank_order(uint32_t core, uint32_t index, bool write) {
@@ -92,3 +95,33 @@ inline uint32_t mamba_first_user(uint32_t core) {
 #endif
     return stripe;
 }
+
+#if defined(MAMBA_STATE_WINDOW) && !defined(TRISC_MATH) && !defined(TRISC_PACK) && !defined(TRISC_UNPACK)
+// CB11 holds every completed state in order, with the metadata
+// remaining in CB24 for the entire kernel. Both RISC processors
+// observe cumulative publication and never recycle either buffer.
+template <bool reader>
+inline void mamba_drain_item(uint32_t core, uint32_t j) {
+    constexpr uint32_t mode = (MAMBA_PROBE >> 24) & 7;
+    const uint32_t index = j / ssm_slices;
+    const bool on_reader = mode == 2 || (mode == 3 && index >= 2) || (mode == 4 && index >= 4) ||
+                           (mode == 5 && core >= 64) || (mode == 6 && core >= 32) || (mode == 7 && (core & 1));
+    if (on_reader != reader) {
+        return;
+    }
+    const auto* slots = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_read_ptr(24));
+    const int32_t slot = slots[2 * j];
+    if (slot < 0 || slots[2 * j + 1] < 0) {
+        return;
+    }
+    const InterleavedAddrGen<true> state = {
+        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 3), .page_size = 4096};
+    cb_wait_front(11, (index + 1) * 4);
+    const uint32_t page = ((slot + 1) * 32 + core % 32) * 4;
+    const uint32_t data = get_read_ptr(11) + index * 16384;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t t = mamba_bank_order(core, k, true);
+        noc_async_write_page(page + t, state, data + t * 4096);
+    }
+}
+#endif

@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "mamba_lanes.hpp"
+#include "profile.hpp"
 
 // One worker per 32 depthwise-conv channels, then one per half-head.
 // Each half-head stores its SSM state as four fp32 [32,32] tiles.
 template <bool prompt = false>
 inline void mixer(uint32_t core, bool load_state = true, bool load_history = true) {
+#if BATCH_SIZE == 16
+    stamp(26);
+#endif
     if (core == 48) {
         const InterleavedAddrGen<true> dt = {
             .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 1), .page_size = 4096};
@@ -93,6 +97,9 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
         cb_push_back(12, 3);
     }
 #endif
+#if BATCH_SIZE == 16
+    stamp(27);
+#endif
     if (load_state && core < ssm_workers) {
 #if (MAMBA_PROBE & 16384) && BATCH_SIZE == 16
         // Up to six states need 24 pages. Publish two states per
@@ -118,9 +125,17 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
             }
             noc_async_read_barrier();
             cb_push_back(10, 4);
+#if BATCH_SIZE == 16 && defined(STAGE_TIMES)
+            if (j < ssm_slices) {
+                stamp(28);
+            }
+#endif
         }
 #endif
     }
+#if BATCH_SIZE == 16
+    stamp(29);
+#endif
 }
 
 #ifdef MAMBA_READER_DRAIN
@@ -128,6 +143,15 @@ inline void mamba_writeback(uint32_t core) {
     if (core >= ssm_workers) {
         return;
     }
+#ifdef MAMBA_STATE_WINDOW
+    stamp(30);
+    cb_wait_front(24, 2);
+    for (uint32_t j = mamba_first_user(core); j < BATCH_SIZE; j += ssm_slices) {
+        mamba_drain_item<true>(core, j);
+    }
+    noc_async_write_barrier();
+    stamp(31);
+#else
     const InterleavedAddrGen<true> state = {
         .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 3), .page_size = 4096};
     // Mixer input metadata stays resident. The writer uses it only
@@ -158,5 +182,6 @@ inline void mamba_writeback(uint32_t core) {
         cb_pop_front(11, 4 * n);
     }
     cb_pop_front(24, 2);
+#endif
 }
 #endif
