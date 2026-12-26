@@ -53,3 +53,19 @@ sampling are available.
   hoped-for saving is 8–13 µs per layer if the fused B1 tail finishes within 10 µs. This is a
   bound for planning, pending a QB2 measurement. Compute consumes all four BF16 contributions in
   the same rank order on every device, then adds the residual in FP32 before a single BF16 pack.
+* 01:57:00, collective completed, 0.137 h. The probe initially missed a compile header
+  (6b0dcfbb26d, 10 s). After that fix the B1 check caught 171 mismatches (ecc2a8f9246, 3 s).
+  Emulating Blackhole's round-half-up pack reproduced their count and the largest absolute and
+  relative error locations. Explicit SFPU ties-to-even conversion in 90818597ca0 produced zero
+  difference to FP32 sums narrowed to BF16 across four ranks, both eager and after 200 alternating
+  traced launches (B1 2,688/2,688 and B16 43,008/43,008 per chip). Standalone trace replay cost
+  15.95 and 21.45 µs per layer, respectively. These include the probe's DRAM input and output,
+  so they cannot establish the gain in the fused layer. The two-link ring's max packet size was 4,352 B.
+* 01:57:15, device sampler, estimate 1 h. The card's unset top-k is material. At p=.95 the short
+  CPU reference included a nucleus as large as 45,853 tokens. To preserve it, exchange all active
+  BF16 logits (65,536 bytes per user per rank, split across two links). The minimum two-link receive
+  volume is 196,608 bytes per chip per user. A 64-worker six/five/five-bit radix selection finds the
+  cutoff. Compute the nucleus in stable vocabulary ID order for equal logits. Use a seed and absolute
+  position for each draw. The expected gain is to avoid 262,144 bytes of logits per user per host
+  readback plus host sampling, conditional on device selection being faster. Profile the critical
+  path before integrating.

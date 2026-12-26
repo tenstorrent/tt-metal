@@ -1,0 +1,270 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+#include "sample_math.hpp"
+
+namespace cascade_sample {
+constexpr uint32_t N = 2048;
+struct alignas(32) Packet {
+    uint64_t mass;
+    uint64_t tied;
+    uint32_t count;
+    uint32_t token;
+    uint32_t key;
+    uint32_t owner;
+};
+struct alignas(32) Scratch {
+    Packet here, result, peers[64];
+    uint64_t hist[64], merged[64][64];
+    uint64_t weight[N];
+    uint32_t keys[N];
+    uint32_t lut[4096];
+    uint32_t params[16][4], meta[32], ids[16];
+    uint32_t tiles[16 * 512];
+};
+static_assert(sizeof(Scratch) <= 128 * 1024);
+
+inline uint32_t x(uint32_t i) { return get_arg_val<uint32_t>(8 + i % 8) & 255; }
+inline uint32_t y(uint32_t i) { return get_arg_val<uint32_t>(8 + i / 8) >> 8; }
+inline uint64_t peer(uint32_t i, uint32_t offset) { return get_noc_addr(x(i), y(i), offset); }
+inline uint64_t multicast(uint32_t offset) { return get_noc_multicast_addr(x(0), y(0), x(63), y(63), offset); }
+inline uint32_t addr(const volatile void* p) { return reinterpret_cast<uint32_t>(p); }
+
+inline void barrier(uint32_t core) {
+    noc_async_write_barrier();
+    auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    if (!core) {
+        noc_semaphore_wait(count, 63);
+        noc_semaphore_set(count, 0);
+        noc_semaphore_set(ready, 1);
+        noc_semaphore_set_multicast(get_semaphore(1), multicast(get_semaphore(1)), 63);
+        noc_async_write_barrier();
+    } else {
+        noc_semaphore_inc(peer(0, get_semaphore(0)), 1);
+        noc_semaphore_wait(ready, 1);
+        noc_semaphore_set(ready, 0);
+    }
+}
+
+inline void send_root(uint32_t core, volatile Scratch* s) {
+    noc_async_write(addr(&s->here), peer(0, addr(&s->peers[core])), sizeof(Packet));
+    barrier(core);
+}
+inline void broadcast(uint32_t core, volatile Scratch* s) {
+    if (!core) {
+        noc_async_write_multicast(addr(&s->result), multicast(addr(&s->result)), sizeof(Packet), 63);
+    }
+    barrier(core);
+}
+
+inline void relay(uint32_t core, volatile Scratch* s) {
+    // Each worker reads 16 full tiles to amortize DRAM page access and
+    // extracts only active face rows for its assigned 512 local tokens.
+    const InterleavedAddrGen<true> logits = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 2048};
+    for (uint32_t i = 0; i < 16; ++i) {
+        noc_async_read_page(core * 16 + i, logits, addr(&s->tiles[i * 512]));
+    }
+    noc_async_read_barrier();
+    const uint32_t helper = get_arg_val<uint32_t>(16 + core / 32);
+    for (uint32_t b = 0; b < BATCH_SIZE; ++b) {
+        uint32_t offset = get_write_ptr(0) + ((b * 32) + (core % 32)) * 1024;
+        for (uint32_t i = 0; i < 32; ++i) {
+            noc_async_write(
+                addr(&s->tiles[i * 256 + b * 8]), get_noc_addr(helper & 255, helper >> 8, offset + i * 32), 32);
+        }
+    }
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(helper & 255, helper >> 8, get_semaphore(2)), 1);
+}
+
+inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const volatile uint16_t* data) {
+    uint32_t best = 0, token = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t key = ordered(data[i]);
+        s->keys[i] = key;
+        if (key > best) {
+            best = key;
+            token = i;
+        }
+    }
+    s->here.key = best;
+    s->here.token = core * N + token;
+    send_root(core, s);
+    if (!core) {
+        uint32_t peak = 0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            if (s->peers[i].key > peak) {
+                peak = s->peers[i].key;
+                s->result.token = s->peers[i].token;
+            }
+        }
+        s->result.key = peak;
+    }
+    broadcast(core, s);
+    const uint32_t scale = s->params[row][0];
+    const uint32_t p = s->params[row][1];
+    if (!scale) {
+        if (!core) {
+            s->ids[row] = s->result.token;
+        }
+        return;
+    }
+    const int32_t max_q = q16(s->result.key);
+    for (uint32_t i = 0; i < N; ++i) {
+        s->weight[i] = weight(s->keys[i], max_q, scale, s->lut);
+    }
+
+    // Find the nucleus boundary in three radix passes (6,5,5). Every worker
+    // owns one histogram column and independently sums it over all 64 ranges.
+    uint32_t prefix = 0, mask = 0;
+    uint64_t need = 0;
+    for (uint32_t pass = 0; pass < 3; ++pass) {
+        const uint32_t shift = 10 - pass * 5;
+        const uint32_t bins = pass == 0 ? 64 : 32;
+        for (uint32_t i = 0; i < bins; ++i) {
+            s->hist[i] = 0;
+        }
+        for (uint32_t i = 0; i < N; ++i) {
+            uint32_t key = s->keys[i];
+            if ((key & mask) == prefix) {
+                const uint32_t bin = (key >> shift) & (bins - 1);
+                s->hist[bin] += s->weight[i];
+            }
+        }
+        noc_async_write_multicast_loopback_src(addr(s->hist), multicast(addr(s->merged[core])), bins * 8, 64);
+        barrier(core);
+        uint64_t local = 0;
+        if (core < bins) {
+            for (uint32_t i = 0; i < 64; ++i) {
+                local += s->merged[i][core];
+            }
+        }
+        s->here.mass = local;
+        send_root(core, s);
+        if (!core) {
+            if (!pass) {
+                uint64_t total = 0;
+                for (uint32_t i = 0; i < 64; ++i) {
+                    total += s->peers[i].mass;
+                }
+                need = threshold(total, p);
+            }
+            for (uint32_t i = bins; i > 0; --i) {
+                const uint64_t mass = s->peers[i - 1].mass;
+                if (mass >= need) {
+                    s->result.key = prefix | ((i - 1) << shift);
+                    break;
+                }
+                need -= mass;
+            }
+        }
+        broadcast(core, s);
+        prefix = s->result.key;
+        mask |= (bins - 1) << shift;
+    }
+    uint64_t mass = 0;
+    uint32_t ties = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t key = s->keys[i];
+        if (key > prefix) {
+            mass += s->weight[i];
+        }
+        if (key == prefix) {
+            ++ties;
+        }
+    }
+    s->here.mass = mass;
+    s->here.count = ties;
+    send_root(core, s);
+    if (!core) {
+        const uint64_t w = weight(prefix, max_q, scale, s->lut);
+        // Keep the smallest number of tied IDs that covers the remaining mass.
+        uint32_t take = 0;
+        for (uint32_t bit = 1u << 17; bit; bit >>= 1) {
+            if (uint64_t(take + bit) * w < need) {
+                take += bit;
+            }
+        }
+        ++take;
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t n = s->peers[i].count;
+            if (n > take) {
+                n = take;
+            }
+            take -= n;
+            s->peers[i].count = n;
+            s->peers[i].mass += n * w;
+            total += s->peers[i].mass;
+        }
+        const uint32_t random = draw(s->params[row][2], s->params[row][3], s->meta[2 * row + 1]);
+        uint64_t target = fraction(total, random);
+        for (uint32_t i = 0; i < 64; ++i) {
+            if (target < s->peers[i].mass) {
+                s->result.owner = i;
+                s->result.mass = target;
+                s->result.count = s->peers[i].count;
+                break;
+            }
+            target -= s->peers[i].mass;
+        }
+    }
+    broadcast(core, s);
+    if (core == s->result.owner) {
+        uint64_t draw_mass = s->result.mass;
+        uint32_t take = s->result.count;
+        for (uint32_t i = 0; i < N; ++i) {
+            uint32_t key = s->keys[i];
+            if (key < prefix || (key == prefix && !take)) {
+                continue;
+            }
+            if (key == prefix) {
+                --take;
+            }
+            if (draw_mass < s->weight[i]) {
+                s->here.token = core * N + i;
+                noc_async_write(addr(&s->here), peer(0, addr(&s->result)), sizeof(Packet));
+                break;
+            }
+            draw_mass -= s->weight[i];
+        }
+    }
+    barrier(core);
+    if (!core) {
+        s->ids[row] = s->result.token;
+    }
+}
+}  // namespace cascade_sample
+
+void kernel_main() {
+    using namespace cascade_sample;
+    uint32_t core = get_arg_val<uint32_t>(0);
+    auto* s = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1));
+    relay(core, s);
+    const InterleavedAddrGen<true> ids = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 64};
+    const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 128};
+    const InterleavedAddrGen<true> params = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 256};
+    const InterleavedAddrGen<true> lut = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 16384};
+    noc_async_read_page(0, meta, addr(s->meta));
+    noc_async_read_page(0, params, addr(s->params));
+    noc_async_read_page(0, lut, addr(s->lut));
+    noc_async_read_barrier();
+    auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(7));
+    noc_semaphore_wait(sem, BATCH_SIZE);
+    noc_semaphore_set(sem, 0);
+    const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
+    for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
+        if (s->meta[2 * row + 1] != 0xffffffffu) {
+            row_sample(core, row, s, data + row * N);
+            ++s->meta[2 * row + 1];
+        } else if (!core) {
+            s->ids[row] = 0;
+        }
+    }
+    if (!core) {
+        noc_async_write_page(0, ids, addr(s->ids));
+        noc_async_write_page(0, meta, addr(s->meta));
+        noc_async_write_barrier();
+    }
+}

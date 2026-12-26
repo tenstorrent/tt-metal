@@ -1,0 +1,247 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Full-vocabulary TP4 nucleus sampling on the device.
+
+One 8x8 worker grid per chip, 2,048 contiguous token IDs per worker. Two
+fabric links replicate active logits. All ranks use the same counter-based
+draw and deterministic lower-ID tie policy. The next decode cannot multicast
+new logits into the receiver until its preceding layers have synchronized all
+four ranks. Standalone tests synchronize after each launch for the same reason.
+"""
+
+import math
+import secrets
+import time
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+KERNELS = Path(__file__).parent / "kernels"
+
+
+def _grid(x0, y0, x1, y1):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
+
+
+def _host(mesh, x):
+    return ttnn.from_torch(x.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+
+def _params(temperature, top_p, seeds):
+    table = torch.zeros(16, 4, dtype=torch.int64)
+    for i, (t, p, seed) in enumerate(zip(temperature, top_p, seeds, strict=True)):
+        if seed is None or seed == -1:
+            seed = secrets.randbits(64)
+        if t < 0 or not 0 < p <= 1:
+            raise ValueError("Invalid sampling parameters")
+        scale = 0 if t == 0 else min(0xFFFFFFFF, max(1, round(math.log2(math.e) * 65536 / t)))
+        table[i] = torch.tensor([scale, max(1, round(p * (1 << 24))), seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF])
+    return table.to(torch.int32).reshape(1, -1)
+
+
+class Sampler:
+    def __init__(self, mesh):
+        if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
+            raise ValueError("Expected TP4 ring with at least 4096-byte packets")
+        self.mesh = mesh
+        self.workers = _grid(0, 0, 7, 7)
+        self.helpers = [ttnn.CoreCoord(10, i) for i in range(2)]
+        self.all_cores = self.workers.merge(_grid(10, 0, 10, 1))
+        self.coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i)) for i in range(8)]
+        self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
+        mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(self.workers, (32, 1024), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        self.recv = ttnn.empty(
+            [1, 1, 32, 64 * 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mem
+        )
+        self.sem = ttnn.create_global_semaphore(mesh, self.workers, 0)
+        self.params = ttnn.to_device(_host(mesh, _params([0.0] * 16, [1.0] * 16, [0] * 16)), mesh)
+        table = torch.exp2(-torch.arange(4096, dtype=torch.float64) / 4096).mul(1 << 31).round().long().int()
+        self.lut = ttnn.to_device(_host(mesh, table.reshape(1, -1)), mesh)
+        self.programs = {}
+
+    def set_params(self, temperature, top_p, seeds):
+        ttnn.copy_host_to_device_tensor(_host(self.mesh, _params(temperature, top_p, seeds)), self.params)
+
+    def _sender(self, program, rank, link, batch):
+        core = self.helpers[link]
+        rt = ttnn.RuntimeArgs()
+        rt[core.x][core.y] = [
+            self.recv.buffer_address(),
+            ttnn.get_global_semaphore_address(self.sem),
+            self.coords[rank * 2 + link].y,
+            *[p.x for p in self.coords],
+        ]
+        program.kernels = [
+            *program.kernels,
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNELS / "sample_sender.hpp"),
+                core_ranges=_grid(core.x, core.y, core.x, core.y),
+                defines=[("BATCH_SIZE", str(batch))],
+                runtime_args=rt,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+            ),
+        ]
+        fabric = []
+        for delta in (1, -1):
+            fabric.append(1)
+            fabric.extend(
+                ttnn.setup_fabric_connection(
+                    mesh_device=self.mesh,
+                    src_fabric_node_id=self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, rank)),
+                    dst_fabric_node_id=self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, (rank + delta) % 4)),
+                    link_idx=link,
+                    program_descriptor=program,
+                    worker_core=core,
+                )
+            )
+        program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
+
+    def _program(self, logits, ids, meta, batch):
+        def cb(index, grid, kb):
+            fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=2048)
+            return ttnn.CBDescriptor(total_size=1024 * kb, core_ranges=grid, format_descriptors=[fmt])
+
+        cbs = [cb(0, self.all_cores, 32 * batch), cb(1, self.workers, 128)]
+        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(3)]
+        args = [x.buffer_address() for x in [logits, ids, meta, self.params, self.lut, self.recv]]
+        args.append(ttnn.get_global_semaphore_address(self.sem))
+        args.extend(p.x + (p.y << 8) for p in self.coords + self.targets)
+        rt = ttnn.RuntimeArgs()
+        for i in range(64):
+            rt[i % 8][i // 8] = [i, *args]
+        worker = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "sample_worker.hpp"),
+            core_ranges=self.workers,
+            defines=[("BATCH_SIZE", str(batch))],
+            runtime_args=rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        mesh_program = ttnn.MeshProgramDescriptor()
+        for rank in range(4):
+            program = ttnn.ProgramDescriptor(kernels=[worker], semaphores=sem, cbs=cbs)
+            for link in range(2):
+                self._sender(program, rank, link, batch)
+            coord = ttnn.MeshCoordinate(0, rank)
+            mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
+        return mesh_program
+
+    def run(self, logits, ids, meta, batch):
+        if not 1 <= batch <= 16:
+            raise ValueError("Sampler accepts 1..16 rows")
+        key = (batch, logits.buffer_address(), ids.buffer_address(), meta.buffer_address())
+        if key not in self.programs:
+            self.programs[key] = self._program(logits, ids, meta, batch)
+        ttnn.generic_op([logits, self.params, self.lut, ids, meta], self.programs[key])
+        return ids
+
+    @staticmethod
+    def read(ids, batch):
+        return ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).reshape(-1)[:batch].long().reshape(-1, 1)
+
+
+def random_u32(seed, pos):
+    x, y, k = pos, (seed >> 32) & 0xFFFFFFFF, seed & 0xFFFFFFFF
+    for _ in range(10):
+        value = x * 0xD256D193
+        x, y = (value >> 32) ^ k ^ y, value & 0xFFFFFFFF
+        k = (k + 0x9E3779B9) & 0xFFFFFFFF
+    return x
+
+
+def oracle(logits, temp, p, seed, pos):
+    if temp == 0:
+        return logits.argmax().item()
+    prob = (logits.double() / temp).softmax(-1)
+    ordered = prob.argsort(descending=True, stable=True)
+    crossing = torch.searchsorted(prob[ordered].cumsum(0), torch.tensor(p, dtype=torch.float64)).item()
+    prob[ordered[crossing + 1 :]] = 0
+    target = prob.sum() * (random_u32(seed, pos) / (1 << 32))
+    return torch.searchsorted(prob.cumsum(0), target, right=True).item()
+
+
+def probe(mesh):
+    sampler = Sampler(mesh)
+    reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
+    scores = reference["logits"].bfloat16()
+    by_peak = scores.float().softmax(-1).amax(-1).argsort()
+    rows = scores[by_peak[::8][:16]].clone()
+    rows[2] = 0
+    rows[3, 65535:65537] = 100
+    scores = torch.zeros(4, 32, 32768, dtype=torch.bfloat16)
+    scores[:, :16] = rows.view(16, 4, 32768).transpose(0, 1)
+    logits = ttnn.from_torch(
+        scores,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        device=mesh,
+    )
+    ids = ttnn.to_device(_host(mesh, torch.zeros(1, 16, dtype=torch.int32)), mesh)
+    state = torch.stack((torch.arange(16), torch.arange(16) + 123), dim=1).int().reshape(1, -1)
+    meta = ttnn.to_device(_host(mesh, state), mesh)
+    for batch in (1, 16):
+        for greedy in (True, False):
+            print(f"Testing sampler B{batch} greedy={greedy}")
+            temperatures = [0.0 if greedy else 1.0] * batch
+            ps = [0.95] * batch
+            seeds = [(1 << 60) + i for i in range(batch)]
+            sampler.set_params(temperatures, ps, seeds)
+            ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+            sampler.run(logits, ids, meta, batch)
+            ttnn.synchronize_device(mesh)
+
+            def check(n):
+                gold = torch.tensor(
+                    [
+                        oracle(rows[i], temperatures[i], ps[i], seeds[i], int(state[0, 2 * i + 1]) + n - 1)
+                        for i in range(batch)
+                    ]
+                )
+                print("expected", gold.tolist())
+                for r, dev in enumerate(ttnn.get_device_tensors(ids)):
+                    result = ttnn.to_torch(dev).reshape(-1)[:batch].long()
+                    print(r, result.tolist())
+                    torch.testing.assert_close(result, gold, rtol=0, atol=0)
+                target = state.clone()
+                target[0, 1 : batch * 2 : 2] += n
+                for dev in ttnn.get_device_tensors(meta):
+                    torch.testing.assert_close(ttnn.to_torch(dev), target, rtol=0, atol=0)
+
+            check(1)
+            trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+            try:
+                sampler.run(logits, ids, meta, batch)
+            finally:
+                ttnn.end_trace_capture(mesh, trace, cq_id=0)
+            ttnn.synchronize_device(mesh)
+            ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+            ttnn.synchronize_device(mesh)
+            start = time.perf_counter()
+            for _ in range(20):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            print(f"B{batch} greedy={greedy} blocking replay us={(time.perf_counter()-start)*50000:.2f}")
+            check(20)
+            ttnn.release_trace(mesh, trace)
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(2)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+        l1_small_size=24576,
+        trace_region_size=16000000,
+    )
+    try:
+        probe(mesh)
+    finally:
+        ttnn.close_mesh_device(mesh)
