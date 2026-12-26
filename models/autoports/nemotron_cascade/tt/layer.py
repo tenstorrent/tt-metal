@@ -116,7 +116,7 @@ def run(
     head_depth=168,
     dual_expert=None,
     split_gate=True,
-    packed_rank=False,
+    packed_rank=None,
     early_collect=None,
     pair_read=None,
     compact_io=None,
@@ -317,7 +317,7 @@ def run(
     if mode == "ATTENTION" and batch == 1 and full_columns and read_noc0 and split is None:
         # QKV and paged K/V contend for the first 40 readers. Move
         # the final 24 K tiles onto the opposite network as a group.
-        split = 60
+        split = 50
         if qkv_tiles is None:
             qkv_tiles = 24
     if qkv_tiles:
@@ -487,6 +487,8 @@ def run(
         defines.append(("UNION_LOG", "1"))
     if union_shared:
         defines.append(("UNION_SHARED", str(union_shared)))
+    if packed_rank is None:
+        packed_rank = early_shared
     if packed_rank:
         assert mode == "MOE"
         defines.append(("PACKED_RANK", "1"))
