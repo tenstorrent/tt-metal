@@ -13,7 +13,7 @@ import json, sys, time
 from pathlib import Path
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
-from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.goldens import ROOT, Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, HyRef, Seq, rms
 from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
@@ -90,21 +90,34 @@ def speed(layers, ram):
             ms = (time.perf_counter() - t0) * 10
             mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
             run = np.stack([six.tokens(f - i) for i in range(20)])
+            print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
+            if stuck(six.d, f"context {ctx}"):
+                return
+            # one step again and again: same tokens, positions, routes. For comparing builds: the text cannot move this figure
+            for rep in (24, 96):
+                ttnn.synchronize_device(m)
+                t0 = time.perf_counter()
+                for _ in range(rep):
+                    six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
+                    six.step()
+                ttnn.synchronize_device(m)
+                ms = (time.perf_counter() - t0) / rep * 1e3
+            mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
             if six.d.sparse == 2:
                 n = [int(mem[D16.ULOG // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]
                 t = [mem[(D16.ULOG + 512) // 4 + i] for i in range(len(six.d.items))]
                 d = [(int(b) - int(a)) % 2**32 / 1350 for a, b in zip(t, t[1:])]  # item i + 1, from its input to the next one's
                 by = {}
-                for (k, l), v in zip(six.d.items[1:], d):
+                for (k, l), v in zip(six.d.items[1:-1], d):  # the head sends no input on
                     by.setdefault(("window", "sparse", "experts", "dense", "start", "engram", "head")[k], []).append((l, round(v, 1)))
                 for k, v in by.items():
                     print(f"RES   us per item, {k}: mean {np.mean([x for _, x in v]):.1f} x {len(v)} = {sum(x for _, x in v) / 1e3:.2f} ms: {v}")
                 i = [j for j, (k, _) in enumerate(six.d.items) if k == MOE]
                 a, b = np.polyfit([n[i.index(j)] for j in i], [d[j - 1] for j in i], 1)
                 print(f"RES   experts' items: {a:.3f} us per distinct expert + {b:.1f} us")
-                print(f"RES   distinct experts in the last step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
-            print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
-            if stuck(six.d, f"context {ctx}"):
+                print(f"RES   distinct experts of this step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
+            print(f"RES context {ctx}, the same step {rep} times: {ms:.3f} ms per step, forced", flush=True)
+            if stuck(six.d, f"context {ctx}, same step"):
                 return
         one.close()
 
@@ -114,7 +127,7 @@ def texts(layers, ram, long):
     names = ("own_chem", "own_quantum", "own_phys", "mixed4k")
     ck, g = Checkpoint(), [Golden(t) for t in names]
     tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
-    ids = np.array(json.load(open(Path(__file__).resolve().parents[5] / "work/own/own_131k_prompt.json"))["ids"])
+    ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
     toks = [x.tokens for x in g] + [ids[8000 * u : 8000 * u + 4237] for u in range(12)]
     hist = [np.r_[120002, 120002, t] for t in toks]
     size, blocks, greedy, slot = np.array([len(t) for t in toks]), 18, [GREEDY] * 16, np.random.default_rng(3).permutation(16).tolist()
