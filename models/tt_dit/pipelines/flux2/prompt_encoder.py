@@ -115,8 +115,15 @@ class PromptEncoder:
         )
 
     def upsample(
-        self, prompts: Sequence[str], *, max_length: int, temperature: float, traced: bool = False
+        self,
+        prompts: Sequence[str],
+        *,
+        max_length: int,
+        temperature: float,
+        traced: bool = False,
+        max_new_tokens: int | None = None,
     ) -> list[str]:
+        """Limit the input to `max_length`, which also caps total length when `max_new_tokens` is omitted."""
         if self._is_qwen3:
             msg = "prompt upsampling is only supported for Mistral 3"
             raise ValueError(msg)
@@ -129,6 +136,7 @@ class PromptEncoder:
             encoder=self._encoder,
             device=self._device,
             traced=traced,
+            max_new_tokens=max_new_tokens,
         )
 
 
@@ -255,6 +263,7 @@ def _upsample_prompts(
     temperature: float,
     device: ttnn.MeshDevice | None,
     traced: bool = False,
+    max_new_tokens: int | None = None,
 ) -> list[str]:
     conversation = _format_input(prompts, system_message=SYSTEM_MESSAGE_UPSAMPLING_T2I)
 
@@ -269,6 +278,7 @@ def _upsample_prompts(
     )
     tokens = tokenizer_out.input_ids
     mask = tokenizer_out.attention_mask
+    input_length = tokens.shape[1]
 
     if isinstance(encoder, Module):
         assert device is not None
@@ -277,24 +287,24 @@ def _upsample_prompts(
             tokens,
             mask=mask,
             eos_tokens=tokenizer.eos_token_id,
-            max_length=max_length,
+            max_length=max_length if max_new_tokens is None else input_length + max_new_tokens,
             temperature=temperature,
             traced=traced,
         ).tokens
     else:
         tokens = tokens.to(device=encoder.device)
+        generation_length = {"max_length": max_length} if max_new_tokens is None else {"max_new_tokens": max_new_tokens}
 
         with torch.no_grad():
             output_tokens = encoder.generate(
                 tokens,
                 attention_mask=mask,
-                max_length=max_length,
                 do_sample=True,
                 temperature=temperature,
                 use_cache=True,
+                **generation_length,
             )
 
-    input_length = tokens.shape[1]
     generated_tokens = output_tokens[:, input_length:]
 
     return tokenizer.batch_decode(generated_tokens, skip_special_tokens=True, clean_up_tokenization_spaces=True)
