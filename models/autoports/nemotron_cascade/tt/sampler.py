@@ -4,7 +4,8 @@
 
 One 8x8 worker grid per chip. At B1, each worker scores 512 local IDs and
 the ranks exchange only reduction results. At B2 both processors sample
-one row in parallel over the same local shards. At larger widths each worker
+one row in parallel over the same local shards. Optionally B4 reuses
+both lanes for its second pair. At larger widths each worker
 scores 2,048 contiguous token IDs. Two fabric links replicate active logits
 and each rank draws one quarter of the rows with a counter-based RNG and
 stable ID ordering, then multicasts the selected IDs. The next decode cannot multicast
@@ -84,13 +85,17 @@ class Sampler:
         self.histogram = histogram
         self.parallel_rows = parallel_rows
         self.row_lut = os.getenv("CASCADE_SAMPLER_ROW_LUT", "1") == "1" if row_lut is None else row_lut
-        self.singleton_bound = {int(b) for b in os.getenv("CASCADE_SINGLETON_BOUND", "").split(",") if b}
+        # One serving profile, still individually overridable for probes.
+        # Group maxima only helped on the longer, rank-owned scans.
+        fast = os.getenv("CASCADE_FAST_SAMPLER", "0") == "1"
+        bounds = os.getenv("CASCADE_SINGLETON_BOUND", "1,2,4,6,8,16" if fast else "")
+        self.singleton_bound = {int(b) for b in bounds.split(",") if b}
         if not self.singleton_bound.issubset((1, 2, 4, 6, 8, 16)):
             raise ValueError("CASCADE_SINGLETON_BOUND expects a subset of 1,2,4,6,8,16")
-        self.groups = {int(b) for b in os.getenv("CASCADE_SAMPLE_GROUPS", "").split(",") if b}
+        self.groups = {int(b) for b in os.getenv("CASCADE_SAMPLE_GROUPS", "6,8,16" if fast else "").split(",") if b}
         if not self.groups.issubset((1, 2, 4, 6, 8, 16)):
             raise ValueError("Unsupported grouped sampling batch")
-        self.counted = os.getenv("CASCADE_COUNT_KEYS", "0") == "1"
+        self.counted = os.getenv("CASCADE_COUNT_KEYS", "1" if fast else "0") == "1"
         self.near_peak = os.getenv("CASCADE_NEAR_PEAK", "0") == "1"
         self.narrow = os.getenv("CASCADE_NARROW_SAMPLER", "1") == "1"
         self.owner_only = owner_only
@@ -116,7 +121,9 @@ class Sampler:
         self.shard_pair = shard_vocab and parallel_rows and os.getenv("CASCADE_SHARD_PAIR", "1") == "1"
         self.sharded_batches = set()
         if shard_vocab and parallel_rows:
-            self.sharded_batches = {int(b) for b in os.getenv("CASCADE_SHARD_ROWS", "").split(",") if b}
+            self.sharded_batches = {
+                int(b) for b in os.getenv("CASCADE_SHARD_ROWS", "4" if fast else "").split(",") if b
+            }
             if not self.sharded_batches.issubset((4, 6, 8)):
                 raise ValueError("CASCADE_SHARD_ROWS expects a subset of 4,6,8")
             if self.shard_pair:

@@ -105,7 +105,11 @@ class Collective:
         self.transport = transport
         valid_widths = (2, 4, 6, 8, 16)
         if readback is None:
-            readback = int(os.getenv(f"CASCADE_TP_READBACK_{batch}", "0")) if batch in valid_widths else 0
+            fast = os.getenv("CASCADE_TP_READBACK", "0") == "1"
+            mode = "1" if batch == 16 else "2"
+            readback = (
+                int(os.getenv(f"CASCADE_TP_READBACK_{batch}", mode if fast else "0")) if batch in valid_widths else 0
+            )
         if readback not in (0, 1, 2, 3) or (readback and batch not in valid_widths) or (batch == 16 and readback > 1):
             raise ValueError("Invalid collective readback mode")
         self.readback = readback

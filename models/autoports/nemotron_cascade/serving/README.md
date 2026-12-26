@@ -1657,3 +1657,41 @@ generator, actual 0.376 h device shared with the main run ledger.
   contexts. Compare every active logit and all four token outputs,
   including padded B6 and B16. Expected additional sampler gains
   ~50–120 µs at B4 and above on agentic streams.
+
+### Combined serving trial flags
+
+* 16:38:30–16:40:41 UTC, 83d7cc81585, 0.036 h device after
+  1.71 h queue. Seven exact runs across all widths included 16
+  independent batches of agentic logits, 12 traces each, rotating
+  mixed greedy, full nucleus, singleton and inactive rows, and the
+  exact BF16 boundary vectors. All ranks matched. The table gives
+  agentic means in µs. Controls are noisy, particularly B1 where
+  identical control schedules had medians 95.84, 89.86 and 88.23.
+  With the singleton bound the corresponding B1 medians fell to
+  57.03 and 56.64, and B2 from 92.99 to 59.82. Group rejection at
+  B1/B2/B4 helped little on agentic rows but cost roughly 7–25 µs
+  on dense stochastic draws. At B6/8/16 it saved 26/29/46 µs.
+
+| Variant | B4 | B6 | B8 | B16 |
+|---|---:|---:|---:|---:|
+| Control | 277.22 | 331.92 | 318.06 | 582.77 |
+| Counted | 218.83 | 241.05 | 252.16 | 464.73 |
+| Counted and singleton bound | 176.18 | 201.00 | 218.52 | 383.71 |
+| Counted, bound and group maxima | 151.90 | 175.43 | 189.68 | 337.67 |
+| Chained and bound through B8 | 142.45 | 185.29 | 231.34 | — |
+| Chained, bound and group maxima through B8 | 139.71 | 190.23 | 230.49 | — |
+
+* 16:41:47–16:43:53 UTC, ab1dfa2d42f, 0.035 h device after
+  1.58 h queue. Exact all 9,175,040 prefill and four-step logits,
+  1,120,059,392 cache bytes and all seeded draws. Median ms with
+  independent versus shared P128 projections and experts was
+  86.602→63.700 at two clients, 173.761→90.700 at four,
+  346.385→135.316 at eight. Eight clients saved 211.069 ms
+  versus 145–180 ms predicted. Keep opt-in for full serving tests.
+* 16:44:00–16:44:46, estimate 0.035 h, actual 0.013 h host.
+  `CASCADE_FAST_SAMPLER=1` selects the singleton bound across
+  all widths, chaining at B4, counted thresholds and group maxima
+  at B6/B8/B16. `CASCADE_TP_READBACK=1` selects mode 2 through
+  B8, mode 1 at B16, unchanged B1 and prompt behavior. Individual
+  environment overrides remain available. Both switches default
+  off. Mock checks passed 96 sampler and 72 TP descriptors.
