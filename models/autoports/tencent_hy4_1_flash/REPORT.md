@@ -1,4 +1,4 @@
-Status: current: server session with prefill at 128 + 512 (build ee330d86fab) | started at: 2026-12-26T07:06:30Z | next: 16-user speed sweep and mixed load, second sparse version, 2048-token chunks | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: defect: prompts past 2048 tokens do not repeat bit for bit with prefill | started at: 2026-12-26T07:38:00Z | next: qualification again with prompts past 2048, then the server session | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -253,3 +253,11 @@ agent had narrowed that check to model-written tokens; the original is put back 
 Experts are counted in the last of 100 steps, ms are the mean of the 100. 32K is faster than 4K because its text happens to need fewer experts.
 Above 4K each user's own 3840 tokens are repeated through the page table: all keys are read and scored, but it is not real long text.
 Gap at 32K, 6.7 ms, first split: fixed part of the experts 2.7, sparse attention 1.8, window attention 1.5, head and start 0.4, engram 0.3.
+
+## Defect: prefill past 2048 tokens does not repeat bit for bit (07:38Z, open)
+
+p_big2048 on ee330d86fab: mixed4k with 2460 prompt tokens (2048 + 411 in a 512 chunk, tail by decode) gave other logits in 2 of 3 repeats; KL to fp32
+0.0077 (decode alone 0.0088), so accuracy does not show it. 3150, 1500, 513 and 129 tokens repeat. All repeat checks before used at most 1500
+tokens, so "qualified" above holds only up to there. Prefill is not served until the cause is found. The server session was stopped at its start.
+Possibly the same: the verify pass at 2040-2150, and the served prompts of 2048 and 2049 tokens that differed alone and together without prefill.
+2048-token chunks, first numbers of the whole model: 3150 tokens 716.6 ms, 1500 tokens 352.1 ms (417.7 with 512); 816 MB per chip with traces.
