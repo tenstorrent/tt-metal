@@ -34,7 +34,9 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeM
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params, moe_block_fabric_payload_size
-from tests.fdc.model_tier.load_plan import MODELS, STAGES, TESTS, bias_vector, chip_experts, plan
+from tests.fdc.model_tier.inject import SENTINEL
+from tests.fdc.model_tier.load_plan import MODELS, STAGES, TESTS, bias_vector, chip_experts, kv_stripe, plan
+from tests.fdc.model_tier.steer import Steer, hot_signs
 
 STAGE = STAGES[os.environ.get("FDC_STAGE", "8x4")]
 TRACE_REGION_SIZE = 256 << 20
@@ -209,20 +211,116 @@ def hot_bias_vector(key: str, requested: dict, hot_bias: float) -> torch.Tensor:
     return torch.tensor(bias_vector(model.experts, hot, hot_bias), dtype=torch.float32)
 
 
-def chunk_metadata(mesh_device, chunk: int) -> tuple:
+def chunk_metadata(mesh_device, start: int, end: int) -> tuple:
     """Slot, start and end of the one chunk on device: a trace capture cannot upload them from host ints."""
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
 
-    return tuple(device_scalar(mesh_device, v) for v in (0, 0, chunk))
+    return tuple(device_scalar(mesh_device, v) for v in (0, start, end))
+
+
+def preload_prefix(mesh_device, storage, prefix: int, seed: int) -> None:
+    """Seeded random rows for every KV position below ``prefix`` of a block-cyclic, TP-deduped cache; the chunk's own
+    rows stay zero for the forward to write. The prefix is whole chunks, so every chip holds prefix / chips rows."""
+    from models.demos.deepseek_v3_d_p.utils.test_utils import preload_cache
+
+    rows, cols = STAGE.rows, STAGE.cols
+    sp, tp = (rows, cols) if STAGE.sp_axis == 0 else (cols, rows)
+    b, _, local, dim = tuple(storage.shape)
+    keep = prefix // (sp * tp)
+    assert keep * sp * tp == prefix and keep < local, (prefix, local, sp, tp)
+    g = torch.Generator().manual_seed(seed)
+    host = torch.zeros(b, tp, sp, local, dim, dtype=torch.bfloat16)
+    for i in range(b):
+        for t in range(tp):
+            host[i, t, :, :keep] = torch.randn(sp, keep, dim, generator=g).to(torch.bfloat16)
+    dims = [None, None]
+    dims[STAGE.sp_axis], dims[1 - STAGE.sp_axis] = 2, 1
+    staged = ttnn.from_torch(
+        host.reshape(b, tp, sp * local, dim),
+        dtype=storage.dtype,
+        layout=storage.layout,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(rows, cols), dims=dims),
+    )
+    preload_cache(staged, storage)
+
+
+def idx_picks(indices) -> list[list[int]]:
+    """[[r, c, n]]: top-k slots of the whole chunk per chip holding the selected KV, read from the device."""
+    vals = torch.cat(
+        [ttnn.to_torch(d).reshape(-1).to(torch.int64) & SENTINEL for d in ttnn.get_device_tensors(indices)]
+    )
+    vals = vals[vals != SENTINEL]
+    chips = STAGE.rows * STAGE.cols
+    counts = torch.bincount((vals % STAGE.chunk) // (STAGE.chunk // chips), minlength=chips)
+    mesh_of = {kv_stripe((r, c), STAGE): (r, c) for r in range(STAGE.rows) for c in range(STAGE.cols)}
+    return [[*mesh_of[n], int(counts[n])] for n in range(chips)]
+
+
+def injected_indices(mesh_device, requested: dict, start: int, seed: int):
+    """Top-k picks a shared-indexer layer would get from the layer before it: evenly over all chips, or all from the
+    hot chips' KV."""
+    from tests.fdc.model_tier.inject import StageLayout, make_selection, to_device
+
+    if STAGE.sp_axis != 0:
+        pytest.fail(f"injected picks need SP on mesh axis 0; stage {STAGE.name} has sp_axis {STAGE.sp_axis}")
+    layout = StageLayout(sp=STAGE.rows, tp=STAGE.cols, chunk=STAGE.chunk)
+    hot = requested.get("hot_kv_stripes")
+    t = time.time()
+    sel = make_selection(
+        "hot" if hot else "avg",
+        start=start,
+        rows=STAGE.chunk,
+        topk=GLM53Config.INDEX_TOPK,
+        layout=layout,
+        targets=hot,
+        seed=seed,
+    )
+    fdc(
+        "note",
+        injected="hot" if hot else "avg",
+        self_fallback_rows=sel.self_fallback_rows,
+        short_rows=sel.short_rows,
+        build_s=f"{time.time() - t:.1f}",
+    )
+    return to_device(sel.indices, mesh_device, start, layout)
+
+
+def upload_hidden(mesh_device, x: torch.Tensor):
+    """[chunk, hidden] host rows -> the block input layout: tokens over SP, hidden over TP."""
+    dims = [None, None]
+    dims[1 - STAGE.sp_axis], dims[STAGE.sp_axis] = -1, -2
+    return ttnn.from_torch(
+        x.to(torch.bfloat16).reshape(1, 1, *x.shape[-2:]),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+    )
 
 
 class GlmLayer:
     """One GLM-5.3 decoder block (DSA attention + the MoE block), random weights, as test_glm_prefill_block builds
     it."""
 
-    def __init__(self, mesh_device, device_params, layer_idx: int, bias: torch.Tensor, seed: int):
-        from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
+    def __init__(
+        self,
+        mesh_device,
+        device_params,
+        layer_idx: int,
+        bias: torch.Tensor,
+        seed: int,
+        requested: dict,
+        prefix: int,
+        kv_rows: int,
+    ):
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
+            full_indexer_rank,
+            indexer_layer_is_reused,
+            num_full_indexer_layers,
+        )
         from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
+        from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import sparse_kv_dispatch_supported
         from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
         from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
@@ -231,12 +329,15 @@ class GlmLayer:
             init_mla_kv_cache,
         )
 
-        if layer_idx == 7:
-            pytest.fail("glm-5.3-l7: a shared-indexer layer needs injected picks (inject.py), not in the test yet")
         chunk, sp_axis = STAGE.chunk, STAGE.sp_axis
         tp_axis = 1 - sp_axis
         shape = list(mesh_device.shape)
-        config = glm_5_3_hf_config(chunk)
+        self.prefix = prefix
+        cache_rows = kv_rows if prefix else chunk
+        config = glm_5_3_hf_config(cache_rows)
+        reuses_indexer = indexer_layer_is_reused(config, layer_idx)
+        self.injected = injected_indices(mesh_device, requested, prefix, seed + 11) if reuses_indexer else None
+        self.indices = self.injected
         hidden = config.hidden_size
         gate, routed, shared = glm_random_moe_weights(
             hidden, GLM53Config.MOE_INTERMEDIATE_SIZE, GLM53Config.NUM_ROUTED_EXPERTS, seed=seed + 3
@@ -264,46 +365,91 @@ class GlmLayer:
             gate_fallback_mode=GateComputeMode.DEVICE_FP32,
             weight_cache_path=None,
             layer_num=1,
+            **({"is_chunked": True, "max_seq_len": cache_rows, "slot_num": 1} if prefix else {}),
         )
         assert self.block.moe_block, f"GLM-5.3 layer {layer_idx} did not build the MoE block"
         self.kvpe = init_mla_kv_cache(
             cache_format=MlaKvCacheFormat.BF16_RM,
             hf_config=config,
             mesh_device=mesh_device,
-            seq_len=chunk,
+            seq_len=cache_rows,
             mesh_shape=shape,
             sp_axis=sp_axis,
             num_kvpe_cache_layers=1,
             tp_axis=tp_axis,
         )
         self.rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
-            cache_seq_len_global=chunk, chunk_size_global=chunk
+            cache_seq_len_global=cache_rows, chunk_size_global=chunk
         )
+        # With a prefix the index cache holds only the slots up to this layer's: all of them at 532,480 rows would
+        # need a host copy of every full layer to preload.
+        index_layers = (full_indexer_rank(config, layer_idx) + 1) if prefix else (num_full_indexer_layers(config) or 1)
         self.index = init_kvpe_cache(
             kvpe_cache_head_dim=config.index_head_dim,
             mesh_device=mesh_device,
-            seq_len=chunk,
+            seq_len=cache_rows,
             mesh_shape=shape,
             sp_axis=sp_axis,
-            num_kvpe_cache_layers=num_full_indexer_layers(config) or 1,
+            num_kvpe_cache_layers=index_layers,
             num_users=1,
             dtype=ttnn.bfloat8_b,
             tp_axis=tp_axis,
         )
-        x = torch.randn(1, chunk, hidden, generator=torch.Generator().manual_seed(seed + 7)).to(torch.bfloat16)
-        dims = [None, None]
-        dims[tp_axis], dims[sp_axis] = -1, -2
-        self.x = ttnn.from_torch(
-            x.unsqueeze(0),
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(shape), dims=dims),
-        )
+        hot = None if reuses_indexer else requested.get("hot_kv_stripes")
+        steer = None
+        if hot:
+            steer = Steer(
+                state_dict["mla_weights"], config.index_n_heads, config.index_head_dim, config.qk_rope_head_dim
+            )
+            gamma = state_dict["attn_norm_weight"].float()
+        chips = shape[0] * shape[1]
+
+        def hidden_rows(start: int):
+            if steer is None:
+                return upload_hidden(
+                    mesh_device, torch.randn(chunk, hidden, generator=torch.Generator().manual_seed(seed + 7))
+                )
+            # The block's attention RMSNorm multiplies by gamma; dividing first leaves the crafted direction.
+            signs = hot_signs(torch.arange(start, start + chunk), chunk, chips, hot)
+            return upload_hidden(mesh_device, steer.rows(signs, seed + 23 + start // chunk) / gamma)
+
+        if prefix:
+            t = time.time()
+            if steer is None:
+                preload_prefix(mesh_device, self.kvpe.storage, prefix, seed + 13)
+                if not reuses_indexer:
+                    preload_prefix(mesh_device, self.index, prefix, seed + 17)
+            else:
+                # Steered index keys must be in the device's own cache format, so the layer writes them itself.
+                for start in range(0, prefix, chunk):
+                    x = hidden_rows(start)
+                    out = self.block.forward(
+                        x,
+                        rope_tensors=self.rope,
+                        kvpe_cache=self.kvpe,
+                        actual_isl=chunk,
+                        index_kv_cache=self.index,
+                        actual_start=start,
+                        actual_end=start + chunk,
+                        cache_user_id=0,
+                    )
+                    ttnn.deallocate(out[0])
+                    ttnn.deallocate(x)
+            ttnn.synchronize_device(mesh_device)
+            fdc(
+                "prefix",
+                tokens=prefix,
+                cache_rows=cache_rows,
+                written="forward" if steer else "random",
+                dispatch_supported=sparse_kv_dispatch_supported(mesh_device, chunk // chips, cache_rows, 2),
+                write_s=f"{time.time() - t:.1f}",
+            )
+        if steer is not None:
+            fdc("note", indexer="crafted", steered="yes", hot_kv_stripes=",".join(map(str, hot)))
+        self.x = hidden_rows(prefix)
         self.ffn = self.block.ffn
         self.moe_state = state_dict
-        self.metadata = chunk_metadata(mesh_device, chunk)
+        self.metadata = chunk_metadata(mesh_device, prefix, prefix + chunk)
 
     def forward(self):
         out = self.block.forward(
@@ -312,21 +458,71 @@ class GlmLayer:
             kvpe_cache=self.kvpe,
             actual_isl=STAGE.chunk,
             index_kv_cache=self.index,
+            **(
+                {"actual_start": self.prefix, "actual_end": self.prefix + STAGE.chunk, "cache_user_id": 0}
+                if self.prefix
+                else {}
+            ),
             metadata=self.metadata,
+            indexer_indices=self.injected,
+            return_indexer_indices=self.injected is None,
         )
-        return out[0] if isinstance(out, tuple) else out
+        if self.injected is None:
+            self.indices = out[2]
+        return out[0]
 
     def close(self):
         for t in self.metadata:
             ttnn.deallocate(t)
+        if self.injected is not None:
+            ttnn.deallocate(self.injected)
+
+
+class HiddenStub:
+    """Stands in for the first rank's embedding and returns a copy of rows the test set: the copy keeps the rows
+    alive across trace replays while the layer consumes its input."""
+
+    def __init__(self):
+        self.rows = None
+
+    def __call__(self, token_ids):
+        return ttnn.clone(self.rows)
+
+
+class IndexTap:
+    """Keeps the top-k of one ttMLA's last forward; the caller of that forward still gets the bare output."""
+
+    def __init__(self, mla):
+        self.indices = None
+        forward = mla.forward
+
+        def tapped(*args, **kwargs):
+            out, self.indices = forward(*args, return_indexer_indices=True, **kwargs)
+            return out
+
+        mla.forward = tapped
 
 
 class KimiLayer:
     """One Kimi-K3.1 layer with the model's LatentMoE on random weights: a first and last rank of one layer, built
     as synthetic.build_stack builds one, with KimiK31Config in place of the dense-FFN stand-in."""
 
-    def __init__(self, mesh_device, layer_idx: int, bias: torch.Tensor, seed: int):
+    def __init__(
+        self,
+        mesh_device,
+        layer_idx: int,
+        bias: torch.Tensor,
+        seed: int,
+        requested: dict,
+        prefix: int,
+        kv_rows: int,
+        tap_indices: bool,
+    ):
+        import dataclasses
+
         from models.demos.common.prefill.adapter import get_adapter
+        from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
+        from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import sparse_kv_dispatch_supported
         from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
             CACHE_LEN,
             hf_config,
@@ -342,13 +538,16 @@ class KimiLayer:
 
         layout = stage_layout(mesh_device)
         assert layout.sp_axis == STAGE.sp_axis and layout.chunk == STAGE.chunk, (layout, STAGE)
-        config = hf_config()
+        cache_rows = kv_rows if prefix else CACHE_LEN
+        config = kimi_k3_1_hf_config(cache_rows) if prefix else hf_config()
         adapter = get_adapter("kimi_k3_1")
         state_dict = synthetic_state_dict(layer_idx, 1, moe_chips=mesh_device.get_num_devices())
         layer_state = state_dict["layers"][0]
         gate = layer_state["gate_weights"]
         gate["e_score_correction_bias"] = gate["e_score_correction_bias"].float() + bias
         params = run_params(mesh_device, layer_idx, 1)
+        if prefix:
+            params = dataclasses.replace(params, max_seq_len=cache_rows)
         self.model = TtKimiK3Transformer(
             mesh_device,
             config,
@@ -362,41 +561,96 @@ class KimiLayer:
             kv_only_last_layer=False,
             sp_axis=layout.sp_axis,
             tp_axis=layout.tp_axis,
-            max_seq_len=CACHE_LEN,
+            max_seq_len=cache_rows,
             is_chunked=True,
             slot_num=1,
             sparse_kv_cache_format=adapter.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format),
             tp_shard_kv=True,
             forward_chunks=1,
         )
-        # A first rank past layer 0 gets a one-tile stand-in embedding; this rank embeds real token ids.
+        chunk = layout.chunk
+        chips = mesh_device.get_num_devices()
+        hot = requested.get("hot_kv_stripes") if tap_indices else None
+        steer = None
+        # A first rank past layer 0 gets a one-tile stand-in embedding; this rank embeds real token ids, or takes
+        # crafted hidden rows when its indexer is steered (attention norm weight 1: the rows go in as they are).
         ttnn.deallocate(self.model.embed.weight)
-        self.model.embed = TtParallelEmbedding(
-            mesh_device=mesh_device,
-            vocab_size=config.vocab_size,
-            emb_dim=config.hidden_size,
-            torch_weight=state_dict["embed_weight"],
-            sp_axis=layout.sp_axis,
-            tp_axis=layout.tp_axis,
-        )
+        if hot:
+            steer = Steer(
+                layer_state["mla_weights"], config.index_n_heads, config.index_head_dim, config.index_rope_dim
+            )
+            self.model.embed = HiddenStub()
+        else:
+            self.model.embed = TtParallelEmbedding(
+                mesh_device=mesh_device,
+                vocab_size=config.vocab_size,
+                emb_dim=config.hidden_size,
+                torch_weight=state_dict["embed_weight"],
+                sp_axis=layout.sp_axis,
+                tp_axis=layout.tp_axis,
+            )
         use_synthetic_moe(self.model, state_dict["layers"])
+        self.tap = IndexTap(self.model.layers[0].attention._mla) if tap_indices else None
         self.caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=config, params=params)
         self.model.kda_states = self.caches.kda_states
-        self.tokens = upload_tokens(mesh_device, token_ids(layout.chunk, seed=seed))
+        self.tokens = upload_tokens(mesh_device, token_ids(chunk, seed=seed))
+
+        def crafted(start: int) -> torch.Tensor:
+            signs = hot_signs(torch.arange(start, start + chunk), chunk, chips, hot)
+            return upload_hidden(mesh_device, steer.rows(signs, seed + 23 + start // chunk))
+
+        if prefix:
+            t = time.time()
+            if steer is None:
+                # The KVPE is scaled FP8, whose rows need their scales: zero rows are valid and the dispatch moves
+                # them the same, so only the bf8 index keys get random rows.
+                preload_prefix(mesh_device, self.caches.index, prefix, seed + 17)
+            else:
+                # Steered index keys must be in the device's own cache format, so the layer writes them itself.
+                for start in range(0, prefix, chunk):
+                    self.model.embed.rows = crafted(start)
+                    out = self.model.forward(
+                        self.tokens,
+                        kvpe_cache=self.caches.kvpe,
+                        index_kv_cache=self.caches.index,
+                        actual_start=start,
+                        actual_end=start + chunk,
+                    )
+                    ttnn.deallocate(out)
+                    ttnn.deallocate(self.model.embed.rows)
+                    if self.tap is not None:
+                        ttnn.deallocate(self.tap.indices)
+            ttnn.synchronize_device(mesh_device)
+            fdc(
+                "prefix",
+                tokens=prefix,
+                cache_rows=cache_rows,
+                written="forward" if steer else "random",
+                dispatch_supported=sparse_kv_dispatch_supported(mesh_device, chunk // chips, cache_rows, 2),
+                write_s=f"{time.time() - t:.1f}",
+            )
+        if steer is not None:
+            fdc("note", indexer="crafted", steered="yes", hot_kv_stripes=",".join(map(str, hot)))
+            self.model.embed.rows = crafted(prefix)
+        self.prefix = prefix
         self.ffn = self.model.layers[0].ffn
         assert isinstance(self.ffn, TtMoEBlockFfn), f"Kimi-K3.1 layer {layer_idx} did not build the MoE block"
         self.moe_state = layer_state
-        self.metadata = chunk_metadata(mesh_device, layout.chunk)
+        self.metadata = chunk_metadata(mesh_device, prefix, prefix + chunk)
+        self.injected = self.indices = None
 
     def forward(self):
-        return self.model.forward(
+        out = self.model.forward(
             self.tokens,
             kvpe_cache=self.caches.kvpe,
             index_kv_cache=self.caches.index,
-            actual_start=0,
-            actual_end=STAGE.chunk,
+            actual_start=self.prefix,
+            actual_end=self.prefix + STAGE.chunk,
             metadata=self.metadata,
         )
+        if self.tap is not None:
+            self.indices = self.tap.indices
+        return out
 
     def close(self):
         from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import release
@@ -404,6 +658,8 @@ class KimiLayer:
         release(self.model, self.caches)
         for t in self.metadata:
             ttnn.deallocate(t)
+        if isinstance(self.model.embed, HiddenStub):
+            ttnn.deallocate(self.model.embed.rows)
 
 
 class MoeTap:
@@ -436,6 +692,13 @@ def kimi_moe_pcc(tap: MoeTap, moe_state: dict) -> float:
     return pcc(want, tap.y[rows])
 
 
+def achieved(layer, rows: list, iteration: int | None = None) -> dict:
+    entry = {"moe_rows": rows} if iteration is None else {"iteration": iteration, "moe_rows": rows}
+    if layer.indices is not None:
+        entry["idx_picks"] = idx_picks(layer.indices)
+    return entry
+
+
 def replay_loop(mesh_device, layer, env: FdcEnv, load_doc: dict, load_path: Path) -> None:
     tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
     out = layer.forward()
@@ -448,7 +711,7 @@ def replay_loop(mesh_device, layer, env: FdcEnv, load_doc: dict, load_path: Path
         ref = shard_bits(out)
         read_s = time.time() - t
         rows0 = moe_rows(layer.ffn, STAGE.chunk)
-        load_doc["achieved"] = [{"iteration": 0, "moe_rows": rows0}]
+        load_doc["achieved"] = [achieved(layer, rows0, 0)]
         write_json(load_path, load_doc)
         warm = load_doc.get("warmup", {}).get("moe_rows")
         fdc("counts", warmup_vs_replay="match" if warm == rows0 else "differ")
@@ -479,7 +742,7 @@ def replay_loop(mesh_device, layer, env: FdcEnv, load_doc: dict, load_path: Path
             n += 1
         last = n - 1
         if env.mode == "soak" and last > 0:
-            load_doc["achieved"].append({"iteration": last, "moe_rows": moe_rows(layer.ffn, STAGE.chunk)})
+            load_doc["achieved"].append(achieved(layer, moe_rows(layer.ffn, STAGE.chunk), last))
             write_json(load_path, load_doc)
         fdc("done", iterations=n, duration_s=f"{time.time() - start:.3f}")
     finally:
@@ -510,9 +773,7 @@ def test_fdc_layer(key, mesh_device, device_params, monkeypatch):
     load_doc = {"requested": requested}
     load_path = env.out / "load.json"
     write_json(load_path, load_doc)
-    if env.prefix_tokens:
-        fdc("note", prefix_tokens=env.prefix_tokens, used="no")
-    if env.indexer != "none":
+    if env.indexer == "crafted" and "hot_kv_stripes" not in requested:
         fdc("note", indexer=env.indexer, steered="no")
     bias = hot_bias_vector(key, requested, env.hot_bias)
     mesh_device.enable_program_cache()
@@ -522,9 +783,19 @@ def test_fdc_layer(key, mesh_device, device_params, monkeypatch):
     want_pcc = key == "kimi-k3.1-l1"
     tap = MoeTap(monkeypatch, KimiK31Config.EMB_SIZE) if want_pcc else None
     if family == "glm":
-        layer = GlmLayer(mesh_device, device_params, layer_idx, bias, env.seed)
+        prefix = env.prefix_tokens or 0
+        layer = GlmLayer(mesh_device, device_params, layer_idx, bias, env.seed, requested, prefix, env.kv_cache_rows)
     else:
-        layer = KimiLayer(mesh_device, layer_idx, bias, env.seed)
+        layer = KimiLayer(
+            mesh_device,
+            layer_idx,
+            bias,
+            env.seed,
+            requested,
+            env.prefix_tokens or 0,
+            env.kv_cache_rows,
+            tap_indices=env.indexer != "none",
+        )
     try:
         if tap is not None:
             tap.armed = True
@@ -535,9 +806,13 @@ def test_fdc_layer(key, mesh_device, device_params, monkeypatch):
         splits = layer.ffn._block(STAGE.chunk).splits
         if splits != 1:
             fdc("note", moe_splits=splits, counts="last split only")
-        load_doc["warmup"] = {"moe_rows": moe_rows(layer.ffn, STAGE.chunk)}
+        load_doc["warmup"] = achieved(layer, moe_rows(layer.ffn, STAGE.chunk))
         write_json(load_path, load_doc)
         ttnn.deallocate(warm)
+        # The capture's forward returns its own top-k tensor.
+        if layer.indices is not None and layer.indices is not layer.injected:
+            ttnn.deallocate(layer.indices)
+            layer.indices = None
         if tap is not None:
             fdc("pcc", value=f"{kimi_moe_pcc(tap, layer.moe_state):.6f}")
         replay_loop(mesh_device, layer, env, load_doc, load_path)
