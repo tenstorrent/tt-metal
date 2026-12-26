@@ -48,8 +48,8 @@ if __name__ == "__main__":
             ok &= bool(got[8] > 0.8 * got[16])
         w.best = lambda rows, streams: random.choice([r for r in w.lanes if w.fits(r, len(streams))]) if random.random() < 0.3 else own(rows, streams)
         for trial in range(TRIALS):
-            for case in CASES:
-                random.seed(trial); p = Plugin(m, 1500); c = dict(m.stats.c)
+            for i, case in enumerate(CASES):
+                random.seed(100 * trial + i); p = Plugin(m, 1500); c = dict(m.stats.c)
                 qs = [p.add(ids[977 * i : 977 * i + n], 50 + i, float((trial + i) % 2), limit=LIMIT) for i, n in enumerate(case)]
                 while p.live:
                     p.step()

@@ -1,4 +1,5 @@
-"""One request alone in the 16-row lane, or in each of the 8 groups of the 32-row lane, blocks of its own: the same 40 cycles again and again. Drafts,
+"""One request alone in the 16-row lane, or in each of the 8 groups of the 32-row lane, blocks of its own: the same 40 cycles again and again, in turn
+from two first tokens: each run finds the other text's K, V in its blocks, not its own, so a row nobody stores shows too. Drafts,
 anchors and positions must be the same every time and in every group, so must the drafter's stored K, V after the run, and the committed tokens the
 plain text (one row, one token per step, KV of its own). A drafter that races shows in about one launch of a thousand, and only here: a text stays right
 with any drafts. args: [runs=250] [rows=16]"""
@@ -40,21 +41,24 @@ if __name__ == "__main__":
         g = G.Generator.build(None, mesh, max_batch=16, max_seq_len=1 << 20); need, n = (P + SIZE * C) // 128 + 2, len(Q) + 1; g.allocate_kv(n * need + 16, 128, 8192)
         for t in (False, True): g.warmup_prefill(t); g.warmup_decode(t)
         table = np.zeros((n, 8192), np.int32); table[:, :need] = 1 + np.random.default_rng(0).permutation(n * need).reshape(n, need)  # the last one's: the plain text
-        firsts = {fill(g, ids[:P], t[:need].tolist()) for t in table}; assert len(firsts) == 1; first = firsts.pop(); plain = [first]
-        while len(plain) < SIZE * C + 2:
-            s = NS(batch=1, inputs=([plain[-1]], [P + len(plain) - 1]), table=table[-1:], dirty=True, sampling=NS(temperature=[0.0], top_k=[1], top_p=[1.0], seed=[0]), device_sampling=True)
-            plain.append(int(g.read_finish(g.decode(s))[0]))
+        firsts = {fill(g, ids[:P], t[:need].tolist()) for t in table}; assert len(firsts) == 1; first = firsts.pop()
+        plain = [[first], [next(i for i in ids[P:] if i != first)]]
+        for x in plain:
+            while len(x) < SIZE * C + 2:
+                s = NS(batch=1, inputs=([x[-1]], [P + len(x) - 1]), table=table[-1:], dirty=True, sampling=NS(temperature=[0.0], top_k=[1], top_p=[1.0], seed=[0]), device_sampling=True)
+                x.append(int(g.read_finish(g.decode(s))[0]))
         seen, wrong, kv = [], 0, []
         for i in range(RUNS):
-            cycles, text = run(g, first, np.repeat(table[:-1], SIZE, 0)); seen.append(cycles); kv.append(stored(g)); wrong += text != plain[: len(text)]
+            x = plain[i % 2]; cycles, text = run(g, x[0], np.repeat(table[:-1], SIZE, 0)); seen.append(cycles); kv.append(stored(g)); wrong += text != x[: len(text)]
             if i % 50 == 49:
                 print(f"OUT {i + 1} runs: {len({json.dumps(c) for c in seen})} kinds, {len(set(kv))} of K, V, {wrong} texts unlike the plain one", flush=True)
-        keys = Counter(kv).most_common(1)[0][0]; usual = json.loads(Counter(json.dumps(c) for c in seen).most_common(1)[0][0]); odd = 0
+        common = lambda x: [Counter(x[k::2]).most_common(1)[0][0] for k in range(2)]; odd = 0  # noqa: E731  of each text
+        keys, usuals = common(kv), [json.loads(c) for c in common([json.dumps(c) for c in seen])]
         for i, c in enumerate(seen):
-            at = next((k for k in range(C + 1) if k >= min(len(c), len(usual)) or c[k] != usual[k]), None)
-            if at is not None or kv[i] != keys:
-                odd += 1; print(f"OUT run {i}: K, V {'as usual' if kv[i] == keys else 'unlike'}" + (f"; drafts unlike from cycle {at} on: {c[at : at + 1]}, usual {usual[at : at + 1]}" if at is not None else ""), flush=True)
-        ok = not odd and not wrong and "groups differ" not in usual; print(f"OUT {odd} of {RUNS} runs ({RUNS * (C + 1)} launches) unlike the usual one, {wrong} texts unlike the plain one", flush=True)
+            usual, key = usuals[i % 2], keys[i % 2]; at = next((k for k in range(C + 1) if k >= min(len(c), len(usual)) or c[k] != usual[k]), None)
+            if at is not None or kv[i] != key:
+                odd += 1; print(f"OUT run {i}: K, V {'as usual' if kv[i] == key else 'unlike'}" + (f"; drafts unlike from cycle {at} on: {c[at : at + 1]}, usual {usual[at : at + 1]}" if at is not None else ""), flush=True)
+        ok = not odd and not wrong and not any("groups differ" in u for u in usuals); print(f"OUT {odd} of {RUNS} runs ({RUNS * (C + 1)} launches) unlike the usual one, {wrong} texts unlike the plain one", flush=True)
         g.close()
     finally:
         close_mesh(mesh)
