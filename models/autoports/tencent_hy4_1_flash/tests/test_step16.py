@@ -51,7 +51,7 @@ def main(layers, n, ram):
     ck, g = Checkpoint(), [Golden(t) for t in TEXTS]
     tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
     text, start = np.arange(16) % 4, np.arange(16) // 4 * (0 if "together" in sys.argv else 3)  # rows 4-15: copies, 3, 6, 9 steps later
-    size = np.array([0 if u == UNUSED else min(n, len(g[text[u]].tokens)) - 4 * (u // 4 % 3) for u in range(16)])
+    size = np.array([0 if u == UNUSED else min(n, len(g[text[u]].tokens)) - min(4, n // 4) * (u // 4 % 3) for u in range(16)])
     slot = np.random.default_rng(1).permutation(16)
     hist = [np.r_[120002, 120002, g[t].tokens] for t in text]
     at = [scored(g[t], n) for t in range(4)]

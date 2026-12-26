@@ -231,6 +231,7 @@ void kernel_main() {
     }, [&]([[maybe_unused]] const KJob& j) {
 #if HAS_DSA
 #ifdef TRISC_UNPACK
+        wait_until(B + d16::S_X, j.item + 1, [&] { return (int32_t)(*W(B + d16::S_X) - (j.item + 1)) >= 0; });  // the tables come after the header, before the item's input
         for (uint32_t t = 0; t < 2; ++t)  // cos, sin of the user's position, 64 values each, from the step's tables
             for (uint32_t f = 0; f < 4; ++f)
                 for (uint32_t c = 0; c < 16; ++c) W(B + d16::KROPE + 256 * t + 64 * f)[c] = W(B + d16::ROPE + (2 + t) * d16::T32 + 1024 * f + 64 * j.user)[c];
