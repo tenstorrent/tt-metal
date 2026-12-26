@@ -1,7 +1,7 @@
 // the 16 largest of one user's 512 routing scores on a data-movement RISC
 #pragma once
 #include "u_dm.hpp"
-// Both kernels around it are built for size; this part is on the critical path: 7.2 us with -Os, 5.3 with -O2 (counted on golden scores; 7.1 measured)
+// Both kernels around it are built for size; this part is on the critical path: 7.2 us with -Os, 5.8 so (counted on golden scores; 7.1 measured)
 #pragma GCC push_options
 #pragma GCC optimize("O2")
 namespace d16 {
@@ -24,7 +24,7 @@ struct Best {
     }
     // negative floats are negative integers in the wrong order: until 16 values >= 0 are in, everything is looked at
     inline void set_lim() { lim = key[0] >= 0 ? key[0] : INT32_MIN; }
-    inline void add(int32_t raw, uint32_t n) {
+    __attribute__((noinline)) void add(int32_t raw, uint32_t n) {  // one copy: eight in the scan would not fit the kernel buffer
         const int32_t v = order(raw);
         if (v > key[0]) { down(0, v, n); set_lim(); }
     }
