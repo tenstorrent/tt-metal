@@ -142,9 +142,20 @@ def run(args):
         git=args.harness_git or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
         tasks=[t["id"] for t in tasks],
     )
+    if args.suite == "tau":
+        config.update(
+            user_temperature=1.0,
+            judge_temperature=0.0,
+            history="retain matched reasoning for the same speaker and trial",
+        )
     (args.out / "run.json").write_text(json.dumps(config, indent=2, default=str))
     with relay(
-        args.port, args.model, args.out, capture_ids=args.suite == "swe2", cancel_disconnected=args.suite == "terminal"
+        args.port,
+        args.model,
+        args.out,
+        capture_ids=args.suite == "swe2",
+        cancel_disconnected=args.suite == "terminal",
+        tau_history=args.suite == "tau",
     ) as url:
         ask(url + "/probe/v1", args.model, "Say hello.", 8)
         probe = json.loads((args.out / "replies.jsonl").read_text())

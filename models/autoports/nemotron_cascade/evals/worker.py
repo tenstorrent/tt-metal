@@ -57,7 +57,7 @@ def tau(job, out, model, kwargs):
         llm_agent=model,
         llm_user=model,
         llm_args_agent=kwargs,
-        llm_args_user=kwargs | {"temperature": 0.0},
+        llm_args_user=kwargs,
     )
     cfg.validate()
     ids = {t.id for t in get_tasks(task_set_name=cfg.domain, task_split_name="base", task_ids=cfg.task_ids)}

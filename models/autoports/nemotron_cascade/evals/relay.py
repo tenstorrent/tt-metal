@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
+from tau_probe import History
 
 
 def read_replay(path):
@@ -60,7 +61,8 @@ async def terminal_post(port, payload, client):
 
 
 @contextmanager
-def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False):
+def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False, tau_history=False):
+    history = History() if tau_history else None
     previous = {}
     lock = threading.Lock()
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=7200) as upstream:
@@ -87,6 +89,8 @@ def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False):
                     payload["return_token_ids"] = True
                 start = time.monotonic()
                 item = {"task": task, "request": payload, "timestamp": time.time()}
+                if history is not None and task != "probe":
+                    item["history_restored"] = history.restore(task, payload)
                 try:
                     if cancel_disconnected and not payload.get("stream"):
                         try:
@@ -147,6 +151,8 @@ def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False):
                                 data = json.dumps(result, ensure_ascii=False).encode()
                             if response.is_success:
                                 choice = result["choices"][0]
+                                if history is not None and task != "probe":
+                                    history.save(task, payload, choice["message"])
                                 item.update(
                                     id=result["id"],
                                     message=choice["message"],
