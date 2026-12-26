@@ -36,6 +36,7 @@ class DecodeState:
     model_trace: int | None = None
     sample_trace: int | None = None
     argmax_trace: int | None = None
+    grammar_sample_trace: int | None = None
 
 
 class GraniteGenerator:
@@ -199,13 +200,14 @@ class GraniteGenerator:
         )
         ttnn.copy(logits, self.prefill_output)
 
-    def _sample_step(self, s, argmax=False):
+    def _sample_step(self, s: DecodeState, argmax: bool = False, *, apply_grammar: bool = False) -> None:
+        """Sample the live rows and update device feedback, seeds and history."""
         sampler = self.samplers[argmax]
         sampler.seeds_tt_tensor = ttnn.typecast(s.seeds, ttnn.uint32)
         # The common sampler operates on a full tile. Only the live bucket rows
         # feed back into decode; the remaining rows cannot affect those draws.
         logits = ttnn.pad(s.logits, [(0, 0), (0, 0), (0, 32 - s.batch), (0, 0)], value=0)
-        sampler(logits, tt_out_tok=self.sampling_output)
+        sampler(logits, tt_out_tok=self.sampling_output, apply_grammar=apply_grammar)
         tokens = ttnn.slice(self.sampling_output, [0, 0, 0, 0], [1, 1, 1, s.batch])
         ttnn.copy(tokens, s.tokens)
         # The next non-greedy draw must use new device RNG state without host reseeding.
@@ -216,14 +218,27 @@ class GraniteGenerator:
         joined = self.prefill_rows[0] if state.batch == 1 else ttnn.concat(self.prefill_rows[: state.batch], dim=2)
         ttnn.copy(joined, state.logits)
 
-    def _active_sampling_rows(self, state, active):
+    def prepare_sampling_rows(self, state, positions, slot_remap, *, reset):
+        # A reset already rebuilds counters in the new request order.
+        if reset:
+            slot_remap = None
+        if positions is not None or slot_remap is not None:
+            active = torch.as_tensor(positions) >= 0 if positions is not None else None
+            self._active_sampling_rows(state, active, slot_remap=slot_remap)
+
+    def _active_sampling_rows(self, state, active, *, slot_remap=None):
         # Request-boundary seed masking preserves paused slots. Negative encoding
         # keeps their counters unchanged under traced plus_one(skip_negative_entries).
         seeds = ttnn.to_torch(ttnn.get_device_tensors(state.seeds)[0]).int()
-        seeds = torch.where(seeds < 0, -seeds - 1, seeds)
-        mask = torch.zeros(32, dtype=torch.bool)
-        mask[: len(active)] = torch.as_tensor(active, dtype=torch.bool)
-        self.refresh(state.seeds, torch.where(mask, seeds, -seeds - 1))
+        if slot_remap is not None:
+            seeds = seeds.clone()
+            seeds[: len(slot_remap)] = seeds.index_select(0, torch.as_tensor(slot_remap, dtype=torch.long))
+        if active is not None:
+            seeds = torch.where(seeds < 0, -seeds - 1, seeds)
+            mask = torch.zeros(32, dtype=torch.bool)
+            mask[: len(active)] = torch.as_tensor(active, dtype=torch.bool)
+            seeds = torch.where(mask, seeds, -seeds - 1)
+        self.refresh(state.seeds, seeds)
         self.counters["seed_boundary_readbacks"] += 1
         self.counters["seed_boundary_refreshes"] += 1
 
@@ -251,12 +266,15 @@ class GraniteGenerator:
                 del y
             if self.trace_prefill:
                 self._prefill_step(n)
-        for b, s in self.states.items():
+        sampling_variants = {"sample_trace": {}, "argmax_trace": {"argmax": True}}
+        if self.samplers[False].grammar_bitmask_tensor is not None:
+            sampling_variants["grammar_sample_trace"] = {"apply_grammar": True}
+        for s in self.states.values():
             self._assemble_prefill(s)
             # Inactive cache updates avoid overwriting a caller's real requests.
             self._model_step(s)
-            for argmax in (False, True):
-                self._sample_step(s, argmax)
+            for options in sampling_variants.values():
+                self._sample_step(s, **options)
         self._clear_owned_cache()
         if saved:
             for cache, backup in zip((c for pair in self.kv_cache for c in pair), saved):
@@ -281,9 +299,9 @@ class GraniteGenerator:
             self._model_step(s)
             ttnn.end_trace_capture(self.mesh, s.model_trace, cq_id=0)
             self.counters["model_captures"] += 1
-            for name, argmax in (("sample_trace", False), ("argmax_trace", True)):
+            for name, options in sampling_variants.items():
                 tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                self._sample_step(s, argmax)
+                self._sample_step(s, **options)
                 ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
                 setattr(s, name, tid)
                 self.counters["sampling_captures"] += 1
@@ -395,20 +413,29 @@ class GraniteGenerator:
         self.counters["position_refreshes"] += 1
         self.counters["rope_refreshes"] += 1
         self._page_table(s, table)
-        self._active_sampling_rows(s, pos >= 0)
         return s
 
     def replay(self, state, *, sampling_mode="device", strategy="split", read_from_device=True):
         ttnn.execute_trace(self.mesh, state.model_trace, cq_id=0, blocking=False)
         self.counters["model_replays"] += 1
+        if sampling_mode == "deferred":
+            return state
         if sampling_mode == "logits":
             return state.logits
         if sampling_mode == "host":
             logits = self.read_logits(state.logits).reshape(state.batch, -1)
             return logits
         if sampling_mode != "device":
-            raise ValueError("sampling_mode must be device or explicit host compatibility")
-        tid = state.argmax_trace if strategy == "argmax" else state.sample_trace
+            raise ValueError(f"Unsupported decode sampling mode: {sampling_mode}")
+        return self.sample_decode(state, argmax=strategy == "argmax", read_from_device=read_from_device)
+
+    def sample_decode(self, state, *, grammar=False, argmax=False, read_from_device=False):
+        if grammar:
+            tid = state.grammar_sample_trace
+        else:
+            tid = state.argmax_trace if argmax else state.sample_trace
+        if tid is None:
+            raise RuntimeError("The requested decode sampling trace was not captured")
         ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
         self.counters["sampling_replays"] += 1
         return self.read_tokens(state) if read_from_device else state.tokens
@@ -423,6 +450,8 @@ class GraniteGenerator:
         sampling_mode="device",
         reload_inputs=True,
         reload_page_table=True,
+        slot_remap=None,
+        reset_sampling_state=False,
         read_from_device=True,
         **kwargs,
     ):
@@ -434,6 +463,8 @@ class GraniteGenerator:
             s = self._setup_decode(tokens, start_pos, page_table)
         elif reload_page_table:
             self._page_table(s, page_table)
+        if sampling_mode != "deferred":
+            self.prepare_sampling_rows(s, start_pos if reload_inputs else None, slot_remap, reset=reset_sampling_state)
         return self.replay(s, sampling_mode=sampling_mode, read_from_device=read_from_device)
 
     def prefill_forward(
@@ -693,6 +724,7 @@ class GraniteGenerator:
         # Initial slot assembly is a request boundary; all subsequent feedback is
         # the sampler's direct write to these same persistent token buffers.
         s = self._setup_decode(first, torch.tensor(lens), table)
+        self._active_sampling_rows(s, [True] * n)
         self.last_batch_ttft = time.perf_counter() - begin
         outputs = [[int(t)] for t in first]
         decode_start = time.perf_counter()
@@ -708,11 +740,11 @@ class GraniteGenerator:
             self.counters["teardown_releases"] += 1
         self.prefill_traces.clear()
         for s in self.states.values():
-            for tid in (s.model_trace, s.sample_trace, s.argmax_trace):
+            for tid in (s.model_trace, s.sample_trace, s.argmax_trace, s.grammar_sample_trace):
                 if tid is not None:
                     ttnn.release_trace(self.mesh, tid)
                     self.counters["teardown_releases"] += 1
-            s.model_trace = s.sample_trace = s.argmax_trace = None
+            s.model_trace = s.sample_trace = s.argmax_trace = s.grammar_sample_trace = None
 
     teardown = close
 
