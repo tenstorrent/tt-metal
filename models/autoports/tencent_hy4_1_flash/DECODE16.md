@@ -177,6 +177,19 @@ need fewer experts still: the accuracy runs' times are not speeds.
 Log 1226_084527_step16 (`texts long ram`, 8dac547f319). The same steps again and again (`repeat 16 ram`, ab2c16bd21f, log 1226_084254_step16): every
 logit of every row equal to the first round, 12800 of 12800 rows at positions 1000-1199, 51200 of 51200 at 2060-2259 and at 3700-3899.
 
+**The build to be served, 6ccbcdf5d03** (multicasts linked, faster choice of the 16 best): repeat as above, 115200 of 115200 rows (log 1226_100028_step16);
+texts, every figure of the table above in all printed digits, 32K not run again (log 1226_100033_step16); speed (log 1226_100037_step16):
+
+| Context | Free run, ms per step | tokens/s, all / per user | One fixed step, ms | Its experts per layer (min-max) | Floor, ms | DRAM utilization |
+|---|---|---|---|---|---|---|
+| 4096 | 23.34 | 686 / 42.9 | 23.53 | 161.8 (115-195) | 17.16 | 72.9 % |
+| 32768 | 21.72 | 737 / 46.1 | 21.64 | 134.9 (97-185) | 15.19 | 70.2 % |
+| 131072 | 22.53 | 710 / 44.4 | 22.32 | 132.4 (96-179) | 15.58 | 69.8 % |
+| 1048576 | 32.85 | 487 / 30.4 | 33.68 | 136.5 (108-166) | 21.41 | 63.6 % |
+
+The fixed step (same tokens and positions 96 times) is the one whose experts are counted: floor and utilization belong to it. Its checksums, free tokens /
+logits: 707a15a8 / 99c753c2, 30412235 / a2160565, a6ce4880 / 48a3a709, 406f5434 / a206532b. Contexts beyond 4096 repeat each row's own 3840 tokens.
+
 ## The gap to the floor, part by part (32K, ms per step; items timed on the hub, output sent to output sent)
 | Items | Measured | Floor | Gap | us per item |
 |---|---|---|---|---|
