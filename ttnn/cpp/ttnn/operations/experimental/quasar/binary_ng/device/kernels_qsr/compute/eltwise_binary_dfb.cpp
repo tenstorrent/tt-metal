@@ -218,7 +218,7 @@ void kernel_main() {
     // sub-stream {c, c+C, ...}, whose length is floor(n/C) + (c < n mod C): low thread ids take
     // the remainder. A truncating divide would leave num_tiles % C entries unconsumed and hang.
     const uint32_t num_threads = get_num_threads();
-    const uint32_t my_tiles = num_tiles / num_threads + (get_my_thread_id() < num_tiles % num_threads ? 1u : 0u);
+    const uint32_t my_tiles = (num_tiles / num_threads) + ((get_my_thread_id() < (num_tiles % num_threads)) ? 1u : 0u);
 
 #if A_HELD || B_HELD
     // This thread's tiles are c, c + C, ... of the cluster's walk. A cursor follows them, as the reader's does, to find

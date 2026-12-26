@@ -376,12 +376,12 @@ void kernel_main() {
 
 #ifdef PACK_RELU
                 // for each batch we start with relu disabled so that intermediate results are not relu'd
-                if constexpr (batch > 1 || num_blocks_h_dim > 1 || num_blocks_w_dim > 1) {
+                if constexpr ((batch > 1) || (num_blocks_h_dim > 1) || (num_blocks_w_dim > 1)) {
                     PACK((llk_pack_relu_config(ReluConfig::none())));
                 }
 #endif
 
-                if constexpr (batch > 1 || num_blocks_h_dim > 1 || num_blocks_w_dim > 1) {
+                if constexpr ((batch > 1) || (num_blocks_h_dim > 1) || (num_blocks_w_dim > 1)) {
                     PACK((pack_reconfig_data_format(mm_partials_dfb_id)));
 #ifdef ARCH_QUASAR
                     // Quasar (§7): BFDs live in the pack *init*, not the format reconfig above. A previous
@@ -453,7 +453,7 @@ void kernel_main() {
                             // tiles that exist; the padded dst lanes are left at whatever the previous
                             // operation wrote there and the output writer (BRISC) drops those columns.
                             const bool is_last_in1_subblock_padded =
-                                last_subblock_padded && (in1_subblock == in1_num_subblocks - 1);
+                                last_subblock_padded && (in1_subblock == (in1_num_subblocks - 1));
                             const uint32_t effective_subblock_w =
                                 is_last_in1_subblock_padded ? last_subblock_w_valid : out_subblock_w;
 
@@ -589,7 +589,7 @@ void kernel_main() {
                     enable_reload = false;
 #else
                     // Last iteration does spill and reload to output buffer
-                    if (block < num_blocks_inner_dim - 2) {
+                    if (block < (num_blocks_inner_dim - 2)) {
                         for (uint32_t s = 0; s < out_block_num_tiles; s += out_subblock_num_tiles) {
                             mm_partials_dfb.wait_front(out_subblock_num_tiles);
 #ifdef ARCH_QUASAR
@@ -601,7 +601,7 @@ void kernel_main() {
                             mm_partials_dfb.pop_front(out_subblock_num_tiles);
                         }
                     }
-                    if (block == num_blocks_inner_dim - 2) {
+                    if (block == (num_blocks_inner_dim - 2)) {
                         enable_reload = true;
                     }  // reload when last iteration
 #endif
@@ -650,7 +650,7 @@ void kernel_main() {
                     uint32_t in1_index_subblock_offset = 0;
                     for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
                         const bool is_last_in1_subblock_padded =
-                            last_subblock_padded && (in1_subblock == in1_num_subblocks - 1);
+                            last_subblock_padded && (in1_subblock == (in1_num_subblocks - 1));
                         // Unlike the FPU path, the output is reserved before the partials are popped: the chunks
                         // below unpack and pack one at a time. The two buffers keep separate counters, so neither
                         // wait depends on the other; when they share L1, chunk i packs over partials that chunk i
@@ -725,7 +725,7 @@ void kernel_main() {
                         // tile 0 of the bias buffer to keep them in-bounds; the resulting padded output columns
                         // are dropped by the writer.
                         const bool is_last_in1_subblock_padded =
-                            last_subblock_padded && (in1_subblock == in1_num_subblocks - 1);
+                            last_subblock_padded && (in1_subblock == (in1_num_subblocks - 1));
                         // Redundant wait since we know data was just pushed
                         mm_partials_dfb.wait_front(out_subblock_num_tiles);
                         tile_regs_acquire();
@@ -807,7 +807,7 @@ void kernel_main() {
                     }
                     pack_untilize_uninit(mm_partials_dfb_id);
                 }
-                if constexpr (batch > 1 || num_blocks_w_dim > 1 || num_blocks_h_dim > 1) {
+                if constexpr ((batch > 1) || (num_blocks_w_dim > 1) || (num_blocks_h_dim > 1)) {
 #ifdef FUSE_BIAS
                     // reconfigure unpacker df for src A and src B
                     reconfig_data_format(mm_partials_dfb_id, in1_dfb_id, bias_dfb_id, in0_dfb_id);

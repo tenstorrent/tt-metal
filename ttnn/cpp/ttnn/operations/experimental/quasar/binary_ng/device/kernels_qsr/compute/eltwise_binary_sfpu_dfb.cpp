@@ -163,11 +163,11 @@ FORCE_INLINE void process_sfpu_tiles(
 #endif
     for (uint32_t i = 0; i < n; ++i) {
 #if B_ROW && !B_FILLED
-        unary_bcast<BroadcastType::ROW>(dfb_post_rhs_id, i, i * 2 + 1);
+        unary_bcast<BroadcastType::ROW>(dfb_post_rhs_id, i, (i * 2) + 1);
 #else
         // One loan per tile: the binary op below works on Dest from MATH, so it cannot run under the loan.
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        copy_tile(dfb_post_rhs_id, b_one_entry ? 0u : i, i * 2 + 1);
+        copy_tile(dfb_post_rhs_id, b_one_entry ? 0u : i, (i * 2) + 1);
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #endif
 #if HAS_ACTIVATIONS(POST)
@@ -178,7 +178,7 @@ FORCE_INLINE void process_sfpu_tiles(
 #if ISCLOSE_OP
         BINARY_SFPU_OP(i * 2, i * 2 + 1, i * 2, rtol_bits, atol_bits);
 #else
-        BINARY_SFPU_OP(i * 2, i * 2 + 1, i * 2);
+        BINARY_SFPU_OP(i * 2, (i * 2) + 1, i * 2);
 #endif
         PROCESS_POST_ACTIVATIONS(i * 2);
     }
@@ -287,7 +287,7 @@ void kernel_main() {
     // Thread c of C consumes its own share, as in the native FPU kernel: the DFB hands consumer thread c the
     // sub-stream {c, c+C, ...}, whose length is floor(n/C) + (c < n mod C).
     const uint32_t num_threads = get_num_threads();
-    const uint32_t my_tiles = num_tiles / num_threads + (get_my_thread_id() < num_tiles % num_threads ? 1u : 0u);
+    const uint32_t my_tiles = (num_tiles / num_threads) + ((get_my_thread_id() < (num_tiles % num_threads)) ? 1u : 0u);
 
 #if A_HELD || B_HELD
     // As in the native FPU kernel: a cursor follows this thread's tiles, and a batch ends at the next multiple of the

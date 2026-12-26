@@ -84,7 +84,7 @@ struct OperandMap {
 // One divide per digit. A kernel splits a page only at entry.
 inline Digits split_page(uint32_t page, const OutputDims& dims) {
     Digits digits;
-    for (uint32_t i = 0; i + 1 < kNumDigits; ++i) {
+    for (uint32_t i = 0; (i + 1) < kNumDigits; ++i) {
         digits.v[i] = page % dims.radix[i];
         page /= dims.radix[i];
     }
@@ -104,10 +104,10 @@ inline uint32_t page_of(const Digits& digits, const OperandMap& map) {
 // tiles wide, the bank walk over `bank_stride` banks, or, with both 0, the linear walk.
 inline uint32_t walk_page(uint32_t start, uint32_t k, uint32_t shard_width, uint32_t row_tiles, uint32_t bank_stride) {
     if (shard_width != 0) {
-        return start + (k / shard_width) * row_tiles + k % shard_width;
+        return start + ((k / shard_width) * row_tiles) + (k % shard_width);
     }
     if (bank_stride != 0) {
-        return start + k * bank_stride;
+        return start + (k * bank_stride);
     }
     return start + k;
 }
@@ -139,7 +139,7 @@ inline WalkStep make_walk_step(
     uint32_t delta_in_row = tile_step;
     uint32_t delta_past_edge = tile_step;
     if (shard_width != 0) {
-        delta_in_row = (tile_step / shard_width) * row_tiles + tile_step % shard_width;
+        delta_in_row = ((tile_step / shard_width) * row_tiles) + (tile_step % shard_width);
         delta_past_edge = delta_in_row + row_tiles - shard_width;
         step.shard_width = shard_width;
         step.col_step = tile_step % shard_width;
@@ -155,8 +155,8 @@ inline WalkStep make_walk_step(
             step.page_step[x][j] = page_of(step.delta[j], *maps[x]);
         }
         // A carry out of digit i takes radix[i] from it and adds 1 to digit i + 1. Unsigned wrap is exact here.
-        for (uint32_t i = 0; i + 1 < kNumDigits; ++i) {
-            step.page_wrap[x][i] = maps[x]->stride[i + 1] - dims.radix[i] * maps[x]->stride[i];
+        for (uint32_t i = 0; (i + 1) < kNumDigits; ++i) {
+            step.page_wrap[x][i] = maps[x]->stride[i + 1] - (dims.radix[i] * maps[x]->stride[i]);
         }
     }
     return step;
@@ -197,7 +197,7 @@ inline void advance(Cursor& cursor, const WalkStep& step) {
     cursor.page[0] += past_edge ? step.page_step[0][1] : step.page_step[0][0];
     cursor.page[1] += past_edge ? step.page_step[1][1] : step.page_step[1][0];
     uint32_t carry = 0;
-    for (uint32_t i = 0; i + 1 < kNumDigits; ++i) {
+    for (uint32_t i = 0; (i + 1) < kNumDigits; ++i) {
         uint32_t digit = cursor.position.v[i] + delta.v[i] + carry;
         carry = 0;
         if (digit >= step.dims.radix[i]) {
@@ -219,7 +219,7 @@ inline uint32_t next_batch(
     first_changed = cursor.changed;
     uint32_t tiles = 1;
     advance(cursor, step);
-    while (tiles < limit && (cursor.changed & held_mask) == 0) {
+    while ((tiles < limit) && ((cursor.changed & held_mask) == 0)) {
         ++tiles;
         advance(cursor, step);
     }
@@ -234,7 +234,7 @@ template <typename Fn>
 inline void for_each_batch(
     Cursor& cursor, const WalkStep& step, uint32_t my_tiles, uint32_t batch_size, uint32_t held_mask, Fn fn) {
     for (uint32_t done = 0; done < my_tiles;) {
-        const uint32_t to_multiple = batch_size - done % batch_size;
+        const uint32_t to_multiple = batch_size - (done % batch_size);
         const uint32_t left = my_tiles - done;
         uint32_t first_changed = 0;
         const uint32_t n = next_batch(cursor, step, left < to_multiple ? left : to_multiple, held_mask, first_changed);
