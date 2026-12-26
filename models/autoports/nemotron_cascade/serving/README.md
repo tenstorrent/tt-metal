@@ -621,3 +621,41 @@ and the combined sample. Preserve the accepted output for future pairs.
   Request encoding, JSON parsing, tensorization and prefix comparisons
   together were below 175 ms. The server now captures the optional
   512/256 variants with and without final projection after bulk capture.
+
+## Repeated chat tokenization
+
+`CASCADE_CACHE_CHAT_TOKENS=1` opts into the registered Cascade
+tokenizer with the original vLLM HF renderer on `serve.sh --prefix`.
+It is off by default. Normal and diagnostic control launches are
+unchanged. The cache compares the complete rendered UTF-8 text of an
+earlier request with the new prefix. It re-encodes the explicit
+`<think>` delimiter and suffix. Responses, future messages, names and
+hashes cannot supply any unmatched token. The API cannot inspect the
+cache. Each returned list is independent. The cache holds up to 16
+entries of at most 512 KiB of UTF-8 and 131,072 int32 IDs per entry
+in the serving process. It evicts expired entries after five minutes
+on the next access and never includes them in serialized copies.
+As with other prefix caching, timing can reflect prior matching work.
+Use the ordinary uncached tokenizer where such reuse is undesirable.
+
+* 05:08:10–05:13:34, tokenizer reuse prototype, estimate 0.12 h, actual
+  0.090 h. The CPU-only `serving.check_tokenizer` matched the unmodified
+  HF tokenizer for all 71 previous SWE turns. 69 exact hits reused
+  1,484,977 tokens. Template + tokenizer time fell from 4.554 s to
+  0.381 s. Guard tests cover escaped delimiters, whitespace, Unicode,
+  thinking off, template and tool changes, no match, truncation,
+  special-token options, settings changes, expiry, eviction, concurrent
+  users and independent results. HF rejected a duplicated truncation
+  kwarg with a TypeError and the wrapper preserved that outcome. The
+  registered vLLM tokenizer and renderer passed control requests.
+  These are CPU measurements. No live speed gain claimed.
+* 05:11:19, d6654d01b53 validation through the API stage. All 22 checks
+  passed in 430.89 s. Host 8,888/13,947 API decode steps. Five cold
+  128/128 requests averaged 50.57867 ms to first token and 192.89444
+  tokens/s, host 0/635. Adapter 44.32001 ms, measured HTTP overhead
+  including the engine 6.25865 ms. Cache hits reproduced all greedy and
+  seeded IDs, host 0/214. The 4,225-token request gave 839.65 ms cold
+  and 26.46 ms warm. Equal and staggered mixed waves had host 0/1,156
+  and 0/1,029. Arrival TTFT 27.494 and 18.906 s. Once the first
+  staggered client finished, each continuing client sustained 10.70
+  tokens/s during the 32,768-token prompt.
