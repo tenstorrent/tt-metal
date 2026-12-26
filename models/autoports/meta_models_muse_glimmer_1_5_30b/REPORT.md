@@ -1,4 +1,4 @@
-**Status:** current item: serve build b3 with the ring prefill | started: 2026-12-26T03:46Z | next: decision on the drafter, mixed load, 131K accuracy, gated evals | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
+**Status:** current item: DFlash-2 speculation, drafter program and served path | started: 2026-12-26T03:58Z | next: mixed load, accuracy at 131K and longest, gated evals | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -8,6 +8,11 @@ Work in progress; the gates table goes here.
 |---|---|---|---|---|---|---|
 | b1 | 629671f6e64 | 22/22 | see its scan | not run | - | the pass of `presence_penalty` on `repeat_trap` hung on one near-tie, see below |
 | b2 | 1827db0b410 | **21/22** | 8/10 [49.0, 94.3] | 2/2 raw, not valid (harness fault) | 70.2 tok/s, first token 45 ms | |
+| b3 | 79feb21b193 | **22/22** | 9/10 [59.6, 98.2] | running | 70.3 tok/s, first token 31 ms | ring prefill, attention at HiFi3; determinism probe passed |
+
+b3, 1 user, nothing cached: first token at 2048 / 8192 / 32768 tokens in 256 ms / 1.06 s / 4.69 s. Mixed load, 32768-token prompts arriving:
+one at a time beside 15 users: 20.5 tokens/s per running user, worst 5 s 5.6, longest gap 0.70 s, first token of the arrivals 5.3 s; four at
+once beside 12 users: 8.5, worst 5 s 5.4, first token 5.3 to 21.3 s. Target (no user below 5 tokens/s) met.
 
 **API test that failed on b2:** `test_penalties[presence_penalty-1.2-repeat_trap]`, "no effect: every seed's output is identical". The reply
 is one sentence repeated ("The cat sat on the mat."). On b1 3 of 5 seeds left it, all at character 2935, the other 2 did not.
@@ -47,6 +52,12 @@ The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
 Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positions: KL mean 0.0022, p95 0.0055, top-1 98.93%; positions 0-511
 0.0021 / 0.0053 / 98.90%, 512-2047 0.0026 / 0.0065 / 99.06%.
 
+## Speculative decoding: decision (2026-12-26 04:03Z)
+Acceptance of the DFlash-2 drafter in fp32 on ten GPQA replies of b2, target sampled at the card's settings, steps after the first 300 reply
+tokens (tokens per cycle = accepted + 1, 95% interval over the questions): 2.78 [2.52, 3.06] at K = 3, 3.53 [3.00, 4.23] at 7, 4.07 [3.20, 5.53] at 15.
+Expected cycle 22-23 ms (verify of 16 rows 19.5 measured, drafter 2.65 from its design), so about 5.5 ms per token at 1 user against 14.2, 6.4 at
+2 users against 15, 8 at 4. Build: yes. The text of a request does not change: a draft is kept only if it is the token the plain sampler draws.
+
 ## Work items (the status lines so far, for bringup/run_cost.py)
 - current item: design and platform probe, reference, vLLM stand-in and eval harness in parallel | started: 2026-12-25T22:50Z
 - current item: fused decode program, weight streams and FFN half | started: 2026-12-25T22:57Z
@@ -56,3 +67,4 @@ Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positio
 - current item: second served build b2, helpers and lanes | started: 2026-12-26T02:15Z
 - current item: speculation verify step, ring prefill acceptance, harness fault | started: 2026-12-26T02:41Z
 - current item: serve build b3 with the ring prefill | started: 2026-12-26T03:46Z
+- current item: DFlash-2 speculation, drafter program and served path | started: 2026-12-26T03:58Z
