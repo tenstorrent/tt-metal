@@ -359,7 +359,7 @@ def texts(layers, ram, long):
                 x = six.read_logits()
                 for u in range(len(names)):
                     if k in keep[u]:
-                        got[u][k] = x[u]
+                        got[u][k] = x[u].copy()  # a view would keep all 16 rows of the step alive: 33 GB in place of 6
             if k % 1024 == 1023:
                 print(f"RES step {k + 1}, {time.time() - t0:.1f} s", flush=True)
         ttnn.synchronize_device(m)
@@ -369,7 +369,9 @@ def texts(layers, ram, long):
 
         def score(name, ref, pos, rows, have):
             check(f"{name}: logits finite", all(np.isfinite(v).all() and np.abs(v).max() > 0 for v in have.values()))
-            kl, top1 = metrics.compare(np.asarray(ref.logits()[rows]), np.stack([have[int(v)] for v in pos]))
+            # in metrics.compare's own blocks, each given back after it: the tables in RAM leave little room for logits
+            out = [metrics.compare(np.asarray(ref.logits()[rows[i : i + 256]]), np.stack([have.pop(int(v)) for v in pos[i : i + 256]])) for i in range(0, len(pos), 256)]
+            kl, top1 = (np.concatenate(v) for v in zip(*out))
             for b, s in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192, 16384, 32768]):
                 if s.get("n", 1):
                     print("RES", name, b, s, flush=True)
@@ -403,7 +405,7 @@ def texts(layers, ram, long):
                 six.force([lh[n0 + k : n0 + k + 3]] + [ids[90000 + 2500 * u + k :][:3] for u in range(1, 16)], [n0 + k] * 16, slot, greedy)
                 six.step()
                 if n0 + k in keepl:
-                    gotl[n0 + k] = six.read_logits()[0]
+                    gotl[n0 + k] = six.read_logits()[0].copy()
             ttnn.synchronize_device(m)
             if stuck(six.d, "steps at 32K"):
                 return
@@ -538,10 +540,10 @@ def main(layers, n, ram):
                 x = six.read_logits()
                 for u in range(16):
                     if 0 <= p[u] < 8:
-                        raw[u][int(p[u])] = x[u]
+                        raw[u][int(p[u])] = x[u].copy()
                 for u in range(16):
                     if p[u] >= 0 and (p[u] in keep[text[u]] or p[u] < 40 or p[u] % 64 == 63):
-                        got[u][int(p[u])] = x[u] if u < 4 or p[u] not in got[u % 4] else rel(x[u], got[u % 4][int(p[u])])
+                        got[u][int(p[u])] = x[u].copy() if u < 4 or p[u] not in got[u % 4] else rel(x[u], got[u % 4][int(p[u])])
             if k == 1:
                 six.capture()
             if k % 256 == 255:
