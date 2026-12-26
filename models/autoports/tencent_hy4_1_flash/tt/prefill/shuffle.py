@@ -96,11 +96,25 @@ def to_all(R, K, src, dst):
     return out
 
 
-SIGNAL = 1 << 24
+SIGNAL, MORE = 1 << 24, 1 << 25
+
+
+def packets(runs):
+    """runs for the links -> lists of runs that travel in one packet: together contiguous at the destination, from any source cores"""
+    out = []
+    for r in sorted(runs, key=lambda a: (a[2], a[4], a[3])):
+        a = out[-1] if out else None
+        if a and (a[-1][2], a[-1][4], a[-1][3] + a[-1][5]) == (r[2], r[4], r[3]) and sum(b[5] for b in a) + r[5] <= PKT:
+            a.append(r)
+        else:
+            out.append([r])
+    at = {id(r): i for i, r in enumerate(runs)}
+    return sorted(out, key=lambda a: (a[0][1] // PKT, a[0][0], a[0][4], at[id(a[0])]))  # mixes sources, destinations and directions
 
 
 def tables(runs, xy, lanes=LANES):
-    """uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, signals this core gets, -; then 4 words per run.
+    """uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, signals this core gets, -; then 4 words per run;
+    MORE: the next run goes on in the same packet.
     Only a lane's last packet to a core counts there (SIGNAL): the router behind the link then waits until all it wrote before has
     arrived, and lets nothing through meanwhile. With every packet counted that wait was most of a shuffle's time."""
     lane, index = [y * COLS + x for x, y in lanes], {x | y << 8: i for i, (x, y) in enumerate(xy)}
@@ -108,17 +122,17 @@ def tables(runs, xy, lanes=LANES):
     for c in range(4):
         n = 0
         # a chip's runs in an order that mixes sources, destinations and directions
-        for s, so, to, do, hop, size in sorted(runs[c], key=lambda a: (a[1] // PKT, a[0], a[4])):
-            assert so % 64 == 0 and do % 64 == 0
-            w = [xy[s][0] | xy[s][1] << 8 | xy[to][0] << 16 | xy[to][1] << 24, so // 64 | do // 64 << 16]
-            if hop == 0:
-                lists[c][to][1].append(w + [size, 0])
-                continue
+        word = lambda s, so, to, do: [xy[s][0] | xy[s][1] << 8 | xy[to][0] << 16 | xy[to][1] << 24, so // 64 | do // 64 << 16]
+        assert all(r[1] % 64 == 0 and r[3] % 64 == 0 for r in runs[c])
+        for s, so, to, do, hop, size in sorted((r for r in runs[c] if r[4] == 0), key=lambda a: (a[1] // PKT, a[0])):
+            lists[c][to][1].append(word(s, so, to, do) + [size, 0])
+        for pkt in packets([r for r in runs[c] if r[4]]):
+            hop = pkt[0][4]
             two = n & 2  # range | first hop << 4, right and left
             r, l = {1: (0x11, 0), 3: (0, 0x11), 2: (0x21, 0) if two else (0, 0x21), ALL: (0x12, 0x11) if two else (0x11, 0x12)}[hop]
             for d, route in enumerate((r, l)):
                 if route:
-                    lists[c][lane[n % 2 + 2 * d]][0].append(w + [size | route << 16, 0])
+                    lists[c][lane[n % 2 + 2 * d]][0] += [word(*r[:4]) + [r[5] | route << 16 | MORE * (r is not pkt[-1]), 0] for r in pkt]
             n += 1
         for d in range(2):
             for i in range(2):
@@ -127,7 +141,7 @@ def tables(runs, xy, lanes=LANES):
                     route = w[2] >> 16
                     first, count = route >> 4, route & 15
                     at = {((c + (h if d == 0 else -h)) % 4, w[0] >> 16) for h in range(first, first + count)}
-                    if at - seen:
+                    if at - seen and not w[2] & MORE:
                         w[2] |= SIGNAL
                         for q, xy2 in at:
                             lists[q][index[xy2]][2] += 1

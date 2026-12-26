@@ -24,16 +24,19 @@ void kernel_main() {
     W32(C + S_HEAD)[0] = 0;
     W32(C + S_TAIL)[0] = 0;
     W32(C + S_TABLE)[1] = 1;  // the sender may start
-    uint32_t asked = 0, landed = 0;
+    uint32_t asked = 0, landed = 0, packet = 0, fill = 0, whole = 0;  // runs asked for, landed; packets begun, bytes in it, packets landed
     while (landed < nl) {
         invalidate_l1_cache();
-        if (asked < nl && asked - landed < 8 && asked - W32(C + S_TAIL)[0] < S_SLOTS) {
+        if (asked < nl && asked - landed < 8 && packet - W32(C + S_TAIL)[0] < S_SLOTS) {
             volatile uint32_t* w = e + 4 * asked;
             noc_async_read_set_trid(1 + asked % 8);
-            noc_async_read(get_noc_addr(w[0] & 0xff, w[0] >> 8 & 0xff, B + (w[1] & 0xffff) * 64), ring + asked % S_SLOTS * S_PKT, w[2] & 0xffff);
+            noc_async_read(get_noc_addr(w[0] & 0xff, w[0] >> 8 & 0xff, B + (w[1] & 0xffff) * 64), ring + packet % S_SLOTS * S_PKT + fill, w[2] & 0xffff);
             ++asked;
+            if (w[2] & S_MORE) fill += w[2] & 0xffff;
+            else fill = 0, ++packet;
         }
-        if (landed < asked && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + landed % 8)) W32(C + S_HEAD)[0] = ++landed;
+        if (landed < asked && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + landed % 8))
+            if (!(e[4 * landed++ + 2] & S_MORE)) W32(C + S_HEAD)[0] = ++whole;
     }
     noc_async_read_set_trid(0);
 #endif
