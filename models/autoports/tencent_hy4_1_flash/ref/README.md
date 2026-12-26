@@ -7,7 +7,7 @@ Code here, data in `/home/ttuser/bringup-hy41-opus56/work/goldens/<text>/` (`HY_
 | `hy_ref.py` | layer-streamed fp32 forward, several sequences at once; `HyRef(tf=...)` transforms weights |
 | `check_hf.py` | proof against HF's classes (runs in `ref/venv` with the PR tree, see its docstring) |
 | `texts.py` | the fixed texts: tokens, roles, masks |
-| `make_goldens.py` | `short` (resid, stages, logits) and `long` (32768 + 384, resumable) |
+| `make_goldens.py` | `short` (resid, stages, logits), `long` (32768 + 384, resumable), `ids` (token files, see below) |
 | `goldens.py` | loader: `Golden("reason").stage(1, "top_ids")` |
 | `metrics.py` | KL(ref \|\| test) mean/p95, top-1, per position bucket |
 | `quant_sim.py` | simulated bfp8/bfp4 weights, `--selftest` against tt_metal's packer rules |
@@ -25,6 +25,18 @@ predicts token i + 1. The texts are written by hand or are repo files; they are 
   11 (sliding, engram)
 - `long32k`: `logits.npy` at `logit_positions.npy` (512 spread over 0..32511, then the last 640), `final` for all positions,
   `resid_last640_LL`, `selected.safetensors` `layer_LL` [16, 511] prior groups of the last 16 positions (-1 = none).
+
+## Goldens from token files (text the served model wrote)
+`make_goldens.py ids NAME=FILE [NAME=FILE ...] --threads 8`, then `Golden("NAME")` and `metrics.py --text NAME`.
+- FILE: a .json object or .npz with `ids` [T] (the whole sequence, prompt and template included) and `mask` [T], 1 where the model wrote the
+  token (its closing token too, if it generated it). A `source` string in the json is kept in `source.json` with the file's sha256.
+- Written: `logits.npy` at `logit_positions.npy` (the rows that predict a masked token, i - 1 for token i, and the last row), and the files of
+  `long32k`: `final` for all positions, `resid_last640_LL`, `selected`. No stages. `roles` is 2 where masked, else 1; `score_mask` = `model_mask`.
+- A logits row is 483 KB: 4 GB for 8300 masked tokens.
+- The same command resumes after an interruption (state every 3 layers). A name that holds another text is refused.
+- Checked with the first 900 tokens of `reason` and 700 of `code`, killed at layer 24 and resumed, against the short goldens: `code`
+  KL at most 2e-11. `reason` KL at most 1.3e-3 and 1 of 714 argmaxes differs: at layer 15, position 416 the 16th and 17th experts score
+  0.173274353 and 0.173274338, one fp32 step apart, and the pick depends on the batch. Expect such ties in any comparison of two runs.
 
 ## Stage tensors (H = 32 heads in sparse layers, 64 in sliding ones; G = ceil(T / 4) groups)
 | Name | Shape | Value |
@@ -81,7 +93,31 @@ predicts token i + 1. The texts are written by hand or are repo files; they are 
 ## Timings (Ryzen 9700X, 8 threads)
 - `long32k` (33152 tokens): 4685 s with other CPU jobs running beside it, 43 to 300 s per layer; the undisturbed layers took about 45 s.
   By part: experts 1438 s, sparse attention 1438 s, attention projections 625 s, sliding attention 679 s. Peak RSS 13.7 GB.
-- The fp32 model at the last 640 positions of `long32k`: top-1 61.7%, NLL 1.45 on 639 model-written targets. That answer was written by
+- The fp32 model at the last 640 positions of `long32k`: top-1 61.7%, NLL 1.45 on 639 of the assistant's tokens. That answer was written by
   hand, so these numbers describe the text, not a defect.
 - 131072 tokens, extrapolated: 3 to 4 h on an idle host, 7 to 10 h beside other jobs; about 25 GB RSS. The spread comes from how many
   groups 128 neighbouring queries select together (72% of the prefix at 32K).
+
+## GPTQ rounding of the experts (`gptq.py`, `gptq.cpp`, `calib_texts.py`): gate missed, not in use
+Gate: relative error of `moe_sum` on the golden stages at most 0.6x of plain bfp4. Error at the assistant's (hand-written) tokens:
+
+| Layer | Plain bfp4 | GPTQ | Ratio | Ratio per text, all tokens: reason / code / agentic / mixed4k |
+|---|---|---|---|---|
+| 2 | 0.0928 | 0.0580 | 0.625 | 0.62 / 0.63 / 0.57 / 0.58 |
+| 5 | 0.0951 | 0.0729 | 0.767 | 0.82 / 0.74 / 0.70 / 0.71 |
+
+Layer 11 was not measured, no codes were written, no KL was simulated. Calibration: 76570 tokens in 43 sequences, none written by this model
+(sources in `<work>/calib/sources.json`). Code answers were added after a first gate on layer 2 (0.675x, `code` worst), and the options were
+changed after it on held-out calibration sequences of layer 2, so layer 2 is not an untouched test.
+- On a sample of layer 5's experts, the down projection's part of the error falls to 0.81x of plain. Doubling the calibration data gains 2%;
+  adding the other half of the same golden texts gives 0.57x (optimistic: same documents). So the text matters more than its amount.
+- No useful gain: coordinate descent after the sweep, scaling hidden units or inputs to fit the exponents, reordering outputs, fitting down to
+  the rounded gate_up, statistics of tokens routed to other experts.
+
+Another try, calibrated on the served model's replies and judged by the KL of the whole model, needs:
+- Replies as token files, about 50-80K tokens, none of them from the texts used for the KL. They go to `<work>/calib/NN/` with a
+  `sources.json` as `calib_texts.py` writes it (importer to be written), after moving the present `<work>/calib` away.
+- `gptq.py calib` 1-1.5 h for 75K tokens (extrapolated), `gptq.py run` about 1.2 h (1.0 h of sweeps: 0.17 s per expert measured on 32 experts of
+  layer 5 at 8 threads beside the server, times 41 x 512), `quant_sim.py --variants A,G` about 0.5 h (estimate). Together about 3 h at 8 threads.
+- Disk: about 83 GB of codes, about 14 GB of calibration data; then about 91 GB for new layer images. `run` and variant G have never been run,
+  and `tt/weights/image.py` cannot read the codes yet.

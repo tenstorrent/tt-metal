@@ -278,7 +278,7 @@ def main():
         req = urllib.request.Request(f"https://huggingface.co/api/datasets/{ds}", headers={"User-Agent": "python"})
         revs[ds] = json.load(urllib.request.urlopen(req, timeout=60)).get("sha")
     json.dump(dict(revisions=revs, sequences=src), open(f"{WORK}/sources.json", "w"), indent=1, ensure_ascii=False)
-    print("sequences", k, "tokens", sum(s["T"] for s in src), "model-written",
+    print("sequences", k, "tokens", sum(s["T"] for s in src), "assistant",
           sum(int((np.load(f"{WORK}/{i:02d}/roles.npy") == 2).sum()) for i in range(k)))  # fmt: skip
 
 

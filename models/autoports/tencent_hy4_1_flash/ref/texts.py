@@ -5,7 +5,7 @@
   python texts.py            writes <goldens>/<name>/tokens.npy, roles.npy, model_mask.npy, score_mask.npy
 
 roles: 0 template/system, 1 user, 2 assistant (thinking, answer, tool calls, closing token), 3 tool output.
-model_mask = roles == 2: tokens the model writes. score_mask = roles != 3 (tool output is unpredictable).
+model_mask = roles == 2: the assistant's tokens (written by hand here, not by the model). score_mask = roles != 3 (tool output is unpredictable).
 A mask is over *target* tokens: logits at position i predict token i + 1, so score logits[i] where mask[i + 1].
 """
 import json

@@ -7,7 +7,7 @@
   python gptq.py gate 2 5 11            relative error of moe_sum on the golden stages, plain bfp4 against GPTQ
   python gptq.py run [layers]           writes <work>/gptq/<recipe>/layer_LL.codes (about 2 GB each)
 
-Per expert e, with the tokens t routed to it and their routing weights w_t (tokens the model does not write count `other`):
+Per expert e, with the tokens t routed to it and their routing weights w_t (tokens outside the assistant's turns count `other`):
   gate_up_proj  H = (1 - m) H_layer + m H_e, second moment of the latent input (H_layer: all tokens, H_e: w_t x_t)
   down_proj     H = s H_e + (1 - s) diag(H_e), second moment of w_t * (gated hidden values)
 The inputs are swept by descending diagonal; every block of 16 outputs takes the largest exponent or one less, whichever
@@ -203,7 +203,7 @@ def gate(layers):
         def show(tag, out):
             e = [((a - b).norm() / b.norm()).item() for a, b in zip(out.split(lens), ref.split(lens))]
             m = ((out - ref)[model].norm() / ref[model].norm()).item()
-            print(f"layer {l} {tag:60s} " + " ".join(f"{t} {v:.4f}" for t, v in zip(TEXTS, e)) + f" | model tokens {m:.4f}", flush=True)
+            print(f"layer {l} {tag:60s} " + " ".join(f"{t} {v:.4f}" for t, v in zip(TEXTS, e)) + f" | assistant tokens {m:.4f}", flush=True)
 
         cx, ci, cw = calib_data(l)
         ci = ci.long()

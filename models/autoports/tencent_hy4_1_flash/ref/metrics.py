@@ -98,7 +98,7 @@ def main():
     pos, ri, ti = np.intersect1d(rpos, tpos, return_indices=True)
     kl, top1 = compare(ref[ri], test[ti])
     edges = [int(x) for x in a.buckets.split(",")]
-    for name, m in (("all tokens", None), ("scored", g.score_mask), ("model-written", g.model_mask)):
+    for name, m in (("all tokens", None), ("scored", g.score_mask), ("assistant", g.model_mask)):
         for b, s in buckets(kl, top1, pos, edges, None if m is None else target_mask(m, pos)):
             print(json.dumps({"text": a.text, "targets": name, "positions": b, **s}))
 

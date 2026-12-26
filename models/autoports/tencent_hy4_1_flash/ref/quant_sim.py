@@ -128,7 +128,7 @@ def selftest():
 
 
 def report(texts):
-    """The table from the saved per-position results, for scored and for model-written target tokens."""
+    """The table from the saved per-position results, for scored and for the assistant's target tokens."""
     gold = [Golden(t) for t in texts]
     for v in VARIANTS:
         for which in ("score_mask", "model_mask"):
