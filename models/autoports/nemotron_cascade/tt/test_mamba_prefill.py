@@ -10,7 +10,7 @@ import torch
 
 
 @torch.inference_mode()
-def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False, compact=False):
+def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compact=False):
     from transformers import DynamicCache
 
     import ttnn
@@ -163,7 +163,7 @@ def main():
     p.add_argument("--layer", nargs="+", type=int, default=[0])
     p.add_argument("--benchmark", action="store_true")
     p.add_argument("--prefix", action="store_true")
-    p.add_argument("--read-noc0", action="store_true")
+    p.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-noc", action="store_true")
     p.add_argument("--compare-compact", action="store_true")
     args = p.parse_args()

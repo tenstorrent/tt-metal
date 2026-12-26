@@ -161,6 +161,23 @@ shared projection changes affect all reported whole-program times.
   active staggered B16 rows, partial outputs and both persistent
   caches were unchanged bit for bit on all four chips.
 
+* SSD interior snapshots and NoC comparison, estimated 0.15 h.
+  Actual implementation and check setup 0.06 h, device run 20 s
+  after Slurm socket timeouts at 03:11:57 and 03:17:49 UTC and
+  the queue. At 39131b09905 a snapshot taken 32 rows into 128
+  and 128 rows into 1024 reproduced the saved FP32 state and
+  history from stopping there. Reset and restoration also matched
+  every live row and the final cache. Set metadata[5] to the local
+  row count for a boundary strictly inside a prompt, otherwise
+  nonpositive selects the final state. The 32-wide scan fixes
+  boundaries independently of physical launch length.
+  The faster interconnect measured by the decode weight stream
+  suggested a 5–15 µs T128 saving from trying the opposite reader.
+  Switching the SSD reader to NoC0 changed T128 135.798 → 124.699 µs
+  and T1024 943.188 → 858.086 µs. Both routes matched exactly.
+  Output relative L2 errors versus FP32 were 0.003653 and 0.003985.
+  The decoder retained its own NoC selection.
+
 ## Four-tile prompt projections
 
 Estimate 0.75 h, started 02:34:40. For T128 read each column of
