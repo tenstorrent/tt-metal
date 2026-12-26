@@ -4,7 +4,6 @@
 
 import asyncio
 import inspect
-import json
 import os
 import pickle
 import sys
@@ -158,12 +157,11 @@ def check_renderer(reference, cached, checkpoint):
 
 
 def swe(reference, cached, source):
-    from .replay import messages
+    from .replay import messages, records
 
     cases = []
     captured = False
-    for line in source.read_text().splitlines():
-        row = json.loads(line)
+    for row in records(source):
         if row["task"] != "probe":
             request = row["request"]
             captured |= "prompt_suffix_ids" in row

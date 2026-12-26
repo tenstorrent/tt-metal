@@ -3,7 +3,6 @@
 """CPU coverage of the pinned vLLM online chat and deferred tokenization path."""
 
 import asyncio
-import json
 import pickle
 from time import perf_counter
 
@@ -17,6 +16,7 @@ async def check_online(checkpoint, source=None):
     from vllm.tokenizers.registry import get_tokenizer
 
     from ..evals.relay import read_replay
+    from .replay import records
 
     def make(mode):
         model = ModelConfig(model=str(checkpoint), tokenizer_mode=mode, dtype="bfloat16", trust_remote_code=True)
@@ -79,7 +79,7 @@ async def check_online(checkpoint, source=None):
         assert cache.cascade_cache_info()["hits"] == before["hits"] + 16
         print("Async chat, raw prompt, truncation, token offsets, thinking switch and 16 simultaneous requests passed")
         if source:
-            if any("prompt_suffix_ids" in json.loads(line) for line in source.read_text().splitlines()):
+            if any("prompt_suffix_ids" in row for row in records(source)):
                 elapsed = 0
                 count = 0
                 for row, ids, _ in read_replay(source):

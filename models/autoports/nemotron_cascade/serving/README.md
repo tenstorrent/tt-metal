@@ -1849,4 +1849,11 @@ generator, actual 0.376 h device shared with the main run ledger.
   the db4ecd5fea7 SWE2 plan with the previous and new readers,
   identical bytes for 96 calls and 25,546 tokens. The older frozen
   13:55 and 14:05 paired runs on that model used the earlier
-  83-call, 19,449-token plan rather than this new trajectory.
+  83-call, 19,449-token plan.
+* 18:32:03–18:33:17 UTC, estimate 0.04 h, actual 0.021 h.
+  Reused the same reader for tokenizer and online renderer checks.
+  LF iteration also covers step timing requests. On a test copy of
+  all 96 db4ecd5fea7 SWE2 replies carrying additional raw Unicode
+  separators, both renderers matched 2,285,976 server input IDs.
+  All 15 d8af9ab2355 timing reports were byte-identical after the
+  same injected metadata.

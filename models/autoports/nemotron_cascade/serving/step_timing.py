@@ -200,14 +200,14 @@ def main():
     args = parser.parse_args()
     steps = read(args.binary)
     if args.requests:
-        for line in args.requests.read_text().splitlines():
-            request = json.loads(line)
-            if "rows" not in request:
-                continue
-            begin = min(r["start"] for r in request["rows"])
-            end = max(r["times"][-1] for r in request["rows"])
-            groups = list(summarize(steps, begin * 1e9, end * 1e9))
-            print(json.dumps(dict(name=request["name"], steps=request["steps"], groups=groups)))
+        with args.requests.open("rb") as stream:
+            for request in map(json.loads, stream):
+                if "rows" not in request:
+                    continue
+                begin = min(r["start"] for r in request["rows"])
+                end = max(r["times"][-1] for r in request["rows"])
+                groups = list(summarize(steps, begin * 1e9, end * 1e9))
+                print(json.dumps(dict(name=request["name"], steps=request["steps"], groups=groups)))
     else:
         for group in summarize(steps):
             print(json.dumps(group))
