@@ -162,3 +162,9 @@ Status 2026-12-26 03:28Z: steps 1-3 built and tested (tests/test_verify.py, all 
 boundaries give the logits of one-row steps bit for bit after rejected drafts were written at the same positions, the next token from the
 stored KV too; acceptance right for greedy and seeded requests. Verify with the sampler at ~2400 tokens of context: 19.5 ms for 16 rows.
 Steps 4-5 wait for the measured acceptance.
+
+Served path, 2026-12-26 04:30Z, commit bef1fded215: tt/speculator.py (host) and SpecLane in tt/generator.py. The device's cycles give a request's
+text as a stream (a draw depends on seed and index only), the plugin's verify steps take tokens from it, and the next cycle starts as soon
+as a record arrives. tests/test_speculator.py on the boards, without a drafter: 114 requests in three random schedules (1 to 9 users, aborts,
+host-sampled requests, greedy and sampled) all equal their plain text; the first run differed in 11 of 38 because the accepted anchor was not
+left where the verify reads it (accept.cpp). Host step = device cycle: 19.3 / 19.0 / 18.8 ms at 1 / 2 / 4 users, so the host adds nothing.
