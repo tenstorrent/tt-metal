@@ -119,6 +119,9 @@ struct Units {
             const uint32_t i1 = part_end(i0, J.n, [&](uint32_t i) { return m[i]; }), tag = tag_of(J.seq, part);
             struct { uint32_t at, j; } put[NB * NB];  // tokens of the batch in groups that were read
             uint32_t np = 0, n0 = 0;
+            // The groups of the next part go where those of the last one lie, and either data movement processor of any core may still be sending tiles from there: each
+            // sends half of the tiles, but every tile has pieces from both. So nobody reads before all have finished the part
+            if (part) wait_for(B + C_PG, tag);
             for (uint32_t i = i0; i < i1; n0 += units_of(m[i++])) {
                 for (uint32_t u = 0; u < units_of(m[i]); ++u) {
                     if ((n0 + u) % K != me) continue;
@@ -136,7 +139,6 @@ struct Units {
             wait_for(B + other, tag);
             // every core is done with the batch before, or with this one's part before: the tiles there may be overwritten
             if (part == 0) wait_for(B + C_QI, J.seq);
-            else wait_for(B + C_PG, tag);
             for (uint32_t n = me; n < n0; n += K) {
                 const uint32_t a = B + UNIT4 + n / K * UNIT;
                 for (uint32_t t = half * 8; t < half * 8 + 8; ++t) {
