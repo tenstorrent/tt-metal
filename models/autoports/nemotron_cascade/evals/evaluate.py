@@ -6,6 +6,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
@@ -112,6 +113,9 @@ def run(args):
     config = dict(
         vars(args),
         server_git=server_git,
+        server_switches={
+            k: os.environ[k] for k in ("CASCADE_BULK", "CASCADE_FP32_RESIDUAL", "CASCADE_BFP8_HEAD") if k in os.environ
+        },
         network="open" if args.suite in ("swe2", "swe30", "terminal") else "local",
         agent_steps=250 if args.suite in ("swe2", "swe30", "terminal") else (200 if args.suite == "tau" else 1),
         selection_sha256=hashlib.sha256((HERE / "tasks.json").read_bytes()).hexdigest(),

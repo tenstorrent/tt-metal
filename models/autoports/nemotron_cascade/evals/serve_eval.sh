@@ -58,6 +58,7 @@ for suite in "$@"; do
         2>&1 | tee "$suite.log" || status=1
     if [[ -s "$suite/summary.json" ]]; then
         "$python" "$here/score.py" "$suite" | tee "$suite/score.json" || status=1
+        "$python" "$here/progress.py" "$suite" > "$suite/response_summary.json" || status=1
     else
         status=1
     fi
