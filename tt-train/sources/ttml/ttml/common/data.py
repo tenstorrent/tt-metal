@@ -24,10 +24,12 @@ _datasets_logger.addHandler(_ds_stderr_handler)
 
 
 def load_shakespeare_text():
-    ds = load_dataset(
-        "text",
-        data_files={"train": f'{os.environ["TT_METAL_HOME"]}/tt-train/data/shakespeare.txt'},
-    )
+    root = os.environ["TT_METAL_HOME"]
+    # A tt-metal build downloads the file to data/, a standalone tt-train build to tt-train/data/.
+    path = f"{root}/data/shakespeare.txt"
+    if not os.path.isfile(path):
+        path = f"{root}/tt-train/data/shakespeare.txt"
+    ds = load_dataset("text", data_files={"train": path})
     text = "\n".join(ds["train"]["text"])
     return text
 
