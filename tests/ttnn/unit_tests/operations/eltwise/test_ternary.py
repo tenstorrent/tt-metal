@@ -23,6 +23,21 @@ def test_where_golden_treats_negative_predicates_as_true():
     assert torch.equal(output, torch.tensor([10, 2, 30, 40], dtype=torch.int32))
 
 
+@pytest.mark.parametrize("predicate_dtype", [torch.uint16, torch.uint32])
+@pytest.mark.parametrize("value_dtype", [torch.float32, torch.bfloat16])
+def test_where_golden_keeps_float_branches_with_unsigned_predicate(predicate_dtype, value_dtype):
+    high_bit = 65535 if predicate_dtype == torch.uint16 else 0x80000000
+    predicate = torch.tensor([[0, 1, 2, high_bit]], dtype=predicate_dtype)
+    true_values = torch.tensor([[1.5, -2.25, 3.75, 4.5]], dtype=value_dtype)
+    false_values = torch.tensor([[7.25, -8.5, 9.75, -10.5]], dtype=value_dtype)
+    expected = torch.where(predicate.to(torch.int64) != 0, true_values, false_values)
+    golden_function = ttnn.get_golden_function(ttnn.where)
+
+    output = golden_function(predicate, true_values, false_values)
+
+    assert torch.equal(output, expected)
+
+
 @pytest.mark.parametrize("h", [64])
 @pytest.mark.parametrize("w", [128])
 @pytest.mark.parametrize("scalar1", [5.5])
