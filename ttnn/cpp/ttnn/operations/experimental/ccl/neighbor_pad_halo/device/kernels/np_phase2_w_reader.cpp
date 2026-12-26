@@ -2,349 +2,154 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Phase 2 W fabric reader for the fused neighbor_pad + conv3d op
+// Phase 2 W fabric reader for neighbor_pad_halo
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/buffer_types.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_common/kernels/np_reorder.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_common/kernels/np_zero_pad.hpp"
 #include <cstdint>
 
-using address_t = uint32_t;
-
-// Compile-time args (uniform across all W fabric reader cores)
-constexpr uint32_t cb_output_id = get_compile_time_arg_val(0);
-constexpr bool is_padding_zeros = get_compile_time_arg_val(1);
-constexpr uint32_t stick_size = get_compile_time_arg_val(2);
-// Halo buffer TensorAccessorArgs start at index 3 (variable length)
-constexpr auto dst_args = TensorAccessorArgs<3>();
-constexpr uint32_t ct_after_dst = dst_args.next_compile_time_args_offset();
-// Input tensor TensorAccessorArgs follow the halo buffer args
-constexpr auto src_args = TensorAccessorArgs<ct_after_dst>();
-constexpr uint32_t ct_after_src = src_args.next_compile_time_args_offset();
-// Granularity (in T-input frames) for per-batch progress-sem signals
-constexpr uint32_t progress_t_batch_size = get_compile_time_arg_val(ct_after_src);
-
-// Global two-pass gate, set per-shape by the program factory (lockstep with np_writer via the same factory value)
-constexpr bool W_TWO_PASS = get_compile_time_arg_val(ct_after_src + 1);
-
+constexpr bool is_padding_zeros = get_arg(args::is_padding_zeros);
+constexpr uint32_t stick_size = get_arg(args::stick_size);
 // W-send bank-major coalesce factor (0 = per-stick)
-constexpr uint32_t W_COALESCE = get_compile_time_arg_val(ct_after_src + 2);
-// Uniform-mux mode: all W devices
-constexpr uint32_t W_MUX_MODE = get_compile_time_arg_val(ct_after_src + 3);
-constexpr uint32_t NP_NUM_DRAM_BANKS = NP_DRAM_BANKS;
+constexpr uint32_t W_COALESCE = get_arg(args::coalesce);
+// Mux mode: the edge devices coalesce too, and write no outward padding.
+constexpr bool W_MUX_MODE = get_arg(args::mux_mode);
+constexpr uint32_t NUM_BANKS = get_arg(args::num_dram_banks);
 
 void kernel_main() {
-    // Common runtime args (uniform across all cores, updated between dispatches)
-    const address_t output_tensor_address = get_common_arg_val<address_t>(0);
-    const uint32_t barrier_sem_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t w_neighbor_sem_addr = get_common_arg_val<uint32_t>(2);
-    // [3] num_reader_cores: number of conv3d reader cores to signal
-    const uint32_t num_reader_cores = get_common_arg_val<uint32_t>(3);
+    GlobalSemaphore barrier_sem(global_sem::barrier_sem);
+    GlobalSemaphore w_neighbor_sem(global_sem::neighbor_sem);
 
-    // Per-core runtime args
-    uint32_t arg_idx = 0;
-    const uint32_t outer_dim_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dim_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t padding = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t barrier_count = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t output_row_width = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t pad2_left = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_interior_sticks = get_arg_val<uint32_t>(arg_idx++);
-    const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
-    const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);
-    const address_t input_tensor_address = get_arg_val<address_t>(arg_idx++);
-    const uint32_t input_H_dev = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t padding_h = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t h_halo_hbot_base = get_arg_val<uint32_t>(arg_idx++);
+    // Number of H cores that signal the H->W barrier
+    const uint32_t barrier_count = get_arg(args::barrier_count);
+    const uint32_t num_interior_sticks = get_arg(args::num_interior_sticks);
+    const uint32_t input_H_dev = get_arg(args::input_halo_dim_size);
+    const uint32_t padding_h = get_arg(args::padding_h);
+    const uint32_t h_halo_hbot_base = get_arg(args::h_halo_hbot_base);
     // Padded-input mode (0 = contiguous)
-    const uint32_t input_pad_h = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t input_pad_w = get_arg_val<uint32_t>(arg_idx++);
-    // Input page for interior (t, h_in, w_col); honors padded-input strides (identity when pad==0).
-    const uint32_t in_Wp = num_interior_sticks + 2 * input_pad_w;
-    auto in_page = [&](uint32_t t, uint32_t h_in, uint32_t w_col) -> uint32_t {
-        return t * (input_H_dev + 2 * input_pad_h) * in_Wp + (h_in + input_pad_h) * in_Wp + (w_col + input_pad_w);
-    };
-    // Per-batch region progress sem for this (W-direction, link)
-    const uint32_t w_region_sem_addr = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t input_pad_h = get_arg(args::input_pad_h);
+    const uint32_t input_pad_w = get_arg(args::input_pad_w);
+
+    const uint32_t outer_dim_size = get_arg(args::outer_dim_size);
+    const uint32_t outer_dim_start = get_arg(args::outer_dim_start);
+    const uint32_t padding = get_arg(args::padding);
+    const bool is_first_chip = get_arg(args::is_first_chip);
+    const bool is_last_chip = get_arg(args::is_last_chip);
+    const bool direction = get_arg(args::direction);
+
     const uint32_t h_total = input_H_dev + 2 * padding_h;
+    const uint32_t input_row_sticks = num_interior_sticks + 2 * input_pad_w;
+    const uint32_t input_frame_sticks = (input_H_dev + 2 * input_pad_h) * input_row_sticks;
 
-    // Per-batch corner H-gate: each corner W-stick read waits only the H-batch it needs (no upfront H->W barrier)
-    uint32_t htop_sem[4] = {0, 0, 0, 0};
-    uint32_t hbot_sem[4] = {0, 0, 0, 0};
-    uint32_t h_batches_per_link = 0, num_h_links = 0, h_total_batches = 0;
-    if constexpr (progress_t_batch_size > 0) {
-        const uint32_t h_base = 4 + 2 * num_reader_cores;
-        for (uint32_t l = 0; l < 4; l++) {
-            htop_sem[l] = get_common_arg_val<uint32_t>(h_base + l);
-            hbot_sem[l] = get_common_arg_val<uint32_t>(h_base + 4 + l);
+    const auto input_accessor = TensorAccessor(tensor::input);
+    const auto halo_accessor = TensorAccessor(tensor::halo);
+
+    Noc noc;
+    DataflowBuffer send_dfb(dfb::send);
+
+    // Read the stick at column w_col of padded row h_padded of frame t: interior rows come from the input, the rest
+    // from the H sections of the halo buffer.
+    auto read_stick = [&](uint32_t t, uint32_t h_padded, uint32_t w_col, uint32_t entry_offset) {
+        if (h_padded >= padding_h && h_padded < padding_h + input_H_dev) {
+            const uint32_t page =
+                t * input_frame_sticks + (h_padded - padding_h + input_pad_h) * input_row_sticks + w_col + input_pad_w;
+            noc.async_read(input_accessor, send_dfb, stick_size, {.page_id = page}, {.offset_bytes = entry_offset});
+        } else {
+            const bool is_top = h_padded < padding_h;
+            const uint32_t pad_row = is_top ? h_padded : (h_padded - padding_h - input_H_dev);
+            const uint32_t page =
+                (is_top ? 0 : h_halo_hbot_base) + (t * padding_h + pad_row) * num_interior_sticks + w_col;
+            noc.async_read(halo_accessor, send_dfb, stick_size, {.page_id = page}, {.offset_bytes = entry_offset});
         }
-        h_batches_per_link = get_common_arg_val<uint32_t>(h_base + 8);
-        num_h_links = get_common_arg_val<uint32_t>(h_base + 9);
-        h_total_batches = get_common_arg_val<uint32_t>(h_base + 10);
-    }
+    };
 
-    const auto input_accessor = TensorAccessor(src_args, input_tensor_address, stick_size);
-    const auto dst_accessor = TensorAccessor(dst_args, output_tensor_address, stick_size);
+    auto wait_h_barrier = [&]() {
+        barrier_sem.wait_min(barrier_count);
+        barrier_sem.set(0);
+    };
 
-    // output_row_width and pad2_left are unused in the fabric-only path
-    (void)output_row_width;
-    (void)pad2_left;
-
-    if constexpr (progress_t_batch_size > 0) {
-        (void)barrier_sem_addr;
-        (void)barrier_count;
-    }
-
-    volatile tt_l1_ptr uint32_t* w_neighbor_sem_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_neighbor_sem_addr);
-
-    // outer_dim runs over T_in * h_total; one progress-sem batch = progress_t_batch_size * h_total sticks.
-    const uint32_t sticks_per_batch = progress_t_batch_size * h_total;
-    // Frames in this core's slice (link-local; the partial last batch lives here when T % N != 0).
-    const uint32_t slice_frames = (h_total > 0) ? (outer_dim_size / h_total) : 0;
-    // Interior-first layout: rows [0, interior_rows) are H-independent (read from INPUT)
+    // Frames in this core's slice
+    const uint32_t slice_frames = outer_dim_size / h_total;
+    // Interior-first layout: rows [0, interior_rows) are H-independent (read from the input)
     const uint32_t interior_rows = slice_frames * input_H_dev;
-    const uint32_t corner_rows_per_batch = progress_t_batch_size * 2 * padding_h;
 
-    // H->W ordering (progress==0, halo-only, no conv): Fast path
     const bool w_coalesce_active = (W_COALESCE > 0) && (W_MUX_MODE || (!is_first_chip && !is_last_chip));
-    // Send-side neighbor for THIS direction (writer sends only when it exists)
-    const bool has_send_neighbor = !is_last_chip;
-    const bool interior_first_p0 = (progress_t_batch_size == 0) && (barrier_count > 0) &&
-                                   (outer_dim_size == slice_frames * h_total) && !w_coalesce_active;
-    if constexpr (progress_t_batch_size == 0) {
-        if (!interior_first_p0 && barrier_count > 0) {
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
-        }
+    const bool interior_first = (outer_dim_size == slice_frames * h_total) && !w_coalesce_active;
+    if (!interior_first) {
+        wait_h_barrier();
     }
 
-    // Coalesced bank-major gather (middle device): read the W-edge stick for rows in dst-bank order
-    if constexpr (W_COALESCE > 0) {
-        if (w_coalesce_active) {
+    if (w_coalesce_active) {
+        // Coalesced bank-major gather: read the W-edge stick for rows in dst-bank order
+        if constexpr (W_COALESCE > 0) {
             const uint32_t w_col = direction ? 0u : (num_interior_sticks - 1u);
-            for (uint32_t j = 0; has_send_neighbor && j < NP_NUM_DRAM_BANKS; j++) {
-                uint32_t r = j;
-                while (r < outer_dim_size) {
-                    uint32_t g = 0;
-                    for (uint32_t rr = r; g < W_COALESCE && rr < outer_dim_size; rr += NP_NUM_DRAM_BANKS) {
-                        g++;
+            for (uint32_t j = 0; !is_last_chip && j < NUM_BANKS; j++) {
+                for (uint32_t r = j; r < outer_dim_size;) {
+                    // Always a full group of entries, so that a short tail group never leaves a later one crossing the
+                    // DFB's end.
+                    send_dfb.reserve_back(W_COALESCE);
+                    for (uint32_t m = 0; m < W_COALESCE && r < outer_dim_size; m++, r += NUM_BANKS) {
+                        const uint32_t global_idx = outer_dim_start + r;
+                        read_stick(global_idx / h_total, global_idx % h_total, w_col, m * stick_size);
                     }
-                    cb_reserve_back(cb_output_id, g);
-                    const uint32_t base_l1 = get_write_ptr(cb_output_id);
-                    for (uint32_t m = 0; m < g; m++) {
-                        const uint32_t rel = r + m * NP_NUM_DRAM_BANKS;
-                        const uint32_t global_idx = outer_dim_start + rel;
-                        const uint32_t t_idx = global_idx / h_total;
-                        const uint32_t hp = global_idx % h_total;
-                        const uint32_t l1_addr = base_l1 + m * stick_size;
-                        if (hp >= padding_h && hp < padding_h + input_H_dev) {
-                            const uint32_t page = in_page(t_idx, hp - padding_h, w_col);
-                            noc_async_read(get_noc_addr(page, input_accessor), l1_addr, stick_size);
-                        } else {
-                            uint32_t halo_page;
-                            if (hp < padding_h) {
-                                halo_page = t_idx * padding_h * num_interior_sticks + hp * num_interior_sticks + w_col;
-                            } else {
-                                const uint32_t pad_row = hp - padding_h - input_H_dev;
-                                halo_page = h_halo_hbot_base + t_idx * padding_h * num_interior_sticks +
-                                            pad_row * num_interior_sticks + w_col;
-                            }
-                            noc_async_read(get_noc_addr(halo_page, dst_accessor), l1_addr, stick_size);
-                        }
-                    }
-                    noc_async_read_barrier();
-                    cb_push_back(cb_output_id, g);
-                    r += g * NP_NUM_DRAM_BANKS;  // next group start on this bank
+                    noc.async_read_barrier();
+                    send_dfb.push_back(W_COALESCE);
                 }
             }
-            // Receive-completion: wait for all incoming W-halo rows to land before the op returns.
-            if (!is_first_chip) {
-                noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim_size);
-                noc_semaphore_set(w_neighbor_sem_ptr, 0);
-            }
-            return;
-        }
-    }
-
-    // Main loop: read W-boundary sticks → CB for the paired writer.
-    for (uint32_t outer_dim = 0; outer_dim < outer_dim_size; outer_dim++) {
-        // outer_dim maps to (t, h_padded)
-        uint32_t t_idx;
-        uint32_t h_padded;
-        bool use_reorder;
-        if constexpr (progress_t_batch_size > 0) {
-            use_reorder = W_TWO_PASS;
-        } else {
-            use_reorder = interior_first_p0;
-        }
-        if (use_reorder) {
-            // Interior rows first (H-independent), corners last. W does interior work while H produces.
-            uint32_t frame_in_slice;
-            np_reorder_batch(outer_dim, slice_frames, input_H_dev, padding_h, frame_in_slice, h_padded);
-            t_idx = (outer_dim_start / h_total) + frame_in_slice;
-        } else {
-            const uint32_t global_idx = outer_dim_start + outer_dim;
-            t_idx = global_idx / h_total;
-            h_padded = global_idx % h_total;
-        }
-        const bool h_interior = (h_padded >= padding_h && h_padded < padding_h + input_H_dev);
-
-        // progress==0 fast path: take the H->W barrier ONCE at the first corner row (all interior done).
-        if constexpr (progress_t_batch_size == 0) {
-            if (interior_first_p0 && outer_dim == interior_rows) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
-                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
-            }
-        }
-
-        // A non-interior row is a corner stick built from H-halo
-        if constexpr (progress_t_batch_size > 0) {
-            if (!h_interior && h_batches_per_link > 0) {
-                uint32_t need = t_idx / progress_t_batch_size + 1;
-                if (need > h_total_batches) {
-                    need = h_total_batches;
-                }
-                uint32_t hlink = (need - 1) / h_batches_per_link;
-                if (hlink >= num_h_links) {
-                    hlink = num_h_links - 1;
-                }
-                const uint32_t* hsem = (h_padded < padding_h) ? htop_sem : hbot_sem;
-                for (uint32_t l = 0; l <= hlink; l++) {
-                    if (hsem[l] == 0) {
-                        continue;
-                    }
-                    const uint32_t end_b = (l + 1) * h_batches_per_link;
-                    const uint32_t thr = (need < end_b ? need : end_b) - l * h_batches_per_link;
-                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hsem[l]), thr);
-                }
-            }
-        }
-
-        if (is_first_chip) {
-            if (!is_padding_zeros) {
-                cb_reserve_back(cb_output_id, 1);
-                uint32_t dst_l1_addr = get_write_ptr(cb_output_id);
-                uint32_t w_col = direction ? (num_interior_sticks - 1) : 0;
-                if (h_interior) {
-                    uint32_t h_in = h_padded - padding_h;
-                    uint32_t page = in_page(t_idx, h_in, w_col);
-                    noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
-                } else {
-                    uint32_t halo_page;
-                    if (h_padded < padding_h) {
-                        uint32_t pad_row = h_padded;
-                        halo_page = t_idx * padding_h * num_interior_sticks + pad_row * num_interior_sticks + w_col;
-                    } else {
-                        uint32_t pad_row = h_padded - padding_h - input_H_dev;
-                        halo_page = h_halo_hbot_base + t_idx * padding_h * num_interior_sticks +
-                                    pad_row * num_interior_sticks + w_col;
-                    }
-                    noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_output_id, 1);
-            } else {
-                cb_reserve_back(cb_output_id, 1);
-                zeroPadCb<stick_size>(cb_output_id);
-                noc_async_read_barrier();
-                cb_push_back(cb_output_id, 1);
-            }
-        }
-
-        if (!is_last_chip) {
-            for (uint32_t pad_id = padding; pad_id > 0; pad_id--) {
-                cb_reserve_back(cb_output_id, 1);
-                uint32_t dst_l1_addr = get_write_ptr(cb_output_id);
-                uint32_t w_col;
-                if (direction) {
-                    w_col = padding - pad_id;
-                } else {
-                    w_col = num_interior_sticks - pad_id;
-                }
-                if (h_interior) {
-                    uint32_t h_in = h_padded - padding_h;
-                    uint32_t page = in_page(t_idx, h_in, w_col);
-                    noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
-                } else {
-                    uint32_t halo_page;
-                    if (h_padded < padding_h) {
-                        uint32_t pad_row = h_padded;
-                        halo_page = t_idx * padding_h * num_interior_sticks + pad_row * num_interior_sticks + w_col;
-                    } else {
-                        uint32_t pad_row = h_padded - padding_h - input_H_dev;
-                        halo_page = h_halo_hbot_base + t_idx * padding_h * num_interior_sticks +
-                                    pad_row * num_interior_sticks + w_col;
-                    }
-                    noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_output_id, 1);
-            }
-        }
-
-        // Per-batch conv-signalling — fused (progress>0) path
-        if constexpr (progress_t_batch_size > 0) {
-            bool do_signal;
-            if constexpr (W_TWO_PASS) {
-                do_signal = (outer_dim >= interior_rows) && (corner_rows_per_batch > 0) &&
-                            ((outer_dim + 1 - interior_rows) % corner_rows_per_batch == 0);
-            } else {
-                do_signal = ((outer_dim + 1) % sticks_per_batch == 0);
-            }
-            if (!is_first_chip && do_signal) {
-                noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim + 1);
-                noc_async_write_barrier();
-                for (uint32_t i = 0; i < num_reader_cores; i++) {
-                    const uint32_t rx = get_common_arg_val<uint32_t>(4 + i * 2);
-                    const uint32_t ry = get_common_arg_val<uint32_t>(4 + i * 2 + 1);
-                    noc_semaphore_inc(get_noc_addr(rx, ry, w_region_sem_addr), 1);
-                }
-                noc_async_atomic_barrier();
-            }
-        }
-    }
-
-    if constexpr (progress_t_batch_size > 0) {
-        // Fused path: tail conv-signal for the partial last batch (receiver side only).
-        bool tail_signal;
-        if constexpr (W_TWO_PASS) {
-            tail_signal =
-                (corner_rows_per_batch > 0) && ((outer_dim_size - interior_rows) % corner_rows_per_batch != 0);
-        } else {
-            tail_signal = (outer_dim_size % sticks_per_batch != 0);
-        }
-        if (!is_first_chip && tail_signal) {
-            noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim_size);
-            noc_async_write_barrier();
-            for (uint32_t i = 0; i < num_reader_cores; i++) {
-                const uint32_t rx = get_common_arg_val<uint32_t>(4 + i * 2);
-                const uint32_t ry = get_common_arg_val<uint32_t>(4 + i * 2 + 1);
-                noc_semaphore_inc(get_noc_addr(rx, ry, w_region_sem_addr), 1);
-            }
-            noc_async_atomic_barrier();
         }
     } else {
-        // Halo-only op: no conv consumer
-        if (!is_first_chip) {
-            noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim_size);
+        // Read W-boundary sticks for the paired writer.
+        for (uint32_t outer_dim = 0; outer_dim < outer_dim_size; outer_dim++) {
+            // outer_dim maps to (t, h_padded)
+            uint32_t t_idx;
+            uint32_t h_padded;
+            if (interior_first) {
+                // Interior rows first (H-independent), corners last. W does interior work while H produces.
+                uint32_t frame_in_slice;
+                np_reorder_batch(outer_dim, slice_frames, input_H_dev, padding_h, frame_in_slice, h_padded);
+                t_idx = (outer_dim_start / h_total) + frame_in_slice;
+                // Take the H->W barrier once, at the first corner row (all interior done).
+                if (outer_dim == interior_rows) {
+                    wait_h_barrier();
+                }
+            } else {
+                const uint32_t global_idx = outer_dim_start + outer_dim;
+                t_idx = global_idx / h_total;
+                h_padded = global_idx % h_total;
+            }
+
+            if (is_first_chip) {
+                send_dfb.reserve_back(1);
+                if (!is_padding_zeros) {
+                    read_stick(t_idx, h_padded, direction ? (num_interior_sticks - 1) : 0, 0);
+                    noc.async_read_barrier();
+                } else {
+                    noc.async_write_zeros(send_dfb, stick_size);
+                    noc.write_zeros_l1_barrier();
+                }
+                send_dfb.push_back(1);
+            }
+
+            if (!is_last_chip) {
+                const uint32_t first_col = direction ? 0 : (num_interior_sticks - padding);
+                for (uint32_t pad_id = 0; pad_id < padding; pad_id++) {
+                    send_dfb.reserve_back(1);
+                    read_stick(t_idx, h_padded, first_col + pad_id, 0);
+                    noc.async_read_barrier();
+                    send_dfb.push_back(1);
+                }
+            }
         }
     }
-    // Single end-of-kernel reset; sem was monotonically increasing across the loop.
+
+    // Wait for all incoming W-halo rows to land before the op returns.
     if (!is_first_chip) {
-        noc_semaphore_set(w_neighbor_sem_ptr, 0);
-    }
-    // Trace-safe self-reset of the H-region sems this core consumed in the corner gate above: the H producer
-    if constexpr (progress_t_batch_size > 0) {
-        for (uint32_t l = 0; l < num_h_links && l < 4; l++) {
-            if (htop_sem[l] != 0) {
-                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(htop_sem[l]), 0);
-            }
-            if (hbot_sem[l] != 0) {
-                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hbot_sem[l]), 0);
-            }
-        }
+        w_neighbor_sem.wait_min(outer_dim_size);
+        w_neighbor_sem.set(0);
     }
 }

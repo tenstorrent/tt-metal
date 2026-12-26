@@ -2,71 +2,55 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/dataflow/noc_semaphore.h"
-#include "api/buffer_types.hpp"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+#include "api/dataflow/global_semaphore.h"
 #include "ttnn/operations/ccl/ccl_host_types.hpp"
-#include "ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
-#include "ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include <cstdint>
 #include <utility>
 #include "api/tensor/noc_traits.h"
-
-using address_t = uint32_t;
-using tt::tt_metal::BufferType;
 
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t my_chip_id = get_named_compile_time_arg_val("my_chip_id");
-constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
-constexpr uint32_t cb_input_id = get_named_compile_time_arg_val("cb_input_id");
-constexpr uint32_t cb_intermediate_id = get_named_compile_time_arg_val("cb_interm_id");
-constexpr uint32_t cb_reader_output_id = get_named_compile_time_arg_val("cb_reader_output_id");
-constexpr uint32_t tile_granularity = get_named_compile_time_arg_val("tile_granularity");
-constexpr uint32_t page_size = get_named_compile_time_arg_val("page_size");
-constexpr uint32_t output_num_pages = get_named_compile_time_arg_val("output_num_pages");
-constexpr uint32_t batch_num_pages = get_named_compile_time_arg_val("batch_num_pages");
-constexpr uint32_t slice_B = get_named_compile_time_arg_val("slice_B");
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t output_num_pages = get_arg(args::output_num_pages);
+constexpr uint32_t batch_num_pages = get_arg(args::batch_num_pages);
+constexpr uint32_t slice_B = get_arg(args::slice_B);
 
 void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
 
-    uint32_t arg_idx = 0;
-    // Load the input tensor spec
-    address_t input_tensor_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::input);
-    address_t intermediate_tensor_address =
-        get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::intermediate);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);
-    size_t out_ready_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::semaphore_0 + direction);
-    const uint32_t chunks_per_sync = get_arg_val<uint32_t>(arg_idx++);
-    const int32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
+    const bool direction = get_arg(args::direction);
+    GlobalSemaphore out_ready_bwd_sem(global_sem::out_ready_bwd);
+    GlobalSemaphore out_ready_fwd_sem(global_sem::out_ready_fwd);
+    GlobalSemaphore& out_ready_sem = direction ? out_ready_fwd_sem : out_ready_bwd_sem;
+    const uint32_t chunks_per_sync = get_arg(args::chunks_per_sync);
+    const int32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
 
-    constexpr uint32_t ct_idx = 0;
-    constexpr auto input_tensor_args = TensorAccessorArgs<ct_idx>();
-    auto input_tensor_addrgen = TensorAccessor(input_tensor_args, input_tensor_address);
-
-    constexpr auto intermediate_tensor_args = TensorAccessorArgs<input_tensor_args.next_compile_time_args_offset()>();
-    auto intermediate_tensor_addrgen = TensorAccessor(intermediate_tensor_args, intermediate_tensor_address);
+    const auto input_tensor_addrgen = TensorAccessor(tensor::input);
+    const auto intermediate_tensor_addrgen = TensorAccessor(tensor::interm);
 
     Noc noc_obj;
-    CircularBuffer cb_input(cb_input_id);
-    CircularBuffer cb_intermediate(cb_intermediate_id);
-    CircularBuffer cb_reader_output(cb_reader_output_id);
+    DataflowBuffer cb_input(dfb::input);
+    DataflowBuffer cb_intermediate(dfb::interm);
+    DataflowBuffer cb_reader_output(dfb::reader_output);
 
     uint32_t sem_target = 0;
 
     int slice_idx = direction ? my_chip_id - 1 : my_chip_id + 1;
     for (uint32_t i = 0; i < ring_size; ++i) {
         const bool do_reduce = i != 0;
-        CircularBuffer& cb_in0 = do_reduce ? cb_input : cb_reader_output;
+        DataflowBufferAnyPattern& cb_in0 = do_reduce ? cb_input : cb_reader_output;
 
         uint32_t actual_slice_idx;
         if (direction) {
@@ -91,9 +75,7 @@ void kernel_main() {
                 uint32_t tiles_remaining_to_read = tiles_to_read - tiles_read;
 
                 if (do_reduce && (chunk_count % chunks_per_sync == 0)) {
-                    noc_semaphore_wait_min(
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), sem_target + 1);
-                    sem_target++;
+                    out_ready_sem.wait_min(++sem_target);
                 }
                 chunk_count++;
 
@@ -163,7 +145,7 @@ void kernel_main() {
         }
 
         if (do_reduce && (i == (ring_size - 1))) {
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), 0);
+            out_ready_sem.set(0);
             sem_target = 0;
         }
     }

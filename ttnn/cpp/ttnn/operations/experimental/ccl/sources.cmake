@@ -56,7 +56,9 @@ set(TTNN_OP_EXPERIMENTAL_CCL_SRCS
     matmul_reduce_scatter_async/device/matmul_reduce_scatter_async_program_factory.cpp
     reduce_scatter_minimal_async/reduce_scatter_minimal_async.cpp
     reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation.cpp
+    reduce_scatter_minimal_async/device/reduce_scatter_line_program_factory.cpp
     reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
+    reduce_scatter_minimal_async/device/reduce_scatter_ring_program_factory.cpp
     reduce_scatter_minimal_direct/reduce_scatter_minimal_direct.cpp
     matmul_reduce_scatter_prefill/matmul_reduce_scatter_prefill.cpp
     matmul_reduce_scatter_prefill/device/matmul_reduce_scatter_prefill_device_operation.cpp
@@ -98,9 +100,11 @@ set(TTNN_OP_EXPERIMENTAL_CCL_SRCS
     strided_all_gather_async/strided_all_gather_async.cpp
     strided_all_gather_async/device/strided_all_gather_async_op.cpp
     strided_all_gather_async/device/strided_all_gather_async_program.cpp
+    strided_all_gather_async/device/strided_all_gather_async_program_factory.cpp
     strided_reduce_scatter_async/strided_reduce_scatter_async.cpp
     strided_reduce_scatter_async/device/strided_reduce_scatter_async_op_device_operation.cpp
     strided_reduce_scatter_async/device/strided_reduce_scatter_async_program.cpp
+    strided_reduce_scatter_async/device/strided_reduce_scatter_ring_program_factory.cpp
     deepseek_moe_reduce_scatter/deepseek_moe_reduce_scatter.cpp
     deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_device_operation.cpp
     deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_program_factory.cpp

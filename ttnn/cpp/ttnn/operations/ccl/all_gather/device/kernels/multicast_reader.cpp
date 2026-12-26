@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-#include "all_gather_common_metal2.hpp"
+#include "all_gather_common.hpp"
 
 namespace ag = ttnn::operations::ccl::all_gather_walk;
 

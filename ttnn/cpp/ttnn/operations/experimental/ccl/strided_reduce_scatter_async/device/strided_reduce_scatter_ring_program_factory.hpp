@@ -6,6 +6,7 @@
 
 #include "strided_reduce_scatter_async_op_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -15,35 +16,26 @@
 
 namespace ttnn::operations::experimental::ccl::strided_reduce_scatter_async::detail {
 
-// Use StridedReduceScatterProgramArtifacts as the shared variables type for consistency
-using RingStridedReduceScatterSharedVariables = StridedReduceScatterProgramArtifacts;
-
+// One program per coordinate: the ring index and the fabric neighbours differ per device.
 struct RingStridedReduceScatterMeshWorkloadFactory {
-    using shared_variables_t = RingStridedReduceScatterSharedVariables;
-    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
-
-    static cached_mesh_workload_t create_mesh_workload(
-        const operation_attributes_t& operation_attributes,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
-
-    static ttnn::device_operation::CachedProgram<shared_variables_t> create_at(
-        const operation_attributes_t& operation_attributes,
-        const ttnn::MeshCoordinate& mesh_coordinate,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
-
-    static void override_runtime_arguments(
-        cached_mesh_workload_t& cached_workload,
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+        tensor_return_value_t& tensor_return_value,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
+
+    // The caller's GlobalSemaphores are not part of the program hash: every cache hit rebinds them and the tensors.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const operation_attributes_t& operation_attributes,
+        const tensor_args_t& tensor_args,
+        tensor_return_value_t& tensor_return_value,
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::operations::experimental::ccl::strided_reduce_scatter_async::detail
 
-// Defined in namespace ttnn (strided_reduce_scatter_async_program.cpp). The detail factory calls these.
+// Defined in namespace ttnn (strided_reduce_scatter_async_program.cpp). The ring factory shares the pair helpers; the
+// builder and its override serve the fused minimal_matmul_strided_reduce_scatter_async.
 namespace ttnn {
 
 // A 2-device ring on an axis without wrap-around (a pair carved from a larger mesh) has one neighbour: both ring
@@ -105,7 +97,8 @@ build_ring_strided_reduce_scatter_async_program_artifacts(
 // slice_Ht is the reduce-scattered height in tiles (the activations', not the windowed MM output's).
 void ring_strided_reduce_scatter_async_helper_override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operations::experimental::ccl::strided_reduce_scatter_async::detail::StridedReduceScatterProgramArtifacts& artifacts,
+    const operations::experimental::ccl::strided_reduce_scatter_async::detail::StridedReduceScatterProgramArtifacts&
+        artifacts,
     const std::optional<tt::tt_metal::GlobalSemaphore>& barrier_semaphore,
     const std::vector<tt::tt_metal::GlobalSemaphore>& semaphore,
     uint32_t slice_Ht,

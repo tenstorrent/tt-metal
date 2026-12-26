@@ -177,7 +177,7 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_hit(
     validate_rows(attributes, tensor_args);
 }
 
-// Everything that changes the kernels, the CBs or the per-core layout, minus the row count of the
+// Everything that changes the kernels, the DFBs or the per-core layout, minus the row count of the
 // row-varying tensors. Sharded tensors keep their full spec: their accessor args carry the shape. The same
 // holds for the outputs the op creates: in a sharded memory config their accessor args carry the row count,
 // so the activation keeps its rows in the key there.
@@ -215,6 +215,8 @@ ttsl::hash::hash_t AllGatherMinimalMatmulAsyncOp::compute_program_hash(
         rows_free(tensor_args.fused_ternary_input_b),
         attributes.fused_ternary_scalar.has_value(),
         tensor_args.persistent_weight_buffer,
+        // The in0 fabric senders bind it (HAS_BARRIER); the semaphore itself is re-applied on every hit.
+        attributes.barrier_semaphore.has_value(),
         one_row_output);
 }
 

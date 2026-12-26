@@ -11,8 +11,8 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation_types.hpp"
@@ -45,8 +45,8 @@ struct ReduceScatterDeviceOperation {
     using topology_return_value_t = std::vector<tt::tt_metal::TensorTopology>;
 
     struct ReduceScatterProgram {
-        // Workload-scoped semaphores; one ProgramDescriptor per coord; tensor addresses are Buffer* bindings.
-        static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+        // The artifacts own the semaphores; one ProgramSpec per mesh coordinate.
+        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,
