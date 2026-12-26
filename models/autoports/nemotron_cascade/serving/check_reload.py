@@ -3,6 +3,8 @@
 """Check v1 reload and seed ownership with lagging host positions and row moves."""
 
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ import torch
 from ..tt.generator import DeviceGenerator, Generator
 from ..tt.generator_vllm import DeviceCascadeForCausalLM, PromptCascadeForCausalLM
 from ..tt.prefix import PromptCache
+from . import step_timing
 
 
 class MockModel:
@@ -123,7 +126,39 @@ def check_prompt_draw():
     print("Prompt mask, greedy override, row selection, host logits and seed ownership passed")
 
 
+def check_recorder():
+    # Step 2 starts with step 1 still pending. The prefill that follows
+    # does not belong to the inter-decode gap. Two host samples expose
+    # a 3 ms idle interval between ready and the next submit.
+    stamps = [0, 40, 50, 1000, 1040, 1050, 6000, 11000, 12000, 15000, 17000, 20000, 22000]
+    with TemporaryDirectory() as directory, patch.object(
+        step_timing, "perf_counter_ns", side_effect=[x * 1000 for x in stamps]
+    ):
+        path = Path(directory) / "step_timing.bin"
+        r = step_timing.Recorder(path)
+        outputs = [object(), object()]
+        for i, x in enumerate(outputs, 1):
+            r.mark(i, b"D", 16, 5, i == 1)
+            r.mark(i, b"S")
+            r.enqueue(i, x)
+        for x in outputs:
+            r.ready(x)
+        r.mark(3, b"P")
+        for i in (3, 4):
+            r.mark(i, b"H", 1, 1, True)
+            r.mark(i, b"R")
+        r.close()
+        steps = step_timing.read(path)
+        device, host = list(step_timing.summarize(steps))
+        assert device["overlapped"] == 1 and device["reloaded"] == 1
+        assert device["period_ms"] == dict(n=1, mean=1.0, median=1.0)
+        assert device["gap_ms"]["mean"] == 0 and host["gap_ms"]["mean"] == 3.0
+        assert host["prefill"] == 1 and host["elapsed_ms"]["mean"] == 2.0
+        print("Batched decode timing includes overlap, excludes prefill, and detects exposed host delay")
+
+
 def main():
+    check_recorder()
     check_warmup()
     check_prompt_draw()
     model = MockModel()

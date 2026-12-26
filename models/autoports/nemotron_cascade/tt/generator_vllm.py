@@ -49,6 +49,11 @@ class CascadeForCausalLM:
         path = os.environ.get("CASCADE_SAMPLING_COUNTS")
         self.counts = Path(path).open("wb", buffering=0) if path else None
         self.timing = None
+        self.recorder = None
+        if path and os.getenv("CASCADE_PROFILE_DECODE") == "1":
+            from ..serving.step_timing import Recorder
+
+            self.recorder = Recorder(path)
         if path and os.getenv("CASCADE_PROFILE_PREFILL") == "1":
             self.timing = Path(path).with_name("prefill_timing.bin").open("wb", buffering=0)
             self.prompt_calls = self.prompt_ns = 0
@@ -86,6 +91,8 @@ class CascadeForCausalLM:
         enable_trace=False,
         **kwargs,
     ):
+        if self.recorder:
+            self.recorder.mark(self.total_steps + 1, b"P")
         if self.timing:
             begin = time.perf_counter_ns()
         self._check_cache(kv_cache)
@@ -153,7 +160,13 @@ class CascadeForCausalLM:
             if sorted(order) != list(range(len(physical))):
                 raise ValueError("Incomplete scheduler slot permutation")
             physical = [physical[s] for s in order]
+        if self.recorder:
+            self.recorder.mark(
+                self.total_steps + 1, b"H", tokens.shape[0], sum(x >= 0 for x in start_pos.tolist()), True
+            )
         output = self.generator.decode(tokens, start_pos, physical[: tokens.shape[0]], page_table)
+        if self.recorder:
+            self.recorder.mark(self.total_steps + 1, b"R")
         self.physical = physical
         self.total_steps += 1
         self.host_steps += int(sampling_params is None)
@@ -187,6 +200,8 @@ class CascadeForCausalLM:
             self.counts.close()
         if self.timing:
             self.timing.close()
+        if self.recorder:
+            self.recorder.close()
         print("Cascade decode counts", json.dumps({"host": self.host_steps, "total": self.total_steps}), flush=True)
 
 
@@ -302,9 +317,13 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
             if os.getenv("CASCADE_DIAG_B16") == "1":
                 print("Cascade sampling reload", self.total_steps, start_pos.tolist(), slots, seeds, temperatures, ps)
             model.sampler.set_params(temperatures, ps, seeds)
+        if self.recorder:
+            self.recorder.mark(self.total_steps + 1, b"D", batch, sum(active), reload_inputs)
         result = model.decode_device(
             tokens, start_pos, slots, page_table, reload_inputs=reload_inputs, reload_page_table=reload_page_table
         )
+        if self.recorder:
+            self.recorder.mark(self.total_steps + 1, b"S")
         for slot, enabled in zip(slots, active, strict=True):
             self.generator.ends[slot] += int(enabled)
         self.physical = physical
@@ -314,7 +333,10 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
             self.counts.seek(0)
             self.counts.write(struct.pack("<QQ", self.host_steps, self.total_steps))
         if read_from_device:
-            return model.sampler.read(result, batch)
+            output = model.sampler.read(result, batch)
+            if self.recorder:
+                self.recorder.mark(self.total_steps, b"R")
+            return output
         return result, batch
 
     def read_decode_output(self, tt_out, async_read=False):
@@ -326,6 +348,8 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
 
         ids, batch = tt_out
         host = ttnn.get_device_tensors(ids)[0].cpu(blocking=not async_read)
+        if self.recorder:
+            self.recorder.enqueue(self.total_steps, host)
         copied = (host, batch)
         return (copied, [ttnn.record_event(self.generator.model.mesh, 0)]) if async_read else copied
 
@@ -337,7 +361,10 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
         ids, batch = tt_out
         if ttnn.is_tensor_storage_on_device(ids):
             ids, batch = self.read_decode_output(tt_out)
-        return ttnn.to_torch(ids).reshape(-1)[:batch].long().reshape(-1, 1)
+        result = ttnn.to_torch(ids).reshape(-1)[:batch].long().reshape(-1, 1)
+        if self.recorder:
+            self.recorder.ready(ids)
+        return result
 
 
 class CachedCascadeForCausalLM(DeviceCascadeForCausalLM):

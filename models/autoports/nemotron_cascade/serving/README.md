@@ -430,3 +430,28 @@ retained even when later checks succeed.
   CPU loopback passed. Expand standalone coverage across partial 128-token
   tails through row and face boundaries. All profiling queries and client
   input construction stay outside each HTTP latency interval.
+* 04:13:13–04:13:24, 0.003 h device on ec73ab913bb with the combined
+  sampler flags. All 32 face rows matched greedy and FP64-oracle
+  nucleus draws. The resident greedy draw retained its parameters.
+  The complete B1/B16 suite passed again at 154.07/152.42 µs and
+  1,396.00/1,488.86 µs stochastic. This is the sampler promoted in
+  f13430c5f65, including exact prompt-row selection.
+* 04:10:30–04:12:25, estimate 0.06 h, actual 0.032 h. Eight fresh
+  simultaneous 128-token requests could use a single 1,024-row expert
+  pass, with independent Mamba states, one attention page per request
+  and row 127 of each page gathered by the head. That would require page
+  and state reset handling or eight launches of each mixer per layer.
+  At 420 ms for 1,024 tokens, break-even is 52.5 ms per prompt even before
+  the extra work. Reassess against the optimized traces before attempting
+  a 1.2–2.2 h rewrite restricted to this shape.
+* 04:12:25–04:14:22, estimate 0.12 h, actual 0.033 h. Enable
+  CASCADE_PROFILE_DECODE=1 for a diagnostic server, then run
+  python -m models.autoports.nemotron_cascade.serving.step_timing
+  step_timing.bin --requests mixed.jsonl. It records submit times,
+  returns from the existing read event path, active rows, bucket and
+  reloads. No new TT synchronizations. A positive delay from return to
+  next submit is a lower bound on exposed host work. A submit before
+  the prior return counts as overlap. Prefill breaks these intervals.
+  CPU tests passed for synthetic overlap and a 3 ms host gap, plus
+  the adapter's reload, cancellation and mask fixtures. Diagnostic
+  recording is off by default.
