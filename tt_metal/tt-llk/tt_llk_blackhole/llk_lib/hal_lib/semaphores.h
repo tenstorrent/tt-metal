@@ -14,4 +14,7 @@ namespace hal_lib
 // Unpack <-> math handshake for unpack-to-Dst tiles: the unpacker posts it, math takes it.
 inline constexpr hal::sync::Semaphore UNPACK_TO_DEST_SEM = hal::sync::Semaphore::S2;
 
+// Math -> unpack handshake for unpack-to-Dst tiles: math posts it, unpack takes it.
+inline constexpr hal::sync::Semaphore MATH_DONE_SEM = hal::sync::Semaphore::S7;
+
 } // namespace hal_lib

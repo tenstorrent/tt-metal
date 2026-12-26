@@ -69,7 +69,6 @@ inline void _llk_math_topk_xl_copy_(const std::uint32_t dst_index, const std::ui
 
     if (elements_this_tile != 0 && is_32bit_input(dst_format, dst_format))
     {
-        hal_lib::math_unpack_to_dest_math_ready();
         // clear to -inf first for padding
         if (elements_this_tile < 1024)
         {
@@ -77,6 +76,7 @@ inline void _llk_math_topk_xl_copy_(const std::uint32_t dst_index, const std::ui
             hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
             hal_lib::clear_dst_reg_addr();
         }
+        hal_lib::math_unpack_to_dest_math_ready();
         hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_index);
         hal_lib::math_unpack_to_dest_tile_ready();
 
