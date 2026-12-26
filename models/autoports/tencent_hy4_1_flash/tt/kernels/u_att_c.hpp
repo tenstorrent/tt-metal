@@ -40,6 +40,25 @@ sfpi_inline vFloat a_exp16(vFloat x) {  // exp(x / 16) rounded to bf16 (exp_21f)
     f = (f * vConstFloatPrgm2 + vConstFloatPrgm1) * f + EXP_21F_C0;
     return convert<vFloat16b>(setexp(f, e), RoundMode::Nearest);
 }
+#if U_ROT > 1
+// the query's rotary part (tiles 0, 1) -> U_ROT copies of it (tiles 2p, 2p + 1), copy p with the places p, p + U_ROT .. only, the others 0
+inline void a_rotary_split() {
+    for (int i = 0; i < 64; ++i) {
+        const int odd = i & 1;
+        vFloat x = dst_reg[i];
+#if U_ROT == 4
+        vFloat y = x;
+        v_if((vConstTileId & 2) != 0) { x = 0.0f; }
+        v_else { y = 0.0f; }
+        v_endif;
+        dst_reg[i + 64 * (odd + 2)] = y;
+        dst_reg[i + 64 * (3 - odd)] = 0.0f;
+#endif
+        dst_reg[i + 64 * (1 - odd)] = 0.0f;
+        dst_reg[i + 64 * odd] = x;
+    }
+}
+#endif
 // scores [32 heads x 32 tokens] -> exp(S / 16), 0 for the tokens from `valid` on
 inline void a_exp(int valid) {
     for (int f = 0; f < 4; ++f) {
@@ -128,6 +147,19 @@ struct AttendC {
         pack_reconfig_data_format<true>(bnd::C_O32);
         tile_regs_release();
     }
+#if U_ROT > 1
+    void rotary_split() const {
+        begin_sfpu(A_IN1);
+        pack_reconfig_data_format<true>(A_IN1);
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < 2; ++t) { rd_at(A_IN1, B + UQT + (16 + t) * 2048); copy_tile(A_IN1, 0, t); }
+        BSFPU(a_rotary_split);
+        to_pack();
+        for (uint32_t t = 0; t < 2 * U_ROT; ++t) { wr_at(A_IN1, B + UQM + t * 2048); pack_tile<true>(t, A_IN1, 0); }
+        tile_regs_release();
+        readback();
+    }
+#endif
     // S = Q . L^T of n units at once, their exponentials
     void scores(uint32_t units, uint32_t n, uint32_t valid) const {
         reconfig_full_operand<SrcOrder::Reverse>(A_IN0, A_IN1);
@@ -135,7 +167,14 @@ struct AttendC {
         matmul_block_init(A_IN0, A_IN1, 1, n, 1, 1);
         UNPACK((_llk_unpack_AB_matmul_set_in1_column_stride_(2048 >> 4, 18)));
         tile_regs_acquire();
-        for (uint32_t j = 0; j < 18; ++j) {
+#if U_ROT > 1
+        for (uint32_t j = 0; j < 2 * U_ROT; ++j) {
+            rd_at(A_IN0, B + UQM + j * 2048);
+            rd_at(A_IN1, units + (16 + (j & 1)) * 2048);
+            matmul_block(A_IN0, A_IN1, 0, 0, 0, 1, n, 1, 1);
+        }
+#endif
+        for (uint32_t j = U_ROT > 1 ? 2 : 0; j < 18; ++j) {
             const uint32_t t = j < 2 ? 16 + j : j - 2;
             rd_at(A_IN0, B + UQT + t * 2048);
             rd_at(A_IN1, units + t * 2048);
@@ -168,6 +207,9 @@ struct AttendC {
     void attend() const {
         here(QRD);
         stamp_in(0);
+#if U_ROT > 1
+        rotary_split();
+#endif
         for (uint32_t b = 0;; ++b) {
             here(RD_A);
             here(RD_B);

@@ -283,7 +283,7 @@ def looks(t):
 def waits(k, flags):
     """the kernels of k against WAITS and the flags whose places were checked -> what does not fit"""
     src = open(f"{k}/../decode16/program.py").read()
-    bad = [f"the default of {n} is not {v}" for n, v in (("HY41_GUESS", '"0"'), ("HY41_KWHEN", '"0"'), ("HY41_SUM", '"0"')) if f'os.environ.get("{n}", {v})' not in src]
+    bad = [f"the default of {n} is not {v}" for n, v in (("HY41_GUESS", '"0"'), ("HY41_KWHEN", '"0"'), ("HY41_SUM", '"0"'), ("HY41_ROT", '"1"')) if f'os.environ.get("{n}", {v})' not in src]
     todo, seen = [f for f in re.findall(r'"(u_\w+\.cpp)"', src) if f != "u_lane_take.cpp"], {}  # that one: only of the deleted first sparse version, still in BEFORE
     while todo:
         f = todo.pop()

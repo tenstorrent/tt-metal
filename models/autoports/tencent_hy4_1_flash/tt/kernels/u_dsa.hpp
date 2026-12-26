@@ -19,7 +19,7 @@ constexpr uint32_t UIQ = 0x77000, UIT = UIQ + 0x2000, UIP = UIT + 0x800, UQST = 
                    UOB = UOS + 17 * T32, UCH = UOB + 16 * 2048, UDT = UCH + 8 * OPK, URC = UDT + T32, UOF = URC + T32, UHW = UOF + 2 * T32, UONES = UHW + T32, USINK = UONES + 2048,
                    UBD = USINK + 0x300, URDY = UBD + 32, UCL = UBD + 48, VUK = USINK + 0x400, VUK_BYTES = 0x10400;
 constexpr uint32_t BU = 7, BG = 8 * BU, BP = 2 * BU;  // a batch: units of 8 groups, groups, parts of 4 groups. Behind two batches: 16 groups on their way
-constexpr uint32_t UNITB = 18 * 2048, NUNIT = 16, UUN = VUK + VUK_BYTES, UUN_END = UUN + NUNIT * UNITB;
+constexpr uint32_t UNITB = 18 * 2048, NUNIT = 16, UUN = VUK + VUK_BYTES, UUN_END = UUN + NUNIT * UNITB, UQM = UUN_END, UQM_END = UQM + 8 * 2048;
 // lanes: the selection's block, then a slot per packet
 constexpr uint32_t LVK = LDSA, LIQ = LDSA + 0x5800, LQV = 0xB0000, LOC = 0xC2400, LDSA_END = LOC + 48 * OPK;
 constexpr uint32_t ULOG = 0xF6000;  // hub: a word per item, distinct experts; 512 B on, the clock when its output was sent

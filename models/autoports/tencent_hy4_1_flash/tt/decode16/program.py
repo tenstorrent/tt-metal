@@ -78,7 +78,7 @@ def defines(items, bail=0):
         raise ValueError("HY41_SPARSE: only 2 is left, the default; 1 (users of a sparse layer one after the other) is deleted, see DECODE16.md")
     d = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
     d += [("HAS_DSA", str(2 * int(any(k == DSA for k, _ in items))))]  # 2: all users at once (1 was the deleted first version)
-    return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), ("U_SUM", os.environ.get("HY41_SUM", "0"))]
+    return d + [("K_WHEN", os.environ.get("HY41_KWHEN", "0")), ("U_GUESS", os.environ.get("HY41_GUESS", "0")), ("U_SUM", os.environ.get("HY41_SUM", "0")), ("U_ROT", os.environ.get("HY41_ROT", "1"))]
 
 
 class Decode16:
@@ -119,7 +119,7 @@ class Decode16:
         self.ring = ring if ring is not None else ttnn.empty((1, 1, max(len(self.swa), 1) * rings * 32, M.KUNIT // 4), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         assert M.W_END <= M.END and M.KEND <= M.EVB and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
         assert M.VBK >= M.KL + 12 * M.KUNIT and M.VBK + V.VB_SIZE <= M.KL2 and M.VKK + V.VK_SIZE <= M.EVR and M.VUK_BYTES >= V.VU_SIZE and M.LVK + V.VL_SIZE <= M.LIQ and M.LDSA_END <= M.EVR
-        assert M.UW + 256 <= M.UIQ and M.UUN_END <= M.END and M.LDSA >= M.LCNT + 1024
+        assert M.UW + 256 <= M.UIQ and M.UQM_END <= M.END and M.LDSA >= M.LCNT + 1024
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
         self._table()

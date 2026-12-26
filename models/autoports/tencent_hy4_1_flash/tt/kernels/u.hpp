@@ -59,6 +59,11 @@ constexpr uint32_t OEX = PRIV, OSD = OEX + 48 * H32, OPR = OSD + 24 * H32, OGU =
 constexpr uint32_t OEG = PRIV, OHD = PRIV, TEV = HIGH;                                                       // TEV: this chip's engram inputs, 12 half tiles bf16
 // U_SUM: how the owners add up the W cores' partial sums that need no exact order (all but the experts'). 0: fp32 on the SFPU, 1: on the FPU, two at
 // a time, read as TF32 (11 significant bits) into an fp32 sum, 2: the parts of attention's and layer 0's output come as bf16 besides
+// U_ROT: passes over the rotary part of the sparse attention's scores (u_att_c.hpp), 1, 2 or 4. The FPU rounds each of a lane's 8 products to 2^-11 of
+// the largest one before it adds them; with more passes fewer places share a lane
+#ifndef U_ROT
+#define U_ROT 1
+#endif
 #ifndef U_SUM
 #define U_SUM 0
 #endif
