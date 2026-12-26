@@ -6,7 +6,34 @@
 #include "profile.hpp"
 
 #ifndef POST
+#if PROMPT_NORM & 3
+// Only column zero participates in the next row operation. Retain
+// full precision, moving a contiguous vector per tile. Reserve the
+// first two vectors for local sends and the rest for received data.
+inline void norm_column(uint32_t tile, uint32_t flat, bool sending) {
+    auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
+    auto* vec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flat);
+    for (uint32_t half = 0; half < 2; ++half) {
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint32_t r = half * 16 + i;
+            const uint32_t col = half * 512 + i * 16;
+            if (sending) {
+                vec[r] = src[col];
+            } else {
+                src[col] = vec[r];
+            }
+        }
+    }
+}
+#endif
+
 inline void normalize(uint32_t core) {
+#if PROMPT_NORM & 3
+    const uint32_t packed = get_write_ptr(37);
+    const uint32_t scalars = packed + 128;
+    const uint32_t receive = packed + 256;
+#endif
 #ifdef FP32_INPUT
     constexpr uint32_t bytes = 4096;
 #else
@@ -29,17 +56,33 @@ inline void normalize(uint32_t core) {
         noc_async_read_barrier();
         cb_push_back(0, 7);
         cb_wait_front(33, 1);
+#if PROMPT_NORM & 2
+        norm_column(get_read_ptr(33), packed, true);
+#endif
     }
     barrier(core);
     stamp(2);
     if (core < 4) {
         cb_reserve_back(7, 12);
+#if PROMPT_NORM & 2
+        for (uint32_t i = 0; i < 12; ++i) {
+            noc_async_read(peer_addr(core * 12 + i, packed), receive + i * 128, 128);
+        }
+        noc_async_read_barrier();
+        for (uint32_t i = 0; i < 12; ++i) {
+            norm_column(get_write_ptr(7) + i * 4096, receive + i * 128, false);
+        }
+#else
         for (uint32_t i = 0; i < 12; ++i) {
             noc_async_read(peer_addr(core * 12 + i, get_read_ptr(33)), get_write_ptr(7) + i * 4096, 4096);
         }
         noc_async_read_barrier();
+#endif
         cb_push_back(7, 12);
         cb_wait_front(8, 1);
+#if PROMPT_NORM & 1
+        norm_column(get_read_ptr(8), scalars, true);
+#endif
     }
 #ifdef RMS_MULTICAST
     if (core < 84) {
@@ -66,9 +109,18 @@ inline void normalize(uint32_t core) {
         cb_reserve_back(9, 4);
         for (uint32_t i = 0; i < 4; ++i) {
             const uint32_t row = (core + i) % 4;
+#if PROMPT_NORM & 1
+            noc_async_read(peer_addr(row, scalars), receive + row * 128, 128);
+#else
             noc_async_read(peer_addr(row, get_read_ptr(8)), get_write_ptr(9) + row * 4096, 4096);
+#endif
         }
         noc_async_read_barrier();
+#if PROMPT_NORM & 1
+        for (uint32_t i = 0; i < 4; ++i) {
+            norm_column(get_write_ptr(9) + i * 4096, receive + i * 128, false);
+        }
+#endif
         cb_push_back(9, 4);
     }
 #endif

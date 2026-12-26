@@ -171,6 +171,17 @@ def exercise(mesh, args):
             assert torch.equal(actual, shards(projected))
             compare_probe(first, projected, actual, f"project {kind}", [0, 1, 2, 3, 4, 5, 11, 12], width)
             sweep(first, projected, actual, f"project {kind}")
+            for schedule in args.norm_sweep:
+                with patch.dict(os.environ, CASCADE_PROMPT_NORM=str(schedule)):
+                    name = f"project {kind} RMS={schedule}"
+                    print(name, flush=True)
+                    first()
+                    torch.testing.assert_close(shards(projected), actual, rtol=0, atol=0)
+                    if args.benchmark:
+                        benchmark(mesh, first, name, length)
+                    if args.profile:
+                        profile(first, [0, 1, 2, 3, 4, 5, 11, 12], width)
+                    torch.testing.assert_close(shards(projected), actual, rtol=0, atol=0)
         for case in ("direct", "post"):
             if case not in args.cases or (case == "direct" and idx != 0):
                 continue
@@ -279,6 +290,7 @@ if __name__ == "__main__":
     parser.add_argument("--striped", action="store_true")
     parser.add_argument("--unicast", action="store_true")
     parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--norm-sweep", type=int, nargs="+", default=[])
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)
     parser.add_argument("--sweep", action="store_true")

@@ -207,6 +207,14 @@ def _run(
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
     if pipeline:
         flags.append(("PIPE_POST", "1"))
+    if not post:
+        norm_mode = int(os.getenv("CASCADE_PROMPT_NORM", "0"))
+        if norm_mode not in range(8):
+            raise ValueError("Unknown prompt RMS schedule")
+        if norm_mode:
+            flags.append(("PROMPT_NORM", str(norm_mode)))
+        if norm_mode & 3:
+            cbs.append(_cb(37, 1))
     if broadcast_rms:
         flags.append(("RMS_MULTICAST", "1"))
     if overlap_rows:

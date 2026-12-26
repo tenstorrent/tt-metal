@@ -3,12 +3,54 @@
 #include "prompt_math.hpp"
 
 #ifndef POST
+#if PROMPT_NORM & 4
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+template <int n, bool square>
+inline void cascade_prompt_terms() {
+#pragma GCC unroll 4
+    for (int b = 0; b < 8; ++b) {
+        sfpi::vFloat sum = sfpi::dst_reg[0];
+#pragma GCC unroll 3
+        for (int i = 1; i <= n; ++i) {
+            const sfpi::vFloat x = sfpi::dst_reg[32 * i];
+            if constexpr (square) {
+                // Keep the separately rounded multiplication and sum.
+                sum += sfpi::abs(x * x);
+            } else {
+                sum += x;
+            }
+        }
+        sfpi::dst_reg[0] = sum;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
+template <uint32_t cb, int n, bool square>
+inline void norm_terms(uint32_t base) {
+    for (int j = 0; j < n; ++j) {
+        copy_tile(cb, base + j, 1 + j);
+    }
+    constexpr auto mode = square ? VectorMode::RC : VectorMode::C;
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_prompt_terms, (n, square), 0, mode));
+}
+#endif
+
 inline void normalize(uint32_t core) {
     if (core < 48) {
         cb_wait_front(0, 7);
         tile_regs_acquire();
         reconfig_data_format_srca(0);
         copy_init(0);
+#if PROMPT_NORM & 4
+        copy_tile(0, 0, 0);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 0, 0);
+        norm_terms<0, 3, true>(1);
+        norm_terms<0, 3, true>(4);
+#else
         for (uint32_t i = 0; i < 7; ++i) {
             uint32_t d = i != 0;
             copy_tile(0, i, d);
@@ -19,6 +61,7 @@ inline void normalize(uint32_t core) {
                 add_binary_tile(0, 1, 0);
             }
         }
+#endif
         fixed_row_sum<32>();
         emit<33>();
         cb_pop_front(0, 7);
@@ -29,11 +72,18 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(7);
         copy_init(7);
         copy_tile(7, 0, 0);
+#if PROMPT_NORM & 4
+        norm_terms<7, 3, false>(1);
+        norm_terms<7, 3, false>(4);
+        norm_terms<7, 3, false>(7);
+        norm_terms<7, 2, false>(10);
+#else
         add_binary_tile_init();
         for (uint32_t i = 1; i < 12; ++i) {
             copy_tile(7, i, 1);
             add_binary_tile(0, 1, 0);
         }
+#endif
         binop_with_scalar_tile_init();
         mul_unary_tile(0, 0x39c30c31, VectorMode::C);
         add_unary_tile(0, 0x3727c5ac, VectorMode::C);
