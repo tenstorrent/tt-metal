@@ -179,6 +179,21 @@ Four texts from GPQA-10 (gpqa10_a), 12,050 tokens, 11,188 of them written by the
 device's weight formats against fp32, everything else fp32 (KL mean / p95 / top-1): own_chem 0.0143 / 0.056 / 95.8, own_quantum 0.0181 / 0.074 /
 95.2, own_phys 0.0121 / 0.056 / 96.7, own_bio 0.0296 / 0.142 / 94.6; all 0.0169 / 0.069 / 95.6, before 2048 0.0178, behind it 0.0155.
 The hand-written texts above gave 0.0106 / 0.057 / 97.0: they understate what the formats cost. Accuracy is judged on own_* from here on.
+
+On the boards, one-user program, all 42 layers (0e1ebf65a21, log 1226_062929_model), KL mean / p95 / top-1:
+
+| Text | Boards | Host simulation of the formats |
+|---|---|---|
+| own_chem | 0.0143 / 0.056 / 95.8 | 0.0143 / 0.056 / 95.8 |
+| own_quantum | 0.0178 / 0.073 / 95.3 | 0.0181 / 0.074 / 95.2 |
+| own_phys | 0.0121 / 0.057 / 96.6 | 0.0121 / 0.056 / 96.7 |
+| own_bio | 0.0298 / 0.141 / 94.6 | 0.0296 / 0.142 / 94.6 |
+| all 11,188 tokens | 0.0168 / - / 95.6 | 0.0169 / 0.069 / 95.6 |
+
+Behind position 2048 (4,424 tokens): KL 0.0155, top-1 95.4. The program adds no measurable error to that of the weight formats.
+Bounds from here on, over the four texts together: KL mean at most 0.020, top-1 at least 95.0, and behind 2048 no worse than before it by more than
+1 point of top-1. They hold for every program (one user, 16 users, prefill) and every change of precision.
+
 Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives, of which the formats explain about 0.014; whether
 the device sampler adds the rest is to be checked on replies whose token ids were logged.
 
