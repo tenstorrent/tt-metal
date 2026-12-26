@@ -1,5 +1,5 @@
 """Attention of one global layer at late starts: time of the stage per half-chunk (256 tokens), by ablation. Usage: START[,START..] [VARIANT..]
-The KV contents do not matter for the time (zeros). VARIANT = NAME:DBG:EXP[:KV_HALF[:R]], DBG as in compute.cpp, EXP 1: the cubic exp; KV_HALF: half the KV ring, blocks; R: tile rows per core."""
+The KV contents do not matter for the time (zeros). VARIANT = NAME:DBG:EXP[:KV_HALF[:R]], DBG as in compute.cpp, EXP 1: the short form of the exp, same bits (up to c0e17c38637: a cubic exp); KV_HALF: half the KV ring, blocks; R: tile rows per core."""
 import os, sys
 import numpy as np, torch, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, kv as KV, layout as L, prefill as P

@@ -2,7 +2,7 @@
 full N          a cold prompt of N tokens from start to end, then the estimate from sampled chunks next to it
 sample N        only the estimate: 512-token chunks at 17 starts (KV pool of N tokens), integrated over the starts
 suffix N        one chunk of 256 and of 512 tokens behind cached prefixes of 4096 .. N tokens, next to its floor
-stages N        4 layers (0-3) with stage stamps at several starts up to N: where the time goes
+stages N [RxNH] 4 layers (0-3) with stage stamps at several starts up to N: where the time goes; 1x1: the 128-token bucket
 The contents of the KV cache do not matter for the time: the token ids are made up."""
 import os, subprocess, sys, time
 import numpy as np, torch, ttnn
@@ -37,7 +37,8 @@ try:
     starts = sorted({min(N - 8 * C, round(N * i / 16 / C) * C) for i in range(17)})
     print("LONG loaded", flush=True)
     if mode == "stages":
-        prog = pf.build(P.Plan(2, 2), prof=True)
+        R, NH = map(int, (sys.argv[3] if len(sys.argv) > 3 else "2x2").split("x"))
+        prog, ids = pf.build(P.Plan(R, NH), prof=True), ids[: 128 * R * NH]
         for s in (0, 32768, 131072 - C, N // 4, N // 2, N - C):
             if s <= N - C:
                 for _ in range(2):
