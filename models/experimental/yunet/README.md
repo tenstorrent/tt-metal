@@ -96,7 +96,7 @@ The web demo provides a FastAPI server for inference and a Streamlit client for 
 
 ```bash
 cd models/experimental/yunet/web_demo/server
-pip install fastapi uvicorn python-multipart
+uv pip install fastapi uvicorn python-multipart
 ./run_server.sh
 ```
 
@@ -123,7 +123,7 @@ Alternatively, run the client on the server:
 
 ```bash
 cd models/experimental/yunet/web_demo/client
-pip install streamlit streamlit-webrtc opencv-python requests av
+uv pip install streamlit streamlit-webrtc opencv-python requests av
 ./run_client.sh
 ```
 
