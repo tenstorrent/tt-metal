@@ -674,7 +674,7 @@ FORCE_INLINE void noc_async_read_set_state(uint64_t src_noc_addr, uint8_t noc = 
  * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB              | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
- * | inc_num_issued (template argument)| Whether issued read counter should be increment    | uint32_t  | Any uint32_t number | False    |
+ * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
  * | skip_cmdbuf_chk (template arg)    | Skip the cmd buf ready poll on the first burst     | bool      | true or false       | False    |
  *
  * Set skip_cmdbuf_chk only when read_cmd_buf is known to be ready: on the first call after
