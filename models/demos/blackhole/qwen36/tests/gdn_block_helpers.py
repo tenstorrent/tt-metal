@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from models.demos.blackhole.qwen36.tt.kv_cache_spec import choose_block_size, gdn_state_shapes
+from models.demos.blackhole.qwen36.tt.kv_cache_spec import choose_block_size, gdn_state_shapes, planned_dram_banks
 
 
 @dataclass(frozen=True)
@@ -32,16 +32,24 @@ class StepState:
 class PluginLayout:
     """KV cache groups as vLLM's ``_get_kv_cache_groups_uniform_page_size`` forms them for a hybrid model: the attention
     layers in one group, the GDN layers in groups of the same size (layers[g::num_groups]), and the layer at position j
-    of every group in layer slot j (the plugin's ``tensor_idx``)."""
+    of every group in layer slot j (the plugin's ``tensor_idx``). ``block_size``: by default the smallest block that
+    holds one GDN state on ``banks`` DRAM banks per device (by default planned_dram_banks()), as qwen36_kv_cache_spec
+    picks it."""
 
-    def __init__(self, attention, kv_heads, head_dim, dims, kv_bf8, num_blocks, block_size=None):
+    def __init__(self, attention, kv_heads, head_dim, dims, kv_bf8, num_blocks, block_size=None, banks=None):
         attn = [i for i, a in enumerate(attention) if a]
         gdn = [i for i, a in enumerate(attention) if not a]
         assert attn and len(gdn) % len(attn) == 0, "the GDN layers must fill whole groups of the attention-group size"
         n_groups = len(gdn) // len(attn)
         self.gdn_groups = [gdn[g::n_groups] for g in range(n_groups)]
         if block_size is None:
-            block_size, _ = choose_block_size(kv_heads=kv_heads, head_dim=head_dim, kv_bf8=kv_bf8, dims=dims)
+            block_size, _ = choose_block_size(
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                kv_bf8=kv_bf8,
+                dims=dims,
+                banks=planned_dram_banks() if banks is None else banks,
+            )
         self.block_size = block_size
         self.num_blocks = num_blocks
         shapes, dtypes = gdn_state_shapes(dims)
@@ -56,7 +64,10 @@ class PluginLayout:
 
     @classmethod
     def for_model(cls, model, num_blocks, block_size=None, kv_bf8=None):
-        from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnDims, kv_cache_bf8_enabled
+        """The layout of ``model`` for the DRAM bank count of its mesh device, which GdnBlockState plans the GDN state
+        for. GdnLayoutError when an explicit ``block_size`` cannot hold the GDN state on that device."""
+        from models.demos.blackhole.qwen36.tt.gdn_block_state import _dram_banks
+        from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnDims, kv_cache_bf8_enabled, plan_gdn_block_layout
 
         if kv_bf8 is None:  # follow the model's real cache dtype (QWEN_SDPA_BF8, default on), as the plugin does
             kv_bf8 = kv_cache_bf8_enabled()
@@ -64,7 +75,17 @@ class PluginLayout:
         a = model.args
         dims = GdnDims(nk=a.gdn_nk_tp, nv=a.gdn_nv_tp, dk=a.gdn_dk, dv=a.gdn_dv, kconv=a.gdn_conv_kernel_size)
         attention = [layer.is_full_attention for layer in model.layers]
-        return cls(attention, a.n_local_kv_heads, a.head_dim, dims, kv_bf8, num_blocks, block_size)
+        banks = _dram_banks(model.mesh_device)
+        if block_size is not None:
+            plan_gdn_block_layout(
+                block_size=block_size,
+                kv_heads=a.n_local_kv_heads,
+                head_dim=a.head_dim,
+                kv_bf8=kv_bf8,
+                dims=dims,
+                banks=banks,
+            )
+        return cls(attention, a.n_local_kv_heads, a.head_dim, dims, kv_bf8, num_blocks, block_size, banks=banks)
 
     @property
     def num_groups(self):
