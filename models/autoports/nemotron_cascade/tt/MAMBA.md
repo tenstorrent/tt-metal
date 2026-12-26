@@ -842,3 +842,43 @@ and paired updates for every physical length of the standalone
 compact scan. The previous unsplit behavior remains reachable with
 `CASCADE_FAST_SCAN=0` before creating traces. The optional joined
 post-projection experiment retains its original buffers and schedule.
+
+### Pack the input projection's inverse RMS
+
+Each of four scale producers previously served 84 full 4 KiB reads,
+a 10,752-cycle endpoint floor at 32 bytes per cycle. Only column
+zero of each FP32 tile enters the normalization. Pack these 32
+scalars into 128 contiguous bytes, preserving all bits. The new
+endpoint floor is 336 cycles per producer before message overhead.
+At d73048ca887, 23,806 cycles from inverse to normalized inputs
+at T128 included an overlapping DRAM read. The target was 4–8k
+cycles per group, plus 1–2k from scheduling three terms per SFPU
+call. Retain the fixed summation order and separate FP32 rounding
+of multiplication and addition. A second transfer trial also packs
+the 12 partial sums entering the inverse. Schedule bits in
+`CASCADE_PROMPT_NORM` are 1 for the inverse transfer, 2 for the
+partial sums and 4 for grouped accumulation.
+
+| Schedule | T128 M | T128 GQA | T1024 M | T1024 GQA | T128 M embedding | T128 GQA BF16 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 85.373 | 72.214 | 565.384 | 528.100 | 121.032 | 67.877 |
+| 1 | 84.968 | 69.331 | 545.371 | 506.762 | | |
+| 3 | 85.856 | 71.873 | | | | |
+| 4 | 85.877 | 70.341 | | | | |
+| 5 | 85.142 | 67.384 | 534.905 | 494.461 | 116.781 | 63.507 |
+| 7 | 85.227 | 70.092 | 551.322 | 513.471 | 118.929 | 65.835 |
+
+Times are µs at 8f3b252b6ac. The first four columns use FP32
+residuals. The last M group at T1024 dropped 11,439 → 7,623 cycles
+on inverse transfer and normalization with mask 5. The preceding two
+stages dropped 16,738 → 14,787 cycles. Mask 7 added about 3k cycles
+to unpack 12 partials. Select 5. The T128 M case still waited for
+weights and saw little change. The T1024 projection saving predicts
+0.903 ms across 23 Mamba and 6 attention layers. Reproduce with
+`tt.test_prompt_projection --cases project --benchmark --profile
+--fp32 --norm-sweep 1 3 4 5 7`, repeating with `--length 1024
+--norm-sweep 1 5 7` and separately with `--embed --norm-sweep 5 7`
+without `--fp32`. Each variant produced exactly the same projection
+as the baseline and the B32 oracle at every checked position and
+rank. Estimate 0.15 h, active 0.06 h plus 97.02 s device and 1.90 h
+queued.

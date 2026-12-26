@@ -215,7 +215,7 @@ def _run(
                 raise ValueError("Unsupported dual projection schedule")
             if dual:
                 flags.append(("PROMPT_DUAL", str(dual)))
-        norm_mode = int(os.getenv("CASCADE_PROMPT_NORM", "0"))
+        norm_mode = int(os.getenv("CASCADE_PROMPT_NORM", "5"))
         if norm_mode not in range(8):
             raise ValueError("Unknown prompt RMS schedule")
         if norm_mode:
