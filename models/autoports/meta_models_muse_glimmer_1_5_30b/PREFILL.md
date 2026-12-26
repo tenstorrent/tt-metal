@@ -188,6 +188,30 @@ and computes that block again). So no score meets old contents, provided the cal
 `tests/test_prefill_stale.py` fills every K, V outside the prefix with +-1e30 and compares bits:
 passes with both exps (595defa5c5b), for a full prefill and for a suffix from token 4133 in chunks of 512, 256 and 128; the control sees the values.
 
+### From 2988 to 1600 cycles per block and row: bounds, written before building
+
+Model of one block with two rows (S scores 768, E exp on the pack thread, V value sums 768, W row sums 64 cycles per row): S, then E
+over S, E over V, V, 2 W, plus a rest. The two exps measured fix its numbers: 12 cycles per vector for the short exp and 17.6 for the
+in-tree one, and a rest of 1240 cycles per block for packs, inits, format changes and waits. Not measured apart yet; the ablation with the
+short exp is queued (`k_abl`: without exp, scores, values, sums, everything).
+
+| idea, same bits | cycles per row | global attention at 1048576, s | at 131072, s |
+|---|---|---|---|
+| now, short exp | 2988 | 322 | 5.14 |
+| a: exp in 8 issue slots instead of 12 (SFPLOADMACRO carries one MAD, one simple operation, the rounding and the store) | 2476 | 267 | 4.26 |
+| b: scores and exp in halves of 2 tiles, value sums carried over to the next block, so that each exp half hides an FPU section | 2604 | 281 | 4.48 |
+| a + b | 2348 | 253 | 4.04 |
+| c: half of the rest gone | 2678 | 289 | 4.61 |
+| a + b + c | 2038 | 220 | 3.51 |
+| FPU alone | 1600 | 173 | 2.75 |
+
+Carrying value sums over without the halves gives nothing: DEST has two banks, so an exp hides one FPU section wherever it stands.
+
+Decode's stall is not expected here, by reading LLK's order, not by measurement: an MVMUL waits when it adds to the DEST rows of the one
+before (8-row tiles meet the same rows every second MVMUL, decode's halves every fourth, which was enough). With 32-row tiles DEST
+moves on by 8 rows each time and meets the same rows after 8. The other two decode gains do not carry over directly: the block
+transport is already hidden, and inits are idea c.
+
 ## Design
 
 One program per chip loops over all layers for a chunk. Buckets (R tile rows per core, half-chunks NH): 1x1, 2x1, 2x2 = 128,
