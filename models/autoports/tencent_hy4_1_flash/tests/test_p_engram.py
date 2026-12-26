@@ -34,7 +34,7 @@ def main(layer, T, text):
         consts = F.dram(m, np.repeat(F.boundary_constants(np.zeros(3072, np.float32), *Hc(ck).start(layer, True))[None], 4, 0), 16384)
         ec = F.dram(m, np.repeat(F.engram_constants(w, [layer])[None], 4, 0), 16384)
         f = F.Frame(m, T)
-        v = F.dram(m, F.engram_input(f, rows, ids), 16384)
+        v = F.dram(m, F.engram_input(rows, F.engram_masks(ids)), 16384)
         f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
         E = F.Engram(f, layer, off, 11)
         e = F.Edge(f, None, E.end, F.IMG + F.MIMG, 16)

@@ -235,7 +235,10 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
         at = 0
         while at < n - 1:
             k = min(sizes[-1], (edge if at < edge else n - 1) - at)
+            t0 = time.perf_counter()
             p.chunk(0, ids[at : at + k + 2], at, k)
+            if at == 0:
+                host.append((time.perf_counter() - t0) * 1e3)
             at += k
 
     def tail():
@@ -255,7 +258,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
         times.append((time.perf_counter() - t0) * 1e3)
         return tail()
 
-    times = []
+    times, host = [], []  # host: until p.chunk returns for the first chunk
     a = prefilled()
     if u.d.stuck_report():
         sys.exit("RES FAIL stuck")
@@ -288,6 +291,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
         k, top1 = metrics.compare(x, y)
         kl[name[:9] + name[-6:]] = k.mean()
         print(f"RES {text} {n} {name}: KL mean {k.mean():.4f}, first {k[0]:.4f}, max {k.max():.4f}, same top token {np.mean(top1):.3f}, n {len(k)}", flush=True)
+    print(f"RES {text} {n}: the host is through with the first chunk in {min(host):.1f} ms (all {[round(t, 1) for t in host]})", flush=True)
     ttnn.synchronize_device(m)
     t0 = time.perf_counter()
     fill()
