@@ -5,6 +5,7 @@
 Select it with TT_MODEL_CLASS_OVERRIDES (serve/launch.sh does). Environment:
   MUSE_GENERATOR        module:Class of the model behind the adapter (tt/standin.py for the stand-in)
   MUSE_KV_POOL_TOKENS   tokens in the shared KV pool
+  MUSE_SPECULATE        1: the DFlash-2 drafter is loaded (serve/launch.sh sets it together with --speculative-config)
   MUSE_STATS_FILE       JSON of the counters below, rewritten every few seconds
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ import torch
 from loguru import logger
 
 from .sampling_ref import MAX_TOP_K, VOCAB
+from .speculator import Answer, Speculator
 
 GENERATOR = "models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator:Generator"
 KV_POOL_TOKENS = 1048576
@@ -83,7 +85,10 @@ class Stats:
     def __init__(self):
         self.c = dict.fromkeys(
             "decode_steps host_sampled_steps decode_tokens host_sampled_tokens reloads table_ranges prefill_calls "
-            "prefill_rows prefill_tokens realigned_tokens host_sampled_prefills".split(),
+            "prefill_rows prefill_tokens realigned_tokens host_sampled_prefills "
+            # cycles on the device, requests in them, tokens they gave; the plugin's steps they answered; starts from host state;
+            # verifies done one position at a time
+            "spec_cycles spec_users spec_tokens spec_steps spec_reloads spec_by_steps".split(),
             0,
         )
         self.prefill_s = 0.0
@@ -133,7 +138,13 @@ class MuseGlimmerForCausalLM:
         # Penalties, logprobs, min_p, grammars and logit bias are sampled on the host from the full logits.
         supports_device_penalties=False,
         host_resume_sampling_history=True,
+        # Speculation (used only when the launch asks for it): the model drafts, verifies and accepts on the device.
+        supports_spec_decode=True,
+        spec_requirements=["device_propose"],
+        spec_ids_are_sampled=True,
+        supports_async_spec_decode=True,
     )
+    SPEC_K = ((1, 15), (2, 7), (4, 3))  # drafts by users: 16 rows in all; above 4 users the plain lanes are faster
 
     # vLLM inspects this protocol before the TT loader takes over; nothing calls it.
     def embed_input_ids(self, input_ids):
@@ -165,6 +176,21 @@ class MuseGlimmerForCausalLM:
         self.kv = None
         self.slot_seed = [secrets.randbits(64) for _ in range(self.max_batch)]
         return self
+
+    @classmethod
+    def spec_plan(cls, vllm_config, max_num_seqs, requested_k):
+        from vllm_tt_plugin.spec_decode import SpecPlan, SpecReject
+
+        k = max(k for _, k in cls.SPEC_K)
+        if requested_k < k:
+            return SpecReject(f"the drafter's block is {k + 1} tokens", (k,))
+        rows = [e for e in cls.SPEC_K if e[0] < max_num_seqs]
+        rows += [(max_num_seqs, next((d for n, d in cls.SPEC_K if n >= max_num_seqs), 0))]
+        return SpecPlan(
+            effective_k=k, lanes_per_request=1, extra_bytes_per_seq=0,
+            extra_bytes_per_token=4 * 5 * 2 * 34816 // 128,  # five layers, two heads per chip
+            accept_modes=("argmax_ids", "logits"), drafter_state="internal", supports_narrow_decode=True, k_by_rows=tuple(rows),
+        )  # fmt: skip
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len=None, **kwargs):
@@ -201,6 +227,9 @@ class MuseGlimmerForCausalLM:
         self.positions = np.full(self.max_batch, -1, np.int64)  # the device's positions
         self.gen.allocate_kv(blocks, self.block, width)
         self.kv = (blocks, self.block)
+        self.spec = None
+        if os.environ.get("MUSE_SPECULATE") == "1":
+            self.spec = Speculator(self.gen, blocks, self.block, width, self.max_seq_len, self.stats)
         logger.info("Muse KV pool: {} blocks of {} = {} tokens, table width {}", blocks, self.block,
                     blocks * self.block, width)  # fmt: skip
         return self.kv
@@ -249,7 +278,14 @@ class MuseGlimmerForCausalLM:
                 PrefillRow(tokens[i, :end].astype(np.int32), aligned, end, blocks, bool(mask[i]), params, seed, slot)
             )
         t0 = time.monotonic()
-        out = self.gen.prefill(rows, on_device)
+        if self.spec is None:
+            out = self.gen.prefill(rows, on_device)
+        else:
+            with self.spec.lock:
+                self.spec.disturbed()
+                out = self.gen.prefill(rows, on_device)
+                for r in rows:
+                    self.spec.cover.fill(r.blocks, r.start, r.end)
         self.stats.prefill_s += time.monotonic() - t0
         self.stats.add(
             prefill_calls=1, prefill_rows=n, prefill_tokens=sum(r.end - r.start for r in rows), realigned_tokens=moved,
@@ -284,7 +320,8 @@ class MuseGlimmerForCausalLM:
     def decode_forward(
         self, tokens, start_pos, page_table, kv_cache, *, reload_inputs=True, reload_page_table=False,
         reload_sampling_params=False, reset_sampling_state=False, sampling_params=None, slot_remap=None,
-        enable_trace=True, read_from_device=True, prompt_tokens=None, output_tokens=None, **kwargs,
+        enable_trace=True, read_from_device=True, prompt_tokens=None, output_tokens=None, num_valid_drafts=None,
+        accepted_counts=None, spec_mode=None, one_by_one=False, **kwargs,
     ):  # fmt: skip
         unknown = {k for k, v in kwargs.items() if v is not None}
         if unknown:
@@ -299,6 +336,16 @@ class MuseGlimmerForCausalLM:
             raise ValueError(f"decode batch {batch} is not one of {self.tt_supported_decode_batch_sizes}")
         if slot_remap is not None:
             self.slot_seed = [self.slot_seed[int(j)] for j in slot_remap]
+        if spec_mode is not None:
+            return self._verify(tokens, start_pos, page_table, num_valid_drafts, spec_mode, sampling_params)
+        if self.spec is not None and on_device and reload_inputs and not one_by_one:
+            # The stream's next token, on the host: the plugin then proposes, and verifies from the next step on.
+            block = np.asarray(tokens).reshape(batch, 1), np.asarray(start_pos).reshape(batch, 1)
+            a = self._stream(*block, page_table, np.zeros(batch, np.int32), sampling_params)
+            if a is not None:
+                self.stats.add(decode_steps=1, decode_tokens=len(a.asked), reloads=1)
+                self.stats.report()
+                return torch.from_numpy(self.spec.answer(a).astype(np.int64))
         inputs = None
         if reload_inputs:
             pos = np.asarray(start_pos).reshape(-1).astype(np.int64)
@@ -317,7 +364,7 @@ class MuseGlimmerForCausalLM:
                 np.asarray(sampling_params.top_p, np.float32),
                 np.array([self._seed(r, s) for r, s in enumerate(sampling_params.seed)], np.uint64),
             )
-        out = self.gen.decode(DecodeStep(batch, inputs, self.table, dirty, sampling, on_device))
+        out = self._plain(DecodeStep(batch, inputs, self.table, dirty, sampling, on_device))
         live = self.positions >= 0
         self.positions[live] += 1
         self.stats.add(
@@ -329,12 +376,84 @@ class MuseGlimmerForCausalLM:
             return self.process_decode_output_host(out, is_tokens=on_device)
         return _Pending(out)
 
+    def _plain(self, step):
+        if self.spec is None:
+            return self.gen.decode(step)
+        with self.spec.lock:
+            self.spec.disturbed()
+            return self.gen.decode(step)
+
+    # ---- speculation
+    def _stream(self, tokens, positions, page_table, valid, sampling_params):
+        """the step's rows as an Answer of the speculator; None: they must be decoded plainly"""
+        live = np.flatnonzero(positions[:, 0] >= 0)
+        if not 0 < len(live) <= self.spec.max_users:
+            return None
+        drafts = [tokens[r, 1 : 1 + int(valid[r])].tolist() for r in live]
+        sp = sampling_params
+        params = [(float(sp.temperature[r]), int(sp.top_k[r]), float(sp.top_p[r]), self._seed(r, sp.seed[r])) for r in live]
+        table = np.asarray(page_table)
+        blocks = np.zeros((len(live), self.table.shape[1]), np.int32)
+        w = min(blocks.shape[1], table.shape[1])
+        blocks[:, :w] = table[live, :w]
+        streams = self.spec.begin(tokens[live, 0], positions[live, 0], blocks, params, drafts)
+        if streams is None:
+            return None
+        asked = [(int(r), s, int(positions[r, 0]), d) for r, s, d in zip(live, streams, drafts)]
+        return Answer(len(tokens), asked, tokens.shape[1])
+
+    def _verify(self, tokens, positions, page_table, valid, mode, sampling_params):
+        from vllm_tt_plugin.spec_decode import VerifyOutput
+
+        tokens, positions, valid = (np.asarray(x) for x in (tokens, positions, valid))
+        ids = mode == "argmax_ids"
+        if ids and self.spec is not None and sampling_params is not None:
+            a = self._stream(tokens, positions, page_table, valid, sampling_params)
+            if a is not None:
+                self.stats.add(decode_steps=1, decode_tokens=len(a.asked), reloads=1)
+                self.stats.report()
+                return VerifyOutput(mode, argmax_ids=_Pending(a, started=True))
+        # A request joined that no cycle can serve (host sampling, a fifth user): the block one position at a time, once.
+        steps, (batch, width) = [], tokens.shape
+        for j in range(1 + int(valid[positions[:, 0] >= 0].max())):
+            pos = np.where((positions[:, 0] >= 0) & (j <= valid), positions[:, j], -1)
+            x = self.decode_forward(torch.from_numpy(np.where(pos >= 0, tokens[:, j], 0)), torch.from_numpy(pos), page_table, self.kv,
+                                    reload_inputs=True, reload_sampling_params=ids, reset_sampling_state=ids,
+                                    sampling_params=sampling_params if ids else None, one_by_one=True)  # fmt: skip
+            steps.append(x)
+        self.stats.add(spec_by_steps=1)
+        out = torch.zeros((batch, width, *([] if ids else [VOCAB])), dtype=torch.int32 if ids else torch.float32)
+        for j, x in enumerate(steps):
+            out[:, j] = x[:, 0]
+        return VerifyOutput(mode, **{"argmax_ids" if ids else "logits": out})
+
+    def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
+        from vllm_tt_plugin.spec_decode import DraftOutput
+
+        rows = len(committed_tokens)
+        ids, n = torch.zeros((rows, num_drafts), dtype=torch.int32), torch.zeros(rows, dtype=torch.int32)
+        if self.spec is not None:  # rows the speculator does not know get none
+            tok, pos, count = (np.asarray(x) for x in (committed_tokens, committed_positions, accepted_counts))
+            for r in range(rows):
+                c = int(count[r]) - 1
+                if c >= 0 and pos[r, c] >= 0:
+                    d = self.spec.offer(int(pos[r, c]), int(tok[r, c]), num_drafts)
+                    ids[r, : len(d)], n[r] = torch.tensor(d, dtype=torch.int32), len(d)
+        return DraftOutput(ids, n)
+
+    # ---- reading
     def read_decode_output(self, out, async_read=False):
+        if isinstance(out, torch.Tensor) or (isinstance(out, _Pending) and isinstance(out.handle, Answer)):
+            return (out, []) if async_read else out  # on the host already, or waited for when it is read
         host, events = self.gen.read_start(out.handle)
         out = _Pending(host, started=True)
         return (out, events) if async_read else out
 
     def process_decode_output_host(self, out, is_tokens=False):
+        if isinstance(out, torch.Tensor):
+            return out
+        if isinstance(out, _Pending) and isinstance(out.handle, Answer):
+            return torch.from_numpy(self.spec.answer(out.handle))
         if not isinstance(out, _Pending):
             out = _Pending(out)
         host = out.handle if out.started else self.gen.read_start(out.handle)[0]

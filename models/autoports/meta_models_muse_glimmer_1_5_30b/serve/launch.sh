@@ -22,6 +22,7 @@ export HF_HOME=${HF_HOME:-$W/hf} HF_HUB_OFFLINE=1
 SNAP=${SNAP:-$(ls -d "$HF_HOME"/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/* | head -1)}
 CONTEXT=${CONTEXT:-1048576} USERS=${USERS:-16} BLOCK=${BLOCK:-128}
 CHUNK=${CHUNK:-4096} PREFILL_STEPS=${PREFILL_STEPS:-1} DECODE_STEPS=${DECODE_STEPS:-4}
+SPECULATE=${SPECULATE:-0} # 1: draft with the DFlash-2 model (tt/speculator.py); vLLM then refuses logit_bias and min_p
 TRACE_REGION=${TRACE_REGION:-200000000} L1_SMALL=${L1_SMALL:-0} # as tt/device.py
 HOST=${HOST:-127.0.0.1} HEALTH_S=${HEALTH_S:-2400} LIMIT_S=${LIMIT_S:-172800}
 RUN=${RUN:-$W/work/serve/run-$PORT}
@@ -36,6 +37,7 @@ export TT_MODEL_CLASS_OVERRIDES="MuseGlimmerTextForCausalLM=$A.generator_vllm:Mu
 export MUSE_TT_CACHE=${MUSE_TT_CACHE:-$W/work/tt_cache}
 export MUSE_KV_POOL_TOKENS=${MUSE_KV_POOL_TOKENS:-1048576}
 export MUSE_REPLY_LOG=${MUSE_REPLY_LOG:-$RUN/replies.jsonl} MUSE_STATS_FILE=${MUSE_STATS_FILE:-$RUN/stats.json}
+export MUSE_SPECULATE=$SPECULATE
 export VLLM_SERVER_DEV_MODE=1 VLLM_NO_USAGE_STATS=1 PYTHONUNBUFFERED=1 # /reset_prefix_cache; loopback only
 JOB=("$M/tools/devjob.sh" -t "$LIMIT_S" -w "$LIMIT_S" -n "serve-$PORT" --)
 case $MODE in
@@ -43,6 +45,8 @@ case $MODE in
   standin-board) export MUSE_GENERATOR=$A.standin:Generator;;
 esac
 
+SPEC=()
+[ "$SPECULATE" = 1 ] && SPEC=(--speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": 15}')
 CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --served-model-name "$MODEL"
   --host "$HOST" --port "$PORT"
   --hf-overrides '{"architectures": ["MuseGlimmerTextForCausalLM"]}'
@@ -54,7 +58,7 @@ CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --se
   --tool-parser-plugin "$M/serve/muse_parsers.py" --tool-call-parser muse_served --enable-auto-tool-choice
   --middleware reply_log.ReplyLog
   --additional-config "{\"tt\": {\"sample_on_device_mode\": \"all\", \"trace_mode\": \"all\", \"trace_region_size\": $TRACE_REGION, \"l1_small_size\": $L1_SMALL, \"decode_interleave_prefill_steps\": $PREFILL_STEPS, \"decode_interleave_decode_steps\": $DECODE_STEPS}}"
-  "$@")
+  "${SPEC[@]}" "$@")
 { echo "# $(date -u +%FT%TZ) mode=$MODE commit=$(cat "$CK/SNAP_COMMIT" 2>/dev/null || git -C "$CK" rev-parse --short HEAD) plugin=$(git -C "$W/vllm-tt-plugin" rev-parse --short HEAD)"
   env | grep -E '^(MUSE_|TT_|MESH_DEVICE|VLLM_|HF_HOME|PYTHONPATH)' | sort; printf '%q ' "${CMD[@]}"; echo; } > "$RUN/command.txt"
 cd "$RUN"

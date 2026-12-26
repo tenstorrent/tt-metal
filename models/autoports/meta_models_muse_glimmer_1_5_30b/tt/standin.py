@@ -9,6 +9,8 @@ token feedback raises here, or changes the text, instead of passing silently. Th
 
   MUSE_STANDIN_STEP_MS       device time of a decode step (default 0)
   MUSE_STANDIN_PREFILL_TPS   prefill tokens/s (default 0: instant)
+  MUSE_STANDIN_CYCLE_MS      device time of a speculation cycle (default 0)
+  MUSE_STANDIN_ACCEPT        chance that a draft is right (default 0.8)
   MUSE_STANDIN_WORDS         mean length of the reasoning and of the answer (default 24)
 """
 from __future__ import annotations
@@ -54,6 +56,10 @@ def next_state(state: int, token: int) -> int:
     return TEXT
 
 
+def token_seed(token) -> int:
+    return int(token) & 0x7FFFFFFF
+
+
 class _Ready:
     """A finished-at time standing in for a device event."""
 
@@ -77,6 +83,7 @@ def _fabric():
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = 32
+    spec_rows, spec_groups = 16, (1, 2, 4)
     fabric_config = _fabric()
 
     @classmethod
@@ -84,13 +91,14 @@ class Generator:
         self = cls()
         self.max_batch, self.max_seq_len = max_batch, max_seq_len
         self.step_s = float(os.environ.get("MUSE_STANDIN_STEP_MS", 0)) / 1e3
+        self.cycle_s = float(os.environ.get("MUSE_STANDIN_CYCLE_MS", 0)) / 1e3
         self.prefill_tps = float(os.environ.get("MUSE_STANDIN_PREFILL_TPS", 0))
         self.mean = int(os.environ.get("MUSE_STANDIN_WORDS", 24))
         self.busy_until = 0.0
         words, self.copy_after = self._vocabulary()
         self.favourites, self.words = words[:3], words[3:]
         self.checked = dict.fromkeys(
-            "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows".split(), 0
+            "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows spec_cycles".split(), 0
         )
         self._warm, self._said = set(), time.monotonic()
         return self
@@ -106,10 +114,10 @@ class Generator:
 
     def allocate_kv(self, num_blocks, block, table_width):
         self.block, self.num_blocks = block, num_blocks
-        self.tok = np.full((num_blocks, block), -1, np.int32)
-        self.pos = np.full((num_blocks, block), -1, np.int64)
-        self.hash = np.zeros((num_blocks, block), np.uint64)
-        self.state = np.zeros((num_blocks, block), np.int64)
+        self.tok = np.full((num_blocks + 2, block), -1, np.int32)
+        self.pos = np.full((num_blocks + 2, block), -1, np.int64)
+        self.hash = np.zeros((num_blocks + 2, block), np.uint64)
+        self.state = np.zeros((num_blocks + 2, block), np.int64)
         self.table = np.zeros((self.max_batch, table_width), np.int32)
         self.token_in = np.zeros(self.max_batch, np.int32)
         self.position = np.full(self.max_batch, -1, np.int64)
@@ -190,6 +198,74 @@ class Generator:
             return int(ids[0])
         w = ref.weights(values[: ref.MAX_TOP_K], par, softcap=None)
         return int(ids[ref.draw(w, ref.uniform(par.seed, p + 1))])
+
+    # ---- speculation: the device's side of tt/speculator.py
+    def spec_start(self, size, tokens, positions, leaders, starts, table, params):
+        n = self.spec_rows
+        assert n // size in self.spec_groups and (leaders == np.arange(n) // size * size).all()
+        self.s_size, self.s_table, self.s_params = size, table.copy(), list(params)
+        self.s_pos = positions.astype(np.int64)
+        self.s_tok = np.full(n, 201818, np.int64)
+        for r in range(0, n, size):
+            if self.s_pos[r] >= 0:
+                assert (np.diff(self.s_pos[r : r + size]) == 1).all() and 0 <= starts[r] <= self.s_pos[r]
+                self._read_back(self.s_table[r], int(self.s_pos[r]))
+                self.s_tok[r] = tokens[r]
+                self._draft(r)
+        self.resident = "spec"
+
+    def spec_table(self, table):
+        assert self.resident == "spec"
+        self.s_table = table.copy()
+
+    def _draft(self, r):
+        """the text's own next tokens, each right with a chance, computed in two scratch blocks"""
+        p, blocks = int(self.s_pos[r]), self.s_table[r].copy()
+        i, params = p // self.block, self.s_params[r]
+        scratch = [self.num_blocks, self.num_blocks + 1]
+        for x in (self.tok, self.pos, self.hash, self.state):
+            x[scratch[0]] = x[blocks[i]]
+        blocks[i : i + 2] = scratch[: len(blocks[i : i + 2])]
+        token, luck = int(self.s_tok[r]), np.random.default_rng([p, token_seed(self.s_tok[r])])
+        for j in range(self.s_size - 1):
+            self._put(blocks, p + j, token)
+            token = self._answer(blocks, p + j, params[:3], params[3])
+            if luck.random() > float(os.environ.get("MUSE_STANDIN_ACCEPT", 0.8)):
+                token = int(luck.integers(1000, 9000))
+            self.s_tok[r + j + 1] = token
+
+    def _put(self, blocks, p, token):
+        h = state = 0
+        if p:
+            prev = blocks[(p - 1) // self.block], (p - 1) % self.block
+            assert self.pos[prev] == p - 1, f"KV before {p} holds position {self.pos[prev]}"
+            h, state = int(self.hash[prev]), int(self.state[prev])
+        cell = int(blocks[p // self.block]), p % self.block
+        assert 0 < cell[0] < self.num_blocks + 2, f"a cycle writes block {cell[0]} at position {p}"
+        self.tok[cell], self.pos[cell], self.hash[cell], self.state[cell] = token, p, mix(h, token), next_state(state, token)
+
+    def spec_cycle(self):
+        assert self.resident == "spec", "a cycle on a state another program has disturbed"
+        n, size = self.spec_rows, self.s_size
+        rec = np.zeros(64, np.int32)
+        rec[32:48], rec[48:64] = -1, 201818
+        for r in range(0, n, size):
+            p = int(self.s_pos[r])
+            if p < 0:
+                continue
+            assert p + size <= self.max_seq_len
+            for i in range(size):
+                self._put(self.s_table[r], p + i, int(self.s_tok[r + i]))
+                rec[r + i] = self._answer(self.s_table[r], p + i, self.s_params[r][:3], self.s_params[r][3])
+            m = next((i for i in range(size - 1) if self.s_tok[r + i + 1] != rec[r + i]), size - 1)
+            rec[16 + r] = m + 1
+            self.s_pos[r : r + size] = p + m + 1 + np.arange(size)
+            self.s_tok[r] = rec[r + m]
+            if p + m + size < self.max_seq_len - 1:
+                self._draft(r)
+            rec[32 + r : 32 + r + size], rec[48 + r : 48 + r + size] = self.s_pos[r : r + size], self.s_tok[r : r + size]
+        self.checked["spec_cycles"] += 1
+        return rec, self._occupy(self.cycle_s)
 
     # ---- MODEL_API
     def prefill(self, rows, device_sampling):
