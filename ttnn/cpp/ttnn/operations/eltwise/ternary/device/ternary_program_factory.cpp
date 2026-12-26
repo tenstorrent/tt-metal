@@ -532,6 +532,8 @@ void setup_ts_reader_args_and_dims(
 
         reader_runtime_args[25] = c_current_shard_width;  // 25: dst_shard_width
         reader_runtime_args[26] = a_num_tiles;            // 26: src_num_tiles (predicate)
+        reader_runtime_args[27] = pred_dims.Wt;           // 27: Wt_a
+        reader_runtime_args[28] = tensor_dims.Wt;         // 28: Wt_b
     }
 }
 
@@ -671,7 +673,7 @@ uint32_t pack_compute_scalar_arg(
 
 // Per-kernel runtime-arg counts.  Both the cache-miss and cache-hit paths fill exactly this many
 // slots for every core, which is what lets the hit path copy a fixed-width row per core.
-constexpr size_t kNumReaderArgs = 27;
+constexpr size_t kNumReaderArgs = 30;
 constexpr size_t kNumWriterArgs = 11;
 constexpr size_t kNumComputeArgs = 4;
 
@@ -882,6 +884,9 @@ TernaryPerCoreArgs build_per_core_runtime_args(
             reader_runtime_args[24] = f_num_tiles;              // 24: false_num_tiles
             reader_runtime_args[25] = c_current_shard_width;    // 25: dst_shard_width
             reader_runtime_args[26] = a_num_tiles;              // 26: src_num_tiles (predicate)
+            reader_runtime_args[27] = pred_dims.Wt;             // 27: Wt_a
+            reader_runtime_args[28] = true_dims.Wt;             // 28: Wt_b
+            reader_runtime_args[29] = false_dims.Wt;            // 29: Wt_c
 
             result.reader.insert(result.reader.end(), reader_runtime_args.begin(), reader_runtime_args.end());
         } else {
@@ -977,8 +982,7 @@ const TensorParamName OUTPUT_TENSOR{"output"};
 // name is not passed to the kernel.  Reader slots 0-2 and writer slot 0 held buffer base addresses,
 // which the tensor bindings carry now.  Writer slot 10 was padding that no kernel reads.
 //
-// Every reader source shares one table, the way every reader used to receive the same 27-word row.
-// Each source reads only the names it needs.
+// Every reader source shares one table and reads only the names it needs.
 constexpr std::array<const char*, kNumReaderArgs> kReaderArgNames = {
     nullptr,            // 0: src0_addr -> tensor::src_a
     nullptr,            // 1: src1_addr -> tensor::src_b
@@ -1007,6 +1011,9 @@ constexpr std::array<const char*, kNumReaderArgs> kReaderArgNames = {
     "src_c_num_tiles",  // 24
     "dst_shard_width",  // 25
     "src_a_num_tiles",  // 26
+    "Wt_a",             // 27
+    "Wt_b",             // 28
+    "Wt_c",             // 29
 };
 constexpr std::array<const char*, kNumWriterArgs> kWriterArgNames = {
     nullptr,            // 0: dst_addr -> tensor::dst

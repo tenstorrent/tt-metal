@@ -357,6 +357,39 @@ def test_where_ttt_height_bcast_with_height_sharding(
     assert output_tensor.shape == output_shape
 
 
+@pytest.mark.parametrize("row_is_predicate", [False, True])
+def test_where_ttt_row_bcast_with_padded_operands(device, row_is_predicate):
+    predicate = torch.tensor([[1, 0], [0, 1]], dtype=torch.bfloat16)
+    predicate = predicate.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1).repeat(2, 1, 1)
+    value_true = torch.arange(1, 9, dtype=torch.bfloat16).reshape(2, 2, 2)
+    value_true = value_true.repeat_interleave(32, dim=1).repeat_interleave(32, dim=2)
+    value_false = -value_true
+    if row_is_predicate:
+        predicate = predicate[:, :1, :].contiguous()
+    else:
+        value_false = value_false[:, :1, :].contiguous()
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+
+    def to_device(tensor, padded_width):
+        if tensor.shape[-2] == 1:
+            return ttnn.from_torch(tensor, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
+        tt_tensor = ttnn.from_torch(tensor, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
+        return ttnn.tilize_with_val_padding(tt_tensor, [2, 96, padded_width], 0.0, memory_config=dram)
+
+    # Split eight tiles across three cores so a core starts midway through a row and crosses a channel boundary.
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})
+    result = ttnn.where(
+        to_device(predicate, 96),
+        to_device(value_true, 128),
+        to_device(value_false, 96),
+        memory_config=dram,
+        sub_core_grids=grid,
+    )
+    expected = torch.where(predicate.bool(), value_true, value_false)
+    torch.testing.assert_close(ttnn.to_torch(result), expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("predicate_sharded, true_sharded, false_sharded, out_sharded", WHERE_SHARDED)
 @pytest.mark.parametrize("shard_orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
 def test_where_ttt_height_bcast_with_width_sharding(
@@ -2452,6 +2485,53 @@ def test_lerp_tts_row_bcast_with_height_sharding(device, end_sharded, out_sharde
 
     assert_with_pcc(torch_output, output_tensor)
     assert output_tensor.shape == output_shape
+
+
+@pytest.mark.parametrize("row_is_input", [False, True])
+def test_lerp_tts_row_bcast_width_sharded_output_with_padded_operand(device, row_is_input):
+    full = torch.tensor([[2, 4], [6, 8]], dtype=torch.bfloat16)
+    full = full.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1)
+    row = torch.tensor([[10, 12]], dtype=torch.bfloat16).repeat_interleave(32, dim=1)
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    tt_full = ttnn.from_torch(full, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
+    tt_full = ttnn.tilize_with_val_padding(tt_full, [64, 128], 0.0, memory_config=dram)
+    tt_row = ttnn.from_torch(row, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
+
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    shard = ttnn.ShardSpec(grid, [64, 32], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, shard)
+
+    start, end = (tt_row, tt_full) if row_is_input else (tt_full, tt_row)
+    torch_start, torch_end = (row, full) if row_is_input else (full, row)
+    result = ttnn.lerp(start, end, 0.5, memory_config=memory_config)
+    torch.testing.assert_close(ttnn.to_torch(result), torch.lerp(torch_start, torch_end, 0.5), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("op", ["lerp", "mac"])
+@pytest.mark.parametrize("row_is_input", [False, True])
+def test_ternary_row_bcast_with_height_and_width_padding(device, op, row_is_input):
+    grid = device.compute_with_storage_grid_size()
+    # More channels than cores forces at least one core to read across a channel boundary.
+    channels = grid.x * grid.y + 1
+    full = (torch.arange(channels * 4).reshape(channels, 2, 2) % 31 + 1).to(torch.bfloat16)
+    full = full.repeat_interleave(32, dim=1).repeat_interleave(32, dim=2)
+    row = torch.tensor([[10, 12]], dtype=torch.bfloat16).repeat_interleave(32, dim=1)
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    tt_full = ttnn.from_torch(full, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
+    tt_full = ttnn.tilize_with_val_padding(tt_full, [channels, 96, 128], 0.0, memory_config=dram)
+    tt_row = ttnn.from_torch(row, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
+
+    tt_a, tt_b = (tt_row, tt_full) if row_is_input else (tt_full, tt_row)
+    a, b = (row, full) if row_is_input else (full, row)
+    if op == "lerp":
+        result = ttnn.lerp(tt_a, tt_b, 0.5, memory_config=dram)
+        expected = torch.lerp(a, b, 0.5)
+    else:
+        result = ttnn.mac(tt_a, 2.0, tt_b, memory_config=dram)
+        expected = a * 2.0 + b
+    torch.testing.assert_close(ttnn.to_torch(result), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("input_sharded, end_sharded, out_sharded", LERP_SHARDED)
