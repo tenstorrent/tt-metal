@@ -1,4 +1,4 @@
-Current item — layer and agent trajectory audit | 2026-12-26T05:30:28Z | Next — review kernel probes and HTTP replay | B1 32768 DRAM 59.93%
+Current item — selective expert precision and active-row checks | 2026-12-26T05:31:30Z | Next — compare cold and cached adapter logits | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -911,3 +911,5 @@ On the vLLM adapter the scoring mask excludes tool outputs. Positions refer to t
 | long | 33023–33140 | 118 | 98.305% | 0.0025995 | 0.0010319 |
 
 Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited 2/2 (100%, Wilson 95% interval 34.24–100%). OpenLibrary 59/59 tests, Vuls 60/60. Each command matched its recorded tool call, with no fetched fixes. These tasks do not overlap the frozen gate sample. Eval 277.125 s, including tools and verification. Serving rate during active generation 178.49 tokens/s/user and 178.25 total. Wall rate 70.18 both. TTFT 386.55 ms. Host steps 0/19449. All 83 prompt samples used the device. No preemption, 2132096 cached out of 2224292 input IDs, each of 92196 new tokens computed once. Prefill accounted for 28.084 of 136.658 active seconds. Mean exposed decode gap .00379 ms. A separate replay will hold every prompt and target token fixed for the precision comparison.
+
+* Short d6654d01b53 layer and batch validation took 134.04 s. Compared with solo, the one-active padded, identical 16-row and three matching rows of a mixed batch all had zero logit differences. CPU calibration fec52d042dc took 231.3 s on 403 independent tokens. The 11 lowest p95 perturbations span 0.0020952–0.0028199 in relative residual L2. Chosen once for an opt-in diagnostic, E1 up, E3 up, E17 up, E31 up, E34 up, E36 up, E38 up, E45 up, E47 up, E49 up, E51 up. All other expert projections and all routing weights stay BF16. aa7bd0e4510 computes the byte counts separately by layer. Verified against the complete earlier d6654d01b53 profile and hand-computed examples for mixed tile sizes. No changes to eligibility or scoring.

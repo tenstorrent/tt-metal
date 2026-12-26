@@ -10,6 +10,22 @@ import ttnn
 
 from .layer import upload
 
+# Diagnostic selection from reference.sensitivity on the pinned weights.
+# No eval prompts or task outcomes entered the ranking.
+CALIBRATED = {
+    1: "up",
+    3: "up",
+    17: "up",
+    31: "up",
+    34: "up",
+    36: "up",
+    38: "up",
+    45: "up",
+    47: "up",
+    49: "up",
+    51: "up",
+}
+
 
 def prepare(mesh, state, *, snapshot=None, index=None):
     gate = upload(mesh, state["gate.weight"].T)
@@ -23,6 +39,10 @@ def prepare(mesh, state, *, snapshot=None, index=None):
     )
 
     precision = os.environ.get("CASCADE_EXPERT_PRECISION", "bf16")
+    if precision == "calibrated":
+        if index is None:
+            raise ValueError("Per-layer calibration requires an expert layer index")
+        precision = CALIBRATED.get(index, "bf16")
     if precision not in ("bf16", "up", "down", "both"):
         raise ValueError(f"Unknown expert precision {precision}")
 
