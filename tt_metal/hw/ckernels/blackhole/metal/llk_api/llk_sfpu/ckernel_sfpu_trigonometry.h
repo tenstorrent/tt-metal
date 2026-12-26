@@ -1193,40 +1193,55 @@ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_atanh() {
     // SFPU microcode
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat inp = sfpi::dst_reg[0];
-        sfpi::vFloat a = sfpi::abs(inp);
+        // `fix` is the one value held across log1p (log1p leaves a single LReg free). It starts as x and the
+        // boundary lanes are resolved in it up front: |x| == 1 -> +/-inf, |x| > 1 -> NaN. In the interior lanes
+        // it keeps x, whose sign the result takes at the end.
+        sfpi::vFloat fix = sfpi::dst_reg[0];
+        sfpi::vFloat a = sfpi::abs(fix);
 
-        // Clamp |x| >= 1 lanes to 0 so the interior formula stays finite there;
-        // those lanes are overwritten by the boundary fix-up below.
-        v_if(a >= 1.0f) { a = 0.0f; }
-        v_endif;
-
-        // Build the log1p argument, then materialise it to DST before the log1p
-        // polynomial. Round-tripping through DST cuts the reciprocal->log1p
-        // expression so the SFPU register allocator does not exceed its reload
-        // budget (the fused form overflows it). The boundary lanes are restored
-        // from `inp` afterwards, so clobbering DST here is safe.
+        // log1p argument 2a / (1 - a). The reciprocal is _sfpu_reciprocal_gt0_ written out (same operations,
+        // same order), so that the row's other instructions can sit between its multiply-adds: each of those
+        // reads the result of the one before and would otherwise be held for a cycle. The boundary lanes
+        // (|x| >= 1) are not clamped: what they compute here and in log1p is never stored.
         sfpi::vFloat den = 1.0f - a;
-        sfpi::dst_reg[0] = (a + a) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(den);
-
-        sfpi::vFloat res = calculate_log1p_fp32<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
-        res = sfpi::copysgn(0.5f * res, inp);
-
-        // Boundary fix-ups: |x| == 1 -> +/-inf, |x| > 1 -> NaN. abs(inp) is
-        // recomputed inline here rather than cached in a register; a cached
-        // |x| - 1 variant pushed the allocator past the reload budget.
-        v_if(sfpi::abs(inp) > 1.0f) { res = std::numeric_limits<float>::quiet_NaN(); }
-        v_elseif(sfpi::abs(inp) == 1.0f) {
-            sfpi::vFloat inf = std::numeric_limits<float>::infinity();
-            res = sfpi::copysgn(inf, inp);
+        sfpi::vFloat inf = std::numeric_limits<float>::infinity();
+        sfpi::vFloat y = sfpi::approx_recip(den);
+        sfpi::vFloat e = -den * y + 1.0f;
+        v_if(a >= 1.0f) {
+            fix = sfpi::copysgn(inf, fix);
+            v_if(a > 1.0f) { fix = std::numeric_limits<float>::quiet_NaN(); }
+            v_endif;
         }
+        v_endif;
+        y = y * e + y;
+        sfpi::vFloat num = a + a;
+        if constexpr (is_fp32_dest_acc_en) {
+            e = -den * y + 1.0f;
+            y = y * e + y;
+        }
+
+        sfpi::vFloat res;
+        if constexpr (is_fp32_dest_acc_en) {
+            // The argument goes to log1p in a register. A round trip through a 32-bit DST would return the
+            // same bits: the store only flushes denormals, and a multiply-add never produces one.
+            res = calculate_log1p_fp32<is_fp32_dest_acc_en>(num * y);
+        } else {
+            // 16-bit DST: the round trip truncates the argument to the DST format before log1p reads it.
+            // Results depend on that, so it stays.
+            sfpi::dst_reg[0] = num * y;
+            res = calculate_log1p_fp32<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
+        }
+        res = 0.5f * res;
+
+        // Interior lanes: sign(x) * 0.5 * log1p(...). They are the lanes where abs(fix) < 1 still holds: fix
+        // is x there, and the boundary lanes hold +/-inf or NaN, which are not below 1, and keep it.
+        v_if(sfpi::abs(fix) < 1.0f) { fix = sfpi::copysgn(res, fix); }
         v_endif;
 
         if constexpr (!is_fp32_dest_acc_en) {
-            res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
+            fix = sfpi::convert<sfpi::vFloat16b>(fix, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = res;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = fix;
     }
 }
 
