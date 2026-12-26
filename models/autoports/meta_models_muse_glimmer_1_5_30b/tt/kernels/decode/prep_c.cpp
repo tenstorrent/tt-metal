@@ -174,7 +174,8 @@ void kernel_main() {
         const d::Range r = d::range(l, d::position(get_arg_val<uint32_t>(0)));
         tile_regs_acquire();
         bool first = true;
-        for (uint32_t g = 0; g < 8; ++g) {
+        for (uint32_t g0 = 0; g0 < 8; ++g0) {
+            const uint32_t g = NEUTRAL & 2 ? 7 - g0 : g0;
             bool any = false;
             for (uint32_t m = 0; m < 8; ++m) {
                 any |= d::n_blocks(r, 8 * g + m) > 0;

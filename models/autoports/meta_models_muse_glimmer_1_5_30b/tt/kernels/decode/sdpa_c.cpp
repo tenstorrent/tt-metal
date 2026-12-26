@@ -197,7 +197,8 @@ void kernel_main() {
             tile_regs_acquire();
             copy_from(d::R1);
             bool first = true;
-            for (uint32_t m = 0; m < 8; ++m) {
+            for (uint32_t m0 = 0; m0 < 8; ++m0) {
+                const uint32_t m = NEUTRAL & 1 ? 7 - m0 : m0;
                 if (!d::n_blocks(r, 8 * grp + m)) {
                     continue;
                 }
