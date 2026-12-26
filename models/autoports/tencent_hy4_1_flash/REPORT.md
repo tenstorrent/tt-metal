@@ -305,6 +305,12 @@ stretches of changing sets of rows, 1,602 prompts read again from snapshots betw
 step 31 ms. The same test (its first version) on 6ccbcdf5d03 stopped after about 5,500 steps. Repeat, 16 users (log 1226_115157_step16): 172,800 of 172,800 rows
 bit-equal at 1000, 2060 and 3700.
 
+Two long rows alone (log 1226_120919_step16): long32k behind 32,768 beside a row at 24,000: KL 0.0183, top-1 95.56 over 383 positions (as beside 15 others
+before the fix); all 384 steps of both rows bit-equal when the program was loaded at another step, so sparse layers 1024 and 2048 fall elsewhere.
+
+**What the 32K accuracy stands on:** long32k's assistant turns are written by hand (ref/texts.py), not by the model. Behind about 4,200 tokens there is no figure
+on the model's own text yet. Coming: 640 own tokens behind 130,432 (own_131k, fp32 reference running) and the logs of the SWE tasks around 32K.
+
 "batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
 be reset while requests run), so its chunks differ. Expected to explain the difference; to be checked with a cache key per run.
 
