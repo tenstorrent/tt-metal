@@ -72,6 +72,9 @@ void kernel_main() {
     if (!me.on() || !me.scored()) return;
     compute_kernel_hw_startup<SrcOrder::Reverse>(F16, F8, O32);
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    // 0 queries, 1 waiting for keys, 2 scores; 3: of 1 and 2 the wait for room, seen by the pack thread, whose own clock is the third
+    UNPACK(Clock clock(B, 2);)
+    PACK(Clock pclock(B, 3);)
     await(H_IN);
     stamp(0);
     for (uint32_t i = 0; i < me.heads(); ++i) {
@@ -117,11 +120,15 @@ void kernel_main() {
     await(H_GO);
     stamp(2);
     const uint32_t n = me.my_tiles();
+    UNPACK((clock(0)));
     for (uint32_t i = 0; i < n;) {
         // up to 3 score tiles at once, whose keys lie side by side in the ring
         const uint32_t ct = umin(umin(3, n - i), KSLOTS - i % KSLOTS);
         cb_wait_front(H_KEY, ct);
+        UNPACK((clock(1)));
+        PACK((pclock(0)));
         cb_reserve_back(H_SC, ct);
+        PACK((pclock(3)));
         for (uint32_t h = 0; h < 16; ++h) {
             mm_init(F16, F8, 1, ct, 4, 4);
             tile_regs_acquire();
@@ -148,6 +155,9 @@ void kernel_main() {
         tile_regs_release();
         for (uint32_t c = 0; c < ct; ++c) signal(H_SC);
         i += ct;
+        UNPACK((clock(2)));
     }
     stamp(3);
+    UNPACK((clock.end(2)));
+    PACK((pclock.end(0)));
 }

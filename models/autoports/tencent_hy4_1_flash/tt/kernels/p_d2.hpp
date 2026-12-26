@@ -11,11 +11,38 @@
 constexpr uint32_t R = PD_R, TEAM = 110 / R, PERQ = (32 + TEAM - 1) / TEAM, PRIOR = 511;
 constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096, KEYPAGE = 2176, PTPAGE = 8192, QPAGE = 32 * T16, KRPAGE = 2 * T32, WPAGE = 16 * T8, HEADW = 8;
 constexpr uint32_t PI = PD_PI, PORT = PI * TEAM, SCR = PD_SCR;  // a member's tiles in a portion, a portion's, the score tiles kept until sent
-constexpr uint32_t XS = 3136, XY = 16, XG = 16 + 2048, LISTPAGE = 1088, KSLOTS = 6, SORT = PD_SORT;  // exchange: count, 512 scores, 512 local groups
+constexpr uint32_t XS = 3136, XY = 16, XG = 16 + 2048, LISTPAGE = 1088, KSLOTS = 6, SORT = PD_SORT;  // exchange: count, bound (below()), 512 scores, 512 local groups
 enum : uint32_t { CHUNK = 0x80, C_IQ = 0x100, C_SC = 0x110, C_CHUNK = 0x120, C_CR = 0x130, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, CTL = 0x1000 };
 enum : uint32_t { A_B, A_QA, A_HW, A_WQ, A_ROPE, A_KEY, A_PT, A_SEL, A_CHUNK, A_ROW0 };
 enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6, H_IN = 7, H_W = 8, H_IQ = 9, H_GO = 10, H_L1 = 11, H_KEY = 12, H_SC = 13 };
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
+// where the time goes, if P_CNT (4 KB, only the tests give it) is defined: every processor adds the cycles since its last call to one of
+// its words 0 .. 19 and counts in words 20 .. 29; word 30: start, 31: end
+#ifdef P_CNT
+struct Clock {
+    volatile uint32_t* to;
+    uint32_t last;
+    static uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+    Clock(uint32_t base, uint32_t risc) : to(W32(base + P_CNT + risc * 128)), last(now()) {
+        for (uint32_t i = 0; i < 30; ++i) to[i] = 0;
+        to[30] = last;
+    }
+    void operator()(uint32_t i) {
+        const uint32_t t = now();
+        to[i] += t - last;
+        last = t;
+    }
+    void count(uint32_t i, uint32_t n) { to[i] += n; }
+    void end(uint32_t i) { (*this)(i), to[31] = last; }
+};
+#else
+struct Clock {
+    Clock(uint32_t, uint32_t) {}
+    void operator()(uint32_t) {}
+    void count(uint32_t, uint32_t) {}
+    void end(uint32_t) {}
+};
+#endif
 // the chunk page (start, end, slot, -) is read by NCRISC; the others wait for it
 inline uint32_t chunk(uint32_t b, uint32_t i) { return W32(b + CHUNK)[i]; }
 constexpr uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -72,14 +99,15 @@ inline uint32_t kth(uint32_t* a, uint32_t n, uint32_t k) {
     return a[lo];
 }
 // the k-th largest of the scores in several lists: counts per interval of the bits first (scores + 96 lie in 64 .. 128; what does not
-// falls into the first or last interval), then a choice within the one interval that holds it. above: how many are larger. a: room for all
+// falls into the first or last interval), then a choice within the one interval that holds it. above: how many are larger, equal: how many
+// are the same. a: room for all, may be the only list itself
 struct List {
     const uint32_t* y;
     uint32_t n;
 };
-inline uint32_t cut(const List* l, uint32_t lists, uint32_t k, uint32_t* a, uint32_t& above) {
-    constexpr uint32_t LO = 0x42800000, BINS = 512, SH = 14;
-    auto bin = [](uint32_t v) { return v < LO ? 0 : v - LO < (BINS << SH) ? (v - LO) >> SH : BINS - 1; };
+constexpr uint32_t LO = 0x42800000, BINS = 512, SH = 14;
+inline uint32_t bin(uint32_t v) { return v < LO ? 0 : v - LO < (BINS << SH) ? (v - LO) >> SH : BINS - 1; }
+inline uint32_t cut(const List* l, uint32_t lists, uint32_t k, uint32_t* a, uint32_t& above, uint32_t& equal) {
     uint16_t h[BINS] = {};
     for (uint32_t c = 0; c < lists; ++c)
         for (const uint32_t *p = l[c].y, *e = p + l[c].n; p < e; ++p) ++h[bin(*p)];
@@ -89,13 +117,62 @@ inline uint32_t cut(const List* l, uint32_t lists, uint32_t k, uint32_t* a, uint
         for (const uint32_t *p = l[c].y, *e = p + l[c].n; p < e; ++p)
             if (bin(*p) == b) a[m++] = *p;
     const uint32_t th = kth(a, m, k - over);
-    for (uint32_t i = 0; i < m; ++i) over += a[i] > th;
-    above = over;
+    uint32_t same = 0;
+    for (uint32_t i = 0; i < m; ++i) over += a[i] > th, same += a[i] == th;
+    above = over, equal = same;
     return th;
+}
+// not more than the k-th largest of y[0..n): the lower edge of its interval; 0 if there are fewer, or if it lies in the first one
+inline uint32_t below(const uint32_t* y, uint32_t n, uint32_t k) {
+    if (n < k) return 0;
+    uint16_t h[BINS] = {};
+    for (const uint32_t *p = y, *e = p + n; p < e; ++p) ++h[bin(*p)];
+    uint32_t b = BINS - 1;
+    for (uint32_t over = h[b]; over < k;) over += h[--b];
+    return b ? LO + (b << SH) : 0;
+}
+// chip `me`'s part of the PRIOR best of four chips' lists (scores all[c], local groups g[c], ascending; together at least PRIOR), equal
+// scores by the lower group 4 * local + chip -> l, ascending; returns how many. low: a score that the last one of the best reaches; what is
+// smaller is only looked at once. If every chip has PER_CHIP scores >= low, there are 4 * PER_CHIP > PRIOR of them. a: room for all
+constexpr uint32_t PER_CHIP = 128;
+template <class G, class O>
+inline uint32_t choose(const List* all, const G* g, uint32_t low, uint32_t me, uint32_t* a, O l) {
+    uint32_t t = 0, above = 0, equal = 0, last = ~0u, n = 0;
+    for (uint32_t c = 0; c < 4; ++c)
+        for (const uint32_t *p = all[c].y, *e = p + all[c].n; p < e; ++p) {
+            const uint32_t v = *p;
+            if (v >= low) a[t++] = v;
+        }
+    const List best = {a, t};
+    const uint32_t th = cut(&best, 1, PRIOR, a, above, equal);
+    if (above + equal > PRIOR) {  // not all of the equal ones: the lowest groups. The lists ascend, so a merge finds the last one taken
+        uint32_t pos[4] = {0, 0, 0, 0};
+        for (uint32_t left = PRIOR - above; left; --left) {
+            uint32_t lowest = ~0u, bc = 0;
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t *y = all[c].y, m = all[c].n;
+                while (pos[c] < m && y[pos[c]] != th) ++pos[c];
+                if (pos[c] == m) continue;
+                const uint32_t x = g[c][pos[c]] * 4 + c;
+                if (x < lowest) lowest = x, bc = c;
+            }
+            ++pos[bc];
+            last = lowest;
+        }
+    }
+    const uint32_t m = all[me].n, *y = all[me].y;
+    for (uint32_t i = 0; i < m; ++i) {
+        const uint32_t v = y[i];
+        if (v < th) continue;
+        const uint32_t x = g[me][i];
+        if (v > th || x * 4 + me <= last) l[n++] = x;
+    }
+    return n;
 }
 // the best PRIOR of (xy, xg)[0..m), in ascending groups, and of n further scores y of the groups g0, g0 + 1, ..; equal ones by the lower
 // group. Returns the new m; floor: a score that newcomers must exceed. a, ty, tg: room for PRIOR + n
-inline uint32_t keep_best(const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* xy, uint16_t* xg, uint32_t m, uint32_t& floor, uint32_t* a, uint32_t* ty, uint16_t* tg) {
+template <class C>
+inline uint32_t keep_best(C& clock, const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* xy, uint16_t* xg, uint32_t m, uint32_t& floor, uint32_t* a, uint32_t* ty, uint16_t* tg) {
     const bool full = m == PRIOR;  // those that are in have lower groups, so only a higher score gets in
     uint32_t t = m, g = 0;
     if (full) {
@@ -112,15 +189,17 @@ inline uint32_t keep_best(const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* 
         if (full && y[g] <= floor) continue;
         ty[t] = y[g], tg[t++] = g0 + g;
     }
+    clock(6), clock.count(20, n), clock.count(23, t - m);
     if (t <= PRIOR) {
         for (; m < t; ++m) xy[m] = ty[m], xg[m] = tg[m];
+        clock(7);
         return m;
     }
     if (t == m) return m;
     for (uint32_t c = 0; c < m; ++c) ty[c] = xy[c], tg[c] = xg[c];
-    uint32_t above = 0;
+    uint32_t above = 0, equal = 0;
     const List all = {ty, t};
-    const uint32_t th = cut(&all, 1, PRIOR, a, above);
+    const uint32_t th = cut(&all, 1, PRIOR, a, above, equal);
     m = 0;
     for (uint32_t c = 0, ties = PRIOR - above; c < t; ++c) {
         if (ty[c] < th) continue;
@@ -130,6 +209,7 @@ inline uint32_t keep_best(const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* 
         }
         xy[m] = ty[c], xg[m++] = tg[c];
     }
+    clock(7), clock.count(21, t), clock.count(22, 1);
     floor = th;
     return m;
 }
@@ -148,11 +228,13 @@ struct Best {
     const Me& me;
     const uint32_t B, mine;
     const Half h;
+    Clock& clock;
     uint32_t count[PERQ] = {}, floor[PERQ] = {};
-    Best(const Me& m, uint32_t b, uint32_t which) : me(m), B(b), mine(b + P_EX + m.chip * PERQ * XS), h(m, which) {}
+    Best(const Me& m, uint32_t b, uint32_t which, Clock& t) : me(m), B(b), mine(b + P_EX + m.chip * PERQ * XS), h(m, which), clock(t) {}
     // portion p is here (scores of the tiles up to stop); the team hears of it when it is taken
     void take(uint32_t p, uint32_t stop) {
         wait_ge(B + C_SC, stop);
+        clock(5);  // waiting for the portion's scores
         invalidate_l1_cache();
         uint32_t* a = reinterpret_cast<uint32_t*>(B + h.scratch);  // scores, reordered
         uint32_t* ty = a + PRIOR + PORT * 32;                      // scores and groups of the candidates, ascending groups
@@ -160,12 +242,14 @@ struct Best {
         const uint32_t g0 = p * PORT * 32;
         for (uint32_t k = h.k0; k < h.k1; ++k) {
             const uint32_t x = mine + k * XS, lim = umin(me.mine(me.own(me.q0() + k)), stop * 32);
-            if (lim > g0) count[k] = keep_best(reinterpret_cast<const uint32_t*>(B + P_SCIN + k * PORT * 128), g0, lim - g0, reinterpret_cast<uint32_t*>(x + XY), reinterpret_cast<uint16_t*>(x + XG), count[k], floor[k], a, ty, tg);
+            if (lim > g0) count[k] = keep_best(clock, reinterpret_cast<const uint32_t*>(B + P_SCIN + k * PORT * 128), g0, lim - g0, reinterpret_cast<uint32_t*>(x + XY), reinterpret_cast<uint16_t*>(x + XG), count[k], floor[k], a, ty, tg);
         }
         for (uint32_t j = 0; j < TEAM; ++j) noc_semaphore_inc(at(me.r * TEAM + j, B + C_CR), 1);
+        clock(8);
     }
     void finish() {
         for (uint32_t k = h.k0; k < h.k1; ++k) {
+            W32(mine + k * XS)[1] = below(reinterpret_cast<const uint32_t*>(mine + k * XS + XY), count[k], PER_CHIP);
             W32(mine + k * XS)[0] = count[k];
             (void)W32(mine + k * XS)[0];
         }

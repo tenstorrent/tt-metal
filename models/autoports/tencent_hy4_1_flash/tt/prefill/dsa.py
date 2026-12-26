@@ -7,7 +7,7 @@ from .swa import rope_table, tiles
 
 T16, T32 = 2048, 4096
 GROUP, KEYPAGE, PARTPAGE, PTPAGE, QPAGE, KRPAGE, CPAGES = 4608, 2176, 1024, 8192, 32 * T16, 2 * T32, 27
-THETA = 1e7
+THETA, PRIOR = 1e7, 511  # PRIOR: groups a token attends to besides its own (p_d2.hpp)
 
 
 def l1_map(R, cols):
@@ -124,7 +124,7 @@ class Dsa:
         """pool: decode's program, or an object with its pool (latents, keys, token keys, page table), pool_stride and dsa (the layers
         in the pool, in order). page: the chunk page. fixed: a Fixed that other chunk sizes use too"""
         from ..weights import image as I
-        from . import dsa2, dsa3, plan as PL
+        from . import dsa2, dsa3, plan as PL, shuffle as S
 
         self.m, self.T, self.R, self.base, self.reach, self.pool = m, T, T // 32, base, reach, pool
         self.st, self.fix = D.Stage(m, 0, l1), fixed or Fixed(m, ck, layers)
@@ -138,20 +138,32 @@ class Dsa:
         Rp = min(self.R, 16)
         # the shuffles count in the frame's words at the start of the block, which nobody resets
 
-        def mapped(exchange, l1_map_):  # the size of the shuffle's table is part of the map
+        def mapped(exchange, l1_map_, program):  # the size of the shuffle's table is part of the map
             for pages in (1, 2, 3, 4):
                 d, e = l1_map_(pages)
                 a = [exchange(d, r) for r in self.passes]
                 if max(v.shape[2] for v in a) * 4 <= pages * 16384:
-                    out = []
-                    for v in a:
-                        t = D.dram(m, v, 16384)
-                        out.append((t, D.shuffle_program(self.st, t, v.shape[2] * 4 // 16384, 0, base + d["P_SHUF"])))
-                    return d, e, out
+                    return d, e, program(a, base + d["P_SHUF"])
             raise AssertionError("the shuffle's table is too large")
 
-        self.d2, e2, self.s2 = mapped(lambda d, r: dsa2.exchange(Rp, d, xy, base), lambda pages: dsa2.l1_map(Rp, pages))
-        self.d3, e3, self.s3 = mapped(lambda d, r: dsa3.exchange(Rp, d, xy, base, r), lambda pages: dsa3.l1_map(Rp, reach, pages, self.R))
+        def lists(a, at):  # one table for all passes, and the same without any run, for chunks that need no lists (inputs)
+            assert all((v == a[0]).all() for v in a)
+            none = a[0].copy()
+            none[:, :, :3] = 0
+            (full, where), pages = S.packed(a[0]), a[0].shape[2] * 4 // S.PAGE
+            empty = np.zeros_like(full).reshape(4, -1)
+            for i, (page, off, n) in where.items():
+                empty[:, page * S.PAGE + off :][:, :n] = np.ascontiguousarray(none[:, i, : n // 4]).view(np.uint8)
+            self.lists, self.sent = {True: full, False: empty.reshape(full.shape)}, True
+            t = D.dram(m, full, S.PAGE)
+            return [(t, D.shuffle_program(self.st, t, pages, 0, at, where=where))] * len(a)
+
+        def parts(a, at):
+            ts = [D.dram(m, v, S.PAGE) for v in a]
+            return [(t, D.shuffle_program(self.st, t, v.shape[2] * 4 // S.PAGE, 0, at)) for t, v in zip(ts, a)]
+
+        self.d2, e2, self.s2 = mapped(lambda d, r: dsa2.exchange(Rp, d, xy, base), lambda pages: dsa2.l1_map(Rp, pages), lists)
+        self.d3, e3, self.s3 = mapped(lambda d, r: dsa3.exchange(Rp, d, xy, base, r), lambda pages: dsa3.l1_map(Rp, reach, pages, self.R), parts)
         if len(self.passes) > 1:  # stage 2 of a later pass must not reach into the output of the first
             assert e2 <= self.d3["P_HOME"]
         self.home, self.end, self.ends = base + self.d3["P_HOME"], base + max(e1, e2, e3), (e1, e2, e3)
@@ -162,12 +174,22 @@ class Dsa:
     def control(self, plan):
         return control(self.xy, plan)
 
-    def inputs(self, start):
-        """host work per chunk: the rotary tables"""
-        assert start % 256 == 0 and start + self.T <= self.reach
+    def _put(self, a, t):
+        """[4, pages, bytes] -> the DRAM tensor t, in order with the programs: a chunk that still runs does not see it"""
+        x = np.ascontiguousarray(a).view(np.int32).reshape(4, 1, -1, a.shape[-1] * a.itemsize // 4)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(x), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0)), t)
+
+    def inputs(self, start, end=None):
+        """host work per chunk: the rotary tables, and whether the chips send each other their lists. A token before position 2048 attends to
+        every group before its own, so a chunk that ends there needs none (p_d2_m.cpp does not look at them). end: None for start + T"""
+        end = end or start + self.T
+        assert start % 256 == 0 and start < end <= start + self.T <= self.reach
         for k, a in zip(("rope", "ropek"), ropes(start, self.T)):
-            a = np.repeat(np.ascontiguousarray(a, np.float32).reshape(1, 1, -1, KRPAGE // 4), 4, 0).view(np.int32)
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(a), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0)), self.t[k])
+            self._put(np.repeat(np.ascontiguousarray(a, np.float32).reshape(1, -1, KRPAGE // 4), 4, 0), self.t[k])
+        send = end > 4 * (PRIOR + 1)
+        if send != self.sent:
+            self._put(self.lists[send], self.s2[0][0])
+            self.sent = send
 
     def programs(self, layer, state_only=False):
         from . import dsa2, dsa3
