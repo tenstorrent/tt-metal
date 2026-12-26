@@ -182,6 +182,12 @@ __attribute__((noinline)) inline void wait_eq(uint32_t a, uint32_t v) {
     const uint32_t t0 = now();
     do { ckernel::invalidate_data_cache(); } while (*W(a) != v && !gave_up(t0, a, v));
 }
+// the tile at a is that of part `tag`
+__attribute__((noinline)) inline void wait_tile(uint32_t a, uint32_t tag) {
+    const uint32_t t0 = now();
+    a += 2048;
+    do { ckernel::invalidate_data_cache(); } while (!is_here(W(a)[0], W(a)[1], tag) && !gave_up(t0, a, tag));
+}
 __attribute__((noinline)) inline void get(uint32_t cb, uint32_t addr, uint32_t dst) { rd_at(cb, addr); copy_tile(cb, 0, dst); }
 __attribute__((noinline)) inline void put(uint32_t cb, uint32_t addr, uint32_t dst) {
     wr_at(cb, addr);
@@ -465,8 +471,8 @@ void item(const Batch& J, uint32_t ropes) {  // ropes: cos, sin of the rows' pos
                 tile_regs_acquire();
                 for (uint32_t u = 0; u < units_of(m[i]); ++u) {
                     const uint32_t p = B + pin(n0 + u), l = me < 16 ? B + lin(n0 + u) : B + ONES;
-                    UNPACK((wait_eq(p + 2048, tag)));
-                    if (me < 16) UNPACK((wait_eq(l + 2048, tag)));
+                    UNPACK((wait_tile(p, tag)));
+                    if (me < 16) UNPACK((wait_tile(l, tag)));
                     mm(p, l);
                 }
                 close_dest();
