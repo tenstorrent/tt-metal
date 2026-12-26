@@ -1,7 +1,7 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
 Status: a bound and a design. Acceptance, routes and drafter wiring are measured on the CPU; the device times are computed
-from measured rates of the existing programs. No device kernel exists.
+from measured rates of the existing programs. The verify pass is being built (see its section).
 
 **Result.** The drafter works with our reference. For one user the expected speed is about **300 tokens/s greedy and 290 at temperature 0.9,
 against 171 without it (1.7-1.8x)**, if the pass over 2-8 rows stays within 25 us per layer of its DRAM time plus today's one-user overhead; with
@@ -177,6 +177,38 @@ State after a rejection. Everything is addressed by position, so nothing is copi
 - **For the drafter**: per row the last hidden state and the selections of layers 25..41 (8 x 5 x 511 ids, 40 KB per chip) until the count is known.
 - **Sampler**: no state, position and seed only.
 - After a prefill the first step is an ordinary decode, which leaves the drafter's inputs; prefill does not change.
+
+## The verify pass (step 1): design
+**Rows of a pass are rows of the 16-row program** (`tt/decode16`), all in one slot, at ascending positions; unused rows have position -1. `tt/spec/program.py`,
+kernels `s_*`. Shared with the one-user program: rings, pool, page tables, weights, engram loop, the one feed counter. Own L1 image.
+
+What the rows must see of each other, and why the rest needs nothing:
+
+| | |
+|---|---|
+| Sliding window | K core c reads the slot's ring ahead, which lacks the tokens of this pass. User core u therefore sends its token to the K cores of rows u and later; core c puts rows 0..c into its window. Every core writes only its own row to the ring |
+| Sparse attention, one job per row in row order | A job starts when all writes of the one before have reached DRAM. So row i finds the latents of the rows before it in its own group, and a group that a row completes is pooled before the next row scores. Nothing to change |
+| Engram rows, boundary, experts, sampler | rows are independent; engram rows come from each row's own last 3 tokens, noise from (seed, position) |
+| After a rejection | nothing to undo: positions are written again by the next pass. A stale ring row lies above the window of every accepted position |
+
+Results do not depend on which rows share a pass: sums over the window run in the order of the window's units, experts' sums are exact.
+
+Expected time, from stage times of the two programs (us; experts 16 / 43 / 69 for 1 / 4 / 8 rows at 1.96 us):
+
+| Stage | one-user program | 16-row program, any row count | can become with 8-row work |
+|---|---|---|---|
+| window item, input to next input | 64 | 98 | 70 |
+| sparse item | about 88 | 82 + 28 per row | 65 + 28 per row; all rows in one job: about 100 |
+| MoE item besides the experts | 36 | 69 | 45 |
+| **Pass, 1 row** | 6.3 (measured 6.5) | 8.9 | |
+| **Pass, 4 rows** | | **12.1** | 10.1, one job 9.2 |
+| **Pass, 8 rows** | | **15.5** | 13.5, one job 11.2 |
+
+DRAM alone: 7.1 ms for 4 rows, 9.2 for 8.
+
+**Stop rule, restated for the 6.5 ms step.** With 3 fixed drafts and 0.82 ms for the drafter, temperature 0.9: 10 ms gives 1.54x, 11 ms 1.41x, 12 ms 1.30x, 13 ms 1.21x
+(the confidence head adds about a tenth). Go on at 11 ms or less for 4 rows (the gain that 10 ms had against 5.86). Stop at 13 ms or more. Between: only with
+named latencies whose removal gets below 11.
 
 ## Hours (agent time, estimated; past items took a quarter to a half of their estimates)
 | Item | h |

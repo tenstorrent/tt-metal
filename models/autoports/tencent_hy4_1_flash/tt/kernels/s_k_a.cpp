@@ -1,14 +1,13 @@
 // K core, data movement A (NoC 0): reads the window ahead, puts the new token into it and into the ring in DRAM, sends o of
-// heads 0-7. As u_k_a.cpp, and the tokens of the rows before it in the same pass go into the window too. Args: row
-#include "s.hpp"
-#include "u_k_dm.hpp"
+// heads 0-7. The latents of the rows before it in the same pass go into the window too. Args: row
+#include "s_k_dm.hpp"
 #if HAS_DSA
 #include "d_a.hpp"
 #endif
 #ifndef K_SPARSE_ONLY
 #define K_SPARSE_ONLY 0
 #endif
-using namespace d16;
+using namespace sv;
 static uint32_t ring;
 inline uint64_t page(uint32_t p, uint32_t off) { return get_noc_addr_from_bank_id<true>(p & 7, ring + (p >> 3) * KUNIT + off); }
 inline uint32_t face_row(uint32_t t, uint32_t f, uint32_t r) { return t * K_LT + (r >> 4) * 1024 + f * 512 + (r & 15) * 32; }

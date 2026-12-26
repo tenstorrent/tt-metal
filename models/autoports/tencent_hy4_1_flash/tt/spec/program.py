@@ -1,45 +1,400 @@
-# SPDX-License-Identifier: Apache-2.0
-"""The verify pass: consecutive positions of one user in one step, all rows in one slot (SPECULATIVE.md). The 16-row program (tt/decode16)
-with kernels of its own where rows of a pass must see each other. It shares the one-user program's rings, pool, page tables, weights, the
-host's engram loop and the feed numbers. Rows in use are 0 to n - 1, in ascending positions. Nothing has to be undone after a rejection:
-all state is addressed by position, and the next pass writes the rejected positions again."""
+"""The verify pass: up to 8 consecutive positions of one user in one step (SPECULATIVE.md), all rows in one slot. Made from the 16-user
+program (tt/decode16, commit 46646cb) with tiles of 8 rows: core roles, L1 image, constants in DRAM, program descriptors; map: tt/kernels/s.hpp.
+It works on the one-user program's state: rings, pool, page tables, weights, the host's engram loop and the feed numbers.
+Nothing has to be undone after a rejection: all state is addressed by position, and the next pass writes the rejected positions again."""
+import re
+
+import numpy as np
+import torch
+
 import ttnn
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
-from models.autoports.tencent_hy4_1_flash.tt.decode16 import program as D
-from models.autoports.tencent_hy4_1_flash.tt.decode16.program import U
-from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
+from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import APRON, BURST, DENSE, DSA, ENG, GRID, HEAD, KD, MOE, START, SWA, Hc, S, crs, rope_table
+from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
 
-OWN = {"u_user_dm.cpp": "s_user_dm.cpp", "u_k_a.cpp": "s_k_a.cpp"}
+U = 8
 
 
-class Program(D.Decode16):
+def _offsets():
+    """the uint32 constants of s.hpp, so there is one map"""
+    src, env = re.sub(r"//.*", "", open(KD + "s.hpp").read()), {}
+    for body in re.findall(r"constexpr uint32_t ([^;(]*);", src):
+        for part in body.split(","):
+            k, v = part.split("=")
+            env[k.strip()] = eval(v, {}, env)
+    for body in re.findall(r"enum \w+ : uint32_t \{([^}]*)\}", src):
+        for i, k in enumerate(x.strip() for x in body.split(",") if x.strip() and "=" not in x):
+            env[k] = i
+    return type("M", (), env)
+
+
+M = _offsets()
+
+
+def faces(x):
+    """constants: [..., rows, cols] (multiples of 16) -> the 16x16 faces of every group of 16 rows, one after the other"""
+    r, c = x.shape[-2] // 16, x.shape[-1] // 16
+    y = np.moveaxis(x.reshape(*x.shape[:-2], r, 16, c, 16), -2, -3)
+    return np.ascontiguousarray(y).reshape(*x.shape[:-2], -1)
+
+
+def unfaces(a, cols):
+    """row tiles, flat [..., 8 cols] -> [..., 8, cols]"""
+    y = a.reshape(*a.shape[:-1], cols // 16, 8, 16)
+    return np.moveaxis(y, -3, -2).reshape(*a.shape[:-1], 8, cols)
+
+
+class Roles:
+    def __init__(self):
+        r1 = one.Roles()
+        self.noc, self.W, self.lanes = r1.noc, r1.W, r1.lanes
+        self.hub = r1.root  # the host's engram loop writes to this core, whichever program runs
+        self.k, self.d = r1.k[:U], r1.d  # attention over the latents: window layers, one row each; sparse layers, 24, in two boxes for their multicasts
+        free = [c for c in GRID if c not in self.noc and c not in self.lanes and c != self.hub and c not in self.d]
+        self.user = sorted(free, key=lambda c: abs(c[0] - 5) + abs(c[1] - 4.6))[:U]
+        free = [c for c in free if c not in self.user]
+        self.own = free[:32]
+
+
+class Program:
+    """items: [(kind, layer)], the table of half-layers this program runs through"""
+
+    def __init__(self, share, items, slots=(38, 16), fly=3, bail=0, big=None):
+        """share: the one-user program (Decode), whose weights, arena, rings, pool and page tables are used"""
+        m, ck, weights, self.arena = share.m, share.w.ck, share.w, share.arena
+        self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
+        self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in s.hpp
+        self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
+        self.defs += [("HAS_DSA", str(int(any(k == DSA for k, _ in items))))]
+        assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
+        assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
+        self.size = M.END
+        self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
+        self.ix = {c: i for i, c in enumerate(GRID)}
+        self.w = weights.layers(sorted({l for k, l in items if k != START}))
+        self.weights, self.off = self.w.buf, self.w.off
+        self.hc = Hc(ck)
+        self.emb = self.w.embedding() if any(k == START for k, _ in items) else None
+        self.host_page = 0  # TokenLoop.host_addr(0): where chip 0 publishes the sampled tokens
+        kw = dict(dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m)
+        rep, z = ttnn.ReplicateTensorToMesh(m), lambda *s: torch.zeros(s, dtype=torch.int32)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs([self.r.hub]), [1, M.MB_WORDS], ttnn.ShardOrientation.ROW_MAJOR))
+        self.mbox = ttnn.from_torch(z(1, M.MB_WORDS), memory_config=mc, mesh_mapper=rep, **kw)
+        self.reloads = 0
+        self.logits = ttnn.from_torch(z(1, 1, 32, 30 * M.H32 // 4), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
+        self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
+        self.swa, self.dsa = ([l for k, l in items if k == kind] for kind in (SWA, DSA))
+        assert share.swa == self.swa and share.dsa == self.dsa
+        self.ring, self.rings, self.pool, self.pool_stride = share.ring, share.rings, share.pool, share.pool_stride
+        assert M.W_END <= M.END and M.KEND <= M.EVB and M.DBLK == S.DBLK and M.LCNT + 1024 <= M.LDSA and M.KL + 12 * M.KUNIT <= S.DBLK + S.LATW and M.KROPE == S.DBLK + S.ITD and M.KL2 >= S.DBLK + S.STAMPS + 0x600 and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
+        co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
+        self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
+        self._table()
+
+    _sparse_constants = one.Decode._sparse_constants
+
+    def reload(self, tokens, pos, feed, slots=None, temperature=None, seeds=None):
+        """the next step consumes tokens[u] at pos[u] (-1: row not in use) with the engram rows of `feed`; later steps go on by themselves"""
+        self.reloads += 1
+        a = np.zeros(M.MB_WORDS, np.uint32)
+        pos = np.asarray(pos, np.int64)
+        T = np.zeros(U) if temperature is None else np.asarray(temperature, np.float64)
+        sd = np.zeros(U, np.uint64) if seeds is None else np.asarray(seeds, np.uint64)
+        a[M.MB_RELOAD], a[M.MB_FEED] = self.reloads, feed
+        put = lambda at, v: a.__setitem__(slice(at, at + U), v)
+        put(M.MB_TOKEN, np.where(pos >= 0, np.asarray(tokens), 0).astype(np.uint32))
+        put(M.MB_POS, (pos & 0xFFFFFFFF).astype(np.uint32))
+        put(M.MB_SLOT, np.arange(U) if slots is None else np.asarray(slots))
+        put(M.MB_INVT, np.where(T > 0, 1 / np.where(T > 0, T, 1), 1).astype(np.float32).view(np.uint32))
+        put(M.MB_NOISE, ((T > 0) & (pos >= 0)).astype(np.float32).view(np.uint32))
+        put(M.MB_SEED0, (sd & np.uint64(0xFFFFFFFF)).astype(np.uint32))
+        put(M.MB_SEED1, (sd >> np.uint64(32)).astype(np.uint32))
+        h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
+        ttnn.copy_host_to_device_tensor(h, self.mbox)
+
+    def read_logits(self):
+        """[8, 120832] of the last pass"""
+        x = np.stack([ttnn.to_torch(t).numpy().reshape(32, -1).astype(np.int64).astype(np.uint32).view(np.float32) for t in ttnn.get_device_tensors(self.logits)])
+        return np.concatenate([unfaces(x[c], 960).transpose(1, 0, 2).reshape(U, -1)[:, :30208] for c in range(4)], 1)
+
+    def put(self, cores, off, a, chip=slice(None)):
+        a = np.ascontiguousarray(a).reshape(-1).view(np.uint32)
+        for c in cores:
+            self.mem[chip, self.ix[c], off // 4 : off // 4 + a.size] = a
+
+    def _constants(self):
+        r, hc, w = self.r, self.hc, self.hc.w
+        co = np.zeros((4, len(self.items) * 32, M.CO_BYTES // 4), np.float32)
+        count, self.rows = {}, []
+        for i, (kind, l) in enumerate(self.items):
+            sub = count[kind] = count.get(kind, -1) + 1
+            if kind in (SWA, DSA):  # one list for both: the q norms
+                sub = sum(k in (SWA, DSA) for k, _ in self.items[:i])
+            self.rows.append([kind, i, sub])
+            if kind == HEAD:
+                continue
+            out_norm, fn, base, scale, n2 = hc.boundary(kind, l)
+            fn = (np.ascontiguousarray(fn, np.float32).view(np.uint32) + np.uint32(0x1000)).view(np.float32)  # the matmul unpackers truncate: makes them round
+            n = np.zeros((4, 16, 3072), np.float32)
+            n[:, 0:4], n[:, 4:8] = out_norm, n2
+            if kind == MOE:
+                b = w(f"model.layers.{l}.mlp.gate.e_score_correction_bias").reshape(-1)
+                self.put(r.user, M.TBIAS + sub * 2048, b)
+                for c in range(4):
+                    for t in range(4):  # routing scores 32 t.. of chip c are summed by owner 12 + t, in its first half tile
+                        n[c, 8:12, 96 * (12 + t) : 96 * (12 + t) + 32] = b[128 * c + 32 * t :][:32]
+            for o in range(32):
+                h = slice(96 * o, 96 * o + 96)
+                f = np.concatenate([faces(fn[:, h][:, 32 * j : 32 * j + 32]) for j in range(3)])
+                for c in range(4):
+                    co[c, i * 32 + o] = np.concatenate([f, faces(n[c][:, h])])
+            self.put(r.user, M.HCB + i * 64, np.concatenate([base, scale]).astype(np.float32))
+            if kind in (SWA, DSA):
+                q = w(f"model.layers.{l}.self_attn.q_a_layernorm.weight")
+                for j, core in enumerate(r.W):
+                    self.put([core], M.WQN + sub * 128, q[32 * j : 32 * j + 32])
+            if kind == SWA:
+                a = f"model.layers.{l}.self_attn."
+                self.put(r.user, M.LNW + sub * 2048, w(a + "kv_a_layernorm.weight"))
+                sink = np.exp(w(a + "learnable_sink_param")).reshape(4, 16)
+                for c in range(4):
+                    self.put(r.k, M.KSINK + sub * 64, sink[c], c)
+            elif kind == DSA:
+                self._sparse_constants(w, f"model.layers.{l}.self_attn.", count[kind])
+            elif kind == ENG:
+                p = f"model.layers.{l}.engram_layer."
+                bias = np.stack([w(p + f"key_projs.{m}.bias") for m in range(4)] + [w(p + "value_proj.bias")]) / 4
+                nn = np.stack([w(p + f"norm_key.{m}.weight") * w(p + f"norm_query.{m}.weight") for m in range(4)])
+                gamma = w(p + "unified_pre_gamma")
+                sg = np.stack([w(p + f"unified_per_hc_scales.{m}") * gamma for m in range(4)])
+                e = np.concatenate([nn, sg, np.repeat(gamma[None], 4, 0), np.repeat(bias[4:], 4, 0)]).astype(np.float32)
+                k = np.repeat(bias[:4], 4, 0).astype(np.float32)
+                for o, core in enumerate(r.own):
+                    h = slice(96 * o, 96 * o + 96)
+                    self.put([core], M.ECO + sub * M.ECO_BYTES, np.concatenate([faces(e[:, h]), faces(k[:, h])]))
+        return co.view(np.uint32)
+
+    def _table(self):
+        """extents: consecutive items of a layer are read as one (as in tt/decode/program.py)"""
+        runs = []
+        for i, (kind, l) in enumerate(self.items):
+            segs = [] if kind == START else L.head(0, 0, 0) if kind == HEAD else [L.engram, L.attention, L.mlp][{ENG: 0, SWA: 1, DSA: 1}.get(kind, 2)](l, 0, 0, 0)
+            n, skip = sum(s.bytes for s in segs), 0
+            if l in L.ENGRAM and kind != ENG:
+                skip += sum(s.bytes for s in L.engram(l, 0, 0, 0))
+            if kind in (MOE, DENSE):
+                skip += sum(s.bytes for s in L.attention(l, 0, 0, 0))
+            if n and runs and runs[-1]["last"] == i - 1 and runs[-1]["layer"] == l and runs[-1]["skip"] + runs[-1]["n"] == skip:
+                runs[-1]["n"] += n
+                runs[-1]["last"] = i
+            elif n:
+                runs.append(dict(first=i, last=i, layer=l, skip=skip, n=n))
+        by, lasts = {x["first"]: x for x in runs}, {x["last"] for x in runs}
+        for i, (kind, l) in enumerate(self.items):
+            x = by.get(i)
+            for rd in range(4):
+                static = self.weights[l].buffer_address() + self.off[l]["streams"][rd][0] + x["skip"] if x else 0
+                experts = self.emb.buffer_address() if kind == START else self.weights[l].buffer_address() + self.off[l].get("expert_base", 0)
+                row = np.array(self.rows[i] + [static, -(-x["n"] // BURST) if x else 0, experts, int(i in lasts), int(np.float32(self.big(l) if kind == MOE else 0).view(np.uint32))], np.uint32)
+                self.put([c for c in GRID if (self.r.W.index(c) % 4 if c in self.r.noc else 0) == rd], M.TABLE + i * 32, row)
+
+            if kind == DSA:  # exp(sink) of the head of each W core
+                sink = np.exp(self.hc.w(f"model.layers.{l}.self_attn.learnable_sink_param")).reshape(4, 8).astype(np.float32)
+                for c in range(4):
+                    for j, core in enumerate(self.r.W):
+                        self.put([core], M.TABLE + i * 32 + 28, sink[c, j // 4 : j // 4 + 1], c)
+
+    def upload(self):
+        """puts the L1 contents the program starts from in place. They are kept in DRAM as image "verify" of the
+        arena (tt/decode/arena.py): every counter starts again from zero with it, so the image reaches over all packets' last words and the slots
+        that must hold zeros; behind it only the host's feed flags are cleared.
+        After a switch of programs the next step must be a reload()."""
+        assert self.arena.size >= self.size
+        self.l1 = self.arena.l1
+        used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + S.L_SIZE, M.KL, M.TWH + 16384)
+        if self.mem.shape[2] < self.arena.size // 4:  # its last page is a whole one
+            self.mem = np.concatenate([self.mem, np.zeros((4, 110, self.arena.size // 4 - self.mem.shape[2]), np.uint32)], 2)
+        self.arena.put("verify", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] if a >= used])
+        self.arena.load("verify")
+
+    def read(self):
+        return np.stack([ttnn.to_torch(x).numpy().reshape(110, -1).astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(self.l1)])
+
+    def role(self, c):
+        r = self.r
+        for n, cs in (("W", r.W), ("own", r.own), ("user", r.user), ("lane", r.lanes), ("hub", [r.hub]), ("K", r.d)):
+            if c in cs:
+                return f"{n}{cs.index(c)}"
+
+    def stuck(self, mem):
+        """waits that gave up: (chip, core's role, RISC, counter, wanted, had)"""
+        names, out = {}, []
+        for k, v in vars(M).items():
+            if k.startswith("S_"):
+                names[v] = names.get(v, "") + ("/" if v in names else "") + k
+        for ch in range(4):
+            for c in GRID:
+                for who in range(3 if self.role(c) else 0):
+                    a, want, had = mem[ch, self.ix[c], (M.STUCK + 16 * who) // 4 :][:3]
+                    if a:
+                        off = int(a) - self.l1.buffer_address()
+                        near = max((k for k in names if k <= off), default=0)
+                        out.append((ch, self.role(c), ["DM0", "DM1", "TR"][who], names[near] + f"+{off - near}" if off < 0x1000 else hex(off), int(want), int(had)))
+        return out
+
+    def xy(self, c):
+        v = self.m.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+        return int(v.x) | int(v.y) << 8
+
+    def _cbs(self):
+        b8, b4, b16, f32 = ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.bfloat16, ttnn.float32
+        W, V = crs(self.r.W), crs(self.r.own + self.r.user + [self.r.hub])
+
+        def cb(cores, i, dt, shape):
+            t = ttnn.Tile(shape)
+            s = t.get_tile_size(dt)
+            return ttnn.CBDescriptor(total_size=s, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=s, tile=ttnn.TileDescriptor(t))])
+
+        def sync(cores, i, pages):
+            return ttnn.CBDescriptor(total_size=16 * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
+
+        c = [cb(W, *a) for a in ((0, b8, (32, 32)), (1, b8, (32, 16)), (2, b4, (32, 32)), (3, b16, (32, 32)), (9, b4, (32, 16)), (4, b16, (8, 32)), (5, b16, (16, 16)), (6, f32, (8, 32)), (10, f32, (32, 32)),
+                                 (13, f32, (32, 32)), (14, f32, (16, 16)), (15, f32, (16, 32)), (18, b8, (16, 32)), (19, b16, (32, 32)), (20, b16, (16, 16)), (21, b16, (16, 32)))]  # fmt: skip
+        KS = crs(self.r.k)
+        c += [cb(KS, *a) for a in ((0, b16, (16, 32)), (1, b16, (32, 32)), (2, b16, (16, 32)), (5, f32, (32, 32)))] + [sync(KS, i, 8) for i in (3, 4, 6)]
+        if self.dsa:
+            D = crs(self.r.d)
+            c += [cb(D, *a) for a in ((S.C_F32, f32, (32, 32)), (S.C_Q, b16, (16, 32)), (S.C_KEY, b8, (32, 16)), (S.C_L, b16, (32, 32)), (S.C_INT, ttnn.uint32, (32, 32)), (S.C_S, f32, (4, 16)), (S.C_O32, f32, (32, 32)),
+                                      (S.C_ROW16, b16, (4, 16)), (S.C_INTO, ttnn.uint32, (16, 16)), (S.C_P, b16, (32, 32)), (S.C_B16, b16, (16, 16)), (S.C_H32, f32, (16, 32)), (S.C_F16, f32, (16, 16)))]  # fmt: skip
+            c += [sync(D, S.KR, S.RINGP), sync(D, S.SA, 64), sync(D, S.SB, 64), sync(D, S.SC, 4)]
+        c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2), sync(W, 7, 2)]
+        c += [cb(V, *a) for a in ((0, f32, (32, 32)), (4, f32, (32, 32)))]
+        c += [cb(crs(self.r.own), *a) for a in ((1, f32, (16, 16)), (2, b16, (16, 16)), (3, f32, (16, 16)), (5, b16, (16, 16)), (6, b16, (16, 32)), (7, f32, (32, 32)), (12, b16, (16, 32)), (13, f32, (32, 32)), (14, f32, (16, 32)))]
+        c += [cb(crs(self.r.user), 6, b16, (32, 32))]
+        return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
+
     def program(self, chip, items):
-        p = super().program(chip, items)
-        for k in p.kernels:
-            f = k.kernel_source.rsplit("/", 1)[-1]
-            if f in OWN:
-                k.kernel_source = D.KD + OWN[f]
-            if f == "u_user_dm.cpp":
-                for x, y in self.r.user:
-                    k.runtime_args[x][y] = [self.r.user.index((x, y)), *(self.xy(c) for c in self.r.k)]
+        r, m, P, N = self.r, self.m, ttnn.DataMovementProcessor, ttnn.NOC
+        page = self.host_page if chip == 0 else 0
+        common = [self.l1.buffer_address(), self.mbox.buffer_address(), items, len(self.items), chip, self.xy(r.hub), self.logits.buffer_address(), self.ropet.buffer_address(), page & 0xFFFFFFFF, page >> 32,
+                  self.consts.buffer_address()]  # fmt: skip
+        # the sparse layers' arguments (d_map.h) follow those of the kernels that take part in them
+        box = lambda p, q: self.xy(p) | self.xy(q) << 16
+        B = self.l1.buffer_address()
+        sparse = [B + M.DBLK, B + M.LDSA, B + M.OSUM, B + M.S_DO, 0, chip, *[t.buffer_address() for t in self.pool], *self.pool_stride, box(r.d[0], r.d[15]), box(r.d[16], r.d[23])] + [self.xy(c) for c in r.d + r.lanes + r.W] if self.dsa else []
+        at = [("DSA_ARG0", str(len(common)))]
+        ks, K = [], ttnn.KernelDescriptor
+
+        def add(src, cores, args, config, ct=(), common=common, defs=()):
+            ra = ttnn.RuntimeArgs()
+            for x, y in cores:
+                ra[x][y] = args((x, y))
+            ks.append(K(kernel_source=KD + src, source_type=K.SourceType.FILE_PATH, core_ranges=crs(cores), compile_time_args=list(ct), defines=self.defs + list(defs), runtime_args=ra, common_runtime_args=common, config=config))
+
+        def dm(noc, risc):
+            return ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[N.NOC_0, N.NOC_1][noc])
+
+        def cc(to_dest, full=True, fidelity=ttnn.MathFidelity.HiFi4):  # full: all eight fp32 tiles of DEST at once
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            for i in to_dest:
+                modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            c = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=full)
+            c.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+            return c
+
+        kc, kw = [self.xy(c) for c in r.k], common + [self.ring.buffer_address(), self.rings] + [self.xy(c) for c in r.W[::2]]
+        own, user = [self.xy(c) for c in r.own], [self.xy(c) for c in r.user]
+        a, b = self.xy((0, 0)), self.xy((10, 9))
+        # the lanes first: the fabric connections are appended to kernel 0's arguments
+        add("s_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)] + own[r.lanes.index(c) :: 2], dm(1, 0), common=common + sparse, defs=at)
+        if self.dsa:
+            add("s_lane_take.cpp", r.lanes, lambda c: [r.lanes.index(c)], dm(0, 1), common=common + sparse, defs=at)
+        for n in (0, 1):  # NoC of the bank reads
+            cs = [c for c in r.W if r.noc[c] == n]
+            add("s_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
+            add("s_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kc + user, dm(1 - n, n), common=common + sparse, defs=at)
+        add("s_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14, 15], False, ttnn.MathFidelity.HiFi3), ct=[*self.slots, APRON])
+        add("s_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])] + user, dm(1, 0))
+        add("s_own_prep.cpp", r.own, lambda c: [r.own.index(c)], dm(0, 1))
+        add("s_own_c.cpp", r.own, lambda c: [r.own.index(c)], cc([0, 1, 14]))
+        add("s_user_dm.cpp", r.user, lambda c: [r.user.index(c)] + kc, dm(1, 0))
+        add("s_user_half.cpp", r.user, lambda c: [r.user.index(c)], dm(0, 1))
+        add("s_user_c.cpp", r.user, lambda c: [], cc([0]))
+        add("s_hub_dm.cpp", [r.hub], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
+        add("s_hub_c.cpp", [r.hub], lambda c: [], cc([0]))
+        at = [("DSA_ARG0", str(len(kw)))]
+        for src, cfg in (("s_k_a.cpp", dm(0, 1)), ("s_k_b.cpp", dm(1, 0)), ("s_k_c.cpp", cc([5] + ([S.C_F32, S.C_INT] if self.dsa else []), False, ttnn.MathFidelity.HiFi3))):
+            if self.swa or self.dsa:
+                add(src, r.k, lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at)
+            if self.dsa:
+                add(src, r.d[U:], lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at + [("K_SPARSE_ONLY", "1")])
+        p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
+        nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
+        for h, c in enumerate(r.lanes):
+            for d in (1, 3):  # to the right, to the left
+                p.kernels[0].runtime_args[c[0]][c[1]].extend(ttnn.setup_fabric_connection(m, nid(chip), nid(chip + d), h, p, ttnn.CoreCoord(*c)))
         return p
 
+    def run(self, n=None):
+        d = ttnn.MeshProgramDescriptor()
+        for c in range(4):
+            k = ttnn.MeshCoordinate(0, c)
+            d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n or len(self.items))
+        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.consts, self.ring, *self.pool, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
 
-class Verify(SixteenUsers):
-    program_class = Program
+
+class Verify:
+    """The pass beside the one-user step (tt/backend.py OneUser) whose state it uses. After a switch in either direction the next step must be a forced one"""
 
     def __init__(self, one, bail=0):
         self.one, self.m, self.trace = one, one.m, None
-        body = [x for x in one.d.items if x[0] not in (D.START, D.HEAD)]
-        items = [x for x in one.d.items if x[0] == D.START] + body + [x for x in one.d.items if x[0] == D.HEAD]
-        self.d = self.program_class(one.m, one.d.w.ck, items, bail=bail, weights=one.d.w, arena=one.d.arena, share=one.d)
+        body = [x for x in one.d.items if x[0] not in (START, HEAD)]
+        self.d = Program(one.d, [x for x in one.d.items if x[0] == START] + body + [x for x in one.d.items if x[0] == HEAD], bail=bail)
         if one.loop:
             self.d.host_page = one.loop.host_addr(0)
         self.d.upload()
 
     def block(self, tokens, pos, slot=0, sampling=GREEDY):
         """the next pass reads tokens[2:] at pos, pos + 1, ..; tokens[0:2] are the two before them. Row i's result is the token for pos + i + 1"""
-        n = len(tokens) - 2
+        n, o = len(tokens) - 2, self.one
         assert 1 <= n <= U
-        rest = U - n
-        self.force([list(tokens[i : i + 3]) for i in range(n)] + [[PAD_ID] * 3] * rest, [pos + i for i in range(n)] + [-1] * rest, [slot] * U, [sampling] * U)
+        if self.d.arena.load("verify"):
+            ttnn.synchronize_device(self.m)  # the host's rows must not come before the image that clears their flags
+        o.feed += 1
+        o.forced += 1
+        if o.forced % 8 == 0:  # the host's loop holds a limited number of reloads
+            ttnn.synchronize_device(self.m)
+        t = [int(x) for x in tokens]
+        if o.loop:
+            o.loop.reload(o.feed, [t[i : i + 3] if i < n else [PAD_ID] * 3 for i in range(16)], [int(i < n) for i in range(16)])
+        self.d.reload([t[i + 2] if i < n else PAD_ID for i in range(U)], [pos + i if i < n else -1 for i in range(U)], o.feed, [slot] * U, [sampling.temperature] * U, [sampling.seed] * U)
+
+    def step(self, blocking=False):
+        """submits one pass; returns the feed number under which its tokens appear. Without a new block every row goes on by its own token"""
+        if self.trace is None:
+            self.d.run()
+        else:
+            ttnn.execute_trace(self.m, self.trace, cq_id=0, blocking=blocking)
+        self.one.feed += 1
+        return self.one.feed
+
+    def capture(self):
+        """after one untraced pass: the capture runs nothing"""
+        t = ttnn.begin_trace_capture(self.m, cq_id=0)
+        self.d.run()
+        ttnn.end_trace_capture(self.m, t, cq_id=0)
+        self.trace = t
+
+    def tokens(self, feed, timeout_s=10.0):
+        """the ids by row; a row not in use has none (0x1ffff)"""
+        return self.one.loop.tokens(feed, timeout_s)[:U]
+
+    def read_logits(self):
+        """[8, 120832] of the last pass"""
+        return self.d.read_logits()
+
+    def close(self):
+        if self.trace is not None:
+            ttnn.release_trace(self.m, self.trace)
+            self.trace = None

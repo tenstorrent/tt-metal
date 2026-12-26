@@ -1,9 +1,8 @@
-// user core, data movement (NoC 1): one row's routing (the 16 best of 512 scores) and scalars of every boundary. As u_user_dm.cpp, but the
-// row's latent goes to the K cores of this and all later rows. Args: row, 16 K cores
-#include "s.hpp"
-#include "u_best.hpp"
+// user core, data movement (NoC 1): one user's routing (the 16 best of 512 scores) and scalars of every boundary. The
+// row's latent goes to the K cores of this and all later rows. Args: row, the K cores of the rows
+#include "s_best.hpp"
 #include "bnd.hpp"
-using namespace d16;
+using namespace sv;
 using bnd::H_K; using bnd::H_P; using bnd::H_STATS; using bnd::word_of;
 using bnd::PL_AA; using bnd::PL_BASE; using bnd::PL_FD;  using bnd::PL_M; using bnd::PL_OO; using bnd::PL_POST; using bnd::PL_SA; using bnd::PL_SCALE;
 // n consecutive words to the first values of planes p...: all loads first, a load's result takes several cycles
@@ -40,7 +39,7 @@ void kernel_main() {
             send_k(UO);
         } else if (kind == SWA) {  // the token's row for the K core
             for (uint32_t j = 0; j < 2; ++j)
-                for (uint32_t f = 0; f < 4; ++f) noc_async_write(B + ROPE + j * T32 + f * 1024 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
+                for (uint32_t f = 0; f < 4; ++f) noc_async_write(B + ROPE + j * RT + f * 512 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
             noc_async_write_barrier();
             wait_for(B + S_KV, kv += LATS);
             wait_for(B + S_QS, WS * ++qs);
@@ -85,7 +84,7 @@ void kernel_main() {
                 for (uint32_t i = 0; i < TOPK; ++i) {
                     const uint32_t id = best.id[i];
                     n[i] = id;
-                    q[word_of(i)] = L(row)[id / 16 * 256 + id % 16];
+                    q[word_of(i)] = L(row)[id / 16 * (H32 / 8) + id % 16];
                     q[word_of(16 + i)] = b[id];
                 }
                 give(H_P);

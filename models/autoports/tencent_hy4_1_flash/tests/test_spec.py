@@ -1,10 +1,10 @@
 """The verify pass (tt/spec): consecutive positions of one user as rows of one pass, against the same tokens one by one.
 
-  python tests/test_spec.py 0-4 [text] [long] [time] [items] [ram]     these layers between embedding and LM head
+  python tests/test_spec.py 0-4 [text] [long] [one] [time] [stages] [ram]     these layers between embedding and LM head
 
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
 one-user program. 1 and 2 must equal 0 bit for bit; the one-user program computes in another order, so there the distributions are
-compared. long: the same around position 2048 and later, where the sparse layers choose. time: ms per pass by rows. items: us per item."""
+compared. long: the same around position 2048 and later, where the sparse layers choose. time: ms per pass by rows. stages: where the time of an item goes."""
 import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
@@ -15,13 +15,13 @@ from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M
-from models.autoports.tencent_hy4_1_flash.tt.decode16.program import M as D16
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
-from models.autoports.tencent_hy4_1_flash.tt.spec.program import Verify
+from models.autoports.tencent_hy4_1_flash.tt.spec.program import DENSE, DSA, ENG, MOE, SWA, Verify
+from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 ok = True
-SIZES = (4, 8, 3, 1, 5, 2, 7, 6, 16)
+SIZES = (4, 8, 3, 1, 5, 2, 7, 6)
 
 
 def check(name, good, note=""):
@@ -68,10 +68,10 @@ def main(layers, text, a):
             ttnn.synchronize_device(m)
             return v.read_logits()[:n].copy()
 
-        # the way to the first position: 16 rows per pass
+        # the way to the first position: 8 rows per pass, 5 in slot 1
         for s in (0, 1, 2):
-            for p in range(0, span[0], 8 if s == 1 else 16):
-                go(p, min(8 if s == 1 else 16, span[0] - p), s)
+            for p in range(0, span[0], 5 if s == 1 else 8):
+                go(p, min(5 if s == 1 else 8, span[0] - p), s)
                 if p == 0 and s == 0:
                     if stuck(v, "first pass"):
                         return
@@ -125,7 +125,7 @@ def main(layers, text, a):
                         print(f"RES {name} against the reference: {q.sum()} positions, KL mean {np.mean(kl):.4f}, top-1 {100 * np.mean(top1):.1f} %")
         if "time" in a:
             end = span[1]
-            for r in (1, 2, 4, 8, 16):
+            for r in (1, 2, 4, 8):
                 v.block(tok[end : end + r + 2], end, 0)
                 v.step()
                 ttnn.synchronize_device(m)
@@ -134,7 +134,7 @@ def main(layers, text, a):
                     v.step()
                 ttnn.synchronize_device(m)
                 t1 = time.perf_counter()
-                w = int(v.d.read()[0, v.d.ix[v.d.r.hub], D16.UNI // 4 + 32])
+                w = int(v.d.read()[0, v.d.ix[v.d.r.hub], SM.UNI // 4 + 32])
                 t2 = time.perf_counter()
                 k = 24
                 for i in range(k):
@@ -143,26 +143,38 @@ def main(layers, text, a):
                 print(f"RES {r:2d} rows from position {end}: {(t1 - t0) / 40 * 1e3:.3f} ms per pass going on by itself, {(time.perf_counter() - t2) / k * 1e3:.3f} forced; experts of the last layer {w}", flush=True)
             if stuck(v, "times"):
                 return
-        if "items" in a:
-            for r in (1, 4, 8):
-                items(v, tok, span[1], r)
+        if "stages" in a:
+            for r in (4, 8):
+                stages(v, tok, span[1], r, (SWA, MOE, DSA) if r == 4 else (SWA, DSA))
         one.close()
 
 
-def items(v, tok, pos, r):
-    """us per item on chip 0, from the hub's stamps; a core keeps the last four items, so the program runs up to different items"""
-    d, it = v.d, v.d.items
-    end = np.zeros(len(it))
-    for k in sorted({*range(4, len(it), 3), len(it)}):
+def stages(v, tok, pos, r, kinds):
+    """stages of the last item of these kinds, us after its input reached the first W core: the last core of chip 0 that ends it (median core)"""
+    d, it, c = v.d, v.d.items, v.d.r
+    for kind in kinds:
+        k = max((i for i, x in enumerate(it) if x[0] == kind), default=None)
+        if k is None:
+            continue
         d.arena.now = None  # all counts from zero
         v.block(tok[pos : pos + r + 2], pos, 0)
-        d.run(k)
-        mem = d.read()[0, d.ix[d.r.hub]]
-        done = [int(mem[(D16.STAMPS + (i % 4) * 64) // 4 + (0 if it[i][0] == HEAD else 7)]) for i in range(k - 4, k)]
-        for i in range(1, 4):
-            end[k - 4 + i] = (done[i] - done[i - 1] & 0xFFFFFFFF) / 1350
-    names = ("SWA", "DSA", "MOE", "DENSE", "START", "ENG", "HEAD")
-    print(f"RES {r} rows, us per item: " + ", ".join(f"{names[k]} {l} {e:.0f}" for (k, l), e in zip(it, end) if e), flush=True)
+        d.run(k + 2)  # the item after it: its first stamp is this one's end
+        ttnn.synchronize_device(v.m)
+        mem = ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1)
+        S = lambda cs, who, j, i=k: mem[[d.ix[x] for x in cs], (SM.STAMPS + who * 256 + (i % 4) * 64) // 4 + j].astype(np.int64)
+        z = S(c.W, 2, 0).min()
+        us = lambda x: ((x - z + 2**31) % 2**32 - 2**31) / 1350
+        rows = {
+            MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("W io: latents sent", c.W, 1, 0), ("owner: latents summed, sent", c.own[:16], 0, 0), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: chosen", c.user, 0, 1), ("hub: set sent", [c.hub], 0, 1), ("user: weights sent", c.user, 0, 2),
+                  ("hub: weights sent", [c.hub], 0, 5), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3), ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
+            SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k, 1, 0), ("K: token rows here", c.k, 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k, 0, 0), ("K: first o packed", c.k, 0, 2), ("K: o sent", c.k, 0, 3),
+                  ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
+            DSA: [("hub: q sent", [c.hub], 0, 0), ("W: query on latents done", c.W, 2, 1), ("W io: ready for the first job", c.W, 1, 0), ("W: gate done", c.W, 2, 3), ("W: first row's sums here", c.W, 2, 6), ("W io: last job sent", c.W, 1, 1), ("W: all o in place", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
+        }.get(kind, [])  # fmt: skip
+        rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("lane: output out", c.lanes, 0, 2), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3), ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3),
+                 ("owner: input sent", c.own, 0, 8), ("hub: input sent", [c.hub], 0, 7)]  # fmt: skip
+        n = {MOE: "experts", SWA: "window", DSA: "sparse", ENG: "engram", DENSE: "dense"}[kind]
+        print(f"RES {r} rows, {n} item of layer {it[k][1]}: {us(S(c.W, 2, 0, k + 1).min()):.1f} us to the next input | " + ", ".join(f"{name} {us(S(cs, who, j)).max():.1f} ({np.median(us(S(cs, who, j))):.1f})" for name, cs, who, j in rows), flush=True)
     d.arena.now = None
 
 
