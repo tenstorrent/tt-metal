@@ -1,6 +1,7 @@
 """The decode program with groups: rows that are consecutive tokens of one request must give the logits of one-row steps bit for
 bit, and leave the same KV behind. Before every checked launch the same positions are written with wrong tokens (rejected drafts).
-LONG: the same at positions up to 1M, over tables that repeat the text's blocks, with the last blocks of every group its own.
+LONG: the same at positions up to 1M, over tables that repeat the text's blocks, with the last blocks of every group its own. There the one-row lane has
+just stored the right K, V of these rows, so it stores wrong ones again before the launch: what a launch fails to store must show.
 A negative number of rows: the group has 16 or 8 rows, the ones behind are idle (fewer drafts).
 Every group of a launch is a request of its own, with its own copy of the text's KV: groups of one launch never share blocks.
 args: [rows of the lane=16 | 32]: with 32 a launch holds two of the cases below."""
@@ -89,12 +90,15 @@ if __name__ == "__main__":
                     t[r0:r1, j] = own; own += 1
                 pos[r0 : r0 + n] = a + np.arange(n)
             live = [i for i, p in enumerate(pos) if p >= 0]; tok = np.where(pos >= 0, text(np.maximum(pos, 0)), 0); want = {}
-            def alone(i, p):
-                q = np.zeros((16, 8192), np.int32); q[0] = t[i]; one.set_table(q); return logits(one, [text(p)], [p])[0]
+            def alone(i, p, token=None):
+                q = np.zeros((16, 8192), np.int32); q[0] = t[i]; one.set_table(q); return logits(one, [text(p) if token is None else token], [p])[0]
             for r in live:
                 want[r] = alone(r, int(pos[r]))
             after = [(i, a + abs(n)) for i, (a, n) in zip(first, case)]; then = [alone(i, p) for i, p in after]
-            v.set_table(t); wrong = logits(v, np.where(pos >= 0, (tok * 7 + 11) % 200000, 0), pos, list(lead)); x = logits(v, tok, pos, list(lead))
+            bad = np.where(pos >= 0, (tok * 7 + 11) % 200000, 0)
+            for r in live:
+                alone(r, int(pos[r]), bad[r])
+            v.set_table(t); wrong = logits(v, bad, pos, list(lead)); x = logits(v, tok, pos, list(lead))
             same = [bool(np.array_equal(x[r], want[r])) for r in live]; differs = any(np.array_equal(wrong[r], want[r]) for r in live)
             kept = [bool(np.array_equal(alone(i, p), y)) for (i, p), y in zip(after, then)]; good = all(same) and all(kept) and not differs; ok &= good
             err = max(np.abs(x[r] - want[r]).max() for r in live)
