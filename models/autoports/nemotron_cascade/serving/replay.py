@@ -35,6 +35,14 @@ def messages(source):
     return result
 
 
+def records(path):
+    # U+0085, U+2028 and U+2029 are legal inside raw JSON strings.
+    # Iterate bytes on LF only so the original reply stays one record.
+    with path.open("rb") as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
 def prepare(source, out):
     from transformers import AutoTokenizer
 
@@ -56,8 +64,7 @@ def prepare(source, out):
 
     turns = Counter()
     cases = []
-    for line in source.read_text().splitlines():
-        row = json.loads(line)
+    for row in records(source):
         task = row["task"]
         if task == "probe":
             continue
@@ -80,8 +87,7 @@ def prepare(source, out):
 def prepare_recorded(source, out):
     from ..evals.relay import read_replay
 
-    rows = [json.loads(line) for line in source.read_text().splitlines()]
-    expected = Counter(r["task"] for r in rows if r["task"] != "probe")
+    expected = Counter(r["task"] for r in records(source) if r["task"] != "probe")
     assert set(expected) == set(EXPECTED_TURNS)
     turns = Counter()
     cases = []
@@ -124,7 +130,7 @@ def replay():
     path = Path("teacher-plan.jsonl")
     print("Replaying plan SHA256", digest(path), flush=True)
     count = 0
-    cases = [json.loads(line) for line in path.read_text().splitlines()]
+    cases = list(records(path))
     total = validate(cases)
     with Path("teacher-requests.jsonl").open("x") as responses:
         for case in cases:
@@ -167,7 +173,7 @@ def compare(control, trial, out, *, equal_columns=0):
     torch.set_num_threads(4)
     left, right = [d / "teacher-plan.jsonl" for d in (control, trial)]
     assert digest(left) == digest(right)
-    cases = [json.loads(line) for line in left.read_text().splitlines()]
+    cases = list(records(left))
     total = validate(cases)
     arrays = []
     for folder in (control, trial):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from .replay import VOCAB, compare, prepare_recorded
+from .replay import VOCAB, compare, prepare_recorded, records
 from .teacher import Trajectory
 
 
@@ -22,11 +22,13 @@ def reject(fn):
 
 def check(root):
     replies = root / "source"
-    with replies.open("x") as f:
+    raw = "first\u2028second\u2029third\u0085fourth\n"
+    with replies.open("x", encoding="utf-8") as f:
         for task in ("0", "1"):
             for turn in range(2):
                 record = dict(
                     task=task,
+                    message=dict(content=raw),
                     status=200,
                     id=f"{task}-{turn}",
                     prompt_prefix_length=2 * turn,
@@ -34,7 +36,9 @@ def check(root):
                     token_ids=[4, 19],
                     usage=dict(prompt_tokens=2 + 2 * turn, completion_tokens=2),
                 )
-                print(json.dumps(record), file=f)
+                print(json.dumps(record, ensure_ascii=False), file=f)
+    assert b"\xe2\x80\xa8" in replies.read_bytes()
+    assert [row["message"]["content"] for row in records(replies)] == [raw] * 4
 
     control, trial = root / "control", root / "trial"
     for folder in (control, trial):

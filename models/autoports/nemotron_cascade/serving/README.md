@@ -1837,3 +1837,16 @@ generator, actual 0.376 h device shared with the main run ledger.
   during its exclusive lock wait without opening a device.
   In light of 199 cold JIT builds over 204 s here, the additional
   L1 variants and 96 self-fed draws need a longer watchdog.
+
+### Replay JSONL boundaries
+
+* 18:24:55–18:25:54 UTC, estimated 0.03 h, actual 0.016 h.
+  A raw U+2028 occurred inside a GPQA reply. Iterate JSONL by LF
+  bytes so Unicode line and paragraph separators and NEL remain
+  within their strings. Tested 135 live records, including the raw
+  separator. Added U+2028/U+2029/U+0085 coverage to check_replay,
+  retaining all eight positions and 1,048,576 exact logits. Rebuilt
+  the db4ecd5fea7 SWE2 plan with the previous and new readers,
+  identical bytes for 96 calls and 25,546 tokens. The older frozen
+  13:55 and 14:05 paired runs on that model used the earlier
+  83-call, 19,449-token plan rather than this new trajectory.
