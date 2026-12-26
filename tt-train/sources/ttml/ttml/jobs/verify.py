@@ -320,7 +320,7 @@ def verify_model(
             tp_device = read_device({"training_config": {}, "device_config": _thaw(p.device)})
             tp_mesh = plan_mesh(tp_device)
             p_provider = p.model_provider or provider_name
-            if "options" in p.model:
+            if "options" in p.model_component:
                 p_options = _thaw(p.model_options)
             elif p.model_provider is None or p.model_provider == provider_name:
                 p_options = _thaw(provider_options)
@@ -355,7 +355,7 @@ def verify_model(
             if p.model_provider is None and provider_name != "hf":
                 model_block["provider"] = provider_name
             if (
-                "options" not in p.model
+                "options" not in p.model_component
                 and provider_options
                 and (p.model_provider is None or p.model_provider == provider_name)
             ):
@@ -816,12 +816,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--model-provider",
         default=None,
-        help="the registered model provider (by default the preset's sft_config.model.provider, or 'hf')",
+        help="the registered model provider (by default the preset's components.model.provider, or 'hf')",
     )
     parser.add_argument(
         "--model-options",
         default=None,
-        help="JSON object of sft_config.model.options for --model-provider (by default the preset's)",
+        help="JSON object of components.model.options for --model-provider (by default the preset's)",
     )
     parser.add_argument(
         "--preset",
