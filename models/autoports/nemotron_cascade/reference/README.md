@@ -431,3 +431,84 @@ routing preclude interpreting individual KL differences as additive.
 Capture estimate 0.10 h, 36.01 s on device plus 0.15 h in queue.
 CPU controls estimate 0.25 h, 721.65 s measured. Preparation,
 verification and analysis took about 0.14 h.
+
+At `de4d70c1578`, taking a device residual after a specified layer and
+computing the entire remaining suffix in FP32 gave the following
+margins. For row 5 the margin compares 1267 to 1010. For row 10 it
+compares 1784 to 11. A negative value favors the device choice.
+
+| Through layer | Row 10 | Row 5 |
+|---|---:|---:|
+| Embedding | +.32475 | +.61522 |
+| 4 | +.29792 | +.08562 |
+| 5 | +.10447 | −.66282 |
+| 10 | +.23066 | −1.28374 |
+| 11 | −.03259 | +.43803 |
+| 12 | −.05958 | +.43456 |
+| 15 | −.39784 | +.41401 |
+| 18 | −.32452 | +.48221 |
+| 19 | −.63354 | +.39408 |
+| 30 | −.43734 | +.04184 |
+| 35 | −.52679 | +.01429 |
+| 48 | −.46653 | +.06000 |
+| 51 | −.46508 | +.04825 |
+
+The first measured switch toward EOS on row 10 was after layer 11.
+Every later tested boundary retained EOS. By layer 15 the suffix had
+KL to device of .00209. Replacing the last-row route in isolation
+at layer 36, 43, 49 or 51 left the winner unchanged, in either
+direction. This compares injecting just one TT expert set in the
+clean FP32 trajectory with injecting just one FP32 expert set after
+running the earlier layers on TT. On row 5 the last residual still
+leaves a .04825 gap, which closes to a tie at final logit precision.
+Estimate 0.50 h, 1455.39 s CPU plus 0.05 h preparation and review.
+
+The final CPU intervention starts at the measured row 10 residual
+from layer 10. Run `python -m models.autoports.nemotron_cascade.reference.tau_mamba
+"$W" "$D" --index 10 --layer 11 --threads 2` at `691a7ed39b2`.
+Only layer 11 changes between branches. All subsequent layers use
+unmodified FP32 including the routers.
+
+| Layer 11 control | Margin of 1784 over 11 |
+|---|---:|
+| FP32 | +.23066 |
+| BF16 input norm | +.13312 |
+| BF16 input projection output | +.40246 |
+| Both rounded | +.06470 |
+| BF16 SSD operands and gated RMS only | +.15272 |
+| Measured device input projection | +.14885 |
+| Measured projection plus rounded SSD and gated RMS | −.10449 |
+| Measured mixer output through FP32 down projection | −.13323 |
+| Measured device residual | −.03259 |
+
+Substituting the measured input projection and rounding the internal
+scan operands together reproduced the reversal. Each change alone
+preserved the original top ID. The strength and sign of individual
+perturbations depend on the full input residual and later routing.
+No sampler or cache is involved in these CPU branches. The controls
+identify precision sensitivity in this prompt and do not establish
+that changing precision in one layer would improve the whole suite.
+Estimate 0.12 h, CPU 298.70 s plus about 0.03 h active.
+
+### Continuation of the capped task 8 user response
+
+The 65,536 re-encoded response IDs for record 617 exactly match the
+reported usage length. The original raw IDs were unavailable, so this
+is a retokenized diagnostic. The suffix beginning at generated index
+3,424 has 62,112 consecutive IDs equal to those 520 positions earlier.
+Using the original 4,579-token prompt and teacher forcing the whole
+response in FP32 at `db2f9759948` gave these windows. Absolute positions
+are zero-based positions of the targets. Each prediction uses the
+preceding position's logit.
+
+| Window | Absolute start | Top matches | Mean P(observed) | Min P(observed) | Max P(EOS) |
+|---|---:|---:|---:|---:|---:|
+| First occurrence | 7,483 | 127/128 | .968316 | .281649 | 3.02e-9 |
+| First repeat | 8,003 | 128/128 | .997533 | .892259 | 6.86e-10 |
+| Ending | 69,987 | 128/128 | .999996 | .999885 | 8.29e-10 |
+
+No top prediction in the 384 rows was an EOS. This confirms that
+FP32 strongly favors continuing the established loop. It leaves
+the cause of entering the loop unresolved. Estimated 1.4 h.
+Log timestamps 12:16:14.528 to 13:36:59.744 UTC give 4845.22 s
+(1.346 h) alongside the million-token run and shorter controls.
