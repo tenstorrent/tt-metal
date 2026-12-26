@@ -1,10 +1,11 @@
 """The selection for 16 users alone (tt/kernels/v_map.h), all four chips.
 
-  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | wide | near] [repeats]
+  python tests/test_v_sel.py <layer> <context tokens> [plain | ties | wide | near | keys] [repeats]
 
 Context 4096: every user reads the golden text mixed4k at a position of its own. Longer: golden keys repeated with noise, every user
 with its blocks in an order of its own. ties: 40 different keys only. wide: scores 6 times as large (the cut lies outside the first
 histogram). near: scores 1/50 (all of them in a few buckets).
+keys (context 4096): one item, then the new tokens' keys and the pooled keys of finished groups against the goldens.
 Items: all 16 users; the same in other rows; user 0 alone; user 0 between users with other positions (unused rows, short and long
 contexts); the first again `repeats` times. Checks: scores against fp64; every list against the exact choice from the device's own
 scores (last item) or from fp64 (every item, but for groups within the error of the cut); every user's list the same in all items,
@@ -14,7 +15,7 @@ import numpy as np, torch, ttnn
 from ttnn._experimental.reload import read_core_l1
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, load_cfg, rope_tables
-from models.autoports.tencent_hy4_1_flash.tests.test_dsa import bf16, bfp8, f32
+from models.autoports.tencent_hy4_1_flash.tests.test_dsa import bf16, bfp8, f32, key_constants
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
 from models.autoports.tencent_hy4_1_flash.tt.decode16 import program as D
@@ -116,6 +117,15 @@ class People:
         self.q = bf16(q)
         self.hw = (h @ w("head_weight_projection.weight").T).numpy() / np.sqrt(2048).astype(np.float32) * {"wide": 6, "near": 0.02}.get(mode, 1)
         self.hw = self.hw.astype(np.float32)
+        g0 = self.pos // 4 * 4
+        tk = g.stage(layer, "index_token_keys").float().numpy()
+        self.tk = np.concatenate([(h @ w("token_key_projection.weight").T).numpy(), cs[:, 0], sn[:, 0]], 1).astype(np.float32)  # with cos and sin of the position
+        self.part = np.full((len(self.pos), 4, 128), 0x7FC0, np.uint16)  # the tokens of the group before this one, else garbage
+        self.want_t = tk[src.numpy()]
+        for i, p in enumerate(self.pos):
+            if T <= T0:
+                self.part[i, : p % 4] = bf16(tk[g0[i] : p])
+        self.want_k = key[np.minimum(self.pos // 4, len(key) - 1)]
         self.pt = np.stack([place if T <= T0 else rng.permutation(self.pool - 1)[:nb] + 1 for _ in self.pos])
         self.ref = []
         for i, p in enumerate(self.pos):
@@ -125,7 +135,7 @@ class People:
     def query(self, i):
         """query tiles [16 heads x 32] and weights as words"""
         t = self.q[i].reshape(16, 4, 2, 16).transpose(1, 2, 0, 3)
-        return np.concatenate([np.ascontiguousarray(t).reshape(-1).view(np.uint32), (self.hw[i] / 2).view(np.uint32)])  # half: relu(x) = (x + |x|) / 2
+        return np.concatenate([np.ascontiguousarray(t).reshape(-1).view(np.uint32), (self.hw[i] / 2).view(np.uint32), self.tk[i].view(np.uint32)])  # half: relu(x) = (x + |x|) / 2
 
 
 R = 64 + 16 * (2176 + 48)  # results on a user core
@@ -133,20 +143,23 @@ R = 64 + 16 * (2176 + 48)  # results on a user core
 
 def prepare(layer, T, mode="plain", reps=1):
     rng = np.random.default_rng(3)
-    full = [T - 1 - 37 * i for i in range(16)] if T > 4096 else [4095, 4094, 4001, 3900, 3777, 3500, 3333, 3111, 2999, 2800, 2600, 2400, 2300, 2100, 2049, 2048]
+    full = [T - 1 - 37 * i for i in range(16)] if T > 4096 else [4095, 4091, 4075, 3903, 3777, 3502, 3331, 3111, 2999, 2803, 2600, 2402, 2047, 1535, 7, 3] if mode == "keys" else [4095, 4094, 4001, 3900, 3777, 3500, 3333, 3111, 2999, 2800, 2600, 2400, 2300, 2100, 2049, 2048]
     others = [T // 2 + 3, T // 2 + 700, 2047, 1500, 257, 12, 3, 0]
     P = People(layer, T, mode, full + others, rng)
     none = [-1] * 16
     alone, mixed = list(none), [17, -1, 19, 0, 20, -1, 21, 22, 16, 23, -1, 18, 5, -1, 20, -1]
     alone[7] = 0
     seats = [list(range(16)), [(u + 5) % 16 for u in range(16)], alone, mixed] + [list(range(16))] * reps  # person in every row
+    if mode == "keys":
+        assert T == 4096
+        seats = seats[:1]
     N = len(seats)
     assert N <= 16
     pos = np.array([[P.pos[s] if s >= 0 else -1 for s in row] for row in seats])
     tab = np.zeros((N, 32), np.uint32)
     tab[:, :16] = pos.astype(np.int64) & 0xFFFFFFFF
     tab[:, 16:] = np.maximum(np.array(seats), 0)
-    qs = np.zeros((U, N, 1040), np.uint32)
+    qs = np.zeros((U, N, 1296), np.uint32)
     for i, row in enumerate(seats):
         for u, s in enumerate(row):
             if s >= 0:
@@ -160,16 +173,27 @@ def main():
     torch.set_num_threads(4)
     a = sys.argv[1:]
     P, seats, pos, tab, qs, pts = prepare(int(a[0]), int(a[1]), *a[2:3], *[int(x) for x in a[3:4]])
-    N, KC, UC, LC = len(seats), *cores()
+    N, KC, UC, LC, keys = len(seats), *cores(), "keys" in a
+    sub, lay = (9, -(-P.pool // 8) * 8) if keys else (0, P.pool)  # layer number; its pages in the buffers
+    layers = lambda x: np.concatenate([np.zeros((4, sub * lay, x.shape[2]), x.dtype), x, np.zeros((4, lay - P.pool, x.shape[2]), x.dtype)], 1)
+    part = np.zeros((4, (sub + 2) * 16, M.PARTPAGE // 4), np.uint32)
+    part[:, sub * 16 : sub * 16 + len(P.part)] = np.ascontiguousarray(P.part).reshape(len(P.part), -1).view(np.uint32)
+    km = np.zeros((M.K, M.VK_SIZE // 4), np.uint32)
+    if keys:
+        c0 = (sub >> 3) * M.KCS
+        for n, v in key_constants(Checkpoint(), int(a[0])).items():
+            o = (c0 + {"KM_V": M.KC_V, "KM_G": M.KC_G, "KN_T": M.KC_NT, "KN_K": M.KC_NK, "ROPE3": M.KC_R3, "APE": M.KC_APE}[n]) // 4
+            km[M.KEY0 + sub % 8, o : o + v.size] = v
     NP, NO, FP = ttnn.DataMovementProcessor, ttnn.NOC, ttnn.KernelDescriptor.SourceType.FILE_PATH
     with mesh("FABRIC_1D_RING") as m:
         dram = lambda a: ttnn.from_torch(torch.from_numpy(np.ascontiguousarray(a).view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
-        dk, dt = dram(P.pages), dram(pts.view(np.uint32))
+        dk, dt, dp = dram(layers(P.pages)), dram(pts.view(np.uint32)), dram(part)
         rep = lambda a: np.broadcast_to(a, (4, *a.shape)).copy()
         every = KC + UC + LC
         tb = l1(m, every, rep(np.broadcast_to(tab.reshape(-1), (len(every), tab.size))))
         kb, ub, lb = [l1(m, c, np.zeros((4, len(c), n // 4), np.uint32)) for c, n in ((KC, M.VB_SIZE), (UC, M.VU_SIZE), (LC, M.VL_SIZE))]
         qb, rb = l1(m, UC, rep(qs.reshape(U, -1))), l1(m, UC, np.zeros((4, U, R // 4), np.uint32))
+        xb = l1(m, KC, rep(km)) if keys else None
         xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 8
         t32 = ttnn.Tile
 
@@ -178,7 +202,8 @@ def main():
             return ttnn.CBDescriptor(total_size=s, core_ranges=crs(cs), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=s, tile=ttnn.TileDescriptor(t32(shape)))])
 
         sig = lambda cs, i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=crs(cs), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
-        cbs = [cb(KC, M.C_F32, ttnn.float32, (32, 32)), cb(KC, M.C_Q, ttnn.bfloat16, (16, 32)), cb(KC, M.C_KEY, ttnn.bfloat8_b, (32, 16)), cb(KC, M.C_S, ttnn.float32, (4, 16)), sig(KC, M.KR, M.RINGP), sig(KC, M.SB, M.ADRP),
+        cbs = [cb(KC, M.C_F32, ttnn.float32, (32, 32)), cb(KC, M.C_Q, ttnn.bfloat16, (16, 32)), cb(KC, M.C_KEY, ttnn.bfloat8_b, (32, 16)), cb(KC, M.C_S, ttnn.float32, (4, 16)), sig(KC, M.KR, M.RINGP), sig(KC, M.SB, M.ADRP), sig(KC, M.SA, 2), sig(KC, M.SC, 4), cb(KC, M.C_L, ttnn.bfloat16, (32, 32)), cb(KC, M.C_O32, ttnn.float32, (32, 32)), cb(KC, M.C_B16, ttnn.bfloat16, (16, 16)),
+               cb(KC, M.C_H32, ttnn.float32, (16, 32)), cb(KC, M.C_F16, ttnn.float32, (16, 16)),
                cb(UC, M.C_INT, ttnn.uint32, (32, 32)), cb(UC, M.C_INTO, ttnn.uint32, (16, 16)), sig(UC, 26, 2)]  # fmt: skip
         dm = lambda n, risc: ttnn.DataMovementConfigDescriptor(processor=[NP.RISCV_0, NP.RISCV_1][risc], noc=[NO.NOC_0, NO.NOC_1][n])
 
@@ -192,7 +217,7 @@ def main():
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
         prog = ttnn.MeshProgramDescriptor()
         for chip in range(4):
-            common = [kb.buffer_address(), ub.buffer_address(), lb.buffer_address(), chip, dk.buffer_address(), 0, dt.buffer_address()] + [xy(c) for c in KC + UC + LC] + [tb.buffer_address(), N, 0]
+            common = [kb.buffer_address(), ub.buffer_address(), lb.buffer_address(), chip, dk.buffer_address(), lay // 8 * M.KEYPAGE, dt.buffer_address()] + [xy(c) for c in KC + UC + LC] + [dp.buffer_address(), xb.buffer_address() if keys else 0, tb.buffer_address(), N, sub]
             ks = []
 
             def add(src, cs, args, cfg, ct=()):
@@ -203,11 +228,11 @@ def main():
 
             add(KD + "v_lane.cpp", LC, lambda i: [i], dm(1, 0))
             add(KD + "v_a.cpp", KC, lambda i: [i], dm(0, 1))
-            add(KD + "v_b.cpp", KC, lambda i: [i], dm(1, 0))
-            add(KD + "v_c.cpp", KC, lambda i: [i], cc(M.C_F32, False))
+            add(KD + "v_b.cpp", KC, lambda i: [i], dm(1, 0), ct=[int(keys)])
+            add(KD + "v_c.cpp", KC, lambda i: [i], cc(M.C_F32, False), ct=[int(keys)])
             add(KD + "v_u.cpp", UC, lambda i: [i], dm(0, 1))
             add(KD + "v_uc.cpp", UC, lambda i: [i], cc(M.C_INT, True))
-            add(HERE + "/v_standin.cpp", UC, lambda i: [i, qb.buffer_address(), rb.buffer_address()], dm(1, 0), ct=[GAP])
+            add(HERE + "/v_standin.cpp", UC, lambda i: [i, qb.buffer_address(), rb.buffer_address()], dm(1, 0), ct=[GAP, int(keys)])
             p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
             for h, c in enumerate(LC):
                 for d in (1, 3):
@@ -239,12 +264,38 @@ def main():
         tm = threading.Timer(25, stalled)
         tm.daemon = True
         tm.start()
-        ttnn.generic_op([kb, ub, lb, qb, rb, tb, dk, dt], prog)
+        ttnn.generic_op([kb, ub, lb, qb, rb, tb, dk, dt, dp] + [xb] * keys, prog)
         print("RES launched")
         ttnn.synchronize_device(m)
         tm.cancel()
         kg, rg, ug = back(kb, M.K), back(rb, U), back(ub, U)
+        if keys:
+            host = lambda t: np.stack([ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(-1, t.shape[-1]) for x in ttnn.get_device_tensors(t)])
+            good = check_keys(P, seats[0], sub, lay, layers(P.pages), part, host(dk), host(dp))
+    if keys:
+        print("RES keys", "PASS" if good else "FAIL")
     check(P, seats, pos, kg, rg, ug)
+
+
+def check_keys(P, row, sub, lay, pages, part, pages1, part1):
+    good, errs, errk = True, [], []
+    for s in row:
+        p, c = int(P.pos[s]), int(P.pos[s]) // 4 % 4
+        r, own = p % 4, p // 4
+        v = f32(part1[c, sub * 16 + s].copy().view(np.uint16).reshape(4, 128)[r])
+        errs.append(np.linalg.norm(v - P.want_t[s]) / np.linalg.norm(P.want_t[s]))
+        part[c, sub * 16 + s].view(np.uint16).reshape(4, 128)[r] = part1[c, sub * 16 + s].view(np.uint16).reshape(4, 128)[r]
+        if r == 3:
+            q, k = sub * lay + int(P.pt[s][p // 256]), own // 4 % 16
+            a, b = pages1[c, q].copy().view(np.uint8).reshape(4, 544), pages[c, q].view(np.uint8).reshape(4, 544)
+            m, ex = a[:, 32:].reshape(4, 2, 16, 16)[:, :, k], a[:, :32].reshape(4, 2, 16)[:, :, k]
+            v = (np.where(m >> 7, -1.0, 1.0) * (m & 127) * np.exp2(ex.astype(np.float64) - 133)[..., None]).reshape(-1)
+            errk.append(np.linalg.norm(v - P.want_k[s]) / np.linalg.norm(P.want_k[s]))
+            good &= not (m == 0x80).any()
+            b[:, 32:].reshape(4, 2, 16, 16)[:, :, k], b[:, :32].reshape(4, 2, 16)[:, :, k] = m, ex
+    other = int((pages != pages1).sum() + (part != part1).sum())
+    print(f"RES token keys of {len(errs)} users: error max {max(errs):.1e}; pooled keys of {len(errk)}: max {max(errk):.1e}; other words changed: {other}")
+    return good and max(errs) < 2e-2 and max(errk) < 2e-2 and other == 0
 
 
 def check(P, seats, pos, kg, rg, ug):
@@ -327,9 +378,10 @@ def check(P, seats, pos, kg, rg, ug):
         v = us(st[0][k, i, b] - t0[0, k, i])
         print(f"RES   user {n:22s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
     s = kg[0, :, M.STAMPS // 4 :][:, : 256].reshape(M.K, 8, 32)[:, N & 7].astype(np.int64)
-    for b, n in {0: "a begins", 1: "a keys read", 8: "b begins", 9: "b counted", 10: "b histograms sent", 11: "b last cut here", 12: "b lists sent", 16: "t query here", 17: "t scored"}.items():
+    for b, n in {0: "a begins", 1: "a keys read", 8: "b begins", 9: "b counted", 10: "b histograms sent", 13: "b short lists ready", 11: "b last cut here", 12: "b lists sent", 16: "t query here", 17: "t scored"}.items():
         v = us(s[:, b] - t0[0, 0, i])
         print(f"RES   K {n:25s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
+    print(f"RES   K noted scores per core {s[:, 14].min()}..{s[:, 14].max()}, (user, core) pairs looked at in full: {s[:, 15].sum()} of {sum(p == last for p, *_ in split(pos[-1], 0))}")
     print("RES", "FAIL " + "; ".join(sorted(set(fail))[:12]) if fail else "PASS")
     sys.exit(bool(fail))
 
