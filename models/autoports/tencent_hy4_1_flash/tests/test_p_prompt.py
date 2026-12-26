@@ -1,8 +1,10 @@
 """A prompt read by prefill and continued by decode, against the same tokens forced through decode one by one, and against the goldens.
 
-  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
+  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N] [noforce]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
 
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with.
+
+noforce: without the forced run, for long prompts: repeats are judged, the KL against the golden is only shown.
 
 Only the assistant's tokens are scored, as in test_model.py: in other text (mixed4k 128-189) both ways are 0.6 nats from fp32.
 Passes if the prefilled run is within 0.05 nats of the forced one and not more than 0.01 further from the golden than that one is.
@@ -244,20 +246,24 @@ def one(m, u, p, g, text, n, more, sizes):
                 bad.append("repeat")
         print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}); repeats {'differ' if bad else 'equal'}; no golden here", flush=True)
         return bad + ["not finite"] * (not np.isfinite(a).all())
-    for i in range(n - 1):
+    forced = "noforce" not in sys.argv
+    for i in range(n - 1 if forced else 0):
         u.force(ids[i : i + 3], i)
         u.step()
         if i % 4000 == 3999:
             ttnn.synchronize_device(m)
             print(f"forced decode: {i + 1} of {n - 1} tokens", flush=True)
-    b = tail()
+    b = tail() if forced else None
     for _ in range(3):
         if not np.array_equal(a, prefilled()):
             bad.append("repeat")
     where = {int(q): i for i, q in enumerate(g.logit_positions())}
     ref = np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
     kl = {}
-    for name, x, y in (("prefilled against forced", b[mine], a[mine]), ("prefilled against the golden", ref, a[mine]), ("forced against the golden", ref, b[mine])):
+    pairs = [("prefilled against the golden", ref, a[mine])]
+    if forced:
+        pairs = [("prefilled against forced", b[mine], a[mine]), *pairs, ("forced against the golden", ref, b[mine])]
+    for name, x, y in pairs:
         k, top1 = metrics.compare(x, y)
         kl[name[:9] + name[-6:]] = k.mean()
         print(f"RES {text} {n} {name}: KL mean {k.mean():.4f}, first {k[0]:.4f}, max {k.max():.4f}, same top token {np.mean(top1):.3f}, n {len(k)}", flush=True)
@@ -268,6 +274,8 @@ def one(m, u, p, g, text, n, more, sizes):
     tok = u.token(u.step())
     first = (time.perf_counter() - t0) * 1e3
     print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}", flush=True)
+    if not forced:
+        return bad + ["not finite"] * (not np.isfinite(a).all())  # the distance to the golden is only shown: no forced run to judge it by
     vf, vg, fg = kl.values()
     if not (np.isfinite(a).all() and vf <= 0.05 and vg <= fg + 0.01):
         bad.append("logits")
