@@ -138,10 +138,17 @@ def latency(length, submit, events, *, width=1, layer_times=False):
     )
 
 
+def _check_users(users, layer_times, limit):
+    if not users or len(set(users)) != len(users) or not all(1 <= n <= limit for n in users):
+        raise ValueError(f"Choose distinct slot counts between 1 and {limit}")
+    if layer_times and 1 not in users:
+        raise ValueError("Per-layer timings require a single-user run")
+
+
 def measure(service, tokens, lengths, runs, *, layer_times=False, users=1):
     width = producer.FORWARD_CHUNKS
-    if not 1 <= users <= FlashConfig.MAX_USERS or (users > 1 and layer_times):
-        raise ValueError("Choose 1 to 16 slots. Per-layer timings require one user.")
+    users = (users,) if isinstance(users, int) else users
+    _check_users(users, layer_times, FlashConfig.MAX_USERS)
     size = service.payload_size_bytes()
     channel = producer.connect_layer_completion_channel(60)
     layers = producer._completion_layers_per_chunk(None)
@@ -159,13 +166,14 @@ def measure(service, tokens, lengths, runs, *, layer_times=False, users=1):
     )
     total = 0
 
-    def run(n, repeat):
+    def schedule(n, slots):
+        if slots > 1:
+            return queued_forwards(n, slots, width)
+        pushes = requests(n)
+        return [pushes[i : i + width] for i in range(0, len(pushes), width)]
+
+    def run(n, slots, batches, repeat):
         nonlocal total
-        if users == 1:
-            pushes = requests(n)
-            batches = [pushes[i : i + width] for i in range(0, len(pushes), width)]
-        else:
-            batches = queued_forwards(n, users, width)
         total += layers * sum(map(len, batches))
         events.clear()
         start = perf_counter()
@@ -174,27 +182,30 @@ def measure(service, tokens, lengths, runs, *, layer_times=False, users=1):
         service.barrier()
         if drain.wait_for(total, timeout_s=120) != total:
             raise RuntimeError("Unexpected completion count")
-        if users == 1:
+        if slots == 1:
             row = latency(n, start, events, width=width, layer_times=layer_times)
         else:
-            row = queue_latency(n, start, events, users=users, width=width, forwards=len(batches))
-        kind = "Flash latency" if users == 1 else "Flash queue"
+            row = queue_latency(n, start, events, users=slots, width=width, forwards=len(batches))
+        kind = "Flash latency" if slots == 1 else "Flash queue"
         print(kind, json.dumps(dict(row, run=repeat, tokens_sha256=digests[n])), flush=True)
         return row
 
     try:
-        # Warm full traces, then each exact tail shape once. Fence on all
-        # layer acknowledgments before reusing slots for the next submission.
-        run(warmup, -2)
-        times = {n: [] for n in lengths}
-        for repeat in range(-1, runs):
-            for n in lengths:
-                row = run(n, repeat)
-                if repeat >= 0:
-                    times[n].append(row)
-        for n, rows in times.items():
-            fields = ("submit_s", "ack_s", "final_interval_s") if users == 1 else ("submit_s", "tps")
-            print("Flash median", n, json.dumps({k: median(r[k] for r in rows) for k in fields}), flush=True)
+        # One trace warmup per worker, then warm each exact queue and tail.
+        # All acknowledgments retire before the next schedule can reuse slots.
+        run(warmup, min(users), schedule(warmup, min(users)), -2)
+        for slots in users:
+            schedules = {n: schedule(n, slots) for n in lengths}
+            times = {n: [] for n in lengths}
+            for repeat in range(-1, runs):
+                for n, batches in schedules.items():
+                    row = run(n, slots, batches, repeat)
+                    if repeat >= 0:
+                        times[n].append(row)
+            fields = ("submit_s", "ack_s", "final_interval_s") if slots == 1 else ("submit_s", "tps")
+            for n, rows in times.items():
+                result = {k: median(r[k] for r in rows) for k in fields}
+                print("Flash median", n, json.dumps(dict(result, users=slots)), flush=True)
     finally:
         drain.stop()
 
@@ -204,9 +215,9 @@ def main():
     parser.add_argument("golden", type=Path, help="Real prompt directory with manifest.json")
     parser.add_argument("--lengths", nargs="+", type=int, default=[50000, 51200])
     parser.add_argument("--runs", type=int, default=7)
-    parser.add_argument("--users", type=int, default=1, help="Active slots, one copy of the prompt per slot")
+    parser.add_argument("--users", nargs="+", type=int, default=[1], help="Active slot counts on the same worker")
     parser.add_argument(
-        "--layer-times", action="store_true", help="Report last live lane ack times for all 52 layers per forward"
+        "--layer-times", action="store_true", help="Report all 52 layer ack times for single-user timings"
     )
     parser.add_argument(
         "--width", type=int, choices=(1, 4), default=1, help="Chunks per forward on the dedicated worker"
@@ -222,8 +233,10 @@ def main():
     ):
         parser.error("The Flash manifest and worker environment must match --width")
     env = json.loads(manifest.read_text())["env"]
-    if not 1 <= args.users <= int(env["PREFILL_NUM_USERS"]) or (args.users > 1 and args.layer_times):
-        parser.error("Choose 1 to 16 slots. Per-layer timings require one user.")
+    try:
+        _check_users(args.users, args.layer_times, int(env["PREFILL_NUM_USERS"]))
+    except ValueError as exc:
+        parser.error(str(exc))
     check_worker_descriptor(args.width, env)
     tokens = json.loads((args.golden / "manifest.json").read_text())["tokens"]
     if args.runs < 1 or min(args.lengths) < 1 or max(args.lengths) > min(len(tokens), DEPTH):

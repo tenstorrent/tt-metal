@@ -129,16 +129,22 @@ def test_latency_times_whole_forwards_and_omits_empty_lanes(length, lanes, expec
         latency.latency(length, 0, events, width=2)
 
 
-@pytest.mark.parametrize("users,width", [(1, 1), (1, 4), (16, 1), (16, 4), (3, 4)])
+@pytest.mark.parametrize("users", [[], [0], [1, 1], [1, 17]])
+def test_latency_rejects_bad_queues_before_connecting(users, expect_error):
+    with expect_error(ValueError, "distinct slot counts"):
+        latency.measure(None, [], [], 1, users=users)
+
+
+@pytest.mark.parametrize("users,width", [(1, 1), (1, 4), (16, 1), (16, 4), (3, 4), ([1, 16], 1), ([1, 16], 4)])
 def test_latency_submits_in_worker_widths(monkeypatch, capsys, users, width):
-    count, batches = 0, []
+    count, batches, waits = 0, [], []
     p = latency.producer
     length = 5 * CHUNK + 1
     tokens = list(range(length))
 
     def drain(channel, *, num_layers, chunk_layers, on_completion):
         assert num_layers == chunk_layers == 52
-        batches.clear()
+        assert not batches
 
         def push(service, size, batch):
             nonlocal count
@@ -149,7 +155,13 @@ def test_latency_submits_in_worker_widths(monkeypatch, capsys, users, width):
                     count += 1
 
         monkeypatch.setattr(p, "_push", push)
-        return SimpleNamespace(wait_for=lambda target, timeout_s: count, stop=lambda: None)
+
+        def wait_for(target, timeout_s):
+            assert target == count
+            waits.append(target)
+            return count
+
+        return SimpleNamespace(wait_for=wait_for, stop=lambda: None)
 
     def payload(batch, pool):
         assert pool(0) is tokens
@@ -163,23 +175,28 @@ def test_latency_submits_in_worker_widths(monkeypatch, capsys, users, width):
     service = SimpleNamespace(payload_size_bytes=lambda: 42, barrier=lambda: None)
     with flash_wire(width):
         latency.measure(service, tokens, [length], 1, users=users)
-    prefix = "Flash latency " if users == 1 else "Flash queue "
-    rows = [
-        json.loads(line.removeprefix(prefix))
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith(prefix)
+    counts = [users] if isinstance(users, int) else users
+    lines = capsys.readouterr().out.splitlines()
+    rows = [json.loads(s.split(" ", 2)[2]) for s in lines if s.startswith(("Flash latency ", "Flash queue "))]
+    medians = [json.loads(s.split(" ", 3)[3]) for s in lines if s.startswith("Flash median ")]
+    assert [r["users"] for r in medians] == counts
+    assert [(r.get("users", 1), r["run"]) for r in rows] == [(min(counts), -2)] + [
+        (slots, run) for slots in counts for run in (-1, 0)
     ]
-    assert [r["run"] for r in rows] == [-2, -1, 0]
-    full, partial = divmod(6 * users, width)
-    assert batches == ([width] * full + ([partial] if partial else [])) * 3
-    assert rows[-1]["completions"] == 6 * 52 * users
-    assert rows[-1]["tokens_sha256"] == hashlib.sha256(b"".join(t.to_bytes(4, "little") for t in tokens)).hexdigest()
-    if users > 1:
-        for row in rows:
-            assert row["tokens"] == users * length and row["tokens_per_user"] == length
-            assert row["padding"] == row["forwards"] * width * CHUNK - users * length
-            assert len(row["slot_end_s"]) == users and max(row["slot_end_s"]) == row["submit_s"]
-            assert row["tps"] == users * length / row["submit_s"]
+    digest = hashlib.sha256(b"".join(t.to_bytes(4, "little") for t in tokens)).hexdigest()
+    expected = []
+    assert len(waits) == len(rows)
+    for row in rows:
+        slots = row.get("users", 1)
+        full, partial = divmod(6 * slots, width)
+        expected.extend([width] * full + ([partial] if partial else []))
+        assert row["completions"] == 6 * 52 * slots and row["tokens_sha256"] == digest
+        if slots > 1:
+            assert row["tokens"] == slots * length and row["tokens_per_user"] == length
+            assert row["padding"] == row["forwards"] * width * CHUNK - slots * length
+            assert len(row["slot_end_s"]) == slots and max(row["slot_end_s"]) == row["submit_s"]
+            assert row["tps"] == slots * length / row["submit_s"]
+    assert batches == expected
 
 
 def test_queue_latency_counts_only_real_tokens(expect_error):

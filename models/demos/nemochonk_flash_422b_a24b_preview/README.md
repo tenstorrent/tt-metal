@@ -40,7 +40,7 @@ mod=models.demos.nemochonk_flash_422b_a24b_preview
 launcher=models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh
 export TT_METAL_HOME="$PWD" PYTHONPATH="$PWD:$PWD/ttnn${PYTHONPATH:+:$PYTHONPATH}"
 export M5_CHECKPOINT TT_D_GEN_HOME
-export PREFILL_HF_MODEL="$M5_CHECKPOINT"
+unset PREFILL_HF_MODEL
 work=$(mktemp -d)
 python -m pytest "$pkg/tests/host" "$pkg/tests/bringup" -q
 ```
@@ -51,9 +51,12 @@ and kernel caches. The first load writes about 5.91 GiB of BFP4_B weights per Mo
 layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint, mesh,
 expert order and conversion version. Use a separate directory for a new checkpoint.
 
-On an idle Galaxy, `bash "$pkg/scripts/verify.sh" "$work/blocks"` runs the local host,
-single-chip operator and isolated 4×4 block suites serially. It writes per-suite logs
-and JUnit XML and rejects skipped cases. The [block guide](docs/blocks.md) covers
+On an idle Galaxy, `bash "$pkg/scripts/verify.sh" "$work/blocks"` runs host checks,
+then single-chip operators, then one process per 4×4 stage. With a saved Galaxy
+binding the independent stages run together. The first run on a new Galaxy
+runs them in sequence so the launcher can discover the binding. Each process
+writes its own log and JUnit XML. Missing suites and skipped cases fail the run.
+The [block guide](docs/blocks.md) covers
 real-input timings, DSA layer selection, precision and the roofline.
 The [integration guide](docs/blaze.md) covers separate two-rank runs.
 

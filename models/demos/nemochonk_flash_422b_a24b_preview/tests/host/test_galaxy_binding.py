@@ -34,9 +34,9 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
     (demos / manifest).write_text(json.dumps(profile))
     binding = topology / f"pipeline_prefill_request_intragalaxy_2rank_4x4.{socket.gethostname()}.yaml"
     binding.write_text("global_env: {FROM_TOPOLOGY: yes}\n")
-    fake_tt_run = tmp_path / "tt-run"
-    fake_tt_run.write_text('#!/bin/sh\nset -e\ntest "$1" = --rank-binding\ncat "$2"\n')
-    fake_tt_run.chmod(0o700)
+    # Source the stand-in even on noexec mounts. A skipped PATH entry could start real tt-run.
+    fake_tt_run = tmp_path / "binding.sh"
+    fake_tt_run.write_text('tt-run() { test "$1" = --rank-binding && cat "$2"; }\n')
     worker = {
         "PREFILL_FORWARD_TOKENS_BUDGET": tokens,
         "PREFILL_H2D_SERVICE_ID": "flash_test",
@@ -63,7 +63,7 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
         worker["PREFILL_USE_TRACE"] = trace
     result = subprocess.run(
         ["bash", str(launcher), "true"],
-        env={**worker, "PATH": f"{tmp_path}:{os.environ['PATH']}", "PREFILL_NUM_USERS": "2"},
+        env={**worker, "PATH": os.environ["PATH"], "BASH_ENV": str(fake_tt_run), "PREFILL_NUM_USERS": "2"},
         text=True,
         capture_output=True,
     )

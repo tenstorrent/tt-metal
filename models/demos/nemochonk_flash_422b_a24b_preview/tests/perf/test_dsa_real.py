@@ -5,6 +5,7 @@
 
 import json
 import os
+from functools import partial
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -53,10 +54,11 @@ TARGETS_MS = {
 }
 
 
-def _prefix(mesh, request, i, start, *, synthetic=False):
+def _prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False):
+    """Advance one cache per layer and input source. Only prefix writes run between probes."""
     if not synthetic and not (root := os.environ.get("M5_DSA_TRACE")):
         pytest.skip("Set M5_DSA_TRACE to the 517,120-token Flash code_debug capture")
-    require_high_power(f"mistral_5_flash sparse MLA Galaxy 4x4 L{i} start={start}")
+    require_high_power(f"mistral_5_flash sparse MLA Galaxy 4x4 L{i} starts={starts}")
     source = None if synthetic else FlashInputs(Path(root), i)
     ref = NemoChonkReference(
         {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=[i]
@@ -79,41 +81,51 @@ def _prefix(mesh, request, i, start, *, synthetic=False):
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
     assert att._dispatch is not None and att.local == layout.dsa.index(i)
     cache = AttentionCache.allocate(mesh, extent=layout.padded_extent, layers=len(layout.dsa), slots=slots)
+    if crossover:
+        # Only the forced HBAG control needs the longer buffer. Reserve once before first use.
+        att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=starts[-1] + CHUNK)
+    request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
+    clock = hold_full_cpu_clock()
+    request.addfinalizer(clock.restore)
     config = SimpleNamespace(hidden_size=ref.H)
     # Match the populated synthetic prefix in sparse_mla.perf_cases beyond the capture.
     direction = torch.randn(ref.H, generator=torch.Generator().manual_seed(999)) if synthetic else None
-    for pos in range(0, start + CHUNK, CHUNK):
+    for pos in range(0, starts[-1] + CHUNK, CHUNK):
         x = prefix_chunk_input(
             mesh, config, pos, chunk=CHUNK, shard_dims=[-2, -1], real_data=source, prompt_direction=direction
         )
-        if pos == start:
-            break
+        if pos in starts:
+            words = (slot, pos, pos + CHUNK)
+            metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
+            step = partial(att, x, cache, slot=0, start=0, end=CHUNK, device_chunk=metadata)
+            yield att, source, cache, slot, x, step
+            if pos == starts[-1]:
+                break
+        # Rewrite even a measured row through the canonical prefix writers. The next
+        # probe must never depend on which transport replayed last at this position.
         att.indexer.write_k(x, CHUNK // 4, pos, cache_user_id=slot, index_kbuf=cache.index_key, actual_end=pos + CHUNK)
         ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + CHUNK))
         ttnn.deallocate(x)
-
-    words = (slot, start, start + CHUNK)
-    metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
-
-    def step():
-        return att(x, cache, slot=0, start=0, end=CHUNK, device_chunk=metadata)
-
-    clock = hold_full_cpu_clock()
-    request.addfinalizer(clock.restore)
-    return att, source, cache, slot, x, step
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("layer", LAYERS)
-@pytest.mark.parametrize("data", REAL_DATA_CASES)
 @stage_mesh(trace_region_size=32 << 20)
-def test_dsa_real_data_perf(mesh_device, device_params, request, layer, data):
+def test_dsa_real_data_perf(mesh_device, device_params, request, layer):
+    cases = sorted(REAL_DATA_CASES, key=REAL_DATA_CASES.get)
+    inputs = _prefixes(mesh_device, request, LAYERS[layer], [REAL_DATA_CASES[k] for k in cases])
+    reports = [_measure_real(layer, device_params, data, *args) for data, args in zip(cases, inputs, strict=True)]
+    # Preserve every depth's timing report even when the first target needs investigation.
+    for label, results, pcc in reports:
+        gate(label, results, trace_pcc=pcc)
+
+
+def _measure_real(layer, device_params, data, att, source, cache, slot, x, step):
     label = f"mistral_5_flash sparse MLA Galaxy 4x4 real {layer} {data}"
-    mesh = mesh_device
+    mesh = att.mesh
     start = REAL_DATA_CASES[data]
-    att, source, cache, slot, x, step = _prefix(mesh, request, LAYERS[layer], start)
     # Only prefix writes above. Check absolute IDs and the host-selected path before timing
     # the same call with replay-safe slot, start and end scalars.
     with selected_rows(att) as selected:
@@ -122,7 +134,6 @@ def test_dsa_real_data_perf(mesh_device, device_params, request, layer, data):
     torch.testing.assert_close(ids, source.selection(start), rtol=0, atol=0)
     counts = dsa_row_counts(ids.numpy(), start)["historical"]
     att._dispatch.full_layers_dispatch = att._full_layer_dispatches(start, None)
-    request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
 
     actual = step()
     for a, b in zip(ttnn.get_device_tensors(actual), ttnn.get_device_tensors(ref_out), strict=True):
@@ -153,42 +164,48 @@ def test_dsa_real_data_perf(mesh_device, device_params, request, layer, data):
             dispatch=att._dispatch.full_layers_dispatch,
         ),
     )
-    gate(label, results, trace_pcc=pcc)
+    return label, results, pcc
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
-    "i,start,synthetic",
+    "i,starts,synthetic",
     [
-        pytest.param(i, SPARSE_DISPATCH_FROM + j * CHUNK, False, id=f"stage{i // 26}-layer{i}-switch{j:+}")
+        pytest.param(
+            i,
+            [SPARSE_DISPATCH_FROM + j * CHUNK for j in (-1, 0, 1)],
+            False,
+            id=f"stage{i // 26}-layer{i}-switch",
+        )
         for i in FlashConfig.DSA_LAYERS
-        for j in (-1, 0, 1)
     ]
     + [
-        pytest.param(i, start, synthetic, id=f"stage{i // 26}-layer{i}-long-{kind}")
+        pytest.param(i, starts, synthetic, id=f"stage{i // 26}-layer{i}-long-{kind}")
         for i in LAYERS.values()
-        for start, synthetic, kind in (
-            (REAL_DATA_CASES["512k"], False, "code-debug-512k"),
-            (REAL_DATA_CASES["512k"], True, "synthetic-512k"),
-            ((DEPTH // CHUNK - 1) * CHUNK, True, "synthetic-1m"),
+        for starts, synthetic, kind in (
+            ([REAL_DATA_CASES["512k"]], False, "code-debug-512k"),
+            ([REAL_DATA_CASES["512k"], (DEPTH // CHUNK - 1) * CHUNK], True, "synthetic-512k-1m"),
         )
     ],
 )
 @stage_mesh(trace_region_size=64 << 20)
-def test_dsa_crossover(mesh_device, device_params, request, i, start, synthetic):
+def test_dsa_crossover(mesh_device, device_params, request, i, starts, synthetic):
     """Compare flat top-k beside HBAG and two-level top-k followed by dispatch. Report only."""
-    mesh = mesh_device
-    att, _, cache, slot, x, step = _prefix(mesh, request, i, start, synthetic=synthetic)
+    inputs = _prefixes(mesh_device, request, i, starts, synthetic=synthetic, crossover=True)
+    for start, args in zip(starts, inputs, strict=True):
+        _compare(i, start, *args)
+
+
+def _compare(i, start, att, source, cache, slot, x, step):
+    mesh = att.mesh
     end = start + CHUNK
-    # Only the forced HBAG control needs to fit a long prefix. Reserve it before first use.
-    att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=end)
     # Force the two-level search also on the chunk just before the production
     # switch. The gather branch always uses flat top-k. Ties can select different
     # keys, so compare each trace with its own host-addressed result.
     composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
-    expected, result = {}, dict(layer=i, start=start, synthetic=synthetic)
+    expected, result = {}, dict(layer=i, start=start, synthetic=source is None)
     with patch.object(dsa_attention, "TWO_LEVEL_FROM", min(end, FlashConfig.TWO_LEVEL_FROM)):
         for flag, key in enumerate(("gather", "dispatch")):
             with selected_rows(att) as picks:

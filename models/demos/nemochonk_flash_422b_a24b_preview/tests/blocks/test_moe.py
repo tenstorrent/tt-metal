@@ -16,6 +16,7 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
+from models.demos.nemochonk_flash_422b_a24b_preview.scripts.block_inputs import load_inputs
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.operation_cost import operation_costs
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_mesh
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
@@ -123,28 +124,38 @@ def _check(name, actual, expected):
     assert pcc >= 0.99 and error <= 0.10
 
 
-def _prefix_inputs(layer):
-    if folder := os.getenv("M5_GOLDEN"):
-        record = load_file(Path(folder) / f"0-L{layer}.safetensors")
-        if "shortcut" in record and "ffn_norm" in record:
-            return record["shortcut"][:8].bfloat16(), record["ffn_norm"][:8].bfloat16()
-
-    tokens = [1, 1723, 123, 451, 897, 612, 1111, 7]
+@pytest.fixture(scope="module")
+def moe_prefix():
+    """Reuse the perf fixtures, or retain just the two host inputs per reference layer."""
+    checkpoint = Path(os.environ["M5_CHECKPOINT"])
     probe = {}
 
     def collect(name, tensor):
-        if name in (f"L{layer}.shortcut", f"L{layer}.ffn_norm"):
+        if name.endswith((".shortcut", ".ffn_norm")):
             probe[name] = tensor.bfloat16()
 
-    # The two normalized inputs are produced on CPU to isolate the device MoE.
-    source = NemoChonkReference(
-        {"paths.hf": os.environ["M5_CHECKPOINT"], "reference.weight_dtype": "bfloat16"}, layers=list(range(layer + 1))
-    )
-    try:
-        source.forward_chunk(tokens, 0, source.new_state(CHUNK), rec=collect)
-    finally:
-        source.ckpt.close()
-    return probe[f"L{layer}.shortcut"], probe[f"L{layer}.ffn_norm"]
+    def inputs(layer):
+        file = f"0-L{layer}.safetensors"
+        if (folder := os.getenv("M5_BLOCK_INPUTS")) and (Path(folder) / file).is_file():
+            record, _ = load_inputs(Path(folder), checkpoint, layer)
+            return record["shortcut"][:8].bfloat16(), record["ffn_norm"][:8].bfloat16()
+        if folder := os.getenv("M5_GOLDEN"):
+            record = load_file(Path(folder) / file)
+            if "shortcut" in record and "ffn_norm" in record:
+                return record["shortcut"][:8].bfloat16(), record["ffn_norm"][:8].bfloat16()
+
+        if f"L{layer}.shortcut" not in probe:
+            source = NemoChonkReference(
+                {"paths.hf": str(checkpoint), "reference.weight_dtype": "bfloat16"}, layers=list(range(layer + 1))
+            )
+            try:
+                tokens = [1, 1723, 123, 451, 897, 612, 1111, 7]
+                source.forward_chunk(tokens, 0, source.new_state(CHUNK), rec=collect)
+            finally:
+                source.ckpt.close()
+        return probe[f"L{layer}.shortcut"], probe[f"L{layer}.ffn_norm"]
+
+    return inputs
 
 
 def _mesh_io(mesh):
@@ -174,11 +185,11 @@ def _mesh_io(mesh):
 
 @stage_mesh
 @pytest.mark.parametrize("flash_moe", [5], indirect=True)
-def test_flash_moe_forward(mesh_device, device_params, flash_moe):
+def test_flash_moe_forward(mesh_device, device_params, moe_prefix, flash_moe):
     ref, op = flash_moe
     mesh = mesh_device
     layer = 5
-    shortcut, shared = _prefix_inputs(layer)
+    shortcut, shared = moe_prefix(layer)
     live = len(shortcut)
     upload, read = _mesh_io(mesh)
 
@@ -279,12 +290,12 @@ def test_shared_input_steps_match_uncached_head(mesh_device, device_params, flas
 @stage_mesh(trace_region_size=128 << 20)
 @pytest.mark.parametrize("flash_moe", [3], indirect=True)
 @pytest.mark.parametrize("lengths", [BOUNDARY_LENGTHS, (CHUNK,) * 16], ids=["mixed", "full"])
-def test_flash_moe_partial_after_full_trace(mesh_device, device_params, flash_moe, lengths):
+def test_flash_moe_partial_after_full_trace(mesh_device, device_params, moe_prefix, flash_moe, lengths):
     """Compare the mixed worker sequence and an all-full control before returning to a partial call."""
     mesh = mesh_device
     ref, op = flash_moe
     upload, read = _mesh_io(mesh)
-    shortcut, shared = _prefix_inputs(3)
+    shortcut, shared = moe_prefix(3)
     x, y = (upload(t.repeat(CHUNK // len(t), 1)) for t in (shortcut, shared))
     record = _metadata_msg(mesh, (0, 0, CHUNK))
     full = PrefillChunk(0, 0, CHUNK)

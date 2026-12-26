@@ -40,6 +40,11 @@ M5_RANK=0 bash "$launcher" --half top -- "$pkg/tests/perf/test_blocks.py" \
 M5_RANK=1 bash "$launcher" --half bottom -- "$pkg/tests/perf/test_blocks.py" -k moe41 -s
 ```
 
+Keep `M5_BLOCK_INPUTS` set for `tests/blocks/test_moe.py`. The forward and handoff
+tests reuse the first eight rows from the checked layer 5 and 3 inputs. Without
+those files, they use a full saved replay when available or share the intermediate
+activations of the small reference prompt within that pytest process.
+
 The [limits](../tests/perf/block_limits.py) distinguish device time, trace time
 and MoE program time. The F1 MoE ceiling applies to any complete 2,560-token chunk.
 Route imbalance can change how many rows the slowest chip processes. Compare against
@@ -95,7 +100,9 @@ bash "$launcher" --half bottom -- "$pkg/tests/perf/test_dsa_real.py" -k "L32 or 
 Count distinct IDs strictly before each chunk, per destination chip, then rank layers
 by the mean over 16 chips. At 512,000 prior tokens L23 is the upper median (43,564.5)
 and L32 is the maximum (66,068.3). They also occupy these ranks at 256,000. Rebuild
-each prefix from saved inputs before timing. Check the absolute IDs and trace output.
+one prefix per layer in increasing depth order. Before advancing, rewrite the
+measured chunk with the same prefix writers as the other chunks. Check the
+absolute IDs and trace output independently at every depth.
 The two-sided timing gates at 61,440 and 512,000 prior tokens use the minimum of ten
 eager calls (±5%) and one traced replay (±3%). Report 128,000 and 256,000 separately.
 

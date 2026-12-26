@@ -86,12 +86,15 @@ PREFILL_PRODUCER_DRAIN_ACKS=1 PREFILL_PRODUCER_CHECK_PCC=1 PREFILL_PRODUCER_MAX_
     python -m models.demos.common.prefill.runners.prefill_producer
 ```
 
-For timings use a replay containing enough real tokens. Set `--width 4` on F4 and
-`--users 16` for aggregate throughput. Report actual tokens through the last prefill
-acknowledgment, including fill and drain. Decode and handoff time are separate.
+Use a replay containing enough real tokens. Run each width once with `--users 1 16`
+to measure a single request and a full queue on the same worker. Use `--width 4`
+on F4. The worker warms its traces once. Each queue and length has an untimed
+run, and all layer acknowledgments retire before slots are reused. Report actual
+tokens through the last prefill acknowledgment, including fill and drain. Decode
+and handoff time are separate.
 
 ```bash
-python -m "$mod.tests.pipeline.latency" "$work/long" --width 1 --users 1 --lengths 50000 51200 --runs 7
+python -m "$mod.tests.pipeline.latency" "$work/long" --width 1 --users 1 16 --lengths 50000 51200 --runs 7
 ```
 
 ## Handoff checks
