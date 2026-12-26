@@ -1,0 +1,93 @@
+"""Prefill, the MLP half of a layer with experts: golden normed input in, output before its norm out, every step on the boards.
+  python -m ...tests.test_p_mlp layer T text [cap]      (tools/djob.sh)"""
+import sys, time
+import numpy as np
+
+from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tests.test_p_mm import tiles, untile
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import bf16
+from models.autoports.tencent_hy4_1_flash.tt.prefill import shuffle as S
+from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
+
+rel = lambda a, r: np.linalg.norm(a - r, axis=-1) / np.linalg.norm(r, axis=-1)
+wide = lambda b: (np.ascontiguousarray(b).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
+def main(layer, T, text, cap):
+    import ttnn
+    from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
+
+    g, ck = Golden(text), Checkpoint()
+    w = lambda n: ck.raw(n).float().numpy()
+    img, off = I.load(layer)
+    gold = {n: g.stage(layer, n)[:T].numpy() for n in ("ffn_in", "top_ids", "top_w", "moe_in", "moe_sum", "moe_up", "shared_out")}
+    R, bad = T // 32, []
+    with mesh("FABRIC_1D_RING") as m:
+        wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
+        down = F.dram(m, F.down_pages(layer), 16384)
+        f = F.Frame(m, T, cap=cap)
+        f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
+        M = F.Mlp(f, layer, off)  # programs name the block they run on, so it is filled in place below
+        mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
+        by = mem.view(np.uint8)
+        by[:, :, F.IMG : F.IMG + F.MIMG] = M.m1.image
+        by[:, :, M.bias : M.bias + 16384] = M.bias_image(layer, w)
+        at, h = S.mm_home(R, 6, M.m1.home), bf16(tiles(gold["ffn_in"]))
+        for r in range(R):
+            for k in range(96):
+                c, o = at(r, k)
+                by[:, c, o : o + 2048] = h[r, k].view(np.uint8)
+        f.st.fill(mem)
+        us = []
+        for name, p, io in M.programs(wt, down, off["expert_base"]):
+            t0 = time.perf_counter()
+            ttnn.generic_op(io, p)
+            ttnn.synchronize_device(m)
+            us.append((name, (time.perf_counter() - t0) * 1e3))
+            if name in ("glue 2", "add parts"):
+                look(name, f, M, gold, T)
+        got = f.st.read().view(np.uint8).reshape(4, 110, -1)
+        out = np.zeros((4, R, 96, 1024), np.float32)
+        for r in range(R):
+            for k in range(96):
+                c, o = M.out_at(r, k)
+                out[:, r, k] = wide(got[:, c, o : o + 2048])
+        e = rel(untile(out.sum(0)), gold["moe_up"] + gold["shared_out"])
+        print(f"RES SUMMARY MLP half, layer {layer} {text} T {T}: output against the golden sum, relative error per token mean {e.mean():.3e} max {e.max():.3e}")
+        print("RES host time per program with its first compile, ms: " + ", ".join(f"{n} {u:.0f}" for n, u in us), flush=True)
+        if not (np.isfinite(e).all() and e.mean() < 0.15):
+            bad.append("output")
+    print("RES", "FAIL" if bad else "PASS", bad)
+    sys.exit(bool(bad))
+
+
+def look(name, f, M, gold, T):
+    """intermediate results against the goldens"""
+    x = f.st.read().view(np.uint8).reshape(4, 110, -1)
+    if name == "glue 2":
+        X, n = M.X, T // 32
+        c = [y * 11 + a for a, y in M.workers[:32]]
+        ids = np.stack([np.ascontiguousarray(x[:, i, X + 0xC000 : X + 0xC000 + n * 32]).view(np.uint16).reshape(4, n, 16) for i in c], 1).reshape(4, T, 16)
+        wts = np.stack([np.ascontiguousarray(x[:, i, X + 0xE000 : X + 0xE000 + n * 64]).view(np.float32).reshape(4, n, 16) for i in c], 1).reshape(4, T, 16)
+        a, b = np.zeros((T, 512), np.float32), np.zeros((T, 512), np.float32)
+        np.put_along_axis(a, ids[0].astype(np.int64) % 512, wts[0], 1), np.put_along_axis(b, gold["top_ids"].astype(np.int64), gold["top_w"].astype(np.float32), 1)
+        same = np.array([len(set(p) & set(q)) for p, q in zip(ids[0].tolist(), gold["top_ids"].tolist())])
+        print(f"RES top 16: chips equal {(ids == ids[:1]).all() and (wts == wts[:1]).all()}, tokens with the golden set {(same == 16).mean():.3f}, experts in common {same.mean():.2f} of 16, weights' error where the sets agree {rel(a, b)[same == 16].max(initial=0):.1e}")
+        v = np.stack([wide(x[:, t % 110, X + 0x12000 + t // 110 * 3072 :][:, :3072]) for t in range(T)], 1)
+        print(f"RES routed input rows: chips equal {(v == v[:1]).all()}, error against the golden mean {rel(v[0], gold['moe_in']).mean():.2e} max {rel(v[0], gold['moe_in']).max():.2e}", flush=True)
+    else:
+        at = S.mm_home(f.R, 6, M.m2.home)
+        s = np.zeros((f.R, 48, 1024), np.float32)
+        for r in range(f.R):
+            for k in range(48):
+                c, o = at(r, k % 12)
+                s[r, k] = wide(x[k // 12, c, o : o + 2048])
+        e = rel(untile(s), gold["moe_sum"])
+        print(f"RES experts' sum: error against the golden mean {e.mean():.3e} max {e.max():.3e}", flush=True)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    main(int(a[0]), int(a[1]), a[2], int(a[3]) if len(a) > 3 else 64)

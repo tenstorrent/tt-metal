@@ -1,5 +1,6 @@
 // Prefill, shuffle, every core: its table from DRAM; on a lane core the runs for the fabric into the ring; what stays on the
-// chip into place; then waits for this core's packets.
+// chip into place; the images of the next stages; then waits for this core's packets.
+#include "p_load.hpp"
 #include "p_s.hpp"
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(0), C = B + get_common_arg_val<uint32_t>(1), S = B + get_common_arg_val<uint32_t>(2);
@@ -41,6 +42,7 @@ void kernel_main() {
     e += 4 * nl;
     for (uint32_t i = 0; i < nh; ++i, e += 4) noc_async_read(get_noc_addr(e[0] & 0xff, e[0] >> 8 & 0xff, B + (e[1] & 0xffff) * 64), B + (e[1] >> 16) * 64, e[2]);
     noc_async_read_barrier();
+    load_images(B, core, 5);
     W32(C + S_STAMP)[1] = get_timestamp_32b();
     const uint32_t want = W32(C + S_EXP)[0] + arrivals;
     W32(C + S_EXP)[0] = want;

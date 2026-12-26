@@ -7,9 +7,9 @@
 #pragma once
 #include <cstdint>
 constexpr uint32_t T32 = 4096, T16 = 2048, HT = 96;
-// inside B_S: PRE, POST (the next update's weights: stays), Q sums over the core's hidden tiles, MSG to the root, SCALE, RES the root's
+// B_PP: PRE, POST (the next update's weights: stays). Inside B_S: Q sums over the core's hidden tiles, MSG to the root, SCALE, RES the root's
 // results, SLOTS members' messages (root)
-constexpr uint32_t S_PRE = B_S, B_POST = B_S + T32, S_Q = B_S + 2 * T32, S_MSG = B_S + 3 * T32, S_SCALE = B_S + 4 * T32, S_RES = B_S + 5 * T32, S_SLOTS = B_S + 7 * T32;
+constexpr uint32_t S_PRE = B_PP, B_POST = B_PP + T32, S_Q = B_S, S_MSG = B_S + T32, S_SCALE = B_S + 2 * T32, S_RES = B_S + 3 * T32, S_SLOTS = B_S + 5 * T32;
 // counters in the control block
 enum : uint32_t { BC_GOT = 0x100, BC_DONE = 0x110, BC_STAMP = 0x140 };
 // formats only: C_F32 (to dst), C_B16, C_FW, C_O32, C_O16. Handshakes: H_MSG, H_GO (root: messages are in), H_RED (root: reduced), H_RET, H_L1, H_PAR
@@ -18,46 +18,8 @@ constexpr uint32_t MSG_BYTES[3] = {1024, 2048, 1024}, RET_BYTES[3] = {1024, 2 * 
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 
 #ifdef TRISC_MATH
-#include <utility>
-#include "sfpi.h"
-#include "ckernel_sfpu_exp.h"
+#include "p_sfpu.hpp"
 namespace ckernel::sfpu {
-using namespace sfpi;
-constexpr float RMS_EPS = 1e-5f, HC_EPS = 1e-6f;
-sfpi_inline vFloat colsum_(vFloat a) {  // the sum over the eight columns, in all of them
-    vFloat s = a;
-    for (int i = 0; i < 7; ++i) {
-        a = subvec_shflror1(a);
-        s = s + a;
-    }
-    return s;
-}
-sfpi_inline vFloat rsqrt(vFloat x) {
-    vFloat y = as<vFloat>(vInt(0x5f3759df) - as<vInt>(as<vUInt>(x) >> 1));
-    vFloat hx = x * 0.5f;
-    y = y * (1.5f - hx * y * y);
-    y = y * (1.5f - hx * y * y);
-    y = y * (1.5f - hx * y * y);
-    y = y * (1.5f - hx * y * y);
-    return y;
-}
-sfpi_inline vFloat sigmoid32(vFloat z) {
-    const vFloat x = _sfpu_exp_fp32_accurate_<false>(sfpi::min(-z, 88.0f)) + 1.0f;
-    vFloat y = approx_recip(x);
-    y = y * (2.0f - x * y);
-    y = y * (2.0f - x * y);
-    return y;
-}
-// rounded to bf16, held as fp32: a vFloat16b assigned to dst_reg is stored in 16-bit mode, which hits other rows of a 32-bit DST
-sfpi_inline vFloat nearest16(vFloat x) {
-    vFloat y = convert<vFloat16b>(x, RoundMode::Nearest);
-    return y;
-}
-constexpr int row_of(int p) { return p % 8 / 2 + p / 16 * 4; }  // token group of plane p of a tile
-template <template <int> class F, int... p>
-sfpi_inline void each(std::integer_sequence<int, p...>) { (F<p>::run(), ...); }
-#define PLANES(name, n) inline void name() { each<name##_>(std::make_integer_sequence<int, n>{}); }
-
 // tiles 0-3 the chips' parts -> 0 = o, 1 = o^2
 template <int p> struct sum_parts_ { static sfpi_inline void run() {
     vFloat o = vFloat(dst_reg[p]) + dst_reg[32 + p];

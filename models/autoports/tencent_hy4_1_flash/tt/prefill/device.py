@@ -21,6 +21,11 @@ class Stage:
         self.free()
         self.l1 = ttnn.from_torch(torch.from_numpy(mem.view(np.int32).copy())[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.m, memory_config=self.mc, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0))
 
+    def fill(self, mem):
+        """new contents for the block that is there (a trip over DRAM is not needed: host to L1)"""
+        h = ttnn.from_torch(torch.from_numpy(mem.view(np.int32).copy())[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=self.mc, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0))
+        ttnn.copy_host_to_device_tensor(h, self.l1)
+
     def read(self):
         return np.stack([ttnn.to_torch(t).numpy().reshape(110, -1).astype(np.int64).astype(np.uint32) for t in ttnn.get_device_tensors(self.l1)])
 
@@ -63,8 +68,9 @@ def connect(m, prog, core, c, link, ki):
         prog.kernels[ki].runtime_args[core[0]][core[1]].extend(ttnn.setup_fabric_connection(m, nid(c), nid(c + d), link, prog, ttnn.CoreCoord(*core)))
 
 
-def shuffle_program(st, table, pages, ctl, scratch):
-    common = [st.l1.buffer_address(), ctl, scratch, table.buffer_address(), pages]
+def shuffle_program(st, table, pages, ctl, scratch, images=()):
+    """images: (DRAM tensor, pages per core, L1 offset) of the stages that follow"""
+    common = [st.l1.buffer_address(), ctl, scratch, table.buffer_address(), pages, len(images)] + [v for t, n, o in images for v in (t.buffer_address(), n, o)]
     lanes, rest = list(S.LANES), [c for c in GRID if c not in S.LANES]
 
     def build(c):
@@ -93,7 +99,7 @@ def boundary_map(R, res, scratch):
     """offsets of the boundary's regions: the residual at `res`, everything else from `scratch` on; -> (defines, end)"""
     g, n = S.groups(R)
     d, at = dict(BN=n, BM=len(g[0]), B_RES=res), scratch
-    for name, size in (("B_S", 7 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048), ("B_PART", 4 * n * 2048), ("B_WN", 2 * n * 4096), ("B_F", 4 * n * 2048), ("B_V", 4 * n * 2048), ("B_OS", n * 4096), ("B_X", n * 4096), ("B_K", 4096), ("B_OUT", n * 2048)):
+    for name, size in (("B_PP", 2 * 4096), ("B_S", 5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048), ("B_PART", 4 * n * 2048), ("B_WN", 2 * n * 4096), ("B_F", 4 * n * 2048), ("B_V", 4 * n * 2048), ("B_OS", n * 4096), ("B_X", n * 4096), ("B_K", 4096), ("B_OUT", n * 2048)):
         d[name], at = at, at + size
     return d, at
 

@@ -54,7 +54,7 @@ def main(l, Ts):
                         k = slice(j * n, j * n + n)
                         put(RES, np.stack([st4[i][r, k] for i in range(4)]))
                         put(defs["B_PART"], pt[:, r, k])
-                        put(defs["B_S"] + 4096, planes(post[r * 32 : r * 32 + 32].T))
+                        put(defs["B_PP"] + 4096, planes(post[r * 32 : r * 32 + 32].T))
             st = Stage(m, size)
             st.write(mem)
             ttnn.generic_op([consts, st.l1], boundary_program(st, R, defs, CTL, consts, 0))
@@ -69,12 +69,12 @@ def main(l, Ts):
                         k, b = slice(j * n, j * n + n), got[q, core]
                         S1[:, r, k] = b[RES // 4 :][: 4 * n * 1024].view(np.float32).reshape(4, n, 1024)
                         H[r, k] = (b[defs["B_OUT"] // 4 :][: n * 512].view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(n, 1024)
-                    w = b[(defs["B_S"] + 4096) // 4 :][:1024].view(np.float32).reshape(4, 16, 16)
+                    w = b[(defs["B_PP"] + 4096) // 4 :][:1024].view(np.float32).reshape(4, 16, 16)
                     for t in range(32):
                         P1[r, :, t] = w[:, t // 8 * 4 + t % 4, t // 4 % 2]
             e = rel(np.stack([untile(x) for x in S1], 1), want[0]), rel(untile(H), want[1]), rel(P1.transpose(0, 2, 1).reshape(T, 4), want[2])
             if len(gr[0]) == 24 and max(x.max() for x in e) > 1e-2:  # members 12.. of the mix reduction are still in the root's slots
-                sl = got[0, gr[0][0], (defs["B_S"] + 7 * 4096) // 4 :][: 24 * 512].view(np.float32).reshape(24, 2, 16, 16)
+                sl = got[0, gr[0][0], (defs["B_S"] + 5 * 4096) // 4 :][: 24 * 512].view(np.float32).reshape(24, 2, 16, 16)
                 fn = c[1].reshape(8, 4, 3072)
                 for j in (12, 13, 23):
                     v = want[0][:32, :, j * n * 32 : (j + 1) * n * 32]
@@ -100,14 +100,14 @@ def main(l, Ts):
                 m = np.einsum("tih,kih->tk", want[0], fn, optimize=True) / np.sqrt((want[0] ** 2).mean((1, 2))[:, None] + 1e-5)
                 w = 1 / (1 + np.exp(-(m * np.repeat(c[3], 4) + c[2]))) * np.repeat([1, 2], 4) + 1e-6
                 x = np.einsum("ti,tih->th", w[:, :4], want[0])
-                pr = f32(defs["B_S"], 1).reshape(4, 16, 16)
+                pr = f32(defs["B_PP"], 1).reshape(4, 16, 16)
                 P0 = np.stack([pr[:, t // 8 * 4 + t % 4, t // 4 % 2] for t in range(32)])
-                print("RES pre", P0[0], w[0, :4], "error", d(P0, w[:32, :4]), "post", d(f32(defs["B_S"] + 4096, 1).reshape(4, 16, 16)[:, 0, 0], w[0, 4:]))
+                print("RES pre", P0[0], w[0, :4], "error", d(P0, w[:32, :4]), "post", d(f32(defs["B_PP"] + 4096, 1).reshape(4, 16, 16)[:, 0, 0], w[0, 4:]))
                 xw = np.einsum("ti,tih->th", P0, want[0][:32]) * c[4]
                 print("RES x with these weights, per tile", np.round([d(f32(defs["B_X"], n)[t], tiles(xw[:, k])[0, t]) for t in range(n)], 4))
-                sc = f32(defs["B_S"] + 4 * 4096, 1).reshape(4, 16, 16)[0, :, :2]
+                sc = f32(defs["B_S"] + 2 * 4096, 1).reshape(4, 16, 16)[0, :, :2]
                 print("RES scale of tokens 0-3, 4-7, 8-11", sc[0:4, 0], sc[0:4, 1], sc[4:8, 0], "want", 1 / np.sqrt((x[:12] ** 2).mean(-1) + 1e-5))
-                pre = got[0, gr[0][1], defs["B_S"] // 4 :][:1024].view(np.float32).reshape(4, 16, 16)
+                pre = got[0, gr[0][1], defs["B_PP"] // 4 :][:1024].view(np.float32).reshape(4, 16, 16)
                 print("RES pre of token 0", pre[:, 0, 0], "constants", got[0, gr[0][0], defs["B_K"] // 4 :][:1024].view(np.float32).reshape(4, 16, 16)[0, [0, 4], :9], c[3], c[2])
             used = [i for q in gr for i in q]
             w = got[:, used, (CTL + 0x140) // 4 :][:, :, :4].astype(np.int64)
