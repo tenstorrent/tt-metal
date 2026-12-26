@@ -43,9 +43,11 @@ constexpr static std::uint32_t get_dram_profiler_size(
     constexpr std::uint32_t MAX_NUM_UNHARVESTED_TENSIX_CORES = 140;
     constexpr std::uint32_t MAX_NUM_ETH_CORES = 14;
     constexpr std::uint32_t MAX_NUM_CORES = MAX_NUM_UNHARVESTED_TENSIX_CORES + MAX_NUM_ETH_CORES;
-    constexpr std::uint32_t NUM_DRAM_CHANNELS = 8;
+    // Size for the fewest channels a Blackhole can have: one of the 8 may be harvested (P100,
+    // UBB_BLACKHOLE_CF), which puts more cores on each remaining bank.
+    constexpr std::uint32_t MIN_NUM_DRAM_CHANNELS = 7;
     constexpr std::uint32_t CEIL_NUM_CORES_PER_DRAM_CHANNEL =
-        (MAX_NUM_CORES + NUM_DRAM_CHANNELS - 1) / NUM_DRAM_CHANNELS;
+        (MAX_NUM_CORES + MIN_NUM_DRAM_CHANNELS - 1) / MIN_NUM_DRAM_CHANNELS;
     return (((profiler_dram_bank_size_per_risc_bytes * MaxProcessorsPerCoreType * CEIL_NUM_CORES_PER_DRAM_CHANNEL) +
              DRAM_ALIGNMENT - 1) /
             DRAM_ALIGNMENT) *
