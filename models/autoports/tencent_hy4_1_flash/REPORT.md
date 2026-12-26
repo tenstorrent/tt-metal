@@ -171,6 +171,8 @@ only (`reasoning_effort: no_think`, a switch the model's own template has); the 
 | 16 users, streams after chained layers | 0.1 | 4.6e-2: passes | was 0.15, one user has 0.1 | |
 | 16 users, first sparse version (never served), kv_a's rope part | 1e-2 | 3.9 to 9.9: FAILS | 44f7ec7247d (dropped, no cause written down) | unknown; that version was deleted in a2d7cad1571 (the default's 32 kernel binaries are unchanged by it) |
 | 16 users, last job's sums per head | 1e-2 | 1.6e-2: FAILS | a086dfa15b8 (to 3e-2) | not split up for this program |
+| 16 users, layer 1 on reason: sums per head; divisors; from the device's query: divisors, sums, sums per head | 1e-2 | 5.9e-2; 1.4e-2; 1.2e-2, 1.8e-2, 1.8e-2: FAILS (with HY41_SUM=1 5.9e-2; 1.4e-2; 1.5e-2, 2.3e-2, 2.3e-2) | first run of this case 17:58Z | the token's own row in the device's formats: with the device's own groups and row it is 6.6e-3 with both settings and passes |
+| 16 users, layer 5 on reason: sums per head; divisors | 1e-2 | 2.6e-2; 1.9e-2: FAILS with both settings; from the device's query 5.0e-3 passes | first run of this case 17:58Z | as for mixed4k above |
 | 16 users, layer 5 on mixed4k, experts chosen as the reference | 15 of 16 users | 14: FAILS (1226_164154, _164829) | first run of this case 16:42Z; the same with every setting | the two users: gap of 16th and 17th expert 1.05e-4 with scores off by -1.8e-4 / +9.1e-5, and gap 1.6e-5: ties within the scores' error |
 | the same run, sum of the experts and streams behind it | 2e-1, 5e-2 | 2.5e-1 (median 1.1e-1), 5.4e-2 (median 1.8e-2): FAILS | as above | shown on the host for the sum: the user at 3800, whose expert 202 became 313 at that tie; with fp32's 16 experts it is 9.8e-2, with the device's 2.3e-1 in fp32 and 2.5e-1 with bfp4. The streams' line is probably the same user, not split up |
 | 16 users, layer 11, shared expert | 1e-2 | reason 1.3e-2, mixed4k 1.4e-2 (median 1.2e-2): FAILS (1226_164159, _164203) | first run of these cases 16:42Z; the same with every setting | shown: bfp8 weights and bf16 input alone, everything else fp32, give the device's figures (1.3e-2, 1.4e-2, median 1.2e-2); nearly all from the weights |
@@ -233,8 +235,9 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
   is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
 - 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
-  error had grown in all six comparisons (rms 8.0e-5 to 1.07e-4, 186 users), so those sums are exact again (e0426d59f44): scores and choices bit for bit as before, the check passes. The same
-  question for the choice of token groups is being measured.
+  error had grown in all six comparisons (rms 8.0e-5 to 1.07e-4, 186 users), so those sums are exact again (e0426d59f44): scores and choices bit for bit as before, the check passes. In the
+  sparse attention they stay for now: the error is larger at 63 and smaller at 61 of 124 positions, the chosen groups are the same but for one. Fixed before its numbers: they stay only if the whole model's KL
+  rises by at most 0.0003 (upper end of the 95 % interval at most 0.0008) against the old settings, on own_* and on own_swe32k.
 - Verify pass on own_quantum from position 2,048 on: KL +0.00116 (95 % interval +0.0004 to +0.0019) above the one-user program, cause not found. The pass misses fewer of the reference's token groups than the
   one-user program (4.0 against 4.6 of 511, layer 41), 50 of 2,048 positions make 76 % of it, all far from fp32 in both programs; it does not come back on own_swe32k (+0.00011 over 17,509). Over the four texts together +0.0002.
 - Sums per head and others in the table above fail at their first limits.
