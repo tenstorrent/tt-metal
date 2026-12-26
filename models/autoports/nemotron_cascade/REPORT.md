@@ -1,4 +1,4 @@
-Current item — separate prompt device completion and logits transfer | 2026-12-26T15:24:17Z | Next — integrated fp32 replay on 65950df9335 | B1 32768 DRAM 61.34%
+Current item — integrated fp32, layer and bucket replay on 65950df9335 | 2026-12-26T15:35:11Z | Next — seeded served comparison, API suite and short evals | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 14:36:03 UTC
+### Accounting through 2026-12-26 15:35:11 UTC
 
-$717.8759 API-equivalent · 1,385,340,173 tokens
+$751.4778 API-equivalent · 1,450,583,401 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -201,8 +201,15 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | reduce synchronization during expert activation exchange | 15911787 | 15740211 | 0 | 22935 | 15934722 | 8.5861 | 0.0657 |
 | measure real routed unions under changing server load | 8528455 | 8431446 | 0 | 17310 | 8545765 | 4.8411 | 0.0556 |
 | reconcile physical and served timing records | 5599228 | 5548535 | 0 | 8181 | 5607409 | 2.9522 | 0.0285 |
-| bound precision changes after the final attention layer | 6685423 | 6641032 | 0 | 13733 | 6699156 | 3.5609 | 0.0431 |
-| Total (elapsed) | 1383042989 | 1373531850 | 0 | 2297184 | 1385340173 | 717.8759 | 12.9353 |
+| bound precision changes after the final attention layer | 6685423 | 6641032 | 0 | 13733 | 6699156 | 3.5609 | 0.0432 |
+| review Tau3 residual failures and verify benchmark evidence | 20000013 | 19911302 | 0 | 33264 | 20033277 | 10.0048 | 0.3245 |
+| measure cold and restored prompts through 1048576 tokens | 11189987 | 11113650 | 0 | 15782 | 11205769 | 5.6874 | 0.0860 |
+| balance recurrent weight traffic while the million-token sweep runs | 12515737 | 12394393 | 0 | 24505 | 12540242 | 6.9087 | 0.1706 |
+| relay contiguous activation runs at both prompt widths | 4788438 | 4741767 | 0 | 9795 | 4798233 | 2.6619 | 0.0759 |
+| batch the shared prompt projections inside each fused expert layer | 8610537 | 8548429 | 0 | 17239 | 8627776 | 4.6058 | 0.0915 |
+| send the first output rows during projection at T128 | 2254240 | 2243020 | 0 | 2890 | 2257130 | 1.1026 | 0.0554 |
+| separate prompt device completion and logits transfer | 5775641 | 5760623 | 0 | 5160 | 5780801 | 2.6308 | 0.1816 |
+| Total (elapsed) | 1448177582 | 1438245034 | 0 | 2405819 | 1450583401 | 751.4778 | 13.9210 |
 
 <!-- cost end -->
 
@@ -1263,3 +1270,9 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * db4ecd5fea7 cold with one final vocabulary projection, final output matched the corresponding endpoint in the growing trajectory. 4096/32768/131072/1048576 tokens took .583464/4.952606/26.107926/683.407674 s, FPU utilization 7.18/8.30/10.28/14.52%. Original T128 wall including logit copy 64.048 ms, but marked kernels total 42.419 ms. Investigate that ~21.63 ms difference with a synchronized timer just before logit inspection. Estimate .12 h. Preserve inclusive times, charge the queue and input upload to the device measurement, check all 131072 output values and report both intervals. This is independent of the sampled HTTP measurement.
 * Five 128/128 clients on db4ecd5fea7, wall start to adapter invocation 6.922/9.222/11.885/6.569/7.780 ms, adapter to first SSE token after forward completion 2.093/2.290/2.123/2.819/2.076 ms. Mean adapter 43.634, HTTP total 54.401. The request at 61.248 also had the largest time to adapter and longest measured adapter time. Concurrent CPU reference activity. Inspect using the same point seed with no unrelated load from this run on the shipping trial.
+
+### Full physical trial and second integrated replay
+
+* [Every stage at every endpoint, db4ecd5fea7](measurements/db4ecd5fea7.md), 20261226-145550-db4ecd5fea7. The third pass validated every 1024-token endpoint, all 1024 chunks matched, and the job exited cleanly at 15:34:37 UTC after 2326.382 s or .646 h against .65 h estimated. The maximum-context prompt spent 550.844 s in attention mixers, 461.992 s above the FPU floor. Expert layers cost 87.262 s, 80.605 s above. Attention and expert improvements remain the highest-value long and short prefill changes respectively. At 1048576 the decode comparison includes physical KV and a guard write for the one extra diagnostic token. No extension of server context. Performance trajectories and reference-accuracy trajectories are separate.
+* On the last incomplete Tau3 task, telecom, record 1231 with 32031 prompt IDs and 178 retokenized thought IDs, FP32 predicted ID 13 with probability .941389 and EOS (11) with .058528. Both lie in the nucleus. No conclusive causal evidence without the sampled token IDs. Keep stock handling of invalid replies, unchanged sampler and the diagnostic logging in 95c28b2c010.
+* Candidate 65950df9335 adapter replay started at 15:34:37 UTC. Estimate .07 h for comparison with the five saved d6654d01b53 fixtures, per-layer and batch tests, .03 h for live intermediate buckets. Also queued 85c7df926ca contiguous relays, 4ba23e660ea shared groups and 637bf7b8f26 output projection granularity. Non-device compiler checks passed both shared group widths and both projection granules.
