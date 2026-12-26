@@ -13,8 +13,9 @@ PROMPTS = [2100, 9000, 5300, 8185, 3500, 7300, 6200, 4090, 8300, 2047, 6500, 910
 
 
 def residual(lane):
-    """the drafter's last one, bit for bit: [faces][rows][16 columns] (common.hpp, X); of 32 rows the last launch's: rows 16-31"""
-    return lane.drafter.full.peek(lane.dec.st, 464, 8 * 16 * 128).contiguous().numpy().astype(np.int64).reshape(-1, 16, 16)
+    """the drafter's last one, bit for bit: [half tiles][rows][16 columns] (common.hpp, X)"""
+    f = lane.drafter.full; x = f.peek(lane.dec.st, f.x_at, 8 * f.rows * 128).contiguous().numpy().astype(np.int64)
+    return x.reshape(-1, f.rows // 16, 2, 16, 16).swapaxes(1, 2).reshape(-1, f.rows, 16)
 
 
 def go(g, R, live, size, start, tables, cycles):
@@ -49,7 +50,7 @@ if __name__ == "__main__":
         for R, groups in SIZES:
             size = R // groups; both, x = go(g, R, range(groups), size, start, tables, CYCLES); t0 = time.time(); hs = [g.spec_cycle() for _ in range(CYCLES)]; g.read_finish(hs[-1]); ms = (time.time() - t0) / CYCLES * 1e3
             solo = {q: go(g, R, [q], size, start, tables, CYCLES) for q in range(groups)}; alone = {q: s[0][q] for q, s in solo.items()}
-            rows = lambda y, q: y[:, q * size - (R - 16) :][:, :size]; apart = {PROMPTS[q]: int((rows(x, q) != rows(solo[q][1], q)).sum()) for q in solo if q * size >= R - 16}  # noqa: E731
+            rows = lambda y, q: y[:, q * size :][:, :size]; apart = {PROMPTS[q]: int((rows(x, q) != rows(solo[q][1], q)).sum()) for q in solo}  # noqa: E731
             wrong = {PROMPTS[q]: sum(a != b for a, b in zip(both[q], alone[q])) for q in range(groups)}; per = lambda h: (h[-1][0] - h[0][0]) / CYCLES  # noqa: E731
             good = not any(wrong.values()) and (size > 2 or not any(apart.values())); ok &= good
             for q in range(groups):  # (cycle, side by side, alone, alone again)
@@ -57,7 +58,7 @@ if __name__ == "__main__":
                     again = go(g, R, [q], size, start, tables, CYCLES)[0][q]
                     print("OUT unlike", PROMPTS[q], [(i, a, b, c) for i, (a, b, c) in enumerate(zip(both[q], alone[q], again)) if not a == b == c][:12], flush=True)
             print(f"OUT {R} rows, {groups} groups of {size}: {'ok' if good else 'WRONG'}; cycles unlike the request's alone {wrong}, numbers of the last residual {apart} of {x[:, :size].size}; tokens per cycle {np.mean([per(h) for h in both.values()]):.2f}, alone "
-                  f"{np.mean([per(h) for h in alone.values()]):.2f}; {ms:.2f} ms per cycle; digest of the drafts {digest(json.dumps(both).encode())}, residual {digest(x.astype(np.uint32).tobytes())}", flush=True)
+                  f"{np.mean([per(h) for h in alone.values()]):.2f}; {ms:.2f} ms per cycle; digest of the drafts {digest(json.dumps(both).encode())}, residual of the last 16 rows {digest(x[:, -16:].astype(np.uint32).tobytes())}", flush=True)
         g.close()
     finally:
         close_mesh(mesh)

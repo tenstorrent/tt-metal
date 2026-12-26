@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("rows", (16, 8))
+@pytest.mark.parametrize("rows", (32, 16, 8))
 def test_no_core_gets_more_blocks_than_it_holds(tmp_path, rows):
     exe = tmp_path / "draft_blocks"
     src = Path(__file__).parent / "host/draft_blocks.cpp"

@@ -24,6 +24,7 @@ PREP = [(3, h) for h in range(8)]  # one per q head
 ROPE, WALK = (4, 0), (5, 9)
 F32_CBS = (1, 13, 15, 17)  # unpacked straight to fp32 DEST
 UNITS = dict(stream=576, hub=608, prep=400, sdpa=492, rope=80)  # arena sizes, units of a bf16 tile of R rows (common.hpp)
+UNITS32 = dict(stream=412, hub=484, prep=240, sdpa=352, rope=56)  # the same with 32 rows
 
 
 def checkpoint() -> dict:
@@ -106,15 +107,15 @@ def load_weights(mesh, target_norm, cache=None, dtypes=("bfp8", "bfp8")) -> dict
 
 class Shared:
     """what every drafter program on a mesh can have in common, so that any may follow any other: the counters (common.hpp), the root's sums,
-    `starts`. Persistent L1 per core: 3904 + 4096 + 64 B; marks: 768 more for the kernels' time stamps (tests)"""
+    `starts`. Persistent L1 per core: 4736 + 4096 + 128 B; marks: 768 more for the kernels' time stamps (tests)"""
 
     def __init__(self, mesh, marks=False):
         self.mesh, self.marks, self.gains = mesh, marks, {}
         self.cores = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]
         i32 = lambda *s: torch.zeros(*s, dtype=torch.int32)  # noqa: E731
-        self.sync = D.l1_sharded(mesh, self.cores, i32(1, len(self.cores), 1, 976 + 192 * marks), ttnn.uint32)
+        self.sync = D.l1_sharded(mesh, self.cores, i32(1, len(self.cores), 1, 1184 + 192 * marks), ttnn.uint32)
         self.starts = D.l1_sharded(mesh, [D.HUBS[1]], i32(1, 1, 1, 32), ttnn.uint32)
-        self.sums = D.l1_sharded(mesh, [D.HUBS[0]], i32(1, 1, 1, 1024) - 1, ttnn.uint32)  # two fp32 tiles of up to 16 rows, "empty"
+        self.sums = D.l1_sharded(mesh, [D.HUBS[0]], i32(1, 1, 1, 1024) - 1, ttnn.uint32)  # two fp32 tiles of up to 16 rows, "empty"; 32 rows use the decode program's
         self.rep = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         self.rope = [ttnn.from_torch(t[None, None], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, **self.rep) for t in D.rope_tables()]
 
@@ -133,12 +134,13 @@ class Shared:
 
 
 class Draft:
-    def __init__(self, mesh, w: dict, *, taps, pos, state, table, table_width: int, kv: list, record, tokens, embed_rows, head=None, rows=16, stages="AB", shared=None,
-                 layers=LAYERS, halves=3, half=None, fidelity="HiFi2", dtypes=("bfp8", "bfp8", "bfp8"), window=4, ring_kb=None):  # fmt: skip
+    def __init__(self, mesh, w: dict, *, taps, pos, state, table, table_width: int, kv: list, record, tokens, embed_rows, head=None, rows=16, stages="AB", shared=None, sums=None,
+                 layers=LAYERS, halves=3, fidelity="HiFi2", dtypes=("bfp8", "bfp8", "bfp8"), window=4, ring_kb=None):  # fmt: skip
         """taps, pos, state, table: Decode's; table_width: its pt_w; kv: per layer the tensors of this chip's KV heads 2 c and 2 c + 1 in the target's
         block format; record: tt/spec.py's, on WALK; tokens: the sampler's, on WALK; embed_rows: the target's raw table; head: its head
-        tensor or None (then the residual is the result); half: 0 or 1: the program works for rows 0-15 or 16-31 of a lane of 32"""
-        self.places, self.row0, self.taps32 = 16 if half is None else 32, 16 * (half or 0), int(half is not None)
+        tensor or None (then the residual is the result); sums: Decode's, needed for 32 rows"""
+        self.tall = rows > 16  # then the attention's cores work in pieces of 16 rows (common.hpp)
+        self.places, self.piece, self.x_at = 32 if self.tall else 16, min(rows, 16), 344 if self.tall else 464  # x_at: arena unit of the residual
         self.mesh, self.w, self.rows, self.stages, self.layers, self.halves = mesh, w, rows, stages, layers, halves
         self.taps, self.pos, self.state, self.table, self.table_width, self.kv = taps, pos, state, table, table_width, kv
         self.record, self.tokens, self.embed_rows, self.head = record, tokens, embed_rows, head if "B" in stages else None
@@ -150,8 +152,9 @@ class Draft:
         self.owners, self.sd = free[:16], free[16 : 16 + 2 * NS]
         self.tile = ttnn.Tile((rows, 32))
         self.shared = sh = shared or Shared(mesh)
-        assert sh.mesh is mesh and rows in (8, 16)
-        self.cores, self.sync, self.starts, self.sums, self.rope, self.gains = sh.cores, sh.sync, sh.starts, sh.sums, sh.rope, sh.gains_of(w, rows)
+        assert sh.mesh is mesh and rows in (8, 16, 32)
+        self.cores, self.sync, self.starts, self.sums, self.rope = sh.cores, sh.sync, sh.starts, sums if self.tall else sh.sums, sh.rope
+        self.gains, self.gains_p = sh.gains_of(w, rows), sh.gains_of(w, self.piece)
         self.set_starts = sh.set_starts
         self.room = self.mpd = None
 
@@ -159,7 +162,7 @@ class Draft:
         R, t16, t32 = self.rows, self.rows * 64, self.rows * 128
         if self.room is None:
             self.room = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank // 64 * 64
-        td, t32r, to = (ttnn.TileDescriptor(t) for t in (self.tile, ttnn.Tile((32, 32)), ttnn.Tile((16, 32))))
+        td, t32r, to, tp = (ttnn.TileDescriptor(t) for t in (self.tile, ttnn.Tile((32, 32)), ttnn.Tile((16, 32)), ttnn.Tile((self.piece, 32))))
         fd = lambda i, f, page, tile=None: ttnn.CBFormatDescriptor(buffer_index=i, data_format=f, page_size=page, **({"tile": tile} if tile else {}))  # noqa: E731,E501
         out, end = [], {}
 
@@ -169,17 +172,18 @@ class Draft:
             out.append(ttnn.CBDescriptor(total_size=-(-size // 64) * 64, core_ranges=D.crs(cores), format_descriptors=list(fmts)))
 
         arena = (fd(0, ttnn.bfloat16, t16, td), fd(1, ttnn.float32, t32, td), fd(2, ttnn.bfloat16, 2048, t32r))
+        pieces = (fd(0, ttnn.bfloat16, self.piece * 64, tp), fd(1, ttnn.float32, self.piece * 128, tp), arena[2])
         roles = dict(stream=self.st, hub=D.HUBS, prep=PREP, sdpa=self.sd, rope=[ROPE])
         for r, cores in roles.items():
-            cb(UNITS[r] * t16 + (32768 if r == "stream" else 0), cores, *arena)
-        cb(98304, self.owners, fd(2, ttnn.bfloat16, 2048, t32r), fd(7, ttnn.bfloat16, 1024, to), fd(13, ttnn.float32, 2048, to), fd(0, ttnn.bfloat16, 1024, to))
-        cb(2048, [WALK], arena[0])
+            cb((UNITS32 if self.tall else UNITS)[r] * t16 + (32768 if r == "stream" else 0), cores, *(arena if r in ("stream", "hub") else pieces))
+        cb(98304 * (1 + self.tall), self.owners, fd(2, ttnn.bfloat16, 2048, t32r), fd(7, ttnn.bfloat16, 1024, to), fd(13, ttnn.float32, 2048, to), fd(0, ttnn.bfloat16, 1024, to))
+        cb(4096, [WALK], arena[0])
         tok = lambda cores: [cb(64, cores, fd(i, ttnn.uint8, 16)) for i in (8, 9, 10, 11, 12)]  # noqa: E731
         for cores in (*roles.values(), self.owners):
             tok(cores)
-        cb(64, self.sd, fd(14, ttnn.uint8, 16)), cb(20 * D.KVB, self.sd, fd(4, ttnn.bfloat8_b, 1088, t32r))
+        cb(64, self.sd, fd(14, ttnn.uint8, 16)), cb((12 if self.tall else 20) * D.KVB, self.sd, fd(4, ttnn.bfloat8_b, 1088, t32r))
         cb(t32, [D.HUBS[0]], fd(17, ttnn.float32, t32, td))
-        cb(4 * 544, self.st, fd(5, ttnn.bfloat8_b, 544, to))
+        cb(4 * 1088, self.st, fd(5, ttnn.bfloat8_b, 1088, t32r)) if self.tall else cb(4 * 544, self.st, fd(5, ttnn.bfloat8_b, 544, to))
         cb(16 * 576, self.st, fd(6, ttnn.bfloat4_b, 576, t32r))
         a, m, h = (L.TILE_BYTES[t] for t in self.dtypes)
         left = min(self.room - end[self.st[0]], (self.ring_kb or 1 << 20) * 1024)
@@ -213,11 +217,12 @@ class Draft:
         ub = {t: str(L.GROUP * L.TILE_BYTES[d] // 64) for t, d in zip("AMH", self.dtypes)}
         head = self.head is not None
         defs = dict(ROWS=R, LAYERS=self.layers, HALVES=self.halves, STAGE_A=int(A), STAGE_B=int(B), HEAD=int(head), CHIP=chip, MARKED=int(self.shared.marks), SYNC=addr(self.sync),
-                    POSV=addr(self.pos) + 4 * self.row0, ROW0=self.row0, TAPS32=self.taps32, PT_W=self.table_width, UA=ub["A"], UM=ub["M"], UH=ub["H"])  # fmt: skip
+                    POSV=addr(self.pos), PT_W=self.table_width, UA=ub["A"], UM=ub["M"], UH=ub["H"])  # fmt: skip
         defs = [(k, str(x)) for k, x in defs.items()]
-        field = lambda i: addr(self.record) + 4 * (i * self.places + self.row0)  # noqa: E731  tt/spec.py
+        field = lambda i: addr(self.record) + 4 * i * self.places  # noqa: E731  tt/spec.py
         nsum = A + B * (2 * self.layers - (self.halves == 1) + head)
         valid = [max(0, min(L.head_cols(s), (L.VOCAB - chip * L.VOCAB_CHIP) // 32 - L.head_first_col(s))) for s in range(L.STREAMS)]
+        owner = lambda r: self.owners[r // 2 if self.tall else r]  # noqa: E731  of row r (common.hpp)
         rt = {}
 
         def args(f, core, a):
@@ -228,22 +233,23 @@ class Draft:
             args("stream_b", c, [s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + self._segments(s))
             h = D.HUBS[s // 13]
             args("stream_n", c, [s, *xy([D.HUBS[1]]), *xy([h]), s % 13, *xy([D.HUBS[0]]), addr(self.sums), addr(self.w["B"]), addr(self.w["E"]),
-                                 addr(self.gains), addr(self.taps), addr(self.embed_rows), valid[s], *xy(PREP), *xy(self.sd), *xy(self.owners[:R])])  # fmt: skip
+                                 addr(self.gains), addr(self.taps), addr(self.embed_rows), valid[s], *xy(PREP), *xy(self.sd), *xy([owner(r) for r in range(R)])])  # fmt: skip
             args("stream_c", c, [s])
         for h, c in enumerate(D.HUBS):
-            args("hub_b", c, [*((2, 1) if h == 0 else (1, 2)), *xy([c]), h == 0, *xy(self.st[13 * h : 13 * h + 13]), *xy(self.owners[:R])])
-        for r, c in enumerate(self.owners):  # rows beyond R only count the launches
+            args("hub_b", c, [*((2, 1) if h == 0 else (1, 2)), *xy([c]), h == 0, *xy(self.st[13 * h : 13 * h + 13]), *xy([owner(r) for r in range(R)])])
+        for o, c in enumerate(self.owners):  # rows beyond R only count the launches
+            r = o * (1 + self.tall)
             st = [q for s, k in enumerate(self.st) for q in (*xy([k]), valid[s])]
-            args("owner_n", c, [r, *xy([D.HUBS[0]]), *xy([WALK]), *xy([self.owners[(r + 1) % R]]), addr(self.w["predecessor"]), addr(self.w["successor"])] + st)
+            args("owner_n", c, [r, *xy([D.HUBS[0]]), *xy([WALK]), *xy([self.owners[(o + 1) % 16]]), addr(self.w["predecessor"]), addr(self.w["successor"])] + st)
             args("owner_c", c, [r])
-        args("walk_n", WALK, [field(3), addr(self.tokens) + 4 * self.row0])
+        args("walk_n", WALK, [field(3), addr(self.tokens)])
         args("root_n", D.HUBS[0], [nsum, addr(self.sums)] + strips)
         args("root_c", D.HUBS[0], [nsum])
-        args("collector_n", D.HUBS[1], strips + full + xy([WALK]) + [field(2), field(3), addr(self.starts) + 4 * self.row0, addr(self.state) + 4 * (self.places + self.row0)])
+        args("collector_n", D.HUBS[1], strips + full + xy([WALK]) + [field(2), field(3), addr(self.starts), addr(self.state) + 4 * self.places])
         args("rope_n", ROPE, [*(addr(t) for t in self.rope), *strips, 30, *box(PREP[0], PREP[-1]), *[0] * 4, 8])
         args("rope_c", ROPE, [0])
         for h, c in enumerate(PREP):
-            args("prep_n", c, [h, *xy([D.HUBS[1]]), addr(self.gains)])
+            args("prep_n", c, [h, *xy([D.HUBS[1]]), addr(self.gains_p)])
             args("prep_c", c, [h])
         for i, c in enumerate(self.sd):
             x, kv = i // NS, [addr(t[i // NS]) for t in self.kv]
@@ -286,7 +292,7 @@ class Draft:
             for chip in range(L.CHIPS):
                 m = ttnn.MeshCoordinate(0, chip)
                 self.mpd[ttnn.MeshCoordinateRange(m, m)] = self._program(chip)
-        io = [self.taps, self.pos, self.state, self.table, self.embed_rows, self.record, self.sync, self.starts, self.sums, *self.rope, self.gains]
+        io = [self.taps, self.pos, self.state, self.table, self.embed_rows, self.record, self.sync, self.starts, self.sums, *self.rope, self.gains, self.gains_p]
         ttnn.generic_op(io + [t for p in self.kv for t in p] + [t for t in self.w.values() if isinstance(t, ttnn.Tensor)] + [self.tokens], self.mpd)
 
     # ---------------------------------------------------------------- tests
@@ -309,11 +315,11 @@ class Draft:
         return torch.stack([ttnn.to_torch(t)[0, 0] for t in ttnn.get_device_tensors(out)])
 
     def tiles(self, cores, unit, n, fp32=True) -> torch.Tensor:
-        """[4, cores, rows, 32 n] values of n tiles from arena unit `unit` on"""
-        R = self.rows
+        """[4, cores, rows, 32 n] values of n tiles from arena unit `unit` on (cores with tiles of `rows` rows)"""
+        R, face = self.rows, self.piece
         w = self.peek(cores, unit, n * R * (128 if fp32 else 64)).to(torch.int64).to(torch.int32).contiguous()
         x = w.view(torch.float32 if fp32 else torch.bfloat16).float()
-        return x.reshape(4, len(cores), n, 2, R, 16).permute(0, 1, 4, 2, 3, 5).reshape(4, len(cores), R, 32 * n)
+        return x.reshape(4, len(cores), n, R // face, 2, face, 16).permute(0, 1, 3, 5, 2, 4, 6).reshape(4, len(cores), R, 32 * n)
 
 
 class Drafter:
@@ -324,19 +330,14 @@ class Drafter:
     takes the L1 that is free then)."""
 
     def __init__(self, mesh, w: dict, shared=None, rows=16, **kw):
-        """rows 32: the programs of 16 rows, one launch for each half"""
         self.shared = shared or Shared(mesh)
-        halves = (0, 1) if rows == 32 else (None,)
-        self.fulls, self.blocks = ([Draft(mesh, w, stages=s, shared=self.shared, rows=min(rows, 16), half=h, **kw) for h in halves] for s in ("AB", "B"))
-        self.full, self.block = self.fulls[0], self.blocks[0]
+        self.full, self.block = (Draft(mesh, w, stages=s, shared=self.shared, rows=rows, **kw) for s in ("AB", "B"))
 
     def run(self):
-        for p in self.fulls:
-            p.run()
+        self.full.run()
 
     def run_block(self):
-        for p in self.blocks:
-            p.run()
+        self.block.run()
 
     def set_starts(self, starts):
         self.shared.set_starts([int(x) for x in starts])

@@ -19,7 +19,7 @@ void kernel_main() {
             d::at(rec)[r] = d::at(base + 80 * r)[cur];
         }
     }
-    for (uint32_t r = 0; r < 16; ++r) {
+    for (uint32_t r = 0; r < (d::TWO ? 32 : 16); ++r) {
         d::at(tokens)[r] = d::at(rec)[r];
     }
     d::mark(0);

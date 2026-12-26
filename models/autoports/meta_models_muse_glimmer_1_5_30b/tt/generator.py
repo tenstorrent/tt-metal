@@ -244,7 +244,7 @@ class Generator:
                 context = draft_weights(mesh, f"{c}/draft_ctx") | {"cache": cache}
                 shared = DR.Shared(mesh)
                 drafter = lambda lane: DR.Drafter(mesh, dw, shared=shared, rows=lane.rows, taps=lane.dec.taps, pos=lane.dec.pos, state=lane.dec.state, table=lane.dec.table,  # noqa: E731
-                                                table_width=lane.dec.pt_w, kv=cache, record=lane.accept.record, tokens=lane.sampler.tokens,
+                                                table_width=lane.dec.pt_w, kv=cache, record=lane.accept.record, tokens=lane.sampler.tokens, sums=lane.dec.sums,
                                                 embed_rows=self.w["embed"][0], head=head,
                                                 dtypes=("bfp8", "bfp4", "bfp4"), fidelity="LoFi")  # fmt: skip
             for r in self.spec_lanes:

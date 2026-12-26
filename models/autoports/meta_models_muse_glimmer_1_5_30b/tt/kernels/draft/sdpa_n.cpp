@@ -7,7 +7,7 @@
 void kernel_main() {
     const uint32_t x = get_arg_val<uint32_t>(0), i = get_arg_val<uint32_t>(1), n = d::launch();
     d::await_inputs(n);
-    uint32_t nb = 0, group[d::MAXB], block[d::MAXB];
+    uint32_t nb = 0, group[d::PIECES * d::MAXB], block[d::PIECES * d::MAXB];
     for (uint32_t g = 0; g < ROWS; ++g) {
         const int32_t j = d::is_leader(g) ? d::block_on(d::context(g), g, i) : -1;
         if (j >= 0) {
@@ -22,8 +22,8 @@ void kernel_main() {
     if constexpr (STAGE_B) {  // mask b: row r x token of block b: r in the group, token in [max(from, own - 2047), anchor)
         for (uint32_t b = 0; b < nb; ++b) {
             const d::Ctx c = d::context(group[b]);
-            const uint32_t w = d::addr(d::S_MASK + 4 * b), first = block[b] * d::BLOCK;
-            for (uint32_t k = 0; k < 4 * d::TB16 / 4; ++k) {
+            const uint32_t w = d::addrp(d::S_MASK + 4 * b), first = block[b] * d::BLOCK;
+            for (uint32_t k = 0; k < 4 * d::TP16 / 4; ++k) {
                 d::at(w)[k] = 0;
             }
             for (uint32_t r = group[b]; r < ROWS && d::leader(r) == group[b]; ++r) {
@@ -32,7 +32,7 @@ void kernel_main() {
                 lo = lo > first ? lo - first : 0;
                 hi = hi - first < d::BLOCK ? hi - first : d::BLOCK;
                 for (uint32_t t = lo; t < hi; ++t) {
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(w + t / 32 * d::TB16 + t % 32 / 16 * ROWS * 32)[16 * r + t % 16] = 0x3F80;
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(w + t / 32 * d::TP16 + t % 32 / 16 * d::T * 32)[16 * (r % d::T) + t % 16] = 0x3F80;
                 }
             }
         }
@@ -54,15 +54,15 @@ void kernel_main() {
                     d::wait_ge(d::F_CTX + 2 * l + 1, n);
                     waited = true;
                 }
-                const uint32_t s = d::vpos(r) % d::BLOCK, row = s % 32, jt = s / 32, rec = d::addr(d::S_CTX) + 2 * l * 4 * d::P8B;
+                const uint32_t s = d::vpos(r) % d::BLOCK, row = s % 32, jt = s / 32, rec = d::addrp(d::S_CTX) + 2 * l * 4 * d::P8B;
                 for (uint32_t t = 0; t < 8; ++t) {
                     const uint32_t tile = t < 4 ? 4 * t + jt : 16 + 4 * jt + t - 4, to = blk + tile * 1088, src = rec + t * d::P8B;
                     touched |= 1u << tile;
                     for (uint32_t f = 0; f < 2; ++f) {
                         const uint32_t face = row / 16 * 2 + f;
-                        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(to)[face * 16 + row % 16] = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src)[ROWS * f + r];
+                        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(to)[face * 16 + row % 16] = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src)[d::cell(r, f, 1) / 16];
                         for (uint32_t w = 0; w < 4; ++w) {
-                            d::at(to + 64 + face * 256 + row % 16 * 16)[w] = d::at(src + 2 * ROWS + f * ROWS * 16 + r * 16)[w];
+                            d::at(to + 64 + face * 256 + row % 16 * 16)[w] = d::at(src + 2 * ROWS + d::cell(r, f, 1))[w];
                         }
                     }
                 }
@@ -82,7 +82,7 @@ void kernel_main() {
     complete(0);  // the later layers' while the queries of the layer before them are on their way: layer 0 must not wait for five
     d::mark(0);
     if constexpr (STAGE_B) {
-        const uint32_t i5 = 5 * d::TB16;
+        const uint32_t i5 = 5 * d::PIECES * d::TP16;
         uint32_t it = (n - 1) * LAYERS;
         for (uint32_t l = 0; l < LAYERS; ++l) {
             ++it;
@@ -91,7 +91,7 @@ void kernel_main() {
             for (uint32_t o = 0; o < 4; ++o) {
                 d::take(d::T_OUT);
                 const uint32_t px = get_arg_val<uint32_t>(7 + 2 * o), py = get_arg_val<uint32_t>(8 + 2 * o);
-                noc_async_write(d::addr(d::S_OUT + 5 * o), get_noc_addr(px, py, d::addr(d::P_SLOT + 5 * i)), i5);
+                noc_async_write(d::addrp(d::S_OUT + 5 * d::PIECES * o), get_noc_addr(px, py, d::addrp(d::P_SLOT + 5 * d::PIECES * i)), i5);
                 d::flag(px, py, d::F_R + i, it);
             }
             d::push(d::T_FREE);  // the compute kernel has read layer l's blocks, and flag() has seen the rows' writes leave

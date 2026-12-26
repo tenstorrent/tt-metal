@@ -27,12 +27,12 @@ void collect(uint32_t c) {
 void send_sums() {
     d::take(d::T_OUT);
     invalidate_l1_cache();
-    const uint32_t src = d::addr(d::SQ), col = me < 16 ? me * 4 : ROWS * 64 + (me - 16) * 4, dst = sum_addr + (n_sum & 1) * d::TB32 + col;
+    const uint32_t src = d::addr(d::SQ), dst = sum_addr + (n_sum & 1) * d::TB32 + me % 16 * 4;
     for (uint32_t r = 0; r < ROWS; ++r) {
-        volatile tt_l1_ptr uint32_t* p = d::at(src + 64 * r);
+        volatile tt_l1_ptr uint32_t* p = d::at(src + d::cell(r, 0, 4));
         const uint32_t v = p[0];
         p[4 + (me & 3)] = v == 0xFFFFFFFF ? 0x7FC00000 : v;
-        noc_async_write(src + 64 * r + 16 + 4 * (me & 3), get_noc_addr(root_x, root_y, dst + 64 * r), 4);
+        noc_async_write(src + d::cell(r, 0, 4) + 16 + 4 * (me & 3), get_noc_addr(root_x, root_y, dst + d::cell(r, me / 16, 4)), 4);
     }
     noc_async_writes_flushed();
     ++n_sum;
@@ -71,22 +71,22 @@ void constants() {
         const bool lead = d::is_leader(r);
         for (uint32_t j = 0; j < d::NSEL; ++j) {
             const bool tap1 = j < d::ROW_GAIN && (j & 1);
-            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(d::addr(d::S + j))[16 * r + j] = tap1 && lead ? 0 : 0x3F80;
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(d::addr(d::S + j) + d::cell(r, 0, 2))[j] = tap1 && lead ? 0 : 0x3F80;
         }
-        d::at(d::addr(d::M1))[16 * r] = lead ? 0 : 0x3F800000;
+        *d::at(d::addr(d::M1) + d::cell(r, 0, 4)) = lead ? 0 : 0x3F800000;
     }
 }
-// this core's 256 values of every row's embedding as 8 bf16 tiles at G; rows of the raw table
+// this core's 256 values of every row's embedding as 8 bf16 tiles at EMB; rows of the raw table
 void embed(uint32_t rows_addr) {
     const auto te = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), rows_addr, 13312);
-    const uint32_t out = d::addr(d::G), tmp = out + 8 * d::TB16;
+    const uint32_t out = d::addr(d::EMB), tmp = out + 8 * d::TB16;
     for (uint32_t r = 0; r < ROWS; ++r) {
         noc_async_read(te.get_noc_addr(d::token_of(r)) + me * 512, tmp + 512 * r, 512);
     }
     noc_async_read_barrier();
     for (uint32_t r = 0; r < ROWS; ++r) {
         for (uint32_t i = 0; i < 2 * d::HC; ++i) {
-            noc_async_read(get_noc_addr(tmp + 512 * r + 32 * i), out + i / 2 * d::TB16 + i % 2 * ROWS * 32 + 32 * r, 32);
+            noc_async_read(get_noc_addr(tmp + 512 * r + 32 * i), out + i / 2 * d::TB16 + d::cell(r, i % 2, 2), 32);
         }
     }
     noc_async_read_barrier();
@@ -109,10 +109,11 @@ void send_qkv() {
     for (uint32_t h = me < 16 ? me / 2 : 4 * x, e = me < 16 ? h + 1 : h + 4; h < e; ++h) {
         const uint32_t px = get_arg_val<uint32_t>(prep_xy + 2 * h), py = get_arg_val<uint32_t>(prep_xy + 2 * h + 1);
         if (me < 20) {
-            noc_async_write(src, get_noc_addr(px, py, d::addr((me < 16 ? d::P_Q : d::P_K) + k)), 2 * d::TB16);
+            noc_async_write(src, get_noc_addr(px, py, d::addrp((me < 16 ? d::P_Q : d::P_K) + d::PIECES * k)), 2 * d::TB16);
         } else {  // v: the upper halves of 32-row tiles
-            for (uint32_t f = 0; f < 4; ++f) {
-                noc_async_write(src + f * d::TB16 / 2, get_noc_addr(px, py, d::addr(d::P_V32) + (k + f / 2) * 2048 + f % 2 * 512), d::TB16 / 2);
+            for (uint32_t f = 0; f < 4 * d::PIECES; ++f) {  // [2 tiles][piece][half]
+                const uint32_t p = f / 2 % d::PIECES, t = f / (2 * d::PIECES);
+                noc_async_write(src + f * d::TP16 / 2, get_noc_addr(px, py, d::addrp(d::P_V32) + (4 * p + k + t) * 2048 + f % 2 * 512), d::TP16 / 2);
             }
         }
         d::flag(px, py, d::F_QK + me, n_q);
@@ -145,7 +146,7 @@ void send_context(uint32_t n) {
         }
         done |= 1u << i;
         const uint32_t to = sdpa_xy + 2 * (x * d::NS + i), px = get_arg_val<uint32_t>(to), py = get_arg_val<uint32_t>(to + 1);
-        noc_async_write(src, get_noc_addr(px, py, d::addr(d::S_CTX) + slot * 4 * d::P8B), 4 * d::P8B);
+        noc_async_write(src, get_noc_addr(px, py, d::addrp(d::S_CTX) + slot * 4 * d::P8B), 4 * d::P8B);
         d::flag(px, py, d::F_CTX + slot, n);
     }
 }
@@ -170,16 +171,16 @@ void kernel_main() {
     d::mark(0);
     d::await_inputs(n);
     if constexpr (STAGE_A) {  // this chip's quarter of every tap: tiles 2 c, 2 c + 1 of my 8
-        if constexpr (TAPS32) {  // tiles of 32 rows: mine are two of their faces
-            const auto s = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), taps, 16 * d::TB16);
-            for (uint32_t i = 0; i < d::TC; ++i) {
-                noc_async_read(s.get_noc_addr(i / 2 * d::STREAMS + me) + (2 * CHIP + i % 2) * 2 * d::TB16 + ROW0 * 64, d::addr(me * d::TC + i), d::TB16);
+        if constexpr (d::TWO) {  // they are in DRAM (tt/decode.py)
+            const auto s = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), taps, d::HC * d::TB16);
+            for (uint32_t t = 0; t < 5; ++t) {
+                noc_async_read(s.get_noc_addr(t * d::STREAMS + me) + 2 * CHIP * d::TB16, d::addr(me * d::TC + 2 * t), 2 * d::TB16);
             }
             noc_async_read_barrier();
         }
         for (uint32_t t = 0; t < 5; ++t) {
             const uint32_t to = d::addr(me * d::TC + 2 * t);
-            noc_async_write(TAPS32 ? to : taps + (t * 8 + 2 * CHIP) * d::TB16, get_noc_addr(col_x, col_y, to), 2 * d::TB16);
+            noc_async_write(d::TWO ? to : taps + (t * 8 + 2 * CHIP) * d::TB16, get_noc_addr(col_x, col_y, to), 2 * d::TB16);
         }
         d::flag(col_x, col_y, d::F_ACT + me, ++n_act);
     }
@@ -207,6 +208,9 @@ void kernel_main() {
         d::mark(1);
         all_reduce();
         d::mark(2);
+        if constexpr (d::TWO) {
+            d::wait_ge(d::F_ROPE, n);  // X will lie there
+        }
         exchange(d::ACT_H, d::HC);
         send_sums();
         collect(d::HC);
@@ -269,9 +273,11 @@ void kernel_main() {
             for (uint32_t r = 0; r < ROWS; ++r) {
                 const uint32_t x = get_arg_val<uint32_t>(owner_xy + 2 * r), y = get_arg_val<uint32_t>(owner_xy + 2 * r + 1);
                 for (uint32_t f = 0; f < 2; ++f) {
-                    noc_async_write(d::addr(d::MX) + f * ROWS * 64 + 64 * r, get_noc_addr(x, y, d::addr(0) + d::OWN_G + me * 2048 + f * 1024), 64);
+                    noc_async_write(d::addr(d::MX) + d::cell(r, f, 4), get_noc_addr(x, y, d::addr(0) + d::own(r) + d::OWN_G + me * 2048 + f * 1024), 64);
                 }
-                d::flag(x, y, d::F_GP + me, n);
+                if (d::own_last(r)) {
+                    d::flag(x, y, d::F_GP + me, n);
+                }
             }
             d::push(d::T_EV);
         }
@@ -281,8 +287,10 @@ void kernel_main() {
             const uint32_t src = d::addr(d::MX) + (c & 1) * d::TB32;
             for (uint32_t r = 0; r < ROWS; ++r) {
                 const uint32_t x = get_arg_val<uint32_t>(owner_xy + 2 * r), y = get_arg_val<uint32_t>(owner_xy + 2 * r + 1);
-                noc_async_write(src + 64 * r, get_noc_addr(x, y, d::addr(0) + d::OWN_MX + (c * d::STREAMS + me) * 64), 64);
-                d::flag(x, y, d::F_MX + me, before * blocks + c + 1);
+                noc_async_write(src + d::cell(r, 0, 4), get_noc_addr(x, y, d::addr(0) + d::own(r) + d::OWN_MX + (c * d::STREAMS + me) * 64), 64);
+                if (d::own_last(r)) {
+                    d::flag(x, y, d::F_MX + me, before * blocks + c + 1);
+                }
             }
             if (c + 2 < blocks) {
                 d::push(d::T_EV);  // the buffer is free again

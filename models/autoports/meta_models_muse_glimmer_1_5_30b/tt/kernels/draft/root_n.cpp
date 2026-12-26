@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // Hub 0 NCRISC (NoC1): root of the norms' global sums (kernels/decode/root_n.cpp): one word per row and stream core; a word that is not
-// EMPTY has arrived. The compute kernel turns the tile into 1 / rms, multicast to both strips.
+// EMPTY has arrived. The compute kernel turns the tile into 1 / rms, multicast to both strips. 32 rows: the tiles are the decode program's, and
+// so is the way they are left: the words of a core's last row, which arrive last, empty, 0 in the columns of no core.
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
 void kernel_main() {
@@ -15,14 +16,14 @@ void kernel_main() {
     uint32_t k = d::counted(d::launch(), n - STAGE_A, 1);
     for (uint32_t it = 0; it < n; ++it) {
         const uint32_t tile = sum + (it & 1) * d::TB32;
-        auto at = [&](uint32_t r, uint32_t c) { return d::at(tile + 64 * r + (c < 16 ? 4 * c : ROWS * 64 + 4 * (c - 16))); };
-        for (uint32_t r = 0; r < ROWS; ++r) {
+        auto at = [&](uint32_t r, uint32_t c) { return d::at(tile + d::cell(r, c / 16, 4) + c % 16 * 4); };
+        for (uint32_t r = d::TWO ? ROWS - 1 : 0; r < ROWS; ++r) {
             for (uint32_t c = 0; c < d::STREAMS; ++c) {
                 while (*at(r, c) == EMPTY) {
                     invalidate_l1_cache();
                 }
             }
-            for (uint32_t c = d::STREAMS; c < 32; ++c) {  // no core's: 0 for the row sum only
+            for (uint32_t c = d::STREAMS; !d::TWO && c < 32; ++c) {  // no core's: 0 for the row sum only
                 *at(r, c) = 0;
             }
         }
@@ -31,8 +32,8 @@ void kernel_main() {
         }
         d::push(d::T_EV);
         cb_wait_front(d::INV_OUT, 1);
-        for (uint32_t r = 0; r < ROWS; ++r) {
-            for (uint32_t c = 0; c < 32; ++c) {  // the whole tile: the next program's rows may be as many or not
+        for (uint32_t r = d::TWO ? ROWS - 1 : 0; r < ROWS; ++r) {
+            for (uint32_t c = 0; c < (d::TWO ? d::STREAMS : 32); ++c) {  // the whole tile: the next program's rows may be as many or not
                 *at(r, c) = EMPTY;
             }
         }
@@ -40,7 +41,7 @@ void kernel_main() {
         noc_async_writes_flushed();
         *d::word(d::F_INV) = ++k;
         for (uint32_t r = 0; r < 2; ++r) {
-            noc_async_write_multicast(src, rect[r] | dst, ROWS * 64, 30);
+            noc_async_write_multicast(src, rect[r] | dst, d::cell(ROWS - 1, 0, 4) + 64, 30);
             noc_semaphore_set_multicast(f, rect[r] | f, 30);
         }
         noc_async_writes_flushed();
