@@ -1,4 +1,4 @@
-"""Speculation with 1 to 4 users far into their contexts, over tables as wide as the server's: every text must equal the request's plain text
+"""Speculation with 1 to 8 users far into their contexts, over tables as wide as the server's: every text must equal the request's plain text
 (alone, one row, one token per step). The prompts are real text; greedy and sampled. args: [tokens per request] [drafter 0/1]"""
 import glob, json, os, random, sys, time
 os.environ["MUSE_SPECULATE"] = "1"; os.environ["MUSE_DRAFTER"] = sys.argv[2] if len(sys.argv) > 2 else "1"; os.environ["SIM_CONTEXT"] = "16384"
@@ -11,7 +11,8 @@ from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mes
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator_vllm import MuseGlimmerForCausalLM
 
 # prompt lengths of the requests that run side by side
-CASES = [[2500, 2600], [3500, 5300, 5000, 9400], [37, 2049, 4096, 9000], [1900, 2000, 2040, 8100], [8180, 8190, 8300, 12000], [9000], [8100, 300], [5000, 600, 7000]]
+CASES = [[2500, 2600], [3500, 5300, 5000, 9400], [37, 2049, 4096, 9000], [1900, 2000, 2040, 8100], [8180, 8190, 8300, 12000], [9000], [8100, 300], [5000, 600, 7000],
+         [2040, 8185, 9000, 300, 3500, 4090, 8300, 5000], [8190, 1900, 12000, 8188, 700]]
 
 
 def plain(m, q, blocks):

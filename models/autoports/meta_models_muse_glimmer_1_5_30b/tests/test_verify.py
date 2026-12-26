@@ -14,9 +14,11 @@ REF = os.path.expanduser("~/bringup-muse-opus56/work/ref/mid/")
 N = 2420
 # launches: groups of (first position, rows); tile and block boundaries, the start and the edge of the sliding window
 CASES = [[(5, 16)], [(100, 16)], [(120, 16)], [(127, 16)], [(250, 8), (1000, 8)], [(380, 4), (508, 4), (639, 4), (1270, 4)], [(1530, 5), (1660, 3)],
-         [(2040, 16)], [(2100, 7), (2174, 9)], [(2303, 16)], [(2400, 16)]]  # fmt: skip
+         [(2040, 16)], [(2100, 7), (2174, 9)], [(2303, 16)], [(2400, 16)],
+         [(5, 2), (127, 2), (255, 2), (1023, 2), (1500, 2), (2047, 2), (2175, 2), (2300, 2)], [(31, 2), (62, 2), (95, 2), (126, 2), (2046, 2)]]  # fmt: skip
 LONG = [[(8180, 16)], [(8192, 16)], [(8310, 16)], [(20000, -11)], [(32760, 16)], [(40000, 8), (8185, 8)], [(70000, -5), (3000, 8)], [(131060, 16)], [(131072 + 57, 16)],
-        [(300000, 4), (300095, 4), (12345, 4), (77, 4)], [(1048560 - 9, 16)]]  # fmt: skip
+        [(300000, 4), (300095, 4), (12345, 4), (77, 4)], [(1048560 - 9, 16)],
+        [(8191, 2), (8255, 2), (12287, 2), (32767, 2), (40000, 2), (65535, 2), (131071, 2), (200, 2)], [(300031, 2), (90, 2), (8190, 2), (262143, 2), (524287, 2), (9999, -1), (77, 2), (1048573, 2)]]  # fmt: skip
 SHORT_IDLE = [[(20, -6)], [(60, -3), (1000, 8)], [(2040, -13)]]
 
 if __name__ == "__main__":
@@ -32,8 +34,8 @@ if __name__ == "__main__":
             l.warmup()
         for l in (v, one):
             l.capture()
-        nb = N // 128 + 1; blocks = 1 + np.random.default_rng(0).permutation(200)[:4 * nb].reshape(4, nb)  # a copy per group
-        copies = np.zeros((16, 8192), np.int32); copies[:4, :nb] = blocks
+        nb = N // 128 + 1; blocks = 1 + np.random.default_rng(0).permutation(200)[:8 * nb].reshape(8, nb)  # a copy per group
+        copies = np.zeros((16, 8192), np.int32); copies[:8, :nb] = blocks
         def tables(sizes):  # rows of group i use copy i
             t = np.zeros((16, 8192), np.int32); t[:, :nb] = blocks[0]; r = 0
             for i, n in enumerate(sizes):
@@ -48,8 +50,8 @@ if __name__ == "__main__":
 
         ref = {}
         use(0); v.set_table(copies)
-        for p in range(N):  # four rows write the four copies; the logits are the one-row lane's
-            v.load([ids[p]] * 4 + [0] * 12, [p] * 4 + [-1] * 12, list(range(16))); o = v.step(True)
+        for p in range(N):  # eight rows write the eight copies; the logits are the one-row lane's
+            v.load([ids[p]] * 8 + [0] * 8, [p] * 8 + [-1] * 8, list(range(16))); o = v.step(True)
             if p in want:
                 ref[p] = logits(one, [ids[p]], [p])[0]
             elif p % 64 == 0:
@@ -91,7 +93,7 @@ if __name__ == "__main__":
             err = max(np.abs(x[r] - want[r]).max() for r in live)
             print(f"OUT long {case}: {'ok' if good else 'WRONG'}; equal rows {sum(same)}/{len(same)}, max difference {err:.2e}, next token from the stored KV equal {kept}", flush=True)
         for a in (4000, 32700, 131000, 1048000):
-            for size in (16, 8, 4):
+            for size in (16, 8, 4, 2):
                 t = np.zeros((16, 8192), np.int32); t[:] = rng.choice(pool, 8192); pos = a + np.arange(16) % size; v.set_table(t)
                 v.load(text(pos), pos, list(np.arange(16) // size * size)); v.step(True); hs = []; t0 = time.time(); hs = [v.step(True) for _ in range(40)]
                 ttnn.event_synchronize(hs[-1].event); print(f"OUT time context {a}, {16 // size} requests of {size} rows: {(time.time() - t0) / 40 * 1e3:.2f} ms/step", flush=True)
@@ -107,7 +109,7 @@ if __name__ == "__main__":
                 for h in hs:
                     ttnn.event_synchronize(h.event)
                 text[q] = [int(ids[p0])] + [int(ttnn.to_torch(ttnn.get_device_tensors(h.host)[0]).reshape(-1)[0]) for h in hs]
-            for sizes, wrong_at in (((16,), (16,)), ((16,), (1,)), ((16,), (6,)), ((8, 8), (3, 8)), ((4, 4), (2, 4))):
+            for sizes, wrong_at in (((16,), (16,)), ((16,), (1,)), ((16,), (6,)), ((8, 8), (3, 8)), ((4, 4), (2, 4)), ((2, 2), (1, 2))):
                 tables(sizes); tok, pos, lead, r, want = np.zeros(16, np.int64), np.full(16, -1), list(range(16)), 0, []
                 for q, (n, bad) in enumerate(zip(sizes, wrong_at)):
                     for i in range(n):

@@ -1,5 +1,5 @@
 """Speculation on real text: the GPQA prompts of the reference acceptance runs, sampled at temperature 1.0 through the adapter on the
-boards. Prints tokens per cycle (all, and after the first 300 tokens of a reply), ms per host step and ms per token at 1, 2 and 4
+boards. Prints tokens per cycle (all, and after the first 300 tokens of a reply), ms per host step and ms per token at 1, 2, 4 and 8
 users, next to the fp32 drafter's numbers. args: [tokens per reply] [users ...]"""
 import json, os, random, sys, time
 os.environ["MUSE_SPECULATE"] = os.environ["MUSE_DRAFTER"] = "1"
@@ -13,7 +13,7 @@ from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator_vllm import 
 
 FP32 = {1: 4.07, 2: 3.53, 4: 2.78}  # after the first 300 tokens
 if __name__ == "__main__":
-    limit = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; sizes = [int(x) for x in sys.argv[2:]] or [1, 2, 4]
+    limit = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; sizes = [int(x) for x in sys.argv[2:]] or [1, 2, 4, 8]
     texts = json.load(open(W + "ref/draft/texts_gpqa.json")); mesh = open_mesh()
     try:
         m = MuseGlimmerForCausalLM.initialize_vllm_model(None, mesh, USERS, CONTEXT)
