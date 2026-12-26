@@ -237,6 +237,134 @@ pf-rel (80ce3b1addd) = today's build + empty lists + B + bfp8 outputs. P_OUT16=1
 Expected: bits equal; empty lists and B 4.6 ms on a first chunk, 7 at 32K; bfp8 4.8 to 4.9 ms, so just under its limit.
 The build of record until all of that is there is today's.
 
+### Plan for long prompts, 27.12. 05:00Z to 22:00Z (written 26.12. 21:55Z, on paper; main picks at 01:00Z)
+
+**In short.** Build the sparse attention first (P5: scores, then hand-over with the exponentials beside the FPU), the boundary beside both shuffles at the same time (P4).
+Chunks of 4096 through all stages do not fit L1; only the experts can take 4096 tokens at once, for about a quarter of what one hopes for. If everything below held as
+expected, 32K would go from 5.0 to about 4.4 s, 131K from 23.9 to about 19.9, 1M from 283 to about 205 (items 1 to 5). Half of that gain is the safer figure: of what empty lists
+and B were expected to give at 32K, 15 to 40 % has shown so far (below).
+
+**Measured tonight, new**
+
+| Prompt | Seconds | FPU floor, s | Utilization | From |
+|---|---|---|---|---|
+| 4096 | 0.548 | 0.099 | 0.18 | p_rel_same2 (empty lists + B, bf16 outputs) |
+| 32,769 | 5.025; random tokens 5.177 | 0.837 | 0.17 | the same |
+| 131,072 | 23.89 (text, in the server); 24.35 (long32k repeated) | 3.42 | 0.14 | sweep.py; p_rel_same2 |
+| 1,047,808 | about 283, +- 3 | 31.9 | 0.11 | 1226_202529_spec (test_long, a real text), sum of its five parts in whole seconds |
+
+- A chunk of 2048 in the 1M text takes on average 417 ms between 32K and 131K, 453 to 262K, 516 to 524K, 634 to 1M.
+- Random tokens cost 0.15 s more at 32K than text on the same opening: that is the 0.18 s left open further up. The host was not the reason.
+- Groups that 32 neighbours want per chip, layer 37, mean of the rows: 180 at 2048, 260 at 4096, 353 at 8192, 498 at 16384, 583 to 734 at 30K, 576 at 32K, 674 at 65K, 1473 at 127K
+  (repeated text from 32K on, so the last may be too high). The FPU floor in this file assumes 192 a chip. With the counts above it is 0.93 s at 32K, 4.3 at 131K and about
+  46 at 1M (extrapolated), so the utilizations are 0.19, 0.18 and 0.16 of the work that really has to be done.
+
+**Where a chunk of 2048 goes behind 28K** (344 ms; estimate, not a profile)
+
+| Part | ms | Grows with the prefix? |
+|---|---|---|
+| Sparse attention: attention 75, scores 26, choice, lists, parts and sum about 26, not explained 18 | 145 | yes; 37 at 0, about 245 at 127K |
+| Experts | 73 | no |
+| Shuffles 45, boundaries 7 | 52 | no |
+| Matmuls | 33 | no |
+| Sliding attention | 16 | no |
+| Rest | 25 | no |
+
+#### 1. Chunks of 4096
+
+The premise needs a correction: of the 101 ms only the DRAM's part, 44 ms, stays the same for any chunk size. The links and the FPU take twice as long for twice the tokens.
+
+| Part of a chunk at start 0 (from the 512 and 2048 profiles, straight line) | Same for any size, ms | Per 2048 tokens, ms |
+|---|---|---|
+| Experts | 39 | 34 |
+| o_proj, matmuls 1 to 3; attention matmul | 6; 2 | 12; 13 |
+| Shuffles out and in; 1 and 2 | 3; 1 | 29; 12 |
+| Boundaries; choice of 16 experts | 2; 2 | 5; 3 |
+| Sliding attention | 2 | 15 |
+| Sparse attention, engram, rest | 0 | 52 |
+| Sum | 57 | 175 |
+
+**L1, KB a core of 1,392** (2048 from the maps, 4096 = what holds tokens twice, the rest once)
+
+| Stage | 2048 | 4096 | Would have to wait in DRAM |
+|---|---|---|---|
+| Attention matmul, sliding layers | 1,249 | about 2,080 | residual (512) and half of the outputs |
+| Sparse attention | about 1,330 | about 1,780 | residual |
+| o_proj | 1,108 | about 1,800 | residual, still 1,290 |
+| Boundary | 852 | about 1,500 | nothing else can: it works on the residual |
+| Experts, workers / readers | residual already out | 1,323 / 1,311 | residual and shared y of both halves |
+
+So a chain for 4096 would mean new layouts for four stages. The other way: attention, boundary and matmul 1 of two halves of 2048 one after the other, **the experts read once
+for both**. L1 fits (P4 counts the same: workers end at 1,331 KB, readers at 1,306 of 1,384).
+
+| 4096 tokens at start | Two chunks today, ms | 4096 through all stages (bound, does not fit) | Experts for two halves (expected) |
+|---|---|---|---|
+| 0 | 508 | 451 | 486 to 492 |
+| 14K | 642 | 585 | 620 to 626 |
+| 28K | 690 | 633 | 668 to 674 |
+| 128K | about 860 | about 800 | 838 to 844 |
+
+| Prompt | Today, s | All stages (bound) | Experts for two halves |
+|---|---|---|---|
+| 32K | 5.03 | 4.57 | 4.85 to 4.90 |
+| 131K | 23.9 | 22.1 | 23.2 to 23.4 |
+| 1M | 283 | 268 | 277 to 279 |
+
+P4 expects 3050 to 3170 us a layer for 4096 tokens against 2 x 1783, less 1 to 2 ms for parking: 8 to 11 ms per 2048 tokens. The workers limit it, not the DRAM. Nothing for prompts
+or turns below 4096 new tokens, and nothing while somebody decodes. Bits change (sums in another order).
+
+#### 2 and 3. All items in order
+
+ms per 2048 chunk. 1M: from the straight lines of P5's and P4's estimates. Hours: agent time without the queue.
+
+| # | Item | Bound | Expected, ms | s at 32K | s at 131K | s at 1M | Hours | Bits | Who |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | Sparse attention, scores: a histogram bounds the cut (A) | - | 13 at 32K, 40 at 131K, 159 at 1M | 0.09 | 1.3 | 46 | 2 | same | P5 |
+| 2 | Sparse attention, hand-over of latents and exp beside the FPU | 20 at 540 groups | 13 on average at 32K, 22 at 131K | 0.21 | 1.4 | 21 | 2.5 | same | P5 |
+| 3 | Boundary beside both shuffles | 7.7 (512: 2.4; 128: 0.2) | 5 (3.2 to 7.7) | 0.08 | 0.3 | 2.6 | 3 | same | P4 |
+| 4 | Sparse attention, two passes in one program | not computed | 5.7 | 0.09 | 0.4 | 2.9 | 1.5 | same | P5, after 2 |
+| 5 | Experts once for two halves of 2048 | 17 to 27 | 8 to 11 | 0.13 to 0.18 | 0.5 to 0.7 | 4 to 6 | 0.5 probe, 2 to 3 stage, 2 chain | change | P4 stage, I the chain |
+| 6 | bfp8 outputs | 4.9 | 4.8 | 0.08 | 0.3 | 2.5 | built | change | runs tonight |
+| 7 | bfp8 inputs, only if 6 stays | 4.1 | 3.6 | 0.06 | 0.2 | 1.8 | 1.5 | change | I |
+| 8 | Experts: order of the tasks | 5 | 0 to 5 | up to 0.08 | up to 0.3 | up to 2.6 | 0.3 behind p_fmix_b | change | P4 |
+| 9 | HiFi3 in the latents' matmuls, after 2 | 7 at 540 groups | 0 to 4 | up to 0.06 | up to 0.3 | up to 2 | 0.3 | change | P5 |
+| 10 | Passes take every fourth tile row | 1.6 | - | 0.03 | 0.1 | 0.8 | 1.5 | same | I |
+| 11 | Matmuls at 128 tokens: weights in batches | 7.3 of the 12.3 at 128 | 1.5 to 2 at 128 | - | - | - | 2.5 | same | P4, last |
+
+The matmuls at 128 tokens are no longer 23 of 87 ms: on today's build they are 12.3 of 66, and 5.0 of those are the floor of this grid. Item 11 would take about 2 of the 80 ms to
+the first token at 128/128.
+
+**Other splits of the sparse attention, looked at and not proposed** (P5): neighbouring rows on one stream (64 tokens want about 1.3 times the groups, so the heads
+do more work than the sharing saves); rows of 16 tokens (three quarters of the groups, twice the rows); a fourth set of heads (96 of 110 cores are heads, 12 send).
+Reading in the order of the DRAM banks: the makers waited 7 of 921 us for reads in the only budget we have. HiFi2: it alone adds 3.9e-3 to 7.3e-3 per token on 7.1e-3 today.
+
+**What is weak in these figures**
+- The only budget of the attention's cores is of an older hand-over. P5's replay fits nine measured passes but not that budget. So item 2 starts with a clock job on long rows (540, 800,
+  1500 groups), and is dropped if a block costs the heads less than 2.3 us and they wait less than 60 us a pass.
+- Empty lists and B were expected to take about 65 ms off a prompt of 32K (B 7 ms a chunk at its end); p_rel_same2 shows 10 to 27 (5.025 s against 5.035 and 5.052 of an earlier
+  opening, the same bits, not yet a paired run). Item 1 rests on the same kind of model.
+  It is built only if its clocks give at least 100 us a pass at 32K and 450 at 131K. The same job has to show where B's gain went.
+- Item 3 is a model on one profiled run; dropped if one edge alone gains less than 40 us.
+- Gains of items 2, 4 and 9 are for the same cores and overlap in part; the sum above takes 4 behind 2 and leaves 7 to 11 out.
+
+**Checks for every item**: output of the stage equal to today's bit for bit where "same", else errors within today's limits and the KL rule (paired, own_* and own_swe32k, upper end at most
++0.001); garbage-first; multicast and NoC order on the host; six-layer chain; repeats at all three sizes; then one soak on the merged build. Item 5 also: changes between its trace and all
+others, prompts of 4097 to 8192 tokens, a prompt that is joined by a second user in the middle.
+
+**Hours, with P4, P5 and me at once** (boards from 05:00Z)
+
+| Z | P5 | P4 | I |
+|---|---|---|---|
+| tonight, host only | test with long rows; A's kernels compiled, host checks | - | - |
+| 05-08 | clock jobs, then 1 | probe of 5 (0.5 h), then 3 | profile of six layers at 28K; early start in or out |
+| 08-12 | 2 | 3 | chain of 5 if its probe passes (at least 400 us a layer) |
+| 12-15 | 4, then 9 | stage of 5, or 8 | merge what has passed, six-layer chains, KL |
+| 15-18 | corrections | 11 only if the rest is through | merged build |
+| 18 | nothing new goes in | | qualification and soak until about 21 |
+
+P4 and P5 touch different kernels and can work at the same time; 3 and 5 both change the shuffles' files and the chain, so 5 is merged onto 3. If only two items can be had: 1 and 2 for long
+prompts; 3 is the only one that also helps prompts of 512 and 2048 tokens.
+
 ### What waits for prefill, in order of expected gain per hour (2026-12-26 15:38)
 
 All gains are expected unless marked as measured; ms per 2048 chunk. Hours: work left, without waiting for boards. "Bound": not an expected gain (added 16:15).
@@ -898,7 +1026,7 @@ chip, 79 at 400, 144 at 800.
 | 8,192 | 4 | 0.204 | - | - | 1.515 (8,193 tokens), 13 % |
 | 32,768 | 16 | 0.837 | 6.1 to 7.5 | 11 to 14 % | 5.04 (17 %); 5.14 to the first token in the server |
 | 131,072 | 64 | 3.42 | 25 to 31 | 11 to 14 % | 23.89 to the first token in the server (14 %) |
-| 1,048,576 | 512 | 31.9 | 210 to 270 | 12 to 15 % | |
+| 1,048,576 | 512 | 31.9 | 210 to 270 | 12 to 15 % | about 283 (11 %) |
 
 ### Short chunks: the matmuls, not the attention, are the largest gap at 128 tokens
 
