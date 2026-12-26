@@ -12,6 +12,10 @@ inline int32_t q24(uint32_t bits) {
     return (bits >> 31) ? -v : v;
 }
 
+#ifdef SPLIT_GATE
+#include "moe_split_gate.hpp"
+#endif
+
 inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_t dest, uint32_t first = 0) {
     const auto* raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scores);
     const auto* corr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bias);
@@ -19,6 +23,9 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     int32_t best[6] = {-2147483647, -2147483647, -2147483647, -2147483647, -2147483647, -2147483647};
     uint32_t ids[6] = {};
     uint32_t vals[6] = {};
+#ifdef SPLIT_GATE
+    merge_gate(scores, ids, vals);
+#else
     for (uint32_t i = 0; i < 128; i++) {
         uint32_t index = (i / 32) * 1024 + ((i / 16) % 2) * 256 + i % 16;
         uint32_t val = q24(raw[index + (row % 16) * 16 + (row / 16) * 512]);
@@ -36,6 +43,7 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
             vals[j] = val;
         }
     }
+#endif
     uint32_t sum = 0;
     for (uint32_t i = 0; i < 6; i++) {
         sum += vals[i];
@@ -105,6 +113,13 @@ inline void trailing_weights(uint32_t core, const volatile tt_l1_ptr uint32_t* i
 #endif
 
 inline void expert_exchange(uint32_t core, uint32_t base) {
+#ifdef SPLIT_GATE
+    if (core >= 96) {
+        const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
+        noc_async_read_page(core - 96, bias, get_write_ptr(11));
+        noc_async_read_barrier();
+    }
+#else
     if (core == 0) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
         cb_reserve_back(11, 4);
@@ -113,6 +128,7 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         }
         noc_async_read_barrier();
     }
+#endif
 #ifdef EARLY_SHARED
     constexpr uint32_t up_width = 90;
     const auto gate_worker = core - 96;
@@ -122,7 +138,11 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
 #endif
     if (gate_worker < 4) {
         cb_wait_front(10, 1);
+#ifdef SPLIT_GATE
+        gate_candidates(gate_worker);
+#else
         noc_async_write(get_read_ptr(10), peer_addr(0, get_write_ptr(12) + 4096 * gate_worker), 4096);
+#endif
         noc_async_write_barrier();
         cb_pop_front(10, 1);
     }

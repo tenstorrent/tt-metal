@@ -82,6 +82,7 @@ def run(
     head_workers=64,
     head_depth=168,
     dual_expert=None,
+    split_gate=False,
     ablation=None,
     full_cache=False,
     routes=None,
@@ -245,6 +246,8 @@ def run(
         defines.append(("DUAL_DOWN", str(late)))
     if early_shared:
         defines.append(("EARLY_SHARED", "1"))
+        if split_gate:
+            defines.append(("SPLIT_GATE", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
         if sparse_exchange:

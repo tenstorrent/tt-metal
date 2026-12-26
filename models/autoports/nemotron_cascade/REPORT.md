@@ -1,4 +1,4 @@
-Current item — sparse activation exchange | 2026-12-26T04:00:57Z | Next — combined accuracy and latency | B1 32768 DRAM 57.92%
+Current item — parallel top-six router | 2026-12-26T04:03:32Z | Next — expert transfer and sampling checks | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -331,3 +331,5 @@ Mean marker interval 0.901 µs.
 
 * ecea95d6b9d expert compression, layer 1. BF16, packed up, packed down, packed both respectively, µs per call excluding TP. B1 122.38/107.46/108.00/92.79. B16 1597/1386/1335/1127, prior eight-slice program. T128 2494/2479/2482/2458. Every rank exactly matched BF16 weights rounded by the CPU block-float simulator. Biggest relative error vs original full-precision reference was 0.00297. The two-sided B1 saving is ~0.68 ms across layers, less than the 0.87 ms reduction in DRAM floor. The T128 saving is only 0.83 ms, since weight reads overlap with activations. First combined adapter trial uses compressed up and vocabulary with FP32 residuals, based on the CPU comparisons.
 * T128 sparse activation exchange estimate 0.35 h. Each wave currently sends a full 2048 B tile per producer/consumer pair twice. With 1024 active row assignments across ~119 slices, a mean of just 8.6 rows per tile is needed. Send nonzero-gate spans within each 16-row face, clearing the destination when full down products would consume stale rows. Probe input only, gated activations only, or both. With no activation transfers the measured BF16 gain limit is ~8.8 ms for 23 layers, or ~38 ms if weight reads also become negligible. Target half the BF16 opportunity.
+
+* Four-way router estimate 0.25 h. B1 72b9be2ee74 norm 5069 cycles, activation exchange 25022, gate projection and score transfer 8549, expert selection 11114, two projections through activation exchange 88963, remaining down 8331 and TP plus output 9728. The gate sends 16 KiB total to one worker, which examines 128 scores. Each gate worker can keep its best six locally and send 96 B. Merge four 6-element lists, maintaining strictly increasing index within any ties. If selection and communication shrink by 5000 cycles, the step gains ~85 µs across 23 layers. Verify raw route IDs, weights and all rank outputs including tied scores.
