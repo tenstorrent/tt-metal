@@ -5,12 +5,16 @@
 
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include "impl/buffers/buffer_impl.hpp"
+#include "impl/buffers/buffer_sharding_args_impl.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/overloaded.hpp>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
+#include <enchantum/enchantum.hpp>
+#include <fmt/format.h>
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
 #include <tt-metalium/discovery/metal_env.hpp>
@@ -18,6 +22,7 @@
 #include <tt-metalium/utils/math.hpp>
 #include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/allocator/allocator.hpp"
+#include "mesh_buffer_placement.hpp"
 #include "mesh_device_impl.hpp"
 #include "mesh_device_view_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -29,8 +34,10 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace per_core_allocation = tt::tt_metal::experimental::per_core_allocation;
@@ -215,8 +222,112 @@ std::mutex& lazy_device_buffer_mutex(const MeshBuffer* mesh_buffer) {
 
 }  // namespace
 
+std::shared_ptr<Buffer> allocate_lockstep_backing_buffer(
+    MeshDevice& mesh_device, const DeviceLocalBufferConfig& config, DeviceAddr size, const MeshCoOwners* coowners) {
+    const std::optional<DeviceAddr> requested_address =
+        tt::tt_metal::experimental::addressed_allocation::get_allocation_address(config.sharding_args);
+    // In HYBRID mode, set device-level allocators on the mesh allocator so it
+    // can query their per-bank ranges and avoid regions occupied on any device.
+    auto* mesh_allocator = mesh_device.allocator_impl().get();
+    bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
+    // Open for the whole span the allocator's hybrid state is live: set, gather, place.
+    std::optional<HybridAllocationScope> hybrid_scope;
+    if (is_hybrid) {
+        std::vector<AllocatorImpl*> device_allocators;
+        device_allocators.reserve(mesh_device.get_view().num_devices());
+        for (auto* device : mesh_device.get_view().impl().get_devices()) {
+            device_allocators.push_back(device->allocator_impl().get());
+        }
+        hybrid_scope.emplace(mesh_allocator, device_allocators);
+
+        // First fit: the loop above sees only local devices, so trade per-bank reservations with
+        // the co-owners and let each subtract the same occupied set. No collective on a mesh this
+        // rank drives alone. Done here rather than in AllocatorImpl because allocate_buffer()
+        // holds the allocator mutex, under which a collective must not run. A given address is
+        // agreed on below instead.
+        if (config.buffer_type == BufferType::L1 && coowners != nullptr && !requested_address.has_value()) {
+            const uint32_t num_banks = mesh_allocator->get_num_banks(BufferType::L1);
+            mesh_allocator->set_hybrid_remote_occupied_ranges(allgather_remote_ranges(
+                local_per_core_ranges(device_allocators, num_banks), coowners->ranks, coowners->context));
+        }
+    }
+
+    // Rely on the MeshDevice allocator to provide the address for the entire mesh buffer.
+    // The address provided to the backing buffer is used as the address for the MeshBuffer object.
+    auto create = [&] {
+        return BufferImpl::create(
+            &mesh_device,
+            size,
+            config.page_size,
+            config.buffer_type,
+            config.sharding_args,
+            config.bottom_up,
+            config.sub_device_id);
+    };
+    if (coowners == nullptr || !requested_address.has_value()) {
+        return create();
+    }
+
+    // A given address on a co-owned mesh. Each co-owner sees only the devices it drives, so each places the buffer
+    // against what they hold, and the co-owners keep it only if every one of them placed it at the same address: the
+    // same answer on every rank, for the union of their devices. A rank that placed it releases it before any later
+    // collective. They vote once create() has let go of its CrossAllocatorPlacement: a rank that waits for another must
+    // not hold up this process's other placements.
+    std::shared_ptr<Buffer> buffer;
+    std::exception_ptr error;
+    try {
+        buffer = create();
+    } catch (...) {
+        error = std::current_exception();
+    }
+    hybrid_scope.reset();
+
+    const auto num_ranks = static_cast<size_t>(*coowners->context.size());
+    // Each rank's {placed, requested address}.
+    std::array<uint64_t, 2> vote{buffer != nullptr, *requested_address};
+    std::vector<uint64_t> votes(vote.size() * num_ranks, 0);
+    coowners->context.all_gather(ttsl::Span<uint64_t>(vote), ttsl::Span<uint64_t>(votes));
+    const auto rank_at = [&](size_t index) {
+        return index < coowners->ranks.size() ? coowners->ranks[index] : static_cast<int>(index);
+    };
+    std::string refused;
+    std::string elsewhere;
+    for (size_t index = 0; index < num_ranks; index++) {
+        if (votes[2 * index] == 0) {
+            refused += fmt::format("{}{}", refused.empty() ? "" : ", ", rank_at(index));
+        }
+        if (votes[2 * index + 1] != *requested_address) {
+            elsewhere += fmt::format(", rank {} at {:#x}", rank_at(index), votes[2 * index + 1]);
+        }
+    }
+    if (refused.empty() && elsewhere.empty()) {
+        return buffer;
+    }
+    buffer.reset();
+    TT_FATAL(
+        elsewhere.empty(),
+        "Cannot allocate {} on a mesh its ranks co-own at different addresses: this rank asks for {:#x}{}",
+        enchantum::to_string(config.buffer_type),
+        *requested_address,
+        elsewhere);
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    TT_THROW(
+        "Cannot allocate {} at {:#x} on a mesh its ranks co-own: rank(s) {} cannot place it there, so none does",
+        enchantum::to_string(config.buffer_type),
+        *requested_address,
+        refused);
+}
+
 std::weak_ptr<const void> MeshBuffer::devices_lifetime_of(MeshDevice& mesh_device) {
     return mesh_device.impl().devices_lifetime();
+}
+
+DeviceLocalBufferConfig MeshBuffer::without_requested_addresses(DeviceLocalBufferConfig config) {
+    config.sharding_args.impl().allocation_address_.reset();
+    config.sharding_args.impl().per_core_allocation_addresses_.clear();
+    return config;
 }
 
 uint32_t ShardedBufferConfig::compute_datum_size_bytes() const {
@@ -265,9 +376,21 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
             }},
         mesh_buffer_config);
 
+    // A MeshBuffer at `address` wraps memory it does not allocate. Checked before the early return below, which
+    // creates no Buffer, so that every rank refuses the same request.
+    BufferImpl::validate_requested_addresses(
+        device_local_config.buffer_type, device_local_config.sharding_args, device_local_size, address);
+    const std::optional<DeviceAddr> requested_address =
+        tt::tt_metal::experimental::addressed_allocation::get_allocation_address(device_local_config.sharding_args);
+
     if (mesh_device->get_device_ids().empty()) {
-        auto mesh_buffer = std::shared_ptr<MeshBuffer>(
-            new MeshBuffer(mesh_buffer_config, device_local_config, 0, device_local_size, mesh_device));
+        // No device here to allocate on; the address is the one the ranks that have devices allocate at.
+        auto mesh_buffer = std::shared_ptr<MeshBuffer>(new MeshBuffer(
+            mesh_buffer_config,
+            device_local_config,
+            address.value_or(requested_address.value_or(0)),
+            device_local_size,
+            mesh_device));
         mesh_buffer->initialize_device_buffers();
         Inspector::mesh_buffer_allocated(mesh_buffer.get());
         return mesh_buffer;
@@ -300,47 +423,16 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
             device_buffer = MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
         }
     } else if (!address.has_value()) {
-        // In HYBRID mode, set device-level allocators on the mesh allocator so it
-        // can query their per-bank ranges and avoid regions occupied on any device.
-        auto* mesh_allocator = mesh_device->allocator_impl().get();
-        bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
-        // Open for the whole span the allocator's hybrid state is live: set, gather, place.
-        std::optional<HybridAllocationScope> hybrid_scope;
-        if (is_hybrid) {
-            std::vector<AllocatorImpl*> device_allocators;
-            device_allocators.reserve(mesh_device->get_view().num_devices());
-            for (auto* device : mesh_device->get_view().impl().get_devices()) {
-                device_allocators.push_back(device->allocator_impl().get());
-            }
-            hybrid_scope.emplace(mesh_allocator, device_allocators);
-
-            // The loop above sees only local devices, so trade per-bank reservations with the
-            // co-owners and let each subtract the same occupied set. No collective on a mesh this
-            // rank drives alone. Done here rather than in AllocatorImpl because allocate_buffer()
-            // holds the allocator mutex, under which a collective must not run.
-            if (device_local_config.buffer_type == BufferType::L1) {
-                const auto& coowners = mesh_device->impl().coowner_ranks();
-                if (!coowners.empty()) {
-                    const auto& ctx = mesh_device->impl().coowner_context();
-                    const uint32_t num_banks = mesh_allocator->get_num_banks(BufferType::L1);
-                    mesh_allocator->set_hybrid_remote_occupied_ranges(
-                        allgather_remote_ranges(local_per_core_ranges(device_allocators, num_banks), coowners, *ctx));
-                }
+        const bool is_hybrid = mesh_device->allocator_impl()->get_config().allocator_mode == AllocatorMode::HYBRID;
+        std::optional<MeshCoOwners> coowners;
+        if (requested_address.has_value() || (is_hybrid && device_local_config.buffer_type == BufferType::L1)) {
+            const auto& ranks = mesh_device->impl().coowner_ranks();
+            if (!ranks.empty()) {
+                coowners.emplace(MeshCoOwners{ranks, *mesh_device->impl().coowner_context()});
             }
         }
-
-        // Rely on the MeshDevice allocator to provide the address for the entire mesh buffer.
-        // The address provided to the backing buffer is used as the address for the MeshBuffer object.
-        std::shared_ptr<Buffer> backing_buffer = BufferImpl::create(
-            mesh_device,
-            device_local_size,
-            device_local_config.page_size,
-            device_local_config.buffer_type,
-            device_local_config.sharding_args,
-            device_local_config.bottom_up,
-            device_local_config.sub_device_id);
-
-        hybrid_scope.reset();  // ends the span exactly where the placement does
+        std::shared_ptr<Buffer> backing_buffer = allocate_lockstep_backing_buffer(
+            *mesh_device, device_local_config, device_local_size, coowners ? &*coowners : nullptr);
 
         mesh_buffer = std::shared_ptr<MeshBuffer>(new MeshBuffer(
             mesh_buffer_config, device_local_config, device_local_size, mesh_device, std::move(backing_buffer)));
@@ -382,9 +474,10 @@ void MeshBuffer::initialize_device_buffers() {
     // allocator_impl() crashes on remote-only MeshDevices (sub_device_manager_tracker_ is null).
     if (std::holds_alternative<OwnedBufferState>(state_) && device_local_config_.buffer_type == BufferType::L1 &&
         mesh_device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid()) {
-        auto alloc_size = std::get<OwnedBufferState>(state_).backing_buffer->aligned_size_per_bank();
+        const auto& backing_buffer = *std::get<OwnedBufferState>(state_).backing_buffer;
+        const auto alloc_size = backing_buffer.aligned_size_per_bank();
         for (auto* device : mesh_device->impl().get_devices()) {
-            device->allocator_impl()->mirror_lockstep_allocation(address_, alloc_size);
+            device->allocator_impl()->mirror_lockstep_allocation(address_, alloc_size, backing_buffer.unique_id());
         }
     }
 }

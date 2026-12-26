@@ -363,6 +363,11 @@ from ttnn.device import (
     get_memory_view,
     get_allocator_base_address,
     experimental_get_l1_occupied_ranges,
+    experimental_get_l1_allocations,
+    ExperimentalL1Allocation,
+    ExperimentalL1AllocationKind,
+    experimental_get_dram_allocations,
+    ExperimentalDramAllocation,
     get_max_worker_l1_unreserved_size,
     get_dram_alignment,
     get_l1_alignment,
@@ -647,10 +652,11 @@ experimental.SparseKvDispatchPart = SparseKvDispatchPart
 experimental.WindowTransfer = WindowTransfer
 
 # A generic op compiled outside the program cache (compile_generic_op), and the kernel config buffer it can run from
-from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuffer
+from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuffer, KernelConfigLayout
 
 experimental.CompiledProgram = CompiledProgram
 experimental.KernelConfigBuffer = KernelConfigBuffer
+experimental.KernelConfigLayout = KernelConfigLayout
 
 # PrefetcherPipe (Metal 2.0 durable cross-program remote DFB). Experimental-only surface.
 from ttnn._ttnn import prefetcher_pipe as _prefetcher_pipe

@@ -260,6 +260,35 @@ def experimental_get_l1_occupied_ranges(mesh_device, device_coord, core=None):
     return ttnn._ttnn.device.ExperimentalGetL1OccupiedRanges(mesh_device, device_coord, core)
 
 
+ExperimentalL1AllocationKind = ttnn._ttnn.device.ExperimentalL1AllocationKind
+ExperimentalL1Allocation = ttnn._ttnn.device.ExperimentalL1Allocation
+
+
+def experimental_get_l1_allocations(mesh_device, device_coord, core=None):
+    """Allocated L1 ranges on ``core`` of one mesh device, or a dict over every L1-bank core.
+
+    Each is an :class:`ExperimentalL1Allocation`: its ``[start, end)``, its ``kind``, the ``allocator_id`` holding it
+    and the ``buffer_id`` of its buffer. The ranges of :func:`experimental_get_l1_occupied_ranges`, one per allocation
+    (persistent L1 stays coalesced); requires the HYBRID allocator.
+    """
+    if core is None:
+        return ttnn._ttnn.device.ExperimentalGetL1Allocations(mesh_device, device_coord)
+    return ttnn._ttnn.device.ExperimentalGetL1Allocations(mesh_device, device_coord, core)
+
+
+ExperimentalDramAllocation = ttnn._ttnn.device.ExperimentalDramAllocation
+
+
+def experimental_get_dram_allocations(mesh_device, device_coord):
+    """Allocated DRAM ranges of one mesh device, sorted by start.
+
+    Each is an :class:`ExperimentalDramAllocation`: its ``[start, end)``, taken on every DRAM bank, the ``mesh_id`` of
+    the MeshDevice whose allocator holds it (None for the device's own allocator) and the ``buffer_id`` of its buffer.
+    Reads the device's allocator and that of every MeshDevice spanning the device; needs no HYBRID allocator.
+    """
+    return ttnn._ttnn.device.ExperimentalGetDramAllocations(mesh_device, device_coord)
+
+
 SubDevice = ttnn._ttnn.device.SubDevice
 SubDeviceId = ttnn._ttnn.device.SubDeviceId
 SubDeviceManagerId = ttnn._ttnn.device.SubDeviceManagerId

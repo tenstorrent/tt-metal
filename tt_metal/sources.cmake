@@ -35,6 +35,8 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/sram_arena/sram_arena.hpp
     api/tt-metalium/experimental/sram_arena/sram_arena_properties.hpp
     api/tt-metalium/experimental/allocation_context.hpp
+    api/tt-metalium/experimental/addressed_allocation/allocator_state.hpp
+    api/tt-metalium/experimental/addressed_allocation/buffer.hpp
     api/tt-metalium/experimental/allocator.hpp
     api/tt-metalium/experimental/command_list.hpp
     api/tt-metalium/experimental/dispatch_telemetry.hpp

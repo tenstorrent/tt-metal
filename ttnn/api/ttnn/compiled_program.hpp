@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
@@ -76,19 +77,53 @@ private:
     int mesh_device_id_;
 };
 
-// A kernel config buffer on `mesh_device` for `compiled` (experimental::CreateKernelConfigBuffer), for
-// device_operation::run to run its Tensix kernel binaries from instead of the KERNEL_CONFIG window. `mesh_device` must
-// be the MeshDevice `compiled` was compiled for. `bottom_up` allocates it from the bottom of L1 instead of the top.
-// Needs slow dispatch and the device opened with TT_METAL_ALLOCATOR_MODE_HYBRID=1.
-inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
-    ttnn::MeshDevice& mesh_device, CompiledProgram& compiled, bool bottom_up = false) {
+// Throws unless `compiled` was compiled for `mesh_device`.
+inline void require_compiled_for(const ttnn::MeshDevice& mesh_device, const CompiledProgram& compiled) {
     TT_FATAL(
         mesh_device.id() == compiled.mesh_device_id(),
         "\"{}\" was compiled for MeshDevice {}, not MeshDevice {}",
         compiled.operation_name(),
         compiled.mesh_device_id(),
         mesh_device.id());
+}
+
+// A kernel config buffer on `mesh_device` for `compiled` (experimental::CreateKernelConfigBuffer), for
+// device_operation::run to run its Tensix kernel binaries from instead of the KERNEL_CONFIG window. `mesh_device` must
+// be the MeshDevice `compiled` was compiled for. `bottom_up` allocates it from the bottom of L1 instead of the top.
+// Needs slow dispatch and the device opened with TT_METAL_ALLOCATOR_MODE_HYBRID=1.
+inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
+    ttnn::MeshDevice& mesh_device, CompiledProgram& compiled, bool bottom_up = false) {
+    require_compiled_for(mesh_device, compiled);
     return tt::tt_metal::experimental::CreateKernelConfigBuffer(mesh_device, compiled.workload(), bottom_up);
+}
+
+// create_kernel_config_buffer, with each core's shard at the address `addresses` gives it on its device
+// (experimental::CreateKernelConfigBuffer).
+inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
+    ttnn::MeshDevice& mesh_device,
+    CompiledProgram& compiled,
+    const tt::tt_metal::experimental::KernelConfigBufferAddresses& addresses) {
+    require_compiled_for(mesh_device, compiled);
+    return tt::tt_metal::experimental::CreateKernelConfigBuffer(mesh_device, compiled.workload(), addresses);
+}
+
+// The kernel config block of `core_type` in `compiled`'s program on the device at `device_coord`
+// (experimental::GetKernelConfigLayout).
+inline tt::tt_metal::experimental::KernelConfigLayout kernel_config_layout(
+    CompiledProgram& compiled,
+    const tt::tt_metal::distributed::MeshCoordinate& device_coord,
+    tt::tt_metal::HalProgrammableCoreType core_type = tt::tt_metal::HalProgrammableCoreType::TENSIX) {
+    return tt::tt_metal::experimental::GetKernelConfigLayout(compiled.workload(), device_coord, core_type);
+}
+
+// Where the static circular buffers of `compiled`'s program on the device at `device_coord` end on each core
+// (experimental::GetStaticCircularBufferEnds). `mesh_device` must be the MeshDevice `compiled` was compiled for.
+inline std::unordered_map<tt::tt_metal::CoreCoord, tt::tt_metal::DeviceAddr> static_circular_buffer_ends(
+    ttnn::MeshDevice& mesh_device,
+    CompiledProgram& compiled,
+    const tt::tt_metal::distributed::MeshCoordinate& device_coord) {
+    require_compiled_for(mesh_device, compiled);
+    return tt::tt_metal::experimental::GetStaticCircularBufferEnds(mesh_device, compiled.workload(), device_coord);
 }
 
 namespace detail {

@@ -104,6 +104,34 @@ public:
         // on the path that does not go through a mesh allocator.
         const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators = std::nullopt);
 
+    // A request at a caller-given address, and the per-bank range [begin, end) it takes: the size per bank rounded up
+    // as the allocator rounds it.
+    struct AddressedRequest {
+        AllocatorDependencies::AllocatorID allocator_id{0};
+        DeviceAddr begin = 0;
+        DeviceAddr end = 0;
+        DeviceAddr size_per_bank = 0;
+        DeviceAddr address_limit = 0;
+    };
+
+    // The request for a buffer at `address`. Throws for an address first fit would not pick. Reads only what never
+    // changes after init.
+    AddressedRequest request_at(
+        DeviceAddr address,
+        DeviceAddr size,
+        DeviceAddr page_size,
+        const CoreRangeSet& compute_grid,
+        std::optional<uint32_t> num_shards,
+        AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0}) const;
+
+    // allocate_buffer at the requested address instead of first fit. The range must be free in this allocator, in the
+    // allocators it depends on (or the scoped ones) and outside additional_occupied_ranges: the same ranges first fit
+    // avoids. When it is not, returns false and changes nothing.
+    bool allocate_buffer_at(
+        const AddressedRequest& request,
+        const std::vector<std::pair<DeviceAddr, DeviceAddr>>& additional_occupied_ranges = {},
+        const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators = std::nullopt);
+
     void deallocate_buffer(
         DeviceAddr address, AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0});
     void deallocate_all();
@@ -211,6 +239,13 @@ private:
 
     // Invalidate caches stored on allocators that depend on the given allocator
     void invalidate_allocated_ranges_cache_for_dependent_allocators(AllocatorDependencies::AllocatorID allocator_id);
+    // Places `size_per_bank` at `address`, which must be free in `alloc`, and records it: allocate_buffer and
+    // allocate_buffer_at once they have chosen the address.
+    DeviceAddr place_at(
+        allocator::Algorithm& alloc,
+        AllocatorDependencies::AllocatorID allocator_id,
+        DeviceAddr address,
+        DeviceAddr size_per_bank);
 
     // Merge, sort and coalesce the allocated ranges of the given allocators
     std::vector<std::pair<DeviceAddr, DeviceAddr>> merge_allocated_ranges_from(

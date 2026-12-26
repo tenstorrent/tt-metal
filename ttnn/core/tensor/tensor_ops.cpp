@@ -124,6 +124,14 @@ Tensor create_device_tensor(
     const TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<TensorTopology> tensor_topology) {
+    return create_device_tensor(tensor_spec, mesh_device, std::move(tensor_topology), /*address=*/std::nullopt);
+}
+
+Tensor create_device_tensor(
+    const TensorSpec& tensor_spec,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    std::optional<TensorTopology> tensor_topology,
+    std::optional<tt::tt_metal::DeviceAddr> address) {
     TT_FATAL(mesh_device != nullptr, "create_device_tensor requires a device");
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.allocate_tensor_on_device");
     GraphTracker::instance().track_function_start(
@@ -142,7 +150,7 @@ Tensor create_device_tensor(
         return replicated_over_mesh(mesh_device->shape());
     });
 
-    output = Tensor(allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, topology));
+    output = Tensor(allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, topology, address));
     output = ttnn::set_tensor_id(output);
 
     GraphTracker::instance().track_function_end(output);

@@ -103,7 +103,22 @@ void py_module_types(nb::module_& mod) {
             "socket_storage_type",
             &tt::tt_metal::distributed::SocketMemoryConfig::socket_storage_type,
             "The buffer type used for the socket data buffer")
-        .def_rw("fifo_size", &tt::tt_metal::distributed::SocketMemoryConfig::fifo_size, "The size of the socket FIFO");
+        .def_rw("fifo_size", &tt::tt_metal::distributed::SocketMemoryConfig::fifo_size, "The size of the socket FIFO")
+        .def_rw(
+            "fifo_address",
+            &tt::tt_metal::distributed::SocketMemoryConfig::fifo_address,
+            "Address of the receiver's FIFO, in L1 or DRAM (socket_storage_type), instead of where first fit puts it; "
+            "None for first fit. Experimental")
+        .def_rw(
+            "sender_config_address",
+            &tt::tt_metal::distributed::SocketMemoryConfig::sender_config_address,
+            "L1 address of the sender's config buffer instead of where first fit puts it; None for first fit. "
+            "Experimental")
+        .def_rw(
+            "receiver_config_address",
+            &tt::tt_metal::distributed::SocketMemoryConfig::receiver_config_address,
+            "L1 address of the receiver's config buffer instead of where first fit puts it; None for first fit. "
+            "Experimental");
     nb::class_<tt::tt_metal::distributed::SocketConfig>(mod, "SocketConfig")
         .def(
             "__init__",

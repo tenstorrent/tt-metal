@@ -162,7 +162,6 @@ private:
     std::vector<std::shared_ptr<KernelGroup>>& get_kernel_groups(uint32_t programmable_core_type_index);
     std::vector<Semaphore>& semaphores();
     const std::vector<uint32_t>& get_program_config_sizes();
-    bool is_finalized() const { return finalized_metadata_.has_value(); }
     void set_finalized(uint32_t max_program_kernels_sizeB, int mesh_device_id);
     ProgramBinaryStatus get_program_binary_status(std::size_t mesh_id) const;
     void set_program_binary_status(std::size_t mesh_id, ProgramBinaryStatus status);
@@ -327,6 +326,8 @@ public:
     void compile(MeshDevice* mesh_device);
     // Whether the finalized workload's kernel-config block, kernel binaries included, fits the KERNEL_CONFIG window.
     bool fits_kernel_config_window() const { return fits_kernel_config_window_; }
+    // Whether finalize_offsets laid out the workload's programs together, as fast dispatch does.
+    bool is_finalized() const { return finalized_metadata_.has_value(); }
     // Throws with the size breakdown of the kernel-config block, for a finalized workload whose block does not fit the
     // KERNEL_CONFIG window.
     [[noreturn]] void throw_kernel_config_window_overflow(MeshDevice* mesh_device);

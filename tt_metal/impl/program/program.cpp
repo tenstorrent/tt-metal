@@ -2668,6 +2668,41 @@ void detail::ProgramImpl::allocate_circular_buffers(const IDevice* device) {
     this->local_circular_buffer_allocation_needed_ = false;
 }
 
+std::unordered_map<CoreCoord, DeviceAddr> detail::ProgramImpl::static_circular_buffer_ends(
+    const IDevice* device) const {
+    const EphemeralAllocationMetadata* layout = &this->cb_allocation_metadata_;
+    EphemeralAllocationMetadata unplaced;
+    if (this->local_circular_buffer_allocation_needed_) {
+        // prepare_ephemeral_allocation and allocate_circular_buffers on a copy of the regions, since placing the CBs
+        // for real seals persistent L1 on their cores.
+        const PersistentL1Arena& persistent_l1 = device->allocator_impl()->persistent_l1();
+        for (const auto& region : this->cb_allocation_metadata_.regions) {
+            const DeviceAddr base = persistent_l1.high_water_mark(CoreRangeSet(region.core_range));
+            unplaced.regions.emplace_back(region.core_range).l1_regions.emplace_back(base, base);
+        }
+        const uint32_t alignment = device->allocator()->get_alignment(BufferType::DRAM);
+        for (const auto& circular_buffer : this->circular_buffers_) {
+            if (!circular_buffer->globally_allocated()) {
+                allocate_dfb(unplaced, circular_buffer->core_ranges(), circular_buffer->size(), alignment);
+            }
+        }
+        layout = &unplaced;
+    }
+
+    std::unordered_map<CoreCoord, DeviceAddr> ends;
+    for (const auto& region : layout->regions) {
+        if (region.l1_regions.empty()) {
+            continue;
+        }
+        const DeviceAddr end = region.l1_regions.back().second;
+        for (const CoreCoord& core : region.core_range) {
+            DeviceAddr& core_end = ends[core];
+            core_end = std::max(core_end, end);
+        }
+    }
+    return ends;
+}
+
 namespace {
 void merge_cb_stats_intervals(
     std::vector<std::pair<uint64_t, uint64_t>>& merged, const std::vector<std::pair<uint64_t, uint64_t>>& incoming) {
