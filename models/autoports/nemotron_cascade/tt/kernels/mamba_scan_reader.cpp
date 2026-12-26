@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+#include "mamba_reader.hpp"
+
+void kernel_main() {
+    const uint32_t core = get_arg_val<uint32_t>(0);
+    const uint32_t blocks = get_arg_val<uint32_t>(1);
+    const InterleavedAddrGen<true> in = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 2048};
+    const InterleavedAddrGen<true> hist = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 192};
+    if (core > 48) {
+        return;
+    }
+    mixer(core);  // Existing decoder state, immutable constants and three history rows.
+    uint32_t history = 0, slot = 0;
+    if (core < 48) {
+        cb_wait_front(24, 2);
+        history = get_read_ptr(24) + 128;
+        slot = 1 + *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
+        if (core < 32) {
+            cb_reserve_back(19, 1);
+            auto* mask = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(19));
+            for (uint32_t r = 0; r < 32; ++r) {
+                for (uint32_t c = 0; c < 32; ++c) {
+                    const uint32_t offset = (r / 16) * 512 + (c / 16) * 256 + (r % 16) * 16 + c % 16;
+                    mask[offset] = c > r ? 0xff80 : 0;
+                }
+            }
+            cb_push_back(19, 1);
+        }
+    }
+    for (uint32_t b = 0; b < blocks; ++b) {
+        cb_reserve_back(4, 81);
+        const uint32_t page = 32 + core;
+        const uint32_t src = get_write_ptr(4) + page * 2048;
+        noc_async_read_page(b * 81 + page, in, src);
+        if (core < 32) {
+            noc_async_read_page(b * 81 + core, in, get_write_ptr(4) + core * 2048);
+        }
+        noc_async_read_barrier();
+        if (core < 48) {
+            cb_reserve_back(12, 3);
+            for (uint32_t lag = 1; lag <= 3; ++lag) {
+                const uint32_t dst = get_write_ptr(12) + (3 - lag) * 2048;
+                for (uint32_t half = 0; half < 2; ++half) {
+                    const uint32_t top = src + half * 512;
+                    const uint32_t target = dst + half * 512;
+                    for (uint32_t r = 0; r < lag; ++r) {
+                        noc_async_read(get_noc_addr(history + (3 - lag + r) * 64 + half * 32), target + r * 32, 32);
+                    }
+                    noc_async_read(get_noc_addr(top), target + lag * 32, (16 - lag) * 32);
+                    noc_async_read(get_noc_addr(top + (16 - lag) * 32), target + 1024, lag * 32);
+                    noc_async_read(get_noc_addr(top + 1024), target + 1024 + lag * 32, (16 - lag) * 32);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(12, 3);
+            for (uint32_t r = 0; r < 3; ++r) {
+                for (uint32_t half = 0; half < 2; ++half) {
+                    noc_async_read(
+                        get_noc_addr(src + 1024 + half * 512 + (13 + r) * 32), history + r * 64 + half * 32, 32);
+                }
+            }
+            noc_async_read_barrier();
+        }
+        cb_push_back(4, 81);
+    }
+    if (core < 48) {
+        noc_async_write_page(slot * 48 + core, hist, history);
+        noc_async_write_barrier();
+        cb_pop_front(24, 2);
+    }
+}

@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "fabric.hpp"
+
+void kernel_main() {
+    const uint32_t core = get_arg_val<uint32_t>(0);
+    const uint32_t blocks = get_arg_val<uint32_t>(1);
+    const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
+    const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
+    for (uint32_t b = 0; b < blocks; ++b) {
+        if (core < 32) {
+            cb_reserve_back(15, 48);
+        }
+        if (core < 48) {
+            cb_wait_front(14, 1);
+            exchange(core, get_read_ptr(14), get_write_ptr(15) + core * 2048, 2048);
+        } else if (core == 48) {
+            cb_wait_front(16, 2);
+            exchange(core, get_read_ptr(16), get_write_ptr(17), 8192);
+        }
+        barrier(core);
+        if (core < 48) {
+            cb_pop_front(14, 1);
+        }
+        if (core == 48) {
+            cb_pop_front(16, 2);
+        }
+        if (core < 32) {
+            cb_push_back(15, 48);
+            cb_reserve_back(18, 3);
+            auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(17));
+            auto* dest = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18));
+            // dt column, log-decay prefix column, log-decay prefix row.
+            for (uint32_t i = 0; i < 32; ++i) {
+                uint32_t col = (i / 16) * 512 + (i % 16) * 16;
+                uint32_t row = (i / 16) * 256 + i % 16;
+                dest[col] = src[col + core / 2];
+                const uint32_t p = src[1024 + col + core / 2];
+                dest[1024 + col] = p;
+                dest[2048 + row] = p;
+            }
+            cb_push_back(18, 3);
+            cb_reserve_back(21, 32);
+            cb_wait_front(20, 1);
+            exchange(core, get_read_ptr(20), get_write_ptr(21) + core * 2048, 2048);
+        }
+        barrier(core);
+        if (core < 32) {
+            cb_pop_front(20, 1);
+            cb_push_back(21, 32);
+            cb_wait_front(27, 1);
+            noc_async_write_page(b * 32 + core, out, get_read_ptr(27));
+            noc_async_write_barrier();
+            cb_pop_front(27, 1);
+        }
+        barrier(core);  // all workers have consumed the multicast windows
+    }
+    if (core < 32) {
+        cb_wait_front(11, 4);
+        const uint32_t slot = 1 + *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24));
+        for (uint32_t i = 0; i < 4; ++i) {
+            noc_async_write_page((slot * 32 + core) * 4 + i, state, get_read_ptr(11) + i * 4096);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(11, 4);
+    }
+}

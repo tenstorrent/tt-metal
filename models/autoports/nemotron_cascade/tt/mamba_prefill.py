@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""32-token state-space duality scan for TP4 Cascade prompts."""
+
+from pathlib import Path
+
+
+def run(mesh, projected, output, aux, metadata, length):
+    import ttnn
+
+    if length <= 0 or length % 32:
+        raise ValueError("The SSD scan requires a positive number of 32-token tiles")
+    if len(aux) != 4:
+        raise ValueError("Expected decode-compatible Mamba auxiliary tensors")
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
+
+    def xy(x, y):
+        c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+        return c.x + c.y * 256
+
+    fp = {10: 4, 11: 4, 16: 2, 17: 2, 18: 3, 25: 2, 29: 4, 30: 4, 31: 1}
+    bf = {4: 81, 12: 3, 13: 7, 14: 1, 15: 48, 19: 1, 20: 1, 21: 32, 22: 1, 23: 1, 24: 2, 26: 4, 27: 1, 28: 4, 33: 1}
+    cbs = []
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for cb, count in (bf | fp).items():
+        size = 4096 if cb in fp else 2048
+        fmt = ttnn.float32 if cb in fp else ttnn.bfloat16
+        if cb in fp:
+            modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        desc = ttnn.CBFormatDescriptor(buffer_index=cb, data_format=fmt, page_size=size)
+        cbs.append(ttnn.CBDescriptor(total_size=count * size, core_ranges=cores, format_descriptors=[desc]))
+    flags = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+    args = [
+        length // 32,
+        projected.buffer_address(),
+        output.buffer_address(),
+        0,
+        0,
+        xy(0, 0),
+        xy(9, 9),
+        metadata.buffer_address(),
+        *([0] * 7),
+        *(x.buffer_address() for x in aux),
+    ]
+    runtime = ttnn.RuntimeArgs()
+    for i in range(100):
+        runtime[i % 10][i // 10] = [i, *args]
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    cfg.unpack_to_dest_mode = modes
+    kernels = []
+    for name, config in [
+        (
+            "reader",
+            ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+            ),
+        ),
+        (
+            "writer",
+            ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+            ),
+        ),
+        ("compute", cfg),
+    ]:
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(Path(__file__).parent / "kernels" / f"mamba_scan_{name}.cpp"),
+                core_ranges=cores,
+                defines=[("BATCH_SIZE", "1")],
+                runtime_args=runtime,
+                config=config,
+            )
+        )
+    desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=flags)
+    ttnn.generic_op([projected, metadata, *aux, output], desc)
+    return output
