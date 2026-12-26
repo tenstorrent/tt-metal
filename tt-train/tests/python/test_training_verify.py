@@ -930,6 +930,78 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     assert gather_calls == [True] and reset_calls == [1]
     np.testing.assert_array_equal(out, fake_out.reshape(2, 4))
 
+    # 4. Provider with required Pydantic Options + preset pinning only provider (no options) forwards caller's
+    #    model_options in presets_apply so check_model_options passes.
+    from ttml.jobs._block import Block, NonEmptyStr
+
+    class _ReqOptsProvider(HfModelProvider):
+        class Options(Block):
+            tag: NonEmptyStr
+
+        Options.model_rebuild(_types_namespace={"NonEmptyStr": NonEmptyStr})
+
+        def __init__(self, settings, mesh):
+            super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
+
+    register_model_provider("req_opts_prov", _ReqOptsProvider)
+    presets_mod._PRESETS.pop("rec/p150-lora", None)
+    presets_mod._PRESETS.pop("rec/tp-empty-opts", None)
+    register_preset(
+        {
+            "preset": {
+                "name": "req/p150-lora",
+                "models": [str(hf_dir)],
+                "device_type": "p150",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"model": {"provider": "req_opts_prov"}}},
+        }
+    )
+    req_checks = _by_name(
+        verify_model(hf_dir, preset="req/p150-lora", model_options={"tag": "v1"}, max_sequence_length=32)
+    )
+    assert req_checks["its presets apply to a job"].ok is True, req_checks["its presets apply to a job"]
+
+    # 5. Selected non-TP preset with embedding_placement: replicated does NOT leak into a covering tied-Llama TP preset.
+    from llama_safetensors_helpers import hf_llama
+
+    tied_dir = Path(hf_dir).parent / f"tied_tp_leak_{uuid.uuid4().hex[:8]}"
+    hf_llama(tied_dir, tied=True)
+    try:
+        register_preset(
+            {
+                "preset": {
+                    "name": "tied/p150-rep",
+                    "models": [str(tied_dir)],
+                    "device_type": "p150",
+                    "method": "lora",
+                    "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+                },
+                "device_config": {"mesh_shape": [1, 1]},
+                "transformer_config": {"embedding_placement": "replicated"},
+            }
+        )
+        register_preset(
+            {
+                "preset": {
+                    "name": "tied/p300-tp",
+                    "models": [str(tied_dir)],
+                    "device_type": "p300",
+                    "method": "lora",
+                    "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+                },
+                "device_config": {"mesh_shape": [1, 2], "enable_tp": True},
+            }
+        )
+        leak_checks = _by_name(verify_model(tied_dir, preset="tied/p150-rep", max_sequence_length=32))
+        assert leak_checks["the presets' tensor-parallel splits"].ok is True, leak_checks[
+            "the presets' tensor-parallel splits"
+        ]
+    finally:
+        shutil.rmtree(tied_dir, ignore_errors=True)
+
 
 @pytest.mark.requires_device
 def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path, registries, release_metal_env):
