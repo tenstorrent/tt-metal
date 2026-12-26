@@ -12,6 +12,7 @@ import argparse
 import json
 import statistics
 import time
+from pathlib import Path
 
 import torch
 
@@ -22,6 +23,10 @@ from ..stages import prompt_bytes
 from .model import Model, host_tensor
 from .sweep import counts, weight_tiles
 from .timeline import Timeline
+
+
+def read_clocks():
+    return [int(Path(f"/sys/class/tenstorrent/tenstorrent!{chip}/tt_aiclk").read_text()) for chip in range(4)]
 
 
 def prepare(m, batches, append_guard, timeline=None, suffixes=False):
@@ -302,6 +307,7 @@ def run(mesh, options):
             timeline.prompt(m, tokens[:128], 0, 0, short)
             if options.point:
                 replay_point(m, timeline, options.point, base)
+        clocks = []
         expected = {}
         elapsed = 0
         tick = time.monotonic()
@@ -317,6 +323,8 @@ def run(mesh, options):
             last = m.prompt.prefill(tokens[pos:end], pos, 0, base, save=save, save_at=through)
             chunk_seconds = time.perf_counter() - start
             elapsed += chunk_seconds
+            if point or not pos % 8192:
+                clocks.append(read_clocks())
             if pos in (0, *SPEC["decode_contexts"]) or end == 1048576:
                 print(json.dumps(dict(context=pos, suffix=1024, seconds=chunk_seconds)), flush=True)
             assert last.isfinite().all()
@@ -331,6 +339,12 @@ def run(mesh, options):
                     json.dumps(
                         dict(
                             length=end,
+                            aiclk_mhz=dict(
+                                minimum=list(map(min, zip(*clocks, strict=True))),
+                                maximum=list(map(max, zip(*clocks, strict=True))),
+                                median=list(map(statistics.median, zip(*clocks, strict=True))),
+                                samples=len(clocks),
+                            ),
                             seconds=elapsed,
                             tps=end / elapsed,
                             tiles=tiles,

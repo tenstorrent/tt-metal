@@ -1,4 +1,4 @@
-Current item — profile physical suffixes at each decode context | 2026-12-26T05:47:51Z | Next — teacher replay comparison and long evals | B1 32768 DRAM 59.93%
+Current item — record active clocks and prepare long evaluations | 2026-12-26T05:52:31Z | Next — paired replay verdict and evaluation launch | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -930,3 +930,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * Gate overlap estimate 0.4 h. T1024 normalization and routing on E1 take ~526k cycles, 390 µs per layer or 8.97 ms total. After publishing a 128-row block to the 16 gate workers, start the next 48 partial norms. Hold the previous scores until 64 selectors have finished both decisions, overlapping one with the four inverses and one with the four scale multiplies. At 4 µs overlapped per selector phase × 7 transitions × 23 layers the opportunity is 1.29 ms per chunk plus up to 0.2 ms in saved barriers. Measure a second schedule concentrating both decisions during scaling, preserving exact rank data.
 
 * Suffix benchmark estimate 0.3 h. Use the new 256 and 512 groups plus 1024 at 4096, 32768, 131072 and the last legal common start 1047552. A suffix cannot begin after a full 1048576 tokens in the shipping API. Restore the exact prior state before every repetition, verify instrumented logits, include final head and host transfer, and charge the actual touched matrices and one read of the cached KV. Use the same 8225-page physical reservation as the next server. The additional 17 pages for concurrent clipped prompts and the null block cost 6.375 MiB/chip. e4cda91ec9f passed 13 CPU scheduler simulations including the prior one-preemption case. Device confirmation is pending.
+
+* Clock sampling estimate 0.1 h. Live sensors during the second served replay were 1343/1337/1350/1343 MHz. Use the 1350 MHz peak for peak-cycle floors. Collect AICLK on all four chips during long prompt measurements, outside the timed regions. This checks the size of the difference between peak and sustained frequency and keeps the independent job watchdog free of device telemetry queries.
