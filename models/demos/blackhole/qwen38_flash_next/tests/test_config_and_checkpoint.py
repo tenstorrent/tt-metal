@@ -26,6 +26,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.checkpoint_budget import (
     plan_a_per_device_weight_bytes,
     vision_resident_layout,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.gr import Qwen38GatedResidualWeights
 from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixerWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn import final_mixer as ttnn_final_mixer
@@ -61,6 +62,7 @@ def test_config_fails_closed_on_shape_only_substitution(tmp_path, expect_error, 
         Qwen38Config.from_checkpoint(tmp_path)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_tp4_placement_contract(release_placement):
     placement = release_placement
     assert placement.hidden_ranges == ((0, 640), (640, 1280), (1280, 1920), (1920, 2560))
@@ -77,11 +79,26 @@ def test_exact_tp4_placement_contract(release_placement):
 
 @pytest.mark.parametrize(
     ("shape", "physical_ids", "message"),
-    [((1, 2), (0, 1), "exactly four"), ((2, 2), (0, 1, 2, 3), "1x4"), ((1, 4), (0, 1, 1, 3), "distinct")],
+    [
+        ((1, 2), (0, 1), f"exactly {TP_SIZE} physical devices"),
+        ((2, 2), tuple(range(TP_SIZE)), f"1x{TP_SIZE} mesh"),
+        ((1, TP_SIZE), (0, 1, 1, *range(3, TP_SIZE)), f"{TP_SIZE} distinct"),
+    ],
 )
 def test_placement_rejects_wrong_or_ambiguous_mesh(shape, physical_ids, message, expect_error, release_checkpoint):
     with expect_error(ValueError, message):
         Qwen38Placement(release_checkpoint.config, mesh_shape=shape, physical_ids=physical_ids)
+
+
+@pytest.mark.skipif(TP_SIZE != 4, reason="the TP=4 wording of the placement refusals")
+def test_placement_refusals_name_the_four_device_mesh(expect_error, release_checkpoint):
+    config = release_checkpoint.config
+    with expect_error(ValueError, "exactly 4 physical devices, got 2"):
+        Qwen38Placement(config, mesh_shape=(1, 2), physical_ids=(0, 1))
+    with expect_error(ValueError, "1x4 mesh"):
+        Qwen38Placement(config, mesh_shape=(2, 2), physical_ids=(0, 1, 2, 3))
+    with expect_error(ValueError, "4 distinct"):
+        Qwen38Placement(config, mesh_shape=(1, 4), physical_ids=(0, 1, 1, 3))
 
 
 def test_checkpoint_headers_and_exact_release_totals(release_checkpoint):
@@ -108,6 +125,7 @@ def test_checkpoint_lazy_slice_does_not_materialize_full_expert_tensor(release_c
     assert expert_zero.dtype == torch.bfloat16
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_ple_table_is_identified_as_host_resident(release_checkpoint, release_placement):
     ple_names = release_checkpoint.names_with_prefix(
         "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
@@ -189,6 +207,7 @@ def test_bfp_storage_uses_tenstorrent_tile_payload(expect_error):
         bfp_tile_storage_bytes(misaligned, BF4_TILE_BYTES)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_plan_a_models_tp4_grouped_kv_and_replicated_vectors():
     records = [
         _tensor("model.language_model.layers.0.mlp.experts.down_proj", (512, 2560, 640)),
@@ -232,6 +251,7 @@ def test_vision_resident_layout_is_the_tile_padded_device_tower():
     assert vision_resident_layout(mesh_size=1)["merger"] > layout["merger"]
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_expert_parallel_fails_if_expert_axis_is_not_divisible(expect_error):
     with expect_error(ValueError, "expert axis"):
         plan_a_per_device_weight_bytes(
@@ -239,6 +259,7 @@ def test_expert_parallel_fails_if_expert_axis_is_not_divisible(expect_error):
         )
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_ring_aware_packed_expert_budget():
     records = [
         _tensor("model.language_model.layers.0.mlp.experts.gate_up_proj", (512, 1280, 2560)),
@@ -312,6 +333,7 @@ def test_real_checkpoint_exposes_every_bound_mtp_hyper_connection_tensor(release
         assert (metadata.dtype, metadata.shape) == ("BF16", shape), name
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_real_checkpoint_mtp_weight_constructors_load_the_exact_dense_tensors(release_checkpoint) -> None:
     placement = Qwen38Placement(release_checkpoint.config, mesh_shape=(1, 4), physical_ids=(1, 0, 2, 3))
     attention, mlp, final = _mtp_weights(release_checkpoint, placement)

@@ -46,6 +46,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     source_segment,
     view_tile_pages,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.gdn import Qwen38GDN, Qwen38GDNState
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
@@ -112,6 +113,7 @@ def test_softplus_gate_never_flushes_to_zero_and_tracks_torch_softplus(rows_fake
     assert a_fp32.alive and dt_bias.alive  # the helper frees only its own intermediate (the add's output)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_forward_rows_full_tile_output_and_padded_input_tile_are_the_row_slice_bitwise(rows_fake, gdn_weights) -> None:
     """``full_tile=True`` returns the whole 32-row output (a fresh buffer): rows below R are the persistent slice's,
     rows past R are exact zeros (zero q rows -> zero recurrent output -> zero norm, gate and projection). A caller
@@ -151,6 +153,7 @@ def test_forward_rows_full_tile_output_and_padded_input_tile_are_the_row_slice_b
     assert "attention_owner = attention_hidden" in source
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_forward_rows_at_one_row_is_bitwise_the_one_row_path_around_the_recurrence(rows_fake, gdn_weights) -> None:
     rows_fake.chunk.impl = step_chunk_kernel
     module = make_gdn_module(gdn_weights[1])
@@ -180,6 +183,7 @@ def test_forward_rows_at_one_row_is_bitwise_the_one_row_path_around_the_recurren
         assert torch.count_nonzero(tensor.narrow(rows_axis, 1, 31)) == 0, name
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("rows,seed,state_seed", ((ROWS, 8, 12), (CHUNK_ROWS, 31, 32)), ids=("verify", "chunk"))
 def test_forward_rows_matches_the_sequential_steps_and_the_cpu_oracle(
     rows_fake, gdn_weights, rows: int, seed: int, state_seed: int
@@ -240,6 +244,7 @@ COMMIT_CASES = (
 )
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("rows,form,accepted", COMMIT_CASES)
 def test_commit_rows_lands_the_committed_prefix_state_and_history(
     rows_fake, gdn_weights, rows: int, form: str, accepted: int
@@ -298,6 +303,7 @@ def test_commit_rows_lands_the_committed_prefix_state_and_history(
     assert (rows_next.float() - step_next.float()).abs().max().item() <= gdn_output_tolerance(step_next)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_step_anchor_keeps_the_committed_state_on_the_one_row_path_over_many_passes(rows_fake, gdn_weights) -> None:
     """R = 5 passes with random accept counts: with ``step_committed_rows`` the committed state stays bitwise the
     1-row path's after every pass and the FIR history the ring's; the chunk form's state is reported beside it."""
@@ -411,6 +417,7 @@ def test_rows_paths_never_upload_or_take_per_pass_host_ints() -> None:
     assert torch.equal(tiles["eye"][0, 0], torch.eye(32)) and tiles["tril"].sum() == 32 * 33 / 2
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_rows_selection_matmuls_reproduce_torch_indexing_bitwise() -> None:
     """The 0/1 selection matrices pick exactly the rows torch indexing picks under HiFi4 with fp32 accumulation:
     each output element has a single nonzero term, so the result is exact whatever the accumulation order."""
@@ -523,6 +530,7 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
 # --------------------------------------------------------------------------- PLE under the fake
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("rows,accepted", [(ROWS, a) for a in range(ROWS)] + [(CHUNK_ROWS, a) for a in (31, 0, 1, 8)])
 def test_ple_rows_equal_sequential_prepared_steps_and_commit_selects_the_history(
     rows_fake, rows: int, accepted: int

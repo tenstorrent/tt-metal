@@ -47,34 +47,9 @@ void kernel_main() {
     DataflowBuffer gated(cb_gated);
     DataflowBuffer out(cb_out);
 
-    // ---- deepseek_moe_fast_reduce_nc_fused_compute.cpp ----
+    // the shared partial times its sigmoid first (both tiles are there long before the activation tiles),
+    // then the weighted sum.  The two stages share no data; each runs its own init, so every element sees the same ops.
     compute_kernel_hw_startup(cb_act, cb_scores, cb_routed);
-    bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(cb_act, cb_scores);
-    // No Compute API broadcast init takes acc_to_dest (bcast_init and mul_bcast_cols_init leave it 0); this MATH
-    // re-init sets it so the top_k products accumulate in DST, as deepseek_moe_fast_reduce_nc_fused_compute.cpp does.
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(
-        cb_act, cb_scores, 1 /*acc_to_dest*/)));
-    reconfig_data_format(cb_act, cb_scores);
-    {
-        scores.wait_front(top_k);
-        act.wait_front(top_k);
-    }
-    {
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < top_k; ++k) {
-            mul_tiles_bcast_cols(cb_act, cb_scores, k, k, 0);
-        }
-        tile_regs_commit();
-        routed.reserve_back(1);
-        pack_reconfig_data_format(cb_routed);
-        tile_regs_wait();
-        pack_tile(0, cb_routed);
-        tile_regs_release();
-        routed.push_back(1);
-        act.pop_front(top_k);
-        scores.pop_front(top_k);
-    }
-
     {
         // ---- binary_ng SFPU multiply of the ungated shared partial by its broadcast sigmoid (has_sig) ----
         shared.wait_front(1);
@@ -100,6 +75,32 @@ void kernel_main() {
             sigmoid.pop_front(1);
             gated.wait_front(1);
         }
+    }
+
+    bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(cb_act, cb_scores);
+    // No Compute API broadcast init takes acc_to_dest (bcast_init and mul_bcast_cols_init leave it 0); this MATH
+    // re-init sets it so the top_k products accumulate in DST, as deepseek_moe_fast_reduce_nc_fused_compute.cpp does.
+    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(
+        cb_act, cb_scores, 1 /*acc_to_dest*/)));
+    reconfig_data_format(cb_act, cb_scores);
+    {
+        scores.wait_front(top_k);
+        act.wait_front(top_k);
+    }
+    {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < top_k; ++k) {
+            mul_tiles_bcast_cols(cb_act, cb_scores, k, k, 0);
+        }
+        tile_regs_commit();
+        routed.reserve_back(1);
+        pack_reconfig_data_format(cb_routed);
+        tile_regs_wait();
+        pack_tile(0, cb_routed);
+        tile_regs_release();
+        routed.push_back(1);
+        act.pop_front(top_k);
+        scores.pop_front(top_k);
     }
 
     {

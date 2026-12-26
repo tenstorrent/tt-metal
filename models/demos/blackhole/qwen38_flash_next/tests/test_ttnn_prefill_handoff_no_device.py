@@ -33,6 +33,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     seed_gdn_state,
     seed_ple_state,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS
@@ -56,6 +57,7 @@ def _chunk_plan(count: int) -> list[int]:
 # --------------------------------------------------------------------------- GDN
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("decoded", (0, 32))
 @pytest.mark.parametrize("tail,count", PREFILL_CASES)
 def test_gdn_chunks_tail_and_handoff_match_the_one_row_steps(
@@ -111,6 +113,7 @@ def test_gdn_chunks_tail_and_handoff_match_the_one_row_steps(
 # --------------------------------------------------------------------------- PLE
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("decoded", (0, 32))
 @pytest.mark.parametrize("tail,count", PREFILL_CASES)
 def test_ple_chunks_tail_and_handoff_match_the_one_row_steps(rows_fake, tail: int, count: int, decoded: int) -> None:

@@ -36,6 +36,8 @@ void kernel_main() {
     constexpr uint32_t cb_sig = get_named_compile_time_arg_val("cb_sig");
     constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t has_sig = get_named_compile_time_arg_val("has_sig");
+    constexpr uint32_t cb_zdone = get_named_compile_time_arg_val("cb_zdone");
+    constexpr uint32_t owner_pages = get_named_compile_time_arg_val("owner_pages");
     constexpr uint32_t stage_pages = get_named_compile_time_arg_val("stage_pages");
     constexpr uint32_t owner_bytes = get_named_compile_time_arg_val("owner_bytes");
     constexpr uint32_t route_contiguous = get_named_compile_time_arg_val("route_contiguous");
@@ -81,26 +83,18 @@ void kernel_main() {
     uint32_t route_words = route_pitch / 2;  // uint16 per staged routing row
     uint32_t owned[32];
     {
-        // the shared partial tile (and the sigmoid tile) first: the reads overlap the routing work
+        // the writer core seeds the activation tiles and reads the sigmoid tile (cb_zdone says the zeros landed);
+        // the owner row comes from this core's own DRAM bank page; the routing reads go out before anything else
         shared_tile.reserve_back(1);
         noc.async_read(
             shared, CoreLocalMem<uint32_t>(shared_tile.get_write_ptr()), tile_bytes, {.page_id = tile_col}, {});
-        if constexpr (has_sig) {
-            sigmoid_tile.reserve_back(1);
-            noc.async_read(
-                sigmoid, CoreLocalMem<uint32_t>(sigmoid_tile.get_write_ptr()), tile_bytes, {.page_id = 0}, {});
-        }
-        // every activation page starts as zeros (the composed chain's fill and tilize padding)
         act.reserve_back(top_k);
         act_base = act.get_write_ptr();
-        noc.async_write_zeros(CoreLocalMem<uint32_t>(act_base), top_k * tile_bytes, {});
-        // and every score tile: the loop below writes only the owned (row, slot) scores
         score_tiles.reserve_back(top_k);
         score_tiles_base = score_tiles.get_write_ptr();
-        noc.async_write_zeros(CoreLocalMem<uint32_t>(score_tiles_base), top_k * tile_bytes, {});
         owner_row.reserve_back(1);
         owner_base = owner_row.get_write_ptr();
-        noc.async_read(owner, CoreLocalMem<uint32_t>(owner_base), owner_bytes, {.page_id = 0}, {});
+        noc.async_read(owner, CoreLocalMem<uint32_t>(owner_base), owner_bytes, {.page_id = tile_col % owner_pages}, {});
         route.reserve_back(2);
         route_indices_base = route.get_write_ptr();
         route_scores_base = route_indices_base + 32 * route_pitch;
@@ -127,11 +121,13 @@ void kernel_main() {
                     {});
             }
         }
+        // the score tiles' zeros: the reader's share of the seeding (the writer core seeds the activation tiles)
+        noc.async_write_zeros(CoreLocalMem<uint32_t>(score_tiles_base), top_k * tile_bytes, {});
+        DataflowBuffer zdone(cb_zdone);
         noc.async_read_barrier();
+        zdone.wait_front(1);
+        zdone.pop_front(1);
         shared_tile.push_back(1);
-        if constexpr (has_sig) {
-            sigmoid_tile.push_back(1);
-        }
     }
 
     {

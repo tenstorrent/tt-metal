@@ -22,6 +22,8 @@ from ..qsa_block import BF16, HEAD_DIM, KV_WIDTH, LOCAL_HEADS, ROPE_DIM, SPARSE_
 NAME = "qsa_rows"
 ROWS_KV_READER = fp.kernel_source(NAME, "rows_kv_reader.cpp")
 ROWS_KV_WRITER = fp.kernel_source(NAME, "rows_kv_writer.cpp")
+
+
 CB_BLOCK, CB_NEXT, CB_KV_POS = 29, 30, 31
 ROW_BYTES = KV_WIDTH * 2  # one row-major cache row, 512 bf16
 POS_PAGE = (

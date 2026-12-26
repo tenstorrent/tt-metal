@@ -11,6 +11,7 @@ uploads, cache loads, layout changes, and collectives.
 from __future__ import annotations
 
 import operator
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable
@@ -18,8 +19,8 @@ from typing import Any, Iterable
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 
-TP_SIZE = 4
 MESH_SHAPE = (1, TP_SIZE)
 # The fused kernels use all compute cores; fabric must not reserve Tensix cores.
 # Serving workers apply these model defaults before opening the mesh.
@@ -28,6 +29,35 @@ FABRIC_CONFIG = {
     "reliability_mode": ttnn.FabricReliabilityMode.STRICT_INIT,
     "fabric_tensix_config": ttnn.FabricTensixConfig.DISABLED,
 }
+
+
+_RING: bool | None = None
+
+
+def ring_enabled() -> bool:
+    """Whether fabric and every custom exchange use the 1x8 ring (FABRIC_1D_RING, the ring mesh graph descriptor, wrap
+    connections).  ``QWEN38_RING``: "auto" (default), "1" force the ring, "0" force the line.  "auto" is the ring only on a
+    Blackhole Galaxy: the ring is verified there, the target p150 x8 host is not verified for a 1x8 ring.  The cluster
+    type is read once, on first use, so call this before the mesh opens and not at import time."""
+    global _RING
+    if _RING is None:
+        mode = os.environ.get("QWEN38_RING", "auto")
+        if mode not in ("auto", "0", "1"):
+            raise ValueError(f"QWEN38_RING must be auto, 0 or 1, got {mode!r}")
+        _RING = mode == "1" or (
+            mode == "auto" and ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.BLACKHOLE_GALAXY
+        )
+    return _RING
+
+
+def fabric_config() -> dict:
+    """``FABRIC_CONFIG`` with the ring fabric when ``ring_enabled()``; use this where the mesh is opened."""
+    config = dict(FABRIC_CONFIG)
+    if ring_enabled():
+        config["config"] = ttnn.FabricConfig.FABRIC_1D_RING
+    return config
+
+
 POSITION_SCALAR_SHAPE = (1, 1, 1, 1)
 POSITION_INDEX_ROW_SHAPE = (1, 1, 1, ttnn.TILE_SIZE)
 # P & ~3 lane mask.  Kept in a tensor: values >= 2**31 must not take the scalar
@@ -110,6 +140,10 @@ def admission_wait_steps(resident_residue: int, position: int) -> int:
     return (value - residue) % GDN_RESIDUE_CLASSES
 
 
+VALIDATED_MEMO_LIMIT = 1 << 16
+INVALID_TENSOR_ID = (1 << 64) - 1  # ttnn's unassigned / moved-from id, shared by many tensors: never memoized
+
+
 class TensorPlacement(str, Enum):
     HIDDEN_SHARDED = "hidden_sharded"
     EXPERT_SHARDED = "expert_sharded"
@@ -125,6 +159,8 @@ class TensorPlacement(str, Enum):
 def _exact_integer(value, *, label: str, error_type: type[Exception] = RuntimeError) -> int:
     """Return an integer-protocol (``__index__``) value; ``bool``, decimal strings and floats are rejected."""
 
+    if type(value) is int:  # the common case, and exactly what the checks below accept (a bool is not an int type)
+        return value
     if isinstance(value, bool):
         raise error_type(f"{label} must be an exact integer, not bool")
     try:
@@ -146,6 +182,8 @@ def _shape_tuple(
         items = tuple(value)
     except TypeError as error:
         raise error_type(f"{label} must be an iterable of exact integers") from error
+    if all(type(item) is int for item in items):  # the common case: no per-item label formatting or protocol calls
+        return items
     return tuple(
         _exact_integer(item, label=f"{label}[{index}]", error_type=error_type) for index, item in enumerate(items)
     )
@@ -177,7 +215,7 @@ class Qwen38TensorBackingIdentity:
 
 
 def qwen38_tensor_backing_identity(tensor: Any) -> Qwen38TensorBackingIdentity:
-    """Return the exact ordered 1x4 physical backing identity of ``tensor``.
+    """Return the exact ordered 1xTP_SIZE physical backing identity of ``tensor``.
 
     Fails closed: a device object without the topology and buffer-address APIs stays owned until mesh teardown.
     """
@@ -213,7 +251,7 @@ def qwen38_tensor_backing_identity(tensor: Any) -> Qwen38TensorBackingIdentity:
         or len(local_tensors) != TP_SIZE
     ):
         raise RuntimeError(
-            "distributed tensor backing topology differs from exact 1x4: "
+            f"distributed tensor backing topology differs from exact 1x{TP_SIZE}: "
             f"distribution={distribution_shape} device={mesh_shape} coordinates={coordinates} "
             f"physical_ids={physical_ids} local_count={len(local_tensors)}"
         )
@@ -254,7 +292,7 @@ def qwen38_tensor_backing_identity(tensor: Any) -> Qwen38TensorBackingIdentity:
 
 
 def replicate_tensor_2d_mesh_mapper(mesh_device):
-    """Replicate over both axes of the model's explicit ``(1, 4)`` topology."""
+    """Replicate over both axes of the model's explicit ``MESH_SHAPE`` topology."""
 
     return ttnn.create_mesh_mapper(
         mesh_device,
@@ -267,12 +305,12 @@ def replicate_tensor_2d_mesh_mapper(mesh_device):
 
 @dataclass(frozen=True)
 class Qwen38MeshContract:
-    """The physical and logical mesh admitted by the four-P150 model.
+    """The physical and logical mesh admitted by the TP_SIZE-P150 model.
 
     ``physical_ids`` are ``MeshDevice.get_device_ids`` in mesh-coordinate order.
     """
 
-    physical_ids: tuple[int, int, int, int]
+    physical_ids: tuple[int, ...]
     mesh_shape: tuple[int, int] = MESH_SHAPE
 
     def __post_init__(self) -> None:
@@ -280,7 +318,7 @@ class Qwen38MeshContract:
         if canonical_mesh_shape != MESH_SHAPE:
             raise ValueError(f"Qwen3.8-Flash-Next requires mesh {MESH_SHAPE}, got {self.mesh_shape}")
         if not isinstance(self.physical_ids, tuple):
-            raise ValueError(f"expected four distinct physical IDs, got {self.physical_ids}")
+            raise ValueError(f"expected {TP_SIZE} distinct physical IDs, got {self.physical_ids}")
         try:
             canonical_physical_ids = _shape_tuple(
                 self.physical_ids,
@@ -288,13 +326,13 @@ class Qwen38MeshContract:
                 error_type=ValueError,
             )
         except ValueError as error:
-            raise ValueError(f"expected four distinct physical IDs, got {self.physical_ids}") from error
+            raise ValueError(f"expected {TP_SIZE} distinct physical IDs, got {self.physical_ids}") from error
         if (
             len(canonical_physical_ids) != TP_SIZE
             or len(set(canonical_physical_ids)) != TP_SIZE
             or any(device_id < 0 for device_id in canonical_physical_ids)
         ):
-            raise ValueError(f"expected four distinct physical IDs, got {self.physical_ids}")
+            raise ValueError(f"expected {TP_SIZE} distinct physical IDs, got {self.physical_ids}")
         object.__setattr__(self, "mesh_shape", canonical_mesh_shape)
         object.__setattr__(self, "physical_ids", canonical_physical_ids)
 
@@ -319,9 +357,48 @@ class Qwen38MeshContract:
         shard_dim: int | None = None,
         require_device: bool = True,
     ) -> None:
+        """:meth:`_validate_tensor`, skipped for a tensor that passed twice before with the same ``(placement,
+        shard_dim, require_device)``: a live tensor's shape, dtype, layout and topology do not change and its
+        ``tensor_id`` is never reused, so the eager hand-off paths that re-validate the same fixed-address state tensors on
+        every request (48 layers x 2-3 validations each, ~15 us a call: 60 ms of a request's fixed cost) pay the topology
+        queries twice per tensor.  The second pass is what separates the state tensors from the temporaries (validated
+        once each, thousands per warm pass): only a repeat is remembered, so the temporaries never evict the state's
+        entries.  Tensors without a ``tensor_id`` (test doubles) or with the invalid one are always validated; both sets are cleared
+        when full."""
+
+        key = None
+        tensor_id = getattr(tensor, "tensor_id", None)
+        if callable(tensor_id):
+            tensor_id = tensor_id()
+        if type(tensor_id) is int and tensor_id != INVALID_TENSOR_ID:
+            key = (tensor_id, placement, shard_dim, require_device)
+            cache = self.__dict__
+            memo = cache.setdefault("_validated", set())
+            if key in memo:
+                return
+        self._validate_tensor(tensor, placement=placement, shard_dim=shard_dim, require_device=require_device)
+        if key is not None:
+            seen = cache.setdefault("_validated_once", set())
+            if key in seen:
+                if len(memo) >= VALIDATED_MEMO_LIMIT:
+                    memo.clear()
+                memo.add(key)
+            else:
+                if len(seen) >= VALIDATED_MEMO_LIMIT:
+                    seen.clear()
+                seen.add(key)
+
+    def _validate_tensor(
+        self,
+        tensor,
+        *,
+        placement: TensorPlacement,
+        shard_dim: int | None = None,
+        require_device: bool = True,
+    ) -> None:
         """Validate the actual ``tensor_topology()``, not only its values.
 
-        The distribution shape is ``(1, 4)``: a sharded tensor replicates over the row and shards over the column; a
+        The distribution shape is ``MESH_SHAPE``: a sharded tensor replicates over the row and shards over the TP_SIZE-way column; a
         replicated tensor replicates on both axes. Pair-grouped KV is an expanded two-head tensor sharded on heads.
         """
 
@@ -641,6 +718,10 @@ class Qwen38TTNNDevicePositionRow:
     # None: a row built without one (a text-only stand-in): the rotary rows are the plain rows.
     shift_row: Any = None
     shifts: list[int] = field(default_factory=lambda: [0] * MAX_LANES)
+    # Residue-free row: lanes may sit at any positions (the plain lane body then keeps a per-lane GDN conv shift
+    # register instead of a ring phase, see ``Qwen38TTNNGDNState.fixed_phase``); no residue check anywhere, idle
+    # lanes hold 0, and :attr:`residue` is not available.  Off by default (the MTP lanes and the residue rule).
+    residue_free: bool = False
 
     @staticmethod
     def _lane_shifts(shifts, positions: list[int], *, lanes: int) -> list[int]:
@@ -654,8 +735,9 @@ class Qwen38TTNNDevicePositionRow:
         return values + [0] * (MAX_LANES - lanes)
 
     @staticmethod
-    def _lane_positions(positions, *, lanes: int) -> list[int]:
-        """The 32 lane values (active lanes as given, idle lanes at the shared residue), residue checked."""
+    def _lane_positions(positions, *, lanes: int, residue_free: bool = False) -> list[int]:
+        """The 32 lane values (active lanes as given, idle lanes at the shared residue), residue checked; with
+        ``residue_free`` no residue check and idle lanes at 0."""
 
         values = [
             _exact_integer(value, label=f"lane {index} position", error_type=ValueError)
@@ -666,6 +748,8 @@ class Qwen38TTNNDevicePositionRow:
         for lane, value in enumerate(values):
             if not 0 <= value < UINT32_LIMIT:
                 raise ValueError(f"lane {lane} position must be in [0,{UINT32_LIMIT}), got {value}")
+        if residue_free:
+            return values + [0] * (MAX_LANES - lanes)
         residue = values[0] % GDN_RESIDUE_CLASSES
         for lane, value in enumerate(values):
             if value % GDN_RESIDUE_CLASSES != residue:
@@ -722,7 +806,7 @@ class Qwen38TTNNDevicePositionRow:
     def validate(self) -> None:
         if len(self.positions) != MAX_LANES or len(self.shifts) != MAX_LANES:
             raise RuntimeError(f"position row mirror holds {len(self.positions)} lanes, expected {MAX_LANES}")
-        self._lane_positions(self.positions[: self.lanes], lanes=self.lanes)
+        self._lane_positions(self.positions[: self.lanes], lanes=self.lanes, residue_free=self.residue_free)
         self._lane_shifts(self.shifts[: self.lanes], self.positions, lanes=self.lanes)
         _require_uint32_row(self.row, POSITION_INDEX_ROW_SHAPE, self.mesh_contract, label="device position row")
         if self.shift_row is not None:
@@ -775,6 +859,27 @@ class Qwen38TTNNDevicePositionRow:
         shift = require_rope_shift(rope_shift, value)
         self.positions[lane] = value
         self.shifts[lane] = shift
+        self._write_mirror()
+
+    def park(self, lanes: Iterable[int]) -> None:
+        """Residue-free rows: park the given (idle) lanes at position 0 with shift 0 and write the mirror once.  The
+        trace advances every lane each replay, so a host that runs idle lanes (no request, scratch page, warm token)
+        calls this before a step whenever an idle lane's mirror is off 0 (the vLLM contract: an inactive row sits at
+        a fixed start position with an all-zero page-table row).  Nothing is written when ``lanes`` is empty."""
+
+        if not self.residue_free:
+            raise RuntimeError(
+                "only a residue-free position row parks lanes (the residue rule keeps all lanes in one class)"
+            )
+        parked = [_exact_integer(lane, label="parked lane", error_type=ValueError) for lane in lanes]
+        for lane in parked:
+            if not 0 <= lane < self.lanes:
+                raise ValueError(f"parked lane must be in [0,{self.lanes}), got {lane}")
+        if not parked:
+            return
+        for lane in parked:
+            self.positions[lane] = 0
+            self.shifts[lane] = 0
         self._write_mirror()
 
     def advance(self) -> None:

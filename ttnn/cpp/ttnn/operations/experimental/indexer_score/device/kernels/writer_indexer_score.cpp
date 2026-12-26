@@ -78,6 +78,55 @@ inline void write_strip(
     cb.pop_front(k_tiles_per_unit);
 }
 
+/** Row-write variant of write_strip (named arg row_write = consumed rows per key tile R > 0; selected with
+ *  if constexpr, so the default program is unchanged). Writes only the rows the consumer reads:
+ *  - row_lane_tiles != 0 (wide lanes form, flat cache of lanes of row_lane_tiles key tiles each): key tile t belongs to
+ *    lane t / row_lane_tiles (lane u's keys are rows [u*lane_rows, (u+1)*lane_rows)); the consumer of lane u reads
+ *    rows [u*R, u*R+R) (R = 1: row u; MTP lanes: R rows).
+ *  - row_lane_tiles == 0 (one lane): rows [0, R).
+ *  A KC > 1 unit may straddle lanes, so the strip is cut into per-lane runs of consecutive tiles; each run is one
+ *  write per consumed row. Per-key values are the compute kernel's, untouched; other rows are left unwritten. The
+ *  end-of-kernel fence (fence_note) still spans 32 consecutive pages, so it covers every bank whichever rows are
+ *  consumed. */
+template <typename OutAcc>
+inline void write_strip_rows(
+    Noc noc, const OutAcc& out_acc, uint32_t page_row_start, uint32_t k_tile_start, uint32_t valid_w) {
+    constexpr uint32_t lane_div = row_lane_tiles != 0 ? row_lane_tiles : 1u;  // nonzero even when unused
+    CircularBuffer cb(cb_out_strip);
+    cb.wait_front(k_tiles_per_unit);  // always pop the full KC strip
+    if (valid_w != 0) {
+        const uint32_t src0 = cb.get_read_ptr();
+        const uint32_t row_pitch = k_tiles_per_unit * frag_bytes;
+        fence_note(src0, row_pitch, page_row_start, k_tile_start * frag_bytes, valid_w * frag_bytes);
+        uint32_t c = 0;
+        while (c < valid_w) {
+            uint32_t lane = 0;
+            uint32_t run = valid_w - c;
+            if constexpr (row_lane_tiles != 0) {
+                const uint32_t t = k_tile_start + c;
+                lane = t / lane_div;
+                const uint32_t to_lane_end = (lane + 1) * lane_div - t;
+                run = run < to_lane_end ? run : to_lane_end;
+            }
+            for (uint32_t j = 0; j < row_write; ++j) {
+                const uint32_t rr = lane * row_write + j;
+                if (rr >= tt::constants::TILE_HEIGHT) {
+                    break;
+                }
+                noc.async_write<out_opts>(
+                    CoreLocalMem<uint32_t>(src0 + rr * row_pitch + c * frag_bytes),
+                    out_acc,
+                    run * frag_bytes,
+                    {},
+                    {.page_id = page_row_start + rr, .offset_bytes = (k_tile_start + c) * frag_bytes});
+            }
+            c += run;
+        }
+        noc.async_writes_flushed<out_opts>();
+    }
+    cb.pop_front(k_tiles_per_unit);
+}
+
 /** A unit's physical columns grouped into runs of consecutive logical k-tiles; columns past the valid length
  *  are dropped. Built once per unit and shared by the score strip and the block maxima. */
 struct LogicalRuns {
@@ -398,6 +447,19 @@ void kernel_main() {
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
+    [[maybe_unused]] uint32_t idx_bounds[len_bounds_cap] = {};
+    if constexpr (len_enabled) {
+        // Per-lane live-tile bounds from the reader's mailbox: the same skip rule as reader and compute.
+        CircularBuffer cb_len(cb_len_writer);
+        cb_len.wait_front(1);
+        invalidate_l1_cache();
+        const auto words = CoreLocalMem<volatile uint32_t>(cb_len.get_read_ptr());
+        for (uint32_t i = 0; i < len_lanes; ++i) {
+            idx_bounds[i] = words[i];
+        }
+        cb_len.pop_front(1);
+        span.lane_bounds = idx_bounds;
+    }
     ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp> shard_span;
     shard_span.set_valid_k_len_tiles(kv_len_tiles);
 
@@ -503,7 +565,11 @@ void kernel_main() {
                         if constexpr (fused_ring_enabled && shard_block_cyclic) {
                             write_shard_major_strip(noc, out_acc, page_row_start, runs, valid_w);
                         } else {
-                            write_strip(noc, out_acc, page_row_start, k_tile0, valid_w);
+                            if constexpr (row_write != 0) {
+                                write_strip_rows(noc, out_acc, page_row_start, k_tile0, valid_w);
+                            } else {
+                                write_strip(noc, out_acc, page_row_start, k_tile0, valid_w);
+                            }
                         }
                     }
                 }

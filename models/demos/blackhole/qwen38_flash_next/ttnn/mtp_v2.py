@@ -2159,24 +2159,6 @@ def forward_draft_history(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifySt
         model._mark_poisoned("forward_draft_history", 0, error)
 
 
-def capture_draft_history(
-    model: Qwen38TTNNTextModel,
-    verify: Qwen38TTNNVerifyState,
-    draft: Qwen38TTNNDraftState,
-    *,
-    guard: Callable[[str], AbstractContextManager[Any]],
-    cq_id: int = 0,
-) -> int:
-    with corruptible_allocation_scope(model.mesh_device):
-
-        def _body():
-            with guard(f"draft history capture k={verify.drafts}"):
-                forward_draft_history(model, verify, draft)
-
-        trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body)
-    return trace_id
-
-
 def forward_draft(
     model: Qwen38TTNNTextModel,
     verify: Qwen38TTNNVerifyState,
@@ -2312,6 +2294,24 @@ def forward_draft(
         stage("assemble")
     except BaseException as error:
         model._mark_poisoned("forward_draft", processed_rows, error)
+
+
+def capture_draft_history(
+    model: Qwen38TTNNTextModel,
+    verify: Qwen38TTNNVerifyState,
+    draft: Qwen38TTNNDraftState,
+    *,
+    guard: Callable[[str], AbstractContextManager[Any]],
+    cq_id: int = 0,
+) -> int:
+    with corruptible_allocation_scope(model.mesh_device):
+
+        def _body():
+            with guard(f"draft history capture k={verify.drafts}"):
+                forward_draft_history(model, verify, draft)
+
+        trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body)
+    return trace_id
 
 
 def capture_draft(
@@ -2921,6 +2921,10 @@ class Qwen38TTNNMTPChunkExtension:
     slab_feature_rows: tuple = ()  # one feature-rows buffer per 128-row slice (the slab form's ``feature_rows``)
     slab_position_offsets: tuple = ()
     qsa_chunk_constants: Any = None
+    # One layer chunk state per slice of the slab form, sharing the twin's MoE and differing only in the QSA kept
+    # buffers: a padded slab's hand-off needs the kept rows of the slice that holds the last real row, which the
+    # slices after it would overwrite if they all wrote the twin's own.
+    slab_layer_states: tuple = ()
 
     @classmethod
     def allocate(

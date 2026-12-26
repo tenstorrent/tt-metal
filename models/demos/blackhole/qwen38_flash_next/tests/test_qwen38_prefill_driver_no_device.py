@@ -1,8 +1,8 @@
+"""The chunked prefill driver's sequence without a device: alignment steps, the seed, full chunks, the padded tail,
+the event cadence, the hand-off and the n-gram context threading, recorded through fakes of the model and ttnn."""
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The chunked prefill driver's sequence without a device: alignment steps, the seed, full chunks, the padded tail,
-the event cadence, the hand-off and the n-gram context threading, recorded through fakes of the model and ttnn."""
 
 from __future__ import annotations
 

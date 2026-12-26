@@ -67,6 +67,14 @@ void append_accessor_args(std::vector<uint32_t>& compile_time_args, const Tensor
     compile_time_args.insert(compile_time_args.end(), args.begin(), args.end());
 }
 
+// 0 for a scalar length; else the byte size of the per-row length page the reader fetches.
+uint32_t meta_row_page_bytes(const tensor_args_t& tensor_args) {
+    if (!tensor_args.has_valid_length_metadata() || tensor_args.valid_length_tensor->logical_volume() == 1) {
+        return 0;
+    }
+    return static_cast<uint32_t>(tensor_args.valid_length_tensor->logical_volume() * sizeof(uint32_t));
+}
+
 uint32_t rows_for_core(
     const CoreCoord& core,
     const CoreRangeSet& core_group_1,
@@ -380,8 +388,10 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     // A two-level program's compute reads its bounds and mode from the reader's mailbox in scalar mode too.
     const bool compute_mailbox = has_meta || two_level;
     if (compute_mailbox) {
-        auto meta_cb_config =
-            tt::tt_metal::CircularBufferConfig(64, {{cb_meta, tt::DataFormat::UInt32}}).set_page_size(cb_meta, 64);
+        // A per-row length page is read into this CB whole, so a has_meta program reserves room for the largest.
+        const uint32_t meta_cb_bytes = has_meta ? topk_per_row_length_max * sizeof(uint32_t) : 64u;
+        auto meta_cb_config = tt::tt_metal::CircularBufferConfig(meta_cb_bytes, {{cb_meta, tt::DataFormat::UInt32}})
+                                  .set_page_size(cb_meta, 64);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, meta_cb_config);
     }
 
@@ -584,9 +594,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->mesh_buffer().address() : 0u;
     std::vector<uint32_t> reader_common = {input.mesh_buffer().address(), meta_addr, 0, 0, valid_end_addr};
     std::vector<uint32_t> writer_common = {indices.mesh_buffer().address()};
-    if (two_level) {
-        reader_common.resize(topk_common_args::two_level_row_stride + 1, 0);
-    }
+    reader_common.resize(topk_common_args::metadata_row_page_bytes + 1, 0);
+    reader_common[topk_common_args::metadata_row_page_bytes] = meta_row_page_bytes(tensor_args);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_kernel, reader_common);
     tt::tt_metal::SetCommonRuntimeArgs(program, compute_kernel, std::vector<uint32_t>(1, 0));
     tt::tt_metal::SetCommonRuntimeArgs(program, writer_kernel, writer_common);
@@ -617,6 +626,7 @@ void TopkLargeIndicesProgramFactory::override_runtime_arguments(
     // between dispatches, and a stale address here would silently clamp the search to garbage.
     reader_args[topk_common_args::valid_end_address] =
         tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->mesh_buffer().address() : 0u;
+    reader_args[topk_common_args::metadata_row_page_bytes] = meta_row_page_bytes(tensor_args);
     writer_args[topk_common_args::output_address] = tensor_return_value.mesh_buffer().address();
     set_two_level_args(cached_program.program, shared, operation_attributes, tensor_args);
 

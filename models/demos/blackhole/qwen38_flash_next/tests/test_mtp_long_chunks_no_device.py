@@ -1,9 +1,9 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
-# SPDX-License-Identifier: Apache-2.0
-
 """No-device contracts of the MTP chain's 128-row prefill chunks (``--long-chunks`` with ``--mtp``): the input
 mixer's rows form at 128 rows, the MTP chunk extension's 128-row twin, the driver's mixed tail and the admission's
 long-chunk and slab terms."""
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
 )
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp as mtp_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
@@ -36,6 +37,7 @@ def _rows(tensor: FakeTensor, start: int, stop: int) -> torch.Tensor:
 # --------------------------------------------------------------------------- the input mixer at 128 rows
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_mtp_input_mixer_rows_are_bitwise_the_32_row_form_per_tile_and_the_one_row_mixer_per_row(
     expect_error, verify_fake
 ) -> None:
@@ -197,6 +199,7 @@ def test_extension_allocate_takes_the_chunk_state_form_and_the_128_row_twin_need
             )
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_extension_128_row_twin_writes_128_tokens_runs_128_row_roots_and_refuses_the_handoff(
     expect_error, monkeypatch
 ) -> None:

@@ -46,6 +46,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
 
 TP_SIZE = 4
+
 TP_AXIS = 1
 HIDDEN_SIZE = 2560
 HIDDEN_SIZE_PER_DEVICE = HIDDEN_SIZE // TP_SIZE
@@ -600,6 +601,18 @@ class Qwen38TTNNGDNState:
     # Lanes of the batched layout: recurrent [B,12,128,128], conv slots [1,1,B,2560] (lane u = batch index u /
     # row u).  The 1-row decode body (forward_decode) admits batch 1 only; the batched step is a separate path.
     batch_size: int = 1
+    # Fixed-phase lanes (the residue-free plain lane body): slot 0 always receives the new token and the window is
+    # (1, 2, 3, 0), so one trace serves lanes at any positions; ``shift_conv_window`` then moves the register
+    # 1 <- 2, 2 <- 3, 3 <- 0 in place after each step.  Off: the ring phase above (the MTP lanes, the B=1 state).
+    fixed_phase: bool = False
+    # Lanes of the tensors this state holds.  0 = the state owns ``batch_size`` lanes; > ``batch_size`` = a bucket
+    # view over a parent state of ``storage_lanes`` lanes (lanes 0..batch_size-1 used; the tensors belong to the
+    # parent, so the view never frees, resets or snapshots them).
+    storage_lanes: int = 0
+    # True on an MTP lane width view (:meth:`Qwen38TTNNGDN.lane_state_view`): every tensor is a lane-prefix alias
+    # (same device buffer as the parent's, ``batch_size`` lanes), so ``stored_lanes == batch_size`` and the shape
+    # checks hold exactly as on a state of that width, while no lifecycle op may reach the parent's buffers.
+    lane_alias: bool = False
 
     @classmethod
     def allocate(
@@ -1380,6 +1393,8 @@ class Qwen38TTNNGDNLaneRowsState:
     # The verify-rows fold's lanes buffers (``fused.gdn_rows_scan.attach_lanes``: the ``[B * R, 12, 128, 128]`` prefix
     # states), freed with the state; while they are here the fold owns the lane recurrence and the lane commit.
     scan_buffers: Any = None
+    # True on an MTP lane width view (:meth:`width_view`): the tensors alias the parent's buffers, never freed here.
+    lane_alias: bool = False
 
     @classmethod
     def allocate(

@@ -48,8 +48,10 @@ from . import (
     sampler_tail,
     shared_expert,
 )
-from . import gr_fold  # the line transports gr_recip_last runs on
-from . import gr_recip_last  # after gr_fold: it composes gr_fold's transports over gr_read's programs
+from . import gr_fold  # the TP line transport library (it reads gr_read's constants)
+from . import gr_recip_last  # after gr_fold: it runs gr_read's read over gr_fold's line transports
+from . import row_gather  # after gr_fold: it uses its line transport
+from . import row_reduce  # after gr_fold: it uses its line transport
 from . import moe_dense  # after router_tail, shared_expert and gr_read: it hosts their kernels and untilize_rows'
 from . import qsa_rows  # after qsa_block: it composes its score merge over the verify tile's rows
 from . import gdn_rows_scan  # after gdn_rows_wrap and gdn_step: the verify rows' fold composes both

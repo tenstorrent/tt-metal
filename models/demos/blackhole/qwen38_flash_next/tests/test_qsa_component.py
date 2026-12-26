@@ -10,6 +10,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import (
     qwen4_exp_transformers,
     requires_transformers,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.qsa import Qwen38QSA, Qwen38QSAState, Qwen38QSAWeights
 
 
@@ -27,6 +28,7 @@ def _transformers_attention(weights, checkpoint_dir):
     return oracle
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_qsa_tp4_shards_and_two_kv_groups(weights):
     assert weights.dimensions.query_heads == 24
     assert weights.dimensions.kv_heads == 2

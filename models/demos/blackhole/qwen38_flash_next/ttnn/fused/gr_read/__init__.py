@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""``gr_read``: the TP4 gated-residual read as three compute programs around the chain's two collectives.
+"""``gr_read``: the TP_SIZE gated-residual read as three compute programs around the chain's two collectives.
 
 ``stats`` -> all_gather -> ``normalize_down`` -> all_gather_async -> ``low_rank_gate`` repeat the LLK sequence of
 ``Qwen38TTNNGatedResidual._read_composed`` on the same tiles, so the output is bitwise equal to the chain. Rows 1..32:
-the residual ``[1, 4, rows, 640]`` is four branch row-blocks of one row tile each. The builders take device tensors
+the residual ``[1, 4, rows, LOCAL_HIDDEN]`` is four branch row-blocks of one row tile each. The builders take device tensors
 only, so one chip can run the four device slices in turn with host gathers between them.
 """
 
@@ -15,20 +15,24 @@ import struct
 
 import ttnn
 
+from ...contracts import TP_SIZE
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "gr_read"
-TP_SIZE = 4
 TP_AXIS = 1
 BRANCHES = 4
-LOCAL_HIDDEN = 640
-FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN  # 2560
+HIDDEN = 2560
+LOCAL_HIDDEN = HIDDEN // TP_SIZE  # per device
+FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN  # per device
 RANK = 320
 PARTIAL_WIDTH = 384
 TILE = fp.TILE
-HIDDEN_TILES = LOCAL_HIDDEN // TILE  # 20
-FLAT_TILES = FLAT_WIDTH // TILE  # 80
+HIDDEN_TILES = LOCAL_HIDDEN // TILE  # per device: 20 at TP=4
+FLAT_TILES = FLAT_WIDTH // TILE  # per device: 80 at TP=4
+ROW_BATCH = 4 if HIDDEN_TILES % 4 == 0 else 2  # tiles per reader/writer/multiply batch of a hidden row
+GATE_WIDTH = 5  # gate cores per row of the merged gate rectangle
+GATE_HEIGHT = HIDDEN_TILES // GATE_WIDTH
 PARTIAL_TILES = PARTIAL_WIDTH // TILE  # 12
 INJECT_TILE = RANK // TILE  # 10: the inject columns 320-323 sit in this partial tile
 STATS_TILES = TP_SIZE  # gathered stats tiles per branch row-block
@@ -59,7 +63,16 @@ def _bits(value: float) -> int:
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
 
-AVG_SCALER_BITS = _bits(1.0 / FLAT_WIDTH)  # 0x39CCCCCD; truncated to the bf16 scaler 0x39CC like the chain's
+AVG_SCALER_BITS = _bits(1.0 / HIDDEN)  # 1/2560 = 0x39CCCCCD; truncated to the bf16 scaler 0x39CC like the chain's
+
+
+def avg_scaler(mode: str = "chain") -> tuple[int, object]:
+    """(bits handed to the reader's reduce-scaler generator, scaler CB dtype) for 1/HIDDEN: the chain's bf16 scaler,
+    the only mode this build keeps."""
+
+    if mode != "chain":
+        raise ValueError(f"scaler mode must be 'chain', got {mode!r}")
+    return AVG_SCALER_BITS, BF16
 
 
 def residual_rows(residual) -> int:
@@ -90,7 +103,7 @@ def _stream(tensor, outer: int, inner: int, first: int, inner_stride: int, outer
     return [tensor.buffer_address(), outer, inner, first, inner_stride, outer_stride, batch]
 
 
-def _reader(cores, streams, consts, runtime, gate=None):
+def _reader(cores, streams, consts, runtime, gate=None, source=None, defines=()):
     """streams: [(tensor, cb)]; consts: [(kind, cb)]; runtime: per core -> (stream args lists, const bits list);
     ``gate`` = (stream index, program semaphore id, count): that stream is read once the semaphore reached the count
     (a producer of the same program signals that its pages are complete), then the semaphore is reset."""
@@ -103,21 +116,22 @@ def _reader(cores, streams, consts, runtime, gate=None):
     for slot in range(4):  # the kernel defines four accessor sets; unused slots repeat the first tensor's
         compile_args += fp.accessor_args(streams[min(slot, len(streams) - 1)][0])
     return fp.reader_kernel(
-        READER,
+        source or READER,
         cores,
         compile_args,
         [(core, [a for args in stream_args for a in args] + list(bits)) for core, (stream_args, bits) in runtime],
+        defines=defines,
     )
 
 
-def _writer(cores, streams, runtime):
+def _writer(cores, streams, runtime, source=None, defines=()):
     """streams: [(tensor, cb)]; runtime: per core -> list of (count, first, stride, batch) per stream."""
 
     compile_args = [len(streams), *[cb for _, cb in streams], *[0] * (3 - len(streams))]
     for slot in range(3):
         compile_args += fp.accessor_args(streams[min(slot, len(streams) - 1)][0])
     return fp.writer_kernel(
-        WRITER,
+        source or WRITER,
         cores,
         compile_args,
         [
@@ -131,11 +145,12 @@ def _writer(cores, streams, runtime):
             )
             for core, per_stream in runtime
         ],
+        defines=defines,
     )
 
 
 def stats(residual):
-    """Stage 1: the per-branch sum of squares over the local 640 -> ``[1, 4, rows, 32]`` bf16 (4 tiles)."""
+    """Stage 1: the per-branch sum of squares over the local hidden -> ``[1, 4, rows, 32]`` bf16 (one tile per branch)."""
 
     rows = residual_rows(residual)
     mesh = residual.device()
@@ -152,7 +167,10 @@ def stats(residual):
         cores,
         [(residual, 0)],
         [(CONST_SCALER, 1)],
-        [(w.core, ([_stream(residual, 1, HIDDEN_TILES, w.start * HIDDEN_TILES, 1, 0, 4)], [_bits(1.0)])) for w in work],
+        [
+            (w.core, ([_stream(residual, 1, HIDDEN_TILES, w.start * HIDDEN_TILES, 1, 0, ROW_BATCH)], [_bits(1.0)]))
+            for w in work
+        ],
     )
     compute = fp.compute_kernel(STATS, cores, [HIDDEN_TILES], fp32_dest=True)
     writer = _writer(cores, [(out, 16)], [(w.core, [(1, w.start, 1, 1)]) for w in work])
@@ -221,7 +239,9 @@ def _core_set(cores) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 
-def _mcast_writer(cores, runtime, *, src_cb, dst_cb, tiles, tiles_tensor=None, extra=None, sem=0):
+def _mcast_writer(
+    cores, runtime, *, src_cb, dst_cb, tiles, tiles_tensor=None, extra=None, sem=0, source=None, defines=()
+):
     """runtime: per core -> (dst tile offset, rect, (first, stride) for the tiles tensor, (count, first, stride, batch) extra)."""
 
     extra_tensor, extra_cb = extra if extra is not None else (tiles_tensor, NONE_CB)
@@ -249,10 +269,12 @@ def _mcast_writer(cores, runtime, *, src_cb, dst_cb, tiles, tiles_tensor=None, e
                 ],
             )
         )
-    return fp.writer_kernel(MCAST_WRITER, cores, compile_args, args)
+    return fp.writer_kernel(source or MCAST_WRITER, cores, compile_args, args, defines=defines)
 
 
-def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero_cb=NONE_CB, sem=0):
+def _mcast_reader(
+    cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero_cb=NONE_CB, sem=0, source=None, defines=()
+):
     """streams: [(tensor, cb)] (<= 2, each CB holds its whole stream); runtime: per core -> stream arg lists."""
 
     compile_args = [
@@ -268,10 +290,11 @@ def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero
     for slot in range(2):
         compile_args += fp.accessor_args(streams[min(slot, len(streams) - 1)][0])
     return fp.reader_kernel(
-        MCAST_READER,
+        source or MCAST_READER,
         cores,
         compile_args,
         [(core, [a for args in stream_args for a in args]) for core, stream_args in runtime],
+        defines=defines,
     )
 
 
@@ -314,8 +337,8 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
                 (
                     [
                         _stream(gathered_stats, 1, STATS_TILES, b * STATS_TILES, 1, 0, STATS_TILES),
-                        _stream(residual, 1, HIDDEN_TILES, b * HIDDEN_TILES, 1, 0, 4),
-                        _stream(norm_scale, 1, HIDDEN_TILES, b * HIDDEN_TILES, 1, 0, 4),
+                        _stream(residual, 1, HIDDEN_TILES, b * HIDDEN_TILES, 1, 0, ROW_BATCH),
+                        _stream(norm_scale, 1, HIDDEN_TILES, b * HIDDEN_TILES, 1, 0, ROW_BATCH),
                     ],
                     [AVG_SCALER_BITS, _bits(EPS)],
                 ),
@@ -324,7 +347,7 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
         ],
     )
     norm = fp.compute_kernel(
-        NORM, p_set, [HIDDEN_TILES, STATS_TILES, 4, 16], fp32_dest=True, unpack_to_dest_fp32=(4, 7)
+        NORM, p_set, [HIDDEN_TILES, STATS_TILES, ROW_BATCH, 16], fp32_dest=True, unpack_to_dest_fp32=(4, 7)
     )
     sender = _mcast_writer(
         p_set,
@@ -359,25 +382,31 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
     return normalized, partial
 
 
-def low_rank_gate(gathered_partials, normalized, up):
-    """Stages 3a+3b as one program: the four row cores multicast the low-rank row into the twenty gate cores' CB
-    while those cores prefetch their weight columns and normalized tiles; the injection tile comes from row core 3."""
+def low_rank_gate(gathered_partials, normalized, up, *, out_rows: int | None = None):
+    """Stages 3a+3b as one program: the four row cores multicast the low-rank row into the gate cores' CB
+    while those cores prefetch their weight columns and normalized tiles; the injection tile comes from row core 3.
+    ``out_rows`` (rows <= 16 only, ``gate3``): the live-row form returns the 32-row tiles with the dead rows zero."""
 
     shape = tuple(gathered_partials.shape)
     if len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
-        raise ValueError(f"GR gathered partials must be fp32 [4, 1, rows, {PARTIAL_WIDTH}], got {shape}")
+        raise ValueError(f"GR gathered partials must be fp32 [{TP_SIZE}, 1, rows, {PARTIAL_WIDTH}], got {shape}")
     rows = shape[2]
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "GR normalized row")
     _expect(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "GR up")
+    if rows <= 16:  # gate3.py: bit-identical valid rows, rows <= 16 only
+        from . import gate3
+
+        return gate3.low_rank_gate3(gathered_partials, normalized, up, out_rows=out_rows)
     mesh = gathered_partials.device()
     block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
     t = LOW_RANK_TILES_PER_CORE
+    n_producers = PARTIAL_TILES // t
     inject_core, inject_local = divmod(INJECT_TILE, t)
     n_tiles = _tiles_wide(up)
-    # 5 x 4, not 10 x 2: a multicast needs one NoC rectangle and the harvested p150's contiguous virtual column span
-    # is 7 wide; the runtime args depend only on the consumers' order (x-major).
-    workers, producers, rect = _rectangle(mesh, 5, 4, rows_above=LOW_RANK_CORES)
+    # GATE_WIDTH wide (5 x 4 at TP4, 5 x 2 at TP8), not 10 wide: a multicast needs one NoC rectangle and the harvested
+    # p150's contiguous virtual column span is 7 wide; the runtime args depend only on the consumers' order (x-major).
+    workers, producers, rect = _rectangle(mesh, GATE_WIDTH, GATE_HEIGHT, rows_above=n_producers)
     plain = [c for i, c in enumerate(producers) if i != inject_core]
     inject = [producers[inject_core]]
     w_set, p_set, all_set = _core_set(workers), _core_set(producers), _core_set(workers + producers)
@@ -444,7 +473,7 @@ def low_rank_gate(gathered_partials, normalized, up):
         ],
         recv_cb=8,
         recv_tiles=PARTIAL_TILES,
-        senders=LOW_RANK_CORES,
+        senders=n_producers,
         zero_cb=11,
     )
     gate_k = fp.compute_kernel(
@@ -472,22 +501,32 @@ def low_rank_gate(gathered_partials, normalized, up):
     return block, injection
 
 
-def gr_read_fused(module, residual, *, read_front=None):
+def gr_read_fused(module, residual, *, read_front=None, live_rows: int | None = None):
     """The model-level read: the fused programs around the chain's two collectives; returns (block input, state).
 
     ``read_front(residual, gamma_rows, down_inject)``, if given, replaces everything before ``low_rank_gate`` and
-    returns ``(normalized, gathered_partials)``."""
+    returns ``(normalized, gathered_partials)``. ``live_rows`` (the verify's k + 1 live rows of its 32-row residual
+    tile; ``read_front`` forms and the gate v3 only) runs the programs with that many rows over the same tile pages
+    (``read_front(..., live_rows=rows)``); the block and injection come back as the 32-row tiles with dead rows zero."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
     from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidualState
 
     rows = residual_rows(residual)
     module.mesh_contract.validate_tensor(residual, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+    out_rows = None
+    if live_rows is not None and live_rows != rows:
+        if read_front is None or not 2 <= live_rows <= 5 or live_rows > rows:
+            raise ValueError(f"GR live rows {live_rows} need a read_front form, 2..5 rows, within the {rows}-row tile")
+        out_rows, rows = rows, live_rows
     gamma_rows = module.weights.norm_scale_rows
     if gamma_rows is None:
         raise RuntimeError("the fused GR read needs weights.norm_scale_rows (gamma/4 repeated over the tile rows)")
     if read_front is not None:
-        normalized, gathered_partials = read_front(residual, gamma_rows, module.weights.down_inject)
+        if out_rows is None:
+            normalized, gathered_partials = read_front(residual, gamma_rows, module.weights.down_inject)
+        else:
+            normalized, gathered_partials = read_front(residual, gamma_rows, module.weights.down_inject, live_rows=rows)
     else:
         stats_local = stats(residual)
         gathered_stats = ttnn.all_gather(
@@ -499,7 +538,7 @@ def gr_read_fused(module, residual, *, read_front=None):
         ttnn.deallocate(gathered_stats)
         module._mark_partial(partial, (1, 1, rows, PARTIAL_WIDTH))
         if module.collective_topology != ttnn.Topology.Linear or module.tt_ccl is None:
-            raise RuntimeError("GR partial gather requires the TP4 Linear topology and the TT-CCL manager")
+            raise RuntimeError("GR partial gather requires the TP_SIZE Linear topology and the TT-CCL manager")
         gathered_partials = ttnn.experimental.all_gather_async(
             partial,
             persistent_output_buffer=None,
@@ -515,7 +554,10 @@ def gr_read_fused(module, residual, *, read_front=None):
             num_buffers_per_channel=2,
         )
         ttnn.deallocate(partial)
-    block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up)
+    if out_rows is None:
+        block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up)
+    else:
+        block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up, out_rows=out_rows)
     ttnn.deallocate(gathered_partials)
     ttnn.deallocate(normalized)
     module.mesh_contract.validate_tensor(block, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
@@ -538,6 +580,6 @@ register(
         tolerance=BITWISE,
         fused=gr_read_fused,
         composed=gr_read_composed,
-        gate=None,  # needs the TP4 collectives; checked by the single-chip four-slice replica and the model gate
+        gate=None,  # needs the TP_SIZE collectives; checked by the single-chip four-slice replica and the model gate
     )
 )

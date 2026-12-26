@@ -16,6 +16,7 @@ import torch
 
 import ttnn
 
+from ...contracts import TP_SIZE
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 from ..shared_expert import gate_partial
@@ -25,7 +26,7 @@ TOP_K = 10
 HIDDEN = 2560
 HIDDEN_TILES = HIDDEN // fp.TILE
 EXPERTS = 512
-EXPERTS_PER_DEVICE = EXPERTS // 4
+EXPERTS_PER_DEVICE = EXPERTS // TP_SIZE
 OWNER_BYTES = EXPERTS * 2
 ROUTE_PAGE_BYTES = 32 * 64  # 32 staged routing rows at a 64-byte pitch (a DRAM page's own alignment phase)
 FRAGMENT_BYTES = 64
@@ -47,10 +48,13 @@ CBS = (
 CB_INDEX = {name: index for name, index, _dtype, _bytes, _pages in CBS}
 READER_ARGS = ("pages", "scores", "indices", "owner", "shared", "sig", "tile_col", "rows")
 WRITER_ARGS = ("out", "tile_col")
+OWNER_PAGES = 8  # the spread owner tensor: one page per DRAM bank, read by core (tile_col % OWNER_PAGES)
+CB_ZDONE = ("cb_zdone", 9, U16, 64, 1)  # writer -> reader: the zero seeds have landed
+GATE_DEVICE = 0  # the gate's device index (owner row) on one chip
 
 
-def owner_rows(devices: int = 4) -> torch.Tensor:
-    """``[devices, 512]`` uint16: row ``d`` marks the experts device ``d`` owns (the 128-expert EP4 shards)."""
+def owner_rows(devices: int = TP_SIZE) -> torch.Tensor:
+    """``[devices, 512]`` uint16: row ``d`` marks the experts device ``d`` owns (the EXPERTS // TP_SIZE-expert shards)."""
 
     experts = torch.arange(EXPERTS) // EXPERTS_PER_DEVICE
     return (experts.unsqueeze(0) == torch.arange(devices).unsqueeze(1)).to(torch.int16)
@@ -79,7 +83,7 @@ def _check_inputs(pages, scores, indices, owner, shared, sigmoid) -> int:
     ):
         raise ValueError(f"moe_post pages must be ROW_MAJOR bf16 [{TOP_K}, {rows}, {HIDDEN}], got {list(pages.shape)}")
     if (
-        tuple(int(v) for v in owner.shape) != (1, EXPERTS)
+        tuple(int(v) for v in owner.shape) not in ((1, EXPERTS), (OWNER_PAGES, EXPERTS))
         or owner.dtype != U16
         or owner.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
@@ -122,16 +126,19 @@ def moe_post_program(pages, scores, indices, owner, shared, sigmoid, out, *, row
     work = fp.split_work(HIDDEN_TILES, mesh)
     cores = fp.core_rectangle(work)
     stage_pages = rows * TOP_K + 1
-    named = [(name, index) for name, index, _dtype, _bytes, _pages in CBS] + [
+    cb_table = CBS + (CB_ZDONE,)
+    owner_pages = int(owner.shape[0])
+    named = [(name, index) for name, index, _dtype, _bytes, _pages in cb_table] + [
         ("top_k", TOP_K),
         ("has_sig", 0 if sigmoid is None else 1),
         ("stage_pages", stage_pages),
         ("owner_bytes", OWNER_BYTES),
         ("route_contiguous", route_contiguous(scores, indices)),
+        ("owner_pages", owner_pages),
     ]
     cbs = [
         fp.cb_descriptor(index, dtype, page_bytes, stage_pages if pages_ is None else pages_, cores)
-        for _name, index, dtype, page_bytes, pages_ in CBS
+        for _name, index, dtype, page_bytes, pages_ in cb_table
     ]
     sig = shared if sigmoid is None else sigmoid  # the absent sigmoid's accessor args still have to be laid out
     reader = fp.reader_kernel(
@@ -166,22 +173,31 @@ def moe_post_program(pages, scores, indices, owner, shared, sigmoid, out, *, row
     writer = fp.writer_kernel(
         KERNELS["writer"],
         cores,
-        fp.accessor_args(out),
-        [(w.core, [out.buffer_address(), w.start]) for w in work],
+        [*fp.accessor_args(out), *fp.accessor_args(sig)],
+        [(w.core, [out.buffer_address(), w.start, sig.buffer_address()]) for w in work],
         named=named,
     )
     compute = fp.compute_kernel(
-        KERNELS["compute"], cores, [], named=named, fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True
+        KERNELS["compute"],
+        cores,
+        [],
+        named=named,
+        fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest=True,
     )
     return fp.program_descriptor([reader, writer, compute], cbs=cbs)
 
 
-def moe_post(pages, scores, indices, owner, shared, *, sigmoid=None, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+def moe_post(
+    pages, scores, indices, owner, shared, *, sigmoid=None, memory_config=ttnn.DRAM_MEMORY_CONFIG, owner_spread=None
+):
     """The layer's local MoE sum ``[1, 1, rows, 2560]`` bf16 TILE: the score-weighted sum of the owned slots of
     ``pages`` (``moe_compute``'s ``[10, rows, 2560]`` ROW_MAJOR combine buffer; unowned slots are never read) plus
     ``shared``. ``shared`` is the gated shared partial, or the ungated down-linear shard when ``sigmoid`` (its
     column-broadcast sigmoid tile) is given; ``owner`` is this device's ``[1, 512]`` uint16 expert owner row."""
 
+    if owner_spread is not None:
+        owner = owner_spread  # ``owner`` in one page per DRAM bank
     rows = _check_inputs(pages, scores, indices, owner, shared, sigmoid)
     mesh = pages.device()
     out = fp.stamp_topology(fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, memory_config), pages)
@@ -203,7 +219,9 @@ def _compute_config(mesh):
     )
 
 
-def moe_post_composed(pages, scores, indices, owner, shared, *, sigmoid=None, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+def moe_post_composed(
+    pages, scores, indices, owner, shared, *, sigmoid=None, memory_config=ttnn.DRAM_MEMORY_CONFIG, owner_spread=None
+):
     """The composed chain on one chip, op for op as the model issues it.
 
     On one chip ``cluster_axis=1`` keeps expert ``e`` when the mapping row says owner 0, so the mapping is
@@ -268,12 +286,13 @@ def local_sum_rows(result) -> torch.Tensor:
 
 
 def _gate_inputs(mesh, capture, positions, layer):
-    """The capture's ``moe_pages``, routing and device 0's gated shared partial as the chain's inputs; the slots device
-    0 does not own are zeroed as the fill leaves them."""
+    """The capture's ``moe_pages``, routing and ``GATE_DEVICE``'s gated shared partial as the chain's inputs; the slots
+    that device does not own are zeroed as the fill leaves them."""
 
+    device = GATE_DEVICE
     index = [capture["positions"].index(p) for p in positions]
     rows = len(positions)
-    owner = owner_rows()[0]
+    owner = owner_rows()[device]
     indices = capture["router_indices"][index, layer].to(torch.int64).reshape(rows, TOP_K)
     scores = capture["router_scores"][index, layer].to(torch.bfloat16).reshape(rows, TOP_K)
     pages = (
@@ -285,7 +304,7 @@ def _gate_inputs(mesh, capture, positions, layer):
     )
     owned = owner[indices].bool().t()  # [top_k, rows]
     pages[~owned] = 0.0
-    shared = capture["shared_partial"][index, layer, 0].to(torch.bfloat16).reshape(1, 1, rows, HIDDEN)
+    shared = capture["shared_partial"][index, layer, device].to(torch.bfloat16).reshape(1, 1, rows, HIDDEN)
     dram = ttnn.DRAM_MEMORY_CONFIG
     return {
         "pages": ttnn.from_torch(

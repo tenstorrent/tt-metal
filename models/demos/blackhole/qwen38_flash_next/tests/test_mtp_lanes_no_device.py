@@ -69,6 +69,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     source_segment,
     use_aliasing_view,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import final_mixer as final_mixer_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
@@ -498,6 +499,7 @@ def test_lane_kv_and_compressed_writes_commit_each_lanes_own_prefix(fake, positi
 # --------------------------------------------------------------------------- GDN lane rows
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize(
     "lanes,rows,accepted,active",
     (
@@ -595,6 +597,7 @@ def _seeded_ple_state(module, seed: int, context):
     return state
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize(
     "lanes,rows,accepted,active",
     ((4, 5, (0, 2, 4, 1), (1, 1, 0, 1)), (3, 4, (3, -1, 0), (1, 1, 1)), (6, 5, (4, 4, 4, 4, 4, 4), (1, 1, 1, 1, 1, 1))),
@@ -1053,6 +1056,7 @@ def test_pack_slices_of_a_one_layer_family_are_owned_not_the_pack(fake):
     assert all(torch.equal(s[0], t[1]) for s, t in zip(second.torch_shards(), two.torch_shards()))
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("lane,phase", ((0, 0), (2, 1), (3, 3), (1, 2)))
 def test_gdn_lane_import_lands_the_recurrent_state_and_the_ring_history_in_one_lane(fake, gdn_weights, lane, phase):
     use_aliasing_view(fake.ttnn)
@@ -1139,6 +1143,7 @@ def test_qsa_lane_import_lands_the_kv_slab_the_blocks_and_the_raw_history_in_one
     assert torch.count_nonzero(history[others].float()) == 0
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("lane,context", ((0, None), (2, (11, 7)), (3, (95859, 2))))
 def test_ple_lane_import_lands_the_nine_slots_and_the_context_in_one_lane(fake, lane, context):
     use_aliasing_view(fake.ttnn)
@@ -1258,6 +1263,7 @@ class _FakeLaneMoE:
         return None
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize(
     "drafts,positions,accepted",
     (
@@ -1630,6 +1636,7 @@ def _seed_lane(verify, lane: int, seed: int, position: int, context) -> None:
     verify.positions.write_lane(lane, position)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("lane,target,position", ((2, 2, 30), (2, 0, 30), (3, 1, 100), (0, 3, 1)))
 def test_lane_image_round_trip_restores_every_family_bitwise_and_leaves_the_other_lanes(
     expect_error, fake, monkeypatch, gdn_weights, lane, target, position
@@ -1676,6 +1683,7 @@ def test_lane_image_round_trip_restores_every_family_bitwise_and_leaves_the_othe
         drafts=rows - 1,
         layers=(qsa_layer, gdn_layer),
         alignment=SimpleNamespace(layer_state=alignment_layer),
+        qsa_lane_constants=SimpleNamespace(paging=None),  # flat caches: ``lane_verify_paged`` is False
         positions=mtp_lanes.Qwen38TTNNMTPLanePositions.allocate("mesh", FakeContract(), [10, 20, 30, 40], lanes=lanes),
         pass_contexts=[(None,) * (rows + 1) for _ in range(lanes)],
     )

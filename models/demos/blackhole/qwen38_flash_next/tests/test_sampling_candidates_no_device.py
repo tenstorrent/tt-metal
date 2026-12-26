@@ -330,6 +330,7 @@ def test_same_seed_same_stream_different_seed_differs_and_temperature_zero_is_gr
 # --- the readback row ----------------------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_row_layout_and_parser_round_trip_with_exact_ids_and_values() -> None:
     assert SAMPLING_CANDIDATE_ROW_SHAPE == (1, 1, 1, 2 * TP_SIZE * K) == (1, 1, 1, 256)
     assert K % TILE_SIZE == 0  # the per-shard [values | ids] pack is a tile-aligned concat

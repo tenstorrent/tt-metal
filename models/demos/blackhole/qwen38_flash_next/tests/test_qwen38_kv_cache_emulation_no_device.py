@@ -16,6 +16,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_kv_cache_emulation as kv
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_reference_corpus as corpus
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.qsa import Qwen38QSA, Qwen38QSADimensions, Qwen38QSAWeights
 
 
@@ -407,6 +408,7 @@ def _run(attention: Qwen38QSA, hidden: torch.Tensor, chunks: tuple[int, ...]):
     return torch.cat(outputs, dim=1), state
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_rounding_qsa_is_bitwise_the_oracle_at_the_identity():
     generator = torch.Generator().manual_seed(21)
     weights = _synthetic_weights(generator)
@@ -421,6 +423,7 @@ def test_rounding_qsa_is_bitwise_the_oracle_at_the_identity():
         assert torch.equal(got_state.raw_index_keys, expected_state.raw_index_keys)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_rounding_qsa_holds_rounded_kv_and_captures():
     generator = torch.Generator().manual_seed(22)
     weights = _synthetic_weights(generator)
@@ -447,6 +450,7 @@ def test_rounding_qsa_holds_rounded_kv_and_captures():
     assert first["query"].shape == (1, 4, 4, 32)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_install_kv_rounding_wraps_only_qsa_layers_and_composes():
     class _Layer:
         def __init__(self, attention):

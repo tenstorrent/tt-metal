@@ -41,6 +41,10 @@ TWO_WORKER_PROJECTIONS: dict[tuple[int, int], int] = {
     (2560, 3072): 8,
     (2560, 8192): 40,
     (2560, 7040): 40,
+    (2560, 2112): 8,
+    (768, 2560): 8,
+    (2560, 1536): 8,
+    (2560, 8000): 40,
 }
 # Decode linears, by (K, N), that run tt-metal's multi-core DRAM-sharded pipeline (``use_multicore_pipeline``) on
 # PIPELINE_WORKERS_PER_DRAM_BANK cores per bank: the LM-head chunks and the final mixer's up projection. The per-layer
@@ -275,6 +279,21 @@ def validate_dram_sharded_weight(tensor, mesh_device, k: int, n: int, *, num_wor
             )
 
 
+# Wider in0_block_w for the TP=8 decode projections, keyed by the
+# per-device (K, N).  x24 single-device sweep: bitwise equal to the narrow block on 4 seeds, same activation cores and
+# readers; x31 end to end at TP=8 B=1: -0.79 ms per token, tokens unchanged.
+MM_WIDE_BLOCKS: dict[tuple[int, int], int] = {
+    (2560, 2112): 10,  # GDN in-proj qkvzab
+    (768, 2560): 6,  # GDN / QSA out-proj
+    (2560, 2304): 20,  # QSA merged projection
+    (2560, 512): 16,  # MoE router
+    (2560, 352): 16,  # shared gate | up | scalar
+    (2560, 320): 16,  # MTP input mixer fc_embedding / fc_hidden: 10.3 -> 8.1 us
+    (2560, 8000): 10,  # LM-head chunk
+    (2560, 7040): 16,  # LM-head chunk
+}
+
+
 def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, num_workers_per_dram_bank: int = 1):
     """Activation memory config plus program config for one decode linear.
 
@@ -283,7 +302,11 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
     """
 
     tiles = bank_tiles(mesh_device, k, n, num_workers_per_dram_bank)
-    if num_workers_per_dram_bank != 1 and num_cores != TWO_WORKER_PROJECTIONS[(k, n)]:
+    if (
+        num_workers_per_dram_bank != 1
+        and (k, n) in TWO_WORKER_PROJECTIONS
+        and num_cores != TWO_WORKER_PROJECTIONS[(k, n)]
+    ):
         raise ValueError(
             f"two readers per bank for K={k}, N={n} were qualified with {TWO_WORKER_PROJECTIONS[(k, n)]} activation "
             f"storage cores, got {num_cores}"
@@ -298,6 +321,11 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
         raise ValueError(f"K={k} does not split into whole tiles over {num_cores} storage cores")
     k_tiles_per_core = k // (ttnn.TILE_SIZE * num_cores)
     in0_block_w = next(width for width in range(8, 0, -1) if k_tiles_per_core % width == 0)
+    if (k, n) in MM_WIDE_BLOCKS:
+        wide = MM_WIDE_BLOCKS[(k, n)]
+        if (k // ttnn.TILE_SIZE) % wide:
+            raise ValueError(f"wide in0_block_w {wide} does not divide the {k // ttnn.TILE_SIZE} K tiles of K={k}")
+        in0_block_w = wide
     activation_memory_config = ttnn.create_sharded_memory_config(
         (ttnn.TILE_SIZE, k // num_cores),
         storage_grid,

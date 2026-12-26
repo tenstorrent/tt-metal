@@ -160,6 +160,22 @@ struct IndexerKernelArgs {
     uint32_t meta_key_stripe_split = 1;
     uint32_t slot_rt_base = 0, slot_local_pages = 0, cb_meta_slot = 0, slot_cache_extent = 0;
     uint32_t vend_rt_base = 0;
+    // Page-table K (classic factory only): paged on/off, log2(tiles per block), page-table row entries (W), logical
+    // tiles per user (S/32), and the page-table window scratch CB.
+    uint32_t paged = 0;
+    uint32_t paged_tpb_log2 = 0;
+    uint32_t paged_pt_row_entries = 0;
+    uint32_t paged_user_tiles = 0;
+    uint32_t cb_pt = 0;
+    // Length-aware lanes (classic factory only): lane count N (0 = off), key tiles per lane, the two bound mailbox CBs
+    // (reader -> compute, reader -> writer); and row-write: consumed rows per key tile (0 = off) and key tiles per
+    // lane for the row map (0 = a single lane, rows 0..c-1).
+    uint32_t len_lanes = 0;
+    uint32_t len_lane_tiles = 0;
+    uint32_t cb_len_compute = 0;
+    uint32_t cb_len_writer = 0;
+    uint32_t row_write = 0;
+    uint32_t row_lane_tiles = 0;
     // Block maxima output (fused ring only) and the writer's scratch row pitch for it.
     bool block_max_out = false;
     uint32_t block_max_row_bytes = 0;
@@ -209,6 +225,17 @@ struct IndexerKernelArgs {
             {"cb_meta_slot", cb_meta_slot},
             {"slot_cache_extent", slot_cache_extent},
             {"vend_rt_base", vend_rt_base},
+            {"paged", paged},
+            {"paged_tpb_log2", paged_tpb_log2},
+            {"paged_pt_row_entries", paged_pt_row_entries},
+            {"paged_user_tiles", paged_user_tiles},
+            {"cb_pt", cb_pt},
+            {"len_lanes", len_lanes},
+            {"len_lane_tiles", len_lane_tiles},
+            {"cb_len_compute", cb_len_compute},
+            {"cb_len_writer", cb_len_writer},
+            {"row_write", row_write},
+            {"row_lane_tiles", row_lane_tiles},
             {"block_max_out", block_max_out ? 1u : 0u},
             {"block_max_row_bytes", block_max_row_bytes},
         };
@@ -367,18 +394,20 @@ inline uint32_t transport_to_tensor_rank(const operation_attributes_t& args, uin
                                     transport_rank, fused.mesh_rows, fused.mesh_cols, fused.snake_orientation);
 }
 
-// The two non-hashed runtime args derived from k's shape + the optionals. Single source for both create()
+// The two non-hashed runtime args derived from k's logical shape + the optionals. Single source for both create()
 // (bakes at miss) and override_runtime_arguments() (re-patches on a hit).
 struct PersistentCacheArgs {
-    uint32_t k_batch_page_offset;  // cache_batch_idx * Tt * Dt; 0 when not indexed
-    uint32_t kv_len_tiles;         // valid key prefix in tiles; full Tt when kv_len unset
+    // cache_batch_idx * Tt * Dt; 0 when not indexed. Page-table mode: the LOGICAL tile offset
+    // cache_batch_idx * Tt (Tt = S/32; none in the wide form), which the reader maps through the table.
+    uint32_t k_batch_page_offset;
+    uint32_t kv_len_tiles;  // valid key prefix in tiles; full Tt when kv_len unset
 };
-inline PersistentCacheArgs persistent_cache_args(const operation_attributes_t& attrs, const Tensor& k) {
-    const auto& shape = k.logical_shape();
+inline PersistentCacheArgs persistent_cache_args(const operation_attributes_t& attrs, const tensor_args_t& tensors) {
+    const auto shape = logical_k_shape(attrs, tensors);
     const uint32_t Tt = shape[2] / tt::constants::TILE_WIDTH;
     const uint32_t Dt = shape[3] / tt::constants::TILE_WIDTH;
     return {
-        .k_batch_page_offset = attrs.cache_batch_idx.value_or(0) * Tt * Dt,
+        .k_batch_page_offset = attrs.cache_batch_idx.value_or(0) * Tt * (attrs.has_paged_k() ? 1u : Dt),
         .kv_len_tiles = attrs.kv_len.value_or(shape[2]) / tt::constants::TILE_WIDTH};
 }
 
