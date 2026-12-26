@@ -52,7 +52,8 @@ def stuck(d, what):
 
 
 def rel(a, b):
-    return float(np.abs(a - b).max() / np.abs(b).max())  # 0: bit for bit
+    same = (a.view(np.uint32) == b.view(np.uint32)).all()
+    return 0.0 if same else max(float(np.abs(a - b).max() / np.abs(b).max()), 1e-45)  # 0: bit for bit, the sign of a zero too
 
 
 def tables(ram):

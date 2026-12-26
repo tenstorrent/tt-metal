@@ -317,7 +317,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
                 for c in range(4):
                     num[u] += np.concatenate(list(tile(r.raw(users[u], M.UOS, 16 * 1024, np.float32)[c])), 1)
                     den[u] += tile(r.raw(users[u], M.UOS + 16 * 4096, 1024, np.float32)[c])[0][:, 0]
-            rep("sums over all chips, per head", num.reshape(-1, 512), np.stack([x[2] for x in ref]).reshape(-1, 512), 3e-2)
+            rep("sums over all chips, per head", num.reshape(-1, 512), np.stack([x[2] for x in ref]).reshape(-1, 512), 1e-2)
             # score / 16 is 6 on average and up to 19: rounding the inputs to bf16 alone moves the divisors by up to 1.1e-2 (o, their quotient, by
             # 3e-3), so the first check can fail by the formats alone. The kernel's own error is the second: against fp64 on the inputs it had
             e = np.linalg.norm(den - np.stack([x[3] for x in ref]), axis=1) / np.linalg.norm(np.stack([x[3] for x in ref]), axis=1)
@@ -427,7 +427,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
     if kind == D.START:
         got = np.stack([r.raw(W[0], M.ROPE + 4096 * k, 1024, np.float32).reshape(4, 4, 16, 16).transpose(0, 2, 1, 3).reshape(4, 16, 64) for k in range(4)], 1)
         check("rotary values", abs(got - rope(t)).max() < 2e-6, f"max error {abs(got - rope(t)).max():.1e}")
-    lim = 0.05 if kind == D.MOE else 1e-2
+    lim = 0.05 if kind == D.MOE else 5e-3
     rep("streams after", r.v().reshape(4, 16, -1), s1.reshape(16, -1), lim)
     xs = r.mem[:, :, M.X // 4 : (M.X + 96 * 1024) // 4]
     check("next input identical on all cores and chips", (xs == xs[:1, :1]).all())
@@ -564,7 +564,7 @@ def layers(a, b, reps):
         others = [go(B, full, len(items)), go(A, np.arange(16) == 0, len(items))] if ok else []
         n = reps * len(items)
         tm = go(A, full, n) if ok else None
-    rep(f"streams after layer {b}", got.v().reshape(4, 16, -1), g.resid_in(b + 1).numpy()[A].reshape(16, -1), 0.15)
+    rep(f"streams after layer {b}", got.v().reshape(4, 16, -1), g.resid_in(b + 1).numpy()[A].reshape(16, -1), 0.1)
     xs = got.mem[:, :, M.X // 4 : (M.X + 96 * 1024) // 4]
     check("next input identical on all cores and chips", (xs == xs[:1, :1]).all())
     bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))

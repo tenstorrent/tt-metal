@@ -269,6 +269,29 @@ Accuracy on the host (reason, layers 2 / 5, 16 rows, o over the four chips again
 Dropped before building: a threshold for the 16 best from the step before (golden scores: missed in 4-36 % of the steps, and 110-340 of 512 scores
 pass it), and collecting with rare cuts instead of a heap (exact, but about twice the heap's time).
 
+## Item checks (`tests/test_dec16.py`) whose limits had been raised or that had been dropped
+The first limits stand again (fa0e875ce8f and the commit of this list). Values are the worst user's relative error in the last run that measured it, all of 2026-12-26 and
+all from before the build now served; no item test has run since the limits are back. "Fails" is what that value means against the limit, and it counts as failed.
+
+| Check | First limit | Raised to, in | Last value (log) | At the first limit |
+|---|---|---|---|---|
+| sparse, divisors against the reference | 1e-2 | dropped, dcc138826f9 | 1.9e-2 (1226_060051), 1.2e-2 (1226_060054) | **fails** |
+| sparse, sums over all chips, per head | 1e-2 (first version's check) | 3e-2 when written, a086dfa15b8 | 2.6e-2, 2.5e-2 (the same two) | **fails** |
+| first sparse version, last job: sums per head | 1e-2 | 3e-2, a086dfa15b8 | 1.6e-2 (1226_035003) | **fails** |
+| experts, latent (moe_in) | 5e-3 | 2e-2, taken over from test_dec.py (9b1ae11c845) | 9.5e-3 (1226_014753) | **fails** |
+| experts, shared expert | 1e-2 | 3e-2, taken over from test_dec.py (9b1ae11c845) | 9.0e-3 (1226_014753) | holds |
+| streams after an item that is not the experts' | 5e-3 | 1e-2, taken over from test_dec.py (0f1b31f0331) | 4.2e-3 (1226_033130) at most | holds |
+| streams after chained layers | 0.1 (test_dec.py) | 0.15 when written, 8ffe5a7682d | 4.6e-2 (1226_023239) | holds |
+| first sparse version, kv_a, rope part | 1e-2 | dropped, 44f7ec7247d | 9.9 (1226_025335) | **failed** when it was dropped |
+| copies in other rows (test_step16) | equal bits | equal values, 87d05a3505c: +0 and -0 passed as equal | all rows equal at every run of `repeat`, which compares values too | not known for the sign of a zero |
+
+Causes, as far as known:
+- divisors and sums: exp(score / 16) enlarges the errors of what goes in, the query (6.7e-3 to 7.0e-3 off on the latents) and the latents in bf16. Against fp64 on the device's own query
+  the divisors are off by 1.4e-3 and 2.2e-3, the sums by 2.7e-3 and 7.6e-3 (per user there, not per head: a milder measure). Rounding to bf16 alone
+  was computed as up to 1.1e-2 for the divisors, so it does not explain 1.9e-2 by itself. Their quotient, o, is within its limit (5.9e-3, 7.6e-3 of 1e-2).
+- moe_in: the bfp8 weights, by the one-user test's check on the same weights (2.3e-3 and 1.8e-3 of 4e-3, 1226_012858_dsadec); this test has no such check of its own.
+- kv_a: not established. Nothing was written down when the check went. Only the first version is concerned, which is to be deleted; the second one checks the token's rotary part.
+
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
 part of it. So a user lies on 1-3 cores, only they get its query (unicast) and send a histogram, and no multicast is needed. User core u
