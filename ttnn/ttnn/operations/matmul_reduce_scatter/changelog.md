@@ -38,3 +38,29 @@
 - **Golden slice** (`test_op` -k bf8b-activation / bf4b-weight cells + the 640×1536×2048 shape): 320 passed, 0 failed.
   Precision probe (4x1, cluster_axis 0): bf8b×bf4b PCC 0.999999, rel-RMS 1.6e-3; bf16×bf4b 0.999993 / 5.0e-3.
 - Acceptance test 12/12 (bit-exact cases untouched).
+
+## Perf 1
+
+**Reference** (measured before any experiment, the instrumented op at e02ac11c53a, `perf_focus_measure.py` =
+eval/ccl_perf protocol on a (1,4) FABRIC_2D mesh, 5 experiments × 100 patterns × 5 calls, fp32 output; JSON in
+`generated/solo_perf/r1_ref/`):
+
+| Case | fastest | slowest | per chip (dev0..3) |
+|---|---|---|---|
+| K=1792 (perf focus) | 318.5 µs | 334.4 µs | 327.6 / 332.1 / 324.8 / 326.2 |
+| K=640 | 256.2 µs | 263.0 µs | 259.6 / 259.3 / 259.3 / 259.3 |
+
+**Breakdown** (stage zones, MRS_ZONES=1, one call; `generated/solo_perf/r1_ref/zones_K*.txt`):
+
+| Stage | K=1792 | K=640 | Part SOL / note |
+|---|---|---|---|
+| matmul (c_mm, 4 slices) | 117 µs | 45 µs | 85 / 30 µs (HiFi4, 110 cores) |
+| end-chip link active (ps_unit − ps_stage_wait) | ~222 µs | ~223 µs | 10.81 MB / 2 links → ~24.3 GB/s per link (prompt: 22.5–24 measured on this Galaxy; rated 50) |
+| end-chip sender idle on staged data | 52 µs (29 first slice + 23 mid-run) | 27–31 µs (11 + ~18) | pull of one 32 KB piece per barrier |
+| middle chips: relay adds start | after all 4 MMs (117 µs) | after 45 µs | MM_LEAD = G |
+| middle chips: kernel span vs end chips | 331 vs 281 µs | 261 vs 257 µs | the tail |
+
+Back to back (the harness) the ready fence couples consecutive calls, so every chip runs at the pace of the slowest:
+on K=1792 the middle chips' ~50 µs tail is the fastest chip's loss too (318 µs vs 281 µs single-call end chip).
+Ranked headroom: (1) K=1792 middle-chip tail ~50 µs (OVERLAP); (2) end-chip sender starvation 20–23 µs mid-run on both
+cases (TRANSPORT); (3) matmul 32 µs over SOL at K=1792 / 15 µs at K=640 (compute; feeds the tail and the first send).
