@@ -1,6 +1,12 @@
 // K core, data movement A (NoC 0): reads the window ahead, puts the new token into it and into the ring in DRAM, sends o of
 // heads 0-7. Args: user
 #include "u_k_dm.hpp"
+#if HAS_DSA
+#include "d_a.hpp"
+#endif
+#ifndef K_SPARSE_ONLY
+#define K_SPARSE_ONLY 0
+#endif
 using namespace d16;
 static uint32_t ring;
 inline uint64_t page(uint32_t p, uint32_t off) { return get_noc_addr_from_bank_id<true>(p & 7, ring + (p >> 3) * KUNIT + off); }
@@ -18,18 +24,23 @@ void kernel_main() {
     stuck_at = B + STUCK + 16 * DM1;
     ring = get_common_arg_val<uint32_t>(KA_RING);
     uint32_t wcore[K_HEADS];
+#if HAS_DSA
+    dsa::start();
+#endif
     for (uint32_t h = 0; h < K_HEADS; ++h) wcore[h] = Tx::core(get_common_arg_val<uint32_t>(KA_W + h));
     k_layers(B, DM1, me, [] { invalidate_l1_cache(); }, [](uint32_t a, uint32_t v) { wait_for(a, v); }, [&](const KLayer& y) {
+        if (K_SPARSE_ONLY) return;
         if (y.pos < 0) return skip_out(B, 0, y.seq);
+        wait_for(B + S_GO, y.jobs);  // the sparse layers' kernels share the space, also with what other cores send
         for (uint32_t h = 0; h < 16; ++h) {  // exp(sink) of head h in the even columns of row h
             const uint32_t v = L(B + KSINK + y.sub * 64)[h];
             for (uint32_t c = 0; c < 16; c += 2) L(B + KT)[16 * h + c] = v;
         }
-        const uint32_t p = y.pos, ip = (p >> 5) & 15, r = p & 31, pg = y.first + ((p >> 5) & 31), lp = B + KL + ip * KUNIT;
+        const uint32_t p = y.pos, ip = (p >> 5) & 15, r = p & 31, pg = y.first + ((p >> 5) & 31), lp = B + kl(ip);
         for (uint32_t k = 0; k < K_UNITS; ++k) {  // users start at different banks. The unit of p: the older page (or zeros)
             const uint32_t i = (me + k) & 15, back = ((p >> 5) - i) & 15;
             const int32_t a = (int32_t)(p >> 5) - (int32_t)(back ? back : 16);
-            if (a >= 0) noc_async_read(page(y.first + (a & 31), 0), B + KL + i * KUNIT, KUNIT); else zero_unit(B + KL + i * KUNIT);
+            if (a >= 0) noc_async_read(page(y.first + (a & 31), 0), B + kl(i), KUNIT); else zero_unit(B + kl(i));
         }
         noc_async_read_barrier();
         if (r) {  // its rows that are already of the current page
@@ -60,6 +71,15 @@ void kernel_main() {
         }
         stamp(B, DM1, y.item, 3);
         noc_async_write_barrier();
+    }, [&]([[maybe_unused]] const KJob& j) {
+#if HAS_DSA
+        dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, 0});
+        noc_async_write_barrier();
+        noc_semaphore_inc(dsa::kat(0, B + S_KJ), 1);
+#endif
     });
+#if HAS_DSA
+    dsa::finish();
+#endif
     noc_async_full_barrier();
 }

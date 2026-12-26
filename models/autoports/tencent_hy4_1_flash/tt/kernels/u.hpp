@@ -23,6 +23,9 @@ constexpr uint32_t S_TW = 224;                                                  
 constexpr uint32_t S_XG = 144, S_WTS = 304, S_QIN = 32, S_IDS = 48, S_MSG = 64, S_KM = 320, S_BW = 336, S_LX = 352, S_BEST = 416;      // hub, LX and BEST: 4 chips (Q, MX, ID, TW, MS, K, SC, X, H are multicast: no other use of their addresses anywhere)
 constexpr uint32_t S_KO = 144, S_KV = 48, S_QS = 64;                                                                                // W: o from the K cores; user core: the owners' parts of the token's latent
 constexpr uint32_t S_KROT = 144, S_KQ = 160, S_KTOK = 176, S_KWIN = 192;                                                  // K cores; KWIN: set by the core itself
+// sparse layers, one job per user: S_QF hub: users' query factors here (cleared by the hub); S_DO W: chips' sums, 4 a job; S_GO W and
+// window K cores: jobs that all 24 K cores have finished; S_KJ K core 0: the cores' reports of that, two a core
+constexpr uint32_t S_QF = 240, S_DO = 240, S_GO = 256, S_KJ = 272;
 constexpr uint32_t STUCK = 0x200, STATE = 0x280, STAMPS = 0x400;
 enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
 constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return STAMPS + who * 256 + (item & 3) * 64 + k * 4; }
@@ -63,6 +66,9 @@ constexpr uint32_t OKV = HIGH, OQB = OKV + 18 * H32, OG = OQB + 4 * H32, OV = OG
 // the sums of squares of the 32 W cores meet on the user core, the K core multiplies in the exponential.
 // WQN: w, 32 values per attention layer; WQX: those of the layer at hand in four rows; OQS: sums of squares; OQN: x w, bf16
 constexpr uint32_t WQN = OQA + H32, WQX = WQN + 42 * 128 + 128, OQS = WQX + H32, OQN = OQS + H32, W_END = OQN + H16;
+// sparse layers: per user the chips' sums (d_map.h W_NUM, W_DEN), kv_a and index query as half tiles, the users' o one after the other. All is
+// used before the output projection writes OOP. QF: rms factors of the queries, a row per user, comes with Q
+constexpr uint32_t OSUM = PRIV, OSUM1 = 4352, DKV = OSUM + 16 * OSUM1, DIQ = DKV + 23 * H32, OLU = DIQ + 2 * H32, QF = SCORES;
 constexpr uint32_t OPD = HIGH, DGI = OPD + 8 * H32;                                                          // layer 0
 constexpr uint32_t OBEST = HIGH, BESTW = OBEST + T32;                                                        // sampler
 // owners: 96 hidden values = 3 half tiles j. IN [j][W core], IN2 [j][8 banks, up projection, -], P [2][chip][j]
@@ -82,11 +88,15 @@ constexpr uint32_t GI = PRIV, GS = GI + WS * H16, UT = GS + T32, UO = UT + 4 * T
 constexpr uint32_t LATS = 18, ULAT = TBIAS + 42 * 2048, UROT = ULAT + T32, UTOK = UROT + T32, UQS = UTOK + 2048, UQK = UQS + T32, LNW = UQK + T32, UW = LNW + 42 * 2048;  // UW: weights on their way, 16 B apart. UQS: sums of squares of the query [32], then zeros; UQK: log2(e) / 16 / rms
 // K cores (u_k.hpp), core c serves user c. Constants: KSINK exp(sink) of the 16 heads per attention layer, fp32. State: none, the rings are in DRAM
 constexpr uint32_t KUNIT = 40960, KSLOT = 1040, KNQ = 20, KTOKEN = 1280;
-constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + T32, KO = KT + T32, KL = KO + 16 * 1024, KEND = KL + 16 * KUNIT;
+constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + T32;
+// the block of the sparse layers' kernels (d_map.h) lies at 0x42000, its counters first, its constants from 0xE0000 to 0xFF800. The window
+// shares its working space: units 0-11 at KL, 12-15 at KL2. KROPE: cos, sin of a job's position
+constexpr uint32_t DBLK = 0x42000, KL = 0x42400, KROPE = 0x102000, KL2 = 0x10A800, KO = KL2 + 4 * KUNIT, KEND = KO + 16 * 1024;
+constexpr uint32_t kl(uint32_t i) { return i < 12 ? KL + i * KUNIT : KL2 + (i - 12) * KUNIT; }
 // hub
 constexpr uint32_t RHI = PRIV, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,
                    TOK = BESTS + 512, LINE = TOK + 128, HIST = LINE + 128;  // HIST: [256 feeds][16]
 constexpr uint32_t UBITS = EMB + 0x1000, TWH = UBITS + 1024;  // the users' bits [16][16 words], the weights before their multicast (zeros between items)
 // lanes
-constexpr uint32_t LS1 = PRIV, LS2 = LS1 + 8 * H32, LS3 = LS2 + 12 * P2ST, LSE = LS3 + 2 * 16 * PST, LSB = LSE + 5 * 16 * PST, LCNT = LSB + 256;  // LCNT: a counter per slot (16 owners, the hub), 16 B apart
+constexpr uint32_t LS1 = PRIV, LS2 = LS1 + 8 * H32, LS3 = LS2 + 12 * P2ST, LSE = LS3 + 2 * 16 * PST, LSB = LSE + 5 * 16 * PST, LCNT = LSB + 256, LDSA = 0xA8000;  // LDSA: the sparse layers' lane block. LCNT: a counter per slot (16 owners, the hub), 16 B apart
 }  // namespace d16

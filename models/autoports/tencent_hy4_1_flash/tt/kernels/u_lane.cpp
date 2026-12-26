@@ -3,6 +3,9 @@
 // Args: lane index, its 16 owners, the two fabric connections
 #include "fab_ring.hpp"
 #include "u_dm.hpp"
+#if HAS_DSA
+#include "d_lane.hpp"
+#endif
 using namespace d16;
 void kernel_main() {
     U_ARGS;
@@ -45,6 +48,10 @@ void kernel_main() {
 #endif
         }
     };
+#if HAS_DSA
+    dsa::LaneSend sparse{me, chip, dsa::arg(dsa::A_L), dsa::arg(dsa::A_B)};
+    sparse.init();
+#endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
         if (kind == START) continue;
@@ -88,10 +95,18 @@ void kernel_main() {
             }
             stamp(B, DM0, it, 1);
         }
+#if HAS_DSA
+        if (kind == DSA) wait_for(B + S_X, it + 1);  // the header is this step's
+        if (kind == DSA)
+            for (uint32_t u = 0; u < U; ++u) if ((int32_t)L(B + HDR + 4 * H_POS)[u] >= 0) sparse.item(r, l);
+#endif
         phase(0, 16, [&](uint32_t s) { all(B + LS3 + ((it & 1) * 16 + s) * PST, 3 * H16 + TAIL, xy[s], B + P + ((it & 1) * 4 + chip) * PST); });
         stamp(B, DM0, it, 2);
     }
     noc_async_writes_flushed();
+#if HAS_DSA
+    sparse.save();
+#endif
     r.close();
     l.close();
     noc_async_full_barrier();

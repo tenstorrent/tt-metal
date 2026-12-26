@@ -2,6 +2,13 @@
 // o = P . L over the window, divided by exp(the head's sink logit) + the sum of all exponentials. L1 holds bf16; DEST and the SFPU fp32.
 // Positions before the start of the text are zeros in the window: they add exp(0) = 1 each, which the divisor takes off.
 #include <cstdint>
+#if HAS_DSA
+#include "d_c.hpp"
+#define now k_now
+#endif
+#ifndef K_SPARSE_ONLY
+#define K_SPARSE_ONLY 0
+#endif
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -133,16 +140,24 @@ inline void exp_here() {  // on the half of DEST about to be packed, while the n
 
 void kernel_main() {
     B = get_common_arg_val<uint32_t>(d16::A_BASE);
-    const uint32_t me = get_arg_val<uint32_t>(0), Q = B + d16::KQ, P = B + d16::KP, L = B + d16::KL;
+    const uint32_t me = get_arg_val<uint32_t>(0), Q = B + d16::KQ, P = B + d16::KP;
     // The order of every sum is the one-user program's. (q tile, window tile): the rotary pairs first, they arrive before qv
     constexpr uint32_t NROT = 6;
     constexpr uint8_t RQ[6] = {16, 17, 18, 19, 16, 17}, RL[6] = {16, 17, 16, 17, 18, 19};
+#if K_SPARSE_ONLY
+    compute_kernel_hw_startup<SrcOrder::Reverse>(dsa::C_L, dsa::C_P, dsa::C_P);
+#else
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_IN0, CB_IN1, CB_OUT);
-    sfpu_row_sum_init();
+#endif
+#if HAS_DSA
+    dsa::start();
+#endif
     k_layers(B, d16::TR, me, [] { ckernel::invalidate_data_cache(); }, [](uint32_t a, uint32_t v) { wait_until(a, v, [&] { return (int32_t)(*W(a) - v) >= 0; }); }, [&](const KLayer& y) {
+#if !K_SPARSE_ONLY
         const uint32_t seq = y.seq;
         const int32_t pos = y.pos;
         if (pos < 0) return;
+        pack_reconfig_data_format<true>(CB_OUT);
         [[maybe_unused]] const float bias = (float)(pos >= 511 ? 0 : pos - 511);  // - (positions that do not exist)
         // scores of four units at once: the same latent tile of consecutive units lies KNQ tiles apart
         reconfig_full_operand<SrcOrder::Reverse>(CB_IN0, CB_IN1);
@@ -157,7 +172,7 @@ void kernel_main() {
                 const uint32_t n = j - NROT, q = j < NROT ? RQ[j] : (n >> 1) + 8 * (n & 1), l = j < NROT ? RL[j] : q;
                 if (i == 0) UNPACK((wait_eq(Q + q * d16::KSLOT + 1024, seq)));
                 UNPACK((set_rd(CB_IN0, Q + q * d16::KSLOT)));
-                UNPACK((set_rd(CB_IN1, L + i * d16::KUNIT + l * K_LT)));
+                UNPACK((set_rd(CB_IN1, B + d16::kl(i) + l * K_LT)));
                 matmul_block(CB_IN0, CB_IN1, 0, 0, 0, 1, K_CT, 1, 1);
             }
             tile_regs_commit();
@@ -200,7 +215,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < 16; ++j) {
                 const uint32_t k = (d + j) & 15;
                 UNPACK((set_rd(CB_IN0, P + k * d16::KSLOT)));
-                UNPACK((set_rd(CB_IN1, L + k * d16::KUNIT + d * K_LT)));
+                UNPACK((set_rd(CB_IN1, B + d16::kl(k) + d * K_LT)));
                 matmul_block(CB_IN0, CB_IN1, 0, 0, 0, 0, K_CT, 1, 1);
             }
             MATH((_llk_math_eltwise_unary_sfpu_params_(scale, 0, VectorMode::None, K_CT)));
@@ -212,5 +227,25 @@ void kernel_main() {
             cb_push_back(SIG_B, 1);
             tile_regs_release();
         }
+#endif
+    }, [&]([[maybe_unused]] const KJob& j) {
+#if HAS_DSA
+#ifdef TRISC_UNPACK
+        for (uint32_t t = 0; t < 2; ++t)  // cos, sin of the user's position, 64 values each, from the step's tables
+            for (uint32_t f = 0; f < 4; ++f)
+                for (uint32_t c = 0; c < 16; ++c) W(B + d16::KROPE + 256 * t + 64 * f)[c] = W(B + d16::ROPE + (2 + t) * d16::T32 + 1024 * f + 64 * j.user)[c];
+        (void)*W(B + d16::KROPE + 508);
+#endif
+#ifdef TRISC_MATH  // the window's exponentials, on the pack thread, use other constants. The page table comes after that thread's last ones
+        dsa::wait_ge(B + d16::DBLK + dsa::C_PT, j.seq);
+        sfpi::vConstFloatPrgm0 = ckernel::sfpu::EXP_21F_ONE_LN2 / 16;
+        sfpi::vConstFloatPrgm1 = ckernel::sfpu::EXP_21F_C1;
+        sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2;
+#endif
+        dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, B + d16::KROPE});
+#endif
     });
+#if HAS_DSA
+    dsa::finish();
+#endif
 }

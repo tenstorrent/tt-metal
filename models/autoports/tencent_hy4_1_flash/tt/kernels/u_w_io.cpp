@@ -3,6 +3,9 @@
 // For size: the five kernels of a W core share 69 KB, and this one mostly waits. Saves 2 KB
 #pragma GCC optimize("Os")
 #include "u_dm.hpp"
+#if HAS_DSA
+#include "d_dm.h"
+#endif
 using namespace d16;
 constexpr uint32_t H = 16, HE = 7;
 void kernel_main() {
@@ -10,7 +13,8 @@ void kernel_main() {
     U_WHO(DM1);
     const uint32_t w = get_arg_val<uint32_t>(0), r = w & 3, bank = w >> 2;
     const uint32_t hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t &eng = cnt[0], &swa = cnt[1];
+    uint32_t &eng = cnt[0], &swa = cnt[1], &jobs = cnt[2];
+    (void)jobs;
     const uint32_t users = 1 + OWN + 4 + U;
     auto kcore = [&](uint32_t u) { return get_arg_val<uint32_t>(1 + OWN + 4 + u); };
     auto owner = [&](uint32_t o, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + o), B + addr); };
@@ -129,6 +133,64 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(get_arg_val<uint32_t>(users + u), B + S_QS), 1);
             }
+#if HAS_DSA
+            if (kind == DSA) {  // the sparse layers' kernels take one user at a time, each value where the one-user program puts it
+                using namespace dsa;
+                const uint32_t K0 = dsa::arg(A_B), LB = dsa::arg(A_L);
+                d16::take(H);  // kv_a
+                d16::take(H);  // index query
+                d16::take(H);  // the head's query: its plain part goes to the bank
+                if (r < 3)
+                    write_and_count(4, [&](uint32_t q) { noc_async_write(B + AO, peer(q, QP + r * 2 * H16), 2 * H16); }, [&](uint32_t q) { return peer(q, S_PAIR); });
+                d16::take(H);  // query on the latents
+                stamp(B, DM1, it, 0);
+                const volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(B + HDR + 4 * H_POS);
+                auto one = [](uint32_t src, uint64_t dst, uint32_t len) { noc_async_write_one_packet(src, dst, len); };
+                auto job = [&](uint32_t u) {
+                    auto row = [&](uint32_t base, uint32_t t, uint32_t f, uint32_t size) { return B + base + t * size + f * (size >> 1) + u * (size >> 5); };
+                    for (uint32_t i = 0; i < 12; ++i) {  // 64 values each: latent 8, rotary part, token key 2, head weights
+                        const uint32_t p = (i + 11 + w) % 12;
+                        for (uint32_t f = 0; f < 4; ++f) one(row(DKV, 2 * p + (f >> 1), f & 1, H32), kat(8 + p, K0 + SUMIN + w * 256 + f * 64), 64);
+                    }
+                    for (uint32_t f = 0; f < 4; ++f) one(row(DIQ, f >> 1, f & 1, H32), kat(bank, K0 + SUMIN + r * 256 + f * 64), 64);
+                    noc_async_writes_flushed();
+                    for (uint32_t p = 0; p < 12; ++p) noc_semaphore_inc(kat(8 + p, K0 + C_SUM), 1);
+                    noc_semaphore_inc(kat(bank, K0 + C_SUM), 1);
+                    const uint32_t dst = LB + LX1 + chip * X1 + bank * 32, lane = dsa::arg(A_LXY + (r >> 1));
+                    if (r == 3)
+                        for (uint32_t f = 0; f < 4; ++f) one(row(OQR, f >> 1, f & 1, H16), dsa::at(dsa::arg(A_LXY + (f >> 1)), dst + (16 + (f & 1)) * 256), 32);
+                    for (uint32_t i = 0; i < 8; ++i) one(row(OQV, i >> 1, i & 1, H16), dsa::at(lane, dst + ((r & 1) * 8 + i) * 256), 32);
+                    noc_async_writes_flushed();
+                    if (r == 3)
+                        for (uint32_t l = 0; l < 2; ++l) noc_semaphore_inc(dsa::at(dsa::arg(A_LXY + l), LB + L_OWN + 16), 1);
+                    noc_semaphore_inc(dsa::at(lane, LB + L_OWN + 16), 1);
+                };
+                auto result = [&](uint32_t u) {  // a user's o, 32 pieces of 16 values, to row u of the next product's input
+                    d16::take(H);
+                    for (uint32_t f = 0; f < 32; ++f) one(B + OLU + u * 1024 + f * 32, get_noc_addr(B + OL + f * 512 + u * 32), 32);
+                };
+                uint32_t last = U;
+                for (uint32_t u = 0; u < U; ++u) {
+                    if (pos[u] < 0) continue;
+                    d16::wait_for(B + S_GO, jobs);      // the K cores are done with the job before,
+                    d16::wait_for(B + S_DO, 4 * jobs);  // and so are the other chips: they have sent its sums
+                    ++jobs;
+                    job(u);
+                    if (last < U) result(last);
+                    last = u;
+                }
+                stamp(B, DM1, it, 1);
+                if (last < U) result(last);
+                noc_async_write_barrier();
+                give(HE);
+                stream_owners(OWN, 3, OOP);
+                stamp(B, DM1, it, 3);
+                noc_async_writes_flushed();
+                d16::wait_for(B + S_X, it + 2);
+                stamp(B, DM1, it, 4);
+                continue;
+            }
+#endif
             take(H);
             to_owners(LATS, 1, OKV);  // the token's latent and rotary part
             take(H);

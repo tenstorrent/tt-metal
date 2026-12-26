@@ -320,6 +320,36 @@ inline void u_qscale() {
     a = colsum_(dst_reg[160]);
     dst_reg[160] = rsqrt(a * (1.0f / 1024.0f) + RMS_EPS) * (1.4426950408889634f / 16.0f);
 }
+inline void u_qrms() {  // the same without the scores' log2(e) / 16
+    vFloat a = dst_reg[160] * (16.0f / 1.4426950408889634f);
+    dst_reg[160] = a;
+    dst_reg[161] = a;
+}
+// half tiles 0-2 times the row's value in half tile 3
+inline void u_rows3() {
+    for (int g = 0; g < 4; ++g) {
+        vFloat f = dst_reg[96];
+        dst_reg[0] = dst_reg[0] * f; dst_reg[1] = dst_reg[1] * f; dst_reg[8] = dst_reg[8] * f; dst_reg[9] = dst_reg[9] * f;
+        dst_reg[32] = dst_reg[32] * f; dst_reg[33] = dst_reg[33] * f; dst_reg[40] = dst_reg[40] * f; dst_reg[41] = dst_reg[41] * f;
+        dst_reg[64] = dst_reg[64] * f; dst_reg[65] = dst_reg[65] * f; dst_reg[72] = dst_reg[72] * f; dst_reg[73] = dst_reg[73] * f;
+        dst_reg += 2;
+    }
+}
+// sparse layers (dsa_out in dec_w_c.cpp). tiles 0, 1 = a user's sums of the chips [4 x 512], tile 2 rows 0-3 = their divisors; -> [512] / (sum of divisors + sink)
+template <int... p>
+sfpi_inline void u_dsa_out_(std::integer_sequence<int, p...>) {
+    ((dst_reg[p] = sfpi::convert<sfpi::vFloat16b>((vFloat(dst_reg[p]) + dst_reg[16 + p] + dst_reg[32 + p] + dst_reg[48 + p]) * dst_reg[80], sfpi::RoundMode::Nearest)), ...);
+}
+inline void u_dsa_out(uint32_t sink) {
+    vFloat a = dst_reg[64], e = 0.0f;
+    rowsum2(a, e);
+    a = a + Converter::as_float(sink);
+    vFloat y = approx_recip(a);
+    y = y * (2.0f - a * y);
+    y = y * (2.0f - a * y);
+    dst_reg[80] = y;
+    u_dsa_out_(std::make_integer_sequence<int, 16>{});
+}
 // rotary query: tile 0 = 64 values per user, 1 cos, 2 sin; pairs are neighbours
 template <int p>
 sfpi_inline void u_rot_pair() {

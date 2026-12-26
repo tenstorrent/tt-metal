@@ -4,7 +4,7 @@
 Per item: (a) 16 users at 16 positions of a golden text; (b) user 0 of (a) again in row 7 between 15 other users; (c) the same user
 alone in row 0, the unused rows full of NaN. The user's results must be the same bit for bit. Then `chain` items for time."""
 import sys, time
-import numpy as np, ttnn
+import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tests.test_dec import attn_inputs, gumbel, hc_ref, keys, latents_out
@@ -91,6 +91,86 @@ def rope(pos):
     return np.stack([np.stack([f(p * th ** (-np.arange(0, 64, 2) / 64)).repeat(2) for p in pos]) for th in (1e4, 1e7) for f in (np.cos, np.sin)])
 
 
+class Sparse:
+    """a sparse layer's latents, keys and page tables of 16 users in the one-user program's layout (d_map.h). Blocks at random places, a slot
+    of its own for every user; all that no user owns holds large numbers"""
+
+    def __init__(self, g, l, toks):
+        st = lambda n: g.stage(l, n).numpy()
+        self.l, self.toks = l, toks
+        self.lat, self.kr, self.gk, self.tk = st("latent"), st("k_rot"), st("index_group_keys"), st("index_token_keys")
+        self.sel, self.q = st("index_selected")[toks], st("q")[toks].astype(np.float64)
+        self.rows = np.concatenate([D.bf16(self.lat), D.bf16(self.kr)], 1)
+
+    def fill(self, d, t, act):
+        rng, S, P = np.random.default_rng(int(t[0])), D.S, d.pool_blocks
+        self.slot, free = rng.permutation(16), rng.permutation(np.arange(1, P))
+        lat, key, tk = self.h = [np.full((4, x.shape[2], x.shape[3]), 0x43164316, np.uint32) for x in d.pool[:3]]
+        for u in np.flatnonzero(act):
+            n, own, nb = int(t[u]), int(t[u]) // 4, int(t[u]) // 256 + 1
+            b, free = free[:nb], free[nb:]
+            d.table[self.slot[u], :nb] = b
+            a = np.full((nb * 256, 576), 0x4316, np.uint16)
+            a[:n] = self.rows[:n]
+            k = np.full((nb * 64, 128), 150.0, np.float32)
+            k[:own] = self.gk[:own]
+            a, k = a.reshape(nb, 16, 4, 4, 36, 16), k.reshape(nb, 16, 4, 128)  # block, group in block, chip, token, piece
+            for c in range(4):
+                lat[c].reshape(P, 16, -1)[b] = np.ascontiguousarray(a[:, :, c].transpose(0, 1, 3, 2, 4)).reshape(nb, 16, -1).view(np.uint32)
+                key[c][b] = np.ascontiguousarray(one.key_pages(k[:, :, c])).view(np.uint32)
+            if n % 4:
+                tk[:, self.slot[u]].reshape(4, 4, 64)[:, : n % 4] = np.ascontiguousarray(D.bf16(self.tk[4 * own : n])).view(np.uint32)
+        d._to_all(d.table, d.pool[3])
+        for a, x in zip(self.h, d.pool):
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(d.m, dim=0)), x)
+
+    def after(self, d, t, act):
+        """the pool: every active user's new row and key, nothing else changed"""
+        got = [np.stack([ttnn.to_torch(x).numpy()[0, 0].astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(p)]) for p in d.pool[:3]]
+        f = lambda a: (a.astype(np.uint32) << 16).view(np.float32)
+        users, rows, tks, want, gks, gwant = np.flatnonzero(act), [], [], [], [], []
+        for u in users:
+            n = int(t[u])
+            own, c, j = n // 4, n // 4 % 4, n // 16 % 16
+            b = int(d.table[self.slot[u], n // 256])
+            a, w = (x[c].reshape(d.pool_blocks, 16, -1)[b, j].view(np.uint16).reshape(36, 4, 16) for x in (got[0], self.h[0]))
+            rows.append(f(a[:, n % 4].reshape(-1)))
+            w[:, n % 4] = a[:, n % 4]
+            a, w = (x[c, self.slot[u]].view(np.uint16).reshape(4, 128) for x in (got[2], self.h[2]))
+            tks.append(f(a[n % 4]))
+            w[n % 4] = a[n % 4]
+            want.append(self.tk[n])
+            if n % 4 == 3:
+                a, w = (x[c, b].view(np.uint8).reshape(4, 544) for x in (got[1], self.h[1]))
+                m, ex = a[:, 32:].reshape(4, 2, 16, 16)[:, :, j], a[:, :32].reshape(4, 2, 16)[:, :, j]
+                gks.append((np.where(m >> 7, -1.0, 1.0) * (m & 127) * np.exp2(ex.astype(np.float64) - 133)[..., None]).reshape(-1))
+                gwant.append(self.gk[own])
+                w[:, 32:].reshape(4, 2, 16, 16)[:, :, j] = m
+                w[:, :32].reshape(4, 2, 16)[:, :, j] = ex
+        rows = np.stack(rows)
+        rep("latents written", rows[:, :512], self.lat[t[users]], 1e-2)
+        rep("rotated keys written", rows[:, 512:], self.kr[t[users]], 1e-2)
+        rep("token keys written", np.stack(tks), np.stack(want), 2e-2)
+        if gks:
+            rep(f"pooled keys written ({len(gks)} users)", np.stack(gks), np.stack(gwant), 2e-2)
+        bad = [int((a != b).sum()) for a, b in zip(got, self.h)]
+        check("pool in DRAM: the new rows and keys and nothing else", not any(bad), f"{bad} words differ")
+
+    def o(self, d, t):
+        """[16, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64"""
+        w = lambda n: d.hc.w(f"model.layers.{self.l}.self_attn." + n).astype(np.float64)
+        kv, sink, out = w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192], np.exp(w("learnable_sink_param").reshape(-1, 1)), []
+        for n in t:
+            i, own = int(np.flatnonzero(self.toks == n)[0]), int(n) // 4
+            gr = np.r_[np.arange(own) if own <= 511 else self.sel[i][self.sel[i] >= 0], own]
+            p = (gr[:, None] * 4 + np.arange(4)).reshape(-1)
+            p = p[p <= n]
+            q = self.q[i]
+            z = np.exp((np.einsum("hk,hkl->hl", q[:, :192], kv) @ self.lat[p].T + q[:, 192:] @ self.kr[p].T) / 16)
+            out.append(z @ self.lat[p] / (z.sum(1, keepdims=True) + sink))
+        return np.stack(out)
+
+
 def main(l, what, chain, big=None):
     g, ck = Golden("reason"), Checkpoint()
     kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE, "eng": D.ENG, "start": D.START}[what]
@@ -125,6 +205,10 @@ def main(l, what, chain, big=None):
             v[~act] = 0x7FC0
             d.put([d.r.hub], M.EVR, np.array([1000], np.uint32))
             d.put([d.r.hub], M.EVR + 64, v)
+        if kind == D.DSA:
+            d.put(D.GRID, M.ROPE, np.concatenate([faces(a) for a in rope(t).astype(np.float32)]))
+            sp.fill(d, t, act)
+            d.put(D.GRID, M.HDR + 4 * M.H_SLOT, sp.slot.astype(np.uint32))
         if kind == D.SWA:
             d.put(D.GRID, M.ROPE, np.concatenate([faces(a) for a in rope(t).astype(np.float32)]))
             # every user's ring in a slot of its own; the rest of it, and the rings of unused rows, hold large garbage
@@ -139,10 +223,11 @@ def main(l, what, chain, big=None):
             d.slot_of = sl
 
     lat, kr = (g.stage(l, n).numpy() for n in ("latent", "k_rot")) if kind == D.SWA else (None, None)
+    sp = Sparse(g, l, toks) if kind == D.DSA else None
     OL = {t: latents_out(g, ck, l, t) for t in toks} if kind == D.SWA else {}
     with mesh("FABRIC_1D_RING") as m:
         t0 = time.time()
-        d = D.Decode16(m, ck, [(kind, l)], bail=30_000_000, big=big)
+        d = D.Decode16(m, ck, [(kind, l)], bail=30_000_000, big=big, pool_blocks=1 + max(int((t // 256 + 1).sum()) for _, t, _, _ in sets))
         print(f"RES set up in {time.time() - t0:.1f} s")
         got = []
         for name, t, row, act in sets:
@@ -152,6 +237,8 @@ def main(l, what, chain, big=None):
             got.append(Read(d))
             if kind == D.SWA:
                 rings_after(d, got[-1], t, act)
+            if kind == D.DSA and ok:
+                sp.after(d, t, act)
             print(f"RES ran {name} at {time.time() - t0:.1f} s")
             if not ok:
                 break
@@ -161,7 +248,7 @@ def main(l, what, chain, big=None):
             d.run(chain)
             tm = Read(d)
     _, x, _, s1 = golden(A)
-    compare(d, got[0], g, ck, l, kind, A, x, s1, nxt, st, OL)
+    compare(d, got[0], g, ck, l, kind, A, x, s1, nxt, st, OL, sp)
     bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))
     ref = bits(got[0], 0)
     for (name, _, row, _), r in list(zip(sets, got))[1:]:
@@ -185,8 +272,22 @@ def rings_after(d, r, t, act):
     check("rings in DRAM: the new rows and nothing else", not any(bad), f"{bad} words differ")
 
 
-def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL):
+def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
     W = d.r.W
+    if kind == D.DSA:
+        h = lambda off, n: np.stack([r.b16(c, off, n) for c in W], 1)  # [chip, core, user, n]
+        flat = lambda a: a.transpose(2, 0, 1, 3).reshape(16, -1)
+        q = st("q", t)
+        rep("q (normed)", r.b16(W[0], M.Q, 1024), st("q_a_norm", t), 1e-2)
+        rep("q plain", flat(h(M.QP, 192)[:, ::4]), q[:, :, :192].reshape(16, -1), 1e-2)
+        rep("q rope", flat(h(M.OQR, 64)[:, 3::4]), q[:, :, 192:].reshape(16, -1), 1e-2)
+        kva = r.parts(W, M.DKV, 736).sum(1)
+        rep("kv_a, rope part", kva[..., 512:576], st("k_rot_pre", t), 1e-2)
+        ol = h(M.OL, 512)
+        check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
+        rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
+        rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
+        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
     if kind == D.MOE:
         rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 2e-2)
         ids = np.stack([r.raw(c, M.TIDS, 16, np.uint16) for c in d.r.user], 1)
@@ -266,6 +367,7 @@ def times(d, r, chain, kind):
                 ("hub: set sent", [c.hub], 0, 1), ("user: weights sent", c.user, 0, 2), ("hub: weights sent", [c.hub], 0, 5), ("reader: set here", c.W, 0, 0), ("reader: list ready", c.W, 0, 2), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3),
                 ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
         D.SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("owner: kv_a summed, sent", c.own[:18], 0, 0), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k, 1, 0), ("K: token row here", c.k, 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k, 0, 0), ("K: first o packed", c.k, 0, 2), ("K: o sent", c.k, 0, 3), ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
+        D.DSA: [("hub: q sent", [c.hub], 0, 0), ("W: query on latents done", c.W, 2, 1), ("W io: ready for the first job", c.W, 1, 0), ("W: gate done", c.W, 2, 3), ("W: first user's sums here", c.W, 2, 6), ("W io: last job sent", c.W, 1, 1), ("W: all users' o in place", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
     }.get(kind, [])
     rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("lane: output out", c.lanes, 0, 2), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3),
              ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3), ("owner: scalars here", c.own, 0, 7), ("owner: input sent", c.own, 0, 8), ("hub: input here", [c.hub], 0, 4), ("hub: input sent", [c.hub], 0, 7)]

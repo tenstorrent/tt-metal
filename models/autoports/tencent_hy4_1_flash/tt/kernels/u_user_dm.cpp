@@ -20,7 +20,7 @@ void kernel_main() {
     U_ARGS;
     U_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t &moe = cnt[0], &g = cnt[1], &kv = cnt[2];
+    uint32_t &moe = cnt[0], &g = cnt[1], &kv = cnt[2], &qs = cnt[3];
     volatile tt_l1_ptr uint32_t *t = L(B + UT), *o = L(B + UO), *gs = L(B + GS);
     auto send_k = [&](uint32_t from) {  // 512 B of the owners' message
         noc_async_write(B + from, at(hub, B + K + 512 * me), 512);
@@ -41,7 +41,7 @@ void kernel_main() {
                 for (uint32_t f = 0; f < 4; ++f) noc_async_write(B + ROPE + j * T32 + f * 1024 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
             noc_async_write_barrier();
             wait_for(B + S_KV, kv += LATS);
-            wait_for(B + S_QS, WS * (kv / LATS));
+            wait_for(B + S_QS, WS * ++qs);
             stamp(B, DM0, it, 0);
             give(H_P);
             take(H_STATS);
@@ -50,6 +50,12 @@ void kernel_main() {
             noc_async_write(B + UQK, at(k, B + KTOK + KTOKEN), 16);
             count_up(at(k, B + S_KTOK));
             stamp(B, DM0, it, 1);
+        } else if (kind == DSA) {  // 1 / rms of the query, a row of equal values
+            wait_for(B + S_QS, WS * ++qs);
+            give(H_P);
+            take(H_STATS);
+            noc_async_write(B + UQK, at(hub, B + QF + 64 * me), 64);
+            count_up(at(hub, B + S_QF));
         } else if (kind == MOE) {
             wait_for(B + S_SC, ++moe);
             stamp(B, DM0, it, 0);

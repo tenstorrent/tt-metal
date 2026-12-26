@@ -100,32 +100,36 @@ struct Static {  // position in the static stream
     inline void align() { if (in) { need(1); adv(BURST - in); } }
 } S;
 
-// [16 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns
-template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT, uint32_t TELL = 0>  // TELL: ready() after every so many
-void mm(uint32_t in, uint32_t out) {
+// [16 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns; tell: ready() after every so many columns. One copy for all shapes: the
+// kernels of a core share 69 KB. (Without noclone the compiler makes a copy per shape after all, and larger ones.)
+__attribute__((noinline, noclone)) void mm_any(uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W, uint32_t TB, uint32_t cb, uint32_t tell, uint32_t in, uint32_t out) {
     reconfig_full_operand<SrcOrder::Reverse>(CIN, W);
-    pack_reconfig_data_format<true>(OUT);
+    pack_reconfig_data_format<true>(cb);
     rd(CIN, B + in);
-    wr(OUT, B + out);
+    wr(cb, B + out);
+    uint32_t told = 0;
     for (uint32_t c = 0; c < NC; c += CT) {
-        const uint32_t cc = NC - c < CT ? NC - c : CT;
+        const uint32_t cc = NC - c < CT ? NC - c : CT, step = cc * TB;
         if (c == 0 || cc != CT) matmul_block_init(CIN, W, 0, cc, 1, NR);
         tile_regs_acquire();
         for (uint32_t k = 0; k < NR; ++k) {
-            S.need(cc * TB);
+            S.need(step);
             rd(W, S.addr());
             matmul_block(CIN, W, k, 0, 0, 0, cc, 1, NR);
-            S.adv(cc * TB);
+            S.adv(step);
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t j = 0; j < cc; ++j) pack_tile<true>(j, OUT, c + j);
+        for (uint32_t j = 0; j < cc; ++j) pack_tile<true>(j, cb, c + j);
         tile_regs_release();
-        if constexpr (TELL) if ((c + cc) % TELL == 0) ready();
+        told += cc;
+        if (told == tell) { told = 0; ready(); }
     }
-    constexpr uint32_t n = NR * NC * TB, pad = (n + 63) / 64 * 64 - n;
-    if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
+    const uint32_t pad = -(NR * NC * TB) & 63;
+    if (pad) { S.need(pad); S.adv(pad); }
 }
+template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT, uint32_t TELL = 0>
+inline void mm(uint32_t in, uint32_t out) { mm_any(NR, NC, CT, W, TB, OUT, TELL, in, out); }
 // [16 x 16 NR] @ [16 NR x 32 NC], half tiles, inputs as 16x16 tiles
 template <uint32_t NR, uint32_t NC, uint32_t CT>
 void mm_half(uint32_t in, uint32_t out) {
@@ -285,7 +289,8 @@ void kernel_main() {
     const uint32_t item0 = state[7], items = get_common_arg_val<uint32_t>(A_ITEMS), ntab = get_common_arg_val<uint32_t>(A_TABLE);
     const uint32_t w = get_arg_val<uint32_t>(0), part = w & 1, chip = get_common_arg_val<uint32_t>(A_CHIP);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CIN, W8, OUT);
-    uint32_t moe = state[0], att = state[1];
+    uint32_t moe = state[0], att = state[1], swa = state[2], pairs = state[3], jobs = state[4];
+    (void)jobs;
     round_ = moe;
     auto to_pack = [] { tile_regs_commit(); tile_regs_wait(); };
     // n half tiles fp32 -> the same as bf16
@@ -294,6 +299,20 @@ void kernel_main() {
         for (uint32_t j = 0; j < n; ++j) { rd(DH32, B + from + j * H32); copy_tile(DH32, 0, j); }
         to_pack();
         for (uint32_t j = 0; j < n; ++j) { wr(CIN, B + to + j * H16); pack_tile<true>(j, CIN, 0); }
+        tile_regs_release();
+    };
+    // rotary part of the head's query, 64 values per user at `from`, turned at angle `theta` (tiles from ROPE); its first `n` of high and low part to OQR
+    auto rotate = [&](uint32_t from, uint32_t theta, uint32_t n) {
+        sfpu_begin(D32);
+        tile_regs_acquire();
+        rd(D32, B + from);
+        copy_tile(D32, 0, 0);
+        for (uint32_t j = 0; j < 2; ++j) { rd(D32, B + ROPE + (theta + j) * T32); copy_tile(D32, 0, 1 + j); }
+        BSFPU(u_rot);
+        BSFPU(u_split);
+        to_pack();
+        pack_reconfig_data_format<true>(B32);
+        for (uint32_t j = 0; j < n; ++j) { wr(B32, B + OQR + j * 2 * H16); pack_tile<true>(3 * j, B32, 0); }
         tile_regs_release();
     };
     for (item = item0; item < item0 + items; ++item) {
@@ -335,7 +354,7 @@ void kernel_main() {
             ready();
             STAMP_P(6);
             ++moe;
-        } else if (kind == SWA) {
+        } else if (kind == SWA || kind == DSA) {
             mm<96, 1, 1>(X, OQA);
             cb_wait_front(HE, 1);  // the norm's weights are laid out
             cb_pop_front(HE, 1);
@@ -351,6 +370,76 @@ void kernel_main() {
             wr(CIN, B + OQN); pack_tile<true>(0, CIN, 0);
             tile_regs_release();
             ready();
+            uint32_t n = 2;  // full tiles of gate and values: 128 values per core, 64 in a sparse layer
+#if HAS_DSA
+            if (kind == DSA) {  // d_map.h: the K cores find the 512 groups and attend, 8 heads per chip here
+                const uint32_t r = w & 3;
+                n = 1;
+                mm<3, 23, 4>(X + 3 * H16 * w, DKV);
+                ready();
+                wait_sem(S_Q, att + 1);
+                STAMP_U(2);
+                for (uint32_t j = 0; j < 32; j += 3) {  // the query times 1 / rms
+                    const uint32_t m = 32 - j < 3 ? 32 - j : 3;
+                    tile_regs_acquire();
+                    sfpu_begin(DH32);
+                    rd(DH32, B + QF); copy_tile(DH32, 0, 3);
+                    sfpu_begin(CIN);
+                    for (uint32_t i = 0; i < m; ++i) { rd(CIN, B + Q + (j + i) * H16); copy_tile(CIN, 0, i); }
+                    BSFPU(u_rows3);
+                    to_pack();
+                    for (uint32_t i = 0; i < m; ++i) { wr(CIN, B + Q + (j + i) * H16); pack_tile<true>(i, CIN, 0); }
+                    tile_regs_release();
+                }
+                readback();
+                mm<8, 2, 2>(Q + 8 * H16 * r, DIQ);
+                ready();
+                mm<32, 2, 2>(Q, OQB);
+                pack_reconfig_data_format<true>(CIN);
+                readback();
+                if (r < 3) {
+                    sfpu_begin(DH32);
+                    to_bf16(OQB, AO, 2);
+                } else {
+                    rotate(OQB, 2, 1);
+                }
+                ready();
+                wait_sem(S_PAIR, pairs += 3);
+                mm<6, 4, 4, W8, 1088, CIN>(QP, OQV);
+                ready();
+                STAMP_P(1);
+                mm<96, 2, 2>(X, OG);  // while the K cores attend
+                STAMP_P(3);
+                pack_reconfig_data_format<true>(B32);
+                for (uint32_t u = 0; u < U; ++u) {
+                    invalidate_l1_cache();
+                    if ((int32_t)L(B + HDR)[H_POS + u] < 0) continue;
+                    wait_sem(S_DO, 4 * ++jobs);
+                    if (jobs == 1 || u == 0) STAMP_U(6);
+                    // the four chips' sums / (exp(sink) + the four divisors)
+                    const uint32_t a = B + OSUM + u * OSUM1;
+                    tile_regs_acquire();
+                    sfpu_begin(DH32);
+                    rd(DH32, a + 4096); copy_tile(DH32, 0, 2);
+                    sfpu_begin(B32);
+                    rd(B32, a);
+                    copy_tile(B32, 0, 0);
+                    copy_tile(B32, 1, 1);
+                    MATH(({ SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, u_dsa_out, 0, VectorMode::RC_custom, t[T_BIG]); }));
+                    to_pack();
+                    wr(B32, B + OLU + u * 1024);
+                    pack_tile<true>(0, B32, 0);
+                    tile_regs_release();
+                    PACK((ckernel::tensix_sync()));
+                    ready();
+                }
+                cb_wait_front(HE, 1);  // all of them are in place
+                cb_pop_front(HE, 1);
+                STAMP_U(4);
+                mm<16, 2, 2>(OL, OV);
+            } else
+#endif
+            {
             mm<3, 18, 4>(X + 3 * H16 * w, OKV);
             ready();
             wait_sem(S_Q, att + 1);
@@ -363,42 +452,33 @@ void kernel_main() {
             to_bf16(OQB, AO, part ? 2 : 4);
             ready();
             if (part) {
-                sfpu_begin(D32);
-                tile_regs_acquire();
-                rd(D32, B + OQB + 2 * H32);
-                copy_tile(D32, 0, 0);
-                for (uint32_t j = 0; j < 2; ++j) { rd(D32, B + ROPE + j * T32); copy_tile(D32, 0, 1 + j); }
-                BSFPU(u_rot);
-                BSFPU(u_split);
-                to_pack();
-                pack_reconfig_data_format<true>(B32);
-                for (uint32_t j = 0; j < 2; ++j) { wr(B32, B + OQR + j * 2 * H16); pack_tile<true>(3 * j, B32, 0); }
-                tile_regs_release();
+                rotate(OQB + 2 * H32, 0, 2);
                 ready();
             }
-            wait_sem(S_PAIR, 2 * (att + 1));
+            wait_sem(S_PAIR, pairs += 2);
             mm<6, 8, 4, W8, 1088, CIN>(QP, OQV);
             ready();
             STAMP_P(1);
             mm<96, 4, 4>(X, OG);  // while the K cores attend
             STAMP_P(3);
-            wait_sem(S_OL, att + 1);
+            wait_sem(S_OL, ++swa);
             STAMP_U(4);
             mm<16, 4, 4>(OL, OV);
+            }
             sfpu_begin(D32);
             pack_reconfig_data_format<true>(B32);
             readback();
             tile_regs_acquire();
-            for (uint32_t j = 0; j < 2; ++j) {
+            for (uint32_t j = 0; j < n; ++j) {
                 rd(D32, B + OG + j * T32); copy_tile(D32, 0, j);
                 rd(D32, B + OV + j * T32); copy_tile(D32, 0, 2 + j);
             }
             BSFPU(u_gate);
             to_pack();
-            for (uint32_t j = 0; j < 2; ++j) { wr(B32, B + AO + j * 2 * H16); pack_tile<true>(2 + j, B32, 0); }
+            for (uint32_t j = 0; j < n; ++j) { wr(B32, B + AO + j * 2 * H16); pack_tile<true>(2 + j, B32, 0); }
             tile_regs_release();
             readback();
-            mm<4, 96, 4, W8, 1088, OUT, 12>(AO, OOP);
+            mm_any(2 * n, 96, 4, W8, 1088, OUT, 12, AO, OOP);
             STAMP_P(5);
             ++att;
         } else if (kind == ENG) {
@@ -447,5 +527,5 @@ void kernel_main() {
         }
         if (t[T_FLAGS] & 1) S.align();
     }
-    PACK((state[0] = moe, state[1] = att, state[7] = item0 + items));
+    PACK((state[0] = moe, state[1] = att, state[2] = swa, state[3] = pairs, state[4] = jobs, state[7] = item0 + items));
 }

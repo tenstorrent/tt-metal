@@ -63,6 +63,13 @@ void kernel_main() {
             tile_regs_release();
             cb_reserve_back(H_STATS, 1);
             cb_push_back(H_STATS, 1);
+        } else if (kind == DSA) {
+            next(H_P);
+            tile_regs_acquire();
+            load(B + UQS, 4);
+            BSFPU(u_qscale);
+            BSFPU(u_qrms);
+            out(5, B + UQK);
         } else if (kind == ENG) {
             sum_owners();
             BSFPU(u_eng_place);
