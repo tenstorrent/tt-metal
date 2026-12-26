@@ -6,10 +6,15 @@ import pytest
 import torch
 
 import ttnn
+from conftest import get_num_pcie_devices
 from ttnn.device import is_blackhole, is_wormhole_b0
 
 NUM_REPEATS = 5
-NUM_DEVICES = ttnn.distributed.get_num_pcie_devices()
+
+
+def _pcie_mesh_shape(env):
+    return (1, get_num_pcie_devices(env))
+
 
 ##### WORMMHOLE #######
 L1_INPUT_SHAPE_WH = (10_000, 8, 8)
@@ -31,7 +36,7 @@ def eltwise_input_shapes(test_case: str):
         raise RuntimeError("Unidentifiable device")
 
 
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_pcie_mesh_shape], indirect=True, ids=["pcie_devices"])
 @pytest.mark.parametrize(
     "shape_memory_config",
     [
@@ -62,7 +67,7 @@ def test_stress_binary(mesh_device, shape_memory_config):
     assert True
 
 
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_pcie_mesh_shape], indirect=True, ids=["pcie_devices"])
 @pytest.mark.parametrize(
     "shape_memory_config",
     [

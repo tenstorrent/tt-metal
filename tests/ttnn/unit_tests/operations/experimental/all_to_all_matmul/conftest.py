@@ -16,38 +16,39 @@ TRACE_REGION_BYTES = 1 << 20
 
 
 @pytest.fixture(scope="module")
-def a2amm_ring_mesh():
+def a2amm_ring_mesh(metal_env_provider):
     import ttnn
     from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import (
         MESH,
         ring_device_params,
     )
     from tt_py_test_utils_common.device_params import get_updated_device_params
+    from tt_py_test_utils_common.metal_env_provider import fabric_request
 
+    device_params = ring_device_params(trace_region_size=TRACE_REGION_BYTES)
+    env = metal_env_provider.env(
+        fabric_request(
+            device_params["fabric_config"],
+            reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT,
+            router_config=device_params["fabric_router_config"],
+        )
+    )
     num_devices = MESH[0] * MESH[1]
-    available = min(ttnn.get_num_devices(), ttnn._ttnn.multi_device.SystemMeshDescriptor().shape().mesh_size())
+    available = min(
+        env.get_num_available_devices(), ttnn._ttnn.multi_device.SystemMeshDescriptor(env).shape().mesh_size()
+    )
     if available != num_devices:
         pytest.skip(f"all_to_all_matmul tests need exactly {num_devices} devices, found {available}")
 
-    params = get_updated_device_params(ring_device_params(trace_region_size=TRACE_REGION_BYTES))
+    params = get_updated_device_params(device_params, env)
     params.pop("require_exact_physical_num_devices", None)
-    fabric_config = params.pop("fabric_config")
-    fabric_router_config = params.pop("fabric_router_config")
-    ttnn.set_fabric_config(
-        fabric_config,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        fabric_router_config,
-    )
-    mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH), **params)
+    params.pop("fabric_config")
+    params.pop("fabric_router_config")
+    mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH), env=env, **params)
     try:
         yield mesh_device
     finally:
         ttnn.close_mesh_device(mesh_device)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
 @pytest.fixture(autouse=True)

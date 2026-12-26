@@ -87,7 +87,7 @@ ttnn:
     wh_llmbox_civ2: 40
     sim_wh_n150: 835  # eltwise 4 -> 6 groups, +2 x 40 min
     sim_bh_p150: 820  # eltwise 4 -> 6 groups, +2 x 40 min
-    sim_quasar: 123
+    sim_quasar: 128  # split ttnn quasar data movement out of resnet50 ops into its own 5 min job
   unit:
     wh_llmbox: 50
     wh_galaxy: 125

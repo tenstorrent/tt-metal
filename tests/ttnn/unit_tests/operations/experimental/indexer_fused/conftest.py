@@ -56,12 +56,27 @@ def _fabric_of(item_or_request):
     return fabric if isinstance(fabric, ttnn.FabricConfig) else FABRIC_CONFIG
 
 
+def _mesh_shape_sort_key(item):
+    """Collection-time sort key for grouping tests by mesh shape without querying hardware."""
+    callspec = getattr(item, "callspec", None)
+    params = callspec.params if callspec is not None else {}
+    ms = params.get("mesh_shape")
+    if isinstance(ms, tuple):
+        return (2, tuple(ms))
+    if callable(ms):
+        return (1, (ms.__name__,))
+    return (0, ())
+
+
 def _mesh_shape_of(item_or_request):
-    """The mesh shape a test opens: the system mesh, unless it pins `mesh_shape` (the ring-mock cases)."""
+    """The mesh shape a test opens: the system mesh, unless it pins `mesh_shape` (tuple or setup-time callable)."""
     callspec = getattr(getattr(item_or_request, "node", item_or_request), "callspec", None)
     params = callspec.params if callspec is not None else {}
-    if isinstance(params.get("mesh_shape"), tuple):
-        return tuple(params["mesh_shape"])
+    ms = params.get("mesh_shape")
+    if callable(ms):
+        ms = ms()
+    if isinstance(ms, tuple):
+        return tuple(ms)
     return system_mesh_shape()
 
 
@@ -79,7 +94,7 @@ def pytest_collection_modifyitems(items):
     mine = sorted(
         (items[i] for i in slots),
         key=lambda item: (
-            _mesh_shape_of(item),
+            _mesh_shape_sort_key(item),
             str(_fabric_of(item)),
             _payload_of(item),
             _trace_region_of(item),
@@ -110,9 +125,16 @@ class _FabricMeshCache:
         self.payload = None
         self.fabric = None
         self.mesh = None
-        self.fabric_open = False
 
-    def get(self, mesh_shape=None, trace_region_size=0, payload=None, fabric=FABRIC_CONFIG, l1_small_size=0):
+    def get(
+        self,
+        metal_env_provider,
+        mesh_shape=None,
+        trace_region_size=0,
+        payload=None,
+        fabric=FABRIC_CONFIG,
+        l1_small_size=0,
+    ):
         """`trace_region_size` > 0 reserves a trace region (the trace-replay tests), `l1_small_size` > 0 an L1_SMALL
         region; the other tests open without them."""
         mesh_shape = tuple(mesh_shape or system_mesh_shape())
@@ -132,26 +154,22 @@ class _FabricMeshCache:
             return self.mesh
         self.close()
         from tt_py_test_utils_common.device_params import get_updated_device_params
+        from tt_py_test_utils_common.metal_env_provider import fabric_request
 
-        ttnn.set_fabric_config(
-            fabric,
-            ttnn.FabricReliabilityMode.STRICT_INIT,
-            None,
-            ttnn.FabricTensixConfig.DISABLED,
-            ttnn.FabricUDMMode.DISABLED,
-            ttnn.FabricManagerMode.DEFAULT,
-            router_config(payload),
+        env = metal_env_provider.env(
+            fabric_request(
+                fabric, reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT, router_config=router_config(payload)
+            )
         )
-        self.fabric_open = True
         # get_updated_device_params only reads fabric_config (Blackhole dispatch-axis choice); open_mesh_device
         # must not receive it.
-        device_params = get_updated_device_params({"fabric_config": fabric})
+        device_params = get_updated_device_params({"fabric_config": fabric}, env)
         device_params.pop("fabric_config")
         if trace_region_size:
             device_params["trace_region_size"] = trace_region_size
         if l1_small_size:
             device_params["l1_small_size"] = l1_small_size
-        self.mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), **device_params)
+        self.mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), env=env, **device_params)
         self.mesh_shape, self.trace_region_size, self.payload, self.fabric, self.l1_small_size = key
         return self.mesh
 
@@ -166,17 +184,15 @@ class _FabricMeshCache:
             self.l1_small_size = 0
             self.payload = None
             self.fabric = None
-        if self.fabric_open:
-            ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
-            self.fabric_open = False
 
 
 _CACHE = _FabricMeshCache()
 
 
 @pytest.fixture
-def indexer_fused_mesh(request):
+def indexer_fused_mesh(request, metal_env_provider):
     return _CACHE.get(
+        metal_env_provider,
         _mesh_shape_of(request),
         trace_region_size=_trace_region_of(request),
         payload=_payload_of(request),

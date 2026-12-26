@@ -18,7 +18,7 @@ import ttnn
 
 
 @pytest.fixture(scope="function")
-def hybrid_mesh_device():
+def hybrid_mesh_device(metal_env):
     """Single-device 1x1 mesh with HYBRID allocator mode.
 
     A mesh_mapper is what selects the on-device construction branch in
@@ -26,7 +26,7 @@ def hybrid_mesh_device():
     is_data_transformation_required. Tests that allocate therefore need a mesh, but not more
     than one device.
     """
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=metal_env)
     yield mesh
     # A test that asserted on a refused allocation leaves the exception's traceback holding its
     # frame, and the tensors in it, in a cycle. Free them while the device is still open: a tensor

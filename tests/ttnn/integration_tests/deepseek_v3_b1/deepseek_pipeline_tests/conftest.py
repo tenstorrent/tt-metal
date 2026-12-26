@@ -16,7 +16,7 @@ import os
 
 import pytest
 
-from conftest import bh_2d_mesh_device_context
+from conftest import bh_2d_mesh_device_context, fixture_metal_env
 from tests.ttnn.requires_device import skip_items_unless_mesh_device
 
 
@@ -36,5 +36,5 @@ def deepseek_pipeline_mesh_device(request, device_params):
         param = (4, 2)
     assert param == (4, 2), f"deepseek pipeline tests expect deepseek_pipeline_mesh_device=(4, 2) per rank, got {param}"
 
-    with bh_2d_mesh_device_context(device_params) as md:
+    with bh_2d_mesh_device_context(device_params, fixture_metal_env(request, device_params)) as md:
         yield md

@@ -12,6 +12,8 @@ import nbformat
 import pytest
 from nbconvert.preprocessors import ExecutePreprocessor
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 # Constants
 TUTORIALS_NOTEBOOK_PATH = Path("ttnn/tutorials")
 TUTORIALS_PYTHON_PATH = Path("ttnn/tutorials/basic_python")

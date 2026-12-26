@@ -1170,7 +1170,9 @@ def test_combine():
 
 
 @pytest.mark.skip()
-def test_sdpa_benchmark_detailed():
+def test_sdpa_benchmark_detailed(metal_env_provider):
+    # The device work runs in a new process, which waits for the devices while this process holds them.
+    metal_env_provider.release()
     command = "pytest tests/tt_eager/python_api_testing/unit_testing/misc/test_scaled_dot_product_attention.py::test_sdpa_benchmark"
     subdir = "sdpa"
 

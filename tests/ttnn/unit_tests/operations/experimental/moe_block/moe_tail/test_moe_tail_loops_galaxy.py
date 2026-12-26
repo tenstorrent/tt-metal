@@ -17,6 +17,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.metal_env_provider import fabric_request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from head_tail_lb_cases import MODELS, Weights, _payload  # noqa: E402
@@ -27,18 +28,17 @@ R, C = 8, 4
 
 
 @pytest.fixture(scope="module")
-def mesh():
-    if ttnn.get_num_devices() < R * C:
+def mesh(metal_env_provider):
+    if metal_env_provider.current().get_num_available_devices() < R * C:
         pytest.skip(f"needs a {R}x{C} Galaxy")
     rc = ttnn._ttnn.fabric.FabricRouterConfig()
     rc.max_packet_payload_size_bytes = _payload(MODELS["k3"])
-    ttnn.set_fabric_config(
-        ttnn.FabricConfig.FABRIC_2D_TORUS_XY, ttnn.FabricReliabilityMode.RELAXED_INIT, router_config=rc
+    env = metal_env_provider.env(
+        fabric_request(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, ttnn.FabricReliabilityMode.RELAXED_INIT, router_config=rc)
     )
-    m = ttnn.open_mesh_device(ttnn.MeshShape(R, C), l1_small_size=16384)
+    m = ttnn.open_mesh_device(ttnn.MeshShape(R, C), env=env, l1_small_size=16384)
     yield m
     ttnn.close_mesh_device(m)
-    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
 def _to_owner(mesh, t):

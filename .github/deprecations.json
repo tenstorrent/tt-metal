@@ -219,6 +219,31 @@
       "owners": [
         "mdragulaTT"
       ]
+    },
+    {
+      "id": "ttnn-env-less-device-api",
+      "description": "The TTNN API that reaches the process-default context instead of an explicit ttnn.MetalEnv is deprecated (tt-metal#63377). Python: ttnn.open_device, ttnn.CreateDevice, ttnn.CreateDevices and ttnn.manage_device -> ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env) or ttnn.create_mesh_device(..., env=env); a call to ttnn.open_mesh_device without env, and with it its dispatch_core_config argument -> ttnn.open_mesh_device(env=env, dispatch_core_type=..., dispatch_core_axis=...); ttnn.DispatchCoreConfig -> the dispatch_core_type and dispatch_core_axis arguments; ttnn.get_num_devices, ttnn.GetNumAvailableDevices, ttnn.get_device_ids -> ttnn.MetalEnv.get_num_available_devices; ttnn.get_num_pcie_devices, ttnn.GetNumPCIeDevices, ttnn.get_pcie_device_ids -> ttnn.MetalEnv.get_num_pcie_devices; ttnn.cluster.get_cluster_type -> ttnn.MetalEnv.cluster_type; ttnn.set_fabric_config -> ttnn.MetalEnv.configure_fabric; SystemMeshDescriptor() and calls to ttnn.visualize_system_mesh / ttnn.create_system_mesh_table without env -> the same with env. C++: ttnn::distributed::open_mesh_device and ttnn::device::open_mesh_device -> MeshDevice::open_mesh_device(env, config, options); ttnn::device::create_cluster_aware_dispatch_config -> OpenMeshDeviceOptions::dispatch_core_type/dispatch_core_axis; ttnn::cluster::get_cluster_type -> tt::tt_metal::experimental::get_cluster_type(env). The cleanup PR deletes them, the env-less binding overloads, the legacy path of the root conftest fixtures (metal_env_provider returning None) and the compatibility tests that run through default_context_process.",
+      "files": [
+        "ttnn/ttnn/device.py",
+        "ttnn/ttnn/distributed/distributed.py",
+        "ttnn/cpp/ttnn-nanobind/device.cpp",
+        "ttnn/cpp/ttnn-nanobind/cluster.cpp",
+        "ttnn/cpp/ttnn-nanobind/fabric.cpp",
+        "ttnn/core/distributed/distributed_nanobind.cpp",
+        "ttnn/api/ttnn/device.hpp",
+        "ttnn/api/ttnn/cluster.hpp",
+        "ttnn/api/ttnn/distributed/api.hpp",
+        "conftest.py",
+        "tests/ttnn/unit_tests/base_functionality/test_device.py",
+        "tests/ttnn/unit_tests/base_functionality/test_metal_env.py",
+        "tests/ttnn/unit_tests/base_functionality/test_cluster.py"
+      ],
+      "introduced_by_pr": 71152,
+      "deprecated_in": "0.86",
+      "grace": "4w",
+      "owners": [
+        "vtsilytskyiTT"
+      ]
     }
   ]
 }

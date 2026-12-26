@@ -58,8 +58,10 @@ def main():
     # whose default is ETH dispatch the RT profiler silently bows out (see
     # mesh_device.cpp); IsProgramRealtimeProfilerActive() tells us whether
     # that happened so the outer pytest test can pytest.skip cleanly.
+    env = ttnn.MetalEnv()
     mesh_device = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 1),
+        env=env,
         l1_small_size=24576,
     )
 

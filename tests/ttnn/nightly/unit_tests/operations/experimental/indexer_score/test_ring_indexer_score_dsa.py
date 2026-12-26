@@ -62,13 +62,15 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_in
 
 pytestmark = [
     pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="indexer_score is Blackhole-only"),
+]
+
+
+@pytest.fixture(autouse=True)
+def _require_ring_parent(metal_env_provider):
     # The ring is carved out of whatever system mesh the box exposes (LoudBox 2x4, galaxy 8x4, ...), so the
     # requirement is an axis-1 long enough to hold it -- not a specific box size.
-    pytest.mark.skipif(
-        ring_parent_shape()[1] < RING,
-        reason="ring-of-4 needs a system mesh with axis-1 >= 4",
-    ),
-]
+    if ring_parent_shape(metal_env_provider.current())[1] < RING:
+        pytest.skip("ring-of-4 needs a system mesh with axis-1 >= 4")
 
 
 def _ring8_partial_router_config():
@@ -216,6 +218,7 @@ def _assert_remote_gather_slots(
 
 
 def _run_fused(
+    metal_env_provider,
     heads,
     *,
     block_cyclic,
@@ -224,7 +227,7 @@ def _run_fused(
 ):
     """Run the one fused op and check vs the per-SP reference. num_links only changes fabric routing, never
     the gathered result -> same reference."""
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, k_nat, w_g = _global_inputs(heads, CHUNK_GLOBAL, T, seed=42)
         k_host = _to_slab(k_nat, RING, CHUNK_GLOBAL) if block_cyclic else k_nat
@@ -257,27 +260,27 @@ def _run_fused(
 
 @pytest.mark.parametrize("block_cyclic", [False, True], ids=["contiguous", "block_cyclic"])
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
-def test_indexer_score_ring4_fused(case_id, heads, block_cyclic):
+def test_indexer_score_ring4_fused(metal_env_provider, case_id, heads, block_cyclic):
     """Base fused path, num_links=2 (the production Blackhole link count)."""
-    _run_fused(heads, block_cyclic=block_cyclic, num_links=2)
+    _run_fused(metal_env_provider, heads, block_cyclic=block_cyclic, num_links=2)
 
 
 @pytest.mark.parametrize("block_cyclic", [False, True], ids=["contiguous", "block_cyclic"])
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
-def test_indexer_score_ring4_fused_bfp8_k(case_id, heads, block_cyclic):
+def test_indexer_score_ring4_fused_bfp8_k(metal_env_provider, case_id, heads, block_cyclic):
     """Production dtype: bfloat8_b K (local shard + gathered buffer), q/w stay bf16. Same PCC floor."""
-    _run_fused(heads, block_cyclic=block_cyclic, num_links=1, k_dtype=ttnn.bfloat8_b)
+    _run_fused(metal_env_provider, heads, block_cyclic=block_cyclic, num_links=1, k_dtype=ttnn.bfloat8_b)
 
 
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
-def test_indexer_score_ring4_fused_production_shape(case_id, heads):
+def test_indexer_score_ring4_fused_production_shape(metal_env_provider, case_id, heads):
     """All production knobs at once (each covered alone elsewhere): block-cyclic + non-zero chunk_start +
     kv_len < T_alloc + num_links=2 + bfloat8_b K. Guards their interaction (bfp8 gathered buffer + kv_len tail
     mask + block-cyclic invP on the nl2 schedule), which the model always drives together."""
     chunk_start = CHUNK_GLOBAL  # a later prefill chunk (rank r attends to chunk_start + (r+1)*QB_SQ)
     kv_len = chunk_start + CHUNK_GLOBAL  # fullest rank's causal window == kv_len exactly (validate's tightest bound)
     t_alloc = 4 * CHUNK_GLOBAL  # over-allocate so kv_len < T_alloc (ring-divisible, tile-aligned)
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, k_nat, w_g = _global_inputs(heads, CHUNK_GLOBAL, t_alloc, seed=42)
         k_bc = _to_slab(k_nat, RING, CHUNK_GLOBAL)  # block-cyclic physical layout the reader inverts
@@ -314,11 +317,11 @@ def test_indexer_score_ring4_fused_production_shape(case_id, heads):
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def _run_fused_multiuser(heads, *, num_users, cache_batch_idx, num_links=1):
+def _run_fused_multiuser(metal_env_provider, heads, *, num_users, cache_batch_idx, num_links=1):
     """Multi-user indexed cache: k_local [num_users,1,sll,D] and batch-1 gathered scratch. cache_batch_idx
     selects the single gathered slot and the reader applies the corresponding local-cache offset. Distinct
     user K values make either a gather-slot or local-slot addressing error fail PCC."""
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         # Shared q/w scoring distinct per-user caches (distinct seed per slot -> a wrong-slot read changes the score).
         q_g, _, w_g = _global_inputs(heads, CHUNK_GLOBAL, T, seed=42)
@@ -350,12 +353,12 @@ def _run_fused_multiuser(heads, *, num_users, cache_batch_idx, num_links=1):
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def test_indexer_score_ring4_fused_indexed_cache():
+def test_indexer_score_ring4_fused_indexed_cache(metal_env_provider):
     """cache_batch_idx=1 (2nd user slot). One representative case -- the slot offset is head-independent."""
-    _run_fused_multiuser(16, num_users=2, cache_batch_idx=1)
+    _run_fused_multiuser(metal_env_provider, 16, num_users=2, cache_batch_idx=1)
 
 
-def test_indexer_score_ring4_fused_indexed_cache_slot_metadata(expect_error):
+def test_indexer_score_ring4_fused_indexed_cache_slot_metadata(metal_env_provider, expect_error):
     """Trace-safe slot select: cache_batch_idx_tensor + index_cache_num_layers/_layer_idx.
 
     The cache is user-major, so the op recomposes the slot ON-DEVICE as user * num_layers + layer_idx.
@@ -378,7 +381,7 @@ def test_indexer_score_ring4_fused_indexed_cache_slot_metadata(expect_error):
     chunk_start = QB_HISTORY
     kv_len = chunk_start + RING * QB_SQ
 
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, _, w_g = _global_inputs(heads, CHUNK_GLOBAL, T, seed=42)
         # Distinct K per (user, layer) slot in user-major order, so ANY slot-arithmetic error -- wrong user
@@ -512,7 +515,7 @@ def test_indexer_score_ring4_fused_indexed_cache_slot_metadata(expect_error):
 
 
 @pytest.mark.parametrize("rows_per_shard", [32, 96], ids=["prod_rows32", "padded_rows96"])
-def test_indexer_score_ring4_fused_nd_indexed_bounded_gather_cache_hit(rows_per_shard):
+def test_indexer_score_ring4_fused_nd_indexed_bounded_gather_cache_hit(metal_env_provider, rows_per_shard):
     """Production cache contract in one regression:
 
     * multi-slot k_local is ND-sharded across DRAM banks;
@@ -524,7 +527,7 @@ def test_indexer_score_ring4_fused_nd_indexed_bounded_gather_cache_hit(rows_per_
     heads, num_users = 16, 3
     t_alloc = 4 * CHUNK_GLOBAL
     local_t = t_alloc // RING
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, _, w_g = _global_inputs(heads, CHUNK_GLOBAL, t_alloc, seed=42)
         k_nat = torch.cat(
@@ -598,13 +601,13 @@ def test_indexer_score_ring4_fused_nd_indexed_bounded_gather_cache_hit(rows_per_
 
 
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
-def test_indexer_score_ring4_fused_straddle(case_id, heads):
+def test_indexer_score_ring4_fused_straddle(metal_env_provider, case_id, heads):
     """Mid-slab straddle + block-cyclic rotation (rotated-prefill/multiturn): a non-slab-aligned chunk_start
     (704) makes the boundary chip's queries cross a slab boundary, so the causal diagonal jumps by
     (chunk_global - cl). Proves the band reorder + per-band gate + dual-source read compose with the straddled
     mask. Checked vs the per-SP rotated reference."""
     cl = ST_CHUNK // RING  # per-shard chunk / per-device query rows (block-cyclic SP-only)
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, k_nat, w_g = _global_inputs(heads, ST_CHUNK, ST_T, seed=42)
         k_bc = _to_slab(k_nat, RING, ST_CHUNK)  # block-cyclic physical layout the reader inverts
@@ -636,14 +639,14 @@ def test_indexer_score_ring4_fused_straddle(case_id, heads):
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def test_indexer_score_ring4_fused_runtime_kv_len():
+def test_indexer_score_ring4_fused_runtime_kv_len(metal_env_provider):
     """Padded cache: k allocated at T_alloc but only a kv_len prefix is valid; only cols [0, kv_len) are
     written. Confirms the AG gathers full T_alloc and the compute masks beyond kv_len (band_count spans full T,
     so no shard is left un-delivered). heads=16 representative -- kv_len masking is head-independent."""
     heads = 16
     kv_len = QB_HISTORY + CHUNK_GLOBAL  # valid written extent (28160 keys, 880 tiles)
     t_alloc = kv_len + CHUNK_GLOBAL  # over-allocate one more global chunk (30720, ring-divisible, tile-aligned)
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, k_nat, w_g = _global_inputs(heads, CHUNK_GLOBAL, t_alloc, seed=42)
         q_dev, w_dev, k_local, k_gathered = _fused_dev_inputs(submesh, q_g, w_g, k_nat)  # [1,1,t_alloc/RING,D]
@@ -693,7 +696,7 @@ _TAIL_KV_LEN = 384  # tile-aligned, > chunk_start, < k_chunk
 
 
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
-def test_indexer_score_ring4_fused_window_past_short_prefix(case_id, heads):
+def test_indexer_score_ring4_fused_window_past_short_prefix(metal_env_provider, case_id, heads):
     """Tail chunk: the causal window ends past both the populated prefix and the cache, on a prefix
     shorter than one k_chunk. Real query rows keep their scores; pad rows saturate."""
     cl = ST_CHUNK // RING
@@ -704,7 +707,7 @@ def test_indexer_score_ring4_fused_window_past_short_prefix(case_id, heads):
     assert (_TAIL_CHUNK_START // cl) % RING != 0, "the start must straddle a slab boundary"
     assert _TAIL_T % (RING * cl) == 0, "T must be a whole number of global chunks"
 
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, k_nat, w_g = _global_inputs(heads, ST_CHUNK, _TAIL_T, seed=42)
         k_bc = _to_slab(k_nat, RING, ST_CHUNK)
@@ -745,7 +748,7 @@ def test_indexer_score_ring4_fused_window_past_short_prefix(case_id, heads):
 @pytest.mark.parametrize("k_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
 @pytest.mark.parametrize("q_chunk_size", [64, 32], ids=["one_group_phase", "two_group_phases"])
 @pytest.mark.parametrize("k_chunk_size", [256, 320], ids=["one_maxima_tile", "two_maxima_tiles"])
-def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size, k_chunk_size):
+def test_indexer_score_ring4_fused_program_cache_reuse(metal_env_provider, k_dtype, q_chunk_size, k_chunk_size):
     """Two dispatches, identical shapes but different chunk_start/kv_len on the SAME device (2nd is a cache
     hit). chunk_start/kv_len and fused-AG semaphore identity are hash-excluded, so
     override_runtime_arguments must re-apply them; if not, the 2nd dispatch reuses the 1st's frozen offset or
@@ -758,7 +761,7 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size, k_
     compute pools 8 k-tiles' maxima per tile, so a 320 k-chunk spans two (the second partly filled)."""
     heads = 16  # the scalar re-patch is head-independent, so one head count suffices (both dtypes kept)
     t_alloc = 4 * CHUNK_GLOBAL  # room for both chunks' causal windows (global block == CHUNK_GLOBAL)
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         q_g, k_nat, w_g = _global_inputs(heads, CHUNK_GLOBAL, t_alloc, seed=42)
         k_bc = _to_slab(k_nat, RING, CHUNK_GLOBAL)  # block-cyclic physical layout
@@ -839,7 +842,12 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size, k_
 
 
 def _run_full_mesh_accuracy_case(
-    mesh_shape, *, block_cyclic, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY, full_mesh_outer_axis=0
+    metal_env_provider,
+    mesh_shape,
+    *,
+    block_cyclic,
+    fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+    full_mesh_outer_axis=0,
 ):
     """Exercise a non-identity snake permutation while retaining row-major causal and K-slot semantics.
 
@@ -862,7 +870,9 @@ def _run_full_mesh_accuracy_case(
         chunk_start = chunk_global
         t_len = 2 * chunk_global
 
-    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(mesh_shape, fabric_config=fabric_config)
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(
+        metal_env_provider, mesh_shape, fabric_config=fabric_config
+    )
     try:
         heads = 8
         q_g, k_nat, w_g = _global_inputs(heads, chunk_global, t_len, seed=2026)
@@ -945,11 +955,11 @@ def _run_full_mesh_accuracy_case(
 
 
 @pytest.mark.parametrize("block_cyclic", [False, True], ids=["contiguous", "block_cyclic_rotated"])
-def test_indexer_score_full_mesh_loudbox_accuracy_placement_and_cache_reuse(block_cyclic):
+def test_indexer_score_full_mesh_loudbox_accuracy_placement_and_cache_reuse(metal_env_provider, block_cyclic):
     """Use every device on the physical 2x4 LoudBox as one eight-rank snake ring."""
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("2x4 full-mesh indexer coverage requires the exact physical eight-device LoudBox")
-    _run_full_mesh_accuracy_case((2, 4), block_cyclic=block_cyclic)
+    _run_full_mesh_accuracy_case(metal_env_provider, (2, 4), block_cyclic=block_cyclic)
 
 
 # ---- 2D SP x TP LoudBox: TP-inner reconstructed KV -----------------------------------------------
@@ -967,16 +977,16 @@ LB_SPTP_GEOMETRY = dict(sp=LB_SPTP_SP, tp=LB_SPTP_TP, sp_axis=LB_SPTP_SP_AXIS, t
 
 
 @pytest.mark.parametrize("tp_sharded", [False, True], ids=["control", "tp_sharded"])
-def test_indexer_score_sptp_loudbox_tp_sharded_kv_repro(tp_sharded):
+def test_indexer_score_sptp_loudbox_tp_sharded_kv_repro(metal_env_provider, tp_sharded):
     """Score a TP-inner reconstructed K cache on a LoudBox SP2 x TP4 mesh."""
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("SP2 x TP4 fused indexer reproduction requires an exact eight-device LoudBox")
     assert LB_SPTP_CHUNK_LOCAL == 640
     assert LB_SPTP_CHUNK_LOCAL // LB_SPTP_TP == 160
     assert LB_SPTP_K_CHUNK // 32 == 10
 
     mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(
-        (LB_SPTP_SP, LB_SPTP_TP), fabric_config=ttnn.FabricConfig.FABRIC_1D
+        metal_env_provider, (LB_SPTP_SP, LB_SPTP_TP), fabric_config=ttnn.FabricConfig.FABRIC_1D
     )
     try:
         q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
@@ -1005,9 +1015,9 @@ def test_indexer_score_sptp_loudbox_tp_sharded_kv_repro(tp_sharded):
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_reuse():
+def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_reuse(metal_env_provider):
     """Cover TP-stripe resets inside a KC unit and runtime-scalar cache hits."""
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("SP2 x TP4 fused indexer reproduction requires an exact eight-device LoudBox")
     k_capacity = 3 * LB_SPTP_CHUNK
     # Each TP stripe is 15 tiles wide, so the KC=10 unit at physical offset 10 crosses a stripe
@@ -1015,7 +1025,7 @@ def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_re
     assert (k_capacity // (LB_SPTP_SP * LB_SPTP_TP)) // 32 == 15
 
     mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(
-        (LB_SPTP_SP, LB_SPTP_TP), fabric_config=ttnn.FabricConfig.FABRIC_1D
+        metal_env_provider, (LB_SPTP_SP, LB_SPTP_TP), fabric_config=ttnn.FabricConfig.FABRIC_1D
     )
     try:
         q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
@@ -1057,9 +1067,9 @@ def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_re
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_sptp_loudbox_ring_partial_readiness():
+def test_indexer_score_sptp_loudbox_ring_partial_readiness(metal_env_provider):
     """Exercise TP-inner K on two four-rank rings, including the AG midpoint readiness gate."""
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("SP4 x TP2 fused indexer readiness coverage requires an exact eight-device LoudBox")
     sp, tp = 4, 2
     sp_axis, tp_axis = 1, 0
@@ -1070,7 +1080,7 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
     assert chunk_local // tp == 160
     assert (k_capacity // (sp * tp)) // 32 == 15
 
-    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl((tp, sp))
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(metal_env_provider, (tp, sp))
     try:
         q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
             mesh,
@@ -1134,21 +1144,27 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
 )
 @pytest.mark.parametrize("block_cyclic", [False, True], ids=["contiguous", "block_cyclic_rotated"])
 @pytest.mark.parametrize("full_mesh_outer_axis", [0, 1], ids=["row_major", "column_major"])
-def test_indexer_score_full_mesh_galaxy_8x4_accuracy(fabric_config, block_cyclic, full_mesh_outer_axis):
+def test_indexer_score_full_mesh_galaxy_8x4_accuracy(
+    metal_env_provider, fabric_config, block_cyclic, full_mesh_outer_axis
+):
     """Exercise the fixed 32-entry readiness tables at their supported Galaxy limit.
 
     A torus closes the 8x4 snake; a plain 2D fabric has no closing edge and resolves the same
     walk as an open path, and the gathered result must match either way."""
-    if ttnn.get_num_devices() != 32:
+    if metal_env_provider.current().get_num_available_devices() != 32:
         pytest.skip("8x4 full-mesh indexer coverage requires exactly 32 available devices")
     _run_full_mesh_accuracy_case(
-        (8, 4), block_cyclic=block_cyclic, fabric_config=fabric_config, full_mesh_outer_axis=full_mesh_outer_axis
+        metal_env_provider,
+        (8, 4),
+        block_cyclic=block_cyclic,
+        fabric_config=fabric_config,
+        full_mesh_outer_axis=full_mesh_outer_axis,
     )
 
 
-def test_indexer_score_full_mesh_indexed_bounded_gather_cache_hit_and_determinism():
+def test_indexer_score_full_mesh_indexed_bounded_gather_cache_hit_and_determinism(metal_env_provider):
     """Combine indexed ND-sharded K, bounded transport, rotated causal patching, and cache reuse."""
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("complete 2x4 cache-hit coverage requires the exact physical eight-device LoudBox")
 
     mesh_shape = (2, 4)
@@ -1157,7 +1173,7 @@ def test_indexer_score_full_mesh_indexed_bounded_gather_cache_hit_and_determinis
     chunk_global = ring_size * local_sq
     t_alloc = 3 * chunk_global
     local_t = t_alloc // ring_size
-    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(mesh_shape)
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(metal_env_provider, mesh_shape)
     try:
         q_g, _, w_g = _global_inputs(heads, chunk_global, t_alloc, seed=2027)
         k_nat = torch.cat(
@@ -1239,14 +1255,14 @@ def test_indexer_score_full_mesh_indexed_bounded_gather_cache_hit_and_determinis
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_full_mesh_accepts_stale_shard_placement():
+def test_indexer_score_full_mesh_accepts_stale_shard_placement(metal_env_provider):
     """A correct dim-2 distribution whose placement metadata still names dim 0 scores like the canonical shard.
 
     GLM hands the op activations built as [sp, 1, chunk_local, ...] sharded on dim 0: the rows sit where a
     dim-2 shard would put them, but nothing renumbers the placement, so a placement-derived shard factor for
     dim 2 under-counts. Same bytes on every device -> same score, and no host rejection.
     """
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("complete 2x4 full-mesh coverage requires the exact physical eight-device LoudBox")
 
     ring_size, local_sq, heads = 8, 64, 8
@@ -1254,7 +1270,7 @@ def test_indexer_score_full_mesh_accepts_stale_shard_placement():
     t_len = 2 * chunk_global
     chunk_start = chunk_global
 
-    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl((2, 4))
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(metal_env_provider, (2, 4))
     try:
         q_g, k_nat, w_g = _global_inputs(heads, chunk_global, t_len, seed=2029)
         q_dev, w_dev, k_local, k_gathered = _full_mesh_inputs(mesh, q_g, w_g, k_nat)
@@ -1325,13 +1341,13 @@ def test_indexer_score_full_mesh_accepts_stale_shard_placement():
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_full_mesh_traced_slot_metadata_replay():
+def test_indexer_score_full_mesh_traced_slot_metadata_replay(metal_env_provider):
     """Trace replay on the full mesh must follow the user slot in cache_batch_idx_tensor and the captured layer.
 
     The eager scalar cache_batch_idx path is the oracle. One trace is captured per layer; within a trace the
     user id is rewritten in place between replays, so a captured or cached slot shows up as a wrong-user score.
     """
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("complete 2x4 trace coverage requires the exact physical eight-device LoudBox")
 
     ring_size, local_sq, heads = 8, 64, 8
@@ -1342,7 +1358,9 @@ def test_indexer_score_full_mesh_traced_slot_metadata_replay():
     chunk_start = chunk_global
     kv_len = chunk_start + ring_size * local_sq
 
-    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl((2, 4), trace_region_size=32 * 1024 * 1024)
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(
+        metal_env_provider, (2, 4), trace_region_size=32 * 1024 * 1024
+    )
     trace_ids = {}
     try:
         q_g, _, w_g = _global_inputs(heads, chunk_global, t_alloc, seed=2030)
@@ -1447,12 +1465,12 @@ def test_indexer_score_full_mesh_traced_slot_metadata_replay():
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_full_mesh_rejects_invalid_contracts(expect_error):
+def test_indexer_score_full_mesh_rejects_invalid_contracts(metal_env_provider, expect_error):
     """Reject invalid full-mesh axis roles, per-device extents, replication, and link requests on host."""
-    if ttnn.get_num_devices() != 8:
+    if metal_env_provider.current().get_num_available_devices() != 8:
         pytest.skip("complete 2x4 negative coverage requires the exact physical eight-device LoudBox")
 
-    mesh, semaphores, subdevice_id, _ = open_mesh_ccl((2, 4))
+    mesh, semaphores, subdevice_id, _ = open_mesh_ccl(metal_env_provider, (2, 4))
     try:
         heads, local_sq, ring_size = 8, 64, 8
         chunk_global, t_len = ring_size * local_sq, 2 * ring_size * local_sq
@@ -1682,7 +1700,7 @@ _VEND_CASES = [
 
 
 @pytest.mark.parametrize("case_id,off,back", _VEND_CASES, ids=[c[0] for c in _VEND_CASES])
-def test_indexer_score_ring4_fused_valid_end_matches_scalar_bound(case_id, off, back):
+def test_indexer_score_ring4_fused_valid_end_matches_scalar_bound(metal_env_provider, case_id, off, back):
     """valid_end must reproduce the SCALAR kv_len bound exactly: min(padded_end, ceil32(valid_end)).
 
     Both ops derive their extent from the same metadata word, so a disagreement here is what makes a
@@ -1694,7 +1712,7 @@ def test_indexer_score_ring4_fused_valid_end_matches_scalar_bound(case_id, off, 
     valid_end = _VEND_PADDED_END - back + off
     expected_kv_len = min(_VEND_PADDED_END, _vend_ceil32(valid_end))
 
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         dev = _vend_inputs(submesh, heads, expected_kv_len)
         run = _vend_runner(submesh, ccl_semaphores, subdevice_id, stall_group, heads, dev)
@@ -1717,7 +1735,7 @@ def test_indexer_score_ring4_fused_valid_end_matches_scalar_bound(case_id, off, 
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def test_indexer_score_ring4_fused_valid_end_excludes_stale_tail():
+def test_indexer_score_ring4_fused_valid_end_excludes_stale_tail(metal_env_provider):
     """The bound must change the scored result, and ONLY past ceil32(valid_end).
 
     This is the negative control the parity cases cannot provide: without it they would pass on a build
@@ -1729,7 +1747,7 @@ def test_indexer_score_ring4_fused_valid_end_excludes_stale_tail():
     valid_end = _VEND_PADDED_END - 32 * 40
     bound = _vend_ceil32(valid_end)
 
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         dev = _vend_inputs(submesh, heads, bound)
         run = _vend_runner(submesh, ccl_semaphores, subdevice_id, stall_group, heads, dev)
@@ -1752,14 +1770,14 @@ def test_indexer_score_ring4_fused_valid_end_excludes_stale_tail():
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def test_indexer_score_ring4_fused_valid_end_omitted_is_unchanged():
+def test_indexer_score_ring4_fused_valid_end_omitted_is_unchanged(metal_env_provider):
     """Omitting valid_end_tensor must leave the metadata path exactly as it was.
 
     The bound is opt-in: absent, its common-arg slot is 0 and the reader skips the cap. A bound AT the
     padded end must therefore be indistinguishable from omitting it -- the cap must not bite early.
     """
     heads = 16
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         dev = _vend_inputs(submesh, heads, _VEND_PADDED_END)
         run = _vend_runner(submesh, ccl_semaphores, subdevice_id, stall_group, heads, dev)
@@ -1779,7 +1797,7 @@ def test_indexer_score_ring4_fused_valid_end_omitted_is_unchanged():
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def test_indexer_score_ring4_fused_valid_end_varies_on_a_warm_program():
+def test_indexer_score_ring4_fused_valid_end_varies_on_a_warm_program(metal_env_provider):
     """One program must serve DIFFERENT real ends at a FIXED chunk start: the value is read on-device.
 
     This is what makes the bound trace-safe and what a traced multi-chunk prefill depends on -- each
@@ -1799,7 +1817,7 @@ def test_indexer_score_ring4_fused_valid_end_varies_on_a_warm_program():
     tight = _VEND_PADDED_END - 32 * 40
     bounds = (tight, tight + 17, _VEND_PADDED_END)
 
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(metal_env_provider)
     try:
         # Real tokens stop at the TIGHTEST bound, so every looser bound admits more of the stale tail and
         # the three results are genuinely distinguishable.
@@ -1858,7 +1876,7 @@ def _vend_host_u32(submesh, value: int):
     )
 
 
-def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
+def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays(metal_env_provider):
     """A CAPTURED program must serve a different real end on every replay.
 
     This is the production shape: a traced multi-chunk prefill captures once and replays per chunk, and
@@ -1874,7 +1892,9 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
     tight = _VEND_PADDED_END - 32 * 40
     bounds = (tight, tight + 17, _VEND_PADDED_END)
 
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(trace_region_size=1 << 20)
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(
+        metal_env_provider, trace_region_size=1 << 20
+    )
     trace_id = None
     capture_ended = False
     try:

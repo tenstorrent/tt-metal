@@ -23,6 +23,8 @@ import pytest
 
 from tools.tracy.common import PROFILER_ARTIFACTS_DIR, TT_METAL_HOME
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 ARTIFACTS = PROFILER_ARTIFACTS_DIR / "streaming_profiler_ops_csv_tests"
 
 N_MATMULS = 20
@@ -31,13 +33,14 @@ WORKLOAD = f"""
 import torch
 import ttnn
 
-device = ttnn.open_device(device_id=0)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=env)
 a = ttnn.from_torch(torch.randn(512, 512, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
 b = ttnn.from_torch(torch.randn(512, 512, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
 for _ in range({N_MATMULS}):
     a = ttnn.matmul(a, b)
 ttnn.synchronize_device(device)
-ttnn.close_device(device)
+ttnn.close_mesh_device(device)
 """
 
 

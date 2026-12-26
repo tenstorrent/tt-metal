@@ -7,7 +7,7 @@ import pytest
 import ttnn
 from loguru import logger
 from tests.ttnn.utils_for_testing import assert_with_pcc
-from tt_py_test_utils_common.utility_functions import is_single_chip, ti_skip
+from tt_py_test_utils_common.utility_functions import skip_for_single_chip
 
 from ttnn import ShardTensorToMesh, ReplicateTensorToMesh, ConcatMeshToTensor
 
@@ -15,28 +15,28 @@ from ttnn import ShardTensorToMesh, ReplicateTensorToMesh, ConcatMeshToTensor
 #######
 # Test MultiDevice Initialization, Open/Close
 #######
-def test_mesh_device_open_close_explicit(silicon_arch_name, silicon_arch_wormhole_b0):
+def test_mesh_device_open_close_explicit(silicon_arch_name, silicon_arch_wormhole_b0, metal_env):
     """Manually open and close multi-device"""
-    num_pcie_devices = ttnn.get_num_pcie_devices()
+    num_pcie_devices = metal_env.get_num_pcie_devices()
     if num_pcie_devices <= 1:
         pytest.skip("Requires multiple devices to run")
 
-    multi_device = ttnn.open_mesh_device(ttnn.MeshShape(2, 2))
+    multi_device = ttnn.open_mesh_device(ttnn.MeshShape(2, 2), env=metal_env)
     ttnn.close_mesh_device(multi_device)
 
 
-def test_multi_device_subset_mesh(silicon_arch_name, silicon_arch_wormhole_b0):
+def test_multi_device_subset_mesh(silicon_arch_name, silicon_arch_wormhole_b0, metal_env):
     """Manually open and close multi-device"""
-    num_pcie_devices = ttnn.get_num_pcie_devices()
+    num_pcie_devices = metal_env.get_num_pcie_devices()
     if num_pcie_devices <= 1:
         pytest.skip("Requires multiple devices to run")
 
     mesh_shape = ttnn.MeshShape(1, 2)
-    multi_device = ttnn.open_mesh_device(mesh_shape)
+    multi_device = ttnn.open_mesh_device(mesh_shape, env=metal_env)
     assert multi_device.get_num_devices() == 2
     ttnn.close_mesh_device(multi_device)
 
-    multi_device = ttnn.open_mesh_device(mesh_shape)
+    multi_device = ttnn.open_mesh_device(mesh_shape, env=metal_env)
     assert multi_device.get_num_devices() == 2
     ttnn.close_mesh_device(multi_device)
 
@@ -62,38 +62,38 @@ def test_multi_device_open_close_full_mesh_device_fixture(mesh_device):
     pass
 
 
-def test_multi_device_open_close_using_context_manager(silicon_arch_name, silicon_arch_wormhole_b0):
+def test_multi_device_open_close_using_context_manager(silicon_arch_name, silicon_arch_wormhole_b0, metal_env):
     """Using context manager to open and close multi-device"""
-    if ttnn.get_num_devices() < 4:
+    if metal_env.get_num_available_devices() < 4:
         pytest.skip()
     mesh_shape = ttnn.MeshShape(2, 2)
-    with ttnn.create_mesh_device(mesh_shape) as mesh_device:
+    with ttnn.create_mesh_device(mesh_shape, env=metal_env) as mesh_device:
         # Do something with multi_device
         pass
 
 
-def test_multi_device_open_close_galaxy_mesh(silicon_arch_name, silicon_arch_wormhole_b0):
-    if ttnn.get_num_devices() < 32:
+def test_multi_device_open_close_galaxy_mesh(silicon_arch_name, silicon_arch_wormhole_b0, metal_env):
+    if metal_env.get_num_available_devices() < 32:
         pytest.skip("Test is only valid on Galaxy")
 
     """Manually open and close multi-device"""
-    mesh_shape, device_ids = ttnn.MeshShape(1, 4), ttnn.get_device_ids()
-    multi_device = ttnn.open_mesh_device(mesh_shape, device_ids)
+    mesh_shape = ttnn.MeshShape(1, 4)
+    multi_device = ttnn.open_mesh_device(mesh_shape, env=metal_env)
     assert multi_device.get_num_devices() == 4
     ttnn.close_mesh_device(multi_device)
 
-    mesh_shape, device_ids = ttnn.MeshShape(8, 1), ttnn.get_device_ids()
-    multi_device = ttnn.open_mesh_device(mesh_shape, device_ids)
+    mesh_shape = ttnn.MeshShape(8, 1)
+    multi_device = ttnn.open_mesh_device(mesh_shape, env=metal_env)
     assert multi_device.get_num_devices() == 8
     ttnn.close_mesh_device(multi_device)
 
-    mesh_shape, device_ids = ttnn.MeshShape(8, 4), ttnn.get_device_ids()
-    multi_device = ttnn.open_mesh_device(mesh_shape, device_ids)
+    mesh_shape = ttnn.MeshShape(8, 4)
+    multi_device = ttnn.open_mesh_device(mesh_shape, env=metal_env)
     assert multi_device.get_num_devices() == 32
     ttnn.close_mesh_device(multi_device)
 
     mesh_shape = ttnn.MeshShape(3, 2)
-    multi_device = ttnn.open_mesh_device(mesh_shape, device_ids)
+    multi_device = ttnn.open_mesh_device(mesh_shape, env=metal_env)
     assert multi_device.get_num_devices() == 6
     ttnn.close_mesh_device(multi_device)
 
@@ -459,7 +459,7 @@ def test_multi_device_permute(mesh_device, layout, memory_config, dtype):
     assert_with_pcc(torch_golden, torch_loop_back_tensor, pcc=0.9999)
 
 
-@ti_skip(is_single_chip(), "Test is not supported on single-chip")
+@skip_for_single_chip("Test is not supported on single-chip")
 @pytest.mark.parametrize(
     "device_params",
     [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW}, {"dispatch_core_axis": ttnn.DispatchCoreAxis.COL}],
@@ -546,7 +546,7 @@ def test_sharded_matmul(mesh_device):
     print(attn_1B4P)
 
 
-@ti_skip(is_single_chip(), "Test is not supported on single-chip")
+@skip_for_single_chip("Test is not supported on single-chip")
 def test_4b_tensor(mesh_device):
     tensor = ttnn.from_torch(
         torch.randn(1, 1, 32, 32),
@@ -574,7 +574,7 @@ def test_4b_tensor(mesh_device):
     )
 
 
-@ti_skip(is_single_chip(), "Test is not supported on single-chip")
+@skip_for_single_chip("Test is not supported on single-chip")
 def test_slicing(mesh_device):
     tensor = ttnn.from_torch(
         torch.randn(1, 32, 32, 32),
@@ -588,7 +588,7 @@ def test_slicing(mesh_device):
     assert all([device_tensor.shape == tensor.shape for device_tensor in ttnn.get_device_tensors(tensor)])
 
 
-@ti_skip(is_single_chip(), "Test is not supported on single-chip")
+@skip_for_single_chip("Test is not supported on single-chip")
 def test_clone(mesh_device):
     results_11BH = ttnn.from_torch(
         torch.randn(1, 1, 32, 128),
@@ -711,15 +711,15 @@ def test_distribute_api(mesh_device):
         )
 
 
-def test_heterogenous_operation_dispatch():
-    if ttnn.get_num_devices() < 8:
+def test_heterogenous_operation_dispatch(metal_env):
+    if metal_env.get_num_available_devices() < 8:
         pytest.skip()
 
     a = torch.rand((1, 1, 32, 128), dtype=torch.bfloat16)
     torch_gelu = torch.nn.functional.gelu(a)
     torch_silu = torch.nn.functional.silu(a)
 
-    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(2, 4))
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(2, 4), env=metal_env)
     submesh_0 = mesh_device.create_submesh(ttnn.MeshShape(1, 4))
     submesh_1 = mesh_device.create_submesh(ttnn.MeshShape(1, 1), offset=ttnn.MeshCoordinate(1, 1))
 

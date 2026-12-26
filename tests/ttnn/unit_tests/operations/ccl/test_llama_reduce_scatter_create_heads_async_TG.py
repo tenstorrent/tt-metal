@@ -8,7 +8,7 @@ from loguru import logger
 import ttnn
 import os
 
-from conftest import is_6u
+from tt_py_test_utils_common.utility_functions import run_for_6u, skip_for_6u
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_equal, comp_pcc
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
@@ -398,7 +398,7 @@ def run_reduce_scatter_test(
         assert eq, f"{first_failed_tensor_index} FAILED: {output_results}"
 
 
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.parametrize(
     "device_params",
     [
@@ -452,7 +452,7 @@ def test_rs_create_heads_6u_trace(mesh_device, trace_mode, dtype):
     )
 
 
-@pytest.mark.skipif(is_6u(), reason="This test is only for TG devices")
+@skip_for_6u("This test is only for TG devices")
 @pytest.mark.parametrize(
     "device_params",
     [
@@ -506,7 +506,7 @@ def test_rs_create_heads_tg_trace(mesh_device, trace_mode, dtype):
     )
 
 
-@pytest.mark.skipif(is_6u(), reason="This test is only for TG devices")
+@skip_for_6u("This test is only for TG devices")
 @pytest.mark.parametrize(
     "device_params",
     [{"dispatch_core_axis": ttnn.DispatchCoreAxis.COL, "fabric_config": ttnn.FabricConfig.FABRIC_1D}],

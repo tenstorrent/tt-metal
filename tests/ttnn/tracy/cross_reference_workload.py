@@ -71,9 +71,11 @@ def main():
 
     rows, cols = [int(x) for x in mesh_shape_raw.split(",")]
 
+    env = ttnn.MetalEnv()
+
     if os.environ.get("REQUIRE_GALAXY") == "1":
         try:
-            cluster_type = ttnn.cluster.get_cluster_type()
+            cluster_type = env.cluster_type
             is_galaxy = cluster_type in (
                 ttnn.cluster.ClusterType.GALAXY,
                 ttnn.cluster.ClusterType.TG,
@@ -85,8 +87,8 @@ def main():
             print("SKIP: Not a Galaxy/TG system", file=sys.stderr)
             sys.exit(3)
 
-    if ttnn.GetNumAvailableDevices() < rows * cols:
-        print(f"ERROR: Need {rows*cols} devices, have {ttnn.GetNumAvailableDevices()}", file=sys.stderr)
+    if env.get_num_available_devices() < rows * cols:
+        print(f"ERROR: Need {rows*cols} devices, have {env.get_num_available_devices()}", file=sys.stderr)
         sys.exit(2)
 
     # Use the platform default dispatch config. The workload must not pick a
@@ -97,6 +99,7 @@ def main():
     # empty RT-records snapshot.
     device = ttnn.open_mesh_device(
         ttnn.MeshShape(rows, cols),
+        env=env,
         l1_small_size=24576,
     )
 

@@ -19,11 +19,12 @@ def run_multiprocess_workload():
     torch.manual_seed(0)
     # Initialize TT-Fabric to route data over Ethernet
     # Use Fabric 2D mode in this case, to route date between meshes
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    env = ttnn.MetalEnv()
+    env.configure_fabric(ttnn.FabricConfig.FABRIC_2D)
     # Each process interfaces with a single 4x4 MeshDevice
     # Sockets are used to route data between meshes
     mesh_shape = ttnn.MeshShape(4, 4)
-    device = ttnn.open_mesh_device(mesh_shape=mesh_shape)
+    device = ttnn.open_mesh_device(mesh_shape=mesh_shape, env=env)
 
     # The distributed context gets initialized once a device is opened.
     # This allows the user to use Multi-Host APIs without having to explicitly initialize the distributed context.

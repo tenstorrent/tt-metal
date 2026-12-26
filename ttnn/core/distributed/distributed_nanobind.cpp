@@ -28,6 +28,7 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn-nanobind/nanobind_helpers.hpp"
 #include "ttnn-nanobind/small_vector_caster.hpp"
 #include <tt-metalium/execution/distributed.hpp>
@@ -35,6 +36,7 @@
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/mesh_device_ownership.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/experimental/metal_env_properties.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
@@ -98,13 +100,14 @@ private:
     MeshShape local_shape_;
     tt::tt_metal::distributed::MeshContainer<tt::tt_metal::distributed::MaybeRemote<int>> device_ids_;
 
+    explicit SystemMeshDescriptor(const tt::tt_metal::distributed::SystemMesh& system_mesh) :
+        global_shape_(system_mesh.shape()),
+        local_shape_(system_mesh.local_shape()),
+        device_ids_(global_shape_, system_mesh.get_mapped_devices(global_shape_).device_ids) {}
+
 public:
-    SystemMeshDescriptor() :
-        global_shape_(tt::tt_metal::distributed::SystemMesh::instance().shape()),
-        local_shape_(tt::tt_metal::distributed::SystemMesh::instance().local_shape()),
-        device_ids_(
-            global_shape_,
-            tt::tt_metal::distributed::SystemMesh::instance().get_mapped_devices(global_shape_).device_ids) {}
+    SystemMeshDescriptor() : SystemMeshDescriptor(tt::tt_metal::distributed::SystemMesh::instance()) {}
+    explicit SystemMeshDescriptor(MetalEnv& env) : SystemMeshDescriptor(env.get_system_mesh()) {}
 
     const MeshShape& shape() const { return global_shape_; }
     const MeshShape& local_shape() const { return local_shape_; }
@@ -326,7 +329,28 @@ void py_module(nb::module_& mod) {
     mesh_coordinate_range_set.attr("__hash__") = nb::none();
 
     static_cast<nb::class_<SystemMeshDescriptor>>(mod.attr("SystemMeshDescriptor"))
-        .def(nb::init<>())
+        .def(
+            "__init__",
+            [](SystemMeshDescriptor* self) {
+                ttnn::warn_deprecated(
+                    "ttnn._ttnn.multi_device.SystemMeshDescriptor without env",
+                    "ttnn._ttnn.multi_device.SystemMeshDescriptor(env) with a ttnn.MetalEnv");
+                new (self) SystemMeshDescriptor();
+            },
+            R"doc(
+            Describe the system mesh of the process-default context.
+
+            .. deprecated:: 0.86
+               Pass a ``ttnn.MetalEnv`` as ``env`` instead.
+            )doc")
+        .def(
+            nb::init<MetalEnv&>(),
+            nb::arg("env"),
+            R"doc(
+            Describe the system mesh of env.
+
+            Building it fixes the fabric configuration of env, so call env.configure_fabric first.
+            )doc")
         .def("shape", &SystemMeshDescriptor::shape)
         .def("local_shape", &SystemMeshDescriptor::local_shape)
         .def("get_device_id", &SystemMeshDescriptor::get_device_id)
@@ -854,6 +878,10 @@ void py_module(nb::module_& mod) {
             "get_num_available_devices",
             &MetalEnv::get_num_available_devices,
             "Return the number of available devices in this environment.")
+        .def_prop_ro(
+            "cluster_type",
+            [](const MetalEnv& env) { return tt::tt_metal::experimental::get_cluster_type(env); },
+            "Type of the cluster in this environment, as a ttnn.cluster.ClusterType.")
         .def(
             "get_device_properties",
             &MetalEnv::get_device_properties,

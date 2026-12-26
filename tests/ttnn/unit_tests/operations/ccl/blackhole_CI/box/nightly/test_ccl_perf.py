@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-import ttnn
 from loguru import logger
 from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from tt_py_test_utils_common.perf.device_perf_utils import run_device_perf_detailed
@@ -25,10 +24,12 @@ from tt_py_test_utils_common.utility_functions import skip_for_n_dev, skip_for_w
 def test_ag_4_dev(
     warmup_iters,
     perf_target_us,
+    metal_env_provider,
 ):
     pytest.skip("Issue #29658: Skipping perf test as CI is building with the wrong version")
-    if ttnn.get_num_devices() != 4:
+    if metal_env_provider.current().get_num_available_devices() != 4:
         pytest.skip("Test is for p150x4 configuration")
+    metal_env_provider.release()
     profiler = BenchmarkProfiler()
     benchmark_data = BenchmarkData()
     step_name = f"all_gather"

@@ -11,6 +11,7 @@ from loguru import logger
 import ttnn
 from tests.ttnn.requires_device import skip_items_unless_mesh_device
 from tt_py_test_utils_common.device_params import get_updated_device_params
+from tt_py_test_utils_common.metal_env_provider import fabric_request
 
 
 def pytest_collection_modifyitems(config, items):
@@ -22,38 +23,41 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(scope="function")
-def mesh_device(request, device_params):
+def mesh_device(request, device_params, metal_env_provider):
     """Exabox mesh device fixture for multi-galaxy configurations (DUAL_BH / QUAD_BH).
 
     Takes mesh shape from request.param (e.g. (16, 4) or (32, 4)) and handles
     fabric config, dispatch core axis, and torch thread restoration for MPI envs.
     """
-    request.node.pci_ids = ttnn.get_pcie_device_ids()
+    env = metal_env_provider.env(
+        fabric_request(
+            device_params.get("fabric_config"),
+            reliability_mode=ttnn.FabricReliabilityMode.STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        )
+    )
+    request.node.pci_ids = list(range(env.get_num_pcie_devices()))
 
     try:
         param = request.param
     except (ValueError, AttributeError):
-        param = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape().mesh_size()
+        param = ttnn._ttnn.multi_device.SystemMeshDescriptor(env).shape().mesh_size()
 
     if isinstance(param, tuple):
         assert len(param) == 2
         num_devices_requested = param[0] * param[1]
-        if not ttnn.using_distributed_env() and num_devices_requested > ttnn.get_num_devices():
+        if not ttnn.using_distributed_env() and num_devices_requested > env.get_num_available_devices():
             pytest.skip("Requested more devices than available. Test not applicable for machine")
         mesh_shape = ttnn.MeshShape(*param)
     else:
-        if not ttnn.using_distributed_env() and param > ttnn.get_num_devices():
+        if not ttnn.using_distributed_env() and param > env.get_num_available_devices():
             pytest.skip("Requested more devices than available. Test not applicable for machine")
         mesh_shape = ttnn.MeshShape(1, param)
 
     device_params.setdefault("dispatch_core_axis", ttnn.DispatchCoreAxis.COL)
-    updated_device_params = get_updated_device_params(device_params)
+    updated_device_params = get_updated_device_params(device_params, env)
+    updated_device_params.pop("fabric_config", None)
 
-    fabric_config = updated_device_params.pop("fabric_config", None)
-    if fabric_config:
-        ttnn.set_fabric_config(fabric_config)
-
-    mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **updated_device_params)
+    mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, env=env, **updated_device_params)
 
     # MPI_Init_thread sets OpenMP threads to 1; restore for torch reference computations
     if ttnn.using_distributed_env():
@@ -69,6 +73,4 @@ def mesh_device(request, device_params):
             ttnn.close_mesh_device(submesh)
         ttnn.close_mesh_device(mesh_device)
     finally:
-        if fabric_config:
-            ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         del mesh_device

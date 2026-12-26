@@ -10,6 +10,7 @@ import pytest
 
 from tests.ttnn.utils_for_testing import assert_with_pcc
 from tests.tests_common.skip_reasons import LEGACY_CCL_SKIP
+from tt_py_test_utils_common.utility_functions import skip_for_n_or_less_dev
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 
@@ -42,10 +43,8 @@ class TtFalconMLP:
 @pytest.mark.skip(reason=LEGACY_CCL_SKIP)
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
+@skip_for_n_or_less_dev(7)
 def test_tensor_parallel_falcon_mlp(mesh_device):
-    if ttnn.get_num_devices() < 8:
-        pytest.skip()
-
     # Set PyTorch seed for reproducibility
     torch.manual_seed(0)
 

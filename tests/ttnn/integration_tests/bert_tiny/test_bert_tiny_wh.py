@@ -22,6 +22,7 @@ from tt_py_test_utils_common.utility_functions import is_wormhole_b0
 def test_bert_attention_inference(
     model_location_generator,
     mesh_device,
+    metal_env_provider,
     reset_seeds,
 ):
     model_name = str(model_location_generator("mrm8488/bert-tiny-finetuned-squadv2", model_subdir="Bert"))
@@ -30,7 +31,7 @@ def test_bert_attention_inference(
     encoder_idx = 0
     pytorch_attention_model = hugging_face_reference_model.bert.encoder.layer[encoder_idx].attention
     config = hugging_face_reference_model.config
-    mesh_device_flag = is_wormhole_b0() and ttnn.GetNumAvailableDevices() == 2
+    mesh_device_flag = is_wormhole_b0() and metal_env_provider.current().get_num_available_devices() == 2
     batch_size = 16 if mesh_device_flag else 8
     inputs_mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=0)
     output_mesh_composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)
@@ -78,6 +79,7 @@ def test_bert_attention_inference(
 def test_bert_intermediate_inference(
     model_location_generator,
     mesh_device,
+    metal_env_provider,
     reset_seeds,
 ):
     model_name = str(model_location_generator("mrm8488/bert-tiny-finetuned-squadv2", model_subdir="Bert"))
@@ -86,7 +88,7 @@ def test_bert_intermediate_inference(
     encoder_idx = 0
     pytorch_intermediate_model = hugging_face_reference_model.bert.encoder.layer[encoder_idx].intermediate
 
-    mesh_device_flag = is_wormhole_b0() and ttnn.GetNumAvailableDevices() == 2
+    mesh_device_flag = is_wormhole_b0() and metal_env_provider.current().get_num_available_devices() == 2
     batch_size = 16 if mesh_device_flag else 8
     inputs_mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=0)
     output_mesh_composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)
@@ -123,6 +125,7 @@ def test_bert_intermediate_inference(
 def test_bert_output_inference(
     model_location_generator,
     mesh_device,
+    metal_env_provider,
     reset_seeds,
 ):
     model_name = str(model_location_generator("mrm8488/bert-tiny-finetuned-squadv2", model_subdir="Bert"))
@@ -132,7 +135,7 @@ def test_bert_output_inference(
     config = hugging_face_reference_model.config
     pytorch_output_model = hugging_face_reference_model.bert.encoder.layer[encoder_idx].attention.output
 
-    mesh_device_flag = is_wormhole_b0() and ttnn.GetNumAvailableDevices() == 2
+    mesh_device_flag = is_wormhole_b0() and metal_env_provider.current().get_num_available_devices() == 2
     batch_size = 16 if mesh_device_flag else 8
     inputs_mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=0)
     output_mesh_composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)
@@ -179,6 +182,7 @@ def test_bert_output_inference(
 def test_bert_layer_inference(
     model_location_generator,
     mesh_device,
+    metal_env_provider,
     reset_seeds,
 ):
     model_name = str(model_location_generator("mrm8488/bert-tiny-finetuned-squadv2", model_subdir="Bert"))
@@ -188,7 +192,7 @@ def test_bert_layer_inference(
     config = hugging_face_reference_model.config
     pytorch_layer_model = hugging_face_reference_model.bert.encoder.layer[encoder_idx]
 
-    mesh_device_flag = is_wormhole_b0() and ttnn.GetNumAvailableDevices() == 2
+    mesh_device_flag = is_wormhole_b0() and metal_env_provider.current().get_num_available_devices() == 2
     batch_size = 16 if mesh_device_flag else 8
     inputs_mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=0)
     output_mesh_composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)
@@ -226,7 +230,9 @@ def test_bert_layer_inference(
 @pytest.mark.parametrize("model_name", ["mrm8488/bert-tiny-finetuned-squadv2"])
 @pytest.mark.parametrize("sequence_size", [128])
 @pytest.mark.parametrize("num_hidden_layers", [1])
-def test_bert_for_question_answering(mesh_device, model_name, sequence_size, num_hidden_layers, reset_seeds):
+def test_bert_for_question_answering(
+    mesh_device, metal_env_provider, model_name, sequence_size, num_hidden_layers, reset_seeds
+):
     inputs_mesh_mapper = None
     output_mesh_composer = None
     parameters = None
@@ -237,7 +243,7 @@ def test_bert_for_question_answering(mesh_device, model_name, sequence_size, num
     if num_hidden_layers is not None:
         config.num_hidden_layers = num_hidden_layers
 
-    mesh_device_flag = is_wormhole_b0() and ttnn.GetNumAvailableDevices() == 2
+    mesh_device_flag = is_wormhole_b0() and metal_env_provider.current().get_num_available_devices() == 2
     batch_size = 16 if mesh_device_flag else 8
     inputs_mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=0)
     output_mesh_composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)

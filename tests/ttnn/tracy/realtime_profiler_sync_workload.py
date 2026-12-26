@@ -28,10 +28,12 @@ def main():
     # The ResNet50 workloads (cross_reference / host_device_correlation) don't
     # get this luxury — they run a model that is incompatible with WORKER
     # dispatch on N300 — and instead skip via IsProgramRealtimeProfilerActive.
+    env = ttnn.MetalEnv()
     mesh_device = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 1),
+        env=env,
         l1_small_size=24576,
-        dispatch_core_config=ttnn.DispatchCoreConfig(ttnn.DispatchCoreType.WORKER),
+        dispatch_core_type=ttnn.DispatchCoreType.WORKER,
     )
 
     try:

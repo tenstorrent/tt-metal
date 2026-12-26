@@ -79,7 +79,9 @@ def test_handoff_fault_child(device):
 )
 @pytest.mark.parametrize("geom", list(GEOMS))
 @pytest.mark.parametrize("fault", list(FAULTS), ids=lambda f: FAULTS[f][0])
-def test_handoff_fault_trips_check(fault, geom):
+def test_handoff_fault_trips_check(fault, geom, metal_env_provider):
+    # The device work runs in a new process, which waits for the devices while this process holds them.
+    metal_env_provider.release()
     name, riscs, waypoints, expect_timeout = FAULTS[fault]
     name = f"{name}/{geom}"
     env = dict(

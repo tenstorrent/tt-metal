@@ -14,6 +14,9 @@
 
 namespace ttnn::distributed {
 
+[[deprecated(
+    "Opens the mesh in the process-default context. This is deprecated and will be removed. Replace with "
+    "tt::tt_metal::distributed::MeshDevice::open_mesh_device(env, config, options) with a MetalEnv.")]]
 std::shared_ptr<MeshDevice> open_mesh_device(
     const MeshShape& mesh_shape,
     size_t l1_small_size,
@@ -25,6 +28,9 @@ std::shared_ptr<MeshDevice> open_mesh_device(
     size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE);
 
 // Open a mesh device with optionally-provided mesh shape, defaults to system mesh global shape if not provided.
+[[deprecated(
+    "Opens the mesh in the process-default context. This is deprecated and will be removed. Replace with "
+    "tt::tt_metal::distributed::MeshDevice::open_mesh_device(env, config, options) with a MetalEnv.")]]
 std::shared_ptr<MeshDevice> open_mesh_device(
     size_t l1_small_size,
     size_t trace_region_size,

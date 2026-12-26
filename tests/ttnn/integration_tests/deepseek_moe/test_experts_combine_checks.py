@@ -126,7 +126,7 @@ def test_experts_combine_reroute(case, routing, mesh_device, device_params, host
 
 @PARAMS
 @pytest.mark.timeout(1800)
-def test_experts_combine_perf(case, routing, mesh_device, device_params, host_weights):
+def test_experts_combine_perf(case, routing, mesh_device, device_params, host_weights, metal_env_provider):
     skip_unless_galaxy()
     op = BlockStages(mesh_device, case, host_weights)
     barrier = MeshBarrier(mesh_device)
@@ -149,4 +149,11 @@ def test_experts_combine_perf(case, routing, mesh_device, device_params, host_we
     label = f"experts + combine {case.id} {routing}"
     logger.info(f"PERF {label}: median {us:.1f} us (min {min(t) / 1e3:.1f}, max {max(t) / 1e3:.1f}) x{len(t)}")
     baseline = COMBINE_US.get(case.id, {}).get(routing)
-    check_perf(label, us, baseline, case.perf_margin, where=f'COMBINE_US["{case.id}"]["{routing}"]')
+    check_perf(
+        label,
+        us,
+        baseline,
+        case.perf_margin,
+        where=f'COMBINE_US["{case.id}"]["{routing}"]',
+        env=metal_env_provider.current(),
+    )

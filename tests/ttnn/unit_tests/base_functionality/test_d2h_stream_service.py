@@ -15,11 +15,14 @@ _D2H_SUPPORTED_CLUSTER_TYPES = frozenset({ttnn.cluster.ClusterType.BLACKHOLE_GAL
 pytestmark = [
     skip_for_slow_dispatch(),
     skip_with_llk_assert("D2HStreamService fails to pin host DMA buffers. Issue: #47909"),
-    pytest.mark.skipif(
-        ttnn.cluster.get_cluster_type() not in _D2H_SUPPORTED_CLUSTER_TYPES,
-        reason="D2HStreamService sweeps are only run on Blackhole Galaxy clusters (#47750)",
-    ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _skip_unsupported_cluster(metal_env_provider):
+    if metal_env_provider.current().cluster_type not in _D2H_SUPPORTED_CLUSTER_TYPES:
+        pytest.skip("D2HStreamService sweeps are only run on Blackhole Galaxy clusters (#47750)")
+
 
 _DTYPE_TORCH = torch.int32
 _DTYPE_TTNN = ttnn.uint32

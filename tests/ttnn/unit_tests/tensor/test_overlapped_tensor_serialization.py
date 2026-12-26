@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import skip_by_num_devices
 
 NUM_DEVICES_4x2 = 4 * 2
 _TILE = 32
@@ -233,8 +234,8 @@ def test_overlapped_tensor_roundtrip_mixed_tiles(tmp_path, device, dtype):
     indirect=True,
 )
 @pytest.mark.parametrize("dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.bfloat16])
-@pytest.mark.skipif(
-    ttnn.get_num_devices() < NUM_DEVICES_4x2, reason=f"Requires at least {NUM_DEVICES_4x2} devices (4x2 mesh)"
+@skip_by_num_devices(
+    lambda num_devices: num_devices < NUM_DEVICES_4x2, f"Requires at least {NUM_DEVICES_4x2} devices (4x2 mesh)"
 )
 def test_overlapped_tensor_roundtrip_tp_4x2(tmp_path, bh_2d_mesh_device, dtype):
     """Roundtrip a fused buffer replicated on mesh rows and sharded on mesh columns."""

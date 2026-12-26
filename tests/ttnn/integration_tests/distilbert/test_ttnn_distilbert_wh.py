@@ -20,7 +20,9 @@ from tt_py_test_utils_common.utility_functions import is_wormhole_b0
 @pytest.mark.parametrize("model_name", ["distilbert-base-uncased-distilled-squad"])
 @pytest.mark.parametrize("batch_size", [8])
 @pytest.mark.parametrize("sequence_size", [768])
-def test_distilbert_for_question_answering(mesh_device, model_name, batch_size, sequence_size, reset_seeds):
+def test_distilbert_for_question_answering(
+    mesh_device, metal_env_provider, model_name, batch_size, sequence_size, reset_seeds
+):
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     HF_model = HF_DistilBertForQuestionAnswering.from_pretrained(model_name)
     HF_model.eval()
@@ -31,7 +33,7 @@ def test_distilbert_for_question_answering(mesh_device, model_name, batch_size, 
     weights_mesh_mapper = ttnn.ReplicateTensorToMesh(mesh_device)
     output_mesh_composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)
 
-    if ttnn.GetNumAvailableDevices() == 2:
+    if metal_env_provider.current().get_num_available_devices() == 2:
         batch_size = batch_size * 2
 
     with ttnn.distribute(ttnn.ReplicateTensorToMesh(mesh_device)):

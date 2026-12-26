@@ -37,6 +37,7 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/experimental/metal_env_properties.hpp>
 #include "fabric/fabric_host_utils.hpp"
 #include "fabric/channel_trimming_export.hpp"
 #include "fabric/fabric_context.hpp"
@@ -992,7 +993,6 @@ const FabricSettings& MetalEnv::get_fabric_settings() const { return impl_->get_
 
 uint32_t MetalEnv::get_num_pcie_devices() const { return impl_->get_cluster().number_of_pci_devices(); }
 uint32_t MetalEnv::get_num_available_devices() const { return impl_->get_cluster().number_of_user_devices(); }
-
 MetalDeviceProperties MetalEnv::get_device_properties() const { return MetalDeviceProperties(*impl_); }
 
 tt::ARCH MetalDeviceProperties::arch() const { return impl_->get_cluster().arch(); }
@@ -1027,6 +1027,10 @@ float MetalDeviceProperties::sfpu_inf() const { return impl_->get_hal().get_inf(
 distributed::SystemMesh& MetalEnv::get_system_mesh() {
     impl_->ensure_context_registered(*this);
     return impl_->get_system_mesh();
+}
+
+ClusterType experimental::get_cluster_type(const MetalEnv& env) {
+    return MetalEnvAccessor(const_cast<MetalEnv&>(env)).impl().get_cluster().get_cluster_type();
 }
 
 }  // namespace tt::tt_metal
