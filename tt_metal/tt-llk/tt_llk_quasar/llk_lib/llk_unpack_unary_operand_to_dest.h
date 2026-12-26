@@ -71,6 +71,7 @@ constexpr std::uint32_t _llk_unpack_to_dest_src_tile_counter_(const TensorShape&
  * @param tensor_shape: Tile shape the descriptor was programmed with
  * @param num_tiles: Tiles unpacked per MOP run; the tiles must be contiguous in L1
  */
+template <bool SET_DVALID = false>
 inline void _llk_unpack_unary_operand_to_dest_mop_config_(
     const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles = 1)
 {
@@ -81,6 +82,12 @@ inline void _llk_unpack_unary_operand_to_dest_mop_config_(
         TT_OP_UNPACR_DEST_TILE_INC(tiny_face_stride(tensor_shape) /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
 
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_tile_instrn);
+    if constexpr (SET_DVALID)
+    {
+        const std::uint32_t unpack_last_instrn =
+            TT_OP_UNPACR_DEST_TILE_INC(tiny_face_stride(tensor_shape) /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+        temp.set_last_outer_loop_instr(unpack_last_instrn);
+    }
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -111,6 +118,7 @@ inline void _llk_unpack_unary_operand_to_dest_mop_config_(
  *       the software bank offset at zero. Do not call @ref _llk_unpack_dest_section_advance_, since Dest dvalid
  *       switches the bank in hardware. Finish each section with @ref _llk_unpack_dest_dvalid_section_done_.
  */
+template <bool SET_DVALID = false>
 inline void _llk_unpack_unary_operand_to_dest_init_(
     const std::uint32_t buf_desc_id, const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE, const std::uint32_t num_tiles = 1)
 {
@@ -119,7 +127,7 @@ inline void _llk_unpack_unary_operand_to_dest_init_(
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0 /*TRANSPOSE_EN forced false for UNP_DEST*/);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
-    _llk_unpack_unary_operand_to_dest_mop_config_(buf_desc_id, tensor_shape, num_tiles);
+    _llk_unpack_unary_operand_to_dest_mop_config_<SET_DVALID>(buf_desc_id, tensor_shape, num_tiles);
 }
 
 /**
@@ -164,6 +172,7 @@ inline void _llk_unpack_unary_operand_to_dest_tile_(
  * @note Call @ref _llk_unpack_unary_operand_to_dest_init_ with num_tiles == 1 before this function: it runs the MOP once
  *       per tile, so a multi-tile MOP would write past the block and ignore l1_tile_stride.
  */
+template <bool SET_DVALID = false, std::uint8_t BUF_DESC_ID = ckernel::trisc::BFD_ID_UNP0>
 inline void _llk_unpack_unary_operand_to_dest_block_(
     const std::uint32_t l1_tile_idx,
     const std::uint32_t dst_tile_idx,
@@ -179,6 +188,21 @@ inline void _llk_unpack_unary_operand_to_dest_block_(
     {
         TT_SET_SRC_TILE_FACE_ROW_IDX(
             p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, _llk_unpack_to_dest_src_tile_counter_(tensor_shape, l1_tile_idx + i * l1_tile_stride));
+        if constexpr (SET_DVALID)
+        {
+            if (i + 1 == num_tiles && tensor_shape.total_num_faces() == NUM_FACES)
+            {
+                TTI_UNPACR_DEST_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, BUF_DESC_ID, 1 /*SetDatValid*/);
+                continue;
+            }
+        }
         ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+    }
+    if constexpr (SET_DVALID)
+    {
+        if (tensor_shape.total_num_faces() != NUM_FACES)
+        {
+            _llk_unpack_dest_dvalid_section_done_<DstSync::SyncHalf>();
+        }
     }
 }
