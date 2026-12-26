@@ -278,12 +278,11 @@ class QwenImage21Pipeline:
 
         assert self.te_vl is not None, "vision-conditioned text encoder not loaded"
         assert self.vae_enc is not None, "VAE encoder not loaded"
-        vision_pils, vae_tensors, sizes = [], [], []
+        vision_pils, vae_tensors = [], []
         for img in images:
-            white, vae_t, (w, h) = im.prepare_condition_image(img, self.output_resolution)
+            white, vae_t, _ = im.prepare_condition_image(img, self.output_resolution)
             vision_pils.append(white)
             vae_tensors.append(vae_t)
-            sizes.append((w, h))
         text = im.edit_prompt_text(prompt, len(images))
         proc = self._processor()
         mi = proc(text=[text], images=vision_pils, padding=True, padding_side="left", return_tensors="pt")
@@ -293,7 +292,7 @@ class QwenImage21Pipeline:
         mean = torch.tensor(self._vae_mean(), dtype=torch.float32).view(1, LATENT_C, 1, 1)
         std = torch.tensor(self._vae_std(), dtype=torch.float32).view(1, LATENT_C, 1, 1)
         lat_list, shapes = [], []
-        for vae_t, (w, h) in zip(vae_tensors, sizes):
+        for vae_t in vae_tensors:
             mode = self.vae_enc.encode(vae_t)  # [1, 64, h/16, w/16] float
             mode = mode.reshape(1, LATENT_C, mode.shape[-2], mode.shape[-1]).float()
             normalized = (mode - mean) / std
@@ -301,7 +300,7 @@ class QwenImage21Pipeline:
             lat_list.append(normalized.reshape(LATENT_C, lh * lw).t())  # packed [h*w, 64]
             shapes.append((1, lh, lw))
         cond_lat = torch.cat(lat_list, 0).to(torch.bfloat16)
-        tw, th = im.calculate_dimensions(self.output_resolution * self.output_resolution, sizes[-1][0] / sizes[-1][1])
+        tw, th = im.condition_size(images[-1], self.output_resolution)
         return (
             embeds,
             slot_mask,
