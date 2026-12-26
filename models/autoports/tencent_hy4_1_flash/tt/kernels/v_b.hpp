@@ -45,8 +45,8 @@ V_ONCE uint32_t entries(const Mine& m, uint32_t i, uint32_t lim, uint32_t to) {
 // lower, or there was no room, all scores
 constexpr uint32_t WANT = 170, SMALL = 5;
 struct Short {
-    uint32_t from, n, late;             // pick[from .. from + n - 1]; late: there are notes
-    uint32_t lim = 0, above = 0;        // that bucket; scores from there on
+    uint16_t from, n, late;             // pick[from .. from + n - 1]; late: there are notes
+    uint16_t lim = 0, above = 0;        // that bucket; scores from there on
     uint32_t at = 0;                    // the noted ones as entries, in L1: after a first cut that is not the last one
     inline bool reaches(uint32_t y) const { return late && (!lim || y >= YLO + (lim << YSH)); }  // down to score y
     inline void raise() {
@@ -82,9 +82,9 @@ V_ONCE uint32_t* count_batch(uint32_t i, uint32_t a, uint32_t lim, uint32_t* o) 
     return o;
 }
 inline void count(const Mine& m, uint32_t i, uint32_t a, Short& q) {
-    if (q.late && q.from + q.n + 64 > NPICK) {
+    if (q.late && q.from + q.n + 64u > NPICK) {
         q.compact();
-        if (q.from + q.n + 64 > NPICK) q.late = q.n = 0;
+        if (q.from + q.n + 64u > NPICK) q.late = q.n = 0;
     }
     uint32_t *const o0 = pick + q.from + q.n, *o = o0;
     if (((m.b0 + i) << 6) + 64 > m.n) {  // the user's last batch, not full
@@ -159,8 +159,8 @@ V_ONCE inline void count_again(const Mine& m, const Cut& c, const Short& q) {
     }
 }
 // from hi on: the group to o; from lim on: the entry to k
-struct Out { volatile tt_l1_ptr uint32_t* o; uint32_t* k; };
-V_ONCE Out split_batch(const Mine& m, uint32_t i, uint32_t lim, uint32_t hi, volatile tt_l1_ptr uint32_t* o, uint32_t* k) {
+struct Out { volatile tt_l1_ptr uint32_t *o, *k; };
+V_ONCE Out split_batch(const Mine& m, uint32_t i, uint32_t lim, uint32_t hi, volatile tt_l1_ptr uint32_t *o, volatile tt_l1_ptr uint32_t* k) {
     volatile tt_l1_ptr uint32_t *y = W(m.scores + i * 256), *const e = y + 64;
     volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt) + i * 4;
     const uint32_t g[4] = {pt[0] * 16u, pt[1] * 16u, pt[2] * 16u, pt[3] * 16u};
@@ -191,7 +191,7 @@ V_ONCE Out split_entries(uint32_t a, uint32_t n, uint32_t lim, uint32_t hi, Out 
 V_ONCE Out split_notes(const Mine& m, const Short& q, uint32_t lim, uint32_t hi, Out x) {
     volatile tt_l1_ptr uint32_t *o = x.o, *y = W(m.scores);
     volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt);
-    uint32_t* k = x.k;
+    volatile tt_l1_ptr uint32_t* k = x.k;
     auto edge = [](uint32_t y) { return (y - YLO) >> YSH << 17; };
     const uint32_t l = edge(lim), h = edge(hi);
     auto page = [&](uint32_t w) __attribute__((always_inline)) -> uint32_t { return pt[(w >> 4 & 0xFFC) + ((w & 1) << 1) + (w >> 5 & 1)]; };
@@ -213,7 +213,7 @@ V_ONCE Out split_notes(const Mine& m, const Short& q, uint32_t lim, uint32_t hi,
 // certainly chosen: groups in the pool (with other bits above them); candidates: (order value, group in the pool). One packet, to the end
 // of its place: header last
 V_ONCE inline void lists(const Mine& m, const Cut& c, uint32_t B, uint32_t t, const Short& q) {
-    uint32_t cand[2 * CAP];
+    volatile tt_l1_ptr uint32_t* const cand = W(B + LOK);  // not on the stack: there are 1.1 KB for it beside the notes
     const uint32_t chip = arg(A_CHIP), lim = c.tie ? c.v : c.lo;
     noc_async_writes_flushed();
     volatile tt_l1_ptr uint32_t* const o0 = W(B + LO);
@@ -237,11 +237,11 @@ V_ONCE inline void lists(const Mine& m, const Cut& c, uint32_t B, uint32_t t, co
                 }
             }
         }
-        for (uint32_t* p = cand; p < x.k; p += 2) p[0] = (p[0] - lim) << 18 | (0x3FFFF - order(p[1] >> 19));
+        for (volatile tt_l1_ptr uint32_t* p = cand; p < x.k; p += 2) p[0] = (p[0] - lim) << 18 | (0x3FFFF - order(p[1] >> 19));
     }
     volatile tt_l1_ptr uint32_t* o = x.o;
     const uint32_t ns = o - o0, na = (x.k - cand) / 2, len = (ns * 4 + na * 8 + 15) & ~15u;
-    for (uint32_t* p = cand; p < x.k; ++p) *o++ = *p;
+    for (volatile tt_l1_ptr uint32_t* p = cand; p < x.k; ++p) *o++ = *p;
     o = o0 + len / 4;
     o[0] = ns, o[1] = na, o[2] = len, o[3] = t;
     (void)o[3];
@@ -255,13 +255,15 @@ void item(const Job& J) {
     for (uint32_t pass = 0; ; ++pass) {
         wait_eq(B + SEGH + 12, tag(J.seq, pass));
         const uint32_t ns = h[0], last = h[1];
-        uint32_t before[U], round[U], n = 0, used = 0, busy[4] = {0, 0, 0, 0};
+        uint32_t n = 0, used = 0, busy[4] = {0, 0, 0, 0};
+        uint16_t before[U];
+        uint8_t round[U];
         Short q[U];
         for (uint32_t s = 0; s < ns; ++s) {
             const Mine m = mine(B, s, n);
             before[s] = n;
             round[s] = 0;
-            q[s] = Short{used, 0, m.nb > SMALL};
+            q[s] = Short{(uint16_t)used, 0, m.nb > SMALL};
             for (uint32_t i = 0; i < m.nb; ++i) {
                 cb_wait_front(VSB, 1);
                 invalidate_l1_cache();
