@@ -39,15 +39,18 @@ class Prefill:
         # counters start from zero whenever another program has used the block
         arena.put("prefill", np.zeros((4, 110, F.PAGE // 4), np.uint32), F.PAGE)
 
-    def capture(self):
-        """two passes: the first compiles; no state is touched but that of slot 0, positions 0 .. 127"""
+    def capture(self, say=None):
+        """two passes: the first compiles; no state is touched but that of slot 0, positions 0 .. 127. say: called with a line in
+        front of every program, each ended before the next (tests: the last line names a program that hangs)"""
         pad = np.full(2 + 128, 120002, np.int32)
         for T, c in self.chains.items():
             c.inputs(pad, 0, 128, 0, self.tables)
             self.arena.load("prefill")
-            c.run()
+            c.run(say and (lambda l, name: None), say and (lambda l, name, T=T: say(f"{T} tokens, layer {l}: {name}")))
             ttnn.synchronize_device(self.m)
         for T, c in self.chains.items():
+            if say:
+                say(f"{T} tokens: trace")
             c.trace()
 
     def chunk(self, slot, tokens, start, n):
