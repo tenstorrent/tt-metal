@@ -37,7 +37,7 @@ def _cb(index, count, fp32=False):
 
 
 class CollectivePool:
-    """The two alternating receive sites occupy disjoint pairs of x=10 helpers."""
+    """The two alternating receive sites use disjoint x=10 helpers or offsets."""
 
     def __init__(self, mesh, rows=32, prompt_pairs=False, *, stripe_pairs=None, worker_pairs=None):
         self.mesh = mesh
@@ -84,7 +84,7 @@ class CollectivePool:
 
 
 class Collective:
-    def __init__(self, mesh, batch, pool=None, *, transport=None, readback=None, rank_sum=None):
+    def __init__(self, mesh, batch, pool=None, *, transport=None, readback=None, rank_sum=None, split_rx=None):
         if tuple(mesh.shape) != (1, 4) or not (1 <= batch <= 16 or batch == 32):
             raise ValueError("Expected a 1x4 TP mesh with 1..16 or 32 active rows")
         self.pool = pool if pool is not None else CollectivePool(mesh, batch)
@@ -118,17 +118,43 @@ class Collective:
         if rank_sum not in (0, 1, 2) or (rank_sum and batch > 16):
             raise ValueError("Invalid collective sum mode")
         self.rank_sum = rank_sum
+        if split_rx is None:
+            requested = {int(b) for b in os.getenv("CASCADE_TP_SPLIT_RX", "").split(",") if b}
+            if not requested.issubset(valid_widths):
+                raise ValueError("Split TP receive requires a subset of 2,4,6,8,16")
+            split_rx = batch in requested
+        if split_rx:
+            if self.pool.rows != 32 or len(self.pool.worker_gates) != 4:
+                raise ValueError("Split receive requires full worker-paired prompt storage")
+            if not ((batch in (2, 4, 6, 8) and readback >= 2) or (batch == 16 and readback == 1)):
+                raise ValueError("Split receive requires packed readback through B8 and local copies at B16")
+        self.split_rx = split_rx
+
+    def _receivers(self, program, rank, gate):
+        args = ttnn.RuntimeArgs()
+        chunks = (self.payload + self.chunk - 1) // self.chunk
+        for y in range(8):
+            target = self.pool.targets[8 + y % 2]
+            args[10][y] = [gate, chunks if y // 2 != rank else 0, target.x, target.y, y % 2]
+        rx = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "collective_receiver.hpp"),
+            core_ranges=_grid(10, 0, 10, 7),
+            runtime_args=args,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        program.kernels = [*program.kernels, rx]
 
     def _sender(self, program, rank, site, link, slot, sem, corners, direction):
-        core = self.pool.helpers[2 * site + link]
-        target = self.pool.targets[2 * site + link]
+        core = self.pool.helpers[(8 if self.split_rx else 2 * site) + link]
+        target = self.pool.targets[2 * (rank if self.split_rx else site) + link]
         args = ttnn.RuntimeArgs()
         args[core.x][core.y] = [slot, sem, target.x, target.y, link, *corners]
         sender = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "collective_sender.hpp"),
             core_ranges=_grid(core.x, core.y, core.x, core.y),
             compile_time_args=[self.chunk],
-            defines=[
+            defines=([("TP_SPLIT_RX", "1")] if self.split_rx else [])
+            + [
                 ("BATCH_SIZE", str(self.batch)),
                 ("TP_DUAL", str(int(direction != 0))),
                 ("TP_REVERSE", str(int(direction == -1))),
@@ -197,6 +223,12 @@ class Collective:
         buf, sem = self.pool.buf, self.pool.sem
         all_cores = self.workers.merge(_grid(10, 2 * site, 10, 2 * site + 1))
         base, gate = buf.buffer_address(), ttnn.get_global_semaphore_address(sem)
+        if self.split_rx:
+            # Incoming ranks have separate y coordinates. Avoid the payloads
+            # and counters of ordinary decode. Each worker owns 344064 bytes.
+            all_cores = self.workers.merge(_grid(10, 0, 10, 9))
+            base += (4 + site) * (42 * 64 * 16)
+            gate = ttnn.get_global_semaphore_address(self.pool.worker_gates[2 + site])
         mesh_program = ttnn.MeshProgramDescriptor()
         semaphores = list(desc.semaphores) + [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (6, 7, 8)
@@ -211,6 +243,8 @@ class Collective:
                 for index in set(writers) if writers else (1,):
                     kernel = kernels[index]
                     kernel.defines = [*kernel.defines, ("TP_READBACK", str(self.readback))]
+                    if self.split_rx:
+                        kernel.defines = [*kernel.defines, ("TP_SPLIT_RX", "1")]
                 program.kernels = kernels
             if self.rank_sum:
                 # The last descriptor runs on all compute cores in both
@@ -224,23 +258,39 @@ class Collective:
                 owner = program.kernels[writers[i]].runtime_args if writers else writer
                 rt = owner[i % 10][i // 10]
                 rt[10] = base
-                for link, target in enumerate(self.pool.targets[2 * site : 2 * site + 2]):
+                if self.split_rx:
+                    # Use the spare link argument for the four target y
+                    # coordinates. Logical x is constant across these rows.
+                    link = i // 42
+                    target = self.pool.targets[8 + link]
+                    receivers = self.pool.targets[link:8:2]
+                    assert all(r.x == target.x and r.y < 256 for r in receivers)
                     rt[11 + link] = target.x + (target.y << 8)
+                    rt[12 - link] = sum(r.y << (8 * j) for j, r in enumerate(receivers))
+                else:
+                    for link, target in enumerate(self.pool.targets[2 * site : 2 * site + 2]):
+                        rt[11 + link] = target.x + (target.y << 8)
                 rt[13] = rank
             corners = list(writer[0][0])[6:8]
+            if self.split_rx:
+                self._receivers(program, rank, gate)
+            slot = base if self.split_rx else base + rank * self.payload
             for link in range(2):
                 directions = (1, -1) if self.transport in (1, 2) else (0,)
                 for direction in directions:
-                    self._sender(program, rank, site, link, base + rank * self.payload, gate, corners, direction)
+                    self._sender(program, rank, site, link, slot, gate, corners, direction)
             coord = ttnn.MeshCoordinate(0, rank)
             mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
         return mesh_program
 
 
-def probe(mesh, batch, pool, *, readback=None, rank_sum=None, fp32=False):
+def probe(mesh, batch, pool, *, readback=None, rank_sum=None, split_rx=None, fp32=False):
     """Inject known producer tiles, check each chip and time alternating sites under trace."""
-    collective = Collective(mesh, batch, pool, readback=readback, rank_sum=rank_sum)
-    print(f"B{batch} payload={collective.payload} chunk={collective.chunk}")
+    collective = Collective(mesh, batch, pool, readback=readback, rank_sum=rank_sum, split_rx=split_rx)
+    print(
+        f"B{batch} payload={collective.payload} chunk={collective.chunk}"
+        + (f" split_rx={collective.split_rx}" if split_rx is not None else "")
+    )
     torch.manual_seed(721)
     x = torch.randn(32, 2688, dtype=torch.float32 if fp32 else torch.bfloat16)
     partial = torch.randn(4, 32, 2688, dtype=torch.bfloat16)
@@ -313,6 +363,24 @@ def probe(mesh, batch, pool, *, readback=None, rank_sum=None, fp32=False):
 
     step()
     check()
+    if split_rx is not None:
+        # Distinct inputs at each site, with both positive and negative
+        # contributions on each chip. Catch stale reads between layers.
+        for program in programs * 2:
+            partial.normal_()
+            host = ttnn.from_torch(
+                partial,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            )
+            ttnn.copy_host_to_device_tensor(host, inputs)
+            expected = partial[0].float()
+            for p in partial[1:]:
+                expected += p.float()
+            expected = (expected + x.float()).to(x.dtype)[:batch]
+            ttnn.generic_op([residual, inputs, output], program)
+            check()
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
     try:
         step()
@@ -321,7 +389,7 @@ def probe(mesh, batch, pool, *, readback=None, rank_sum=None, fp32=False):
     ttnn.synchronize_device(mesh)
     trials = []
     try:
-        for _ in range(1 if readback is None and rank_sum is None else 5):
+        for _ in range(1 if readback is None and rank_sum is None and split_rx is None else 5):
             start = time.perf_counter()
             for _ in range(100):
                 ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
@@ -342,6 +410,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--readback-sweep", action="store_true")
     mode.add_argument("--sum-sweep", action="store_true")
+    mode.add_argument("--split-rx-sweep", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -352,8 +421,12 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        pool = CollectivePool(device)
-        if args.sum_sweep:
+        pool = CollectivePool(device, prompt_pairs=args.split_rx_sweep)
+        if args.split_rx_sweep:
+            for batch_size in (2, 4, 6, 8, 16):
+                for variant in (False, True, False):
+                    probe(device, batch_size, pool, split_rx=variant, fp32=True)
+        elif args.sum_sweep:
             for batch_size in (1, 2, 4, 6, 8, 16):
                 for variant in (0, 1, 2):
                     probe(device, batch_size, pool, rank_sum=variant, fp32=True)

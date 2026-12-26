@@ -2217,3 +2217,23 @@ checks or final HTTP qualification.
   route file. Negative tests on private copies changed one context
   by one and moved an observed ID before its result was ready.
   Both failed the corresponding assertions.
+
+### Distribute rank readback
+
+* 21:34:35–21:39:45 UTC, estimate 0.15 h through the isolated
+  comparison, ~0.086 h preparation. With three remote rank slots on
+  one helper, 42 workers read 129,024 bytes there at B16. Using
+  one helper per source rank and link reduces that to 43,008
+  bytes, at most 1.99 µs saved at 43.2 GB/s per link endpoint.
+  Allowing for another arrival signal, project 50–90 µs across
+  all 52 layers at B16 and 20–40 µs at B6. B1 has only 8,064
+  bytes per helper and keeps its ordinary single-packet exchange.
+* `CASCADE_TP_SPLIT_RX=6,8,16` opts those batches into using
+  eight x=10 receivers and two x=10 senders in the worker-paired
+  pool. Packet data and completion reach the same NoC destination.
+  Six receivers acknowledge, three per link. Site selection now
+  alternates inbox offsets and counters. The direct fabric multicast
+  alternative reaches an assertion in `fabric_edm_packet_transmission.hpp`.
+  No new L1 allocation. Nine offline SFPI builds and 16,128 mock
+  worker placements passed. `tt.collective --split-rx-sweep`
+  compares control, trial and repeat control on both layer sites.

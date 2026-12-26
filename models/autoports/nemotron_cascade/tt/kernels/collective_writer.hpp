@@ -28,7 +28,14 @@ inline void collective_write(uint32_t core) {
     const auto helper = [xy](uint32_t p) { return get_noc_addr(xy & 255, xy >> 8, p); };
     cb_wait_front(6, 1);
     const uint32_t src = get_read_ptr(6);
-    const uint32_t target = slots + local * payload;
+#ifdef TP_SPLIT_RX
+    // Distinct y coordinates hold the four rank slots on this link.
+    constexpr uint32_t stride = 0;
+    const uint32_t targets = get_arg_val<uint32_t>(12 - link);
+#else
+    constexpr uint32_t stride = payload;
+#endif
+    const uint32_t target = slots + local * stride;
     if constexpr (BATCH_SIZE >= 16) {
         noc_async_write(src, helper(target), bytes);
     } else {
@@ -73,13 +80,17 @@ inline void collective_write(uint32_t core) {
 #endif
     const uint32_t out = get_write_ptr(34);
     for (uint32_t rank = 0; rank < 4; ++rank) {
-        const uint32_t offset = slots + rank * payload;
+        const uint32_t offset = slots + rank * stride;
 #if TP_READBACK
         if (rank == local) {
             continue;
         }
 #endif
-#if TP_READBACK > 1
+#ifdef TP_SPLIT_RX
+        const uint32_t y = (targets >> (8 * rank)) & 255;
+        static_assert((TP_READBACK >= 2 && BATCH_SIZE <= 8) || (TP_READBACK == 1 && BATCH_SIZE == 16));
+        noc_async_read(get_noc_addr(xy & 255, y, offset), out + 2048 * rank, bytes);
+#elif TP_READBACK > 1
         static_assert(BATCH_SIZE <= 8);
         noc_async_read(helper(offset), out + 2048 * rank, bytes);
 #else

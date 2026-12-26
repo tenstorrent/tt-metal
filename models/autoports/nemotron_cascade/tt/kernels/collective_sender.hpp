@@ -103,10 +103,15 @@ void kernel_main() {
     // The forward sender alone marks receiver completion. The output
     // workers only read this slab. Its next writer is two layers later,
     // after both data movers have closed these connections.
+    const uint32_t notify = get_semaphore(7 + link);
+#ifdef TP_SPLIT_RX
+    // One local completion from each of the three remote-rank helpers.
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(notify), 3);
+#else
     auto* received = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv);
     noc_semaphore_wait(received, chunks * 3);
     noc_semaphore_set(received, 0);
-    const uint32_t notify = get_semaphore(7 + link);
+#endif
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(notify), 1);
     noc_semaphore_set_multicast(notify, get_noc_multicast_addr(lo & 255, lo >> 8, hi & 255, hi >> 8, notify), 100);
     noc_async_write_barrier();
