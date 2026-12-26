@@ -412,6 +412,26 @@ No kernel counts its paths today, so "taken" is concluded from the prompts that 
 Found nothing: p_m* and p_b* (no branch on data), the cut last row of the window ring (judged with 1500 and 3150 tokens), the experts' lists (ids and counts fit at 2048 even if all
 tokens want one expert; the list of tasks has room for 1788, at most 512 + 32,768 / 96 = 853 come).
 
+**p_paths, 26.12. 22:00 to 22:06Z (125cdc9e685): 14 of 16 cases ran and are within the limits; the job ended with rc 1** because own_131k had no logits yet (the reference's last layer was
+still being computed). test_p_prompt now looks for whole references before it loads anything (674a7671434). Its last two cases come alone as p_paths131k.
+
+| Path | Case | Prefilled against forced, KL | Against fp32: prefilled, forced | Repeats | Verdict |
+|---|---|---|---|---|---|
+| 1, chunk of 128 far behind, second portion | 99 tokens behind 32,768 | - | 0.0032, 0.0032 | read once | passed |
+| 1, chunk of 512 far behind, long rows | 399 behind 32,768 | - | 0.0031, 0.0031 | read once | passed |
+| 1, chunk of 512, second portion (from 39,936) | 195 behind 130,304 | | | | **open** |
+| 2 | starts at 6400, 7168, 7936 | - | 0.0069, 0.0061; 0.0070, 0.0071; 0.0065, 0.0069 | read once | passed |
+| 3, 4 | prompts of 6 and 10 tokens | 0.0024, 0.0032 | 0.0244, 0.0230; 0.0267, 0.0260 | 4 equal | passed |
+| 3 | prompt of 21; 8 behind 1024; 5 behind 1280 | 0.0035, 0.0000, 0.0023 | 0.0306, 0.0296; 0.0006, 0.0004; 0.0070, 0.0060 | 4 equal | passed |
+| 5 | 123 behind 256 | 0.0006 | 0.0029, 0.0026 | 4 equal | passed |
+| 6 | prompt of 135 | 0.0033 | 0.0298, 0.0294 | 4 equal | passed |
+| 7 | 130,304 of own_131k | | | | **open** |
+| 10 | one token 120 and 2100 times | 0.0000, 0.0000 | - | 4 equal | ran without a stop; weakly judged |
+| 11 | one token 2100 times | 0.0000 | - | 4 equal | weakly judged: the next token is certain whatever groups are taken. Values: P5's stage test |
+
+"Forced" for the own_swe32k cases is the decode run over the whole text kept in work/own. Paired over the 3508 positions of the five cases prefilled is 0.00007 nats better (95 % interval
+-0.00040 to +0.00027). No kernel counted anything here: that a case takes its path is concluded from its lengths.
+
 ### The chunk of 128 tokens once more: where the rest of the 66 ms could come from (26.12., on paper)
 
 66.3 ms counted up, 62.4 in the whole model. Floor 35: the DRAM reads 395 of 512 experts a layer, and that is 30.7 of it. No layout changes that. Of the 31 above it:
