@@ -118,7 +118,8 @@ void kernel_main() {
             }
         }
         if (q < taken * 8 && q - freed < PSLOTS) {
-            mail((q + me) & 7, tick[(q >> 3) % HDRS] & 3, task[(q >> 3) % HDRS] & 0x1ff, q % PSLOTS, q + 1);
+            // the first bank follows from the task, not from the worker: the slices' bf16 sums depend on their order
+            mail((q + tick[(q >> 3) % HDRS]) & 7, tick[(q >> 3) % HDRS] & 3, task[(q >> 3) % HDRS] & 0x1ff, q % PSLOTS, q + 1);
             ++q;
             continue;
         }
