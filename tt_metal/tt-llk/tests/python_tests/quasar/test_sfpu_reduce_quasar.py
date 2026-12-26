@@ -9,16 +9,18 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks import Geometry
 from helpers.golden_generator.heavyweight.data_transfer_blocks.data_transfer_blocks import (
     QuasarDataTransferBlocks,
 )
-from helpers.golden_generators import (
-    ELEMENTS_PER_TILE,
-    TILE_DIM,
-    UnarySFPUGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuReduce,
+    SfpuSpec,
+    get_golden,
 )
+from helpers.golden_generators import ELEMENTS_PER_TILE, TILE_DIM
 from helpers.llk_params import (
     DestAccumulation,
     MathOperation,
     PerfRunType,
+    ReduceDimension,
     ReducePool,
     UnpackerEngine,
     format_dict,
@@ -41,6 +43,7 @@ from helpers.reduce_prod import (
 )
 from helpers.sfpu_domains import specials_safe
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
@@ -97,6 +100,36 @@ _FLOAT_FORMAT_EPS = {
 
 # The heavyweight golden's data-transfer blocks for Quasar: they model what each unpack does to a datum.
 _QUASAR_BLOCKS = QuasarDataTransferBlocks()
+
+
+_REDUCE_DIMENSIONS = {
+    MathOperation.ReduceColumn: ReduceDimension.Column,
+    MathOperation.ReduceRow: ReduceDimension.Row,
+}
+
+
+def _reduce_golden(mathop, pool_type, src_A, variant, input_dimensions, dst_dim):
+    """The reduce of the tilized `src_A` as the heavyweight golden models the kernel, untilized
+    to `dst_dim`. `variant` picks the route into Dest and its format."""
+    formats = variant.formats
+    block_ct_dim = (
+        input_dimensions[1] // TILE_DIM if mathop == MathOperation.ReduceRow else 1
+    )
+    golden = get_golden(
+        SfpuSpec(
+            SfpuReduce(_REDUCE_DIMENSIONS[mathop], pool_type, block_ct_dim),
+            unpack_to_dest=variant.unpack_to_dest,
+        ),
+        QUASAR,
+    ).run(
+        src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=variant.dest_acc == DestAccumulation.Yes,
+        dest_format=variant.sfpu_src,
+        twos_complement=formats.input_format == DataFormat.Int32,
+    )
+    return untilize_block(golden, formats.output_format, dst_dim)
 
 
 def get_max_tiles(formats: InputOutputFormat) -> int:
@@ -162,8 +195,9 @@ def get_format_input_bounds(formats: InputOutputFormat) -> list[tuple[int, int]]
 def get_reduce_pad_value(pool_type: ReducePool, input_format: DataFormat):
     """Fill value for the padded rows of a sub-tile column reduce, mirroring ttnn's get_pad_value.
 
-    The pad must never win, so that reducing the full 32 rows on device matches a golden reduced
-    over only the real ones. A wrong value shows up as padding leaking into the answer.
+    The pad must never win, so that reducing the full 32 rows on device matches a reduce over only
+    the real ones. A wrong value shows up as padding leaking into the answer, which the sweep
+    checks against the real rows, as the golden reduces the pad too.
 
     Average is excluded from the sub-tile sweep, so only Max, Min and Sum need one.
     """
@@ -400,8 +434,14 @@ def test_sfpu_reduce_quasar(
 
     # Sub-tile column reduce: keep the first `reduced_extent` rows as real data and pad the rest
     # with the reduction identity, the way ttnn does for dim=0/dim=1. The real data has to win, so
-    # that reducing all 32 rows on device matches a golden over only the real ones.
-    if mathop == MathOperation.ReduceColumn and reduced_extent < TILE_DIM:
+    # that reducing all 32 rows on device matches a reduce over only the real ones.
+    padded = mathop == MathOperation.ReduceColumn and reduced_extent < TILE_DIM
+    real_rows = None
+    if padded:
+        # As the SFPU sees them, through SrcA for Float32.
+        real_rows = srca_operand(
+            src_A.view(TILE_DIM, tile_cnt * TILE_DIM).clone(), variant
+        )[:reduced_extent]
         pad_value = get_reduce_pad_value(pool_type, formats.input_format)
         src_A = src_A.view(TILE_DIM, tile_cnt * TILE_DIM)
         src_A[reduced_extent:, :] = pad_value
@@ -416,25 +456,6 @@ def test_sfpu_reduce_quasar(
     )
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
-    # Golden runs on the untilized view - torch knows nothing about tilization.
-    src_A_untilized = srca_operand(
-        untilize_block(src_A, formats.input_format, dst_dim), variant
-    )
-
-    # The padded rows must not reach the golden.
-    golden_input = src_A_untilized
-    if mathop == MathOperation.ReduceColumn and reduced_extent < TILE_DIM:
-        golden_input = src_A_untilized[:reduced_extent]
-
-    golden_tensor = get_golden_generator(UnarySFPUGolden)(
-        mathop,
-        golden_input,
-        formats.output_format,
-        dest_acc,
-        formats.input_format,
-        dst_dim,
-        reduce_pool=pool_type,
-    )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -460,15 +481,32 @@ def test_sfpu_reduce_quasar(
         configuration.run(perf_report)
         return
 
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
     res_tensor = untilize_block(res_tensor, formats.output_format, dst_dim)
+    # The golden reduces the padded rows too, as the kernel does.
+    golden_tensor = _reduce_golden(
+        mathop, pool_type, src_A, variant, input_dimensions, dst_dim
+    )
 
     if mathop == MathOperation.ReduceColumn:
         golden_slice, res_slice = golden_tensor[0], res_tensor[0]
     else:
         golden_slice, res_slice = golden_tensor[:, 0], res_tensor[:, 0]
+
+    # So a pad that wins would pass against it. A Sum pad of 0 adds nothing, and a Max or Min pad
+    # has to leave the extremum of the real rows.
+    if padded and pool_type in (ReducePool.Max, ReducePool.Min):
+        extremum = (
+            real_rows.amax(dim=0)
+            if pool_type == ReducePool.Max
+            else real_rows.amin(dim=0)
+        )
+        assert torch.equal(
+            golden_slice, extremum.to(golden_slice.dtype)
+        ), f"the {pool_type} pad won over the real rows"
 
     atol, rtol = get_reduce_tolerance(
         formats.output_format,
@@ -510,22 +548,9 @@ def _run_reduce_block(mathop, pool_type, values, formats):
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
     variant = get_reduce_variant(formats, dest_acc)
-    # Golden sees what the SFPU sees, as in the sweep (Float32 narrows to Tf32 on the SrcA route).
-    src_A_untilized = srca_operand(
-        untilize_block(src_A, formats.input_format, dst_dim), variant
-    )
     src_B = torch.zeros_like(src_A)
 
-    golden_tensor = get_golden_generator(UnarySFPUGolden)(
-        mathop,
-        src_A_untilized,
-        formats.output_format,
-        dest_acc,
-        formats.input_format,
-        dst_dim,
-        reduce_pool=pool_type,
-    )
-
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     configuration = create_test_or_perf_config(
         is_perf=False,
         run_types=(PerfRunType.L1_TO_L1,),
@@ -545,6 +570,9 @@ def _run_reduce_block(mathop, pool_type, values, formats):
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
     res_tensor = untilize_block(res_tensor, formats.output_format, dst_dim)
+    golden_tensor = _reduce_golden(
+        mathop, pool_type, src_A, variant, input_dimensions, dst_dim
+    )
 
     if mathop == MathOperation.ReduceColumn:
         return golden_tensor[0], res_tensor[0]
@@ -719,10 +747,10 @@ def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
     signed_zero fill the tile (see _build_reduce_specials_tile). signed_zero asserts only that the
     fold returns a zero. Every lane is compared exactly, so a wrong finite lane fails too.
 
-    The golden's Quasar branch carries the two places Quasar departs from Wormhole/Blackhole
-    (#69552): a Float16_b NaN packs as a NaN rather than an infinity, and the fp32 SFPSWAP never
-    swaps on a NaN, so only a NaN in the fold's first position reaches the output. nan_not_first
-    is the class that tells the second apart from the total order.
+    The golden models the two places Quasar departs from Wormhole/Blackhole (#69552): a Float16_b
+    NaN packs as a NaN rather than an infinity, and the fp32 SFPSWAP never swaps on a NaN, so only
+    a NaN in the fold's first position reaches the output. nan_not_first is the class that tells
+    the second apart from the total order.
 
     dest_acc follows the format (a 32-bit Dest for Float32, a 16-bit Dest for Float16_b); both formats
     reach Dest through SrcA (see get_reduce_variant), and both cells carry specials.

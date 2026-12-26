@@ -52,8 +52,10 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import
     RoundingMode,
     SetccMod1,
     SfpuReg,
+    Shft2Mod1,
     ShftMod1,
     StochRndMod1,
+    SwapMod1,
     VectorUnit,
 )
 from helpers.llk_params import (
@@ -1653,6 +1655,66 @@ def test_sfpshft_takes_a_signed_immediate():
     vu.lreg[0] = 64
     vu.sfpshft(0xFFE, 0, 0, ShftMod1.ARG_IMM)
     assert _lane0(vu) == 16
+
+
+@pytest.mark.parametrize(
+    "c, d, after_c, after_d",
+    [
+        (1.0, 3.0, 3.0, 1.0),
+        (3.0, 1.0, 3.0, 1.0),
+        (float("nan"), 1.0, None, 1.0),
+        (1.0, float("nan"), 1.0, None),
+        (-0.0, 0.0, -0.0, 0.0),
+        (-5, 4, 4, -5),
+    ],
+    ids=["swaps", "stays", "nan_c", "nan_d", "zeros_equal", "int"],
+)
+def test_sfpswap_min_max_leaves_the_larger_in_vc(c, d, after_c, after_d):
+    """A NaN is unordered, so it never moves, and -0 equals +0."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = c
+    vu.lreg[1] = d
+    vu.sfpswap(1, 0, 1, SwapMod1.VEC_MIN_MAX)
+    for vd, expected in ((0, after_c), (1, after_d)):
+        out = _lane0(vu, vd)
+        if expected is None:
+            assert math.isnan(out)
+        else:
+            assert out == expected and math.copysign(1, out) == math.copysign(
+                1, expected
+            )
+
+
+def test_sfpswap_swap_is_unconditional():
+    _, vu = _vector_unit()
+    vu.lreg[0] = 1.0
+    vu.lreg[1] = 3.0
+    vu.sfpswap(0, 0, 1, SwapMod1.SWAP)
+    assert (_lane0(vu, 0), _lane0(vu, 1)) == (3.0, 1.0)
+
+
+def test_sfptransp_trades_row_i_of_register_j_with_row_j_of_register_i():
+    """In both halves of the eight registers, column by column."""
+    _, vu = _vector_unit()
+    lane = torch.arange(32, dtype=torch.float64)
+    for reg in range(8):
+        vu.lreg[reg] = reg * 100 + lane
+    vu.sfptransp()
+    for reg in range(8):
+        base, i = divmod(reg, 4)
+        for j in range(4):
+            for column in (0, 7):
+                expected = (4 * base + j) * 100 + i * 8 + column
+                assert vu.lreg[reg][0, j * 8 + column].item() == expected
+
+
+def test_sfpshft2_rotates_each_row_of_8_lanes_right():
+    _, vu = _vector_unit()
+    vu.lreg[0] = torch.arange(32, dtype=torch.float64)
+    vu.sfpshft2(0, 0, 1, Shft2Mod1.SUBVEC_SHFLROR1)
+    out = vu.lreg[1][0].tolist()
+    assert out[:8] == [7, 0, 1, 2, 3, 4, 5, 6]
+    assert out[8:16] == [15, 8, 9, 10, 11, 12, 13, 14]
 
 
 _INF = float("inf")
