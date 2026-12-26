@@ -124,7 +124,7 @@ def main():
     size = int(what) if what.isdigit() else len(Golden(what).tokens)
     positions = [int(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else None
     if positions is None:
-        positions = [p for p in (0, 1, 2, 3, 5, 2049, 3333, 4095, size - 1) if p < size][:8]  # first: chips without any token
+        positions = [p for p in (0, 1, 2, 3, 5, 2049, 3333, size - 1) if p < size]  # first: chips without any token
         positions = sorted(set(positions))
     G = inputs(layer, what, positions)
     N, T, pos = len(positions), G["T"], G["pos"]
