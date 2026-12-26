@@ -98,6 +98,15 @@ inline void await_inputs() {
 inline bool idle(uint32_t u) { return reinterpret_cast<volatile int32_t*>(POS)[u] < 0; }
 inline uint32_t position(uint32_t u) { return idle(u) ? 0 : reinterpret_cast<volatile uint32_t*>(POS)[u]; }
 inline uint32_t token_of(uint32_t u) { return reinterpret_cast<volatile uint32_t*>(POS)[16 + u]; }
+// GROUPS (speculation): rows that are consecutive tokens of one request, sharing its KV blocks. leader(u): the first row of u's
+// group; every row attends to the K, V rows of the group's rows up to itself. A group is shorter than a block, so its new rows lie
+// in the row's last block and, across a boundary, in the one before.
+inline uint32_t leader(uint32_t u) { return GROUPS ? reinterpret_cast<volatile uint32_t*>(POS)[32 + u] : u; }
+// core C holds the block before the last, and it has new rows
+inline bool straddles(Range r, uint32_t u, uint32_t C) {
+    return GROUPS && r.hi && (r.hi - 1) % SDPA == C && position(leader(u)) / BLOCK < r.hi;
+}
+inline bool last_of_group(uint32_t u) { return !GROUPS || u + 1 == NV || leader(u + 1) != leader(u); }
 // sync words (16 B each) in a persistent L1 tensor at the same address on every core; all counters only grow
 constexpr uint32_t F_ACT = 0;     // + stream: slices handed to the collector
 constexpr uint32_t F_INV = 26;    // 1 / rms multicasts

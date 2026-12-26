@@ -74,12 +74,13 @@ def embed_tensors(mesh, ck, rows=None):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
-                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False):  # fmt: skip
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False, groups=False):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
         embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
         replicated row-major fp32 DRAM tensor [.., 6656]; head: the LM head tensor or None; tokens: (core,
         address) in L1 where the sampler leaves the 16 token ids, None: this class's own `tok`"""
+        self.groups = groups  # rows may be consecutive tokens of one request (set_pos)
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
         self.fidelity, self.dtypes, self.window = fidelity, dtypes, window
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
@@ -102,7 +103,7 @@ class Decode:
         self.cores = [(x, y) for x in range(GRID[0]) for y in range(GRID[1])]
         self.tile, self.tile16 = ttnn.Tile((rows, 32)), ttnn.Tile((16, 32))
         self.sync = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1280, dtype=torch.int32), ttnn.uint32)
-        self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 32, dtype=torch.int32), ttnn.uint32)  # 16 positions, 16 tokens
+        self.pos = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 48, dtype=torch.int32), ttnn.uint32)  # 16 positions, 16 tokens, 16 group leaders
         # the residual: a tensor only where the host fills it (set_x)
         self.x = l1_sharded(mesh, self.st, torch.zeros(1, 26, rows, 256), ttnn.float32, self.tile) if keep_x or (embed is None and x_from is None) else None
         s = torch.zeros(2 * rows, 32, dtype=torch.int32)
@@ -130,8 +131,8 @@ class Decode:
         assert x_from is None or (rows == 1 and embed is None)
         self.embed, self.head, self.x_from = embed, head, x_from
         self.io += [*(embed or ()), *([x_from] if x_from is not None else []), *([head] if head is not None else [])]
-        one = lambda fill: l1_sharded(mesh, [HUBS[1]], torch.full((1, 1, 1, 16), fill, dtype=torch.int32), ttnn.uint32)  # noqa: E731
-        self.state, self.tok = one(-1), one(0)  # positions: advanced by the program
+        one = lambda fill, n=16: l1_sharded(mesh, [HUBS[1]], torch.full((1, 1, 1, n), fill, dtype=torch.int32), ttnn.uint32)  # noqa: E731
+        self.state, self.tok = one(-1, 32), one(0)  # positions, advanced by the program, and group leaders
         self.token_src = tokens or (HUBS[1], self.tok.buffer_address())
         self.base = None  # L1 address of the first CB, known after the first launch
         self.launches, self.mpd, self.room = 0, None, None
@@ -258,7 +259,7 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
-                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("MAXB", str(self.maxb)),
+                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("MAXB", str(self.maxb)),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54, GH=60).items()]  # fmt: skip
@@ -392,9 +393,14 @@ class Decode:
         return x
 
     # ---------------------------------------------------------------- inputs
-    def set_pos(self, pos: list):
-        """the positions the next launch consumes (-1: idle row); every launch advances them"""
-        p = torch.full((1, 1, 1, 16), -1, dtype=torch.int32)
+    def set_pos(self, pos: list, leaders: list | None = None):
+        """the positions the next launch consumes (-1: idle row); every launch advances them. leaders (groups): per row the first
+        row of its group; a group's rows are consecutive, and so are their positions"""
+        p = torch.full((1, 1, 1, 32), -1, dtype=torch.int32)
+        p[..., 16:] = torch.arange(16)
+        if leaders is not None:
+            assert self.groups
+            p[..., 16 : 16 + len(leaders)] = torch.tensor(leaders, dtype=torch.int32)
         p[..., : len(pos)] = torch.tensor(pos, dtype=torch.int32)
         l1_sharded(self.mesh, [HUBS[1]], p, ttnn.uint32, into=self.state)
 

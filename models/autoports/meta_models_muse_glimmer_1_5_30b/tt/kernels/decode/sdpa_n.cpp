@@ -67,12 +67,16 @@ void kernel_main() {
                 const uint32_t pos = d::position(q), C = d::logical(P, q);
                 const d::Range r = d::range(l, pos);
                 const uint32_t nb = d::n_blocks(r, C);
-                const bool tail = r.hi % d::SDPA == C;
+                const bool last = r.hi % d::SDPA == C, tail = last || d::straddles(r, q, C);
                 // never block here: the compute kernel may itself wait for this loop to drain its output
                 if (!nb) {
                     ++q;
                 } else if (!given) {
-                    if (ready(d::F_Q + q, n) && cb_pages_reservable_at_back(d::MASK, 4) && cb_pages_reservable_at_back(d::T_Q, 1)) {
+                    bool in = true;
+                    for (uint32_t i = tail ? d::leader(q) : q; i <= q; ++i) {
+                        in &= ready(d::F_Q + i, n);
+                    }
+                    if (in && cb_pages_reservable_at_back(d::MASK, 4) && cb_pages_reservable_at_back(d::T_Q, 1)) {
                         if (r.lo % d::SDPA == C && r.lo > 0 && (pos - d::WINDOW + 1) % d::BLOCK) {
                             mask((pos - d::WINDOW + 1) % d::BLOCK, d::BLOCK);
                         }
@@ -91,26 +95,36 @@ void kernel_main() {
                 } else if (cb_pages_reservable_at_back(d::MASK, 4) && cb_pages_reservable_at_back(d::T_TAIL, 1) &&
                            static_cast<int16_t>(*get_cb_tiles_received_ptr(d::KRING) - (seq + nb) * (d::KVB / 64)) >= 0) {
                     // the tail block, the last of this core's, has landed (the ring may be shorter than the user's blocks)
-                    const uint32_t blk = ring + (seq + nb - 1) % slots * d::KVB, t = pos % d::BLOCK, row = t % 32;
-                    const uint32_t rec = A_Q + q * 5 * d::T16 + 4 * d::T16, jt = t / 32;
+                    const uint32_t blk = ring + (seq + nb - 1) % slots * d::KVB, t = pos % d::BLOCK;
                     const uint32_t p = at(pt)[q * PT_W + r.hi / d::SDPA];
                     const uint64_t dram = get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB);
-                    for (uint32_t i = 0; i < 8; ++i) {
-                        const uint32_t off = (i < 4 ? 4 * i + jt : 16 + 4 * jt + i - 4) * 1088;
-                        for (uint32_t f = 0; f < 2; ++f) {
-                            const uint32_t face = row / 16 * 2 + f;
-                            reinterpret_cast<volatile tt_l1_ptr uint8_t*>(blk + off)[face * 16 + row % 16] =
-                                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(rec)[2 * i + f];
-                            for (uint32_t w = 0; w < 4; ++w) {
-                                at(blk + off + 64 + face * 256 + row % 16 * 16)[w] = at(rec + 16 + 16 * (2 * i + f))[w];
-                            }
+                    const uint32_t block = last ? r.hi : r.hi - 1;
+                    // the last row with a token in the block writes the tiles back, whole: another row's core may hold them too
+                    const bool store = last && !d::idle(q) && (d::last_of_group(q) || d::position(q + 1) / d::BLOCK != block);
+                    for (uint32_t g = d::leader(q); g <= q; ++g) {
+                        const uint32_t s = d::position(g), row = s % 32, jt = s % d::BLOCK / 32;
+                        if (s / d::BLOCK != block) {
+                            continue;
                         }
-                        if (!d::idle(q)) {
-                            noc_async_write(blk + off, dram + off, 1088);
+                        const uint32_t rec = A_Q + g * 5 * d::T16 + 4 * d::T16;
+                        const bool full = g == q || d::position(g + 1) / 32 != s / 32;  // the tiles have all their new rows
+                        for (uint32_t i = 0; i < 8; ++i) {
+                            const uint32_t off = (i < 4 ? 4 * i + jt : 16 + 4 * jt + i - 4) * 1088;
+                            for (uint32_t f = 0; f < 2; ++f) {
+                                const uint32_t face = row / 16 * 2 + f;
+                                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(blk + off)[face * 16 + row % 16] =
+                                    reinterpret_cast<volatile tt_l1_ptr uint8_t*>(rec)[2 * i + f];
+                                for (uint32_t w = 0; w < 4; ++w) {
+                                    at(blk + off + 64 + face * 256 + row % 16 * 16)[w] = at(rec + 16 + 16 * (2 * i + f))[w];
+                                }
+                            }
+                            if (store && full) {
+                                noc_async_write(blk + off, dram + off, 1088);
+                            }
                         }
                     }
                     noc_async_writes_flushed();  // the block's L1 is reused once the compute kernel frees it
-                    if (t != d::BLOCK - 1) {
+                    if (last && t != d::BLOCK - 1) {
                         mask(0, t + 1);
                     }
                     token(d::T_TAIL);

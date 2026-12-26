@@ -72,8 +72,13 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr int32_t*>(POS)[u] = v;
             *p = v < 0 ? v : v + 1;
         }
+        if constexpr (GROUPS) {
+            for (uint32_t u = 0; u < 16; ++u) {
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(POS)[32 + u] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state)[16 + u];
+            }
+        }
         noc_async_read_barrier();
-        noc_async_write_multicast(POS, all | POS, 128, 109);
+        noc_async_write_multicast(POS, all | POS, GROUPS ? 192 : 128, 109);
         const uint32_t f = SYNC + 16 * d::F_POS;
         *d::word(SYNC, d::F_POS) = ++st[12];
         noc_semaphore_set_multicast(f, all | f, 109);

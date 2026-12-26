@@ -71,13 +71,13 @@ class Lane:
         self.table = None  # host copy of the device's page table
         self.trace = {}
 
-    def load(self, tokens, positions):
+    def load(self, tokens, positions, leaders=None):
         t = np.zeros((1, 1, 1, 16), np.int32)
         t[..., : self.rows] = tokens
         t = ttnn.from_torch(torch.from_numpy(t), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         ttnn.copy_host_to_device_tensor(t, self.sampler.tokens)
-        self.dec.set_pos([int(p) for p in positions])
+        self.dec.set_pos([int(p) for p in positions], leaders)
         self.sampler.set_positions(np.asarray(positions, np.int32))
 
     def set_table(self, table):

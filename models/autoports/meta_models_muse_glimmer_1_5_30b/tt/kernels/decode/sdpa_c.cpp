@@ -167,7 +167,7 @@ void kernel_main() {
             if (nb) {
                 take(d::T_Q);
                 attend(u, nb, r.lo % d::SDPA == C && r.lo > 0 && (pos - d::WINDOW + 1) % d::BLOCK,
-                       r.hi % d::SDPA == C, r.hi % d::SDPA == C && pos % d::BLOCK != d::BLOCK - 1);
+                       r.hi % d::SDPA == C || d::straddles(r, u, C), r.hi % d::SDPA == C && pos % d::BLOCK != d::BLOCK - 1);
             }
         }
         for (uint32_t u = me; u < NV; u += 8) {
