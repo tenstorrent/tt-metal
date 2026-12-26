@@ -2,6 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "moe_prompt_plan.hpp"
+#ifdef LINE_EXCHANGE
+#include "redistribute.hpp"
+inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t output) {
+#ifdef ABLATE_EXPERT
+    if (get_arg_val<uint32_t>(19) & 2) {
+        barrier(core);
+        return;
+    }
+#endif
+    redistribute<LINE_EXCHANGE != 4, LINE_EXCHANGE != 5>(core, width, input, output);
+}
+#endif
 
 namespace prompt_moe {
 #ifdef WHOLE_EXPERTS
@@ -375,10 +387,13 @@ inline void prompt_writer(uint32_t core) {
             cb_reserve_back(19, 1);
             rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
             cb_push_back(19, 1);
-#ifdef PUSH_WAVE
+#if defined(PUSH_WAVE) && !defined(LINE_EXCHANGE)
             push_column(core, get_write_ptr(22), width, get_write_ptr(2));
 #endif
         }
+#ifdef LINE_EXCHANGE
+        share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2));
+#endif
         barrier(core);
         if (!g) {
             stamp(7);
@@ -410,9 +425,13 @@ inline void prompt_writer(uint32_t core) {
         }
 #ifdef PUSH_WAVE
         // The barrier above protects the alias of up and down inputs.
+#ifdef LINE_EXCHANGE
+        share_tiles(core, width, get_read_ptr(21), get_write_ptr(5));
+#else
         if (core < width) {
             push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
         }
+#endif
         barrier(core);
 #endif
         if (core < 84) {

@@ -136,9 +136,13 @@ inline void long_writer(uint32_t core) {
         if (!begin) {
             stamp(8);
         }
+#ifdef LINE_EXCHANGE
+        share_tiles(core, n * 15, get_read_ptr(21), get_write_ptr(5));
+#else
         if (core < n * 15) {
             push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
         }
+#endif
         barrier(core);
         if (!begin) {
             stamp(9);

@@ -70,6 +70,7 @@ def run(
     prompt_groups=False,
     route_pipeline=False,
     whole_experts=False,
+    line_exchange=0,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -242,6 +243,9 @@ def run(
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if line_exchange:
+            assert push_wave and line_exchange in (3, 4, 5)
+            defines.append(("LINE_EXCHANGE", str(line_exchange)))
         if whole_experts:
             assert pair_shared and not long_prompt
             defines.append(("WHOLE_EXPERTS", "1"))
