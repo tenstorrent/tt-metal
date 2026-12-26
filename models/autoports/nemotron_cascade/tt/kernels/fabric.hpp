@@ -34,5 +34,9 @@ inline void barrier(uint32_t core) {
 
 inline uint64_t peer_addr(uint32_t core, uint32_t offset) {
     uint32_t lo = get_arg_val<uint32_t>(6);
-    return get_noc_addr((lo & 255) + core % 10, (lo >> 8) + core / 10, offset);
+    // Blackhole NoC0 translated worker columns are 1..7 and 10..16.
+    // A unicast to x=8/9 never returns, even though rectangular multicast
+    // skips those columns. Harvested columns are remapped by UMD.
+    const uint32_t x = (lo & 255) + core % 10;
+    return get_noc_addr(x < 8 ? x : x + 2, (lo >> 8) + core / 10, offset);
 }
