@@ -987,3 +987,19 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   tokens. The claim and simulated prefill bookkeeping took 1.096 s
   total, 5.04 ms p95. This projection assumes no attention eviction,
   immediate publication and no preemption. No live gain claimed.
+* 06:35–06:40 UTC, estimated 0.20 h including later hardware,
+  0.08 h host preparation. The B16 stochastic sampler took 826.56 µs
+  with two rows per RISC. Each row computes 2,048 Q40 weights locally.
+  For 128 short CPU golden rows and 342 agentic HTTP logits,
+  p95 of the largest fallback count on a worker was below 77 even
+  for 1/16 ≤ |x| < 16. Cover through |x| < 64 by partitioning 2,560
+  BF16 keys over each eight-worker row, 320 evaluations each and one
+  2,560-byte multicast per worker. At 50 cycles per Q40 value and
+  10 per lookup the nominal savings before barriers are 62k cycles
+  per row, about 0.08 ms per B16 step for 1.4 GHz. Zero has a direct
+  lookup. All other keys use the original computation. The option
+  `tt.sampler --row-lut` leaves B1, prefill, greedy and serving settings
+  unchanged. Probed scratch 130,176 bytes of the existing 128 KiB.
+  All 65,536 ordered keys at 17 peaks × 9 scales matched the existing
+  Q40 weights exactly in a host check. Nine SFPI builds passed across
+  both RISCs and histogram variants. Device comparison pending.

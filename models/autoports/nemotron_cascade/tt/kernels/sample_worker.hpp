@@ -25,6 +25,9 @@ struct alignas(32) Scratch {
     uint32_t lut[4096];
     uint32_t params[16][4], meta[32], ids[16];
     uint32_t tiles[16 * 512];
+#ifdef ROW_LUT
+    uint64_t common[2560];
+#endif
 #ifdef SAMPLE_PROFILE
     uint32_t timing[32];
 #endif
@@ -112,6 +115,27 @@ inline void relay(uint32_t core, volatile Scratch* s) {
 #endif
 }
 
+#ifdef ROW_LUT
+static_assert(__builtin_offsetof(Scratch, common) % 32 == 0);
+// BF16 logits with 1/16 <= abs(x) < 64 have ordered key bits [14:0]
+// in [0x3d80, 0x4280) for either sign. Divide these 2560 values among
+// the eight workers in each physical row. Both RISCs use separate CBs.
+inline void share_weights(uint32_t core, volatile Scratch* s, int32_t max_q, uint32_t scale) {
+    const uint32_t col = core & 7;
+    const uint32_t base = col * 320;
+    const uint32_t first = 0x3d80 + (col % 4) * 320 + ((col >> 2) << 15);
+    for (uint32_t i = 0; i < 320; ++i) {
+        s->common[base + i] = weight(first + i, max_q, scale, s->lut);
+    }
+    const uint32_t address = addr(&s->common[base]);
+    const uint32_t row = y(core);
+    const uint64_t peers = noc_index ? get_noc_multicast_addr(x(7), row, x(0), row, address)
+                                     : get_noc_multicast_addr(x(0), row, x(7), row, address);
+    noc_async_write_multicast(address, peers, 320 * sizeof(uint64_t), 7);
+    barrier(core);
+}
+#endif
+
 inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const volatile uint16_t* data) {
 #ifdef SHARD_VOCAB
     const uint32_t rank = get_arg_val<uint32_t>(18);
@@ -166,9 +190,25 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         return;
     }
     const int32_t max_q = q16(s->result.key);
+#ifdef ROW_LUT
+    share_weights(core, s, max_q, scale);
+    const uint64_t zero = weight(32768, max_q, scale, s->lut);
+#endif
+    const auto score = [&](uint32_t key) -> uint64_t {
+#ifdef ROW_LUT
+        const uint32_t index = (key & 32767) - 0x3d80;
+        if (index < 1280) {
+            return s->common[index + (key >> 15) * 1280];
+        }
+        if (key == 32768) {
+            return zero;
+        }
+#endif
+        return weight(key, max_q, scale, s->lut);
+    };
 #ifndef FUSE_HISTOGRAM
     for (uint32_t i = 0; i < N; ++i) {
-        s->weight[i] = weight(s->keys[i], max_q, scale, s->lut);
+        s->weight[i] = score(s->keys[i]);
     }
 
 #endif
@@ -187,7 +227,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         if (!pass) {
             for (uint32_t i = 0; i < N; ++i) {
                 const uint32_t key = s->keys[i];
-                const uint64_t w = weight(key, max_q, scale, s->lut);
+                const uint64_t w = score(key);
                 s->weight[i] = w;
                 s->hist[key >> 10] += w;
             }

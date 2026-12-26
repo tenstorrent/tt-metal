@@ -67,6 +67,7 @@ class Sampler:
         bank_lut=True,
         histogram="fused",
         parallel_rows=True,
+        row_lut=False,
     ):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
@@ -80,6 +81,7 @@ class Sampler:
             raise ValueError("Invalid histogram mode")
         self.histogram = histogram
         self.parallel_rows = parallel_rows
+        self.row_lut = row_lut
         self.owner_only = owner_only
         self.bank_lut = bank_lut
         width = 256 if owner_only else 1024
@@ -229,6 +231,8 @@ class Sampler:
             defines.append(("SCATTER_BINS", "1"))
         if self.histogram == "fused":
             defines.append(("FUSE_HISTOGRAM", "1"))
+        if self.row_lut and batch == 16:
+            defines.append(("ROW_LUT", "1"))
         if parallel:
             defines.append(("PARALLEL_ROWS", "1"))
         worker = ttnn.KernelDescriptor(
@@ -337,6 +341,7 @@ def probe(
     bank_lut=True,
     histogram="fused",
     parallel_rows=True,
+    row_lut=False,
 ):
     sampler = Sampler(
         mesh,
@@ -347,6 +352,7 @@ def probe(
         bank_lut=bank_lut,
         histogram=histogram,
         parallel_rows=parallel_rows,
+        row_lut=row_lut,
     )
     reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
     scores = reference["logits"].bfloat16()
@@ -574,6 +580,7 @@ if __name__ == "__main__":
     parser.add_argument("--bank-lut", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="fused")
     parser.add_argument("--parallel-rows", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--row-lut", action=argparse.BooleanOptionalAction, default=False)
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -593,6 +600,7 @@ if __name__ == "__main__":
             bank_lut=opts.bank_lut,
             histogram=opts.histogram,
             parallel_rows=opts.parallel_rows,
+            row_lut=opts.row_lut,
         )
         print("Identical seed, position, and logits across every active row")
         probe(
@@ -605,6 +613,7 @@ if __name__ == "__main__":
             bank_lut=opts.bank_lut,
             histogram=opts.histogram,
             parallel_rows=opts.parallel_rows,
+            row_lut=opts.row_lut,
         )
     finally:
         ttnn.close_mesh_device(mesh)
