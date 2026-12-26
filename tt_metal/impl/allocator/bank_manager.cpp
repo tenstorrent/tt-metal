@@ -208,6 +208,13 @@ DeviceAddr BankManager::bank_size() const {
     return alloc0->max_size_bytes();
 }
 
+DeviceAddr BankManager::reserved_size_per_bank(DeviceAddr size_per_bank) const {
+    // Every allocator of the bank manager has the same minimum allocation size and alignment.
+    const auto* alloc0 = this->get_allocator_from_id(AllocatorDependencies::AllocatorID{0});
+    TT_FATAL(alloc0, "Allocator not initialized!");
+    return alloc0->allocation_size(size_per_bank);
+}
+
 int64_t BankManager::bank_offset(uint32_t bank_id) const {
     this->validate_bank_id(bank_id);
     return bank_id_to_bank_offset_.at(bank_id);

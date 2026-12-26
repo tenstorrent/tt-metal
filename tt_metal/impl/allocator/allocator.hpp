@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -163,6 +164,21 @@ public:
     void mirror_lockstep_allocation(DeviceAddr address, DeviceAddr size);
     void unmirror_lockstep_allocation(DeviceAddr address);
 
+    // Per-owner accounting of live buffers (see tt-metalium/experimental/memory_owner.hpp).
+    using MemoryUsageKey = std::pair<std::string, BufferType>;  // owner, buffer type
+    struct MemoryUsageEntry {
+        size_t num_buffers = 0;
+        DeviceAddr total_bytes = 0;
+        DeviceAddr bytes_per_bank = 0;
+    };
+    struct MemoryUsageAccumulator {
+        std::map<MemoryUsageKey, MemoryUsageEntry> entries;
+        std::unordered_set<size_t> counted_buffer_ids;
+    };
+    // Counts this allocator's live buffers into `usage` (not their bytes_per_bank) and returns, per owner and buffer
+    // type, the bytes they reserve in this allocator's busiest bank.
+    std::map<MemoryUsageKey, DeviceAddr> accumulate_memory_usage_by_owner(MemoryUsageAccumulator& usage) const;
+
     // Device-global L1 arena for allocations that outlive individual programs.
     PersistentL1Arena& persistent_l1() { return persistent_l1_; }
     const PersistentL1Arena& persistent_l1() const { return persistent_l1_; }
@@ -243,6 +259,21 @@ private:
         unsafe_tracked_ids_by_manager_and_trace_;
     std::unordered_map<size_t, std::string> unsafe_allocation_contexts_;
 };
+
+namespace experimental {
+struct MemoryUsageByOwner;
+// The allocators of a mesh device whose live buffers memory_usage_by_owner reports, grouped by the banks they cover.
+struct MemoryUsageAllocators {
+    // The global allocator: every bank of every chip.
+    AllocatorImpl* global = nullptr;
+    // The active sub-device manager's: each covers its own sub-device's cores, which no other one has, in an L1 range
+    // the global allocator leaves free.
+    std::vector<AllocatorImpl*> sub_devices;
+    // Each local chip's own allocator, which holds per-core buffers at addresses the lockstep ones leave free.
+    std::vector<AllocatorImpl*> chips;
+};
+std::vector<MemoryUsageByOwner> memory_usage_by_owner(const MemoryUsageAllocators& allocators);
+}  // namespace experimental
 
 // Process-wide and thread-local implementation state used by the trace allocation diagnostics layer.
 void push_corruptible_allocation_scope(const std::vector<AllocatorImpl*>& allocators);
