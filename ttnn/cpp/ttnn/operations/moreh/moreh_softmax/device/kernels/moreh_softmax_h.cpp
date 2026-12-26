@@ -361,7 +361,11 @@ void kernel_main() {
             ckl::NoAccumulation{},
             [](uint32_t dst_idx) {
                 log_tile_init();
-                log_tile(dst_idx);
+                log_tile<
+                    false /*fast_and_approx*/,
+                    DST_ACCUM_MODE,
+                    ckl::reduce_output_iterations<ReduceDim::REDUCE_COL>>(
+                    dst_idx, ckl::reduce_output_vector_mode<ReduceDim::REDUCE_COL>);
             });
 #else
         // 1/sum - keep tiles for subsequent multiplication
@@ -382,7 +386,11 @@ void kernel_main() {
             ckl::NoAccumulation{},
             [](uint32_t dst_idx) {
                 recip_tile_init();
-                recip_tile(dst_idx);
+                recip_tile<
+                    DST_ACCUM_MODE ? ReciprocalDestAcc::FP32 : ReciprocalDestAcc::BF16,
+                    ReciprocalApproxMode::Default,
+                    ckl::reduce_output_iterations<ReduceDim::REDUCE_COL>>(
+                    dst_idx, ckl::reduce_output_vector_mode<ReduceDim::REDUCE_COL>);
             });
 #endif
 

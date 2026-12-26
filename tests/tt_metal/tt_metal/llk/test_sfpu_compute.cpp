@@ -208,6 +208,23 @@ const map<std::string, std::map<std::string, std::string>> sfpu_op_to_op_name = 
     // expm1_tile's iteration count and vector mode; the lanes each writes are in sfpu_partial_tile_ops.
     {"expm1_r2", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 2>(0, VectorMode::R);"}}},
     {"expm1_c8", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 8>(0, VectorMode::C);"}}},
+    // log_tile with a vector mode: faces 0 and 2 only.
+    {"log_c8", {{"SFPU_OP_CHAIN_0", "log_tile_init(); log_tile(0, VectorMode::C);"}}},
+    // The forms the reduce helpers use after a REDUCE_COL (VectorMode::R, 2 iterations) and a REDUCE_SCALAR
+    // (VectorMode::None, 2 iterations): rows 0..3 of faces 0 and 1, and rows 0..3 of face 0.
+    {"log_r2", {{"SFPU_OP_CHAIN_0", "log_tile_init(); log_tile<false, DST_ACCUM_MODE, 2>(0, VectorMode::R);"}}},
+    {"log_n2", {{"SFPU_OP_CHAIN_0", "log_tile_init(); log_tile<false, DST_ACCUM_MODE, 2>(0, VectorMode::None);"}}},
+    {"reciprocal_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "recip_tile_init(); recip_tile<DST_ACCUM_MODE ? ReciprocalDestAcc::FP32 : ReciprocalDestAcc::BF16, "
+       "ReciprocalApproxMode::Default, 2>(0, VectorMode::R);"}}},
+    {"reciprocal_n2",
+     {{"SFPU_OP_CHAIN_0",
+       "recip_tile_init(); recip_tile<DST_ACCUM_MODE ? ReciprocalDestAcc::FP32 : ReciprocalDestAcc::BF16, "
+       "ReciprocalApproxMode::Default, 2>(0, VectorMode::None);"}}},
+    {"mul_unary_n2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); mul_unary_tile<DST_ACCUM_MODE, 2>(0, 0x40000000u, VectorMode::None);"}}},
     {"expm1_r1", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 1>(0, VectorMode::R);"}}},
     // rsqrt_tile and the binop-with-scalar ops with ITERATIONS and vector_mode: <op>_r2 is rows 0..3 of faces 0 and 1
     // (VectorMode::R, 2), <op>_n1 rows 0..3 of the even columns of face 0 (VectorMode::None, 1). They run their op's
@@ -1291,6 +1308,12 @@ bool is_add_top_row_element(size_t element_in_tile) {
 const std::map<std::string, std::pair<std::array<bool, 4>, size_t>> sfpu_partial_tile_ops = {
     {"expm1_r2", {{true, true, false, false}, 2}},
     {"expm1_c8", {{true, false, true, false}, 8}},
+    {"log_c8", {{true, false, true, false}, 8}},
+    {"log_r2", {{true, true, false, false}, 2}},
+    {"log_n2", {{true, false, false, false}, 2}},
+    {"reciprocal_r2", {{true, true, false, false}, 2}},
+    {"reciprocal_n2", {{true, false, false, false}, 2}},
+    {"mul_unary_n2", {{true, false, false, false}, 2}},
     {"expm1_r1", {{true, true, false, false}, 1}},
     {"rsqrt_r2", {{true, true, false, false}, 2}},
     {"add_unary_r2", {{true, true, false, false}, 2}},
@@ -1364,8 +1387,10 @@ bool is_written_by_partial_tile_op(const std::string& op_name, size_t element_in
 // The op whose golden and inputs a band form of rsqrt_tile or a binop-with-scalar op (<op>_r2, <op>_n1) uses; any
 // other name is its own base.
 std::string band_form_base(const std::string& op_name) {
-    for (const char* base : {"rsqrt", "add_unary", "sub_unary", "mul_unary", "div_unary", "rsub_unary"}) {
-        if (op_name == std::string(base) + "_r2" || op_name == std::string(base) + "_n1") {
+    for (const char* base :
+         {"rsqrt", "add_unary", "sub_unary", "mul_unary", "div_unary", "rsub_unary", "log", "reciprocal"}) {
+        if (op_name == std::string(base) + "_r2" || op_name == std::string(base) + "_n1" ||
+            op_name == std::string(base) + "_n2") {
             return base;
         }
     }
@@ -1803,7 +1828,7 @@ float sfpu_function(const std::string& op_name, float input) {
     if (op_name == "silu") {
         return input / (1 + std::exp(-input));
     }
-    if (op_name == "log") {
+    if (op_name == "log" || op_name == "log_c8") {
         return logf(input);
     }
     if (op_name == "tanh") {
@@ -2450,7 +2475,7 @@ vector<uint32_t> generate_packed_sfpu_input(const unsigned int numel, const std:
         // A lane's running product spans 32 values: keep them near 1.
         return generate_packed_uniform_random_vector<uint32_t, bfloat16>(0.9f, 1.1f, numel, seed);
     }
-    if ((op_name == "sqrt") || (op_name == "log") || (op_name == "rsqrt")) {
+    if ((op_name == "sqrt") || (op_name == "log") || (op_name == "log_c8") || (op_name == "rsqrt")) {
         return generate_packed_uniform_random_vector<uint32_t, bfloat16>(0.0001f, 4.0f, numel, seed);
     }
     if ((op_name == "exponential") || (op_name == "gelu") || (op_name == "reciprocal")) {
@@ -2669,6 +2694,9 @@ std::tuple<vector<uint32_t>, vector<uint32_t>, vector<uint32_t>> generate_packed
 // and Float32 close-checks so the tolerances live in one place. Defaults match
 // is_close()'s own defaults for the "everything else" bucket.
 std::pair<float, float> sfpu_tolerance(const std::string& op_name, bool fp32_dest = false) {
+    if (const std::string base = band_form_base(op_name); base != op_name) {
+        return sfpu_tolerance(base, fp32_dest);
+    }
     if (op_name == "lgamma_stirling_float") {
         // The kernel's Stirling series (four Bernoulli terms) is up to ~0.053 off for z just above 0.5,
         // outside its z ~ 1 and z ~ 2 Taylor windows. The tt-llk test gates it with torch.isclose at
@@ -2698,7 +2726,7 @@ std::pair<float, float> sfpu_tolerance(const std::string& op_name, bool fp32_des
         // path, so hold it to a much tighter tolerance.
         return fp32_dest ? std::pair<float, float>{0.02f, 0.01f} : std::pair<float, float>{0.1f, 0.1f};
     }
-    if (op_name == "log") {
+    if (op_name == "log" || op_name == "log_c8") {
         return {0.03f, 0.02f};
     }
     if (op_name == "softplus") {
@@ -4818,6 +4846,12 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1"),
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
+        std::make_tuple(1, "log_c8"),
+        std::make_tuple(1, "log_r2"),
+        std::make_tuple(1, "log_n2"),
+        std::make_tuple(1, "reciprocal_r2"),
+        std::make_tuple(1, "reciprocal_n2"),
+        std::make_tuple(1, "mul_unary_n2"),
         std::make_tuple(1, "expm1_r1"),
         std::make_tuple(1, "rsqrt_r2"),
         std::make_tuple(1, "rsqrt_n1"),
@@ -5151,6 +5185,12 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1"),
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
+        std::make_tuple(1, "log_c8"),
+        std::make_tuple(1, "log_r2"),
+        std::make_tuple(1, "log_n2"),
+        std::make_tuple(1, "reciprocal_r2"),
+        std::make_tuple(1, "reciprocal_n2"),
+        std::make_tuple(1, "mul_unary_n2"),
         std::make_tuple(1, "expm1_r1"),
         std::make_tuple(1, "rsqrt_r2"),
         std::make_tuple(1, "rsqrt_n1"),
