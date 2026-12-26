@@ -31,6 +31,15 @@ class TtSegformerSelfOutput:
         elif (seq_len == 16384) and (hidden_size == 32):
             mm_f_x = 8
 
+        else:
+            return ttnn.linear(
+                ttnn.to_memory_config(hidden_states, ttnn.L1_MEMORY_CONFIG),
+                parameters.dense.weight,
+                bias=parameters.dense.bias,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                dtype=ttnn.bfloat8_b,
+            )
+
         hidden_states = ttnn.to_memory_config(
             hidden_states,
             memory_config=ttnn.create_sharded_memory_config(
