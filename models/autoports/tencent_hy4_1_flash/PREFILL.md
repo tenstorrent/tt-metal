@@ -7,11 +7,15 @@ Scripts: `tools/prefill_floor.py` (FPU and DRAM floors), `tools/prefill_routes.p
 
 The rule: while a multicast with path reservation (tt-metal's default) is on its way, no other multicast may pass any router of its tree on
 the same NoC and virtual channel, not even the same core's next one unless the two are linked. Otherwise Blackhole can lose a flit and hang
-the NoC (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE). Two ways to keep it: (a) wait for all acknowledgements,
-then pass a token to the next sender by unicast; data and its flag go as one linked train, and that core issues nothing else on that NoC
-meanwhile; (b) no reservation, which the fault does not touch, but only for multicasts that all run as straight lines and never round the
-edge of the grid: each then waits only for places further right or further down, so no circle of waiting can close. Boxes from different
-senders may not use (b). Nothing uses (b) at present: a reserve, with a case of its own in the probe. Unicast counts instead of small multicasts are always allowed.
+the NoC (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE). To keep it, a sender waits
+for all acknowledgements, then passes a token to the next one by unicast; data and its flag go as one linked train, and that core issues
+nothing else on that NoC meanwhile. Trees may cross if an order keeps them apart in time: the core at the crossing takes part in both.
+
+Not a way out: multicasts without path reservation. I had argued that straight lines which only go right or down and never round the edge
+of the grid cannot wait for each other in a circle. The probe (P5, mcast_b, 1236549d23e) stopped at once: rows crossing columns were stuck
+after about 8.5e4 crossings. Without reservation only one sender at a time per NoC is safe.
+
+Unicast counts instead of small multicasts are always allowed.
 
 By reading, 2026-12-26 (trees computed for the 11 x 10 grid; the matmuls are P4's, decode is looked at separately):
 
@@ -21,12 +25,13 @@ By reading, 2026-12-26 (trees computed for the 11 x 10 grid; the matmuls are P4'
 | p_m_h, 1 | the owner of the next step with the count of the last | the same along the column | measured together with p_m_w |
 | p_k_a, 0 | the groups with each other, as their leader sat in row 7 and went round the edge (22 pairs); each sender with its own next one. A head's weights along the rows also cross a group's inputs down the columns, but in order: the core at the crossing takes part in both and is ready for the second only when it has the first | the leader moved to row 0, all acknowledgements awaited, data and count in one linked train (P4, c59839a436a) | none: p_swarule, same bits, 128: 92 -> 94 and 132 -> 131 us, 512: 194 -> 193 and 177 -> 177, 2048: 559 -> 555 and 564 -> 554 (medians of three) |
 | p_k_b, 1 | none: a core counts for a barrier only when the one before has reached it | - | - |
-| p_d3_s, 0 | senders of a set two halves apart; row flag, block and half flag of one sender; set 2's two boxes; and the three sets, as a sender below its box's first row goes round the edge through all rows of column 0 | (a): one casting core per set in the first row of its box (their trees share no router), three cores make the blocks and hand them over by unicast | none: making takes 44 of 274 us before 2048, 218 of 921 behind it |
+| p_d3_s, 0 | senders of a set two halves apart; row flag, block and half flag of one sender; set 2's two boxes; and the three sets, as a sender below its box's first row goes round the edge through all rows of column 0 | one casting core per set in the first row of its box (their trees share no router), three cores make the blocks and hand them over by unicast | none: making takes 44 of 274 us before 2048, 218 of 921 behind it |
 | p_x_work, 0 | none: one sender, both multicasts acknowledged | - | - |
 | p_b, p_d1, p_d2, p_e, p_g, p_park, p_s, p_t | they have no multicast | - | - |
 
-The probe (P5): nothing lost in 4.1e9 counted overlaps of a core with its own next multicast and in about 1.5e10 expected ones between
-senders; it never showed the fault, so this bounds the rate for these patterns only.
+The probe (P5), with reservation: nothing lost in 4.1e9 counted overlaps of a core with its own next multicast, in about 1.5e10 expected
+ones between senders on NoC 0, and in about 5.4e8 of decode's senders on NoC 1. It never showed the fault, so this bounds the rate for
+these patterns only. No stop of ours is traced to it.
 
 Programs do not meet each other: each ends behind its acknowledgements. The dispatcher's multicasts use another virtual channel.
 
