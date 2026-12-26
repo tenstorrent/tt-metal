@@ -1,7 +1,7 @@
-// Prefill sliding-window attention, SFPU. DEST tile t is planes 32 t .. 32 t + 31: plane 16 f + 2 g + o of a tile = face row f (0, 1:
+// Prefill sliding-window attention, SFPU, on the pack thread. DEST tile t is planes 32 t .. 32 t + 31: plane 16 f + 2 g + o of a tile = face row f (0, 1:
 // rows 0-15, 16-31), 8 more for the right face, group g of 4 rows, even or odd columns.
 #pragma once
-#ifdef TRISC_MATH
+#ifdef TRISC_PACK
 #include <utility>
 #include "sfpi.h"
 #include "ckernel_sfpu_exp.h"
@@ -61,10 +61,11 @@ sfpi_inline vFloat exp2_(vFloat x) {
     vInt e = exexp(z, ExponentMode::Biased);
     vMag m = exman(z);
     vFloat f = convert<vFloat>(m, RoundMode::Nearest);
-    f = (f * vConstFloatPrgm2 + vConstFloatPrgm1) * f + EXP_21F_C0;
+    f = (f * vConstFloatPrgm2 + vConstFloatPrgm1) * f + vConstFloatPrgm0;
     return setexp(f, e);
 }
 inline void constants() {
+    vConstFloatPrgm0 = EXP_21F_C0;
     vConstFloatPrgm1 = EXP_21F_C1;
     vConstFloatPrgm2 = EXP_21F_C2;
 }
@@ -149,13 +150,47 @@ PLANES(rope_q, rope_q_, 32)
 template <int p> struct plain_q_ { RUN { dst_reg[p] = keep<17>(vFloat(dst_reg[p]) * LOG2E_16); } };
 TILES(plain_q4, plain_q_, 4)
 TILES(plain_q2, plain_q_, 2)
-template <int p> struct sigmoid_ { RUN {
-    vFloat x = exp2_(sfpi::min(vFloat(dst_reg[p]) * -1.4426950216293334961f, 127.0f)) + 1.0f;
-    vFloat y = approx_recip(x);
-    y = y * (2.0f - x * y);
-    dst_reg[p] = nearest16(y);
-} };
-TILES(sigmoid4, sigmoid_, 4)
+// Two planes at once, in L0-L2 and L3-L5, so that no instruction waits for the result of the one before it (exp2_ in this order).
+template <int z, int e, int f>
+__attribute__((always_inline)) inline void exp_front() {  // z = x + 127 > 0 -> exponent and mantissa of 2^x apart
+    TTI_SFPEXEXP(0, z, e, 0); TTI_SFPEXEXP(0, z + 3, e + 3, 0);
+    TTI_SFPEXMAN(0, z, z, 0); TTI_SFPEXMAN(0, z + 3, z + 3, 0);
+    TTI_SFPSHFT(0, e, z, 0); TTI_SFPSHFT(0, e + 3, z + 3, 0);
+    TTI_SFPEXEXP(0, z, e, 1); TTI_SFPEXEXP(0, z + 3, e + 3, 1);
+    TTI_SFPEXMAN(0, z, z, 1); TTI_SFPEXMAN(0, z + 3, z + 3, 1);
+    TTI_SFPCAST(z, z, 0); TTI_SFPCAST(z + 3, z + 3, 0);
+    TTI_SFPMAD(z, 14, 13, f, 0); TTI_SFPMAD(z + 3, 14, 13, f + 3, 0);
+    TTI_SFPMAD(f, z, 12, f, 0); TTI_SFPMAD(f + 3, z + 3, 12, f + 3, 0);
+    TTI_SFPSETEXP(0, f, e, 0); TTI_SFPSETEXP(0, f + 3, e + 3, 0);
+}
+template <int from, int... p>  // planes 2 p and 2 p + 1 of a tile through the `len` recorded instructions
+__attribute__((always_inline)) inline void pairs(uint32_t len, std::integer_sequence<int, p...>) {
+    (([&]() __attribute__((always_inline)) {
+        TTI_SFPLOAD(0, 0, 7, 4 * p);
+        TTI_SFPLOAD(3, 0, 7, 4 * p + 2);
+        TT_REPLAY(0, len, 0, 0);
+        TTI_SFPSTORE(from, 0, 7, 4 * p);
+        TTI_SFPSTORE(from + 3, 0, 7, 4 * p + 2);
+    }()), ...);
+}
+__attribute__((noinline)) inline void sigmoid4() {
+    TTI_SFPLOADI(6, 0, 0x42FE);  // 127
+    TTI_SFPLOADI(7, 10, 0xAA3B);  // -log2(e)
+    TTI_SFPLOADI(7, 8, 0xBFB8);
+    load_replay_buf(0, 30, []() __attribute__((always_inline)) {
+        TTI_SFPMAD(0, 7, 6, 0, 0); TTI_SFPMAD(3, 7, 6, 3, 0);
+        exp_front<0, 1, 2>();
+        TTI_SFPMAD(1, 10, 10, 1, 0); TTI_SFPMAD(4, 10, 10, 4, 0);
+        TTI_SFPARECIP(0, 1, 2, 0); TTI_SFPARECIP(0, 4, 5, 0);
+        TTI_SFPMAD(1, 2, 10, 1, 1); TTI_SFPMAD(4, 5, 10, 4, 1);  // 1 - x y
+        TTI_SFPMAD(2, 1, 2, 2, 0); TTI_SFPMAD(5, 4, 5, 5, 0);
+        TTI_SFP_STOCH_RND(0, 0, 9, 2, 2, 1); TTI_SFP_STOCH_RND(0, 0, 9, 5, 5, 1);
+    });
+    for (uint32_t t = 0; t < 4; ++t) {
+        pairs<2>(30, std::make_integer_sequence<int, 16>{});
+        next_tile();
+    }
+}
 template <int p> struct round_ { RUN { dst_reg[p] = nearest16(dst_reg[p]); } };
 TILES(round4, round_, 4)
 template <int p> struct ones_ { RUN { dst_reg[p] = 1.0f; } };
@@ -179,16 +214,27 @@ sfpi_inline void exp_plane() {
 }
 template <int EDGE, int... p>
 sfpi_inline void exp_tile(std::integer_sequence<int, p...>) { (exp_plane<EDGE, p>(), ...); }
-inline void exps(uint32_t n, uint32_t lo, uint32_t hi) {
-    using S = std::make_integer_sequence<int, 32>;
-    for (uint32_t t = 0; t < n; ++t) {
-        if (t == lo) exp_tile<1>(S{});
-        else if (t == hi) exp_tile<2>(S{});
-        else exp_tile<0>(S{});
+__attribute__((noinline)) inline void exps_inside(uint32_t from, uint32_t to) {
+    load_replay_buf(0, 24, []() __attribute__((always_inline)) {
+        TTI_SFPADDI(0x42FE, 0, 0); TTI_SFPADDI(0x42FE, 3, 0);
+        TTI_SFPSWAP(0, 0, 9, 1); TTI_SFPSWAP(0, 3, 9, 1);
+        exp_front<0, 1, 2>();
+        TTI_SFP_STOCH_RND(0, 0, 9, 1, 1, 1); TTI_SFP_STOCH_RND(0, 0, 9, 4, 4, 1);
+    });
+    for (uint32_t t = from; t < to; ++t) {
+        pairs<1>(24, std::make_integer_sequence<int, 16>{});
         next_tile();
     }
 }
-// tile 3 = the row sums in all columns, tiles 0-2 gates -> gate / (sum + bias)
+// lo is the first of the n tiles, hi the last
+inline void exps(uint32_t n, uint32_t lo, uint32_t hi) {
+    using S = std::make_integer_sequence<int, 32>;
+    const uint32_t a = lo < n, b = hi < n ? n - 1 : n;
+    if (a) exp_tile<1>(S{}), next_tile();
+    if (b > a) exps_inside(a, b);
+    if (b < n) exp_tile<2>(S{});
+}
+// tile 3 = the row sums in all columns -> 1 / (sum + bias), in the first plane of each group; tiles 0-2 gates times that
 template <int g>
 sfpi_inline void recip_group(float bias) {
     constexpr int p = plane_of(g);
@@ -198,13 +244,11 @@ sfpi_inline void recip_group(float bias) {
     y = y * (2.0f - s * y);
     dst_reg[96 + p] = y;
 }
-template <int p> struct by3_ { RUN { dst_reg[p] = vFloat(dst_reg[p]) * dst_reg[96 + plane_of(group_of(p % 32))]; } };
+template <int p> struct by3_ { RUN { dst_reg[p] = nearest16(vFloat(dst_reg[p]) * dst_reg[96 + plane_of(group_of(p % 32))]); } };
 template <int... g>
-sfpi_inline void recips(float bias, std::integer_sequence<int, g...>) { (recip_group<g>(bias), ...); }
-inline void gates3(float bias) {
-    recips(bias, std::make_integer_sequence<int, 8>{});
-    each<by3_>(std::make_integer_sequence<int, 96>{});
-}
+sfpi_inline void recip_groups(float bias, std::integer_sequence<int, g...>) { (recip_group<g>(bias), ...); }
+inline void recips(float bias) { recip_groups(bias, std::make_integer_sequence<int, 8>{}); }
+inline void gates3() { each<by3_>(std::make_integer_sequence<int, 96>{}); }
 // tiles 0, 1 times tiles 2, 3
 template <int p> struct times_ { RUN { dst_reg[p] = nearest16(vFloat(dst_reg[p]) * dst_reg[64 + p]); } };
 TILES(times2, times_, 2)

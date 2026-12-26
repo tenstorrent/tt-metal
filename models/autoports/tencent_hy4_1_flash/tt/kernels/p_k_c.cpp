@@ -9,7 +9,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "p_k.hpp"
 #include "p_k_sfpu.hpp"
-#define SFPU(...) MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::__VA_ARGS__)))
+// The SFPU runs on the pack thread, on the half of DEST that waits to be packed, while the math thread fills the other half.
+#define SFPU(f, ...) PACK((TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()), ckernel::sfpu::f(__VA_ARGS__), \
+                           ckernel::math::reset_counters(ckernel::p_setrwc::SET_D), TTI_STALLWAIT(ckernel::p_stall::STALL_PACK, ckernel::p_stall::WAIT_SFPU)))
 constexpr auto M2 = MathFidelity::HiFi2, M3 = MathFidelity::HiFi3, M4 = MathFidelity::HiFi4;
 uint32_t B;
 inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
@@ -18,7 +20,6 @@ inline void rd(uint32_t cb, uint32_t a) { UNPACK((get_local_cb_interface(cb).fif
 inline void begin(uint32_t cb) {
     reconfig_full_operand_srca(cb);
     copy_init(cb);
-    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
 }
 inline void load(uint32_t cb, uint32_t a, uint32_t dst) {
     rd(cb, a);
@@ -28,7 +29,10 @@ inline void store(uint32_t cb, uint32_t a, uint32_t dst) {
     PACK((get_local_cb_interface(cb).fifo_wr_ptr = (B + a) >> 4));
     pack_tile<true>(dst, cb, 0);
 }
-inline void math_done() { tile_regs_commit(); tile_regs_wait(); }
+inline void math_done() {
+    tile_regs_commit();
+    PACK((TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_SYNC | p_stall::STALL_CFG | p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO)));
+}
 inline void signal(uint32_t cb) { cb_reserve_back(cb, 1); cb_push_back(cb, 1); }
 inline void await(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
 inline void packed() { signal(H_L1); await(H_L1); }  // what was packed so far may be unpacked
@@ -55,8 +59,8 @@ void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
     for (uint32_t t = 0; t < n; t += 3) {
         tile_regs_acquire();
         for (uint32_t i = 0; i < 3; ++i) load(F32D, t + i < n ? raw + (t + i) * T32 : P_ZERO, i);
-        SFPU(squares, 0, VectorMode::RC_custom);
         math_done();
+        SFPU(squares);
         pack_reconfig_l1_acc(t > 0);
         store(O32, P_ACC, 3);
         tile_regs_release();
@@ -65,9 +69,9 @@ void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
     packed();
     tile_regs_acquire();
     load(F32D, P_ACC, 0);
-    if constexpr (Q) SFPU(inverse_rms_q, 0, VectorMode::RC_custom, (int)valid);
-    else SFPU(inverse_rms_k, 0, VectorMode::RC_custom, (int)valid);
     math_done();
+    if constexpr (Q) SFPU(inverse_rms_q, (int)valid);
+    else SFPU(inverse_rms_k, (int)valid);
     store(O32, P_ACC, 0);
     tile_regs_release();
     packed();
@@ -78,13 +82,86 @@ void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
         load(F32D, raw + (t + 1) * T32, 1);
         load(F32D, weights + t / 8 * T32, 2);
         load(F32D, P_ACC, 3);
-        if constexpr (Q) SFPU(scale_q, 0, VectorMode::RC_custom, t % 8);
-        else SFPU(scale_k, 0, VectorMode::RC_custom, t % 8);
         math_done();
+        if constexpr (Q) SFPU(scale_q, t % 8);
+        else SFPU(scale_k, t % 8);
         store(O16, out + t * T16, 0);
         store(O16, out + (t + 1) * T16, 1);
         tile_regs_release();
     }
+}
+
+// a tile row of one head's attention; exponentials, gates and values of two rows in turn
+struct Row {
+    uint32_t i, v, w0, nw, first, q, e, g, out;
+    Row(const Me& me, Span a, uint32_t i, uint32_t v0) : i(i) {
+        v = a.a + i + me.P, w0 = v > 16 ? v - 16 : 0, nw = v - w0 + 1, first = w0 - v0, q = P_Q + i * QROW;
+        e = P_E + (i & 1) * 17 * T16, g = P_GATE + (i & 1) * OPAGE, out = P_OUT + (i & 1) * OPAGE;
+    }
+};
+// exponentials of the window's tiles w .. w + 3
+__attribute__((noinline)) void scores(const Row& o, uint32_t w) {
+    const uint32_t n = umin(4, o.nw - w), s = o.first + w;
+    mm_init<M2>(F16, F8, 0, n, 1, 6, 6);
+    tile_regs_acquire();
+    rd(F16, o.q);
+    rd(F8, P_K);
+    mm<M2>(F16, F8, 0, s * 6, 0, n, 1, 6, 6, 1);
+    mm_init<M4>(F32S, F32S, 1, n, 1, 2, 2);  // keys lie as [tokens][values]
+    UNPACK(({ for (uint32_t k = 0; k < 2; ++k) {
+        get_local_cb_interface(F32S).fifo_rd_ptr = B >> 4;
+        llk_unpack_AB_matmul(F32S, F32S, (o.q + 6 * T16) / T32 + k, P_KR / T32 + s * 2 + k, n, 1, 2);
+    } }));
+    MATH((llk_math_matmul<M4, 0, true>(0, n, 1, 2)));
+    math_done();
+    SFPU(exps, n, o.v >= 16 && w == 0 ? 0u : 99u, w + 4 >= o.nw ? n - 1 : 99u);
+    for (uint32_t t = 0; t < n; ++t) store(O16, o.e + (w + t) * T16, t);
+    tile_regs_release();
+}
+// gate / (sum of the exponentials + bias), in place of the gate
+__attribute__((noinline)) void gates(const Row& o, float bias) {
+    for (uint32_t d = 0; d < 8; d += 3) {
+        if (d == 0) mm_init<M3>(F16, F16, 0, 1, 1, o.nw);
+        tile_regs_acquire();
+        if (d == 0) {
+            UNPACK(({ get_local_cb_interface(F16).fifo_rd_ptr = B >> 4; for (uint32_t k = 0; k < o.nw; ++k) llk_unpack_AB_matmul(F16, F16, o.e / T16 + k, P_ONES / T16, 1, 1, o.nw); }));
+            MATH((llk_math_matmul<M3, 0, true>(3, 1, 1, o.nw)));
+        } else {
+            begin(F32D);
+            load(F32D, P_SUM, 3);
+        }
+        begin(F16);
+        for (uint32_t t = 0; t < 3; ++t) load(F16, o.g + umin(d + t, 7) * T16, t);
+        math_done();
+        if (d == 0) SFPU(recips, bias);
+        SFPU(gates3);
+        for (uint32_t t = 0; t < 3 && d + t < 8; ++t) store(O16, o.g + (d + t) * T16, t);
+        if (d == 0) {
+            pack_reconfig_data_format(O32);
+            store(O32, P_SUM, 3);
+            pack_reconfig_data_format(O16);
+            signal(H_L1);
+        }
+        tile_regs_release();
+        if (d == 0) await(H_L1);
+    }
+}
+// value tiles d and d + 1
+__attribute__((noinline)) void values(const Row& o, uint32_t d) {
+    if (d == 0) await(H_L1), cb_reserve_back(H_OUT, 1);  // the row's gates; place
+    mm_init<M3>(F16, F16, 1, 2, 1, o.nw);
+    tile_regs_acquire();
+    UNPACK(({ get_local_cb_interface(F16).fifo_rd_ptr = B >> 4; for (uint32_t k = 0; k < o.nw; ++k) llk_unpack_AB_matmul(F16, F16, o.e / T16 + k, P_V / T16 + (o.first + k) * 8 + d, 2, 1, o.nw); }));
+    MATH((llk_math_matmul<M3, 0, true>(0, 2, 1, o.nw)));
+    begin(F16);
+    load(F16, o.g + d * T16, 2);
+    load(F16, o.g + (d + 1) * T16, 3);
+    math_done();
+    SFPU(times2);
+    store(O16, o.out + d * T16, 0);
+    store(O16, o.out + (d + 1) * T16, 1);
+    tile_regs_release();
+    if (d == 6) cb_push_back(H_OUT, 1), cb_pop_front(H_G, 1);
 }
 
 void kernel_main() {
@@ -93,14 +170,13 @@ void kernel_main() {
     const uint32_t start = ch.start, len = ch.end - start;
     const Me me(get_arg_val<uint32_t>(0), start);
     compute_kernel_hw_startup<SrcOrder::Reverse>(F16, F8, O32);
-    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-    MATH((ckernel::sfpu::constants()));
+    PACK((_llk_math_eltwise_unary_sfpu_init_once_(), ckernel::sfpu::constants()));
     stamp(0);
     if (me.owns_q() || me.n_k()) {
         pack_reconfig_data_format(O32);
         tile_regs_acquire();
-        SFPU(zeros, 0, VectorMode::RC_custom);
         math_done();
+        SFPU(zeros);
         store(O32, P_ZERO, 0);
         tile_regs_release();
         packed();
@@ -121,8 +197,8 @@ void kernel_main() {
             load(F32D, raw + (16 + t) * T32, 0);
             load(F32D, P_ROPE + i * KRPAGE + t * T32, 1);
             load(F32D, P_ACC, 3);
-            SFPU(rope_k, 0, VectorMode::RC_custom);
             math_done();
+            SFPU(rope_k);
             pack_reconfig_data_format(O16);
             store(O16, out + (16 + t) * T16, 0);
             store(O16, out + (18 + t) * T16, 1);
@@ -140,8 +216,8 @@ void kernel_main() {
             tile_regs_acquire();
             load(F16, P_PRIOR + (16 + t) * T16, 0);
             load(F16, P_PRIOR + (18 + t) * T16, 1);
-            SFPU(join, 0, VectorMode::RC_custom);
             math_done();
+            SFPU(join);
             store(O32, P_PRIOR + LPAGE + t * T32, 2);
             tile_regs_release();
         }
@@ -156,8 +232,8 @@ void kernel_main() {
         auto flush = [&]() {
             tile_regs_acquire();
             for (uint32_t i = 0; i < k; ++i) load(F32D, src[i], i);
-            SFPU(sigmoid4, 0, VectorMode::RC_custom);
             math_done();
+            SFPU(sigmoid4);
             for (uint32_t i = 0; i < k; ++i) {
                 cb_reserve_back(H_GATE, 1);
                 store(O16, P_GN + (n++ % GSLOTS) * T16, i);
@@ -197,13 +273,11 @@ void kernel_main() {
                     begin(F32D);
                     load(F32D, P_QROPE + (i & 1) * KRPAGE, 2);
                     load(F32D, P_QROPE + (i & 1) * KRPAGE + T32, 3);
-                    SFPU(rope_q, 0, VectorMode::RC_custom);
-                } else if (d == 4) {
-                    SFPU(plain_q2, 0, VectorMode::RC_custom);
-                } else {
-                    SFPU(plain_q4, 0, VectorMode::RC_custom);
                 }
                 math_done();
+                if (d == 6) SFPU(rope_q);
+                else if (d == 4) SFPU(plain_q2);
+                else SFPU(plain_q4);
                 if (d == 6) pack_reconfig_data_format(O32);
                 for (uint32_t t = 0; t < n; ++t) store(d < 6 ? O16 : O32, out + (d < 6 ? (d + t) * T16 : 6 * T16 + t * T32), t);
                 tile_regs_release();
@@ -225,8 +299,8 @@ void kernel_main() {
                 rd(F8, P_WKV);
                 rd(F16, in);
                 mm<M2>(F8, F16, d * 16, 0, 0, 1, n, 16, 16, 1);
-                if (d >= 6 && ROUND_V) SFPU(round4, 0, VectorMode::RC_custom);
                 math_done();
+                if (d >= 6 && ROUND_V) SFPU(round4);
                 if (d == 0) pack_reconfig_data_format(O8);
                 if (d == 6) pack_reconfig_data_format(O16);
                 for (uint32_t t = 0; t < n; ++t) store(d < 6 ? O8 : O16, out + (d < 6 ? (d + t) * T8 : KROW + (d - 6 + t) * T16), t);
@@ -243,70 +317,31 @@ void kernel_main() {
         if (p == 0) stamp(6);
         // a tile of ones: its product with the exponentials is their row sum in every column
         tile_regs_acquire();
-        MATH((ckernel::sfpu::constants()));
-        SFPU(ones, 0, VectorMode::RC_custom);
         math_done();
+        SFPU(ones);
         pack_reconfig_data_format(O16);
         store(O16, P_ONES, 0);
         tile_regs_release();
         packed();
         const uint32_t v0 = me.first(me.gi());
-        for (uint32_t i = 0; i < a.n(); ++i) {
-            const uint32_t v = a.a + i + me.P, w0 = v > 16 ? v - 16 : 0, nw = v - w0 + 1, q = P_Q + i * QROW;
-            cb_reserve_back(H_OUT, 1);
-            for (uint32_t w = 0; w < nw; w += 4) {
-                const uint32_t n = umin(4, nw - w), s = w0 + w - v0;
-                pack_reconfig_data_format(O16);
-                mm_init<M2>(F16, F8, 0, n, 1, 6, 6);
-                tile_regs_acquire();
-                rd(F16, q);
-                rd(F8, P_K);
-                mm<M2>(F16, F8, 0, s * 6, 0, n, 1, 6, 6, 1);
-                mm_init<M4>(F32S, F32S, 1, n, 1, 2, 2);  // keys lie as [tokens][values]
-                UNPACK(({ for (uint32_t k = 0; k < 2; ++k) {
-                    get_local_cb_interface(F32S).fifo_rd_ptr = B >> 4;
-                    llk_unpack_AB_matmul(F32S, F32S, (q + 6 * T16) / T32 + k, P_KR / T32 + s * 2 + k, n, 1, 2);
-                } }));
-                MATH((llk_math_matmul<M4, 0, true>(0, n, 1, 2)));
-                SFPU(exps, 0, VectorMode::RC_custom, n, v >= 16 && w == 0 ? 0u : 99u, w + 4 >= nw ? n - 1 : 99u);
-                math_done();
-                for (uint32_t t = 0; t < n; ++t) store(O16, P_E + (w + t) * T16, t);
-                tile_regs_release();
+        // A row's scores wait for the SFPU, the row before it has its values left, which wait for the FPU: one step of each in turn.
+        uint32_t left = 8;  // the next value tile of row i - 1
+        for (uint32_t i = 0; i <= a.n(); ++i) {
+            const Row now(me, a, i, v0), old(me, a, i - 1, v0);
+            if (i < a.n()) {
+                for (uint32_t w = 0; w < now.nw; w += 4) {
+                    scores(now, w);
+                    if (left < 8) values(old, left), left += 2;
+                }
+                signal(H_L1);
             }
-            packed();
-            // gate / sum: tiles 0-2 gates, 3 the sum
+            while (left < 8) values(old, left), left += 2;
+            if (i == a.n()) break;
             cb_wait_front(H_G, 1);
-            pack_reconfig_data_format(O32);
-            for (uint32_t d = 0; d < 8; d += 3) {
-                mm_init<M3>(F16, F16, 0, 1, 1, nw);
-                tile_regs_acquire();
-                UNPACK(({ get_local_cb_interface(F16).fifo_rd_ptr = B >> 4; for (uint32_t k = 0; k < nw; ++k) llk_unpack_AB_matmul(F16, F16, P_E / T16 + k, P_ONES / T16, 1, 1, nw); }));
-                MATH((llk_math_matmul<M3, 0, true>(3, 1, 1, nw)));
-                begin(F16);
-                for (uint32_t t = 0; t < 3; ++t) load(F16, P_GATE + (i & 1) * OPAGE + umin(d + t, 7) * T16, t);
-                SFPU(gates3, 0, VectorMode::RC_custom, __builtin_bit_cast(float, (uint32_t)W32(B + SINK)[me.head(p)]));
-                math_done();
-                for (uint32_t t = 0; t < 3 && d + t < 8; ++t) store(O32, P_GR + (d + t) * T32, t);
-                tile_regs_release();
-            }
-            cb_pop_front(H_G, 1);
-            packed();
-            pack_reconfig_data_format(O16);
-            for (uint32_t d = 0; d < 8; d += 2) {
-                mm_init<M3>(F16, F16, 1, 2, 1, nw);
-                tile_regs_acquire();
-                UNPACK(({ get_local_cb_interface(F16).fifo_rd_ptr = B >> 4; for (uint32_t k = 0; k < nw; ++k) llk_unpack_AB_matmul(F16, F16, P_E / T16 + k, P_V / T16 + (w0 - v0 + k) * 8 + d, 2, 1, nw); }));
-                MATH((llk_math_matmul<M3, 0, true>(0, 2, 1, nw)));
-                begin(F32D);
-                load(F32D, P_GR + d * T32, 2);
-                load(F32D, P_GR + (d + 1) * T32, 3);
-                SFPU(times2, 0, VectorMode::RC_custom);
-                math_done();
-                store(O16, P_OUT + (i & 1) * OPAGE + d * T16, 0);
-                store(O16, P_OUT + (i & 1) * OPAGE + (d + 1) * T16, 1);
-                tile_regs_release();
-            }
-            cb_push_back(H_OUT, 1);
+            await(H_L1);
+            gates(now, __builtin_bit_cast(float, (uint32_t)W32(B + SINK)[me.head(p)]));
+            signal(H_L1);
+            left = 0;
         }
         if (p == 0) stamp(7);
     }

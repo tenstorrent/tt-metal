@@ -40,7 +40,7 @@ def l1_map(R, cols, base):
     assert 3 * (6 * T8 + 8 * T16) <= d["P_Q"] - d["P_PROD"]
     e1 = lay(c, [("P_WQ", 16 * WPAGE), ("P_QROPE", 2 * KRPAGE)])
     e2 = lay(c, [("P_WKV", 14 * WPAGE)])
-    e3 = lay(c, [("P_E", 17 * T16), ("P_GR", 8 * T32), ("P_ONES", T16), ("P_OUT", 2 * OPAGE), ("P_GATE", 2 * OPAGE)] + ([("P_HOME", home)] if two else []))
+    e3 = lay(c, [("P_E", 2 * 17 * T16), ("P_ONES", T16), ("P_SUM", T32), ("P_OUT", 2 * OPAGE), ("P_GATE", 2 * OPAGE)] + ([("P_HOME", home)] if two else []))
     end = max(e0, e1, e2, e3)
     if not two:  # the values of a fast core may arrive while a slow one still has weights there
         end = lay(max(e1, e2, e3), [("P_HOME", home)])
@@ -88,6 +88,7 @@ def rope_table(start, T, theta=1e4):
 def control(xy, plan):
     """uint32 [110, 1024]: coordinates of all cores, the core's output tiles of the first matmul"""
     a = np.zeros((110, 1024), np.uint32)
+    a[:, 0x400 // 4 : 0x500 // 4] = 0xFFFF  # no tile: columns of a core with fewer than the others
     for i, (x, y) in enumerate(GRID):
         a[i, 0x200 // 4 :][:110] = [xy[c][0] | xy[c][1] << 16 for c in GRID]
         for j, (seg, hf) in enumerate(plan[y][1]):
@@ -119,9 +120,59 @@ def program(l1, base, defs, t, ring_page, cpage=0, wpage=0, extra=()):
     h = lambda i, n: buf(i, 16 * n, data_format=ttnn.uint32, page_size=16)
     b8, b16, f32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32
     cbs = [f(0, b8), f(1, b16), f(2, f32), f(3, f32), f(4, b16), f(5, f32), f(6, b8)]
-    cbs += [h(i, n) for i, n in {7: 4, 8: 4, 9: 16, 10: 1, 11: 2, 12: 2, 13: 3, 14: 1, 15: 1, 16: 2, 17: 2, 18: 1}.items()]
+    cbs += [h(i, n) for i, n in {7: 4, 8: 4, 9: 16, 10: 1, 11: 2, 12: 2, 13: 3, 14: 1, 15: 1, 16: 2, 17: 2, 18: 2}.items()]
     common = [l1.buffer_address() + base, *(t[k].buffer_address() for k in ("w", "const", "rope", "ring", "qa", "lat", "kr", "gate", "out", "chunk")), ring_page, cpage, wpage]
     rt = {c: [i] for i, c in enumerate(GRID)}
     ds = list(defs.items()) + list(extra)
     ks = [D.kernel("p_k_a.cpp", full, D.dm(1, 0), rt, common, ds), D.kernel("p_k_b.cpp", full, D.dm(0, 1), rt, common, ds), D.kernel("p_k_c.cpp", full, D.compute("HiFi3", dst32=(3,)), rt, common, ds)]
     return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
+
+
+class Fixed:
+    """what all chunk sizes share: weights and constants of the layers in DRAM, 8.4 MB per layer and chip"""
+
+    def __init__(self, m, ck, layers):
+        from ..weights.image import Source
+        from .device import dram
+
+        src, raw = Source(), lambda l, n: ck.raw(f"model.layers.{l}.self_attn.{n}").float().numpy()
+        self.w = {l: dram(m, weights(src, l), WPAGE) for l in layers}
+        self.const = {l: dram(m, constants(*(raw(l, n) for n in ("q_a_layernorm.weight", "kv_a_layernorm.weight", "learnable_sink_param"))), T32) for l in layers}
+
+
+class Swa:
+    """the sliding-window attention of one chunk size, for the chain (tt/prefill/chain.py). Offsets count from the shared block's address."""
+
+    names, COLS = ("gate", "q_a", "kv_a"), 18
+
+    def __init__(self, m, ck, T, l1, base, layers, rings, page, fixed=None):
+        """rings: (decode's ring tensor, rings per layer, its layers in order); page: the chunk page (start, end, slot, ring index);
+        fixed: Fixed of another size's object"""
+        import torch, ttnn
+        from .device import dram, noc
+
+        self.m, self.T, self.l1, self.base, self.rings, self.page = m, T, l1, base, rings, page
+        self.R = R = T // 32
+        self.fixed = fixed or Fixed(m, ck, layers)
+        self.defs, end = l1_map(R, self.COLS, 0)
+        self.end, self.home = base + end, base + self.defs["P_HOME"]
+        self.xy = {c: noc(m, c) for c in GRID}
+        z = lambda n, p: ttnn.from_torch(torch.zeros((1, 1, n, p // 4), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
+        self.t = {k: z(*v) for k, v in parked(R).items()}
+        self.t["rope"] = dram(m, np.repeat(rope_table(0, T)[None], 4, 0), KRPAGE)
+
+    def control(self, plan):
+        assert max(len(c) for _, c, _ in plan) == self.COLS
+        return control(self.xy, plan)
+
+    def programs(self, layer, state_only=False):
+        """state_only: the values are computed all the same"""
+        ring, per, order = self.rings
+        t = dict(self.t, w=self.fixed.w[layer], const=self.fixed.const[layer], ring=ring, chunk=self.page)
+        return [("swa", program(self.l1, self.base, self.defs, t, order.index(layer) * per * 32), [*t.values(), self.l1])]
+
+    def inputs(self, start):
+        import torch, ttnn
+
+        x = np.repeat(rope_table(start, self.T)[None, None], 4, 0).view(np.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(x), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0)), self.t["rope"])
