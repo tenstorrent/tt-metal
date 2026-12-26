@@ -37,15 +37,31 @@ namespace experimental {
  * Paired init for unary_bcast_tile: the broadcast goes through a Src register (SrcB for ROW / COL / SCALAR, SrcA for
  * the NONE pass-through). 16/19-bit register formats only; a 32-bit register format is rejected at compile time (no
  * 32-bit unary broadcast in 2.0 yet). compute_kernel_hw_startup must already have run.
+ * exact_col_bcast and keep_zero_sign are the legacy unary_bcast_init parameters of the same names (legacy's
+ * is_fp32_dest_acc_en comes from the kernel's Dest mode here):
+ * - exact_col_bcast: COL keeps -0.0 and NaN in a 16-bit Dest (a slower move instead of an add with zero).
+ * - keep_zero_sign = false: -0.0 and subnormals land in Dest as +0.0, for SFPU ops that mishandle them.
+ * Quasar: both are accepted and have no effect, as in the legacy Quasar unary_bcast_init.
  *
  * | Param Type | Name                | Description                                                  | Type          | Valid Range | Required |
  * |------------|---------------------|--------------------------------------------------------------|---------------|-------------|----------|
  * | Template   | bcast_type          | Broadcast mode (NONE pass-through / ROW / COL / SCALAR)      | BroadcastType | N/A         | True     |
+ * | Template   | exact_col_bcast     | COL only: keep -0.0 and NaN in a 16-bit Dest                 | bool          | true/false  | False (default false) |
+ * | Template   | keep_zero_sign      | false: -0.0 and subnormals land in Dest as +0.0              | bool          | true/false  | False (default true)  |
  * | Function   | src                 | The source L1 operand (format + shape; address unused here)  | LLKOperand    | N/A         | True     |
  */
 // clang-format on
-template <BroadcastType bcast_type, DataFormat Format, TensorShape Shape>
+template <
+    BroadcastType bcast_type,
+    bool exact_col_bcast = false,
+    bool keep_zero_sign = true,
+    DataFormat Format,
+    TensorShape Shape>
 ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
+    static_assert(
+        !exact_col_bcast || bcast_type == BroadcastType::COL,
+        "unary_bcast_init: exact_col_bcast applies only to COL broadcast");
+    static_assert(keep_zero_sign || !exact_col_bcast, "unary_bcast_init: exact_col_bcast keeps -0.0");
     static_assert(
         is_legal_tile_shape(Shape),
         "unary_bcast init: illegal tile shape (face_r_dim must be 1/2/4/8/16, total faces 1/2/4).");
@@ -64,10 +80,17 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
           LLKOperand<Format, Shape>::descriptor,
           dcopy,
           DST_ACCUM_MODE,
-          bcast_type>()));
-    if constexpr (dcopy == DataCopyType::B2D && bcast_type != BroadcastType::COL) {
+          bcast_type,
+          false /*is_int_fpu_en*/,
+          PackMode::Default,
+          false /*acc_to_dest*/,
+          exact_col_bcast>()));
+    if constexpr (bcast_type != BroadcastType::COL || exact_col_bcast || !keep_zero_sign) {
         // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0.
-        MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<LLKOperand<Format, Shape>::descriptor, DST_ACCUM_MODE>()));
+        MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<
+              LLKOperand<Format, Shape>::descriptor,
+              DST_ACCUM_MODE,
+              keep_zero_sign>()));
     }
 }
 

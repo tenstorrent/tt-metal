@@ -15,6 +15,7 @@
 /**
  * @brief Init for SrcA -> Dest datacopy of one tile of shape DESC.shape (ALU formats + MOP), or with a broadcast the
  * SrcB -> Dest broadcast copy (B2D) of one 32x32 tile.
+ * @tparam exact_col_bcast: no effect here, as in the legacy Quasar unary broadcast init.
  */
 template <
     ckernel::experimental::LLKMemDescriptor DESC,
@@ -23,7 +24,8 @@ template <
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool is_int_fpu_en = false,
     PackMode pack_mode = PackMode::Default,
-    bool acc_to_dest = false>
+    bool acc_to_dest = false,
+    bool exact_col_bcast = false>
 inline void llk_math_eltwise_unary_datacopy_init() {
     static_assert(
         (type == DataCopyType::A2D) == (src_b_bcast_type == BroadcastType::NONE) && !is_int_fpu_en &&
@@ -40,8 +42,8 @@ inline void llk_math_eltwise_unary_datacopy_init() {
     }
 }
 
-/** @brief Quasar has no Src zero-substitution flag to program for a copy: nothing to do. */
-template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+/** @brief Quasar has no Src zero-substitution flag to program for a copy: nothing to do, whatever keep_zero_sign. */
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false, bool keep_zero_sign = true>
 inline void llk_math_eltwise_unary_datacopy_zero_flag_init() {}
 
 /** @brief Copy the SrcA tile (or with a broadcast the SrcB tile) into Dest tile `dst_index`. */

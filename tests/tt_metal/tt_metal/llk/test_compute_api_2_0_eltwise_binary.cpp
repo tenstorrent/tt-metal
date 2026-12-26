@@ -214,6 +214,10 @@ INSTANTIATE_TEST_SUITE_P(
 // unary ROW on Float32 (both inputs in that format). _tile: mul COL / ROW / SCALAR through any_tiles_bcast and
 // pack_tile. _in1: unary ROW of the second tile of every two A tiles (unary_bcast_tile's in_tile_index; kernel op 11).
 // Blackhole2_0 runs every case but the MX one.
+// Blackhole only, unary_bcast_init's legacy flags: _exact (unary COL with exact_col_bcast, kernel op 12: -0.0,
+// subnormals and NaN reach Dest) and _flush (unary ROW with keep_zero_sign false, kernel op 13: -0.0 and subnormals
+// reach Dest as +0.0). The broadcast row / column starts with such values, and the output is UInt16 so that L1 shows
+// the Dest bits: the Float16_b packer would turn all of them into +0.0 / inf whatever the flag.
 constexpr const char* BCAST_NAMES[] = {"sub_col", "mul_col", "mul_row", "unary_row", "unary_col", "mul_scalar"};
 
 struct BcastCase {
@@ -222,6 +226,8 @@ struct BcastCase {
     bool fp32 = false;  // 32-bit Dest
     bool tile = false;  // the tile forms
     std::uint32_t in_tile = 0;  // unary ROW only: the source tile within each section of in_tile + 1 A tiles
+    bool exact = false;         // unary COL, Blackhole: exact_col_bcast
+    bool flush = false;         // unary ROW, Blackhole: keep_zero_sign = false
 };
 
 void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
@@ -231,10 +237,30 @@ void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
     ProgramIo io;
     io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary_compute_api_2_0.cpp";
     const std::uint32_t per = bc.in_tile + 1;  // A tiles per section
-    io.ct_args = {
-        {"num_tiles", n}, {"tiles_per_section", 1}, {"op", bc.in_tile != 0 ? 11 : op}, {"mode", 0}, {"tile", bc.tile}};
+    // The unary variants have their own kernel op.
+    std::uint32_t kernel_op = op;
+    if (bc.in_tile != 0) {
+        kernel_op = 11;
+    } else if (bc.exact) {
+        kernel_op = 12;
+    } else if (bc.flush) {
+        kernel_op = 13;
+    }
+    io.ct_args = {{"num_tiles", n}, {"tiles_per_section", 1}, {"op", kernel_op}, {"mode", 0}, {"tile", bc.tile}};
     io.fp32_dest = bc.fp32;
-    const Operand oa = random_operand(fmt, n * per, 3000 + op);
+    Operand oa = random_operand(fmt, n * per, 3000 + op);
+    const bool raw = bc.exact || bc.flush;  // Dest bits through a UInt16 output
+    if (raw) {
+        // -0.0, two subnormals, two NaNs, a negative subnormal, inf and the smallest normal lead the broadcast line.
+        const std::uint16_t special[] = {0x8000, 0x0001, 0x0040, 0x7FC0, 0xFFC0, 0x8040, 0x7F80, 0x0080};
+        for (std::uint32_t t = 0; t < n; ++t) {
+            for (std::uint32_t k = 0; k < std::size(special); ++k) {
+                oa.l1[t * TILE_ELEMS + (op == 6 ? tile_elem(0, k) : tile_elem(k, 0))] = special[k];
+            }
+        }
+        io.l1_format = tt::DataFormat::UInt16;
+        io.in_formats = {fmt, fmt};
+    }
     const Operand ob = random_operand(fmt, n, 4000 + op);
     const bool unary = op == 6 || op == 7;
     io.inputs = {oa.l1, unary ? Tiles{} : ob.l1};  // the unary kernel never reads in1
@@ -272,6 +298,22 @@ void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
     io.out_tiles = {n};
     io.out_depth = {2};
     const std::vector<Tiles> outs = run_program(device, io);
+    if (raw) {
+        // A 16-bit Dest holds Float16_b as sign | mantissa | exponent.
+        Tiles want(w.size());
+        for (std::uint32_t t = 0; t < n; ++t) {
+            for (std::uint32_t r = 0; r < 32; ++r) {
+                for (std::uint32_t c = 0; c < 32; ++c) {
+                    const std::uint16_t v = oa.l1[t * TILE_ELEMS + (op == 6 ? tile_elem(0, c) : tile_elem(r, 0))];
+                    const std::uint16_t exponent = (v >> 7) & 0xFF;
+                    want[t * TILE_ELEMS + tile_elem(r, c)] =
+                        bc.flush && exponent == 0 ? 0 : ((v & 0x8000) | ((v & 0x7F) << 8) | exponent);
+                }
+            }
+        }
+        EXPECT_TRUE(tiles_equal(outs[0], want));
+        return;
+    }
     if (unary && fmt == tt::DataFormat::Float16_b) {
         Tiles want(w.size());
         std::transform(w.begin(), w.end(), want.begin(), float_to_bf16);  // a copy: exact
@@ -305,13 +347,16 @@ std::vector<BcastCase> bh_bcast_cases() {
             cases.push_back(c);
         }
     }
+    cases.push_back({.op = 7, .exact = true});
+    cases.push_back({.op = 6, .flush = true});
     return cases;
 }
 
 std::string bcast_case_name(const ::testing::TestParamInfo<BcastCase>& info) {
     return std::string(BCAST_NAMES[info.param.op - 3]) + fmt_suffix(info.param.fmt) + (info.param.fp32 ? "_fp32" : "") +
            (info.param.tile ? "_tile" : "") +
-           (info.param.in_tile != 0 ? "_in" + std::to_string(info.param.in_tile) : "");
+           (info.param.in_tile != 0 ? "_in" + std::to_string(info.param.in_tile) : "") +
+           (info.param.exact ? "_exact" : "") + (info.param.flush ? "_flush" : "");
 }
 
 class Quasar2_0Bcast : public LLKQuasarMeshDeviceSingleCardFixture, public ::testing::WithParamInterface<BcastCase> {};
