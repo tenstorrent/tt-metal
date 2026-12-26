@@ -45,10 +45,11 @@ ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __buil
         llk_pack_untilize_init<block_ct_dim, full_ct_dim, false /*diagonal*/, narrow_row, row_num_datums, dense>(ocb)));
     PACK((llk_init_packer_dest_offset_registers<PackMode::Untilize, false /*diagonal*/>(ocb)));
 #else
-    static_assert(narrow_row == false, "non-default narrow_row not supported on Quasar");
-    static_assert(row_num_datums == TILE_C_DIM, "non-default row_num_datums not supported on Quasar");
+    // The Quasar packer addresses L1 in 16-datum rows, so a narrow row is exactly one face wide.
+    static_assert(!narrow_row || row_num_datums == FACE_C_DIM, "Quasar narrow_row needs row_num_datums == FACE_C_DIM");
+    static_assert(narrow_row || row_num_datums == TILE_C_DIM, "non-default row_num_datums needs narrow_row");
     static_assert(dense == false, "non-default dense not supported on Quasar");
-    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim>(ocb)));
+    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim, narrow_row, row_num_datums>(ocb)));
 #endif
 }
 
@@ -166,6 +167,8 @@ ALWI void pack_untilize_block_impl(
  * | Template   | configure_remap      | Whether to (re)configure BH DEST remap (BH only)    | bool      | true/false                | False (default true)  |
  * | Template   | is_fp32_dest_acc_en  | DEST accumulation mode                              | bool      | true/false                | False                 |
  * | Function   | ocb                  | Output circular buffer identifier                   | uint32_t  | 0 to 31                   | True                  |
+ *
+ * NOTE: On Quasar, row_num_datums must be 16 with narrow_row and 32 (TILE_C_DIM) without it.
  *
  * NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim;
  * full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset
@@ -330,6 +333,8 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)                    | uint32_t  | 0 to (full_ct_dim / block_ct_dim) - 1   | False (default=0)     |
  * | Function   | tile_dst_offset    | Runtime offset for the index of the tile in the dest from which to pack      | uint32_t  | 0 to 7 (0 to 3 if fp32 dest is enabled) | False (default=0)     |
  *
+ * NOTE: On Quasar, row_num_datums must be 16 with narrow_row and 32 (TILE_C_DIM) without it.
+ *
  * NOTE: When a row is processed in multiple blocks, every block must use the same block_ct_dim;
  * full_ct_dim must be divisible by block_ct_dim. Remainder blocks are unsupported because the L1 column offset
  * is computed as block_c_index * block_ct_dim.
@@ -356,12 +361,13 @@ ALWI void pack_untilize_dest(
     PACK((llk_pack_untilize<block_ct_dim, full_ct_dim, diagonal, narrow_row, row_num_datums, tile_dst_ct_offset, dense>(
         block_rt_dim, ocb, block_c_index, tile_dst_rt_offset)));
 #else
-    static_assert(narrow_row == false, "non-default narrow_row not supported on Quasar");
-    static_assert(row_num_datums == TILE_C_DIM, "non-default row_num_datums not supported on Quasar");
+    static_assert(!narrow_row || row_num_datums == FACE_C_DIM, "Quasar narrow_row needs row_num_datums == FACE_C_DIM");
+    static_assert(narrow_row || row_num_datums == TILE_C_DIM, "non-default row_num_datums needs narrow_row");
     static_assert(tile_dst_ct_offset == 0, "non-default tile_dst_ct_offset not supported on Quasar");
     static_assert(dense == false, "non-default dense not supported on Quasar");
     static_assert(diagonal == false, "non-default diagonal not supported on Quasar");
-    PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(block_rt_dim, ocb, block_c_index, tile_dst_rt_offset)));
+    PACK((llk_pack_untilize<block_ct_dim, full_ct_dim, narrow_row>(
+        block_rt_dim, ocb, block_c_index, tile_dst_rt_offset)));
 #endif
 }
 

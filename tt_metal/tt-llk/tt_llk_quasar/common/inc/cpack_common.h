@@ -11,6 +11,8 @@ namespace ckernel::pack
 {
 // Dest/L1 rows one PACR_STRIDE moves.
 constexpr std::uint32_t PACR_STRIDE_ROWS = 4;
+// PACR_STRIDE's Src_Row_Idx_or_Inc_Mul4 field is 6 bits, so one PACR_STRIDE steps Dest by fewer than this many row groups.
+constexpr std::uint32_t PACR_STRIDE_ROW_INC_LIMIT = 1u << 6;
 
 // Pack untilize stride config register struct
 // Covers ADDR32 54-55 (THCON_PACKER0_REG1)

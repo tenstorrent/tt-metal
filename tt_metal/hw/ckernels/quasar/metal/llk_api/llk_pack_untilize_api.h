@@ -29,10 +29,16 @@
  *
  * @tparam block_ct_dim  Width of a single block in tiles.
  * @tparam full_ct_dim   Total width of the tensor row in tiles (default = block_ct_dim).
+ * @tparam narrow_row    True to pack only the first face column of each tile (row_num_datums datums per tile).
+ * @tparam row_num_datums Datums per tile in an output row: TILE_C_DIM, or FACE_C_DIM with narrow_row.
  * @param pack_output    Output DataFlow Buffer identifier.
- * @note Use a non-MX output format for tiles other than 32x32.
+ * @note Use a non-MX output format for tiles other than 32x32 and for narrow rows.
  */
-template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim>
+template <
+    std::uint32_t block_ct_dim,
+    std::uint32_t full_ct_dim = block_ct_dim,
+    bool narrow_row = false,
+    std::uint32_t row_num_datums = TILE_C_DIM>
 inline void llk_pack_untilize_init(std::uint32_t pack_output) {
     const std::uint32_t output_id = get_output_id(pack_output);
 
@@ -40,17 +46,19 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output) {
 
     // PACR_STRIDE cannot pack MX output formats.
     LLK_ASSERT(
-        !_llk_pack_untilize_is_strided_(tensor_shape) ||
+        !_llk_pack_untilize_is_strided_<narrow_row>(tensor_shape) ||
             !is_mx_format(static_cast<DataFormat>(pack_dst_format[output_id])),
         "Strided pack untilize does not support MX output formats");
 
-    // Strided pack untilize (every tile shape but 32x32) needs a buffer descriptor that indexes L1 rows.
-    if (_llk_pack_untilize_is_strided_(tensor_shape)) {
+    // Strided pack untilize (every tile shape but 32x32, and narrow rows) needs a buffer descriptor that indexes L1
+    // rows.
+    if (_llk_pack_untilize_is_strided_<narrow_row>(tensor_shape)) {
         llk_pack_program_bfd<ckernel::trisc::L1AccessMode::Strided>(output_id);
     } else {
         llk_pack_program_bfd(output_id);
     }
-    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape);
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim, narrow_row, row_num_datums>(
+        ckernel::trisc::BFD_ID_PACK0, tensor_shape);
 }
 
 /**
@@ -65,12 +73,13 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output) {
  * @tparam block_ct_dim       Width of a single block in tiles.
  * @tparam full_ct_dim        Total width of the tensor row in tiles, used to compute the
  *                            L1 row stride (default = block_ct_dim).
+ * @tparam narrow_row         Same as in llk_pack_untilize_init.
  * @param block_rt_dim        Number of tile-rows to pack.
  * @param pack_output         Output DataFlow Buffer identifier.
  * @param block_c_index       Column-block index within the full row, used to offset the L1
  *                            write address when full_ct_dim > block_ct_dim (default 0).
  */
-template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim>
+template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim, bool narrow_row = false>
 inline void llk_pack_untilize(
     std::uint32_t block_rt_dim,
     std::uint32_t pack_output,
@@ -87,7 +96,8 @@ inline void llk_pack_untilize(
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
     // Each tile is packed in two 16x32 halves — top faces (0+1) then bottom faces (2+3)
     // merging adjacent face-columns into a single output row. Hence we use num_faces_r_dim instead of num_faces for L1
-    // strides
+    // strides. With narrow_row only the first face column (faces 0 and 2 of a 32x32 tile) is packed, so a tile adds
+    // one face column to an output row and l1_index_per_entry divides by _llk_pack_untilize_l1_face_columns_.
 
     const std::uint32_t y_stride = full_ct_dim * tensor_shape.num_faces_r_dim * tensor_shape.face_r_dim;
     const LocalDFBInterface& local_dfb_interface = get_local_dfb_interface(output_id);
@@ -98,7 +108,7 @@ inline void llk_pack_untilize(
     const std::uint32_t face_row_16B =                                    // Buffer Descriptor granularity in 16B
         SCALE_DATUM_SIZE(pack_dst_format[output_id], ckernel::trisc::FACE_C_DIM) >> 4;
     const std::uint32_t l1_index_per_entry =  // l1_index steps per entry
-        entry_size_16B / (face_row_16B * tensor_shape.num_faces_c_dim);
+        entry_size_16B / (face_row_16B * _llk_pack_untilize_l1_face_columns_<narrow_row>(tensor_shape));
     dfb_require_page_order(local_dfb_interface);
     const std::uint32_t base_l1 =
         local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].wr_entry_idx * l1_index_per_entry;
@@ -106,6 +116,6 @@ inline void llk_pack_untilize(
     for (std::uint32_t block_rt = 0; block_rt < block_rt_dim; block_rt++) {
         const std::uint32_t dest_idx = block_rt * block_ct_dim + tile_dst_rt_offset;
         const std::uint32_t l1_tile_idx = base_l1 + block_rt * y_stride + block_c_index * block_ct_dim;
-        _llk_pack_untilize_(dest_idx, l1_tile_idx, tensor_shape);
+        _llk_pack_untilize_<narrow_row>(dest_idx, l1_tile_idx, tensor_shape);
     }
 }
