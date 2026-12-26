@@ -27,9 +27,9 @@ the one-user program's ~17 us.
 | expert k of a user -> reader k % 4 | the union of all users' experts in ascending order, rank k -> reader k % 4 | equal work. A user's experts are then grouped differently with every set of neighbours, so sums must be exact: see below |
 
 ## Cores (110)
-32 W (readers + matmuls), 32 owners, 16 user cores, 1 hub (the only multicast sender, query norm, rotary values; the same core as
+32 W (readers + matmuls), 32 owners, 16 user cores, 1 hub (the only multicast sender, rotary values; the same core as
 the one-user program's root, because the host's engram loop writes to it), 2 lanes,
-16 reserved for the sliding-window K cores, 11 spare (sparse attention).
+16 K cores (window attention, one user each: ring slot in DRAM, scores, exponentials, o), 11 spare (sparse attention).
 
 ## Sums that do not depend on the neighbours
 Which reader adds up which of a user's experts depends on the union, that is on the other users. Every expert's output is therefore
@@ -44,8 +44,9 @@ dispatcher's. The hub waits for the feed number (all bits set: the host's loop h
 all cores at `EVB`, a different address than its own copy. Each W core lays out its chip's quarter as tiles.
 
 ## State and constants
-Constants: weight images and boundary constants in DRAM; tables, biases, query norms in L1 (reloaded with the program). State
-kept in L1 between steps: running counters, step header, V only within a step. Rings and page tables belong to the attention blocks.
+Constants: weight images and boundary constants in DRAM; tables, biases, query norms, sinks in L1 (reloaded with the program; arena
+image "sixteen"). The window rings are state and live in DRAM, in the one-user program's buffer (`ring=`), 16 slots per layer: nothing in
+L1 has to survive a bucket switch. Kept in L1 between steps: running counters and the step header, both zeroed on a reload.
 
 ## Hours
 | Item | Estimated h | Actual h | Expected gain | Measured |
