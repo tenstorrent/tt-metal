@@ -1,0 +1,49 @@
+// Prefill, shuffle, every core: its table from DRAM; on a lane core the runs for the fabric into the ring; what stays on the
+// chip into place; then waits for this core's packets.
+#include "p_s.hpp"
+void kernel_main() {
+    const uint32_t B = get_common_arg_val<uint32_t>(0), C = B + get_common_arg_val<uint32_t>(1), S = B + get_common_arg_val<uint32_t>(2);
+    const uint32_t table = get_common_arg_val<uint32_t>(3), pages = get_common_arg_val<uint32_t>(4), core = get_arg_val<uint32_t>(0);
+    constexpr uint32_t PAGE = 16384;
+    const uint32_t ring = S + pages * PAGE;
+    W32(C + S_STAMP)[0] = get_timestamp_32b();
+    auto page = [&](uint32_t p) {
+        const uint32_t i = core * pages + p;
+        noc_async_read(get_noc_addr_from_bank_id<true>(i & 7, table + (i >> 3) * PAGE), S + p * PAGE, PAGE);
+    };
+    page(0);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    volatile uint32_t* h = W32(S);
+    const uint32_t nl = h[0], nh = h[1], arrivals = h[2];
+    for (uint32_t p = 1; p * PAGE < 16 * (1 + nl + nh); ++p) page(p);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    volatile uint32_t* e = h + 4;
+#ifdef LANE
+    W32(C + S_TABLE)[0] = S;
+    W32(C + S_HEAD)[0] = 0;
+    W32(C + S_TAIL)[0] = 0;
+    W32(C + S_TABLE)[1] = 1;  // the sender may start
+    uint32_t asked = 0, landed = 0;
+    while (landed < nl) {
+        invalidate_l1_cache();
+        if (asked < nl && asked - landed < 8 && asked - W32(C + S_TAIL)[0] < S_SLOTS) {
+            volatile uint32_t* w = e + 4 * asked;
+            noc_async_read_set_trid(1 + asked % 8);
+            noc_async_read(get_noc_addr(w[0] & 0xff, w[0] >> 8 & 0xff, B + (w[1] & 0xffff) * 64), ring + asked % S_SLOTS * S_PKT, w[2] & 0xffff);
+            ++asked;
+        }
+        if (landed < asked && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + landed % 8)) W32(C + S_HEAD)[0] = ++landed;
+    }
+    noc_async_read_set_trid(0);
+#endif
+    e += 4 * nl;
+    for (uint32_t i = 0; i < nh; ++i, e += 4) noc_async_read(get_noc_addr(e[0] & 0xff, e[0] >> 8 & 0xff, B + (e[1] & 0xffff) * 64), B + (e[1] >> 16) * 64, e[2]);
+    noc_async_read_barrier();
+    W32(C + S_STAMP)[1] = get_timestamp_32b();
+    const uint32_t want = W32(C + S_EXP)[0] + arrivals;
+    W32(C + S_EXP)[0] = want;
+    wait_ge(C + S_ARR, want);
+    W32(C + S_STAMP)[2] = get_timestamp_32b();
+}

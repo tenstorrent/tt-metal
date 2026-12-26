@@ -83,6 +83,36 @@ At 4096 tokens the residual and home copies double (800 KB): needs the residual 
 DSA latents bf16 [512 | 64 roped], group g on chip g % 4, 256-token blocks through the page table; pooled index keys; SWA latent
 rings of 1024 positions per slot; the partial group. Formats follow the k_* files and the DSA files when they exist. Not agreed yet.
 
+## P3: shuffle and boundary (design)
+
+L1 is the arena shared with decode (tt/decode/arena.py): stages take their circular buffers from it as well; nothing in it survives
+a switch to decode. The residual stays split by tokens over the 4 chips.
+
+**Shuffle (p_s_*)**: one table-driven program for every change of layout or chip. A table lists runs of up to 4 KB (source core and
+offset, destination core and offset, hops); two lane cores per chip (one per link, each with both directions) read the runs and
+send them straight to the destination core on the other chips; all cores fetch what stays on the chip themselves and wait for
+their count of arrivals. Tables lie in DRAM, one per chunk size and kind, the same for all layers. Counters are never reset. A
+shuffle starts when all peers have said that they are in it, so a faster chip cannot write into memory still in use.
+Kinds: attention output and MLP output (partial sums of all chips to the chip that owns the tokens), normed input (to all
+chips), pre and router (to all), experts' sum (partial sums to the chip that owns the 384 inputs of post).
+
+| Floor, us (26 GB/s per link and direction, 4 KB packets) | 128 tokens | 2048 tokens |
+|---|---|---|
+| output of a block: 3 quarters, 4 quarter-hops over 4 link directions | 7.6 | 121 |
+| normed input to all: 3 quarter-hops | 5.7 | 91 |
+| pre to all | 2.8 | 45 |
+| experts' sum | 3.8 | 61 |
+
+Per layer 33 us at 128 tokens, 530 at 2048 (8 KB packets: two thirds). At 2048 this is worth overlapping with the matmuls later.
+
+**Boundary (p_b_*)**: a core has one tile row of tokens, n hidden tiles and all four streams of them; 24 cores per tile row with
+n = 4 (128 and 512 tokens), 6 with n = 16 (2048). Three small reductions inside the cores of a tile row, over one root core:
+1. o = sum of the four parts; sum of o^2 -> scale of the output norm;
+2. s_i += post_i o w scale; sum of s^2 and the product with F (FPU, bf16 copy of s) -> pre, next post;
+3. x = sum of pre_i s_i; sum of x^2 -> scale of the input norm; next input = x w scale, bf16.
+Decode does this in one reduction with precomputed products; here a reduction costs a few us per boundary, 84 boundaries, so
+the plain order is taken: about 1-2 ms of a whole 128-token prefill.
+
 ## Order of work and hours
 
 Priorities (set by the lead session): 128 tokens under about 200 ms for all 42 layers, correct; then 2048-token chunks; then the

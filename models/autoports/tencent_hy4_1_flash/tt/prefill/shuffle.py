@@ -1,0 +1,122 @@
+"""Layouts of prefill's stages and the shuffles between them (kernels p_s_*).
+
+A layout maps (tile row r of the chunk, tile column k) to (core index, byte offset); core index = y * 11 + x. A shuffle is a list
+of runs per source chip; `tables` turns it into one table per chip and core. Chip q owns tile rows q * R / 4 .. of the residual."""
+import numpy as np
+
+COLS, ROWS, PKT = 11, 10, 4096
+LANES = ((5, 0), (6, 0))
+PAGE = 16384
+
+
+def per(R):
+    return -(-R // COLS)
+
+
+def mm_home(R, kb, off):
+    """a matmul's inputs, bf16: step k // kb on grid row (k // kb) % 10"""
+    p = per(R)
+
+    def at(r, k):
+        x, s = r // p, k // kb
+        return s % ROWS * COLS + x, off + (s // ROWS * min(p, R - x * p) * kb + r % p * kb + k % kb) * 2048
+
+    return at
+
+
+def mm_out(R, plan, cols, seg, off, tile=2048):
+    """a matmul's outputs: tile column k = HF outputs 32 k.. of `seg`"""
+    p, where = per(R), {}
+    for y, (_, c, _) in enumerate(plan):
+        for j, (s, hf) in enumerate(c):
+            if s == seg:
+                where[hf // 32] = (y, j)
+
+    def at(r, k):
+        y, j = where[k]
+        return y * COLS + r // p, off + (r % p * cols + j) * tile
+
+    return at
+
+
+def groups(R):
+    """boundary: (cores of each of this chip's R / 4 tile rows, root first; hidden tiles per core)"""
+    rows = R // 4
+    if rows == 1:
+        return [[y * COLS + x for y in range(3) for x in range(8)]], 4
+    if rows == 4:  # 2 x 2 blocks of 5 x 5 cores, 24 used
+        return [[(5 * b + j // 5) * COLS + 5 * a + j % 5 for j in range(24)] for b in range(2) for a in range(2)], 4
+    if rows == 16:  # 5 columns of 2 x 3 blocks, 3 high; the 16th from the last column
+        g = [[(3 * b + j // 2) * COLS + 2 * a + j % 2 for j in range(6)] for b in range(3) for a in range(5)]
+        return g + [[j * COLS + 10 for j in range(6)]], 16
+    raise ValueError(R)
+
+
+def boundary(R, off, tile=2048, part=False):
+    """tiles [n] per core; with part: [4 chips][n], the chip the sum comes from first"""
+    g, n = groups(R)
+
+    def at(r, k, src=0):
+        return g[r % (R // 4)][k // n], off + (k % n + (src * n if part else 0)) * tile
+
+    return at
+
+
+def merge(tiles, tile):
+    """[(source core, offset, destination core, offset, hops)] -> runs of at most PKT bytes, contiguous on both sides"""
+    out = []
+    for t in sorted(tiles):
+        if out:
+            a = out[-1]
+            if a[0] == t[0] and a[2] == t[2] and a[4] == t[4] and a[1] + a[5] == t[1] and a[3] + a[5] == t[3] and a[5] + tile <= PKT:
+                a[5] += tile
+                continue
+        out.append([*t, tile])
+    return out
+
+
+ALL = -1
+
+
+def to_owner(R, K, src, dst):
+    """partial sums of every chip to the chip that owns the rows: runs per source chip, hops 0..3 to the right"""
+    q = lambda r: r // (R // 4)
+    return [merge([(*src(r, k), *dst(r, k, c), (q(r) - c) % 4) for r in range(R) for k in range(K)], 2048) for c in range(4)]
+
+
+def to_all(R, K, src, dst):
+    """the owner's rows to every chip"""
+    out = []
+    for c in range(4):
+        t = [(*src(r, k), *dst(r, k)) for r in range(c * R // 4, (c + 1) * R // 4) for k in range(K)]
+        out.append(merge([(*a, 0) for a in t], 2048) + merge([(*a, ALL) for a in t], 2048))
+    return out
+
+
+def tables(runs, xy, lanes=LANES):
+    """uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, arrivals of this core, -; then 4 words per run"""
+    lane = [y * COLS + x for x, y in lanes]
+    lists = [[[[], [], 0] for _ in range(110)] for _ in range(4)]
+    for c in range(4):
+        n = 0
+        # a chip's runs in an order that mixes sources, destinations and directions
+        for s, so, d, do, hop, size in sorted(runs[c], key=lambda a: (a[1] // PKT, a[0], a[4])):
+            assert so % 64 == 0 and do % 64 == 0
+            w = [xy[s][0] | xy[s][1] << 8 | xy[d][0] << 16 | xy[d][1] << 24, so // 64 | do // 64 << 16]
+            if hop == 0:
+                lists[c][d][1].append(w + [size, 0])
+                continue
+            two = n & 2  # range | first hop << 4, right and left
+            r, l = {1: (0x11, 0), 3: (0, 0x11), 2: (0x21, 0) if two else (0, 0x21), ALL: (0x12, 0x11) if two else (0x11, 0x12)}[hop]
+            lists[c][lane[n % len(lane)]][0].append(w + [size | r << 16 | l << 24, 0])
+            n += 1
+            for q in ((c + hop) % 4,) if hop != ALL else [p for p in range(4) if p != c]:
+                lists[q][d][2] += 1
+    words = max(4 + 4 * (len(a) + len(b)) for ch in lists for a, b, _ in ch)
+    pages = -(-words * 4 // PAGE)
+    t = np.zeros((4, 110, pages * PAGE // 4), np.uint32)
+    for c in range(4):
+        for i, (a, b, n) in enumerate(lists[c]):
+            v = np.array([[len(a), len(b), n, 0]] + a + b, np.uint32).reshape(-1)
+            t[c, i, : v.size] = v
+    return t
