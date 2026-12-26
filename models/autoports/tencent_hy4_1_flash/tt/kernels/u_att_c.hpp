@@ -180,7 +180,7 @@ struct AttendC {
                 && !gave_up(t0, B + UBD + (b & 1) * 16 + 12, t)
 #endif
             );
-            const uint32_t n = d[0], valid = d[1], last = d[2], units = B + UUN + (b & 1) * 8 * UNITB;
+            const uint32_t n = d[0], valid = d[1], last = d[2], units = B + UUN + (b & 1) * BU * UNITB;
             if (n) scores(units, n, valid);
             reconfig_full_operand<SrcOrder::Reverse>(A_IN0, A_IN1);
             pack_reconfig_data_format<true>(A_O32);

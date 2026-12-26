@@ -16,6 +16,9 @@ void kernel_main() {
 #if HAS_DSA == 2
     uint32_t& sparse = cnt[1];
 #endif
+#if HAS_DSA == 2
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+#endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
 #if HAS_DSA == 2
