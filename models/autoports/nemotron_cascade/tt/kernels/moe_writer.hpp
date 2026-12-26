@@ -73,6 +73,35 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
 #ifdef ROUTE_UNION
 #include "moe_union.hpp"
 #else
+#ifdef DUAL_DOWN
+// Match the NCRISC's column-major source order in the trailing part of K.
+inline void trailing_weights(uint32_t core, const volatile tt_l1_ptr uint32_t* ids) {
+    const InterleavedAddrGen<true> up = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 2048};
+    const auto first = ids[core / 15] * 1260 + core % 15;
+    for (uint32_t k = 48; k < 84; k += 6) {
+        cb_reserve_back(53, 6);
+        for (uint32_t j = 0; j < 6; j++) {
+            noc_async_read_page(first + (k + j) * 15, up, get_write_ptr(53) + 2048 * j);
+        }
+        noc_async_read_barrier();
+        cb_push_back(53, 6);
+    }
+#if DUAL_DOWN > 0
+    if (core < 84) {
+        const InterleavedAddrGen<true> down = {.bank_base_address = get_arg_val<uint32_t>(17), .page_size = 2048};
+        for (uint32_t e = 6 - DUAL_DOWN / 15; e < 6; ++e) {
+            cb_reserve_back(54, 15);
+            for (uint32_t j = 0; j < 15; j++) {
+                noc_async_read_page(ids[e] * 1260 + core + j * 84, down, get_write_ptr(54) + 2048 * j);
+            }
+            noc_async_read_barrier();
+            cb_push_back(54, 15);
+        }
+    }
+#endif
+}
+#endif
+
 inline void expert_exchange(uint32_t core, uint32_t base) {
     if (core == 0) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
@@ -126,6 +155,9 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             auto* gate = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(13));
             gate[row * 16] = route[8 + col / 15];
             cb_push_back(13, 1);
+#ifdef DUAL_DOWN
+            trailing_weights(core, route);
+#endif
             cb_wait_front(6, 1);
             cb_pop_front(6, 1);
         }

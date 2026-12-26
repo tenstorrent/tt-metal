@@ -1,4 +1,4 @@
-Current item — allocation check reliability | 2026-12-26T03:18:19Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
+Current item — two readers per routed projection | 2026-12-26T03:20:23Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -145,3 +145,4 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * b392c8fde44 E1 1024-token FP32-input projection matched eight separate T128 calls bit for bit. Median 9.749 ms across 320 assignment tiles at a 3.226 ms floor. Identical-input stress 8.090 ms across 256 tiles. First-wave cycles 56436 to pack inputs, 12404 until all activations ready, 48462 exchanging activations, 88082 on six ordered down projections with gather and scatter. RMS/router 1.29 ms, scheduling 0.35 ms.
 * Vocabulary projection estimate 0.3 h. On split NoCs, median worker ~416k cycles after normalization and maximum 650k. 1024 output columns leave a final wave of 24. Try 94 (84 in the final wave), 86 (78) and 64 workers. Also reorder each worker's 84 K tiles to span all eight banks and increase read window to two columns. 176 MB at 485 GB/s is 363 µs. Maximum recoverable 176 µs from 539.45 µs. Verify all output bits.
 * Scheduler reliability estimate 0.08 h. Repeated slurm_load_jobs socket timeouts at 03:17 affected clean post-checks and prevented queued launches. Retry exactly the same squeue check on socket timeout only. An allocation change or a denial stops the job immediately. The board lock, open-handle check and reset rules are unchanged.
+* Two readers per B1 expert worker estimate 0.35 h. Between routing and activation exchange, the BRISC can read the last 36 of 84 up weights and optionally 15 or 30 of 90 down weights. The earlier split-stream K probe suggests 461 GB/s up and 454 down vs 385 and 373 with a single reader. Upper bound (15.48 MB per projection) ~14 µs per layer or 0.32 ms per step. Check whether the extra traffic blocks the exchange.

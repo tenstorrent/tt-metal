@@ -20,12 +20,24 @@ inline void experts(uint32_t core) {
 #endif
         for (uint32_t col = core; col < slices * 15; col += 100) {
             uint32_t first = (ids[col / 15] < 130 ? ids[col / 15] : 129) * 1260 + col % 15;
-            for (uint32_t k = 0; k < 84; k += 12) {
-                fetch(3, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+#ifdef DUAL_DOWN
+            constexpr uint32_t depth = 48;
+            constexpr uint32_t span = 6;
+#else
+            constexpr uint32_t depth = 84;
+            constexpr uint32_t span = 12;
+#endif
+            for (uint32_t k = 0; k < depth; k += span) {
+                fetch(3, get_arg_val<uint32_t>(16), first + k * 15, span, 15);
             }
         }
         if (core < 84) {
-            for (uint32_t e = 0; e < slices; e++) {
+#ifdef DUAL_DOWN
+            constexpr uint32_t early = slices - DUAL_DOWN / 15;
+#else
+            constexpr uint32_t early = slices;
+#endif
+            for (uint32_t e = 0; e < early; e++) {
                 const uint32_t first = (ids[e] < 130 ? ids[e] : 129) * 1260 + core;
                 fetch(15, get_arg_val<uint32_t>(17), first, 15, 84);
             }

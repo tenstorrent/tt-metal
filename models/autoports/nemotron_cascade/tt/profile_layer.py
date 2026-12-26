@@ -48,6 +48,7 @@ def profile(
     full_columns=True,
     active_math=None,
     split=0,
+    dual_expert=0,
 ):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     if context and (kind != "*" or not 0 < context <= 1048576):
@@ -97,6 +98,8 @@ def profile(
     args["full_columns"] = full_columns
     args["active_math"] = active_math
     args["split"] = split
+    if idx == 1:
+        args["dual_expert"] = dual_expert
 
     def step(site, clock=None):
         run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
@@ -130,15 +133,17 @@ def profile(
         else:
             print("first row residual relative L2", float((actual[0] - gold[0]).norm() / gold[0].norm()))
         assert torch.isfinite(actual).all()
-    if active_math:
+    if active_math or dual_expert:
         before = [ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(out)]
         args["active_math"] = False
+        args["dual_expert"] = 0
         step(0)
         step(1)
         for i, t in enumerate(ttnn.get_device_tensors(out)):
             torch.testing.assert_close(ttnn.to_torch(t).view(32, -1)[:batch], before[i], rtol=0, atol=0)
         print("active math identical", idx, flush=True)
-        args["active_math"] = True
+        args["active_math"] = active_math
+        args["dual_expert"] = dual_expert if idx == 1 else 0
     step(0, timing)
     step(1, timing)
     ttnn.synchronize_device(mesh)
@@ -185,6 +190,7 @@ if __name__ == "__main__":
     parser.add_argument("--full-columns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--active-math", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--split", type=int, default=0, choices=[0, 1, 50, 60, 70])
+    parser.add_argument("--dual-expert", type=int, nargs="+", default=[0])
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -200,19 +206,22 @@ if __name__ == "__main__":
         for i in opts.layers:
             for ctx in opts.contexts if i == 5 else [0]:
                 torch.manual_seed(502)
-                profile(
-                    dev,
-                    weights,
-                    source,
-                    i,
-                    opts.batch,
-                    opts.reps,
-                    opts.union,
-                    context=ctx,
-                    read_noc0=opts.read_noc0,
-                    full_columns=opts.full_columns,
-                    active_math=opts.active_math,
-                    split=opts.split,
-                )
+                for dual in opts.dual_expert if i == 1 else [0]:
+                    print("dual expert", dual, flush=True)
+                    profile(
+                        dev,
+                        weights,
+                        source,
+                        i,
+                        opts.batch,
+                        opts.reps,
+                        opts.union,
+                        context=ctx,
+                        read_noc0=opts.read_noc0,
+                        full_columns=opts.full_columns,
+                        active_math=opts.active_math,
+                        split=opts.split,
+                        dual_expert=dual,
+                    )
     finally:
         ttnn.close_mesh_device(dev)

@@ -6,7 +6,7 @@
 #include "api/compute/eltwise_unary/relu.h"
 
 template <uint32_t A, uint32_t B, uint32_t K, uint32_t block>
-inline void product(bool continuing = false) {
+inline void product(bool continuing = false, bool routed = false) {
     tile_regs_acquire();
 #ifdef ROUTE_UNION
     // Restore the prefix sum before issuing more FMAs. Adding partial
@@ -24,6 +24,16 @@ inline void product(bool continuing = false) {
     for (uint32_t k = 0; k < K; k += block) {
 #ifdef EARLY_SHARED
         uint32_t weight = K == 120 && k >= 90 ? 51 : B;
+#ifdef DUAL_DOWN
+        if (routed && K == 84 && k >= 48) {
+            weight = 53;
+        }
+#if DUAL_DOWN > 0
+        if (K == 120 && k >= 90 - DUAL_DOWN && k < 90) {
+            weight = 54;
+        }
+#endif
+#endif
 #else
         constexpr uint32_t weight = B;
 #endif
@@ -84,7 +94,7 @@ inline void expert_math(uint32_t core) {
 #endif
     for (uint32_t row = 0; row < groups; row++) {
         for (uint32_t col = core; col < up_width; col += 100) {
-            product<2, 3, 84, 4>();
+            product<2, 3, 84, 4>(false, true);
             relu_tile_init();
             relu_tile(0);
             mul_binary_tile_init();

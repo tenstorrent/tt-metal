@@ -73,6 +73,7 @@ def run(
     split=None,
     head_workers=100,
     head_depth=84,
+    dual_expert=0,
     full_cache=False,
     routes=None,
 ):
@@ -121,6 +122,14 @@ def run(
         specs[2] = (120, ttnn.bfloat16)
         specs[3] = (84, ttnn.bfloat16)
         specs[15] = (90, ttnn.bfloat16)
+    if dual_expert:
+        assert reuse_up and dual_expert in (1, 2, 3)
+        late = 15 * (dual_expert - 1)
+        specs[3] = (48, ttnn.bfloat16)
+        specs[53] = (36, ttnn.bfloat16)
+        if late:
+            specs[15] = (90 - late, ttnn.bfloat16)
+            specs[54] = (late, ttnn.bfloat16)
     if full_columns and mode in ("ATTENTION", "LM_HEAD"):
         specs[3] = (84, ttnn.bfloat16)
     if mode == "LM_HEAD":
@@ -181,6 +190,8 @@ def run(
         defines.append(("ROUTE_UNION", "1"))
     if mode == "LM_HEAD" and x.shape[-2] > 32:
         defines.append(("HEAD_OFFSET", str((x.shape[-2] // 32 - 1) * 84)))
+    if dual_expert:
+        defines.append(("DUAL_DOWN", str(late)))
     if early_shared:
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:
