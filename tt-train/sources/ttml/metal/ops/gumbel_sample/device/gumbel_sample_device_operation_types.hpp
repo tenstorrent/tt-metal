@@ -39,11 +39,10 @@ struct GumbelSampleParams {
     float temperature = 1.0F;
 
     // RNG seed. Any value is valid, INCLUDING 0 -- it is an ordinary seed here, not a sentinel.
-    // This op seeds the SFPU generator directly (rand_tile_init) instead of going through
-    // ttnn::rand, so it does not inherit that op's "seed == 0 => host time-based entropy"
-    // contract; sampling here is always reproducible for a given seed. Zero is safe because the
-    // hardware generator is an XNOR LFSR whose sole lock-up state is all-ones, which
-    // ckernel_sfpu_rand.h already rewrites.
+    // This op draws its noise with rand_keyed_tile instead of going through ttnn::rand, so it does
+    // not inherit that op's "seed == 0 => host time-based entropy" contract; sampling here is
+    // always reproducible for a given seed, and each tile's noise is a function of the seed and the
+    // tile's position alone, whatever the work split.
     uint32_t seed = 0U;
 
     // Indices into the mesh shape whose device coordinate should contribute a distinct RNG stream.

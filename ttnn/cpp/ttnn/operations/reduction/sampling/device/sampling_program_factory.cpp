@@ -121,6 +121,11 @@ ttnn::device_operation::ProgramArtifacts SamplingProgramFactory::create_program_
     // support) uses 32-bit (Int32) index intermediates with fp32 dest accumulation enabled. This
     // is gated on !(WH || BH) so new architectures default to the safe 32-bit path.
     const bool use_32bit_index = !(device.arch() == tt::ARCH::WORMHOLE_B0 || device.arch() == tt::ARCH::BLACKHOLE);
+    // A keyed tile's elements are independent draws on Wormhole and Blackhole, so each seeded user takes its digits
+    // from its own three. The PRNG tile (no seed, or Quasar's keyed fallback) keeps digits 0-2 (see the writer).
+    const auto rand_digit_offset = [&](uint32_t core_index) {
+        return random_seed != 0 && !use_32bit_index ? 3 * core_index : 0u;
+    };
 
     // Use the stable bitonic top-k network: on exact value ties the candidate at the lowest position
     // wins, so the sampled index does not depend on how the network swaps equal values.
@@ -492,6 +497,7 @@ ttnn::device_operation::ProgramArtifacts SamplingProgramFactory::create_program_
                  // out_stick_size is supplied for every writer but read by none of them.
                  {"out_stick_size", aligned_out0_unit_size},
                  {"core_id", core_index},
+                 {"rand_digit_offset", rand_digit_offset(core_index)},
                  {"ids_per_batch", tile_width},
                  {"num_cores", num_cores},
                  {"use_32bit_index", static_cast<uint32_t>(use_32bit_index)},

@@ -100,8 +100,8 @@ void GumbelSampleDeviceOperation::validate_on_program_cache_miss(
         "reciprocal overflows float32 -- selects greedy argmax; other positive values select Gumbel-max sampling.",
         args.temperature);
 
-    // seed == 0 is deliberately accepted: this op drives the SFPU LFSR directly (not ttnn::rand),
-    // so zero carries no host-entropy contract and yields an ordinary reproducible stream.
+    // seed == 0 is deliberately accepted: the noise is the keyed generator's draw for (seed, tile), not ttnn::rand,
+    // so zero carries no host-entropy contract and is an ordinary reproducible key.
 
     if (tensor_args.logits_mask.has_value()) {
         const auto& mask = tensor_args.logits_mask.value();

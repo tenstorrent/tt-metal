@@ -328,3 +328,55 @@ def test_sampling_subcores_callback(shape, k, p, seed, k_dtype, device, sub_core
 
     logger.info(f"cache_entries_counter.total={device.cache_entries_counter.total}")
     assert device.cache_entries_counter.total > 0
+
+
+@pytest.mark.parametrize("seed", [2024, 7])
+def test_sampling_seeded_output_is_independent_of_the_core_grid(seed, device):
+    """A nonzero seed draws a keyed uniform that does not depend on the core a user runs on, so
+    the same inputs and seed sample the same tokens on different core grids."""
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < 8 or grid.y < 8:
+        pytest.skip("needs two disjoint 8x4 core grids")
+    torch.manual_seed(0)
+    shape = [1, 1, 32, 32 * 2]
+    input_values = torch.randn(shape)
+    input_indices = torch.arange(0, shape[-1], dtype=torch.int32).expand(shape)
+    values = ttnn.from_torch(input_values, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    indices = ttnn.from_torch(input_indices, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    # top-p keeps several candidates per user, so the pick depends on the uniform.
+    # INT32 k: UINT32 is accepted only on Wormhole and Blackhole.
+    k = ttnn.from_torch(torch.full([32], 32), device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    p = ttnn.from_torch(torch.full([32], 0.9), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    temp = ttnn.from_torch(torch.ones(32), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    def sample(sub_core_grids):
+        output = ttnn.sampling(values, indices, k=k, p=p, temp=temp, seed=seed, sub_core_grids=sub_core_grids)
+        return ttnn.to_torch(output)
+
+    top = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3))})
+    bottom = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 4), ttnn.CoreCoord(7, 7))})
+    expected = sample(top)
+    assert torch.equal(expected, sample(bottom))
+    assert torch.equal(expected, sample(None))
+
+
+@pytest.mark.parametrize("seed", [2024, 7])
+def test_sampling_seeded_users_draw_independently(seed, device):
+    """With a seed, each user takes its own digits of the keyed tile, so 32 users with the same inputs do not all
+    sample the same token."""
+    if not (is_wormhole_b0() or is_blackhole()):
+        pytest.skip("Quasar's keyed draw falls back to the PRNG stream, which every user shares")
+    shape = [1, 1, 32, 32 * 2]
+    # 32 equal candidates per user, all kept by top-k and top-p: each pick is set by the user's uniform alone.
+    input_values = torch.zeros(shape)
+    input_values[..., :32] = 1.0
+    input_indices = torch.arange(0, shape[-1], dtype=torch.int32).expand(shape)
+    values = ttnn.from_torch(input_values, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    indices = ttnn.from_torch(input_indices, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    k = ttnn.from_torch(torch.full([32], 32), device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    p = ttnn.from_torch(torch.full([32], 1.0), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    temp = ttnn.from_torch(torch.ones(32), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    picks = ttnn.to_torch(ttnn.sampling(values, indices, k=k, p=p, temp=temp, seed=seed)).flatten()[:32].to(torch.int64)
+    assert (picks < 32).all(), picks
+    # 32 independent uniform picks from 32 tokens are all equal with probability 32^-31.
+    assert len(set(picks.tolist())) > 1, picks

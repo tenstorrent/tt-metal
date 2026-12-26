@@ -28,8 +28,8 @@ using namespace ckernel;
 
 namespace {
 
-template <typename ObjDFB>
-void generate_rand_tile(ObjDFB& dfb_obj, const uint32_t seed) {
+template <uint32_t seed, typename ObjDFB>
+void generate_rand_tile(ObjDFB& dfb_obj) {
     const uint32_t dfb_id = dfb_obj.get_id();
     compute_kernel_hw_startup(dfb_id, dfb_id);
     copy_init(dfb_id);
@@ -37,20 +37,29 @@ void generate_rand_tile(ObjDFB& dfb_obj, const uint32_t seed) {
     // The writer compares an FP32 cumulative probability against one threshold. This kernel keeps
     // 16-bit dest on Wormhole/Blackhole (the top-k index path is UInt16), so a Float32 pack of the
     // random tile would still round to BF16 and the threshold would sit on the 1/256 grid. Instead
-    // each element is a digit in {0, ..., 255}: rand_tile's range is inclusive, so the scale is the
+    // each element is a digit in {0, ..., 255}: the rand range is inclusive, so the scale is the
     // last FP32 value below 256 and the SFPU floor makes an integer. Integers through 255 are exact
     // in BF16, and the writer joins three of them into a uniform on k/2^24. That is the FP32 ulp on
     // [0.5, 1), not the BF16 grid and not the old 255/256 cap.
     constexpr uint32_t rand_scale = 0x437FFFFFU;  // nextafter(256.0f, 0.0f)
     constexpr uint32_t rand_from = 0;
 
-    if (seed != 0) {
-        rand_tile_init(seed);
+    // A nonzero seed draws the keyed tile: a function of the seed alone, with no dependence on earlier programs (and,
+    // on Wormhole/Blackhole, no seed write to wait on). Seed 0 keeps drawing from the SFPU PRNG stream, which earlier
+    // dispatches advanced: a traced decode loop replays the same runtime args every step and relies on the stream for
+    // fresh draws.
+    if constexpr (seed != 0) {
+        rand_keyed_tile_init();
     }
     dfb_obj.reserve_back(1);
 
     tile_regs_acquire();
-    rand_tile(0, rand_from, rand_scale);
+    if constexpr (seed != 0) {
+        // Every core draws the same key: each user's sample needs one uniform, whatever core it runs on.
+        rand_keyed_tile(0, seed, 0 /*tile_index*/, rand_from, rand_scale);
+    } else {
+        rand_tile(0, rand_from, rand_scale);
+    }
     rounding_op_tile_init();
     floor_tile(0);
     tile_regs_commit();
@@ -490,7 +499,7 @@ void kernel_main() {
     DataflowBuffer cur_sum_dfb(dfb::cur_sum);
     DataflowBuffer local_vals_dfb(dfb::local_vals);
 
-    generate_rand_tile(rand_tile_dfb, seed);
+    generate_rand_tile<seed>(rand_tile_dfb);
 
     const uint32_t nearest32_K = 32;
     const uint32_t logk = 5;  // log(32)

@@ -21,7 +21,9 @@ namespace ttml::metal {
  * @param temperature >= 0. Zero (or a positive value whose reciprocal overflows float32) selects
  *                    greedy: noise and scaling are compiled out, leaving a fused argmax.
  * @param seed        Any value, including 0 (no host-entropy sentinel, unlike ttnn::rand).
- *                    Sampling is reproducible for a given (seed, mesh shape, work split).
+ *                    Each vocab tile's noise depends only on the seed and the tile's position, so
+ *                    sampling is reproducible for a given seed whatever the core count or work
+ *                    split; seed_axes decides which devices draw different noise.
  * @param seed_axes   Mesh axes that draw DISTINCT noise per device (the data-parallel axes).
  *                    Omitted axes stay in lockstep. Empty (default) => identical noise everywhere.
  * @param logits_mask Optional additive mask, same dtype as `logits`, subtracted from the scores:
