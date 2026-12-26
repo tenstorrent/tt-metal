@@ -86,6 +86,7 @@ def timing(mesh, m, rows_list, blocks, ctxs, kw):
             if os.environ.get("MUSE_STALL"):  # by the group being read; the consumer is a ring behind
                 b = (bins() - was) / n; k = len(m["weights"])
                 print("TIME DRAM idle us per layer: A " + " ".join(f"{v/k:.1f}" for v in b[:4]) + " | M " + " ".join(f"{v/k:.1f}" for v in b[4:17]) + f" | sum {b[:17].sum()/k:.1f}, head {b[17]:.1f}", flush=True)
+        print(f"TIME ring {dec.ring // 1024} KB", flush=True)
         ttnn.release_trace(mesh, tid)
         free(dec)
 

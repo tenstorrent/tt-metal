@@ -129,7 +129,7 @@ class Lane:
 
 
 class Generator:
-    decode_batch_sizes = (1, 16)
+    decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = L.BLOCK
     fabric_config = FABRIC
 

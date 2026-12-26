@@ -22,6 +22,7 @@ PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
 SDPA, KVB = 64, 34816  # KV block j of user u is handled by SDPA core (j + 4 u) % 64
 PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two helpers compute (HA, HB of common.hpp)
 WIDE = 16  # activation slices from this one on go to every core
+L1_CBS = 1262 * 1024  # L1 for circular buffers below the persistent buffers of the generator's programs
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
 FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54, 59, 60)
@@ -86,8 +87,7 @@ class Decode:
         # the SDPA cores compute part of the FFN's first matmuls while DRAM would idle (common.hpp): needs whole layers
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
         self.kv_ring = kv_ring or (6 if self.help else 10)
-        ring_kb = ring_kb or (1100 if rows == 1 else 540 if self.help else 620)  # what L1 has left below the generator's persistent buffers
-        self.ring = ring_kb * 1024 // RING_UNIT * RING_UNIT
+        self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
         assert not weights or len(post_w) == self.norms
@@ -159,7 +159,11 @@ class Decode:
         q32 = lambda i, k, cores: cb(k * 2048, cores, fd(i, ttnn.float32, 2048, tq))  # noqa: E731
         tok = lambda i, cores, k=4: cb(16 * k, cores, fd(i, ttnn.uint8, 16))  # noqa: E731
         maxb = min(8, self.kv_ring)
-        ring = lambda cores: cb(self.ring, cores, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m), fd(25, FMT[self.dtypes[2]], h))  # noqa: E731,E501
+
+        def ring(cores):  # the weight ring takes what is left
+            room = L1_CBS - max(end[c] for c in cores)
+            self.ring = min(room, (self.ring_kb or 1 << 20) * 1024) // RING_UNIT * RING_UNIT
+            cb(self.ring, cores, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m), fd(25, FMT[self.dtypes[2]], h))  # fmt: skip
 
         def private():  # stream cores
             f32(6, 8, st), f32(7, 12, st), f32(8, 8, st), f32(9, 2, st), f32(10, 1, st), f32(23, 3, st), f32(60, 24, st)
@@ -217,7 +221,7 @@ class Decode:
             sdpa(strip), hring(1)
             kvring(strip), kvring([c for c in sd if c in helpers[1]]), kvring([c for c in sd if c not in sc and c not in helpers[1]])
             ring(st)
-        self.l1_used = max(end.values())
+        assert max(end.values()) <= L1_CBS, max(end.values())
         x = ttnn.cb_descriptor_from_sharded_tensor(5, self.x)
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
