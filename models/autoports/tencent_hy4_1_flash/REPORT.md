@@ -335,6 +335,9 @@ without a result and it runs alone in the next session, on both ways (token chos
 
 Verify pass of the drafter (not served yet), all four own_* texts, passes of 4 and 5 consecutive rows in turn (log 1226_132957_spec, 4d95dc01f84): KL 0.0169, top-1
 95.69 over 11,188 positions; below 2048 0.0177 / 95.77, from 2048 on 0.0158 / 95.57: inside the bounds, and as the two served programs (0.0167 / 95.64 and 0.0169 / 95.69).
+Paired by position with the one-user program: together KL +0.00023 (95% interval +0.00001 to +0.00045), top-1 +0.05 points; from 2048 on +0.00052 (+0.00016 to
++0.00089), which comes from own_quantum (+0.00116, +0.00042 to +0.00190; the other texts contain 0): cause open. Changes between one user, pass, 16 users and prefill:
+12 of 12 bit for bit (log 1226_140008). The drafter's own program hung in its first run (1226_135945); a fault found in the code is fixed (dd73cdf633f), rerun queued.
 
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
 (found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
