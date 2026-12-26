@@ -65,9 +65,9 @@ def main(rounds, drafter=False):
             x = np.asarray(p[name].d.read_logits())
             return (x if name == "verify" else x[:4] if name == "drafter" else x.reshape(-1, x.shape[-1])[:1]).copy()
 
-        go("prefill")
-        for n in names:
-            go(n)
+        for n in names:  # in the order of tt/backend.py warmup: the prefill runs only as a trace, and its capture runs it
+            if n != "prefill":
+                go(n)
             if n != "drafter":  # captured by its second call
                 p[n].capture()
         print(f"RES {len(names)} programs loaded and captured, {time.time() - t0:.0f} s", flush=True)
