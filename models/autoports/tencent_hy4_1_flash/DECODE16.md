@@ -169,6 +169,9 @@ the core's scores from there on; a chip's share of the best 511 is about 128) ar
 is the last one, as it nearly always is, the list comes straight from the notes: the bucket says what is certain, and only scores in the cut's
 bucket are looked up. For more rounds and among equal scores the notes become entries (score, group) in L1 first. If the cut lies below the
 threshold or the notes did not fit, all scores are read again.
+Stack: histogram and notes are 3.8 KB of B's 8 KB of local memory and leave 1.1 KB for the stack, of which item() and lists() need about 0.8 KB. An
+overflow does not stop anything, it overwrites the last notes (seen on the boards as wrong groups; the host simulation cannot show it). So no
+arrays on B's stack, and any other static data in its kernel comes off NPICK.
 Tried and dropped: counting on both data-movement RISCs (even batches on B, odd ones on A). A counts only when it has no key page to ask for, so
 nothing was counted earlier at 4K and 32K tokens, and at 128K the key reads fell behind (95.5 to 100 us).
 
