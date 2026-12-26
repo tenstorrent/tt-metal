@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -1410,3 +1411,19 @@ class TestMeshSocketTriage:
             for rcv in matched:
                 assert rcv.peer == core_label(snd), f"Receiver peer {rcv.peer} is not its sender"
         assert len(receivers_by_config_addr[fanout_senders[0].downstream_config_addr]) == 2
+
+
+@pytest.mark.parametrize(
+    "is_wormhole, raw, expected",
+    [(True, 0x00075000, "7.5.0"), (False, 0x00010D01, "1.13.1")],
+    ids=["wormhole", "blackhole"],
+)
+def test_firmware_versions_eth_fw_decoding(monkeypatch, is_wormhole, raw, expected):
+    import firmware_versions
+    import triage_hw_utils
+
+    monkeypatch.setattr(triage_hw_utils, "read_firmware_telemetry_entry", lambda device_id, tag: raw)
+    monkeypatch.setattr(firmware_versions, "device_has_firmware", lambda device: True)
+    device = SimpleNamespace(id=0, is_wormhole=lambda: is_wormhole)
+
+    assert firmware_versions.get_firmware_versions(device).eth_fw == expected
