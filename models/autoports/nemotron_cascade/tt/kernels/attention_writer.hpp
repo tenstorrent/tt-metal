@@ -5,6 +5,9 @@
 
 #include "attention_dataflow.hpp"
 
+#ifndef GQA_PROBE
+#define GQA_PROBE 0
+#endif
 namespace cascade_attention {
 
 // The reader starts fetching K before the Q projection is complete.
@@ -96,7 +99,9 @@ inline void mixer(uint32_t core) {
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready + i * 32), 0);
     }
     const auto dst = get_write_ptr(5);
+#if !(GQA_PROBE & 1)
     clear_tiles(dst, 32);
+#endif
     if (lane == 0 && !n) {
         clear_tiles(get_write_ptr(28), 4);
     }
@@ -124,6 +129,11 @@ inline void mixer(uint32_t core) {
         noc_async_read_barrier();
         cb_push_back(11, 4);
     }
+#if (GQA_PROBE & 1)
+    // CB5 is only consumed after the complete online reduction. Launch
+    // the first QK tile before spending local NoC cycles clearing padding.
+    clear_tiles(dst, 32);
+#endif
     noc_async_read_barrier();
     // Fence the local flag resets and destination clears before any remote
     // notifications. Each child publishes only once and then keeps its

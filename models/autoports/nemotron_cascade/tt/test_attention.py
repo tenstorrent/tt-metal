@@ -74,6 +74,7 @@ def real_layer(mesh, index, goldens, tokens):
     y = torch.cat(outputs)
     layer.check(y, residual)
     layer.check(y + x, hidden[index + 1, :tokens])
+    return y.view(torch.int32)
 
 
 def synthetic(mesh, batch, position, every_row):
@@ -125,6 +126,17 @@ def synthetic(mesh, batch, position, every_row):
             torch.testing.assert_close(
                 host[table[i, p // 128], p % 128].float(), x[i, offset : offset + 128], rtol=0, atol=0
             )
+    return result.view(torch.int32)
+
+
+def kernels(original, variant):
+    # Compile the same committed translation units with fixed feature bits
+    # in isolated wrappers under the device job's snapshot.
+    directory = Path.cwd() / f"gqa-study-{variant}"
+    directory.mkdir()
+    for name in ("reader.cpp", "writer.cpp", "compute.cpp"):
+        (directory / name).write_text(f'#define GQA_PROBE {variant}\n#include "{original / name}"\n')
+    return directory
 
 
 def main():
@@ -140,6 +152,7 @@ def main():
     parser.add_argument("--extra-cases", nargs="+", default=[], metavar="BATCH,POSITION")
     parser.add_argument("--profile", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=10)
+    parser.add_argument("--variants", type=int, nargs="+", choices=range(16))
     args = parser.parse_args()
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -157,25 +170,41 @@ def main():
             [mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i)) for i in range(10)],
             flush=True,
         )
-        for index in args.layers:
-            real_layer(mesh, index, args.goldens, args.tokens)
-        for position in args.positions:
-            synthetic(mesh, args.batch, position, args.every_row)
-        for case in args.extra_cases:
-            batch, position = map(int, case.split(","))
-            if not (1 <= batch <= 16 and 0 <= position < 1048576):
-                raise ValueError("Synthetic case exceeds the served range")
-            synthetic(mesh, batch, position, args.every_row)
-        if args.profile:
-            from . import layer
-            from .profile_layer import profile
+        from . import layer
 
-            source = torch.load(args.goldens, weights_only=True, mmap=True)
-            weights = layer.Weights()
-            for batch in sorted({1, args.batch}):
-                for context in args.profile:
-                    torch.manual_seed(502)
-                    profile(mesh, weights, source, 5, batch, args.reps, False, context=context)
+        original = layer.KERNELS
+        baseline = None
+        for variant in args.variants or [None]:
+            if variant is not None:
+                layer.KERNELS = kernels(original, variant)
+                print("Variant", variant, flush=True)
+            torch.manual_seed(794)
+            values = []
+            for index in args.layers:
+                values.append(real_layer(mesh, index, args.goldens, args.tokens))
+            for position in args.positions:
+                values.append(synthetic(mesh, args.batch, position, args.every_row))
+            for case in args.extra_cases:
+                batch, position = map(int, case.split(","))
+                if not (1 <= batch <= 16 and 0 <= position < 1048576):
+                    raise ValueError("Synthetic case exceeds the served range")
+                values.append(synthetic(mesh, batch, position, args.every_row))
+            if args.profile:
+                from .profile_layer import profile
+
+                source = torch.load(args.goldens, weights_only=True, mmap=True)
+                weights = layer.Weights()
+                for batch in sorted({1, args.batch}):
+                    for context in args.profile:
+                        torch.manual_seed(502)
+                        profile(mesh, weights, source, 5, batch, args.reps, False, context=context)
+            if baseline is None:
+                baseline = values
+            else:
+                for a, b in zip(baseline, values, strict=True):
+                    assert torch.equal(a, b), int(torch.count_nonzero(a != b))
+                print("Bitwise baseline match", variant, flush=True)
+        layer.KERNELS = original
     finally:
         ttnn.close_mesh_device(mesh)
 
