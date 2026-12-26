@@ -15,6 +15,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-umd/types/arch.hpp>
 
 #include "device_fixture.hpp"
@@ -443,6 +444,58 @@ TEST_F(DramKernelFixture, DramKernelDRISCReadFromTensixL1) {
         result.data(), sizeof(uint32_t), tt_cxy_pair(mesh_device_->build_id(), drisc_virtual), drisc_l1_noc_addr_);
     log_info(LogTest, "DRISC L1 result: 0x{:X} (expected: 0x{:X})", result[0], kMagicValue);
     EXPECT_EQ(result[0], kMagicValue) << "DRISC should have read the value from Tensix L1";
+}
+
+// The read of DramKernelDRISCReadFromTensixL1 with the program built from a ProgramDescriptor, the way ttnn.generic_op
+// builds one: a DramConfigDescriptor kernel on a logical DRAM core, with compile-time args and per-core runtime args.
+TEST_F(DramKernelFixture, DramKernelFromProgramDescriptor) {
+    // Not the value the other tests leave at this DRISC L1 address.
+    constexpr uint32_t kMagicValue = 0xC0FFEE11;
+    const auto& soc_desc = MetalContext::instance().get_cluster().get_soc_desc(mesh_device_->build_id());
+    const std::vector<CoreCoord> metal_dram_cores = soc_desc.get_metal_dram_cores(CoordSystem::LOGICAL);
+    if (metal_dram_cores.empty()) {
+        GTEST_SKIP() << "No DRISC-usable DRAM cores reserved for metal";
+    }
+    CoreCoord logical_core_drisc = metal_dram_cores.front();
+    CoreCoord logical_core_tensix{0, 0};
+    CoreCoord tensix_virtual = mesh_device_->virtual_core_from_logical_core(logical_core_tensix, CoreType::WORKER);
+    CoreCoord drisc_virtual = mesh_device_->virtual_core_from_logical_core(logical_core_drisc, CoreType::DRAM);
+
+    std::vector<uint32_t> write_data = {kMagicValue};
+    MetalContext::instance().get_cluster().write_core(
+        write_data.data(),
+        write_data.size() * sizeof(uint32_t),
+        tt_cxy_pair(mesh_device_->build_id(), tensix_virtual),
+        tensix_l1_base_);
+    // DRISC L1 keeps its content between runs: clear the word the kernel writes, so that the value an earlier run of
+    // this test left there cannot pass the check below.
+    const uint32_t cleared = 0;
+    MetalContext::instance().get_cluster().write_core(
+        &cleared, sizeof(uint32_t), tt_cxy_pair(mesh_device_->build_id(), drisc_virtual), drisc_l1_noc_addr_);
+
+    KernelDescriptor kernel;
+    kernel.kernel_source = "tests/tt_metal/tt_metal/test_kernels/misc/drisc_l1_transfer.cpp";
+    kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    kernel.core_ranges = CoreRangeSet{CoreRange{logical_core_drisc}};
+    kernel.compile_time_args = {
+        drisc_l1_base_, static_cast<uint32_t>(tensix_virtual.x), static_cast<uint32_t>(tensix_virtual.y)};
+    kernel.runtime_args.push_back({logical_core_drisc, {tensix_l1_base_}});
+    kernel.config = DramConfigDescriptor{.noc = NOC::NOC_0};
+    ProgramDescriptor descriptor;
+    descriptor.kernels.push_back(std::move(kernel));
+
+    // A DRAM kernel has no compiler include paths: program creation refuses them, before it creates the kernel.
+    ProgramDescriptor with_include_path = descriptor;
+    with_include_path.kernels[0].compiler_include_paths.push_back("tests/tt_metal/tt_metal/test_kernels/misc");
+    EXPECT_ANY_THROW((void)Program(*mesh_device_, with_include_path));
+
+    Program program{*mesh_device_, descriptor};
+    run_workload(std::move(program));
+
+    std::vector<uint32_t> result(1, 0);
+    MetalContext::instance().get_cluster().read_core(
+        result.data(), sizeof(uint32_t), tt_cxy_pair(mesh_device_->build_id(), drisc_virtual), drisc_l1_noc_addr_);
+    EXPECT_EQ(result[0], kMagicValue) << "The DRISC kernel of the descriptor should have read the value from Tensix L1";
 }
 
 // Stress + Bandwidth test: DRISC L1 write to DRAM GDDR - all banks x N endpoints concurrently and measure aggregate BW

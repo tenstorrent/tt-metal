@@ -122,6 +122,7 @@ ReaderConfigDescriptor = ttnn._ttnn.program_descriptor.ReaderConfigDescriptor
 WriterConfigDescriptor = ttnn._ttnn.program_descriptor.WriterConfigDescriptor
 DataMovementConfigDescriptor = ttnn._ttnn.program_descriptor.DataMovementConfigDescriptor
 ComputeConfigDescriptor = ttnn._ttnn.program_descriptor.ComputeConfigDescriptor
+DramConfigDescriptor = ttnn._ttnn.program_descriptor.DramConfigDescriptor
 KernelDescriptor = ttnn._ttnn.program_descriptor.KernelDescriptor
 RuntimeArgs = ttnn._ttnn.program_descriptor.RuntimeArgs
 RuntimeArgsColProxy = ttnn._ttnn.program_descriptor.RuntimeArgsColProxy
