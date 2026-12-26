@@ -40,6 +40,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             local_moves=args.local,
             parallel_bucket=args.parallel,
             retain_down=args.retain,
+            dense_tiles=args.dense,
             partial_layout=args.partial,
             line_exchange=args.lines,
             split=args.split,
@@ -88,6 +89,7 @@ if __name__ == "__main__":
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--split", type=int, default=0)
     p.add_argument("--local", type=int, default=0)
+    p.add_argument("--dense", type=int, default=0)
     p.add_argument("--retain", type=int, default=0)
     p.add_argument("--parallel", action="store_true")
     p.add_argument("--batched", action="store_true")

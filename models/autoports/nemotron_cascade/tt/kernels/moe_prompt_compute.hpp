@@ -64,7 +64,20 @@ inline void prompt_compute(uint32_t core) {
             } else
 #endif
             {
-                product<2, expert_up, 84, 4>();
+#if DENSE_TILES & 2
+                const auto hold = read_tile_value(18, 0, 96 + g);
+                if (hold) {
+                    tile_regs_acquire();
+                    matmul_init(2, expert_up);
+                    cb_wait_front(expert_up, 84);
+                    for (uint32_t k = 0; k < 84; k++) {
+                        matmul_tiles(2, expert_up, k, k, 0);
+                    }
+                } else
+#endif
+                {
+                    product<2, expert_up, 84, 4>();
+                }
             }
             relu_tile_init();
             relu_tile(0);

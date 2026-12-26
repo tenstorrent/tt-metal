@@ -8,8 +8,8 @@ Interim results. All release gates remain missed until demonstrated on a single 
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 497.18 s | Met in trial, final check pending | 4a44cfa2e4e |
 | DRAM, B1 at 32768 | ≥50% | 59.93% real prefix, 5.539 ms | Met in trial, final check pending | d6654d01b53 |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 184.37 tokens/s | Met in trial, final check pending | c57a960995b |
-| Served first token, same point | ≤56 ms | 56.035 ms | Missed | c57a960995b |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
+| Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | No score yet | Missed | — |
 | Terminal-Bench 2.1 | ≥3/10 | No score yet | Missed | — |
@@ -849,3 +849,5 @@ Mean marker interval 0.904 µs.
 
 * d6654d01b53 adapter passed --exact-directory against all 252182528 logits at 3b38f6eebf7, including the two cache restores (33024 restored tokens). PromptCascadeForCausalLM, masks skipping all intermediate heads, on every fixture. Host logits requested for all 1919 teacher-forced decode steps. Integrated context and accuracy job 172.03 s including compilation.
 * Contiguous shared tiles estimate 0.3 h. T1024 E1 after down reuse, 320 slices, first wave spent 62368 cycles in packing plus initial reads, and 27162 cycles on the down stage. The two shared experts account for 64 complete dense records. Those 64 records allow direct sends of the input tile and a pair of contiguous 4096-byte moves instead of 192 small local reads per record. With 1/5 of waves dense, a 10 µs reduction for each dense wave saves ~2.3 ms over the 23 expert layers. Additionally the same up projection column is consumed in the next wave at least 52 times, a DRAM opportunity of 52 × 1260 × 2048 bytes or 262 µs per layer. Try keeping such columns in the existing 84-tile CB. The full 6.03 ms per prompt benefit may overlap transfers. Estimate 0.35 h. Neither change enters the frozen service candidate.
+
+* d6654d01b53 128/128 under vLLM. TTFT 51.11/50.54/50.80/50.47/49.97 ms, average 50.579 ms, 44.320 adapter and 6.259 outside. 5.1842 ms inter-token, 192.8944 tokens/s both per user and total. Tier COMPLETE (55.59% decode and 55.74% first token) using the card-equivalent ceilings, explicit speed gate met. Zero preemptions and 0/635 host steps. Hardware step floor 3.12357 ms (60.25%) and dense coverage TTFT estimate 34.508 ms. Replaying the observed unions separately.

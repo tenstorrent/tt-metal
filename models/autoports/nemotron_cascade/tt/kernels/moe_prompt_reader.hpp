@@ -48,7 +48,11 @@ inline void prompt_reader(uint32_t core) {
     for (uint32_t begin = 0; begin < plan[0]; begin += 6) {
         uint32_t n = plan[0] - begin > 6 ? 6 : plan[0] - begin;
         auto list = plan + 1 + begin;
-        if (core < n * 15) {
+        if (core < n * 15
+#if DENSE_TILES & 2
+            && (!begin || (plan[begin + 1 + core / 15 - 6] >> 24) != (list[core / 15] >> 24))
+#endif
+        ) {
             const uint32_t first = (list[core / 15] >> 24) * 1260 + core % 15;
             for (uint32_t k = 0; k < 84; k += 12) {
                 fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);

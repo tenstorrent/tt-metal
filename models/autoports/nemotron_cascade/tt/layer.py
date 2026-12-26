@@ -79,6 +79,7 @@ def run(
     local_moves=None,
     parallel_bucket=None,
     retain_down=None,
+    dense_tiles=0,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -330,6 +331,9 @@ def run(
         defines.append(("GROUP_PROMPT", "1"))
         if batch_router:
             defines.append(("BATCH_ROUTER", "1"))
+        if dense_tiles:
+            assert long_prompt and dense_tiles in (1, 2, 3) and buffer_wave and not ablation
+            defines.append(("DENSE_TILES", str(dense_tiles)))
         if retain_down:
             assert long_prompt and retain_down in (1, 2)
             defines.append(("RETAIN_DOWN", str(retain_down)))

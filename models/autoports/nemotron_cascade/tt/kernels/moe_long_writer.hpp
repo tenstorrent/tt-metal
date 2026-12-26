@@ -139,6 +139,17 @@ inline void bucket(uint32_t addr) {
     noc_async_write_barrier();
 }
 
+#if DENSE_TILES & 1
+// The per-expert token list is strictly increasing. Equal aligned
+// endpoints 31 rows apart imply one complete tile in the source order.
+inline bool contiguous_tile(Words entries, uint32_t n) {
+    if (n != 32) {
+        return false;
+    }
+    const uint32_t first = entries[0] >> 16;
+    return !(first & 31) && ((entries[31] >> 16) == first + 31);
+}
+#endif
 template <uint32_t bytes, bool scatter>
 inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
 #ifdef ABLATE_EXPERT
@@ -148,6 +159,14 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
 #endif
     const uint32_t n = (record >> 16) & 255;
     auto entries = plan + (record & 65535);
+#if DENSE_TILES & 1
+    if (contiguous_tile(entries, n)) {
+        const uint32_t delta = offset(entries[0] >> 16) * bytes;
+        noc_async_read(get_noc_addr(src + (scatter ? 0 : delta)), dst + (scatter ? delta : 0), bytes * 1024);
+        noc_async_read_barrier();
+        return;
+    }
+#endif
 #if LOCAL_MOVES & 1
     noc_async_read_one_packet_set_state(get_noc_addr(0), 16 * bytes);
 #endif
@@ -226,9 +245,29 @@ inline void long_writer(uint32_t core) {
         }
     }
 #endif
+#if DENSE_TILES & 2
+    // A worker retains its complete 84-tile up column for the next wave
+    // exactly when the next record in the same lane uses the same expert.
+    // No more than ceil(381/6) entries, disjoint from the down flags.
+    if (core < 90) {
+        for (uint32_t i = core / 15; i < count; i += 6) {
+            const bool same = i + 6 < count && (plan[1 + i] >> 24) == (plan[7 + i] >> 24);
+            words(get_write_ptr(18))[96 + i / 6] = same;
+        }
+    }
+#endif
     cb_push_back(18, 1);
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[20] = count;
+    if (!core) {
+        uint32_t issued = count;
+#if DENSE_TILES & 2
+        for (uint32_t i = 0; i + 6 < count; i++) {
+            issued -= (plan[1 + i] >> 24) == (plan[7 + i] >> 24);
+        }
+#endif
+        words(get_write_ptr(36))[24] = issued;
+    }
 #ifdef RETAIN_DOWN
     if (!core) {
         // One down column per touched expert and two shared slices.
@@ -251,6 +290,14 @@ inline void long_writer(uint32_t core) {
 #else
                 const uint32_t slice = j;
                 const uint32_t staging = get_write_ptr(22);
+#endif
+#if DENSE_TILES & 1
+                const uint32_t record = list[slice];
+                auto entries = plan + (record & 65535);
+                if (contiguous_tile(entries, (record >> 16) & 255)) {
+                    assign_tile(core, slice, get_read_ptr(50) + 2 * offset(entries[0] >> 16));
+                    continue;
+                }
 #endif
                 move_rows<2, false>(plan, list[slice], get_read_ptr(50), staging);
                 assign_tile(core, slice, staging);

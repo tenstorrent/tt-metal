@@ -57,9 +57,9 @@ def prompt_bytes(data, storage):
     # When weights stay resident the down column is issued once for
     # adjacent 32-row blocks of the same expert. Older traces read both.
     minimum = sum(data["experts"]) + 2 * MOE
-    up = sum(data["slices"]) - minimum
+    up = sum(data.get("up_slices", data["slices"])) - minimum
     down = sum(data.get("down_slices", data["slices"])) - minimum
-    assert 0 <= down <= up
+    assert 0 <= down <= sum(data["slices"]) - minimum and 0 <= up <= sum(data["slices"]) - minimum
     packed = compulsory + (D * HIDDEN // 1024) * (up * storage["up_tile"] + down * storage["down_tile"])
     return compulsory, packed
 
