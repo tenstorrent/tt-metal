@@ -225,8 +225,13 @@ Guessing, on real routes (16 users = 4 places in each of the 4 golden texts, 260
 |---|---|---|---|
 | layers 1 / 2 / 5 / 11 | 0.77 / 0.92 / 0.96 / 0.84 | 0.70 / 0.85 / 0.90 / 0.81 | 0.67 / 0.79 / 0.87 / 0.78 |
 
-Eight guesses are 7 experts: expected 13.6 us per layer, 0.56 ms per step. Built, off (HY41_GUESS=8, commit 1120bb6bed0). Its first run on the
-boards did not get through the 3840 forced steps (log 1226_074220_step16, watchdog); the cause is not known yet, so there is no measured gain.
+Eight guesses are 7 experts: expected 13.6 us per layer, 0.56 ms per step. Built, off (HY41_GUESS=8, commit 1120bb6bed0). Not
+measured yet. Two runs stopped. The second (log 1226_112107_g8, L1 of all cores read while it stood): the hub had waited 0.22 s for the host's engram
+rows, longer than waits last in tests, because the test read the lookup tables from a cold disk (238 ms a feed for 16 users, measured on the host
+minutes later). The test now fills the tables first and checks the time of a feed (b624655d934). The first (log 1226_074220_step16) was the same test
+and probably the same cause; there is no dump to show it. That guesses do not stop the program is not shown either.
+Until 3e6128d0a11 the hub's scores of the experts lay partly outside the image that a change of program restores, so after a prefill they began as
+foreign data.
 
 When the K cores read the next layer's window (9.4 MB per chip, 18.4 us of the banks' time), layers 0-9, the same step forced 96 times, 32K tokens:
 
