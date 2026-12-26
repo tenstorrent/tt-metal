@@ -111,7 +111,7 @@ def main(layer, T, start, end, text, reps):
         (_, program, tensors), = stage.programs(layer)
         times = []
         for k in range(reps):
-            st.write(np.pad(mem, ((0, 0), (0, 0), (1024, 0))))
+            st.fill(np.pad(mem, ((0, 0), (0, 0), (1024, 0))))
             ttnn.generic_op(tensors, program)
             ttnn.synchronize_device(m)
             got = st.read()[:, :, 1024:]
