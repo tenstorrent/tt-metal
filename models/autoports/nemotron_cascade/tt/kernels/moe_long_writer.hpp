@@ -416,7 +416,11 @@ inline void long_writer(uint32_t core) {
         if (core < n * 15) {
             relay_input(core);
         }
+        // The last incoming hop completes this local column. All writers
+        // rendezvous after up consumes CB2 and before CB5 reuses it.
+#if !(RING_FINISH & 1)
         barrier(core);
+#endif
 #endif
         if (!begin) {
             stamp(7);
@@ -463,7 +467,11 @@ inline void long_writer(uint32_t core) {
             push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
         }
 #endif
+        // All inbound tiles have arrived. Keep the end-of-wave barrier
+        // after down consumes CB5, before the next write into CB2.
+#if !(RING_FINISH & 2)
         barrier(core);
+#endif
         if (!begin) {
             stamp(9);
         }

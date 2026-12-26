@@ -805,7 +805,11 @@ inline void prompt_writer(uint32_t core) {
             distribute_input(core, wave);
         }
 #endif
+        // The last incoming hop completes this local column. All writers
+        // rendezvous after up consumes CB2 and before CB5 reuses it.
+#if !(RING_FINISH & 1)
         barrier(core);
+#endif
         if (!g) {
             stamp(7);
         }
@@ -864,7 +868,11 @@ inline void prompt_writer(uint32_t core) {
             push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
         }
 #endif
+        // All inbound tiles have arrived. Keep the end-of-wave barrier
+        // after down consumes CB5, before the next write into CB2.
+#if !(RING_FINISH & 2)
         barrier(core);
+#endif
 #endif
         if (core < 84) {
 #ifndef PUSH_WAVE

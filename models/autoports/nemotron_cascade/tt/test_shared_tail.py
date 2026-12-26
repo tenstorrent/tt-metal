@@ -14,7 +14,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=False):
+def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=False, finish=False):
     hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
     weights = Weights()
     out = upload(mesh, torch.zeros(4, 128, 2688), True)
@@ -35,7 +35,8 @@ def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=Fal
                 output=out,
                 metadata=meta,
                 prompt_groups=True,
-                shared_tail=3 if carry or packets or grouped else mask,
+                shared_tail=3 if carry or packets or grouped or finish else mask,
+                ring_finish=mask if finish else 0,
                 grouped_shared=mask if grouped else 0,
                 relay_packet=mask + 3 if runs and mask else mask if packets else 0,
                 carry_expert=mask if carry else 0,
@@ -70,7 +71,7 @@ def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=Fal
                                 assert stats[which] == target
                     else:
                         assert int(stats[21] - stats[23]) == (
-                            2 * ((n - 1) // 32) if packets or grouped or mask & 1 else 0
+                            2 * ((n - 1) // 32) if packets or grouped or finish or mask & 1 else 0
                         )
                     if n == 128:
                         step(mask)
@@ -114,9 +115,12 @@ if __name__ == "__main__":
     parser.add_argument("--carry", action="store_true")
     parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--packets", action="store_true")
+    parser.add_argument("--finish", action="store_true")
     parser.add_argument("--runs", action="store_true")
     parser.add_argument("--grouped", action="store_true")
     args = parser.parse_args()
+    if args.finish and (args.grouped or args.carry or args.packets or args.runs):
+        parser.error("Compare ring completion separately")
     if args.grouped and (args.carry or args.runs or args.packets):
         parser.error("Compare grouped shared waves separately")
     if args.runs:
@@ -131,6 +135,6 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        test(dev, args.carry, args.repeat, args.packets, args.runs, args.grouped)
+        test(dev, args.carry, args.repeat, args.packets, args.runs, args.grouped, args.finish)
     finally:
         ttnn.close_mesh_device(dev)

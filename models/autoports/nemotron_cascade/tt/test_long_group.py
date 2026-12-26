@@ -49,6 +49,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             pipe_gather=args.gather,
             reader_gather=args.reader_gather,
             relay_packet=args.packets,
+            ring_finish=args.finish,
             overlap_gate=args.overlap_gate,
             partial_layout=args.partial,
             line_exchange=args.lines,
@@ -104,6 +105,7 @@ if __name__ == "__main__":
     p.add_argument("--local-relay", type=int, default=0)
     p.add_argument("--row-offsets", type=int, default=0)
     p.add_argument("--row-multicast", type=int, default=0)
+    p.add_argument("--finish", type=int, default=0)
     p.add_argument("--packets", type=int, default=0)
     p.add_argument("--reader-gather", type=int, default=0)
     p.add_argument("--gather", type=int, default=0)

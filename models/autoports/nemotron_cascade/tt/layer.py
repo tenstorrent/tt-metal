@@ -100,6 +100,7 @@ def run(
     pipe_gather=0,
     reader_gather=0,
     relay_packet=0,
+    ring_finish=0,
     overlap_gate=None,
     buffer_wave=True,
     push_wave=True,
@@ -528,6 +529,12 @@ def run(
         if row_multicast:
             assert long_prompt and row_multicast in (1, 2)
             defines.append(("ROW_MULTICAST", str(row_multicast)))
+        if ring_finish:
+            assert line_exchange == 8 and split in (4, 5) and ring_finish in (1, 2, 3)
+            assert not lookahead and not sparse_exchange and ablation is None
+            if long_prompt and ring_finish & 1:
+                assert local_relay == 2
+            defines.append(("RING_FINISH", str(ring_finish)))
         if relay_packet:
             assert line_exchange == 8 and split in (4, 5) and relay_packet in (1, 2, 3, 4, 5, 6)
             defines.append(("RELAY_PACKET", str(relay_packet)))
