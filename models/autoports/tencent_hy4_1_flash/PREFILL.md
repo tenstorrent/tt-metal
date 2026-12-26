@@ -158,17 +158,37 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | Engram layer 1 (5 programs), golden residual, host rows | 128 | | | ca17754fbba | added vectors 5.6e-3 mean, 6.4e-3 max against the golden |
 | Layer 2 from gate x values on (20 programs): o_proj, boundary, MLP half, boundary | 128 | 1813 us as a trace, 2.3-4.0 ms without | | 22bc67eb240 | residual 5.9e-3 mean, 1.9e-2 max; the layer's own update 2.0e-2 |
 
+| Layer 1 (sparse attention's shapes), from gate x values on | 128 | 1850 us as a trace | | a3a2afd7efd | residual 6.5e-3 mean, 3.2e-2 max |
+| Layer 0 with the dense MLP, from gate x values on (13 programs) | 128 | 1055 us as a trace | | 809ee44a8da | residual 1.2e-2 mean, 1.4e-2 max |
+| Start of the model: ids to streams, first normed input | 128 | | | same | streams exact, input 1.7e-3 mean |
+
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
 boundary's time is the wait for its constants (norms and F, 16 KB per core and hidden tile, read again by every tile row: 25 MB at
 2048 tokens): to be multicast later. The shuffle's lane cores wait for a flush every two packets. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
 
-The chain runs as a trace: what differs per chunk (ids, engram rows, start, end, slot, rotary tables) is data in DRAM, not an
-argument. Repeated runs of a layer differ in the last digits (residual error 1.892e-2 against 1.891e-2 max), presumably because the
-experts' partial sums arrive in another order; decode puts every expert's output on a fixed grid for this, prefill does not yet.
+## The chain (tt/prefill/chain.py, prefill.py)
+
+One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
+rotary tables) is data in DRAM, not an argument. The last prompt token goes through decode, which samples the first new token; so
+prefill has no head, and layer 41 only writes its attention state.
+
+L1 is one block; every stage names its regions with the steps it needs them for, and overlaps are errors when the programs are made
+(tests/test_p_map.py checks all of it on the host). At 2048 tokens the MLP needs the residual's place: it waits in DRAM meanwhile
+(24.6 MB each way). The engram layer runs its five projections one after the other at 2048.
+
+DRAM per chip, counted by the same test: shared by all chunk sizes 137 MB (boundary constants 47, second copy of the down
+projections 64), per chunk size 10 MB (128), 12 (512), 47 (2048). Before the tables, images and constants were stored without their
+unused parts it was 232 + 67 + 70 + 140. The attentions' own weight copies (about 250 and 227 MB) and the traces come on top.
+
+Repeated runs must agree bit for bit (a cached prefix has to give what a cold run gives). Two causes of differences so far: the
+order in which rows reach an adder core (fixed by a grid of 2^-21, as in decode) and the order in which a worker adds the eight
+slices of an expert in bf16, which followed from the worker instead of the task. Whether that was all is not measured yet.
 
 What the simulation and I got wrong:
+- A job of mine hung because I changed kernels while it waited in the queue: it had the old Python and the new kernels. Jobs now run on
+  a snapshot of the commit (work/pjob.sh).
 - A multicast of zero bytes is not a no-op. At 128 tokens seven of the eleven grid columns have no tokens; their empty multicasts
   spoiled the weights next to the input buffer and gave infinities. At 2048 tokens, where the matmul was first tested, it cannot happen.
 - A `vFloat16b` assigned to `dst_reg` is stored in 16-bit mode and lands on other rows of a 32-bit DST: two of four tiles were wrong.
