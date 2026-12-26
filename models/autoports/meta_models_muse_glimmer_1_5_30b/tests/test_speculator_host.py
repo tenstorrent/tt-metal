@@ -97,13 +97,32 @@ def test_no_cycle_runs_on_after_the_end_of_a_reply(spec, model, monkeypatch):  #
             assert q["text"] == plain(model, q)
 
 
-def test_no_cycle_runs_on_after_a_reply_of_full_length(spec, model):  # noqa: F811
-    """The next request's prefill would wait for it: vLLM tells the proposer where each request ends."""
-    p = Plugin(model, 350)
+def test_no_cycle_runs_on_after_a_reply_of_full_length(spec, model, monkeypatch):  # noqa: F811
+    """The next request's prefill would wait for it: vLLM tells the proposer where each request ends. Neither the cycle that found
+    the last token starts another, nor does a step submitted before the host had that token."""
+    p, cycle = Plugin(model, 350, late=True), model.spec._cycle
+
+    def wanted():
+        assert any(s.last is None or s.end < s.last for s in model.spec.streams), "a cycle past the end of every reply"
+        cycle()
+
+    monkeypatch.setattr(model.spec, "_cycle", wanted)
     for i, users in enumerate((1, 2, 1, 1)):
         qs = [p.add(words(90 + i, 3 + i + u), 5 + i, limit=60) for u in range(users)]
         while p.live:
             p.step()
         assert model.spec.flight is None
         for q in qs:
-            assert q["text"][: q["n"] + 60] == plain(model, q)[: q["n"] + 60]
+            assert len(q["text"]) == q["n"] + 60 and q["text"] == plain(model, q)
+
+
+def test_the_next_turn_does_not_take_over_the_end_of_the_first(spec, model):  # noqa: F811
+    """Same seed, and the first turn's text and blocks go on: its stream looks like the first one's, behind that one's end."""
+    p, prompt = Plugin(model, 350, late=True), words(90, 7)
+    for turn, limit in enumerate((20, 60, 40)):
+        p.free.sort(reverse=True)  # the same blocks again
+        q = p.add(prompt, 5, limit=limit)
+        while p.live:
+            p.step()
+        assert len(q["text"]) == len(prompt) + limit and q["text"] == plain(model, q)
+        prompt = q["text"] + words(40, turn)  # beyond what the last cycle found

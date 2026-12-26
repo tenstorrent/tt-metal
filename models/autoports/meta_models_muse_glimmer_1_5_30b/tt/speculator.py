@@ -115,6 +115,10 @@ class Stream:
     def holds(self, pos: int, token: int) -> bool:
         return self.pos <= pos <= self.end and self.tokens[pos - self.pos] == token
 
+    def past(self, pos: int) -> bool:
+        """is pos behind everything the request may have? A step submitted before the host had the last token can stand there"""
+        return self.last is not None and pos > self.end >= self.last
+
     def after(self, pos: int) -> list:
         return self.tokens[pos - self.pos + 1 :]
 
@@ -124,6 +128,7 @@ class Stream:
 
     def forget(self, pos: int):
         """the host has committed up to pos"""
+        pos = min(pos, self.end)
         del self.tokens[: pos - self.pos]
         self.pos = pos
 
@@ -144,13 +149,14 @@ class Speculator:
         self.lock = threading.RLock()  # the plugin reads outputs on a thread of its own; every device call goes through here
         self.streams: list[Stream] = []
         self.flight = None  # (handle, streams, rows per group)
+        self.told = True  # the streams' `last` belong to the requests of now: not after a prefill, whose request may go on in a stream it finds
         self.resident = False  # the device can go on from its own state
         self.table = np.zeros((self.rows, width), np.int32)  # its first `rows` rows are the running lane's
 
     # ---------------------------------------------------------------- the device
     def disturbed(self):
         """another program used the device: finish the running cycle's bookkeeping later, start no cycle on the old state"""
-        self.resident = False
+        self.resident, self.told = False, False
 
     def _size(self) -> int:
         return self.widths.size(self.rows, len(self.streams))
@@ -224,10 +230,15 @@ class Speculator:
             if not 0 < len(tokens) <= self.max_users:
                 return None
             old, new = self.streams, []
+            if not self.told:
+                for s in old:
+                    s.last = None
+                self.told = True
             for i in range(len(tokens)):
                 pos, tok, blocks = int(positions[i]), int(tokens[i]), tables[i]
-                s = next((s for s in old if s not in new and s.params == params[i] and s.holds(pos, tok)
-                          and np.array_equal(s.blocks[: pos // self.block + 1], blocks[: pos // self.block + 1])), None)  # fmt: skip
+                n = [min(pos, s.end) // self.block + 1 for s in old]
+                s = next((s for s, n in zip(old, n) if s not in new and s.params == params[i] and (s.holds(pos, tok) or s.past(pos))
+                          and np.array_equal(s.blocks[:n], blocks[:n])), None)  # fmt: skip
                 if s is None:
                     s = Stream(pos, tok, params[i])
                 s.blocks = blocks.copy()
@@ -261,6 +272,9 @@ class Speculator:
                     t = s.after(pos)
                     same = self._agree(t, drafts)
                     if same < len(t):
+                        break
+                    if s.last is not None and s.end >= s.last:
+                        t = t + [0]  # past max_tokens: the host drops it, so no cycle for it (this step was submitted before the last token was known)
                         break
                     if self.flight is None or s not in self.flight[1]:
                         assert self._room(), "a proposal no cycle can check"

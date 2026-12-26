@@ -45,8 +45,9 @@ def words(n, seed):
 class Plugin:
     """the runner's rules: SPEC_DECODE_CONTRACT.md 4, 4b, 4d, 4e"""
 
-    def __init__(self, m, blocks=390):
-        self.m, self.free, self.live = m, list(range(1, blocks)), []
+    def __init__(self, m, blocks=390, late=False):
+        """late: a step more for a request that has ended, as vLLM submits one before it has the last token; its output is not wanted"""
+        self.m, self.free, self.live, self.late = m, list(range(1, blocks)), [], late
         random.shuffle(self.free)
 
     def add(self, prompt, seed, t=1.0, limit=100, host=False):
@@ -117,7 +118,11 @@ class Plugin:
         for r, q in enumerate(live):
             q["drafts"] = d.draft_token_ids[r, : min(int(d.num_valid[r]), CONTEXT - len(q["text"]))].tolist()
         for q in [q for q in live if len(q["text"]) >= min(q["n"] + q["limit"], CONTEXT)]:
-            self.drop(q)
+            if self.late and not q.get("over"):
+                q["over"] = True
+            else:
+                del q["text"][min(q["n"] + q["limit"], CONTEXT) :]
+                self.drop(q)
 
 
 def plain(m, q):
