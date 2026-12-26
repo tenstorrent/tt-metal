@@ -108,20 +108,17 @@ class DeviceBackend(Backend):
             self.pre = Prefill(self.m, self.ck, self.weights, self.tables, self.u.d, self.arena, sizes=tuple(int(v) for v in os.environ["HY41_PREFILL"].split(",")))
 
     def warmup(self, trace):
-        idle = [[PAD_ID] * 3] * 16, [-1] * 16, [0] * 16, [GREEDY] * 16
-        if trace:
+        if trace:  # a capture runs nothing; the prefill's compiles first
             if self.pre:
                 self.pre.capture()
             if self.sixteen:
-                self.sixteen.force(*idle)
                 self.sixteen.capture()
-            self.u.force([PAD_ID, PAD_ID, PAD_ID], 0)
             self.u.capture()
             return
         self.u.force([PAD_ID, PAD_ID, PAD_ID], 0)
         self.u.step()
         if self.sixteen:
-            self.sixteen.force(*idle)
+            self.sixteen.force([[PAD_ID] * 3] * 16, [-1] * 16, [0] * 16, [GREEDY] * 16)
             self.sixteen.step()
         self.snaps.save(0, 0)
         self.snaps.load(0, 0)
