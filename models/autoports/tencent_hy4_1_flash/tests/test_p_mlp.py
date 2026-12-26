@@ -33,7 +33,7 @@ def main(layer, T, text, cap):
         mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
         by = mem.view(np.uint8)
         by[:, :, F.IMG : F.IMG + F.MIMG] = M.m1.image
-        by[:, :, M.bias : M.bias + 16384] = M.bias_image(layer, w)
+        by[:, :, M.bias : M.bias + 16384] = np.repeat(M.bias_image(layer, w), 11, 1)
         at, h = S.mm_home(R, 6, M.m1.home), bf16(tiles(gold["ffn_in"]))
         for r in range(R):
             for k in range(96):

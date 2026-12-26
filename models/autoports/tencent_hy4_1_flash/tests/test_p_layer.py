@@ -42,8 +42,8 @@ def main(layer, T, text, repeats):
         M = F.Mlp(f, layer, off)
         O = F.Oproj(f, layer, off, 21)
         bias = F.dram(m, M.bias_image(layer, w), 16384)
-        e1 = F.Edge(f, O.out_at, O.end, M.m1.home, M.images(bias), 23)
-        e2 = F.Edge(f, M.out_at, M.end, F.IMG + F.MIMG, [], 11)
+        e1 = F.Edge(f, O.out_at, O.end, M.m1.home, 23)
+        e2 = F.Edge(f, M.out_at, M.end, F.IMG + F.MIMG, 11)
         mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
         by = mem.view(np.uint8)
         by[:, :, F.IMG : F.IMG + F.MIMG] = O.m.image
@@ -61,7 +61,7 @@ def main(layer, T, text, repeats):
                 b[f.res : f.res + 4 * n * 4096] = np.ascontiguousarray(s4[:, r, j * n : j * n + n]).reshape(-1).view(np.uint8)
                 b[f.pp + 4096 : f.pp + 8192] = planes(post[r * 32 : r * 32 + 32].T).view(np.uint8)
         t0 = time.perf_counter()
-        progs = [*O.programs(wt), *e1.programs(consts, 0), *M.programs(wt, down, off["expert_base"]), *e2.programs(consts, 1)]
+        progs = [*O.programs(wt), *e1.programs(consts, 0, M.images(bias)), *M.programs(wt, down, off["expert_base"]), *e2.programs(consts, 1)]
         print(f"RES {len(progs)} programs described in {(time.perf_counter() - t0) * 1e3:.0f} ms", flush=True)
         for rep in range(repeats):
             if rep:  # the counters only ever count up

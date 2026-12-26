@@ -37,7 +37,7 @@ def main(layer, T, text):
         v = F.dram(m, F.engram_input(f, rows, ids), 16384)
         f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
         E = F.Engram(f, layer, off, 11)
-        e = F.Edge(f, None, E.end, F.IMG + F.MIMG, [], 16)
+        e = F.Edge(f, None, E.end, F.IMG + F.MIMG, 16)
         mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
         by = mem.view(np.uint8)
         s4 = np.stack([tiles(s0[:, i]) for i in range(4)])
