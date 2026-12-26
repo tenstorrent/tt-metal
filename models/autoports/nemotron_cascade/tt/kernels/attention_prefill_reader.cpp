@@ -11,7 +11,6 @@ inline void make_mask(uint32_t base, uint32_t first, uint32_t end, uint32_t page
             for (uint32_t i = 0; i < 16; ++i) {
                 const uint32_t hi = minimum(first + f / 2 * 16 + i + 1, end);
                 const uint32_t lo = page * 128 + t * 32 + f % 2 * 16;
-#if (GQA_SUM_PROBE & 64)
                 auto* dest = mask + t * 512 + f * 128 + i * 8;
                 if (hi <= lo || hi >= lo + 16) {
                     const uint32_t value = hi <= lo ? 0xff80ff80u : 0;
@@ -21,7 +20,6 @@ inline void make_mask(uint32_t base, uint32_t first, uint32_t end, uint32_t page
                     }
                     continue;
                 }
-#endif
                 for (uint32_t k = 0; k < 8; ++k) {
                     const uint32_t x = lo + k * 2;
                     mask[t * 512 + f * 128 + i * 8 + k] = x >= hi ? 0xff80ff80u : x + 1 == hi ? 0xff800000u : 0;

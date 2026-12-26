@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if (GQA_SUM_PROBE & 16)
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
 // A head has four score tiles and a single max column. Broadcast
@@ -52,7 +51,6 @@ inline void cascade_center_scale() {
     MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, cascade_center_scale, (scale), 0, 4, 0, VectorMode::None)));
 }
 }  // namespace ckernel
-#endif
 
 namespace cascade_prefill {
 // A complete page has no future keys. Retain its 32 x 128 QK
@@ -63,9 +61,6 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
     cb_wait_front(k, 16);
     if (!initial) {
         cb_wait_front(state, heads);
-#if (GQA_SUM_PROBE & 8)
-        cb_wait_front(state + 1, heads);
-#endif
         cb_reserve_back(factor, heads);
     }
     cb_reserve_back(scores, heads * 4);
@@ -74,17 +69,9 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
     pack_reconfig_data_format(scores);
     for (uint32_t h = 0; h < heads; ++h) {
         reconfig_data_format(k, q);
-#if (GQA_SUM_PROBE & 1)
         matmul_block_init<true>(q, k, true, 4, 1, 4);
         tile_regs_acquire();
         matmul_block_k<true>(q, k, h * 4, 0, 0, true, 4, 1, 4, 4, 4);
-#else
-        matmul_block_init(q, k, true, 4, 1, 4);
-        tile_regs_acquire();
-        for (uint32_t i = 0; i < 4; ++i) {
-            matmul_block(q, k, h * 4 + i, i * 4, 0, true, 4, 1, 4);
-        }
-#endif
         binary_max_tile_init();
         binary_max_tile(0, 1, 4);
         binary_max_tile(4, 2, 4);
@@ -95,24 +82,11 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
             reconfig_data_format_srca(state);
             copy_init(state);
             copy_tile(state, h, 5);
-#if (GQA_SUM_PROBE & 8)
-            copy_tile(state + 1, h, 7);
-#endif
             binary_max_tile_init();
             binary_max_tile(4, 5, 4, VectorMode::C);
         }
         sfpu_bcast_col_init();
-#if (GQA_SUM_PROBE & 16)
         ckernel::cascade_center_scale<scale>();
-#else
-        for (uint32_t j = 0; j < 4; ++j) {
-            sfpu_sub_bcast_col(j, 4);
-        }
-        binop_with_scalar_tile_init();
-        for (uint32_t j = 0; j < 4; ++j) {
-            mul_unary_tile(j, scale);
-        }
-#endif
         exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
         for (uint32_t j = 0; j < 4; ++j) {
             exp_tile<false, false, InputClamping::ClampToNegative, 32>(j, VectorMode::None);
@@ -125,21 +99,6 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
             exp_tile_init<false>();
             MATH((exp_tile_first_column<false, 0x3F80>(5)));
         }
-#if (GQA_SUM_PROBE & 8)
-        // Keep the four score tiles intact for P @ V. Combine their
-        // column sums and the scaled old denominator in the two spare
-        // FP32 DEST tiles before the first pack.
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 6);
-        add_binary_tile(6, 2, 6);
-        add_binary_tile(6, 3, 6);
-        if (!initial) {
-            sfpu_bcast_col_init();
-            sfpu_mul_bcast_col(7, 5);
-            add_binary_tile_init();
-            add_binary_tile(7, 6, 6);
-        }
-#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(4, next);
@@ -150,25 +109,18 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
         for (uint32_t j = 0; j < 4; ++j) {
             pack_tile(j, scores);
         }
-#if (GQA_SUM_PROBE & 8)
-        pack_tile(6, next + 1);
-#else
         pack_tile<true>(0, next + 1, h);
         PACK((llk_pack_reconfig_l1_acc(1)));
         for (uint32_t j = 1; j < 4; ++j) {
             pack_tile<true>(j, next + 1, h);
         }
         PACK((llk_pack_reconfig_l1_acc(0)));
-#endif
         PACK((llk_pack_relu_config(ReluConfig::none())));
         tile_regs_release();
     }
     cb_pop_front(k, 16);
     if (!initial) {
         cb_pop_front(state, heads);
-#if (GQA_SUM_PROBE & 8)
-        cb_pop_front(state + 1, heads);
-#endif
         cb_push_back(factor, heads);
     }
     cb_push_back(scores, heads * 4);
@@ -187,31 +139,20 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
     if (!initial) {
         cb_wait_front(factor, heads);
         cb_wait_front(old, heads * 4);
-#if (GQA_SUM_PROBE & 4)
         cb_wait_front(state + 1, heads);
         cb_wait_front(next + 1, heads);
-#endif
     }
     cb_reserve_back(out, heads * 4);
     pack_reconfig_data_format(out);
     for (uint32_t h = 0; h < heads; ++h) {
         reconfig_data_format(v, scores);
-#if (GQA_SUM_PROBE & 1)
         matmul_block_init<true>(scores, v, false, 4, 1, 4);
         tile_regs_acquire();
         matmul_block_k<true>(scores, v, h * 4, 0, 0, false, 4, 1, 4, 4, 4);
-#else
-        matmul_block_init(scores, v, false, 4, 1, 4);
-        tile_regs_acquire();
-        for (uint32_t i = 0; i < 4; ++i) {
-            matmul_block(scores, v, h * 4 + i, i * 4, 0, false, 4, 1, 4);
-        }
-#endif
         if (!initial) {
             reconfig_data_format_srca(factor);
             copy_init(factor);
             copy_tile(factor, h, 4);
-#if (GQA_SUM_PROBE & 2)
             for (uint32_t j = 0; j < 4; j += 2) {
                 copy_tile(old, h * 4 + j, 5);
                 copy_tile(old, h * 4 + j + 1, 6);
@@ -222,16 +163,6 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
                 add_binary_tile(5, j, j);
                 add_binary_tile(6, j + 1, j + 1);
             }
-#else
-            for (uint32_t j = 0; j < 4; ++j) {
-                copy_tile(old, h * 4 + j, 5);
-                sfpu_bcast_col_init();
-                sfpu_mul_bcast_col(5, 4);
-                add_binary_tile_init();
-                add_binary_tile(5, j, j);
-            }
-#endif
-#if (GQA_SUM_PROBE & 4)
             // Slots 5 and 6 retire after the last numerator update.
             copy_tile(state + 1, h, 5);
             copy_tile(next + 1, h, 6);
@@ -239,18 +170,15 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
             sfpu_mul_bcast_col(5, 4);
             add_binary_tile_init();
             add_binary_tile(5, 6, 6);
-#endif
         }
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t j = 0; j < 4; ++j) {
             pack_tile(j, out);
         }
-#if (GQA_SUM_PROBE & 4)
         if (!initial) {
             pack_tile(6, next + 1);
         }
-#endif
         tile_regs_release();
     }
     cb_pop_front(v, 16);
@@ -258,17 +186,11 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
     cb_push_back(out, heads * 4);
     if (!initial) {
         cb_pop_front(old, heads * 4);
-#if (GQA_SUM_PROBE & 4)
         cb_pop_front(state + 1, heads);
         cb_pop_front(factor, heads);
         cb_pop_front(next + 1, heads);
         cb_reserve_back(next + 1, heads);
         cb_push_back(next + 1, heads);
-#elif (GQA_SUM_PROBE & 8)
-        cb_pop_front(factor, heads);
-#else
-        online_mul_add_fp32<heads, 1, true, true>(state + 1, factor, next + 1);
-#endif
     }
 }
 }  // namespace cascade_prefill

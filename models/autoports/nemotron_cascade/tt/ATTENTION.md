@@ -266,3 +266,24 @@ On e6961297de4 against 40647b3448e, the six real layers and all eleven synthetic
 These are per-layer medians including projections and TP. The final point uses 8,192 shared full pages and a private current page for each row, one page beyond the actual served limit. The one-million-token point regressed 4.92% and 1.72%. At B16 the median mixer cycles decreased from 28,019,154 to 27,183,924 but the maximum stayed above 28.8 million. At B1 the median K issue/read fell from 2,475 to 1,874 cycles, yet the maximum read was 21,885 cycles. KV-only floors are 1,049 and 16,777 µs.
 
 Test scheduling bank reads per worker. Each worker currently issues tiles 0..15 in identical order, often starting on the same bank as the concurrent workers across both networks. Rotate each worker's starting bank and offset the V stream by four banks, then test reversing V order or pairing both tiles from the same bank. Only the long dual-network path changes. Recovering the prior throughput saves 68 and 364 µs per million-token B1 and B16 layer. A further 3–4% is possible if all cores can match the prior median cycle count. Estimate 0.13 h.
+
+## First-page results
+
+The 01e1bf7efb9 study measured 93.66 µs cold T128, 80.82 µs with unrolled stores, 55.44 µs with 32 independent workers, 43.50 µs with both. The combined 50.16 µs saving falls inside the 34–64 µs projection and means 0.301 ms on the six-mixer path before any changes in cross-layer overlap. At 127 cached positions T128 took 150.20 µs before and 147.50 µs after. At 32,768 cached positions T1024 moved from 8.456 to 8.449 ms. Cold, unaligned and long synthetic cases all matched the baseline T128 launches exactly across four ranks including the full cache. Layer 19 passed FP32 checks. Select both options.
+
+## Full-page arithmetic results
+
+Same 01e1bf7efb9 study, one controlled change at a time, reported in ms.
+
+| Variant | T1024 at C32k | T1024 at C131k | Final T1024 at 1M | Final T128 at 1M |
+|---|---:|---:|---:|---:|
+| Prior | 8.456 | 29.419 | 224.828 | 28.253 |
+| Row MOP | 8.374 | 29.140 | 222.505 | 27.984 |
+| Also pair numerator loads | 8.366 | 29.108 | 222.204 | 27.930 |
+| Also share max and fold scaling | 7.928 | 27.410 | 208.824 | 26.257 |
+| Also rescale denominator during P × V | 7.785 | 26.791 | 203.613 | 25.600 |
+| Instead rescale denominator during QK | 7.927 | 27.353 | 208.381 | 26.191 |
+
+Each variant matched the original T128 path bit for bit for both outputs and KV at 0, 127, 4,096 and 32,768 prior tokens for T1024, and at 0 and 127 for T128. Each passed sampled FP32 checks including the final 1M chunk. Keep the P × V version with the other three changes. The 13.38 ms max/scale gain matched the 12.7 ms estimate. Total gain 21.22 ms, inside the initial 15–30 ms aim. The dropped QK version's extra SFPU additions cost nearly as much as the savings in traffic. At 1M the remaining multiplier is 3.03× over the 67.1 ms KV read floor and 6.15× over the 33.1 ms HiFi4 FPU floor.
+
+The nine-variant script took 04:56:22–04:58:28 UTC (0.035 h) plus 0.041 h waiting in the device queue. First-page and full-page variants ran separately. Test the static combination against T32 for T128 and T128 for T1024 on the next device job. Bank probe implementation 04:54:06–04:55:19 (0.020 h).

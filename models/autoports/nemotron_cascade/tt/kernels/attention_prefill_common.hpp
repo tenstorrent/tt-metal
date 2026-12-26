@@ -24,11 +24,7 @@ constexpr uint32_t valid_length(uint32_t length, uint32_t valid, uint32_t dynami
 // every valid input belongs to page zero. Keep the striped schedule
 // for longer histories to exploit KV reuse.
 constexpr bool single_page(uint32_t start, uint32_t length) {
-#if (GQA_SUM_PROBE & 32)
     return heads == 4 && lanes == 12 && start + length <= 128 && start + ((length - 1) / 32) * 32 < 127;
-#else
-    return false;
-#endif
 }
 constexpr uint32_t count(uint32_t length) { return (((length + 31) / 32) * 8 + heads - 1) / heads; }
 constexpr uint32_t first_row(uint32_t item) { return item * heads / 8 * 32; }
