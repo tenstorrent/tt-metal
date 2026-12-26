@@ -4,6 +4,7 @@
 
 import json
 import time
+from functools import cached_property
 
 import torch
 
@@ -122,8 +123,14 @@ class Model:
     def _copy(self, x, dst):
         ttnn.copy_host_to_device_tensor(host_tensor(self.mesh, x), dst)
 
-    def _trace(self, batch, head):
-        key = (batch, head)
+    @cached_property
+    def sampler(self):
+        from .sampler import Sampler
+
+        return Sampler(self.mesh)
+
+    def _trace(self, batch, head, sample=False):
+        key = (batch, head, True) if sample else (batch, head)
         if key in self.traces:
             return self.traces[key]
         if not self.pages:
@@ -132,11 +139,17 @@ class Model:
             self.rings[batch] = Collective(self.mesh, batch)
         # Invalid slots are side-effect free even when the first call is a resume.
         self._copy(torch.full((1, 32), -1, dtype=torch.int32), self.meta)
-        self._forward(batch, head=head)
+
+        def enqueue():
+            self._forward(batch, head=head)
+            if sample:
+                self.sampler.run(self.logits, self.ids, self.meta, batch)
+
+        enqueue()
         ttnn.synchronize_device(self.mesh)
         trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
         try:
-            self._forward(batch, head=head)
+            enqueue()
         finally:
             ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
         self.traces[key] = trace
@@ -168,6 +181,18 @@ class Model:
         return torch.cat(
             [ttnn.to_torch(t).view(32, -1)[:batch] for t in ttnn.get_device_tensors(self.logits)], dim=1
         ).float()
+
+    def decode_device(self, tokens, start_pos, slots, page_table, *, reload_inputs, reload_page_table):
+        batch = len(slots)
+        if not reload_inputs and (batch, True, True) not in self.traces:
+            raise RuntimeError("A new sampling trace requires fresh token and position inputs")
+        trace = self._trace(batch, True, True)
+        if reload_page_table or self.page_ids is None:
+            self._table(page_table)
+        if reload_inputs:
+            self._inputs(tokens, start_pos.view(-1), slots)
+        ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
+        return self.ids
 
     def decode(self, tokens, start_pos, slots, page_table):
         batch = len(slots)
