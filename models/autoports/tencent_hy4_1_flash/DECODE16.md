@@ -44,7 +44,7 @@ dispatcher's. The hub waits for the feed number (all bits set: the host's loop h
 all cores at `EVB`, a different address than its own copy. For 16 users the host writes half tiles (engram.cpp, height 16), so a W core
 copies its chip's quarter in one piece.
 
-## Sparse attention for 16 users (12 layers; first version built, second designed)
+## Sparse attention for 16 users (12 layers; two versions)
 DRAM state is the one-user program's, unchanged (`d_map.h`): group g on chip g % 4, latents and keys in pool pages through the slot's
 page table, unfinished groups' token keys per slot, slot and position from the header. An inactive row (position -1) runs no job.
 
@@ -69,20 +69,23 @@ A user's arithmetic is that of a job alone, so rows and neighbours cannot matter
 Time: head about 20 us, 16 jobs of about 28 us (one-user block at position 4095: input to columns sent), tail about 62 us (window layer:
 o to next input): **about 530 us per item**, 6.4 ms per step for 12.
 
-**Second version: all users at once.** A job per user in parallel, exchanges shared:
-- scores: every (user, key block) on 24 cores, about 0.1 us per block (estimated: 9 us at 32K);
-- cut: user core u is the histogram core of user u; one exchange carries all 16 histograms, so 16 users take the rounds of one
-  (16 us from scores to list for one user);
-- attention: 2048 tokens over 4 chips are about 512 per chip, 16 units of 32 tokens. A group's latents lie in DRAM as 36 pieces of 128 B
-  (4 tokens x 16 values), so a user's share is 4,600 transactions: more than one core can issue in time (at about 15 cycles each on two RISCs 26 us).
-  So two cores per user, K core u and user core u, that split the *units* (even, odd), not the heads: each reads half the latents, 13 us. Products:
-  18 tiles per unit for the scores and 16 for the output, 544 tile products per user at HiFi3 = 20 us on one core, 10 us on two. Numerator and
-  divisor of both cores go to the W cores as parts of their own (8 instead of 4 per user), added there in fixed order;
-- the list of a chip can be longer than 512 tokens (group g lies on chip g % 4, nothing balances it): units are taken in rounds of 8 per core, and
-  the output accumulates over the rounds in L1 as fp32, so the worst case (all 512 groups on one chip) is slow but correct;
-- a user's units are added in ascending order on one core, so the result does not depend on rows.
-Time, estimated: query 20, scores 9, lists 16-20, latents and attention 30, exchange 8, tail 62: **about 150 us per item** at 32K, 4.6 ms per
-step less than the first version. The tail is shared with the window layers.
+**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; switched on with `sparse=2` or `HY41_SPARSE=2`). Selection is the block
+`v_*` (below). Behind it user core u attends for user u: the list is made there, and in a sparse item the core has 900 KB of L1 to spare. What goes round
+between the chips, every packet with the item's number as its last word, so nobody counts and no lane RISC has to hand things out:
+
+| | per user and chip | |
+|---|---|---|
+| index query, 4 of 16 heads | 1 packet of 1 KB, to all | |
+| query on the latents, 8 of 32 heads | 3 packets of 3 KB, to all | |
+| sums of the 32 heads, 8 for each chip, and divisors | 2 packets of 4.3 KB to each | 209 KB per lane: about 13 us if all users send at once |
+
+- latents: 32 tokens are a unit, a chip's share is about 16 units, 4,600 reads of 128 B, half on each data-movement RISC: 24 us at 14 cycles a read;
+- products at HiFi3, 8 units at once: 18 tiles per unit for the scores, 17 for the sums and the divisor, about 27 us, one batch behind the reads;
+- the owner chip's user core adds the four chips' sums in order, divides, and writes the user's row to the W cores. Their tail is that of a window layer;
+- a longer list (nothing balances the chips) goes through two buffers of 8 units, sums kept in L1 as fp32;
+- order of all sums: the user's list, then the chips. Rows and neighbours cannot matter.
+Estimated: query 20, selection 18 / 39 / 114 at 4K / 32K / 128K (measured alone), latents and attention 40, exchange 13, tail 62: **about 155 / 175 / 250 us per item**.
+Earlier plan, dropped: two cores per user for the attention. It would save about 15 us per item, 0.2 ms per step; still open.
 
 Code space of the W cores: 63.8 of 70.7 KB with the sparse kind, since all plain products share one function (`mm_any`, 12.7 KB less;
 it needs `noclone`, else the compiler makes a copy per shape). L1 of the first 16 K cores: the sparse block keeps the one-user map's
@@ -93,7 +96,7 @@ places, the window latents (640 KB) are split around its constants (KL, KL2 in u
 | First version: edges, order, W tail, test of a whole layer 5 against goldens | 2 |
 | Layer 0 (sparse + dense), layer 1 (engram + sparse + experts) | 0.5 |
 | Second version: selection for 16 users as a block of its own | 3 |
-| Second version: attention on two cores per user, integration | 2 |
+| Second version: attention on the user cores, integration | 2 |
 
 ## State and constants
 Constants: weight images and boundary constants in DRAM; tables, biases, query norms, sinks in L1 (reloaded with the program; arena
@@ -110,7 +113,8 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Whole layers (SWA + experts) chained in the test | 0.3 | 0.1 | - | layers 2-4 pass, 528 us per layer at 157 experts (DRAM about 420) |
 | Experts dealt by rank in the union, exact sums, reads start before the weights | 0.7 | 0.6 | 37 us per MoE item (1.5 ms per step): spread of the readers' ends 53-105 us, head 6 us | spread 1.5 us, head 30 -> 23.7 us, 1.96 us per expert (DRAM 1.944) |
 | Window attention: query norm as a factor of the scores' exponent, results streamed to the owners, four units scored at once | 0.5 | 0.6 | about 29 us per item | 120 -> 98-102 us alone; layers 2-4 chained 528 -> 492 us per layer at 156 experts (DRAM 316 of it) |
-| Sparse attention, first version: jobs on the one-user kernels, W and lane edges, class SixteenUsers, test of whole steps | 2.5 | 0.4 so far | 530 us per item | first run: no stall, pool writes exact; query wrong (packer not set for its format), fixed, not yet run again |
+| Sparse attention, first version: jobs on the one-user kernels, W and lane edges, class SixteenUsers, test of whole steps | 2.5 | 1.5 | 530 us per item | whole step passes on 42 layers: 4105 steps, 12559 of 12559 compared rows bit for bit equal in other rows and slots; KL as with one user (3931465b735). 24.0 ms per step to 600 tokens, 26.4 ms to 4096, but with only 4 different texts |
+| Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 0.4 so far | 530 -> 155-250 us per item, 4.5 ms per step at 4K | compiles, not yet run |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the

@@ -55,7 +55,8 @@ inline void a_exp(int valid) {
         }
     }
 }
-// tile 0: divisors of chip c in face c (rows = 8 heads), exp(sink) below those of chip 0 -> 1 / (their sum + sink), four heads a group: tile 0
+// tile 0: divisors of chip c in face c (rows = 8 heads), exp(sink) below those of chip 0 -> 1 / (their sum + sink), four heads a group, in
+// groups 0, 1 and 2, 3 of every face of tile 2
 template <int g>
 inline void a_recip_group() {
     vFloat a = dst_reg[2 * g];
@@ -66,18 +67,36 @@ inline void a_recip_group() {
     vFloat y = approx_recip(a);
     y = y * (2.0f - a * y);
     y = y * (2.0f - a * y);
-    dst_reg[2 * g] = y;
+    dst_reg[32 + 2 * g] = y;
 }
-inline void a_recip() { a_recip_group<0>(); a_recip_group<1>(); }
+inline void a_recip() {
+    a_recip_group<0>();
+    a_recip_group<1>();
+    for (int f = 0; f < 8; ++f) {
+        vFloat x = dst_reg[32], y = dst_reg[34];
+        dst_reg[64 + 4 * f] = x;
+        dst_reg[66 + 4 * f] = y;
+    }
+}
 // tiles 2 c, 2 c + 1: pieces [8 heads x 16] of chip c, two to a face. Chips 0-2, then chip 3 at tiles 2, 3 and times the reciprocals of tile 7
-template <int... p>
-sfpi_inline void a_sum3_(std::integer_sequence<int, p...>) { ((dst_reg[p] = (vFloat(dst_reg[p]) + dst_reg[64 + p]) + dst_reg[128 + p]), ...); }
-inline void a_sum3() { a_sum3_(std::make_integer_sequence<int, 64>{}); }
-template <int... p>
-sfpi_inline void a_last_(std::integer_sequence<int, p...>) {
-    ((dst_reg[p] = vFloat(convert<vFloat16b>((vFloat(dst_reg[p]) + dst_reg[64 + p]) * dst_reg[224 + (p & 2)], RoundMode::Nearest))), ...);
+inline void a_sum3() {
+    for (int g = 0; g < 32; ++g) {
+        vFloat x = (vFloat(dst_reg[0]) + dst_reg[64]) + dst_reg[128], y = (vFloat(dst_reg[1]) + dst_reg[65]) + dst_reg[129];
+        dst_reg[0] = x;
+        dst_reg[1] = y;
+        dst_reg += 2;
+    }
 }
-inline void a_last() { a_last_(std::make_integer_sequence<int, 64>{}); }
+template <int r>
+inline void a_last_tile() {
+    for (int g = 0; g < 16; ++g) {
+        vFloat f = dst_reg[r], x = (vFloat(dst_reg[0]) + dst_reg[64]) * f, y = (vFloat(dst_reg[1]) + dst_reg[65]) * f;
+        dst_reg[0] = vFloat(convert<vFloat16b>(x, RoundMode::Nearest));
+        dst_reg[1] = vFloat(convert<vFloat16b>(y, RoundMode::Nearest));
+        dst_reg += 2;
+    }
+}
+inline void a_last() { a_last_tile<224>(); a_last_tile<192>(); }
 }  // namespace ckernel::sfpu
 #endif
 namespace d16 {
@@ -195,7 +214,7 @@ struct AttendC {
         BSFPU(a_recip);
         to_pack();
         wr_at(bnd::C_O32, B + URC);
-        pack_tile<true>(0, bnd::C_O32, 0);
+        pack_tile<true>(2, bnd::C_O32, 0);
         tile_regs_release();
         readback();
         pack_reconfig_data_format<true>(A_IN1);
