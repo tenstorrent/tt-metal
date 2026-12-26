@@ -92,6 +92,7 @@ class Matmul:
         self.per = S.per(R)
         self.rows = [max(0, min(self.per, R - x * self.per)) for x in range(S.COLS)]
         self.nc, self.cols, self.in1 = max(len(c) for c, _, _ in P), max(len(c) for _, c, _ in P), max(b for _, _, b in P)
+        self.stage, self.share, self.most = None, 0, 0  # L1 offset where a core gathers its weights of all steps (None: step by step); bytes, reads
         im = np.zeros((110, MIMG), np.uint8)
         for i, (x, y) in enumerate(GRID):
             ch = P[y][0]
@@ -104,6 +105,7 @@ class Matmul:
             put(0x200, [[c.ofs, c.ct, c.kn, c.kofs, c.col, c.fmt == "bf16", c.first and not keep, c.cofs | c.stride << 8] for c in ch])
             reads = [(s, b | a // 64 << 3, c.bytes, c.ofs) for s in range(steps) for j, c in enumerate(ch) for b, a in [c.addr[s]] if (j + s * len(ch)) % S.COLS == x]
             put(0x800, [(len(reads), 0, 0, 0)] + reads)
+            self.share, self.most = max(self.share, sum(r[2] for r in reads)), max(self.most, len(reads))
             put(0x700, [xy[x, j][1] for j in range(S.ROWS)])
         self.image = im
 
@@ -211,9 +213,15 @@ class Frame:
         x.reshape(4, -1)[:, : 110 * slot] = im[:, :, :slot].reshape(4, -1)
         return dram(self.m, x, PAGE), slot << 16
 
+    def gather(self, name, mm, t):
+        """room for a matmul's weights at step t (p_m_w.cpp, M_STAGE); behind all other regions of that step"""
+        assert mm.most <= 15, mm.most  # one transaction id each
+        mm.stage = self.fit(name, mm.share, t, t)
+
     # ---- programs
     def matmul(self, mm, weights, fid="HiFi3"):
-        d = dict(M_STEPS=mm.steps, M_KB=mm.kb, M_NC=mm.nc, M_ROWS=mm.per, M_COLS=mm.cols, M_HOME=mm.home - mm.base, M_OUT=mm.out - mm.base).items()
+        d = dict(M_STEPS=mm.steps, M_KB=mm.kb, M_NC=mm.nc, M_ROWS=mm.per, M_COLS=mm.cols, M_HOME=mm.home - mm.base, M_OUT=mm.out - mm.base)
+        d = [*d.items(), *([("M_STAGE", mm.stage - mm.base)] if mm.stage else [])]
         a, common = mm.per * mm.kb * 2048, [self.B() + mm.base, weights.buffer_address()]
         cbs = [self.cb(0, mm.cbs, 2 * a, B16, a), self.cb(1, mm.cbs + 2 * a, 2 * mm.in1, ttnn.uint32, mm.in1), self.cb(2, None, 0, B8), self.cb(3, None, 0, B16), self.cb(4, None, 0, B16), self.cb(5, None, 0, F32)]
         xy, P, rows = self.xy, mm.P, mm.rows
@@ -340,6 +348,7 @@ class Oproj:
         self.tables = Tables(f, self.m, layer0, offs, lambda l, o: plan(l, ["o_proj"], 8, o))
         self.out = out + o
         self.end = f.region("out o bf16", self.out, o // 2, t + 1, t + 2)
+        f.gather("weights o", self.m, t)
         self.glue = f.glue({i: [(0, self.m.rows[x] * self.m.cols, out, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m.rows[x]})
         self.out_at = S.mm_out(R, P, self.m.cols, "o_proj", self.out)
 
@@ -580,6 +589,7 @@ class Mlp:
         self.scratch = self.g1 - 2 * PAGE - 16 * 4096
         self.bias = -(-(cb1 + c) // 4096) * 4096  # one page: the biases of the core's router columns, loaded before matmul 1
         f.region("glue 1", self.g1, g1, 2, 3); f.region("bias", self.bias, PAGE, 0, 2); f.region("scratch 1", self.scratch, 2 * PAGE + 16 * 4096, 3, 3)  # fmt: skip
+        f.gather("weights 1", self.m1, 1)
         where, runs1 = {}, {}
         for i, (x, y) in enumerate(GRID):
             if not self.m1.rows[x]:
