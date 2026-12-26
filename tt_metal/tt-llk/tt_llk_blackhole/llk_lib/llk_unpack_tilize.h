@@ -69,6 +69,7 @@ inline void write_scratch_sec0(const std::uint32_t value)
 {
     namespace cfg  = hal::cfg;
     namespace sync = hal::sync;
+    ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::None;
     hal::scalar::set(hal::gpr<p_gpr_unpack::TMP0>(), value);
     sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(

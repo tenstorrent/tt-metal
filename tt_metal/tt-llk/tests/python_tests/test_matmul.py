@@ -71,6 +71,7 @@ from helpers.test_variant_parameters import (
     MATH_FIDELITY,
     MATMUL_KERNEL_BROADCAST,
     MATMUL_ROW_MOP,
+    MATMUL_UNPACK_RECONFIG,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
@@ -893,6 +894,7 @@ def test_matmul_unpack_kernel_broadcast(
             MATH_FIDELITY(MathFidelity.LoFi),
             DEST_SYNC(dest_sync),
             MATMUL_KERNEL_BROADCAST(kb_a, kb_b),
+            MATMUL_UNPACK_RECONFIG(),
             NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
             PARTIAL_FACE(
                 partial_a=partial_face_in0,
@@ -946,3 +948,132 @@ def test_matmul_unpack_kernel_broadcast(
         assert passed_test(
             golden_tensor, res_tensor, formats.output_format
         ), "Kernel broadcast matmul mismatch against golden"
+
+
+UNPACK_RECONFIG_CASES = [
+    # (init_fmt, init_tile_size, run_fmt, dest_acc)
+    pytest.param(
+        DataFormat.Bfp8_b,
+        68,
+        DataFormat.Float16_b,
+        DestAccumulation.No,
+        id="bfp8_to_fp16b",
+    ),
+    pytest.param(
+        DataFormat.Float16_b,
+        128,
+        DataFormat.Bfp8_b,
+        DestAccumulation.No,
+        id="fp16b_to_bfp8",
+    ),
+    pytest.param(
+        DataFormat.Bfp8_b,
+        68,
+        DataFormat.Float32,
+        DestAccumulation.Yes,
+        id="bfp8_to_fp32",
+    ),
+]
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "init_fmt,init_tile_size,run_fmt,dest_acc", UNPACK_RECONFIG_CASES
+)
+@pytest.mark.parametrize(
+    "dims",
+    [
+        pytest.param((4, 1, 2), id="reuse_a-4x1x2"),
+        pytest.param((1, 4, 2), id="non_reuse_a-1x4x2"),
+    ],
+)
+@pytest.mark.parametrize("dest_sync", [DestSync.Half, DestSync.Full])
+def test_matmul_unpack_reconfig_after_init(
+    init_fmt, init_tile_size, run_fmt, dest_acc, dims, dest_sync
+):
+    """Regression test for reconfig_data_format between _llk_unpack_AB_matmul_init_ and _llk_unpack_AB_matmul_.
+
+    Matches SDPA matmul_blocks: init runs while the prior op's narrow format (e.g. Bfp8_b) is in
+    THCON_SEC0/1_REG0 so CFGSHIFTMASK is selected, then reconfig_data_format switches to the actual
+    format (updating TILE_SIZE_A/B). Scratch::val must reflect the post-reconfig stride at execute time.
+    """
+    ct_dim, rt_dim, kt_dim = dims
+    formats = input_output_formats([run_fmt])[0]
+    torch_format = format_dict[formats.output_format]
+    input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
+    input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
+
+    spec = StimuliSpec.uniform(low=0.0, high=1.0)
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_A_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_B_dimensions,
+        spec_A=spec,
+        spec_B=spec,
+    )
+
+    generate_golden = get_golden_generator(MatmulGolden)
+    golden_tensor = generate_golden(
+        src_A,
+        src_B,
+        formats.output_format,
+        MathFidelity.LoFi,
+        input_A_dimensions=input_A_dimensions,
+        input_B_dimensions=input_B_dimensions,
+        tilize=True,
+        input_A_format=formats.input_format,
+        input_B_format=formats.input_format,
+    )
+
+    if formats.input_format != DataFormat.Bfp8_b:
+        tilized_A = tilize_block(
+            src_A, dimensions=input_A_dimensions, stimuli_format=formats.input_format
+        )
+        tilized_B = tilize_block(
+            src_B, dimensions=input_B_dimensions, stimuli_format=formats.input_format
+        )
+    else:
+        tilized_A = src_A
+        tilized_B = src_B
+
+    configuration = TestConfig(
+        "sources/matmul_unpack_cfgshiftmask_test.cpp",
+        formats,
+        templates=[
+            MATH_FIDELITY(MathFidelity.LoFi),
+            DEST_SYNC(dest_sync),
+            MATMUL_KERNEL_BROADCAST(0, 0),
+            MATMUL_UNPACK_RECONFIG(
+                reconfig_after_init=True,
+                init_format=init_fmt,
+                init_tile_size=init_tile_size,
+            ),
+            NUM_FACES(),
+            PARTIAL_FACE(),
+            IN_TILE_DIMS(),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_tile_count(rt_dim, ct_dim, kt_dim)),
+            NUM_TILES_IN_BLOCK(rt_dim * ct_dim),
+            CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
+        ],
+        variant_stimuli=StimuliConfig(
+            tilized_A.flatten(),
+            formats.input_format,
+            tilized_B.flatten(),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=rt_dim * ct_dim,
+        ),
+        dest_acc=dest_acc,
+    )
+
+    res_from_L1 = configuration.run().result
+    assert len(res_from_L1) == len(golden_tensor)
+    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    assert passed_test(
+        golden_tensor, res_tensor, formats.output_format
+    ), "Post-init reconfig_data_format matmul mismatch against golden"

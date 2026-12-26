@@ -18,6 +18,17 @@ constexpr std::uint32_t TILE_DESC_SIZE = 2; // Unpacker descriptor size in dword
 constexpr std::uint32_t CONFIG_SIZE    = 2; // Unpacker configuration size in dwords
 constexpr std::uint32_t NUM_UNPACKERS  = 2; // Number of unpackers
 
+// Tracks whether matmul's CFGSHIFTMASK replay buffer owns hal::cfg::Scratch::val (SCRATCH_SEC0) so
+// runtime tile-size/format reconfigs keep Scratch::val synchronized with TILE_SIZE_A or KT_DIM * TILE_SIZE_B
+// without adding per-execute overhead to _llk_unpack_AB_matmul_, while never clobbering other Scratch::val users.
+enum class MatmulScratchMode : std::uint8_t
+{
+    None   = 0,
+    ReuseA = 1,
+    ReuseB = 2,
+};
+inline MatmulScratchMode matmul_scratch_mode = MatmulScratchMode::None;
+
 // Unpack tile descriptor
 struct unpack_tile_descriptor_t
 {
