@@ -93,7 +93,7 @@ def timing(mesh, m, rows_list, blocks, ctxs, kw):
                 tid = ttnn.begin_trace_capture(mesh, cq_id=0); dec.run(); ttnn.end_trace_capture(mesh, tid, cq_id=0)
             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
             bins = lambda: dec.marks()[0, :24, 0, 8:26].double().mean(0) / 1350  # noqa: E731
-            n = 30; was = bins(); t0 = time.time()
+            n = int(os.environ.get("STEPS", 30)); was = bins(); t0 = time.time()
             for _ in range(n):
                 ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
             ttnn.synchronize_device(mesh); ms = (time.time() - t0) / n * 1e3
