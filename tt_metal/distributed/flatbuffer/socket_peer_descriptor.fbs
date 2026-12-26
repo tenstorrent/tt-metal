@@ -23,6 +23,7 @@ table SocketMemoryConfig {
     sender_sub_device: uint32 = null;
     receiver_sub_device: uint32 = null;
     per_core_allocation: bool = false;
+    per_core_per_device: bool = true;
 }
 
 table SocketConfig {
