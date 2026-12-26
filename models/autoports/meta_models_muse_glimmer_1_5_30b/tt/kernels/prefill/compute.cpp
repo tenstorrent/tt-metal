@@ -325,6 +325,8 @@ void attend(bool glob) {
                 cb_wait_front(CB_KV, 32);
                 if (b % 3 == role % 3 && !(DBG & 512)) {  // DBG, ablation: 32 no exp, 64 no scores, 128 no value sums, 256 no row sums, 512 blocks only received
                     uint32_t live = 0, masked = 0;
+                    // a block that no row masks: the value sums of a row start while the exp of later rows still runs
+                    bool by_row = ROW_TOKENS;
                     auto mask = [&](uint32_t i, uint32_t t) -> uint32_t {
                         const int32_t e = static_cast<int32_t>(4 * b + t) - static_cast<int32_t>(w.pos[i]);
                         return e > 0 ? M_Z : e == 0 ? M_LT : (!glob && e == -64) ? M_UT : (!glob && e < -64) ? M_Z : 0;
@@ -332,6 +334,8 @@ void attend(bool glob) {
                     mm_init<ATT_FID>(CB_A16, CB_KV, 1, 4, 1, 4);
                     out_fmt(CB_A16);
                     pack_reconfig_l1_acc(0);
+                    for (uint32_t i = 0; i < R; ++i)
+                        for (uint32_t t = 0; t < 4; ++t) by_row &= mask(i, t) == 0;
                     for (uint32_t i = 0; i < R; ++i) {
                         const int32_t rel = static_cast<int32_t>(4 * b) - static_cast<int32_t>(w.pos[i]);
                         if (w.seg_of[i] != g || rel > 0 || (!glob && rel + 3 < -64)) continue;
@@ -343,6 +347,7 @@ void attend(bool glob) {
                         exp_tiles(4);
                         for (uint32_t t = 0; t < 4; ++t) put(t, CB_A16, P4 + i * 4 + t);
                         tile_regs_release();
+                        if (by_row) { cb_reserve_back(CB_TP, 1); cb_push_back(CB_TP, 1); }
                     }
                     if (masked) {
                         packed();
@@ -361,12 +366,13 @@ void attend(bool glob) {
                         }
                     }
                     if (live) {
-                        packed();
+                        if (!by_row) packed();
                         out_fmt(CB_A32);
                         pack_reconfig_l1_acc(1);
                         mm_init<ATT_FID>(CB_A16, CB_KV, 0, 4, 1, 4);
                         for (uint32_t i = 0; i < R; ++i) {
                             if (!(live >> i & 1)) continue;
+                            if (by_row) { cb_wait_front(CB_TP, 1); cb_pop_front(CB_TP, 1); }
                             tile_regs_acquire();
                             if (!(DBG & 128)) mm<ATT_FID>(CB_A16, CB_KV, P4 + i * 4, 16, 0, 4, 1, 4, 4, 4);
                             to_pack();

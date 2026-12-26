@@ -1,5 +1,5 @@
 """Attention of one global layer at late starts: time of the stage per half-chunk (256 tokens), by ablation. Usage: START[,START..] [VARIANT..]
-The KV contents do not matter for the time (zeros). VARIANT = NAME:DBG:EXP[:KV_HALF:CHAIN], DBG as in compute.cpp, EXP 1: the cubic exp; KV_HALF: half the KV ring, blocks;
+The KV contents do not matter for the time (zeros). VARIANT = NAME:DBG:EXP[:KV_HALF:CHAIN[:R:ROW_TOKENS]], DBG as in compute.cpp, EXP 1: the cubic exp; KV_HALF: half the KV ring, blocks;
 CHAIN: blocks per multicast chain. total: the whole layer, both halves."""
 import os, sys
 import numpy as np, torch, ttnn
@@ -15,10 +15,11 @@ try:
     w = {l: {k: L.upload(mesh, lambda: 1 / 0, "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"}}
     kv, emb, table = {l: KV.allocate(mesh, N // 1024 * 8 + 8)}, D.embed_tensors(mesh, ck), np.random.default_rng(0).permutation(N // 1024 * 8 + 8)
     for v in sys.argv[2:] or VARIANTS.split():
-        name, dbg, ex, half, chain_ = (v.split(":") + ["2", "1"][len(v.split(":")) - 3 :])[:5]
-        os.environ["PF_CHAIN"] = chain_
+        v = v.split(":")
+        name, dbg, ex, half, chain_, R, tok = v + ["0", "2", "1", "2", "0"][len(v) - 2 :]
+        os.environ |= {"PF_CHAIN": chain_, "PF_ROWTOK": tok}
         pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=N, fid={"DBG": int(dbg), "EXP": int(ex)})
-        plan = P.Plan(2, 2, kv_half=int(half))
+        plan = P.Plan(int(R), 4 // int(R), kv_half=int(half), **({"in_slots": 2} if R == "4" else {}))
         prog = pf.build(plan, prof=True)
         for s in starts:
             for _ in range(2):
@@ -28,6 +29,7 @@ try:
             at = [i for i in range(n) if int(t[0, i, 0]) == 5]
             us = [((t[:, i, 1] - t[:, i - 1, 1]).float().median() / 1350).item() for i in at]
             blocks = s // 128
-            print(f"ATTEND {name} start {s}: {us[0]:.0f} {us[1]:.0f} us per half; {us[0] / max(blocks, 1) * 1e3:.0f} ns and {us[0] / max(blocks, 1) * 1350:.0f} cycles per block, {us[0] / max(blocks, 1) * 1350 * 3 / 2:.0f} cycles per core's block and tile row; layer {((t[:, -2, 1] - t[:, 1, 1]).float().median() / 1350).item():.0f} us, weight slots {plan.w_slots}", flush=True)
+            us = [sum(us) / 2] * 2 if R == "2" else [us[0] / 2] * 2  # per 256 tokens
+            print(f"ATTEND {name} R {R} start {s}: {us[0]:.0f} us per 256 tokens; {us[0] / max(blocks, 1) * 1e3:.0f} ns and {us[0] / max(blocks, 1) * 1350:.0f} cycles per block, {us[0] / max(blocks, 1) * 1350 * 3 / 2:.0f} cycles per core's block and tile row; layer {((t[:, -2, 1] - t[:, 1, 1]).float().median() / 1350).item():.0f} us, weight slots {plan.w_slots}", flush=True)
 finally:
     close_mesh(mesh)
