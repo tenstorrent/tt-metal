@@ -194,8 +194,10 @@ Behind position 2048 (4,424 tokens): KL 0.0155, top-1 95.4. The program adds no 
 Bounds from here on, over the four texts together: KL mean at most 0.020, top-1 at least 95.0, and behind 2048 no worse than before it by more than
 1 point of top-1. They hold for every program (one user, 16 users, prefill) and every change of precision.
 
-Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives, of which the formats explain about 0.014; whether
-the device sampler adds the rest is to be checked on replies whose token ids were logged.
+Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives. Of this the weight formats explain 0.015 (device
+logits), the sampler's arithmetic nothing (-0.0003 +- 0.0005, host copy, 2.9 million draws; the same test on the boards is queued). Unassigned:
+0.017 +- 0.008 (2.1 standard errors): retokenised ids, the 16-user program that served most of these tokens, or chance. To be repeated on replies
+logged with their ids.
 
 ## Stack of every kernel (2026-12-26 06:41Z, tools/stack_check.py, commit 6499be7ae6f)
 
