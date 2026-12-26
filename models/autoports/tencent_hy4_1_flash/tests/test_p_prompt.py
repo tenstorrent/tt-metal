@@ -8,7 +8,7 @@ of 2048 overwrites rows of the sliding windows that it still needs; without it a
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with. "random": the same with random tokens.
 
 served: the memory of the server: 16 users, a pool of 6144 blocks (1.5M tokens).
-once: an own_* text is read once instead of four times, so without the check of repeats. The KL of every scored position of an own_* text is
+once: an own_* text is read once instead of four times, so without the check of repeats and without the forced run. The KL of every scored position of an own_* text is
 kept in work/own, with P_TAG in the name, for tests/p_pair.py.
 noforce: without the forced run, for long prompts: repeats are judged, the KL against the golden is only shown.
 
@@ -273,7 +273,8 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
                 bad.append("repeat")
         print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}); repeats {'differ' if bad else 'equal'}; no golden here", flush=True)
         return bad + ["not finite"] * (not np.isfinite(a).all())
-    forced = "noforce" not in sys.argv
+    once = "once" in sys.argv and text.startswith("own_")
+    forced = "noforce" not in sys.argv and not once
     for i in range(n - 1 if forced else 0):
         u.force(ids[i : i + 3], i)
         u.step()
@@ -281,7 +282,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
             ttnn.synchronize_device(m)
             print(f"forced decode: {i + 1} of {n - 1} tokens", flush=True)
     b = tail() if forced else None
-    for _ in range(0 if text.startswith("own_") and "once" in sys.argv else 3):
+    for _ in range(0 if once else 3):
         if not np.array_equal(a, prefilled()):
             bad.append("repeat")
     where = {int(q): i for i, q in enumerate(g.logit_positions())}
