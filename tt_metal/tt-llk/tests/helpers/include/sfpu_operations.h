@@ -153,6 +153,12 @@
 #define RAND_SEED 0x12345678u
 #endif
 
+// SFPU_INPUT_OFFSET: the Dest tile the op reads, relative to the one it writes. Only the llk::sfpu op
+// classes take it; the legacy kernels run in place.
+#ifndef SFPU_INPUT_OFFSET
+#define SFPU_INPUT_OFFSET 0
+#endif
+
 // SFPU_SCAN_CHAIN 1: the tiles of a Dest block form one cumsum / cumprod chain (only block tile 0
 // runs first = true), as ttnn's accumulation kernel passes first = (row == 0) down a column of tiles.
 // SFPU_CUMSUM_COMPENSATED 1: CumsumMode::Compensated (Kahan), which ttnn.cumsum runs for Float32.
@@ -1567,19 +1573,12 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::prelu)
     {
-        constexpr std::uint32_t slope = 0x3e800000u; // 0.25f
-        if constexpr (ITERATIONS == 32)
-        {
-            // One call over all 32 vectors is the whole tile; with_legacy_shape stops at a face's 8.
-            llk::sfpu::Prelu::execute<DST_SYNC_MODE, ckernel::DEFAULT_TENSOR_SHAPE>(dst_index, dst_index, slope);
-        }
-        else
-        {
-            llk::sfpu::detail::with_legacy_shape<ITERATIONS>(
-                vector_mode,
-                [&](auto shape) __attribute__((always_inline))
-                { llk::sfpu::Prelu::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index, slope); });
-        }
+        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        constexpr bool WHOLE_TILE = ITERATIONS == 32;
+        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
+            WHOLE_TILE ? VectorMode::RC : vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Prelu::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET, 0x3e800000u /* slope = 0.25f */); });
     }
     else if constexpr (OPERATION == SfpuType::rpow)
     {

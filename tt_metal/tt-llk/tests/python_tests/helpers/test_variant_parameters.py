@@ -889,6 +889,21 @@ class SFPU_CUMSUM_COMPENSATED(TemplateParameter):
 
 
 @dataclass
+class SFPU_INPUT_OFFSET(TemplateParameter):
+    """Dest tile the unary op reads, relative to the one it writes.
+
+    0: in place, on every tile. Otherwise the op runs once per Dest block and writes tile 2
+    (OUT_OF_PLACE_TILE in eltwise_unary_sfpu_test.cpp), which only the llk::sfpu op classes
+    support. A macro for the same reason as :class:`SFPU_SCAN_CHAIN`.
+    """
+
+    input_offset: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_INPUT_OFFSET ({self.input_offset})"
+
+
+@dataclass
 class SFPU_POLYGAMMA_ORDER(TemplateParameter):
     """Order n for polygamma, emitted as the (n, scale) fp32 bit patterns ttnn passes.
 

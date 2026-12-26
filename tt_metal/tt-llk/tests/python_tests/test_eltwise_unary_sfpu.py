@@ -89,6 +89,7 @@ from helpers.test_variant_parameters import (
     MM_THROTTLE,
     NUM_FACES,
     SFPU_CUMSUM_COMPENSATED,
+    SFPU_INPUT_OFFSET,
     SFPU_POLYGAMMA_ORDER,
     SFPU_RELU_MAX_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
@@ -2284,10 +2285,12 @@ _UNARY_VECTOR_MODES = {
     MathOperation.Tanh: [VectorMode.RC],
 }
 
-# The faces each partial vector mode processes; the others keep the datacopied input.
-_UNARY_PARTIAL_FACES = {
+# The faces each vector mode processes at 8 iterations per face or fewer.
+_UNARY_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
     VectorMode.R: (0, 1),
     VectorMode.C: (0, 2),
+    VectorMode.None_: (0,),
 }
 
 
@@ -2338,6 +2341,49 @@ def test_eltwise_unary_sfpu_vector_mode(
     )
 
 
+# The ops that are llk::sfpu op classes, which can read one Dest tile and write another.
+_OUT_OF_PLACE_OPS = [MathOperation.Prelu]
+
+# As in sources/eltwise_unary_sfpu_test.cpp.
+_OUT_OF_PLACE_TILE = 2
+
+
+@skip_for_quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    mathop=_OUT_OF_PLACE_OPS,
+    # The tiles after and before the output. Before it, the row offset is negative and has to wrap around Dest.
+    input_offset=[1, -1],
+    vector_mode=[VectorMode.RC, VectorMode.R, VectorMode.C, VectorMode.None_],
+    # Fewer than 8 stop short of the face's last row.
+    iterations=lambda vector_mode: [8, 4, 2] if vector_mode == VectorMode.R else [8],
+)
+def test_eltwise_unary_sfpu_out_of_place(
+    formats: InputOutputFormat,
+    mathop: MathOperation,
+    input_offset: int,
+    vector_mode: VectorMode,
+    iterations: int,
+):
+    # In place, a lane the op fails to store can still hold the right value, as Prelu's positive
+    # lanes do. Out of place it holds the output tile's own.
+    result, golden = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc_for(formats.input_format),
+        ApproximationMode.No,
+        mathop,
+        input_dimensions=[64, 64],
+        iterations=iterations,
+        vector_mode=vector_mode,
+        input_offset=input_offset,
+        return_golden=True,
+    )
+    # The runner gates on the op's wider tolerance. Here every lane, written or not, is held to
+    # 1 ULP: the Float16_b Dest store truncates where the golden rounds to nearest.
+    assert passed_test(golden, result, formats.output_format, max_ulp=1)
+
+
 def eltwise_unary_sfpu(
     test_name="sources/eltwise_unary_sfpu_test.cpp",
     formats: list[InputOutputFormat] | None = None,
@@ -2379,6 +2425,7 @@ def eltwise_unary_sfpu(
     mm_throttle=None,
     scan_chain=False,
     cumsum_compensated=False,
+    input_offset=0,
 ):
     """Shared unary SFPU runner for functional, perf, and accuracy.
 
@@ -2403,6 +2450,9 @@ def eltwise_unary_sfpu(
 
     *scan_chain* chains cumsum / cumprod down the tiles of each Dest block (SFPU_SCAN_CHAIN).
     *cumsum_compensated* runs cumsum's Kahan path (SFPU_CUMSUM_COMPENSATED).
+
+    *input_offset* runs the op out of place, on ``_OUT_OF_PLACE_TILE`` only, reading the tile
+    that many tiles after it (SFPU_INPUT_OFFSET). The input has to fit one Dest block.
     """
     torch.manual_seed(0)
     torch.set_printoptions(precision=10)
@@ -2483,13 +2533,22 @@ def eltwise_unary_sfpu(
                 }
             ),
         )
-        if vector_mode in _UNARY_PARTIAL_FACES:
-            # The faces the vector mode skips keep the datacopied input (exact at Float16_b).
-            face = (
-                torch.arange(golden_tensor.numel()) % MAX_TILE_ELEMENTS
-            ) // MAX_FACE_ELEMENTS
-            skipped = ~torch.isin(face, torch.tensor(_UNARY_PARTIAL_FACES[vector_mode]))
-            golden_tensor[skipped] = src_A.flatten().to(golden_tensor.dtype)[skipped]
+        if input_offset or iterations <= 8:
+            # Lanes the op does not write keep the datacopied input (exact when the formats match).
+            lane = torch.arange(golden_tensor.numel())
+            written = torch.ones_like(lane, dtype=torch.bool)
+            if input_offset:
+                written &= lane // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE
+                # Line each tile's result up with the tile that reads it.
+                golden_tensor = golden_tensor.roll(-input_offset * MAX_TILE_ELEMENTS)
+            if iterations <= 8:
+                face = lane % MAX_TILE_ELEMENTS // MAX_FACE_ELEMENTS
+                written &= torch.isin(face, torch.tensor(_UNARY_FACES[vector_mode]))
+                # An iteration is 32 lanes, and each pair of them fills four rows.
+                written &= lane % MAX_FACE_ELEMENTS < 32 * iterations
+            golden_tensor = torch.where(
+                written, golden_tensor, src_A.flatten().to(golden_tensor.dtype)
+            )
 
     configuration = build_eltwise_unary_sfpu_config(
         formats,
@@ -2523,6 +2582,7 @@ def eltwise_unary_sfpu(
         mm_throttle=mm_throttle,
         scan_chain=scan_chain,
         cumsum_compensated=cumsum_compensated,
+        input_offset=input_offset,
     )
 
     if is_perf and not collect_result:
@@ -2604,6 +2664,7 @@ def build_eltwise_unary_sfpu_config(
     mm_throttle=None,
     scan_chain=False,
     cumsum_compensated=False,
+    input_offset=0,
 ):
     """The templates, runtimes and stimuli the shared unary kernel reads, as one config.
 
@@ -2664,6 +2725,7 @@ def build_eltwise_unary_sfpu_config(
             *([] if mm_throttle is None else [MM_THROTTLE(mm_throttle)]),
             SFPU_SCAN_CHAIN(scan_chain),
             SFPU_CUMSUM_COMPENSATED(cumsum_compensated),
+            *([] if input_offset == 0 else [SFPU_INPUT_OFFSET(input_offset)]),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
