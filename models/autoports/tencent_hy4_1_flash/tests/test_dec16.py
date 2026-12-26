@@ -156,7 +156,7 @@ class Sparse:
         bad = [int((a != b).sum()) for a, b in zip(got, self.h)]
         check("pool in DRAM: the new rows and keys and nothing else", not any(bad), f"{bad} words differ")
 
-    def o(self, d, t):
+    def o(self, d, t, parts=False):
         """[16, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64"""
         w = lambda n: d.hc.w(f"model.layers.{self.l}.self_attn." + n).astype(np.float64)
         kv, sink, out = w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192], np.exp(w("learnable_sink_param").reshape(-1, 1)), []
@@ -166,7 +166,10 @@ class Sparse:
             p = (gr[:, None] * 4 + np.arange(4)).reshape(-1)
             p = p[p <= n]
             q = self.q[i]
-            z = np.exp((np.einsum("hk,hkl->hl", q[:, :192], kv) @ self.lat[p].T + q[:, 192:] @ self.kr[p].T) / 16)
+            qv = np.einsum("hk,hkl->hl", q[:, :192], kv)
+            z = np.exp((qv @ self.lat[p].T + q[:, 192:] @ self.kr[p].T) / 16)
+            if parts:  # of the only user: query on the latents, rotary query, sums, their divisor without the sink
+                return qv, q[:, 192:], z @ self.lat[p], z.sum(1)
             out.append(z @ self.lat[p] / (z.sum(1, keepdims=True) + sink))
         return np.stack(out)
 
@@ -281,8 +284,26 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         rep("q (normed)", r.b16(W[0], M.Q, 1024), st("q_a_norm", t), 1e-2)
         rep("q plain", flat(h(M.QP, 192)[:, ::4]), q[:, :, :192].reshape(16, -1), 1e-2)
         rep("q rope", flat(h(M.OQR, 64)[:, 3::4]), q[:, :, 192:].reshape(16, -1), 1e-2)
-        kva = r.parts(W, M.DKV, 736).sum(1)
-        rep("kv_a, rope part", kva[..., 512:576], st("k_rot_pre", t), 1e-2)
+        # the last job is still where the one-user kernels work: its query on a K core, its sums on the lanes
+        u = int(np.flatnonzero(t >= 0)[-1]) if (t >= 0).any() else 0
+        S, k0 = D.S, M.DBLK
+        qv, qr, num, den = sp.o(d, t[u : u + 1], parts=True)
+        qat = lambda k: k0 + S.QV + (k if k < 8 else 8 if k == 16 else k + 1 if k < 16 else 17) * 2048
+        tile = lambda a: a.reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
+        raw16 = lambda core, a, n: (r.raw(core, a, n, np.uint16).astype(np.uint32) << 16).view(np.float32)
+        q18 = np.concatenate([tile(raw16(d.r.k[0], qat(k), 1024)[0]) for k in range(18)], 1)
+        rep("last job: query on the latents", q18[:, :512], qv, 1e-2)
+        rep("last job: rotary query", q18[:, 512:], qr, 1e-2)
+        got = np.zeros((4, 4, 8, 512)), np.zeros((4, 4, 8))  # owner chip, chip of the part, head
+        for o in range(4):
+            for c in range(4):
+                for l, core in enumerate(d.r.lanes):
+                    a = M.LDSA + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
+                    got[0][o, c, l * 4 : l * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
+                    got[1][o, c, l * 4 : l * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
+        rep("last job: sums", got[0].sum(1).reshape(32, 512), num, 1e-2)
+        rep("last job: divisors", got[1].sum(1).reshape(1, 32), den[None], 1e-2)
+        print("RES   divisors, heads 0-3, by chip", got[1][0, :, :4].round(2).tolist(), "reference", den[:4].round(2).tolist())
         ol = h(M.OL, 512)
         check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
