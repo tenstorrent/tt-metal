@@ -66,7 +66,7 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 | GPQA Diamond, all 198 | b7 | **179/198 = 90.4 %** [85.5, 93.8] | report only | none | 0.64 h | 709 with 16 users | 0 of 120555 |
 | AA-Omniscience v1.1, 300 public questions | b7 | **index -3.0** [-10.7, 4.7]; correct 21.7 % [17.4, 26.7], hallucination rate 31.5 % [25.9, 37.7] | report only | -5.9 (full private set, other grader) | 0.41 h, grading included | 707 with 16 users | 0 of 79639 |
 
-b10: DeepSWE 1636 requests, none flagged; Go 5/6, TypeScript 4/6, Python 4/6, Rust 1/1, JavaScript 1/1; largest context 325,193 tokens (median 135,784), 98.8 % of the prompt tokens from the prefix cache. Terminal-Bench 207 requests; failed:
+b10: DeepSWE 1636 requests, none flagged; Go 5/6, TypeScript 4/6, Python 4/6, Rust 1/1, JavaScript 1/1; largest context 325,193 tokens (median 135,784), 98.9 % of 185.9 M prompt tokens from the prefix cache. Terminal-Bench 207 requests; failed:
 raman-fitting, as on b7. No agent timeout, harness error or preemption in any of the three. The audit stopped at three solves, all read and clean: dasel-html-document-format sent one header request to the Go module proxy, a name its container
 cannot resolve; mteb-retrieve and sam-cell-seg as on b7. One Omniscience reply (omni-294) repeats `"???"` up to the 120,000-token cap, as omni-227 did on b7; all other flags are foreign words the model recalls on purpose.
 
