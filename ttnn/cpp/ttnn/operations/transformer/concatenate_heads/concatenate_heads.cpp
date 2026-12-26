@@ -7,6 +7,7 @@
 #include "ttnn/operations/experimental/transformer/nlp_concat_heads/device/nlp_concat_heads_device_operation.hpp"
 #include "ttnn/operations/data_movement/squeeze/squeeze.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 
 using namespace tt::tt_metal;
 
@@ -42,6 +43,25 @@ ttnn::Tensor concatenate_heads(
             ? ttnn::to_memory_config(
                   input_tensor, MemoryConfig{TensorMemoryLayout::INTERLEAVED, resolved_mem_config.buffer_type()})
             : input_tensor;
+
+    if (actual_input.logical_volume() == 0) [[unlikely]] {
+        // The sharded program derives its output shard shape from nonempty input tiles.
+        TT_FATAL(!actual_input.is_sharded(), "Empty concatenate_heads requires an interleaved output");
+        using Op = ttnn::experimental::prim::NLPConcatHeadsDeviceOperation;
+        const Op::operation_attributes_t args{.output_mem_config = resolved_mem_config, .runtime_rows = runtime_rows};
+        Op::validate_on_program_cache_miss(args, actual_input);
+        if (runtime_rows) {
+            Op::validate_on_program_cache_hit(args, actual_input);
+        }
+        const auto& input_shape = actual_input.logical_shape();
+        ttnn::Shape output_logical_shape({input_shape[0], input_shape[2], input_shape[1] * input_shape[3]});
+        return create_device_tensor(
+            TensorSpec(
+                output_logical_shape,
+                TensorLayout(actual_input.dtype(), PageConfig(Layout::TILE), resolved_mem_config)),
+            actual_input.device(),
+            actual_input.tensor_topology());
+    }
 
     auto output = ttnn::prim::nlp_concat_heads(actual_input, memory_config, runtime_rows);
 
