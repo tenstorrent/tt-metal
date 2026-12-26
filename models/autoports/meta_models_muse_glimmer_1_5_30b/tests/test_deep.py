@@ -1,5 +1,6 @@
 """Plain decode at deep positions. Contexts repeat a pool of blocks; every row has its own last block. Checks: each lane gives the same
 logits twice, and the 16-row and the 4-row lane give those of the one-row lane, bit for bit."""
+import sys
 import numpy as np, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import generator as G
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
