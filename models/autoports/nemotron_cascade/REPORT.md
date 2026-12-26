@@ -1,4 +1,4 @@
-Current item — pin final job sequence and model defaults | 2026-12-26T22:20:47Z | Next — nine-layer precision decision and targeted gate timing | B1 32768 DRAM 67.00%
+Current item — overlap routed page gathers with the current expert up projection | 2026-12-26T22:29:26Z | Next — compare full prompt traces and merged serving | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1579,3 +1579,8 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * 31d6b2ae708 20261226-221844 185.041 s. Reject the nine-layer expert format. Agent 473/479 mean .0125838, p95 .0223680 above .020 and bucket 767–894 .0888765 above .085. Short 123/128 .0072182/.0182709, long 354/358 .0022424/.0006714. Pro cropped 476/488 .0034037/.0122986, full 480/488 .0008522/.0042071. The command stopped at the accuracy check as intended. No serving or speed trial for this format.
 * Added [qualify.sh](qualify.sh), documented in the model README. This runs the same frozen jobs as development with one revision recorded in the output directory and no model overrides. Subsequent reporting edits do not change which version was measured.
+
+### Full-decoder targeted transfers and next-row packing
+
+* cf0c37e8cd6 20261226-222149, 304.054 s. Targeted vs control exactly equal over 156762112 active logits and 4888 sampled rank IDs, all 23 route counts per step and rank, and after 96 additional uninterrupted traces. For B2/4/6/8/16 the 96-step improvements in µs at 4096 were 147.95/146.54/149.60/149.00/188.33 and at 32768 149.28/145.87/153.88/147.22/185.91. On varying tokens, 12 paired steps per case, median B2/4/6/8/16 gain at 32768 149.77/134.73/144.98/126.92/168.47 µs, 5 of 6 and 15 of 16 at 4096 146.09/188.69. This includes BFP8_B after attention 42 and full temperature/top-p sampling. Wait for the remaining BF16 occupancy sweep.
+* Estimate .26 h plus .05 h on device. One page uses about 31 waves per layer. Each performs three arrangements of up to 32 rows on each of 84 cores, issuing a pair of packets for each row. At 20–35 issue cycles per packet, one arrangement costs .95–1.66 µs. Input packing for the next wave could overlap the current up product (at least 3.98 µs). Reuse CB22 after the initial scatter barrier. Also precompute tile offsets centrally during scheduling, and try a single packet configuration per local copy. Target .5–1 ms on T128. Test both partial and full pages, ordinary and repeated tokens, all four rank outputs. Gate even small gains on the integrated measurements.
