@@ -46,6 +46,16 @@ done
 if [[ ${CASCADE_COMPARE_GENERATOR:-0} == 1 && -f probe.jsonl ]]; then
     shutdown_server
     trap - EXIT
+    # The outer runner inspects job.log only after this script exits.
+    # Do the same forced-worker check before opening the fabric again.
+    "$python" - <<'CHECK'
+from pathlib import Path
+from models.autoports.nemotron_cascade.job import check, unclean
+
+if unclean(0, Path("job.log")):
+    raise SystemExit("EngineCore was killed before TT teardown. Returning to the device runner.")
+check()
+CHECK
     "$python" -m models.autoports.nemotron_cascade.serving.check_generator "$PWD/probe.jsonl" 2>&1 | tee generator.log || status=1
 fi
 exit "$status"
