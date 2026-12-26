@@ -1024,3 +1024,21 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 
 * First Tau3 trial, server d6654d01b53 with bf5e5444f77. Cascade 3 served the agent, the simulated user and the judge. No score on the report-only 20 tasks vs 72.9% card. All 20 ended in harness errors after stock retries, 59 one-token stops, 15 reasoning-only stops, six reasoning-only caps, 80 failed attempts in total. 3488.615 s, 676 calls, 601971 outputs. 172.55 total and 28.76 per slot wall tokens/s, 65.19 active per user, mean TTFT 210.58 ms. 0/285158 host steps, 3881600/4188145 cached, zero preemptions. Server and client counts agree. The harness reported incomplete explicitly, then the server shut down. Treat the trial as invalid, never as a pass.
 * CPU fp32 diagnostic bb220050476. For the greedy simulated-user stop on request 10, fp32 assigned ID 1784 probability .309609, EOS 11 probability .223754, rank 2, logit gap .324760. Returning its own prior reasoning to that same simulated user moved the EOS probability to 2.733e−11 (rank 2719). With no such history the longest repeated answer re-tokenizes to the reported 65536 IDs including a 520-ID period repeating continuously over the last 62112. Original IDs are unavailable for this response. The diagnostic is based on re-tokenized text.
+
+### Long trial accounting on d6654d01b53
+
+These are pre-release observations. The server used its standard thinking template with async decode and the mixed vocabulary. The three-suite job ran for 21146.013 s. Server exit 0, harness exit 1 for incomplete Tau3. Measurements come from the three accounting.json files in snapshot 20261226-060709-d6654d01b53. Agent wall time includes tools and tests. Prompt time is the union of submitted prefill intervals. Active time counts overlapping prompt and decode intervals once.
+
+| Suite | Wall s | Active s | Prefill s | Decode s | Overlap s | Prefill share | Host gap ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Pro | 13852.155 | 13252.915 | 1410.797 | 12517.671 | 675.553 | 10.13% | .07265 |
+| Terminal | 3649.395 | 3631.713 | 190.069 | 3558.421 | 116.776 | 5.07% | .01627 |
+| Tau3 | 3488.615 | 3470.978 | 90.424 | 3412.090 | 31.537 | 2.58% | .01324 |
+
+| Suite | Tokens/s per active user | Active total | Wall total | Wall per slot | TTFT ms | Host prompt draws | Host decode steps |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Pro | 31.71 | 168.375 | 152.730 | 25.455 | 1015.47 | 0/2580 | 0/446910 |
+| Terminal | 44.25 | 149.925 | 146.37 | 36.59 | 1043.99 | 0/258 | 0/173367 |
+| Tau3 | 65.19 | 176.031 | 172.55 | 28.76 | 210.58 | 0/676 | 0/285158 |
+
+Prefill share divides prefill time by the sum of prefill and decode times. 3939/605/224 chunk records in the three suites matched 4089783/633175/306545 submitted prompt tokens with zero redundant or missing chunks. Terminal throughput includes tokens generated on disconnected requests. Four live clients and one detached request were active over 10611 steps. The final counter differed by two steps from event timing at cutoff. All results include the reported limitations of this harness.
