@@ -108,3 +108,24 @@ prefill and forces the remainder through ordinary decode, retaining
 the same suffix for comparison. `--logits-dir PATH` saves all logits
 for per-position analysis in local scratch. The normal replay still
 measures the served prefill and decode path.
+
+A follow-up with `--families --threads 3` took 0.10 h (estimate
+0.15 h, 03:10:30 to 03:16:19 UTC). Residuals remain FP32. These
+controls isolate rounding at the layer input RMS and Mamba or
+attention input projection. The first row restores the unrounded
+normalized values at the MoE gate only. The second restores them
+throughout MoE. The other two round only in the named layer family.
+
+| CPU path | Mean KL | Overall p95 | Top-1 matches | p95 511–638 | p95 767–894 |
+|---|---:|---:|---:|---:|---:|
+| Gate restored | .017520 | .007635 | 476 | .028664 | .116896 |
+| MoE restored | .013582 | .020567 | 474 | .038381 | .137260 |
+| Mamba rounded | .010793 | .010812 | 476 | .012833 | .078772 |
+| Attention rounded | .005186 | .005720 | 476 | .019152 | .064692 |
+
+Both independent families produced spikes, and restoring the router
+alone increased mean KL. The served adapter at e4345295df4 with FP32
+residuals gave 471/479 matches, KL .015198 mean and .019542 p95 on
+the agent sample. Cold and aligned restored logits were identical,
+including unscored tool outputs, for both the agent and 32K samples.
+The 32K replay gave 353/358 matches, .002312 mean and .000826 p95.

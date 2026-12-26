@@ -27,9 +27,18 @@ def observe(layer, kind, name, x):
     if name == "stock":
         return layer(x[None], is_causal=True)[0]
     hooks = []
-    if name in ("norm", "both", "both_res"):
+    family = (
+        name == "router_fp32"
+        or (name == "moe_fp32" and kind != "moe")
+        or (name == "ssm_only" and kind == "linear_attention")
+        or (name == "attn_only" and kind == "full_attention")
+    )
+    if name == "router_fp32" and kind == "moe":
+        unrounded = layer.norm(x[None])
+        hooks.append(layer.mixer.gate.register_forward_pre_hook(lambda module, args: (unrounded,)))
+    if family or name in ("norm", "both", "both_res"):
         hooks.append(layer.norm.register_forward_hook(round_output))
-    if name in ("projection", "both", "both_res"):
+    if family or name in ("projection", "both", "both_res"):
         if kind == "linear_attention":
             hooks.append(layer.mixer.in_proj.register_forward_hook(round_output))
         elif kind == "full_attention":
@@ -49,6 +58,7 @@ def main():
     parser.add_argument("weights", type=Path)
     parser.add_argument("golden", type=Path)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--families", action="store_true", help="Isolate router and mixer families")
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     model = Checkpoint(args.weights)
@@ -58,12 +68,17 @@ def main():
         raise ValueError("Expected the fixed agent trajectory with 512 prompt and 512 decode tokens")
     x = torch.nn.functional.embedding(ids, model.weight("backbone.embeddings.weight"))
     branches = ("stock", "streamed", "residual", "norm", "projection", "both", "both_res")
+    if args.families:
+        branches = ("router_fp32", "moe_fp32", "ssm_only", "attn_only")
     states = {key: x.clone() for key in branches}
     for i, kind in enumerate(model.config.layers_block_type):
         layer = model.block(i)
         for key in branches:
             states[key] = observe(layer, kind, key, states[key])
         del layer
+        if args.families:
+            print(i, kind, flush=True)
+            continue
         delta = (states["stock"] - states["streamed"]).norm() / states["stock"].norm()
         print(f"{i} {kind} stock/streamed rel={delta.item():.8g}", flush=True)
     for key in branches:
