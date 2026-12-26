@@ -130,7 +130,8 @@ snapshots, on a pool of 65,536 tokens, two runs each; first token's logits, late
 - The queue gives 0.34 s, 6 %, about 21 ms a chunk: as expected (up to 24).
 - **The early start gives nothing measurable.** The six prompts, best of four, before -> now: 129: 62.4 -> 63.0 ms, 300: 100.8 -> 100.3, 641: 255.6 -> 255.8, 1500: 256.2 -> 254.9,
   2460: 366.0 -> 370.6, 3150: 521.6 -> 524.2. Expected were 15-20 ms at 2048. Cause not known; the two builds ran at different times under other load on the host.
-  All KL lines are those of 6ccbcdf5d03. It is merged because the two changes were tested together, not for its gain. Next: old and new in turns on one opening; without a gain it goes out again.
+  All KL lines are those of 6ccbcdf5d03. It is merged because the two changes were tested together, not for its gain. Next (tests/test_p_late.py, p_late_ab): old and new in turns
+  on one opening, 40 rounds. Rule, before the run: it stays if the mean gain at 2048 is at least 3 ms and at least three standard errors; else it goes out again.
 - What grows with the start, on the boards alone (queued runs, end to end of neighbouring chunks, mean of two): 236 ms at 0, 272 at 2048, 285, 296, 303, 305, 308, 318 at 14336, 324, 326, 334,
   331, 339, 336, 344 at 28672, 354 at 30720 (its end includes the last token's step and the wait for its logits). Predicted from 256 at 0: 279 at 2048 and 333-343 at 32K.
 
