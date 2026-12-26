@@ -1,6 +1,7 @@
 // 2D matmul, weights: every core of a grid row reads its share of a step's chunks from DRAM and multicasts them along the row.
 // M_STAGE: the core asks for its shares of all steps at once, into L1 at this offset. For matrices whose steps lie in one DRAM bank
-// each (o_proj: decode's layout): step by step only an eighth of the DRAM would work.
+// each (o_proj: decode's layout): step by step only an eighth of the DRAM would work. A core starts with its t[1]-th read, so that the
+// first reads of all cores go to all banks: requests to a bank that is busy hold up those behind them to other banks.
 #include "p_m.hpp"
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(0), base = get_common_arg_val<uint32_t>(1);
@@ -9,14 +10,21 @@ void kernel_main() {
     const volatile uint32_t* t = W32(B + TAB);
     const uint32_t n = t[0];
     const uint64_t row = get_noc_multicast_addr(x0, y, x1, y, 0);
+    [[maybe_unused]] const uint32_t begin = t[1];
     t += 4;
 #ifdef M_STAGE
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     uint32_t from = B + M_STAGE;
-    for (uint32_t k = 0, a = from; k < n; a += t[4 * k + 2], ++k) {
-        noc_async_read_set_trid(1 + k);
-        noc_async_read(get_noc_addr_from_bank_id<true>(t[4 * k + 1] & 7, base + (t[4 * k + 1] >> 3 << 6)), a, t[4 * k + 2]);
-    }
+    const auto ask = [&](uint32_t k0, uint32_t k1) {
+        uint32_t a = from;
+        for (uint32_t k = 0; k < k1; a += t[4 * k + 2], ++k) {
+            if (k < k0) continue;
+            noc_async_read_set_trid(1 + k);
+            noc_async_read(get_noc_addr_from_bank_id<true>(t[4 * k + 1] & 7, base + (t[4 * k + 1] >> 3 << 6)), a, t[4 * k + 2]);
+        }
+    };
+    ask(begin, n);
+    ask(0, begin);
     noc_async_read_set_trid(0);
 #endif
     uint32_t i = 0, others = 0;

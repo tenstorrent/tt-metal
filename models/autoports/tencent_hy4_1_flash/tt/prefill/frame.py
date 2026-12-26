@@ -93,7 +93,7 @@ class Matmul:
         self.rows = [max(0, min(self.per, R - x * self.per)) for x in range(S.COLS)]
         self.nc, self.cols, self.in1 = max(len(c) for c, _, _ in P), max(len(c) for _, c, _ in P), max(b for _, _, b in P)
         self.stage, self.share, self.most = None, 0, 0  # L1 offset where a core gathers its weights of all steps (None: step by step); bytes, reads
-        im = np.zeros((110, MIMG), np.uint8)
+        im, load = np.zeros((110, MIMG), np.uint8), np.zeros((64, 8), np.int64)  # load: bytes that the cores ask of a bank with their q-th read
         for i, (x, y) in enumerate(GRID):
             ch = P[y][0]
 
@@ -104,7 +104,12 @@ class Matmul:
 
             put(0x200, [[c.ofs, c.ct, c.kn, c.kofs, c.col, c.fmt == "bf16", c.first and not keep, c.cofs | c.stride << 8] for c in ch])
             reads = [(s, b | a // 64 << 3, c.bytes, c.ofs) for s in range(steps) for j, c in enumerate(ch) for b, a in [c.addr[s]] if (j + s * len(ch)) % S.COLS == x]
-            put(0x800, [(len(reads), 0, 0, 0)] + reads)
+            n = len(reads)
+            ask = lambda b: [((q, reads[(b + q) % n][1] & 7), reads[(b + q) % n][2]) for q in range(n)]
+            begin = min(range(n), key=lambda b: sum((2 * load[at] + v) * v for at, v in ask(b)), default=0)
+            for at, v in ask(begin):
+                load[at] += v
+            put(0x800, [(n, begin, 0, 0)] + reads)
             self.share, self.most = max(self.share, sum(r[2] for r in reads)), max(self.most, len(reads))
             put(0x700, [xy[x, j][1] for j in range(S.ROWS)])
         self.image = im
