@@ -197,7 +197,7 @@ class Decode:
             tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores), f32(59, 12, cores)
             cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
             if not self.groups:
-                e32(48, 5, cores)
+                q32(48, 5, cores)
 
         kvring = lambda cores: cb(self.kv_ring * KVB, cores, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))  # noqa: E731
 
@@ -205,7 +205,7 @@ class Decode:
             if self.groups:
                 for cores in ([c for c in sd if c in sc], [c for c in sd if c not in sc]):
                     if cores:
-                        e32(48, 5 * 4, cores)
+                        q32(48, 5 * 4, cores)
 
         act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
         if self.halves & 1:

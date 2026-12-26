@@ -42,7 +42,7 @@ constexpr uint32_t P_TAB = 32;   // cos A x 2, sin A x 2, cos B x 2, sin B x 2 (
 constexpr uint32_t P_NRM = 33, P_SCALE = 34, P_Q = 35, P_KV = 36, P_G = 37, P_INVX = 38;
 constexpr uint32_t P_R2 = 39;    // [8 groups][5] x fp32, 8 rows
 constexpr uint32_t P_OUT = 40, T_PIN = 41, T_R2 = 42;
-// SDPA cores, tiles of 8 rows (a row per head)
+// SDPA cores, tiles of 8 rows (a row per head), EACC of 16
 constexpr uint32_t KRING = 45, KV = 46;  // KV blocks: 64-B units / bfp8 tiles
 constexpr uint32_t E = 47;               // exp(scores), bf16
 constexpr uint32_t EACC = 48, R_OUT = 49, T_Q = 51, T_R1 = 52, R1_OUT = 53;
