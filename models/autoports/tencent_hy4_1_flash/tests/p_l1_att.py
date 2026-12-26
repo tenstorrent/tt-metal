@@ -42,6 +42,14 @@ def swa(b, P):
     first = lambda i: max(0, min(i * ATT, R) + prior - 16)
     kvr = (R + prior + G - 1) // G
     last = 2 if PASSES == 1 else 4
+    # multicasts: each sender waits for its own acknowledgements; a core asks for the next train only when the count of the last is here
+    line = lambda c, d: (*GRID[c], *GRID[d])
+    for g0 in (0,) if PASSES == 2 else (0, G):
+        for j in range(8):
+            b.cast("p_k_a.cpp", 0, core_of(g0, j), line(core_of(g0 + 1, j), core_of(min(g0 + G, 11) - 1, j)), ("own", core_of(g0, j)), receipt=True)
+    for g in range(13 if PASSES == 2 else 12):
+        b.cast("p_k_a.cpp", 0, core_of(g, 0), line(core_of(g, 1), core_of(g, 7)), ("own", core_of(g, 0)), receipt=True)
+    b.cast("p_k_b.cpp", 1, 109, (0, 0, 10, 9), "barrier")
     for i, (x, y) in enumerate(GRID):
         a = lambda kind, label, off, size, src, p, **v: b.add(kind, label, v.pop("core", i), B + off, size, "p_k_" + src, p, **v)
         n = rows(x)
@@ -295,6 +303,8 @@ def d3a(b, P):
             for nme, size, src in (("P_W", 30 * WPAGE, "b"), ("P_QN", 32 * T16, "b"), ("P_ROPE", 2 * T32, "b"), ("P_ONES", T16, "b"), ("P_Q", 6 * T16, "c"), ("P_QV", 18 * T16, "c"), ("P_E", HALF * T16, "c"), ("P_N", 17 * T32, "c")):
                 a("W", nme, D[nme], size, src, sync=nme)
             a("W", "part", D["P_PART"], n * PART, "c", own=True)
+        for box in (((0, 8, 7, 9), (8, 0, 9, 7)) if s == 2 else ((0, s * 4, 7, s * 4 + 3),)) if n else ():  # sender 0 alone, acknowledged
+            b.cast("p_d3_s.cpp", 0, sender_core(s, 0), box, ("set", s))
         for m in range(4):
             a = lambda kind, label, off, size, src, p=0, **v: b.add(kind, label, sender_core(s, m), B + off, size, "p_d3_" + src, p, **v)
             a("R", ("image", "zero"), 0x200, 0x1C0, "*", fresh=False)

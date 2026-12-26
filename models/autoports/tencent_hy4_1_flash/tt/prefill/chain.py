@@ -100,20 +100,18 @@ class Chain:
             if l != self.stop:
                 o += self.O[k].programs(W.buf[l])
                 s = self.mlp if l else self.dense
-                o += self.after_att[k, bool(l)].programs(self.consts, 2 * l, s.images(self.bias[l], l, W.off[l]) if l else s.images())
-                o += [self.park.program(True)] if self.park else []
-                o += s.programs(W.buf[l], self.down[l], W.off[l]["expert_base"], l, W.off[l]) if l else s.programs(W.buf[0], self.down[0])
-                o += [self.park.program(False)] if self.park else []
-                n = "moe" if l else "dense"
+                o += self.after_att[k, bool(l)].programs(self.consts, 2 * l, s.images(self.bias[l], l, W.off[l]) if l else s.images(), park=None if l else self.park)  # the MLP with experts parks itself
+                o += s.programs(W.buf[l], self.down[l], W.off[l]["expert_base"], l, W.off[l], park=self.park) if l else s.programs(W.buf[0], self.down[0])
+                n, back = "moe" if l else "dense", None if l else self.park
                 if nxt is None:
-                    o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1)
+                    o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1, unpark=back)
                 elif nxt in el:
                     e = self.before["engram", kind(nxt)]
-                    o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1)
+                    o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1, unpark=back)
                     o += self.eng.programs(W.buf[nxt], self.vec[nxt], self.econ, el.index(nxt), e.d["B_PART"], nxt, W.off[nxt])
                     o += e.programs(self.consts, F.START + 1 + L.ENGRAM.index(nxt), self._into(nxt))
                 else:
-                    o += self.after_mlp[n, kind(nxt)].programs(self.consts, 2 * l + 1, self._into(nxt))
+                    o += self.after_mlp[n, kind(nxt)].programs(self.consts, 2 * l + 1, self._into(nxt), unpark=back)
             out += [(l, *p) for p in o]
         return out
 

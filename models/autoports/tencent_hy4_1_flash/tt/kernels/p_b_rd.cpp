@@ -1,7 +1,9 @@
-// Prefill, layer boundary: norms and F of this core's hidden tiles from DRAM; the root's constants.
+// Prefill, layer boundary: norms and F of this core's hidden tiles from DRAM; the root's constants. LOADED: the shuffle before has
+// brought them (p_side.hpp).
 #include "api/dataflow/dataflow_api.h"
 #include "p_b.hpp"
 void kernel_main() {
+#ifndef LOADED
     const uint32_t B = get_common_arg_val<uint32_t>(0), base = get_common_arg_val<uint32_t>(1), first = get_common_arg_val<uint32_t>(2) * 32, k0 = get_arg_val<uint32_t>(0);
     constexpr uint32_t PAGE = 16384, PER = 3, SIZE = 5120;  // tt/prefill/constants.py
     auto at = [&](uint32_t page, uint32_t o) { return get_noc_addr_from_bank_id<true>(page & 7, base + (page >> 3) * PAGE + o); };
@@ -16,6 +18,7 @@ void kernel_main() {
     noc_async_read(at(first, PER * SIZE), B + B_K, 512);
 #endif
     noc_async_read_barrier();
+#endif
     cb_reserve_back(H_PAR, 1);
     cb_push_back(H_PAR, 1);
 }
