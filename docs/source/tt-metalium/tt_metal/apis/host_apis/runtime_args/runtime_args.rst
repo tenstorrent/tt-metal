@@ -1,9 +1,9 @@
 Runtime Arguments
 ==================
 
-.. doxygenfunction:: tt::tt_metal::SetRuntimeArgs(const Program &program, KernelHandle kernel_id, const std::variant<CoreCoord,CoreRange,CoreRangeSet> &logical_core, ttsl::Span<const uint32_t> runtime_args)
+.. doxygenfunction:: tt::tt_metal::SetRuntimeArgs(const Program &program, KernelHandle kernel, const std::variant<CoreCoord,CoreRange,CoreRangeSet> &core_spec, ttsl::Span<const uint32_t> runtime_args)
 
-.. doxygenfunction:: tt::tt_metal::SetRuntimeArgs(const Program &program, KernelHandle kernel_id, const std::variant<CoreCoord,CoreRange,CoreRangeSet> &logical_core, std::initializer_list<uint32_t> runtime_args)
+.. doxygenfunction:: tt::tt_metal::SetRuntimeArgs(const Program &program, KernelHandle kernel, const std::variant<CoreCoord,CoreRange,CoreRangeSet> &core_spec, std::initializer_list<uint32_t> runtime_args)
 
 .. doxygenfunction:: tt::tt_metal::SetRuntimeArgs(const Program &program, KernelHandle kernel, const std::vector< CoreCoord > & core_spec, const std::vector< std::vector<uint32_t> > &runtime_args)
 
