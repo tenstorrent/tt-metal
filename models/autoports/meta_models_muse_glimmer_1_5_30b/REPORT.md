@@ -1,4 +1,4 @@
-**Status:** current item: rows not stored at multiples of 8192 tokens under speculation (defect in every speculating build so far): test and fix | started: 2026-12-26T21:53Z | next: build b11 with the fix and, if it passes, the shorter 32-row cycle; all checks and gated evals again | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: three defects of all builds so far fixed (storage at multiples of 8192, shared prefixes within a prefill call, dead streams); full checks on the build with the fixes | started: 2026-12-26T21:53Z | next: build b11 with the fix and, if it passes, the shorter 32-row cycle; all checks and gated evals again | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -127,6 +127,12 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 | 131072 | 22.95 | 8.43 | 37 % |
 
 ## Defects found and fixed in the model
+- **A prompt could be computed over a shared prefix that was not written yet** (every build b1 to b10, with and without speculation; found 2026-12-26 22:16Z by a review of the code, fixed in d520eb6281f). A prefill call can hold the rest of prompt A and a
+  new prompt C with the same beginning. vLLM hashes A's blocks when it schedules them, so C gets a prefix hit on blocks that A writes in this very call, and the plugin puts new requests first: C read them before they were written. C's
+  reply, and the blocks of it that stay in the prefix cache, were computed from what the blocks held before, possibly another request's K, V. It needs two requests with a common beginning of more than a chunk (4096 tokens) that start close together while others decode:
+  agents with one system prompt. Shown with the plugin's scheduler on the host and over the stand-in; not looked for in the recorded evals. Rows now run by their starts, so the writer comes first.
+- **A new request could go on in a dead one's text** (b4 to b10, same review, d520eb6281f). It needed the same explicit seed and sampling, the same blocks, length and first token, a request that ended within two tokens, and a different text only in the last partial block. A
+  prefill now ends the streams whose blocks it writes. The same change stops a dead request's last cycle from hiding a new prompt from the drafter (drafts only; 35 of 40 trials on the host).
 - **K, V stored in the wrong block at multiples of 8192 tokens from 16384 on, under speculation** (since 34d0fe80ae8: every build b4 to b10; found 2026-12-26 21:50Z by reading the kernel after a NaN in new code; fixed in a5e089cf685). In the 13
   full-attention layers up to 4 rows of a request share their blocks once the request's first row is past 8192 tokens. When such a group of rows crossed a multiple of 8192, the rows before it were stored through the page-table entry 64 blocks
   further on. Where that entry is 0 (the null block) the K, V of a few generated tokens were missing. The speculator's table was not cleared behind a request's blocks, so where the rows had held a request at least about 8192 tokens longer,
