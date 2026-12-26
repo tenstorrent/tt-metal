@@ -9,8 +9,10 @@
 //
 //   ready : (link 0) multicast one increment of the hub's ready counter of every chip in my direction;
 //   go    : wait until the hub says every chip in my direction has started this call;
-//   data  : the chunks the port reader stages (own slice), into the same output pages of every chip in range; the
-//           link's last chunk of row r is a fused write + increment of counter[slot(r)][p] on row r's stats core.
+//   data  : the packets the port reader stages (own slice; run_pages tiles of up to 4 in-bank pieces, a scatter write),
+//           into the same output pages of every chip in range; the packet holding the link's last piece of row r
+//           carries the increment of counter[slot(r)][p] on row r's stats core (fused into a packet of <= 2 pieces,
+//           else a header-only flushed increment right after it).
 
 #include <cstdint>
 
@@ -59,7 +61,7 @@ void kernel_main() {
     const uint32_t p = get_arg_val<uint32_t>(a++);
     const uint32_t link = get_arg_val<uint32_t>(a++);
     const uint32_t num_links = get_arg_val<uint32_t>(a++);
-    const uint32_t total = get_arg_val<uint32_t>(a++);                               // chunks I send (host-counted)
+    const uint32_t total = get_arg_val<uint32_t>(a++);                               // packets I send (host-counted)
     const uint16_t dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));  // first-hop neighbour
     const uint16_t dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
     uint16_t hops[4];
@@ -95,11 +97,18 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go)), 1);
     }
+    // Row r's arrival counter: counter[slot(r)][p] on row r's stats core.
+    auto row_counter = [&](uint32_t r) -> uint64_t {
+        const uint32_t s = r / rows_per_stats;
+        const uint32_t slot = r - s * rows_per_stats;
+        const uint32_t e = get_arg_val<uint32_t>(stats_idx + s);
+        return get_noc_addr(e >> 16, e & 0xffff, counters + (slot * G + p) * 4);
+    };
     {
         MaybeDeviceZoneScope("AGR-PS-DATA");
         uint32_t chunks_left = total;
         uint32_t h = 0, unflushed = 0;
-        for_each_own_chunk(
+        for_each_own_packet(
             rows,
             GWt,
             Wt,
@@ -108,40 +117,76 @@ void kernel_main() {
             run_pages,
             link,
             num_links,
-            [&](uint32_t r, uint32_t, uint32_t out_page, uint32_t n, bool last_of_row) {
+            [&](const uint32_t*,
+                const uint32_t* out_pg,
+                const uint32_t* ns,
+                uint32_t k,
+                uint32_t tiles,
+                uint32_t inc_row) {
                 cb_wait_front(cb, run_pages * (unflushed + 1));
                 const uint32_t src = get_read_ptr(cb) + unflushed * chunk_bytes;
-                const uint32_t bytes = n * page_bytes;
-                const uint64_t dst = out.get_noc_addr(out_page, 0, 0);
+                const uint32_t bytes = tiles * page_bytes;
                 volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[h];
                 h = (h + 1 == group) ? 0 : h + 1;
+                const bool inc = inc_row < rows;
+                const uint64_t cnt = inc ? row_counter(inc_row) : 0;
 #ifdef AGR_ABL_XPORT
                 // ablation: no payload; the row's arrival increment still goes (header only)
                 (void)src;
-                (void)dst;
-                if (last_of_row) {
-                    const uint32_t s = r / rows_per_stats;
-                    const uint32_t slot = r - s * rows_per_stats;
-                    const uint32_t e = get_arg_val<uint32_t>(stats_idx + s);
-                    const uint64_t cnt = get_noc_addr(e >> 16, e & 0xffff, counters + (slot * G + p) * 4);
+                (void)out_pg;
+                (void)ns;
+                (void)k;
+                (void)bytes;
+                if (inc) {
                     hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{cnt, 1, true});
                     conn.wait_for_empty_write_slot();
                     conn.send_payload_flush_non_blocking_from_address(
                         reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
                 }
 #else
-                if (last_of_row) {
-                    const uint32_t s = r / rows_per_stats;
-                    const uint32_t slot = r - s * rows_per_stats;
-                    const uint32_t e = get_arg_val<uint32_t>(stats_idx + s);
-                    const uint64_t cnt = get_noc_addr(e >> 16, e & 0xffff, counters + (slot * G + p) * 4);
-                    hdr->to_noc_fused_unicast_write_atomic_inc(
-                        NocUnicastAtomicIncFusedCommandHeader{dst, cnt, 1, true}, bytes);
+                // the increment rides in a packet of <= 2 pieces (fused write / scatter write + increment), else
+                // follows it as a header-only packet (hdrs[group], free after the fence)
+                bool separate_inc = false;
+                if (k == 1) {
+                    const uint64_t dst = out.get_noc_addr(out_pg[0], 0, 0);
+                    if (inc) {
+                        hdr->to_noc_fused_unicast_write_atomic_inc(
+                            NocUnicastAtomicIncFusedCommandHeader{dst, cnt, 1, true}, bytes);
+                    } else {
+                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
+                    }
+                } else if (inc && k == 2) {
+                    hdr->to_noc_fused_unicast_scatter_write_atomic_inc(
+                        NocUnicastScatterAtomicIncFusedCommandHeader{
+                            {out.get_noc_addr(out_pg[0], 0, 0), out.get_noc_addr(out_pg[1], 0, 0)},
+                            cnt,
+                            {static_cast<uint16_t>(ns[0] * page_bytes)},
+                            1,
+                            true},
+                        bytes);
                 } else {
-                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
+                    uint64_t addrs[4];
+                    uint16_t sizes[3];
+                    for (uint32_t i = 0; i < k; ++i) {
+                        addrs[i] = out.get_noc_addr(out_pg[i], 0, 0);
+                        if (i + 1 < k) {
+                            sizes[i] = static_cast<uint16_t>(ns[i] * page_bytes);
+                        }
+                    }
+                    hdr->to_noc_unicast_scatter_write(
+                        NocUnicastScatterCommandHeader(addrs, sizes, static_cast<uint8_t>(k)), bytes);
+                    separate_inc = inc;
                 }
                 conn.wait_for_empty_write_slot();
                 conn.send_current_slot_non_blocking(src, bytes, reinterpret_cast<uint32_t>(hdr));
+                if (separate_inc) {
+                    volatile tt_l1_ptr PACKET_HEADER_TYPE* ih = hdrs[group];
+                    noc_async_writes_flushed();  // the previous send from this header has left
+                    ih->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{cnt, 1, true});
+                    conn.wait_for_empty_write_slot();
+                    conn.send_payload_flush_non_blocking_from_address(
+                        reinterpret_cast<uint32_t>(ih), sizeof(PACKET_HEADER_TYPE));
+                }
 #endif
                 --chunks_left;
                 if (++unflushed == group || chunks_left == 0) {

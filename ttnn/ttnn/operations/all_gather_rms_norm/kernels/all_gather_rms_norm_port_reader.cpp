@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // all_gather_rms_norm — port reader (RISCV_1 / NoC0), one per (direction, link). Adapted from the fabric_all_gather
-// example's port reader: reads this port's chunks of the chip's OWN input slice into the chunk CB, in batches of
-// `group` chunks (the CB holds 2 x group, so a reservation never wraps). No relays: the fabric multicast copies each
-// packet into every chip of the direction.
+// example's port reader: reads this port's packets of the chip's OWN input slice into the chunk CB (one
+// run_pages-tile slot per packet, its in-bank pieces back to back), in batches of `group` packets (the CB holds
+// 2 x group, so a reservation never wraps). No relays: the fabric multicast copies each packet into every chip of the
+// direction.
 
 #include <cstdint>
 
@@ -29,12 +30,12 @@ void kernel_main() {
     const uint32_t p = get_arg_val<uint32_t>(a++);
     const uint32_t link = get_arg_val<uint32_t>(a++);
     const uint32_t num_links = get_arg_val<uint32_t>(a++);
-    uint32_t chunks_left = get_arg_val<uint32_t>(a++);  // host-counted
+    uint32_t chunks_left = get_arg_val<uint32_t>(a++);  // packets, host-counted
 
     const auto in = TensorAccessor(in_args, in_addr, page_bytes);
     MaybeDeviceZoneScope("AGR-PR-READ");
     uint32_t batch = 0, need = 0, pos = 0, wptr = 0;
-    for_each_own_chunk(
+    for_each_own_packet(
         rows,
         GWt,
         Wt,
@@ -43,7 +44,7 @@ void kernel_main() {
         run_pages,
         link,
         num_links,
-        [&](uint32_t, uint32_t in_page, uint32_t, uint32_t n, bool) {
+        [&](const uint32_t* in_pg, const uint32_t*, const uint32_t* ns, uint32_t k, uint32_t, uint32_t) {
             if (batch == 0) {
                 need = group - pos % group;
                 if (need > chunks_left) {
@@ -53,7 +54,11 @@ void kernel_main() {
                 wptr = get_write_ptr(cb);
             }
 #ifndef AGR_ABL_XPORT
-            noc_async_read(in.get_noc_addr(in_page), wptr + batch * chunk_bytes, n * page_bytes);
+            uint32_t dst = wptr + batch * chunk_bytes;  // the packet's pieces, back to back
+            for (uint32_t i = 0; i < k; ++i) {
+                noc_async_read(in.get_noc_addr(in_pg[i]), dst, ns[i] * page_bytes);
+                dst += ns[i] * page_bytes;
+            }
 #endif
             --chunks_left;
             if (++batch == need) {

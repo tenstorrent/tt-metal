@@ -6,8 +6,9 @@
 Per chip (op_design.md, gather-first):
   ports    one per (direction with a neighbour, link), next to its Ethernet core: the port reader stages the chip's
            own input slice, the port sender multicasts it into the same output pages of every chip in that direction
-           (a fused write + increment of the row's landing counter on the row's stats core at the link's last chunk of
-           each row). Link-0 ports announce the chip's start to the chips in range (ready fence).
+           in full run_pages-tile packets (scatter writes of up to 4 in-bank pieces, running across row ends; the
+           packet holding the link's last piece of a row carries the increment of the row's landing counter on the
+           row's stats core). Link-0 ports announce the chip's start to the chips in range (ready fence).
   hub      one fixed core: waits for the readies of every chip a direction sends to, releases that direction's ports.
   workers  (grid minus every chip's port cores minus the hub; the same cores on every chip): reader / compute /
            writer. Stats cores run ttnn.rms_norm's statistics over the full gathered row in column order (a copy of
@@ -312,18 +313,42 @@ def plan_work(Mt, GWt, n_workers):
     return work, n_stats, rps, stats_w
 
 
-def _port_chunks(Mt, Wt, num_banks, run_pages, link, num_links):
-    """Chunks one port sends (replica of for_each_own_chunk)."""
+def _port_packets(Mt, Wt, num_banks, run_pages, link, num_links):
+    """Packets one port sends (replica of for_each_own_packet's emits)."""
     nj = min(Wt, num_banks)
-    cls, total = 0, 0
+    cls, packets = 0, 0
+    k = fill = 0
+    inc = False
     for _ in range(Mt):
+        c, last_j = cls, None  # my last residue of this row
+        for j in range(nj):
+            if c == link:
+                last_j = j
+            c = (c + 1) % num_links
         for j in range(nj):
             mine = cls == link
             cls = (cls + 1) % num_links
-            if mine:
-                per = (Wt - j + num_banks - 1) // num_banks
-                total += -(-per // run_pages)
-    return total
+            if not mine:
+                continue
+            n = (Wt - j + num_banks - 1) // num_banks
+            while n > 0:
+                t = min(n, run_pages - fill)
+                ends = j == last_j and t == n
+                if k == 4 or (inc and (k == 2 or ends)):
+                    packets += 1
+                    k = fill = 0
+                    inc = False
+                    continue
+                k += 1
+                fill += t
+                n -= t
+                if ends:
+                    inc = True
+                if fill == run_pages:
+                    packets += 1
+                    k = fill = 0
+                    inc = False
+    return packets + (1 if k > 0 else 0)
 
 
 def _f32_bits(x):
@@ -578,7 +603,7 @@ def create_mesh_program_descriptor(
         hub_ports = {"fwd": [], "bwd": []}
         for (d, l), core in ch["ports"].items():
             info = ch["dirs"][d]
-            total = _port_chunks(Mt, Wt, num_banks, run_pages, l, num_links)
+            total = _port_packets(Mt, Wt, num_banks, run_pages, l, num_links)
             cx, cy = core
             port_reader_rt[cx][cy] = [x_addr, Mt, GWt, Wt, p, l, num_links, total]
             pn = node(info["peer"])

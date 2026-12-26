@@ -1,0 +1,362 @@
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_chunk_walk.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_chunk_walk.hpp
+index 61bdac362ff..24c3dbc2a77 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_chunk_walk.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_chunk_walk.hpp
+@@ -5,16 +5,23 @@
+ 
+ #include <cstdint>
+ 
+-// The chunk walk of this chip's own slice for one port (shared by the port reader and sender; replicated on the host
+-// by `_row_links`). Input tile-row r holds pages r*Wt + c; in the gathered output the slice sits at pages
+-// r*GWt + p*Wt + c. Interleaved pages c, c+B, c+2B, ... (B = DRAM banks) are consecutive in one bank in both, so a
+-// chunk is a run of up to run_pages of them: one NoC read, one fabric packet, one contiguous write on every peer.
+-// Chunk classes (row r, residue j < min(B, Wt)) are dealt round-robin to the L links (the class counter runs on across
+-// rows); this port takes the classes with class % L == link.
+-// f(row, in_page, out_page, n_pages, last_of_row): last_of_row = the port's last chunk of row r (its arrival
+-// increment).
++// The packet walk of this chip's own slice for one port (shared by the port reader and sender; replicated on the host
++// by `_port_packets`). Input tile-row r holds pages r*Wt + c; in the gathered output the slice sits at pages
++// r*GWt + p*Wt + c. Interleaved pages c, c+B, c+2B, ... (B = DRAM banks) are consecutive in one bank in both, so an
++// in-bank run of them is one NoC read and one contiguous write on every peer. Classes (row r, residue j < min(B, Wt))
++// are dealt round-robin to the L links (the class counter runs on across rows); this port takes the classes with
++// class % L == link.
++//
++// The port's in-bank runs are cut into pieces and packed into packets of exactly run_pages tiles (the last may be
++// short), up to 4 pieces per packet (a fabric scatter write), packets running across row ends: fewer, fuller packets
++// than one packet per run. The packet holding the port's last piece of row r carries row r's arrival increment; such a
++// packet holds one increment at most, and at most 2 pieces if the increment is added while it has room (fused
++// scatter write + increment). If it already holds 3-4 pieces when the row ends, the sender sends the increment as a
++// separate header-only flushed packet right after it.
++// f(in_pages, out_pages, ns, k, tiles, inc_row): k pieces (ns[i] pages from in_pages[i] / to out_pages[i]), tiles =
++// sum of ns; inc_row = the row whose increment rides on this packet, or rows (none).
+ template <typename F>
+-FORCE_INLINE void for_each_own_chunk(
++FORCE_INLINE void for_each_own_packet(
+     uint32_t rows,
+     uint32_t GWt,
+     uint32_t Wt,
+@@ -25,6 +32,14 @@ FORCE_INLINE void for_each_own_chunk(
+     uint32_t num_links,
+     F&& f) {
+     const uint32_t nj = Wt < num_banks ? Wt : num_banks;
++    uint32_t in_pg[4], out_pg[4], ns[4];
++    uint32_t k = 0, fill = 0, inc_row = rows;
++    auto emit = [&]() {
++        f(in_pg, out_pg, ns, k, fill, inc_row);
++        k = 0;
++        fill = 0;
++        inc_row = rows;
++    };
+     uint32_t cls = 0;
+     for (uint32_t r = 0; r < rows; ++r) {
+         // last residue of this row owned by my link
+@@ -50,12 +65,34 @@ FORCE_INLINE void for_each_own_chunk(
+             if (!mine) {
+                 continue;
+             }
+-            const uint32_t per = (Wt - j + num_banks - 1) / num_banks;  // pages j, j+B, ... < Wt
+-            for (uint32_t m = 0; m < per; m += run_pages) {
+-                const uint32_t n = (per - m) < run_pages ? (per - m) : run_pages;
+-                const uint32_t off = j + m * num_banks;
+-                f(r, in_base + off, out_base + off, n, j == last_j && m + run_pages >= per);
++            uint32_t n = (Wt - j + num_banks - 1) / num_banks;  // pages j, j+B, ... < Wt
++            uint32_t in = in_base + j, out = out_base + j;
++            while (n > 0) {
++                const uint32_t room = run_pages - fill;
++                const uint32_t t = n < room ? n : room;
++                const bool ends_row = j == last_j && t == n;
++                if (k == 4 || (inc_row < rows && (k == 2 || ends_row))) {
++                    emit();
++                    continue;  // recompute room for the fresh packet
++                }
++                in_pg[k] = in;
++                out_pg[k] = out;
++                ns[k] = t;
++                ++k;
++                fill += t;
++                in += t * num_banks;
++                out += t * num_banks;
++                n -= t;
++                if (ends_row) {
++                    inc_row = r;
++                }
++                if (fill == run_pages) {
++                    emit();
++                }
+             }
+         }
+     }
++    if (k > 0) {
++        emit();
++    }
+ }
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+index 2154c0eb3b4..74edf848ae4 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+@@ -2,9 +2,10 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ // all_gather_rms_norm — port reader (RISCV_1 / NoC0), one per (direction, link). Adapted from the fabric_all_gather
+-// example's port reader: reads this port's chunks of the chip's OWN input slice into the chunk CB, in batches of
+-// `group` chunks (the CB holds 2 x group, so a reservation never wraps). No relays: the fabric multicast copies each
+-// packet into every chip of the direction.
++// example's port reader: reads this port's packets of the chip's OWN input slice into the chunk CB (one
++// run_pages-tile slot per packet, its in-bank pieces back to back), in batches of `group` packets (the CB holds
++// 2 x group, so a reservation never wraps). No relays: the fabric multicast copies each packet into every chip of the
++// direction.
+ 
+ #include <cstdint>
+ 
+@@ -29,12 +30,12 @@ void kernel_main() {
+     const uint32_t p = get_arg_val<uint32_t>(a++);
+     const uint32_t link = get_arg_val<uint32_t>(a++);
+     const uint32_t num_links = get_arg_val<uint32_t>(a++);
+-    uint32_t chunks_left = get_arg_val<uint32_t>(a++);  // host-counted
++    uint32_t chunks_left = get_arg_val<uint32_t>(a++);  // packets, host-counted
+ 
+     const auto in = TensorAccessor(in_args, in_addr, page_bytes);
+     MaybeDeviceZoneScope("AGR-PR-READ");
+     uint32_t batch = 0, need = 0, pos = 0, wptr = 0;
+-    for_each_own_chunk(
++    for_each_own_packet(
+         rows,
+         GWt,
+         Wt,
+@@ -43,7 +44,7 @@ void kernel_main() {
+         run_pages,
+         link,
+         num_links,
+-        [&](uint32_t, uint32_t in_page, uint32_t, uint32_t n, bool) {
++        [&](const uint32_t* in_pg, const uint32_t*, const uint32_t* ns, uint32_t k, uint32_t, uint32_t) {
+             if (batch == 0) {
+                 need = group - pos % group;
+                 if (need > chunks_left) {
+@@ -53,7 +54,11 @@ void kernel_main() {
+                 wptr = get_write_ptr(cb);
+             }
+ #ifndef AGR_ABL_XPORT
+-            noc_async_read(in.get_noc_addr(in_page), wptr + batch * chunk_bytes, n * page_bytes);
++            uint32_t dst = wptr + batch * chunk_bytes;  // the packet's pieces, back to back
++            for (uint32_t i = 0; i < k; ++i) {
++                noc_async_read(in.get_noc_addr(in_pg[i]), dst, ns[i] * page_bytes);
++                dst += ns[i] * page_bytes;
++            }
+ #endif
+             --chunks_left;
+             if (++batch == need) {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp
+index 50f31465f93..5706da59b15 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp
+@@ -9,8 +9,10 @@
+ //
+ //   ready : (link 0) multicast one increment of the hub's ready counter of every chip in my direction;
+ //   go    : wait until the hub says every chip in my direction has started this call;
+-//   data  : the chunks the port reader stages (own slice), into the same output pages of every chip in range; the
+-//           link's last chunk of row r is a fused write + increment of counter[slot(r)][p] on row r's stats core.
++//   data  : the packets the port reader stages (own slice; run_pages tiles of up to 4 in-bank pieces, a scatter write),
++//           into the same output pages of every chip in range; the packet holding the link's last piece of row r
++//           carries the increment of counter[slot(r)][p] on row r's stats core (fused into a packet of <= 2 pieces,
++//           else a header-only flushed increment right after it).
+ 
+ #include <cstdint>
+ 
+@@ -59,7 +61,7 @@ void kernel_main() {
+     const uint32_t p = get_arg_val<uint32_t>(a++);
+     const uint32_t link = get_arg_val<uint32_t>(a++);
+     const uint32_t num_links = get_arg_val<uint32_t>(a++);
+-    const uint32_t total = get_arg_val<uint32_t>(a++);                               // chunks I send (host-counted)
++    const uint32_t total = get_arg_val<uint32_t>(a++);                               // packets I send (host-counted)
+     const uint16_t dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));  // first-hop neighbour
+     const uint16_t dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
+     uint16_t hops[4];
+@@ -95,11 +97,18 @@ void kernel_main() {
+         }
+         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go)), 1);
+     }
++    // Row r's arrival counter: counter[slot(r)][p] on row r's stats core.
++    auto row_counter = [&](uint32_t r) -> uint64_t {
++        const uint32_t s = r / rows_per_stats;
++        const uint32_t slot = r - s * rows_per_stats;
++        const uint32_t e = get_arg_val<uint32_t>(stats_idx + s);
++        return get_noc_addr(e >> 16, e & 0xffff, counters + (slot * G + p) * 4);
++    };
+     {
+         MaybeDeviceZoneScope("AGR-PS-DATA");
+         uint32_t chunks_left = total;
+         uint32_t h = 0, unflushed = 0;
+-        for_each_own_chunk(
++        for_each_own_packet(
+             rows,
+             GWt,
+             Wt,
+@@ -108,40 +117,76 @@ void kernel_main() {
+             run_pages,
+             link,
+             num_links,
+-            [&](uint32_t r, uint32_t, uint32_t out_page, uint32_t n, bool last_of_row) {
++            [&](const uint32_t*,
++                const uint32_t* out_pg,
++                const uint32_t* ns,
++                uint32_t k,
++                uint32_t tiles,
++                uint32_t inc_row) {
+                 cb_wait_front(cb, run_pages * (unflushed + 1));
+                 const uint32_t src = get_read_ptr(cb) + unflushed * chunk_bytes;
+-                const uint32_t bytes = n * page_bytes;
+-                const uint64_t dst = out.get_noc_addr(out_page, 0, 0);
++                const uint32_t bytes = tiles * page_bytes;
+                 volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[h];
+                 h = (h + 1 == group) ? 0 : h + 1;
++                const bool inc = inc_row < rows;
++                const uint64_t cnt = inc ? row_counter(inc_row) : 0;
+ #ifdef AGR_ABL_XPORT
+                 // ablation: no payload; the row's arrival increment still goes (header only)
+                 (void)src;
+-                (void)dst;
+-                if (last_of_row) {
+-                    const uint32_t s = r / rows_per_stats;
+-                    const uint32_t slot = r - s * rows_per_stats;
+-                    const uint32_t e = get_arg_val<uint32_t>(stats_idx + s);
+-                    const uint64_t cnt = get_noc_addr(e >> 16, e & 0xffff, counters + (slot * G + p) * 4);
++                (void)out_pg;
++                (void)ns;
++                (void)k;
++                (void)bytes;
++                if (inc) {
+                     hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{cnt, 1, true});
+                     conn.wait_for_empty_write_slot();
+                     conn.send_payload_flush_non_blocking_from_address(
+                         reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+                 }
+ #else
+-                if (last_of_row) {
+-                    const uint32_t s = r / rows_per_stats;
+-                    const uint32_t slot = r - s * rows_per_stats;
+-                    const uint32_t e = get_arg_val<uint32_t>(stats_idx + s);
+-                    const uint64_t cnt = get_noc_addr(e >> 16, e & 0xffff, counters + (slot * G + p) * 4);
+-                    hdr->to_noc_fused_unicast_write_atomic_inc(
+-                        NocUnicastAtomicIncFusedCommandHeader{dst, cnt, 1, true}, bytes);
++                // the increment rides in a packet of <= 2 pieces (fused write / scatter write + increment), else
++                // follows it as a header-only packet (hdrs[group], free after the fence)
++                bool separate_inc = false;
++                if (k == 1) {
++                    const uint64_t dst = out.get_noc_addr(out_pg[0], 0, 0);
++                    if (inc) {
++                        hdr->to_noc_fused_unicast_write_atomic_inc(
++                            NocUnicastAtomicIncFusedCommandHeader{dst, cnt, 1, true}, bytes);
++                    } else {
++                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
++                    }
++                } else if (inc && k == 2) {
++                    hdr->to_noc_fused_unicast_scatter_write_atomic_inc(
++                        NocUnicastScatterAtomicIncFusedCommandHeader{
++                            {out.get_noc_addr(out_pg[0], 0, 0), out.get_noc_addr(out_pg[1], 0, 0)},
++                            cnt,
++                            {static_cast<uint16_t>(ns[0] * page_bytes)},
++                            1,
++                            true},
++                        bytes);
+                 } else {
+-                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
++                    uint64_t addrs[4];
++                    uint16_t sizes[3];
++                    for (uint32_t i = 0; i < k; ++i) {
++                        addrs[i] = out.get_noc_addr(out_pg[i], 0, 0);
++                        if (i + 1 < k) {
++                            sizes[i] = static_cast<uint16_t>(ns[i] * page_bytes);
++                        }
++                    }
++                    hdr->to_noc_unicast_scatter_write(
++                        NocUnicastScatterCommandHeader(addrs, sizes, static_cast<uint8_t>(k)), bytes);
++                    separate_inc = inc;
+                 }
+                 conn.wait_for_empty_write_slot();
+                 conn.send_current_slot_non_blocking(src, bytes, reinterpret_cast<uint32_t>(hdr));
++                if (separate_inc) {
++                    volatile tt_l1_ptr PACKET_HEADER_TYPE* ih = hdrs[group];
++                    noc_async_writes_flushed();  // the previous send from this header has left
++                    ih->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{cnt, 1, true});
++                    conn.wait_for_empty_write_slot();
++                    conn.send_payload_flush_non_blocking_from_address(
++                        reinterpret_cast<uint32_t>(ih), sizeof(PACKET_HEADER_TYPE));
++                }
+ #endif
+                 --chunks_left;
+                 if (++unflushed == group || chunks_left == 0) {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+index 1bc90f9fbbd..b84a73352e4 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+@@ -6,8 +6,9 @@
+ Per chip (op_design.md, gather-first):
+   ports    one per (direction with a neighbour, link), next to its Ethernet core: the port reader stages the chip's
+            own input slice, the port sender multicasts it into the same output pages of every chip in that direction
+-           (a fused write + increment of the row's landing counter on the row's stats core at the link's last chunk of
+-           each row). Link-0 ports announce the chip's start to the chips in range (ready fence).
++           in full run_pages-tile packets (scatter writes of up to 4 in-bank pieces, running across row ends; the
++           packet holding the link's last piece of a row carries the increment of the row's landing counter on the
++           row's stats core). Link-0 ports announce the chip's start to the chips in range (ready fence).
+   hub      one fixed core: waits for the readies of every chip a direction sends to, releases that direction's ports.
+   workers  (grid minus every chip's port cores minus the hub; the same cores on every chip): reader / compute /
+            writer. Stats cores run ttnn.rms_norm's statistics over the full gathered row in column order (a copy of
+@@ -312,18 +313,42 @@ def plan_work(Mt, GWt, n_workers):
+     return work, n_stats, rps, stats_w
+ 
+ 
+-def _port_chunks(Mt, Wt, num_banks, run_pages, link, num_links):
+-    """Chunks one port sends (replica of for_each_own_chunk)."""
++def _port_packets(Mt, Wt, num_banks, run_pages, link, num_links):
++    """Packets one port sends (replica of for_each_own_packet's emits)."""
+     nj = min(Wt, num_banks)
+-    cls, total = 0, 0
++    cls, packets = 0, 0
++    k = fill = 0
++    inc = False
+     for _ in range(Mt):
++        c, last_j = cls, None  # my last residue of this row
++        for j in range(nj):
++            if c == link:
++                last_j = j
++            c = (c + 1) % num_links
+         for j in range(nj):
+             mine = cls == link
+             cls = (cls + 1) % num_links
+-            if mine:
+-                per = (Wt - j + num_banks - 1) // num_banks
+-                total += -(-per // run_pages)
+-    return total
++            if not mine:
++                continue
++            n = (Wt - j + num_banks - 1) // num_banks
++            while n > 0:
++                t = min(n, run_pages - fill)
++                ends = j == last_j and t == n
++                if k == 4 or (inc and (k == 2 or ends)):
++                    packets += 1
++                    k = fill = 0
++                    inc = False
++                    continue
++                k += 1
++                fill += t
++                n -= t
++                if ends:
++                    inc = True
++                if fill == run_pages:
++                    packets += 1
++                    k = fill = 0
++                    inc = False
++    return packets + (1 if k > 0 else 0)
+ 
+ 
+ def _f32_bits(x):
+@@ -578,7 +603,7 @@ def create_mesh_program_descriptor(
+         hub_ports = {"fwd": [], "bwd": []}
+         for (d, l), core in ch["ports"].items():
+             info = ch["dirs"][d]
+-            total = _port_chunks(Mt, Wt, num_banks, run_pages, l, num_links)
++            total = _port_packets(Mt, Wt, num_banks, run_pages, l, num_links)
+             cx, cy = core
+             port_reader_rt[cx][cy] = [x_addr, Mt, GWt, Wt, p, l, num_links, total]
+             pn = node(info["peer"])

@@ -32,6 +32,11 @@ EXPERIMENTS = int(os.environ.get("CCL_PERF_EXPERIMENTS", str(ccl_perf.CHECK_EXPE
 OUT = Path(os.environ.get("CCL_PERF_OUT", "generated/agrms_perf/latest"))
 QUICK = os.environ.get("CCL_PERF_QUICK") == "1"
 CASE = next(c for c in LOOSE_CASES if c.get("extras", {}).get("perf_focus"))
+# AGRMS_PERF_SHAPE=MxW: the focus case's config at another per-chip shape (perf guard set); label gets the shape
+_SHAPE = os.environ.get("AGRMS_PERF_SHAPE")
+if _SHAPE:
+    _m, _w = (int(v) for v in _SHAPE.split("x"))
+    CASE = {**CASE, "inputs": ((1, 1, _m, _w),)}
 
 
 def _router():
@@ -65,7 +70,7 @@ def test_perf_focus(mesh_device):
     )
     if not QUICK:
         check(call())
-    label = os.environ.get("CCL_PERF_LABEL", "perf_focus_1x1x640x1408")
+    label = os.environ.get("CCL_PERF_LABEL", "perf_focus_1x1x" + "x".join(str(v) for v in inputs[0][-2:]))
     meta = {
         "op": "all_gather_rms_norm",
         "case": label,
