@@ -32,8 +32,8 @@ class Prompt:
         valid = tokens.numel()
         if not 1 <= valid <= self.length or (self.length == 128 and valid != 128):
             raise ValueError("Bad number of prompt rows")
-        ids = torch.zeros(length // 32, 32, dtype=torch.int32)
-        ids[0, :valid] = tokens.flatten()
+        ids = torch.zeros(self.length, dtype=torch.int32)
+        ids[:valid] = tokens.flatten()
         m._copy(ids.view(-1, 32), self.ids)
         meta = torch.full((1, 32), -1, dtype=torch.int32)
         meta[0, 0] = slot
