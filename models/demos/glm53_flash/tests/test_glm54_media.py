@@ -47,6 +47,11 @@ def test_prepare_matches_hf(size, mode):
     assert media.expansion(item) == [(IMAGE_TOKEN_ID, int(grid.prod()) // 4)]
 
 
+def test_refuses_another_hidden_size(expect_error):
+    with expect_error(ValueError, "hidden_size is 4096"):
+        GLM54Media({"hidden_size": 4096})
+
+
 def test_prepare_imports_no_ttnn():
     code = (
         "import sys; from PIL import Image; from models.demos.glm53_flash.multimodal.media import GLM54Media; "

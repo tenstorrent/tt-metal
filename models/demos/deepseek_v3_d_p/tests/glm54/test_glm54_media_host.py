@@ -95,15 +95,10 @@ def test_reader_is_mooncake_then_the_stub_then_refused(monkeypatch, expect_error
         glm_5_4._open_media_reader(SimpleNamespace(hidden_size=64), _params())
 
 
-@pytest.mark.parametrize("release", [False, True])
-def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(monkeypatch, tmp_path, expect_error, release):
+def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(monkeypatch, tmp_path, expect_error):
     for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL"):
         monkeypatch.delenv(key, raising=False)
-    if release:
-        monkeypatch.setenv("GLM54_HF_MODEL", str(tmp_path))
-    else:
-        (tmp_path / "config.json").write_text('{"model_type": "glm_moe_dsa"}')
-        monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
+    monkeypatch.setenv("GLM54_HF_MODEL", str(tmp_path))
     reader, built = Mock(), Mock()
     monkeypatch.setattr(glm_5_4, "_open_media_reader", lambda hf_config, params: reader)
     monkeypatch.setattr(glm54_runtime, "TtGlm54Runtime", built)

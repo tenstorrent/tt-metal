@@ -129,8 +129,9 @@ class GLM54Media:
 
         weights_path is GLM-5.4's checkpoint directory. options["synthetic_weights"] builds the tower on seeded
         synthetic weights instead (options["seed"], default 0) and reads no weights_path. options["stub_embeddings"]
-        makes encode write stand-in embeddings, with no chip. If the build or the warm-up fails, load frees what it put
-        on the chip before it raises.
+        makes encode write stand-in embeddings, with no chip. Both are for tests only: nothing in a stored value tells
+        their rows from the real tower's. If the build or the warm-up fails, load frees what it put on the chip before
+        it raises.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"GLM-5.4 does not accept {kind}")
@@ -173,6 +174,7 @@ class GLM54Media:
             weights = load_vision_weights(weights_path)
         try:
             self._tower = TtVisionTower(mesh_device, cfg, weights)
+            del weights
             for n in range(VISION_PATCH_BUCKET, MAX_PATCHES + 1, VISION_PATCH_BUCKET):  # every padded shape encode runs
                 grid = torch.tensor([[1, 32, n // 32]])
                 _tower_call(self._tower, torch.zeros(n, cfg.patch_dim), grid, pad_to=vision_pad_patches(n))
