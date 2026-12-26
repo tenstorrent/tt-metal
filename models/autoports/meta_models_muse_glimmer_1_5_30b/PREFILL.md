@@ -232,8 +232,7 @@ without value sums 2691, without row sums 2798, exp alone 2076, packs and inits 
 
 b, the simple half of it, written before building: scores and exp in sections of 2 tiles (`PF_SCT=2`), order within a block unchanged. Exposed
 at a block's start are then 384 cycles of scores instead of 768: 192 cycles per row, 2982 -> 2790 (compute alone), 322 -> 301 s at
-1048576. Same products in the same order, so the same bits. a, after reading the in-tree users of SFPLOADMACRO: 9 slots, not 8, because
-SETEXP reads the register that a macro's load overwrites: about 300-380 cycles per row.
+1048576. Same products in the same order, so the same bits. a: below, "The exp in 8 issue slots".
 
 Measured (05ccfcd0c44), cycles per block and row at 1048064, and ms per 256 tokens there and at 131072:
 
@@ -248,6 +247,34 @@ The default since then (`PF_SCT=4`: as before): the 14 texts are bit-equal too a
 
 Totals with the short exp and 4 tiles, served L1 limit (095cfb22727): 131072 tokens in 22.34 and 22.46 s at 1045 MHz (24.1-24.3 before), FPU
 utilization 37.6 % at 1350 MHz, 48.5 % at the measured clock.
+
+#### The exp in 8 issue slots (`PF_EXP=2`) and KV chains (`PF_CHAIN=3`): built, off by default, not run on a device yet
+
+Schedule: 12 operations per vector, 8 slots. Two vectors share a loop of 16 slots; per pair 4 SFPLOADMACROs carry the exponent, shift, polynomial and
+rounding operations and the stores (table in kernels/prefill/score_exp.hpp). Found by a constraint solver over slots, registers and macro
+assignments with the rules of tt-isa-documentation: one vector per 8 slots has no solution, two per 16 have one with 6 registers, so
+no constant of the math thread is touched. (I had put this at 9 slots for a while: SETEXP does read the register a macro loads,
+but it can stay outside the macros.) The loop runs across faces and tiles, 16 slots of run-out per section.
+
+Host check, tests/host/score_exp_sim.cpp: a cycle model of the SFPU that decodes the instruction words of both versions: 4.2 million scores
+(every bf16 value and random fp32 values up to 43.8), same bits, with and without gaps in the issue; it stops on unit conflicts and
+early reads, and does so for the wrong delays, registers and rows I tried. Cycles per vector in sections of 2 tiles: 8.27 against 12.00.
+The model is only as good as the documentation: tests/test_prefill_exp.py asks the chip.
+
+Expected, from 2816 cycles per row. The exp drops by 478 per row (4 x 32 x 3.73). A section of scores (384) stays hidden under an
+exp half (529 + packing), but the exp of the last section no longer covers the first value sums (768), so about 400 of the 478 arrive:
+
+| | cycles per row | global attention at 1048576, s | at 131072, s |
+|---|---|---|---|
+| now | 2816 | 305 | 4.87 |
+| exp in 8 slots, compute alone | about 2420 | 262 | 4.2 |
+| the same behind today's broadcast (2350) | 2420-2500 | 262-271 | 4.2-4.3 |
+| exp in 8 slots and chains | about 2420 | 262 | 4.2 |
+
+Chains: the broadcaster sends a block every 1567 cycles, 2350 per row of a core, mostly the barrier and the flag behind each block. One chain for
+all blocks of a ring half that are ready (up to 3) needs no more L1 (ring of 6 as now). Interpolated between the earlier rings (4 with
+chains of 2: about 1750, 8 with chains of 4: 1440): about 1600. Alone it gains nothing, as measured before; with the short exp gone it
+removes the second limit. At 32768 tokens both together are worth about 0.05 s of 4.38, at 131072 about 0.8 of 22.3 at the measured clock.
 
 Carrying value sums over without the halves gives nothing: DEST has two banks, so an exp hides one FPU section wherever it stands.
 

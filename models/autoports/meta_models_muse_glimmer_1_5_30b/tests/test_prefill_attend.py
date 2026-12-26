@@ -1,5 +1,5 @@
 """Attention of one global layer at late starts: time of the stage per half-chunk (256 tokens), by ablation. Usage: START[,START..] [VARIANT..]
-The KV contents do not matter for the time (zeros). VARIANT = NAME:DBG:EXP[:KV_HALF[:R[:SCT]]], DBG as in compute.cpp, EXP 1: the short form of the exp, same bits (up to c0e17c38637: a cubic exp); KV_HALF: half the KV ring, blocks; R: tile rows per core; SCT: score tiles per DEST section."""
+The KV contents do not matter for the time (zeros). VARIANT = NAME:DBG:EXP[:KV_HALF[:R[:SCT[:CHAIN]]]], DBG as in compute.cpp, EXP 1: the short form of the exp, 2: the same in SFPLOADMACROs, same bits; KV_HALF: half the KV ring, blocks; R: tile rows per core; SCT: score tiles per DEST section; CHAIN: most KV blocks per multicast chain."""
 import os, sys
 import numpy as np, torch, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, kv as KV, layout as L, prefill as P
@@ -15,8 +15,8 @@ try:
     kv, emb, table = {l: KV.allocate(mesh, N // 1024 * 8 + 8)}, D.embed_tensors(mesh, ck), np.random.default_rng(0).permutation(N // 1024 * 8 + 8)
     for v in sys.argv[2:] or VARIANTS.split():
         v = v.split(":")
-        name, dbg, ex, half, R, sct = v + ["1", "3", "2", "4"][len(v) - 2 :]
-        pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=N, fid={"DBG": int(dbg), "EXP": int(ex), "SCT": int(sct)})
+        name, dbg, ex, half, R, sct, chain = v + ["1", "3", "2", "2", "1"][len(v) - 2 :]
+        pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=N, fid={"DBG": int(dbg), "EXP": int(ex), "SCT": int(sct), "CHAIN": int(chain)})
         plan = P.Plan(int(R), 4 // int(R), kv_half=int(half), **({"in_slots": 2} if R == "4" else {}))
         prog = pf.build(plan, prof=True)
         for s in starts:
