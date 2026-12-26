@@ -54,6 +54,7 @@ def main():
     tt = {
         "sample_on_device_mode": "all",
         "trace_mode": "all",
+        "fabric_config": "FABRIC_1D_RING",
         "prefill_chunk_alignment": plan.prefill_chunk,
         "prefill_rows_per_step": 1,
         "decode_interleave_enabled": True,
