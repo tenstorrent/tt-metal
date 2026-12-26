@@ -190,6 +190,17 @@ def verify_swe(job, out, patch):
     return set(job["required"]) <= passed
 
 
+def verify_terminal(job, out, cid):
+    docker("exec", cid, "mkdir", "-p", "/logs/verifier", "/tests")
+    docker("cp", str(TB / job["id"] / "tests") + "/.", cid + ":/tests")
+    log = docker("exec", cid, "bash", "/tests/test.sh", timeout=job["verify"], check=False)
+    (out / "verifier.log").write_text(log)
+    reward = float(docker("exec", cid, "cat", "/logs/verifier/reward.txt"))
+    if reward not in (0, 1):
+        raise ValueError("Unexpected terminal verifier reward")
+    return bool(reward)
+
+
 def trial(job, out):
     if job["kind"] == "tau":
         result = worker(job, out)
@@ -227,12 +238,5 @@ test "$(git rev-list --all HEAD --count)" = 1""",
             (out / "timeout").touch()
             result = {}
         if not swe:
-            docker("exec", cid, "mkdir", "-p", "/logs/verifier", "/tests")
-            docker("cp", str(TB / job["id"] / "tests") + "/.", cid + ":/tests")
-            log = docker("exec", cid, "bash", "/tests/test.sh", timeout=job["verify"], check=False)
-            (out / "verifier.log").write_text(log)
-            reward = float(docker("exec", cid, "cat", "/logs/verifier/reward.txt"))
-            if reward not in (0, 1):
-                raise ValueError("Unexpected terminal verifier reward")
-            return bool(reward)
+            return verify_terminal(job, out, cid)
     return verify_swe(job, out, result.get("submission", ""))
