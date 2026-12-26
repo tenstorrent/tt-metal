@@ -228,6 +228,27 @@ def suffix_sweep(m, tokens, table, context, restore, timeline):
         )
 
 
+def through_logits(m, row):
+    """Timestamp once the final projection has completed, then inspect that row."""
+    ttnn.synchronize_device(m.mesh)
+    ready = time.perf_counter()
+    return ready, m.read(1, first=row)[0]
+
+
+def short_readout(m, tokens, table, expected):
+    # Keep the original measurement intact. In this second set of six
+    # samples, fence before readback so transfer and conversion are visible.
+    paired = []
+    for _ in range(6):
+        ttnn.synchronize_device(m.mesh)
+        begin = time.perf_counter()
+        ready, logits = m.prompt.prefill(tokens, 0, 0, table, readout=lambda row: through_logits(m, row))
+        end = time.perf_counter()
+        torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+        paired.append([ready - begin, end - ready, end - begin])
+    print(json.dumps(dict(readout_length=128, paired=paired)), flush=True)
+
+
 def whole_prompts(m, tokens, table, expected, timeline):
     """Time cold prompts with one vocabulary read. Separately sum every marked program.
 
@@ -244,14 +265,22 @@ def whole_prompts(m, tokens, table, expected, timeline):
             end = min(length, pos + 16384)
             final = end == length
             last = m.prompt.prefill(
-                tokens[pos:end], pos, 0, table, project=final, readout=None if final else lambda _: None
+                tokens[pos:end],
+                pos,
+                0,
+                table,
+                project=final,
+                readout=(lambda row: through_logits(m, row)) if final else (lambda _: None),
             )
             if not final:
                 # Bound the queue and report progress during the million-token run.
                 ttnn.synchronize_device(m.mesh)
                 print("whole prefill", end, "of", length, flush=True)
-        elapsed = time.perf_counter() - start
+        end_time = time.perf_counter()
+        elapsed = end_time - start
+        ready, last = last
         torch.testing.assert_close(last, expected[length], rtol=0, atol=0)
+        print(json.dumps(dict(readout_length=length, paired=[[ready - start, end_time - ready, elapsed]])), flush=True)
         floor = sum(prefill(length).values()) * 64 / (110 * timeline.mhz * 1e6)
         print(
             json.dumps(
@@ -314,6 +343,8 @@ def run(mesh, options):
             short = m.prefill(tokens[:128], 0, 0, base)
             timings.append(time.perf_counter() - start)
         print(json.dumps(dict(length=128, seconds=statistics.median(timings[1:]), samples=timings)), flush=True)
+        if options.whole:
+            short_readout(m, tokens[:128], base, short)
         if timeline:
             timeline.prompt(m, tokens[:128], 0, 0, short)
             if options.point:

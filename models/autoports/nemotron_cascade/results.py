@@ -115,6 +115,24 @@ def measurements(log, *, complete):
             )
         )
     table(["Tokens", "Projection", "FPU s", "Elapsed s", "Gap s", "Tokens/s", "FPU utilization"], rows)
+    readouts = [e for e in events if "readout_length" in e]
+    if readouts:
+        rows = []
+        for e in readouts:
+            n = e["readout_length"]
+            samples = e["paired"]
+            assert len(samples) == (6 if n == 128 else 1)
+            assert all(a > 0 and b > 0 and math.isclose(a + b, c) for a, b, c in samples)
+            if n != 128:
+                assert samples[0][2] == whole[n]["seconds"]
+            device, copy, total = map(statistics.median, zip(*(samples[1:] if n == 128 else samples)))
+            floor = sum(prefill(n).values()) * 64 / (110 * mhz * 1e6)
+            rows.append((n, f"{device:.6f}", f"{copy*1000:.3f}", f"{total:.6f}", f"{floor/device:.2%}"))
+        if complete:
+            assert [r[0] for r in rows] == SPEC["prefill_lengths"]
+        table(
+            ["Tokens", "Through device logits s", "Readback ms", "Inclusive s", "Through logits FPU utilization"], rows
+        )
     rows = []
     for e in events:
         if "restored_width" not in e:
