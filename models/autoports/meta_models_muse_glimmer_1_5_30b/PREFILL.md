@@ -55,6 +55,40 @@ starts, cycles / 1350 MHz. Floor = the part's own tile matmuls on 110 cores.
 
 Not explained by the parts: 15, 10, 4 and 1 % of the measured time.
 
+These parts are of 79feb21b193. Since then only the global attention has changed. Its row with the measured stage times put in (derived
+from the table above, not a new total; seconds at 1350 MHz):
+
+| global attention | 4096 | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|
+| 79feb21b193 | 0.011 | 0.52 | 7.99 | 502.8 |
+| now: ring of 6 blocks + overlap | 0.010 | 0.42 | 6.34 | 399.3 |
+| with the short exp (`PF_EXP=1`) | 0.009 | 0.35 | 5.14 | 322.2 |
+| sum of all parts, now | 0.33 | 3.10 | 17.5 | 490 |
+| sum of all parts, short exp | 0.33 | 3.02 | 16.3 | 413 |
+
+128 tokens: 23.6 ms in total (median of 5, 595defa5c5b) against 13.2 (DRAM); its parts are not measured yet.
+
+### What each remaining idea can gain at most
+
+Seconds at 1350 MHz, counted from the short exp: the part's time minus its floor on the cores that do it (104 for the matmuls with
+weights, 96 for the attention). Upper bounds, not forecasts; they overlap with the clock's line and none is built.
+
+| idea | 4096 | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|
+| global attention at its FPU floor: 2988 -> 1600 cycles per block and row (two matmul inits, packs, exp not hidden) | 0.007 | 0.19 | 2.6 | 157 |
+| sliding attention at its floor (same code; the short exp's gain in it is not measured) | 0.008 | 0.14 | 0.84 | 7.4 |
+| down at its floor (two attempts failed, see Attempts) | 0.036 | 0.29 | 1.18 | 9.3 |
+| norms and all-reduce waits hidden completely | 0.037 | 0.29 | 1.18 | 9.3 |
+| o at its floor | 0.013 | 0.11 | 0.43 | 3.4 |
+| scatter hidden completely | 0.010 | 0.11 | 0.57 | 5.5 |
+| gate, up at the floor | 0.009 | 0.07 | 0.28 | 2.3 |
+| q, k, v, gate columns at the floor | 0.004 | 0.03 | 0.14 | 1.2 |
+| time the parts do not explain, 7-9 ms per 512-token chunk up to 32768 (`test_prefill_long.py gaps` will show whether it lies between chunks) | 0.075 | 0.45 | 1.0 | not resolved |
+| clock at 1350 MHz instead of the measured one (power, not in our hands) | 0.10 | 0.89 | 5.0 | 28 |
+
+The 32768 goal of 2.5 s: with every matmul at its floor on 104 cores and everything else hidden it is 1.78 s at 1350 MHz and 2.3 s at
+the 1043 MHz measured, so it needs nearly all of the lines above, or a higher clock.
+
 One chunk behind a cached prefix (agent turns), traced, median of 9 from an idle device, ms; floor = max(FPU at 1350 MHz, DRAM):
 
 | start | 256 tokens | floor | 512 tokens | floor |
@@ -140,14 +174,19 @@ Next, same bits. The exp in use is the in-tree bf16 one (`exp_21f`: `exp_packthr
 instructions per vector plus latency stalls; "exact exp" in this file means that one. Four of the 16 only clamp x / ln2 + 127 to
 0..255. |q| <= 3.87 and |k| <= sqrt(128), so |x| <= 43.8 and the clamps never act. Without them and with two vectors interleaved it
 is 12 instructions (masked tokens: next paragraph), as many as the cubic exp, so the bound is the cubic exp's measured time: 12.1 ms from 15.0 at 1048064, 1.53
-from 1.89 at 131072. Built behind `PF_EXP=1`; a numpy model of both bodies agrees on 20 million inputs; not run on the device yet.
+from 1.89 at 131072. Built behind `PF_EXP=1`; a numpy model of both bodies agrees on 20 million inputs.
+
+On the device (595defa5c5b, `PF_EXP=1`): 12.08 ms from 14.98 at 1048064, 1.53 from 1.89 at 131072. Same bits as the exp in use: the
+checksums of full prefills of 4796, 33468 and 131772 tokens (last hidden state; K, V of the suffix in 8 layers), and
+`test_prefill_suffix.py` and `test_prefill_stale.py` pass. Still off: the 14 texts, test_generator and the serve times have not run with it.
 
 Scores of tokens that are masked afterwards, and what their K holds. Later tokens of a row's own block, padding included: every
 row of a call is rounded up to whole blocks, all 128 K rows of a block are computed in the same chunk (padding is token 0), and the
 broadcaster reads the block only after all 8 K / V cores have finished their DRAM writes. Tokens before the sliding window: real
 ones. Earlier blocks: complete, since a start is a multiple of 128 (asserted; generator_vllm.py rounds a start inside a block down
 and computes that block again). So no score meets old contents, provided the caller's prefix is valid.
-`tests/test_prefill_stale.py` fills every K, V outside the prefix with +-1e30 and compares bits; not run yet.
+`tests/test_prefill_stale.py` fills every K, V outside the prefix with +-1e30 and compares bits:
+passes with both exps (595defa5c5b), for a full prefill and for a suffix from token 4133 in chunks of 512, 256 and 128; the control sees the values.
 
 ## Design
 
