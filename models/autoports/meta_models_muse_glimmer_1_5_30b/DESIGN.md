@@ -76,10 +76,11 @@ Cores: streams 26, hubs 2, prep 16 (one per user, columns 3-4, rows 0-7), SDPA 6
 1. Streams: h @ QKVG, 3 columns each; the row of user u goes to prep core u (fp32).
 2. Prep: q heads (rows 0-7) and k (row 8) of one 16-row tile row: RMS norm (eps scaled by the pre-norm's mean square), RoPE
    on sliding layers (cos / sin of the step's position made once per step from two 1024-entry tables), q * 3.87 / sqrt(128).
-   v * inv, sigmoid(g * inv). Q (bf16) and the new K, V rows (bfp8) are multicast to the SDPA cores.
+   v * inv, sigmoid(g * inv). Q (bf16, 8-row tiles) and the new K, V rows (bfp8) go to prep core 0, which multicasts all users' at once.
 3. SDPA: the owner of the tail block inserts the new row in L1 and writes the touched tiles back to DRAM. e = exp(Q @ K^T),
-   masked in the first and last block only; e @ V and the row sums of the same e. KV blocks are read ahead across layers.
-4. Reduce in two fixed levels (8 x 8 by core index): leader u % 8 of each group, then prep core u: divide, gate, and the
+   zeroed outside the window and behind the row's own token (first and last block); e @ V and the row sums of the same e. KV blocks are
+   read ahead across layers, each 16 KB packet over the NoC that has fewer in flight.
+4. Reduce in two fixed levels (8 x 8 by core index; partial sums in strips, reduce.hpp): leader u % 8 of each group, then prep core u: divide, gate, and the
    32 K-tiles of row u go through the collector to the strips.
 5. Streams: O matmul, all-reduce, post norm, residual.
 
@@ -156,6 +157,20 @@ Bounds before the build, by leaving parts out (MUSE_ABL, tests/probe/sdpa_ablate
 - 8-row tiles alone halve the exp and the packs, not the products: an MVMUL that adds to the 8 DEST rows of the one before waits, so a
   weight tile costs the same as at 16 rows (tests/probe/mm.py). With dims 16-31 going to other DEST rows (tt/kernels/decode/attend.hpp) that
   wait should go. Estimate per block: 2.75 -> 2.0 us with 8-row tiles, -> 1.1 us with that order and the prefill's cubic exp.
+
+Built, 16 rows, ms per step without the sampler, blocks of every row contiguous over the banks:
+
+| | 4K | 32K | 131K | 1M | without KV reads: 4K | 32K | 131K | 1M | bits |
+|---|---|---|---|---|---|---|---|---|---|
+| 8-row tiles, tokens outside zeroed on the SFPU | 18.3 | 21.8 | 34.3 | 162.7 | 18.0 | 19.3 | 24.2 | 70.7 | same |
+| products in halves, cubic exp, inits per chunk | 18.1 | 21.7 | 34.3 | 166.4 | 17.8 | | | 48.6 | new |
+| partial sums in strips of 8 x 16: 9 copies for 8 members, not 40 | 17.9 | 21.5 | 34.0 | 166.2 | 17.6 | 18.3 | 21.0 | 48.4 | same |
+| one multicast of all queries (16 x 2 followed each other for up to 25 us) and KV packets over the freer NoC, 8 in flight | 16.6 | 20.1 | 31.3 | 150.1 | | | | | same |
+
+KV reads alone (tests/probe/kv_seq.py: 64 cores, 16 users, the program's order), GB/s with contiguous / random blocks: NoC0 only 371 / 387;
+every second block over NoC1, 4 packets in flight (as before) 424 / 444, 8 in flight 402 / 441; the NoC with fewer in flight, 4 packets
+472 / 456, 8 packets 502 / 470, 12 packets 499 / 475. A fixed share holds NoC0 to the pace of NoC1. Packets of 8.5 or 11.4 KB gain nothing.
+A longer KV ring gains at most 0.2 ms at 16 rows (5 to 10 blocks).
 
 ## Speculative decoding with the DFlash-2 drafter (design; built only if the measured acceptance pays)
 Semantics of the drafter: reference/DRAFTER.md. Estimate at 1 user, K = 15: verify 17.9 ms (16 rows) + accept 0.1 + drafter 3 ms, one
