@@ -4,11 +4,12 @@
 
 import torch
 import pytest
+from loguru import logger
+from transformers import SwinForImageClassification
 
 import ttnn
 from ttnn.model_preprocessing import preprocess_model_parameters
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
-from models.experimental.swin_s.reference.swin_transformer import SwinTransformer
 from models.experimental.swin_s.tt.tt_swin_transformer import TtSwinTransformer
 from models.experimental.swin_s.tests.pcc.test_ttnn_swin_transformer_block import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_transformer_block,
@@ -18,6 +19,7 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_patchmerging import (
 )
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
+    input_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_bias,
     preprocess_linear_weight,
@@ -68,55 +70,54 @@ def preprocess_attn_mask(input_shape, patch_size, window_size, shift_size, devic
 
 
 def custom_preprocessor(torch_model, name, mesh_mapper=None):
+    """TT parameters of the Hugging Face classifier, laid out as the TT model reads them: features[0] the patch
+    embedding (conv 0, layer norm 2), features[1, 3, 5, 7] the blocks of each stage, features[2, 4, 6] the patch
+    mergings between them, then the final norm and the classifier head."""
     parameters = {}
-    if isinstance(torch_model, SwinTransformer):
+    if isinstance(torch_model, SwinForImageClassification):
+        embeddings = torch_model.swin.embeddings
+        stages = torch_model.swin.encoder.layers
         parameters["features"] = {}
         parameters["features"][0] = {}
         parameters["features"][0][0] = {}
         parameters["features"][0][2] = {}
         parameters["features"][0][0]["weight"] = ttnn.from_torch(
-            torch_model.features[0][0].weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            embeddings.patch_embeddings.projection.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
         )
         parameters["features"][0][0]["bias"] = ttnn.from_torch(
-            torch.reshape(torch_model.features[0][0].bias, (1, 1, 1, -1)), dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            torch.reshape(embeddings.patch_embeddings.projection.bias, (1, 1, 1, -1)),
+            dtype=ttnn.bfloat16,
+            mesh_mapper=mesh_mapper,
         )
         parameters["features"][0][2]["weight"] = preprocess_layernorm_parameter(
-            torch_model.features[0][2].weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+            embeddings.norm.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
         )
         parameters["features"][0][2]["bias"] = preprocess_layernorm_parameter(
-            torch_model.features[0][2].bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+            embeddings.norm.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
         )
 
         tranformer_block_preprocessor = create_custom_mesh_preprocessor_transformer_block(mesh_mapper)
         patch_merging_preprocessor = create_custom_mesh_preprocessor_patch_merging(mesh_mapper)
-        depths_list = [2, 2, 18, 2]
-        for i_stage in range(len(depths_list)):
-            index_list = [1, 3, 5, 7]
-            parameters["features"][index_list[i_stage]] = {}
-            for i_layer in range(depths_list[i_stage]):
-                parameters["features"][index_list[i_stage]][i_layer] = {}
-                parameters["features"][index_list[i_stage]][i_layer] = tranformer_block_preprocessor(
-                    torch_model.features[index_list[i_stage]][i_layer], None
-                )
-        for i_patch_merging in range(2, 7, 2):
-            parameters["features"][i_patch_merging] = {}
-            parameters["features"][i_patch_merging] = patch_merging_preprocessor(
-                torch_model.features[i_patch_merging], None
-            )
+        for i_stage, stage in enumerate(stages):
+            parameters["features"][2 * i_stage + 1] = {
+                i_layer: tranformer_block_preprocessor(block, None) for i_layer, block in enumerate(stage.blocks)
+            }
+            if stage.downsample is not None:
+                parameters["features"][2 * i_stage + 2] = patch_merging_preprocessor(stage.downsample, None)
 
         parameters["norm"] = {}
         parameters["head"] = {}
         parameters["norm"]["weight"] = preprocess_layernorm_parameter(
-            torch_model.norm.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            torch_model.swin.layernorm.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
         )
         parameters["norm"]["bias"] = preprocess_layernorm_parameter(
-            torch_model.norm.bias, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            torch_model.swin.layernorm.bias, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
         )
         parameters["head"]["weight"] = preprocess_linear_weight(
-            torch_model.head.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+            torch_model.classifier.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
         )
         parameters["head"]["bias"] = preprocess_linear_bias(
-            torch_model.head.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+            torch_model.classifier.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
         )
 
     return parameters
@@ -142,18 +143,14 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     ],
 )
 def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_location_generator):
-    torch_model = SwinTransformer(
-        patch_size=[4, 4], embed_dim=96, depths=[2, 2, 18, 2], num_heads=[3, 6, 12, 24], window_size=[7, 7]
+    torch_model = load_torch_model(
+        model_location_generator=model_location_generator, use_pretrained_weight=use_pretrained_weight
     )
-
-    if use_pretrained_weight:
-        torch_model = load_torch_model(torch_model=torch_model, model_location_generator=model_location_generator)
-
-    torch_model.eval()
+    depths = list(torch_model.config.depths)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
     # Input tensor for testing
-    torch_input_tensor = torch.randn(1, 3, 512, 512)  # Sample input tensor
-    torch_output_tensor = torch_model(torch_input_tensor)
+    torch_input_tensor = torch.randn(1, 3, 224, 224)  # Sample input tensor
+    torch_output_tensor = torch_model(torch_input_tensor).logits
 
     parameters = preprocess_model_parameters(
         initialize_model=lambda: torch_model,
@@ -162,7 +159,7 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
     )
 
     attn_mask_tuple = preprocess_attn_mask(
-        [1, 3, 512, 512], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
+        [1, 3, 224, 224], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
     )
 
     # Convert the model to TTNN
@@ -171,7 +168,7 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
         parameters,
         patch_size=[4, 4],
         embed_dim=96,
-        depths=[2, 2, 18, 2],
+        depths=depths,
         num_heads=[3, 6, 12, 24],
         window_size=[7, 7],
         attn_mask_tuple=attn_mask_tuple,
@@ -181,11 +178,7 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
     n, c, h, w = torch_input_tensor.shape
     if c < 16:
         c = 16
-    input_mem_config = ttnn.create_sharded_memory_config(
-        [n, c, h, w],
-        ttnn.CoreGrid(x=8, y=8),
-        ttnn.ShardStrategy.HEIGHT,
-    )
+    input_mem_config = input_memory_config(device, [n, c, h, w])
     input_tensor = ttnn.from_torch(
         torch_input_tensor,
         dtype=ttnn.bfloat16,
@@ -194,13 +187,16 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
         memory_config=input_mem_config,
     )
 
-    # Apply TTNN model
+    # The device perf test profiles this forward. Reading the profiler empties its device buffers, which
+    # the weight and input uploads above would otherwise fill.
+    ttnn.ReadDeviceProfiler(device)
     output_tensor = ttnn_model(input_tensor)
 
     # Convert output tensor back to Torch format
     output_tensor = ttnn.from_device(output_tensor)
     output_tensor = ttnn.to_torch(output_tensor)
 
-    assert_with_pcc(
+    _, pcc_message = assert_with_pcc(
         torch_output_tensor, output_tensor, pcc=0.98 if use_pretrained_weight else 0.99  # pcc=0.9753986334439912
     )  # The drop starts as we use shard MM in patch_mergig & mlp sub_module sub_module
+    logger.info(f"Swin-S output: {pcc_message}")

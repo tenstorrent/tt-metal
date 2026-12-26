@@ -4,83 +4,12 @@
 
 import ttnn
 
+from models.experimental.swin_s.tt.common import linear
 
-program_configs = {
-    "linear_1_config_1": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=6,
-        per_core_M=8,
-        per_core_N=12,
-        fuse_batch=True,
-        fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU),
-        mcast_in0=False,
-    ),
-    "linear_1_config_2": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=6,
-        per_core_M=2,
-        per_core_N=24,
-        fuse_batch=True,
-        fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU),
-        mcast_in0=False,
-    ),
-    "linear_1_config_4": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=96,
-        per_core_M=1,
-        per_core_N=96,
-        transpose_mcast=False,
-        fused_activation=None,
-    ),
-    "linear_2_config_1": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=3,
-        per_core_M=8,
-        per_core_N=3,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=False,
-    ),
-    "linear_2_config_2": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=3,
-        per_core_M=2,
-        per_core_N=6,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=False,
-    ),
-    "linear_2_config_3": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=3,
-        per_core_M=4,
-        per_core_N=12,
-        transpose_mcast=False,
-        fused_activation=None,
-    ),
-    "linear_2_config_4": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=(8, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=24,
-        per_core_M=1,
-        per_core_N=24,
-        transpose_mcast=False,
-        fused_activation=None,
-    ),
-}
+# Input channels of the first and second linear that run height-sharded (stages 1-2 and stages 1-3); the
+# others leave the program config to ttnn.
+HEIGHT_SHARDED_FC1_CHANNELS = {96, 192}
+HEIGHT_SHARDED_FC2_CHANNELS = {384, 768, 1536}
 
 
 class TtMLP:
@@ -90,8 +19,9 @@ class TtMLP:
         device,
         parameters,
         inplace=None,
-        activation_layer="relu",
+        activation_layer="gelu",
         norm_layer=None,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
     ):
         self.params = {} if inplace is None else {"inplace": inplace}
         self.device = device
@@ -99,161 +29,28 @@ class TtMLP:
         self.norm_layer = norm_layer
         self.hidden_channels = hidden_channels
         self.activation_layer = activation_layer
+        self.memory_config = memory_config
 
     def __call__(self, input_tensor):
         for hidden_dim in self.hidden_channels[:-1]:
-            if input_tensor.shape[-1] == 96:
-                input_tensor = ttnn.to_memory_config(
-                    input_tensor,
-                    memory_config=ttnn.create_sharded_memory_config(
-                        input_tensor.shape,
-                        core_grid=ttnn.CoreGrid(y=8, x=8),
-                        strategy=ttnn.ShardStrategy.HEIGHT,
-                        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                    ),
-                    dtype=ttnn.bfloat16,
-                )
+            output_tensor = linear(
+                self.device,
+                input_tensor,
+                self.parameters.fc1.weight,
+                self.parameters.fc1.bias,
+                activation=self.activation_layer,
+                height_sharded=input_tensor.shape[-1] in HEIGHT_SHARDED_FC1_CHANNELS,
+                memory_config=self.memory_config,
+            )
+            output_tensor = ttnn.to_memory_config(output_tensor, self.memory_config, dtype=ttnn.bfloat16)
 
-                output_tensor = ttnn.linear(
-                    input_tensor,
-                    self.parameters[0].weight,
-                    bias=self.parameters[0].bias,
-                    memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
-                    dtype=ttnn.bfloat16,
-                    compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                        math_fidelity=ttnn.MathFidelity.LoFi,
-                    ),
-                    program_config=program_configs["linear_1_config_1"],
-                )
-            elif input_tensor.shape[-1] == 192:
-                input_tensor = ttnn.to_memory_config(
-                    input_tensor,
-                    memory_config=ttnn.create_sharded_memory_config(
-                        input_tensor.shape,
-                        core_grid=ttnn.CoreGrid(y=8, x=8),
-                        strategy=ttnn.ShardStrategy.HEIGHT,
-                        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                    ),
-                    dtype=ttnn.bfloat16,
-                )
-
-                output_tensor = ttnn.linear(
-                    input_tensor,
-                    self.parameters[0].weight,
-                    bias=self.parameters[0].bias,
-                    memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
-                    dtype=ttnn.bfloat16,
-                    compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                        math_fidelity=ttnn.MathFidelity.LoFi,
-                    ),
-                    program_config=program_configs["linear_1_config_2"],
-                )
-            elif input_tensor.shape[-1] == 384:
-                output_tensor = ttnn.linear(
-                    input_tensor,
-                    self.parameters[0].weight,
-                    bias=self.parameters[0].bias,
-                    activation=self.activation_layer,
-                    memory_config=ttnn.L1_MEMORY_CONFIG,
-                    compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                        math_fidelity=ttnn.MathFidelity.LoFi,
-                    ),
-                    core_grid=ttnn.CoreGrid(y=8, x=8),
-                )
-            elif input_tensor.shape[-1] == 768:
-                output_tensor = ttnn.linear(
-                    input_tensor,
-                    self.parameters[0].weight,
-                    bias=self.parameters[0].bias,
-                    activation=self.activation_layer,
-                    compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                        math_fidelity=ttnn.MathFidelity.LoFi,
-                    ),
-                    core_grid=ttnn.CoreGrid(y=8, x=8),
-                    memory_config=ttnn.L1_MEMORY_CONFIG,
-                )
-
-            output_tensor = ttnn.to_memory_config(output_tensor, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat16)
-
-        if output_tensor.shape[-1] == 384:
-            output_tensor = ttnn.to_memory_config(
-                output_tensor,
-                memory_config=ttnn.create_sharded_memory_config(
-                    output_tensor.shape,
-                    core_grid=ttnn.CoreGrid(y=8, x=8),
-                    strategy=ttnn.ShardStrategy.HEIGHT,
-                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                ),
-                dtype=ttnn.bfloat16,
-            )
-
-            output_tensor = ttnn.linear(
-                output_tensor,
-                self.parameters[3].weight,
-                bias=self.parameters[3].bias,
-                memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
-                program_config=program_configs["linear_2_config_1"],
-            )
-        elif output_tensor.shape[-1] == 768:
-            output_tensor = ttnn.to_memory_config(
-                output_tensor,
-                memory_config=ttnn.create_sharded_memory_config(
-                    output_tensor.shape,
-                    core_grid=ttnn.CoreGrid(y=8, x=8),
-                    strategy=ttnn.ShardStrategy.HEIGHT,
-                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                ),
-                dtype=ttnn.bfloat16,
-            )
-
-            output_tensor = ttnn.linear(
-                output_tensor,
-                self.parameters[3].weight,
-                bias=self.parameters[3].bias,
-                memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
-                program_config=program_configs["linear_2_config_2"],
-            )
-        elif output_tensor.shape[-1] == 1536:
-            output_tensor = ttnn.to_memory_config(
-                output_tensor,
-                memory_config=ttnn.create_sharded_memory_config(
-                    output_tensor.shape,
-                    core_grid=ttnn.CoreGrid(y=8, x=8),
-                    strategy=ttnn.ShardStrategy.BLOCK,
-                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                ),
-                dtype=ttnn.bfloat16,
-            )
-            output_tensor = ttnn.linear(
-                output_tensor,
-                self.parameters[3].weight,
-                bias=self.parameters[3].bias,
-                memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
-                program_config=program_configs["linear_2_config_3"],
-            )
-        elif output_tensor.shape[-1] == 3072:
-            output_tensor = ttnn.linear(
-                output_tensor,
-                self.parameters[3].weight,
-                bias=self.parameters[3].bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                core_grid=ttnn.CoreGrid(y=8, x=8),
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
-            )
-        output_tensor = ttnn.to_memory_config(output_tensor, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat16)
+        output_tensor = linear(
+            self.device,
+            output_tensor,
+            self.parameters.fc2.weight,
+            self.parameters.fc2.bias,
+            height_sharded=output_tensor.shape[-1] in HEIGHT_SHARDED_FC2_CHANNELS,
+            memory_config=self.memory_config,
+        )
+        output_tensor = ttnn.to_memory_config(output_tensor, self.memory_config, dtype=ttnn.bfloat16)
         return output_tensor

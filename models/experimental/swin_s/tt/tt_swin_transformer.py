@@ -6,7 +6,12 @@ from torch import nn
 from models.experimental.swin_s.tt.tt_swin_transformer_block import TtSwinTransformerBlock
 from models.experimental.swin_s.tt.tt_patchmerging import TtPatchMerging
 import ttnn
-from models.experimental.swin_s.tt.common import Conv
+from models.experimental.swin_s.tt.common import (
+    Conv,
+    activation_memory_config,
+    largest_divisor_at_most,
+    matmul_compute_config,
+)
 import math
 
 
@@ -34,8 +39,11 @@ class TtSwinTransformer:
         self.embed_dim = embed_dim
         self.blocks = block
         self.norm_layer = norm_layer
+        # The first stage's attention mask is (1, windows, 1, tokens per window, tokens per window).
+        stage_1_tokens = attn_mask_tuple[0].shape[1] * window_size[0] * window_size[1]
+        self.memory_config = activation_memory_config(device, stage_1_tokens, embed_dim)
 
-        self.conv2d = Conv([4, 4, 0, 0], parameters=parameters["features"][0][0], reshard=True, core_count=64)
+        self.conv2d = Conv([4, 4, 0, 0], parameters=parameters["features"][0][0], reshard=True)
         if block is None:
             self.block = TtSwinTransformerBlock
 
@@ -44,7 +52,7 @@ class TtSwinTransformer:
         index = 0
         for i_stage in range(1, 8, 2):
             stage = []
-            dim = embed_dim * 2**i_stage
+            dim = embed_dim * 2**index
             for i_layer in range(depths[index]):
                 stage.append(
                     self.block(
@@ -56,12 +64,17 @@ class TtSwinTransformer:
                         shift_size=[0 if i_layer % 2 == 0 else w // 2 for w in window_size],
                         mlp_ratio=mlp_ratio,
                         attn_mask=attn_mask_tuple[index],
+                        memory_config=self.memory_config,
                     )
                 )
             self.layers.append(stage)
 
             if i_stage != 7:
-                self.layers.append(self.downsample_layer(device, parameters["features"][i_stage + 1], dim))
+                self.layers.append(
+                    self.downsample_layer(
+                        device, parameters["features"][i_stage + 1], dim, memory_config=self.memory_config
+                    )
+                )
             index += 1
 
         self.flatten = nn.Flatten(1)
@@ -78,15 +91,21 @@ class TtSwinTransformer:
         ttnn.deallocate(nchw)
         ttnn.deallocate(input_tensor)
         nhwc = ttnn.reallocate(nhwc)
+        # In L1 the patch embedding's output tiles are split evenly over the cores the conv shards them on;
+        # from DRAM the conv slices the image itself and picks its own cores.
+        if self.memory_config.buffer_type == ttnn.BufferType.L1:
+            grid = self.device.compute_with_storage_grid_size()
+            output_tiles = N * (H // self.patch_size[0]) * (W // self.patch_size[1]) // ttnn.TILE_SIZE
+            self.conv2d.core_count = largest_divisor_at_most(output_tiles, grid.x * grid.y)
         output_tensor = self.conv2d(self.device, nhwc)
-        output_tensor = ttnn.sharded_to_interleaved(output_tensor, ttnn.L1_MEMORY_CONFIG)
+        output_tensor = ttnn.to_memory_config(output_tensor, self.memory_config)
 
         if self.norm_layer is None:
             output_tensor = ttnn.layer_norm(
                 output_tensor,
                 weight=self.parameters.features[0][2].weight,
                 bias=self.parameters.features[0][2].bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=self.memory_config,
             )
         else:
             pass
@@ -95,17 +114,15 @@ class TtSwinTransformer:
             if i_stage % 2 == 0:
                 for j in range(len(self.layers[i_stage])):
                     output_tensor = self.layers[i_stage][j](output_tensor)
-                ttnn.ReadDeviceProfiler(self.device)
             else:
                 output_tensor = self.layers[i_stage](output_tensor)
 
-        ttnn.ReadDeviceProfiler(self.device)
         if self.norm_layer is None:
             output_tensor = ttnn.layer_norm(
                 output_tensor,
                 weight=self.parameters.norm.weight,
                 bias=self.parameters.norm.bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=self.memory_config,
             )
         else:
             pass
@@ -131,15 +148,13 @@ class TtSwinTransformer:
             output_tensor, (output_tensor.shape[0], output_tensor.shape[3])
         )  # Replace for flatten, self.flatten(output_tensor)
 
-        output_tensor = ttnn.sharded_to_interleaved(output_tensor, ttnn.L1_MEMORY_CONFIG)
-        output_tensor = ttnn.to_layout(output_tensor, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+        output_tensor = ttnn.to_memory_config(output_tensor, self.memory_config)
+        output_tensor = ttnn.to_layout(output_tensor, layout=ttnn.TILE_LAYOUT, memory_config=self.memory_config)
         output_tensor = ttnn.linear(
             output_tensor,
             self.parameters.head.weight,
             bias=self.parameters.head.bias,
-            compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.LoFi,
-            ),
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=matmul_compute_config(),
+            memory_config=self.memory_config,
         )
         return output_tensor

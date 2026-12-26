@@ -124,7 +124,7 @@ def evaluation(
                 final_output = ttnn.to_torch(output, mesh_composer=model.runner_infra.mesh_composer).to(torch.float)
                 predicted_id = final_output.argmax(dim=-1)
             else:
-                predicted_id = output.argmax(dim=-1)
+                predicted_id = output.logits.argmax(dim=-1)
 
         elif model_name == "vit":
             if model_type == "tt_model":
@@ -694,17 +694,12 @@ def test_efficientnetb0_image_classification_eval_dp(
 def run_swin_s_image_classification_eval(
     device, model_type, device_batch_size, res, model_location_generator, reset_seeds
 ):
-    from models.demos.utils.common_demo_utils import get_batch
-    from models.experimental.swin_s.common import load_torch_model
-    from models.experimental.swin_s.reference.swin_transformer import SwinTransformer
+    from models.experimental.swin_s.common import get_batch, load_torch_model
     from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
 
     batch_size = device_batch_size * device.get_num_devices()
     if model_type == "torch_model":
-        torch_model = SwinTransformer(
-            patch_size=[4, 4], embed_dim=96, depths=[2, 2, 18, 2], num_heads=[3, 6, 12, 24], window_size=[7, 7]
-        )
-        torch_model = load_torch_model(torch_model=torch_model, model_location_generator=model_location_generator)
+        torch_model = load_torch_model(model_location_generator=model_location_generator)
     else:
         swin_s_trace_2cq = SwinSPerformantRunner(
             device,
@@ -739,7 +734,7 @@ def run_swin_s_image_classification_eval(
         ("torch_model"),
     ],
 )
-@pytest.mark.parametrize("batch_size, res", [[1, 512]])
+@pytest.mark.parametrize("batch_size, res", [[1, 224]])
 def test_swin_s_image_classification_eval(device, model_type, batch_size, res, model_location_generator, reset_seeds):
     return run_swin_s_image_classification_eval(
         device, model_type, batch_size, res, model_location_generator, reset_seeds
@@ -758,7 +753,7 @@ def test_swin_s_image_classification_eval(device, model_type, batch_size, res, m
         ("torch_model"),
     ],
 )
-@pytest.mark.parametrize("device_batch_size, res", [[1, 512]])
+@pytest.mark.parametrize("device_batch_size, res", [[1, 224]])
 def test_swin_s_image_classification_eval_dp(
     mesh_device, model_type, device_batch_size, res, model_location_generator, reset_seeds
 ):

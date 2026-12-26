@@ -4,9 +4,9 @@
 
 import torch
 import pytest
+from transformers.models.swin.modeling_swin import SwinLayer
 
 import ttnn
-from models.experimental.swin_s.reference.swin_transformer_block import SwinTransformerBlock
 from models.experimental.swin_s.tt.tt_swin_transformer_block import TtSwinTransformerBlock
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
@@ -16,8 +16,9 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_shifted_window_attention imp
 from models.experimental.swin_s.tests.pcc.test_ttnn_mlp import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_mlp,
 )
-from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
+    model_memory_config,
     preprocess_layernorm_parameter,
 )
 from models.demos.utils.common_demo_utils import get_mesh_mappers
@@ -67,23 +68,23 @@ def preprocess_attn_mask(input_shape, patch_size, window_size, shift_size, devic
 
 def custom_preprocessor(torch_model, name, mesh_mapper=None):
     parameters = {}
-    if isinstance(torch_model, SwinTransformerBlock):
+    if isinstance(torch_model, SwinLayer):
         parameters["norm1"] = {}
         parameters["norm1"]["weight"] = preprocess_layernorm_parameter(
-            torch_model.norm1.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            torch_model.layernorm_before.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
         )
         parameters["norm1"]["bias"] = preprocess_layernorm_parameter(
-            torch_model.norm1.bias, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            torch_model.layernorm_before.bias, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
         )
         parameters["attn"] = {}
         shifted_window_attention_preprocessor = create_custom_mesh_preprocessor_shifted_window_attention(mesh_mapper)
-        parameters["attn"] = shifted_window_attention_preprocessor(torch_model.attn, None)
+        parameters["attn"] = shifted_window_attention_preprocessor(torch_model.attention, None)
         parameters["norm2"] = {}
         parameters["norm2"]["weight"] = preprocess_layernorm_parameter(
-            torch_model.norm2.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            torch_model.layernorm_after.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
         )
         parameters["norm2"]["bias"] = preprocess_layernorm_parameter(
-            torch_model.norm2.bias, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
+            torch_model.layernorm_after.bias, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
         )
         parameters["mlp"] = {}
         mlp_preprocessor = create_custom_mesh_preprocessor_mlp(mesh_mapper)
@@ -107,54 +108,60 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     ],
 )
 @pytest.mark.parametrize(
-    "dim,window_size,shift_size,num_heads,seq_len,i,j",
+    "dim,window_size,shift_size,num_heads,seq_len,stage,block",
     [
-        (96, [7, 7], [0, 0], 3, 128, 1, 0),
-        (96, [7, 7], [3, 3], 3, 128, 1, 1),
-        (192, [7, 7], [0, 0], 6, 64, 3, 0),
-        (192, [7, 7], [3, 3], 6, 64, 3, 1),
-        (384, [7, 7], [0, 0], 12, 32, 5, 0),
-        (384, [7, 7], [3, 3], 12, 32, 5, 1),  # Low pcc after precomputing attn_mask outside,  check it
-        (768, [7, 7], [0, 0], 24, 16, 7, 0),
-        (768, [7, 7], [3, 3], 24, 16, 7, 1),  # Low pcc after precomputing attn_mask outside, check it
+        (96, [7, 7], [0, 0], 3, 56, 0, 0),
+        (96, [7, 7], [3, 3], 3, 56, 0, 1),
+        (192, [7, 7], [0, 0], 6, 28, 1, 0),
+        (192, [7, 7], [3, 3], 6, 28, 1, 1),
+        (384, [7, 7], [0, 0], 12, 14, 2, 0),
+        (384, [7, 7], [3, 3], 12, 14, 2, 1),  # Low pcc after precomputing attn_mask outside,  check it
+        (768, [7, 7], [0, 0], 24, 7, 3, 0),
+        (768, [7, 7], [3, 3], 24, 7, 3, 1),  # Low pcc after precomputing attn_mask outside, check it
     ],
 )
 def test_swin_transformer_block(
-    device, batch_size, dim, window_size, shift_size, num_heads, seq_len, i, j, reset_seeds, model_location_generator
+    device,
+    batch_size,
+    dim,
+    window_size,
+    shift_size,
+    num_heads,
+    seq_len,
+    stage,
+    block,
+    reset_seeds,
+    model_location_generator,
 ):
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
     attn_mask_tuple = preprocess_attn_mask(
-        [1, 3, 512, 512], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
+        [1, 3, 224, 224], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
     )
 
-    if seq_len == 128:
-        attn_mask = attn_mask_tuple[0]
-    elif seq_len == 64:
-        attn_mask = attn_mask_tuple[1]
-    elif seq_len == 32:
-        attn_mask = attn_mask_tuple[2]
-    elif seq_len == 16:
-        attn_mask = attn_mask_tuple[3]
+    attn_mask = attn_mask_tuple[stage]
 
-    torch_model = SwinTransformerBlock(dim, num_heads, window_size, shift_size)
-
-    torch_model = load_torch_model(
-        torch_model=torch_model, i=i, j=j, module="transformer_block", model_location_generator=model_location_generator
-    )
+    # The block of the Hugging Face model, which takes (B, H * W, C) tokens; odd blocks shift their windows.
+    hf_model = load_torch_model(model_location_generator=model_location_generator, depths=SWIN_S_DEPTHS)
+    torch_model = hf_model.swin.encoder.layers[stage].blocks[block]
 
     torch_input_tensor = torch.randn(batch_size, seq_len, seq_len, dim)
-    torch_output = torch_model(torch_input_tensor)
+    torch_output, _ = torch_model(torch_input_tensor.flatten(1, 2), (seq_len, seq_len))
+    torch_output = torch_output.reshape(batch_size, seq_len, seq_len, dim)
     parameters = preprocess_model_parameters(
         initialize_model=lambda: torch_model,
         custom_preprocessor=create_custom_mesh_preprocessor(weights_mesh_mapper),
         device=device,
     )
 
+    # Activations in L1 or DRAM, as the whole model places them.
+    memory_config = model_memory_config(device)
     ttnn_model = TtSwinTransformerBlock(
-        device, parameters, dim, num_heads, window_size, shift_size, attn_mask=attn_mask
+        device, parameters, dim, num_heads, window_size, shift_size, attn_mask=attn_mask, memory_config=memory_config
     )
 
-    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    input_tensor = ttnn.from_torch(
+        torch_input_tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
 
     tt_output = ttnn_model(input_tensor)
     tt_output = ttnn.to_torch(tt_output)
