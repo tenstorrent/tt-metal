@@ -115,7 +115,23 @@ void kernel_main() {
     }
     cb_push_back(7, 12);
     stamp(1);
+#ifdef MAMBA_DUAL_UP
+    // Use this processor's NoC while the math core applies the scale.
+    // The collect below drains all reads before releasing CB2.
+    if (core < WIDTH) {
+        const InterleavedAddrGen<true> w = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
+        cb_reserve_back(53, MAMBA_DUAL_UP);
+        for (uint32_t i = 0; i < MAMBA_DUAL_UP; ++i) {
+            noc_async_read_page((84 - MAMBA_DUAL_UP + i) * WIDTH + core, w, get_write_ptr(53) + 2048 * i);
+        }
+    }
+#endif
     collect<50, 84, 2>(core);
+#ifdef MAMBA_DUAL_UP
+    if (core < WIDTH) {
+        cb_push_back(53, MAMBA_DUAL_UP);
+    }
+#endif
     stamp(2);
 #ifdef MOE
     expert_exchange(core, base);

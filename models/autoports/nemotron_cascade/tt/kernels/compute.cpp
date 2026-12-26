@@ -133,11 +133,16 @@ inline void project(uint32_t input, uint32_t kt) {
     matmul_init(input, 3);
     tile_regs_acquire();
     for (uint32_t k = 0; k < kt; k += 4) {
-        cb_wait_front(3, 4);
+#ifdef MAMBA_DUAL_UP
+        const uint32_t weights = k >= 84 - MAMBA_DUAL_UP ? 53 : 3;
+#else
+        constexpr uint32_t weights = 3;
+#endif
+        cb_wait_front(weights, 4);
         for (uint32_t j = 0; j < 4; j++) {
-            matmul_tiles(input, 3, k + j, j, 0);
+            matmul_tiles(input, weights, k + j, j, 0);
         }
-        cb_pop_front(3, 4);
+        cb_pop_front(weights, 4);
     }
     emit();
 #ifndef LM_HEAD

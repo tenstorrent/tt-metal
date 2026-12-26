@@ -216,9 +216,9 @@ def main():
         "--probe",
         nargs="+",
         type=int,
-        choices=(0, 1, 2, 3, 4, 5),
+        choices=[p + k for p in range(6) for k in (0, 8, 16, 24)],
         default=[0],
-        help="Bit mask. 1 fuses state products, 2 multicasts rows, 4 sends rows individually",
+        help="Bit mask. 1 fuses state products, 2 multicasts rows, 4 uses point-to-point. Add 8 per 12 BRISC K tiles.",
     )
     args = parser.parse_args()
     if args.also_stagger and (args.all_layers or args.batch != 1 or args.steps < 32 or not args.against):
@@ -255,7 +255,7 @@ def main():
                     args.solo,
                     probe,
                 )
-                if args.also_stagger and probe in (0, 1):
+                if args.also_stagger and (probe & 7) in (0, 1):
                     exercise(
                         dev,
                         index,

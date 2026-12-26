@@ -115,7 +115,10 @@ def run(
         # One gate and one X/B/C or dt tile per worker. Use the space for
         # the complete input projection column while RMS is in flight.
         specs[4] = (2, ttnn.bfloat16)
-        specs[3] = (84, ttnn.bfloat16)
+        late_k = (mamba_probe >> 3) * 12
+        if late_k:
+            specs[53] = (late_k, ttnn.bfloat16)
+        specs[3] = (84 - late_k, ttnn.bfloat16)
     early_shared = mode == "MOE" and batch == 1 and not route_union
     if early_shared:
         specs[3] = (48, ttnn.bfloat16)
@@ -215,6 +218,8 @@ def run(
     if mamba_probe:
         assert mode == "MAMBA"
         defines.append(("MAMBA_PROBE", str(mamba_probe)))
+        if late_k:
+            defines.append(("MAMBA_DUAL_UP", str(late_k)))
     if fp32_input:
         defines.append(("FP32_INPUT", "1"))
     if fp32_output:

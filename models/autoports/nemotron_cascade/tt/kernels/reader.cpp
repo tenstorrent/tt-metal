@@ -134,8 +134,13 @@ void kernel_main() {
 #else
     constexpr uint32_t workers = 100;
 #endif
+#ifdef MAMBA_DUAL_UP
+    constexpr uint32_t input_k = 84 - MAMBA_DUAL_UP;
+#else
+    constexpr uint32_t input_k = 84;
+#endif
     for (uint32_t col = core; core < workers && col < WIDTH; col += workers) {
-        for (uint32_t k = 0; k < 84; k += 12) {
+        for (uint32_t k = 0; k < input_k; k += 12) {
 #ifdef LM_HEAD
             if (get_arg_val<uint32_t>(17)) {
                 fetch<head_bytes>(3, get_arg_val<uint32_t>(3), col * 84 + k, 12);
