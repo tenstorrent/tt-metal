@@ -48,7 +48,7 @@ Only the hub multicasts (u_hub_dm.cpp, NoC 1), so no two senders meet.
 |---|---|---|
 | SCORES, MX | 41 | one linked train |
 | QF, Q (sparse layers) | 12 | one linked train |
-| UNI, TW, MS, K, X | | each needs answers from cores that had the one before |
+| UNI, TW, MS, K, X, and the next item's | | order and time, not acknowledgements: each waits for answers to the one before, but only from the cores that use it (16 user cores, owners or W cores), after their work on it. That the other cores have it too is a matter of time |
 | HDR, ROPE | 1 | time only: DRAM reads between them |
 | MX, UNI | 41 | time only: the choice of the experts, several us |
 

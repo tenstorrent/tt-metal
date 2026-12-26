@@ -226,6 +226,23 @@ When the K cores read the next layer's window (9.4 MB per chip, 18.4 us of the b
 The window item gains 20 us either way, the experts lose 18 or 73: reads by others while the readers are busy cost their own time and up to four times
 that. Left to try: behind the last expert.
 
+**The latency chain: where its time goes, and what is built for it** (times: log 1226_023239_dec16; HY41_SUM is off by default).
+The exchanges between the chips are not what is slow in the tail, the owners' sums are. An owner adds 32 half tiles per half tile of result (10 for the
+up projection) in fp32 on the SFPU: 4 KB to DEST, then a chain of dependent additions, about 105 cycles per half tile, one after the other.
+
+| Part | Now, us | Expected | How |
+|---|---|---|---|
+| owners' sums of an attention item: 96 half tiles | 7.5 | about 2 | FPU, two at a time, read as TF32 into an fp32 sum (HY41_SUM=1) |
+| the same for latents and scores (32) and the up projection (30) of an experts' item | 2.5 + 2.3 | 0.7 + 0.7 | the same |
+| experts' sums (64) | 5.6 | 5.6 | must be exact on the grid of OEX: 24 bits, the FPU reads 11 |
+| o's parts from the W cores: the last one arrives so long after the last product | 10.5 | about 3 | all 32 cores send to the same 4 owners at a time, 196 KB into each at 64 B per cycle = 2.3 us per group, and the matmul needs 2.0: in bf16 half of that (HY41_SUM=2) |
+| 16 best of 512 | 7.1 | 5.8 | the heap built with -O2 (counted instructions, with a model that gives 7.2 for the form before) |
+
+Together per step, if they add up on the critical path: HY41_SUM=1 42 x 5.5 + 41 x 3.4 us = 0.37 ms, HY41_SUM=2 42 x 7.5 us = 0.31 ms more, the heap 0.05 ms.
+Accuracy on the host (reason, layers 2 / 5, 16 rows, o over the four chips against fp32): now 1.26e-3 / 1.61e-3, TF32 1.26e-3 / 1.62e-3, bf16 parts 1.61e-3 / 2.16e-3.
+Dropped before building: a threshold for the 16 best from the step before (golden scores: missed in 4-36 % of the steps, and 110-340 of 512 scores
+pass it), and collecting with rare cuts instead of a heap (exact, but about twice the heap's time).
+
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
 part of it. So a user lies on 1-3 cores, only they get its query (unicast) and send a histogram, and no multicast is needed. User core u
