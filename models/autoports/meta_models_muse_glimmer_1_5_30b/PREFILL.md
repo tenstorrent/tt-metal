@@ -498,8 +498,10 @@ tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the m
 - What the program can change is energy per chunk. The weight products and what goes with them (unpack, DEST, packs) are 13.8 of the
   29.6 J, static power for 21 ms included; the fidelity hardly matters (HiFi2: -1.0 J); the weight stream is about 4 J, and the
   program reads every weight twice per 512 tokens, once per half-chunk. Reading once: next paragraph.
-- Spreading the same work over time does not help: with pauses the busy part is 11 % faster and the whole takes about twice as long. Fewer
-  active cores in idle phases: not tested; waiting cores poll, and what that costs was not measured.
+- Spreading the same work over time does not help: with pauses the busy part is 11 % faster and the whole takes about twice as long.
+- Waiting is almost free (tests/probe_poll_power.py, 42150331869+; the whole grid, 1350 MHz, 0.84 V, mean of the chips): all RISCs asleep 65.4 W, all polling L1 as
+  cb_wait_front does 67.0 W (data movement 0.2, compute 1.0), with 32 nops between polls 65.9, 256 nops 65.5. Quieter waits could give 1.6 W of 125, so about 1 %:
+  not built. The other result: 65 W per chip are base power at full clock, before any work.
 - Earlier guess (499432b1142), power limit "not proven": now settled for this load.
 
 Reading each weight once per 512 tokens (estimate, not built). One pass is 6.73 GB per chip, 13.2 ms. What it costs in energy, four chips:
