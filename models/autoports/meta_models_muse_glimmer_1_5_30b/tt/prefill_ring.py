@@ -392,7 +392,7 @@ def print_profile(pf, chips=(0,)):
         assert len(d) == 104 and (d[:, 16] == n).all(), (len(d), n)
         t = d[:, 256 : 256 + 2 * n].reshape(104, n, 2)
         t0 = t[:, 0, 1].min()
-        if os.environ.get("PF_HOPS"):  # with PF_DBG=4: every hop of the first ring
+        if os.environ.get("PF_HOPS"):  # with PF_DBG=16: every hop of the first ring
             torch.save(t, os.environ["PF_HOPS"])
         prev = 0.0
         for i in range(n):

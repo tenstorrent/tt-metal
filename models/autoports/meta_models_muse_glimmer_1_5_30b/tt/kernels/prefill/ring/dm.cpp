@@ -86,7 +86,7 @@ void ring(bool all, uint32_t tiles) {
             if (land) {
                 cb_reserve_back(CB_IN, 8 * R);
                 cb_push_back(CB_IN, 8 * R);
-                if ((DBG & 4) && seq == 0) ts(100 + rx);
+                if ((DBG & 16) && seq == 0) ts(100 + rx);
                 rx++;
             }
         }
@@ -94,7 +94,7 @@ void ring(bool all, uint32_t tiles) {
         if (tx < ntx && tx < rx && q < *crd + IN_SLOTS) {
             noc_async_write(in + ((seq + tx) % IN_SLOTS) * SLOT, at_xy(rdn, in + (q % IN_SLOTS) * SLOT), bytes);
             inc_xy(rdn, get_semaphore(SEM_RARR));
-            if ((DBG & 4) && seq == 0) ts(200 + tx);
+            if ((DBG & 16) && seq == 0) ts(200 + tx);
             tx++;
         }
     }
@@ -145,19 +145,24 @@ void ar_start() {  // compute has packed the partial
 }
 void ar_sum(uint32_t h) {
     rs[h] += 3 * AR_PKTS;
+    if (DBG & 4) ts(30);
     wait_ge(word(W_RS[h]), rs[h]);
+    if (DBG & 4) ts(31);
     tok_push(CB_TD);
     tok_wait(CB_TC);
     raise();
 }
 void ar_finish(uint32_t h) {
     ag[h] += 3 * AR_PKTS;
+    if (DBG & 4) ts(32);
     wait_ge(word(W_AG[h]), ag[h]);
+    if (DBG & 4) ts(33);
     arn++;
     for (uint32_t d = 0; d < 2; ++d) {  // the fabric cores have read what they send for us in this all-reduce
         const uint32_t jobs = (((team * 26 + s) / 2) & 1) == d ? 3 : 2;
         wait_ge(word(7) + d, pulled[d] + jobs * arn);
     }
+    if (DBG & 4) ts(34);
     word(2)[h] = rs[h];
     word(2)[2 + h] = ag[h];
     tok_push(CB_TD);

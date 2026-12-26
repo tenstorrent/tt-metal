@@ -142,30 +142,33 @@ void pre_norm() {
     tc_push();
 }
 
-// groups left before the weight ring wraps, seen from its read pointer (unpack thread)
-ALWI uint32_t groups_left() {
+// groups of n tiles left before a ring wraps, seen from its read pointer (unpack thread)
+ALWI uint32_t groups_left(uint32_t cb, uint32_t n) {
     uint32_t left = 0;
     UNPACK(({
-        const auto& c = get_local_cb_interface(CB_W);
-        left = (c.fifo_limit - c.fifo_rd_ptr) / (24 * c.fifo_page_size);
+        const auto& c = get_local_cb_interface(cb);
+        left = (c.fifo_limit - c.fifo_rd_ptr) / (n * c.fifo_page_size);
     }));
     return left;
 }
 // tile index of group g behind the read pointer
 ALWI uint32_t at_group(uint32_t g, uint32_t left) { return g * 24 - (g >= left ? W_SLOTS * 24 : 0); }
 
-// [R, ks] x [ks, cols] of the front ring block, weights from K-tile k0 behind the weight CB's read pointer on; added up in
-// P + base
+// Sum over `n` ring blocks of [R, ks] x [ks, cols], added up in P + base. k0: K-tile behind the weight CB's read pointer where its weights start (those of the blocks are contiguous).
 template <ckernel::MathFidelity F>
-OUTLINE void mm_block(uint32_t ks, uint32_t cols, uint32_t k0, uint32_t base) {
-    const uint32_t ct = cols == 8 ? 4 : 3, kg = 24 / cols, left = groups_left();
+OUTLINE void mm_block(uint32_t ks, uint32_t cols, uint32_t k0, uint32_t base, uint32_t n) {
+    const uint32_t ct = cols == 8 ? 4 : 3, kg = 24 / cols, left = groups_left(CB_W, 24);
+    const uint32_t bleft = groups_left(CB_IN, 8 * R);
     for (uint32_t i = 0; i < R; ++i) {
         for (uint32_t c = 0; c < cols; c += ct) {
             tile_regs_acquire();
-            for (uint32_t k = 0; k < ks && !(DBG & 1);) {  // DBG: bounds for PREFILL.md, 1 no products, 2 no weight stream
-                const uint32_t kk = k0 + k, o = kk % kg, n = kg - o < ks - k ? kg - o : ks - k;
-                mm<F>(CB_IN, CB_W, i * ks + k, at_group(kk / kg, left) + o * cols + c, 0, ct, 1, ks, n, cols);
-                k += n;
+            for (uint32_t q = 0; q < n; ++q) {
+                const uint32_t in = (q - (q >= bleft ? IN_SLOTS : 0)) * 8 * R + i * ks;
+                for (uint32_t k = 0; k < ks && !(DBG & 1);) {  // DBG: bounds for PREFILL.md, 1 no products, 2 no weight stream
+                    const uint32_t kk = k0 + q * ks + k, o = kk % kg, m = kg - o < ks - k ? kg - o : ks - k;
+                    mm<F>(CB_IN, CB_W, in + k, at_group(kk / kg, left) + o * cols + c, 0, ct, 1, ks, m, cols);
+                    k += m;
+                }
             }
             to_pack();
             for (uint32_t t = 0; t < ct; ++t) put(t, CB_A32, P + base + i * cols + c + t);
@@ -176,22 +179,22 @@ OUTLINE void mm_block(uint32_t ks, uint32_t cols, uint32_t k0, uint32_t base) {
 ALWI void w_wait(uint32_t groups) { if (!(DBG & 2)) cb_wait_front(CB_W, groups * 24); }
 ALWI void w_pop(uint32_t groups) { if (!(DBG & 2)) cb_pop_front(CB_W, groups * 24); }
 // Matmul over the activation ring: 26 blocks of ks K-tiles; `sets` weight matrices of `cols` columns share them, their
-// groups interleaved block by block (weights.cpp).
+// groups interleaved block by block (weights.cpp). n: ring blocks per DEST section, more than one only for one matrix.
 template <ckernel::MathFidelity F>
-void mm_ring(uint32_t ks, uint32_t cols, uint32_t sets) {
+void mm_ring(uint32_t ks, uint32_t cols, uint32_t sets, uint32_t n) {
     const uint32_t gb = ks * cols / 24;  // groups per block and matrix
     mm_init<F>(CB_IN, CB_W, 0, cols == 8 ? 4 : 3, 1, ks);
     out_fmt(CB_A32);
     pack_reconfig_l1_acc(0);
-    for (uint32_t b = 0; b < 26; ++b) {
-        cb_wait_front(CB_IN, 8 * R);
+    for (uint32_t b = 0; b < 26; b += n) {
+        cb_wait_front(CB_IN, n * 8 * R);
         for (uint32_t m = 0; m < sets; ++m) {
-            w_wait(gb);
-            mm_block<F>(ks, cols, 0, m * cols * R);
-            w_pop(gb);
+            w_wait(n * gb);
+            mm_block<F>(ks, cols, 0, m * cols * R, n);
+            w_pop(n * gb);
         }
         if (b == 0) pack_reconfig_l1_acc(1);
-        cb_pop_front(CB_IN, 8 * R);
+        cb_pop_front(CB_IN, n * 8 * R);
     }
     pack_reconfig_l1_acc(0);
 }
@@ -206,7 +209,7 @@ void mm_o() {
     for (uint32_t b = 0; b < 8; ++b) {
         cb_wait_front(CB_IN, 8 * R);
         w_wait((k + 4 + 2) / 3 - popped);
-        mm_block<F>(4, 8, k - 3 * popped, 0);
+        mm_block<F>(4, 8, k - 3 * popped, 0, 1);
         if (b == 0) pack_reconfig_l1_acc(1);
         k += (h0 + b) % 8 == 7 ? 5 : 4;
         const uint32_t full = b == 7 ? n : k / 3;
@@ -647,7 +650,7 @@ void kernel_main() {
             close(H);
             pre_norm();
             if (s < 24) {
-                mm_ring<QKVG_FID>(8, 3, 1);
+                mm_ring<QKVG_FID>(8, 3, 1, 1);
             } else {
                 for (uint32_t b = 0; b < 26; ++b) { cb_wait_front(CB_IN, 8 * R); cb_pop_front(CB_IN, 8 * R); }
             }
@@ -682,11 +685,11 @@ void kernel_main() {
         for (H = 0; H < NH; ++H) {
             close(H);
             pre_norm();
-            mm_ring<GU_FID>(8, 6, 2);
+            mm_ring<GU_FID>(8, 6, 2, 1);
             packed();
             if (NH == 2) sum(1 - H);
             ffn_act();
-            mm_ring<D_FID>(6, 8, 1);
+            mm_ring<D_FID>(6, 8, 1, 2);  // six K-tiles alone cost less than the fp32 pack
             packed();
             ar_pack();
             pend[H] = true;
