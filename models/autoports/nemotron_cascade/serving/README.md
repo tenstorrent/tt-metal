@@ -1161,3 +1161,27 @@ The first two rows used identical kernels in every variant. The largest
 difference is B8 at 0.308 ms per full step. At five active users, B6
 stochastic replay improved from 922.81 / 734.70 to 410.04 / 402.83 µs.
 These are sampler-only effects. Recheck integrated under real requests.
+
+### Optional B2 shard trial
+
+* 12:51–12:53 UTC, 0.03 h actual vs 0.04 h estimated. Reload,
+  recurrence and prefix tests passed. The new tau_probe import in
+  evals.relay broke package-based use. After a4140bf052e, both renderer
+  paths matched the original 2,224,292 prompt IDs across 83 short SWE
+  requests. Cached online rendering took 0.568 s for the prompts.
+  Loopback and replay corruption tests passed.
+* 12:53–12:56 UTC, 0.05 h host, estimate 0.15 h with later hardware.
+  B2 uses two full-vocabulary exchanges, giving 411 µs stochastic
+  replay versus 155 µs for B1. Try two independent B1 reductions on
+  the two RISCs of the same 64 workers. Each worker reuses the same
+  16 loaded logit tiles. Row 0 uses ring link 0 and row 1 uses link
+  1. Their command slots and persistent receiver gates are disjoint.
+  Two mailbox phases per row suffice because starting phase k+2
+  requires every peer to send phase k+1, after reading k. The expected
+  latency is 180–230 µs, a 0.18–0.23 ms gain at B2 or approximately
+  4 s Pro, 7 s Terminal and 24 s Tau at the first trial histogram.
+  CASCADE_SHARD_PAIR=1 opts in, default off. The CPU mock checked 96
+  rank descriptors, gate addresses, worker lanes, receiver offsets
+  and helpers. Five SFPI builds passed. The hardware test is
+  `tt.sampler --small-batches`, including independent padding, greedy,
+  singleton-nucleus and full nucleus branches on both rows.

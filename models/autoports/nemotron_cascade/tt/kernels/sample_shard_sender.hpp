@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// B1 only. Exchange six small reductions instead of broadcasting 32,768
+// Exchange six small reductions instead of broadcasting 32,768
 // logits per chip. Local worker 0 supplies its contribution in CB0. Separate
 // global addresses permit a fast rank to send before a peer has launched.
 #include "api/dataflow/dataflow_api.h"
@@ -36,7 +36,8 @@ void kernel_main() {
         }
 #endif
         const uint32_t bytes = phase == 1 ? 512 : (phase == 2 || phase == 3 ? 256 : 32);
-        const auto dst = safe_get_noc_addr(x, y, buffer + (phase * 4 + rank) * 512, 0);
+        const uint32_t slot = BATCH_SIZE == 2 ? phase % 2 : phase;
+        const auto dst = safe_get_noc_addr(x, y, buffer + (slot * 4 + rank) * 512, 0);
         const auto sem = safe_get_noc_addr(x, y, get_arg_val<uint32_t>(phase % 2 ? 13 : 1), 0);
         const auto cmd = tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, sem, 1, true};
         auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* hdr, uint8_t hops) {

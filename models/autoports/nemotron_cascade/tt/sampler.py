@@ -104,6 +104,9 @@ class Sampler:
         self.shard_vocab = shard_vocab
         self.fast_peak = fast_peak
         self.alt_sem = ttnn.create_global_semaphore(mesh, self.workers, 0) if shard_vocab else None
+        self.shard_pair = shard_vocab and parallel_rows and os.getenv("CASCADE_SHARD_PAIR", "0") == "1"
+        if self.shard_pair:
+            self.partner_gates = [ttnn.create_global_semaphore(mesh, self.workers, 0) for _ in range(2)]
         self.params = ttnn.to_device(_host(mesh, _params([0.0] * 16, [1.0] * 16, [0] * 16)), mesh)
         table = torch.exp2(-torch.arange(4096, dtype=torch.float64) / 4096).mul(1 << 31).round().long().int()
         self.lut = ttnn.to_device(_host(mesh, table.expand(8 if bank_lut else 1, -1)), mesh)
@@ -155,17 +158,19 @@ class Sampler:
         return self.read(ids, 1)[0, 0]
 
     def _sender(self, program, rank, link, batch, ids):
-        sharded = self.shard_vocab and batch == 1
+        pair = self.shard_pair and batch == 2
+        sharded = (self.shard_vocab and batch == 1) or pair
+        first, second = self.partner_gates if pair and link else (self.sem, self.alt_sem)
         core = self.helpers[link]
         rt = ttnn.RuntimeArgs()
         rt[core.x][core.y] = [
-            self.recv.buffer_address(),
-            ttnn.get_global_semaphore_address(self.sem),
+            self.recv.buffer_address() + (8192 * link if pair else 0),
+            ttnn.get_global_semaphore_address(first),
             self.coords[0 if sharded else rank * 2 + link].y,
             *[p.x for p in self.coords],
             link,
             rank,
-            (ttnn.get_global_semaphore_address(self.alt_sem) if sharded else ids.buffer_address()),
+            (ttnn.get_global_semaphore_address(second) if sharded else ids.buffer_address()),
             self.targets[0].x,
             self.targets[0].y,
         ]
@@ -206,8 +211,9 @@ class Sampler:
             fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=2048)
             return ttnn.CBDescriptor(total_size=1024 * kb, core_ranges=grid, format_descriptors=[fmt])
 
-        cbs = [cb(0, self.all_cores, 32 * batch), cb(1, self.all_cores, 128)]
-        parallel = self.parallel_rows and (batch == 16 or (self.narrow and batch in (6, 8)))
+        pair = self.shard_pair and batch == 2
+        cbs = [cb(0, self.all_cores, 128 if pair else 32 * batch), cb(1, self.all_cores, 128)]
+        parallel = pair or (self.parallel_rows and (batch == 16 or (self.narrow and batch in (6, 8))))
         sem = [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(6 if parallel else 5)
         ]
@@ -217,7 +223,7 @@ class Sampler:
         rt = ttnn.RuntimeArgs()
         for i in range(64):
             rt[i % 8][i // 8] = [i, *args]
-        sharded = self.shard_vocab and batch == 1
+        sharded = (self.shard_vocab and batch == 1) or pair
         defines = [("BATCH_SIZE", str(batch))]
         if sharded:
             defines.append(("SHARD_VOCAB", "1"))
@@ -268,9 +274,16 @@ class Sampler:
                     program.kernels[0].runtime_args[i % 8][i // 8].append(
                         ttnn.get_global_semaphore_address(self.alt_sem)
                     )
+                if pair:
+                    # NCRISC has its own receiver gates. Both workers use
+                    # the same physical tensor, split into 8 KiB halves.
+                    partner = program.kernels[1].runtime_args[i % 8][i // 8]
+                    partner[6] += 8192
+                    partner[7] = ttnn.get_global_semaphore_address(self.partner_gates[0])
+                    partner.append(ttnn.get_global_semaphore_address(self.partner_gates[1]))
                 if self.timing is not None:
                     program.kernels[0].runtime_args[i % 8][i // 8].append(self.timing.buffer_address())
-            for link in range(1 if sharded else 2):
+            for link in range(1 if sharded and not pair else 2):
                 self._sender(program, rank, link, batch, ids)
             coord = ttnn.MeshCoordinate(0, rank)
             mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
@@ -448,6 +461,33 @@ def probe(
                 profile_steps(sampler, batch)
             ttnn.release_trace(mesh, trace)
 
+    if small_batches and not repeat:
+        for mask in (1, 2, 3):
+            for temperatures, ps in [
+                ([0.0, 1.0], [0.95, 0.95]),
+                ([1.0, 0.0], [0.95, 0.95]),
+                ([1.0, 1.0], [1.0e-6, 0.95]),
+                ([1.0, 1.0], [0.95, 1.0e-6]),
+            ]:
+                seeds = [(1 << 60) + 5, 137]
+                sampler.set_params(temperatures, ps, seeds)
+                state.fill_(-1)
+                expected = torch.zeros(2, dtype=torch.long)
+                for row in range(2):
+                    if mask & (1 << row):
+                        state[0, 2 * row] = 14 - row
+                        state[0, 2 * row + 1] = 117 + row
+                        expected[row] = oracle(rows[row], temperatures[row], ps[row], seeds[row], 117 + row)
+                ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+                sampler.run(logits, ids, meta, 2)
+                ttnn.synchronize_device(mesh)
+                updated = state.clone()
+                pos = updated[0, 1::2]
+                pos[pos >= 0] += 1
+                for device, dmeta in zip(ttnn.get_device_tensors(ids), ttnn.get_device_tensors(meta), strict=True):
+                    torch.testing.assert_close(ttnn.to_torch(device).flatten()[:2].long(), expected, atol=0, rtol=0)
+                    torch.testing.assert_close(ttnn.to_torch(dmeta), updated, atol=0, rtol=0)
+        print("B2 mixed greedy, singleton, full nucleus and padding passed")
     if parallel_rows and not repeat:
         temperatures = [0.0 if i % 3 == 0 else 1.0 for i in range(16)]
         seeds = [(1 << 60) + i for i in range(16)]

@@ -141,10 +141,12 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     const uint32_t rank = get_arg_val<uint32_t>(18);
     const uint32_t offset = rank * 32768;
     uint32_t selected_rank = 0;
-    // A prefill ends at any row of its last tile. Decode always starts at row zero.
-    const uint32_t source_row = (s->meta[0] >> 16) == 1 ? s->meta[0] & 31 : 0;
-    const auto* raw =
-        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(s->tiles) + (source_row >> 4) * 512 + (source_row & 15) * 16;
+    // BRISC reads each logit tile once. Both lanes can address the
+    // primary tile array after the local launch handshake.
+    const uint32_t source_row = (s->meta[0] >> 16) == 1 ? s->meta[0] & 31 : row;
+    const auto* primary = lane ? reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1)) : s;
+    const auto* raw = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(primary->tiles) + (source_row >> 4) * 512 +
+                      (source_row & 15) * 16;
 #else
     constexpr uint32_t offset = 0;
 #endif
@@ -410,8 +412,12 @@ void kernel_main() {
     // The helpers use CB0 for the incoming logits. On a worker it is
     // unused and large enough at B16 for a private NCRISC scratch page.
 #ifdef PARALLEL_ROWS
+#ifdef SHARD_VOCAB
+    static_assert(BATCH_SIZE == 2 && sizeof(Scratch) <= 128 * 1024);
+#else
     static_assert(BATCH_SIZE == 6 || BATCH_SIZE == 8 || BATCH_SIZE == 16);
     static_assert(sizeof(Scratch) <= 32 * 1024 * BATCH_SIZE);
+#endif
     auto* launch = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
     auto* finished = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
 #endif
@@ -442,8 +448,17 @@ void kernel_main() {
             s->params[0][i] = s->meta[2 + i];
         }
     }
+#ifdef PARALLEL_ROWS
+    if constexpr (lane) {
+        noc_semaphore_wait(launch, 1);
+        noc_semaphore_set(launch, 0);
+        barrier(core);
+    } else {
+        noc_semaphore_set(launch, 1);
+    }
+#endif
     if (!core) {
-        command_sender(2, s->meta[1] == 0xffffffffu ? 1 : s->params[0][0] ? 3 : 2);
+        command_sender(2, s->meta[2 * lane + 1] == 0xffffffffu ? 1 : s->params[lane][0] ? 3 : 2);
     }
 #elif defined(SAMPLE_COMPANION)
     noc_semaphore_wait(launch, 1);
@@ -470,12 +485,17 @@ void kernel_main() {
     const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {
-#ifdef PARALLEL_ROWS
-            const bool assigned = ((row / 4) & 1) == lane;
+#ifdef SHARD_VOCAB
+            const bool assigned = row == lane;
 #else
-            constexpr bool assigned = true;
+#ifdef PARALLEL_ROWS
+            const bool mine = ((row / 4) & 1) == lane;
+#else
+            constexpr bool mine = true;
 #endif
-            if (assigned && (BATCH_SIZE == 1 || (row % 4) == get_arg_val<uint32_t>(18))) {
+            const bool assigned = mine && (BATCH_SIZE == 1 || (row % 4) == get_arg_val<uint32_t>(18));
+#endif
+            if (assigned) {
 #ifdef OWNER_ONLY
                 row_sample(core, row, s, data + (row / 4) * N);
 #else
@@ -497,14 +517,23 @@ void kernel_main() {
         noc_semaphore_wait(finished, 1);
         noc_semaphore_set(finished, 0);
         const auto* other = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(0));
+#ifdef SHARD_VOCAB
+        s->ids[1] = other->ids[1];
+#else
         for (uint32_t row = 4 + get_arg_val<uint32_t>(18); row < BATCH_SIZE; row += 8) {
             s->ids[row] = other->ids[row];
         }
+#endif
     }
 #endif
     mark(s, 23);
     if (!core) {
-        if constexpr (BATCH_SIZE == 1) {
+#ifdef SHARD_VOCAB
+        constexpr bool local_ids = true;
+#else
+        constexpr bool local_ids = BATCH_SIZE == 1;
+#endif
+        if constexpr (local_ids) {
             noc_async_write_page(0, ids, addr(s->ids));
         } else {
             uint32_t helper = get_arg_val<uint32_t>(16);

@@ -4,14 +4,16 @@
 // (0,0). A sender can only enter phase k+2 once every receiver has sent k+1,
 // which implies it consumed k and zeroed that phase's semaphore.
 inline void command_sender(uint32_t sem, uint32_t inc) {
-    const uint32_t helper = get_arg_val<uint32_t>(16);
+    const uint32_t helper = get_arg_val<uint32_t>(16 + lane);
     noc_semaphore_inc(get_noc_addr(helper & 255, helper >> 8, get_semaphore(sem)), inc);
 }
 
 inline uint32_t exchange(uint32_t phase, const volatile void* packet, uint32_t bytes) {
-    const uint32_t helper = get_arg_val<uint32_t>(16);
+    const uint32_t helper = get_arg_val<uint32_t>(16 + lane);
     const uint32_t rank = get_arg_val<uint32_t>(18);
-    const uint32_t dst = get_arg_val<uint32_t>(6) + phase * 2048;
+    // Recycle a pair of mailboxes per lane at B2. The sender cannot
+    // reach phase k+2 until all ranks have consumed phase k.
+    const uint32_t dst = get_arg_val<uint32_t>(6) + (BATCH_SIZE == 2 ? phase % 2 : phase) * 2048;
     noc_async_write(addr(packet), get_noc_addr(helper & 255, helper >> 8, get_write_ptr(0) + phase * 512), bytes);
     noc_async_write(addr(packet), peer(0, dst + rank * 512), bytes);
     noc_async_write_barrier();
