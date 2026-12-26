@@ -11,7 +11,11 @@ Work in progress; the gates table goes here.
 
 **API test that failed on b2:** `test_penalties[presence_penalty-1.2-repeat_trap]`, "no effect: every seed's output is identical". The reply
 is one sentence repeated ("The cat sat on the mat."). On b1 3 of 5 seeds left it, all at character 2935, the other 2 did not.
-Class: open until the fp32 check (reference/penalty_check.py) says what a correct penalty should do there. Counted as failed.
+The reply sits on a knife edge: at position 543 fp32 prefers " cat" by 1.44 logits, the device took " mat" for every seed; on the CPU,
+full-precision weights with only the matmul activations rounded to bf16 move that same difference to +6.52, bfp8 weights to -1.90
+(reference/reply_set.py). KL over the whole reply: device 0.0080, bf16 simulation 0.0083. So neither the sampler nor a kernel is at fault,
+and whether any seed leaves the loop is decided by rounding. The parameter itself works: the other two presence tests pass on both builds.
+Class: the test asks more than the API promises on this text. It still counts as failed for b2, and is measured again on the final build.
 
 ## Faults found in the setup
 - Harbor's network sidecar replayed a connection's earlier requests when a reply took over 15 s, so agents continued from an old,
@@ -19,3 +23,11 @@ Class: open until the fp32 check (reference/penalty_check.py) says what a correc
   mock server (evals/EVALS.md). That b2 result is void and is measured again on the next build.
 - A host-side check of a subagent imported ttnn for about 30 s (2026-12-26 03:01:30Z) while b2 served the API tests. No error in the server log.
 - A subagent's `pkill` by pattern was denied and not retried.
+
+## Accuracy on the served path, long positions (2026-12-26, commit 7276fcdc7cd, multicast prefill in 4096-token chunks, then teacher-forced decode)
+| positions | scored | KL mean | KL p95 | top-1 |
+|---|---|---|---|---|
+| 8853-9557 | 703 | 0.0008 | 0.0043 | 99.29% |
+| 17069-17706 | 636 | 0.0012 | 0.0046 | 98.58% |
+| 32768-33508 | 741 | 0.0025 | 0.0123 | 98.11% |
+| all | 2080 | 0.0015 | 0.0066 | 98.65% |
