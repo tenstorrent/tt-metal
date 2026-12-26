@@ -68,7 +68,8 @@ plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16
 
 b10: DeepSWE 1636 requests, none flagged; Go 5/6, TypeScript 4/6, Python 4/6, Rust 1/1, JavaScript 1/1; largest context 325,193 tokens (median 135,784), 98.9 % of 185.9 M prompt tokens from the prefix cache. Terminal-Bench 207 requests; failed:
 raman-fitting, as on b7. No agent timeout, harness error or preemption in any of the three. The audit stopped at three solves, all read and clean: dasel-html-document-format sent one header request to the Go module proxy, a name its container
-cannot resolve; mteb-retrieve and sam-cell-seg as on b7. One Omniscience reply (omni-294) repeats `"???"` up to the 120,000-token cap, as omni-227 did on b7; all other flags are foreign words the model recalls on purpose.
+cannot resolve; mteb-retrieve and sam-cell-seg as on b7. One Omniscience reply (omni-294) repeats `"???"` up to the 120,000-token cap, as omni-227 did on b7; the loop is the model's own: over
+the 6234 tokens compared the served ones are draws from fp32's distribution (z -0.7; the control omni-226 +0.3), and fp32 goes on with the loop itself (surprise 0.000 per token over the last 1734); all other flags are foreign words the model recalls on purpose.
 
 DeepSWE on b7: 1669 requests, no garbled reply, loop, cut-off or special token; no agent timeout, no harness error, no preemption; 98.9 % of 188.8 M prompt tokens from the prefix cache; the largest
 context was 323,862 tokens (median 146,142); accuracy is measured to 263K so far. Speculation gave 3.0 tokens per cycle and user, with up to 4 users. The scan's one flag, "server down 5 s", is one
@@ -126,11 +127,12 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 | 131072 | 22.95 | 8.43 | 37 % |
 
 ## Defects found and fixed in the model
-- **K, V stored in the wrong block at multiples of 8192 tokens, under speculation** (since 34d0fe80ae8: every build b4 to b10; found 2026-12-26 21:50Z by reading the kernel after a NaN in new code; fixed in a5e089cf685). In the 13 full-attention
-  layers up to 4 rows of a request share their blocks from 8192 tokens on. When these rows crossed a multiple of 8192, the ones before it were stored through the page-table entry 64 blocks further on. Where that entry is 0 (the null block)
-  the K, V of a few generated tokens were missing. The speculator's table was not cleared behind a request's blocks, so where the rows had held a request at least about 8192 tokens longer, the entry was an old block id: then **K, V of another
-  request, or of a cached prefix, could be overwritten**. Found by reading; no wrong served text is traced to it. tests/test_verify.py missed it because its one-row steps had just stored the right values in the same place; it now
-  stores wrong ones first. The long evals of b7 and b10 ran with this defect: they stand as measured, but the scores that count are those of the build with the fix.
+- **K, V stored in the wrong block at multiples of 8192 tokens from 16384 on, under speculation** (since 34d0fe80ae8: every build b4 to b10; found 2026-12-26 21:50Z by reading the kernel after a NaN in new code; fixed in a5e089cf685). In the 13
+  full-attention layers up to 4 rows of a request share their blocks once the request's first row is past 8192 tokens. When such a group of rows crossed a multiple of 8192, the rows before it were stored through the page-table entry 64 blocks
+  further on. Where that entry is 0 (the null block) the K, V of a few generated tokens were missing. The speculator's table was not cleared behind a request's blocks, so where the rows had held a request at least about 8192 tokens longer,
+  the entry was an old block id: then **K, V of another request, or of a cached prefix, could be overwritten**; the table is now also cleared (6f83c9e08f9). No wrong served text is traced to it. Shown on the boards by tests/test_verify.py on
+  a2a5c99304a (kernel of b10): the token after 32767, 65535, 131071, 262143 and 524287 is wrong, all other cases right. The test had missed it because its one-row steps had just stored the right values in the same place; it now stores
+  wrong ones first. The long evals of b7 and b10 ran with this defect: they stand as measured, but the scores that count are those of the build with the fix.
 - **A race in the drafter, every build with speculation up to b9** (texts right; found 2026-12-26 17:13Z by comparing repeated runs, fixed in 29e4e29915b). The collector told the first group of cores that a gather was complete before the second group had been sent
   the same buffer; a stream with nothing to compute could overwrite its slice in between. The drafter's stored K, V of two layers were then slightly wrong for one cycle, about once in 1000 cycles, and a few drafts differed. 2 odd runs of 60
   before the fix, 0 of 250 (10250 cycles) after it, and every text in all runs equal to plain decoding (tests/test_draft_repeat.py). The decode program's collector has the same loop; by reading, it is not exposed.
