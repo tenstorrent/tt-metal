@@ -12,7 +12,9 @@
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <x86intrin.h>
@@ -52,8 +54,38 @@ struct Tables {
     std::vector<int32_t> lut[L];
     int lut_of[L];  // equal maps are kept once
     int n = 0, pad = 0;
+    int fd[L] = {-1, -1, -1, -1};
     alignas(64) float norm[L][H][W];
+    std::thread warm;
+    std::atomic<bool> stop{false};
+
+    // The tables are not locked in memory, so under pressure the kernel takes the pages it has not seen used: with 65 GB
+    // looked up at random that is any of them, and a lookup then waits for the disk (~100 us a page). One read per page
+    // and period marks all of them as in use, and brings back what was taken.
+    void keep_warm(double period_s) {
+        setpriority(PRIO_PROCESS, syscall(SYS_gettid), 19);
+        volatile uint8_t sink;
+        size_t total = 0;
+        for (int l = 0; l < L; l++) total += rows[l] * ROW;
+        constexpr size_t STEP = 32u << 20;
+        const long us = period_s * 1e6 * STEP / total;
+        while (!stop) {
+            for (int l = 0; l < L; l++) {
+                const size_t sz = rows[l] * ROW;
+                for (size_t o = 0; o < sz && !stop; o += STEP) {
+                    for (size_t q = o; q < std::min(sz, o + STEP); q += 4096) sink = base[l][q];
+                    usleep(us);
+                }
+            }
+        }
+        (void)sink;
+    }
     ~Tables() {
+        stop = true;
+        if (warm.joinable()) warm.join();
+        for (int f : fd) {
+            if (f >= 0) close(f);
+        }
         for (int l = 0; l < L; l++) {
             if (map[l]) munmap(map[l], len[l]);
         }
@@ -392,10 +424,6 @@ void* eng_open(const char* dir, const int32_t* layers, const int64_t* rows, cons
                 th.emplace_back([&] {
                     constexpr size_t C = 16u << 20;
                     for (size_t o; (o = next.fetch_add(C)) < sz;) {
-                        // 2 MB pages: with memory fragmented by the page cache the fault alone often falls back to 4 KB
-                        const size_t m = std::min(C, len - o - (b - (uint8_t*)p)) & ~(MB2 - 1);
-                        madvise(b + o, m, MADV_POPULATE_WRITE);
-                        for (size_t q = 0; q < m; q += MB2) madvise(b + o + q, MB2, MADV_COLLAPSE);
                         for (size_t d = 0; o + d < std::min(sz, o + C);) {
                             const ssize_t r = pread(fd, b + o + d, C - d, o + d);
                             if (r <= 0) {
@@ -414,13 +442,17 @@ void* eng_open(const char* dir, const int32_t* layers, const int64_t* rows, cons
             }
             mprotect(p, len, PROT_READ);
         }
-        close(fd);
+        if (mode) close(fd); else t->fd[l] = fd;
     }
     return t;
 }
+void eng_warm(void* tv, double period_s) {
+    auto* t = (Tables*)tv;
+    if (!t->warm.joinable()) t->warm = std::thread([t, period_s] { t->keep_warm(period_s); });
+}
 void eng_close(void* t) { delete (Tables*)t; }
 
-// touches every page of a mapped table (mode 0) so that no lookup waits for the disk
+// mode 0: reads the files into the page cache (in large pieces; faults would read page by page), then maps every page
 void eng_populate(void* tv, int threads) {
     auto* t = (Tables*)tv;
     for (int l = 0; l < L; l++) {
@@ -429,7 +461,13 @@ void eng_populate(void* tv, int threads) {
         std::vector<std::thread> th;
         for (int i = 0; i < threads; i++) {
             th.emplace_back([&] {
+                std::vector<uint8_t> tmp(4u << 20);
                 for (size_t o; (o = next.fetch_add(C)) < sz;) {
+                    for (size_t d = o; d < std::min(sz, o + C);) {
+                        const ssize_t r = pread(t->fd[l], tmp.data(), tmp.size(), d);
+                        if (r <= 0) break;
+                        d += r;
+                    }
                     madvise((void*)(t->base[l] + o), std::min(C, sz - o), MADV_POPULATE_READ);
                 }
             });
@@ -628,6 +666,35 @@ void eng_loop_abort(void* lp) {
     auto* p = (Loop*)lp;
     p->join();
     p->abort_flags();
+}
+// Host-only check of the thread logic, for a loop opened with nchips = 0: this thread plays the device. It writes `steps`
+// lines `gap_us` apart and waits for each to be served, with a reload in every `every`-th feed. out: us from line to served,
+// sorted. Returns the feeds done; fewer than asked for: no answer within 10 s.
+int64_t eng_loop_selftest(void* lp, int users, int64_t steps, double gap_us, int every, float* out) {
+    auto* p = (Loop*)lp;
+    int32_t mode[MAXB], last3[MAXB][3] = {};
+    std::fill(mode, mode + MAXB, 1);
+    uint64_t x = 88172645463325252ull;
+    int64_t i = 0;
+    for (; i < steps; i++) {
+        const uint64_t seq = i + 1;
+        const double t0 = now_us();
+        if (i % every == 0) {
+            if (eng_loop_reload(lp, seq, users, mode, &last3[0][0])) break;
+        } else {
+            alignas(64) uint32_t w[MAXB];
+            for (auto& v : w) x ^= x << 13, x ^= x >> 7, x ^= x << 17, v = (uint32_t)seq << 17 | x % 120000;
+            _mm512_stream_si512((__m512i*)p->host, _mm512_load_si512(w));
+            _mm_sfence();
+        }
+        double t = t0;
+        while (p->served.load(std::memory_order_acquire) != seq && (t = now_us()) - t0 < 1e7) _mm_pause();
+        if (p->served.load() != seq) break;
+        out[i] = now_us() - t0;
+        while (now_us() - t0 < gap_us) usleep(gap_us > 500 ? 100 : 0);
+    }
+    std::sort(out, out + i);
+    return i;
 }
 void eng_loop_close(void* lp) { delete (Loop*)lp; }
 }

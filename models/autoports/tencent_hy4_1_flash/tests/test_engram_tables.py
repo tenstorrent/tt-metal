@@ -24,7 +24,7 @@ torch.set_num_threads(4)
 
 @pytest.fixture(scope="module")
 def tables():
-    t = E.Tables(ram=False, populate=False)
+    t = E.Tables(ram=False, populate=False, keep_warm=0)
     yield t
     t.close()
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Engram lookups on the host: load time, RAM, time per call with random tokens, prefill rate. No device, no ttnn.
-python tools/probes/f_lookup.py ram|file [drop]   (drop: evict the files from the page cache first = cold start)"""
+python tools/probes/f_lookup.py ram|file [drop] [/dir]   (drop: evict the files from the page cache first = cold start)"""
 import os
 import sys
 import time
@@ -24,7 +24,8 @@ def mem():
 
 
 t0 = time.time()
-t = E.Tables(ram=mode == "ram", populate=False)
+path = next((a for a in sys.argv[2:] if a[0] == "/"), E.TABLES)  # e.g. a copy in /dev/shm
+t = E.Tables(path, ram=mode == "ram", populate=False, keep_warm=0, cached=path != E.TABLES, threads=8)
 print(f"open {mode}: {time.time() - t0:.1f} s, load average {os.getloadavg()[0]:.0f}, GB {mem()}", flush=True)
 
 
@@ -44,6 +45,8 @@ if mode == "file":
     print(f"populate {time.time() - t0:.1f} s, GB {mem()}", flush=True)
 lat(mode)
 g = np.random.default_rng(0)
+if "quick" in sys.argv:
+    sys.exit()
 for n in (2048, 4096, 8192):
     tok = g.integers(0, 120000, n + 2)
     out = np.empty((4, n // 32, 48, 1024), np.uint16)

@@ -30,13 +30,13 @@ def lib():
         d = _lib = C.CDLL(so)
         P, I, Q, D = C.c_void_p, C.c_int, C.c_int64, C.c_double
         sig = dict(eng_error=(C.c_char_p, []), eng_open=(P, [C.c_char_p, P, P, P, P, P, I, I, P, I, I]),
-                   eng_close=(None, [P]), eng_populate=(None, [P, I]), eng_ids=(None, [P, P, Q, P]),
+                   eng_close=(None, [P]), eng_populate=(None, [P, I]), eng_warm=(None, [P, D]), eng_ids=(None, [P, P, Q, P]),
                    eng_rows=(I, [P, P, Q, I, I, P, I]), eng_bench=(None, [P, I, I, Q, P]),
                    eng_loop_open=(P, [P, P, I, P, I, I, I, I, I, P, I, D]), eng_loop_iova=(C.c_uint64, [P, I]),
                    eng_loop_layer_bytes=(C.c_uint64, [P]), eng_loop_mark=(None, [P, C.c_uint32]),
                    eng_loop_reload=(I, [P, C.c_uint64, I, P, P]), eng_loop_tokens=(I, [P, C.c_uint64, P, D]),
                    eng_loop_served=(C.c_uint64, [P]), eng_loop_state=(I, [P]), eng_loop_hist=(None, [P, P, P]),
-                   eng_loop_abort=(None, [P]), eng_loop_close=(None, [P]))  # fmt: skip
+                   eng_loop_abort=(None, [P]), eng_loop_selftest=(Q, [P, I, Q, D, I, P]), eng_loop_close=(None, [P]))  # fmt: skip
         for k, (r, a) in sig.items():
             f = getattr(d, k)
             f.restype, f.argtypes = r, a
@@ -52,11 +52,12 @@ def _i32(x):
 
 
 class Tables:
-    """ram=True: the tables in this process's memory on 2 MB pages (64.7 GB, not evictable except by swap).
+    """keep_warm: seconds per pass of a background thread that reads every page, so that they stay in memory (0: off).
+    ram=True: the tables in this process's memory on 2 MB pages (64.7 GB, not evictable except by swap).
     cached=True reads the files through the page cache: faster if they are in it, twice the memory if they are not.
     ram=False: the files mapped, shared through the page cache (evictable, slower); populate=True reads them all now."""
 
-    def __init__(self, path=TABLES, ram=True, populate=True, threads=4, cached=False):
+    def __init__(self, path=TABLES, ram=True, populate=True, threads=4, cached=False, keep_warm=60.0):
         m = np.load(f"{path}/meta.npz")
         self.layers, self.pad = [int(v) for v in m["layers"]], int(m["pad_id"])
         a = [_i32(m["layers"]), m["moduli"].sum(1).astype(np.int64), m["moduli"].astype(np.int64),
@@ -70,6 +71,8 @@ class Tables:
             raise _err()
         if not ram and populate:
             lib().eng_populate(self.h, threads)
+        if keep_warm:
+            lib().eng_warm(self.h, keep_warm)
 
     def close(self):
         if self.h:
@@ -166,6 +169,11 @@ class TokenLoop:
         a = np.empty((2, 4096), np.uint32)
         lib().eng_loop_hist(self.h, a[0].ctypes.data, a[1].ctypes.data)
         return a
+
+    def selftest(self, users, steps, gap_us, every=1000):
+        """only for devices=[]: see eng_loop_selftest"""
+        out = np.empty(steps, np.float32)
+        return out[: lib().eng_loop_selftest(self.h, users, steps, gap_us, every, out.ctypes.data)]
 
     def abort(self):
         """stops the thread and releases every kernel that waits for rows (its wait returns false)"""

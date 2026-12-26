@@ -2,8 +2,9 @@
 """Token written on a chip -> rows of all four engram layers in L1 of all four chips. Random tokens, so every lookup is
 cold. The host writes chip 0 first and chip 3 last, and each chip can only time its own tokens: the publisher is swept
 over the chips, the last one gives the time until all four have their rows.
+(loading the tables takes 20 s and more, inside the device job)
 python tools/probes/g_loop.py <ram|file> <steps> <gap us> <busy threads> <cpus, e.g. -1,-1> <case> [case ...]
-case = users,fmt(raw|tile),push|pull,publisher[,ordering]"""
+case = users,fmt(raw|tile),push|pull,publisher[,ordering[,cpus as 7:15]]"""
 import subprocess
 import sys
 import time
@@ -22,7 +23,7 @@ def quant(h, unit, qs=(0.5, 0.99, 0.999, 1.0)):
 
 
 t0 = time.time()
-tables = E.Tables("/dev/shm/hy41_engram", ram=mode == "ram", cached=True, threads=8)  # a copy made before queueing: the load must not hold the boards
+tables = E.Tables(ram=mode == "ram", keep_warm=20)
 print(f"tables ({mode}) {time.time() - t0:.0f} s", flush=True)
 load = [subprocess.Popen([sys.executable, "-c", "import numpy as np\na=np.random.rand(4000,4000)\nwhile 1: a=a[::-1]*1.0000001"])
         for _ in range(busy)]  # fmt: skip
@@ -31,7 +32,8 @@ try:
         for case in sys.argv[6:]:
             f = case.split(",")
             users, fmt, pull, pub = int(f[0]), int(f[1] == "tile"), f[2] == "pull", int(f[3])
-            r = Rig(m, tables, fmt, pull, ordering=int(f[4]) if len(f) > 4 else 2, cpus=cpus)
+            r = Rig(m, tables, fmt, pull, ordering=int(f[4]) if len(f) > 4 else 2,
+                    cpus=[int(c) for c in f[5].split(":")] if len(f) > 5 else cpus)  # fmt: skip
             la = open("/proc/loadavg").read().split()[0]
             r.start(steps, gap, users, [[1, 2, 3 + b] for b in range(users)], publisher=pub)
             w = r.result()

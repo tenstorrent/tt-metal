@@ -85,7 +85,7 @@ def compare_with_reference(tables, ref, fmt, triples):
 
 
 def main():
-    tables = E.Tables(sys.argv[1] if len(sys.argv) > 1 else E.TABLES, ram=False, threads=8)
+    tables = E.Tables(sys.argv[1] if len(sys.argv) > 1 else E.TABLES, ram=False, threads=8, keep_warm=0)
     ref = Reference()
     texts = [np.load(f"{GOLD}/{t}/tokens.npy").astype(np.int32) for t in TEXTS]
     S = 200  # steps per program
