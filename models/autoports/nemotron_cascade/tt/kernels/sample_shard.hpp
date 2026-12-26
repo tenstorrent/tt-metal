@@ -14,11 +14,11 @@ inline uint32_t exchange(uint32_t phase, const volatile void* packet, uint32_t b
     // Recycle a pair of mailboxes per lane. The sender cannot reach
     // phase k+2 until all ranks have consumed phase k. Count actual
     // packets across rows, including greedy and early-exit draws.
-#if BATCH_SIZE > 2
+#if (BATCH_SIZE > 2 || defined(BOUND_SUM))
     auto* state = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1 - lane));
     phase = state->sequence;
     state->sequence = phase + 1;
-    noc_inline_dw_write(get_noc_addr(helper & 255, helper >> 8, get_write_ptr(0) + 32768 + phase * 32), bytes);
+    noc_inline_dw_write(get_noc_addr(helper & 255, helper >> 8, get_write_ptr(0) + 16384 + phase * 32), bytes);
 #endif
     const uint32_t dst = get_arg_val<uint32_t>(6) + (BATCH_SIZE >= 2 ? phase % 2 : phase) * 2048;
     noc_async_write(addr(packet), get_noc_addr(helper & 255, helper >> 8, get_write_ptr(0) + phase * 512), bytes);

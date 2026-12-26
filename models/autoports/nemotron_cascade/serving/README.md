@@ -1406,3 +1406,61 @@ generator, actual 0.376 h device shared with the main run ledger.
   Differential tests passed 4,096/4,096 including 718 fallbacks,
   2,950 counted and 428 greedy/singleton, plus all 272 agentic and
   boundary FP64 comparisons. Eleven SFPI builds passed.
+
+### Post-repair HTTP page audit
+
+* 14:05:13–14:12:44 UTC, estimate 0.05 h CPU, actual checks 0.015 h
+  plus waiting for server completion. Replayed the db4ecd5fea7 CPU
+  scheduler from each frozen server snapshot with the request IDs and
+  usage metadata for all 83 turns. Both teacher runs use plan SHA256
+  `cad6009ddad4e9672d040a8eff4140b45f1471ec7eaf2f04bbc421054a8d16d6`.
+  Every physical cache hit in the reconstruction had the correct
+  token IDs and came from a prefill. Zero of 16,657 retrieved pages
+  came from decode, compared with 2,828 on d6654d01b53. These are
+  physical IDs reconstructed from the scheduler. The actual HTTP
+  response and adapter logs independently verify all hit lengths.
+  Task 0 restored 1,505,664 of 1,564,756 input tokens on 48 turns.
+  Task 1 restored 626,432 of 659,536 on 33. Both runs reported
+  83 saved snapshots, 81 hits and 2,132,096 tokens restored.
+  The 92,196 new prompt tokens required 51 intermediate rows and
+  83 prompt draws. No generated tokens were replayed. Both runs
+  drew all 19,366 decode steps and all first tokens on host for
+  teacher forcing. The 13:55:38 mixed server took 255.277 s for the
+  replay, 434.078 s overall. The 14:05:05 BF16 control took 256.402
+  and 434.062 s. Run `serving.check_scheduler --teacher JOB_FOLDER`
+  on either snapshot to repeat the physical page assertions.
+* The newer db4ecd5fea7 SWE2 outputs give another 96 recorded turns
+  and 25,546 completion IDs. The scheduler reconstructed each logged
+  hit using exact histories. All 17,181 reused pages were prefill,
+  94 snapshot writes and hits, 2,199,168 restored of 2,285,976. The
+  live counters include the 18-token warmup probe, so show 86,826
+  prompt tokens processed, 97 device draws, 42 intermediate rows
+  and zero decode tokens recomputed.
+
+### Singleton bound
+
+* 14:17:55 UTC, requeued 0ddb50ce072 after a planned session restart
+  left the initial 14:14:33 snapshot empty before any device activity.
+  No result attributed to that reservation.
+* 14:18:42–14:23:01 UTC, estimate 0.17 h through device tests,
+  actual 0.072 h through initial host checks. Per-width trial via
+  `CASCADE_SINGLETON_BOUND=1,2,4,6,8,16`. For temperature scale
+  at least 94,548 and BF16 maximum in [24,128), each score at
+  least 16 below the maximum has Q40 weight at most 2^17. The
+  fixed-point exponent is at least 16 × 65,536 × 94,548, above
+  23 × 2^32. Charge that upper allowance to every score and add
+  exact full Q40 weights for all closer keys. A singleton even
+  with this excess is a proven singleton under the full sampler.
+  Otherwise take the original exact path. Sharded draws send
+  actual packet sizes for up to seven exchanges per row.
+* At the card settings an offline estimate certified 28 of 29
+  short, 228 of 229 long and 214 of 225 agentic singletons in
+  128, 256 and 256 rows respectively. A prior block-maximum
+  bound alone resolved just 95 of 225 on agentic rows. Expect
+  15–30 µs reduction per B1 lane or 60–100 µs at B16 on favorable
+  distributions, with an extra reduction on uncertain rows.
+  Exhaustive evaluation at all eligible BF16 peaks verified
+  15,898,192 lower keys at the minimum and maximum supported
+  scales. Differential CPU simulation passed 4,096 randomized
+  and 272 agentic and boundary rows, including 214 agentic
+  upper-bound exits. All 96 descriptors and 25 SFPI builds passed.

@@ -84,6 +84,9 @@ class Sampler:
         self.histogram = histogram
         self.parallel_rows = parallel_rows
         self.row_lut = os.getenv("CASCADE_SAMPLER_ROW_LUT", "1") == "1" if row_lut is None else row_lut
+        self.singleton_bound = {int(b) for b in os.getenv("CASCADE_SINGLETON_BOUND", "").split(",") if b}
+        if not self.singleton_bound.issubset((1, 2, 4, 6, 8, 16)):
+            raise ValueError("CASCADE_SINGLETON_BOUND expects a subset of 1,2,4,6,8,16")
         self.counted = os.getenv("CASCADE_COUNT_KEYS", "0") == "1"
         self.near_peak = os.getenv("CASCADE_NEAR_PEAK", "0") == "1"
         self.narrow = os.getenv("CASCADE_NARROW_SAMPLER", "1") == "1"
@@ -187,6 +190,8 @@ class Sampler:
         defines = [("BATCH_SIZE", str(batch))]
         if self.fast_peak:
             defines.append(("FAST_PEAK", "1"))
+            if batch in self.singleton_bound:
+                defines.append(("BOUND_SUM", "1"))
         if not sharded and self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         program.kernels = [
@@ -241,6 +246,8 @@ class Sampler:
             defines.append(("SAMPLE_PROFILE", "1"))
         if self.fast_peak:
             defines.append(("FAST_PEAK", "1"))
+            if batch in self.singleton_bound:
+                defines.append(("BOUND_SUM", "1"))
         if not sharded and self.owner_only and (batch > 4 or (self.narrow and batch == 4)):
             defines.append(("OWNER_ONLY", "1"))
         if self.bank_lut:
@@ -669,7 +676,7 @@ def benchmark_rows(mesh, path):
         gap = (62 + i % 2) / 128
         values.fill_(1.75 - gap if sign > 0 else -1.25 - gap)
         values[((i // 4 + i) % 4) * 32768 + i * 89] = 1.75 if sign > 0 else -1.25
-    timings = {b: [] for b in (4, 6, 8, 16)}
+    timings = {b: [] for b in (1, 2, 4, 6, 8, 16)}
     ids = ttnn.to_device(_host(mesh, torch.zeros(1, 16, dtype=torch.int32)), mesh)
     state = torch.stack((torch.arange(16), torch.arange(16) + 97), dim=1).int().reshape(1, -1)
     meta = ttnn.to_device(_host(mesh, state), mesh)

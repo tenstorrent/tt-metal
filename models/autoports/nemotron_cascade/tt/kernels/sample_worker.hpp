@@ -41,7 +41,7 @@ struct alignas(32) Scratch {
 #ifdef SAMPLE_PROFILE
     uint32_t timing[32];
 #endif
-#if defined(SHARD_VOCAB) && BATCH_SIZE > 2
+#if defined(SHARD_VOCAB) && (BATCH_SIZE > 2 || defined(BOUND_SUM))
     uint32_t sequence;
 #endif
 };
@@ -152,6 +152,9 @@ inline void share_weights(uint32_t core, volatile Scratch* s, int32_t max_q, uin
 #ifdef COUNT_KEYS
 #include "sample_counts.hpp"
 #endif
+#ifdef BOUND_SUM
+#include "sample_bound.hpp"
+#endif
 
 inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const volatile uint16_t* data) {
 #ifdef SHARD_VOCAB
@@ -209,6 +212,14 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         return;
     }
     const int32_t max_q = q16(s->result.key);
+#ifdef BOUND_SUM
+    if (certify_peak(core, s, best, max_q, scale, p)) {
+        if (!core) {
+            s->ids[row] = s->result.token;
+        }
+        return;
+    }
+#endif
 #ifdef ROW_LUT
     share_weights(core, s, max_q, scale);
     const uint64_t zero = weight(32768, max_q, scale, s->lut);
@@ -340,7 +351,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             // first maximum ID selected above. No mutable RNG state to skip.
             if (!pass && need <= (uint64_t(1) << 40)) {
                 s->result.key = 65536;  // outside all BF16 sort keys
-#if defined(SHARD_VOCAB) && BATCH_SIZE <= 2
+#if defined(SHARD_VOCAB) && BATCH_SIZE <= 2 && !defined(BOUND_SUM)
                 command_sender(3, 64);
 #endif
             } else
@@ -556,7 +567,7 @@ void kernel_main() {
     }
 #endif
     if (!core) {
-#if BATCH_SIZE > 2
+#if (BATCH_SIZE > 2 || defined(BOUND_SUM))
         s->sequence = 0;
 #else
         command_sender(2, s->meta[2 * lane + 1] == 0xffffffffu ? 1 : s->params[lane][0] ? 3 : 2);
@@ -609,7 +620,7 @@ void kernel_main() {
             s->ids[row] = 0;
         }
     }
-#if defined(SHARD_VOCAB) && BATCH_SIZE > 2
+#if defined(SHARD_VOCAB) && (BATCH_SIZE > 2 || defined(BOUND_SUM))
     if (!core) {
         // Both lanes finish even when all rows were padding.
         noc_async_atomic_barrier();

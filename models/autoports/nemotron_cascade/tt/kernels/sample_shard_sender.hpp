@@ -23,17 +23,17 @@ void kernel_main() {
 
     // 1 = all padding, 2 = greedy, 3 = nucleus.
     auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
-#if BATCH_SIZE > 2
+#if (BATCH_SIZE > 2 || defined(BOUND_SUM))
     // The worker publishes a size and a distinct payload for each
     // reduction. A terminal increment of 128 closes this queue. The
-    // queue holds at most four draws with six exchanges per draw.
+    // queue holds at most four draws with up to seven exchanges per draw.
     static_assert(BATCH_SIZE <= 8);
-    for (uint32_t phase = 0; phase <= (BATCH_SIZE / 2) * 6; ++phase) {
+    for (uint32_t phase = 0; phase <= ((BATCH_SIZE + 1) / 2) * 7; ++phase) {
         noc_semaphore_wait_min(ready, phase + 1);
         if (*ready == 128 + phase) {
             break;
         }
-        const uint32_t bytes = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(0) + 32768 + phase * 32);
+        const uint32_t bytes = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(0) + 16384 + phase * 32);
 #else
     auto* mode = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     noc_semaphore_wait_min(mode, 1);
