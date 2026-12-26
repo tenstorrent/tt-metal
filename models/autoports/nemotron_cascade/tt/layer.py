@@ -282,7 +282,7 @@ def run(
             assert len(prompt_tp.pool.worker_gates) == 4 and prompt_tp.pool.partner_sem is None
             assert embeddings is None and prompt_tp.pool.rows == 32
             worker_gates = [ttnn.get_global_semaphore_address(s) for s in prompt_tp.pool.worker_gates]
-            sender_schedule = int(os.getenv("CASCADE_TP_SENDER_SCHEDULE", "0"))
+            sender_schedule = int(os.getenv("CASCADE_TP_SENDER_SCHEDULE", "2"))
             if sender_schedule not in (0, 1, 2):
                 raise ValueError("Unknown expert TP packet schedule")
         fp32_output = True
