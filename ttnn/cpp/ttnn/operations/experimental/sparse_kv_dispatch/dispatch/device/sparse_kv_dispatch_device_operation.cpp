@@ -40,7 +40,7 @@ void check_semaphores(const SparseKvDispatchParams& p, tt::tt_metal::distributed
 }
 
 // What the tensor specs decide (they are in the program hash): checked on a program cache miss only.
-void validate_specs(const SparseKvDispatchInputs& t) {
+void validate_specs(const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     // DRAM: the kernels' row and entry transfers rely on DRAM's 64 B alignment. The cache is read through a
     // TensorAccessor and may be sharded (the model's is ND-sharded); everything else is interleaved, as the plan and
     // the buffer helpers make it. The inbox holds only plan slices and may also be in L1.
@@ -74,11 +74,13 @@ void validate_specs(const SparseKvDispatchInputs& t) {
     if (t.replay_buffer.has_value()) {
         check_dram_interleaved(*t.replay_buffer, "replay_buffer");
     }
+    const bool same_row = t.output_tensor.logical_shape()[3] == t.input_tensor.logical_shape()[3] &&
+                          t.output_tensor.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size();
+    const bool vk_prefix =
+        p.scaled_fp8_vk && t.output_tensor.logical_shape()[3] == SparseKvDispatchParams::vk_data_bytes;
     TT_FATAL(
-        t.output_tensor.dtype() == t.input_tensor.dtype() &&
-            t.output_tensor.logical_shape()[3] == t.input_tensor.logical_shape()[3] &&
-            t.output_tensor.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size(),
-        "sparse_kv_dispatch output rows must match the input's: dtype {} vs {}, width {} vs {}",
+        t.output_tensor.dtype() == t.input_tensor.dtype() && (same_row || vk_prefix),
+        "sparse_kv_dispatch output rows must match the input's or its scaled VK prefix: dtype {} vs {}, width {} vs {}",
         t.output_tensor.dtype(),
         t.input_tensor.dtype(),
         t.output_tensor.logical_shape()[3],
@@ -252,7 +254,7 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
             "sparse_kv_dispatch batch_index_tensor must be one UINT32");
     }
     validate_runtime(p, t);
-    validate_specs(t);
+    validate_specs(p, t);
     if (p.scaled_fp8_vk) {
         TT_FATAL(
             t.input_tensor.dtype() == DataType::FP8_E4M3 &&

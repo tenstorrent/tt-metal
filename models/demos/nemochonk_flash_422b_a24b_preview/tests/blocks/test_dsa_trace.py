@@ -69,8 +69,8 @@ def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, ex
     assert not att.tt_ccl.mla_sparse_kv_gather_outgrown
     rows = CHUNK // 16 * ref.cfg["index_topk"]
     assert SPARSE_DISPATCH_FROM + CHUNK <= rows
-    assert tuple(scratch.shape) == (1, 1, rows, 656)
-    assert allocated() - before == rows * scratch.buffer_aligned_page_size() == 220 << 20
+    assert tuple(scratch.shape) == (1, 1, rows, 528)
+    assert allocated() - before == rows * scratch.buffer_aligned_page_size() == 180 << 20
     print("Flash DSA scratch", width, len(layers), scratch.buffer_address(), allocated() - before, flush=True)
     cache = AttentionCache.allocate(mesh, extent=depth, layers=len(layers), slots=slots)
     starts = (
@@ -90,6 +90,7 @@ def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, ex
             tensor, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
         ).clone()
 
+    control = ttnn.empty((1, 1, rows, 656), dtype=scratch.dtype, layout=scratch.layout, device=mesh)
     for slot in owners:
         direction = torch.randn(5632, generator=torch.Generator().manual_seed(999 + slot))
         for start in range(0, starts[-1] + CHUNK, CHUNK):
@@ -106,14 +107,14 @@ def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, ex
                 result = att(x, cache, slot=slot, start=start, end=start + CHUNK)
                 expected[slot, start] = read(result)
                 ttnn.deallocate(result)
-                if att._full_layer_dispatches(start, None):
-                    # Force both packet geometries through the program cache. This
-                    # changes neither slot addressing nor the persistent cache.
-                    with monkeypatch.context() as full:
-                        full.setattr(att, "_dispatch_vk_only", False)
-                        result = att(x, cache, slot=slot, start=start, end=start + CHUNK)
-                        torch.testing.assert_close(read(result), expected[slot, start], rtol=0, atol=0)
-                        ttnn.deallocate(result)
+                # Reuse the full cache pitch only for the control, on both
+                # sides of the switch. Exercise both widths in one program cache.
+                with monkeypatch.context() as full:
+                    full.setattr(type(att), "_sparse_kv_gather_buffer", control)
+                    full.setattr(att, "_dispatch_vk_only", False)
+                    result = att(x, cache, slot=slot, start=start, end=start + CHUNK)
+                    torch.testing.assert_close(read(result), expected[slot, start], rtol=0, atol=0)
+                    ttnn.deallocate(result)
                 # Compare the former TP gather and DRAM handoff for both
                 # slots, on both sides of the dispatch threshold.
                 with monkeypatch.context() as baseline:
@@ -129,6 +130,7 @@ def test_dsa_trace_transfer(mesh_device, device_params, request, monkeypatch, ex
                 ttnn.deallocate(att.write_kv(x, cache, slot, start, start + CHUNK))
                 ttnn.deallocate(x)
         print("Flash DSA history", slot, len(expected), flush=True)
+    ttnn.deallocate(control)
     assert not torch.equal(expected[0, starts[-1]], expected[owners[-1], starts[-1]])
     scalars = ChunkMetadata(*(_metadata_msg(mesh, (value,)) for value in (0, 0, CHUNK)))
     record = _metadata_msg(mesh, (0, 0, CHUNK))

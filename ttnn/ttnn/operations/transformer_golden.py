@@ -920,7 +920,7 @@ def sparse_sdpa_golden(
             if q.shape[-1] != 256 or v_dim != 256 or attention_sink is not None:
                 raise ValueError("SCALED_FP8_VK requires separate 256-wide K and V and no sink")
             # Score only K. The same leading value field feeds sparse_mla's PV contraction.
-            kv = _unpack_scaled_fp8_kv(kv, 512, 64)[..., :512]
+            kv = _unpack_scaled_fp8_kv(kv, 512, 0 if kv.shape[-1] == 528 else 64)[..., :512]
             q = torch.nn.functional.pad(q, (256, 0))
         else:
             kv = _unpack_scaled_fp8_kv(kv, int(v_dim), q.shape[-1] - int(v_dim))

@@ -320,17 +320,19 @@ def _case_exact(mesh_device, fabric, kv_fmt, slabs, picks):
 
 
 def _case_vk(mesh_device, fabric):
-    """Check both packet sizes in one program cache, including local copies and partial packets."""
+    """Check both packet sizes and landing pitches in one program cache, including local copies and partial packets."""
     n = mesh_device.get_num_devices()
     maximum = 4 * n * STRIPE
     cache, width, dtype = _cache(mesh_device, 2, maximum, "fp8", seed=54)
     assert width == 656 and dtype == ttnn.fp8_e4m3
     dispatch = Dispatch(mesh_device, maximum, width, dtype)
-    poison = _poison(mesh_device, dispatch.output)
+    prefix = ttnn.empty(
+        (1, 1, dispatch.output.shape[2], 528), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device
+    )
 
     def read(tensor):
         raw = ttnn.to_torch(tensor, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
-        return raw.contiguous().view(torch.uint8).reshape(n, -1, tensor.shape[2], width).clone()
+        return raw.contiguous().view(torch.uint8).reshape(n, -1, tensor.shape[2], tensor.shape[-1]).clone()
 
     initial = read(cache)
     reference = initial.transpose(0, 1).reshape(2, maximum, width)
@@ -339,14 +341,26 @@ def _case_vk(mesh_device, fabric):
     for chip in range(n):
         valid = 1 + 5 * chip
         picks[chip, :, :valid] = rng.integers(0, maximum, size=(STRIPE, valid))
+    # Fill the final destination to the exact limit, leaving sparse writes elsewhere.
+    picks[-1].fill(maximum)
+    picks[-1, :, : maximum // STRIPE] = rng.permutation(maximum).reshape(STRIPE, -1)
     plan = dispatch.plan(_indices(mesh_device, picks), chunk_start=maximum - n * STRIPE)
     landing = _landing(mesh_device, plan, picks, maximum)
-    assert all(pages.numel() == (1 + 5 * chip) * STRIPE for chip, (pages, _, _) in enumerate(landing))
-    untouched = read(poison).reshape(n, -1, width)
-    for vk_only, slot in ((True, 1), (False, 0), (True, 0), (False, 1)):
-        ttnn.copy(poison, dispatch.output)
-        dispatch(cache, plan, slot=slot, scaled_fp8_vk=vk_only)
-        actual = read(dispatch.output).reshape(n, -1, width)
+    assert all(pages.numel() == (1 + 5 * chip) * STRIPE for chip, (pages, _, _) in enumerate(landing[:-1]))
+    assert torch.equal(landing[-1][0].sort().values, torch.arange(maximum))
+    for output, vk_only, slot in (
+        (dispatch.output, True, 1),
+        (dispatch.output, False, 0),
+        (prefix, True, 0),
+        (dispatch.output, True, 0),
+        (dispatch.output, False, 1),
+        (prefix, True, 1),
+    ):
+        poison = _poison(mesh_device, output)
+        untouched = read(poison).squeeze(1)
+        ttnn.copy(poison, output)
+        dispatch(cache, plan, slot=slot, scaled_fp8_vk=vk_only, output_tensor=output)
+        actual = read(output).squeeze(1)
         live = 528 if vk_only else width
         for chip, (pages, rows, _) in enumerate(landing):
             assert torch.equal(actual[chip, pages, :live], reference[slot, rows, :live]), (chip, slot, vk_only)

@@ -453,7 +453,8 @@ class SparseKvTransport:
             if metadata is not None and multi_slot
             else {"input_batch_index": slot_lo}
         )
-        assert self._sparse_kv_gather_buffer is not None
+        output = self._sparse_kv_gather_buffer
+        assert output is not None
         # Preconditions of the full-mesh gather -- wrong here means a silently misordered gather.
         # No assert_full_mesh_stripe_order: the gather below passes full_mesh_outer_axis=sp_axis, so it orders its
         # ranks by physical coordinates (SP outermost), the stripe order on either SP axis, not by the cache's
@@ -475,7 +476,7 @@ class SparseKvTransport:
         ), f"full-mesh KVPE gather requires a 2D fabric config, got {fabric}"
         gather_kwargs = dict(
             dim=2,
-            output_tensor=self._sparse_kv_gather_buffer,
+            output_tensor=output,
             num_links=self.ccl_num_links,
             cluster_axis=None,
             # SP-major stripes: row-major on the mesh at sp_axis=0, column-major at sp_axis=1.
@@ -483,6 +484,8 @@ class SparseKvTransport:
             **slot_meta_kwargs,
             **extent_kwargs,
         )
+        if raw and output.shape[-1] < storage.shape[-1]:
+            gather_kwargs["gather_row_prefix"] = True
         # Externally scheduled resources (#54740): when the caller is overlapping index selection with
         # this gather, the gather runs on its own sub-device core grid and signals through the two
         # semaphores instead of owning the whole compute rectangle. None = the standalone path.

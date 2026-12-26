@@ -99,7 +99,7 @@ def prefix_workspace_bytes(depth=DEPTH, *, dispatch=True):
     prefix = ceil((FlashConfig.TWO_LEVEL_FROM - 1) / CHUNK) * CHUNK
     compact = CHUNK // 16 * 2048
     rows = min(extent, max(prefix, compact)) if dispatch else extent
-    return rows * ROW_BYTES // 8
+    return rows * VK_ROW_BYTES // 8
 
 
 def local_projection_work():
@@ -201,10 +201,9 @@ def roofline(
     # Only the gate projection takes a full tile. Each query scores eight
     # index heads, while sparse SDPA below still sees all 32 attention heads.
     work["index"] = (6 * 2 * 8 * 128 * sum(p + 1 for p in positions), 6 * scan * 136)
-    # Full gathers copy the padded page. Dispatch transfers a 576-byte prefix
-    # into that same 704-byte pitch. Charge one source read per delivered row
-    # as a traffic estimate. dispatch_cost() refines this for real multicast.
-    full_bytes, compact_bytes = full * ROW_BYTES, sent * VK_ROW_BYTES
+    # Both transports read the aligned V/K prefix from the wider cache.
+    # Charge one source read per delivery. dispatch_cost() refines this for multicast.
+    full_bytes, compact_bytes = full * VK_ROW_BYTES, sent * VK_ROW_BYTES
     work["sparse"] = (
         6 * 2 * 32 * (256 + 256) * sum(min(2048, p + 1) for p in positions),
         6 * (full_bytes + 16 * compact_bytes),

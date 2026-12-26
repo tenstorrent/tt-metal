@@ -56,8 +56,8 @@ struct SparseKvDispatchParams {
     // of another generation routes instead (the caller's skip_exchange / replay flags belong to one plan build).
     uint32_t replay_generation = 0;
 
-    // Hashed. SCALED_FP8_VK consumers read V, K and four scales. The cache and the
-    // compact output retain their original DRAM stride. Only the send is narrower.
+    // Hashed. SCALED_FP8_VK consumers read V, K and four scales. The destination
+    // can hold just this prefix or keep the cache's original stride.
     bool scaled_fp8_vk = false;
     static constexpr uint32_t vk_data_bytes = 2 * 256 + 4 * sizeof(float);
     static constexpr uint32_t vk_storage_bytes = vk_data_bytes + 64 * sizeof(uint16_t);

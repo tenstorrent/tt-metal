@@ -69,16 +69,19 @@ The two-sided timing gates at 61,440 and 512,000 prior tokens use the minimum of
 eager calls (±5%) and one traced replay (±3%). Report 128,000 and 256,000 separately.
 
 The crossover test covers all 12 layers at three adjacent starts. It compares medians
-of 13 alternating pairs after two warmups. Each trace must match its own eager call
+of 13 alternating pairs after two warmups. For dispatch traffic, add the current
+rows to the historical rows per chip. Each trace must match its own eager call
 because top-k ties may differ between paths. Use flat top-k alongside the full KV
-gather below 156,160 prior tokens. From that point use block maxima, two-level top-k
+gather below 174,080 prior tokens. From that point use block maxima, two-level top-k
 and compact KV dispatch. F4 chooses the transport for the deepest lane. Shorter lanes
 can still use flat top-k. Every Flash DSA layer has independent queries and keys.
 
-The last 32-aligned gather can end at 158,688, rounded to 158,720 rows. Dispatch can
+The last 32-aligned gather can end at 176,608, rounded to 176,640 rows. Dispatch can
 need 160 × 2,048 distinct rows per chip. One shared scratch buffer holds the larger
-count at the 704-byte page pitch, or 220 MiB per chip, for either width. Dispatch
-sends only 576 bytes per row. This buffer excludes persistent state and indexer scores.
+count for either width. The 512 scaled FP8 values and four FP32 scales occupy
+528 bytes. Both transports use a 576-byte aligned page, or 180 MiB per chip.
+Only the persistent D-gen cache keeps the 704-byte pitch including RoPE padding.
+This buffer excludes persistent state and indexer scores.
 
 ### Preparing a new capture
 

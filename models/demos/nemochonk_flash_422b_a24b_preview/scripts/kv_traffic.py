@@ -11,8 +11,8 @@ from ..tt.kv_layout import KV_PITCH as ROW_BYTES
 from ..tt.model_config import FlashConfig
 from .mesh_traffic import DIRECTIONS, STRIPE, count_edges, trees
 
-# The scaled FP8 cache and compact output always have a 704-byte DRAM pitch.
-# A VK send uses a 64-byte-aligned prefix including room for the 16-byte stamp.
+# Only the source retains the 704-byte pitch. The V/K prefix fits in one
+# 64-byte-aligned scratch page including room for the 16-byte dispatch stamp.
 VK_ROW_BYTES = math.ceil((2 * 256 + 4 * 4 + 16) / 64) * 64
 
 

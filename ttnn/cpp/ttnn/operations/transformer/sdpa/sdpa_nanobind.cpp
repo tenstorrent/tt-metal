@@ -473,7 +473,7 @@ void bind_sdpa(nb::module_& mod) {
 
         Keyword args:
             kv_format (SparseKVFormat): explicit physical/logical format of `kv`. SCALED_FP8_VK reads the 512+64
-                scaled cache as separate 256-wide V and K fields with no rotary contribution.
+                scaled cache or its 528-byte prefix as separate 256-wide V and K fields with no rotary contribution.
             attention_sink (ttnn.Tensor, optional): [1, 1, 1, H] unpadded interleaved ROW_MAJOR BF16
                 tensor in DRAM. One scalar per head, shared across tokens. As in classic SDPA, the sink
                 is multiplied by scale and contributes only to the softmax denominator. DeepSeek-V4

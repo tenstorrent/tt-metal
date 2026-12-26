@@ -28,8 +28,8 @@ class FlashDsa(SparseKvTransport):
     _needs_head_to_seq_reshard = True
     _early_q_reshard = True
     _direct_kv_write = True
-    # The shared SDPA reader stops after V, K and the FP32 scales. Compact
-    # dispatch can skip the unused suffix while retaining the D-gen page pitch.
+    # Both transports stop after the FP32 scales. Only the persistent
+    # cache needs the unused RoPE suffix for D-gen migration.
     _dispatch_vk_only = True
 
     def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):
@@ -56,7 +56,7 @@ class FlashDsa(SparseKvTransport):
         self.topk = cfg["index_topk"]
         self._sparse_kv_gather_spec = dict(
             seq_len=seq_len,
-            row_width=KV_FORMAT.storage_width(KV_GEOMETRY),
+            row_width=KV_GEOMETRY.rope_offset_bytes,
             dtype=KV_FORMAT.storage_dtype,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )

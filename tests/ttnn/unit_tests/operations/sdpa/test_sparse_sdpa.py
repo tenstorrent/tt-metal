@@ -222,9 +222,11 @@ def test_sparse_sdpa_scaled_fp8_vk(device, expect_error, whole_queries):
     assert tuple(actual.shape) == (1, H, S, 256)
     if cores in (110, 120):
         assert split_k_ran(device, tt_q, packed, tt_idx, fmt, 128, v_dim=256) == (not whole_queries)
-    # Exercise both gather loops. Each row ends at the fourth FP32 scale, but
-    # every destination still starts at a full page stride, even across a NoC split.
-    torch.testing.assert_close(run(unstaged_kv(device, packed)), actual, atol=0, rtol=0)
+    # Both strides share a query shape. A stale program would read the
+    # second row from the wrong address. Check staged and direct reads.
+    for rows in (packed[..., :528], packed):
+        torch.testing.assert_close(run(rows), actual, atol=0, rtol=0)
+        torch.testing.assert_close(run(unstaged_kv(device, rows)), actual, atol=0, rtol=0)
     padded = torch.nn.functional.pad(q, (256, 64))
     control = scaled_sdpa(bf16_dev(padded, device), packed, tt_idx, 128, scale=256**-0.5)
     torch.testing.assert_close(actual, ttnn.to_torch(control)[..., :256], atol=0, rtol=0)

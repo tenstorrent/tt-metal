@@ -61,9 +61,8 @@ enum class SparseKVFormat : uint8_t {
 // aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing. Every scale must be a power of two from
 // 2^-23 to 2^7 (per_token_cast_to_fp8 with round_scale_to_power_of_two=True, block max |x| at most 57344). The op
 // does not check this; other scales give incorrect output.
-// SCALED_FP8_VK uses the same 656-byte row, with 256 values followed by 256 independent keys in the FP8
-// field and an unused 64-element BF16 field. Q and the returned V both have width 256. This skips zero Q
-// columns and the unused output half without changing the cache producer, gather or dispatch layout.
+// SCALED_FP8_VK reads 256 values, 256 independent keys and four FP32 scales. Accept either
+// the 528-byte prefix or a full 656-byte cache row with the unused BF16 field. Q and V are 256 wide.
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,

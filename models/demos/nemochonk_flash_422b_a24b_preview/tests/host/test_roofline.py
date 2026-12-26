@@ -70,11 +70,11 @@ def test_shared_prefix_workspace(monkeypatch):
 
     # Units are allocated bytes per DRAM bank. One scratch covers the
     # maximum possible union of top-k rows and the last full gather.
-    assert prefix_workspace_bytes() * 8 == 220 * MIB
-    assert prefix_workspace_bytes(dispatch=False) * 8 == 715 * MIB
-    assert prefix_workspace_bytes(2560) * 8 == 20_480 * 704
+    assert prefix_workspace_bytes() * 8 == 180 * MIB
+    assert prefix_workspace_bytes(dispatch=False) * 8 == 585 * MIB
+    assert prefix_workspace_bytes(2560) * 8 == 20_480 * 576
     monkeypatch.setattr(FlashConfig, "TWO_LEVEL_FROM", 330_240)
-    assert prefix_workspace_bytes() * 8 == 330_240 * 704
+    assert prefix_workspace_bytes() * 8 == 330_240 * 576
 
 
 def test_gdp_spill_matches_shared_kda_layout():
@@ -102,7 +102,7 @@ def test_dispatch_threshold_matches_capture_on_the_first_two_level_chunk():
             # A full gather reads the prefix once. Dispatch reads each receiver's selected rows.
             keys = [end - n * CHUNK for n in offsets]
             compact = end >= TWO_LEVEL_FROM
-            kv = 55000 * len(keys) * 576 if compact else sum(keys) * 704
+            kv = (55000 * len(keys) if compact else sum(keys)) * 576
             assert model["flops_and_bytes"]["sparse"][1] == 6 * kv * (16 if compact else 1)
             assert model["flops_and_bytes"]["gather"][1] == 6 * 16 * (sum(keys) * 136 + kv)
 

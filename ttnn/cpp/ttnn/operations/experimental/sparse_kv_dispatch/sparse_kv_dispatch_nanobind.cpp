@@ -132,7 +132,7 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     number: replay=1 records it, replay=2 routes instead (exact) when the record's differs. Give each
                     plan build sharing a record buffer its own number, after its slices are exchanged.
                 scaled_fp8_vk: For SCALED_FP8_VK only. Transfer V, K and the four FP32 scales in a 656-byte
-                    FP8_E4M3 row. Output bytes after the first 528 are unspecified. The cache is unchanged.
+                    FP8_E4M3 row. Output rows may be 528 or 656 bytes. Bytes after the first 528 are unspecified.
                 workspace: optional batch-zero suffix. The input row capacity defines the slab-aligned split.
                     Plan over both capacities and set chunk_start to the split for PREFIX/REST.
                 core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3

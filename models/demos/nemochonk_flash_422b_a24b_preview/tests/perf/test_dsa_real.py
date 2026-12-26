@@ -42,8 +42,8 @@ LAYERS = {"L23-median": 23, "L32-max": 32}
 # (minimum eager, one traced replay), in milliseconds at 61,440 and
 # 512,000 prior tokens. 128k and 256k report timings only.
 _TARGETS = {
-    "L23-median": ((1.83, 1.54), (4.04, 3.73)),
-    "L32-max": ((1.83, 1.54), (4.41, 4.11)),
+    "L23-median": ((1.77, 1.49), (4.04, 3.73)),
+    "L32-max": ((1.77, 1.49), (4.41, 4.11)),
 }
 TARGETS_MS = {
     ("mistral_5_flash", "Galaxy 4x4", f"real_{layer}_{depth}", mode): ms
@@ -174,7 +174,8 @@ def test_dsa_crossover(mesh_device, device_params, request, i, start):
             with selected_rows(att) as picks:
                 out = att._forward(x, cache, slot, start, end, None, None, compact=bool(flag))
             ids = global_ids(mesh, picks[0])
-            result[key] = dict(history=dsa_row_counts(ids.numpy(), start)["historical"], samples=[])
+            counts = dsa_row_counts(ids.numpy(), start)
+            result[key] = dict(history=counts["historical"], current=counts["current"], samples=[])
             expected[flag] = ttnn.to_torch(out, mesh_composer=composer).clone()
             ttnn.deallocate(out)
         with transport_traces(att, step) as traces:

@@ -84,9 +84,11 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
     const uint32_t cache_dim = attrs.has_separate_kv() ? attrs.latent_width() + 64 : K_DIM;
     const uint32_t expected_kv_width =
         attrs.has_scaled_kv() ? ::sparse_sdpa::packed_kv_payload_bytes(cache_dim, attrs.latent_width()) : K_DIM;
+    const bool vk_prefix = attrs.has_separate_kv() && kvs.rank() == 4 &&
+                           kvs[3] == ::sparse_sdpa::packed_kv_payload_bytes(attrs.latent_width(), attrs.latent_width());
     TT_FATAL(
-        kvs.rank() == 4 && kvs[1] == 1 && kvs[3] == expected_kv_width,
-        "kv must be [B,1,T,{}] (got {})",
+        kvs.rank() == 4 && kvs[1] == 1 && (kvs[3] == expected_kv_width || vk_prefix),
+        "kv must be [B,1,T,{}] or the V/K prefix for SCALED_FP8_VK (got {})",
         expected_kv_width,
         kvs);
     TT_FATAL(kvs[2] > 0, "kv T (cache length) must be > 0");
@@ -259,13 +261,6 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
     // formats, row byte widths, and unpack modes), scaled FP8 changes row interpretation, and fp32_dest_acc_en
     // changes the program. Same-shape-different-dtype (or -config) calls otherwise alias to one program and the
     // second silently reuses the first's kernel (wrong results).
-    //
-    // kv's shape is hashed ONLY when kv is sharded. For an INTERLEAVED kv the per-page address is
-    // shape-independent (just page_id, page_size, num_banks), so T rides on the accessor's common runtime
-    // args and may change without recompiling. For a SHARDED kv the per-page bank mapping derives from the
-    // tensor shape (the shard-grid strides), which is baked into the accessor at create time and is NOT
-    // re-emitted on a cache-hit fast path — so a sharded kv MUST recompile when its shape changes, else a hit
-    // would reuse stale strides and read the wrong banks. (K_DIM is pinned via q's hashed shape regardless.)
     const auto plan = SparseSDPAProgramFactory::select_plan(attrs, t);
     return tt::tt_metal::operation::hash_operation<SparseSDPAOperation>(
         std::bit_cast<uint32_t>(attrs.scale),
@@ -278,13 +273,13 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // q's buffer type: its TensorAccessor compile-time args differ between DRAM and L1.
         t.q.memory_config().buffer_type(),
         t.kv.dtype(),
+        // The same VK query can read either the full cache or a narrower scratch row.
+        t.kv.logical_shape()[-1],
         // kv.memory_config(): an ND-sharded kv produces different TensorAccessor compile-time args than an
         // interleaved one, so they must be distinct programs.
         t.kv.memory_config(),
-        // kv.logical_shape() when sharded (see above) OR block-cyclic: the block-cyclic remap bakes its
-        // T-dependent stride gap as a compile-time argument, so the cache length T must be in the hash (a
-        // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash by using
-        // a sentinel shape, so changing only T does not recompile (unless it changes the plan below).
+        // Sharding bakes bank strides into the accessor. A block-cyclic remap also
+        // hardcodes T. Plain interleaved KV can vary T without recompiling.
         (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic()) ? t.kv.logical_shape() : tt::tt_metal::Shape{},
         // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is re-applied per dispatch
         // (see override_runtime_arguments), so indexing into a different slot reuses the same program.
