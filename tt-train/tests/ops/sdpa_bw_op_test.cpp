@@ -48,18 +48,6 @@ xt::xarray<float> generate_attn_mask(const xt::xarray<float>& query) {
     return mask.reshape({1UL, 1UL, S, S});
 }
 
-// A (1, 1, Sq, Sk) mask that keeps about 70 percent of the scores at random. Row i also keeps key i % Sk, so that no
-// row is fully masked.
-xt::xarray<float> make_random_attn_mask(std::size_t Sq, std::size_t Sk, uint32_t seed) {
-    const auto uniform =
-        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, Sq, Sk}, 0.0F, 1.0F, seed);
-    xt::xarray<float> mask = xt::cast<float>(uniform > 0.3F);
-    for (std::size_t i = 0; i < Sq; ++i) {
-        mask(0, 0, i, i % Sk) = 1.0F;
-    }
-    return mask;
-}
-
 // Error analysis utility function
 void print_error_analysis(
     const xt::xarray<float>& result,
@@ -585,7 +573,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     } else if (Sk == S) {
         attn_mask_tensor = generate_attn_mask(query_tensor);
     } else {
-        attn_mask_tensor = make_random_attn_mask(S, Sk, seed + 2U);
+        attn_mask_tensor = ttml::test_utils::make_random_attn_mask(S, Sk, seed + 2U);
     }
 
     const std::array<std::size_t, 4> grad_output_shape{B, qNH, S, vD};
@@ -2069,29 +2057,7 @@ TEST_F(SDPABackwardTest, Validation_CompositeRejectsMissingMask) {
 // Unequal query and key lengths (Sq != Sk): queries attend a key/value sequence of another length under a
 // (1, 1, Sq, Sk) mask, or under no mask. Each row runs metal::sdpa_fw and metal::sdpa_bw and checks the output, the
 // LSE and dQ, dK, dV against the fp32 reference. The arbitrary rows take a random mask (run_sdpa_backward_test).
-TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_QueryShorter) {
-    run_sdpa_backward_test(SDPABackwardTestConfig{
-        .batch_size = 2U,
-        .sequence_length = 64U,
-        .key_sequence_length = 128U,
-        .query_dim = 64U,
-        .key_value_dim = 64U,
-        .num_query_heads = 4U,
-        .num_kv_heads = 2U,
-        .test_name = "UnequalSeqLen_Arbitrary_QueryShorter (B=2, Sq=64, Sk=128, D=64, qH=4, kvH=2)"});
-}
-
-TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_QueryLonger) {
-    run_sdpa_backward_test(SDPABackwardTestConfig{
-        .batch_size = 2U,
-        .sequence_length = 128U,
-        .key_sequence_length = 64U,
-        .query_dim = 64U,
-        .key_value_dim = 64U,
-        .num_query_heads = 4U,
-        .num_kv_heads = 2U,
-        .test_name = "UnequalSeqLen_Arbitrary_QueryLonger (B=2, Sq=128, Sk=64, D=64, qH=4, kvH=2)"});
-}
+// UnequalSeqLen_ProgramCacheHitOnFreshTensors covers Sq < Sk and Sq > Sk with GQA.
 
 // Odd tile counts on both axes (3 query tiles, 5 key tiles): the forward chunks drop to one tile each, and a K/V or
 // mask tile taken modulo the wrong length would land on another row.
@@ -2123,6 +2089,9 @@ TEST_F(SDPABackwardTest, UnequalSeqLen_NoMask) {
 
 // A cross-context shape (a long shared context plus the queries' own rows): 288 K/V tile rows and 256 query tile rows
 // give both backward ops two core groups on any grid, and the forward picks a four-tile K/V step (D=128).
+// Averaging over about 3200 kept keys leaves |O|, |dQ|, |dK| and |dV| near 0.02, below the default bounds, so this row
+// sets its own at about twice the largest absolute error it shows on device (2.2e-3 on O, 4.2e-3 on the gradients). A
+// dropped K/V step then fails: it zeroes dK and dV for 128 keys, where they reach several times these bounds.
 TEST_F(SDPABackwardTest, NIGHTLY_UnequalSeqLen_Arbitrary_CrossContext) {
     run_sdpa_backward_test(SDPABackwardTestConfig{
         .batch_size = 2U,
@@ -2132,12 +2101,18 @@ TEST_F(SDPABackwardTest, NIGHTLY_UnequalSeqLen_Arbitrary_CrossContext) {
         .key_value_dim = 128U,
         .num_query_heads = 8U,
         .num_kv_heads = 1U,
+        .atol = 1e-2F,
+        .fw_atol = 5e-3F,
         .test_name = "NIGHTLY_UnequalSeqLen_Arbitrary_CrossContext (B=2, Sq=512, Sk=4608, D=128, qH=8, kvH=1)"});
 }
 
 // A second launch at the same shapes, on fresh inputs with a new mask and with every tensor of the first launch still
 // alive, must hit the program cache for sdpa_fw and sdpa_bw and match the fp32 reference of its own inputs: a hit that
-// kept the first launch's K/V, mask or LSE address would read the first launch's data.
+// kept the first launch's K/V, mask or LSE address would read the first launch's data. Both launches are checked
+// against fp32, so the test also covers Sq < Sk and Sq > Sk with GQA on the cache miss.
+// The Sq < Sk pass pins the forward to two-tile Q chunks with the two query heads of a K/V group stacked in one item,
+// which the pick does not choose at these shapes (it shrinks to one tile-row and one head per item to fill the cores).
+// Its later rows then read K/V and mask tiles with Kt != St.
 TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
     using namespace ttml;
     using ttml::test_utils::CacheExpectation;
@@ -2152,10 +2127,16 @@ TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
         ttnn::Tensor query, key, value, grad_output, mask;
     };
 
-    for (const auto& lengths : {std::pair{64U, 128U}, std::pair{128U, 64U}}) {
-        const uint32_t Sq = lengths.first;
-        const uint32_t Sk = lengths.second;
-        const std::string label = fmt::format("Sq={} Sk={}", Sq, Sk);
+    struct Pass {
+        uint32_t Sq, Sk;
+        metal::SDPAForwardProgramConfig fw_config;
+    };
+    for (const Pass& pass : {Pass{64U, 128U, {.q_chunk_size = 64U, .heads_per_item = 2U}}, Pass{128U, 64U, {}}}) {
+        const uint32_t Sq = pass.Sq;
+        const uint32_t Sk = pass.Sk;
+        const metal::SDPAForwardProgramConfig& fw_config = pass.fw_config;
+        const std::string label = fmt::format(
+            "Sq={} Sk={} q_chunk_size={} heads_per_item={}", Sq, Sk, fw_config.q_chunk_size, fw_config.heads_per_item);
         SCOPED_TRACE(label);
         auto& device = ttml::test_utils::device_with_empty_program_cache();
 
@@ -2169,7 +2150,7 @@ TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
                 .key = uniform(kvH, Sk, seed + 1U),
                 .value = uniform(kvH, Sk, seed + 2U),
                 .grad_output = uniform(qH, Sq, seed + 3U),
-                .mask = make_random_attn_mask(Sq, Sk, seed + 4U)};
+                .mask = ttml::test_utils::make_random_attn_mask(Sq, Sk, seed + 4U)};
         };
         const auto upload = [&](const HostInputs& host) {
             return DeviceInputs{
@@ -2187,8 +2168,16 @@ TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
 
         const auto run = [&](const DeviceInputs& in, CacheExpectation expectation, const std::string& launch) {
             auto entries = device.num_program_cache_entries();
-            auto fw =
-                metal::sdpa_fw(in.query, in.key, in.value, mask_type, in.mask, 0.0F, /*return_intermediates=*/true);
+            auto fw = metal::sdpa_fw(
+                in.query,
+                in.key,
+                in.value,
+                mask_type,
+                in.mask,
+                0.0F,
+                /*return_intermediates=*/true,
+                /*gate=*/std::nullopt,
+                fw_config);
             ttml::test_utils::expect_cache(entries, expectation, label + ": " + launch + " sdpa_fw");
             const ttnn::Tensor output = fw[0].value();
             const ttnn::Tensor lse = fw[1].value();
@@ -2205,15 +2194,19 @@ TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
             {second.query, second.key, second.value, second.mask, second_out[0], second_out[1]},
             label);
 
-        // {dQ, dK, dV, LSE, output} from the reference; the kernels return {output, LSE, dQ, dK, dV}.
-        const auto ref = float_sdpa_backward(
-            second_host.query, second_host.key, second_host.value, second_host.grad_output, second_host.mask);
-        const std::array<std::pair<const char*, const xt::xarray<float>*>, 5> expected{
-            {{"output", &ref[4]}, {"LSE", &ref[3]}, {"dQ", ref.data()}, {"dK", &ref[1]}, {"dV", &ref[2]}}};
-        for (std::size_t i = 0; i < expected.size(); ++i) {
-            EXPECT_TRUE(xt::allclose(core::to_xtensor(second_out[i]), *expected[i].second, rtol, atol))
-                << label << ": " << expected[i].first << " of the launch on fresh tensors";
-        }
+        // {dQ, dK, dV, LSE, output} from the reference; the kernels return {output, LSE, dQ, dK, dV}. The first
+        // launch's results are read after the second launch, so they also show that the hit wrote none of them.
+        const auto expect_matches_reference = [&](const HostInputs& host, const auto& out, const std::string& launch) {
+            const auto ref = float_sdpa_backward(host.query, host.key, host.value, host.grad_output, host.mask);
+            const std::array<std::pair<const char*, const xt::xarray<float>*>, 5> expected{
+                {{"output", &ref[4]}, {"LSE", &ref[3]}, {"dQ", ref.data()}, {"dK", &ref[1]}, {"dV", &ref[2]}}};
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                EXPECT_TRUE(xt::allclose(core::to_xtensor(out[i]), *expected[i].second, rtol, atol))
+                    << label << ": " << expected[i].first << " of the " << launch;
+            }
+        };
+        expect_matches_reference(first_host, first_out, "first launch");
+        expect_matches_reference(second_host, second_out, "launch on fresh tensors");
     }
 }
 
@@ -2250,17 +2243,32 @@ TEST_F(SDPABackwardTest, Validation_UnequalSeqLenRejectsCausalAndMismatchedMask)
         [&] { static_cast<void>(metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Arbitrary, sq_by_sq_mask)); },
         rejects_mask_shape)
         << "sdpa_fw should reject a mask that is not (1, 1, Sq, Sk)";
-    EXPECT_THAT(
-        [&] {
-            static_cast<void>(metal::sdpa_bw(grad_output, attn_output, q, k, v, lse, metal::AttentionMaskType::Causal));
-        },
-        rejects_causal)
-        << "sdpa_bw should reject a causal mask with Sq != Sk";
-    EXPECT_THAT(
-        [&] {
+    // sdpa_bw launches sdpa_bw_q first, whose checks stop the full request. With only dV requested it launches
+    // sdpa_bw_kv alone, so the same calls reach that op's checks.
+    struct Request {
+        metal::SDPABackwardGrads grads;
+        const char* op;
+    };
+    for (const Request& request :
+         {Request{{}, "sdpa_bw"}, Request{{.query = false, .key = false}, "sdpa_bw_kv (dV only)"}}) {
+        const auto call_bw = [&](metal::AttentionMaskType mask_type, const std::optional<ttnn::Tensor>& mask) {
             static_cast<void>(metal::sdpa_bw(
-                grad_output, attn_output, q, k, v, lse, metal::AttentionMaskType::Arbitrary, sq_by_sq_mask));
-        },
-        rejects_mask_shape)
-        << "sdpa_bw should reject a mask that is not (1, 1, Sq, Sk)";
+                grad_output,
+                attn_output,
+                q,
+                k,
+                v,
+                lse,
+                mask_type,
+                mask,
+                /*dropout_probability=*/0.0F,
+                /*gate=*/std::nullopt,
+                /*preallocated_grad_gate=*/std::nullopt,
+                request.grads));
+        };
+        EXPECT_THAT([&] { call_bw(metal::AttentionMaskType::Causal, std::nullopt); }, rejects_causal)
+            << request.op << " should reject a causal mask with Sq != Sk";
+        EXPECT_THAT([&] { call_bw(metal::AttentionMaskType::Arbitrary, sq_by_sq_mask); }, rejects_mask_shape)
+            << request.op << " should reject a mask that is not (1, 1, Sq, Sk)";
+    }
 }
