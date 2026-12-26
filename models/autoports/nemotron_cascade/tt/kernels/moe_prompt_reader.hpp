@@ -5,17 +5,24 @@
 
 inline void prompt_reader(uint32_t core) {
     using namespace prompt_moe;
+#ifdef PIPELINE_ROUTER
+    const auto partial = core - 84;
+    const auto router = core - 96;
+#else
+    const auto partial = core;
+    const auto router = core;
+#endif
     for (uint32_t b = 0; b < blocks; ++b) {
-        if (core < 12) {
-            fetch<input_tile_bytes>(0, get_arg_val<uint32_t>(1), 84 * b + core * 7, 7);
+        if (partial < 12) {
+            fetch<input_tile_bytes>(0, get_arg_val<uint32_t>(1), 84 * b + partial * 7, 7);
         }
         if (core < 84) {
             fetch<input_tile_bytes>(49, get_arg_val<uint32_t>(1), 84 * b + core, 1);
             fetch(1, get_arg_val<uint32_t>(2), core, 1);
         }
-        if (core < 4) {
+        if (router < 4) {
             for (uint32_t k = 0; k < 84; k += 12) {
-                fetch(3, get_arg_val<uint32_t>(3), 4 * k + core, 12, 4);
+                fetch(3, get_arg_val<uint32_t>(3), 4 * k + router, 12, 4);
             }
         }
     }

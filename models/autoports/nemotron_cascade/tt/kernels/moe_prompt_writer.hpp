@@ -114,7 +114,86 @@ inline void push_column(uint32_t core, uint32_t src, uint32_t peers, uint32_t ds
         }
     }
 }
+#ifdef PIPELINE_ROUTER
+// Keep the 84 normalized columns local until the packed expert waves.
+// The remaining 16 workers compute the partial norms (12) and gate (4).
+// Gate projection and top-k for b-1 overlap normalization of b.
+inline void select_block(uint32_t core, uint32_t b) {
+    const uint32_t row = (core / 16) * 2048 + (core % 16) * 64;
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t base = get_write_ptr(12) + 4096 * i + row;
+        for (uint32_t face = 0; face < 2; face++) {
+            noc_async_read(peer_addr(96 + i, get_read_ptr(10) + row + 1024 * face), base + 1024 * face, 64);
+        }
+    }
+    noc_async_read_barrier();
+    select_experts(core, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9), b * 32);
+#ifdef LONG_PROMPT
+    constexpr uint32_t choices_cb = 16;
+#else
+    constexpr uint32_t choices_cb = 17;
+#endif
+    noc_async_write(get_write_ptr(9), peer_addr(0, get_write_ptr(choices_cb) + (b * 32 + core) * 64), 64);
+}
+
+inline void route_pipeline(uint32_t core) {
+    if (core < 32) {
+        const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
+        for (uint32_t i = 0; i < 4; i++) {
+            noc_async_read_page(i, bias, get_write_ptr(11) + i * 4096);
+        }
+        noc_async_read_barrier();
+    }
+    const bool partial = core >= 84 && core < 96;
+    for (uint32_t b = 0; b <= blocks; b++) {
+        const bool more = b < blocks;
+        if (more && partial) {
+            cb_wait_front(33, 1);
+            exchange(core, get_read_ptr(33), get_write_ptr(7) + (core - 84) * 4096, 4096);
+        }
+        if (b && core >= 96) {
+            cb_wait_front(10, 1);
+        }
+        barrier(core);
+        if (more && partial) {
+            cb_pop_front(33, 1);
+        }
+        if (core < 84) {
+            if (more) {
+                cb_reserve_back(7, 12);
+                cb_push_back(7, 12);
+            }
+            if (b && core < 32) {
+                select_block(core, b - 1);
+            }
+            if (more) {
+                cb_wait_front(50, b + 1);
+                for (uint32_t i = 0; i < 4; i++) {
+                    noc_async_write(
+                        get_read_ptr(50) + b * 2048,
+                        peer_addr(96 + (core + i) % 4, get_write_ptr(2) + 2048 * core),
+                        2048);
+                }
+            }
+        }
+        barrier(core);
+        if (core >= 96) {
+            if (b) {
+                cb_pop_front(10, 1);
+            }
+            if (more) {
+                cb_reserve_back(2, 90);
+                cb_push_back(2, 90);
+            }
+        }
+    }
+}
+#endif
 inline void norm_router(uint32_t core) {
+#ifdef PIPELINE_ROUTER
+    route_pipeline(core);
+    return;
+#endif
     if (core < 32) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
         for (uint32_t i = 0; i < 4; i++) {

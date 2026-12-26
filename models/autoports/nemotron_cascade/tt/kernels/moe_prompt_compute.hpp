@@ -9,7 +9,11 @@ inline void prompt_compute(uint32_t core) {
 #endif
     for (uint32_t b = 0; b < blocks; b++) {
         normalize(core);
+#ifdef PIPELINE_ROUTER
+        if (core >= 96) {
+#else
         if (core < 4) {
+#endif
             cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
             router_score();

@@ -45,7 +45,11 @@ inline void row_add(uint32_t lhs, uint32_t rhs, uint32_t out) {
 }
 
 inline void normalize(uint32_t core) {
+#ifdef PIPELINE_ROUTER
+    if (core >= 84 && core < 96) {
+#else
     if (core < 12) {
+#endif
         cb_wait_front(0, 7);
         tile_regs_acquire();
 #ifdef FP32_INPUT

@@ -29,7 +29,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
     timing = ttnn.to_device(host_tensor(mesh, torch.zeros((100, 32), dtype=torch.int32)), mesh)
 
     def step(clock=None):
-        run(mesh, 32, x=inp, output=out, prompt_groups=True, timing=clock, **a)
+        run(mesh, 32, x=inp, output=out, prompt_groups=True, route_pipeline=args.pipeline, timing=clock, **a)
 
     print("test long expert", index, dtype, repeated, flush=True)
     step(timing)
@@ -68,6 +68,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
+    p.add_argument("--pipeline", action="store_true")
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--fp32", action="store_true")
     p.add_argument("--stress", action="store_true")

@@ -31,6 +31,7 @@ def test(mesh, weights, data, index, buffer):
             output=output,
             timing=clock,
             prompt_groups=True,
+            route_pipeline=options.pipeline,
             buffer_wave=buffer,
             routes=routes if clock is not None else None,
             read_noc0=options.noc0,
@@ -128,6 +129,7 @@ def test(mesh, weights, data, index, buffer):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
+    p.add_argument("--pipeline", action="store_true")
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-buffer", action="store_true")
