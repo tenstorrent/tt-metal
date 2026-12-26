@@ -83,9 +83,8 @@ enum class ReceiverApi { ORIGINAL, METAL2 };
 enum class SendOp { UP, WRITE_AND_UP };
 
 uint32_t ReadWord(tt::tt_metal::distributed::MeshDevice& mesh_device, const CoreCoord& core, uint32_t address) {
-    tt::tt_metal::IDevice* device = mesh_device.get_devices().at(0);
     const auto words = tt::tt_metal::MetalContext::instance().get_cluster().read_core(
-        device->id(), device->worker_core_from_logical_core(core), address, sizeof(uint32_t));
+        mesh_device.get_device_ids().at(0), mesh_device.worker_core_from_logical_core(core), address, sizeof(uint32_t));
     return words.at(0);
 }
 
@@ -186,10 +185,9 @@ void RunGlobalSemaphoreOverFabric(BaseFabricFixture* fixture, bool is_2d, Receiv
     const uint32_t payload_addr = report_addr + 1024;
 
     if (op == SendOp::WRITE_AND_UP) {
-        tt::tt_metal::IDevice* dst = dst_device->get_devices().at(0);
         tt::tt_metal::MetalContext::instance().get_cluster().write_core(
-            dst->id(),
-            dst->worker_core_from_logical_core(core),
+            dst_device->get_device_ids().at(0),
+            dst_device->worker_core_from_logical_core(core),
             std::vector<uint32_t>(kPayloadBytes / sizeof(uint32_t), 0),
             payload_addr);
     }

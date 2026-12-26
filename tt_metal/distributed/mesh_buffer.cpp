@@ -627,13 +627,6 @@ Buffer* MeshBuffer::get_reference_buffer() const {
     TT_THROW("MeshBuffer: Tried to get reference buffer, but no local buffer found");
 }
 
-Buffer* MeshBuffer::get_backing_buffer() const {
-    if (const auto* owned_state = std::get_if<OwnedBufferState>(&state_)) {
-        return owned_state->backing_buffer.get();
-    }
-    return nullptr;
-}
-
 DeviceAddr MeshBuffer::size() const {
     return std::visit(
         ttsl::overloaded{

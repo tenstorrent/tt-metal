@@ -79,14 +79,13 @@ std::unique_ptr<HostRdmaServices> HostRdmaServices::start(
     const std::vector<FabricNodeId> nodes = all_nodes(control_plane);
     const auto by_chip = host_rdma::HostRdmaService::create(mesh_device, host_rdma::ServiceCore::Dram, domain);
     // Keep the published descriptors and counter rows in local mesh order, even on a permuted mesh.
-    for (const auto* device : mesh_device->get_devices()) {
-        const auto chip_id = device->id();
-        const auto& service = by_chip.at(chip_id);
+    for (const auto device_id : mesh_device->get_device_ids()) {
+        const auto& service = by_chip.at(device_id);
         service->open_channels_toward(nodes);
         const host_rdma::ServiceInfo info = service->info();
         const host_rdma::CompletionRegion completions = service->completion_region();
         HostRdmaChipService chip{
-            .asic_id = cluster.get_unique_chip_ids().at(chip_id),
+            .asic_id = cluster.get_unique_chip_ids().at(device_id),
             .domain = info.domain,
             .mesh_id = *info.node.mesh_id,
             .chip_id = info.node.chip_id,

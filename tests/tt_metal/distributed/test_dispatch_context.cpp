@@ -1626,7 +1626,7 @@ TEST_F(DispatchContextFixture, SDFDTransitionLaunchWorkload) {
     };
     // The default sub-device must span exactly the grid the current dispatch mode exposes.
     auto expect_sub_device_matches_grid = [&](const char* mode) {
-        const CoreCoord grid = mesh_device_->get_devices()[0]->compute_with_storage_grid_size();
+        const CoreCoord grid = mesh_device_->impl().get_devices()[0]->compute_with_storage_grid_size();
         EXPECT_EQ(mesh_device_->compute_with_storage_grid_size(), grid) << mode;
         EXPECT_EQ(mesh_device_->num_worker_cores(HalProgrammableCoreType::TENSIX, SubDeviceId{0}), grid.x * grid.y)
             << mode;
@@ -1720,11 +1720,11 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
     experimental::DispatchContext::get().initialize_fast_dispatch(mesh_device_.get());
 
     // Read straight from L1 so the check does not depend on the FD queues working.
-    for (IDevice* device : mesh_device_->get_devices()) {
-        const CoreCoord virtual_core = device->worker_core_from_logical_core(core);
+    const CoreCoord virtual_core = mesh_device_->worker_core_from_logical_core(core);
+    for (const auto device_id : mesh_device_->get_device_ids()) {
         uint32_t marker = 0;
-        cluster.read_core(&marker, sizeof(marker), tt_cxy_pair(device->id(), virtual_core), marker_addr);
-        EXPECT_EQ(marker, kDoneValue) << "SD workload was still running when FD came up on device " << device->id();
+        cluster.read_core(&marker, sizeof(marker), tt_cxy_pair(device_id, virtual_core), marker_addr);
+        EXPECT_EQ(marker, kDoneValue) << "SD workload was still running when FD came up on device " << device_id;
     }
 
     // The drained workload must leave no stale state behind: FD and then SD must still run workloads.
@@ -1812,10 +1812,12 @@ TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
     experimental::DispatchContext::get().initialize_fast_dispatch(session_mesh.get());
 
     // Read straight from L1, since B's queues are not the ones that were drained.
-    IDevice* busy_device = busy_mesh->get_devices()[0];
     uint32_t marker = 0;
     cluster.read_core(
-        &marker, sizeof(marker), tt_cxy_pair(busy_device->id(), busy_device->worker_core_from_logical_core(core)), marker_addr);
+        &marker,
+        sizeof(marker),
+        tt_cxy_pair(busy_mesh->get_device_ids()[0], busy_mesh->worker_core_from_logical_core(core)),
+        marker_addr);
     EXPECT_EQ(marker, kDoneValue) << "submesh B's SD workload was still running when FD came up from submesh A";
 
     experimental::DispatchContext::get().terminate_fast_dispatch(session_mesh.get());
@@ -1852,11 +1854,11 @@ TEST_F(DispatchContextFixture, SDFDTransitionServiceClaimOnOneChip) {
         EXPECT_EQ(mesh_device_->num_worker_cores(HalProgrammableCoreType::TENSIX, SubDeviceId{0}), grid.x * grid.y)
             << phase;
     };
-    IDevice* claimed_device = mesh_device_->get_devices()[0];
-    const CoreCoord sd_grid = claimed_device->compute_with_storage_grid_size();
+    auto* claimed_device = mesh_device_->impl().get_devices()[0];
+    const CoreCoord sd_grid = mesh_device_->compute_with_storage_grid_size();
 
     experimental::DispatchContext::get().initialize_fast_dispatch(mesh_device_.get());
-    const CoreCoord fd_grid = claimed_device->compute_with_storage_grid_size();
+    const CoreCoord fd_grid = mesh_device_->compute_with_storage_grid_size();
     auto& service_cores = MetalContext::instance().get_service_core_manager();
     if (MetalContext::instance().get_dispatch_core_manager().get_available_dispatch_cores(claimed_device->id()).empty()) {
         experimental::DispatchContext::get().terminate_fast_dispatch(mesh_device_.get());
@@ -1885,7 +1887,7 @@ TEST_F(DispatchContextFixture, SDFDTransitionServiceReleaseAfterSubmeshClosed) {
     const MeshShape system_shape = MetalContext::instance().get_system_mesh().shape();
     auto mesh = MeshDevice::create(MeshDeviceConfig(system_shape));
     auto submesh = mesh->create_submesh(MeshShape(1, 1));
-    IDevice* claimed_device = submesh->get_devices()[0];
+    auto* claimed_device = submesh->impl().get_devices()[0];
 
     experimental::DispatchContext::get().initialize_fast_dispatch(submesh.get());
     auto& service_cores = MetalContext::instance().get_service_core_manager();

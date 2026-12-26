@@ -378,19 +378,19 @@ void write_l1_words(
     const CoreCoord& logical_core,
     uint32_t addr,
     const std::vector<uint32_t>& words) {
-    tt::tt_metal::IDevice* device = mesh_device.get_devices().at(0);
-    const CoreCoord virtual_core = device->worker_core_from_logical_core(logical_core);
+    const auto device_id = mesh_device.get_device_ids().at(0);
+    const CoreCoord virtual_core = mesh_device.worker_core_from_logical_core(logical_core);
     auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
-    cluster.write_core(device->id(), virtual_core, words, addr);
-    cluster.l1_barrier(device->id(), {virtual_core});
+    cluster.write_core(device_id, virtual_core, words, addr);
+    cluster.l1_barrier(device_id, {virtual_core});
 }
 
 ObserverResult read_observer_result(
     tt::tt_metal::distributed::MeshDevice& mesh_device, const CoreCoord& logical_core, uint32_t addr) {
-    tt::tt_metal::IDevice* device = mesh_device.get_devices().at(0);
-    const CoreCoord virtual_core = device->worker_core_from_logical_core(logical_core);
+    const auto device_id = mesh_device.get_device_ids().at(0);
+    const CoreCoord virtual_core = mesh_device.worker_core_from_logical_core(logical_core);
     const auto words = tt::tt_metal::MetalContext::instance().get_cluster().read_core(
-        device->id(), virtual_core, addr, sizeof(ObserverResult));
+        device_id, virtual_core, addr, sizeof(ObserverResult));
     TT_FATAL(
         words.size() * sizeof(uint32_t) >= sizeof(ObserverResult),
         "Short read for ObserverResult: got {} bytes, expected {}",

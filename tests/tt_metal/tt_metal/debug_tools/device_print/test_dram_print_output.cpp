@@ -40,23 +40,23 @@ TEST_F(DevicePrintDramFixture, DramPrintSkipsSysengEndpoints) {
     for (auto& mesh_device : this->devices_) {
         auto& context = mesh_device->impl().metal_context();
         const auto& cluster = mesh_device->impl().metal_env().get_cluster();
-        for (IDevice* device : mesh_device->get_devices()) {
-            const auto& soc_desc = cluster.get_soc_desc(device->id());
+        for (const auto device_id : mesh_device->get_device_ids()) {
+            const auto& soc_desc = cluster.get_soc_desc(device_id);
             std::unordered_set<CoreCoord> noc0_endpoints;
             for (int dram_view = 0; dram_view < static_cast<int>(soc_desc.get_num_dram_views()); dram_view++) {
                 noc0_endpoints.insert(soc_desc.get_preferred_worker_core_for_dram_view(dram_view, /*noc=*/0));
             }
 
             size_t num_dram_print_cores = 0;
-            for (const auto& print_core : context.dprint_server()->get_print_cores(device->id())) {
+            for (const auto& print_core : context.dprint_server()->get_print_cores(device_id)) {
                 if (print_core.type != CoreType::DRAM) {
                     continue;
                 }
                 num_dram_print_cores++;
                 const CoreCoord virtual_core = cluster.get_virtual_coordinate_from_logical_coordinates(
-                    device->id(), print_core.coord, CoreType::DRAM);
+                    device_id, print_core.coord, CoreType::DRAM);
                 EXPECT_FALSE(noc0_endpoints.contains(virtual_core))
-                    << "Device " << device->id() << " DRAM print core " << print_core.coord.str() << " (virtual "
+                    << "Device " << device_id << " DRAM print core " << print_core.coord.str() << " (virtual "
                     << virtual_core.str() << ") is a syseng-owned NOC0 endpoint";
             }
             EXPECT_GT(num_dram_print_cores, 0u);

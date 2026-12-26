@@ -244,7 +244,7 @@ MeshCoordinateRangeSet launch_ranges_impl(
     // A mesh that several hosts share ([RING,RING] seam stage): every process launches on the chips it drives and
     // the co-owners launch on theirs. A tensor allocated on the whole mesh still lists every coordinate, so the remote
     // ones are dropped here; a program factory would otherwise ask for a device this process does not have.
-    const bool shared_mesh = mesh_device->get_devices().size() != mesh_device->num_devices();
+    const bool shared_mesh = mesh_device->get_device_ids().size() != mesh_device->num_devices();
     MeshCoordinateRangeSet ranges;
     if (uniform_storage || tensors.empty()) {
         // Every tensor has a shard on every chip, or there is no tensor (a creation op such as prim::full or

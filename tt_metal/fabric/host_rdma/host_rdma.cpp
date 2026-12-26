@@ -26,6 +26,7 @@
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/distributed/core_writer.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "impl/device/device_impl.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
@@ -207,7 +208,7 @@ std::map<ChipId, std::shared_ptr<HostRdmaService>> HostRdmaService::create(
     tt::tt_metal::MetalContext& context = mesh_device->impl().metal_context();
     std::map<ChipId, std::shared_ptr<HostRdmaService>> services;
     std::optional<CompletionRegion> region;
-    for (tt_metal::IDevice* device : mesh_device->get_devices()) {
+    for (auto* device : mesh_device->impl().get_devices()) {
         const tt_metal::CoreCoord logical_core =
             core == ServiceCore::Dram ? dram_service_core(context, device->id()) : tensix_core;
         auto service =

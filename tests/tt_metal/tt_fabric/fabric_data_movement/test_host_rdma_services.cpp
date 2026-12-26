@@ -169,12 +169,12 @@ TEST_F(HostRdmaServicesFixture, PublishesEveryChip) {
         const FabricNodeId node = control_plane.get_fabric_node_id_from_physical_chip_id(chip_id);
         nodes.insert(fmt::format("{}:{}", *node.mesh_id, node.chip_id));
     }
-    const auto devices = mesh_->get_devices();
-    ASSERT_EQ(chips.size(), devices.size());
+    const auto device_ids = mesh_->get_device_ids();
+    ASSERT_EQ(chips.size(), device_ids.size());
     const HostRdmaChipService& first = chips.front();
     for (size_t i = 0; i < chips.size(); ++i) {
         const auto& chip = chips[i];
-        EXPECT_EQ(chip.asic_id, context.get_cluster().get_unique_chip_ids().at(devices[i]->id()));
+        EXPECT_EQ(chip.asic_id, context.get_cluster().get_unique_chip_ids().at(device_ids[i]));
         const std::string self = fmt::format("{}:{}", chip.mesh_id, chip.chip_id);
         EXPECT_EQ(chip.domain, kDomain);
         EXPECT_TRUE(chip.service_on_dram);

@@ -19,6 +19,8 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/dispatch/host_cq.hpp"
+#include "distributed/mesh_device_impl.hpp"
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -44,7 +46,7 @@ protected:
             *env_,
             distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}),
             distributed::OpenMeshDeviceOptions{.num_command_queues = kNumCqs});
-        device_ = mesh_device_->get_devices().at(0);
+        device_ = mesh_device_->impl().get_devices().at(0);
     }
 
     void TearDown() override {
@@ -66,7 +68,7 @@ protected:
 
     std::unique_ptr<MetalEnv> env_;
     std::shared_ptr<distributed::MeshDevice> mesh_device_;
-    IDevice* device_ = nullptr;
+    Device* device_ = nullptr;
 };
 
 TEST_F(MockTwoCqRingsTest, CPU_EachCqHasItsOwnRing) {
