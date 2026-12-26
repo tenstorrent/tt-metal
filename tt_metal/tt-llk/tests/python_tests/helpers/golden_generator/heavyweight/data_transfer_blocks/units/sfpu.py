@@ -13,7 +13,7 @@ so one tensor serves the float and the integer instructions alike.
 
 import struct
 from enum import IntEnum, IntFlag
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import torch
 from helpers.format_config import DataFormat
@@ -153,6 +153,15 @@ class IaddMod1(IntFlag):
     CC_GTE0 = 8
 
 
+class ShftMod1(IntFlag):
+    """SFPSHFT's Mod1: the amount is `imm12` rather than LReg[VC], and a
+    right shift is arithmetic."""
+
+    ARG_IMM = 1
+    ARITHMETIC = 2
+    ARG_IMM_USE_VC = 4
+
+
 class EnccMod1(IntFlag):
     """SFPENCC's modifiers."""
 
@@ -238,6 +247,16 @@ def _mad(
 def _wrap_int32(values: torch.Tensor) -> torch.Tensor:
     """An integer as a 32-bit two's complement register keeps it."""
     return torch.remainder(values + 2.0**31, 2.0**32) - 2.0**31
+
+
+def _word(values: torch.Tensor) -> torch.Tensor:
+    """The 32-bit two's complement word of an integer, as an int64."""
+    return values.to(torch.int64) & 0xFFFFFFFF
+
+
+def _from_word(word: torch.Tensor) -> torch.Tensor:
+    """The integer a 32-bit word holds, read as two's complement."""
+    return _wrap_int32(word.to(torch.float64))
 
 
 def _to_fp32(values: torch.Tensor) -> torch.Tensor:
@@ -688,6 +707,51 @@ class VectorUnit:
         if mod1 & IaddMod1.CC_GTE0:
             flags = ~flags
         self.lane_flags = torch.where(lanes, flags, self.lane_flags)
+
+    def _bitwise(self, vc: int, vd: int, op: Callable) -> None:
+        """LReg[VD] = `op` of the 32-bit words of LReg[VD] and LReg[VC]."""
+        word = op(_word(self.lreg[vd]), _word(self.lreg[vc]))
+        self._write(vd, _from_word(word), self.lane_enabled())
+
+    def sfpand(self, vc: int, vd: int) -> None:
+        """SFPAND, in Quasar's form: LReg[VD] &= LReg[VC], on the two's
+        complement words of integers."""
+        self._bitwise(vc, vd, torch.bitwise_and)
+
+    def sfpor(self, vc: int, vd: int) -> None:
+        """SFPOR, in Quasar's form: LReg[VD] |= LReg[VC]."""
+        self._bitwise(vc, vd, torch.bitwise_or)
+
+    def sfpxor(self, vc: int, vd: int) -> None:
+        """SFPXOR, in Quasar's form: LReg[VD] ^= LReg[VC]."""
+        self._bitwise(vc, vd, torch.bitwise_xor)
+
+    def sfpshft(self, imm12: int, vc: int, vd: int, mod1: ShftMod1) -> None:
+        """SFPSHFT of the word of LReg[VD], left by a positive amount and
+        right by a negative one, logical unless `mod1` says arithmetic. The
+        amount is LReg[VC], or the signed `imm12`. On Quasar a shift of 32 or
+        more places leaves 0, or -1 for an arithmetic shift of a negative."""
+        mod1 = ShftMod1(mod1)
+        if mod1 & ShftMod1.ARG_IMM_USE_VC:
+            raise ValueError("SFPSHFT of LReg[VC] by an immediate is not modelled")
+        x = _word(self.lreg[vd])
+        if mod1 & ShftMod1.ARG_IMM:
+            amount = torch.full_like(x, imm12 - 4096 if imm12 & 0x800 else imm12)
+        else:
+            amount = self.lreg[vc].to(torch.int64)
+        right = (-amount).clamp(0, 32)
+        if mod1 & ShftMod1.ARITHMETIC:
+            # Two's complement, so an arithmetic shift is a floor division.
+            shifted_right = _word(
+                torch.div(_from_word(x), torch.exp2(right.to(torch.float64))).floor()
+            )
+        else:
+            shifted_right = x >> right.clamp(max=31)
+            shifted_right = torch.where(right >= 32, 0, shifted_right)
+        shifted_left = (x << amount.clamp(0, 31)) & 0xFFFFFFFF
+        shifted_left = torch.where(amount >= 32, 0, shifted_left)
+        word = torch.where(amount >= 0, shifted_left, shifted_right)
+        self._write(vd, _from_word(word), self.lane_enabled())
 
     def sfpgt(self, vc: int, vd: int, mod1: GtMod1) -> None:
         """SFPGT: whether LReg[VC] is smaller than LReg[VD]. A NaN is

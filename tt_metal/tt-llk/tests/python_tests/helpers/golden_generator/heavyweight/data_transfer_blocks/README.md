@@ -243,7 +243,10 @@ model an accumulator the hardware does not have.
 
 Narrows to the Dest dtype, then flushes anything below that format's smallest
 normal. The rule it models is that when the FPU's result is valid and the
-operation is floating point, a zero exponent implies a zero mantissa.
+operation is floating point, a zero exponent implies a zero mantissa. A
+flushed denormal lands as +0, but a zero keeps its sign: a -0.0 from L1
+reaches Dest and the packed output as -0.0, which the Quasar binary SFPU
+bcast test checks on device.
 
 > **Why this one matters disproportionately.** `torch.float16` *does* carry
 > subnormals, so a naive cast keeps a value the hardware zeroed. The MX packer
@@ -988,6 +991,8 @@ loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 | `sfpmad`, `sfpmul`, `sfpadd` | fp32 `a * b + c`, rounded once. Both negate modifiers, no indirect VA or VD. SFPADD is SFPMAD with VA 10, which holds 1.0 |
 | `sfpaddi`, `sfpmuli` | The same MAD with a BF16 immediate: `VD + imm` and `VD * imm`. A zero product keeps its sign. Mod1 0 only |
 | `sfpiadd` | 32-bit integer add, subtract or add of a signed immediate, wrapping. Sets the lane flags on the sign unless CC_NONE |
+| `sfpand`, `sfpor`, `sfpxor` | Quasar's form, LReg[VD] op= LReg[VC], on the 32-bit two's complement words |
+| `sfpshft` | The word of LReg[VD] shifted by LReg[VC] or a signed immediate, left for a positive amount and right for a negative one, logical or arithmetic. 32 places or more leave 0, or -1 for an arithmetic shift of a negative. Not the immediate shift of LReg[VC] |
 | `sfpcast` | Every deterministic mode |
 | `sfpstochrnd` | All three flavours, to nearest even or toward zero, except to FP16A |
 | `sfpnonlinear` | ReLU only |

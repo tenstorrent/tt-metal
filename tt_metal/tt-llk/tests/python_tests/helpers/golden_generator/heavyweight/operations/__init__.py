@@ -54,6 +54,7 @@ from .pipelines.sfpu import (
     Typecast,
     Where,
 )
+from .pipelines.sfpu_binary import BinarySfpu
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -84,6 +85,7 @@ __all__ = [
     "Add",
     "Addcdiv",
     "Addcmul",
+    "BinarySfpu",
     "BinopWithScalar",
     "Chain",
     "DataCopyGolden",
