@@ -21,9 +21,11 @@ failed.
 
 import argparse
 import json
+import os
 import re
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -36,7 +38,7 @@ if not __package__:
 
 from tests.didt.runner.chips import Chip, by_dev, snapshot
 from tests.didt.runner.checks import Status, collected_node_ids, missing_node_ids, read_tail
-from tests.didt.runner.steps import REPO, base_env, host, repo_commit, sh, triage_env
+from tests.didt.runner.steps import REPO, TIMEOUT_RC, base_env, host, repo_commit, sh, triage_env
 from tests.fdc.model_tier.config import HALVES, Config, ConfigError, load
 from tests.fdc.model_tier.load_plan import STAGES, LoadPlanError, check_target, placement_rule, plan, resolve_hot
 from tests.fdc.model_tier.status import Attempt, StepState, write
@@ -219,8 +221,39 @@ def _read_json(path: Path):
         return None
 
 
+def run_sh(cmd: str, log: Path, env: dict, cwd: Path, timeout: float | None) -> int:
+    """steps.sh, plus the binding generator: steps.sh starts only pytest, tt-smi and gtests, and the generator is a
+    script of this repo. It runs under this interpreter, in its own session like every other step."""
+    if not cmd.startswith(BINDING_CMD + " "):
+        return sh(cmd, log, env, cwd, timeout)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "w") as f:
+        p = subprocess.Popen(
+            [sys.executable, *shlex.split(cmd)[1:]],
+            cwd=cwd,
+            env=env,
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            return p.wait(timeout=timeout)
+        except BaseException as e:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+            if not isinstance(e, subprocess.TimeoutExpired):
+                raise
+            f.write(f"\nTIMEOUT after {timeout:g} s\n")
+            return TIMEOUT_RC
+
+
 class Runner:
-    def __init__(self, cfg: Config, run_dir: Path, chips: list[Chip], load_sel: Load, mode: str, shell=sh, snap=None):
+    def __init__(
+        self, cfg: Config, run_dir: Path, chips: list[Chip], load_sel: Load, mode: str, shell=run_sh, snap=None
+    ):
         self.cfg, self.run_dir, self.chips, self.load, self.shell, self.snap = (
             cfg,
             run_dir,
@@ -419,7 +452,7 @@ class Runner:
 
 
 def run(
-    cfg: Config, run_dir: Path, chips: list[Chip], load_sel: Load, keys: list[str], mode: str, shell=sh, snap=None
+    cfg: Config, run_dir: Path, chips: list[Chip], load_sel: Load, keys: list[str], mode: str, shell=run_sh, snap=None
 ) -> int:
     """Selected steps in order; a FAIL or HANG never stops the next step. 1 when any selected step FAILed or HUNG."""
     r = Runner(cfg, run_dir, chips, load_sel, mode, shell, snap)

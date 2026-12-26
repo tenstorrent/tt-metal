@@ -5,6 +5,7 @@
 import json
 import re
 import shlex
+import sys
 from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -574,3 +575,23 @@ def test_main_bad_config(tmp_path, capsys):
     bad.write_text("{}")
     assert main(["--config", str(bad)]) == 2
     assert "config:" in capsys.readouterr().err
+
+
+def test_run_sh_starts_the_binding_generator_under_this_interpreter(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_mod, "BINDING_CMD", "python3 -c")
+    log = tmp_path / "binding.log"
+    rc = runner_mod.run_sh("python3 -c 'import sys; print(sys.executable)' out", log, {}, tmp_path, 30)
+    assert rc == 0 and log.read_text().strip() == sys.executable
+
+
+def test_run_sh_refuses_other_python_commands(tmp_path):
+    log = tmp_path / "x.log"
+    assert runner_mod.run_sh("python3 -c 'print(1)'", log, {}, tmp_path, 30) == 127
+    assert "not a program the runner starts" in log.read_text()
+
+
+def test_run_sh_kills_a_hung_generator(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_mod, "BINDING_CMD", "python3 -c")
+    log = tmp_path / "binding.log"
+    assert runner_mod.run_sh("python3 -c 'import time; time.sleep(60)' out", log, {}, tmp_path, 1) == TIMEOUT_RC
+    assert "TIMEOUT after 1 s" in log.read_text()
