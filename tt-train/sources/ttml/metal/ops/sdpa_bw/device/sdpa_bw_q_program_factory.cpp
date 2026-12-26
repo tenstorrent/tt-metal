@@ -70,6 +70,12 @@ constexpr auto kGateCbIndex = tt::CBIndex::c_15;                  // Input: gate
 constexpr auto kGradGateCbIndex = tt::CBIndex::c_16;              // Output: grad_gate = dY * Y * (1 - sigmoid(G))
 constexpr auto kGatedGradOutputCbIndex = tt::CBIndex::c_17;       // Output: gated dO to DRAM for KV kernel
 constexpr auto kGatedGradOutputLocalCbIndex = tt::CBIndex::c_18;  // Compute-local gated dO for dP matmul
+// High-precision mode only (c_19, c_21 .. c_23):
+constexpr auto kUExactCbIndex = tt::CBIndex::c_19;  // u in every column (UnpackToDestFp32)
+// finalize_grad_query_row's row-sum correction of dS:
+constexpr auto kPMmCbIndex = tt::CBIndex::c_21;      // P, default unpack mode, for P @ K
+constexpr auto kPKAccumCbIndex = tt::CBIndex::c_22;  // sum_j P_j K_j
+constexpr auto kRCbIndex = tt::CBIndex::c_23;        // dS row sums in every column
 
 constexpr uint32_t kSingleTileBuffer = 1U;
 constexpr uint32_t kNumOfIntermCBTiles = 1U;  // single FP32 logsumexp tile per Q row
@@ -85,6 +91,8 @@ const std::string kComputeGatedGradOutputDefKey = "COMPUTE_GATED_GRAD_OUTPUT";
 const std::string kComputeUDefKey = "COMPUTE_U";
 const std::string kReadAttnOutputDefKey = "READ_ATTN_OUTPUT";
 const std::string kReadGateDefKey = "READ_GATE";
+const std::string kHighPrecisionDefKey = "SDPA_HIGH_PRECISION";
+const std::string kRunKVLoopDefKey = "RUN_KV_LOOP";
 
 // How the rows split over the cores: for causal attention with an even number of sequence tiles and more rows than
 // cores, pairs of a light and a heavy row (balanced parallelism), else split_work_to_cores' row split. Either way the
@@ -94,16 +102,22 @@ struct RowSplit {
     uint32_t num_cores = 0U;
 };
 
-// Pairing balances the causal K/V loop, which only runs for grad_Q; without it every row costs the same.
+// The K/V loop runs for grad_Q and, in high-precision mode, for u_scaler too: there u is corrected from the row sums of
+// dS (finalize_grad_query_row), without dS @ K, P @ K or dQ when grad_Q is off.
+bool runs_kv_loop(bool grad_query, bool u_scaler, bool high_precision) {
+    return grad_query || (high_precision && u_scaler);
+}
+
+// Pairing balances the causal K/V loop; without it every row costs the same.
 RowSplit choose_row_split(
     ttml::metal::AttentionMaskType mask_type,
-    bool compute_grad_query,
+    bool run_kv_loop,
     uint32_t St,
     uint32_t NC,
     uint32_t num_available_cores) {
     const uint32_t total_rows = NC * St;
-    const bool balanced = compute_grad_query && (mask_type == ttml::metal::AttentionMaskType::Causal) &&
-                          (St % 2 == 0) && (total_rows > num_available_cores) && (St > 0);
+    const bool balanced = run_kv_loop && (mask_type == ttml::metal::AttentionMaskType::Causal) && (St % 2 == 0) &&
+                          (total_rows > num_available_cores) && (St > 0);
     const uint32_t units = balanced ? NC * (St / 2U) : total_rows;
     return RowSplit{.balanced = balanced, .num_cores = std::min(num_available_cores, units)};
 }
@@ -176,18 +190,19 @@ void assign_per_core_runtime_args_balanced(
 
 tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     const q::operation_attributes_t& args, const q::tensor_args_t& tensor_args, q::tensor_return_value_t& output) {
-    // Which outputs to produce. Without grad_Q there is no K/V loop: Q, K, V, the mask, the intermediates and the
-    // dP/dS/dQ chain are all unused, and u_scaler and the gate outputs only need dY, Y and G.
+    // Which outputs to produce. Without the K/V loop (runs_kv_loop) Q, K, V, the mask, the intermediates and the dP/dS
+    // chain are all unused, and u_scaler and the gate outputs only need dY, Y and G.
     const bool compute_grad_query = args.outputs.grad_query;
     const bool compute_u_scaler = args.outputs.u_scaler;
     const bool compute_grad_gate = args.outputs.grad_gate;
     const bool compute_gated_grad_output = args.outputs.gated_grad_output;
+    const bool run_kv_loop = runs_kv_loop(compute_grad_query, compute_u_scaler, args.high_precision);
     // Derived once here and passed to the kernels as defines, so the CBs and the kernels agree on them:
     // u = rowsum(dY * Y) feeds grad_Q's dS and the u_scaler output; Y feeds u and grad_gate (the gated dO alone
     // doesn't read it); G feeds the gate helper, which produces grad_gate, the gated dO output and grad_Q's dP operand.
     const bool compute_u = compute_grad_query || compute_u_scaler;
     const bool read_attn_output = compute_u || compute_grad_gate;
-    const bool read_gate = args.has_gate && (compute_grad_query || compute_gated_grad_output || compute_grad_gate);
+    const bool read_gate = args.has_gate && (run_kv_loop || compute_gated_grad_output || compute_grad_gate);
 
     // -------------------------------------------------------------------------
     // 1) Setup device, data formats, tile sizes, and compute split
@@ -241,7 +256,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     // -------------------------------------------------------------------------
     const uint32_t pairs_per_seq = St / 2;
     const uint32_t total_pairs = NC * pairs_per_seq;
-    const RowSplit row_split = choose_row_split(args.mask_type, compute_grad_query, St, NC, num_available_cores);
+    const RowSplit row_split = choose_row_split(args.mask_type, run_kv_loop, St, NC, num_available_cores);
     const bool use_balanced_parallelism = row_split.balanced;
 
     uint32_t num_cores = 0;
@@ -287,8 +302,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
             make_cb_descriptor(all_cores, kAttnOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * vWt));
     }
 
-    // Inputs and intermediates of the K/V loop, which only runs for grad_Q.
-    if (compute_grad_query) {
+    // Inputs and intermediates of the K/V loop.
+    if (run_kv_loop) {
         desc.cbs.push_back(
             make_cb_descriptor(all_cores, kQueryCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * qWt));
 
@@ -312,8 +327,10 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
             float32_single_tile_size_bytes,
             2 * kNumOfIntermCBTiles));
 
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kGradQueryAccumCbIndex, precise_data_format, float32_single_tile_size_bytes, qWt));
+        if (compute_grad_query) {
+            desc.cbs.push_back(make_cb_descriptor(
+                all_cores, kGradQueryAccumCbIndex, precise_data_format, float32_single_tile_size_bytes, qWt));
+        }
 
         desc.cbs.push_back(make_cb_descriptor(
             all_cores,
@@ -325,11 +342,26 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
         desc.cbs.push_back(make_cb_descriptor(
             all_cores, kGradAttentionCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
 
+        if (args.high_precision) {
+            if (compute_grad_query) {
+                desc.cbs.push_back(make_cb_descriptor(
+                    all_cores, kPMmCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
+                desc.cbs.push_back(make_cb_descriptor(
+                    all_cores, kPKAccumCbIndex, precise_data_format, float32_single_tile_size_bytes, qWt));
+            }
+            desc.cbs.push_back(make_cb_descriptor(
+                all_cores, kRCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
+            desc.cbs.push_back(make_cb_descriptor(
+                all_cores, kUExactCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
+        }
+
         desc.cbs.push_back(make_cb_descriptor(
             all_cores, kGradScoresCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
 
-        desc.cbs.push_back(
-            make_cb_descriptor(all_cores, kGradQueryCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * qWt));
+        if (compute_grad_query) {
+            desc.cbs.push_back(make_cb_descriptor(
+                all_cores, kGradQueryCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * qWt));
+        }
     }
 
     // u_scaler = rowsum(dY * Y), needed by grad_Q (for its own dS) and by the u_scaler output. compute_u_scalar_row
@@ -363,8 +395,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
                 all_cores, kGatedGradOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * vWt));
         }
 
-        // Gated dO as the dP operand, so only for grad_Q.
-        if (compute_grad_query) {
+        // Gated dO as the dP operand, so only for the K/V loop.
+        if (run_kv_loop) {
             desc.cbs.push_back(make_cb_descriptor(
                 all_cores, kGatedGradOutputLocalCbIndex, data_format, bfloat16_single_tile_size_bytes, vWt));
         }
@@ -398,16 +430,22 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     std::map<std::string, std::string> compute_defines;
 
     // Common defines for all kernels
+    const bool high_precision = args.high_precision;
+    if (high_precision) {
+        compute_defines[kHighPrecisionDefKey] = "1";
+        writer_defines[kHighPrecisionDefKey] = "1";
+        compute_defines["INV_SCALER_BITS"] = std::to_string(std::bit_cast<uint32_t>(std::sqrt(per_head_dim)));
+    }
     compute_defines["REDUCE_OP"] = "PoolType::SUM";
     compute_defines["REDUCE_DIM"] = "ReduceDim::REDUCE_ROW";
 
     // Set defines based on mask type (mutually exclusive). The mask is only applied in the K/V loop, so without
-    // grad_Q there is no mask CB and no mask define.
-    if (compute_grad_query && args.mask_type == AttentionMaskType::Causal) {
+    // it there is no mask CB and no mask define.
+    if (run_kv_loop && args.mask_type == AttentionMaskType::Causal) {
         reader_defines[kCausalMaskDefKey] = "1";
         writer_defines[kCausalMaskDefKey] = "1";
         compute_defines[kCausalMaskDefKey] = "1";
-    } else if (compute_grad_query && args.mask_type == AttentionMaskType::Arbitrary) {
+    } else if (run_kv_loop && args.mask_type == AttentionMaskType::Arbitrary) {
         reader_defines[kUseAttnMaskDefKey] = "1";
         compute_defines[kUseAttnMaskDefKey] = "1";
     }
@@ -434,6 +472,9 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     };
     if (compute_grad_query) {
         set_define_on_all(kComputeGradQueryDefKey);
+    }
+    if (run_kv_loop) {
+        set_define_on_all(kRunKVLoopDefKey);
     }
     if (compute_u_scaler) {
         set_define_on_all(kComputeUScalerDefKey);
@@ -504,10 +545,20 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
 
     // Set UnpackToDestFp32 for buffers that must preserve full FP32 in DST registers.
     // These buffers use unpack-to-dest + SFPU path, never FPU (which truncates to TF32).
-    auto create_unpack_to_dest_mode = []() {
+    auto create_unpack_to_dest_mode = [high_precision]() {
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[tt::CBIndex::c_8] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradQueryAccumCbIndex
         mode[tt::CBIndex::c_9] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kAttentionWeightsCbIndex
+        if (!high_precision) {
+            return mode;
+        }
+        mode[kUExactCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        mode[kPKAccumCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        mode[kRCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        // dP, read only by compute_grad_scores (load_dp_minus_u_fp32).
+        mode[tt::CBIndex::c_10] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradAttentionCbIndex
+        // The forward lse (in every column): apply_softmax_statistics_on_dst copies it at full FP32.
+        mode[kIntermediatesCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         return mode;
     };
 
@@ -672,7 +723,7 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
     const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
     const RowSplit row_split = choose_row_split(
         args.mask_type,
-        args.outputs.grad_query,
+        runs_kv_loop(args.outputs.grad_query, args.outputs.u_scaler, args.high_precision),
         qS / tt::constants::TILE_HEIGHT,
         qB * qNH,
         static_cast<uint32_t>(grid.x * grid.y));

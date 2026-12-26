@@ -106,7 +106,7 @@ xt::xarray<float> lse_to_intermediates(const xt::xarray<float>& lse) {
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
             for (size_t s = 0; s < S; ++s) {
-                out(b, h, s, 0) = lse(b, h, s);
+                xt::view(out, b, h, s, xt::all()) = lse(b, h, s);
             }
         }
     }

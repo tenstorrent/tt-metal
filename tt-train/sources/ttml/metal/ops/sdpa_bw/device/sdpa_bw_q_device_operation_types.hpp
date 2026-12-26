@@ -24,6 +24,9 @@ struct SDPABackwardQParams {
     bool has_gate{false};
     // Ring SDPA builds these params with only the mask type and dropout set and relies on the defaults.
     SDPABackwardQOutputs outputs{};
+    // High-precision mode for very large attention scores (see sdpa_bw.hpp): lse read at full FP32, the accurate exp,
+    // u = rowsum(dO * O) and dP - u formed exactly, and each row of dS corrected to sum to zero.
+    bool high_precision{false};
 };
 
 struct SDPABackwardQInputs {

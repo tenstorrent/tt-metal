@@ -19,6 +19,8 @@ struct SDPABackwardKVParams {
     AttentionMaskType mask_type{AttentionMaskType::Arbitrary};
     float dropout_probability{0.0F};
     SDPABackwardKVOutputs outputs{};
+    // High-precision mode (see sdpa_bw.hpp): lse and dP - u read at full FP32, u in every column, the accurate exp.
+    bool high_precision{false};
 };
 
 struct SDPABackwardKVInputs {

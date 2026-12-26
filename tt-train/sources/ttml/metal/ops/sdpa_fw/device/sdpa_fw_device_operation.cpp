@@ -218,7 +218,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
     // by the program factory on a cache miss (this validator also runs on cache hits).
     check_chunks(
         args.program_config,
-        shape_of(query, key, value, args.mask_type, args.has_gate, args.return_intermediates),
+        shape_of(query, key, value, args.mask_type, args.has_gate, args.return_intermediates, args.high_precision),
         available_l1_bytes(*query.device()));
 }
 
@@ -295,7 +295,8 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const ttml::metal::SDPAForwardProgramConfig& program_config,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
-    const std::optional<ttnn::Tensor>& gate) {
+    const std::optional<ttnn::Tensor>& gate,
+    const bool high_precision) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -303,7 +304,8 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
         .has_gate = gate.has_value(),
-        .program_config = program_config};
+        .program_config = program_config,
+        .high_precision = high_precision};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,

@@ -38,6 +38,9 @@ sdpa_bw(
         std::nullopt,  // out = sdpa(Q, K, V) * sigmoid(gate); gate shape (B, H, S, Dv)
     const std::optional<ttnn::Tensor>& preallocated_grad_gate =
         std::nullopt,  // grad_gate output buffer, shape (B, H, S, Dv); may alias attn_output; needs grads.gate
-    const SDPABackwardGrads& grads = {});
+    const SDPABackwardGrads& grads = {},
+    // High-precision mode for very large attention scores; pair with sdpa_fw's high_precision (the intermediates must
+    // hold lse in every column, and without a gate attn_output is FP32). Costs step time and L1.
+    const bool high_precision = false);
 
 }  // namespace ttml::metal

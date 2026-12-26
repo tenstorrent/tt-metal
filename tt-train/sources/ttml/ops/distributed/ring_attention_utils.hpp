@@ -12,9 +12,9 @@
 
 namespace ttml::ops::distributed {
 
-// Pads a (B, H, S, 1) FP32 logsumexp tensor into the (B, H, S, 32) intermediates layout
-// the SDPA kernels expect: lse in column 0, the remaining 31 columns are ignored padding.
-ttnn::Tensor pad_lse_to_intermediates_layout(const ttnn::Tensor& lse);
+// Expands a (B, H, S, 1) FP32 logsumexp tensor into the (B, H, S, 32) intermediates layout
+// sdpa_fw writes: lse in every column.
+ttnn::Tensor lse_to_intermediates_layout(const ttnn::Tensor& lse);
 
 ttnn::Tensor make_intermediates(const ttnn::Tensor& query, uint32_t seq_len);
 
