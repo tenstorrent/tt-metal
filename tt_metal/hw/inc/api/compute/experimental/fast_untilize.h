@@ -39,6 +39,35 @@ namespace ckernel {
 // exception on the unpack side because each tile must still be addressed around
 // its exponent section.
 
+#ifndef ARCH_BLACKHOLE
+// Off Blackhole, fast untilize falls back to pack_untilize, which copies a whole block into one Dest section.
+// A row wider than a section is split into equal blocks, as the ttnn untilize helper does for its block-based path
+// (compute_kernel_lib::compute_num_blocks and DEST_AUTO_LIMIT).
+
+// Tiles one Dest section holds for 32x32 tiles: 16 in full sync, 8 in half sync, halved for a 32-bit Dest.
+template <bool is_fp32_dest_acc_en>
+constexpr std::uint32_t fast_untilize_fallback_dest_limit() {
+    constexpr std::uint32_t sync_tiles =
+        (DST_SYNC_MODE == DstSync::SyncFull) ? DEST_NUM_TILES_FP16 : DEST_NUM_TILES_FP16_HALF;
+    return is_fp32_dest_acc_en ? sync_tiles / 2 : sync_tiles;
+}
+
+// Largest divisor of full_ct_dim that is at most max_block_ct_dim: pack_untilize needs equal blocks.
+constexpr std::uint32_t fast_untilize_fallback_block_ct_dim(std::uint32_t full_ct_dim, std::uint32_t max_block_ct_dim) {
+    for (std::uint32_t block_ct_dim = max_block_ct_dim; block_ct_dim > 1; --block_ct_dim) {
+        if (full_ct_dim % block_ct_dim == 0) {
+            return block_ct_dim;
+        }
+    }
+    return 1;
+}
+
+template <std::uint32_t full_ct_dim, bool is_fp32_dest_acc_en>
+constexpr std::uint32_t fast_untilize_fallback_block_ct_dim() {
+    return fast_untilize_fallback_block_ct_dim(full_ct_dim, fast_untilize_fallback_dest_limit<is_fp32_dest_acc_en>());
+}
+#endif
+
 template <std::uint32_t full_ct_dim, bool configure_remap, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void fast_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
     static_assert(full_ct_dim > 0, "fast_untilize full_ct_dim must be greater than 0");
@@ -73,10 +102,11 @@ ALWI void fast_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
     PACK((llk_pack_fast_untilize_init<FAST_UNTILIZE_MAX_UNIT_DIM, full_ct_dim>(ocb)));
     PACK((_llk_init_packer_dest_offset_registers_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>()));
 #else
+    constexpr std::uint32_t block_ct_dim = fast_untilize_fallback_block_ct_dim<full_ct_dim, is_fp32_dest_acc_en>();
     if constexpr (configure_remap) {
-        pack_untilize_init<full_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(icb, ocb, call_line);
+        pack_untilize_init<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(icb, ocb, call_line);
     } else {
-        pack_untilize_init_skip_remap<full_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(icb, ocb, call_line);
+        pack_untilize_init_skip_remap<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(icb, ocb, call_line);
     }
 #endif
 }
@@ -147,7 +177,15 @@ ALWI void fast_untilize_block(
             icb, first_unpack_unit_dim, prev_unpack_unit_dim)));
     }
 #else
-    pack_untilize_block<full_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(icb, 1, ocb, 0);
+    LLK_SAN_FUNCTION();
+    // pack_untilize writes from the start of the reserved output row, so it cannot honour an output offset.
+    LLK_ASSERT(output_tile_index == 0, "fast_untilize_block: output_tile_index is not supported off Blackhole");
+    // The caller holds the whole row in icb, so each block reads its tiles at an offset instead of popping them.
+    constexpr std::uint32_t block_ct_dim = fast_untilize_fallback_block_ct_dim<full_ct_dim, is_fp32_dest_acc_en>();
+    for (std::uint32_t block_c_index = 0; block_c_index < full_ct_dim / block_ct_dim; ++block_c_index) {
+        pack_untilize_detail::pack_untilize_block_impl<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(
+            icb, 1 /*block_rt_dim*/, ocb, block_c_index, input_tile_index + block_c_index * block_ct_dim);
+    }
 #endif
 }
 

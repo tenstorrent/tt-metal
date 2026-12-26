@@ -127,7 +127,10 @@ constexpr bool _llk_pack_untilize_is_strided_(const TensorShape& tensor_shape)
  * or TT_OP_PACR_STRIDE (every other tile shape) reads the data, then programs the MOP.
  *
  * @tparam FULL_CT_DIM: Number of tiles per block in c_dim * number of blocks = full c_dim size of the tensor.
- * @tparam BLOCK_CT_DIM: c_dim of tiles in each block (<= MOP_LOOP_LEN_MAX); the block must also fit in the Dest space being packed.
+ * @tparam BLOCK_CT_DIM: c_dim of tiles in each block. The block is packed from one Dest section, so its padded rows
+ *         (BLOCK_CT_DIM * padded_tile_rows) must fit in it. Only the largest section (the full 16-bit Dest) is checked here,
+ *         because the sync mode and Dest width are not template parameters; callers enforce their mode's limit and split
+ *         wider rows into FULL_CT_DIM / BLOCK_CT_DIM blocks.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 16 - 31
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
@@ -141,6 +144,9 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
 {
     static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
     static_assert(BLOCK_CT_DIM <= MOP_LOOP_LEN_MAX, "BLOCK_CT_DIM exceeds the MOP inner loop length");
+    LLK_ASSERT(
+        BLOCK_CT_DIM * padded_tile_rows(tensor_shape) <= ckernel::trisc::DEST_REGISTER_FULL_SIZE,
+        "BLOCK_CT_DIM exceeds the Dest capacity; split the row into FULL_CT_DIM / BLOCK_CT_DIM blocks");
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Unsupported tile shape for pack untilize");
     LLK_ASSERT(tensor_shape.total_num_faces() > 1 || tensor_shape.face_r_dim == FACE_R_DIM, "Pack untilize of 1-face tiles needs 16-row faces");
 
