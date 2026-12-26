@@ -42,7 +42,7 @@ def counters(directory):
     return result
 
 
-def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=None, salt=None):
+def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=None, salt=None, draw_seed=None):
     payload = dict(
         model=model,
         prompt=prompt,
@@ -55,6 +55,8 @@ def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=N
     )
     if greedy:
         payload["temperature"] = 0
+    if draw_seed is not None:
+        payload["seed"] = draw_seed
     if salt is not None:
         payload["cache_salt"] = salt
     body = json.dumps(payload, separators=(",", ":")).encode()
@@ -142,7 +144,7 @@ def probe_cases():
     ]
 
 
-def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None):
+def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None, draw_seed=None):
     gate = threading.Barrier(len(cases))
     events = [threading.Event() for _ in cases]
     with ThreadPoolExecutor(max_workers=len(cases) + 1) as pool:
@@ -154,6 +156,7 @@ def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None):
                 n,
                 greedy=greedy,
                 first=event,
+                draw_seed=draw_seed,
                 barrier=gate,
                 salt=salt,
                 delay=i * 0.045 if stagger else 0,
@@ -204,6 +207,8 @@ def main():
             result["delivered_per_step"] = (
                 sum(len(row["tokens"]) - 1 for row in rows) / delta["steps"] if delta["steps"] else None
             )
+            if "draw_seed" in opts:
+                result["sampling_seed"] = opts["draw_seed"]
             if opts.get("mixed"):
                 result["arrival"] = summarize(rows[-1:])
                 if rows[-1]["cached"] not in (0, None):
@@ -299,6 +304,15 @@ def main():
             compare(cold, warm)
             many = record("repeated", cases * 16, greedy=True)
             compare(cold * 16, many)
+            # Two full intermediate chunks, then input row 16. A cache hit
+            # skips both chunks and must reach exactly the same first draw.
+            seeded = [(prompt(2065, 953451), 64)]
+            draw_seed = (1 << 58) + 125
+            cold = record("seeded-cold", seeded, draw_seed=draw_seed)
+            warm = record("seeded-warm", seeded * 8, stagger=True, draw_seed=draw_seed)
+            if cold[0]["cached"] not in (None, 0) or any(r["cached"] != 2048 for r in warm):
+                raise AssertionError("Expected eight 2,048-token hits after one cold prompt")
+            compare(cold * 8, warm)
         elif args.mode == "probe":
             cases = probe_cases()
             concurrent = record("staggered", cases, greedy=True, stagger=True)

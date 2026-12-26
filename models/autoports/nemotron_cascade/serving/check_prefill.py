@@ -112,7 +112,8 @@ def check(model, seed, trace_prompt):
             ),
             flush=True,
         )
-    for length in [1, 16, 17, 32, 65, 129, 145, 256, 1024, 1153]:
+    lengths = (1, 16, 17, 32, 65, 80, 81, 95, 96, 97, 111, 112, 113, 127, 129, 145, 256, 1024, 1153)
+    for length in lengths:
         tokens = golden[:length]
         logits = model.prefill(tokens, 0, 0, table)
 
@@ -128,7 +129,7 @@ def check(model, seed, trace_prompt):
     )
     restored = model.prompt.prefill(golden[1024:length], 1024, 1, table, restore=18, readout=sample)
     assert restored.item() == direct.item()
-    print("Prompt draw: cold vs masked intermediate chunk plus snapshot exact; 10 prompt lengths passed")
+    print(f"Prompt draw: restored snapshot matches cold, {len(lengths)} prompt lengths passed")
 
 
 def main():

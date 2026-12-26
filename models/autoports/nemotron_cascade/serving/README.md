@@ -422,3 +422,11 @@ retained even when later checks succeed.
   and reload tests passed. A repeat of the CPU sampler timings with
   serving/host_probe.py gave B1 9.182 ms and B5 31.173 ms median in
   concurrent CPU traffic.
+* 04:05:58–04:06:42, seeded cache check, estimate 0.05 h, actual 0.012 h.
+  The cache mode adds 64 default-policy tokens after 2,065 inputs with a
+  fixed 59-bit seed, repeated in eight staggered sessions. The cold run
+  has two 1,024-token intermediate chunks. It must draw exactly the same
+  sequence as the warm 2,048-token hit that starts on a 17-token tail.
+  CPU loopback passed. Expand standalone coverage across partial 128-token
+  tails through row and face boundaries. All profiling queries and client
+  input construction stay outside each HTTP latency interval.

@@ -79,6 +79,8 @@ class Completion(BaseHTTPRequestHandler):
         assert payload["stream_options"]["include_usage"] and not payload["add_special_tokens"]
         prompt = payload["prompt"]
         n = payload["max_tokens"]
+        if n == 64 and len(prompt) == 2065:
+            assert payload["seed"] == (1 << 58) + 125 and "temperature" not in payload
         cached, stagger = self.server.admit(payload)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -152,6 +154,7 @@ def check(directory, server):
     case("probe", "repeat", "--baseline", str(directory / "first.jsonl"))
     rows = case("cache", "cache")
     assert rows[1]["rows"][0]["cached"] == 4224
+    assert len(rows[-1]["rows"]) == 8 and rows[-1]["sampling_seed"] == (1 << 58) + 125
     mixed, stagger = case("mixed", "mixed")
     assert stagger["active_on_arrival"] == 16
     assert stagger["rows"][0]["requested"] == 512
