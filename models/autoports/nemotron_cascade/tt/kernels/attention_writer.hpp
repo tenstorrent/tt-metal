@@ -150,23 +150,24 @@ inline void mixer(uint32_t core) {
             }
             noc_async_read_barrier();
         }
-    } else if (core < 84) {
-        // Rotate independent roots to distribute the read traffic.
-        const auto src = get_read_ptr(28);
-        for (uint32_t i = 0; i < BATCH_SIZE; ++i) {
-            const uint32_t target = (i + core) % BATCH_SIZE;
-            for (uint32_t h = 0; h < 8; ++h) {
-                for (uint32_t t = 0; t < 4; ++t) {
-                    for (uint32_t half = 0; half < 2; ++half) {
-                        noc_async_read(
-                            peer_addr(target * group, src + t * 2048 + half_row(h, half)),
-                            dst + (h * 4 + t) * 2048 + half_row(target, half),
-                            32);
-                    }
-                }
+    } else {
+        // Gather each contiguous sequence of half-rows once. The 64
+        // producers own disjoint 16-column strips of CB5 on each output
+        // worker. CB30's page table retired at the previous barrier.
+        if (core < 64) {
+            const uint32_t t = core / 2, half = core % 2;
+            const uint32_t src = get_read_ptr(28) + (t % 4) * 2048 + half_row(t / 4, half);
+            const uint32_t strip = get_write_ptr(30);
+            for (uint32_t i = 0; i < BATCH_SIZE; ++i) {
+                const uint32_t user = (i + core) % BATCH_SIZE;
+                noc_async_read(peer_addr(user * group, src), strip + user * 32, 32);
+            }
+            noc_async_read_barrier();
+            const uint32_t out = dst + t * 2048 + half * 512;
+            for (uint32_t i = 0; i < 84; ++i) {
+                noc_async_write(strip, peer_addr((i + core) % 84, out), BATCH_SIZE * 32);
             }
         }
-        noc_async_read_barrier();
     }
     barrier(core);
     if (lane == 0 && n) {
