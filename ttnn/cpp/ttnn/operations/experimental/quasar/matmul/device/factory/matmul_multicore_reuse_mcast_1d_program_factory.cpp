@@ -3409,15 +3409,24 @@ m2::KernelSpec make_compute_kernel(
     bool row_broadcast_bias,
     const std::map<std::string, std::string>& mm_kernel_defines,
     const std::optional<UnaryWithParam>& fused_activation,
-    const m2::ComputeHardwareConfig& compute_hw_config) {
+    const m2::ComputeHardwareConfig& compute_hw_config,
+    bool in0_resident) {
+    auto defines = to_m2_defines(mm_kernel_defines);
     std::vector<m2::DFBBinding> dfb_bindings = {
-        m2::DFBBinding{
-            .dfb_spec_name = RO_IN0_DFB, .accessor_name = "cb_in0", .endpoint_type = m2::DFBEndpointType::CONSUMER},
         m2::DFBBinding{
             .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = m2::DFBEndpointType::CONSUMER},
         m2::DFBBinding{
             .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
     };
+    // in0_resident: the kernel reads in0 in this node's shard of the tensor (a LocalTensorAccessor), with no cb_in0.
+    std::vector<m2::TensorBinding> tensor_bindings;
+    if (in0_resident) {
+        defines.insert({"IN0_RESIDENT", "1"});
+        tensor_bindings.push_back(m2::TensorBinding{.tensor_parameter_name = RO_IN0_TENSOR, .accessor_name = "in0"});
+    } else {
+        dfb_bindings.push_back(m2::DFBBinding{
+            .dfb_spec_name = RO_IN0_DFB, .accessor_name = "cb_in0", .endpoint_type = m2::DFBEndpointType::CONSUMER});
+    }
     if (has_bias) {
         dfb_bindings.push_back(m2::DFBBinding{
             .dfb_spec_name = RO_BIAS_DFB, .accessor_name = "cb_bias", .endpoint_type = m2::DFBEndpointType::CONSUMER});
@@ -3479,11 +3488,12 @@ m2::KernelSpec make_compute_kernel(
     return m2::KernelSpec{
         .unique_id = RO_COMPUTE_KERNEL,
         .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
-        .compiler_options = {.defines = to_m2_defines(mm_kernel_defines)},
+        .compiler_options = {.defines = std::move(defines)},
         .dfb_bindings = std::move(dfb_bindings),
         .semaphore_bindings = {m2::SemaphoreBinding{.semaphore_spec_name = RO_PACKED_SEM, .accessor_name = "packed"}},
         .scratchpad_bindings = {m2::ScratchpadBinding{
             .scratchpad_spec_name = RO_INTERM0_SCRATCH, .accessor_name = "cb_intermed0"}},
+        .tensor_bindings = std::move(tensor_bindings),
         .compile_time_args = std::move(cta),
         .hw_config = std::move(hw_config),
     };
@@ -4317,7 +4327,8 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         row_broadcast_bias,
         mm_kernel_defines,
         fused_activation,
-        compute_hw_config));
+        compute_hw_config,
+        /*in0_resident=*/false));
 
     // ---- Work units ----
     // WorkUnitSpec target_nodes must be DISJOINT, and each work unit must list ALL kernels that
@@ -4687,10 +4698,16 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         in0_shard_width_in_tiles = in0_tensor.shard_spec()->shape[1] / in0_tile.get_width();
         // Do a real per-block copy (not point the in0 buffer at L1) when K needs splitting, or when there's more
         // than 1 row-block AND col-block: a row-block's data is needed twice, but advancing lands on the wrong one.
-        if (in0_shard_width_in_tiles / in0_block_w > 1 || (in0_num_blocks_y > 1 && in1_num_blocks_x > 1)) {
+        // Also when the last K tile needs zero padding (the copy is padded, not the caller's tensor) or the tiles
+        // are transposed (compute transposes out of the in0 buffer).
+        if (in0_shard_width_in_tiles / in0_block_w > 1 || (in0_num_blocks_y > 1 && in1_num_blocks_x > 1) ||
+            in0_last_ktile_w > 0 || in0_last_ktile_h > 0 || in0_transpose_tile) {
             extract_shard_sub_blocks = true;
         }
     }
+    // Otherwise in0 is not moved at all: compute reads this node's shard in place (a LocalTensorAccessor), and
+    // there is no in0 buffer, no in0 sender kernel and none of its semaphores.
+    const bool in0_resident = in0_is_sharded && !extract_shard_sub_blocks;
     [[maybe_unused]] uint32_t in2_CB_tiles = in0_block_tiles;
 
     uint32_t in1_block_tiles = out_block_w * in0_block_w;
@@ -4842,7 +4859,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
 
     // ---- Dataflow buffers ----
     m2::Group<m2::DataflowBufferSpec> dataflow_buffers;
-    {
+    if (!in0_resident) {
         m2::DataflowBufferSpec in0_dfb{
             .unique_id = RO_IN0_DFB,
             .entry_size = in0_aligned_tile_size,
@@ -4932,14 +4949,16 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     // grid; includes the bbox-only noop-pad cores on a ragged grid) so the receiver_sem VALID
     // broadcast lands in program-owned L1 on every core the multicast rectangle touches. ----
     m2::Group<m2::SemaphoreSpec> semaphores = {
-        m2::SemaphoreSpec{.unique_id = RO_IN0_SENDER_SEM, .target_nodes = all_cores},
-        m2::SemaphoreSpec{.unique_id = RO_IN0_RECEIVER_SEM, .target_nodes = all_cores},
         m2::SemaphoreSpec{
             .unique_id = RO_IN1_SENDER_SEM, .target_nodes = CoreRangeSet(in1_mcast_receiver_cores_bounding_box)},
         m2::SemaphoreSpec{
             .unique_id = RO_IN1_RECEIVER_SEM, .target_nodes = CoreRangeSet(in1_mcast_receiver_cores_bounding_box)},
         make_packed_semaphore(all_cores),
     };
+    if (!in0_resident) {
+        semaphores.push_back(m2::SemaphoreSpec{.unique_id = RO_IN0_SENDER_SEM, .target_nodes = all_cores});
+        semaphores.push_back(m2::SemaphoreSpec{.unique_id = RO_IN0_RECEIVER_SEM, .target_nodes = all_cores});
+    }
 
     m2::ComputeHardwareConfig compute_hw_config = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
         .math_fidelity = math_fidelity,
@@ -4962,8 +4981,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
 
     m2::Group<m2::KernelSpec> kernels;
 
-    // in0 sender (SKIP_MCAST; on all_cores). Uses the sender_padding fork.
-    {
+    // in0 sender (SKIP_MCAST; on all_cores). Uses the sender_padding fork. Not needed when compute reads the shard
+    // in place.
+    if (!in0_resident) {
         std::vector<m2::DFBBinding> b = {
             m2::DFBBinding{
                 .dfb_spec_name = RO_IN0_DFB, .accessor_name = "cb_in0", .endpoint_type = m2::DFBEndpointType::PRODUCER},
@@ -5265,21 +5285,27 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         row_broadcast_bias,
         mm_kernel_defines,
         fused_activation,
-        compute_hw_config));
+        compute_hw_config,
+        in0_resident));
 
     // ---- Work units ----
     m2::Group<m2::WorkUnitSpec> work_units;
     work_units.push_back(m2::WorkUnitSpec{
         .name = "wu_sender",
-        .kernels = {RO_IN0_SENDER_KERNEL, RO_IN1_SENDER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
+        .kernels = {RO_IN1_SENDER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
         .target_nodes = CoreRangeSet(in1_mcast_sender),
     });
     if (has_in1_receiver) {
         work_units.push_back(m2::WorkUnitSpec{
             .name = "wu_receiver",
-            .kernels = {RO_IN0_SENDER_KERNEL, RO_IN1_RECEIVER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
+            .kernels = {RO_IN1_RECEIVER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
             .target_nodes = in1_mcast_receivers,
         });
+    }
+    if (!in0_resident) {
+        for (auto& work_unit : work_units) {
+            work_unit.kernels.push_back(RO_IN0_SENDER_KERNEL);
+        }
     }
 
     // ---- Noop-pad the multicast bounding box (ragged-grid hardening; no-op when rectangular) ----
@@ -5493,7 +5519,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             });
     }
 
-    run_args.kernel_run_args.push_back(std::move(in0_sender_run_args));
+    if (!in0_resident) {
+        run_args.kernel_run_args.push_back(std::move(in0_sender_run_args));
+    }
     run_args.kernel_run_args.push_back(std::move(in1_sender_writer_run_args));
     if (has_in1_receiver) {
         run_args.kernel_run_args.push_back(std::move(in1_receiver_writer_run_args));

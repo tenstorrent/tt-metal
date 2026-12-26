@@ -5,6 +5,9 @@
 // Fused-bias matmul on the 2.0 compute API (Quasar). Bound by the Quasar mcast_1d, mcast_2d, DRAM-sharded,
 // batched-HS DRAM-sharded and optimized matmul factories.
 //
+// in0: the cb_in0 DFB the reader fills, or with IN0_RESIDENT this node's shard of the in0 tensor read in place (a
+// LocalTensorAccessor, one in0 block after the other per batch and block row; no cb_in0, nothing to wait for).
+//
 // Per output block, K is split into num_blocks_inner_dim chunks:
 //   - Chunks before the last pack each subblock into the partials scratchpad. Chunk 0 overwrites, later chunks
 //     L1-accumulate onto the same tiles. This is done with or without PACKER_L1_ACC: the result is the same sum.
@@ -40,6 +43,7 @@
 #include "api/llk_operand_from_tokens.h"
 #include "api/scratchpad.h"
 #include "api/semaphore.h"
+#include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
 namespace ex = ckernel::experimental;
@@ -143,15 +147,27 @@ void kernel_main() {
     static_assert(!(UNTILIZE && RELU == ex::Relu::Zero), "2.0 fused-bias matmul: untilize_out with packer ReLU");
     static_assert(VALID_W >= 1 && VALID_W <= SW);
 
-#ifdef IN0_TRANSPOSE_TILE_PATH
+    // First tile of the current in0 block in the resident shard (0 on a DFB: its front is the block).
+    std::uint32_t in0_base = 0;
+#if defined(IN0_TRANSPOSE_TILE_PATH) && defined(IN0_RESIDENT)
+#error "2.0 fused-bias matmul: the in0 transpose path reads in0 from the cb_in0 DFB, not from a resident shard"
+#endif
+#if defined(IN0_TRANSPOSE_TILE_PATH)
     // in0 arrives in cb_in0; each chunk is transposed into cb_in0_transposed, which the matmul reads.
     using In0T = LLKOperandFrom<dfb::cb_in0>;
     using In0 = LLKOperandFrom<dfb::cb_in0_transposed>;
     DataflowBuffer in0_t(dfb::cb_in0);
     DataflowBuffer in0(dfb::cb_in0_transposed);
+    const auto in0_front = [&] { return in0.front<In0>(); };
+#elif defined(IN0_RESIDENT)
+    using In0 = LLKOperandFrom<tensor::in0>;
+    static_assert(NUM_K == 1, "2.0 fused-bias matmul: a resident in0 block is one K chunk (else the reader copies)");
+    const In0 in0_shard = LocalTensorAccessor<std::uint16_t>(tensor::in0).operand<In0>();
+    const auto in0_front = [&] { return in0_shard; };
 #else
     using In0 = LLKOperandFrom<dfb::cb_in0>;
     DataflowBuffer in0(dfb::cb_in0);
+    const auto in0_front = [&] { return in0.front<In0>(); };
 #endif
     using In1 = LLKOperandFrom<dfb::cb_in1>;
     using Out = LLKOperandFrom<dfb::cb_out>;
@@ -172,8 +188,8 @@ void kernel_main() {
 #endif
 
     // matmul: in0 -> SrcB, in1 -> SrcA.
-    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.front<In0>(), in1.front<In1>(), part);
-    ex::matmul_block_init<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), IN1_TRANSPOSE);
+    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0_front(), in1.front<In1>(), part);
+    ex::matmul_block_init<SW, SH, KT>(in0_front(), in1.front<In1>(), IN1_TRANSPOSE);
     // The activation on the final subblock in Dest (no other SFPU init runs, so one init serves every call).
     const auto activate = [] {
 #ifdef SFPU_ACTIVATION
@@ -193,6 +209,9 @@ void kernel_main() {
     for (std::uint32_t b = 0; b < batch; ++b) {
         for (std::uint32_t bh = 0; bh < num_blocks_h_dim; ++bh) {
             for (std::uint32_t bw = 0; bw < num_blocks_w_dim; ++bw) {
+#ifdef IN0_RESIDENT
+                in0_base = (b * num_blocks_h_dim + bh) * in0_block_num_tiles;
+#endif
                 for (std::uint32_t k = 0; k < NUM_K; ++k) {
                     const bool last = k == NUM_K - 1;
                     const bool reload = last && NUM_K > 1;
@@ -213,9 +232,11 @@ void kernel_main() {
                         in0.push_back(1);
                         in0_t.pop_front(1);
                     }
-                    ex::matmul_block_init<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), IN1_TRANSPOSE);
+                    ex::matmul_block_init<SW, SH, KT>(in0_front(), in1.front<In1>(), IN1_TRANSPOSE);
 #endif
+#ifndef IN0_RESIDENT
                     in0.wait_front(in0_block_num_tiles);
+#endif
                     in1.wait_front(in1_block_num_tiles);
 #ifdef FUSE_BIAS
                     // Pushed once when num_blocks_w_dim == 1 (resident for every block), else once per block.
@@ -241,7 +262,7 @@ void kernel_main() {
                     for (std::uint32_t sh = 0; sh < in0_num_subblocks; ++sh) {
                         for (std::uint32_t sw = 0; sw < in1_num_subblocks; ++sw) {
                             const std::uint32_t s = sh * in1_num_subblocks + sw;
-                            const std::uint32_t in0_off = sh * in0_subblock_num_tiles;
+                            const std::uint32_t in0_off = in0_base + sh * in0_subblock_num_tiles;
                             const std::uint32_t in1_off = sw * SW;
                             // DRAM-sharded: the last subblock's lanes past VALID_W have no in1 / bias tiles. They
                             // read bias tile 0 and get no matmul; the writer drops those columns.
@@ -287,16 +308,16 @@ void kernel_main() {
                             }
 #endif
                             if (last && (FUSE || reload)) {
-                                ex::matmul_block_init<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), IN1_TRANSPOSE);
+                                ex::matmul_block_init<SW, SH, KT>(in0_front(), in1.front<In1>(), IN1_TRANSPOSE);
                             }
 #ifndef SKIP_COMPUTE
                             for (std::uint32_t kt = 0; kt < KT; ++kt) {
                                 const std::uint32_t i0 = in0_off + kt;
                                 const std::uint32_t i1 = in1_off + kt * in1_block_w;
                                 if (padded) {
-                                    ex::matmul_block<VALID_W, SH, KT>(in0.front<In0>(), in1.front<In1>(), i0, i1, 0);
+                                    ex::matmul_block<VALID_W, SH, KT>(in0_front(), in1.front<In1>(), i0, i1, 0);
                                 } else {
-                                    ex::matmul_block<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), i0, i1, 0);
+                                    ex::matmul_block<SW, SH, KT>(in0_front(), in1.front<In1>(), i0, i1, 0);
                                 }
                             }
 #endif
@@ -340,7 +361,9 @@ void kernel_main() {
                             UNPACK((packed.down(1)));  // after the reload's unpacks
                         }
                     }
+#ifndef IN0_RESIDENT
                     in0.pop_front(in0_block_num_tiles);
+#endif
                     in1.pop_front(in1_block_num_tiles);
                 }
 #ifdef FUSE_BIAS

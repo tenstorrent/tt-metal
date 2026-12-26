@@ -2164,8 +2164,15 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
     if (in0_receiver_interleaved.num_cores() == 0) {
         mm_kernel_in0_sender_interleaved_defines["SKIP_MCAST"] = "1";
     }
+    // A height-sharded in0 on one column has nobody to multicast to. The sender then copies each in0 block out of
+    // the shard into its own buffer (the 1D factory's sub-block copy), so it always moves data between its reserve
+    // and its push.
+    const bool in0_copy_from_shard = in0_height_sharded && in0_receiver_interleaved.num_cores() == 0;
     if (in0_height_sharded) {
         mm_kernel_in0_sender_interleaved_defines["IN0_SHARDED"] = "1";
+    }
+    if (in0_copy_from_shard) {
+        mm_kernel_in0_sender_interleaved_defines["EXTRACT_SHARD_SUB_BLOCKS"] = "1";
     }
     if (in1_receiver.num_cores() == 0) {
         mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
@@ -2215,7 +2222,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
             .data_format_metadata = in0_data_format,
             .tile_format_metadata = in0_tile,
         };
-        if (in0_height_sharded) {
+        if (in0_height_sharded && !in0_copy_from_shard) {
             in0_dfb.borrowed_from = RO_IN0_TENSOR;
         }
         dataflow_buffers.push_back(std::move(in0_dfb));
@@ -2366,7 +2373,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
             {"in0_block_num_tiles", in0_block_num_tiles},
             {"in0_last_ktile_w", (uint32_t)in0_last_ktile_w},
             {"in0_last_ktile_h", (uint32_t)in0_last_ktile_h},
-            {"extract_shard_sub_blocks", 0u},
+            {"extract_shard_sub_blocks", (uint32_t)in0_copy_from_shard},
             {"shard_width_in_tiles", in0_shard_width_in_tiles},
             {"shard_height_in_tiles", in0_shard_height_in_tiles},
             {"num_blocks_inner_dim", num_blocks},
