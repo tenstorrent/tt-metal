@@ -30,9 +30,11 @@ PRESET = {
         "method": "lora",
         "limits": {"max_sequence_length": 256, "max_tokens_per_device": 1024},
     },
-    "device_config": {"mesh_shape": [1, 2], "enable_ddp": True},
-    "transformer_config": {"runner_type": "memory_efficient"},
-    "training_config": {"precision": {"master_dtype": "float32"}},
+    "device": {"mesh_shape": [1, 2], "enable_ddp": True},
+    "components": {
+        "model": {"runner_type": "memory_efficient"},
+        "optimizer": {"master_dtype": "float32"},
+    },
 }
 
 
@@ -71,9 +73,9 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
     assert llama_8b <= names
     for preset in presets():
         length = preset.limits.max_sequence_length
-        mesh = plan_mesh(read_device({"training_config": {}, **preset.config}))
+        mesh = plan_mesh(read_device({"training_config": {}, "device_config": dict(preset.device)}))
         limit_batch = (preset.limits.max_tokens_per_device // length) * mesh.dp_size
-        optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in preset.optimizer}
+        optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in preset.optimizer_config}
         job = _job(
             preset.models[0],
             lora=preset.method == "lora",
@@ -82,8 +84,8 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
             optimizer=optimizer,
         )
         settings = read_config(apply_preset(preset, job))
-        assert list(settings.device.mesh_shape) == list(preset.config["device_config"]["mesh_shape"]), preset.name
-        assert settings.model.runner_type == preset.config["transformer_config"]["runner_type"], preset.name
+        assert list(settings.device.mesh_shape) == list(preset.device["mesh_shape"]), preset.name
+        assert settings.model.runner_type == preset.runner_type, preset.name
         plan_mesh(settings.device).check_batch(settings.data.batch_size, "training_config.batch_size")
         too_big = _job(preset.models[0], lora=preset.method == "lora", length=length, batch_size=limit_batch + 1)
         with expect_error(ValueError, "tokens a device: past"):
@@ -100,15 +102,15 @@ def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_
     from ttml.jobs.presets import _thaw
 
     with expect_error(TypeError, "does not support item assignment"):
-        preset.config["device_config"] = {}  # type: ignore[index]
+        preset.device["mesh_shape"] = [1, 1]  # type: ignore[index]
     with expect_error(TypeError, "does not support item assignment"):
-        preset.config["device_config"]["mesh_shape"] = [1, 1]  # type: ignore[index]
+        preset.components["model"] = {}  # type: ignore[index]
 
     tuple_preset = register_preset(
         {
             **PRESET,
             "preset": {**PRESET["preset"], "name": "test/tuple-frozen"},
-            "training_config": {"sft_config": {"model": {"provider": "p", "options": {"items": ({"k": "v"},)}}}},
+            "components": {"model": {"provider": "p", "options": {"items": ({"k": "v"},)}}},
         }
     )
     with expect_error(TypeError, "does not support item assignment"):
@@ -140,7 +142,7 @@ def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_
         ),
         (
             _job(precision={"master_dtype": "bfloat16"}),
-            r"sets training_config \['precision'\]: the job may not",
+            r"sets training_config.precision \['master_dtype'\]: the job may not",
         ),
         (_job(model="other/model"), r"trains \['org/model'\], not 'other/model'"),
         (_job(lora=False), "is for lora training, and the job's is full"),
@@ -239,56 +241,67 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         (lambda p: p["preset"].update(method="qlora"), "preset.method: Input should be 'lora' or 'full'"),
         (lambda p: p["preset"].update(hf_config={}), "preset.hf_config: Dictionary should have at least 1 item"),
         (lambda p: p["preset"].update(hf_config={"a": float("nan")}), "must not contain non-finite float"),
-        (lambda p: p.update(data={"provider": "sst2"}), "data is the job's"),
-        (lambda p: p["training_config"].update(batch_size=8), r"\['batch_size'\] are the job's"),
+        (lambda p: p.update(data={"provider": "sst2"}), r"\['data'\] are the job's"),
+        (lambda p: p.update(training_config={"batch_size": 8}), r"\['training_config'\] are the job's"),
+        (lambda p: p.update(precision={"master_dtype": "float32"}), r"\['precision'\] are the job's"),
         (
-            lambda p: p["training_config"].update(precision={"master_dtype": "float16"}),
+            lambda p: p["components"]["optimizer"].update(master_dtype="float16"),
             "master_dtype|precision|float16",
         ),
         (
-            lambda p: p["transformer_config"].update(embedding_placement="vocab_parallel"),
-            "requires device_config.enable_tp: true",
+            lambda p: p["components"]["model"].update(reduce_dtype="float16"),
+            "reduce_dtype|precision|float16",
         ),
         (
-            lambda p: p["training_config"].update(sft_config={"data": {"provider": "sst2"}}),
-            r"of training_config.sft_config, a preset sets \['model', 'loss'\] only; \['data'\] are the job's",
+            lambda p: p["components"]["model"].update(embedding_placement="vocab_parallel"),
+            "requires device.enable_tp: true",
         ),
         (
-            lambda p: p["training_config"].update(sft_config={"model": {"revision": "main"}}),
-            r"of training_config.sft_config.model, a preset sets \['provider', 'options'\] only; \['revision'\] are the job's",
+            lambda p: p["components"].update(data={"provider": "sst2"}),
+            r"of components, an sft preset sets \['model', 'optimizer', 'loss'\] only; \['data'\] are unsupported",
         ),
         (
-            lambda p: p["training_config"].update(sft_config={"model": {"provider": "  "}}),
-            "training_config.sft_config.model.provider must be a non-empty string",
+            lambda p: p["components"]["model"].update(revision="main"),
+            r"of components.model, a preset sets .* only; \['revision'\] are the job's",
         ),
         (
-            lambda p: p["training_config"].update(sft_config={"loss": {"type": "my_loss", "extra": 1}}),
-            r"of training_config.sft_config.loss, a preset sets \['type', 'options'\] only; \['extra'\] are the job's",
+            lambda p: p["components"]["model"].update(provider="  "),
+            "components.model.provider must be a non-empty string",
         ),
         (
-            lambda p: p["training_config"].update(sft_config={"loss": {"type": "  "}}),
-            "training_config.sft_config.loss.type must be a non-empty string",
+            lambda p: p["components"].update(loss={"type": "my_loss", "extra": 1}),
+            r"of components.loss, a preset sets \['type', 'options'\] only; \['extra'\] are the job's",
         ),
         (
-            lambda p: p["training_config"].update(sft_config={"loss": {"options": {"a": 1}}}),
-            "training_config.sft_config.loss.type must be a non-empty string",
+            lambda p: p["components"].update(loss={"type": "  "}),
+            "components.loss.type must be a non-empty string",
         ),
         (
-            lambda p: p["training_config"].update(
-                sft_config={"loss": {"type": "my_loss", "options": {"a": float("nan")}}}
-            ),
+            lambda p: p["components"].update(loss={"options": {"a": 1}}),
+            "components.loss.type must be a non-empty string",
+        ),
+        (
+            lambda p: p["components"].update(loss={"type": "my_loss", "options": {"a": float("nan")}}),
             "must not contain non-finite float",
         ),
         (
-            lambda p: p["training_config"].update(optimizer="AdamW"),
-            "training_config.optimizer must be a mapping",
+            lambda p: p["components"].update(optimizer="AdamW"),
+            "components.optimizer must be a non-empty mapping",
         ),
         (
-            lambda p: p["training_config"].update(optimizer={"lr": 1e-4}),
-            "training_config.optimizer.type must be a non-empty string",
+            lambda p: p["components"].update(optimizer={"options": {"kahan_summation": True}}),
+            "components.optimizer.options requires components.optimizer.type",
         ),
         (
-            lambda p: p["training_config"].update(optimizer={"type": "AdamW", "lr": float("inf")}),
+            lambda p: p["components"].update(optimizer={"type": "AdamW", "lr": 1e-4}),
+            r"of components.optimizer, a preset sets \['type', 'master_dtype', 'options'\] only; \['lr'\] are the job's",
+        ),
+        (
+            lambda p: p["components"].update(optimizer={"type": "AdamW", "options": {"type": "SGD"}}),
+            r"components.optimizer.options may not contain \['type'\]",
+        ),
+        (
+            lambda p: p["components"].update(optimizer={"type": "AdamW", "options": {"lr": float("inf")}}),
             "must not contain non-finite float",
         ),
         (
@@ -302,10 +315,12 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         "an empty hf_config",
         "nan hf_config",
         "a job's block",
-        "a job's key",
-        "invalid precision",
+        "legacy training_config block",
+        "top-level precision block",
+        "invalid master_dtype",
+        "invalid reduce_dtype",
         "embedding_placement without tp",
-        "sft data",
+        "unsupported component",
         "model revision",
         "blank provider",
         "loss extra key",
@@ -313,8 +328,10 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         "missing loss type",
         "nan loss options",
         "non-mapping optimizer",
-        "missing optimizer type",
-        "inf optimizer lr",
+        "optimizer options without type",
+        "optimizer extra key",
+        "optimizer options duplicate type",
+        "inf optimizer option",
         "unknown strategy",
     ],
 )
@@ -326,18 +343,28 @@ def test_a_preset_that_sets_more_or_less_than_a_preset_does_is_refused(registry,
 
 
 def test_a_preset_can_pin_model_provider_options_and_embedding_placement(registry, expect_error):
-    """A bring-up's preset can route default jobs to its registered ModelProvider and pin embedding_placement,
-    preserving job-level model fields like revision and refusing explicit clashes."""
+    """A model package's preset can route default jobs to its registered ModelProvider and pin embedding_placement
+    and reduce_dtype under components.model, preserving job-level model fields like revision and refusing clashes."""
     preset_dict = yaml.safe_load(yaml.safe_dump(PRESET))
     preset_dict["preset"]["name"] = "test/plugin-provider-lora"
-    preset_dict["device_config"] = {"mesh_shape": [1, 2], "enable_tp": True}
-    preset_dict["transformer_config"]["embedding_placement"] = "vocab_parallel"
-    preset_dict["training_config"]["sft_config"] = {
-        "model": {"provider": "my_bringup_provider", "options": {"variant": "fast"}}
+    preset_dict["device"] = {"mesh_shape": [1, 2], "enable_tp": True}
+    preset_dict["components"] = {
+        "model": {
+            "provider": "my_bringup_provider",
+            "options": {"variant": "fast"},
+            "runner_type": "memory_efficient",
+            "embedding_placement": "vocab_parallel",
+            "reduce_dtype": "float32",
+        },
+        "optimizer": {"master_dtype": "float32"},
     }
     preset = register_preset(preset_dict)
     assert preset.model_provider == "my_bringup_provider"
     assert preset.model_options == {"variant": "fast"}
+    assert preset.embedding_placement == "vocab_parallel"
+    assert preset.reduce_dtype == "float32"
+    assert preset.master_dtype == "float32"
+    assert dict(preset.precision) == {"reduce_dtype": "float32", "master_dtype": "float32"}
     with expect_error(TypeError, "does not support item assignment"):
         preset.model_options["variant"] = "mutated"  # type: ignore[index]
 
@@ -345,6 +372,7 @@ def test_a_preset_can_pin_model_provider_options_and_embedding_placement(registr
     assert settings.model.provider == "my_bringup_provider"
     assert settings.model.options == {"variant": "fast"}
     assert settings.model.embedding_placement == "vocab_parallel"
+    assert settings.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
 
     job_with_rev = _job()
     job_with_rev["training_config"]["sft_config"]["model"] = {"revision": "v1", "provider": None, "options": {}}
@@ -364,24 +392,30 @@ def test_a_preset_can_pin_model_provider_options_and_embedding_placement(registr
         apply_preset(preset, job_clash_opts)
 
     job_clash_prec = _job(precision={"master_dtype": "bfloat16"})
-    with expect_error(ValueError, r"sets training_config \['precision'\]: the job may not"):
+    with expect_error(ValueError, r"sets training_config.precision \['master_dtype'\]: the job may not"):
         apply_preset(preset, job_clash_prec)
+
+    job_clash_reduce = _job(precision={"reduce_dtype": "bfloat16"})
+    with expect_error(ValueError, r"sets training_config.precision \['reduce_dtype'\]: the job may not"):
+        apply_preset(preset, job_clash_reduce)
 
 
 def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
-    """A preset can pin training_config.optimizer (key-merged so the job still sets lr) and sft_config.loss
-    (type and optional options), refusing explicit clashes on pinned keys."""
+    """A preset can pin components.optimizer (type, master_dtype, options — key-merged so the job still sets lr) and
+    components.loss (type and optional options), refusing explicit clashes on pinned keys."""
     preset_dict = yaml.safe_load(yaml.safe_dump(PRESET))
     preset_dict["preset"]["name"] = "test/custom-opt-loss-lora"
-    preset_dict["training_config"]["optimizer"] = {"type": "MyCustomOpt", "kahan_summation": True}
-    preset_dict["training_config"]["sft_config"] = {
-        "model": {"provider": "my_provider"},
+    preset_dict["components"] = {
+        "model": {"provider": "my_provider", "runner_type": "memory_efficient", "reduce_dtype": "float32"},
+        "optimizer": {"type": "MyCustomOpt", "master_dtype": "float32", "options": {"kahan_summation": True}},
         "loss": {"type": "my_custom_loss", "options": {"scale": 2.0}},
     }
     preset = register_preset(preset_dict)
     assert preset.strategy == "sft"
     assert preset.optimizer_type == "MyCustomOpt"
-    assert dict(preset.optimizer) == {"type": "MyCustomOpt", "kahan_summation": True}
+    assert preset.master_dtype == "float32"
+    assert dict(preset.optimizer_options) == {"kahan_summation": True}
+    assert dict(preset.optimizer_config) == {"type": "MyCustomOpt", "kahan_summation": True}
     assert preset.loss_type == "my_custom_loss"
     assert dict(preset.loss_options) == {"scale": 2.0}
     assert find_presets("org/model", "p150", "lora", strategy="sft") == [preset]
@@ -396,6 +430,7 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
     job = _job(optimizer={"lr": 2.5e-4, "weight_decay": 0.01})
     settings = read_config(apply_preset(preset, job))
     assert settings.optimizer == {"type": "MyCustomOpt", "kahan_summation": True, "lr": 2.5e-4, "weight_decay": 0.01}
+    assert settings.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
     assert settings.loss is not None
     assert settings.loss.type == "my_custom_loss" and settings.loss.options == {"scale": 2.0}
     assert settings.model.provider == "my_provider"
@@ -423,22 +458,27 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
     with expect_error(ValueError, r"sets training_config.sft_config.loss \['options'\]: the job may not"):
         apply_preset(preset, job_clash_loss_opts)
 
-    # When preset pins loss.type alone (without options), the job may supply loss.options.
-    loss_type_only = yaml.safe_load(yaml.safe_dump(PRESET))
-    loss_type_only["preset"]["name"] = "test/loss-type-only"
-    loss_type_only["training_config"]["sft_config"] = {"loss": {"type": "my_custom_loss"}}
-    p_loss = register_preset(loss_type_only)
-    job_loss_opts = _job()
-    job_loss_opts["training_config"]["sft_config"]["loss"] = {"options": {"margin": 0.5}}
-    s_loss = read_config(apply_preset(p_loss, job_loss_opts))
-    assert s_loss.loss is not None and s_loss.loss.type == "my_custom_loss" and s_loss.loss.options == {"margin": 0.5}
+    # When preset pins only model.reduce_dtype (without master_dtype), job may still set master_dtype cleanly.
+    reduce_only = yaml.safe_load(yaml.safe_dump(PRESET))
+    reduce_only["preset"]["name"] = "test/reduce-only"
+    reduce_only["components"] = {"model": {"reduce_dtype": "float32"}, "loss": {"type": "my_custom_loss"}}
+    p_reduce = register_preset(reduce_only)
+    job_prec_and_loss = _job(precision={"master_dtype": "float32"})
+    job_prec_and_loss["training_config"]["sft_config"]["loss"] = {"options": {"margin": 0.5}}
+    s_reduce = read_config(apply_preset(p_reduce, job_prec_and_loss))
+    assert s_reduce.precision == {"reduce_dtype": "float32", "master_dtype": "float32"}
+    assert (
+        s_reduce.loss is not None
+        and s_reduce.loss.type == "my_custom_loss"
+        and s_reduce.loss.options == {"margin": 0.5}
+    )
 
     # Job omitting optimizer entirely inherits a complete preset-pinned optimizer; non-mapping job optimizer / loss
     # and non-finite model.options are refused; strategy mismatch (missing/non-mapping sft_config or foreign strategy)
     # is refused before merging.
     full_opt_preset = yaml.safe_load(yaml.safe_dump(PRESET))
     full_opt_preset["preset"].update(name="test/full-opt-full", method="full")
-    full_opt_preset["training_config"]["optimizer"] = {"type": "AdamW", "lr": 1e-4}
+    full_opt_preset["components"]["optimizer"] = {"type": "AdamW", "options": {"lr": 1e-4}}
     p_full_opt = register_preset(full_opt_preset)
     job_no_opt = _job(lora=False)
     del job_no_opt["training_config"]["optimizer"]
@@ -453,7 +493,7 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
 
     bad_model_opts = yaml.safe_load(yaml.safe_dump(PRESET))
     bad_model_opts["preset"]["name"] = "test/nan-model-opts"
-    bad_model_opts["training_config"]["sft_config"] = {"model": {"options": {"x": float("nan")}}}
+    bad_model_opts["components"]["model"] = {"options": {"x": float("nan")}}
     with expect_error(ValueError, "must not contain non-finite float"):
         register_preset(bad_model_opts)
 
@@ -597,7 +637,7 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     base_job = _job("org/model", length=64, batch_size=4)
     with_nulls = {**base_job, "device_config": None, "transformer_config": None}
     merged = apply_preset(preset, with_nulls)
-    assert merged["device_config"] == PRESET["device_config"]
+    assert merged["device_config"] == PRESET["device"]
     assert merged["transformer_config"]["runner_type"] == "memory_efficient"
 
     # batch_size=None falls back to DEFAULT_BATCH_SIZE (64): ceil(64/2)*64 = 2048 > 1024 is refused.
@@ -660,7 +700,7 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
             {
                 **PRESET,
                 "preset": {**PRESET["preset"], "name": "test/bad_fsdp"},
-                "device_config": {"mesh_shape": [1, 2], "enable_fsdp": True},
+                "device": {"mesh_shape": [1, 2], "enable_fsdp": True},
             },
             "LoRA under FSDP",
         ),
@@ -681,7 +721,7 @@ def test_the_command_line_runs_a_job_over_a_plugins_preset(registry, tmp_path, m
     hf_llama(model_dir, tied=False)
     preset = yaml.safe_load(yaml.safe_dump(PRESET))
     preset["preset"].update(name=f"test/{uuid.uuid4().hex[:8]}", models=[str(model_dir)], method="full")
-    preset["device_config"] = {"mesh_shape": [1, 1]}
+    preset["device"] = {"mesh_shape": [1, 1]}
     (tmp_path / "preset.yaml").write_text(yaml.safe_dump(preset))
     name = f"bringup_{uuid.uuid4().hex[:8]}"
     (tmp_path / f"{name}.py").write_text(
