@@ -1,11 +1,61 @@
-// Prefill sparse attention, SFPU. Planes as in p_k_sfpu.hpp: plane 16 f + 2 g + o of a tile = face row f, 8 more for the right face,
+// Prefill sparse attention, SFPU. Plane 16 f + 2 g + o of a tile = face row f, 8 more for the right face,
 // group g of 4 rows, even or odd columns. 4 rows of a group are the 4 tokens that are pooled.
 #pragma once
 #ifdef TRISC_MATH
-#include "p_k_sfpu.hpp"
+#include <utility>
+#include "sfpi.h"
+#include "ckernel_sfpu_exp.h"
+#include "llk_math_eltwise_unary_sfpu_macros.h"
 namespace ckernel::sfpu {
+using namespace sfpi;
+template <template <int> class F, int... p>
+sfpi_inline void each(std::integer_sequence<int, p...>) { (F<p>::run(), ...); }
+constexpr int group_of(int p) { return p % 8 / 2 + p / 16 * 4; }       // of the rows of plane p, 0-7
+constexpr int plane_of(int g) { return g / 4 * 16 + g % 4 * 2; }        // first plane of a group
+constexpr int quarter_of(int p) { return p % 2 + p % 16 / 8 * 2; }      // which 8 of the 32 columns
+sfpi_inline vFloat nearest16(vFloat x) {
+    vFloat y = convert<vFloat16b>(x, RoundMode::Nearest);
+    return y;
+}
+sfpi_inline vFloat colsum_(vFloat a) {
+    vFloat s = a;
+    for (int i = 0; i < 7; ++i) {
+        a = subvec_shflror1(a);
+        s = s + a;
+    }
+    return s;
+}
+sfpi_inline vFloat rsqrt(vFloat x) {
+    vFloat y = as<vFloat>(vInt(0x5f3759df) - as<vInt>(as<vUInt>(x) >> 1));
+    vFloat hx = x * 0.5f;
+    y = y * (1.5f - hx * y * y);
+    y = y * (1.5f - hx * y * y);
+    y = y * (1.5f - hx * y * y);
+    y = y * (1.5f - hx * y * y);
+    return y;
+}
+// tiles 0-2 -> tile 3: per row the sum of the squares, in all columns of the group's first plane
+template <int g> struct squares_ { static sfpi_inline void run() {
+    constexpr int p = plane_of(g);
+    vFloat s = 0.0f;
+#define D_SQ(i) { vFloat x = dst_reg[p + i]; s = x * x + s; }
+    D_SQ(0) D_SQ(1) D_SQ(8) D_SQ(9) D_SQ(32) D_SQ(33) D_SQ(40) D_SQ(41) D_SQ(64) D_SQ(65) D_SQ(72) D_SQ(73)
+#undef D_SQ
+    dst_reg[96 + p] = colsum_(s);
+} };
+inline void squares() { each<squares_>(std::make_integer_sequence<int, 8>{}); }
+inline void zeros() { for (int p = 0; p < 32; ++p) { dst_reg[0] = 0.0f; dst_reg++; } }
+// tile 0 = the sums -> 1 / rms over D values; rows from `n` on: 0
 template <int D>
-inline void inverse_rms_n(int n) { inverse_rms<D>(n); }
+inline void inverse_rms_n(int n) {
+    for (int g = 0; g < 8; ++g) {
+        vFloat s = rsqrt(vFloat(dst_reg[0]) * (1.0f / D) + 1e-5f);
+        v_if((vConstTileId >> 4) >= n - 4 * g) { s = 0.0f; }
+        v_endif;
+        dst_reg[0] = s;
+        dst_reg += g == 3 ? 10 : 2;
+    }
+}
 // tiles 0, 1 times 1 / rms (tile 3) times weights (tile 2); BF: rounded to bf16
 template <int p, int T, bool BF>
 sfpi_inline void scale_d() {

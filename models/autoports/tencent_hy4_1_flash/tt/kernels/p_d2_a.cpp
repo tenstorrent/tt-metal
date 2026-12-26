@@ -1,0 +1,54 @@
+// Prefill sparse attention, stage 2a, NCRISC (NoC 0): everything read from DRAM. See p_d2.hpp.
+#include "p_d2.hpp"
+void kernel_main() {
+    const uint32_t B = carg(A_B), base = carg(A_SEQ) << 12;
+    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), carg(A_START), carg(A_END));
+    W32(B + STAMP_A)[0] = get_timestamp_32b();
+    if (!me.on() || !me.scored()) return;
+    noc_async_read(page(carg(A_HW), T32, me.r), B + P_HW, T32);
+    for (uint32_t h = 0; h < 16; ++h) noc_async_read(page(carg(A_ONES), T16, h), B + P_ONES + h * T16, T16);
+    if (me.heads()) {
+        noc_async_read(page(carg(A_QA), QPAGE, me.r), B + P_QN, QPAGE);
+        noc_async_read(page(carg(A_ROPE), KRPAGE, me.r), B + P_ROPE, KRPAGE);
+    }
+    noc_async_read(page(carg(A_PT), PTPAGE, carg(A_SLOT)), B + P_PT, PTPAGE);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    push(H_IN);
+    for (uint32_t i = 0; i < me.heads(); ++i) {
+        cb_reserve_back(H_W, 1);
+        for (uint32_t p = 0; p < HEADW; ++p) noc_async_read(page(carg(A_WQ), WPAGE, (me.j + i * TEAM) * HEADW + p), B + P_WQ + (i & 1) * HEADW * WPAGE + p * WPAGE, WPAGE);
+        noc_async_read_barrier();
+        cb_push_back(H_W, 1);
+    }
+    bool go = false;
+    auto queries = [&](bool block) {  // all heads' queries are here: scoring may start
+        if (go) return;
+        invalidate_l1_cache();
+        if (!block && (int32_t)(*W32(B + C_IQ) - (base + 16)) < 0) return;
+        wait_ge(B + C_IQ, base + 16);
+        push(H_GO);
+        go = true;
+    };
+    // keys: two pages of 16 groups make 4 bfp8 tiles [32 groups x 32]
+    volatile uint16_t* pt = reinterpret_cast<volatile uint16_t*>(B + P_PT);
+    const uint32_t blocks = (me.end + 255) >> 8, n = me.my_tiles();
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t s = me.j + i * TEAM, raw = B + P_KRAW + (i & 1) * 2 * KEYPAGE, out = B + P_KEYS + i % KSLOTS * 4 * T8;
+        queries(i >= KSLOTS);
+        cb_reserve_back(H_KEY, 1);
+        for (uint32_t k = 0; k < 2; ++k)
+            if (2 * s + k < blocks) noc_async_read(page(carg(A_KEY), KEYPAGE, pt[2 * s + k]), raw + k * KEYPAGE, KEYPAGE);
+        noc_async_read_barrier();
+        for (uint32_t k = 0; k < 2; ++k)
+            for (uint32_t t = 0; t < 4; ++t) {
+                const uint32_t from = raw + k * KEYPAGE + t * 544, to = out + t * T8;
+                noc_async_read(get_noc_addr(from), to + k * 32, 32);
+                noc_async_read(get_noc_addr(from + 32), to + 64 + k * 512, 512);
+            }
+        noc_async_read_barrier();
+        cb_push_back(H_KEY, 1);
+    }
+    queries(true);
+    W32(B + STAMP_A)[1] = get_timestamp_32b();
+}
