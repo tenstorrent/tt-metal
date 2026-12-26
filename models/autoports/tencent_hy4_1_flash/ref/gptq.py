@@ -38,7 +38,7 @@ CALIB, OUT = os.environ.get("HY_CALIB", f"{WORK}/calib"), f"{WORK}/gptq"
 RECIPE = os.environ.get("HY_RECIPE", "gptq1")  # the codes' directory under <work>/gptq; HY_CALIB says what they were fitted on
 NE, INT = 512, 1536
 GU, DN = (NE, INT, 2 * INT // 16, 9), (NE, INT, INT // 16, 9)
-OPT = dict(mix=0.5, gu_damp=0.03, own=0.7, dn_damp=0.03, other=0.3, n0=0) | json.loads(os.environ.get("HY_OPT", "{}"))
+OPT = dict(mix=0.5, gu_damp=0.03, own=0.7, dn_damp=0.03, other=0.3, n0=0, cap=0, cap_from=0) | json.loads(os.environ.get("HY_OPT", "{}"))
 THREADS = 6
 _lib = None
 
@@ -114,6 +114,8 @@ class Layer:
         v = torch.where(model, 1.0, opt["other"])[:, None]
         self.w = (w * v.sqrt()).flatten()
         self.at = by_expert(ids)
+        if opt["cap"] and l >= opt["cap_from"]:  # of an expert's tokens only those with the largest routing weights: they carry most of its error energy
+            self.at = [s if len(s) <= opt["cap"] else s[self.w[s].topk(opt["cap"])[1]] for s in self.at]
         self.H = (x * v).T @ x / v.sum()
 
     def codes(self, e):
@@ -158,7 +160,7 @@ def calib_data(l, dirs=None):
     return [torch.cat(v) for v in zip(*out)]
 
 
-def calib(layers=None, every=4):
+def calib(layers=None, every=2):
     """Resumes from <calib>/state.safetensors."""
     t0 = time.time()
     src = json.load(open(f"{CALIB}/sources.json"))["sequences"]
@@ -293,7 +295,8 @@ def table(n=4096):
 def tune(layers, step, every=5):
     """Options judged on calibration text alone: fitted without every `every`-th sequence, error energy over plain bfp4 on those, for the
     model's tokens, all others, by how many tokens an expert had in the fit, and the share of (token, expert) pairs that get worse than 4x."""
-    grid = [{}, dict(n0=500), dict(n0=1500), dict(own=0.5), dict(own=0.5, n0=500), dict(dn_damp=0.1), dict(gu_damp=0.1), dict(mix=0.3), dict(mix=0.7), dict(other=1.0), dict(n0=500, other=1.0), dict(n0=1500, other=1.0)]  # fmt: skip
+    grid = [{}, dict(n0=500), dict(n0=1500), dict(own=0.5), dict(own=0.5, n0=500), dict(dn_damp=0.1), dict(gu_damp=0.1), dict(mix=0.3), dict(mix=0.7), dict(other=1.0), dict(n0=500, other=1.0), dict(n0=1500, other=1.0), dict(n0=1500, other=1.0, cap=4000), dict(n0=1500, other=1.0, cap=2000)]  # fmt: skip
+    grid = json.loads(os.environ.get("HY_GRID", "null")) or grid
     ck, names, edges = hy_ref.Checkpoint(), ["plain", *map(json.dumps, grid)], [0, 100, 400, 1600, 1 << 40]
     for l in layers:
         x, ids, w, roles, seq = calib_all(l)
