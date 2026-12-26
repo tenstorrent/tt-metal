@@ -191,7 +191,7 @@ def d2_me(D, i, chip, start, end, row0):
     own = lambda q: (s + r * 32 + q) // 4
     scored = own(31) > 511
     tiles = (((own(31) + 3 - chip) >> 2) + 31) >> 5 if scored else 0
-    return dict(team=team, perq=perq, r=r, j=j, on=on, scored=scored, tiles=tiles, mine=max(0, (tiles - j + team - 1) // team), heads=0 if not scored or j >= 16 else (16 - j + team - 1) // team, q0=min(j * perq, 32), q1=min(j * perq + perq, 32), own=own)
+    return dict(team=team, perq=perq, r=r, j=j, on=on, scored=scored, tiles=tiles, mine=max(0, (tiles - j + team - 1) // team), heads=0 if not scored or j >= 16 else (16 - j + team - 1) // team, q0=min(j * perq, 32), q1=min(j * perq + perq, 32), lists=max(0, min(j * perq + perq, 32, end - s - r * 32) - min(j * perq, 32)), own=own)  # lists: its tokens in front of the end
 
 
 def with_lists(chip, row0):
@@ -238,8 +238,8 @@ def d2a(b, P):
                     a("W", "scin", per + s * 128, 128, "b", 1, sync="portion", core=to)
             if me["q0"] < me["q1"]:
                 a("W", "P_SORT", D["P_SORT"], D["P_EX"] - D["P_SORT"], "a/b", 1, own=True)
-                a("W", "ex", D["P_EX"] + chip * me["perq"] * 3136, (me["q1"] - me["q0"]) * 3136, "a/b", 1, own=True)
-                for q in range(me["q1"] - me["q0"]):
+                a("W", "ex", D["P_EX"] + chip * me["perq"] * 3136, me["lists"] * 3136, "a/b", 1, own=True)
+                for q in range(me["lists"]):
                     a("R", ("scin",), D["P_SCIN"] + q * port * 128, min(me["tiles"], port) * 128, "a/b", 1, sync="portion")
 
 
@@ -255,11 +255,11 @@ def d2b(b, P):
             a("Z", "zero", 0x100, 0x40, 0)
             a("W", "chunk", 0x80, 128, 0, own=True)
             a("W", "stamps", 0x180, 0x40, 0, sync="stamps")
-            if not me["on"] or me["q0"] >= me["q1"]:
+            if not me["on"] or not me["lists"]:
                 continue
             a("W", "P_SORT", D["P_SORT"], D["P_EX"] - D["P_SORT"], 0, own=True)
-            a("W", "list", D["P_LIST"], (me["q1"] - me["q0"]) * 1088, 0, own=True)
-            for q in range(me["q0"], me["q1"]):
+            a("W", "list", D["P_LIST"], me["lists"] * 1088, 0, own=True)
+            for q in range(me["q0"], me["q0"] + me["lists"]):
                 if me["own"](q) > 511:
                     for c in range(4):
                         a("R", ("ex",), D["P_EX"] + (c * me["perq"] + q - me["q0"]) * 3136, 3136, 0)
@@ -298,15 +298,23 @@ def d3a(b, P):
         for m in range(4):
             a = lambda kind, label, off, size, src, p=0, **v: b.add(kind, label, sender_core(s, m), B + off, size, "p_d3_" + src, p, **v)
             a("R", ("image", "zero"), 0x200, 0x1C0, "*", fresh=False)
-            a("R", ("zero", "sink"), 0x510, 16, "counters", sync="counters", fresh=False)
-            a("W", "counters d", 0x510, 16, "counters", sync="counters")
+            for z in (0x510, 0x5A0, 0x5B0, 0x5C0):  # C_CR, F_JOIN, C_JOIN
+                a("R", ("zero", "sink"), z, 16, "counters", sync="counters", fresh=False)
+                a("W", "counters d", z, 16, "counters", sync="counters")
+            a("W", "source of F_JOIN", 0x5D0, 16, "j", own=True)
             a("W", "chunk", 0x80, 128, "s/j", own=True)
             a("W", "stamps", 0x140, 0xC0, "*", sync="stamps")
-            a("W", "flags d", 0x560, 0x60, "s", own=True)
+            a("W", "flags d", 0x560, 0x40, "s", own=True)  # F_SRC: two of 32 bytes
             if n:
                 a("W", "blocks", D["P_RING"], 2 * HALF * BLOCK, "s", own=True)
-                for nme, size, src in (("S_PT", 8192, "s"), ("S_ZERO", 128, "s"), ("S_MASK", D["S_GROUPS"] * 4, "j"), ("S_LISTS", 32 * 1088, "j"), ("S_JOIN", 2 * D["S_JOINB"], "j")):
+                for nme, size, src in (("S_PT", 8192, "s"), ("S_ZERO", 128, "s"), ("S_MASK", D["S_GROUPS"] * 4, "j"), ("S_LISTS", 32 * 1088, "j")):
                     a("W", nme, D[nme], size, src, sync=nme)
+                # places 0 and 1: row i of whoever joins it, once all four have used row i - 2; place 2: the core's own rows before they are given
+                J = D["S_JOINB"]
+                for w in range(2):
+                    a("W", "joined", D["S_JOIN"] + w * J, J, "j", sync="join")
+                    a("R", ("joined",), D["S_JOIN"] + w * J, J, "s", sync="join", fresh=False)
+                a("W", "S_JOIN own", D["S_JOIN"] + 2 * J, J, "j", own=True)
 
 
 def d3b(b, P):
@@ -316,6 +324,7 @@ def d3b(b, P):
     for i, (x, y) in enumerate(GRID):
         a = lambda kind, label, off, size, src, p=0, **v: b.add(kind, label, i, B + off, size, "p_d3_" + src, p, **v)
         a("Z", "zero", 0x510, 0x50, "o", 0)
+        a("Z", "zero", 0x5A0, 0x30, "o", 0)
         a("Z", "zero", 0x500, 16, "o", 0, sync="sink")
         c0 = x * PER
         lo, hi = max(c0, row0), min(c0 + PER, row0 + R)
