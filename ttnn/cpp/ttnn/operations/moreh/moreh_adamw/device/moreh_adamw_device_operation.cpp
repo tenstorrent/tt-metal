@@ -75,6 +75,34 @@ void MorehAdamWDeviceOperation::validate_inputs(
             fp32_dest_acc_en,
             "moreh_adamw: param_in of dtype BFLOAT8_B requires compute_kernel_config.fp32_dest_acc_en = true");
     }
+
+    const auto& param_shape = tensor_args.param_in.logical_shape();
+    const auto check_shape = [&](const Tensor& tensor, const char* name) {
+        TT_FATAL(
+            tensor.logical_shape() == param_shape,
+            "moreh_adamw: {} shape {} must match the param shape {}",
+            name,
+            tensor.logical_shape(),
+            param_shape);
+    };
+    check_shape(tensor_args.grad, "grad");
+    check_shape(tensor_args.exp_avg_in, "exp_avg_in");
+    check_shape(tensor_args.exp_avg_sq_in, "exp_avg_sq_in");
+    if (tensor_args.max_exp_avg_sq_in.has_value()) {
+        check_shape(tensor_args.max_exp_avg_sq_in.value(), "max_exp_avg_sq_in");
+    }
+    if (tensor_args.param_out.has_value()) {
+        check_shape(tensor_args.param_out.value(), "param_out");
+    }
+    if (tensor_args.exp_avg_out.has_value()) {
+        check_shape(tensor_args.exp_avg_out.value(), "exp_avg_out");
+    }
+    if (tensor_args.exp_avg_sq_out.has_value()) {
+        check_shape(tensor_args.exp_avg_sq_out.value(), "exp_avg_sq_out");
+    }
+    if (tensor_args.max_exp_avg_sq_out.has_value()) {
+        check_shape(tensor_args.max_exp_avg_sq_out.value(), "max_exp_avg_sq_out");
+    }
 }
 
 void MorehAdamWDeviceOperation::validate_on_program_cache_miss(
