@@ -383,10 +383,11 @@ class Decode16:
         add("u_own_prep.cpp", r.own, lambda c: [r.own.index(c)], dm(0, 1))
         add("u_own_c.cpp", r.own, lambda c: [r.own.index(c)], cc([0, 1]))
         uc, ud = (common + sparse, at) if two else (common, [])
-        ua = lambda c: [r.user.index(c), kc[r.user.index(c)], *[self.xy(x) for x in r.lanes], *[self.xy(x) for x in r.W[::4]]]
+        more = [self.xy(x) for x in r.lanes + r.W[::4]] if two else []
+        ua = lambda c: [r.user.index(c), kc[r.user.index(c)], *more]
         add("u_user_dm.cpp", r.user, ua, dm(1, 0), common=uc, defs=ud)
-        add("u_user_half.cpp", r.user, ua, dm(0, 1), common=uc, defs=ud)
-        add("u_user_c.cpp", r.user, ua, cc([0, 20] if two else [0], fidelity=ttnn.MathFidelity.HiFi3 if two else ttnn.MathFidelity.HiFi4), common=uc, defs=ud)
+        add("u_user_half.cpp", r.user, ua if two else lambda c: [r.user.index(c)], dm(0, 1), common=uc, defs=ud)
+        add("u_user_c.cpp", r.user, ua if two else lambda c: [], cc([0, 20] if two else [0], fidelity=ttnn.MathFidelity.HiFi3 if two else ttnn.MathFidelity.HiFi4), common=uc, defs=ud)
         add("u_hub_dm.cpp", [r.hub], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("u_hub_c.cpp", [r.hub], lambda c: [], cc([0]))
         at = [("V_ARG0" if two else "DSA_ARG0", str(len(kw)))]

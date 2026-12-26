@@ -12,8 +12,10 @@ void kernel_main() {
     U_ARGS;
     U_WHO(DM1);
     const uint32_t me = get_arg_val<uint32_t>(0);
-    uint32_t &moe = cnt[0], &sparse = cnt[1];
-    (void)sparse;
+    uint32_t& moe = cnt[0];
+#if HAS_DSA == 2
+    uint32_t& sparse = cnt[1];
+#endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
 #if HAS_DSA == 2
@@ -47,6 +49,8 @@ void kernel_main() {
         (void)o[2 * TOPK - 1];
         *L(B + S_HALF) = moe;
     }
+#if HAS_DSA == 2
     noc_async_full_barrier();
+#endif
     cnt.save(items);
 }

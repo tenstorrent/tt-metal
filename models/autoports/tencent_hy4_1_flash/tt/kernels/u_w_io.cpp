@@ -14,8 +14,11 @@ void kernel_main() {
     U_WHO(DM1);
     const uint32_t w = get_arg_val<uint32_t>(0), r = w & 3, bank = w >> 2;
     const uint32_t hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t &eng = cnt[0], &swa = cnt[1], &jobs = cnt[2], &ko = cnt[3];
+    uint32_t &eng = cnt[0], &swa = cnt[1], &jobs = cnt[2];
     (void)jobs;
+#if HAS_DSA == 2
+    uint32_t& ko = cnt[3];  // o of both kinds of attention arrives in S_KO
+#endif
     const uint32_t users = 1 + OWN + 4 + U;
     auto kcore = [&](uint32_t u) { return get_arg_val<uint32_t>(1 + OWN + 4 + u); };
     auto owner = [&](uint32_t o, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + o), B + addr); };
@@ -266,7 +269,11 @@ void kernel_main() {
             stamp(B, DM1, it, 1);
             ++swa;
             if (!(w & 1)) {  // o comes to the head's first core, which shares it
+#if HAS_DSA == 2
                 wait_for(B + S_KO, ko += U);
+#else
+                wait_for(B + S_KO, U * swa);
+#endif
                 noc_async_write(B + OL, peer(r + 1, OL), 16 * H16);
                 count_up(peer(r + 1, S_OL));
                 *L(B + S_OL) = swa;

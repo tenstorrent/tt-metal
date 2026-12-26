@@ -3,14 +3,15 @@
 different times.
 
   python tests/test_step16.py 1-3 40           these layers between embedding and LM head: does a step end; copies agree bit for bit
+  python tests/test_step16.py 0-5 12           from layer 0: also both programs' logits against the reference's residual behind the last layer
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
 import sys, time
-import numpy as np, ttnn
+import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
-from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, HyRef, Seq
 from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
@@ -149,6 +150,14 @@ def main(layers, n, ram):
                     one.step()
                     ttnn.synchronize_device(m)
                     ref.append(one.d.read_logits())
+                if layers[0] == 0:  # the reference's residual behind these layers, through its final norm and LM head
+                    model = HyRef(ck)
+                    sq = Seq(hist[t][2 : 2 + len(ref)])
+                    sq.x = torch.as_tensor(np.array(g[t].resid_out(layers[-1])[: len(ref)])).float()
+                    with torch.no_grad():
+                        want = model.logits(model.final(sq)).numpy()
+                    for name, have in (("one user", ref), ("16 users", [raw[t].get(q) for q in range(len(ref))])):
+                        print(f"RES   text {t}: {name} against the reference by position", [None if v is None else float(f"{rel(np.asarray(v), want[q]):.1e}") for q, v in enumerate(have)])
                 for u in range(t, 16, 4):
                     print(f"RES   row {u:2d} text {t}: difference to the one-user program by position", [float(f"{rel(raw[u][q], ref[q]):.0e}") if q in raw[u] else None for q in range(len(ref))])
         same = [v for u in range(4, 16) for v in got[u].values()]
