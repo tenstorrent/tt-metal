@@ -90,7 +90,7 @@ class Model:
         self.context = context
         self.traces = {}
         self.rings = {}
-        self.ring_pool = CollectivePool(self.mesh)
+        self.ring_pool = CollectivePool(self.mesh, prompt_pairs=grouped)
         self.page_ids = None
         self.pages = 0
         self.layers = []

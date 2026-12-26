@@ -212,7 +212,7 @@ if __name__ == "__main__":
     parser.add_argument("--length", type=int, default=128)
     parser.add_argument("--sweep", action="store_true")
     parser.add_argument("--relay-sweep", action="store_true")
-    parser.add_argument("--paired", action="store_true")
+    parser.add_argument("--paired", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
