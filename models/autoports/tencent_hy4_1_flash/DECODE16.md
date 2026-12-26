@@ -140,8 +140,15 @@ Floor per chip in us, 16 users of the same length (paper):
 | candidates: exchange 1.8, choice 0.8 | 2.6 | 2.6 | 2.6 |
 | = final list | 8.1 | 15.7 | 42 |
 
-While a user's scores come in, a core notes those probably above the cut (about twice its fair share of the 511 best, by the histogram so
-far); after the cut only they are looked at. If the cut lies lower than that, or groups are chosen by number (ties), all scores are.
+Scores: the FPU waits for the unpacker most of the time (a key tile is used for 16 rows only: 16 cycles of products, about 47 of unpacking,
+measured), so the FPU term of the floor above is too low by that factor; relu, weights and buckets of a batch run on the SFPU between the
+products of the next batch, in the other half of DEST.
+
+Counting: a core counts every score (one pass over the bucket tiles). RISC reads of L1 come in lines of 16 B, a scattered read costs about 10
+cycles, so everything is laid out to be read in order. From a user's fifth batch on, scores above a rising threshold (180 scores of this core
+from there on; a chip's share of the best 511 is about 128) are noted with their groups; after the cut only the notes are read. Users with up to
+5 batches on a core have no notes, their scores are read directly; so are all scores of a user if the cut lies below the threshold or the
+notes did not fit (many equal scores).
 
 New tokens' keys (v_kb.hpp, v_kc.hpp): K core 16 + layer % 8 of the owner chip of a user's group norms the token's key, writes it to the slot's
 list, and with a group's last token pools the four and writes the pooled key into the index page, after the selection of the same layer.

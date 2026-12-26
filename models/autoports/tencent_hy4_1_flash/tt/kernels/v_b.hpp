@@ -159,13 +159,16 @@ inline void each(const Mine& m, const Short& q, uint32_t first, uint32_t lim, F&
 template <class F>
 V_ONCE void each_entry(const Mine& m, const Short& q, uint32_t first, uint32_t lim, F f) {
     const uint32_t tmp = arg(A_VB) + NTMP;
-    auto run = [&](uint32_t a, uint32_t n) {
+    const bool all = !q.late || lim < q.low();
+    const uint32_t end = all ? m.nb : first == ~0u ? LATE : 0;  // batches read directly, then first's notes and the others
+    for (uint32_t i = 0, k = all ? end : end ? end + 1 : 2; i < k; ++i) {
+        uint32_t a = q.from, n = q.n;
+        if (i < end) n = entries(m, i, lim, a = tmp); else if (i + 1 < k) a += n * 8, n = first;
         for (; n; --n, a += 8) {
             const uint32_t y = W(a)[0], w = W(a)[1];
-            if (y >= lim) f(y, w >> 19, w & 0x7FFFF);
+            if (y >= lim) f(y, w >> 19, w & GID);
         }
-    };
-    each(m, q, first, lim, [&](uint32_t i) { run(tmp, entries(m, i, lim, tmp)); }, run);
+    }
 }
 V_ONCE inline void count_again(const Mine& m, const Cut& c, const Short& q, uint32_t first) {
     const uint32_t chip = arg(A_CHIP);
