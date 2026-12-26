@@ -271,3 +271,19 @@ Local differences include the seeded subset, a single trial, the mini-swe-agent 
 The run took 3,649.395 s (1.014 h). It began at 10:00:10 UTC. The longest task's 3,600 s limit and a verifier allowance of 60 s implied 1.017 h. The next suite launched at 11:01:02. The server processed 258 requests, 12,581,847 prompt tokens and 534,176 generated tokens in the measured window. Of these, 11,948,672 (94.97%) prompt tokens came from cache. Submitted new prompt tokens were exactly 633,175. The server recorded no preemptions, length stops or generation errors. Mean TTFT was 1,043.99 ms. Throughput was 44.25 tokens/s per active user by inverse mean ITL and 146.37 total / 36.59 per configured user over the wall interval.
 
 Of 257 task rows in the relay log, 251 include usage. The six others correspond to tasks 0, 2, 4, 6, 8 and 9 whose agents reached their deadlines while waiting for replies. Each request returned HTTP 200, but the downstream socket had closed. The original relay recorded six BrokenPipe errors before copying those replies to disk. One additional task 3 request was still running in the final server snapshot. The client log therefore records 405,138 generated tokens, 129,038 fewer than the server (111.02 total / 27.75 per configured user over wall time). Between the final Terminal snapshot and the initial τ³ snapshot, server counters rose 60 generated tokens, of which eight were the probe. Zero requests remained active when τ³ measurement began.
+
+### Reproducing the simulated-user and agent diagnostics
+
+The original d6654 τ³ client dropped reasoning from prior turns. Its assistant turns therefore render with empty thinking tags. Some subsequent requests produced immediate stops or reasoning without an answer, which the stock client rejects. Use the original snapshot and the actual first affected requests. Do not interpret the following probes as scored task completions.
+
+From the checkout root, run `HF_HUB_OFFLINE=1 python models/autoports/nemotron_cascade/evals/tau_cpu.py /tmp/nemotron-cascade-qb2/20261226-060709-d6654d01b53 /tmp/cascade-20261226-evals/cpu_tau.jsonl`. The local fixture contains token IDs. The program checks all five original prompt lengths and the retokenized 65,536-token reply length. The lengths match vLLM's recorded usage. The original run did not record token IDs, so equal lengths alone cannot certify a token-for-token match.
+
+| Log line (zero-based) | Speaker | Request | Native prompt | With same-speaker reasoning | Reply |
+|---:|---|---|---:|---:|---:|
+| 5 | Simulated user | First nonempty text control | 596 | 633 | 58 |
+| 10 | Simulated user | First one-token empty | 577 | 719 | 1 |
+| 14 | Agent | First nonempty text control | 6,350 | 6,590 | 161 |
+| 103 | Agent | First one-token empty | 15,117 | 15,514 | 1 |
+| 617 | Simulated user | Task 8 cap | 4,579 | 4,808 | 65,536 |
+
+The controls and cases require a recorded same-speaker prior thought. For the separate HTTP probe, `tau_probe.py` uses the first natural stop with no content or tool call per task and speaker. On each prompt replay the original history or restore the speaker's own earlier reasoning. Match task, speaker, system prompt and transcript, including function name, call ID and argument bytes. Ignore a duplicate top-level call name only if it equals the nested function name. A history restart clears the previous session. Each speaker receives only their own private reasoning history. Compare user temperatures 0 and 1, agent temperature 1 and top-p 0.95. Keep thinking enabled on every request. Test the capped simulated-user prompts separately at 1 with restored history. No scored verifier reads these probes.
