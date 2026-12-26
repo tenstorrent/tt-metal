@@ -882,3 +882,52 @@ without `--fp32`. Each variant produced exactly the same projection
 as the baseline and the B32 oracle at every checked position and
 rank. Estimate 0.15 h, active 0.06 h plus 97.02 s device and 1.90 h
 queued.
+
+### Overlap tests after the grouped RMS update
+
+Reproduce the previous input RMS comparisons from a newer build
+with `CASCADE_PROMPT_NORM=0 CASCADE_PROMPT_DUAL=0 CASCADE_PROMPT_PHASE=0`
+before applying the requested sweep. Each test below starts as an
+opt-in schedule and keeps the old arithmetic and precision.
+
+* 32447b0de75, B1 decode. From the 25 baseline, overlap the four
+  FP32 carry pages with the group gather (bit 512), compare explicit
+  packet and saved-address pulls for both 32-byte faces (1024 and
+  2048), and group the internal squares (4096). The previous 2,951
+  cycles between first state and end-of-state and 1,957 plus 3,416
+  on the gathers leave room for 1–2k, 1k and 0.5k cycles respectively.
+  Target 0.043–0.060 ms over 23 layers at 1.35 GHz.
+  Estimate 0.15 h, active 0.05 h.
+* cdffeca1d6f, input projection. For each 128-token group a worker
+  needs 688,128 activation bytes, 21,504 cycles at 32 bytes/cycle,
+  and 336 tile multiplies, also at least 21,504 cycles. Compare
+  skipping the first two reservation barriers (bit 1), splitting each
+  8 KiB relay over both NoCs (bit 2), and retaining NoC0 for weights
+  on the first slab (bit 4). From the measured 52.8k cycles per
+  gather, aim to recover 10–15k, or 1.7–2.6 ms over 29 layers per
+  1024 tokens. Estimate 0.20 h, active 0.08 h.
+* 3f7a638700b, input projection weight schedule. At T128 the Mamba
+  scaling marker lasted 25,032 cycles vs 7,623 in steady state.
+  Compare advancing gamma (bit 1), delaying weight traffic until
+  gamma arrives everywhere (bit 2), and four 21-tile weight bursts
+  (bit 4). The measured excess bounds first-group savings from this
+  source at 12.90 µs per layer. Estimate 0.12 h, active 0.04 h.
+* 1c9aca58ce2, B16 decode. In earlier profiling the state section
+  spanned 33–46k cycles with up to 16.5k waiting at the next
+  barrier. Let the next user fill the second half of CB11 during
+  DRAM writes (bit 8192), read two users into already allocated
+  state space before waiting (16384), or expand lag sticks locally
+  (32768). Target 6–10k cycles, 0.10–0.17 ms over all layers.
+  Estimate 0.17 h, active 0.05 h.
+* fc9def41875, shared SSD decay terms. The 32 readout workers
+  previously computed the same four decay-weighted B tiles twice
+  for every head. Move that work to cores 81–96 (mode 1) and
+  optionally also share the causal C times B transpose term
+  (mode 2). Each helper sends 16 KiB, plus 4 KiB in mode 2.
+  The first grid barrier protects old carries and the second one
+  publishes the scaled B. A dedicated semaphore publishes the
+  optional causal term before the readout. Of the measured 7,850
+  cycles per readout and 6,800 per carry update, target 2–4k per
+  32 tokens or 1.09–2.18 ms per 1024 tokens across the model.
+  Estimate 0.23 h, active 0.05 h plus offline compilation of all
+  three variants. No extra L1 operand storage.
