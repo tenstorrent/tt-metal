@@ -497,6 +497,33 @@ At 80 the step takes 6.60 and the pass with one row 7.77 ms. So one row costs 1.
 without all of the 1.77 ms would take 11.2 ms, 236 instead of 204 tokens/s past 2048. That is a ceiling: how much of it several rows need is not measured. Start and head are what is left after subtracting items measured
 in cut programs from a free run, so they carry both errors (0.02 ms with 4 rows cannot be right). By design the one-user step spreads a row's window attention over 16 K cores, the pass over two at most.
 
+### Bound for the window attention (on paper, nothing built)
+Stamps, us after the item's input: one-user step layer 6 at position 1000 (`1226_014948_dec.log`), pass with 4 rows layer 40 (`1226_140943_spec.log`). No stamps with one row exist yet; up to 4 rows
+each row has the same two K cores, so the K stages should be the same with one row. That is inferred, not measured.
+
+| Step of a window item | One-user step | Pass, 4 rows | More | Depends on the rows? |
+|---|---|---|---|---|
+| until the gate is done | 21.3 | 22.6 | 1.3 | no |
+| gate done to o there | 0 (o comes first) | 10.8 | **10.8** | 1-4 rows the same, 8 rows 25.6 |
+| o_proj | 12.9 | 14.1 | 1.2 | no |
+| o_proj done to the next input: sums, chips, norm, scalars, input | 17.5 | 27.4 | **9.9** | no: 23.4 with 8 rows; owners and users always work on all 8 rows |
+| **item** | 51.7 | 74.9 | 23.2 | |
+
+- **K cores: 10.8 us, 0.32 ms a pass.** The query reaches the K core 3.6 us later than in the one-user step, and the core needs 17 us to o (scores of 8 units and exchange 10.4, output 6.6) instead of 4.5. The gate
+  is done at 22.6, so nothing earlier than that helps. One row could have all the K cores. **4 rows, the setting with 3 drafts, already use all 8 cores that hold window code**: more cores a row need the window code on
+  the other 8 K cores, which have only the sparse code now. Four cores a row: about 9.5 us to o, o at about 25.7, a gain of about 7.7 us or 0.23 ms.
+- **The way back: 9.9 us, and not only here.** Experts and sparse items end with the same steps. The experts' item is 10.0 us longer than the one-user step's, which is this and nothing else. Over all 88 items 0.87 ms, for one row.
+  4 rows need part of it: if it grew evenly with the rows, working on 4 instead of 8 would save 5.6 us an item, 0.5 ms. That share is a guess.
+- **Not explained: 19 us an item with 4 rows.** Layer 40 takes 75 us, the mean of the 30 is 94 and the median 105 at 2520 (one row: 76.7). 0.58 ms a pass. `parts` now prints the stages of every window item for both programs (62523344d03, queued).
+
+Of the 0.76 ms of one row: K cores 0.32, way back 0.30, gate and o_proj 0.08, not explained 0.07. What each is worth in a round with 3 drafts past 2048 (12.99 ms, 204 tokens/s):
+
+| | Saved, ms | tokens/s |
+|---|---|---|
+| Four K cores a row | 0.23 | 208 (+2 %) |
+| Way back on 4 rows instead of 8 (guess) | 0.5 | 212 (+4 %) |
+| The 19 us, if they can be had at all | at most 0.58 | at most 214 (+5 %) |
+
 ## Hours left (agent time)
 | Item | h |
 |---|---|
