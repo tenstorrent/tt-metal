@@ -6,6 +6,7 @@
   python gptq.py calib [--threads 6]    fp32 reference over it; keeps each layer's expert inputs, routing and weights
   python gptq.py gate 2 5 11            relative error of moe_sum on the golden stages, plain bfp4 against GPTQ
   python gptq.py table                  the image's decoding table against gptq.cpp, on random codes
+  python gptq.py tune 5 20 35 --step 32  options (HY_OPT='{"n0": 500}' for `run`), judged on calibration sequences left out of the fit
   python gptq.py run [layers]           writes <work>/gptq/<recipe>/layer_LL.codes (about 2 GB each)
 
 Per expert e, with the tokens t routed to it and their routing weights w_t (tokens outside the assistant's turns count `other`):
@@ -37,7 +38,7 @@ CALIB, OUT = os.environ.get("HY_CALIB", f"{WORK}/calib"), f"{WORK}/gptq"
 RECIPE = os.environ.get("HY_RECIPE", "gptq1")  # the codes' directory under <work>/gptq; HY_CALIB says what they were fitted on
 NE, INT = 512, 1536
 GU, DN = (NE, INT, 2 * INT // 16, 9), (NE, INT, INT // 16, 9)
-OPT = dict(mix=0.5, gu_damp=0.03, own=0.7, dn_damp=0.03, other=0.3)
+OPT = dict(mix=0.5, gu_damp=0.03, own=0.7, dn_damp=0.03, other=0.3, n0=0) | json.loads(os.environ.get("HY_OPT", "{}"))
 THREADS = 6
 _lib = None
 
@@ -120,15 +121,16 @@ class Layer:
         if len(slot) == 0:  # never routed to in the calibration: the layer's input statistics, plain down
             return sweep(self.gu[e], self.H, o["gu_damp"]), sweep(self.dn[e])
         w = self.w[slot][:, None]
+        trust = len(slot) / (len(slot) + o["n0"])  # an expert with few tokens leans on what all experts share
         x = self.x[slot // 16]
         xw = x * w
         He = xw.T @ xw
         He *= self.H.diagonal().mean() / He.diagonal().mean()
-        cg = sweep(self.gu[e], (1 - o["mix"]) * self.H + o["mix"] * He, o["gu_damp"])
+        cg = sweep(self.gu[e], (1 - o["mix"] * trust) * self.H + o["mix"] * trust * He, o["gu_damp"])
         a = hidden(self.gu[e], x) * w
         Ha = a.T @ a / len(a)
         d = Ha.diagonal().clone()
-        Ha *= o["own"]
+        Ha *= o["own"] * trust
         Ha.diagonal().copy_(d)
         return cg, sweep(self.dn[e], Ha, o["dn_damp"])
 
@@ -288,6 +290,41 @@ def table(n=4096):
     return 1 if bad else 0
 
 
+def tune(layers, step, every=5):
+    """Options judged on calibration text alone: fitted without every `every`-th sequence, error energy over plain bfp4 on those, for the
+    model's tokens, all others, by how many tokens an expert had in the fit, and the share of (token, expert) pairs that get worse than 4x."""
+    grid = [{}, dict(n0=500), dict(n0=1500), dict(own=0.5), dict(own=0.5, n0=500), dict(dn_damp=0.1), dict(gu_damp=0.1), dict(mix=0.3), dict(mix=0.7), dict(other=1.0)]  # fmt: skip
+    ck, names, edges = hy_ref.Checkpoint(), ["plain", *map(json.dumps, grid)], [0, 100, 400, 1600, 1 << 40]
+    for l in layers:
+        x, ids, w, roles, seq = calib_all(l)
+        ids, use = ids.long(), [s["seq"] for s in sequences() if not s.get("held_out")]
+        test = torch.isin(seq, torch.tensor(use[every // 2 :: every]))
+        fit = torch.isin(seq, torch.tensor(use)) & ~test
+        Ls = [Layer(ck, l, x[fit], ids[fit], w[fit], roles[fit] == 2, OPT | o) for o in grid]
+        x, ids, w, mine = x[test], ids[test], w[test], roles[test] == 2
+        at, one, n = by_expert(ids), Ls[0], 0
+        e2, worse = torch.zeros(len(names), 2, 4), torch.zeros(len(names))
+        for e in range(3, NE, step):
+            if len(at[e]) == 0:
+                continue
+            t, ww = at[e] // 16, w.flatten()[at[e]][:, None]
+            out = lambda gu, dn: F.linear(hidden(gu, x[t]), dn.float()) * ww
+            ref, n = out(one.gu[e], one.dn[e]), n + len(t)
+            g = next(i for i in range(4) if len(one.at[e]) < edges[i + 1])
+            for i in range(len(names)):
+                q = Ls[i - 1].codes(e) if i else [sweep(one.gu[e], modes=1), sweep(one.dn[e], modes=1)]
+                d = (out(decode(q[0]), decode(q[1])) - ref).pow(2).sum(1)
+                base = d if i == 0 else base
+                e2[i, 0, g] += d[mine[t]].sum()
+                e2[i, 1, g] += d[~mine[t]].sum()
+                worse[i] += (d > 4 * base).sum()
+        for i in range(1, len(names)):
+            by_role, by_n = e2[i].sum(1) / e2[0].sum(1), e2[i].sum(0) / e2[0].sum(0)
+            print(f"layer {l:2d} {names[i]:26s} model {by_role[0]:.3f} other {by_role[1]:.3f} | tokens in the fit <100 {by_n[0]:.2f} <400 {by_n[1]:.2f} "
+                  f"<1600 {by_n[2]:.2f} more {by_n[3]:.2f} | worse than 4x {float(worse[i]) / n:.2%} of {n}", flush=True)  # fmt: skip
+        ck.unmap()
+
+
 def codes_path(l, recipe=RECIPE):
     return f"{OUT}/{recipe}/layer_{l:02d}.codes"
 
@@ -334,7 +371,7 @@ class Codes:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["calib", "gate", "bound", "run", "table"])
+    ap.add_argument("what", choices=["calib", "gate", "bound", "tune", "run", "table"])
     ap.add_argument("layers", type=int, nargs="*")
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--sets", default=CALIB, help="bound: calibration folders, comma separated; the first has the held-out sequences")
@@ -351,5 +388,7 @@ if __name__ == "__main__":
             gate(a.layers or [2, 5, 11])
         elif a.what == "bound":
             bound(a.layers or [2, 5, 11], a.sets.split(","), a.step)
+        elif a.what == "tune":
+            tune(a.layers or [5, 20, 35], a.step)
         else:
             run(a.layers or range(1, 42))
