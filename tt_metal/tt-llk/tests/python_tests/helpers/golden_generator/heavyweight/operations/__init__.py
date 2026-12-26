@@ -63,7 +63,8 @@ from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
 from .pipelines.sfpu_reshuffle_rows import ReshuffleRows
 from .pipelines.sfpu_topk import INDEX_FORMAT as TOPK_INDEX_FORMAT
-from .pipelines.sfpu_topk import TopKGolden, TopKStage
+from .pipelines.sfpu_topk import XL_INDEX_FORMAT as TOPK_XL_INDEX_FORMAT
+from .pipelines.sfpu_topk import TopKGolden, TopKStage, TopKXLGolden, xl_tiles_per_chunk
 from .pipelines.sfpu_unary import (
     Abs,
     Clamp,
@@ -83,7 +84,14 @@ from .pipelines.sfpu_unary import (
     ZeroComp,
     ZeroCompare,
 )
-from .pipelines.sfpu_welfords import Welfords, WelfordsLayout, WelfordsSlot
+from .pipelines.sfpu_welfords import (
+    TwoPassFinalize,
+    TwoPassMode,
+    Welfords,
+    WelfordsLayout,
+    WelfordsSlot,
+    WelfordsTwoPass,
+)
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -95,6 +103,7 @@ from .specs import (
     ReduceSpec,
     SfpuSpec,
     TopKSpec,
+    TopKXLSpec,
 )
 
 __all__ = [
@@ -112,6 +121,7 @@ __all__ = [
     "ReduceSpec",
     "SfpuSpec",
     "TopKSpec",
+    "TopKXLSpec",
     "profile_for",
     "Add",
     "Addcdiv",
@@ -152,8 +162,11 @@ __all__ = [
     "EmaChain",
     "ReshuffleRows",
     "TOPK_INDEX_FORMAT",
+    "TOPK_XL_INDEX_FORMAT",
     "TopKGolden",
     "TopKStage",
+    "TopKXLGolden",
+    "xl_tiles_per_chunk",
     "Abs",
     "Clamp",
     "Dropout",
@@ -171,9 +184,12 @@ __all__ = [
     "UnaryMaxMin",
     "ZeroComp",
     "ZeroCompare",
+    "TwoPassFinalize",
+    "TwoPassMode",
     "Welfords",
     "WelfordsLayout",
     "WelfordsSlot",
+    "WelfordsTwoPass",
     "Slot",
     "SrcS",
     "Op",

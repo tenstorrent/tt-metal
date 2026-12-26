@@ -27,6 +27,7 @@ from helpers.golden_generator.heavyweight.operations import (
     OP_SPECS,
     QUASAR,
     TOPK_INDEX_FORMAT,
+    TOPK_XL_INDEX_FORMAT,
     WORMHOLE,
     Abs,
     Add,
@@ -83,17 +84,21 @@ from helpers.golden_generator.heavyweight.operations import (
     Swiglu,
     TopKSpec,
     TopKStage,
+    TopKXLSpec,
+    TwoPassMode,
     Typecast,
     UnaryFunction,
     UnaryMaxMin,
     Welfords,
     WelfordsLayout,
     WelfordsSlot,
+    WelfordsTwoPass,
     Where,
     ZeroComp,
     ZeroCompare,
     get_golden,
     profile_for,
+    xl_tiles_per_chunk,
 )
 from helpers.llk_params import (
     ApproximationMode,
@@ -3194,6 +3199,59 @@ def test_welfords_models_agree(op, fmt):
     assert torch.equal(granular, simplified)
 
 
+def test_welfords_two_pass_stream_row_writes_mean_and_variance_to_row_0():
+    """Two sections of two tiles, the last tile folding rows 4 to 19. The
+    result lands in the last section, rows 1 to 3 cleared, and the tiles
+    before it pass through."""
+    generator = torch.Generator().manual_seed(5)
+    rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 4 - 1
+    rows = rows.float().double()
+    op = WelfordsTwoPass(tiles_per_block=2, last_tile_rows=range(4, 20))
+    out = _welfords(op, rows.clone(), DataFormat.Float32, SfpuModel.Simplified)
+    folded = torch.cat([rows[:96], rows[100:116]])
+    mean = folded.mean(dim=0).float().double()
+    variance = ((folded - folded.mean(dim=0)) ** 2).mean(dim=0).float().double()
+    assert torch.equal(out[2, 0], mean)
+    assert torch.equal(out[3, 0], variance)
+    assert not out[2:, 1:4].any()
+    assert torch.equal(out[:2].reshape(64, 32), rows[:64])
+
+
+def test_welfords_two_pass_switch_keeps_each_block_in_its_group():
+    """Block A is all 1.0 and block B all 3.0 but for one row of 5.0, so A's
+    mean and variance are 1 and 0, and B's mean and M2 sit in group 6."""
+    rows = torch.ones(128, 32, dtype=torch.float64)
+    rows[64:] = 3.0
+    rows[64] = 5.0
+    op = WelfordsTwoPass(
+        mode=TwoPassMode.SWITCH, stats_block_tiles=2, group_a=1, group_b=6
+    )
+    out = _welfords(op, rows, DataFormat.Float32, SfpuModel.Simplified)
+    mean_b = 3.0 + 2.0 / 64
+    m2_b = (5.0 - mean_b) ** 2 + 63 * (3.0 - mean_b) ** 2
+    # Group g is face rows 4g to 4g + 3 in face order, its lanes the even
+    # columns: group 1 is tile rows 4 to 7 of the left face, group 6 tile rows
+    # 8 to 11 of the right one.
+    assert bool((out[0, 4:8, 0:16:2] == 1.0).all())
+    assert bool((out[1, 4:8, 0:16:2] == 0.0).all())
+    assert bool((out[0, 8:12, 16:32:2] == mean_b).all())
+    assert torch.allclose(
+        out[1, 8:12, 16:32:2], torch.tensor(m2_b, dtype=torch.float64)
+    )
+
+
+def test_welfords_two_pass_is_modelled_simplified_only():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _welfords(
+            WelfordsTwoPass(),
+            torch.zeros(32, 32, dtype=torch.float64),
+            DataFormat.Float32,
+            SfpuModel.Granular,
+        )
+
+
 _HALF_BITS, _ONE_BITS = 0x3F000000, 0x3F800000
 
 
@@ -3408,6 +3466,69 @@ def test_topk_refuses_index_tiles_of_another_format():
             TopKSortDirection.Descending,
             TopKStage.VALUES,
             index_format=DataFormat.Int32,
+        )
+
+
+def _topk_xl(chunks, k, stage, model=SfpuModel.Simplified, padding=float("-inf")):
+    """topk_xl of the rows in `chunks`, ``[row, chunk, value]``, each chunk
+    laid out as the kernel reads it: its own tiles, `padding` past `k`."""
+    num_rows, num_chunks, _ = chunks.shape
+    region = xl_tiles_per_chunk(k) * TILE
+    padded = torch.full((num_rows, num_chunks, region), padding)
+    padded[:, :, :k] = chunks
+    out_format = (
+        DataFormat.Float32 if stage == TopKStage.VALUES else TOPK_XL_INDEX_FORMAT
+    )
+    out = get_golden(TopKXLSpec(k, stage), QUASAR).run(
+        [padded.flatten().to(torch.bfloat16)],
+        DataFormat.Float16_b,
+        out_format,
+        layout=FoldLayout(num_chunks),
+        dest_acc=DestAccumulation.Yes,
+        sfpu_model=model,
+    )
+    return out.reshape(num_rows, region)
+
+
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+def test_topk_xl_keeps_the_k_largest_of_each_row_with_their_positions(k):
+    """Three chunks per row: the k largest, best first, each with its position
+    in the row counted across chunks, and -inf past k."""
+    generator = torch.Generator().manual_seed(29)
+    chunks = torch.randn(2, 3, k, generator=generator).to(torch.bfloat16).float()
+    rows = chunks.reshape(2, -1)
+    best = torch.sort(rows, dim=1, descending=True, stable=True)
+    values = _topk_xl(chunks, k, TopKStage.VALUES)
+    indices = _topk_xl(chunks, k, TopKStage.INDICES)
+    assert torch.equal(values[:, :k], best.values[:, :k])
+    assert torch.equal(indices[:, :k].long(), best.indices[:, :k])
+    assert bool((values[:, k:] == float("-inf")).all())
+
+
+def test_topk_xl_reads_no_padding_lane():
+    """A chunk of 512 fills half a tile. The other half is not part of the
+    row, so it never competes, whatever it holds."""
+    chunks = torch.full((1, 2, 512), -1.0)
+    chunks[0, 1, :3] = torch.tensor([5.0, 7.0, 6.0])
+    indices = _topk_xl(chunks, 512, TopKStage.INDICES, padding=100.0)[0, :512]
+    values = _topk_xl(chunks, 512, TopKStage.VALUES, padding=100.0)[0, :512]
+    assert indices[:3].tolist() == [513, 514, 512]
+    assert values[:3].tolist() == [7.0, 6.0, 5.0]
+    assert bool((indices < 1024).all())
+
+
+def test_topk_xl_keeps_equal_values_in_row_order():
+    chunks = torch.full((1, 2, 512), 3.0)
+    indices = _topk_xl(chunks, 512, TopKStage.INDICES)[0, :512]
+    assert indices.tolist() == list(range(512))
+
+
+def test_topk_xl_is_modelled_simplified_only():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _topk_xl(
+            torch.zeros(1, 1, 512), 512, TopKStage.VALUES, model=SfpuModel.Granular
         )
 
 

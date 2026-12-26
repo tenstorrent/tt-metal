@@ -49,6 +49,8 @@ from helpers.tile_constants import (
 )
 from helpers.unpack import unpack_res_tiles
 
+from .storage import cast_keeping_nan_sign
+
 PACKERS: Dict[DataFormat, Callable] = {
     DataFormat.Float32: pack_fp32,
     DataFormat.Float16: pack_fp16,
@@ -348,7 +350,7 @@ def unpack_from_l1(
                 f"tile_stride_bytes if the buffer uses a different stride, or "
                 f"tile_count to read a prefix."
             )
-    return unpack_res_tiles(
+    values = unpack_res_tiles(
         packed,
         l1_format,
         tile_count=tile_count,
@@ -359,3 +361,50 @@ def unpack_from_l1(
         dest_acc=dest_acc,
         twos_complement=twos_complement,
     )
+    return _with_nan_signs(
+        values,
+        packed,
+        l1_format,
+        tile_count,
+        tile_stride_bytes,
+        datums_per_tile(num_faces, face_r_dim),
+    )
+
+
+#: The plain float formats, with the dtype that reads their L1 words as they
+#: are.
+_RAW_FLOAT_VIEW = {
+    DataFormat.Float16_b: torch.bfloat16,
+    DataFormat.Float16: torch.float16,
+    DataFormat.Float32: torch.float32,
+}
+
+
+def _with_nan_signs(
+    values: torch.Tensor,
+    packed: bytes,
+    l1_format: DataFormat,
+    tile_count: int,
+    tile_stride_bytes: int,
+    per_tile: int,
+) -> torch.Tensor:
+    """`values` with each NaN's sign read back from the L1 words.
+
+    The shared decoder gives every NaN one sign, which is right for a result
+    read off the device. Here the values feed the unpacker, which moves the
+    sign bit of a NaN like any other, and signbit reads it.
+    """
+    raw_view = _RAW_FLOAT_VIEW.get(l1_format)
+    if raw_view is None or not values.is_floating_point():
+        return values
+    nan = torch.isnan(values)
+    if not bool(nan.any()):
+        return values
+    width = raw_view.itemsize
+    tiles = torch.frombuffer(bytearray(packed), dtype=torch.uint8)
+    tiles = tiles[: tile_count * tile_stride_bytes].reshape(tile_count, -1)
+    raw = tiles[:, : per_tile * width].contiguous().view(raw_view).reshape(-1)
+    if raw.numel() != values.numel():
+        return values
+    signed = cast_keeping_nan_sign(raw.to(torch.float32), values.dtype)
+    return torch.where(nan, signed.reshape(values.shape), values)
