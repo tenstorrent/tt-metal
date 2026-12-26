@@ -5,7 +5,7 @@ different times.
   python tests/test_step16.py 1-3 40           these layers between embedding and LM head: does a step end; copies agree bit for bit
   python tests/test_step16.py 0-5 12           from layer 0: also both programs' logits against the reference's residual behind the last layer
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
-  python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on four of them, three the served model's own replies
+  python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
   python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
@@ -175,12 +175,12 @@ def repeat(layers, ram, rounds):
 
 
 def texts(layers, ram, long):
-    """no two rows alike. Rows 0-3 are scored, 4-15 read windows of a 130K-token prompt made of code"""
-    names = ("own_chem", "own_quantum", "own_phys", "mixed4k")
+    """no two rows alike. Rows 0-4 are scored, 5-15 read windows of a 130K-token prompt made of code"""
+    names = ("own_chem", "own_quantum", "own_phys", "own_bio", "mixed4k")
     ck, g = Checkpoint(), [Golden(t) for t in names]
     tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
     ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
-    toks = [x.tokens for x in g] + [ids[8000 * u : 8000 * u + 4237] for u in range(12)]
+    toks = [x.tokens for x in g] + [ids[8000 * u : 8000 * u + 4237] for u in range(16 - len(names))]
     hist = [np.r_[120002, 120002, t] for t in toks]
     size, blocks, greedy, slot = np.array([len(t) for t in toks]), 18, [GREEDY] * 16, np.random.default_rng(3).permutation(16).tolist()
     at = [scored(x, 1 << 20) for x in g]
@@ -200,7 +200,7 @@ def texts(layers, ram, long):
         if one.d.stuck_report():
             return check("one user's first step", False)
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
-        got, t0 = [{} for _ in range(4)], time.time()
+        got, t0 = [{} for _ in names], time.time()
         for k in range(int(size.max())):
             p = np.where(k < size, k, -1)
             six.force([hist[u][k : k + 3] if p[u] >= 0 else [PAD_ID] * 3 for u in range(16)], p.tolist(), slot, greedy)
@@ -212,7 +212,7 @@ def texts(layers, ram, long):
                 six.capture()
             if any(k in x for x in keep):
                 x = six.read_logits()
-                for u in range(4):
+                for u in range(len(names)):
                     if k in keep[u]:
                         got[u][k] = x[u]
             if k % 1024 == 1023:
@@ -228,9 +228,15 @@ def texts(layers, ram, long):
             for b, s in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192, 16384, 32768]):
                 if s.get("n", 1):
                     print("RES", name, b, s, flush=True)
+            return kl, top1, pos
 
-        for u in range(4):
-            score(names[u], g[u], *at[u], got[u])
+        res = {names[u]: score(names[u], g[u], *at[u], got[u]) for u in range(len(names))}
+        # the bounds hold for the served model's own replies together; the other texts are reported beside them
+        kl, top1, pos = (np.concatenate(x) for x in zip(*[v for n, v in res.items() if n.startswith("own_")]))
+        check("own_* together: KL mean at most 0.020, top-1 at least 95.0", kl.mean() <= 0.020 and top1.mean() >= 0.95, str(metrics.summary(kl, top1)))
+        a, b = top1[pos < 2048].astype(float), top1[pos >= 2048].astype(float)
+        d, e = 100 * (b.mean() - a.mean()), 196 * np.sqrt(a.var() / len(a) + b.var() / len(b))
+        print(f"RES own_* together, top-1: below 2048 {int(a.sum())} of {len(a)} = {100 * a.mean():.2f}, from 2048 on {int(b.sum())} of {len(b)} = {100 * b.mean():.2f}; difference {d:+.2f} points, 95% interval {d - e:+.2f} to {d + e:+.2f}", flush=True)
         if long:
             n0, t0 = 32768, time.time()
             one.d.write_table(slot[0], 0, 1 + 16 * blocks + np.arange(lblocks))
