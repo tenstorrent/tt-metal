@@ -15,7 +15,7 @@ from . import model
 from .timeline import Timeline
 
 
-def test(mesh, modes, compact, selective, norm=False, network=False):
+def test(mesh, modes, compact, selective, norm=False, network=False, mamba=False):
     tokens = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["tokens"].int().flatten()
     m = model.Model(mesh, 16, 1048576, prefix_slots=128)
     original = model.run
@@ -27,7 +27,9 @@ def test(mesh, modes, compact, selective, norm=False, network=False):
         m.warmup(1, sample=True)
         m._table(torch.tensor([[31]], dtype=torch.int32))
         configurations = [(0, None, 0)]
-        if network:
+        if mamba:
+            configurations = [(0, False, 36)] + [(cut, False, k) for cut in modes for k in (0, 12, 24, 36)]
+        elif network:
             configurations = [(0, False, 0)] + [(cut, False, lead) for cut in modes for lead in (0, 1)]
         elif norm:
             configurations = [(1, True, cfg) for cfg in modes]
@@ -42,6 +44,10 @@ def test(mesh, modes, compact, selective, norm=False, network=False):
             if norm:
                 return original(*args, **kwargs, norm_group=io)
             family = kwargs.get("mode", args[2] if len(args) > 2 else None)
+            if mamba:
+                if family == "MAMBA":
+                    return original(*args, **kwargs, split=mode, mamba_probe=1 | ((io // 12) << 3))
+                return original(*args, **kwargs)
             if network:
                 if family == "MOE":
                     return original(*args, **kwargs, split=mode, shared_io=io)
@@ -90,7 +96,16 @@ if __name__ == "__main__":
     parser.add_argument("--selective", action="store_true")
     parser.add_argument("--norm", action="store_true")
     parser.add_argument("--network", action="store_true")
+    parser.add_argument("--mamba", action="store_true")
     args = parser.parse_args()
+    if args.mamba and (
+        args.network
+        or args.norm
+        or args.compact
+        or args.selective
+        or any(not (i == 1 or 6 <= i <= 84) for i in args.modes)
+    ):
+        parser.error("Use --mamba --modes with primary reader cuts 6..84, or 1 for interleaved")
     if args.network and (args.norm or args.compact or args.selective or any(not 1 <= i <= 100 for i in args.modes)):
         parser.error("Network test requires --network --modes followed by the primary reader cuts")
     if args.norm and not set(args.modes) <= set(range(4)):
@@ -104,6 +119,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(mesh, args.modes, args.compact, args.selective, args.norm, args.network)
+        test(mesh, args.modes, args.compact, args.selective, args.norm, args.network, args.mamba)
     finally:
         ttnn.close_mesh_device(mesh)

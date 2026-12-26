@@ -1,4 +1,4 @@
-Current item — measure cold and restored prompts through 1048576 tokens | 2026-12-26T14:55:31Z | Next — integrated fp32 replay and served checks on 65950df9335 | B1 32768 DRAM 61.34%
+Current item — balance recurrent weight traffic while the million-token sweep runs | 2026-12-26T15:00:40Z | Next — integrated fp32 replay on 65950df9335 | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -1251,3 +1251,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * Physical sweep estimate .65 h. The independent 128/4096/32768/131072/1048576 prompts include just one vocabulary read each. A separate pass checks every 1024-token endpoint independently and sums all per-program clocks. Expected full-prompt time ~650 s for each of three passes. Include token-by-token real-route decode at 1 and 16 and 256/512/1024 restored suffixes with repeated end-page restoration, plus five recorded served prompts. Use db4ecd5fea7 for this first full trial, then repeat on the shipping build. Maximum context on the server always includes output tokens.
 
 * db4ecd5fea7 physical job started at 14:55:50. At 32768, all 138 routed experts summed over the 23 layers, 1699537920 B, 3.3194 ms DRAM vs 5.4114 ms measured or 61.34%. With 16 users, 1224 routed experts, 8998429440 B, 17.5751 ms vs 23.8351 or 73.74%. Five served 128/128 client replays, seed 1798290881678920142, measured 90.4261 distinct experts per layer. Compulsory reads 22.6735 ms, 24.1553 ms including duplicate slices. TTFT floor 25.7971 ms vs mean 54.4012 ms (47.42%), decode 3.12357 ms vs 5.26626 (59.31%). Independently, the tier convention yields COMPLETE as above. No use of the all-experts estimate for that measured point.
+
+* Mamba network placement estimate .25 h. db4ecd5fea7 B1 after 32768, 126.14+675.26+132.64 µs on the normalization and first projection over 23 blocks, vs 625.97 µs input weight floor. First 48 of 84 K tiles via NoC0 plus the state and output reads gives ~70% of these bytes on NoC0. Reassign some workers so the complete input/state/output mix is closer to the measured 60:40. At 5.505 MB output weights, 383→450 GB/s would save 2.14 µs per layer or 49 µs in isolation, but its observed tail is only 41.245 µs total. Vary the split of the 84 K tiles themselves too. Target 50 µs net. Require bitwise equality on the same 128 recurrent steps.
