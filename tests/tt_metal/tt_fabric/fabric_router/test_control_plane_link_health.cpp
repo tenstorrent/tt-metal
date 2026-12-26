@@ -609,11 +609,18 @@ private:
     bool can_retrain_;
 };
 
-std::unique_ptr<ControlPlane> control_plane_with_retrainer(LinkRetrainer& retrainer, uint32_t attempts) {
+std::unique_ptr<ControlPlane> control_plane_with_retrainer(
+    LinkRetrainer& retrainer,
+    uint32_t attempts,
+    tt::llrt::FsdLinkRetrainScope scope = tt::llrt::FsdLinkRetrainScope::Workload) {
     auto& context = tt::tt_metal::MetalContext::instance();
     auto& rtoptions = context.rtoptions();
     rtoptions.set_fsd_link_retrain_attempts(attempts);
-    auto reset = ttsl::make_cleanup([&rtoptions] { rtoptions.set_fsd_link_retrain_attempts(0); });
+    rtoptions.set_fsd_link_retrain_scope(scope);
+    auto reset = ttsl::make_cleanup([&rtoptions] {
+        rtoptions.set_fsd_link_retrain_attempts(0);
+        rtoptions.set_fsd_link_retrain_scope(tt::llrt::FsdLinkRetrainScope::Workload);
+    });
     return std::make_unique<ControlPlane>(
         context.get_cluster(),
         rtoptions,
@@ -635,11 +642,37 @@ std::uint64_t sum_over_ranks(std::uint64_t local) {
     return total[0];
 }
 
-// The missing-links pod. Its four missing factory cables are retrained from both ends, each end by the
-// rank that discovered it, in every round, because on a mock nothing comes back.
+bool is_rank_zero() {
+    return *tt::tt_metal::distributed::multihost::DistributedContext::get_current_world()->rank() == 0;
+}
+
+// Rank 0's unretrainable_channels.yaml, removed once read so the next test starts without one.
+std::string take_unretrainable_report() {
+    const auto report = std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_logs_dir()) /
+                        "generated" / "fabric" / "unretrainable_channels.yaml";
+    std::ifstream in(report);
+    if (!in.is_open()) {
+        return {};
+    }
+    std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove(report);
+    return contents;
+}
+
+std::size_t count_report_entries(const std::string& contents) {
+    std::size_t entries = 0;
+    for (auto at = contents.find("  - host: "); at != std::string::npos; at = contents.find("  - host: ", at + 1)) {
+        ++entries;
+    }
+    return entries;
+}
+
+// The missing-links pod, retraining the allocation. Its four missing factory cables are retrained from both
+// ends, each end by the rank that discovered it, in every round, because on a mock nothing comes back.
 TEST_F(FactoryDescriptorControlPlaneFixture, RetrainSpendsEveryRoundOnCablesThatDoNotComeBack) {
     NoOpLinkRetrainer retrainer(/*can_retrain=*/true);
-    const auto control_plane = control_plane_with_retrainer(retrainer, 2);
+    const auto control_plane = control_plane_with_retrainer(retrainer, 2, tt::llrt::FsdLinkRetrainScope::Allocation);
 
     // The round count is agreed across ranks, so every rank takes part in the same number of sums.
     ASSERT_EQ(retrainer.endpoints_per_round.size(), 2u);
@@ -652,22 +685,56 @@ TEST_F(FactoryDescriptorControlPlaneFixture, RetrainSpendsEveryRoundOnCablesThat
     ASSERT_NE(link_health, nullptr);
     EXPECT_EQ(link_health->get_downed_links().size() + link_health->get_unused_downed_links().size(), 8u);
 
-    if (*tt::tt_metal::distributed::multihost::DistributedContext::get_current_world()->rank() != 0) {
+    if (!is_rank_zero()) {
         return;
     }
-    const auto report = std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_logs_dir()) /
-                        "generated" / "fabric" / "unretrainable_channels.yaml";
-    std::ifstream in(report);
-    ASSERT_TRUE(in.is_open()) << report;
-    const std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
-    std::filesystem::remove(report);
+    const auto contents = take_unretrainable_report();
+    ASSERT_FALSE(contents.empty());
     EXPECT_NE(contents.find("total_retrain_iterations: 2\n"), std::string::npos) << contents;
-    std::size_t entries = 0;
-    for (auto at = contents.find("  - host: "); at != std::string::npos; at = contents.find("  - host: ", at + 1)) {
-        ++entries;
+    EXPECT_EQ(count_report_entries(contents), 8u) << contents;
+}
+
+// The default scope retrains only what the mesh graph is short of. On the quad-host graph that is the mesh
+// cable chip 0 chan 6 -- chip 4 chan 0 (graph 2, factory 2, live 1). The subtorus cable is a wrap the graph
+// does not route, and the torus and intermesh boundaries are already covered by live cables.
+TEST_F(FactoryDescriptorControlPlaneFixture, RetrainOnlyTheCablesTheMeshGraphNeeds) {
+    NoOpLinkRetrainer retrainer(/*can_retrain=*/true);
+    const auto control_plane = control_plane_with_retrainer(retrainer, 2);
+
+    ASSERT_EQ(retrainer.endpoints_per_round.size(), 2u);
+    for (const auto endpoints : retrainer.endpoints_per_round) {
+        EXPECT_EQ(sum_over_ranks(endpoints), 2u);
     }
-    EXPECT_EQ(entries, 8u) << contents;
+
+    // The cables left alone are still recorded. Which set each lands in is settled once routing planes
+    // exist, which a bare control plane does not build.
+    const auto* link_health = control_plane->get_link_health();
+    ASSERT_NE(link_health, nullptr);
+    EXPECT_EQ(link_health->get_downed_links().size() + link_health->get_unused_downed_links().size(), 8u);
+    EXPECT_TRUE(has_cable(*control_plane, link_health->get_downed_links(), 0, 6, 4, 0));
+
+    if (!is_rank_zero()) {
+        return;
+    }
+    const auto contents = take_unretrainable_report();
+    ASSERT_FALSE(contents.empty());
+    EXPECT_EQ(count_report_entries(contents), 2u) << contents;
+}
+
+// One rank asking for the allocation gets it for every rank. Scoped differently, a cross-host cable would
+// be retrained from one end only.
+TEST_F(FactoryDescriptorControlPlaneFixture, RetrainScopeIsTheWidestAnyRankAsksFor) {
+    NoOpLinkRetrainer retrainer(/*can_retrain=*/true);
+    const auto control_plane = control_plane_with_retrainer(
+        retrainer,
+        1,
+        is_rank_zero() ? tt::llrt::FsdLinkRetrainScope::Allocation : tt::llrt::FsdLinkRetrainScope::Workload);
+
+    ASSERT_EQ(retrainer.endpoints_per_round.size(), 1u);
+    EXPECT_EQ(sum_over_ranks(retrainer.endpoints_per_round[0]), 8u);
+    if (is_rank_zero()) {
+        take_unretrainable_report();
+    }
 }
 
 // One rank that cannot retrain stops all of them: half a collective retrain would hang the other half.
