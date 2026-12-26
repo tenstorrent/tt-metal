@@ -160,6 +160,11 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 
 | Layer 1 (sparse attention's shapes), from gate x values on | 128 | 1850 us as a trace | | a3a2afd7efd | residual 6.5e-3 mean, 3.2e-2 max |
 | Layer 0 with the dense MLP, from gate x values on (13 programs) | 128 | 1055 us as a trace | | 809ee44a8da | residual 1.2e-2 mean, 1.4e-2 max |
+| Layer 2 from gate x values on, residual parked in DRAM (22 programs) | 2048 | 6117 us as a trace | | 41ae96b7858 | residual 5.8e-3 mean, 1.8e-2 max |
+| Shuffle with four lane cores: output to the owners / input to all | 128 | 26-29 / 25-27 us | 7.6 / 5.7 | 0d6c0551461 | byte-exact |
+| same | 512 | 75-78 / 72-74 us | 30 / 23 | same | byte-exact |
+| same | 2048 | 310-318 / 262-265 us | 121 / 91 | same | byte-exact |
+| Chain of layers 0-5 with their attentions (151 programs) | 128 | 13.6 ms as a trace | | 50cf1ea9230 | residual against the golden, mean: 1.3e-2 behind layer 0, 1.5e-2 behind 2, 4.6e-2 behind 5 (max 0.16) |
 | Start of the model: ids to streams, first normed input | 128 | | | same | streams exact, input 1.7e-3 mean |
 
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
@@ -178,8 +183,10 @@ L1 is one block; every stage names its regions with the steps it needs them for,
 (tests/test_p_map.py checks all of it on the host). At 2048 tokens the MLP needs the residual's place: it waits in DRAM meanwhile
 (24.6 MB each way). The engram layer runs its five projections one after the other at 2048.
 
+Six layers' trace takes 0.8 MB per chip at 128 tokens.
+
 DRAM per chip, counted by the same test: shared by all chunk sizes 137 MB (boundary constants 47, second copy of the down
-projections 64), per chunk size 10 MB (128), 12 (512), 47 (2048). Before the tables, images and constants were stored without their
+projections 64), per chunk size 16 MB (128), 18 (512), 55 (2048). Before the tables, images and constants were stored without their
 unused parts it was 232 + 67 + 70 + 140. The attentions' own weight copies (about 250 and 227 MB) and the traces come on top.
 
 Repeated runs must agree bit for bit (a cached prefix has to give what a cold run gives). Two causes of differences so far: the
@@ -187,6 +194,13 @@ order in which rows reach an adder core (fixed by a grid of 2^-21, as in decode)
 slices of an expert in bf16, which followed from the worker instead of the task. Whether that was all is not measured yet.
 
 What the simulation and I got wrong:
+- The first chain gave NaN: one matmul table for all layers of a kind, though layer 0, the engram layers (1, 21 and 11, 31) and the
+  others have the same matrices at different places in the decode image. Now a table per set of addresses (6 MB per chunk size), and an
+  error if two sets differ in more than addresses. The single-layer tests could not show it: each used its own layer's addresses.
+- Then layer 0 was off by 13 %: the edge behind the start was laid out without the list of tables its shuffle loads, so the
+  attention's control block landed on the edge's output while that was being sent. Such an edge is now refused when it is made.
+- Eight packet headers per direction instead of two gained nothing at 2048 tokens (342-360 us, before 333-349): the flush was not what
+  the lanes waited for. One lane core per direction gained 15-40 % at 128 and 20 % at 512 tokens, 7 % at 2048.
 - A job of mine hung because I changed kernels while it waited in the queue: it had the old Python and the new kernels. Jobs now run on
   a snapshot of the commit (work/pjob.sh).
 - A multicast of zero bytes is not a no-op. At 128 tokens seven of the eleven grid columns have no tokens; their empty multicasts
