@@ -45,6 +45,15 @@ if __name__ == "__main__":
                 print("FFN logits err by 256-column block: worst", e.reshape(-1, 32).mean(1).topk(5), flush=True)
             for t in (dec.sync, dec.pos, dec.x, dec.sums, dec.state, dec.tok):
                 ttnn.deallocate(t)
+        # the head alone, fed one hidden row from DRAM (prefill's last token)
+        h = golden(3, "output")[0][-1:]
+        t = ttnn.from_torch(h[None, None], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        dec = D.Decode(mesh, [], None, head=head, x_from=t, rows=1, valid=1)
+        for rep in range(2):
+            dec.run(); dec.export_logits(); got = dec.host_logits()
+            n = (h.double() * torch.rsqrt(h.double().square().mean(-1, keepdim=True) + 1e-5)).float() * ck.get("norm.weight")
+            ok &= check("head only", got, 20 * torch.tanh(n @ ck.get("lm_head.weight").T * (0.19611613513818404 / 20))) < 0.02
     finally:
         close_mesh(mesh)
     print("FFN", "PASS" if ok else "FAIL")

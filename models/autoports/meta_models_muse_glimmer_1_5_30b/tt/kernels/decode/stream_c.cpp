@@ -89,11 +89,14 @@ FORCE_INLINE void pack_sum(bool last) {
     pack_tile(4, cb);
     cb_push_back(cb, 1);
 }
-// h = the token embeddings / their rms, or the residual X left by the host (tests): X, multicast copy, sum of squares
+// h = the token embeddings / their rms, a hidden row from DRAM (EMBED 2), or the residual X left by the host (tests): X,
+// multicast copy, sum of squares
 void emit_x() {
     if constexpr (EMBED) {
         cb_wait_front(d::EMB, d::HC);
-        cb_wait_front(d::SCL, 1);
+        if constexpr (EMBED == 1) {
+            cb_wait_front(d::SCL, 1);
+        }
     } else {
         cb_reserve_back(d::X, d::HC);  // the residual is a tensor, already filled
         cb_push_back(d::X, d::HC);
@@ -105,7 +108,7 @@ void emit_x() {
         for (uint32_t i = 0; i < 4; ++i) {
             copy_tile(EMBED ? d::EMB : d::X, 4 * b + i, i);
         }
-        if constexpr (EMBED) {
+        if constexpr (EMBED == 1) {
             copy_from(d::SCL);
             copy_tile(d::SCL, 0, 4);
             sfpu_mul_bcast_col_init();
@@ -133,7 +136,9 @@ void emit_x() {
     }
     if constexpr (EMBED) {
         cb_pop_front(d::EMB, d::HC);
-        cb_pop_front(d::SCL, 1);
+        if constexpr (EMBED == 1) {
+            cb_pop_front(d::SCL, 1);
+        }
     }
     token(d::T_H);
 }

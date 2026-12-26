@@ -137,6 +137,14 @@ void embed(uint32_t rows_addr, uint32_t scale_addr) {
     cb_push_back(d::EMB, d::HC);
     cb_push_back(d::SCL, 1);
 }
+// this core's 256 values of page 0 of a row-major fp32 tensor: one 1 x 32 tile per 32 values (ROWS == 1)
+void read_x(uint32_t addr) {
+    const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), addr, 26624);
+    cb_reserve_back(d::EMB, d::HC);
+    noc_async_read(t.get_noc_addr(0) + me * 1024, get_write_ptr(d::EMB), 1024);
+    noc_async_read_barrier();
+    cb_push_back(d::EMB, d::HC);
+}
 }  // namespace
 
 void kernel_main() {
@@ -164,8 +172,10 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* st = d::word(sync, d::STATE);
     n_act = st[0], n_inv = st[4], n_ar = st[8], n_sum = 0, n_att = st[16];
     d::mark(sync, 0);
-    if constexpr (EMBED) {
+    if constexpr (EMBED == 1) {
         embed(rows_addr, scale_addr);
+    } else if constexpr (EMBED == 2) {
+        read_x(rows_addr);
     }
     uint32_t half = 0;
     for (uint32_t l = 0; l < LAYERS; ++l) {

@@ -47,10 +47,13 @@ FORCE_INLINE void pack5(uint32_t cb) {
     cb_push_back(cb, 5);
     tile_regs_release();
 }
-void attend(uint32_t u, uint32_t nb, bool mask_first, bool mask_last) {
+void attend(uint32_t u, uint32_t nb, bool mask_first, bool tail, bool mask_last) {
     for (uint32_t done = 0; done < nb;) {
         const uint32_t m = nb - done < MAXB ? nb - done : MAXB;
         cb_wait_front(d::KRING, m * UNITS);
+        if (tail && done + m == nb) {
+            take(d::T_TAIL);
+        }
         cb_reserve_back(d::E, 4 * MAXB);
         for (uint32_t b = 0; b < m; ++b) {
             point(b);
@@ -130,7 +133,7 @@ void kernel_main() {
             if (nb) {
                 take(d::T_Q);
                 attend(u, nb, r.lo % d::SDPA == C && r.lo > 0 && (pos - d::WINDOW + 1) % d::BLOCK,
-                       r.hi % d::SDPA == C && pos % d::BLOCK != d::BLOCK - 1);
+                       r.hi % d::SDPA == C, r.hi % d::SDPA == C && pos % d::BLOCK != d::BLOCK - 1);
             }
         }
         for (uint32_t u = me; u < NV; u += 8) {

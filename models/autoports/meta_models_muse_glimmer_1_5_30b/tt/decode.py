@@ -71,11 +71,12 @@ def embed_tensors(mesh, ck, rows=None):
 
 
 class Decode:
-    def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None,
+    def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
                  max_blocks=8192, rows=16, valid=16, fidelity="HiFi4", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=640, kv_ring=10, window=4, dump=False):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
-        embed: (rows, scales) of embed_tensors() or None: start from set_x(); head: the LM head tensor or None; tokens: (core,
+        embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
+        replicated row-major fp32 DRAM tensor [.., 6656]; head: the LM head tensor or None; tokens: (core,
         address) in L1 where the sampler leaves the 16 token ids, None: this class's own `tok`"""
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
         self.fidelity, self.dtypes, self.window, self.kv_ring = fidelity, dtypes, window, kv_ring
@@ -117,8 +118,9 @@ class Decode:
         if dump:  # LAND (32 bf16 tiles), INV 2, Y 8, G 12, W 8 fp32 tiles per stream core
             self.dump = l1_sharded(mesh, self.st, torch.zeros(1, 26, 1, (32 * rows * 64 + 30 * rows * 128) // 4, dtype=torch.int32), ttnn.uint32)
             self.io.append(self.dump)
-        self.embed, self.head = embed, head
-        self.io += [*(embed or ()), *([head] if head is not None else [])]
+        assert x_from is None or (rows == 1 and embed is None)
+        self.embed, self.head, self.x_from = embed, head, x_from
+        self.io += [*(embed or ()), *([x_from] if x_from is not None else []), *([head] if head is not None else [])]
         one = lambda fill: l1_sharded(mesh, [HUBS[1]], torch.full((1, 1, 1, 16), fill, dtype=torch.int32), ttnn.uint32)  # noqa: E731
         self.state, self.tok = one(-1), one(0)  # positions: advanced by the program
         self.token_src = tokens or (HUBS[1], self.tok.buffer_address())
@@ -159,6 +161,8 @@ class Decode:
         for i in (11, 12, 13, 14):
             tok(i, st)
         tok(16, h0), f32(17, 1, h0)
+        if self.x_from is not None:
+            f32(27, 8, st)
         if self.embed:
             act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
         if self.halves & 1:
@@ -166,7 +170,7 @@ class Decode:
                 q32(i, k, pc)
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
             q32(54, -(-n // 8) * 40, sd)
-            q16(47, 32, sd), q32(48, 5, sd), q32(49, 5, sd), q32(50, 8, sd), q32(53, 5, sd), tok(51, sd), tok(52, sd)
+            q16(47, 32, sd), q32(48, 5, sd), q32(49, 5, sd), q32(50, 8, sd), q32(53, 5, sd), tok(51, sd), tok(52, sd), tok(56, sd)
             cb(n * self.pt_w * 4, sd, fd(55, ttnn.uint8, n * self.pt_w * 4))
             cb(self.kv_ring * KVB, sd, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))
         cb(self.ring, st, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m), fd(25, FMT[self.dtypes[2]], h))
@@ -195,7 +199,7 @@ class Decode:
                 ("HALVES", str(self.halves)), ("GLOBAL_LO", f"{glob & 0xFFFFFFFF}u"), ("GLOBAL_HI", f"{glob >> 32}u"),
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
-                ("HEAD", str(int(self.head is not None))), ("EMBED", str(int(bool(self.embed)))), ("GRP", str(2 if self.rows > 4 else 13)),
+                ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54).items()]  # fmt: skip
@@ -216,7 +220,7 @@ class Decode:
             h = v(HUBS[s // 13])
             rn[c[0]][c[1]] = [sync, s, col.x, col.y, h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(),
                               self.w.buffer_address()] + xy((PREP * 2)[: self.valid]) + (
-                              [t.buffer_address() for t in self.embed] if self.embed else [0, 0])  # fmt: skip
+                              [t.buffer_address() for t in self.embed] if self.embed else [self.x_from.buffer_address(), 0] if self.x_from is not None else [0, 0])  # fmt: skip
             if self.dump is not None:
                 rn[c[0]][c[1]].append(self.dump.buffer_address())
             rc[c[0]][c[1]] = [sync, s, self.launches * self.norms & 1]
@@ -242,7 +246,7 @@ class Decode:
             processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[n],
             noc=(ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default)[n])  # fmt: skip
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for i in FP32_CBS:
+        for i in FP32_CBS + ((27,) if self.x_from is not None else ()):
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         def comp():
             cfg = ttnn.ComputeConfigDescriptor(math_fidelity=getattr(ttnn.MathFidelity, self.fidelity),

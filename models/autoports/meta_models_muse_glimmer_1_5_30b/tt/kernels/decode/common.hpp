@@ -47,6 +47,7 @@ constexpr uint32_t KRING = 45, KV = 46;  // KV blocks: 64-B units / bfp8 tiles
 constexpr uint32_t E = 47;               // exp(scores), bf16
 constexpr uint32_t EACC = 48, R_OUT = 49, MASK = 50, T_Q = 51, T_R1 = 52, R1_OUT = 53;
 constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members][5] x fp32
+constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block (and its mask pushed)
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
 constexpr uint32_t T16 = 1024, T32 = 2048;  // bytes of a 16-row tile
 constexpr uint32_t SDPA = 64, BLOCK = 128, WINDOW = 2048, KVB = 34816;  // SDPA cores, tokens and bytes of a KV block
