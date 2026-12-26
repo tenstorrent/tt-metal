@@ -796,7 +796,18 @@ gate and up matmuls 4.88, without down 4.73, without the activation 6.73, withou
 Why the last worker is late: the task list is sorted by size, and a task's reads are the same whatever its size. For the first 900 us no
 worker waits for weights and about 300 GB/s are used; at the end, with the small tasks, workers wait 31 to 47 % of their time. The latest
 workers waited 100 to 260 us for the weights of one of their last three tasks. So the FPU limits the stage first and the DRAM at the
-end, one after the other. The last case of the job (a second output block) did not fit into the test's L1 and ended it: 512 and 128 tokens
+end, one after the other.
+
+Expected, not measured, for a real B: about 85 us, if only the 63 of 125 further parts meet that stand directly behind the part before.
+B's own two runs lie 54 us apart, so a single difference of 50 us means nothing here.
+
+Next, large and small tasks in turns in the list (C; probe p_fmix, three orders: no small tasks kept for the end, the 39 or the 78 smallest).
+At most about 130 us, the mean worker's wait for weights. Fixed before the run: an order stays only if at 2048 the mean of three runs is
+50 us below the mean as built and its slowest run is faster than the fastest as built; at 512 and 128 it is not more than 10 us slower;
+the error rises by no more than a tenth; repeated runs give the same bits. The best one is then run again on another layer and text, and
+only that gain counts; behind it the six-layer chain and the KL rule. If none passes, the stage stays as built, without further orders.
+
+The last case of p_fxk1 (a second output block) did not fit into the test's L1 and ended it: 512 and 128 tokens
 were not measured.
 
 ### Long prompts: what a chunk is expected to cost behind token 2048 (written before p_lengths has run)
