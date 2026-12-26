@@ -13,6 +13,7 @@ class Generator:
         self.cache = None
         self.block = None
         self.ends = [0] * batch_size
+        self.prefix = None
 
     def allocate_cache(self, pages, block):
         if self.block is not None:
@@ -23,16 +24,31 @@ class Generator:
         self.cache = self.model
         return self.cache
 
-    def prefill(self, chunks, positions, slots, page_table):
+    def prefill(self, chunks, positions, slots, page_table, *, histories=None, original_lens=None):
         logits = []
         for i, (tokens, pos, slot) in enumerate(zip(chunks, positions, slots, strict=True)):
-            if pos != 0 and pos != self.ends[slot]:
+            if self.prefix is None and pos != 0 and pos != self.ends[slot]:
                 raise ValueError(f"Slot {slot} holds {self.ends[slot]} tokens, cannot resume at {pos}")
             end = pos + tokens.numel()
             if tokens.ndim != 1 or not pos < end <= self.context or end > page_table.shape[1] * self.block:
                 raise ValueError("Invalid prefill range or short page table")
             # Position zero resets the model's convolution and SSM state for just this slot.
-            logits.append(self.model.prefill(tokens, pos, slot, page_table[i]))
+            if self.prefix is None:
+                output = self.model.prefill(tokens, pos, slot, page_table[i])
+            else:
+                if histories is None or original_lens is None:
+                    raise ValueError("Prompt snapshots require full history and original prompt sizes")
+                output = self.prefix.prefill(
+                    self.model.prompt,
+                    histories[i],
+                    int(original_lens[i]),
+                    pos,
+                    end,
+                    self.ends[slot],
+                    slot,
+                    page_table[i],
+                )
+            logits.append(output)
             self.ends[slot] = end
         return torch.stack(logits).unsqueeze(1)
 
@@ -66,6 +82,12 @@ class Generator:
             self.model.decode(tokens, tokens[:, 0], list(range(batch)), table)
 
     def close(self):
+        if self.prefix is not None:
+            import vllm_tt_plugin
+
+            if getattr(vllm_tt_plugin, "prefix_hit_clip", None) == self.prefix.clip:
+                del vllm_tt_plugin.prefix_hit_clip
+            print("Cascade Mamba snapshots", self.prefix.stats(), flush=True)
         if hasattr(self.model, "close"):
             self.model.close()
 
@@ -85,3 +107,17 @@ def build_generator(mesh_device, hf_config, batch_size, context):
     from .model import Model
 
     return DeviceGenerator(Model(mesh_device, batch_size, context), batch_size, context)
+
+
+def build_cached_generator(mesh_device, hf_config, batch_size, context):
+    import vllm_tt_plugin
+
+    from .model import Model
+    from .prefix import PromptCache
+
+    slots = 128
+    model = Model(mesh_device, batch_size, context, prefix_slots=slots)
+    generator = DeviceGenerator(model, batch_size, context)
+    generator.prefix = PromptCache(batch_size, slots)
+    vllm_tt_plugin.prefix_hit_clip = generator.prefix.clip
+    return generator

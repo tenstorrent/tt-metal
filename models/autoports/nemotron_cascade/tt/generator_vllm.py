@@ -7,7 +7,7 @@ import os
 import struct
 from pathlib import Path
 
-from .generator import build_generator
+from .generator import build_cached_generator, build_generator
 
 
 class CascadeForCausalLM:
@@ -91,7 +91,14 @@ class CascadeForCausalLM:
             if not 0 <= pos < end <= row.numel():
                 raise ValueError("Invalid prefill history")
             chunks.append(row[pos : int(end)])
-        return self.generator.prefill(chunks, positions, [self.physical[s] for s in logical], page_table)
+        return self.generator.prefill(
+            chunks,
+            positions,
+            [self.physical[s] for s in logical],
+            page_table,
+            histories=tokens,
+            original_lens=kwargs.get("original_prompt_lens"),
+        )
 
     def decode_forward(
         self,
@@ -285,3 +292,13 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
         if ttnn.is_tensor_storage_on_device(ids):
             ids, batch = self.read_decode_output(tt_out)
         return ttnn.to_torch(ids).reshape(-1)[:batch].long().reshape(-1, 1)
+
+
+class CachedCascadeForCausalLM(DeviceCascadeForCausalLM):
+    model_capabilities = {
+        **DeviceCascadeForCausalLM.model_capabilities,
+        "supports_prefix_caching": True,
+        "prefix_cache_recurrent_state_in_model": True,
+        "supports_original_prompt_lens": True,
+    }
+    factory = staticmethod(build_cached_generator)

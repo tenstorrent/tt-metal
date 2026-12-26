@@ -87,3 +87,19 @@ sampling are available.
   decode and prefill at the same L1 reservation. At 99cc6e4345b all four ranks passed
   the exact FP32-to-BF16 sum check, including after 200 alternating launches. Per-layer
   trace replay including test IO took 16.10 / 21.31 / 31.37 µs for B1 / B16 / B32.
+* 02:19:28, full server attempt, estimate 0.25 h. At 3abba96fe29 startup allocated
+  1,050,624 KV tokens. The trace tracker caught a live program-cache allocation in
+  the first prefill replay and stopped startup at 02:21:25. This integrated build
+  produced no tokens. Prepare every program, including the optional sampler, before
+  any trace capture (06091bead75 and c47194f538d). The tracker stays enabled.
+* 02:23:08, sampler distribution completed, 0.179 h elapsed including queue and
+  overlapping server work. At 1825ec5a843 the B16 nucleus step fell to 2.431 ms
+  (6.896 ms saved), greedy to 0.337 ms, B1 stayed near 0.650 / 0.083 ms. The oracle
+  also passed with just two active rows in B16 (0.765 / 0.241 ms), and with none.
+* 02:23:34, prefix reuse, estimate 0.25 h. A 128-token replay took about 300 ms
+  at 99cc6e4345b. Skipping 4,096 tokens could save 9.6 s in a repeated tool turn.
+  Save one aligned Mamba state per prompt, before its last input token. A duplicate
+  state write costs at least 12,270,592 bytes per chip / 512 GB/s = 24 µs.
+  Reserve 128 such states (1.463 GiB/chip) in addition to the full KV pool.
+  The scheduler clips attention hits to surviving snapshots matched by exact token
+  bytes. Restore reads replace active state reads inside the existing SSD kernels.
