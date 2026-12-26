@@ -2093,6 +2093,10 @@ void bind_power(nb::module_& mod, const std::string& note = "") {
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            dtype (ttnn.DataType, optional): the output data type for a tensor exponent. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): activations for the output tensor with a tensor exponent. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): activations for input_a with a tensor exponent. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): activations for input_b with a tensor exponent. Defaults to `[]`.
 
 
         Returns:
