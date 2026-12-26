@@ -1,4 +1,4 @@
-Current item — clean vLLM shutdown and device recovery | 2026-12-26T03:51:13Z | Next — validate expert precision and exchange timing | B1 32768 DRAM 57.96%
+Current item — account for stage timing and floors | 2026-12-26T03:52:33Z | Next — verify device recovery and activation transfers | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -212,3 +212,4 @@ Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FP
 
 * 4a44cfa2e4e API 22/22 passing with request-only thinking override, elapsed 497.18 s. Thinking, final answer and native tool call passed with the server default. No API failures on this build. Full trial including API, chats, prefix checks and points sampled 7447/15083 decode steps on the host. Tier FUNCTIONAL, missing COMPLETE on first-token time and the explicit 174 tokens/s gate by 0.4733 tokens/s.
 * Shutdown estimate 0.15 h. API parent exited 0 but logged a forced EngineCore kill at 03:49:39 with a zero-second shutdown timeout. The following 3687fad2eb7 precision job failed before loading weights. At 03:50:06 device 3 timed out opening Ethernet 22-25. The runner reset after TT_THROW with allocation and board-user checks. Detect this specific forced worker exit even if the outer command returns 0. Add a grace period on subsequent serving builds and require clean worker shutdown.
+* Stage accounting estimate 0.15 h. Use one worker per chip to record intervals between successive program submissions, subtract the median of sixteen back-to-back markers per chip, then average the four ranks. Preserve the independent blocking time for end-to-end numbers. Group decode bytes by complete fused program and prompt work by stage. A TP-only reduction has zero matrix work. Attribute its full time to the gap from the FPU floor.
