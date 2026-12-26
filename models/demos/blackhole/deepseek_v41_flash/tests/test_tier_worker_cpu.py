@@ -136,3 +136,33 @@ def test_the_submit_path_is_cheap_while_the_worker_is_busy():
     gate.set()
     assert w.drain(10)
     w.close()
+
+
+def test_on_idle_is_called_on_the_worker_thread_when_a_job_ended_and_nothing_is_queued():
+    calls = []
+    gate = threading.Event()
+    w = TW.PersistWorker(
+        maxsize=4, log=lambda *_: None, on_idle=lambda: calls.append((threading.current_thread().name, w.depth()))
+    )
+    j1, j2 = Job("a", gate=gate), Job("b")
+    assert w.submit(j1) and w.submit(j2)
+    time.sleep(0.05)
+    assert calls == []  # (j1 running, j2 queued)
+    gate.set()
+    assert w.drain(5)
+    time.sleep(0.05)
+    assert calls == [("tier-persist", 0)]  # once, after the last job, with an empty queue
+    w.close()
+
+
+def test_a_failing_on_idle_never_kills_the_worker():
+    def boom():
+        raise RuntimeError("log failed")
+
+    w = TW.PersistWorker(maxsize=4, log=lambda *_: None, on_idle=boom)
+    a, b = Job("a"), Job("b")
+    w.submit(a)
+    assert w.drain(5)
+    w.submit(b)
+    assert w.drain(5) and a.state == b.state == "committed"
+    w.close()

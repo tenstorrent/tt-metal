@@ -1897,3 +1897,25 @@ def test_async_flush_folds_a_waiting_halo_record_into_the_next_block_set(mk):
     assert all(b.tpin == 0 and b.halo_pins == 0 for r in w.idx._rows for b in r.blocks.values())
     w.idx.check()
     wk.close()
+
+
+def test_worker_logs_the_drained_summary_when_the_last_job_ended_with_current_counts(mk, monkeypatch):
+    monkeypatch.setenv("DSV41_TIER_WORKER", "1")
+    monkeypatch.setenv("DSV41_TIER_WORKER_PERIOD_MS", "1")
+    w = mk()
+    pa = w.pa
+    t = toks(31, 2100)
+    w.prefill(0, "A", t, flush=False)
+    w.log_lines.clear()
+    for i in range(1, 60):
+        pa.tier_tick(now=10.0 + 0.01 * i)
+        pa._worker.drain(5)
+        if not w.idx.tier_pending():
+            break
+    pa._worker.drain(5)
+    time.sleep(0.1)
+    lines = [x for x in w.log_lines if "APC tier flush: drained" in x]
+    assert lines, w.log_lines[-3:]
+    last = lines[-1]
+    assert "worker idle" in last and "demoted 4 blocks + 8 records" in last, last[:600]
+    assert pa.tier_worker_close(True, 5.0)

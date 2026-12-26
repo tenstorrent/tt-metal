@@ -25,13 +25,23 @@ def worker_enabled(env=None):
 
 
 class PersistWorker:
-    def __init__(self, maxsize=2, wait_s=30.0, trip_after=3, name="tier-persist", log=print, clock=time.perf_counter):
+    def __init__(
+        self,
+        maxsize=2,
+        wait_s=30.0,
+        trip_after=3,
+        name="tier-persist",
+        log=print,
+        clock=time.perf_counter,
+        on_idle=None,
+    ):
         self.maxsize = int(maxsize)
         self.wait_s = float(wait_s)
         self.trip_after = int(
             trip_after
         )  # consecutive stuck / failed jobs after which ``tripped`` is set (the caller falls back to the model-thread path)
         self.log = log
+        self.on_idle = on_idle  # called on the worker thread when a job ended and nothing else is queued (the owner logs the summary then: the jobs end after the tick that enqueued them)
         self.clock = clock
         self._q = collections.deque()
         self._cv = threading.Condition()
@@ -146,3 +156,9 @@ class PersistWorker:
                         f"tier worker: {self._consec_bad} jobs in a row did not complete: tripped, the model-thread path takes over"
                     )
                 self._cv.notify_all()
+                idle = not self._q
+            if idle and self.on_idle is not None:
+                try:
+                    self.on_idle()
+                except Exception as ex:  # noqa: BLE001
+                    self.log(f"tier worker: on_idle failed: {ex!r}")

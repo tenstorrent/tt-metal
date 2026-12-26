@@ -1103,7 +1103,9 @@ class PagedApc:
             wait_s=float(g("DSV41_TIER_WORKER_WAIT_S", "30")),
             trip_after=int(g("DSV41_TIER_WORKER_TRIP", "3")),
             log=self.log,
+            on_idle=self._worker_idle_log,
         )
+        self._idle_log_t, self._idle_log_n = 0.0, -1
         self._worker_on = True
         self._tick_cfg["period_s"] = float(g("DSV41_TIER_WORKER_PERIOD_MS", "50")) / 1e3
         sw = g("DSV41_TIER_WORKER_SWITCH_US")
@@ -1112,6 +1114,20 @@ class PagedApc:
         atexit.register(self.tier_worker_close, True, 10.0)
         self.log(
             f"APC tier worker ON: split reads (enqueue on the model thread, landing + commit on a thread), period {1e3 * self._tick_cfg['period_s']:.0f} ms, queue 2"
+        )
+
+    def _worker_idle_log(self):
+        """worker thread: a job ended and nothing else is queued. The jobs end AFTER the tick that enqueued them, so the tick's own line shows stale counts: log the summary here when work was done and the
+        index has nothing left (rate limit 5 s; the smoke gate and the operator read the last 'APC tier flush' line)"""
+        c = self.idx.counters
+        n = c["tier_demoted"] + c["tier_demote_halos"]
+        t = time.perf_counter()
+        if self.idx.tier_pending() or n == self._idle_log_n or t < self._idle_log_t:
+            return
+        self._idle_log_t, self._idle_log_n = t + 5.0, n
+        ts = self.tstats
+        self.log(
+            f"APC tier flush: drained (worker idle); ticks {ts['ticks']} blocks {ts['tick_blocks']} stall {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms; {self.tier_line()[2:]}"
         )
 
     def tier_worker_close(self, flush=True, timeout=30.0):
@@ -1169,6 +1185,7 @@ class PagedApc:
         n_max = k["idle_blocks"] if idle else k["blocks"]
         t0 = time.perf_counter()
         w = self._worker
+        h0 = self.idx.counters["tier_worker_enq_halos"]
         use_w = w is not None and self._worker_on and not w.tripped
         try:
             n = self.idx.tier_flush_async(w, n_max) if use_w else self.idx.tier_flush(n_max, k["budget_s"])
@@ -1192,7 +1209,8 @@ class PagedApc:
             duty = k["duty_hi"] if left > k["hiwater"] else k["duty"]
             self._tick_next = t + dt + dt / max(duty, 1e-3)
         # (the stats line is logged by P calls only: a decode-only stretch would show nothing of the write-through, so the drain and a periodic summary are logged here)
-        if (n and left == 0) or (n and t >= self._tick_log):
+        acted = n or (use_w and self.idx.counters["tier_worker_enq_halos"] != h0)
+        if (acted and left == 0) or (acted and t >= self._tick_log):
             self._tick_log = t + k["log_s"]
             self.log(
                 f"APC tier flush: {'drained' if left == 0 else 'queue ' + str(left)}; ticks {ts['ticks']} blocks {ts['tick_blocks']} stall {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms; {self.tier_line()[2:]}"
