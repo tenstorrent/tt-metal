@@ -100,8 +100,8 @@ def run(layer, T, text, cap, rounds):
             return ttnn.CBDescriptor(total_size=f[0].page_size * pages, core_ranges=cores, format_descriptors=f)
 
         H, F, B4 = ttnn.bfloat16, (32, 32), ttnn.bfloat4_b
-        cbs = [cb(cw, [(0, H, F)], 48), cb(cw, [(1, H, F), (4, H, (16, 32))], cap // 32 * 48), cb(cw, [(5, H, F), (6, H, (16, 32))], cap // 32 * 48), cb(cw, [(7, H, F)], 48),
-               cb(cw, [(2, B4, F)], 1), cb(cw, [(9, B4, (32, 16))], 2), cb(cw, [(10, H, F)], 1), cb(cr, [(1, H, (16, 32))], 1), cb(cr, [(2, ttnn.float32, (16, 32))], 1),
+        cbs = [cb(cw, [(0, H, F)], 48), cb(cw, [(1, H, F)], cap // 32 * 48), cb(cw, [(5, H, F)], cap // 32 * 48), cb(cw, [(7, H, F)], 48),
+               cb(cw, [(2, B4, F)], 1), cb(cw, [(9, B4, (32, 16))], 2), cb(cw, [(10, H, F)], 2), cb(cr, [(1, H, (16, 32))], 1), cb(cr, [(2, ttnn.float32, (16, 32))], 1),
                ttnn.CBDescriptor(total_size=16 * 16384, core_ranges=cr, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=16384)])]  # fmt: skip
         defs = [(k, str(v)) for k, v in dict(PT=T, PCAP=cap, PNI=NI, PW=nw, PSLOTS=SLOTS, PXH=XH, PACC=PACC, PINB=PINB, PRING=PRING).items()]
         P, N, K = ttnn.DataMovementProcessor, ttnn.NOC, ttnn.KernelDescriptor

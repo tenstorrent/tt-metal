@@ -1,6 +1,6 @@
-// Worker core, compute: per task tilize the gathered inputs, then for each of the expert's 8 slices and each 16 tokens
-//   gate|up [16 x 1536] @ [1536 x 96], y = silu(min(gate, 10)) clamp(up) weight, y [16 x 48] @ [48 x 1536] added to the task's sum
-// (the math of x_compute.cpp), then untilize the sums. Upper and lower halves of a 32x32 tile are the 16-row tiles.
+// Worker core, compute: per task tilize the gathered inputs, then for each of the expert's 8 slices and each 32 tokens
+//   gate|up [32 x 1536] @ [1536 x 96], y = silu(min(gate, 10)) clamp(up) weight, y [2 x 16 x 48] @ [48 x 1536] added to the task's sum
+// (the math of x_compute.cpp), then untilize the sums.
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -10,17 +10,17 @@
 #include "api/compute/tilize.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/reconfig_data_format.h"
-#include "x_llk.h"
+#include "p_llk.hpp"
 #include "p_x.hpp"
 
-constexpr uint32_t XRM = 0, X32 = 1, WGU = 2, X = 4, OUT32 = 5, OUT = 6, RMO = 7, WDN = 9, Y = 10;
+constexpr uint32_t XRM = 0, X32 = 1, WGU = 2, OUT32 = 5, RMO = 7, WDN = 9, Y = 10;
 constexpr uint32_t GU = 144 * 576, BLOCK = 12 * 288, CAPT = PCAP / 32 * 48, BLK = 48 * 2048;
 
 inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(0);
-    compute_kernel_hw_startup<SrcOrder::Reverse>(X, WGU, OUT);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(X32, WGU, OUT32);
     PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init)));
     [[maybe_unused]] uint32_t starved = 0, first = 0, q = 0;
     for (uint32_t t = 0;; ++t) {
@@ -41,7 +41,6 @@ void kernel_main() {
         tilize_uninit(XRM, X32);
         cb_wait_front(X32, CAPT);
         cb_reserve_back(OUT32, CAPT);
-        pack_reconfig_data_format<true>(OUT);
         [[maybe_unused]] uint32_t x = 0, out = 0;
         UNPACK((x = get_local_cb_interface(X32).fifo_rd_ptr));
         PACK((out = get_local_cb_interface(OUT32).fifo_wr_ptr));
@@ -53,49 +52,51 @@ void kernel_main() {
             while (*W32(B + FLAGS + (q % PSLOTS) * 16) != q + 1) invalidate_l1_cache();
             if (q) starved += now() - t0; else first = now();
 #endif
-            for (uint32_t u = 0; u < units; ++u) {
-                const uint32_t half = u & 1;
-                reconfig_full_operand<SrcOrder::Reverse>(X, WGU);
-                UNPACK((llk_unpack_AB_matmul_init(X, WGU, 0, 3, 1, 48)));
-                MATH((llk_math_matmul_init<MathFidelity::HiFi2>(X, WGU, 0, 3, 1), xp::phases_0_2()));
-                UNPACK((get_local_cb_interface(X).fifo_rd_ptr = x + ((u >> 1) * BLK >> 4)));
+            for (uint32_t u = 0; u < blocks; ++u) {
+                const uint32_t halves = 2 * u + 1 < units ? 2 : 1;
+                reconfig_full_operand<SrcOrder::Reverse>(X32, WGU);
+                UNPACK((llk_unpack_AB_matmul_init(X32, WGU, 0, 3, 1, 48)));
+                MATH((llk_math_matmul_init<MathFidelity::HiFi2>(X32, WGU, 0, 3, 1), xp::phases_0_2()));
+                UNPACK((get_local_cb_interface(X32).fifo_rd_ptr = x + (u * BLK >> 4)));
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < 48; ++k) {
                     UNPACK((get_local_cb_interface(WGU).fifo_rd_ptr = (slot + k * 3 * 576) >> 4));
-                    UNPACK((llk_unpack_AB_matmul(X, WGU, 2 * k + half, 0, 3, 1, 48)));
+                    UNPACK((llk_unpack_AB_matmul(X32, WGU, k, 0, 3, 1, 48)));
                     MATH((llk_math_matmul<MathFidelity::HiFi2>(0, 3, 1)));
                 }
                 tile_regs_commit();
 #ifdef TRISC_PACK
                 TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_SYNC | p_stall::STALL_CFG | p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
                 TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
-                sfpu::x_activation<16>(W32((uint32_t)h + H_W) + u * 16);
+                sfpu::p_activation_half<false>(W32((uint32_t)h + H_W) + u * 32);
+                if (halves == 2) sfpu::p_activation_half<true>(W32((uint32_t)h + H_W) + u * 32 + 16);
                 TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
 #endif
-                cb_reserve_back(Y, 1);
+                cb_reserve_back(Y, 2);
                 pack_reconfig_l1_acc(0);
-                for (uint32_t j = 0; j < 3; ++j) {  // only the first face of each tile is y
-                    PACK((get_local_cb_interface(OUT).fifo_wr_ptr = get_local_cb_interface(Y).fifo_wr_ptr + j * (512 >> 4)));
-                    pack_tile<true>(j, OUT, 0);
-                }
+                PACK((get_local_cb_interface(OUT32).fifo_wr_ptr = get_local_cb_interface(Y).fifo_wr_ptr));
+                pack_tile<true>(3, OUT32, 0);
+                if (halves == 2) pack_tile<true>(0, OUT32, 1);
                 tile_regs_release();
-                cb_push_back(Y, 1);
+                cb_push_back(Y, 2);
                 pack_reconfig_l1_acc(s > 0);
-                PACK((get_local_cb_interface(OUT).fifo_wr_ptr = out + ((u >> 1) * BLK >> 4)));
+                PACK((get_local_cb_interface(OUT32).fifo_wr_ptr = out + (u * BLK >> 4)));
                 reconfig_full_operand<SrcOrder::Reverse>(Y, WDN);
                 UNPACK((xp::down_init()));
                 MATH((xp::down_init<16>()));
-                cb_wait_front(Y, 1);
+                cb_wait_front(Y, 2);
                 for (uint32_t b = 0; b < 12; ++b) {
                     tile_regs_acquire();
-                    UNPACK((xp::down_block(get_local_cb_interface(Y).fifo_rd_ptr - 1, ((slot + GU + b * BLOCK) >> 4) - 1)));
-                    MATH((xp::down_block()));
+                    for (uint32_t half = 0; half < halves; ++half) {
+                        UNPACK((xp::down_block(get_local_cb_interface(Y).fifo_rd_ptr + half * (2048 >> 4) - 1, ((slot + GU + b * BLOCK) >> 4) - 1)));
+                        MATH((xp::down_half(half)));
+                    }
                     tile_regs_commit();
                     tile_regs_wait();
-                    for (uint32_t c = 0; c < 4; ++c) pack_tile<true>(c, OUT, 2 * (b * 4 + c) + half);
+                    for (uint32_t c = 0; c < 4; ++c) pack_tile<true>(c, OUT32, b * 4 + c);
                     tile_regs_release();
                 }
-                cb_pop_front(Y, 1);
+                cb_pop_front(Y, 2);
             }
 #ifdef TRISC_UNPACK
             ckernel::tensix_sync();
@@ -103,6 +104,8 @@ void kernel_main() {
 #endif
         }
         pack_reconfig_l1_acc(0);
+        UNPACK((get_local_cb_interface(X32).fifo_rd_ptr = x));
+        PACK((get_local_cb_interface(OUT32).fifo_wr_ptr = out));
         cb_pop_front(X32, CAPT);
         cb_push_back(OUT32, CAPT);
         cb_wait_front(OUT32, CAPT);
