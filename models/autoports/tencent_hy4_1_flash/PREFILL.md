@@ -276,6 +276,9 @@ inputs). P_OUT16=1 gives the old form.
   all 913 scored positions of the 13 cases of n1_edge and n1_soak: 0.0323 on X. A single prompt says less: on X the KL of mixed4k 3150 lies
   between 0.0798 and 0.0881 when only the chunk edges change.
 - Host checks: L1 0 findings at all sizes; every tile delivered once; stack_build 0 overflow.
+- **The shuffle alone, measured** (p_sbf8, 4599aed811d, 2026-12-26 19:03, all tiles delivered right, mean of three runs each, bf16 -> bfp8, us): out 177 -> 117 at 2048,
+  65 -> 51 at 512, 29 -> 35 at 128 (single runs 21 to 53: no difference to be seen). So -60 at 2048 against -57 expected: 4.9 ms a chunk for 82 of them, by proportion;
+  1.2 ms at 512, nothing at 128. The shuffle in, if it follows: 148 -> 98 at 2048 (4.1 ms), 54 -> 47 at 512. The gain in the chain and the KL are still open (p_b8_*).
 
 ### Sparse attention past position 2048: prediction and plan (2026-12-26 10:40, before n1_lengths ran)
 
