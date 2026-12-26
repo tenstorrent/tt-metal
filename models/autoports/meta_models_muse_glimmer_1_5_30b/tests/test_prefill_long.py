@@ -29,7 +29,9 @@ try:
     w = {l: {k: L.upload(mesh, lambda: 1 / 0, "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"} for l in layers}
     blocks = N // 128 + 8
     kv = {l: KV.allocate(mesh, blocks) for l in layers}
-    pf = P.Prefill(mesh, ck, w, kv, embed=D.embed_tensors(mesh, ck), max_pos=N)
+    last = ttnn.from_torch(torch.zeros(1, 1, 1, L.H), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+    pf = P.Prefill(mesh, ck, w, kv, embed=D.embed_tensors(mesh, ck), max_pos=N, last=None if mode == "stages" else last)
     C, ids, table = pf.max_tokens, np.arange(pf.max_tokens) + 1000, np.random.default_rng(0).permutation(blocks)
     starts = sorted({min(N - 8 * C, round(N * i / 16 / C) * C) for i in range(17)})
     print("LONG loaded", flush=True)
