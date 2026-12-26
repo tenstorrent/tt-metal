@@ -29,7 +29,7 @@ def main(first, last, T, text, used_tokens=None):
     import ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
-    from models.autoports.tencent_hy4_1_flash.tt.prefill.device import Stage, dram
+    from models.autoports.tencent_hy4_1_flash.tt.prefill.device import GRID, Stage, dram
     from models.autoports.tencent_hy4_1_flash.tt.prefill.swa import Swa
     from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
@@ -97,8 +97,17 @@ def main(first, last, T, text, used_tokens=None):
                 out.append(np.stack([v[:, q // 2 * 4 : q // 2 * 4 + 4, q % 2] for q in range(8)], 1).reshape(4, 32).T)
             return np.concatenate(out)
 
+        tickets = np.zeros(4, np.int64)  # of the experts' workers: tasks taken, late answers for them, rows sent, late answers for them
+
+        def count(name):
+            """an answer is late when the atomics' barrier has passed and the word is still the old one"""
+            if name == "experts":
+                w = st.read()[:, [GRID.index(k) for k in c.mlp.workers], 0x1100 // 4 : 0x1100 // 4 + 14].astype(np.int64)  # STAMPS
+                tickets[:] += [w[..., 4].sum(), w[..., 7].sum(), 4 * T * 16, w[..., 13].sum()]
+
         def each(l, name):
             """behind every program: what it left, against the golden's stage where there is one"""
+            count(name)
             k = c.kind(l)
             x = lambda: st.read().view(np.uint8).reshape(4, 110, -1)
             gold = lambda n: g.stage(l, n)[:T].float().numpy()
@@ -161,10 +170,11 @@ def main(first, last, T, text, used_tokens=None):
                 junk[:, :, : 0x1000 // 4] = st.read()[:, :, : 0x1000 // 4]
                 st.fill(junk)
                 ttnn.synchronize_device(m)
-                c.run(lambda l, name: None, lambda l, name: print(f"{kind}: layer {l} {name}", flush=True))
+                c.run(lambda l, name: count(name), lambda l, name: print(f"{kind}: layer {l} {name}", flush=True))
                 same = np.array_equal(residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R), residual(clean.view(np.uint8).reshape(4, 110, -1), f, R))
                 print(f"RES on used memory ({kind}): residual {'equal' if same else 'DIFFERENT'}", flush=True)
                 bad += [] if same else [kind]
+        print(f"RES tickets: {tickets[0]} tasks, {tickets[1]} answers late; {tickets[2]} rows, {tickets[3]} answers late")
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
