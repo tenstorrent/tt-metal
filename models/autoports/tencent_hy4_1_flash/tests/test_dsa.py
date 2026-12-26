@@ -1,0 +1,340 @@
+"""The DSA attention block alone (K cores and lanes; tt/kernels/d_map.h), all four chips, one user.
+
+  python tests/test_dsa.py <layer> [text | tokens of context] [positions, comma separated]
+
+W cores are played by d_standin.cpp. A text: its golden stages. A number: a context of that many tokens made of the golden
+keys and latents of mixed4k, repeated with noise. Blocks lie at random places of the pool; the tested tokens' rows are
+garbage before. Checks: the scores, the chosen groups against an exact choice from the device's own scores (equal scores:
+lower id), the output per head against fp64 on that choice, attn_heads against the golden, the new rows in DRAM."""
+import faulthandler, functools, os, re, sys, threading
+import numpy as np, torch, ttnn
+from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, load_cfg, rope_tables
+from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
+from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
+
+print = functools.partial(print, flush=True)
+HERE = os.path.dirname(os.path.abspath(__file__))
+KD = os.path.join(os.path.dirname(HERE), "tt/kernels/")
+
+
+def _map():
+    env = {}
+    for body in re.findall(r"constexpr uint32_t ([^;(]*);", re.sub(r"//.*", "", open(KD + "d_map.h").read())):
+        for part in body.split(","):
+            k, v = part.split("=")
+            env[k.strip()] = eval(v, {}, env)
+    return type("M", (), env)
+
+
+M = _map()
+KC = [(x, y) for y in range(6, 10) for x in range(2, 6)] + [(x, y) for y in (7, 8) for x in range(7, 11)]
+LC = [(4, 0), (5, 0)]
+WC = [(c, n) for bank in w_cores() for c, n in bank]
+IN, KEEP = 3584, 4352
+
+
+def bf16(x):
+    u = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+f32 = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
+
+
+def bfp8(x):
+    """[n, 16, 128] keys -> pages [n, 2176] of four [16 x 32] tiles, and the values they hold"""
+    v = x.reshape(-1, 16, 4, 2, 16).transpose(0, 2, 3, 1, 4)  # page, tile, face, row, 16
+    e = np.floor(np.log2(np.maximum(np.abs(v).max(-1), 1e-30))).astype(np.int32)
+    m = np.clip(np.rint(np.abs(v) * np.exp2(6.0 - e)[..., None]), 0, 127).astype(np.uint8)
+    back = (np.sign(v) * m * np.exp2(e - 6.0)[..., None]).astype(np.float32)
+    n = len(v)
+    page = np.concatenate([(e + 127).astype(np.uint8).reshape(n, 4, 32), (m | ((v < 0).astype(np.uint8) << 7)).reshape(n, 4, 512)], -1)
+    return page.reshape(n, -1), back.transpose(0, 3, 1, 2, 4).reshape(n, 16, 128)
+
+
+def l1(m, cores, a):
+    a = torch.from_numpy(np.ascontiguousarray(a).view(np.int32))[:, None]
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs(cores), [1, a.shape[-1]], ttnn.ShardOrientation.ROW_MAJOR))
+    return ttnn.from_torch(a, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=mc, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
+
+
+def back(t, n):
+    return np.stack([ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(n, -1) for x in ttnn.get_device_tensors(t)])
+
+
+def order(cores):  # a sharded tensor's shards follow the core range set, not the list
+    return cores
+
+
+def inputs(layer, what, positions):
+    ck, c = Checkpoint(), load_cfg()
+    p = f"model.layers.{layer}.self_attn."
+    w = lambda n: ck.raw(p + n).float()
+    g = Golden(what if not what.isdigit() else "mixed4k")
+    st = lambda n: g.stage(layer, n).float()
+    T0 = len(g.tokens)
+    T = int(what) if what.isdigit() else T0
+    lat, kr, key = st("latent").numpy(), st("k_rot").numpy(), st("index_group_keys").numpy()
+    if T > T0:
+        rng = np.random.default_rng(1)
+        n = -(-T // T0)
+        tile = lambda x, s: np.concatenate([x + (rng.standard_normal(x.shape).astype(np.float32) * s * x.std() if i else 0) for i in range(n)])
+        lat, kr, key = tile(lat, 0.1)[:T], tile(kr, 0.05)[:T], tile(key[: T0 // 4], 0.3)[: T // 4]
+    pos = np.array(positions)
+    src = np.minimum(pos, T0 - 1) if T == T0 else pos % T0  # the token whose activations are used
+    h, qr = st("attn_in")[src], st("q_a_norm")[src]
+    raw = torch.cat([h @ w(n).T for n in ("kv_a_proj_with_mqa.weight", "compressed_indexer.token_key_projection.weight", "compressed_indexer.head_weight_projection.weight")], 1)
+    kv = np.zeros((len(pos), 736), np.float32)
+    kv[:, :720] = raw.numpy()
+    iq = (qr @ w("compressed_indexer.query_projection.weight").T).numpy()  # [n, 2048] before the rotation
+    cs = lambda q: [t.numpy() for t in rope_tables(torch.from_numpy(np.asarray(q)), c.rope, c.theta_dsa)]
+    q = st("q")[torch.from_numpy(src)].numpy()
+    kvb = w("kv_b_proj.weight").numpy().reshape(32, 448, 512)
+    return dict(T=T, lat=lat, kr=kr, key=key, pos=pos, kv=kv, iq=iq, rope=cs(pos), rope4=cs(pos // 4 * 4), q=q, kvb=kvb, qv=np.einsum("nhd,hdl->nhl", q[..., :192], kvb[:, :192]),
+                nw=w("kv_a_layernorm.weight").numpy(), sink=w("learnable_sink_param").numpy(), heads=st("attn_heads")[torch.from_numpy(src)].numpy() if T == T0 else None)
+
+
+def main():
+    torch.set_num_threads(8)
+    layer, what = int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "mixed4k"
+    positions = [int(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else [2, 1000, 2047, 2049, 2052, 2600, 3333, 4095]
+    G = inputs(layer, what, positions)
+    N, T, pos = len(positions), G["T"], G["pos"]
+    assert list(positions) == sorted(positions) and max(positions) < T
+    rng = np.random.default_rng(0)
+    nb = -(-T // 256)
+    pt = rng.permutation(nb + 7)[:nb]  # block -> place in the pool
+    pool, slot = nb + 7, 3
+    # rows as the pool holds them; the tested tokens' own rows are garbage
+    rows = np.zeros((nb * 256, 576), np.uint16)
+    rows[:T] = np.concatenate([bf16(G["lat"]), bf16(G["kr"])], 1)
+    good = rows[pos].copy()
+    rows[pos] = bf16(rng.standard_normal((N, 576)) * 30)
+    key = np.zeros((nb * 64, 128), np.float32)
+    key[: len(G["key"])] = G["key"][: nb * 64]
+    lay = lambda r: r.reshape(4, 36, 16).transpose(1, 0, 2)
+    lat_pages = np.zeros((4, pool * 16, 4608 // 4), np.uint32)
+    key_pages = np.zeros((4, pool, 2176 // 4), np.uint32)
+    keyq = np.zeros_like(key)
+    rg = rows.reshape(nb, 16, 4, 4, 36, 16)  # block, slot, chip, token, piece, 16
+    for c in range(4):
+        a = rg[:, :, c].transpose(0, 1, 3, 2, 4).reshape(nb * 16, -1)
+        lat_pages[c].reshape(pool, 16, -1)[pt] = np.ascontiguousarray(a).view(np.uint32).reshape(nb, 16, -1)
+        pg, v = bfp8(key.reshape(nb, 16, 4, 128)[:, :, c])
+        key_pages[c][pt] = np.ascontiguousarray(pg).view(np.uint32)
+        keyq.reshape(nb, 16, 4, 128)[:, :, c] = v
+    # W cores' parts
+    wi = np.zeros((4, 32, N, IN), np.uint8)
+    part = lambda n, x: (lambda r: (x[None] * r).astype(np.float32))((lambda r: r / r.sum(0))(rng.uniform(0.5, 1.5, (n, 1, x.shape[-1]))))
+    qfull = np.concatenate([bf16(G["qv"]), bf16(G["q"][..., 192:])], -1)  # [n, 32, 576]
+    kvp = part(32, G["kv"])  # [32, n, 736]
+    iqp = part(4, G["iq"])
+    for c in range(4):
+        for w in range(32):
+            b, r = w // 4, w % 4
+            x = [kvp[w], iqp[r][:, (c * 8 + b) * 64 :][:, :64], qfull[:, c * 8 + b, r * 128 :][:, :128], qfull[:, c * 8 + b, 512:]]
+            wi[c, w] = np.concatenate([np.ascontiguousarray(v).view(np.uint8).reshape(N, -1) for v in x], 1)
+    # K cores' memory
+    km = np.zeros((24, M.SIZE // 4), np.uint32)
+    put = lambda off, a: km.__setitem__((slice(None), slice(off // 4, off // 4 + a.size)), a)
+    u32 = lambda a: np.ascontiguousarray(a).reshape(-1).view(np.uint32)
+    ptab = np.zeros(4096, np.uint16)
+    ptab[:nb] = pt
+    put(M.PT + slot * 8192, u32(ptab))
+    put(M.ONES, u32(bf16(np.ones(1024))))
+    put(M.LATW, u32(G["nw"].astype(np.float32)))
+    for i in range(N):
+        put(M.ITD + i * 1024, u32(np.concatenate([G["rope"][0][i], G["rope"][1][i], G["rope4"][0][i], G["rope4"][1][i]]).astype(np.float32)))
+    PERIOD, LEAD = int(float(os.environ.get("PERIOD_US", 60 + T / 16384)) * 1350), int(3.2 * 1350)
+    P, NO, FP = ttnn.DataMovementProcessor, ttnn.NOC, ttnn.KernelDescriptor.SourceType.FILE_PATH
+    with mesh("FABRIC_1D_RING") as m:
+        dram = lambda a: ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
+        dl, dk = dram(lat_pages), dram(key_pages)
+        for i in range(N):
+            put(M.TABLE + i * 32, np.array([pos[i], slot, dl.buffer_address(), dk.buffer_address()], np.uint32))
+        # shards are placed in the order of the core range set: put every core's data by its place there
+        kb = l1(m, KC, np.broadcast_to(km, (4, *km.shape)).copy())
+        lb = l1(m, LC, np.zeros((4, 2, M.L_SIZE // 4), np.uint32))
+        wl = [c for c, _ in WC]
+        wb = l1(m, wl, np.zeros((4, 32, M.W_SIZE // 4), np.uint32))
+        wd = l1(m, wl, wi.reshape(4, 32, -1).copy().view(np.uint32))
+        res = l1(m, wl, np.zeros((4, 32, (1024 + N * KEEP) // 4), np.uint32))
+        xy = lambda c: noc(m, c)[0] | noc(m, c)[1] << 8
+        box = lambda a, b: xy(a) | xy(b) << 16
+        t32 = ttnn.Tile
+
+        def cb(i, dt, shape):
+            s = t32(shape).get_tile_size(dt)
+            return ttnn.CBDescriptor(total_size=s, core_ranges=crs(KC), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=s, tile=ttnn.TileDescriptor(t32(shape)))])
+
+        sig = lambda i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=crs(KC), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
+        cbs = [cb(M.C_F32, ttnn.float32, (32, 32)), cb(M.C_Q, ttnn.bfloat16, (16, 32)), cb(M.C_KEY, ttnn.bfloat8_b, (32, 16)), cb(M.C_L, ttnn.bfloat16, (32, 32)),
+               cb(M.C_INT, ttnn.uint32, (32, 32)), cb(M.C_S, ttnn.float32, (4, 16)), cb(M.C_O32, ttnn.float32, (32, 32)), cb(M.C_ROW16, ttnn.bfloat16, (4, 16)),
+               cb(M.C_INTO, ttnn.uint32, (16, 16)), cb(M.C_P, ttnn.bfloat16, (32, 32)), sig(M.KR, M.RINGP), sig(M.SA, 64), sig(M.SB, 64)]  # fmt: skip
+        dm = lambda n, risc: ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[NO.NOC_0, NO.NOC_1][n])
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in (M.C_F32, M.C_INT):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True)
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
+        prog = ttnn.MeshProgramDescriptor()
+        for chip in range(4):
+            common = [kb.buffer_address(), lb.buffer_address(), wb.buffer_address(), N, chip, box((2, 6), (5, 9)), box((7, 7), (10, 8))] + [xy(c) for c in KC + LC + wl]
+            ks = []
+
+            def add(src, cores, args, cfg, ct=(), defs=()):
+                ra = ttnn.RuntimeArgs()
+                for i, (x, y) in enumerate(cores):
+                    ra[x][y] = args(i, (x, y))
+                ks.append(ttnn.KernelDescriptor(kernel_source=src, source_type=FP, core_ranges=crs(cores), compile_time_args=list(ct), defines=list(defs), runtime_args=ra, common_runtime_args=common, config=cfg))
+
+            add(KD + "d_lane.cpp", LC, lambda i, c: [i], dm(1, 0), defs=[("SEND", "1")])
+            add(KD + "d_lane.cpp", LC, lambda i, c: [i], dm(0, 1), defs=[("SEND", "0")])
+            add(KD + "d_a.cpp", KC, lambda i, c: [i], dm(0, 1))
+            add(KD + "d_b.cpp", KC, lambda i, c: [i], dm(1, 0))
+            add(KD + "d_compute.cpp", KC, lambda i, c: [i], cc)
+            for n in (0, 1):
+                add(HERE + "/d_standin.cpp", [c for c, k in WC if k != n], lambda i, c: [wl.index(c), wd.buffer_address(), res.buffer_address()], dm(n, 1 - n), ct=[PERIOD, LEAD])
+            p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
+            for h, c in enumerate(LC):
+                for d in (1, 3):
+                    p.kernels[0].runtime_args[c[0]][c[1]].extend(ttnn.setup_fabric_connection(m, nid(chip), nid(chip + d), h, p, ttnn.CoreCoord(*c)))
+            k = ttnn.MeshCoordinate(0, chip)
+            prog[ttnn.MeshCoordinateRange(k, k)] = p
+
+        def stalled():
+            faulthandler.dump_traceback()
+            os._exit(125)
+
+        tm = threading.Timer(40, stalled)
+        tm.daemon = True
+        tm.start()
+        ttnn.generic_op([kb, lb, wb, wd, res, dl, dk], prog)
+        print("RES launched")
+        ttnn.synchronize_device(m)
+        tm.cancel()
+        kg, rg_, lg = back(kb, 24), back(res, 32), back(lb, 2)
+        after = [ttnn.to_torch(x).numpy().astype(np.int64).astype(np.uint32).reshape(pool * 16, -1) for x in ttnn.get_device_tensors(dl)]
+    check(G, layer, N, pos, T, pt, keyq, kg, rg_, lg, after, lat_pages, good, PERIOD)
+
+
+def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, PERIOD):
+    fail = []
+    # memory state after the run belongs to the last item: scores, lists
+    p, own = int(pos[-1]), int(pos[-1]) // 4
+    inv = {int(b): i for i, b in enumerate(pt)}
+    word = lambda off, n: kg[:, :, off // 4 : off // 4 + n]
+    if own > 511:
+        y = np.full(own, 0, np.uint32)
+        for c in range(4):
+            n = (own + 3 - c) // 4
+            for j in range(24):
+                nbj = max(0, -(-(-(-n // 16) - j) // 24))
+                for i in range(-(-nbj // 4)):
+                    s = kg[c, j, (M.SCORES + i * 256) // 4 :][:64]
+                    for w in range(64):
+                        g = ((j + (i * 4 + 2 * (w & 1) + (w >> 5)) * 24) << 4) + (w & 14) + (w >> 4 & 1)
+                        if g < n:
+                            y[g * 4 + c] = s[w]
+        dev = y.copy().view(np.float32).astype(np.float64) - 96
+        cs, sn = G["rope"][0][-1], G["rope"][1][-1]
+        q = G["iq"][-1].reshape(16, 128).astype(np.float64).copy()
+        r = q[:, 64:].copy()
+        q[:, 64::2], q[:, 65::2] = r[:, 0::2] * cs[0::2] - r[:, 1::2] * sn[0::2], r[:, 1::2] * cs[1::2] + r[:, 0::2] * sn[1::2]
+        hw = G["kv"][-1][704:720].astype(np.float64) / np.sqrt(2048)
+        ref = np.maximum(q @ keyq[:own].astype(np.float64).T, 0).T @ hw
+        e = np.abs(dev - ref)
+        print(f"RES scores of {own} groups: range {ref.min():.2f}..{ref.max():.2f}, error max {e.max():.1e} mean {e.mean():.1e}")
+        fail += ["scores"] * bool(not e.max() < 0.05)
+        want = set(np.lexsort((np.arange(own), -y.astype(np.int64)))[:511].tolist())
+    else:
+        want = set(range(own))
+    got, lists = set(), []
+    for c in range(4):
+        nt = kg[c, 0, M.HDR2 // 4 :][:2]
+        l = kg[c, 0, M.LST // 4 :][: nt[0]]
+        ids = [(inv[int(x) >> 4] * 16 + (int(x) & 15)) * 4 + c for x in l]
+        lists.append(len(ids))
+        got |= set(ids)
+        same = all((kg[c, j, M.LST // 4 :][: nt[0]] == l).all() and (kg[c, j, M.HDR2 // 4 :][:2] == nt).all() for j in range(24))
+        fail += ["lists differ between cores"] * (not same) + ["double"] * (len(set(ids)) != len(ids))
+    okset = got == want | {own}
+    print(f"RES chosen groups per chip {lists}, exact choice from the device's scores: {okset}" + ("" if okset else f" missing {sorted(want - got)[:5]} extra {sorted(got - want - {own})[:5]}"))
+    fail += ["choice"] * (not okset)
+    cut = kg[0, 23, M.CUT // 4 :][:8]
+    if own > 511:
+        print(f"RES cut window {cut[0]:#x}..{cut[1]:#x} shift {cut[2]}, {cut[5]} of {cut[4]} candidates wanted")
+    # output of every item; the set of the earlier items is recomputed on the host
+    keep = rg[:, :, 1024 // 4 :].reshape(4, 32, N, -1)
+    num = f32(keep[..., :1024].copy().view(np.uint16)).reshape(4, 32, N, 4, 512).astype(np.float64)
+    den = keep[..., 1024:1088].copy().view(np.float32).reshape(4, 32, N, 4, 16).astype(np.float64)
+    fail += ["parts of a bank differ"] * (not all((keep[:, r::4] == keep[:, 0::4]).all() for r in range(4))) + ["divisor row"] * (not (den == den[..., :1]).all())
+    num, den = num[:, 0::4].sum(3).transpose(2, 0, 1, 3).reshape(N, 32, 512), den[:, 0::4, :, :, 0].sum(3).transpose(2, 0, 1).reshape(N, 32)
+    o = num / (den + np.exp(G["sink"].astype(np.float64)))[..., None]
+    for i in range(N):
+        q_, o_ = int(pos[i]), int(pos[i]) // 4
+        if i == N - 1:
+            sel = np.array(sorted(got))
+        else:
+            cs, sn = G["rope"][0][i], G["rope"][1][i]
+            q = G["iq"][i].reshape(16, 128).astype(np.float64).copy()
+            r = q[:, 64:].copy()
+            q[:, 64::2], q[:, 65::2] = r[:, 0::2] * cs[0::2] - r[:, 1::2] * sn[0::2], r[:, 1::2] * cs[1::2] + r[:, 0::2] * sn[1::2]
+            s = np.maximum(q @ keyq[:o_].astype(np.float64).T, 0).T @ G["kv"][i][704:720].astype(np.float64)
+            sel = np.r_[np.arange(o_) if o_ <= 511 else np.argsort(-s, kind="stable")[:511], o_]
+        tok = (sel[:, None] * 4 + np.arange(4)).reshape(-1)
+        tok = tok[tok <= q_]
+        L, R = G["lat"][tok].astype(np.float64), G["kr"][tok].astype(np.float64)
+        if T > 4096:  # the new token's row is the source token's
+            L[tok == q_], R[tok == q_] = f32(good[i][:512]), f32(good[i][512:])
+        S = (G["qv"][i] @ L.T + G["q"][i][:, 192:].astype(np.float64) @ R.T) / 16
+        E = np.exp(S)
+        w = E @ L / (E.sum(1) + np.exp(G["sink"]))[:, None]
+        rel = np.linalg.norm(o[i] - w, axis=1) / np.linalg.norm(w, axis=1)
+        line = f"RES pos {q_:7d}: o per head, error median {np.median(rel):.1e} max {rel.max():.1e}"
+        if G["heads"] is not None:
+            v = np.einsum("hl,hvl->hv", o[i], G["kvb"][:, 192:])
+            r = np.linalg.norm(v - G["heads"][i]) / np.linalg.norm(G["heads"][i])
+            line += f"; attn_heads against the golden {r:.1e}"
+        print(line)
+        fail += ["o"] * bool(not rel.max() < 3e-2)
+    # rows written
+    bad = 0
+    for i in range(N):
+        g = int(pos[i]) // 4
+        page = int(pt[pos[i] // 256]) * 16 + (g // 4) % 16
+        r = after[g % 4][page].copy().view(np.uint16).reshape(36, 4, 16)[:, pos[i] % 4].reshape(-1)
+        d = np.abs(f32(r) - f32(good[i]))
+        if T == 4096 or T < 4096:
+            bad += int((d > 2e-2 * np.abs(f32(good[i])) + 2e-2).sum())
+        lat_pages[g % 4][page].view(np.uint16).reshape(36, 4, 16)[:, pos[i] % 4] = r.reshape(36, 16)
+    other = sum(int((after[c] != lat_pages[c]).sum()) for c in range(4))
+    print(f"RES new rows: {bad} values off, {other} other words of the pool changed")
+    fail += ["rows"] * bool(bad or other)
+    # times
+    t = rg[:, :, 16 : 16 + 4 * N].reshape(4, 32, N, 4).astype(np.int64)
+    t0 = t[..., 0].min(1)
+    print("RES o on the W cores after [us], worst chip:", np.round((t[..., 1].max(1) - t0).max(0) / 1350, 2).tolist())
+    st = word(M.STAMPS, 48 * N).reshape(4, 24, N, 48).astype(np.int64)
+    ls = lg[:, 0:2, M.L_STAMPS // 4 :][:, :, : 4 * N].reshape(4, 2, N, 4).astype(np.int64)
+    names = {"a": {1: "keys read", 2: "P sent", 3: "columns sent"}, "b": {1: "sums passed on", 2: "scored", 3: "lists sent", 4: "hub: histograms in", 5: "hub: chips in", 6: "hub: cut", 7: "hub: list 1", 8: "hub: list 2", 9: "P sent", 10: "columns sent"},
+             "t": {0: "sums here", 1: "index query here", 2: "scored", 3: "unit ready", 4: "units done", 5: "columns done"}}  # fmt: skip
+    for i in sorted({N - 1, max(0, N - 2)}):
+        print(f"RES times of pos {pos[i]} [us]: first, median, last over the cores of chip 0")
+        for l, k in (("index query sent", 0), ("qv sent", 1), ("sums to W", 2)):
+            print(f"RES   lane {l:22s}", np.round((ls[0, :, i, k] - t0[0, i]) / 1350, 2).tolist())
+        for b, (who, d) in enumerate(names.items()):
+            for k, n in d.items():
+                v = st[0, :, i, b * 16 + k]
+                v = v[v != 0]
+                if len(v):
+                    v = (v - t0[0, i]) / 1350
+                    print(f"RES   {who} {n:24s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
+    print("RES", "FAIL " + str(sorted(set(fail))) if fail else "PASS")
+    sys.exit(bool(fail))
+
+
+if __name__ == "__main__":
+    main()
