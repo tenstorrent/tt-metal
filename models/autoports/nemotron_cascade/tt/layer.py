@@ -68,7 +68,7 @@ def run(
     union_wave=0,
     read_noc0=True,
     prompt_groups=False,
-    route_pipeline=False,
+    route_pipeline=True,
     whole_experts=False,
     line_exchange=0,
     buffer_wave=True,

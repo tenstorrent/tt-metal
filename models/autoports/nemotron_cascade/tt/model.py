@@ -71,7 +71,7 @@ class Model:
         self.prefix_slots = prefix_slots
         self.grouped = grouped
         if bulk is None:
-            bulk = os.environ.get("CASCADE_BULK", "0") == "1"
+            bulk = os.environ.get("CASCADE_BULK", "1") == "1"
         self.bulk = grouped and bulk
         if fp32_residual is None:
             fp32_residual = os.environ.get("CASCADE_FP32_RESIDUAL", "0") == "1"
