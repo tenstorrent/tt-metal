@@ -128,6 +128,14 @@ struct AttendC {
     static inline void here(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
     static inline void readback() { ready(); tell(bnd::H_X); here(bnd::H_X); }
     static inline void to_pack() { tile_regs_commit(); tile_regs_wait(); }
+    // DEST's first n tiles as bf16 to `to`; not inlined: the user cores' code is near the end of the kernel config buffer
+    __attribute__((noinline)) static void out16(uint32_t n, uint32_t to) {
+        to_pack();
+        pack_reconfig_data_format<true>(A_IN1);
+        for (uint32_t k = 0; k < n; ++k) { wr_at(A_IN1, to + k * 2048); pack_tile<true>(k, A_IN1, 0); }
+        tile_regs_release();
+        readback();
+    }
     static inline void constants() {
         MATH((sfpi::vConstFloatPrgm0 = ckernel::sfpu::EXP_21F_ONE_LN2 / 16));
         MATH((sfpi::vConstFloatPrgm1 = ckernel::sfpu::EXP_21F_C1));
@@ -150,47 +158,33 @@ struct AttendC {
 #if U_ROT > 1
     void rotary_split() const {
         begin_sfpu(A_IN1);
-        pack_reconfig_data_format<true>(A_IN1);
         tile_regs_acquire();
         for (uint32_t t = 0; t < 2; ++t) { rd_at(A_IN1, B + UQT + (16 + t) * 2048); copy_tile(A_IN1, 0, t); }
         BSFPU(a_rotary_split);
-        to_pack();
-        for (uint32_t t = 0; t < 2 * U_ROT; ++t) { wr_at(A_IN1, B + UQM + t * 2048); pack_tile<true>(t, A_IN1, 0); }
-        tile_regs_release();
-        readback();
+        out16(2 * U_ROT, B + UQM);
     }
 #endif
     // S = Q . L^T of n units at once, their exponentials
     void scores(uint32_t units, uint32_t n, uint32_t valid) const {
         reconfig_full_operand<SrcOrder::Reverse>(A_IN0, A_IN1);
-        pack_reconfig_data_format<true>(A_IN1);
         matmul_block_init(A_IN0, A_IN1, 1, n, 1, 1);
         UNPACK((_llk_unpack_AB_matmul_set_in1_column_stride_(2048 >> 4, 18)));
         tile_regs_acquire();
-#if U_ROT > 1
-        for (uint32_t j = 0; j < 2 * U_ROT; ++j) {
-            rd_at(A_IN0, B + UQM + j * 2048);
-            rd_at(A_IN1, units + (16 + (j & 1)) * 2048);
-            matmul_block(A_IN0, A_IN1, 0, 0, 0, 1, n, 1, 1);
-        }
-#endif
-        for (uint32_t j = U_ROT > 1 ? 2 : 0; j < 18; ++j) {
-            const uint32_t t = j < 2 ? 16 + j : j - 2;
-            rd_at(A_IN0, B + UQT + t * 2048);
+        constexpr uint32_t R = 2 * U_ROT;  // the rotary part first, in U_ROT passes
+        for (uint32_t j = 0; j < R + 16; ++j) {
+            const uint32_t t = j < R ? 16 + (j & 1) : j - R;
+            rd_at(A_IN0, B + (U_ROT > 1 && j < R ? UQM + j * 2048 : UQT + t * 2048));
             rd_at(A_IN1, units + t * 2048);
             matmul_block(A_IN0, A_IN1, 0, 0, 0, 1, n, 1, 1);
         }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         MATH((constants()));
         for (uint32_t k = 0; k < n; ++k) MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::a_exp, k, VectorMode::RC_custom, valid - k * 32 > 32 ? 32 : (int)(valid - k * 32))));
-        to_pack();
-        for (uint32_t k = 0; k < n; ++k) { wr_at(A_IN1, B + UPT + k * 2048); pack_tile<true>(k, A_IN1, 0); }
-        tile_regs_release();
         UNPACK((_llk_unpack_AB_matmul_set_in1_column_stride_(2048 >> 4, 1)));
-        readback();
+        out16(n, B + UPT);
     }
     // the n units' P . L (ct tiles from d on) or P . 1, onto the sums so far
-    void product(uint32_t in1, uint32_t step, uint32_t n, uint32_t ct, uint32_t to, bool first) const {
+    __attribute__((noinline)) void product(uint32_t in1, uint32_t step, uint32_t n, uint32_t ct, uint32_t to, bool first) const {
         matmul_block_init(A_IN0, A_IN1, 0, ct, 1, 1);
         tile_regs_acquire();
         for (uint32_t k = 0; k < n; ++k) {
@@ -238,15 +232,11 @@ struct AttendC {
         // as bf16 for the owner chips
         readback();
         begin_sfpu();
-        pack_reconfig_data_format<true>(A_IN1);
         for (uint32_t k = 0; k < 2; ++k) {
             tile_regs_acquire();
             for (uint32_t j = 0; j < 8; ++j) load(B + UOS + (k * 8 + j) * T32, j);
-            to_pack();
-            for (uint32_t j = 0; j < 8; ++j) { wr_at(A_IN1, B + UOB + (k * 8 + j) * 2048); pack_tile<true>(j, A_IN1, 0); }
-            tile_regs_release();
+            out16(8, B + UOB + k * 8 * 2048);
         }
-        ready();
         tell(FR_A);
         tell(FR_B);
     }
