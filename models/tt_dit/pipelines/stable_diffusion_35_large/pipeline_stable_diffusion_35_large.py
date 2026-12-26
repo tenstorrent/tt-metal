@@ -21,7 +21,7 @@ from models.tt_dit.models.transformers.transformer_sd35 import SD35Checkpoint
 from models.tt_dit.models.vae.vae_sd35 import VAEDecoderAdapter
 from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
-from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, distribute_cfg
+from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, distribute_cfg, submesh_shape
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
 from models.tt_dit.pipelines.stable_diffusion_35_large.text_encoder import TextEncoder
@@ -84,7 +84,13 @@ class StableDiffusion3PipelineConfig:
         preset = _PRESETS.get(tuple(mesh_shape), {})
 
         if dit_parallel_config is None:
-            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"])
+            dit_parallel_config = DiTParallelConfig.from_tuples(
+                cfg=preset["cfg"] if cfg_enabled else (1, preset["cfg"][1]), sp=preset["sp"], tp=preset["tp"]
+            )
+            encoder_shape = submesh_shape(dit_parallel_config)
+        else:
+            encoder_shape = list(mesh_shape)
+            encoder_shape[dit_parallel_config.cfg_parallel.mesh_axis] //= dit_parallel_config.cfg_parallel.factor
 
         # Encoder/VAE always run on a 1x4 (or 4x1) submesh, parallel along the row axis.
         if encoder_parallel_config is None:
@@ -93,9 +99,7 @@ class StableDiffusion3PipelineConfig:
             vae_parallel_config = VAEParallelConfig.from_tuple((4, 1))
 
         # T5 only fits when the submesh has shape (_, 4) — i.e. no reshape needed for CLIP.
-        submesh_shape = list(mesh_shape)
-        submesh_shape[dit_parallel_config.cfg_parallel.mesh_axis] //= dit_parallel_config.cfg_parallel.factor
-        t5_fits = submesh_shape[1] == 4
+        t5_fits = encoder_shape[1] == 4
         if enable_t5_text_encoder is None:
             enable_t5_text_encoder = t5_fits
         elif enable_t5_text_encoder and not t5_fits:
@@ -173,7 +177,7 @@ class StableDiffusion3Pipeline(PipelineAPIMixin):
             assert encoder_shape[0] * encoder_shape[1] == 4, f"Cannot reshape {encoder_shape} to a 1x4 mesh"
             self.encoder_mesh_shape = ttnn.MeshShape(1, 4)
         else:
-            vae_submesh_idx = 1
+            vae_submesh_idx = len(self.submesh_devices) - 1
             self.encoder_mesh_shape = ttnn.MeshShape(*encoder_shape)
         vae_device = self.submesh_devices[vae_submesh_idx]
 

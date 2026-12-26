@@ -254,7 +254,9 @@ class QwenImagePipelineConfig:
         mode = _mode(checkpoint_name)
 
         if dit_parallel_config is None:
-            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"])
+            dit_parallel_config = DiTParallelConfig.from_tuples(
+                cfg=preset["cfg"] if cfg_enabled else (1, preset["cfg"][1]), sp=preset["sp"], tp=preset["tp"]
+            )
 
         if encoder_parallel_config is None:
             encoder_parallel_config = EncoderParallelConfig.from_tuples(
