@@ -110,6 +110,10 @@ tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in
 | 131.1K-131.8K | 741 | 0.00165 | 0.00688 | 99.06 |
 | all | 4075 | 0.00142 | 0.00601 | 98.99 |
 
+The attention before the 8-row tiles (f17f9e0fad7), same text and prefill: KL mean 0.00147, p95 0.00589, top-1 99.07 % over all 4075. The means are
+level, but the p95 of the new code is higher in all six ranges (3 to 22 %), as in all three of the 32K test. So its shorter exp probably costs a little
+accuracy, inside the bounds; an exp with the exact one's bits at the same cost is being tried.
+
 ## Incidents
 - 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
   reset the boards as it does after an unclean exit; that `tt-smi -r` hung past its 300 s limit and device 3 dropped off PCIe. One more
