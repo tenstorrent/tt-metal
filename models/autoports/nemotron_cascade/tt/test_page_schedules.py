@@ -39,7 +39,7 @@ def inputs(root, seed, length):
         yield f"partial-{n}", tokens[:n]
 
 
-def compare(m, seed, root, length, faces):
+def compare(m, seed, root, length, faces, packing):
     mesh = m.mesh
     m.allocate_cache(8225, 128)
     page = next(p for p in (m.prompt.wide, *m.prompt.intermediate, m.prompt.bulk) if p.length == length)
@@ -47,6 +47,8 @@ def compare(m, seed, root, length, faces):
     page.inputs(torch.zeros(length, dtype=torch.int32), 0, 0)
     original = prompt_module.run
     modes = ["control", "packed"] if faces else ["control", "rank", "separate", "staged"]
+    if packing:
+        modes = ["control", "early", "offset", "both", "packet"]
     traces = []
 
     def schedule(mode):
@@ -55,6 +57,9 @@ def compare(m, seed, root, length, faces):
 
         def step(*args, **kwargs):
             if kwargs.get("prompt_groups"):
+                if packing:
+                    kwargs.update(page_pack=min(3, modes.index(mode)), local_moves=int(mode == "packet"))
+                    return original(*args, **kwargs)
                 independent = mode in ("separate", "staged")
                 kwargs.update(
                     packed_rank=mode != "control",
@@ -113,7 +118,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--seed", required=True, type=int)
     p.add_argument("--root", type=Path, default=Path("/tmp/cascade-reference"))
-    p.add_argument("--faces", type=int, choices=[128, 256, 512, 1024])
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--packing", action="store_true")
+    group.add_argument("--faces", type=int, choices=[128, 256, 512, 1024])
     args = p.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -126,7 +133,7 @@ if __name__ == "__main__":
     try:
         model = Model(dev, 16, 1048576, prefix_slots=128)
         try:
-            compare(model, args.seed, args.root, args.faces or 128, bool(args.faces))
+            compare(model, args.seed, args.root, args.faces or 128, bool(args.faces), args.packing)
         finally:
             model.close()
     finally:

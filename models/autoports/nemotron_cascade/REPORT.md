@@ -1,4 +1,4 @@
-Current item — compare prompt schedules and replay the compressed server over HTTP | 2026-12-26T23:27:43Z | Next — integrated validation before maximum context | B1 32768 DRAM 67.00%
+Current item — test next-wave packing in the full 128-token trace | 2026-12-26T23:32:50Z | Next — HTTP teacher metrics and T128 floor | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1636,3 +1636,19 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * First use of qualify.sh on 3c78af28823. Adapter, all 104 layer and active row checks passed in 279.048 s. All 508559360 logit values exactly equal to dc8a1160b03. Short 124/128 .0074504/.0169680, agent 470/479 .0154208/.0195590 and long 354/358 .0024776/.0007621. Recorded B1 step floors from loaded weights 2.93457 ms at 128, 2.95838 at 4096, 3.13041 at 32768, 3.72023 at 131072, 9.22526 at 1048576. This is a combined adapter trial. Include following fixed-peak and link changes before the next serving trial.
 * 578de16505f placement benchmark 14.004 s. The test accidentally used a scalar routing order as the attention row index after the Mamba checks. This sent one residual row where the benchmark required 128, PCC .909. The isolated test now distinguishes the routing setting from the permutation and guards the residual shape before upload. Repeat at 292d50393cf.
+
+### Single-page measurements
+
+* 9dbf460089f exact all 4×3×8×6 configurations on every rank including all padded inputs, persistent and instrumented. 102.021 s, .0283 h device. Means of E1/8/51 medians scaled to 23 layers in ms below, both formats included. Rotation among 90 or 100 workers or reserving 15 cores without down columns for the first slice did not save .5–1.5 ms. Reject all three. Preparing the next tile during up and encoding its row offsets helped repeated inputs .489 ms, more than varied inputs .188 ms. Most of the latter comes from E51. A weighted estimate from 18 BF16 and 5 BFP8_B layers is .144 ms. End-to-end comparison estimate .08 h across all 27 mixed and partial pages, at original weights and chosen precision.
+
+| Work | Control | Early | Offsets | Both |
+|---|---:|---:|---:|---:|
+| Varied | 31.6645 | 31.5180 | 31.6242 | 31.4761 |
+| Varied, packet reuse | 31.6203 | 31.5196 | 31.5927 | 31.5638 |
+| Repeated | 13.3738 | 12.9318 | 13.2800 | 12.8844 |
+| Repeated, packet reuse | 13.2580 | 12.8836 | 13.2134 | 12.8546 |
+
+| Work | Control | Rotate 90 | Rotate 100 | Reserve first |
+|---|---:|---:|---:|---:|
+| Varied | 31.6826 | 31.8890 | 31.8815 | 32.1417 |
+| Repeated | 13.3335 | 13.5555 | 13.5940 | 13.3762 |
