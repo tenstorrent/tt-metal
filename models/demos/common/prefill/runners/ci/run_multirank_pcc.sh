@@ -451,6 +451,24 @@ case "${MODEL}" in
     ;;
 esac
 
+# LAB (CI-only branch): the routed experts variant of each model and forward size. tt-run forwards only TT_* variables, so the
+# others go through RUNNER_ENV. DRISC: the gate/up weights are streamed by the DRAM cores at ordinary DRAM priority. KSPLIT:
+# two down core groups split the intermediate rows; SIZES: the ring and queue sizes measured with it.
+MOE_DRISC="MOE_FLAT_DRISC_GU=1 FLAT_SVC_NO_MPFE=1 TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0"
+MOE_KSPLIT="FLAT_DN_KSPLIT=2 FLAT_DN_KCOLS=7 FLAT_DN_OWNERS=2 FLAT_DN_BANKS=0 FLAT_DN_SLICE_CHAINS=2 FLAT_RS_DEPTH=2"
+MOE_SIZES="FLAT_H_LINK=6 FLAT_FEED_ROW2=4 FLAT_GRING=3. FLAT_DRING=4.00 FLAT_ORDER=1"
+case "${MODEL}${VARIANT}" in
+  kimi_k3_1_packed) MOE_LAB="${MOE_DRISC} ${MOE_KSPLIT} ${MOE_SIZES}" ;;
+  kimi_k3_1*) MOE_LAB="${MOE_DRISC} ${MOE_KSPLIT}" ;;
+  glm53*_packed) MOE_LAB="" ;;
+  glm53*) MOE_LAB="${MOE_DRISC}" ;;
+  glm54*) MOE_LAB="" ;;
+  *) MOE_LAB="" ;;
+esac
+[ "${MOE_LAB_OFF:-0}" = 1 ] && MOE_LAB=""
+for kv in ${MOE_LAB}; do RUNNER_ENV+=" export ${kv};"; done
+echo "MoE experts settings (${MODEL}${VARIANT}): ${MOE_LAB:-main}"
+
 # A perf-only leg has no golden, but still gates its output: the last rank checks that every KV row of its last cache
 # layer it wrote is finite (deepseek_v3_d_p/tt/runners/output_check.py), and the output gate below demands that verdict.
 if [ "${PERF_ONLY}" = 1 ]; then
