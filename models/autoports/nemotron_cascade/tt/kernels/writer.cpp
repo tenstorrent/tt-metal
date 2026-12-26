@@ -37,7 +37,14 @@ inline void collect(uint32_t core) {
         pull(peer, base, dest + peer * 2048);
     }
     noc_async_read_barrier();
-    barrier(core);
+#ifdef EARLY_COLLECT
+    // Normalized columns occupy CB50 throughout the entire program.
+    // No writer will reuse them while a peer is still reading.
+    if constexpr (source != 50)
+#endif
+    {
+        barrier(core);
+    }
     if (core < active) {
         cb_pop_front(source, 1);
     }
@@ -61,7 +68,11 @@ inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool sepa
         }
         noc_async_read_barrier();
     }
+    // In B1 the two up tiles and final down output occupy distinct
+    // CB6 slots for the whole program. Union waves reuse their storage.
+#if !defined(EARLY_COLLECT) || !defined(EARLY_SHARED)
     barrier(core);
+#endif
 }
 #endif
 #endif

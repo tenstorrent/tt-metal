@@ -1,4 +1,4 @@
-Current item — qualify defaults and session tails | 2026-12-26T04:18:13Z | Next — assess grouped overlap and live speed | B1 32768 DRAM 57.92%
+Current item — decode gather barriers | 2026-12-26T04:20:19Z | Next — assess grouped overlap and live speed | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -364,3 +364,6 @@ An additional per-bucket p95 ceiling of .085 applies, based on the worst control
 * 49076b6eb01 sparse input / activation / both, exact T128 E1/E8 at 2.239/2.151, 2.233/2.189, 2.165/2.066 ms. Maximum observed gain with both ~4.8 ms across 23 layers on one read network. Keep the faster two-network dense default at 1.771 ms E1.
 * a21ea23df9e B1 router E1/22/51. Cycles for gate plus selection 19902/19565/20240→16670/16279/16836, total layer excluding TP 116.26/116.16/116.76→113.58/113.90/114.07 µs. Matched routes, weights and outputs including all-equal ties. Enable on B1 for ~58.5 µs expected over 23 layers vs 85 predicted.
 * 48fb555de5c prompt attention valid-row test passed 18 cases. Full KV including untouched positions and active output match T32 for all ranks. Cases cover starts through 32768, row-count boundaries and disabled metadata.
+
+* 48fb555de5c joined partial prompt. All 24 batch-one suffix cases at positions 0 and 128 (session restore) gave zero maximum error over all logits at the final prompt token and three following decode steps. At the observed crossover of 33 rows, cold 56.07→48.27 ms and restored 58.88→48.94. At 127 rows cold 137.96→73.03 and restored 137.89→73.53. Enable from 33 through 127 for page-aligned suffixes. CASCADE_TAIL_MIN=128 selects the separate T32 calls for control comparisons.
+* B1 gather retirement estimate 0.2 h. CB50 keeps one normalized column throughout the program and B1 expert CB6 keeps both up outputs at different offsets from the final down result. Drop the post-read grid rendezvous on these immutable tiles. At 0.8–1.5 µs per barrier, an upper estimate of 60–114 µs per step. Keep the local read completion and every barrier protecting aliased or recycled storage.

@@ -85,6 +85,7 @@ def run(
     head_depth=168,
     dual_expert=None,
     split_gate=True,
+    early_collect=False,
     ablation=None,
     full_cache=False,
     routes=None,
@@ -246,6 +247,8 @@ def run(
         defines.append(("TP_REDUCE", "1"))
     if timing is not None:
         defines.append(("STAGE_TIMES", "1"))
+    if early_collect:
+        defines.append(("EARLY_COLLECT", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
         if union_wave:

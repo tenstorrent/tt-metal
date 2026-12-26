@@ -49,6 +49,7 @@ def profile(
     active_math=None,
     split=None,
     dual_expert=None,
+    early_collect=False,
 ):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     if context and (kind != "*" or not 0 < context <= 1048576):
@@ -98,6 +99,7 @@ def profile(
     args["full_columns"] = full_columns
     args["active_math"] = active_math
     args["split"] = split
+    args["early_collect"] = early_collect
     if idx == 1:
         args["dual_expert"] = dual_expert
 
@@ -136,6 +138,7 @@ def profile(
     if active_math or dual_expert:
         before = [ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(out)]
         args["active_math"] = False
+        args["early_collect"] = False
         args["dual_expert"] = 0
         step(0)
         step(1)
@@ -143,6 +146,7 @@ def profile(
             torch.testing.assert_close(ttnn.to_torch(t).view(32, -1)[:batch], before[i], rtol=0, atol=0)
         print("active math identical", idx, flush=True)
         args["active_math"] = active_math
+        args["early_collect"] = early_collect
         args["dual_expert"] = dual_expert if idx == 1 else 0
     step(0, timing)
     step(1, timing)
@@ -191,6 +195,7 @@ if __name__ == "__main__":
     parser.add_argument("--active-math", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--split", type=int, default=None, choices=[0, 1, 50, 60, 70])
     parser.add_argument("--dual-expert", type=int, nargs="+", default=[None])
+    parser.add_argument("--early-collect", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -222,6 +227,7 @@ if __name__ == "__main__":
                         active_math=opts.active_math,
                         split=opts.split,
                         dual_expert=dual,
+                        early_collect=opts.early_collect,
                     )
     finally:
         ttnn.close_mesh_device(dev)

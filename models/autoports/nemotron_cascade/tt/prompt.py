@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP4 sequence prefill. Mixer state and KV buffers are shared with decode."""
 
+import os
+
 import torch
 
 import ttnn
@@ -16,6 +18,11 @@ class Prompt:
     def __init__(self, model, length=32):
         self.length = length
         self.tail_min = None
+        if length == 128:
+            minimum = int(os.environ.get("CASCADE_TAIL_MIN", "33"))
+            if not 33 <= minimum <= 128:
+                raise ValueError("Expected CASCADE_TAIL_MIN from 33 to 128")
+            self.tail_min = minimum if minimum < 128 else None
         self.model = model
         mesh = model.mesh
         self.collective = Collective(mesh, 32, model.ring_pool)
