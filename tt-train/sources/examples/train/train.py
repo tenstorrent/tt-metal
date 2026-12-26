@@ -534,10 +534,14 @@ def run_training(
     if device_cfg.enable_fsdp:
         print("Sharding model...", flush=True)
         replicate = device_cfg.fsdp_replicate_params
+        fused_linear = device_cfg.fsdp_fused_linear
         for block in model.blocks:
-            ttml.fsdp.fully_shard(block, replicate=replicate)
-        ttml.fsdp.fully_shard(model, replicate=replicate)
+            ttml.fsdp.fully_shard(block, replicate=replicate, fused_linear=fused_linear)
+        ttml.fsdp.fully_shard(model, replicate=replicate, fused_linear=fused_linear)
         _report_fsdp_replicated(model, replicate)
+        if fused_linear:
+            fused = ttml.fsdp.fused_linear_parameters(model)
+            print(f"FSDP: {len(fused)} linear weights are gathered inside their forward matmul", flush=True)
 
     # Materialize after fully_shard rewrote the mappers, so weights allocate already-sharded.
     if lazy_init:

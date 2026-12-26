@@ -159,7 +159,7 @@ def _python_parameters(model, params) -> tuple[dict[int, list[str]], dict[int, d
             fqn = "/".join([root] + ([path.replace(".", "/")] if path else []) + [attr])
             if value.is_lazy:
                 raise LazyParameterError(f"{fqn} has not been materialized; call ttml.materialize_module first")
-            tensor = value.tensor
+            tensor = value.peek_tensor()
             names.setdefault(id(tensor), []).append(fqn)
             declaration = getattr(value, "checkpoint_layout", None)
             if declaration:

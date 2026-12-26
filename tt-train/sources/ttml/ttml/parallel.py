@@ -67,7 +67,7 @@ def mark_partial(target: Parameter | AbstractModuleBase, axis_name: str) -> None
     Mark a module only if all its parameters are replicated on the axis.
     """
     if isinstance(target, Parameter):
-        target.add_post_materialize_callback(lambda p: _add_partial_axis(p.tensor, axis_name))
+        target.add_post_materialize_callback(lambda p: _add_partial_axis(p.peek_tensor(), axis_name))
         return
     for _, module in target.named_modules():
         if isinstance(module, AbstractModuleBase):

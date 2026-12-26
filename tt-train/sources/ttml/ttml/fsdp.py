@@ -153,7 +153,7 @@ class FSDPState:
 
         # Each entry: ``(parameter, shard_dim)`` where ``parameter`` is the
         # Python :class:`~ttml.modules.parameter.Parameter` wrapper. Hooks
-        # always go through ``parameter.tensor`` — for eager-wrapped models
+        # go through ``parameter.peek_tensor()`` — for eager-wrapped models
         # that's the autograd tensor at fully_shard time; for lazy-wrapped
         # ones it resolves after :func:`ttml.materialize_module` runs. Order
         # is stable across unshard/reshard so reducing/gathering pairs line up.
@@ -177,6 +177,13 @@ class FSDPState:
         # both behind; ``drop_unfinished_backward`` clears them.
         self._in_backward = False
 
+        # Dotted names of the linear weights that stay sharded in the forward
+        # (``fused_linear=True``): their layer gathers them inside its matmul.
+        self.fused_linear: List[str] = []
+
+        # Per-forward stack of ``id(parameter)`` sets for fused weights read via ``Parameter.tensor``.
+        self._forward_whole_weights: List[set[int]] = []
+
     # -- managed-param management --------------------------------------------
 
     def add_managed_param(self, parameter: Parameter, shard_dim: int) -> None:
@@ -185,9 +192,18 @@ class FSDPState:
     # -- forward hooks -------------------------------------------------------
 
     def pre_forward(self) -> None:
-        """Gather sharded parameters into their full form (idempotent)."""
+        """Gather sharded parameters into their full form (idempotent).
+
+        Fused linear weights stay sharded: their layer's forward gathers them
+        inside its matmul.
+        """
         if self.sharded_state == _ShardedState.UNSHARDED:
             return
+        self._gather_all_params(skip_fused=True)
+        self.sharded_state = _ShardedState.UNSHARDED
+
+    def unshard(self) -> None:
+        """Gather every managed parameter, fused linear weights included (idempotent)."""
         self._gather_all_params()
         self.sharded_state = _ShardedState.UNSHARDED
 
@@ -206,7 +222,7 @@ class FSDPState:
 
     # -- backward hooks (fired via autograd_callback) ------------------------
 
-    def backward_pre(self) -> None:
+    def backward_pre(self, whole_weights: frozenset[int] = frozenset()) -> None:
         """Called right before the module's internal backward closures run.
 
         Two responsibilities:
@@ -227,13 +243,17 @@ class FSDPState:
            ``backward_post`` adds the shard back. Accumulated grads stay
            sharded: no collective is spent on them.
         """
-        if self.sharded_state == _ShardedState.SHARDED:
-            self._gather_all_params()
-            self.sharded_state = _ShardedState.UNSHARDED
-
-        if not self._in_backward:
-            self._in_backward = True
-            self._set_aside_accumulated_grads()
+        if self._in_backward:
+            return
+        # Fused linear weights stay shards: their backward gathers them inside its matmul and leaves a
+        # shard-shaped grad (``ttml.ops.linear.sharded_weight_linear``). Ones that this forward invocation
+        # read gathered (``whole_weights``) are gathered like the rest. So are all of them when the gradients
+        # are reduced in fp32: the fused reduce-scatter sums in bf16, so backward_post reduces their grads.
+        fp32_reduce = ttml.core.distributed.resolve_reduce_dtype(self.reduce_dtype) == ttnn.DataType.FLOAT32
+        self._gather_all_params(skip_fused=not fp32_reduce, whole_weights=whole_weights)
+        self.sharded_state = _ShardedState.UNSHARDED
+        self._in_backward = True
+        self._set_aside_accumulated_grads()
 
     def backward_post(self) -> None:
         """Called after all of the module's internal backward closures have run.
@@ -256,7 +276,12 @@ class FSDPState:
         """
         reduce_dtype = ttml.core.distributed.resolve_reduce_dtype(self.reduce_dtype)
         for index, (parameter, shard_dim) in enumerate(self.managed):
-            param_tensor = parameter.tensor
+            param_tensor = parameter.peek_tensor()
+            if not getattr(parameter, "_fsdp_gathered", False):
+                # A fused linear weight: its backward ran on the shard and left a shard-shaped grad.
+                if param_tensor.is_grad_initialized():
+                    _label_partial_axes_replicated(param_tensor, param_tensor.get_grad())
+                continue
             # Swap m_value back to the cached shard and free the gathered
             # weight before the grad's reduce-scatter, the peak of this hook:
             # nothing reads the weight from here on, and set_value doesn't
@@ -264,11 +289,7 @@ class FSDPState:
             # full-size buffer around for too long. Every managed parameter
             # was gathered in backward_pre, so one this backward didn't reach
             # is swapped back too.
-            gathered_value = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
-            shard = self._cached_shards.get(id(param_tensor))
-            if shard is not None:
-                param_tensor.set_value(shard)
-            ttnn.deallocate(gathered_value)
+            self._reshard_param(parameter)
             accumulated = self._accumulated.pop(index, None)
             if not param_tensor.is_grad_initialized():
                 if accumulated is not None:
@@ -312,32 +333,67 @@ class FSDPState:
         the next ``backward_post`` would add the stale shards to the new gradient, also after ``zero_grad()``, which
         doesn't reach them.
         """
+        if not self._in_backward:
+            return
         self._in_backward = False
         self._accumulated.clear()
+        self._reshard_all_params()
+        self.sharded_state = _ShardedState.SHARDED
 
     # -- low-level helpers ---------------------------------------------------
 
-    def _gather_all_params(self) -> None:
+    def _gather_all_params(self, skip_fused: bool = False, whole_weights: frozenset[int] = frozenset()) -> None:
         """All-gather each managed param's value and swap it into the TensorPtr.
+
+        Params that already hold their gathered value are left alone, and with
+        ``skip_fused`` so are the fused linear weights unless listed in
+        ``whole_weights`` (weights read through ``Parameter.tensor`` during the
+        corresponding forward invocation).
 
         Does NOT touch ``m_grad``: grads are set aside in
         ``_set_aside_accumulated_grads`` and reduced in ``backward_post``.
         """
         for parameter, shard_dim in self.managed:
-            param_tensor = parameter.tensor
-            # Cache the shard as stored (NATIVE), so restoring it keeps the parameter's dtype. Gather the bf16 view:
-            # forward and backward read it anyway, and it is half the bytes of an fp32 shard.
-            self._cached_shards[id(param_tensor)] = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
-            gathered = ttml.core.distributed.all_gather(param_tensor.get_value(), shard_dim, self.axis_index)
-            param_tensor.set_value(gathered)
+            if skip_fused and getattr(parameter, "_fsdp_fused_forward", False) and id(parameter) not in whole_weights:
+                continue
+            self._gather_param(parameter, shard_dim)
+
+    def _gather_param(self, parameter: Parameter, shard_dim: int) -> None:
+        """All-gather one managed param's value into its TensorPtr, unless it holds the gathered value already."""
+        if getattr(parameter, "_fsdp_gathered", False):
+            return
+        param_tensor = parameter.peek_tensor()
+        # Cache the shard as stored (NATIVE), so restoring it keeps the parameter's dtype. Gather the bf16 view:
+        # forward and backward read it anyway, and it is half the bytes of an fp32 shard.
+        self._cached_shards[id(param_tensor)] = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
+        gathered = ttml.core.distributed.all_gather(param_tensor.get_value(), shard_dim, self.axis_index)
+        param_tensor.set_value(gathered)
+        parameter._fsdp_gathered = True
+
+    def _gather_on_read(self, parameter: Parameter, shard_dim: int) -> None:
+        """Gather a fused linear weight read via ``Parameter.tensor`` and record it for this forward's backward."""
+        if self._forward_whole_weights:
+            self._gather_param(parameter, shard_dim)
+            if ttml.autograd.AutoContext.get_instance().get_gradient_mode() == ttml.autograd.GradMode.ENABLED:
+                self._forward_whole_weights[-1].add(id(parameter))
+            return
+        if getattr(parameter, "_fsdp_gathered", False):
+            return
+        raise RuntimeError(
+            "FSDP: cannot gather a fused linear weight through Parameter.tensor outside its owning "
+            "fully_shard wrapper's forward; call the owning module's forward or unshard() it first."
+        )
 
     def _set_aside_accumulated_grads(self) -> None:
         """Move each managed param's ``m_grad`` left by a prior micro-batch's
         ``backward_post`` (a shard) into ``_accumulated``, leaving the grad
         uninitialised for the closures' ``add_grad``."""
         for index, (parameter, _shard_dim) in enumerate(self.managed):
-            param_tensor = parameter.tensor
+            param_tensor = parameter.peek_tensor()
             if not param_tensor.is_grad_initialized():
+                continue
+            if not getattr(parameter, "_fsdp_gathered", False):
+                # A fused linear weight that stays a shard through this backward: so does its grad.
                 continue
             self._accumulated[index] = param_tensor.get_grad()
             param_tensor.reset_grad()
@@ -345,15 +401,19 @@ class FSDPState:
     def _reshard_all_params(self) -> None:
         """Swap managed params back to their cached shard tensors."""
         for parameter, _shard_dim in self.managed:
-            self._reshard_param(parameter.tensor)
+            if not getattr(parameter, "_fsdp_gathered", False):
+                continue
+            self._reshard_param(parameter)
 
-    def _reshard_param(self, param_tensor: Any) -> None:
+    def _reshard_param(self, parameter: Parameter) -> None:
         """Swap a gathered param back to its cached shard and free the gathered value."""
+        param_tensor = parameter.peek_tensor()
         shard = self._cached_shards.get(id(param_tensor))
         if shard is None:
             raise RuntimeError("FSDP: managed parameter has no cached shard. This should never happen.")
         gathered = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
         param_tensor.set_value(shard)
+        parameter._fsdp_gathered = False
         ttnn.deallocate(gathered)
 
 
@@ -473,6 +533,30 @@ def _warn_misaligned_shard(rel_name: str, shape: List[int], dim: int, axis_size:
 # ---------------------------------------------------------------------------
 
 
+def _root_owned_modules(module: AbstractModuleBase):
+    """Yield ``(dotted_name, submodule)`` for ``module`` and every submodule of it that no nested
+    ``fully_shard``-wrapped submodule owns."""
+    fsdp_modules: set = set()
+    fsdp_prefixes: List[str] = []
+    for name, child in module.named_modules():
+        if child is module:
+            continue
+        if _is_fsdp_wrapped_module(child):
+            fsdp_modules.add(id(child))
+            fsdp_prefixes.append(name + ".")
+
+    for prefix, mod in module.named_modules():
+        # Skip the wrapped sub-module roots themselves AND any of their
+        # descendants. ``fsdp_prefixes`` items end in ".", so descendant paths
+        # like "blocks.0.attention" startswith "blocks.0." (excluded) but
+        # sibling paths like "blocks.10..." don't startswith "blocks.1.".
+        if id(mod) in fsdp_modules:
+            continue
+        if any(prefix.startswith(p) for p in fsdp_prefixes):
+            continue
+        yield prefix, mod
+
+
 def _collect_root_param_wrappers(module: AbstractModuleBase) -> List[Tuple[List[str], Parameter]]:
     """Return ``[(dotted_names, Parameter), ...]`` for every Python
     :class:`~ttml.modules.parameter.Parameter` owned by ``module`` but NOT by
@@ -492,26 +576,9 @@ def _collect_root_param_wrappers(module: AbstractModuleBase) -> List[Tuple[List[
     Implicitly assumes every parameter the model owns is exposed via a Python
     ``Parameter`` wrapper — true for every model in ``ttml.models``.
     """
-    fsdp_modules: set = set()
-    fsdp_prefixes: List[str] = []
-    for name, child in module.named_modules():
-        if child is module:
-            continue
-        if _is_fsdp_wrapped_module(child):
-            fsdp_modules.add(id(child))
-            fsdp_prefixes.append(name + ".")
-
     names_by_id: dict[int, List[str]] = {}
     out: List[Tuple[List[str], Parameter]] = []
-    for prefix, mod in module.named_modules():
-        # Skip the wrapped sub-module roots themselves AND any of their
-        # descendants. ``fsdp_prefixes`` items end in ".", so descendant paths
-        # like "blocks.0.attention" startswith "blocks.0." (excluded) but
-        # sibling paths like "blocks.10..." don't startswith "blocks.1.".
-        if id(mod) in fsdp_modules:
-            continue
-        if any(prefix.startswith(p) for p in fsdp_prefixes):
-            continue
+    for prefix, mod in _root_owned_modules(module):
         for attr_name, val in list(mod.__dict__.items()):
             if not isinstance(val, Parameter):
                 continue
@@ -667,7 +734,7 @@ def _shard_eager_param(
     tensor is already sharded on the FSDP axis (e.g. if some upstream code
     layered TP onto this same axis).
     """
-    param_tensor = parameter.tensor
+    param_tensor = parameter.peek_tensor()
     placements = _get_placements(param_tensor)
     if _already_fsdp_sharded(placements, axis_index, mesh_shape):
         raise RuntimeError(
@@ -735,14 +802,24 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
         if not wrapped_input:
             raise RuntimeError("No input tensor found to wrap with backward_post callback.")
 
-        out = original_forward(*new_args, **kwargs)
+        whole_weights: set[int] = set()
+        state._forward_whole_weights.append(whole_weights)
+        try:
+            out = original_forward(*new_args, **kwargs)
+        finally:
+            state._forward_whole_weights.pop()
+
+        captured_whole = frozenset(whole_weights)
+
+        def _backward_pre() -> None:
+            state.backward_pre(captured_whole)
 
         # Wrap the output so backward_pre fires BEFORE internal bwd closures.
         if isinstance(out, ttml.autograd.Tensor):
-            out = ttml.autograd.callback(out, state.backward_pre)
+            out = ttml.autograd.callback(out, _backward_pre)
         elif isinstance(out, tuple):
             out = tuple(
-                ttml.autograd.callback(o, state.backward_pre) if isinstance(o, ttml.autograd.Tensor) else o for o in out
+                ttml.autograd.callback(o, _backward_pre) if isinstance(o, ttml.autograd.Tensor) else o for o in out
             )
 
         if not recompute:
@@ -765,6 +842,7 @@ def fully_shard(
     replicate: Sequence[str] = (),
     *,
     reduce_dtype: Optional[ttnn.DataType] = None,
+    fused_linear: bool = False,
 ) -> AbstractModuleBase:
     """Wrap ``module`` with torch-style FSDP in place.
 
@@ -802,6 +880,15 @@ def fully_shard(
             (``AutoContext.get_gradient_reduce_dtype``), read when the backward hook runs, as ``ttml.sync_gradients``
             does; with no default stored either, it sums in each gradient's own dtype. A value passed here applies to
             the parameters this call shards and wins over the stored one.
+        fused_linear: If ``True``, the weights of ``LinearLayer``, ``RowParallelLinear`` and
+            ``ColumnParallelLinear`` modules stay sharded in the forward and in the backward, and
+            the layer gathers them over fabric while its matmuls run
+            (``ttml.ops.linear.sharded_weight_linear``) instead of FSDP gathering them first. The
+            layer's backward also reduce-scatters such a weight's gradient back to shards. A weight
+            that another mesh axis shards on its other dim (TP) qualifies: each device gathers
+            along ``mesh_axis`` only. Other weights, and linear weights the op cannot take
+            (shards that aren't whole tiles; tied weights), are gathered before the forward as
+            usual.
     Returns:
         ``module`` (modified in place).
     """
@@ -830,6 +917,7 @@ def fully_shard(
     module._fsdp_state = state
 
     mesh_shape = mesh.shape
+    linear_weights = _linear_layer_weights(module) if fused_linear else set()
 
     # Walk Python ``Parameter`` wrappers (one collector for both eager and
     # lazy models — see ``_collect_root_param_wrappers``). For each, decide
@@ -886,7 +974,8 @@ def fully_shard(
                 stacklevel=2,
             )
             continue
-        if not _is_tile_aligned_shard(shape, chosen, axis_size):
+        tile_aligned = _is_tile_aligned_shard(shape, chosen, axis_size)
+        if not tile_aligned:
             _warn_misaligned_shard(rel_name, shape, chosen, axis_size)
 
         if isinstance(parameter.peek_tensor(), TensorMetadata):
@@ -896,17 +985,20 @@ def fully_shard(
 
         state.add_managed_param(parameter, chosen)
         _mark_fsdp_managed(parameter, chosen, axis_index)
+        if id(parameter) in linear_weights and _mark_fused_linear_weight(
+            parameter, state, names, shape, chosen, tile_aligned
+        ):
+            state.fused_linear.append(rel_name)
 
     _wrap_forward(module)
 
     # Expose convenience handles.
     def _unshard() -> None:
-        state.pre_forward()
+        state.unshard()
 
     def _reshard() -> None:
         # Manual reshard outside the training loop; safe only when no grads in flight.
-        if state.sharded_state == _ShardedState.SHARDED:
-            return
+        # No early return when SHARDED: a fused linear weight may have been gathered by a read since.
         state._reshard_all_params()
         state.sharded_state = _ShardedState.SHARDED
 
@@ -938,12 +1030,67 @@ def _mark_fsdp_managed(parameter: Parameter, shard_dim: int, axis_index: int) ->
     parameter._fsdp_axis = int(axis_index)
 
     def _mirror_to_tensor(p: Parameter) -> None:
-        t = p.tensor
+        t = p.peek_tensor()
         t._fsdp_managed = True
         t._fsdp_shard_dim = int(shard_dim)
         t._fsdp_axis = int(axis_index)
 
     parameter.add_post_materialize_callback(_mirror_to_tensor)
+
+
+def _linear_layer_weights(module: AbstractModuleBase) -> set:
+    """ids of the weight ``Parameter`` of every ``LinearLayer``, ``RowParallelLinear`` and ``ColumnParallelLinear``
+    that ``module`` owns outside nested ``fully_shard``-wrapped submodules."""
+    from ttml.modules.linear import ColumnParallelLinear, LinearLayer, RowParallelLinear
+
+    return {
+        id(mod.weight)
+        for _, mod in _root_owned_modules(module)
+        if type(mod) in (LinearLayer, RowParallelLinear, ColumnParallelLinear)
+    }
+
+
+def _mark_fused_linear_weight(
+    parameter: Parameter,
+    state: FSDPState,
+    names: List[str],
+    shape: List[int],
+    shard_dim: int,
+    tile_aligned: bool,
+) -> bool:
+    """Mark a linear layer's weight for ``sharded_weight_linear`` if the op can take it; return whether it did.
+
+    A weight of a ``LinearLayer``, a ``RowParallelLinear`` or a ``ColumnParallelLinear`` qualifies if
+    this ``fully_shard`` call sharded it along its output features (dim -2) or its input features (dim -1) into
+    whole tiles, it is a matrix (leading dims 1), and no other attribute refers to it. The forward hooks then leave
+    it sharded and the layer gathers it inside its matmul, along the dim recorded in ``_fsdp_fused_dim``.
+
+    Another mesh axis may shard the weight too, on the other dim: FSDP never picks a dim another axis holds. Under
+    TP x FSDP, TP holds the input features of a ``RowParallelLinear``, so FSDP shards its output features, and TP
+    holds the output features of a ``ColumnParallelLinear``, so FSDP shards its input features. Either way every
+    device gathers its TP shard along the FSDP axis.
+
+    Code that reads such a weight through ``Parameter.tensor`` instead of calling the layer (a fused MLP op, for
+    one) still gets the whole weight: the read gathers it, its backward runs on the whole weight too, and the next
+    reshard puts the shard back.
+    """
+    if len(names) != 1 or not tile_aligned:
+        return False
+    if shard_dim < len(shape) - 2 or any(size != 1 for size in shape[:-2]):
+        return False
+    parameter._fsdp_fused_forward = True
+    parameter._fsdp_fused_dim = shard_dim - len(shape)
+    parameter._pre_tensor_access = lambda p, shard_dim=shard_dim: state._gather_on_read(p, shard_dim)
+    return True
+
+
+def fused_linear_parameters(module: AbstractModuleBase) -> List[str]:
+    """Dotted names (relative to ``module``) of the linear weights ``fused_linear=True`` left to their layers."""
+    out: List[str] = []
+    for name, child in module.named_modules():
+        if _is_fsdp_wrapped_module(child):
+            out.extend(f"{name}.{param}" if name else param for param in child._fsdp_state.fused_linear)
+    return sorted(out)
 
 
 def _compile_replicate_patterns(patterns: Sequence[str], what: str = "replicate") -> List[re.Pattern]:
@@ -1013,5 +1160,6 @@ __all__ = [
     "is_fsdp_managed",
     "replicated_parameters",
     "unmatched_replicate_patterns",
+    "fused_linear_parameters",
     "fsdp_axis_of",
 ]

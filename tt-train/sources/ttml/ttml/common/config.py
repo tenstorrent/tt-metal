@@ -53,6 +53,9 @@ class DeviceConfig:
         replicate = [] if replicate is None else replicate
         _compile_replicate_patterns(replicate, what="device_config.fsdp_replicate_params")
         self.fsdp_replicate_params = list(replicate)
+        self.fsdp_fused_linear = bool(device_config.get("fsdp_fused_linear", False))
+        if self.fsdp_fused_linear and not self.enable_fsdp:
+            raise ValueError("fsdp_fused_linear needs enable_fsdp")
         if self.enable_cp and (self.enable_ddp or self.enable_fsdp or self.enable_sp):
             raise ValueError("enable_cp runs alone or with enable_tp; DDP, FSDP and SP with CP are not supported yet")
 

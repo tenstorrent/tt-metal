@@ -61,6 +61,7 @@ set(SOURCES
     ops/subtract_at_target_op_test.cpp
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
+    ops/distributed/sharded_weight_linear_test.cpp
     ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
     ops/distributed/minimal_matmul_row_reduce_scatter_async_test.cpp
     ops/distributed/ring_shift_test.cpp
