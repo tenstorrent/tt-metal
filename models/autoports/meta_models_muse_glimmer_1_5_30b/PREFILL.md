@@ -218,7 +218,10 @@ Variant and rule since then (the lead's decision, made before the runs it applie
 fp32; the two golden texts are diagnostics. The ring replaces multicast if (a) on the 14 texts and (b) in
 test_long_accuracy.py on long32k KL mean and p95 are at most 10 % above multicast's and top-1 at most 0.2 points below, and
 (c) test_generator.py passes, resumed = full bit for bit, and K and V after 32768 tokens are no worse than multicast's per
-layer. (a) is met by the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). (b) and (c): not run yet.
+layer. The ring at HiFi2 meets (a) with the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). (b) and (c): not run yet.
+Candidate, fixed before the runs: attention (q, k, v, gate columns, scores and values, o) at HiFi3, feed-forward at HiFi2; the
+ring at HiFi2 runs along for comparison, HiFi3 everywhere only if the candidate misses the rule. All runs from snapshot
+d4d273ecfd2.
 
 ## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
 
