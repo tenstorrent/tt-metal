@@ -8,10 +8,12 @@ inputs are fed, which page-table width is selected, and when the resident
 device inputs are read back to rebuild a wider state.
 """
 
+import os
 import sys
 import types
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -97,6 +99,24 @@ DEVICE = SimpleNamespace(top_k=[1] * 32, top_p=[0.0] * 32, temperature=[0.0] * 3
 
 
 class ReloadContractTest(unittest.TestCase):
+    def test_force_host_sampling_controls_loaded_model_capability(self):
+        adapter_class = K2HorizonForCausalLM
+        host_sampling = types.ModuleType("models.demos.k2_horizon_7b_qb2.tt.host_sampling")
+        host_sampling.K2HostSampler = Mock()
+        with (
+            patch(f"{adapter_class.__module__}.K2Generator"),
+            patch.dict(sys.modules, {host_sampling.__name__: host_sampling}),
+            patch.dict(os.environ, {"K2_BENCHMARK_PHASE_PATH": "", "K2_BENCHMARK_IDENTITY_PATH": ""}),
+        ):
+            os.environ["K2_VLLM_FORCE_HOST_SAMPLING"] = "1"
+            forced = adapter_class(None)
+            os.environ["K2_VLLM_FORCE_HOST_SAMPLING"] = "0"
+            default = adapter_class(None)
+
+        self.assertFalse(forced.model_capabilities["supports_sample_on_device"])
+        self.assertTrue(default.model_capabilities["supports_sample_on_device"])
+        self.assertTrue(adapter_class.model_capabilities["supports_sample_on_device"])
+
     def test_contract_version_and_legacy_keyword(self):
         self.assertEqual(K2HorizonForCausalLM.decode_input_update_contract, 1)
         adapter = make_adapter()
