@@ -135,6 +135,28 @@ Timeline of a middle layer at 16 rows, context 128 (us after the layer's activat
 MUSE_MARKS=24): activations gathered 18, QKVG out 24, queries ready 35, sums done 56 (latest 94), attention output gathered 104,
 all-reduce landed 134, post norm 149, activations gathered 174, gate and up out 227, gathered 245, down out 287, landed 301, end 324.
 
+### Attention in 8-row tiles (2026-12-26)
+Bounds before the build, by leaving parts out (MUSE_ABL, tests/probe/sdpa_ablate.py; 16 rows, ms per step; the program of 354f74dae9a):
+
+| left out | 4K | 32K | 131K | 1M | without KV reads: 4K | 32K | 1M |
+|---|---|---|---|---|---|---|---|
+| nothing | 18.9 | 22.5 | 35.0 | 167-176 | 18.74 | 20.51 | 92.1 |
+| exp | 18.6 | 22.3 | 34.8 | 163.6 | 18.36 | 19.23 | 52.0 |
+| Q @ K^T | | | | | 18.50 | 19.96 | 79.7 |
+| e @ V | | | | | 18.62 | 20.13 | 80.9 |
+| row sums of e | | | | | 18.70 | 20.45 | 90.6 |
+| these four | 18.5 | 22.1 | 34.8 | 169.0 | 18.21 | 18.52 | 28.0 |
+| the leaders' sums | | | | | 18.34 | 20.18 | 91.8 |
+| the prep cores' sums | | | | | 18.64 | 20.44 | 91.9 |
+| all | 18.1 | 21.7 | 34.3 | 168.5 | 17.72 | 17.97 | 27.4 |
+
+- With every row reading its own blocks the attention's compute costs at most 0.8 ms per step at any context: the reads bind. It
+  binds where rows share their reads (speculation, 131K and up). 1M varies by 5 % between runs of the same program.
+- Per KV block and row (2.75 us): exp 1.49, Q @ K^T 0.46, e @ V 0.42, row sums 0.05, inits, packs and waits 0.37.
+- 8-row tiles alone halve the exp and the packs, not the products: an MVMUL that adds to the 8 DEST rows of the one before waits, so a
+  weight tile costs the same as at 16 rows (tests/probe/mm.py). With dims 16-31 going to other DEST rows (tt/kernels/decode/attend.hpp) that
+  wait should go. Estimate per block: 2.75 -> 2.0 us with 8-row tiles, -> 1.1 us with that order and the prefill's cubic exp.
+
 ## Speculative decoding with the DFlash-2 drafter (design; built only if the measured acceptance pays)
 Semantics of the drafter: reference/DRAFTER.md. Estimate at 1 user, K = 15: verify 17.9 ms (16 rows) + accept 0.1 + drafter 3 ms, one
 host exchange per cycle; at an acceptance length A the time per token is about 21 / A ms against 14.2 now.
