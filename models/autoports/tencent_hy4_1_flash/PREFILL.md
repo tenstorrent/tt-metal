@@ -127,7 +127,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P2 2D matmul engine reading the decode image; router, pre, shared gate and up done, post, down, o_proj, dense MLP open | 3 | 0.4 so far | 85 % of FPU floor | 81 % attention set, 54 % MLP set |
 | P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | 0.5 | errors at bf16 rounding; shuffles 7.6 + 5.7 us at 128 tokens (wire) | both correct, not yet chained; boundary 35 us, shuffles 34-51 us at 128 |
 | P4 SWA attention and its rings | 3 | 3.7 (0.8 of them waiting for the boards) | | correct at 128, 512, 2048 tokens; 92-130, 177-200, 556-565 us |
-| P5 DSA index, selection, attention, state | 4 | 3.0 so far (01:31-04:31, more than one of them waiting for the boards) | floors in the table below | correct at 128, 512, 2048 tokens; choice of groups up to 1M tokens before the chunk; 3 to 9 times the floor |
+| P5 DSA index, selection, attention, state | 4 | 4.1 so far (01:31-05:40, more than one of them waiting for the boards) | floors in the table below | correct at 128, 512, 2048 tokens; choice of groups up to 1M tokens before the chunk; 3 to 9 times the floor |
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
 | P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 so far (02:36-03:34, 128 tokens) | about 48 ms estimated at 128, target 200 | 88.3 ms at 128 tokens, correct |
 
@@ -176,12 +176,34 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | same; layer 5, 0-2048, four passes | 2048 | 4113 us | about 1050 | same | 9.8e-3 max |
 | same; layer 1, 1024-2901, four passes | 2048 | 6142 us | about 1270 | same | 1.0e-2 max; 1.19 groups |
 | its choice of groups alone, first program; 31K / 125K / 1043K tokens before (made-up keys) | 128 | 0.56 / 1.19 / 5.7 ms | 0.004 / 0.014 / 0.11 | same | 7.3 / 8.8 / 8.0 of 511 groups differ from fp32 on the host, all within 0.1 of the cut |
+| same, both data movement processors choose, cut by counts per interval; 31K / 1043K before | 128 | 0.26 / 2.7 ms | 0.004 / 0.11 | 9a2da420729 | the same groups as the first program |
+| sparse attention, all of it, with that; layer 5, 2304-2432 | 128 | 703 us as a trace | about 80 | same | 0.68 of 511 groups differ from the golden's |
+| same; layer 1, 3072-3584 | 512 | 1762 us (1864 before) | about 320 | same | 1.1e-2 max against fp64 on the device's choice; 2.77 groups |
+| same; layer 5, 2048-4096, four passes | 2048 | 6769 us (7341 before) | about 1300 | same | 1.90 groups |
+| HiFi3 instead of HiFi4 in the stream of latents | 512 | 1855 us against 1864 | | not kept | the same error, no gain: the FPU is not what stage 3 waits for |
 
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
 boundary's time is the wait for its constants (norms and F, 16 KB per core and hidden tile, read again by every tile row: 25 MB at
 2048 tokens): to be multicast later. The shuffle's lane cores wait for a flush every two packets. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
+
+## Known miss: scores of the sparse attention's index, more than 0.1 off (tests/test_p_dsa2.py prints FAIL)
+The test allows a score 0.1 against fp32. The number formats alone (bf16 query inputs, bfp8 query weights, bfp8 keys, bf16 query)
+exceed that: computed on the host with no other error, 0.115 on layer 1 and 0.164 on layer 5 (tokens 3072-3583), 5 to 19 of 426,000
+scores over 0.1. The first basis of the 0.1 was one run of 128 tokens (0.098). The limit stays, the test fails there.
+
+| Layer, tokens | Largest error | Formats alone (host) | Device against the same formats | Of the limit | Verdict on 0.1 |
+|---|---|---|---|---|---|
+| 1, 3072-3583 | 0.11 | 0.115 | 0.020 | 0.59 | FAIL |
+| 5, 3072-3583 | 0.17 | 0.164 | 0.023 | 0.65 | FAIL |
+| 5, 2304-2431 | 0.12 | 0.122 | 0.013 | 0.51 | FAIL |
+| 5, 512 tokens behind 125,184 with made-up keys | a chosen group 0.122 from the cut | 0.122 | 0.006 from the cut | 0.09 | FAIL |
+
+"The limit" of the check against the same formats is computed per score from the FPU's documented rounding (six standard deviations,
+0.03 median) and was fixed before its first run. The made-up keys are not larger than real ones: the scores' standard deviation is
+1.02 against 1.11, the formats' error 2.1 % of it against 2.0 %. In every run the choice is exactly that of the device's own scores
+where they can be read (not behind long contexts).
 
 ## Timeline of a traced layer without attention, and what to change
 
