@@ -1,4 +1,4 @@
-Status: current: server with 16 users and prefill at 128 tokens (determinism with 16 requests, 100 prompts in a row, GPQA-10); an unexplained prefill hang seen once in the 128+512 test | started at: 2026-12-26T04:38:00Z | next: soak of prefill at 128 and 512, then two short SWE-bench Pro tasks; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: probabilities of the 16-user program against the one-user program on the server; proof of the prefill fix | started at: 2026-12-26T05:22:00Z | next: prefill at 128 and 512 on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -115,3 +115,16 @@ and 512 tokens, 600 mixed chunks, a run with a wrong sum on purpose.
 Wrong tokens before the fix were possible but unlikely: the lost and the doubled task must have the same reader and the same number of
 rows for every adder, 4.6e-4 of the pairs at 128 tokens, so about one silent error in 2,000 stops (assuming the wrong answer is worker
 0's older ticket; answers OR-ed from two numbers not covered). Figures measured at 128 tokens before the fix are repeated on the fixed build.
+
+## First server with 16 users (2026-12-26 05:05-05:22Z, build 2daf31a9dd6, HY41_SIXTEEN=1, prefill off: prompts through decode)
+
+| Check | Result |
+|---|---|
+| 128 in, 128 out, 1 user | 156.7 tokens/s, first token 851 ms |
+| Session continued from the prefix cache against a cold start | equal, both kinds |
+| 17 requests alone against together (serve/checks/determinism) | **4 differ** (2048, 2049 and 3000 token prompts within 1-5 tokens, 300 tokens at token 37); 13 equal, 5000 tokens among them |
+| GPQA-10 (run gpqa10_a), about 7.5 min | 10/10, 95 % Wilson interval 72-100; 92,658 tokens, no request error, 0 % of the decode steps sampled on the host |
+| Scan of the replies | three Chinese words in English reasoning, each with the right meaning: the model's own mixing of languages, not corrupted output |
+
+Open defect: requests alone run in the one-user program, together in the 16-user program. Whether the four differences are only rounding
+(random token prompts have nearly flat distributions) or a fault is being measured (serve/checks/pair.py: probabilities, not tokens).

@@ -41,3 +41,4 @@
 | Prefill P5: sparse attention of a chunk, 128 / 512 / 2048 tokens at any start, reach 1M (subagent) | 4 | 3.0 so far, more than one of them waiting for the boards | correct first, then speed | correct; 0.38-0.58 / 1.7-2.3 / 4.1-6.1 ms per layer; choice at 1M tokens 5.7 ms, to be made faster |
 | Server from a frozen copy of a commit | 0.1 | 0.3 (one failed start: a header of tt-metal was looked for inside the copy) | edits in the working tree cannot reach a served build | copy's converter gives the same bytes as the checkout's; first served start pending |
 | Prefill hang: cause | - | 0.7 (two wrong explanations first; found by reading the stopped chips of a hung server) | - | Blackhole bug in returned atomic values (REPORT.md); prefill off by default until the fix is proven |
+| Server with 16 users: first session, GPQA-10 | 0.5 | 0.4 without the hang's search | 16 users | runs; GPQA-10 10/10; 4 of 17 requests differ from the one-user program (open) |
