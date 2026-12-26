@@ -10,7 +10,10 @@
 4 free: other seeds from the same state, both programs on their own tokens, until they part; against the rate that 1's logits give with the same noise on both
 
   ... tests/test_spec_part.py again     from part.npz: 3, and every step with KL above 1 in either program three times in each of the three (bit for bit?), all pairs of KL, and the
-  one-user step behind a prefill of the whole text (is it the step, or the state that decode wrote?). Full logits to part_jumps.npz, the texts to jumps/slot<n>.json"""
+  one-user step behind a prefill of the whole text (is it the step, or the state that decode wrote?). Full logits to part_jumps.npz, the texts to jumps/slot<n>.json
+
+  ... tests/test_spec_part.py cross     the same steps, each program's step on the state that each program (and prefill) wrote; the engram rows in L1 before the step against the
+  tables; the state's words of some steps to jumps/state_*.npz; and as a control the short slots from position 0 by decode alone, without any prefill"""
 import ctypes, json, os, sys, time
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
@@ -133,6 +136,144 @@ def jumps(b, again, hist, first, how, sync, repeats=3):
         print(f"RES slot {s} step {i} position {LENGTHS[s] + i}: " + ", ".join(f"{p}-{q} {y[j]:.2f}" for (p, q), y in pairs.items()) + " | best, probability: " + "; ".join(f"{int(P[p, j].argmax())} {float(P[p, j].max().exp()):.3f}" for p in range(4)), flush=True)
 
 
+WRITERS, READERS, STATES, SHORT = ("one user", "pass", "16 users", "prefill"), ("one user", "pass", "16 users"), ((10, 292), (15, 235), (15, 105), (3, 77), (7, 94), (6, 20)), (10, 15, 3, 11, 2)
+
+
+def sym(P, Q):
+    """mean of both KL, [..., vocabulary] log-probabilities"""
+    return ((P.exp() * (P - Q)).sum(-1) + (Q.exp() * (Q - P)).sum(-1)) / 2
+
+
+def cross(b, again, hist, first, how, sync, m):
+    from models.autoports.tencent_hy4_1_flash.tests.test_p_repeat import State
+    from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+
+    z, t0, D = np.load(OUT), time.time(), os.path.dirname(OUT) + "/jumps"
+    k, tok, n = z["res"][..., 0], z["tokens"], z["res"].shape[2]
+    at = [(int(s), int(i)) for s, i in zip(*np.where(k.max(0) > 1))]
+    want = {s: [i for q, i in at if q == s] for s in range(16)}
+    text = {s: hist[s] + [first[s]] + [int(t) for t in tok[s]] for s in range(16)}  # position p is text[p + 2]
+    u, v, six, state = b.u, b.verify, b.sixteen, State(m, b.u.d)
+    x, rows = np.zeros((4, 3, len(at), 120832), np.float32), []
+    os.makedirs(D, exist_ok=True)
+
+    def step(p, s, i, read=True):  # program p's step i of slot s, its tokens given
+        L, last3 = LENGTHS[s] + i, text[s][LENGTHS[s] + i : LENGTHS[s] + i + 3]
+        if p == 0:
+            u.force(last3, L, s, how[s])
+            u.token(u.step())
+        elif p == 1:
+            v.block(last3, L, s, how[s])
+            v.tokens(v.step())
+        else:
+            six.force([last3] + [[PAD_ID] * 3] * 15, [L] + [-1] * 15, [s] + [0] * 15, [how[s]] + [GREEDY] * 15)
+            six.tokens(six.step())
+        if read:
+            sync()
+            return u.d.read_logits() if p == 0 else (v if p == 1 else six).read_logits()[0].copy()
+
+    def dump(w, s, i):
+        if (s, i) in STATES:
+            a = state.read()
+            np.savez(f"{D}/state_{s}_{i}_{w}.npz", end=LENGTHS[s] + i, table=b.u.d.table[s], **{f"t{q}": y[:, pg] for q, (y, pg) in enumerate(zip(a, state.pages(s)))})
+
+    def engram(s, i):
+        """the rows that the one-user step going on by itself is about to use, on every chip, against the tables"""
+        sync()
+        u.settle()
+        p = LENGTHS[s] + i
+        r = b.tables.tiles(text[s][p : p + 3], 1, 1)[:, 0].reshape(4, 1536)
+        for c, t in enumerate(ttnn.get_device_tensors(u.d.l1)):
+            l1 = ttnn.to_torch(t).numpy().reshape(110, -1)[u.d.ix[u.d.r.root]]
+            for g in range(4):
+                got = l1[(M.EVR + g * M.EVS + 64) // 4 :][:768].astype(np.int64).astype(np.uint32).view(np.uint16)
+                rows.append((s, i, c, g, int((got != r[g]).sum())))
+
+    free = []
+    for s in range(16):
+        L, last = LENGTHS[s], max(want[s], default=-1)
+        if last < 0:
+            continue
+        for w in range(3):
+            again(s)
+            for i in range(last + 1):
+                if i not in want[s]:
+                    if w == 0 and i and i - 1 not in want[s]:
+                        u.token(u.step())  # goes on by itself, as in the soak
+                    else:
+                        step(w, s, i, False)
+                    continue
+                j = at.index((s, i))
+                dump(w, s, i)
+                if w == 0:
+                    if i:
+                        engram(s, i)
+                        assert u.token(u.step()) == tok[s][i], (s, i)
+                        sync()
+                        alone = u.d.read_logits().copy()
+                for p in sorted(range(3), key=lambda p: p == w):  # the writer last, so that the state goes on as its own
+                    x[w, p, j] = step(p, s, i)
+                if w == 0 and i:
+                    free.append(np.array_equal(alone, x[0, 0, j]))
+        e = 256 * ((L - 1) // 256)
+        for i in want[s]:
+            b.snapshot_load(s, s, e)
+            b.prefill(s, np.asarray(text[s][e : L + i + 2]), e, L + i, "none", None)
+            sync()
+            dump(3, s, i)
+            for p in range(3):
+                x[3, p, at.index((s, i))] = step(p, s, i)
+        again(s)
+        print(f"slot {s}: {len(want[s])} steps on four states, {time.time() - t0:.0f} s", flush=True)
+    np.savez(OUT.replace(".npz", "_cross.npz"), at=at, logits=x, engram=rows)
+    bad = [r for r in rows if r[4]]
+    print(f"RES engram rows before {len(rows) // 16} of these steps, 4 layers on 4 chips, against the tables: {len(bad)} of {len(rows)} differ {'ok' if not bad else f'WRONG (slot, step, chip, layer, values) {bad[:12]}'}", flush=True)
+    print(f"RES the one-user step going on by itself and given its tokens: bit for bit the same {sum(free)} of {len(free)}", flush=True)
+    P = torch.from_numpy(x.reshape(12, len(at), -1)).double().log_softmax(-1)
+    K = np.array([[sym(P[a], P[c]).numpy() for c in range(12)] for a in range(12)]).reshape(4, 3, 4, 3, len(at))  # writer, reader, writer, reader
+    for p in range(3):
+        print(f"RES {READERS[p]}'s step on two states, steps with KL above 1 of {len(at)}: " + ", ".join(f"{WRITERS[a]} / {WRITERS[c]} {int((K[a, p, c, p] > 1).sum())}" for a in range(4) for c in range(a + 1, 4)), flush=True)
+    for w in range(4):
+        print(f"RES two programs on the state of {WRITERS[w]}: " + ", ".join(f"{READERS[a]} / {READERS[c]} {int((K[w, a, w, c] > 1).sum())}" for a in range(3) for c in range(a + 1, 3)), flush=True)
+    st = np.mean([K[a, p, c, p] for p in range(3) for a in range(4) for c in range(a + 1, 4)], 0)
+    pr = np.mean([K[w, a, w, c] for w in range(4) for a in range(3) for c in range(a + 1, 3)], 0)
+    print(f"RES mean KL, same program on other states {st.mean():.3f}, other programs on the same state {pr.mean():.3f}; steps where the state / the program counts more than 4 times as much: {int((st > 4 * pr).sum())} / {int((pr > 4 * st).sum())}", flush=True)
+    for j, (s, i) in enumerate(at):
+        best = lambda w, p: f"{int(x[w, p, j].argmax())} {float(P[3 * w + p, j].max().exp()):.2f}"
+        print(f"step {s:2d}/{i:3d} at {LENGTHS[s] + i:5d}: state {st[j]:6.2f} program {pr[j]:6.2f} | " + " | ".join(f"{WRITERS[w]}: " + ", ".join(best(w, p) for p in range(3)) for w in range(4)), flush=True)
+
+    # the control: no prefill at all
+    y = {}
+    for s in SHORT:
+        L = LENGTHS[s]
+        y[s] = np.zeros((4, n, 120832), np.float32)  # one-user step and pass behind the prefill; both from position 0
+        for w in range(2):
+            again(s)
+            for i in range(n):
+                y[s][w, i] = step(w, s, i)
+        for w in range(2):
+            p = 0
+            while p < L:
+                q = min(8, L - p) if w else 1
+                if w:
+                    v.block(text[s][p : p + q + 2], p, s)
+                    v.step()
+                else:
+                    u.force(text[s][p : p + 3], p, s)
+                    u.step()
+                p += q
+            sync()
+            for i in range(n):
+                y[s][2 + w, i] = step(w, s, i)
+        np.save(f"{D}/logits_slot{s}.npy", y[s])
+        print(f"slot {s} from position 0: {time.time() - t0:.0f} s", flush=True)
+    names = ("one user behind the prefill", "pass behind the prefill", "one user from 0", "pass from 0")
+    K = {(a, c): np.stack([np.concatenate([sym(*(torch.from_numpy(y[s][q, i : i + 50]).double().log_softmax(-1) for q in (a, c))).numpy() for i in range(0, n, 50)]) for s in SHORT]) for a in range(4) for c in range(a + 1, 4)}
+    for (a, c), q in K.items():
+        print(f"RES control, {names[a]} / {names[c]}: KL mean {q.mean():.4f}, median {np.median(q):.5f}, above 0.3 / 1 / 3: {int((q > 0.3).sum())} / {int((q > 1).sum())} / {int((q > 3).sum())} of {q.size}; above 1 by slot {dict(zip(SHORT, (q > 1).sum(1).tolist()))}", flush=True)
+    return len(bad) + sum(not f for f in free)
+
+
 def rate(k, n):
     """events in n steps, with the exact 95% interval of a Poisson count"""
     from scipy.stats import chi2
@@ -146,9 +287,10 @@ def main(n, nseeds, only=False):
     assert n <= MOST and FREE <= MOST
     ids, how, host = prompt_ids(), [Sampling(0.9, 1000 + s) if s % 2 else GREEDY for s in range(16)], Host()
     os.environ.setdefault("HY41_PREFILL", "128,512,2048")
-    os.environ.setdefault("HY41_POOL_TOKENS", str(1 << 20))
+    pool = 1 << 18 if only == "cross" else 1 << 20  # whole states are read there
+    os.environ["HY41_POOL_TOKENS"] = str(pool)
     with mesh("FABRIC_1D_RING", trace=300_000_000) as m:
-        plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
+        plan = DeviceBackend.plan(None, 4, pool, 16)
         b = DeviceBackend(m, SNAP, None, plan)
         b.allocate(plan.pool_tokens // plan.kv_block)
         b.warmup(False), b.warmup(True)
@@ -208,6 +350,13 @@ def main(n, nseeds, only=False):
                 print(f"RES slot {s}: {ROUNDS} rounds as served and apart, twice: {'the same lines ok' if lines_ok[s] else f'WRONG: other lines from round {other}'}, {anchor - L} tokens", flush=True)
 
         t0, lines_ok = time.time(), {}
+        if only == "cross":
+            for s in range(16):
+                again(s)
+            bad = cross(b, again, hist, first, how, sync, m)
+            print(f"RES {'PASS' if not bad else 'FAIL'} cross: engram rows as in the tables, steps repeat; {time.time() - t0:.0f} s", flush=True)
+            b.close()
+            sys.exit(bool(bad))
         if only:
             rounds()
             jumps(b, again, hist, first, how, sync)
@@ -318,6 +467,8 @@ def main(n, nseeds, only=False):
 
 
 if __name__ == "__main__":
+    if "cross" in sys.argv:
+        main(300, 0, "cross")
     if "again" in sys.argv:
         main(300, 0, True)
     main(int(sys.argv[1]) if len(sys.argv) > 1 else 300, int(sys.argv[2]) if len(sys.argv) > 2 else 5)
