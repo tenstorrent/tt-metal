@@ -329,7 +329,7 @@ def main():
     p.add_argument("--push-defer", action="store_true")
     p.add_argument("--push-lookahead", action="store_true")
     p.add_argument("--compare-pair-carry", action="store_true")
-    p.add_argument("--compare-release", type=int, choices=(0, 1, 2, 3, 4, 5, 6, 7), nargs="+", default=[])
+    p.add_argument("--compare-release", type=int, choices=range(12), nargs="+", default=[])
     p.add_argument("--compare-overlap", type=int, choices=(0, 1, 2, 3), nargs="+", default=[])
     p.add_argument("--compare-decay", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--compare-broadcast", action="store_true")
@@ -431,7 +431,9 @@ def main():
                 schedules = [(share, 0, 0) for share in args.compare_decay] + [
                     (2, mask, 0) for mask in args.compare_overlap
                 ]
-                schedules.extend((2, case // 4, case % 4) for case in args.compare_release)
+                schedules.extend(
+                    (2, case // 4, case % 4) if case < 8 else (2, 0, case - 4) for case in args.compare_release
+                )
                 for share, mask, release in schedules:
                     print(f"SSD shared B {share=} {mask=} {release=}", flush=True)
                     other = exercise(

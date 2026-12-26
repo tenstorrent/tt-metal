@@ -92,6 +92,52 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(27, 1);
     };
+#ifdef PUSH_SCAN_BC
+#ifdef ADVANCE_BC
+    const bool advanced = core >= ADVANCE_BC && core < 48;
+#else
+    constexpr bool advanced = false;
+#endif
+    const auto send_bc = [&](uint32_t b) {
+        // CB15 on these producers is never advanced. Alternate
+        // destination halves because b-1 still consumes B and C
+        // during its carry update after the second barrier. The
+        // second barrier of b-1 required completed carries for b-2.
+        const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + core) * 2048;
+#if PUSH_SCAN_BC == 1
+#ifdef SHARE_SCAN_DECAY
+        // Helpers always need B. Only matrix sharing also needs C.
+        if (SHARE_SCAN_DECAY == 2 || core < 40) {
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t peer = decay_base + 8 * ((core / 4) % 2) + (i + core) % 8;
+                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+            }
+        }
+#endif
+#if SHARE_SCAN_DECAY == 2
+        // With a shared W the state worker only consumes C.
+        if (core >= 40)
+#endif
+        {
+            constexpr uint32_t consumers = 16;
+            const uint32_t base = ((core / 4) % 2) * consumers;
+            for (uint32_t i = 0; i < consumers; ++i) {
+                const uint32_t peer = base + (i + core) % consumers;
+                noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
+            }
+        }
+#else
+        exchange(core, get_read_ptr(14), dst, 2048);
+#endif
+    };
+#endif
+    const auto dt_dst = [](uint32_t b) {
+#ifdef ADVANCE_DT
+        return get_write_ptr(17) + (b % 2) * 8192;
+#else
+        return get_write_ptr(17);
+#endif
+    };
     stamp(0);
     for (uint32_t b = 0; b < blocks; ++b) {
         stamp(1);
@@ -135,37 +181,8 @@ void kernel_main() {
         }
 #endif
 #ifdef PUSH_SCAN_BC
-        if (core >= 32 && core < 48) {
-            // CB15 on these producers is never advanced. Alternate
-            // destination halves because b-1 still consumes B and C
-            // during its carry update after the second barrier. The
-            // second barrier of b-1 required completed carries for b-2.
-            const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + core) * 2048;
-#if PUSH_SCAN_BC == 1
-#ifdef SHARE_SCAN_DECAY
-            // Helpers always need B. Only matrix sharing also needs C.
-            if (SHARE_SCAN_DECAY == 2 || core < 40) {
-                for (uint32_t i = 0; i < 8; ++i) {
-                    const uint32_t peer = decay_base + 8 * ((core / 4) % 2) + (i + core) % 8;
-                    noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
-                }
-            }
-#endif
-#if SHARE_SCAN_DECAY == 2
-            // With a shared W the state worker only consumes C.
-            if (core >= 40)
-#endif
-            {
-                constexpr uint32_t consumers = 16;
-                const uint32_t base = ((core / 4) % 2) * consumers;
-                for (uint32_t i = 0; i < consumers; ++i) {
-                    const uint32_t peer = base + (i + core) % consumers;
-                    noc_async_write(get_read_ptr(14), peer_addr(peer, dst), 2048);
-                }
-            }
-#else
-            exchange(core, get_read_ptr(14), dst, 2048);
-#endif
+        if (core >= 32 && core < 48 && (!advanced || b == 0)) {
+            send_bc(b);
         }
 #endif
         if (core < 48) {
@@ -188,7 +205,12 @@ void kernel_main() {
             cb_wait_front(16, 2);
 #ifdef PREFIX_BROADCAST
             // Every half-head consumes the same pair of dt/prefix tiles.
-            exchange(core, get_read_ptr(16), get_write_ptr(17), 8192);
+#ifdef ADVANCE_DT
+            if (b == 0)
+#endif
+            {
+                exchange(core, get_read_ptr(16), dt_dst(b), 8192);
+            }
 #endif
         }
         stamp(9);
@@ -199,8 +221,24 @@ void kernel_main() {
         // convolution and prefix producers run their next block now.
         if (core >= 32 && core < 48) {
             cb_pop_front(14, 1);
+#ifdef ADVANCE_BC
+            if (advanced && b + 1 < blocks) {
+                // The first barrier observed completion of carry b-1.
+                // Its CB15 half can receive b+1 during the readout of b.
+                // The second barrier protects the current delivery, and
+                // the next first barrier releases its CB14 source.
+                cb_wait_front(14, 1);
+                send_bc(b + 1);
+            }
+#endif
         } else if (core == 48) {
             cb_pop_front(16, 2);
+#ifdef ADVANCE_DT
+            if (b + 1 < blocks) {
+                cb_wait_front(16, 2);
+                exchange(core, get_read_ptr(16), dt_dst(b + 1), 8192);
+            }
+#endif
         }
 #endif
 #ifdef EARLY_X
@@ -243,7 +281,7 @@ void kernel_main() {
             cb_push_back(15, 48);
 #endif
             cb_reserve_back(18, 3);
-            auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(17));
+            auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dt_dst(b));
             auto* dest = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18));
             // Setting dt=0 and carrying forward the prefix makes every
             // padded row an identity step for the chunk-boundary state.

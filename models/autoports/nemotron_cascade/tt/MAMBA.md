@@ -1247,3 +1247,39 @@ barrier after remote delivery. Test these switches alone
 and with early decay. Target 1–2k cycles of the 5.6k setup
 per block, 17–35 ms per 32,768-token prompt. Estimate 0.14 h,
 active 0.04 h.
+
+c5686da7d82 passed exact and FP32 checks with
+`tt.test_mamba_prefill --layer 2 --length 128 1024 --benchmark
+--compare-release 0 1 2 3 4 5 6 7`. Layer 0 passed
+`--length 128 1024 --prefix --counted --benchmark
+--compare-release 0 3 5 7`. Device elapsed 189.04 s after
+0.26 h queued. Median µs follow. Bit 1 frees B/C and dt,
+bit 2 frees X, bit 4 advances decay.
+
+| Tokens | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 |58.272|58.892|59.877|59.235|58.496|58.629|59.388|59.416|
+| 1024 |372.782|373.513|383.442|382.880|373.953|373.243|382.330|384.316|
+
+Reject the release changes alone. At T1024 the B/C producers
+still needed up to 4,900 cycles before barrier entry, versus
+2,571 on the state workers. During the next readout stage B/C
+workers spent 20 cycles, versus 8,121 on state workers. Test
+sending B/C for the following 32-token block as soon as that
+8k-cycle interval opens. The prior carry must finish before
+any reuse of either half of CB15. Optionally alternate the dt
+destinations in an extra 8 KiB. Tentative ceiling 2.3k cycles
+per block or 39 ms at 32,768. Estimate 0.15 h, active 0.04 h.
+Compare cases 8 and 9 for B/C together and C alone. Cases
+10 and 11 also send the next dt in advance.
+
+At 18839678421, test avoiding six intermediate Dst operations
+per SFPU vector. Blackhole assembly showed 19 → 13 instructions
+for a later state tile, preserving a multiply for each product
+by explicitly writing each addition as a multiply by one and
+an add. The regular C++ expression contracted a product into
+the addition. The revised version could eliminate 4,608 cycles
+at 6 users per worker or 0.079 ms across 23 layers at B16.
+Also try the same operation to combine two half-Dst passes
+at B1. Estimate 0.15 h, active 0.05 h. Require identical
+FP32 caches, convolution history and all four rank outputs.
