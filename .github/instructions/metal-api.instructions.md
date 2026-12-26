@@ -29,11 +29,14 @@ All new experimental ("FAFO") work must reside in the `tt::tt_metal::experimenta
 - **Design alignment**: significant changes to existing stable APIs require an associated design document and documented pre-alignment before the PR is submitted.
 - **Deprecation process**: for minor changes or deletions of stable APIs (outside `experimental/`), enforce the two-step deprecation process:
   1. In the **same PR**, add the replacement, migrate every in-repository production caller, and annotate the old function with `[[deprecated("<message>")]]`. Only compatibility tests and necessary shim implementation may retain narrowly scoped exceptions. Do not introduce new usages of already-deprecated APIs.
-  2. Remove the old function in a **separate PR** only after the deprecation has been on `main` for at least 4 weeks.
+  2. Remove the old function in a **separate PR** only after its removal window opens, as defined in "Removal" in `scripts/validate_api/README.md`:
+     - **Not pybound**: the deprecation has been on `main` for at least 4 weeks.
+     - **Pybound** (TTNN binding code in `ttnn/cpp/ttnn-nanobind/`, `*_nanobind.cpp` or `*_nanobind.hpp` calls the API or exposes it to Python): the deprecation has been on `main` for at least 4 weeks **and** the first TTNN final release that contains the deprecation is on PyPI.
 - **Required deprecation message details**: the `[[deprecated]]` message must explicitly include:
   - An expiration notice (e.g., "This is deprecated and will be removed.").
   - Specific instructions for the end user on how to refactor (e.g., "Replace with...").
 - Flag any PR that removes a stable API symbol without a prior deprecation commit on `main` that is at least 4 weeks old.
+- Flag any PR that removes a pybound stable API symbol before the first TTNN final release that contains its deprecation is on PyPI. "Final release" has the meaning in [`ttnn-python-deprecation.instructions.md`](ttnn-python-deprecation.instructions.md). The deprecation reaper does not check this.
 
 ### Graduation to Stable
 
@@ -63,6 +66,7 @@ Promoting experimental functionality to the stable API requires consultation wit
 - [ ] The deprecation PR migrates all in-repository production callers; no new deprecated API usages are introduced
 - [ ] Deprecation messages include expiration notice + refactor instruction
 - [ ] Deprecated code has been on `main` ≥4 weeks before removal
+- [ ] Pybound deprecated code has shipped in a TTNN final release on PyPI before removal
 - [ ] Graduation from experimental to stable has Runtime team consultation and formal design review
 - [ ] New internal APIs go in `api/internal/`, not `api/tt-metalium/internal/`
 - [ ] `api/internal/` contains only non-productizable, Tenstorrent-internal functionality (productizable work goes in `experimental/`)
