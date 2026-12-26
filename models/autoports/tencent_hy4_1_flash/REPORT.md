@@ -1,4 +1,4 @@
-Status: current: stop in the test of the drafter's pass with rows on both sides of position 2048 | started at: 2026-12-26T23:00:00Z | next: prefill paths, soak of the build, session 6 with the gated evals, accuracy at 131072 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: accuracy at 131072 with one and 16 users, prefill paths and soak of the first eval round's build (drafter off) | started at: 2026-12-26T23:25:00Z | next: session 6 with the gated evals; drafter: moved search window, soak | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -315,11 +315,10 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - **Reference at 131,072 (own_131k): one of its controls failed at its first limit and stays recorded as failed.** The first 2,048 tokens computed alone differ from the long run by KL 0.0131 at position 1,715 (limit 0.01; mean
   1.2e-5, limit 1e-4). Cause shown: in layer 27 the scores of the 16th and 17th expert are 4.5e-8 apart, below what fp32 resolves; with the other expert taken the short run gives the long run's state to 1.5e-6. A second
   control (2,304 tokens alone) agrees on all 2,048 positions, KL at most 2.7e-8. So the reference is used. No second fp32 run covers the 640 scored positions near 131,072.
-- **Open, 22:58Z: a test of the drafter's pass stood still for more than 3 minutes until its time limit** (`tests/test_spec_far.py edge`, bf654be3850, 1226_212811_spec): rows on both sides of position 2,048 in one batch.
-  Not reproduced so far: the same case alone (1226_230300_spec) ran through in 28 s, 0 of 300 positions differ in five ways of cutting the rows, 400 tokens by rounds from 1,792 the same as single rows, no wait
-  gave up. In the first run the case with equal scores came before it in the same process; that order, with the crossing four times (1226_231535_spec), passed as well. So one stop
-  in six passes, cause not known; the drafter stays off until it is explained or many more repetitions bound it. No earlier soak had crossed 2,048 by rounds. No evals with the drafter while this is open. The same log says "groups instead of 512" for more than 128
-  equal scores: that was a mistake in the test's new count (it added over positions, not chips), not a finding; the bits of those cases agree (0 of 64 differ), and counted rightly every list has its 512 groups (1226_231535_spec).
+- Not a defect: `tests/test_spec_far.py ties edge rounds` ended with rc 124 at its 500 s limit (1226_212811_spec, 22:58Z) and was taken for a stop. The kernel cache shows prefill kernels compiled for the first time until
+  22:57:31, so the tests had about 30 s, too few for the last case. The same order again, with that case four times (1226_231535_spec): PASS; rows on both sides of 2,048 in one batch and 400 tokens by rounds across it the
+  same as single rows, every list 512 groups also with more than 128 equal scores (a count "instead of 512" in the first log was the test's mistake), no wait gave up. No soak has crossed 2,048 by rounds yet; the next one
+  counts the crossings and fails at 0.
 - **Open, 23:18Z: with the first search window moved (a test switch, not the default) the pass's logits differ from the usual ones in 64 of 64 positions** (1226_230302_spec, 8,192 and 32,768). Window, order of the groups or
   the newer test file: being separated. The usual window begins at -16; scores seen so far -9.7 to 13.6.
 - **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
