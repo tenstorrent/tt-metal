@@ -70,6 +70,7 @@ def run(
     union_wave=None,
     trim_union=None,
     union_gate=None,
+    union_publish=0,
     union_shared=0,
     union_log=None,
     combined_union_log=None,
@@ -398,6 +399,8 @@ def run(
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
     sem_count = 3 if line_exchange >= 6 or decode_ring or union_wave == 3 or shared_io or gate_publish else 2
+    if union_publish:
+        sem_count = 5
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(6 if share_up else sem_count)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
@@ -504,6 +507,10 @@ def run(
     if packed_rank:
         assert mode == "MOE"
         defines.append(("PACKED_RANK", "1"))
+    if union_publish:
+        assert union_gate == 3 and union_wave == 2 and not share_up
+        assert union_publish in (1, 3, 5, 7, 8, 12)
+        defines.append(("UNION_PUBLISH", str(union_publish)))
     if union_gate:
         assert route_union and batch in (2, 4, 6, 8, 16) and union_gate in (1, 2, 3)
         if union_gate & 1:

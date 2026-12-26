@@ -53,22 +53,61 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
 #endif
     if (core < 4) {
         cb_wait_front(10, 1);
-        exchange(core, get_read_ptr(10), get_write_ptr(12) + 4096 * core, 4096);
+        const uint32_t src = get_read_ptr(10);
+        const uint32_t dst = get_write_ptr(12) + 4096 * core;
+#if UNION_PUBLISH & 1
+        // One selector per (row, shard). Keep the original face offsets
+        // in CB12. Only those two 16-float rows have a consumer here.
+        for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
+            const auto peer = 4 * row + core;
+            const auto offset = 64 * row;
+            noc_async_write(src + offset, peer_addr(peer, dst + offset), 64);
+            noc_async_write(src + offset + 1024, peer_addr(peer, dst + offset + 1024), 64);
+        }
+#elif UNION_PUBLISH & 8
+        exchange(core, src, dst, BATCH_SIZE * 64);
+        exchange(core, src + 1024, dst + 1024, BATCH_SIZE * 64);
+#else
+        exchange(core, src, dst, 4096);
+#endif
         noc_async_write_barrier();
         cb_pop_front(10, 1);
+#if UNION_PUBLISH & 2
+        for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
+            noc_semaphore_inc(peer_addr(4 * row + core, get_semaphore(3)), 1);
+        }
+#endif
     }
+#if UNION_PUBLISH & 2
+    if (core < BATCH_SIZE * 4) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 1);
+    }
+#else
     barrier(core);
+#endif
     stamp(3);
     const uint32_t scratch = get_write_ptr(9);
     const uint32_t gates = get_write_ptr(17);
 #ifdef SPLIT_GATE
     if (core < BATCH_SIZE * 4) {
         gate_candidates(core % 4, core / 4);
+#if UNION_PUBLISH & 4
+        // Four disjoint candidate vectors, one merge owner per row.
+        // All owners still rendezvous after publishing their gates.
+        noc_async_write_barrier();
+        noc_semaphore_inc(peer_addr(core / 4, get_semaphore(4)), 1);
+#endif
     }
 #if UNION_SHARED == 1
     publish_shared();
 #endif
+#if UNION_PUBLISH & 4
+    if (core < BATCH_SIZE) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 4);
+    }
+#else
     barrier(core);
+#endif
     const uint32_t scores = scratch + 512;
 #else
     const uint32_t scores = get_write_ptr(12);

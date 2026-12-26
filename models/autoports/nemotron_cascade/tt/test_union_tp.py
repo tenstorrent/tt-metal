@@ -27,6 +27,7 @@ def test(
     down=False,
     balance=None,
     rank=False,
+    publish=False,
 ):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
@@ -61,6 +62,9 @@ def test(
     if shared:
         assert batch > 1
         cases = [0, 1, 2, 3]
+    if publish:
+        assert shared and padding and not rank
+        cases = [0, 1, 3, 5, 7, 8, 12]
     if rank:
         assert shared and padding
         cases = [False, True]
@@ -83,6 +87,8 @@ def test(
             tuning = dict(shared_io=cfg[0], split=cfg[1])
         elif diagnose:
             tuning = dict(decode_cut=cfg)
+        elif publish:
+            tuning = dict(union_shared=1, omit_padding=True, metadata=metadata, union_publish=cfg)
         elif rank:
             tuning = dict(union_shared=1, omit_padding=True, metadata=metadata, packed_rank=cfg)
         elif shared:
@@ -232,6 +238,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 6, 8, 16), default=16)
+    parser.add_argument("--publish", action="store_true")
     parser.add_argument("--rank", action="store_true")
     parser.add_argument("--padding", action="store_true")
     parser.add_argument("--transport", action="store_true")
@@ -275,6 +282,7 @@ if __name__ == "__main__":
             args.down,
             args.balance,
             args.rank,
+            args.publish,
         )
     finally:
         ttnn.close_mesh_device(dev)
