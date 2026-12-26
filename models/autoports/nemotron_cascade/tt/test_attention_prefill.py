@@ -37,7 +37,7 @@ def test(mesh, start, length, reps, real=None):
         x = hidden[real, :length]
         gamma, w = layer.Weights().layer(real)
         up, down = pack_weights(w)
-        qkv = (F.rms_norm(x, (2688,), gamma, eps=1e-5) @ up).bfloat16()
+        qkv = (F.rms_norm(x, (2688,), gamma.float(), eps=1e-5) @ up.float()).bfloat16()
     else:
         qkv = torch.randn(padded, 1280, dtype=torch.bfloat16)
         qkv[length:] = float("nan")
@@ -103,7 +103,7 @@ def test(mesh, start, length, reps, real=None):
             torch.testing.assert_close(read, gold, atol=0, rtol=0, equal_nan=True)
     if real is not None:
         residual = hidden[real + 1, :length] - x
-        delta = (result @ down).sum(0)
+        delta = (result @ down.float()).sum(0)
         layer.check(delta, residual)
         layer.check(delta + x, hidden[real + 1, :length])
 
