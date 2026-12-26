@@ -9,6 +9,7 @@ import ttnn
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, Backend, BackendPlan
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as D
+from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
 from models.autoports.tencent_hy4_1_flash.tt.decode.snapshots import Snapshots
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
@@ -23,9 +24,9 @@ class OneUser:
     Feeds (engram.py): number f answers the token consumed by one step. A steady step takes the feed the step before it
     published; force() is a feed of its own, so the one published by the step before it goes unused."""
 
-    def __init__(self, m, weights, tables, layers=range(42), slots=1, bail=0, start=True, pool_blocks=0):
+    def __init__(self, m, weights, tables, layers=range(42), slots=1, bail=0, start=True, pool_blocks=0, arena=None):
         self.m, self.layers = m, list(layers)
-        self.d = D.Decode(m, weights.ck, D.half_layers(self.layers, start=start, head=True), weights=weights, rings=slots, bail=bail, **({"pool_blocks": pool_blocks} if pool_blocks else {}))
+        self.d = D.Decode(m, weights.ck, D.half_layers(self.layers, start=start, head=True), weights=weights, rings=slots, bail=bail, arena=arena, **({"pool_blocks": pool_blocks} if pool_blocks else {}))
         self.d.upload()
         self.feed, self.trace, self.loop = 0, None, None  # feed: the last number given out
         if tables is None:  # tests of steps without engram layers
@@ -37,6 +38,8 @@ class OneUser:
 
     def force(self, last3, pos, slot=0, sampling=GREEDY):
         """the next step consumes last3[2] at pos"""
+        if self.d.arena and self.d.arena.load("one"):
+            ttnn.synchronize_device(self.m)  # the host's rows must not come before the image that clears their flags
         self.feed += 1
         if self.loop:
             self.loop.reload(self.feed, [[int(t) for t in last3]], [1])
@@ -88,7 +91,8 @@ class DeviceBackend(Backend):
         self.counts[k] = self.counts.get(k, 0) + n
 
     def allocate(self, num_blocks):
-        self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, pool_blocks=num_blocks)
+        self.arena = Arena(self.m, M.PM_TOP + 4 * M.PM_GEN)
+        self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, pool_blocks=num_blocks, arena=self.arena)
         self.snaps = Snapshots(self.u.d, self.plan_.snapshots)
 
     def warmup(self, trace):
