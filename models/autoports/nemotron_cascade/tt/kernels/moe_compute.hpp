@@ -38,13 +38,13 @@ inline void product(bool continuing = false) {
 inline void router_score() {
     product<2, 3, 84, 4>();
     binop_with_scalar_tile_init();
-    mul_unary_tile(0, 0xbf800000);
+    mul_unary_tile(0, 0xbf800000, active_rows);
     exp_tile_init();
-    exp_tile(0);
+    exp_tile<false, false, InputClamping::ClampToNegative, active_iterations>(0, active_rows);
     binop_with_scalar_tile_init();
-    add_unary_tile(0, 0x3f800000);
+    add_unary_tile(0, 0x3f800000, active_rows);
     recip_tile_init();
-    recip_tile(0);
+    recip_tile(0, active_rows);
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(10, 1);
@@ -65,7 +65,7 @@ inline void expert_math(uint32_t core) {
         relu_tile_init();
         relu_tile(0);
         mul_binary_tile_init();
-        mul_binary_tile(0, 0, 0);
+        row_mul(0, 0, 0);
         emit();
     }
     if (core >= 96) {
@@ -88,12 +88,12 @@ inline void expert_math(uint32_t core) {
             relu_tile_init();
             relu_tile(0);
             mul_binary_tile_init();
-            mul_binary_tile(0, 0, 0);
+            row_mul(0, 0, 0);
             cb_wait_front(13, 1);
             copy_init(13);
             copy_tile(13, 0, 1);
             sfpu_bcast_col_init();
-            sfpu_mul_bcast_col(0, 1);
+            sfpu_mul_bcast_col(0, 1, active_rows);
             cb_pop_front(13, 1);
             emit();
         }

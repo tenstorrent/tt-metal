@@ -67,6 +67,7 @@ def run(
     prompt_groups=False,
     buffer_wave=False,
     full_columns=False,
+    active_math=False,
     full_cache=False,
     routes=None,
 ):
@@ -137,6 +138,8 @@ def run(
     for i in range(100):
         rt[i % 10][i // 10] = [i, *addresses]
     defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    if active_math and batch <= 16 and mode != "PROJECTION_ONLY":
+        defines.append(("ACTIVE_MATH", "1"))
     if ids is not None:
         defines.append(("EMBED", "1"))
     if collective is not None:

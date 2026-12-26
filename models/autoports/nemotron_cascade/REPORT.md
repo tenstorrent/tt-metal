@@ -1,4 +1,4 @@
-Current item — NoC0 integration and active-row head | 2026-12-26T02:57:26Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
+Current item — active-row SFPU | 2026-12-26T02:58:33Z | Next — packed prefill throughput | B1 32768 DRAM 28.54% synthetic
 
 ## Release gates
 
@@ -123,3 +123,4 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * 3889d169879 NoC0 read rates on the actual layouts are 384.63 GB/s routed up, 365.91 down, 382.41 Mamba input and 383.00 head. Corresponding single-layer traces 145.51 µs MoE, 93.43 Mamba, 139.69 GQA and 708.36 head at B1 position 0. Estimated gain over f4182fbdcfd, 2.98 ms per step, excluding changes to attention. Use NoC0 for weights and NoC1 for peer activation traffic. Verify end-to-end.
 * a2d66577452 Mamba 125.53 µs vs 134.52 on NoC1, 0.21 ms recovered vs maximum 0.69 ms. d6abb321ef4 SDPA T128 at 1M improved 83.28→34.42 ms per layer. This is one block at the end of the prompt.
 * Active head estimate 0.15 h. B1 head spends 103172 cycles (~76 µs) finalizing norm and reading 84 full tiles. The 84 single-row payloads need only 5376 B, and the active-only path used in Mamba takes 22675 cycles. Expect 60 µs. Check active logits for both decode shapes against full 32-row prefill.
+* Active rows estimate 0.2 h. Skip 30/32 SFPU face iterations for B1 binary operations where possible (2 iterations on each of two faces vs 8 on each of four). On 3889d169879 the 7 RMS squares and 6 adds are within a 7k cycle tail, the second 11 sums, scale and activation gather take 24k, router matmul and sigmoid another 9600. Recovering 4k cycles per layer across 53 projections would save 0.16 ms. Compare active rows bit for bit.

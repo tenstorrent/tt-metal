@@ -26,6 +26,24 @@ inline void emit() {
     tile_regs_release();
 }
 
+// Restrict independent SFPU operations to the active face rows. Each
+// two iterations cover four rows of both column parities on one face.
+#ifdef ACTIVE_MATH
+constexpr int active_iterations = 2 * ((BATCH_SIZE + 3) / 4);
+constexpr auto active_rows = VectorMode::R;
+#else
+constexpr int active_iterations = 8;
+constexpr auto active_rows = VectorMode::RC;
+#endif
+
+inline void row_mul(uint32_t lhs, uint32_t rhs, uint32_t out) {
+    mul_binary_tile<true, active_iterations>(lhs, rhs, out, active_rows);
+}
+
+inline void row_add(uint32_t lhs, uint32_t rhs, uint32_t out) {
+    add_binary_tile<ckernel::DstRoundingMode::Default, true, active_iterations>(lhs, rhs, out, active_rows);
+}
+
 inline void normalize(uint32_t core) {
     if (core < 12) {
         cb_wait_front(0, 7);
@@ -35,10 +53,10 @@ inline void normalize(uint32_t core) {
             uint32_t dest = i != 0;
             copy_tile(0, i, dest);
             mul_binary_tile_init();
-            mul_binary_tile(dest, dest, dest);
+            row_mul(dest, dest, dest);
             if (i != 0) {
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                row_add(0, 1, 0);
             }
         }
 #ifdef PROJECTION_ONLY
@@ -68,7 +86,7 @@ inline void normalize(uint32_t core) {
         add_binary_tile_init();
         for (uint32_t i = 1; i < 12; i++) {
             copy_tile(7, i, 1);
-            add_binary_tile(0, 1, 0);
+            row_add(0, 1, 0);
         }
         binop_with_scalar_tile_init();
         mul_unary_tile(0, 0x39c30c31, VectorMode::C);
@@ -81,9 +99,9 @@ inline void normalize(uint32_t core) {
         copy_tile(49, 0, 1);
         copy_tile(1, 0, 2);
         sfpu_bcast_col_init();
-        sfpu_mul_bcast_col(1, 0);
+        sfpu_mul_bcast_col(1, 0, active_rows);
         mul_binary_tile_init();
-        mul_binary_tile(1, 2, 0);
+        row_mul(1, 2, 0);
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(50, 1);

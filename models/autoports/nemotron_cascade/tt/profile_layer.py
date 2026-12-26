@@ -81,6 +81,7 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
 
     args["read_noc0"] = read_noc0
     args["full_columns"] = opts.full_columns
+    args["active_math"] = opts.active_math
 
     def step(site, clock=None):
         run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
@@ -114,6 +115,15 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
         else:
             print("first row residual relative L2", float((actual[0] - gold[0]).norm() / gold[0].norm()))
         assert torch.isfinite(actual).all()
+    if opts.active_math:
+        before = [ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(out)]
+        args["active_math"] = False
+        step(0)
+        step(1)
+        for i, t in enumerate(ttnn.get_device_tensors(out)):
+            torch.testing.assert_close(ttnn.to_torch(t).view(32, -1)[:batch], before[i], rtol=0, atol=0)
+        print("active math identical", idx, flush=True)
+        args["active_math"] = True
     step(0, timing)
     step(1, timing)
     ttnn.synchronize_device(mesh)
@@ -158,6 +168,7 @@ if __name__ == "__main__":
     parser.add_argument("--union", action="store_true")
     parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--full-columns", action="store_true")
+    parser.add_argument("--active-math", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
