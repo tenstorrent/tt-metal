@@ -101,8 +101,12 @@ def docker(*args, timeout=900, check=True):
 @contextmanager
 def container(job):
     # No host mounts, privilege escalation, inherited host environment or hardware access.
+    label = os.environ.get("CASCADE_EVAL_LABEL")
+    if label and not re.fullmatch(r"nemotron\.cascade\.eval=[a-f0-9]{32}", label):
+        raise ValueError("Invalid container ownership label")
     cid = docker(
         "run",
+        *(["--label", label] if label else []),
         "--rm",
         "-d",
         "--cpus",

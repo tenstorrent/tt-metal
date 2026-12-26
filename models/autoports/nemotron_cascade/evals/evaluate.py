@@ -120,7 +120,7 @@ def run(args):
         top_k=-1,
         thinking="server default",
         max_tokens=65536,
-        git=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
+        git=args.harness_git or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
         tasks=[t["id"] for t in tasks],
     )
     (args.out / "run.json").write_text(json.dumps(config, indent=2, default=str))
@@ -179,6 +179,7 @@ if __name__ == "__main__":
     parser.add_argument("suite", choices=("gpqa10", "gpqa198", "swe2", "swe30", "terminal", "tau"))
     parser.add_argument("--port", type=int, default=8394)
     parser.add_argument("--model", default="nemotron-cascade-3")
+    parser.add_argument("--harness-git", help="Pinned evaluator revision inside a job.py snapshot")
     parser.add_argument("--counts", type=Path, required=True)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--users", type=int, choices=range(1, 17), default=4)

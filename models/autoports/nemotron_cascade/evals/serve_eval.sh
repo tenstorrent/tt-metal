@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+# Run inside job.py's immutable server snapshot. launch.py also supports an
+# earlier server revision and reaps our containers after a watchdog kill.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+model="$PWD/models/autoports/nemotron_cascade"
+python="$TT_METAL_HOME/python_env/bin/python"
+read -r server_rev _ < job.log
+harness=${CASCADE_HARNESS_REV:-$server_rev}
+[[ $server_rev =~ ^[a-f0-9]{40}$ && $harness =~ ^[a-f0-9]{40}$ ]]
+cmp "$here/tasks.json" "$model/evals/tasks.json"
+(( $# > 0 )) || { echo "Expected at least one suite" >&2; exit 2; }
+declare -A users=([swe2]=1 [swe30]=6 [terminal]=4 [tau]=6)
+for suite in "$@"; do
+    case "$suite" in
+        swe2|swe30|terminal|tau) ;;
+        *) echo "Unknown suite $suite" >&2; exit 2 ;;
+    esac
+    [[ ! -e "$PWD/$suite" ]]
+done
+# Check the port before creating the server. Do not use a pre-existing service.
+"$python" - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 8394))
+PY
+printf 'server %s\nharness %s\nstarted %s\n' "$server_rev" "$harness" "$(date -u +%FT%TZ)" > evaluator.txt
+bash "$model/serving/serve.sh" --prefix &
+server=$!
+cleanup() {
+    rc=$?
+    trap - EXIT INT TERM
+    if kill -0 "$server" 2>/dev/null; then
+        kill -INT "$server" || true
+    fi
+    shutdown=0
+    wait "$server" || shutdown=$?
+    printf 'server_exit %d\nfinished %s\n' "$shutdown" "$(date -u +%FT%TZ)" >> evaluator.txt
+    if (( shutdown != 0 && shutdown != 130 && rc == 0 )); then rc=$shutdown; fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+until curl -q -fs --max-time 5 --noproxy '*' http://127.0.0.1:8394/health >/dev/null; do
+    kill -0 "$server" 2>/dev/null || exit 1
+    sleep 1
+done
+status=0
+for suite in "$@"; do
+    kill -0 "$server" 2>/dev/null || exit 1
+    echo "Starting $suite with ${users[$suite]} users at $(date -u +%FT%TZ)"
+    "$python" "$here/evaluate.py" "$suite" --counts "$PWD/sampling_counts.bin" \
+        --users "${users[$suite]}" --out "$PWD/$suite" --harness-git "$harness" \
+        2>&1 | tee "$suite.log" || status=1
+    if [[ -s "$suite/summary.json" ]]; then
+        "$python" "$here/score.py" "$suite" | tee "$suite/score.json" || status=1
+    else
+        status=1
+    fi
+    echo "Finished $suite at $(date -u +%FT%TZ)"
+done
+exit "$status"
