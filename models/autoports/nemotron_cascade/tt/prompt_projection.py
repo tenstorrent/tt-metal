@@ -86,7 +86,7 @@ def _ring(collective, kernels, cbs):
     return desc
 
 
-def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings):
+def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast):
     post = collective is not None
     if width not in (40, 81, 84):
         raise ValueError("Expected TP4 Mamba, attention, or output projection")
@@ -112,7 +112,12 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i))
         return c.x + (c.y << 8)
 
-    args = [x, weight, extra, 0, output, xy(0), xy(9)] + [0] * 6 + [ids, 0, 0] + (embeddings or [])
+    if timing is not None:
+        flags.append(("STAGE_TIMES", "1"))
+        cbs.append(_cb(36, 1))
+    if multicast:
+        flags.append(("MULTICAST_INPUT", "1"))
+    args = [x, weight, extra, timing, output, xy(0), xy(9)] + [0] * 6 + [ids, 0, 0] + (embeddings or [])
     address = [a.buffer_address() if isinstance(a, ttnn.Tensor) else a or 0 for a in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):
@@ -154,11 +159,23 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings):
     return output
 
 
-def project(mesh, x, layer, output, ids=None, embeddings=None):
+def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=False):
     """Normalize and multiply 128 token rows by one input projection."""
-    return _run(mesh, x, layer["up"], layer["gamma"], output, layer["width"], None, ids, embeddings)
+    return _run(mesh, x, layer["up"], layer["gamma"], output, layer["width"], None, ids, embeddings, timing, multicast)
 
 
-def post(mesh, x, mixed, layer, output, collective, ids=None, embeddings=None):
+def post(mesh, x, mixed, layer, output, collective, ids=None, embeddings=None, *, timing=None, multicast=False):
     """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
-    return _run(mesh, x, None if layer is None else layer["down"], mixed, output, 84, collective, ids, embeddings)
+    return _run(
+        mesh,
+        x,
+        None if layer is None else layer["down"],
+        mixed,
+        output,
+        84,
+        collective,
+        ids,
+        embeddings,
+        timing,
+        multicast,
+    )

@@ -38,7 +38,7 @@ def prefill(weights, i, x):
     return pack_cache(cache.layers[i].conv_states[0], cache.layers[i].recurrent_states[0], 1)
 
 
-def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, dump=None, against=None):
+def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, dump=None, against=None, solo=None):
     import ttnn
 
     from .layer import Weights, check, run, upload
@@ -80,7 +80,7 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, du
             mesh, batch, "MAMBA", 81, inp, g, up, down, out, metadata=slots, aux=aux, extra_cbs=mamba.cbs(), modes=modes
         )
         partials = [ttnn.to_torch(t).reshape(32, -1)[:batch].float() for t in ttnn.get_device_tensors(out)]
-        if dump or against:
+        if dump or against or solo:
             captures.append(torch.stack(partials)[:, active].clone())
         actual = sum(partials)[active]
         target = expected[positions[active]]
@@ -147,7 +147,7 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, du
             prev = k
     for pos in range(steps):
         replay(pos)
-    if dump or against:
+    if dump or against or solo:
         # Include all live rows of every rank before TP summation and
         # both persistent caches after the last step of the trajectory.
         outputs = torch.cat(captures, dim=1)
@@ -155,6 +155,17 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False, stagger=False, du
         images = dict(outputs=outputs, history=caches[0], state=caches[1])
         if dump:
             torch.save(images, dump)
+        if solo:
+            baseline = torch.load(solo, weights_only=True)["outputs"]
+            positions = torch.tensor(
+                [
+                    pos - (j if stagger else 0)
+                    for pos in range(steps)
+                    for j in range(min(batch, pos + 1) if stagger else batch)
+                ]
+            )
+            torch.testing.assert_close(outputs, baseline[:, positions], rtol=0, atol=0)
+            print(f"Solo outputs matched {len(positions)} active rows exactly across all ranks")
         if against:
             baseline = torch.load(against, weights_only=True)
             for name, data in images.items():
@@ -183,8 +194,9 @@ def main():
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
     parser.add_argument("--dump", help="Save per-rank outputs and final caches for exact comparison")
     parser.add_argument("--against", help="Require exact equality with a previous dump")
+    parser.add_argument("--solo", help="Require exact agreement with a one-user dump for each active row")
     args = parser.parse_args()
-    if (args.dump or args.against) and (args.all_layers or args.steps < 1):
+    if (args.dump or args.against or args.solo) and (args.all_layers or args.steps < 1):
         parser.error("Capture requires one layer and at least one step")
     torch.set_num_threads(2)
     dev = ttnn.open_mesh_device(
@@ -202,7 +214,9 @@ def main():
         else:
             indices = [args.layer]
         for index in indices:
-            exercise(dev, index, args.steps, args.batch, args.benchmark, args.stagger, args.dump, args.against)
+            exercise(
+                dev, index, args.steps, args.batch, args.benchmark, args.stagger, args.dump, args.against, args.solo
+            )
     finally:
         ttnn.close_mesh_device(dev)
 

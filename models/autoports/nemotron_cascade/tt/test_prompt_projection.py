@@ -52,6 +52,15 @@ def exercise(mesh, args):
         flush=True,
     )
     embeddings = []
+
+    def profile(fn, stages, workers):
+        timer = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
+        fn(timer)
+        raw = torch.stack([ttnn.to_torch(t).reshape(100, 32).long()[:workers] for t in ttnn.get_device_tensors(timer)])
+        for a, b in zip(stages, stages[1:]):
+            elapsed = (raw[:, :, b] - raw[:, :, a]) % 2**32
+            print(f"prompt {a}..{b} cycles median={elapsed.median().item()} max={elapsed.max().item()}", flush=True)
+
     if args.embed:
         for part in weights["backbone.embeddings.weight"].chunk(8):
             embeddings.append(ttnn.to_device(host_tensor(mesh, part.reshape(-1, 32).clone()), mesh))
@@ -70,8 +79,8 @@ def exercise(mesh, args):
         residual = upload(mesh, torch.zeros(4, 128, 2688), True)
         if "project" in args.cases:
 
-            def first():
-                project(mesh, x, layer, projected, **embed)
+            def first(timing=None):
+                project(mesh, x, layer, projected, timing=timing, multicast=args.multicast, **embed)
 
             print(f"project {kind}", flush=True)
             first()
@@ -87,6 +96,8 @@ def exercise(mesh, args):
                 torch.testing.assert_close(actual[:, block * 32 : (block + 1) * 32], ref.float(), atol=0, rtol=0)
             if args.benchmark:
                 benchmark(mesh, first, f"project {kind}")
+            if args.profile:
+                profile(first, [0, 1, 2, 3, 4, 5, 11, 12], width)
             assert torch.equal(actual, shards(projected))
         for case in ("direct", "post"):
             if case not in args.cases or (case == "direct" and idx != 0):
@@ -100,8 +111,18 @@ def exercise(mesh, args):
                 want += partial[i]
             want = (want + x_host.float()).bfloat16().float()
 
-            def last():
-                post(mesh, x, mixed, None if direct else layer, residual, collective, **embed)
+            def last(timing=None):
+                post(
+                    mesh,
+                    x,
+                    mixed,
+                    None if direct else layer,
+                    residual,
+                    collective,
+                    timing=timing,
+                    multicast=args.multicast,
+                    **embed,
+                )
 
             print(f"{case} {kind}", flush=True)
             last()
@@ -114,6 +135,8 @@ def exercise(mesh, args):
                 benchmark(mesh, last, f"{case} {kind}")
             else:
                 last()
+            if args.profile:
+                profile(last, ([0] if direct else [0, 4, 5]) + [6, 7, 8, 9, 10, 11, 12], 84)
             assert torch.equal(got, shards(residual))
 
 
@@ -128,6 +151,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--embed", action="store_true")
+    parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--multicast", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

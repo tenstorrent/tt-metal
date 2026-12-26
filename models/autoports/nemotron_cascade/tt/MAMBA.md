@@ -94,3 +94,72 @@ shared projection changes affect all reported whole-program times.
   rows and final caches. Prompt SSD reassociates the recurrence, so
   a serial decode and a blocked prefill of the same tokens may
   differ in low bits. Stable partition boundaries matter for reuse.
+* Sparse first projection gather, estimate 0.1 h, actual 0.03 h
+  including lock wait (02:22:00 to 02:23:56). Fetch the single gate
+  tile and at most one X/B/C/dt tile per worker. The upper bound on
+  the saving was 79 out of 81 columns times the per-column transfer
+  cost from the output gather. Estimated savings were 8k cycles B1
+  and 25k B16. B16 first projection plus exchange moved from 111794
+  cycles at 261d172ecd6 to 67325 at 6c654d53740. The B1 interval
+  measured 76489 cycles at e8d87ddd4dc. Shared weight burst changes
+  landed between these tests, so the difference cannot be attributed
+  entirely to the gather.
+* Snapshot hardware, estimate 0.1 h, actual 0.02 h (02:24:41 to
+  02:25:57). Positive metadata index 3 supplies a restore slot at
+  positive positions, index 4 duplicates updated state to another
+  slot. These indices are one-based. Zero or negative fields disable
+  the corresponding action. Saving 533504 bytes per layer per rank
+  has a 1.04 microsecond DRAM floor. Restoring replaces a state read.
+  At 2ae23e02c5c the cold and resumed paths matched bit for bit after
+  a snapshot at 128 tokens and an intervening overwrite of the live
+  slot. Tested final lengths 129, 130, 159, 160 and 256. Both cache
+  tensors and every output row were checked.
+* Narrow SFPU traversals and paired transpose, estimate 0.25 h,
+  actual 0.13 h distributed between 02:16 and 02:26. Target savings
+  at B1 were 7k cycles from the 4239-cycle convolution, 7670-cycle
+  RMS and 3105-cycle operand preparation. At 2ae23e02c5c these
+  measured 1622, 2340 and 2347 respectively. B1 mixer 37957 to
+  27197 cycles vs e8d87ddd4dc, B16 131325 to 123996 cycles at
+  f4182fbdcfd vs 6c654d53740. Output partials from all four ranks
+  and final caches were bit-identical to their respective baselines
+  after 128 B1 steps and 32 staggered B16 steps. This also checked
+  the concurrent shared norm change. Whole layers before TP 121.728
+  and 207.386 microseconds. At 1350 MHz the corresponding mixer
+  intervals are 20.15 and 91.85 microseconds.
+
+* Fixed row reduction, estimate 0.15 h, actual 0.04 h (02:31:50 to
+  02:33:56), verified at 02:45:31 after the shared queue. Before the
+  fix the same position 6 differed on rows 4 through 7 and 12 through
+  15 in layer zero, 1304 BF16 output values across 4 × 392 × 2688
+  values in the staggered test. Maximum difference 3.05176e-5.
+  Repeating identical input on all rows showed identical convolution
+  histories and recurrent matrices but differing outputs. Blackhole's
+  merged four-group butterfly rotates each 4-row group to a different
+  result lane, changing FP32 addition order. The fixed tree reduces
+  groups independently with 1, 2 and 4 rotations always returning
+  lane zero. It applies to both the shared input RMS and the gated
+  group RMS. State-matrix rows enumerate channels, independent of
+  the user index, so those retain the standard SFPU reduction.
+  At 3048187156e all 392 staggered rows matched B1 bit for bit, and
+  the B1 128-step partials, state and history were unchanged. B1 and
+  B16 traced layer times before TP were 121.458 and 207.174 microseconds.
+  Use `--dump /tmp/cascade-reference/solo.pt` on the one-user
+  trajectory and `--batch 16 --stagger --steps 32 --solo
+  /tmp/cascade-reference/solo.pt` to repeat.
+
+## Four-tile prompt projections
+
+Estimate 0.75 h, started 02:34:40. For T128 read each column of
+projection weights once and reuse it across four simultaneous
+accumulators, including the matching B32 RMS tree. The 2592-column
+Mamba projection has a 27.216 microsecond weight floor per rank at
+512 GB/s. The 1280-column attention projection has 13.44 and the
+shared output shape has 10.752. Useful FPU tile counts are 27216,
+13440 and 10752 respectively per rank. At 64 cycles per tile product,
+110 workers and 1350 MHz their FPU floors are 11.73, 5.79 and 4.63
+microseconds. Relative to four launches, the compulsory weight
+savings are three times the corresponding weight read. The output
+program also sums the TP partials and adds the residual in FP32 with
+ties rounded to even. It holds one pair of fabric connections for all
+four row groups, alternating receive slots 0, 1, 0 and 1. Direct
+partial mode also accepts MoE results.

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #define PROJECTION_ONLY 1
 #include "fabric.hpp"
+#include "profile.hpp"
 
 #ifndef POST
 inline void normalize(uint32_t core) {
@@ -9,6 +10,7 @@ inline void normalize(uint32_t core) {
         cb_wait_front(49, 4);
     }
     barrier(core);
+    stamp(1);
     // Preserve the decoder's 12 groups of 7 feature tiles per row.
     if (core < 48) {
         cb_reserve_back(0, 7);
@@ -23,6 +25,7 @@ inline void normalize(uint32_t core) {
         cb_wait_front(33, 1);
     }
     barrier(core);
+    stamp(2);
     if (core < 4) {
         cb_reserve_back(7, 12);
         for (uint32_t i = 0; i < 12; ++i) {
@@ -33,6 +36,7 @@ inline void normalize(uint32_t core) {
         cb_wait_front(8, 1);
     }
     barrier(core);
+    stamp(3);
     if (core < 48) {
         cb_pop_front(33, 1);
     }
@@ -54,6 +58,25 @@ inline void gather(uint32_t core) {
         cb_wait_front(cb, 4);
     }
     barrier(core);
+    stamp(4);
+#ifdef MULTICAST_INPUT
+    constexpr uint32_t depth = cols == 84 ? 21 : 32;
+    const uint32_t buffer = get_write_ptr(2);
+    for (uint32_t base = 0; base < cols; base += depth) {
+        if (core < WIDTH) {
+            cb_reserve_back(2, depth * 4);
+        }
+        barrier(core);
+        if (core >= base && core < base + depth) {
+            const uint32_t lane = (base % (2 * depth)) + core - base;
+            exchange(core, get_read_ptr(cb), buffer + lane * 8192, 8192);
+        }
+        barrier(core);
+        if (core < WIDTH) {
+            cb_push_back(2, depth * 4);
+        }
+    }
+#else
     if (core < WIDTH) {
         constexpr uint32_t depth = cols == 84 ? 21 : 32;
         // Double-buffer 21 input columns to leave room for the ring
@@ -68,6 +91,8 @@ inline void gather(uint32_t core) {
             cb_push_back(2, depth * 4);
         }
     }
+#endif
+    stamp(5);
     if (core < cols) {
         cb_pop_front(cb, 4);
     }
@@ -105,6 +130,7 @@ inline void exchange_row(uint32_t core, uint32_t row) {
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+    stamp(0);
 #ifdef POST
 #ifndef PARTIAL_ONLY
     gather<49, 32>(core);
@@ -112,8 +138,11 @@ void kernel_main() {
     if (core >= 84) {
         return;
     }
+    cb_wait_front(6, 4);
+    stamp(6);
     for (uint32_t row = 0; row < 4; ++row) {
         exchange_row(core, row);
+        stamp(7 + row);
     }
 #else
     normalize(core);
@@ -127,9 +156,16 @@ void kernel_main() {
 #endif
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
     cb_wait_front(6, 4);
+    stamp(11);
     for (uint32_t r = 0; r < 4; ++r) {
         noc_async_write_page(r * WIDTH + core, out, get_read_ptr(6) + r * 2048);
     }
     noc_async_write_barrier();
     cb_pop_front(6, 4);
+#ifdef STAGE_TIMES
+    stamp(12);
+    const InterleavedAddrGen<true> timing = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 128};
+    noc_async_write_page(core, timing, get_write_ptr(36));
+    noc_async_write_barrier();
+#endif
 }
