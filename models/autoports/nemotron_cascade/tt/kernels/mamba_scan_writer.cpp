@@ -31,12 +31,21 @@ void kernel_main() {
             cb_reserve_back(18, 3);
             auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(17));
             auto* dest = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18));
-            // dt column, log-decay prefix column, log-decay prefix row.
+            // Setting dt=0 and carrying forward the prefix makes every
+            // padded row an identity step for the chunk-boundary state.
+            const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24));
+            const uint32_t count = meta[2];
+            const uint32_t live = (b + 1 == blocks && count > 0 && count < 32) ? count : 32;
+            uint32_t p = 0;
             for (uint32_t i = 0; i < 32; ++i) {
                 uint32_t col = (i / 16) * 512 + (i % 16) * 16;
                 uint32_t row = (i / 16) * 256 + i % 16;
-                dest[col] = src[col + core / 2];
-                const uint32_t p = src[1024 + col + core / 2];
+                if (i < live) {
+                    dest[col] = src[col + core / 2];
+                    p = src[1024 + col + core / 2];
+                } else {
+                    dest[col] = 0;
+                }
                 dest[1024 + col] = p;
                 dest[2048 + row] = p;
             }

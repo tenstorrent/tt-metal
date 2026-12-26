@@ -12,11 +12,14 @@ void kernel_main() {
         return;
     }
     mixer(core);  // Existing decoder state, immutable constants and three history rows.
-    uint32_t history = 0, slot = 0;
+    uint32_t history = 0, slot = 0, tail = 32;
     if (core < 48) {
         cb_wait_front(24, 2);
         history = get_read_ptr(24) + 128;
-        slot = 1 + *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
+        const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
+        slot = 1 + meta[0];
+        const uint32_t count = meta[2];
+        tail = count > 0 && count < 32 ? count : 32;
         if (core < 32) {
             cb_reserve_back(19, 1);
             auto* mask = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(19));
@@ -54,14 +57,19 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
-            cb_push_back(12, 3);
+            // The last live row of the lag-2, lag-1 and current streams
+            // already carries the final three history values, even for
+            // a single new token after a previous prompt.
+            const uint32_t last = b + 1 == blocks ? tail - 1 : 31;
+            const uint32_t row = (last / 16) * 1024 + (last % 16) * 32;
             for (uint32_t r = 0; r < 3; ++r) {
+                const uint32_t source = r < 2 ? get_write_ptr(12) + (1 + r) * 2048 : src;
                 for (uint32_t half = 0; half < 2; ++half) {
-                    noc_async_read(
-                        get_noc_addr(src + 1024 + half * 512 + (13 + r) * 32), history + r * 64 + half * 32, 32);
+                    noc_async_read(get_noc_addr(source + row + half * 512), history + r * 64 + half * 32, 32);
                 }
             }
             noc_async_read_barrier();
+            cb_push_back(12, 3);
         }
         cb_push_back(4, 81);
     }

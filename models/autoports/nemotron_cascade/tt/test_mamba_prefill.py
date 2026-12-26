@@ -22,7 +22,9 @@ def exercise(mesh, index, length, benchmark):
 
     weights = Weights()
     gold = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)["hidden"]
-    x = gold[index].repeat((length + 127) // 128, 1)[:length]
+    capacity = (length + 31) // 32 * 32
+    padded = gold[index].repeat((length + 127) // 128, 1)[:capacity]
+    x = padded[:length]
     model = Checkpoint(weights.path)
     layer = model.block(index)
     cache = DynamicCache(config=model.config)
@@ -34,23 +36,27 @@ def exercise(mesh, index, length, benchmark):
     past = cache.layers[index]
     history, state = pack_cache(past.conv_states[0], past.recurrent_states[0], 1)
     w = layer.mixer.state_dict()
-    projected = layer.norm(x) @ mamba.pack_in(w).float()
+    projected = layer.norm(padded) @ mamba.pack_in(w).float()
     inp = upload(mesh, projected, True)
-    out = upload(mesh, torch.zeros(4, length, 1024), True)
+    out = upload(mesh, torch.zeros(4, capacity, 1024), True)
     aux = mamba.prepare(mesh, w, 1)
-    metadata = ttnn.from_torch(
-        torch.zeros(1, 32, dtype=torch.int32), device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
-    )
+    meta = torch.zeros(1, 32, dtype=torch.int32)
+    meta[0, 2] = length % 32
+    metadata = ttnn.from_torch(meta, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
     def run():
-        mamba_prefill.run(mesh, inp, out, aux, metadata, length)
+        mamba_prefill.run(mesh, inp, out, aux, metadata, capacity)
 
     def download(t):
         return torch.stack([ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(t)])
 
     print(f"Launch SSD layer={index} T={length}", flush=True)
     run()
-    actual = download(out).float().reshape(4, length, 1024).transpose(0, 1).reshape(length, 4096)
+
+    def active():
+        return download(out).float().reshape(4, capacity, 1024).transpose(0, 1).reshape(capacity, 4096)[:length]
+
+    actual = active()
     got_history = download(aux[2]).reshape_as(history)
     got_state = download(aux[3]).reshape_as(state)
     print("history", flush=True)
@@ -66,6 +72,16 @@ def exercise(mesh, index, length, benchmark):
         )
     check(got_state, state)
     check(actual, reference)
+    if capacity != length:
+        # Even a different projected padding must give identical active
+        # output rows, convolution histories and carried matrices.
+        projected[:, length:].zero_()
+        inp = upload(mesh, projected, True)
+        run()
+        assert torch.equal(actual, active())
+        assert torch.equal(got_history, download(aux[2]).reshape_as(history))
+        assert torch.equal(got_state, download(aux[3]).reshape_as(state))
+        print("Trailing-row invariance verified", flush=True)
     if benchmark:
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         try:
