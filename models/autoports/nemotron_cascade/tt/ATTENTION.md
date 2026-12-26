@@ -223,3 +223,18 @@ Prompt mixer measurements in µs for the same snapshot follow. The third and fou
 | 1048448 | 128 | 34,473.78 | 31,049.53 | 30,250.19 | 28,344.69 |
 
 Choose fused QK and fused P × V (76fe9bbaec3). At 1M, the T1024 saving of 49.18 ms is within the 40–65 ms estimate. This gives 14.71% active-grid HiFi4 utilization and 29.79% of the repeated-read limit. The saving projects to 151 s for the entire 1M prompt across six layers. The small regressions at starts 0 and 127 total at most 0.19 ms across those layers. They do not justify duplicating the captured T1024 programs.
+
+## Tail reader results
+
+76fe9bbaec3 ran 04:36:20–04:38:02 UTC (0.028 h device). After the prompt fusion all six checkpoint layer tests passed. Each of 18 T128 tail and metadata cases still agreed with separate T32 launches, and T1024 matched T128 at prefixes 0, 127, 4,096 and 32,768. For decode, both probes preserved exact bits at every one of 16 independently shuffled rows per trial. Maximum positions were 0, 128, 129, 159, 191, 223, 255, 4,096 and 32,768. Layer 19's checkpoint outputs also matched baseline exactly.
+
+| Prior tokens | B1 baseline µs | + masks | + scatter | B16 baseline µs | + masks | + scatter |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 90.763 | 81.371 | 77.400 | 123.176 | 123.039 | 120.235 |
+| 128 | 86.434 | 86.139 | 82.332 | 130.820 | 130.449 | 126.920 |
+| 191 | 84.910 | 84.097 | 82.946 | 129.650 | 129.577 | 127.781 |
+| 255 | 82.136 | 82.073 | 81.592 | 129.312 | 128.254 | 127.320 |
+| 4,096 | 107.915 | 107.607 | 108.271 | 247.325 | 245.684 | 244.308 |
+| 32,768 | 160.166 | 159.561 | 160.222 | 845.922 | 844.589 | 845.820 |
+
+Choose both for the shorter cached and uncached decode steps. At position zero the B1 mask change saved 13,716 measured mixer cycles, above the 4–10k estimate. At 128 most of the mask work already overlapped the first page, so this saving fell to 150 cycles. Local insertion saved 4,976 mixer cycles at 128 vs the 2–3k estimate. Larger B1 contexts were unchanged to within 0.36 µs. B16 with 32,768 uses separate networks and keeps the existing tail read. The conversion to static code keeps the same exactness assertion via `test_attention --against 76fe9bbaec3`. The comparison substitutes only the three mixer headers from the given local ancestor, holding projections, TP, CBs and benchmark methodology fixed.

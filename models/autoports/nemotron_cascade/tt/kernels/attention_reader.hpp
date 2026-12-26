@@ -5,15 +5,10 @@
 
 #include "attention_dataflow.hpp"
 
-#ifndef GQA_PROBE
-#define GQA_PROBE 0
-#endif
-
 namespace cascade_attention {
 
 inline void mask_tail(uint32_t rows) {
     cb_reserve_back(15, 4);
-#if (GQA_PROBE & 16)
     // A tail mask only depends on column. Write one 32-byte row
     // per face, then double the completed extent on the local NoC.
     const auto base = get_write_ptr(15);
@@ -36,21 +31,8 @@ inline void mask_tail(uint32_t rows) {
         noc_async_read(get_noc_addr(base + t * 2048), base + t * 2048 + 1024, 1024);
     }
     noc_async_read_barrier();
-#else
-    auto* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(15));
-    for (uint32_t t = 0; t < 4; ++t) {
-        for (uint32_t f = 0; f < 4; ++f) {
-            const uint32_t col = t * 32 + (f % 2) * 16;
-            for (uint32_t i = 0; i < 128; ++i) {
-                const uint32_t x = col + 2 * (i % 8);
-                mask[t * 512 + f * 128 + i] = x >= rows ? 0xff80ff80u : x + 1 == rows ? 0xff800000u : 0;
-            }
-        }
-    }
-#endif
     cb_push_back(15, 4);
 }
-#if (GQA_PROBE & 32)
 inline void scatter_current(uint32_t row, uint32_t pos) {
     // CB4 stays live until compute receives both complete KV blocks.
     const auto packed = get_read_ptr(4);
@@ -67,7 +49,6 @@ inline void scatter_current(uint32_t row, uint32_t pos) {
     }
     noc_async_read_barrier();
 }
-#endif
 }  // namespace cascade_attention
 
 inline void mixer(uint32_t core) {
@@ -121,18 +102,14 @@ inline void mixer(uint32_t core) {
         for (uint32_t page = leaf; page < pages; page += 96) {
             const bool tail = page == pages - 1;
             const uint32_t n = tail ? (pos % 128 + 1) : 128;
-#if (GQA_PROBE & 32)
             const bool local = tail && !split;
-#else
-            constexpr bool local = false;
-#endif
             const uint32_t cached = n - static_cast<uint32_t>(local);
             if (tail) {
                 if (n < 128) {
                     mask_tail(n);
                 }
-                // Writer commits the current K,V before publishing Q. Compute
-                // retains Q until this last cache block has been consumed.
+                // Single-network reads can overlap the backing-store append.
+                // Dual-network reads wait for the writer to commit K and V.
                 if (!local) {
                     cb_wait_front(11, 4);
                 }
@@ -176,12 +153,10 @@ inline void mixer(uint32_t core) {
                 blocked_max = blocked_max > stall ? blocked_max : stall;
             }
 #endif
-#if (GQA_PROBE & 32)
             if (local) {
                 cb_wait_front(11, 4);
                 scatter_current(row, pos);
             }
-#endif
             cb_push_back(13, 16);
             if (!split) {
                 cb_push_back(14, 16);

@@ -3,6 +3,9 @@
 """Run as a device job with python -m models.autoports.nemotron_cascade.tt.test_attention."""
 
 import argparse
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import torch
@@ -129,13 +132,19 @@ def synthetic(mesh, batch, position, every_row):
     return result.view(torch.int32)
 
 
-def kernels(original, variant):
-    # Compile the same committed translation units with fixed feature bits
-    # in isolated wrappers under the device job's snapshot.
-    directory = Path.cwd() / f"gqa-study-{variant}"
-    directory.mkdir()
-    for name in ("reader.cpp", "writer.cpp", "compute.cpp"):
-        (directory / name).write_text(f'#define GQA_PROBE {variant}\n#include "{original / name}"\n')
+def comparison_kernels(original, revision):
+    """Compare only the attention mixer with an earlier compatible snapshot."""
+    root = Path(os.environ["TT_METAL_HOME"])
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"], cwd=root, text=True
+    ).strip()
+    subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=root, check=True)
+    directory = Path.cwd() / "gqa-baseline"
+    shutil.copytree(original, directory)
+    for name in ("attention_reader.hpp", "attention_writer.hpp", "attention_compute.hpp"):
+        source = f"{commit}:models/autoports/nemotron_cascade/tt/kernels/{name}"
+        (directory / name).write_bytes(subprocess.check_output(["git", "show", source], cwd=root))
+    print("Baseline mixer", commit, flush=True)
     return directory
 
 
@@ -152,7 +161,7 @@ def main():
     parser.add_argument("--extra-cases", nargs="+", default=[], metavar="BATCH,POSITION")
     parser.add_argument("--profile", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=10)
-    parser.add_argument("--variants", type=int, nargs="+", choices=range(64))
+    parser.add_argument("--against", help="A local ancestor with the same CB layout and compatible headers")
     args = parser.parse_args()
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -174,10 +183,12 @@ def main():
 
         original = layer.KERNELS
         baseline = None
-        for variant in args.variants or [None]:
-            if variant is not None:
-                layer.KERNELS = kernels(original, variant)
-                print("Variant", variant, flush=True)
+        if args.against and not (args.layers or args.positions or args.extra_cases):
+            raise ValueError("Select at least one bitwise comparison")
+        variants = [comparison_kernels(original, args.against), original] if args.against else [original]
+        for variant in variants:
+            layer.KERNELS = variant
+            print("Mixer kernels", variant, flush=True)
             torch.manual_seed(794)
             values = []
             for index in args.layers:
