@@ -15,4 +15,9 @@ for ((i = 0; i < 120; i++)); do
   if ! is_ours "$L" && ! is_ours "$S"; then rm -f "$DIR/server.pid" "$DIR/launcher.pid"; echo "stopped after ${i}s"; exit 0; fi
   sleep 1
 done
-echo "still running after 120s, stopping the launcher"; is_ours "$L" && kill -TERM "$L"; exit 1
+echo "still running after 120s, stopping the launcher"; is_ours "$L" && kill -TERM "$L"
+for ((i = 0; i < 180; i++)); do  # djob.sh kills the job, then resets the boards
+  is_ours "$L" || is_ours "$S" || { rm -f "$DIR/server.pid" "$DIR/launcher.pid"; echo "killed, boards reset"; exit 1; }
+  sleep 1
+done
+echo "the launcher is still there"; exit 1
