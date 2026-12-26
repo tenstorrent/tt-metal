@@ -62,6 +62,13 @@ lacks it. mini-swe-agent drops a reply whose tool call it cannot parse, reasonin
 **Harness.** Harbor 0.31.0 runs the three agentic evals; mini-swe-agent 2.4.6 and litellm 1.114.2 are pinned in the
 task containers. mini-swe-agent 3.x compacts the context by default, so it is not the card's "v2".
 
+**Fix to Harbor.** Tasks with a network policy (all of DeepSWE, both SWE-bench Pro tasks) reach the server through
+Harbor's network sidecar, whose proxy (gost 3.3.3) gives up on an HTTP reply after 15 s and then sends everything the
+connection has carried to the server again. The agent got answers to its own earlier, shorter history, without an error
+anywhere. `run_eval.py` sets `readTimeout: 24h` in the sidecar's `gost.yaml`; the policy, allowlist and DNS filter are
+unchanged. Shown with a mock server whose replies take 22 s: replays before, none after. `scan.py` flags "history went
+back". The run `swe-bench-pro-short/b2` (2026-12-26 02:33Z) was made before the fix: 26 of its 130 requests are affected.
+
 ## Setups and differences
 
 ### DeepSWE v1.1

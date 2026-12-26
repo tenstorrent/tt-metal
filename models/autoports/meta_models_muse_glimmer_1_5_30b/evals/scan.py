@@ -85,11 +85,27 @@ def scan_reply(row: dict) -> list[tuple[str, str]]:
             found.append(("garbled", f"{part}: {why}"))
         if m := SPECIAL.search(text):
             found.append(("special token", f"{part}: {text[max(0, m.start() - 40):m.end() + 40]!r}"))
-    if row["assistant_turns_with_reasoning"] < row["assistant_turns"]:
-        lost = row["assistant_turns"] - row["assistant_turns_with_reasoning"]
-        found.append(("reasoning not sent back", f"{lost} of {row['assistant_turns']} past turns"))
     if row.get("server_down_s"):
         found.append(("server down", f"the request waited {row['server_down_s']:.0f} s"))
+    return found
+
+
+def scan_history(rows: list[dict]) -> list[tuple[int, str, str]]:
+    """Across the requests of one mini-swe-agent trial: every request must carry one turn more than the last one answered,
+    and past turns without reasoning only where the model wrote none."""
+    found, last, silent = [], {}, defaultdict(int)
+    for i in sorted(range(len(rows)), key=lambda i: rows[i]["start"]):
+        row = rows[i]
+        task, turns = row["task"], row["assistant_turns"]
+        if turns <= last.get(task, -1):
+            found.append((i, "history went back", f"{turns} past turns after a request with {last[task]}"))
+        lost = turns - row["assistant_turns_with_reasoning"]
+        if lost > silent[task]:
+            found.append((i, "reasoning not sent back", f"{lost} of {turns} past turns, {silent[task]} came without any"))
+        last[task] = max(turns, last.get(task, -1))
+        if row["status"] == 200:
+            message = row["response"]["choices"][0]["message"]
+            silent[task] += not (message.get("reasoning") or message.get("reasoning_content"))
     return found
 
 
@@ -115,6 +131,9 @@ def main(out: Path) -> None:
         for kind, why in scan_reply(row):
             counts[kind].add(i)
             details.append(f"- {kind} | {row['task']} | {row.get('id')} | {why}")
+    for i, kind, why in scan_history(rows) if name in ("deepswe", "swe-bench-pro-short") else ():
+        counts[kind].add(i)
+        details.append(f"- {kind} | {rows[i]['task']} | {rows[i].get('id')} | {why}")
     lines = [f"# Scan of {name}, {flags['label']}", "", f"{len(rows)} requests.", "", "| flag | requests |", "|---|---|"]
     lines += [f"| {k} | {len(v)} |" for k, v in sorted(counts.items())] or ["| none | 0 |"]
 

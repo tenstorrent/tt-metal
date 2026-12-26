@@ -49,6 +49,21 @@ RETRY = (
 )
 
 
+def keep_slow_replies() -> None:
+    """Harbor's network sidecar (gost) reads HTTP with a 15 s timeout. When a reply took longer it sent everything the
+    connection had carried so far to the server again, and the agent got answers to its own old, shorter history. A long
+    read timeout stops that; the network policy, its allowlist and its DNS filter stay as they are."""
+    env = next((WORK / "venvs/harbor/lib").glob("python3*")) / "site-packages/harbor/environments"
+    path = env / "docker/harbor-docker-egress-control-sidecar/gost.yaml"
+    text, key = path.read_text(), "        sniffing: true\n"
+    if "readTimeout" in text:
+        return
+    if text.count(key) != 1:
+        sys.exit(f"{path} is not the version this fix was written for")
+    path.unlink()  # it may be a hard link into uv's cache
+    path.write_text(text.replace(key, key + "        readTimeout: 24h\n"))
+
+
 def get(url: str) -> dict:
     with urllib.request.urlopen(url, timeout=30) as r:
         return json.load(r)
@@ -173,6 +188,7 @@ def main() -> None:
                 a.eval, f"http://127.0.0.1:{flags['proxy_port']}/v1", out, WORK / "data", tasks, flags
             )
         else:
+            keep_slow_replies()
             job, n = out / "job", len(tasks[a.eval]["tasks"])
             if not (job / "config.json").exists():
                 harbor(harbor_run(a.eval, out, flags, served["max_model_len"]), out / "harbor.log")
