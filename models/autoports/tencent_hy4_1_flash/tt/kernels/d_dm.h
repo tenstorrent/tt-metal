@@ -33,20 +33,29 @@ inline void count_behind(uint64_t a) {
     noc_semaphore_inc(a, 1);
 }
 inline uint32_t groups_of(uint32_t own, uint32_t chip) { return (own + 3 - chip) >> 2; }  // groups < own with g % 4 == chip
-// to the same address on all K cores: data, then `flag` = v (from `fsrc`, a word of this RISC). self: this core is in box 1
+// before a linked train: every other command of this RISC has gone out, so that none is asked for while the train is open
+inline void quiet() {
+    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf) || !noc_cmd_buf_ready(noc_index, write_reg_cmd_buf) || !noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
+}
+// to the same address on all K cores: data, then `flag` = v (from `fsrc`, a word of this RISC). self: this core is in box 1. hdr: 16 B that
+// go to their own address in front of the data, in the same linked train: a multicast must not start on routers where another one that it is
+// not linked to is still under way (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE; table: multicasts.md)
 // one copy of the longer helpers: sliding-window and sparse kernels together must fit the kernel buffer
 #define D_ONCE __attribute__((noinline, noclone))
-D_ONCE inline void to_k(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32_t v, uint32_t fsrc, bool self) {
+D_ONCE inline void to_k(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32_t v, uint32_t fsrc, bool self, uint32_t hdr = 0) {
     noc_async_writes_flushed();
     *W(fsrc) = v;
     (void)*W(fsrc);
+    quiet();
     for (uint32_t b = 0; b < 2; ++b) {
         const uint32_t x = arg(A_BOX + b), x0 = x & 0xFF, y0 = x >> 8 & 0xFF, x1 = x >> 16 & 0xFF, y1 = x >> 24, n = b ? 8 : 16;
         const uint64_t box = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0) : get_noc_multicast_addr(x1, y1, x0, y0, 0);
         if (b && self) {
+            if (hdr) noc_async_write_multicast_loopback_src(hdr, box | hdr, 16, n, true);
             if (len) noc_async_write_multicast_loopback_src(src, box | dst, len, n, true);
             noc_async_write_multicast_loopback_src(fsrc, box | flag, 4, n, false);
         } else {
+            if (hdr) noc_async_write_multicast(hdr, box | hdr, 16, n, true);
             for (uint32_t o = 0; o < len; o += 16384) noc_async_write_multicast(src + o, box | (dst + o), len - o < 16384 ? len - o : 16384, n, true);
             noc_async_write_multicast(fsrc, box | flag, 4, n, false);
         }

@@ -203,11 +203,10 @@ void hub_lists(uint32_t pos, uint32_t ownG, uint32_t stamp) {
     const bool mine = (pos >> 2 & 3) == chip;
     if (mine) l[n++] = ownG;
     header(n, mine ? (pos & 3) + 1 : 0);
-    noc_async_writes_flushed();
+    noc_async_write_barrier();  // the first list's multicasts have arrived everywhere: see to_k
     // the two parts are far apart: header first, then the rest of the list with the flag
-    to_k(B + HDR2, B + HDR2, 16, B + FLAG_A, 0, B + FLAG_B, true);
     const uint32_t a0 = (from * 4) & ~15u;
-    to_k(B + LST + a0, B + LST + a0, (n * 4 - a0 + 15) & ~15u, B + C_L2, seq, B + FLAG_B, true);
+    to_k(B + LST + a0, B + LST + a0, (n * 4 - a0 + 15) & ~15u, B + C_L2, seq, B + FLAG_B, true, B + HDR2);
     st[8] = get_timestamp_32b();
 }
 
@@ -325,9 +324,12 @@ void item(const Job& J) {
             }
             (void)o[254];
             to_k(B + SUMOUT + 1024, B + WTILE, 1024, B + C_W, seq, B + FLAG_B, true);
+            noc_async_write_barrier();  // HOME's multicast crosses this one's routers: only when this one is over
+            noc_semaphore_inc(kat(HOME, B + C_SENT), 1);
         }
     } else if (me == HOME) {
         take(SB);
+        wait_for(B + C_SENT, seq);
         to_k(B + ROWOUT, B + ROW, 1152, B + C_ROW, seq, B + FLAG_B, true);
         if (mine) {
             const uint64_t a = get_noc_addr_from_bank_id<true>(ownG & 7, lat + (ownG >> 3) * GROUP + (pos & 3) * 32);
@@ -342,6 +344,7 @@ void item(const Job& J) {
             hist_first(i, m);
         }
         st[2] = get_timestamp_32b();  // scored
+        if (me == HOME) noc_async_write_barrier();  // HUB multicasts the cut when it has all histograms: this core's multicast must be over
         send_hist();
         if (me == HUB) {
             hub_cut(m, (uint32_t)st);

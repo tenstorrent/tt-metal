@@ -47,6 +47,8 @@ void kernel_main() {
     };
     auto to_all = [&](uint32_t c, uint32_t src, uint32_t len) {  // chip c's packet to every core, then the count of this lane and chip
         *L(B + FLG_SRC + 16 * me + 4 * c) = ex + 1;
+        // not kept apart from the other lane's: the two trees join at router (5, 0), zero or one hop from their senders, and are the same from
+        // there; the NoC's fault needs a refusal two or more hops out (multicasts.md)
         noc_async_write_multicast_loopback_src(src, box | (B + pm_at(ex % GENS) + (4 * me + c) * PKT), len, cores, true);
         noc_async_write_multicast_loopback_src(B + FLG_SRC + 16 * me + 4 * c, box | (B + FLG + 16 * me + 4 * c), 4, cores, false);
     };

@@ -30,8 +30,9 @@ enum Tab : uint32_t { T_POS, T_SLOT };
 struct Job { uint32_t seq, pos, slot, sub, rope; };  // seq: number of the item, from 1, never reset. sub: layer. rope: L1, cos and sin
 // K cores: counters (16 B apart)
 constexpr uint32_t C_SUM = 0x00, C_HOME = 0x10, C_W = 0x20, C_QI = 0x30, C_QV = 0x50, C_CUT = 0x70, C_L1 = 0x80, C_L2 = 0x90, C_ROW = 0xA0, C_HIST = 0xB0,
-                   C_HX = 0xC0, C_AMB = 0x100, C_AX = 0x110, C_SEL = 0x150, CMD = 0x170, FLAG_A = 0x180, FLAG_B = 0x190, DONE_A = 0x1A0, DONE_B = 0x1B0,
+                   C_HX = 0xC0, C_AMB = 0x100, C_AX = 0x110, C_SEL = 0x150, CMD = 0x170, C_SENT = 0x180, FLAG_B = 0x190, DONE_A = 0x1A0, DONE_B = 0x1B0,
                    SAVE = 0x1C0, C_PT = 0x220, C_TK = 0x230, C_TKS = 0x250;  // SAVE: running counts between launches: DM b 10 words, compute 2
+// C_SENT (HOME): WCORE's multicasts of head weights have been acknowledged, HOME may send its own
 // CUT: lo, hi, shift, 1 = final, candidates in [lo, hi), wanted of them, 1 = tie mode, the tied score. HDR1: n1. HDR2: groups, tokens
 constexpr uint32_t CUT = 0x200, HDR2 = 0x240, ROW = 0x300, QIDX = 0x800, QV = 0x1800, SUMIN = 0xA800, SUMOUT = 0xC800, HOMEIN = 0xCC00, ROWOUT = 0xDC00,
                    WTILE = 0xE400, KRING = 0xE800, SCORES = 0x17000, HOWN = 0x1A000, HIN = 0x1A400, HSUM = 0x20400, HXIN = 0x20800, HTOT = 0x22800,

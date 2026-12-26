@@ -130,6 +130,7 @@ int main(int, char** v) {
             uint32_t* a = fake::common + DSA_ARG0;
             for (uint32_t i = 0; i < K; ++i) a[A_KXY + i] = i == HUB ? fake::x | fake::y << 8 : (20 + i) | 9 << 8;
             a[A_B] = fake::BASE, a[A_L] = fake::BASE + LANE, a[A_CHIP] = CHIP, a[A_LXY] = 50 | 50 << 8, a[A_LXY + 1] = 51 | 50 << 8;
+            a[A_BOX] = 1 | 1 << 8 | 4 << 16 | 4 << 24, a[A_BOX + 1] = 5 | 5 << 8 | 8 << 16 | 6 << 24;  // two boxes: a train may not go to both
             const uint32_t b = fake::BASE;
             for (uint32_t i = 0; i < 0x280; i += 4) if (i < CUT || i >= CUT + 32) word(b + i) = 0;
             for (uint32_t c : {C_PT, C_QI, C_QI + 16, C_ROW, C_W, DONE_A}) word(b + c) = EVER;

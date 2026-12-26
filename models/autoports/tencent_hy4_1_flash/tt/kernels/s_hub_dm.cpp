@@ -21,6 +21,23 @@ void kernel_main() {
         noc_async_write_multicast_loopback_src(B + S_SRC, box | (B + sem), 4, nd, false);
         noc_async_writes_flushed();
     };
+    // two multicasts back to back as one linked train, both flags = v: the second must not start on its own while the first is under way
+    // (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE; table: multicasts.md).
+    // Nothing else leaves this NIU in between: this is the core's only RISC on NoC 1 and only issues these commands here
+    auto pair = [&](uint32_t a, uint32_t na, uint32_t sa, uint32_t b, uint32_t nb, uint32_t sb, uint32_t v) {
+        volatile tt_l1_ptr uint32_t* s = L(B + S_SRC);
+        noc_async_writes_flushed();
+        *s = v;
+        (void)*s;
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf) || !noc_cmd_buf_ready(noc_index, write_reg_cmd_buf) || !noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
+        auto part = [&](uint32_t at, uint32_t len, uint32_t sem, bool more) {
+            for (uint32_t o = 0; o < len; o += 8192) noc_async_write_multicast_loopback_src(B + at + o, box | (B + at + o), len - o < 8192 ? len - o : 8192, nd, true);
+            noc_async_write_multicast_loopback_src(B + S_SRC, box | (B + sem), 4, nd, more);
+        };
+        part(a, na, sa, true);
+        part(b, nb, sb, false);
+        noc_async_writes_flushed();
+    };
     // MoE items, attention items, messages to the owners, users' messages, inputs, logits
     uint32_t &moe = cnt[0], &att = cnt[1], &km = cnt[2], &g = cnt[3], &xg = cnt[4], &heads = cnt[5], &eng = cnt[6];
     volatile tt_l1_ptr uint32_t *h = L(B + HDR), *parm = L(B + PARM), *toks = L(B + TOK);
@@ -117,8 +134,7 @@ void kernel_main() {
             ++moe;
             for (uint32_t c = 0; c < 4; ++c) wait_for(B + S_LX + 16 * c, (c == chip ? 16 : 2) * moe);  // own owners, or the last packet of each lane
             stamp(B, DM0, it, 8);
-            bcast(SCORES, 16 * H32, S_SC, moe);
-            bcast(MX, 48 * H16, S_MX, moe);
+            pair(SCORES, 16 * H32, S_SC, MX, 48 * H16, S_MX, moe);
             stamp(B, DM0, it, 0);
             wait_for(B + S_IDS, U * moe);
             {
@@ -150,9 +166,10 @@ void kernel_main() {
             if (kind == DSA) {  // the W cores norm the query themselves: scores of the index need it before they are compared
                 wait_for(B + S_QF, U);
                 *L(B + S_QF) = 0;
-                bcast(QF, 1024, S_NONE, 0);  // arrives before the query, whose count tells of both
+                pair(QF, 1024, S_NONE, Q, 32 * H16, S_Q, att);  // QF arrives before the query, whose count tells of both
+            } else {
+                bcast(Q, 32 * H16, S_Q, att);
             }
-            bcast(Q, 32 * H16, S_Q, att);
             stamp(B, DM0, it, 0);
         }
         wait_for(B + S_KM, g += U);

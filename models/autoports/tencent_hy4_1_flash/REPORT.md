@@ -307,6 +307,9 @@ Probe (09:27Z, commit 9b3ced467ee, all four chips, 20 s per pattern, no model): 
 these patterns and refutes nothing; overlaps with other senders are expected numbers, not counted. Prefill breaks the rule in three stages (matmuls,
 sliding and sparse attention), each with a fix of about no cost; in decode the same sender's pairs get linked and two sends get an order (under 10 us per
 step); the two lanes stay as they are, their trees join at the first router.
+Prefill's matmuls with the rule (p_rule1, one measurement each, five matmuls of a layer alone): 839 -> 370 us at 128 tokens, 850 -> 424 at 512, 1061 ->
+866 at 2048, same bits: faster than before. A stop at
+09:34Z (p_fmm2, an experimental variant in no build) was a bug of that variant: counts written to addresses not aligned like their source modulo 16.
 
 ## Better rounding of the bfp4 experts: bound (08:00Z, host simulation)
 
