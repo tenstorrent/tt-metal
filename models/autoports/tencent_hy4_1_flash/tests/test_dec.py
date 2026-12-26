@@ -5,6 +5,7 @@ import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tests.dequant import matrix
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as D
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
@@ -77,7 +78,9 @@ def main(l, what, tok, chain):
     parts = lambda cs, off, n: np.stack([f(c, off, n) for c in cs], 1).astype(np.float64)  # [chip, core, n]
     if kind == D.MOE:
         w0 = r.W[0]
-        rep("latent (moe_in)", h(w0, M.MX, 1536), st("moe_in"), 5e-3)
+        qm = lambda n, shape: matrix(l, n, shape).astype(np.float64)
+        rep("latent (moe_in)", h(w0, M.MX, 1536), st("moe_in"), 2e-2)
+        rep("  on the bfp8 weights", h(w0, M.MX, 1536), qm("pre", (1536, 3072)) @ x, 4e-3)
         ids = f(w0, M.ID, 16, np.uint16)
         want = dict(zip(st("top_ids").tolist(), st("top_w").tolist()))
         same = [set(i.tolist()) == set(want) for i in ids]
@@ -88,7 +91,14 @@ def main(l, what, tok, chain):
         rep("moe_sum (bfp4 experts)", np.repeat(ex[None], 4, 0), st("moe_sum"), 0.2)
         rep("moe_sum as used", np.repeat(h(w0, M.MS, 384).reshape(1, -1), 4, 0), ex, 5e-3)
         sd = parts(r.W, M.OSD, 768).reshape(4, 8, 4, 768).sum((0, 1)).reshape(-1)
-        rep("shared expert", np.repeat(sd[None], 4, 0), st("shared_out"), 1e-2)
+        rep("shared expert", np.repeat(sd[None], 4, 0), st("shared_out"), 3e-2)
+        q = {}
+        for n, shape in (("shared_gu", (3072, 3072)), ("shared_down", (3072, 1536))):
+            q[n] = qm(n, shape) @ (x if n == "shared_gu" else q["y"])
+            if n == "shared_gu":
+                gate, up = q[n][:1536], q[n][1536:]
+                q["y"] = gate / (1 + np.exp(-gate)) * up
+        rep("  on the bfp8 weights", np.repeat(sd[None], 4, 0), q["shared_down"], 4e-3)
         up = parts(r.W, M.OPO, 96).sum(0).reshape(-1)
         rep("moe_up", np.repeat(up[None], 4, 0), st("moe_up"), 0.2)
     v = np.zeros((4, 4, 3072), np.float32)

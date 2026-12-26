@@ -27,11 +27,26 @@ static void pack(const uint16_t* src, int64_t stride, const int32_t* outs, int n
     }
 }
 
+static void pack16(const uint16_t* src, int64_t stride, const int32_t* outs, int ntc, const int32_t* ins, int ntr, int th, uint16_t* dst) {
+    for (int r = 0; r < ntr; ++r)
+        for (int c = 0; c < ntc; ++c)
+            for (int f = 0; f < th / 8; ++f)  // faces of 16 x 16, row major
+                for (int i = 0; i < 16; ++i)
+                    for (int j = 0; j < 16; ++j) {
+                        const int32_t o = outs[c * 32 + f % 2 * 16 + j], in = ins[r * th + f / 2 * 16 + i];
+                        *dst++ = o < 0 || in < 0 ? 0 : src[o * stride + in];
+                    }
+}
+
 extern "C" {
 // Tiles [ntr x ntc], row major. outs: 32*ntc output indices, ins: th*ntr input indices; -1 = zero padding.
-// th: tile height, 32 or 16. bits: 7 (bfp8) or 3 (bfp4). Returns bytes written, or -1 on bad arguments.
+// th: tile height, 32 or 16. bits: 7 (bfp8), 3 (bfp4) or 15 (bf16, as stored). Returns bytes written, or -1 on bad arguments.
 int64_t wpack(const uint16_t* src, int64_t stride, const int32_t* outs, int ntc, const int32_t* ins, int ntr, int th, int bits, uint8_t* dst) {
-    if ((th != 32 && th != 16) || (bits != 7 && bits != 3)) return -1;
+    if ((th != 32 && th != 16) || (bits != 7 && bits != 3 && bits != 15)) return -1;
+    if (bits == 15) {
+        pack16(src, stride, outs, ntc, ins, ntr, th, reinterpret_cast<uint16_t*>(dst));
+        return int64_t(ntr) * ntc * th * 64;
+    }
     bits == 7 ? pack<7>(src, stride, outs, ntc, ins, ntr, th, dst) : pack<3>(src, stride, outs, ntc, ins, ntr, th, dst);
     return int64_t(ntr) * ntc * (2 * th + 2 * th * 2 * (bits + 1));
 }

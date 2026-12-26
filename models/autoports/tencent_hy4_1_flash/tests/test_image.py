@@ -7,6 +7,9 @@ from models.autoports.tencent_hy4_1_flash.tt.weights import image as I, layout a
 
 def decode(b, fmt, th):
     """[n, tile bytes] -> [n, th, 32]: per face row a shared exponent, then sign-magnitude mantissas."""
+    if fmt == "bf16":
+        v = (b.reshape(len(b), -1).view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(-1, th // 16, 2, 16, 16)
+        return v.transpose(0, 1, 3, 2, 4).reshape(-1, th, 32), np.zeros((len(b), 2 * th))
     n, rows, m = len(b), 2 * th, {"bfp8": 7, "bfp4": 3}[fmt]
     e = b[:, :rows].astype(np.int32)
     x = b[:, rows:]

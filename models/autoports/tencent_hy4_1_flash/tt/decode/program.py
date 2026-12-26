@@ -182,7 +182,7 @@ class Decode:
         def sync(cores, i, pages):
             return ttnn.CBDescriptor(total_size=16 * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
 
-        c = [cb(W, *a) for a in ((0, b8, (32, 32)), (1, b8, (32, 16)), (2, b4, (32, 32)), (9, b4, (32, 16)), (4, b16, (1, 32)), (6, f32, (1, 32)), (10, f32, (32, 32)),
+        c = [cb(W, *a) for a in ((0, b8, (32, 32)), (1, b8, (32, 16)), (2, b4, (32, 32)), (3, b16, (32, 32)), (9, b4, (32, 16)), (4, b16, (1, 32)), (6, f32, (1, 32)), (10, f32, (32, 32)),
                                  (13, f32, (32, 32)), (14, f32, (16, 16)), (15, b16, (16, 16)))]  # fmt: skip
         c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2)]
         c += [cb(V, *a) for a in ((0, f32, (32, 32)), (1, f32, (32, 32)), (2, f32, (16, 32)), (3, f32, (16, 32)), (4, f32, (32, 32)), (5, b16, (1, 32)), (6, b16, (16, 16)),

@@ -5,7 +5,7 @@
 constexpr uint32_t BURST = 16384, SLOTS_S = get_compile_time_arg_val(0), SLOTS_E = get_compile_time_arg_val(1), APRON = get_compile_time_arg_val(2);
 // CBs. Weights: bfp8, bfp8 half tiles, bfp4, bfp4 half tiles. CIN bf16 1x32, OUT fp32 1x32, Y the gated activations;
 // D32, D16 fp32 into DEST (32x32, 16x16); B16 bf16 16x16. H: results ready, to the io RISC; HL: packed data read back here
-constexpr uint32_t W8 = 0, W8H = 1, W4 = 2, W4H = 9, CIN = 4, OUT = 6, Y = 10, SS = 8, SE = 12, D32 = 13, D16 = 14, B16 = 15, H = 16, HL = 17;
+constexpr uint32_t W8 = 0, W8H = 1, W16 = 3, W4 = 2, W4H = 9, CIN = 4, OUT = 6, Y = 10, SS = 8, SE = 12, D32 = 13, D16 = 14, B16 = 15, H = 16, HL = 17;
 
 #ifdef TRISC_MATH
 namespace sd {  // xp::down_init for bfp8: all four fidelity phases, up to 8 rows
@@ -121,29 +121,29 @@ struct Static {  // position in the static stream
     inline void align() { if (in) { need(1); adv(BURST - in); } }
 } S;
 
-// [1 x 32 NR] @ [32 NR x 32 NC], bfp8, blocks of CT columns
-template <uint32_t NR, uint32_t NC, uint32_t CT>
+// [1 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns
+template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088>
 void mm(uint32_t in, uint32_t out) {
-    reconfig_full_operand<SrcOrder::Reverse>(CIN, W8);
+    reconfig_full_operand<SrcOrder::Reverse>(CIN, W);
     pack_reconfig_data_format<true>(OUT);
     rd(CIN, B + in);
     wr(OUT, B + out);
     for (uint32_t c = 0; c < NC; c += CT) {
         const uint32_t cc = NC - c < CT ? NC - c : CT;
-        if (c == 0 || cc != CT) matmul_block_init(CIN, W8, 0, cc, 1, NR);
+        if (c == 0 || cc != CT) matmul_block_init(CIN, W, 0, cc, 1, NR);
         tile_regs_acquire();
         for (uint32_t k = 0; k < NR; ++k) {
-            S.need(cc * 1088);
-            rd(W8, S.addr());
-            matmul_block(CIN, W8, k, 0, 0, 0, cc, 1, NR);
-            S.adv(cc * 1088);
+            S.need(cc * TB);
+            rd(W, S.addr());
+            matmul_block(CIN, W, k, 0, 0, 0, cc, 1, NR);
+            S.adv(cc * TB);
         }
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t j = 0; j < cc; ++j) pack_tile<true>(j, OUT, c + j);
         tile_regs_release();
     }
-    constexpr uint32_t n = NR * NC * 1088, pad = (n + 63) / 64 * 64 - n;
+    constexpr uint32_t n = NR * NC * TB, pad = (n + 63) / 64 * 64 - n;
     if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
 }
 void pack_y() {
@@ -268,7 +268,7 @@ void kernel_main() {
         wait_sem(S_X, item + 1);
         STAMP_U(0);
         if (kind == MOE) {
-            mm<3, 4, 4>(X + 192 * w, OPR + 1536);
+            mm<3, 4, 4, W16, 2048>(X + 192 * w, OPR + 1536);
             mm<3, 12, 4>(X + 192 * w, OPR);
             ready();
             mm<24, 3, 3>(X + 1536 * (w & 3), OGU);

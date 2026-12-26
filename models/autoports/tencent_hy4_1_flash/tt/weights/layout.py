@@ -14,7 +14,7 @@ H, QA, LAT, KROT, HD, KNOPE, INT = 3072, 1024, 512, 64, 256, 192, 1536
 NE, VOCAB, DENSE = 512, 120832, 13824
 KVH = KNOPE + HD  # kv_b outputs per head: K part, then V part
 DSA = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
-TILE = {("bfp8", 32): 1088, ("bfp8", 16): 544, ("bfp4", 32): 576, ("bfp4", 16): 288}
+TILE = {("bfp8", 32): 1088, ("bfp8", 16): 544, ("bfp4", 32): 576, ("bfp4", 16): 288, ("bf16", 32): 2048}
 ALIGN = 64  # DRAM read alignment on Blackhole
 R = np.arange
 
@@ -112,7 +112,8 @@ def mlp(layer, chip, bank, reader, fmt="bfp8"):
              Seg("shared_down", (sh + "down_proj.weight",), split(R(H), reader, READERS), j, 4, th=16),
              Seg("post", (p + "routed_expert_up_proj.weight",), split(R(H), w, CORES), split(R(INT), chip, CHIPS), 3)]  # fmt: skip
     for x in s:
-        x.fmt = fmt
+        # bfp8 routing weights choose another expert set for 37% of the tokens (layer 2), bf16 for 2%
+        x.fmt = "bf16" if x.name == "router" else fmt
     return s
 
 

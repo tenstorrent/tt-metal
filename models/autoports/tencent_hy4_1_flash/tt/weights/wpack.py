@@ -5,6 +5,7 @@ import numpy as np
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wpack.cpp")
 CACHE = os.path.join(ROOT, "..", "work", "build")
+BITS = {"bfp8": 7, "bfp4": 3, "bf16": 15}
 _lib = None
 _lock = threading.Lock()
 
@@ -38,16 +39,20 @@ def _load():
         _lib = l  # published only when complete
 
 
+def _tile(fmt, th):
+    return 64 * th if fmt == "bf16" else 2 * th * (1 + 2 * (BITS[fmt] + 1))
+
+
 def pack(w, outs, ins, fmt, th=32):
     """w: uint16 (bf16 bits) [out, in]; outs/ins: indices, -1 pads. Returns uint8 tiles [len(ins)/th, len(outs)/32, bytes]."""
-    bits = {"bfp8": 7, "bfp4": 3}[fmt]
+    bits = BITS[fmt]
     outs, ins = np.ascontiguousarray(outs, np.int32), np.ascontiguousarray(ins, np.int32)
     if w.dtype != np.uint16 or w.ndim != 2 or w.strides[1] != 2 or len(outs) % 32 or len(ins) % th:
         raise ValueError(f"wpack: w {w.dtype} {w.shape} {w.strides}, outs {len(outs)}, ins {len(ins)}, th {th}")
     if outs.max() >= w.shape[0] or ins.max() >= w.shape[1]:
         raise IndexError("wpack: index outside the matrix")
     nr, nc = len(ins) // th, len(outs) // 32
-    dst = np.empty((nr, nc, 2 * th * (1 + 2 * (bits + 1))), np.uint8)
+    dst = np.empty((nr, nc, _tile(fmt, th)), np.uint8)
     n = lib().wpack(w.ctypes.data, w.strides[0] // 2, outs.ctypes.data, nc, ins.ctypes.data, nr, th, bits, dst.ctypes.data)
     assert n == dst.nbytes, (n, dst.nbytes)
     return dst
@@ -55,9 +60,9 @@ def pack(w, outs, ins, fmt, th=32):
 
 def pack_many(w, outs, ins, fmt, th, ct, dst, step):
     """w: uint16 [n, out, in]; matrix m goes to dst[m * step:], blocks of ct tile columns. Releases the GIL."""
-    bits = {"bfp8": 7, "bfp4": 3}[fmt]
+    bits = BITS[fmt]
     outs, ins = np.ascontiguousarray(outs, np.int32), np.ascontiguousarray(ins, np.int32)
-    size = len(outs) // 32 * (len(ins) // th) * 2 * th * (1 + 2 * (bits + 1))
+    size = len(outs) // 32 * (len(ins) // th) * _tile(fmt, th)
     if w.dtype != np.uint16 or w.ndim != 3 or not w.flags.c_contiguous or len(outs) % 32 or len(ins) % th or not dst.flags.c_contiguous:
         raise ValueError(f"pack_many: w {w.dtype} {w.shape}, outs {len(outs)}, ins {len(ins)}, th {th}")
     if outs.max() >= w.shape[1] or ins.max() >= w.shape[2] or (len(w) - 1) * step + size > dst.nbytes or step < size:
