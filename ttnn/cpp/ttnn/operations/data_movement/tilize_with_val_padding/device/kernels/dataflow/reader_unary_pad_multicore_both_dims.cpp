@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// KEEP IN SYNC WITH reader_unary_pad_multicore_both_dims_zero_pad.cpp (this directory), the fork
+// tilize_with_val_padding binds on Quasar.
+
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
