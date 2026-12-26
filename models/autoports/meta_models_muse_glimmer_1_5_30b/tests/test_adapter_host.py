@@ -101,3 +101,13 @@ def test_unknown_inputs_are_refused(model):
         model.decode_forward(torch.ones(1, 1), torch.zeros(1), table([1]), model.kv, reset_batch=True)
     with pytest.raises(ValueError):
         model.decode_forward(torch.ones(3, 1), torch.zeros(3), table([1], [2], [3]), model.kv)
+
+
+def test_blocks_are_placed_one_to_one_and_evenly():
+    from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator_vllm import place
+
+    at = place(np.arange(8192))
+    assert at[0] == 0 and np.array_equal(np.sort(at), np.arange(8192)) and np.array_equal(at // 8, np.arange(8192) // 8)
+    # 1 to 16 users that take blocks in turns: the fullest of the 8 banks over 32 blocks of one user, 1 = even, 8 = all on one bank
+    fullest = [np.mean([np.bincount(at[(a + n * np.arange(32)) % 8192] % 8, minlength=8).max() / 4 for a in range(0, 8192, 37)]) for n in range(1, 17)]
+    assert max(fullest) < 1.8, fullest  # random blocks: 1.76

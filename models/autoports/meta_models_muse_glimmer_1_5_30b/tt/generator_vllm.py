@@ -74,6 +74,15 @@ def source_hash() -> str:
 SOURCE_AT_IMPORT = source_hash()
 
 
+def place(blocks):
+    """vLLM's block ids -> the device's: the same 8 blocks in every row of the banks (bank = id % 8, kv.py), turned by a hash of the row.
+    Users that decode side by side get their blocks in turns; once recycled, a prompt's blocks are every 8th or 16th of the pool, which is
+    one bank, and the KV reads wait for it: 17.0 -> 21.1 ms per step for 8 users at 32K (tests/test_kv_banks.py). One to one; 0 stays 0."""
+    b = np.asarray(blocks, np.int64)
+    turn = ((b >> 3) * 0xF23554BD & 0xFFFFFFFF) >> 29
+    return ((b & ~7) + ((b + turn) & 7)).astype(np.int32)
+
+
 def generator_class():
     module, name = os.environ.get("MUSE_GENERATOR", GENERATOR).split(":")
     return getattr(importlib.import_module(module), name)
@@ -225,9 +234,10 @@ class MuseGlimmerForCausalLM:
         if (heads, dim) != (1, 128) or self.block % self.gen.prefill_align:
             raise ValueError(f"unexpected KV shape {(blocks, heads, self.block, dim)}")
         width = min(-(-self.max_seq_len // self.block), blocks)
-        self.table = np.zeros((self.max_batch, width), np.int32)  # what the device's table holds
+        self.table = np.zeros((self.max_batch, width), np.int32)  # what the device's table holds (ids of place())
         self.positions = np.full(self.max_batch, -1, np.int64)  # the device's positions
         self.gen.allocate_kv(blocks, self.block, width)
+        self.placed = place(np.arange(blocks))
         self.kv = (blocks, self.block)
         self.spec = None
         if os.environ.get("MUSE_SPECULATE") == "1":
@@ -275,7 +285,7 @@ class MuseGlimmerForCausalLM:
             params = None
             if on_device:
                 params = (sampling_params.temperature[i], sampling_params.top_k[i], sampling_params.top_p[i])
-            blocks = table[i, : -(-end // self.block)].astype(np.int32)
+            blocks = self.placed[table[i, : -(-end // self.block)]]
             rows.append(
                 PrefillRow(tokens[i, :end].astype(np.int32), aligned, end, blocks, bool(mask[i]), params, seed, slot)
             )
@@ -311,7 +321,7 @@ class MuseGlimmerForCausalLM:
             if pos < 0:
                 continue
             live = pos // self.block + 1
-            old, cur = self.table[row, :live], new[row, :live]
+            old, cur = self.table[row, :live], self.placed[new[row, :live]]
             changed = np.flatnonzero(old != cur)
             if changed.size:
                 a, b = int(changed[0]), int(changed[-1]) + 1
@@ -398,7 +408,7 @@ class MuseGlimmerForCausalLM:
         table = np.asarray(page_table)
         blocks = np.zeros((len(live), self.table.shape[1]), np.int32)
         w = min(blocks.shape[1], table.shape[1])
-        blocks[:, :w] = table[live, :w]
+        blocks[:, :w] = self.placed[table[live, :w]]
         streams = self.spec.begin(tokens[live, 0], positions[live, 0], blocks, params, drafts)
         if streams is None:
             return None
