@@ -78,6 +78,10 @@ CONTROLS = {
     -1.0e30: "+0.0",
 }
 CONTROL_ATOL = 0.02
+# A Float32 output does not saturate at x = 5: GELU'(5) = 1.00000715, 60 ulp above 1.
+# 16-bit outputs round it to exactly 1.
+FP32_UNSATURATED_CONTROL = 5.0
+FP32_UNSATURATED_ATOL = 4 * 2.0**-23  # 4 fp32 ulp at 1
 
 PERIOD = len(SPECIALS) + len(CONTROLS)
 
@@ -192,13 +196,16 @@ def test_gelu_derivative_specials(in_fmt, out_fmt, dest_acc, approx):
             control, label = controls[li - len(SPECIALS)]
             key = "control %g" % control
             got = classify_special(hv)
+            atol = CONTROL_ATOL
+            if out_fmt == DataFormat.Float32 and control == FP32_UNSATURATED_CONTROL:
+                label, atol = None, FP32_UNSATURATED_ATOL
             if label is not None:
                 want = label
                 ok = got == want
             else:
                 ref = golden(float(xv))
-                want = "%.9g +- %g" % (ref, CONTROL_ATOL)
-                ok = bool(np.isfinite(hv)) and abs(float(hv) - ref) <= CONTROL_ATOL
+                want = "%.9g +- %g" % (ref, atol)
+                ok = bool(np.isfinite(hv)) and abs(float(hv) - ref) <= atol
         if not ok:
             entry = wrong.setdefault(key, {"want": want, "got": set(), "lanes": 0})
             entry["got"].add(got)
