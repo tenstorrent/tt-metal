@@ -144,6 +144,9 @@ def run_topk(
     output_values = ttnn.to_torch(op_output_values)
     output_indices = ttnn.to_torch(op_output_indices).to(torch.int64)
     e2e_perf = stop_measuring_time(start_time)
+    assert int(output_indices.max()) < input_shape[dim], "TopK returned an index outside the input dimension"
+    gathered_values = torch.gather(torch_input_tensor_a, dim, output_indices)
+    assert torch.equal(gathered_values, output_values), "TopK indices do not gather the returned values"
     expected_pcc = 0.999
     assert_equal(output_values, torch_output_values)
     tensors = [input_tensor_a, op_output_values, op_output_indices]
