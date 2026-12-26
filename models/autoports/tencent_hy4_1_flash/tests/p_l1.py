@@ -6,7 +6,7 @@ the kernels, below and in p_l1_att.py). Checked:
      through chunks of changing size, with anything left in L1 by decode in front of an arena load
   c  multicasts and clears are written on every core of their rectangle, so b sees what they hit
   d  circular buffers with an address: their whole range counts as written by their producer
-  python -m ...tests.p_l1 [tree:layers=all] [sizes ...]
+  python -m ...tests.p_l1 [all] [sizes ...]       all: 42 layers instead of 10 that have every kind of neighbours
 An access: kind R, W, Z (clears), A (adds, keeps what is there); label; ranges (chip, core, offset, bytes); phases (first, last): accesses
 of a program are ordered if one's last phase lies before the other's first; sync: accesses with the same name are ordered by a protocol
 (circular buffer, flag per slot, counter); own: by the kernel's own core and one RISC, in the order of its code."""
@@ -752,7 +752,7 @@ def main():
     size = 0x15A000
     args = [a for a in sys.argv[1:] if a.isdigit()]
     sizes = [int(a) for a in args] or [128, 512, 2048]
-    layers = LAYERS
+    layers = list(range(42)) if "all" in sys.argv else LAYERS
     D = install()
     from models.autoports.tencent_hy4_1_flash.tests import p_l1_att as att
     import time
@@ -762,7 +762,7 @@ def main():
     for T in sizes:
         c, base = build(D, T, size, layers)
         chains[T] = c.progs
-        cases = [("start 8192", dict(start=8192, end=None, T=T)), ("start 0", dict(start=0, end=None, T=T)), ("start 256, 40 tokens", dict(start=256, end=40, T=T))]
+        cases = [("start 8192", dict(start=8192, end=None, T=T)), ("start 0", dict(start=0, end=None, T=T)), ("start 256, 40 tokens", dict(start=256, end=40, T=T)), ("the last chunk of a million", dict(start=(1 << 20) - 2048, end=None, T=T))]
         found, names = collections.OrderedDict(), collections.Counter()
         for n, case in cases:
             att.CASE.update(case)
@@ -782,7 +782,6 @@ def main():
         bad += len(found)
         sys.stdout.flush()
     S = State(size)
-    a, z, b = (sizes * 3)[:3] if len(sizes) > 1 else sizes * 3
     order = [None, sizes[0], *([sizes[1], sizes[0]] if len(sizes) > 1 else [sizes[0]]), None, *sizes[::-1], *([sizes[0], sizes[2], sizes[1]] if len(sizes) > 2 else [])]
     zero = Book(size, 0, BUFS)
     for i in range(110):
@@ -795,7 +794,7 @@ def main():
             S.run("arena load", zero, "arena load")
             before = "decode"
             continue
-        n = cases[turn % 3][0]
+        n = cases[turn % 4][0]
         turn += 1
         for l, name, p, _ in chains[T]:
             S.run(name, books[T, n, l, name, id(p)], f"T {T} ({n}) behind {before}, layer {l}")

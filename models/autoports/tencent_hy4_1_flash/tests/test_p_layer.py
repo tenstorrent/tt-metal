@@ -89,6 +89,8 @@ def main(layer, T, text, repeats, parts=False):
             ttnn.synchronize_device(m)
             t0 = time.perf_counter()
             for name, p, io in progs:
+                if rep == 0:
+                    print("at", name, flush=True)  # the last line names a program that hangs
                 ttnn.generic_op(io, p)
                 if rep == 0:
                     ttnn.synchronize_device(m)
@@ -128,6 +130,7 @@ def main(layer, T, text, repeats, parts=False):
 
         def traced(ps):
             """us of the best of four runs, bytes of the trace"""
+            print("at trace", flush=True)
             was, tid, us = used(), ttnn.begin_trace_capture(m, cq_id=0), []
             for _, p, io in ps:
                 ttnn.generic_op(io, p)
