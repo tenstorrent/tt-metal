@@ -77,7 +77,7 @@ What a kernel needs, where you set it, and how the kernel reaches it:
   ``TensorParameter``. In the kernel: ``DataflowBuffer(dfb::<accessor_name>)``.
 - **A semaphore**: a ``SemaphoreSpec`` and a ``SemaphoreBinding``. In the kernel: ``Semaphore(sem::<accessor_name>)``.
 - **A global semaphore**, whose value carries over from one call to the next: a ``GlobalSemaphoreParameter`` and a
-  ``GlobalSemaphoreBinding`` (data-movement kernels only), and the semaphore, such as one from
+  ``GlobalSemaphoreBinding`` (data-movement kernels; on Quasar, compute kernels too), and the semaphore, such as one from
   ``ttnn.create_global_semaphore``, in ``ProgramRunArgs.global_semaphore_args``. In the kernel:
   ``GlobalSemaphore(global_sem::<accessor_name>)``.
 - **Private scratch memory**: a ``ScratchpadSpec`` and a ``ScratchpadBinding``. In the kernel:
