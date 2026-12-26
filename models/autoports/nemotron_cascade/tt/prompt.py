@@ -6,29 +6,35 @@ import torch
 
 import ttnn
 
-from . import attention_prefill, mamba_prefill
+from . import attention_prefill, mamba_prefill, prompt_projection
 from .collective import Collective
 from .layer import run, upload
 from .model import host_tensor
 
 
 class Prompt:
-    def __init__(self, model):
+    def __init__(self, model, length=32):
+        self.length = length
         self.model = model
         mesh = model.mesh
         self.collective = Collective(mesh, 32, model.ring_pool)
-        self.ids = ttnn.to_device(host_tensor(mesh, torch.zeros(1, 32, dtype=torch.int32)), mesh)
-        self.projections = {n: upload(mesh, torch.zeros(4, 32, n), True) for n in (2592, 1280)}
-        self.mixed = upload(mesh, torch.zeros(4, 32, 1024), True)
+        self.ids = ttnn.to_device(host_tensor(mesh, torch.zeros(length // 32, 32, dtype=torch.int32)), mesh)
+        self.projections = {n: upload(mesh, torch.zeros(4, length, n), True) for n in (2592, 1280)}
+        self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
+
+        if length == 128:
+            self.buffers = [upload(mesh, torch.zeros(length, 2688)) for _ in range(2)]
+            self.partials = upload(mesh, torch.zeros(4, length, 2688), True)
+        self.wide = Prompt(model, 128) if length == 32 and model.grouped else None
 
     def inputs(self, tokens, pos, slot, *, restore=0, save=0):
         m = self.model
         valid = tokens.numel()
-        if not 1 <= valid <= 32:
-            raise ValueError("Expected 1..32 tokens")
-        ids = torch.zeros(1, 32, dtype=torch.int32)
+        if not 1 <= valid <= self.length or (self.length == 128 and valid != 128):
+            raise ValueError("Bad number of prompt rows")
+        ids = torch.zeros(length // 32, 32, dtype=torch.int32)
         ids[0, :valid] = tokens.flatten()
-        m._copy(ids, self.ids)
+        m._copy(ids.view(-1, 32), self.ids)
         meta = torch.full((1, 32), -1, dtype=torch.int32)
         meta[0, 0] = slot
         meta[0, 1] = pos
@@ -37,7 +43,40 @@ class Prompt:
         meta[0, 4] = save
         m._copy(meta, m.meta)
 
+    def wide_forward(self, head, observe):
+        m = self.model
+        mesh = m.mesh
+        x = m.embeddings[0]
+        for i, layer in enumerate(m.layers):
+            y = self.buffers[i % 2]
+            embed = {} if i else dict(ids=self.ids, embeddings=m.embeddings)
+            if layer["mode"] == "MOE":
+                run(
+                    mesh,
+                    32,
+                    x=x,
+                    output=self.partials,
+                    prompt_groups=True,
+                    **{k: v for k, v in layer.items() if k != "routes"},
+                )
+                prompt_projection.post(mesh, x, self.partials, None, y, self.collective)
+            else:
+                z = self.projections[layer["width"] * 32]
+                prompt_projection.project(mesh, x, layer, z, **embed)
+                if layer["mode"] == "MAMBA":
+                    mamba_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, 128)
+                else:
+                    attention_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, m.table, 128)
+                prompt_projection.post(mesh, x, self.mixed, layer, y, self.collective, **embed)
+            x = y
+            if observe is not None:
+                observe(i, x)
+        if head:
+            run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
+
     def forward(self, head, observe=None):
+        if self.length == 128:
+            return self.wide_forward(head, observe)
         m = self.model
         mesh = m.mesh
         x = m.embeddings[0]
@@ -66,20 +105,22 @@ class Prompt:
             run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
 
     def warmup(self):
+        if self.wide is not None:
+            self.wide.warmup()
         m = self.model
         m._table(torch.tensor([[m.pages]], dtype=torch.int32))
-        self.inputs(torch.zeros(32, dtype=torch.int32), 0, m.capacity)
+        self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
         self.forward(True)
         ttnn.synchronize_device(m.mesh)
 
     def trace(self, head):
         m = self.model
-        key = (32, head)
+        key = (self.length, head)
         if key not in m.traces:
             # Warmup can occur between chunks of a live request. Use the
             # reserved final KV page and Mamba slot beyond the admitted pool.
             m._table(torch.tensor([[m.pages]], dtype=torch.int32))
-            self.inputs(torch.zeros(32, dtype=torch.int32), 0, m.capacity)
+            self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
             self.forward(head)
             ttnn.synchronize_device(m.mesh)
             trace = ttnn.begin_trace_capture(m.mesh, cq_id=0)
@@ -100,6 +141,23 @@ class Prompt:
             raise ValueError("Can only restore a positive multiple of 128 tokens")
         if save and (save_at % 128 or not pos < save_at <= pos + n or (save_at - pos) % 32):
             raise ValueError("Snapshot requires a completed, aligned prompt page")
+        if self.wide is not None and n >= 128 and pos % 128 == 0:
+            stop = n - n % 128
+            middle = self.wide.trace(False) if n > 128 else None
+            last = self.wide.trace(True) if stop == n else None
+            m._table(table.reshape(1, -1))
+            for start in range(0, stop, 128):
+                self.wide.inputs(
+                    tokens[start : start + 128],
+                    pos + start,
+                    slot,
+                    restore=restore if not start else 0,
+                    save=save if pos + start + 128 == save_at else 0,
+                )
+                ttnn.execute_trace(m.mesh, last if start + 128 == n else middle, cq_id=0, blocking=False)
+            if n == stop:
+                return m.read(32)[-1]
+            return self.prefill(tokens[stop:], pos + stop, slot, table)
         middle = self.trace(False) if n > 32 else None
         last = self.trace(True)
         m._table(table.reshape(1, -1))

@@ -60,6 +60,11 @@ inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
 #endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef HEAD_OFFSET
+    constexpr uint32_t offset = HEAD_OFFSET;
+#else
+    constexpr uint32_t offset = 0;
+#endif
 #ifdef GROUP_PROMPT
     prompt_reader(core);
     return;
@@ -77,14 +82,14 @@ void kernel_main() {
 #ifdef EMBED
         embeddings(0, core * 7, 7);
 #else
-        fetch(0, get_arg_val<uint32_t>(1), 7 * core, 7);
+        fetch(0, get_arg_val<uint32_t>(1), offset + 7 * core, 7);
 #endif
     }
     if (core < 84) {
 #ifdef EMBED
         embeddings(49, core, 1);
 #else
-        fetch(49, get_arg_val<uint32_t>(1), core, 1);
+        fetch(49, get_arg_val<uint32_t>(1), offset + core, 1);
 #endif
         fetch(1, get_arg_val<uint32_t>(2), core, 1);
     }

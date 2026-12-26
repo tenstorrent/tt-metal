@@ -120,6 +120,8 @@ def run(
         defines.append(("STAGE_TIMES", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
+    if mode == "LM_HEAD" and x.shape[-2] == 128:
+        defines.append(("HEAD_OFFSET", "252"))
     if early_shared:
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:

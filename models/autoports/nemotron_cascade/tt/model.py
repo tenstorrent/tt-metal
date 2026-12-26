@@ -51,13 +51,14 @@ def load_layer(mesh, weights, index, kind, capacity):
 
 
 class Model:
-    def __init__(self, mesh_device, batch_size, context, *, prefix_slots=0):
+    def __init__(self, mesh_device, batch_size, context, *, prefix_slots=0, grouped=False):
         if tuple(mesh_device.shape) != (1, 4) or not 1 <= batch_size <= 16 or not 1 <= context <= 1048576:
             raise ValueError("Cascade requires TP4, 1..16 slots, context <= 1048576")
         self.mesh = mesh_device
         if prefix_slots < 0:
             raise ValueError("Negative prefix slot count")
         self.prefix_slots = prefix_slots
+        self.grouped = grouped
         self.capacity = batch_size
         self.context = context
         self.traces = {}
