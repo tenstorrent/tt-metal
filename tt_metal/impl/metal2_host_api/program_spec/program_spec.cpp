@@ -10,6 +10,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/fmt.hpp>
+#include <internal/dry_run.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
 #include "distributed/mesh_workload_impl.hpp"
@@ -69,6 +70,14 @@ distributed::MeshWorkload::MeshWorkload(distributed::MeshDevice& mesh_device, co
     const distributed::MeshCoordinateRange devices(mesh_device.shape());
     impl().add_program(devices, BuildProgramFromSpec(mesh_device, devices, program_spec));
     impl().compile(&mesh_device);
+}
+
+// Internal entry point (tt_metal/api/internal/dry_run.hpp).
+void internal::dry_run::queue_kernel_builds(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec) {
+    // The constructors' lowering, on a Program that stays in here and is never compiled.
+    Program program = BuildProgramFromSpec(mesh_device, devices, spec);
+    program.impl().queue_builds(&mesh_device);
 }
 
 }  // namespace tt::tt_metal

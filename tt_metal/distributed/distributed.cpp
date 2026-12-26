@@ -19,6 +19,7 @@
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/program/slow_dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -33,6 +34,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
     // but still forward to the queue so DummyMeshCommandQueue releases held workloads.
     if (mesh_cq.device()->get_device_ids().empty()) {
         mesh_cq.enqueue_mesh_workload(mesh_workload, blocking);
+        return;
+    }
+    // A dry run on a mock queues the workload's kernel builds and launches nothing (experimental/dry_run.hpp).
+    if (internal::dry_run::active(mesh_cq.device())) {
+        mesh_workload.impl().queue_builds(mesh_cq.device());
         return;
     }
 

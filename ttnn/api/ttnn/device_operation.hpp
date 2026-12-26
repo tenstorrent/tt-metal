@@ -465,12 +465,15 @@ tt::tt_metal::distributed::MeshWorkload& get_cached_workload(CachedProgramFactor
 
 // Builds the operation's mesh workload with its program factory, type-erased with the factory's index as the program
 // cache stores it.
+// With `may_queue_kernel_builds`, a factory made from ProgramSpecs builds no workload while work for the device is not
+// sent to it (detail::dry_run_active): the builds of the kernels the specs lower to are queued and nothing is returned.
 template <DeviceOperationConcept mesh_device_operation_t>
-CachedProgramFactory create_mesh_workload(
+std::optional<CachedProgramFactory> create_mesh_workload_or_queue_kernel_builds(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
-    ttnn::MeshDevice* mesh_device) {
+    ttnn::MeshDevice* mesh_device,
+    bool may_queue_kernel_builds) {
     mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
 
     auto program_factory = mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args);
@@ -485,12 +488,31 @@ CachedProgramFactory create_mesh_workload(
         }
         const ttnn::MeshCoordinateRangeSet tensor_coords =
             mesh_device_operation_utils::launch_ranges(tensor_args, mesh_device);
+        // Only the spec adapters of mesh_device_operation_adapter.hpp define queue_kernel_builds.
+        if constexpr (requires { &WorkloadFactory::queue_kernel_builds; }) {
+            if (may_queue_kernel_builds && dry_run_active(*mesh_device)) {
+                WorkloadFactory::queue_kernel_builds(
+                    operation_attributes, tensor_coords, tensor_args, tensor_return_value);
+                return;
+            }
+        }
         created.emplace(
             create_mesh_workload_from_workload_factory<WorkloadFactory, mesh_device_operation_t>(
                 operation_attributes, tensor_coords, tensor_args, tensor_return_value),
             program_factory_index);
     });
-    return std::move(*created);
+    return created;
+}
+
+// Builds the operation's mesh workload with its program factory, also while work for the device is not sent.
+template <DeviceOperationConcept mesh_device_operation_t>
+CachedProgramFactory create_mesh_workload(
+    const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
+    const typename mesh_device_operation_t::tensor_args_t& tensor_args,
+    typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
+    ttnn::MeshDevice* mesh_device) {
+    return std::move(*create_mesh_workload_or_queue_kernel_builds<mesh_device_operation_t>(
+        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*may_queue_kernel_builds=*/false));
 }
 
 // Helper for creating and caching a mesh workload. `use_workload` returns the command queue it enqueued the workload
@@ -506,13 +528,17 @@ void create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
-    auto created = create_mesh_workload<mesh_device_operation_t>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device);
+    auto created = create_mesh_workload_or_queue_kernel_builds<mesh_device_operation_t>(
+        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*may_queue_kernel_builds=*/true);
+    if (!created) {
+        // The kernel builds are queued: there is nothing to use, to cache or to hold.
+        return;
+    }
     ttsl::optional_reference<tt::tt_metal::distributed::MeshCommandQueue> enqueued_to;
     tt::tt_metal::distributed::MeshWorkload* enqueued_workload = nullptr;
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
     visit_cached_workload<mesh_device_operation_t>(
-        created, [&](tt::tt_metal::distributed::MeshWorkload& workload, const auto* spec_shared_variables) {
+        *created, [&](tt::tt_metal::distributed::MeshWorkload& workload, const auto* spec_shared_variables) {
             enqueued_to = use_workload(workload, spec_shared_variables);
             enqueued_workload = &workload;
         });
@@ -524,9 +550,11 @@ void create_and_cache_mesh_workload(
     const bool capture_blocks_dispatch = graph_capture_blocks_dispatch();
     const bool should_cache = program_cache.is_enabled() && !capture_blocks_dispatch;
     if (should_cache) {
-        program_cache.insert(program_key, std::move(created));
-    } else if (enqueued_to.has_value()) {
-        tt::tt_metal::internal::hold_until_complete(*mesh_device, *enqueued_to, *enqueued_workload, std::move(created));
+        program_cache.insert(program_key, std::move(*created));
+    } else if (enqueued_to.has_value() && !dry_run_active(*mesh_device)) {
+        // Not in a dry run: its enqueue sends nothing to the queue, so the workload would never be seen to finish.
+        tt::tt_metal::internal::hold_until_complete(
+            *mesh_device, *enqueued_to, *enqueued_workload, std::move(*created));
     }
 }
 
@@ -886,6 +914,10 @@ typename device_operation_t::tensor_return_value_t launch(
  * Validates the operation the same way `launch` does and throws if its program does not compile or does not fit the
  * kernel-configuration buffer. A successfully prepared workload is inserted into the program cache, so the next launch
  * of the same operation is a cache hit. An operation that skips launch is not compiled.
+ *
+ * While work for the device is not sent (a dry run: tt-metalium/experimental/dry_run.hpp) nothing is compiled and
+ * nothing is checked against the buffer: the builds of the operation's kernels are queued, and an operation made from
+ * ProgramSpecs leaves no program cache entry.
  */
 template <DeviceOperationConcept device_operation_t>
 void prepare(
