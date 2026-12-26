@@ -403,12 +403,13 @@ void device_setup() {
     // FIXME MT: enable later
     // enable_power_management();
 
+    // Enable clock gating
 #ifdef ARCH_BLACKHOLE
-    // Disable DEST CG
-    *((volatile uint32_t*)RISCV_DEBUG_REG_DEST_CG_CTRL) = 0;
+    // Bit 6 is the TDMA-RISC interface gater, which has no other enable
+    WRITE_REG(RISCV_TDMA_REG_CLK_GATE_EN, 0x7f);
+#else
+    WRITE_REG(RISCV_TDMA_REG_CLK_GATE_EN, 0x3f);
 #endif
-
-    WRITE_REG(RISCV_TDMA_REG_CLK_GATE_EN, 0x3f);  // Enable clock gating
 
     noc_set_active_instance(0);
     uint32_t niu_cfg0 = noc_get_cfg_reg(NIU_CFG_0);
