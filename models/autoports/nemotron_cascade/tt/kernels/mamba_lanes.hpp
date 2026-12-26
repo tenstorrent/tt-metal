@@ -48,3 +48,9 @@ constexpr uint32_t scan_norm_offset = 0;
 constexpr uint32_t decay_base = 81;
 inline bool decay_worker(uint32_t core) { return core >= decay_base && core < decay_base + 16; }
 #endif
+
+#ifdef COUNTED_SCAN
+// Older fused-post descriptors use a boolean for the T128 program.
+constexpr uint32_t counted_tokens = COUNTED_SCAN == 1 ? 128 : COUNTED_SCAN;
+static_assert(counted_tokens % 32 == 0);
+#endif

@@ -3,6 +3,7 @@
 """Validate the standalone mixer with HF input/output projection boundaries."""
 
 import argparse
+import os
 import statistics
 import time
 
@@ -185,12 +186,13 @@ def exercise(
             assert torch.equal(slots[:, 4], snap)
         print(f"Prefix restore at {split} exactly agrees with cold prefill", flush=True)
     if counted:
-        if length != 128:
-            raise ValueError("Counted scan requires a complete 128-token projection")
+        long_case = length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "0") == "1"
+        if length != 128 and not long_case:
+            raise ValueError("Counted scan requires T128 or opt-in long projected input")
         # Prime slot 1 (physical slot 2), restore from physical slot 3
         # into slot 0. The fourth slot captures the final or interior state.
         saved = mamba.prepare(mesh, w, 4)
-        small_in = [upload(mesh, projected[:, j : j + 32].contiguous(), True) for j in range(0, 128, 32)]
+        small_in = [upload(mesh, projected[:, j : j + 32].contiguous(), True) for j in range(0, length, 32)]
         small_out = upload(mesh, torch.zeros(4, 32, 1024), True)
 
         def call(source, target, physical, fields):
@@ -207,37 +209,55 @@ def exercise(
                 read_noc0=read_noc0,
                 compact=compact,
                 broadcast_prefix=broadcast,
-                split_norm=split_norm and physical == 128,
-                lookahead=lookahead and physical == 128,
-                wide_carry=wide_carry and physical == 128,
-                gather_pipeline=gather_pipeline and physical == 128,
-                fold_norm=fold_norm and physical == 128,
-                defer_write=defer_write and physical == 128,
-                push_bc=push_bc if physical == 128 else 0,
-                pair_carry=pair_carry and physical == 128,
-                share_decay=share_decay if physical == 128 else 0,
+                split_norm=split_norm and physical == length,
+                lookahead=lookahead and physical == length,
+                wide_carry=wide_carry and physical == length,
+                gather_pipeline=gather_pipeline and physical == length,
+                fold_norm=fold_norm and physical == length,
+                defer_write=defer_write and physical == length,
+                push_bc=push_bc if physical == length else 0,
+                pair_carry=pair_carry and physical == length,
+                share_decay=share_decay if physical == length else 0,
             )
             return download(target).reshape(4, physical, 1024)
 
-        for n in (1, 2, 31, 32, 33, 63, 64, 65, 66, 79, 95, 96, 97, 127, 128):
-            call(small_in[3], small_out, 32, [1, 0, 0, -1, 3])
+        cases = (1, 2, 31, 32, 33, 63, 64, 65, 66, 79, 95, 96, 97, 127, 128)
+        if long_case:
+            cases = sorted(
+                {129, 159, 160, 161, length // 2 + 1, length - 33, length - 32, length - 31, length - 1, length}
+                | {v for v in (255, 256, 257, 289, 511, 512, 513, 641, 769, 896, 897) if v <= length}
+            )
+        for n in cases:
+            if long_case:
+                origin = 128
+                for j in range(4):
+                    call(small_in[3 - j], small_out, 32, [1, j * 32, 0, -1, 3 if j == 3 else -1])
+                split = ((n - 1) // 128) * 128 if n % 3 != 0 else 0
+            else:
+                origin = 32
+                call(small_in[3], small_out, 32, [1, 0, 0, -1, 3])
+                split = 32 if n in (65, 97) else 0
             reference_rows = []
-            split = 32 if n in (65, 97) else 0
             for start in range(0, n, 32):
                 tail = min(32, n - start)
                 reference_rows.append(
-                    call(small_in[start // 32], small_out, 32, [1, 32 + start, tail])[:, :tail].clone()
+                    call(small_in[start // 32], small_out, 32, [1, origin + start, tail])[:, :tail].clone()
                 )
                 if split == start + 32:
                     interior = [download(c).reshape(4, 5, -1)[:, 2].clone() for c in saved[2:]]
-            observed = call(inp, out, 128, [0, 32, n, 3, 4, split, 1])
+            observed = call(inp, out, length, [0, origin, n, 3, 4, split, 1])
+            last = (n - 1) // 32 * 32
+            for pos in range(last + 32, length, 32):
+                torch.testing.assert_close(observed[:, pos : pos + 32], observed[:, last : last + 32], atol=0, rtol=0)
             torch.testing.assert_close(observed[:, :n], torch.cat(reference_rows, dim=1), atol=0, rtol=0)
             for j, c in enumerate(saved[2:]):
                 slots = download(c).reshape(4, 5, -1)
                 assert torch.equal(slots[:, 1], slots[:, 2])
                 assert torch.equal(slots[:, 4], interior[j] if split else slots[:, 2])
                 assert not slots[:, 0].any()
-            print(f"Counted T128 live={n} matched T32 output, history, state and snapshot", flush=True)
+            print(
+                f"Counted T{length} live={n} split={split} matched T32 output, history, state and snapshot", flush=True
+            )
     if benchmark:
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         try:

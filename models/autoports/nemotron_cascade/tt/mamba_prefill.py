@@ -51,7 +51,8 @@ def run(
     changing the live destination. A positive rows field specifies a
     local multiple-of-32 snapshot boundary before the last block.
     Otherwise snapshot the final state. Reserve both slots at model load.
-    For physical T128, metadata[6]==1 selects a full live count (1..128)
+    For T128 and opt-in CASCADE_LONG_TAILS=1 at T256/512/1024,
+    metadata[6]==1 selects a full live count (1..length)
     in metadata[2]. Only ceil(count/32) blocks update the cache. Omitted
     blocks repeat the final output block and must be ignored.
     """
@@ -97,7 +98,10 @@ def run(
         share_decay = int(os.getenv("CASCADE_SCAN_DECAY", "2")) if can_share else 0
     if share_decay and not (share_decay in (1, 2) and can_share):
         raise ValueError("Shared decay requires compact pipelined scan with unicast B/C and convolution lookahead")
+    counted = length == 128 or (length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "0") == "1")
     fp, bf = scan_buffers(length, compact)
+    if counted:
+        bf[9] = 1
     if push_bc:
         bf[15] *= 2
     if timing is not None:
@@ -179,7 +183,7 @@ def run(
                 + ([("PUSH_SCAN_BC", str(push_bc))] if push_bc else [])
                 + ([("SCAN_NORM_GROUP", "1")] if fold_norm else [])
                 + ([("PREFIX_BROADCAST", "1")] if broadcast_prefix else [])
-                + ([("COUNTED_SCAN", "1")] if length == 128 else [])
+                + ([("COUNTED_SCAN", str(length))] if counted else [])
                 + ([("STAGE_TIMES", "1")] if timing is not None else []),
                 compile_time_args=[xy(i, i) for i in range(10)] if name == "writer" else [],
                 runtime_args=runtime,

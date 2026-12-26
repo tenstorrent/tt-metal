@@ -26,7 +26,7 @@ void kernel_main() {
 #ifdef COUNTED_SCAN
     cb_wait_front(24, 2);
     const auto* control = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
-    if (control[6] == 1 && control[2] >= 1 && control[2] <= 128) {
+    if (control[6] == 1 && control[2] >= 1 && control[2] <= counted_tokens) {
         blocks = (control[2] + 31) / 32;
     }
 #elif defined(LOOKAHEAD_CONV)
@@ -80,7 +80,7 @@ void kernel_main() {
 #ifdef COUNTED_SCAN
         // Avoid stale padded operands downstream when skipping full blocks.
         if (b + 1 == blocks) {
-            for (uint32_t extra = blocks; extra < 4; ++extra) {
+            for (uint32_t extra = blocks; extra < counted_tokens / 32; ++extra) {
                 publish(extra);
             }
         }

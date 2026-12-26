@@ -81,7 +81,7 @@ void kernel_main() {
         prepare_mask();
 #endif
 #ifdef COUNTED_SCAN
-        if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= 128) {
+        if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= counted_tokens) {
             blocks = (meta[2] + 31) / 32;
         }
         cb_reserve_back(9, 1);
@@ -102,7 +102,7 @@ void kernel_main() {
         const uint32_t channel = core - scan_norm_offset;
         if (channel < 32) {
 #ifdef COUNTED_SCAN
-            if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= 128) {
+            if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= counted_tokens) {
                 blocks = (meta[2] + 31) / 32;
             }
             cb_reserve_back(9, 1);
@@ -131,7 +131,7 @@ void kernel_main() {
         return;
     }
 #ifdef COUNTED_SCAN
-    if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= 128) {
+    if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= counted_tokens) {
         blocks = (meta[2] + 31) / 32;
     }
     cb_reserve_back(9, 1);
