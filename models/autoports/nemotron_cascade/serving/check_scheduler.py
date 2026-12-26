@@ -217,6 +217,8 @@ if __name__ == "__main__":
             raise AssertionError("Sweep scheduler failed to drain")
         print("Sweep", length, batch, limit, "peak active", peak, "prefills", prefills, "decodes", decodes, flush=True)
 
+        return prefills, decodes
+
     if "--sweep" in sys.argv:
         for length, batch, limit in ((131072, 16, 128), (1048448, 16, 128), (1048575, 1, 1)):
             sweep(scheduler(4), length, batch, limit)
@@ -232,3 +234,13 @@ if __name__ == "__main__":
     audit(scheduler(3), None)
     if "--teacher" in sys.argv:
         audit(scheduler(3), Path(sys.argv[sys.argv.index("--teacher") + 1]))
+
+    if "--bursts" in sys.argv:
+        from unittest.mock import patch
+
+        for length, expected in [(4096, (307, 307)), (32768, (1567, 2032)), (131072, (2032, 2032))]:
+            for policy, decodes in enumerate(expected):
+                with patch.dict(os.environ, CASCADE_SHORT_BURST=str(policy)):
+                    s = scheduler(3)
+                    assert s.short_burst == bool(policy)
+                    assert sweep(s, length, 16, 128) == (16 * length // 1024, decodes)

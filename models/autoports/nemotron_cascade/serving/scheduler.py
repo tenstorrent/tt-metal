@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep reusable attention KV and recurrent snapshots on the same prefill path."""
 
+import os
+
 from vllm_tt_plugin.scheduler import TTScheduler
 
 
@@ -10,6 +12,7 @@ class CascadeScheduler(TTScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.short_burst = os.getenv("CASCADE_SHORT_BURST", "0") == "1" and self._decode_interleave._decode_steps == 3
         if not self.kv_cache_manager.enable_caching:
             return
         # The pinned vLLM calls this coordinator from both allocate_slots and
@@ -26,3 +29,24 @@ class CascadeScheduler(TTScheduler):
             return publish(request, min(num_computed_tokens, request.num_prompt_tokens))
 
         coordinator.cache_blocks = publish_prompt
+
+    def _schedule_default_mode(self, has_pending_prefill, has_running_decode):
+        if self.short_burst and has_pending_prefill and has_running_decode:
+            policy = self._decode_interleave
+            if not policy._decode_run:
+                # Pick once per insertion. Stay within the plugin policy's
+                # state machine, including empty steps and cleanup releases.
+                policy._decode_steps = 3
+                if policy._prefill_run >= policy._prefill_steps and len(self.running) == 2:
+                    a, b = self.running
+                    pre, old = (a, b) if a.is_prefill_chunk else (b, a)
+                    if pre.is_prefill_chunk and not old.is_prefill_chunk:
+                        # Consider only work left after prefix clipping and
+                        # the first chunk, never a waiting request's full input.
+                        # Six solo steps take at most about half the time
+                        # of a 1024-token prefill at the measured rates.
+                        blocks = (pre.num_tokens - pre.num_computed_tokens) // 1024
+                        remaining = old.max_tokens - old.num_output_tokens
+                        if 0 < remaining <= 6 * blocks:
+                            policy._decode_steps = 12
+        return super()._schedule_default_mode(has_pending_prefill, has_running_decode)

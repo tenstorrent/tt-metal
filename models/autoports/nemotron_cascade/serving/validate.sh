@@ -11,7 +11,7 @@ fi
 mode=--prefix
 for test_name in "$@"; do
     case "$test_name" in
-        chat|point|cache|mixed|quick-sweep|sweep|probe|packed) ;;
+        chat|point|cache|mixed|quick-sweep|sweep|probe|packed|burst) ;;
         replay)
             [[ $# == 1 && ! -e teacher-plan.jsonl ]] || {
                 echo "Run replay alone in a fresh job" >&2
@@ -48,6 +48,8 @@ for test_name in "$@"; do
         cmd=("$python" -m models.autoports.nemotron_cascade.serving.check_chat)
     elif [[ $test_name == probe && -n ${CASCADE_PROBE_BASELINE:-} ]]; then
         cmd+=(--baseline "$CASCADE_PROBE_BASELINE")
+    elif [[ $test_name == burst ]]; then
+        cmd=("$python" -m models.autoports.nemotron_cascade.serving.burst_probe run "$PWD")
     elif [[ $test_name == replay ]]; then
         cmd=("$python" -m models.autoports.nemotron_cascade.serving.replay replay)
     elif [[ $test_name == api ]]; then

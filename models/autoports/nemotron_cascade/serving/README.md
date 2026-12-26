@@ -1912,3 +1912,39 @@ generator, actual 0.376 h device shared with the main run ledger.
   104.61/107.29 µs exceeded the 15–51 µs estimate. Whole-tile
   mode saved only 67.06/69.48 µs at B1. Choose mode 1 for the
   integrated trial and keep these controls opt-in here.
+
+### Bounded bursts with a short generation and long incoming prompt
+
+* 19:35:03–19:41:26 UTC, estimate 0.36 h through both server
+  tests, 0.106 h preparation. In the d8af9ab2355 mixed run the
+  seventeenth client waited 18.597 s for a free slot, 9.083 s
+  when one incumbent finished early. All but 3.51/3.56 ms of
+  these waits overlapped active decode windows. The next prompt
+  started 17.2/18.5 ms after the first finish, including one
+  outstanding step. After admission its adapter windows spanned
+  4.875/6.641 s with 5/93 interleaved decodes. Even eliminating
+  every uncovered interval after admission would move the slower
+  staggered first token by only 200 ms of 15.78 s.
+* Uniformly reducing the burst length from three to one on a
+  16-client wave could improve 4096-token TTFT by 675 ms while
+  costing 23.06→20.11 tok/s/user. At 32,768 it could drop
+  18.93→7.22 and at 131,072 the slowest client could fall to
+  4.97. Keep three under load. If only one client is decoding,
+  frequent switches to a long prefill can stretch a brief reply
+  without helping the prompt. In this case opt in with
+  `CASCADE_SHORT_BURST=1`. Count only admitted, partially filled
+  prompts, after clipping cache hits. With exactly one generating
+  and one prefilling request, allow twelve steps per insertion if
+  the generator's output limit remaining is six or fewer per full
+  1024-token chunk remaining. Otherwise retain three. The plugin
+  still handles completion, cancellation, preemption and release.
+* Replay median decode service by active width, measured prompt
+  spans after removing queued overlap, 3.05 ms return to prefill
+  and 1.55 ms reload gap. On the 16-client waves the simulator
+  predicts 12.64, 88.39 and 413.71 s against measured 12.78,
+  88.51 and 415.96 s. The longer bursts leave the first wave
+  unchanged, project 18.93→58.70 tok/s/user with +55 ms TTFT
+  at 32768, and 18.04→56.19 with −1.06 s TTFT at 131072.
+  Verify both users on asymmetric arrivals and replay the mixed
+  waves before choosing any setting. The loopback timing harness
+  matched 1,369 fixed-seed IDs across the five new cases.
