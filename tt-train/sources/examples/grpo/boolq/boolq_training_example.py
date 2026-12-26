@@ -8,6 +8,7 @@ import logging
 import os
 from datetime import datetime, timezone
 
+from boolq_utils import match_yes_no
 from datasets import load_dataset
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
@@ -25,7 +26,7 @@ SYSTEM_PROMPT = (
 
 def accuracy_reward(completions, answer, **kwargs):
     """+2 if the completion begins with the correct Yes/No token, -1 otherwise."""
-    return [2.0 if text.strip().lower().startswith(gt.lower()) else -1.0 for text, gt in zip(completions, answer)]
+    return [2.0 if match_yes_no(text) == gt.lower() else -1.0 for text, gt in zip(completions, answer)]
 
 
 def brevity_reward(completions, **kwargs):

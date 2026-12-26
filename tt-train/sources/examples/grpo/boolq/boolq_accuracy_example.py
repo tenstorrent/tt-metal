@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+from boolq_utils import match_yes_no
 from datasets import load_dataset
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
@@ -54,7 +55,7 @@ def iter_generated_completions(
 def compare_boolq_answers(completion, golden_answer) -> tuple[bool, str]:
     clean = completion.strip().lower()
     model_answer = clean.split()[0] if clean else "[EMPTY]"
-    correct = model_answer.startswith(golden_answer.lower())
+    correct = match_yes_no(clean) == golden_answer.lower()
     return correct, model_answer
 
 
