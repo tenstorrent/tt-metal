@@ -95,6 +95,13 @@ def summarize(rows):
     span = max(r["times"][-1] for r in rows) - min(r["times"][0] for r in rows)
     wall = max(r["times"][-1] for r in rows) - min(r["start"] for r in rows)
     return dict(
+        # Offered concurrency may exceed the number actually in decode,
+        # especially when the prompt is long relative to the output.
+        clients=len(rows),
+        peak_decoding=max(
+            sum(other["times"][0] <= row["times"][0] <= other["times"][-1] for other in rows) for row in rows
+        ),
+        mean_decoding=sum(durations) / span if span else None,
         ttft_ms=statistics.mean(ttfts),
         ttft_each_ms=ttfts,
         wall_s=wall,
@@ -177,6 +184,9 @@ def main():
             after = counters(args.directory)
             delta = {k: after[k] - before[k] for k in before}
             result = dict(name=name, model=model, seed=seed, **delta, **summarize(rows[: len(cases)]))
+            result["delivered_per_step"] = (
+                sum(len(row["tokens"]) - 1 for row in rows) / delta["steps"] if delta["steps"] else None
+            )
             if opts.get("mixed"):
                 result["arrival"] = summarize(rows[-1:])
                 if rows[-1]["cached"] not in (0, None):

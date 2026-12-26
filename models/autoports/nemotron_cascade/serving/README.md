@@ -323,3 +323,12 @@ retained even when later checks succeed.
   alignment and the integer summation order. Expect 165–220 µs B1. Also
   fold the first histogram into exponentiation to save one pass over scores.
   The fresh loop could save a portion of 24,940/90,650 cycles for B1/B16.
+* 03:36:56–03:37:52, estimate 0.06 h, actual 0.016 h. With the faster
+  1,024-token prefill, 4a44cfa2e4e measured 13.958 s for 32k and 34.186 ms
+  at B16/P4096 before sampling. Allowing 37 ms for a sampled step, interleave
+  four after each chunk. Expect 124/(13.958 + 124 × .037) = 6.69 tokens/s
+  during the new prompt with ~9.2 s off TTFT vs 1:12. The same scheduler
+  tests passed for the original, 1:12 and 1:4 policies and both staggered and
+  interrupted schedules inserted exactly 124 decode steps on 1:4. HTTP
+  loopback now also checks client-observed peak and average decoding users.
+  Delivered tokens per submitted decode step exclude the prefill outputs.

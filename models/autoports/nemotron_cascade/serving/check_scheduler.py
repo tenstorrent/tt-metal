@@ -50,7 +50,7 @@ if __name__ == "__main__":
         cache = CacheConfig(block_size=128, enable_prefix_caching=True)
         policy = {"prefill_chunk_alignment": 128}
         if interleave:
-            policy.update(decode_interleave_prefill_steps=1, decode_interleave_decode_steps=12)
+            policy.update(decode_interleave_prefill_steps=1, decode_interleave_decode_steps=interleave)
         v = VllmConfig(
             model_config=model,
             scheduler_config=settings,
@@ -103,7 +103,7 @@ if __name__ == "__main__":
         late_decodes = []
         interrupted = 0
         # With a 1024-token budget the 16 initial prompts arrive in two groups
-        # of eight. The second group starts after the first 12 decode steps.
+        # of eight. The second group starts after one decode burst.
         arrival = 15 if interleave else 1
         abort = 20 if interleave else 5
         for t in range(1800):
@@ -150,9 +150,11 @@ if __name__ == "__main__":
         if interleave:
             assert [n for _, n in prefill] == [1024] * 32
             # In the equal-length control the second group finishes after
-            # 12 more steps. The staggered cases keep all 15 remaining rows.
+            # one final burst. The staggered cases keep all 15 remaining rows.
             bursts = 1 if mode == "full" else 31
-            assert late_decodes == [expected_start + k * 13 + i for k in range(bursts) for i in range(1, 13)]
+            assert late_decodes == [
+                expected_start + k * (interleave + 1) + i for k in range(bursts) for i in range(1, interleave + 1)
+            ]
         else:
             assert [n for _, n in prefill] == [4096] * 8
             assert late_decodes == ([] if mode == "full" else [expected_start + i for i in (2, 5, 8)])
@@ -170,8 +172,8 @@ if __name__ == "__main__":
             interrupted,
         )
 
-    for interleave in (False, True):
-        print("Policy", "1 prefill, 12 decode" if interleave else "plugin default")
+    for interleave in (0, 12, 4):
+        print("Policy", f"1 prefill, {interleave} decode" if interleave else "plugin default")
         for mode in ("full", "stagger", "cancel"):
             s = scheduler(interleave)
             assert s.max_num_running_reqs == s.max_num_active_reqs == 16

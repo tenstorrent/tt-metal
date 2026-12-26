@@ -43,4 +43,4 @@ exec "$root/python_env/bin/python" -m vllm.entrypoints.openai.api_server \
     --reasoning-parser nano_v3 --reasoning-parser-plugin "$ckpt/scripts/nano_v3_reasoning_parser.py" \
     --enable-auto-tool-choice --tool-call-parser qwen3_coder --max-logprobs 20 --enable-prompt-tokens-details \
     --generation-config vllm --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":-1}' \
-    --additional-config '{"tt":{"fabric_config":"FABRIC_1D_RING","l1_small_size":24576,"worker_l1_size":'"$worker_l1"','"$sampling"'"prefill_chunk_alignment":128,"decode_interleave_prefill_steps":1,"decode_interleave_decode_steps":12,"trace_mode":"decode_only","trace_region_size":192000000,"dispatch_core_axis":"col"}}'
+    --additional-config '{"tt":{"fabric_config":"FABRIC_1D_RING","l1_small_size":24576,"worker_l1_size":'"$worker_l1"','"$sampling"'"prefill_chunk_alignment":128,"decode_interleave_prefill_steps":1,"decode_interleave_decode_steps":4,"trace_mode":"decode_only","trace_region_size":192000000,"dispatch_core_axis":"col"}}'

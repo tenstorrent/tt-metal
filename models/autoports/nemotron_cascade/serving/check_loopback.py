@@ -149,6 +149,8 @@ def check(directory, server):
     assert stagger["active_on_arrival"] == 16
     assert stagger["rows"][0]["requested"] == 512
     assert len(stagger["tps_while_prompt_pending_after_finish"]) == 16
+    assert mixed["clients"] == mixed["peak_decoding"] == 16
+    assert 1 <= mixed["mean_decoding"] <= 16
     assert mixed["active_on_arrival"] == server.mixed_at == 16
     assert len(mixed["rows"]) == 17 and mixed["rows"][-1]["prompt"] == 32768
     assert len(mixed["tps_after_arrival"]) == 16
