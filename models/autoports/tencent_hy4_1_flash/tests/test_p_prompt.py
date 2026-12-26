@@ -256,6 +256,7 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
         fill()
         ttnn.synchronize_device(m)
         times.append((time.perf_counter() - t0) * 1e3)
+        print(f"{text} {n}: filled {len(times)} times, now {more + 1} steps", flush=True)  # for the watchdog
         return tail()
 
     times, host = [], []  # host: until p.chunk returns for the first chunk
@@ -290,6 +291,8 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
     for name, x, y in pairs:
         k, top1 = metrics.compare(x, y)
         kl[name[:9] + name[-6:]] = k.mean()
+        if name == "prefilled against the golden" and text.startswith("own_"):
+            np.savez(f"/home/ttuser/bringup-hy41-opus56/work/own/prefilled_{text}_{n}.npz", at=at[mine], kl=k, top1=top1)
         print(f"RES {text} {n} {name}: KL mean {k.mean():.4f}, first {k[0]:.4f}, max {k.max():.4f}, same top token {np.mean(top1):.3f}, n {len(k)}", flush=True)
     print(f"RES {text} {n}: the host is through with the first chunk in {min(host):.1f} ms (all {[round(t, 1) for t in host]})", flush=True)
     ttnn.synchronize_device(m)
