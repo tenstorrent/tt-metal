@@ -43,3 +43,17 @@ python -m "$mod.reference.http_turn" /tmp/cascade-reference /path/to/http-replay
 ```
 
 Use `--trial` with the speed table generator for a partial development run. The full check requires all context points and one final head per measured prompt. The HTTP check uses all 488 teacher-forced response tokens on the selected SWE turn and compares them with cold and directly restored requests.
+
+### Single-commit qualification
+
+Run the driver below from this checkout on the allocation described above, with the environment activated. The CPU and benchmark fixtures must be in `/tmp/cascade-reference`. Prepare an isolated [API suite](serving/README.md) and the frozen teacher replay plan as described there. Set `API_HOME` and `REPLAY_PLAN` to their absolute paths. The optional `EXACT_ADAPTER`, `EXACT_MAX` and `EXACT_PROBE` inputs point to the same-precision control logits directories and probe JSONL for bitwise comparisons.
+
+```bash
+rev=$(git rev-parse HEAD)
+out=$(mktemp -d /tmp/cascade-qualification.XXXXXXXX)
+bash "$model/qualify.sh" "$rev" "$out" accuracy max validate short replay
+bash "$model/qualify.sh" "$rev" "$out" gpqa198 swe30 terminal tau
+bash "$model/qualify.sh" "$rev" "$out" sweep physical
+```
+
+The driver binds each output directory to one commit. It rejects model overrides and refuses to overwrite any suite log. Each log identifies its actual snapshot with the device job log and results. The `physical` job takes its prompt seeds from the same run's HTTP sweep. After the [SWE audit](evals/README.md), run `bash "$model/qualify.sh" "$rev" "$out" gates`. This recomputes the seven checks in the run spec. Inspect the accuracy results, short evaluations and report-only Tau3 separately. Preserve failed runs and report any retest with its reason.
