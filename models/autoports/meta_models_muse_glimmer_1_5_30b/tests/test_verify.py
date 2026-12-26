@@ -3,6 +3,8 @@ bit, and leave the same KV behind. Before every checked launch the same position
 import json, os, sys, time
 import numpy as np, torch, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import generator as G
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.sampling_ref import RowParams
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.spec import Accept, MASK_TOKEN
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 
 REF = os.path.expanduser("~/bringup-muse-opus56/work/ref/mid/")
@@ -56,6 +58,28 @@ if __name__ == "__main__":
             print(f"OUT {case}: {'ok' if good else 'WRONG'}; equal rows {sum(same)}/{len(same)}, max difference {err:.2e}, next token from the stored KV equal {after}", flush=True)
         v.load(tok, pos, lead); t0 = time.time(); hs = [v.step(True) for _ in range(60)]; ttnn.event_synchronize(hs[-1].event)
         print(f"OUT 16 rows of one request with the sampler: {(time.time() - t0) / 60 * 1e3:.2f} ms/step", flush=True)
+        # draws and acceptance: drafts = the plain continuation with one wrong token
+        acc = Accept(mesh, v.dec, v.sampler, G.SAMPLER_HUB)
+        for name, par in {"greedy": (0.0, 1, 1.0, 0), "seeded": (1.0, 64, 0.95, (1 << 40) + 7)}.items():
+            start = {0: 700, 1: 1400}; text = {}
+            for q, p0 in start.items():
+                one.sampler.set_params([RowParams.make(*par)]); one.load([ids[p0]], [p0]); hs = [one.step(True) for _ in range(20)]
+                for h in hs:
+                    ttnn.event_synchronize(h.event)
+                text[q] = [int(ids[p0])] + [int(ttnn.to_torch(ttnn.get_device_tensors(h.host)[0]).reshape(-1)[0]) for h in hs]
+            for sizes, wrong_at in (((16,), (16,)), ((16,), (1,)), ((16,), (6,)), ((8, 8), (3, 8)), ((4, 4), (2, 4))):
+                tok, pos, lead, r, want = np.zeros(16, np.int64), np.full(16, -1), list(range(16)), 0, []
+                for q, (n, bad) in enumerate(zip(sizes, wrong_at)):
+                    for i in range(n):
+                        tok[r + i], pos[r + i], lead[r + i] = text[q][i] if i != bad else (text[q][i] + 1) % 200000, start[q] + i, r
+                    m = min(n, bad); want.append((r, n, m, text[q][m], start[q] + m)); r += n
+                v.sampler.set_params([RowParams.make(*par)] * 16); v.load(tok, pos, lead); v.queue(True); rec = acc.run()
+                w = ttnn.to_torch(ttnn.get_device_tensors(rec.cpu())[0]).reshape(-1).to(torch.int64).numpy().astype(np.int32); good = True
+                for q, (r0, n, m, anchor, nxt) in enumerate(want):
+                    good &= w[16 + r0] == m and w[48 + r0] == anchor and list(w[32 + r0 : 32 + r0 + n]) == list(range(nxt, nxt + n))
+                    good &= list(w[r0 : r0 + m]) == text[q][1 : m + 1] and all(w[48 + r0 + 1 : 48 + r0 + n] == MASK_TOKEN)
+                good &= all(w[32 + r :48] == -1); ok &= bool(good)
+                print(f"OUT accept {name} {sizes} wrong at {wrong_at}: {'ok' if good else 'WRONG'}; committed {[int(w[16 + x[0]]) for x in want]}", flush=True)
         for l in (v, one):
             l.release()
     finally:
