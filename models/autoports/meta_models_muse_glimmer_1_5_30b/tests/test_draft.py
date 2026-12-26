@@ -154,9 +154,9 @@ def check(rig, dr, cfg, g, ctx):
         n, rec = rig.n, ttnn.to_torch(ttnn.get_device_tensors(dr.record)[0]).reshape(-1)[48:64].tolist(); G = len(rig.where)
         got = torch.tensor(rec).reshape(G, n)[:, 1:]; want = g["draft"].reshape(G, n - 1); act = g["actual"].reshape(G, n - 1); acc = lambda d: [int((d[i] == act[i]).long().cumprod(0).sum()) for i in range(G)]
         print(f"OUT   drafts equal fp32's {int((got == want).sum())} of {want.numel()}, accepted {acc(got)} against {acc(want)}\nOUT     {got.tolist()}\nOUT     {want.tolist()}")
-        own = [dr.owners[r] for r in range(16) if r % n]; ids = dr.peek(own, 33536 / 1024, 64); w = g["cand_ids"].reshape(-1, 16).long(); same = all(torch.equal(ids[0], ids[c]) for c in range(1, 4))
+        own = [dr.owners[r] for r in range(16) if r % n]; ids = dr.peek(own, 33536 / 1024, 64).to(torch.int64); w = g["cand_ids"].reshape(-1, 16).long(); same = all(torch.equal(ids[0], ids[c]) for c in range(1, 4))
         print(f"OUT   candidates of fp32 found {sum(len(set(a.tolist()) & set(b.tolist())) for a, b in zip(ids[0], w)) / w.numel():.3f}, first {float((ids[0][:, 0] == w[:, 0]).float().mean()):.3f}, chips equal {same}")
-        sc = dr.peek(own, 83968 / 1024, 2048)[0].to(torch.int32).contiguous().view(torch.float32)[:, 256:].reshape(G, n - 1, 16, 16); ws = g["scores_unscaled"].reshape(G, n - 1, 16, 16); I = ids[0].reshape(G, n - 1, 16); W = w.reshape(G, n - 1, 16); d = []
+        sc = dr.peek(own, 83968 / 1024, 2048)[0].to(torch.int64).to(torch.int32).contiguous().view(torch.float32)[:, 256:].reshape(G, n - 1, 16, 16); ws = g["scores_unscaled"].reshape(G, n - 1, 16, 16); I = ids[0].reshape(G, n - 1, 16); W = w.reshape(G, n - 1, 16); d = []
         for i in range(G):
             for j in range(n - 1):
                 pi = [(a, b) for a in range(16) for b in range(16) if (I[i, j - 1, a] == W[i, j - 1, b] if j else a == b == 0)]; ci = [(a, b) for a in range(16) for b in range(16) if I[i, j, a] == W[i, j, b]]
