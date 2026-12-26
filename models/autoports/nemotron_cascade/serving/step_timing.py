@@ -21,6 +21,7 @@ from time import perf_counter_ns
 
 # Steady clock nanoseconds, next or current step, tag, bucket, active rows, reload.
 EVENT = struct.Struct("<QIcBBB")
+UNION = struct.Struct("<II23B")
 
 
 PREFILL_COUNTS = struct.Struct("<6Q")
@@ -55,7 +56,9 @@ class PrefillCounter:
 
 
 class Recorder:
-    def __init__(self, path, event_api=None):
+    def __init__(self, path, event_api=None, *, unions=False):
+        self.unions = Path(path).with_name("expert_unions.bin").open("wb", buffering=65536) if unions else None
+        self.contexts = {}
         self.file = Path(path).with_name("step_timing.bin").open("wb", buffering=65536)
         self.pending = {}
         self.event_api = event_api
@@ -92,6 +95,12 @@ class Recorder:
         self.pending[id(tensor)] = step
         self.mark(step, b"Q")
 
+    def record_union(self, step, values, batch):
+        # Sum context over active slots. Different users at the same
+        # step can have very different KV read lengths.
+        counts = values[16::16].tolist() if batch > 1 else [6] * 23
+        self.unions.write(UNION.pack(step, self.contexts.pop(step), *counts))
+
     def ready(self, tensor):
         self.mark(self.pending.pop(id(tensor)), b"R")
 
@@ -100,6 +109,8 @@ class Recorder:
             self.events.put(None)
             self.worker.join()
         self.file.close()
+        if self.unions is not None:
+            self.unions.close()
         if self.error:
             raise RuntimeError("Prefill event recorder failed") from self.error
 

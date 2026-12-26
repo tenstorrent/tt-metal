@@ -134,6 +134,14 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
                 mask ^= 1u << bit;
             }
         }
+#ifdef UNION_LOG
+        // The scratch range after the 576-byte schedule and before the
+        // slot metadata at +1024 is dead. Commit the unpadded union on
+        // the same NoC as the schedule, before its completion barrier.
+        const InterleavedAddrGen<true> log = {.bank_base_address = get_arg_val<uint32_t>(20), .page_size = 64};
+        out[160] = count;
+        noc_async_write(scratch + 640, log.get_noc_addr(get_arg_val<uint32_t>(21)), 4);
+#endif
         out[0] = (count + union_slices - 1) / union_slices;
 #ifdef UNION_SHARED
         // Even an empty capture runs one (shared-only) final wave.

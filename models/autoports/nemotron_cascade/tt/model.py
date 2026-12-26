@@ -116,7 +116,11 @@ class Model:
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
         self.buffers = [upload(self.mesh, torch.zeros(32, 2688), dtype=self.residual_dtype) for _ in range(2)]
         self.logits = upload(self.mesh, torch.zeros(4, 32, 32768), True)
-        self.ids = ttnn.to_device(host_tensor(self.mesh, torch.zeros(1, 16, dtype=torch.int32)), self.mesh)
+        # The sampler and embedding read/write only page zero. In a
+        # bandwidth study, one additional page per MoE travels with the
+        # same output copy, with no new host synchronization.
+        self.id_pages = 24 if os.getenv("CASCADE_PROFILE_UNIONS") == "1" else 1
+        self.ids = ttnn.to_device(host_tensor(self.mesh, torch.zeros(self.id_pages, 16, dtype=torch.int32)), self.mesh)
         self.meta = ttnn.to_device(host_tensor(self.mesh, torch.full((1, 32), -1, dtype=torch.int32)), self.mesh)
         self.table = ttnn.to_device(host_tensor(self.mesh, torch.zeros(16, 8192, dtype=torch.int32)), self.mesh)
 
@@ -132,9 +136,12 @@ class Model:
 
     def _forward(self, batch, observe=None, head=True):
         x = self.embeddings[0]
+        page = 0
         for i, args in enumerate(self.layers):
             y = self.buffers[i % 2]
             batched_experts = batch in (2, 4, 6, 8, 16) and args["mode"] == "MOE"
+            if batched_experts:
+                page += 1
             shared = batched_experts and args["aux"][0].dtype == args["aux"][1].dtype == ttnn.bfloat16
             run(
                 self.mesh,
@@ -150,6 +157,7 @@ class Model:
                 route_union=batch > 1 and args["mode"] == "MOE",
                 omit_padding=batched_experts,
                 union_shared=int(shared),
+                union_log=(self.ids, page) if self.id_pages > 1 and batched_experts else None,
                 **args,
             )
             x = y
@@ -224,7 +232,7 @@ class Model:
 
     def _inputs(self, tokens, pos, slots):
         batch = len(slots)
-        ids = torch.zeros(1, 16, dtype=torch.int32)
+        ids = torch.zeros(self.id_pages, 16, dtype=torch.int32)
         ids[0, :batch] = tokens.flatten()
         ids[0, :batch].masked_fill_(pos < 0, 0)
         meta = torch.full((16, 2), -1, dtype=torch.int32)

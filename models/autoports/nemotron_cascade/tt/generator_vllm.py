@@ -91,7 +91,7 @@ class CascadeForCausalLM:
             event_api = None
             if os.getenv("CASCADE_PROFILE_PREFILL_EVENTS") == "1":
                 import ttnn as event_api
-            self.recorder = Recorder(path, event_api)
+            self.recorder = Recorder(path, event_api, unions=os.getenv("CASCADE_PROFILE_UNIONS") == "1")
         if path and os.getenv("CASCADE_PROFILE_PREFILL") == "1":
             self.timing = Path(path).with_name("prefill_timing.bin").open("wb", buffering=0)
             from ..serving.step_timing import PrefillCounter
@@ -397,6 +397,10 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
             model.sampler.set_params(temperatures, ps, seeds)
         if self.recorder:
             self.recorder.mark(self.total_steps + 1, b"D", batch, sum(active), reload_inputs)
+            if self.recorder.unions is not None:
+                self.recorder.contexts[self.total_steps + 1] = sum(
+                    self.generator.ends[s] for s, live in zip(slots, active, strict=True) if live
+                )
         result = model.decode_device(
             tokens, start_pos, slots, page_table, reload_inputs=reload_inputs, reload_page_table=reload_page_table
         )
@@ -411,7 +415,14 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
             self.counts.seek(0)
             self.counts.write(struct.pack("<QQ", self.host_steps, self.total_steps))
         if read_from_device:
-            output = model.sampler.read(result, batch)
+            if self.recorder and self.recorder.unions is not None:
+                import ttnn
+
+                values = ttnn.to_torch(ttnn.get_device_tensors(result)[0]).reshape(-1)
+                self.recorder.record_union(self.total_steps, values, batch)
+                output = values[:batch].long().reshape(-1, 1)
+            else:
+                output = model.sampler.read(result, batch)
             if self.recorder:
                 self.recorder.mark(self.total_steps, b"R")
             return output
@@ -439,8 +450,11 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
         ids, batch = tt_out
         if ttnn.is_tensor_storage_on_device(ids):
             ids, batch = self.read_decode_output(tt_out)
-        result = ttnn.to_torch(ids).reshape(-1)[:batch].long().reshape(-1, 1)
+        values = ttnn.to_torch(ids).reshape(-1)
+        result = values[:batch].long().reshape(-1, 1)
         if self.recorder:
+            if self.recorder.unions is not None:
+                self.recorder.record_union(self.recorder.pending[id(ids)], values, batch)
             self.recorder.ready(ids)
         return result
 

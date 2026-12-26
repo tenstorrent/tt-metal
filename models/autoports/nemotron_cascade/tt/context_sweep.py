@@ -120,6 +120,9 @@ def branch(m, tokens, context, batch, routes, repeats, timeline=None):
         else:
             torch.testing.assert_close(output, reference, atol=0, rtol=0)
             samples.append(ms)
+        if m.id_pages > 1 and batch > 1:
+            for shard in ttnn.get_device_tensors(m.ids):
+                assert ttnn.to_torch(shard).view(24, 16)[1:, 0].tolist() == union
     if timeline:
         timeline.report(batch, context)
     parts = decode(batch, context, union, **weight_tiles(m))
