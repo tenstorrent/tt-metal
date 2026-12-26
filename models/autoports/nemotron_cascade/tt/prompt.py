@@ -91,6 +91,7 @@ class Prompt:
                     share_up=self.share_up if layer["aux"][0].dtype == ttnn.bfloat16 else 0,
                     shared_tail=self.shared_tail,
                     row_offsets=self.row_offsets,
+                    local_relay=2 if self.length == 1024 else 0,
                     metadata=tail_meta,
                     **{k: v for k, v in layer.items() if k != "routes"},
                 )

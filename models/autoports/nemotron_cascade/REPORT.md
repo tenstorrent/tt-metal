@@ -1,4 +1,4 @@
-Current item — validate the joint prompt and intermediate decode configuration | 2026-12-26T12:53:59Z | Next — freeze a served trial after per-layer and adapter checks | B1 32768 DRAM 61.05%
+Current item — check integrated kernels against fp32 and prior logits | 2026-12-26T12:56:45Z | Next — verify server and prefix determinism | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1118,3 +1118,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 |8|8|15.8570|15.1250|17.9506|16.4748|
 
 * 0aac1e2fd86 sampler, 45.01 s. Exact active rows on all ranks at 1/2/4/6/8/16. Full stochastic B4 440.17→388.40 µs, B6 712.67→407.61, B8 762.70→454.40, B16 835.09→777.16. 09f411a34fe selects narrow sampling and per-row lookup, all six buckets and 256000000 trace bytes. ba9e9df5bb5 attention, 78.01 s, bitwise matched solo at all measured widths, including 5 live users on B6. B6 4096/32768/131072 layer times vs padded B16 196.658/634.358/1966.191→148.457/400.301/1099.604 µs. 92b0ad03c1b Mamba intermediate and prefill probes, 196.05 s, exact outputs and state. B2 mask 25→57 gains .540 µs, B4 304→57 gains 2.911 µs, B8 368→376 gains 3.040 µs. Keep measured 368 at B6 until a direct comparison.
+
+* ce940c4b019 long input relay, 37.01 s. E1/E8 ms direct 3.7503/3.8553, three groups of five with local fanout 3.8251/3.9282, ring within each group 3.3604/3.4690, single owner fanout 4.0695/4.2231. Repeated inputs direct 2.2642/2.2655 vs ring 1.9679/1.9662. Matched all ranks. Adopt ring for T1024, projected 8.93 ms vs expected 2.77 ms. At 1350 MHz the individual hops transfer 17 BF16 tiles per worker or less. Across four hops, 136 KiB peak sent per worker. Half-rows use a consistent NoC direction.
+* acad736487e selects split SSD normalization with timestep gathering and lookahead. At 92b0ad03c1b T128 92.231→74.232, T1024 669.566→527.977 µs, exact states. Integrated test estimate .1 h for the five adapter fixtures, batch and layer checks, .4 h for server tests after JIT caching, .12 h for short Pro. A prefix replay comparison at both head precisions adds ~.23 h. Preserve the previous logits, samples and fp32 bounds. The scheduler change is intended to eliminate decode pages from prefix hits on replay.
