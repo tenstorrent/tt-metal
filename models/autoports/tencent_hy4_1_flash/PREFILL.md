@@ -404,7 +404,25 @@ prompts; 3 is the only one that also helps prompts of 512 and 2048 tokens.
 ### Paths in the served prefill kernels that no judged test has taken (26.12. 21:55Z, read by P4, P5 and me independently; nothing changed)
 
 Paths 11 (equal scores at the cut) and 12 (joined list over 4,080 groups) were a condition for the evals for a few minutes on 26.12. (23:01Z): the drafter's test had shown a wrong
-number of groups with equal scores. That was a mistake in the test's count (main), not in a kernel. Both are due before the build we ship, as before; P5 still lists every list's bound.
+number of groups with equal scores. That was a mistake in the test's count (main), not in a kernel. Both are due before the build we ship, as before; P5 has listed every list's bound since:
+
+**Bounds of the sparse attention's lists** (P5, 26.12. 23:05Z, kernels of d5da20123ad; no such input has run on the boards). "Host": the kernels' own functions compiled and run with guard
+words, 1,876 cases, 512 to 262,143 groups before the token, among them one score for all groups: 0 wrong (exactly 511, the lower group first among equals).
+
+| List | Room | What limits it | Shown by |
+|---|---|---|---|
+| a chip's best (P_EX) | 512 a token | 511, enforced; at the cut only as many equal ones as are missing | host |
+| candidates of a portion (P_SORT) | 511 + a whole portion | its size | host |
+| counts per interval | uint16 | at most 3,007 | host |
+| choice over the chips | 2,044 scores | 4 x 511, its size | host |
+| chosen list (P_LIST) | 542 a token | 511 over all chips, enforced | host |
+| group numbers | uint16 | 65,535 at 1M, fits exactly; the reach is asserted in dsa.py | host |
+| lists not sent (chunk ends by token 2048) | 128 a chip | never more than 511 groups before a token | reading; p_dsaedge3 |
+| joined list of 32 tokens (S_JOIN) | 16,368 | 32 x 511 + 2 = 16,354; holds only because the chosen list does, not checked again | reading |
+| exchange, lists read, masks | fixed | their size | reading |
+
+One limit rests on the data: scores are compared by the bits of score + 96, so a score under -96 or one that is not a number would rank highest: 511 groups, but wrong ones. Seen so far: -9.7
+to 13.6. It stays as it is; the check that logits are finite would show the second case, nothing would show the first.
 
 No kernel counts its paths today, so "taken" is concluded from the prompts that have run. From now on every new path has a counter, and a test fails if it stays at 0.
 "p_paths" = tests/test_p_prompt.py on 125cdc9e685 (tt/prefill and p_* as in the evals' candidate), main moved it to the front, a condition for the evals; its limits, set before: short prompts and the repeated token as always
