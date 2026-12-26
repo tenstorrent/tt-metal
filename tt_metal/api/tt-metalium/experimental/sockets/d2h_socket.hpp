@@ -473,6 +473,8 @@ private:
 
     // Owned only by the standard ctor. The external-config ctor leaves this null
     // and points `config_buffer_address_` at caller-owned L1.
+    // In HYBRID allocator mode it is a per-core buffer on the sender core, and it is also null on
+    // a rank that does not drive the sender device.
     std::shared_ptr<MeshBuffer> config_buffer_ = nullptr;
     MeshCoreCoord sender_core_;
     uint32_t fifo_size_ = 0;

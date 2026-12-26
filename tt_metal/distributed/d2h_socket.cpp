@@ -203,7 +203,7 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer_hugepage(const std::shar
 }
 
 void D2HSocket::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_device) {
-    validate_host_socket_allocation(*mesh_device, sender_core_);
+    const bool service_core = validate_host_socket_allocation(*mesh_device, sender_core_);
     const SocketSenderSize sender_size(mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::L1));
     uint32_t config_buffer_size = sender_size.md_size_bytes + sender_size.ack_size_bytes + sender_size.enc_size_bytes;
 
@@ -221,6 +221,14 @@ void D2HSocket::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_devic
     ReplicatedBufferConfig config_mesh_buffer_specs{
         .size = config_buffer_size,
     };
+
+    if (!service_core) {
+        // Worker core. In HYBRID allocator mode this is a per-core buffer on the sender core only, and a rank that
+        // does not drive the sender device gets the address but no buffer.
+        config_buffer_ = create_host_socket_config_buffer(
+            config_mesh_buffer_specs, config_buffer_specs, *mesh_device, sender_core_, config_buffer_address_);
+        return;
+    }
 
     std::optional<DeviceAddr> preallocated_addr;
     auto& svc = mesh_device->impl().metal_context().get_service_core_manager();

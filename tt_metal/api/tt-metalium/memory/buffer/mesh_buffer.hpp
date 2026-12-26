@@ -106,6 +106,11 @@ std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_on_single_device(
     const tt::tt_metal::distributed::DeviceLocalBufferConfig& device_local_config,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     const tt::tt_metal::distributed::MeshCoordinate& coord);
+std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_at_common_address(
+    const tt::tt_metal::distributed::ReplicatedBufferConfig& replicated_config,
+    const tt::tt_metal::distributed::DeviceLocalBufferConfig& device_local_config,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    const std::optional<tt::tt_metal::distributed::MeshCoordinate>& coord);
 }  // namespace tt::tt_metal::experimental::per_core_allocation
 
 namespace tt::tt_metal::distributed {
@@ -317,6 +322,12 @@ private:
         const tt::tt_metal::distributed::DeviceLocalBufferConfig&,
         tt::tt_metal::distributed::MeshDevice*,
         const tt::tt_metal::distributed::MeshCoordinate&);
+
+    friend std::shared_ptr<MeshBuffer> tt::tt_metal::experimental::per_core_allocation::create_at_common_address(
+        const tt::tt_metal::distributed::ReplicatedBufferConfig&,
+        const tt::tt_metal::distributed::DeviceLocalBufferConfig&,
+        tt::tt_metal::distributed::MeshDevice*,
+        const std::optional<tt::tt_metal::distributed::MeshCoordinate>&);
 #pragma GCC diagnostic pop
 };
 

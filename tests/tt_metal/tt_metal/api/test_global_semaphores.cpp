@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/forge_backdoor/global_semaphore.hpp>
+#include <tt-metalium/experimental/per_core_allocation/global_semaphore.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <optional>
 #include <vector>
 
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -16,6 +18,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
 #include <tt-umd/types/xy_pair.hpp>
@@ -175,6 +178,60 @@ TEST_F(MeshDispatchFixture, GlobalSemaphoresRejectOutOfRangeCqId) {
 
         EXPECT_ANY_THROW(tt::tt_metal::experimental::CreateGlobalSemaphore(
             *mesh_device, cores, /*initial_value=*/3, BufferType::L1, global_semaphore.address(), out_of_range_cq_id));
+    }
+}
+
+// Runs in every allocator mode and in both fast and slow dispatch. Whatever L1 the per-core form reserves, its user
+// sees a global semaphore: the value is on every named core at address(), and a reset rewrites it. Checked without a
+// device coordinate, and on the one device of the unit mesh.
+TEST_F(MeshDispatchFixture, InitializeAndResetPerCoreGlobalSemaphores) {
+    CoreRangeSet cores(CoreRange({0, 0}, {1, 1}));
+    auto cores_vec = corerange_to_cores(cores);
+    const std::vector<std::optional<distributed::MeshCoordinate>> device_coords{
+        std::nullopt, distributed::MeshCoordinate(0, 0)};
+    for (const auto& mesh_device : devices_) {
+        auto device_id = mesh_device->get_device_ids()[0];
+        for (const auto& device_coord : device_coords) {
+            uint32_t initial_value = 1;
+            uint32_t reset_value = 2;
+            auto global_semaphore = tt::tt_metal::experimental::per_core_allocation::CreatePerCoreGlobalSemaphore(
+                *mesh_device, cores, initial_value, device_coord);
+            auto address = global_semaphore.address();
+            distributed::Synchronize(*mesh_device, std::nullopt);
+            auto read_value = [&](const CoreCoord& core) {
+                return tt::tt_metal::MetalContext::instance()
+                    .get_cluster()
+                    .read_core(
+                        device_id, mesh_device->worker_core_from_logical_core(core), address, sizeof(uint32_t))[0];
+            };
+            for (const auto& core : cores_vec) {
+                EXPECT_EQ(read_value(core), initial_value);
+            }
+            global_semaphore.reset_semaphore_value(reset_value);
+            distributed::Synchronize(*mesh_device, std::nullopt);
+            for (const auto& core : cores_vec) {
+                EXPECT_EQ(read_value(core), reset_value);
+            }
+        }
+    }
+}
+
+// Without the hybrid allocator the per-core form is the lockstep semaphore: it takes the address a GlobalSemaphore
+// takes in the same place.
+TEST_F(MeshDispatchFixture, PerCoreGlobalSemaphoreIsLockstepWithoutHybridAllocator) {
+    if (tt::tt_metal::MetalContext::instance().rtoptions().get_allocator_mode_hybrid()) {
+        GTEST_SKIP() << "Device opened in HYBRID mode";
+    }
+    CoreRangeSet cores(CoreRange({0, 0}, {1, 1}));
+    for (const auto& mesh_device : devices_) {
+        DeviceAddr lockstep_address = 0;
+        {
+            auto global_semaphore = tt::tt_metal::GlobalSemaphore(*mesh_device, cores, /*initial_value=*/1);
+            lockstep_address = global_semaphore.address();
+        }
+        auto per_core_semaphore = tt::tt_metal::experimental::per_core_allocation::CreatePerCoreGlobalSemaphore(
+            *mesh_device, cores, /*initial_value=*/1);
+        EXPECT_EQ(per_core_semaphore.address(), lockstep_address);
     }
 }
 

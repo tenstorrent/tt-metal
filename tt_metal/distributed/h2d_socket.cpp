@@ -155,7 +155,7 @@ H2DSocketImpl::PinnedBufferInfo H2DSocketImpl::init_host_data_buffer(
 }
 
 void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_device) {
-    validate_host_socket_allocation(*mesh_device, recv_core_);
+    const bool service_core = validate_host_socket_allocation(*mesh_device, recv_core_);
     uint32_t config_buffer_size = sizeof(receiver_socket_md);
     auto num_cores = 1;
     auto shard_params = ShardSpecBuffer(
@@ -177,6 +177,14 @@ void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_d
         .size = config_buffer_size,
     };
 
+    if (!service_core) {
+        // Worker core. In HYBRID allocator mode this is a per-core buffer on the receiver core only, and a rank that
+        // does not drive the receiver device gets the address but no buffer.
+        config_buffer_ = create_host_socket_config_buffer(
+            config_mesh_buffer_specs, config_buffer_specs, *mesh_device, recv_core_, config_buffer_address_);
+        return;
+    }
+
     // On a claimed service core the worker-grid BankManager can't reach L1; allocate from the service-core allocator.
     std::optional<DeviceAddr> preallocated_addr;
     auto& svc = mesh_device->impl().metal_context().get_service_core_manager();
@@ -190,6 +198,7 @@ void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_d
 
     config_buffer_ =
         MeshBuffer::create(config_mesh_buffer_specs, config_buffer_specs, mesh_device.get(), preallocated_addr);
+    config_buffer_address_ = config_buffer_->address();
 }
 
 void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_device, uint32_t pcie_alignment) {
@@ -411,7 +420,6 @@ H2DSocketImpl::H2DSocketImpl(
     // Preserve collective L1 allocation order on all co-owners before owner-local PCIe setup.
     init_config_buffer(mesh_device);
     init_data_buffer(mesh_device, pcie_alignment);
-    config_buffer_address_ = config_buffer_->address();
     if (!rank_owns_endpoint_) {
         return;
     }

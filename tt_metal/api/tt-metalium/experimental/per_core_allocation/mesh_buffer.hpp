@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/per_core_allocation/device_memory_span.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -34,5 +35,25 @@ std::shared_ptr<distributed::MeshBuffer> create_on_single_device(
     const distributed::DeviceLocalBufferConfig& device_local_config,
     distributed::MeshDevice* mesh_device,
     const distributed::MeshCoordinate& coord);
+
+// Creates a per-core L1 MeshBuffer whose address is the same on every core it is reserved on. The buffer owns that
+// L1: it is reserved only on the cores of the shard grid, and it is freed when the MeshBuffer is destroyed.
+//
+// With `coord` the buffer is reserved on that one device only; without it, on every device of the mesh. Every
+// device it is reserved on must be driven by this process. MeshBuffer::address() returns the common address.
+//
+// The address is the highest one that is free on all of those cores of all of those devices at the time of the call.
+// The call fails, and reserves nothing, when no such address exists.
+//
+// Requires AllocatorMode::HYBRID, an L1 buffer type and sharding args with per-core allocation set (see
+// set_per_core_allocation in experimental/per_core_allocation/buffer.hpp), and no sub-device id.
+//
+// With `coord`, the other devices of the mesh hold nothing at that address. Never write the buffer on them:
+// MeshBuffer::get_device_buffer() for such a device would describe memory that is not reserved there.
+std::shared_ptr<distributed::MeshBuffer> create_at_common_address(
+    const distributed::ReplicatedBufferConfig& replicated_config,
+    const distributed::DeviceLocalBufferConfig& device_local_config,
+    distributed::MeshDevice* mesh_device,
+    const std::optional<distributed::MeshCoordinate>& coord = std::nullopt);
 
 }  // namespace tt::tt_metal::experimental::per_core_allocation

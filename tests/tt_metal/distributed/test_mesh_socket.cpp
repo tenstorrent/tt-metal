@@ -18,6 +18,8 @@
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/global_semaphore.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
@@ -2499,8 +2501,8 @@ TEST_F(MeshSocketTest, PerCoreSocketAllocatesOnlyOnEndpointDevice) {
     EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }
 
-// An H2D socket's per-core FIFO takes L1 only on the receiver core of the receiver device. Its config buffer is
-// lockstep, so it takes the same bytes on every core.
+// An H2D socket takes L1 only on the receiver core of the receiver device: its FIFO and its config buffer are both
+// per-core there. It has no lockstep buffer, so every other core of every device is untouched.
 TEST_F(MeshSocketTest, PerCoreH2DSocketAllocatesOnlyOnReceiverDevice) {
     if (auto reason = host_socket_skip_reason(*mesh_device_)) {
         GTEST_SKIP() << *reason;
@@ -2516,16 +2518,18 @@ TEST_F(MeshSocketTest, PerCoreH2DSocketAllocatesOnlyOnReceiverDevice) {
     {
         H2DSocket socket(mesh_device_, recv_core, BufferType::L1, fifo_size, H2DMode::HOST_PUSH);
         const auto after = occupied_l1_bytes(*mesh_device_);
-        const DeviceAddr lockstep = expect_per_core_l1_only_on(before, after, *endpoint_device, {recv_core.core_coord});
+        EXPECT_EQ(expect_per_core_l1_only_on(before, after, *endpoint_device, {recv_core.core_coord}), 0u);
         const auto& recv = recv_core.core_coord;
-        EXPECT_GE(after.at(*endpoint_device).at(recv) - before.at(*endpoint_device).at(recv) - lockstep, fifo_size);
+        EXPECT_GE(
+            after.at(*endpoint_device).at(recv) - before.at(*endpoint_device).at(recv),
+            fifo_size + sizeof(receiver_socket_md));
     }
     EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }
 
-// A D2H socket has no per-core buffer: its FIFO is in host memory and its config buffer is lockstep, so it takes the
-// same L1 on every core of every device.
-TEST_F(MeshSocketTest, D2HSocketHasNoPerCoreL1) {
+// A D2H socket's FIFO is in host memory, so its only L1 is the config buffer. That buffer is per-core on the sender
+// core of the sender device. It has no lockstep buffer, so every other core of every device is untouched.
+TEST_F(MeshSocketTest, PerCoreD2HSocketAllocatesOnlyOnSenderDevice) {
     if (auto reason = host_socket_skip_reason(*mesh_device_)) {
         GTEST_SKIP() << *reason;
     }
@@ -2539,7 +2543,124 @@ TEST_F(MeshSocketTest, D2HSocketHasNoPerCoreL1) {
     const auto before = occupied_l1_bytes(*mesh_device_);
     {
         D2HSocket socket(mesh_device_, sender_core, fifo_size);
-        EXPECT_GT(expect_per_core_l1_only_on(before, occupied_l1_bytes(*mesh_device_), *endpoint_device, {}), 0u);
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        EXPECT_EQ(expect_per_core_l1_only_on(before, after, *endpoint_device, {sender_core.core_coord}), 0u);
+        const auto& sender = sender_core.core_coord;
+        EXPECT_GE(
+            after.at(*endpoint_device).at(sender) - before.at(*endpoint_device).at(sender),
+            D2HSocket::required_config_buffer_size(MetalContext::instance().hal().get_alignment(HalMemType::L1)));
+    }
+    EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
+}
+
+// A per-core global semaphore without a device coordinate takes L1 only on its own core, on every device, at one
+// address. One device already holds a per-core buffer on that core, so the devices do not agree on their highest free
+// address before the call.
+TEST_F(MeshSocketTest, PerCoreGlobalSemaphoreTakesOneAddressOnItsCoreOfEveryDevice) {
+    if (!MetalContext::instance().rtoptions().get_allocator_mode_hybrid()) {
+        GTEST_SKIP() << "Per-core allocation requires TT_METAL_ALLOCATOR_MODE_HYBRID=1.";
+    }
+    const MeshCoordinate uneven_device(0, 1);
+    const CoreCoord semaphore_core(0, 1);
+    const CoreRangeSet cores{CoreRange(semaphore_core)};
+
+    ShardSpecBuffer blocker_spec(cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    BufferShardingArgs blocker_args(blocker_spec, TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::per_core_allocation::set_per_core_allocation(blocker_args, true);
+    auto blocker = experimental::per_core_allocation::create_on_single_device(
+        ReplicatedBufferConfig{.size = sizeof(uint32_t)},
+        DeviceLocalBufferConfig{
+            .page_size = sizeof(uint32_t), .buffer_type = BufferType::L1, .sharding_args = blocker_args},
+        mesh_device_.get(),
+        uneven_device);
+    const DeviceAddr blocker_address =
+        experimental::per_core_allocation::get_per_core_address(*blocker, uneven_device, semaphore_core);
+
+    const auto before = occupied_l1_bytes(*mesh_device_);
+    {
+        const uint32_t initial_value = 5;
+        const uint32_t reset_value = 6;
+        auto semaphore =
+            experimental::per_core_allocation::CreatePerCoreGlobalSemaphore(*mesh_device_, cores, initial_value);
+        const DeviceAddr address = semaphore.address();
+        const DeviceAddr end = address + sizeof(uint32_t);
+        EXPECT_GT(address, 0u) << "0 means the semaphore reported no address";
+        EXPECT_NE(address, blocker_address);
+
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        auto read_value = [&](const MeshCoordinate& coord) {
+            return MetalContext::instance()
+                .get_cluster()
+                .read_core(
+                    mesh_device_->impl().get_device(coord)->id(),
+                    mesh_device_->worker_core_from_logical_core(semaphore_core),
+                    address,
+                    sizeof(uint32_t))[0];
+        };
+        Finish(mesh_device_->mesh_command_queue(0));
+        for (const auto& [coord, device_cores] : after) {
+            for (const auto& [core, bytes] : device_cores) {
+                const DeviceAddr gained = bytes - before.at(coord).at(core);
+                if (core == semaphore_core) {
+                    EXPECT_GT(gained, 0u) << "device " << coord << " core " << core.str();
+                } else {
+                    EXPECT_EQ(gained, 0u) << "device " << coord << " core " << core.str();
+                }
+            }
+            // The one address the semaphore reports is reserved on this device, and holds the value.
+            const auto ranges =
+                experimental::per_core_allocation::get_l1_occupied_ranges(*mesh_device_, coord, semaphore_core);
+            EXPECT_TRUE(std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+                return range.first <= address && end <= range.second;
+            })) << "device " << coord;
+            EXPECT_EQ(read_value(coord), initial_value) << "device " << coord;
+        }
+
+        semaphore.reset_semaphore_value(reset_value);
+        Finish(mesh_device_->mesh_command_queue(0));
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            EXPECT_EQ(read_value(coord), reset_value) << "device " << coord;
+        }
+    }
+    EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
+}
+
+// With a device coordinate the semaphore takes L1 only on its own core of that device, and only that device is
+// written. Every other core of every device is untouched, and destroying the semaphore frees it.
+TEST_F(MeshSocketTest, PerCoreGlobalSemaphoreOnOneDeviceTakesL1OnlyThere) {
+    if (!MetalContext::instance().rtoptions().get_allocator_mode_hybrid()) {
+        GTEST_SKIP() << "Per-core allocation requires TT_METAL_ALLOCATOR_MODE_HYBRID=1.";
+    }
+    // Not the first device, so the check does not pass by landing on the mesh's reference device.
+    const MeshCoordinate semaphore_device(0, 1);
+    const CoreCoord semaphore_core(0, 1);
+
+    const auto before = occupied_l1_bytes(*mesh_device_);
+    {
+        const uint32_t initial_value = 5;
+        const uint32_t reset_value = 6;
+        auto semaphore = experimental::per_core_allocation::CreatePerCoreGlobalSemaphore(
+            *mesh_device_, CoreRangeSet(CoreRange(semaphore_core)), initial_value, semaphore_device);
+        const DeviceAddr address = semaphore.address();
+        EXPECT_GT(address, 0u) << "0 means the semaphore reported no address";
+
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        EXPECT_EQ(expect_per_core_l1_only_on(before, after, semaphore_device, {semaphore_core}), 0u);
+
+        auto read_value = [&]() {
+            return MetalContext::instance()
+                .get_cluster()
+                .read_core(
+                    mesh_device_->impl().get_device(semaphore_device)->id(),
+                    mesh_device_->worker_core_from_logical_core(semaphore_core),
+                    address,
+                    sizeof(uint32_t))[0];
+        };
+        Finish(mesh_device_->mesh_command_queue(0));
+        EXPECT_EQ(read_value(), initial_value);
+        semaphore.reset_semaphore_value(reset_value);
+        Finish(mesh_device_->mesh_command_queue(0));
+        EXPECT_EQ(read_value(), reset_value);
     }
     EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }
