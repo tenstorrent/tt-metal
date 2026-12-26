@@ -10,6 +10,8 @@ different times.
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
   python tests/test_step16.py 0-41 swe ram     own_swe32k, 36864 tokens of an agent's run, in two rows from different steps on, beside 14 rows of other texts: KL and top-1 from 8K to 36K
   python tests/test_step16.py 0-41 few ram     two long rows alone on the chips (more than three K cores each): long32k behind 32768 against the reference, twice
+  python tests/test_step16.py 0-41 ties ram    rows whose context repeats 15 blocks up to 273 times (more equal scores at the cut than candidates are kept) beside
+                                               ordinary rows: groups of every list of every sparse layer, and the ordinary rows' logits bit for bit as without them
   python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the assistant's tokens (written by hand, ref/texts.py), then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
@@ -26,7 +28,7 @@ from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
 from models.autoports.tencent_hy4_1_flash.tt.decode.snapshots import Snapshots
-from models.autoports.tencent_hy4_1_flash.tt.decode16.program import MOE, M as D16
+from models.autoports.tencent_hy4_1_flash.tt.decode16.program import MOE, M as D16, V as V16
 from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
@@ -457,6 +459,96 @@ def texts(layers, ram, long):
         one.close()
 
 
+def ties(layers, ram):
+    """16 different texts of 4352 tokens (17 blocks). Then 64 steps from 3840 again and again, forced: all rows there (twice), then with four rows at contexts of
+    640K and 1M (twice; more batches than one pass holds), then with one row at 1M (more K cores than places for lists), then without them again.
+    A long row's context is its own first 15 blocks over and over, its last block stands there once: a score comes 170 or 273 times, so a cut
+    inside equal scores has more of them than CAP. 3840 and the long rows' positions are equal modulo 1024, so the window rings fit. HY41_COUNT:
+    the user cores note the length of every list, and whether the cut was among equal scores"""
+    from ttnn._experimental.reload import read_core_l1
+    os.environ["HY41_COUNT"] = "1"
+    ck, tab = Checkpoint(), tables(ram)
+    ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
+    N, S, blocks, greedy, slot = 3840, 64, 17, [GREEDY] * 16, np.random.default_rng(5).permutation(16).tolist()
+    hist = [np.r_[120002, 120002, ids[8000 * u : 8000 * u + blocks * 256 + 1]] for u in range(16)]
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        nd, noted = len(six.d.dsa), six.d.l1.buffer_address() + D16.VUK + V16.UNOTE
+        own = [1 + u * blocks + np.arange(blocks) for u in range(16)]
+        for u in range(16):
+            one.d.write_table(slot[u], 0, own[u])
+
+        def step(k, pos):
+            six.force([h[k : k + 3] for h in hist], pos, slot, greedy)
+            six.step()
+
+        def notes():
+            """[chip, row, sparse layer]: groups in the list, cut among equal scores, number of the item"""
+            x = np.array([[read_core_l1(m, ttnn.CoreCoord(*c), noted, nd * 4, ttnn.MeshCoordinate(0, i)) for c in six.d.r.user] for i in range(4)], np.uint32)
+            return x & 1023, x >> 10 & 1, x >> 11
+
+        for k in range(blocks * 256):
+            step(k, [k] * 16)
+            if k == 0:
+                if stuck(six.d, "step 0"):
+                    return
+                six.capture()
+            if k % 256 == 0:
+                print(f"RES step {k} handed over", flush=True)
+        ttnn.synchronize_device(m)
+
+        def run(name, long):
+            """long: {row: context}. (checksums [step, row], notes)"""
+            pos = [long.get(u, N + 256) - 256 for u in range(16)]
+            for u in range(16):
+                n = (pos[u] >> 8) + 1
+                t = np.resize(own[u][:15], n)
+                t[-1] = own[u][-1 if u in long else 15]
+                one.d.table[slot[u]] = 0
+                one.d.table[slot[u], :n] = t
+            one.d._to_all(one.d.table, one.d.pool[3])
+            sums, seen, last = np.zeros((S, 16), np.uint32), np.zeros((S, 4, 16, nd), int), -1
+            tied, good, fresh = np.zeros((16,), int), True, True
+            for j in range(S):
+                step(N + j, [p + j for p in pos])
+                x = six.read_logits()
+                ttnn.synchronize_device(m)
+                n, t, q = notes()
+                seen[j] = n
+                tied += (t.max(0) > 0).sum(1)
+                good &= bool(np.isfinite(x).all() and (np.abs(x).max(1) > 0).all())
+                fresh &= bool((q == q[:1, :1]).all() and (np.diff(q[0, 0].astype(int)) == 1).all() and int(q[0, 0, 0]) > last)  # each note from this very step
+                last = int(q[0, 0, -1])
+                sums[j] = [zlib.crc32(np.ascontiguousarray(v)) for v in x]
+            total = seen.sum(1)
+            print(f"RES {name}: groups per chip {seen.min()} to {seen.max()}; lists cut among equal scores, by row: {tied.tolist()} of {S * nd}", flush=True)
+            check(f"{name}: logits are numbers and not all zero", good)
+            check(f"{name}: the notes are those of the step", fresh)
+            check(f"{name}: 511 groups and the own one in every list", (total == 512).all(), f"{int((total == 512).sum())} of {total.size}; others: {sorted(set(total[total != 512].tolist()))[:8]}", of=total.size)
+            if long:
+                rows = sorted(long)
+                check(f"{name}: long rows' cuts among more equal scores than are kept", (tied[rows] > 0).all(), f"{int(tied[rows].sum())} of {len(rows) * S * nd}", of=len(rows))
+            stuck(six.d, name)
+            return sums
+
+        def same(name, a, b, rows):
+            d = a[:, rows] != b[:, rows]
+            check(name, not d.any(), f"{d.size - int(d.sum())} of {d.size} rows of logits; first differences [step, row]: {[(int(j), rows[int(i)]) for j, i in np.argwhere(d)[:4]]}", of=d.size)
+
+        four, single, rest = {1: 655360, 6: 1048576, 9: 655360, 14: 1048576}, {6: 1048576}, list(range(16))
+        a = run("all rows at 3840", {})
+        same("all rows at 3840, again: bit for bit", a, run("all rows at 3840, again", {}), rest)
+        b = run("four long rows", four)
+        same("ordinary rows beside four long ones: bit for bit as without", a, b, [u for u in rest if u not in four])
+        same("four long rows, again: every row bit for bit", b, run("four long rows, again", four), rest)
+        c = run("one long row", single)
+        same("ordinary rows beside one long one: bit for bit as without", a, c, [u for u in rest if u not in single])
+        same("the long row alone and with three others: bit for bit", b, c, [6])
+        same("all rows at 3840, after the long ones: bit for bit", a, run("all rows at 3840, after the long ones", {}), rest)
+        one.close()
+
+
 def swe(layers, ram):
     """own_swe32k token by token in rows 2 and 11, the second 37 steps behind the first, in slots of their own. The other rows read one text after the other, each from position 0.
     Row 2 is scored; row 11 must have the same logits bit for bit, whatever stands beside it. HY41_SAVE: both rows' KL and top-1 per position"""
@@ -675,6 +767,8 @@ if __name__ == "__main__":
         few(layers, "ram" in sys.argv)
     elif sys.argv[2] == "repeat":
         repeat(layers, "ram" in sys.argv, int(sys.argv[3]))
+    elif sys.argv[2] == "ties":
+        ties(layers, "ram" in sys.argv)
     elif sys.argv[2] == "swe":
         swe(layers, "ram" in sys.argv)
     elif sys.argv[2] == "texts":

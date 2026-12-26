@@ -132,11 +132,17 @@ void item(const Job& J) {
     for (uint32_t i = 0; i < 12; ++i) st[i] = 0;
     st[0] = clock();
     uint32_t n = 0;
+#ifdef V_COUNT
+    uint32_t tied = 0;
+#endif
     auto done = [&](uint32_t a) { *W(B + a) = J.seq; };
     auto header = [&](uint32_t part) {  // part: tokens of the own group, 0: it lives on another chip
         h2[0] = n;
         h2[1] = part ? part + 4 * (n - 1) : 4 * n;
         (void)h2[1];
+#ifdef V_COUNT
+        W(B + UNOTE)[J.sub] = n | tied << 10 | J.seq << 11;
+#endif
         done(C_L2);
     };
     if ((int32_t)pos < 0) {
@@ -187,6 +193,9 @@ void item(const Job& J) {
     for (uint32_t r = 0; r < u.cores; ++r) noc_async_write_one_packet(B + UQ, at(u.xy[r], arg(A_VB) + Q + me * QS), QTAG + 4);
     uint32_t cand, need;
     u.cut(cand, need);
+#ifdef V_COUNT
+    tied = W(B + UCUT)[3] >> 1 & 1;
+#endif
     // the cores' lists in their order
     auto src = [&](uint32_t r) { return W(B + SEL + r % SELN * SELS); };
     volatile tt_l1_ptr uint32_t* x = W(B + AX + chip * AXS);
