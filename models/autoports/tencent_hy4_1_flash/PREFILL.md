@@ -57,6 +57,20 @@ was no change. Probably it gains because a sender now has its block ready at the
 p_swarule said FAIL for layer 2 from 256: the test ran the case six times on a ring that the first run had overwritten. Repeated with the
 ring written anew before each run (p_fswarule2): all four cases pass.
 
+### The next build, X = 6ccbcdf5d03 (n1_*, 2026-12-26 from 09:59)
+
+X = the rule's fixes + prefill-fast (shuffles, choice of 16 experts, residual to DRAM and back beside other work, all weights at once below
+2048 tokens) + decode's links. Six layers 0-5, mixed4k from 0, traced, ms:
+
+| Tokens | 8c3ef958bc6 (old) | 3318ba07be2 (rule only) | X | X against old |
+|---|---|---|---|---|
+| 128 | 13.06 | 10.22 | 9.41 | -28 % |
+| 512 | 19.91 | 17.29 | 14.42 | -28 % |
+| 2048 | 51.73 | 50.43 | 37.85 | -27 % |
+
+All accuracy lines of the logs (40 / 56 / 84) are the same as in the qualification of the old build; residuals equal on used memory; no
+wrong sums of experts. How the gain at 2048 divides over the stages is not measured yet (needs the profile of X).
+
 ### Chunks that start at any 256 edge (p_edge, served build 6589ac86be5)
 
 As behind a cached prefix; until then only prompts with chunks from multiples of 2048 had been judged. All seven pass, repeats equal.
