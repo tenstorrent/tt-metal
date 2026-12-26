@@ -89,10 +89,10 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
         saved = mamba.prepare(mesh, w, 3)
         split = 128 if length > 128 else 32
 
-        def part(begin, end, restore=-1, save=-1):
+        def part(begin, end, restore=-1, save=-1, rows=-1):
             n = end - begin
             labels = torch.zeros(1, 32, dtype=torch.int32)
-            labels[0, :5] = torch.tensor([0, begin, 0 if end < capacity else length % 32, restore, save])
+            labels[0, :6] = torch.tensor([0, begin, 0 if end < capacity else length % 32, restore, save, rows])
             tags = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             start = upload(mesh, projected[:, begin:end], True)
             result = upload(mesh, torch.zeros(4, n, 1024), True)
@@ -107,6 +107,13 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
             assert torch.equal(slots[:, 1], slots[:, 3])
             assert not slots[:, 2].any()
             snapshots.append(slots[:, 3].clone())
+        # Capture at an interior boundary while continuing the scan.
+        # A fresh slot makes an accidentally skipped snapshot observable.
+        merged = part(0, capacity, save=2, rows=split)
+        assert torch.equal(merged[:length], actual)
+        for cache, snap in zip(saved[2:], snapshots, strict=True):
+            slots = download(cache).reshape(4, 4, -1)
+            assert torch.equal(slots[:, 2], snap)
         # Overwrite the live slot, then resume from a different DRAM row.
         assert torch.equal(part(0, capacity, restore=3)[:length], actual)
         resumed = part(split, capacity, restore=3)
@@ -115,7 +122,8 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
             slots = download(cache).reshape(4, 4, -1)
             assert torch.equal(slots[:, 1], final.reshape(4, 2, -1)[:, 1])
             assert torch.equal(slots[:, 3], snap)
-            assert not slots[:, 0].any() and not slots[:, 2].any()
+            assert not slots[:, 0].any()
+            assert torch.equal(slots[:, 2], snap)
         print(f"Prefix restore at {split} exactly agrees with cold prefill", flush=True)
     if benchmark:
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)

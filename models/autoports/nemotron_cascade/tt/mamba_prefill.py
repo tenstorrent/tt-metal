@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False):
-    """Process length physical rows with [slot, start, tail, restore, save] metadata.
+    """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
     In the final block tail in 1..31 masks the remaining rows from the
     recurrent state and convolution history. Other values mean 32 valid
@@ -14,7 +14,9 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False):
     their outputs. Positive restore and save fields are 1-based indices
     in the state allocation. Positive restore supplies the input state
     when start > 0. A positive save duplicates the updated state without
-    changing the live destination. Reserve both slots at model load.
+    changing the live destination. A positive rows field specifies a
+    local multiple-of-32 snapshot boundary before the last block.
+    Otherwise snapshot the final state. Reserve both slots at model load.
     """
     import ttnn
 

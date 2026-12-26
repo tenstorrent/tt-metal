@@ -7,6 +7,7 @@ void kernel_main() {
     const uint32_t blocks = get_arg_val<uint32_t>(1);
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
     const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
+    bool saved = false;
     for (uint32_t b = 0; b < blocks; ++b) {
         if (core < 32) {
             cb_reserve_back(15, 48);
@@ -67,6 +68,18 @@ void kernel_main() {
             cb_push_back(21, 32);
             cb_wait_front(27, 1);
             noc_async_write_page(b * 32 + core, out, get_read_ptr(27));
+            // CB27 is pushed after scan finishes updating this block's
+            // FP32 carry. The next block cannot consume it until the
+            // writer has crossed the two following barriers.
+            const auto* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(24));
+            const int32_t save = meta[4];
+            if (save > 0 && meta[5] == static_cast<int32_t>((b + 1) * 32) && b + 1 < blocks) {
+                const uint32_t base = get_read_ptr(29 + (b % 2));
+                for (uint32_t i = 0; i < 4; ++i) {
+                    noc_async_write_page((static_cast<uint32_t>(save) * 32 + core) * 4 + i, state, base + i * 4096);
+                }
+                saved = true;
+            }
             noc_async_write_barrier();
             cb_pop_front(27, 1);
         }
@@ -83,7 +96,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < 4; ++i) {
             const uint32_t src = get_read_ptr(11) + i * 4096;
             noc_async_write_page((slot * 32 + core) * 4 + i, state, src);
-            if (save > 0) {
+            if (save > 0 && !saved) {
                 noc_async_write_page((static_cast<uint32_t>(save) * 32 + core) * 4 + i, state, src);
             }
         }

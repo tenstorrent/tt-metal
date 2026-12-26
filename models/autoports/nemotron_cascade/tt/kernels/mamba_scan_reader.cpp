@@ -13,11 +13,14 @@ void kernel_main() {
     }
     mixer<true>(core);  // Existing decoder state, immutable constants and three history rows.
     uint32_t history = 0, slot = 0, tail = 32;
+    int32_t save = -1, rows = -1;
     if (core < 48) {
         cb_wait_front(24, 2);
         history = get_read_ptr(24) + 128;
         const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
         slot = 1 + meta[0];
+        save = static_cast<int32_t>(meta[4]);
+        rows = static_cast<int32_t>(meta[5]);
         const uint32_t count = meta[2];
         tail = count > 0 && count < 32 ? count : 32;
         if (core < 32) {
@@ -69,14 +72,17 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+            if (save > 0 && rows == static_cast<int32_t>((b + 1) * 32) && b + 1 < blocks) {
+                noc_async_write_page(static_cast<uint32_t>(save) * 48 + core, hist, history);
+                noc_async_write_barrier();
+                save = -1;
+            }
             cb_push_back(12, 3);
         }
         cb_push_back(4, 81);
     }
     if (core < 48) {
         noc_async_write_page(slot * 48 + core, hist, history);
-        const auto* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_read_ptr(24));
-        const int32_t save = meta[4];
         if (save > 0) {
             noc_async_write_page(static_cast<uint32_t>(save) * 48 + core, hist, history);
         }
