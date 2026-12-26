@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 media module for the encoder service: GLM-5.3-Flash's image processor and vision tower, projected to 6144.
+"""GLM-5.4 media module for the encoder service: GLM-5.4's image processor and vision tower.
 
-GLM-5.4's own vision tower is not wired in yet. Until it is, images go through Flash's processor
-(HF ``Glm5NextImageProcessor``, whose defaults are Flash's ``processor_config.json``, with its token budget bound to
-the tower's cap) and Flash's tower with ``out_hidden_size=6144`` on seeded synthetic weights
-(``synthetic_vision_weights``), and the prompt uses Flash's image token: its chat template renders
+GLM-5.4's processor and tower are GLM-5.3-Flash's, with the tower projecting to 6144 and no SwiGLU clamp. Images go
+through HF ``Glm5NextImageProcessor`` (its defaults are the shared ``processor_config.json``), with its token budget
+bound to the tower's cap, and through the tower built from the checkpoint at load's ``weights_path``: its
+``config.json`` and its ``model.visual.*`` weights. The chat template renders
 ``<|begin_of_image|><|image|><|end_of_image|>``, and ``expansion`` gives the number of image tokens the one
 ``<|image|>`` expands to.
 
@@ -17,6 +17,7 @@ Only load and encode import ttnn, so a process that only prepares images runs wi
 
 import gc
 import hashlib
+import os
 import traceback
 from dataclasses import dataclass
 
@@ -126,9 +127,10 @@ class GLM54Media:
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
         """Build the tower on mesh_device (one chip, opened with device_params) and compile it for every patch bucket.
 
-        weights_path is not read: the tower runs on seeded synthetic weights (options["seed"], default 0).
-        options["stub_embeddings"] makes encode write stand-in embeddings, with no chip. If the build or the warm-up
-        fails, load frees what it put on the chip before it raises.
+        weights_path is GLM-5.4's checkpoint directory. options["synthetic_weights"] builds the tower on seeded
+        synthetic weights instead (options["seed"], default 0) and reads no weights_path. options["stub_embeddings"]
+        makes encode write stand-in embeddings, with no chip. If the build or the warm-up fails, load frees what it put
+        on the chip before it raises.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"GLM-5.4 does not accept {kind}")
@@ -137,6 +139,9 @@ class GLM54Media:
         if options.get("stub_embeddings"):
             self._stub = True
             return
+        synthetic = options.get("synthetic_weights")
+        if not synthetic and not (weights_path and os.path.isdir(weights_path)):
+            raise ValueError(f"weights_path must be GLM-5.4's checkpoint directory, got {weights_path!r}")
         if mesh_device is None:
             raise ValueError("mesh_device is None: load runs the tower on the chip that the caller opened")
         from models.demos.glm53_flash.tt.multimodal import (
@@ -145,11 +150,29 @@ class GLM54Media:
             release_vision_tower,
             vision_pad_patches,
         )
-        from models.demos.glm53_flash.tt.vision import GLM53VisionConfig, TtVisionTower, synthetic_vision_weights
+        from models.demos.glm53_flash.tt.vision import (
+            GLM53VisionConfig,
+            TtVisionTower,
+            load_vision_weights,
+            synthetic_vision_weights,
+        )
 
+        if synthetic:
+            cfg = GLM53VisionConfig(out_hidden_size=HIDDEN, swiglu_limit=None)
+            weights = synthetic_vision_weights(cfg, seed=options.get("seed", 0))
+        else:
+            try:
+                cfg = GLM53VisionConfig.from_snapshot(weights_path)
+            except KeyError as error:
+                raise ValueError(f"{weights_path}/config.json is not a GLM-5.4 config: no {error}") from None
+            if (cfg.out_hidden_size, cfg.image_token_id) != (HIDDEN, IMAGE_TOKEN_ID):
+                raise ValueError(
+                    f"the checkpoint's tower projects to {cfg.out_hidden_size} with image token {cfg.image_token_id}; "
+                    f"this module splices {HIDDEN} at {IMAGE_TOKEN_ID}"
+                )
+            weights = load_vision_weights(weights_path)
         try:
-            cfg = GLM53VisionConfig(out_hidden_size=HIDDEN)
-            self._tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=options.get("seed", 0)))
+            self._tower = TtVisionTower(mesh_device, cfg, weights)
             for n in range(VISION_PATCH_BUCKET, MAX_PATCHES + 1, VISION_PATCH_BUCKET):  # every padded shape encode runs
                 grid = torch.tensor([[1, 32, n // 32]])
                 _tower_call(self._tower, torch.zeros(n, cfg.patch_dim), grid, pad_to=vision_pad_patches(n))
