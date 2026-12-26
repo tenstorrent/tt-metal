@@ -215,7 +215,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block    = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t dest_blocks = RT_DIM / rt_block;
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
     {
         _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
     }
@@ -231,7 +231,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(output_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1 && PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
         {
             _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
         }
@@ -245,7 +245,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            // No dest-dvalid section_done: WH/BH isolate packs without math handshake.
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t repeat = 0; repeat < REPEAT_BLOCKS; repeat++)
@@ -253,6 +252,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t block = 0; block < dest_blocks; block++)
                     {
                         _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, (repeat * RT_DIM + block * rt_block) * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                        // Stands in for the idle math's post, so the section done's SEMGET never underflows.
+                        ckernel::trisc::t6_semaphore_post(ckernel::trisc::semaphore::MATH_PACK);
+                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
             }
