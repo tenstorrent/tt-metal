@@ -500,6 +500,8 @@ ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/ @ctr-mmicicTT @ct
 ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/**/CMakeLists.txt @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
 ttnn/cpp/ttnn/operations/experimental/moe_block/**/CMakeLists.txt @tenstorrent/metalium-developers-ds-prefill @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/ @tenstorrent/metalium-models-maintainers @ifabijanic-tt
+ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/**/CMakeLists.txt @tenstorrent/metalium-models-maintainers @ifabijanic-tt @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/padded_slice/ @tenstorrent/metalium-developers-convolutions @tenstorrent/metalium-developers-ops-data-movement
 ttnn/cpp/ttnn/operations/experimental/padded_slice/**/CMakeLists.txt @tenstorrent/metalium-developers-convolutions @tenstorrent/metalium-developers-ops-data-movement @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/paged_cache/ @tenstorrent/metallium-maintainers-llama-models
@@ -606,6 +608,7 @@ tests/ttnn/unit_tests/operations/ccl/**/test_matmul_reduce_scatter_prefill*_bh.p
 tests/ttnn/unit_tests/operations/data_movement/ @tenstorrent/metalium-developers-ops-data-movement
 tests/ttnn/unit_tests/operations/eltwise/ @tenstorrent/metalium-developers-eltwise
 tests/ttnn/unit_tests/operations/matmul/ @tenstorrent/metalium-developers-mmfusedreduce
+tests/ttnn/unit_tests/operations/matmul/test_ozaki_matmul.py @tenstorrent/metalium-models-maintainers @ifabijanic-tt
 /tests/ttnn/**/unit_tests/operations/fused/ @tenstorrent/metalium-developers-mmfusedreduce
 /tests/ttnn/**/unit_tests/operations/reduce/ @tenstorrent/metalium-developers-external-experience @tenstorrent/metalium-developers-mmfusedreduce
 tests/ttnn/**/operations/conv/ @tenstorrent/metalium-developers-convolutions
