@@ -133,7 +133,12 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(2)
     torch.manual_seed(794)
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=16000000)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        trace_region_size=16000000,
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+    )
     try:
         for index in args.layers:
             real_layer(mesh, index, args.goldens, args.tokens)
