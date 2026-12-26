@@ -79,7 +79,21 @@ inline void cascade_page_max(uint32_t, uint32_t, uint32_t, bool initial) {
             // Earlier complete pages stored all eight lanes identically.
             TTI_SFPLOAD(p_sfpu::LREG1, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW);
             TTI_SFPLOAD(p_sfpu::LREG5, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW + 4);
+#ifdef CASCADE_FIXED_PEAK
+            // Keep the old peak for the delayed exponential. The same
+            // FP32 subtraction and multiplication remain separate.
+            TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG2, 0);
+            TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG3, 0);
             horizontal_reduce_swap();
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG2, p_sfpu::LREG2, 0);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LCONST_neg1, p_sfpu::LREG3, p_sfpu::LREG3, 0);
+            TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+            TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+            TTI_SFPSTORE(p_sfpu::LREG2, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW);
+            TTI_SFPSTORE(p_sfpu::LREG3, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW + 4);
+#else
+            horizontal_reduce_swap();
+#endif
         }
         TTI_SFPSTORE(p_sfpu::LREG0, mode, ADDR_MOD_7, dst);
         TTI_SFPSTORE(p_sfpu::LREG4, mode, ADDR_MOD_7, dst + 4);

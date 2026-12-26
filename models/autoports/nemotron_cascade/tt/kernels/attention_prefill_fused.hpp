@@ -54,6 +54,9 @@ inline void cascade_rescale_add(uint32_t current) {
 }
 }  // namespace ckernel
 
+#ifdef CASCADE_FIXED_PEAK
+#include "attention_prefill_peak.hpp"
+#else
 #include "attention_prefill_overlap.hpp"
 namespace cascade_prefill {
 // Keep the P @ V product in DEST while applying the rescaled
@@ -116,3 +119,4 @@ inline void output_page(uint32_t state, uint32_t next, bool initial) {
     }
 }
 }  // namespace cascade_prefill
+#endif

@@ -9,14 +9,14 @@ import subprocess
 from pathlib import Path
 
 
-def comparison_kernels(original, revision):
+def comparison_kernels(original, revision, directory=None):
     """Compare only the attention mixer with an earlier compatible snapshot."""
     root = Path(os.environ["TT_METAL_HOME"])
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"], cwd=root, text=True
     ).strip()
     subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=root, check=True)
-    directory = Path.cwd() / "sdpa-baseline"
+    directory = directory or Path.cwd() / "sdpa-baseline"
     shutil.copytree(original, directory)
     names = ["attention_prefill_compute.cpp", "attention_prefill_fused.hpp", "attention_prefill_overlap.hpp"]
     # The first compatible reference predates the specialized max and
@@ -139,7 +139,12 @@ constexpr uint32_t score_batch = (early_pv ? 2 : 4) * heads;""",
 def direct_pack(original, mode):
     """Time exact accumulation into a fixed numerator bank when scale == 1 on every row."""
     directory = Path.cwd() / f"sdpa-direct-{mode}"
-    shutil.copytree(original, directory)
+    if "CASCADE_FIXED_PEAK" in (original / "attention_max.hpp").read_text():
+        # Preserve the isolated probe's source layout after the opt-in
+        # fixed-factor implementation was added to the model.
+        comparison_kernels(original, "c63c2dd3bdf", directory)
+    else:
+        shutil.copytree(original, directory)
     if mode == "immediate":
         # The production kernel now uses the same offsets as this probe.
         assert "TTI_INCRWC" in (directory / "attention_max.hpp").read_text()
@@ -200,7 +205,7 @@ def direct_pack(original, mode):
 """
             + update[end:]
         )
-        fixed = Path(__file__).with_name("test_attention_fixed.hpp").read_text()
+        fixed = Path(__file__).with_name("kernels").joinpath("attention_fixed.hpp").read_text()
         body = fixed + body
         a += len(fixed)
         b += len(fixed)

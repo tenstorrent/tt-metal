@@ -111,12 +111,25 @@ void kernel_main() {
             continue;
         }
         uint32_t state = 10, next = 13;
+
+#ifdef CASCADE_FIXED_PEAK
+        // The writer derives the state bank from total page parity.
+        // Accumulate all full pages into the numerator bank needed by
+        // the last of those pages. A masked tail alternates as usual.
+        const uint32_t full = (first + 1) / 128;
+        const uint32_t num = (((full + n - 1 - lane) / n) % 2) ? 15 : 12;
+#endif
         cb_wait_front(q, heads * 4);
+
         for (uint32_t page = lane; page * 128 < end; page += n) {
             if (page * 128 + 128 <= first + 1) {
                 const bool initial = page == lane;
                 score_page<q, k, scores, f, scale>(state, next, initial);
+#ifdef CASCADE_FIXED_PEAK
+                output_page<scores, v, f>(state, next, initial, num);
+#else
                 output_page<scores, v, f>(state, next, initial);
+#endif
                 uint32_t last = state;
                 state = next;
                 next = last;

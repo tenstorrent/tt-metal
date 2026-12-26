@@ -24,6 +24,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     # A 4096-row chunk has 1024 query tiles. Five per traversal leaves
     # 205 traversals for two waves on the full 110-core worker grid.
     aligned = length in (128, 256, 512, 1024)
+    fixed_peak = os.environ.get("CASCADE_FIXED_PEAK", "0") == "1" and length in (256, 512, 1024)
     long_tails = os.environ.get("CASCADE_LONG_TAILS", "1") == "1" and length in (256, 512, 1024)
     heads = 5 if length == 4096 else 4 if tiles >= 96 or aligned else 2 if tiles >= 48 else 1
     wide = wide and length == 1024
@@ -102,7 +103,8 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                         ("PREFILL_WORKERS", str(width * 10)),
                         ("ATTENTION", "1"),
                     ]
-                    + ([("CASCADE_LONG_TAILS", "1")] if long_tails else []),
+                    + ([("CASCADE_LONG_TAILS", "1")] if long_tails else [])
+                    + ([("CASCADE_FIXED_PEAK", "1")] if fixed_peak else []),
                     compile_time_args=(
                         ([xy(i) for i in range(10)] + ([xy(10, 0)] if wide else [])) if name == "writer" else []
                     ),

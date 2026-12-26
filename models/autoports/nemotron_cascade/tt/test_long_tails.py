@@ -36,14 +36,16 @@ def test(mesh):
 
         # Build a separate control without the dynamic kernel defines.
         # Warm both sets of programs before capturing either one.
+        fixed = os.getenv("CASCADE_FIXED_PEAK", "0")
+        print("Long counted traces use fixed peak", fixed, "static control 0", flush=True)
         m.warmup(1, sample=True)
         configure(False)
-        with patch.dict(os.environ, CASCADE_LONG_TAILS="0"):
+        with patch.dict(os.environ, CASCADE_LONG_TAILS="0", CASCADE_FIXED_PEAK="0"):
             p.warmup()
         configure(True)
         g.prepare_traces((1,), True)
         configure(False)
-        with patch.dict(os.environ, CASCADE_LONG_TAILS="0"):
+        with patch.dict(os.environ, CASCADE_LONG_TAILS="0", CASCADE_FIXED_PEAK="0"):
             for group in groups:
                 for head in (False, True):
                     key = (group.length, head)

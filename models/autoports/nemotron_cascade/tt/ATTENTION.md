@@ -669,3 +669,71 @@ Run a0586a133f2, snapshot `20261226-201050-a0586a133f2`, 20:10:50–20:15:46 UTC
 Device time 296.1 s (0.082 h).
 
 Estimated device time 0.06 h each for transfer and retention. The isolated short reads regressed B1 at 32K by 0.67 µs against a 3.15 µs traffic bound. Early publication recovered 1.68 µs over short reads. Holding the factors saved 9.70 µs (7–13 expected), using only eight scalar rows saved 4.67 µs (3–5 expected), and holding within-page factors saved 5.41 µs at B16 (10–20 expected). The combined `whole_early` variant saved 16.11 µs at B1 and 23.43 µs at B16 at 32K. Select it for the next combined trials. Keep CB27 allocated for archived comparisons, though the two tree factors now live only in the SFPU. Host generation checks verified archived variants match all four source files in the original snapshot. Analysis and promotion work 20:12:46–20:14:24 and 20:15:49–20:16:15 UTC, 0.034 h vs 0.07 h estimated.
+
+### Counted tails and immediate address verification
+
+Job `20261226-210106-25575d328f9` from 21:01:06–21:02:05 UTC
+(0.016 h on device after 0.756 h waiting). The 31 long-tail and
+fallback cases gave exactly the same active BF16 output and all
+shuffled KV bits as full T128 launches and their final partial T128
+launch. Inactive output rows were zero despite NaN inputs. All 18
+short-tail and fallback cases against T32, seven standard split
+comparisons, and the six real layer checks passed. The candidate and
+old control also matched every output bit in all 30 rank groups for
+the ordinary and extreme-gain tests. Measured prefill mixer ms follow.
+
+| Prefix | Rows | 845e86d6bb7 | 25575d328f9 | Repeated control |
+|---:|---:|---:|---:|---:|
+| 32,768 | 128 | 0.975 | 0.931 | 0.971 |
+| 32,768 | 1,024 | 6.169 | 5.895 | 6.167 |
+| 131,072 | 1,024 | 20.720 | 19.741 | 20.722 |
+| 1,047,552 | 1,024 | 155.298 | 146.925 | 155.260 |
+| 8,193 | 1,024 | 2.586 | 2.515 | 2.578 |
+| 262,144 | 1,024 | 40.061 | 38.132 | 40.144 |
+
+The job then exited 1 before the independent experimental unity
+comparison. The CPU fixture took a 1,024-row tail view of each of
+four rank projections. Flattening those slices with torch.view
+failed on noncontiguous strides. ba47f063f2c uses reshape for
+upload staging, preserving every comparison. Diagnosis, fix and
+requeue 21:02:05–21:02:44 UTC (0.011 h against 0.02 h estimated).
+
+### Exact correction results and joined candidate
+
+Snapshot `20261226-212837-ba47f063f2c` used 74.02 s (0.021 h)
+after 0.432 h waiting. The original control at 845e86d6bb7, active
+candidate and four arithmetic studies passed every bitwise output
+comparison on all ten input sets and four ranks. Times in ms.
+
+| Prefix | Rows | Active | Indexed | Once | Fixed | Fixed early |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8,193 | 1,024 | 2.511 | 2.468 | 2.461 | 2.516 | 2.441 |
+| 32,768 | 128 | 0.929 | 0.910 | 0.917 | 0.936 | 0.903 |
+| 32,768 | 1,024 | 5.895 | 5.762 | 5.726 | 5.870 | 5.635 |
+| 131,072 | 1,024 | 19.744 | 19.111 | 18.989 | 18.845 | 18.100 |
+| 262,144 | 1,024 | 38.129 | 36.851 | 36.737 | 35.672 | 34.202 |
+| 1,047,552 | 1,024 | 147.049 | 141.809 | 141.282 | 132.842 | 127.328 |
+
+At the limit the archived control took 155.394 and 155.462 ms.
+Indexing once saved 5.77 ms against 4–8 predicted. Fixed-factor
+multiplication saved 14.21 ms against 8–14. Starting PV early
+and combining scaled difference with maximum saved a further 5.51 ms.
+
+The independent exact-unity experiment subsequently failed on the
+first projected 8K history. Its control changed 68/4,194,304 BF16
+values. Group and delta matched the new control. The combined variant
+failed FP32 comparison at PCC 0.985055, relative error 0.185909.
+The second early grouped PV used upper DEST slots still occupied by the
+last head's exponentials. c63c2dd3bdf clears those four slots after
+packing. The fixed-factor path never issues this second grouped PV,
+so its source is unchanged. Diagnosis, edit and host checks
+21:29:51–21:31:03 UTC (0.020 h vs 0.05 h estimate).
+
+The next candidate exposes `CASCADE_FIXED_PEAK=1` only for 256,
+512 and 1024 query traces. T128 and T32 keep the original control.
+The option preserves the existing scaled exponent and its bit pattern
+at zero. It leaves all masked pages and reduction topology unchanged.
+`test_long_tails` explicitly selects the unmodified static control
+when capturing its second set of traces. Test generation preserves
+the archived probe bodies. Estimate 0.10 h implementation, 0.07 h
+device. Source and host checks from 21:31:14–21:33:47 UTC, 0.043 h.
