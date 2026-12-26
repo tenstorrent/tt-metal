@@ -153,6 +153,10 @@ inline uint64_t stripe(uint32_t core, uint32_t offset) {
 }
 #endif
 
+#ifdef PROMPT_DUAL
+#include "prompt_dual.hpp"
+#endif
+
 template <uint32_t cb, uint32_t cols>
 inline void gather(uint32_t core) {
     if (core < cols) {
@@ -304,7 +308,11 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
 #endif
 #else
     normalize(core);
+#ifdef PROMPT_DUAL
+    prompt_relay::gather<false>(core, group, get_write_ptr(2));
+#else
     gather<50, 84>(core);
+#endif
     if (core < 4) {
         cb_pop_front(8, 1);
     }

@@ -171,9 +171,9 @@ def exercise(mesh, args):
             assert torch.equal(actual, shards(projected))
             compare_probe(first, projected, actual, f"project {kind}", [0, 1, 2, 3, 4, 5, 11, 12], width)
             sweep(first, projected, actual, f"project {kind}")
-            for schedule in args.norm_sweep:
-                with patch.dict(os.environ, CASCADE_PROMPT_NORM=str(schedule)):
-                    name = f"project {kind} RMS={schedule}"
+            for setting, schedule in [("NORM", i) for i in args.norm_sweep] + [("DUAL", i) for i in args.dual_relay]:
+                with patch.dict(os.environ, {f"CASCADE_PROMPT_{setting}": str(schedule)}):
+                    name = f"project {kind} {setting}={schedule}"
                     print(name, flush=True)
                     first()
                     torch.testing.assert_close(shards(projected), actual, rtol=0, atol=0)
@@ -290,6 +290,7 @@ if __name__ == "__main__":
     parser.add_argument("--striped", action="store_true")
     parser.add_argument("--unicast", action="store_true")
     parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--dual-relay", type=int, nargs="+", default=[])
     parser.add_argument("--norm-sweep", type=int, nargs="+", default=[])
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)

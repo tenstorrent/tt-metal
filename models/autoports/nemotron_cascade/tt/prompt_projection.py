@@ -207,7 +207,14 @@ def _run(
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
     if pipeline:
         flags.append(("PIPE_POST", "1"))
+    dual = 0
     if not post:
+        if multicast in ("relay", "relay_unicast"):
+            dual = int(os.getenv("CASCADE_PROMPT_DUAL", "0"))
+            if dual not in (0, 1, 2, 3, 6, 7):
+                raise ValueError("Unsupported dual projection schedule")
+            if dual:
+                flags.append(("PROMPT_DUAL", str(dual)))
         norm_mode = int(os.getenv("CASCADE_PROMPT_NORM", "0"))
         if norm_mode not in range(8):
             raise ValueError("Unknown prompt RMS schedule")
@@ -327,7 +334,9 @@ def _run(
             kernel_source=str(KERNELS / f"{source}_{name}.cpp"),
             core_ranges=_workers(),
             defines=flags,
-            compile_time_args=[xy(i) for i in range(10)] if name == "writer" or (pipeline and name == "reader") else [],
+            compile_time_args=(
+                [xy(i) for i in range(10)] if name == "writer" or ((pipeline or dual & 2) and name == "reader") else []
+            ),
             runtime_args=rt,
             config=config,
         )
@@ -336,7 +345,10 @@ def _run(
     if post:
         desc = _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates, sender_schedule)
     else:
-        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in (0, 1, 4)]
+        sem = [
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0)
+            for i in ((0, 1, 2, 3, 4, 5) if dual & 2 else (0, 1, 4))
+        ]
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
     ttnn.generic_op([a for a in args if isinstance(a, ttnn.Tensor) and a is not output] + [output], desc)
     return output
