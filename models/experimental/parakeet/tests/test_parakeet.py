@@ -125,3 +125,17 @@ def test_transcribe_real_checkpoint(tt_model, reference):
     got = strip_pad(out[0], pad)
     expected = strip_pad(ref[0], pad)
     assert got == expected, f"token mismatch: got {got}, expected {expected}"
+
+
+@pytest.mark.device
+def test_all_clip_lengths_fit_l1_small(tt_model):
+    """Every clip length bucket up to 32 s, at batch 1 and 2, with one program cache.
+
+    Keep this test last: if L1_SMALL runs out, later tests on the same device can hang.
+    """
+    for batch in (1, 2):
+        for tp in range(32, 417, 32):  # padded subsampled lengths
+            frames = tp * tt_model.cfg.sub_factor
+            mel = np.zeros((batch, frames, 128), dtype=np.float32)
+            x, _ = tt_model._subsample(mel, np.full(batch, frames))
+            tt_model.ttnn.deallocate(x)
