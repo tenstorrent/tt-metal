@@ -447,7 +447,7 @@ def main(l, what, tok, chain):
     for k, c in enumerate(r.own):
         for j in range(2):
             v[:, :, 64 * k + 32 * j :][:, :, :32] = f(c, M.V + j * 4096, 1024).reshape(4, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(4, 32, 32)[:, :4]
-    lim = 0.05 if kind == D.MOE else 1e-2
+    lim = 0.05 if kind == D.MOE else 5e-3
     rep("streams after", v, s1, lim)
     xs = got[:, :, M.X // 4 : M.X // 4 + 1536]
     same = (xs == xs[:1, :1]).all()
