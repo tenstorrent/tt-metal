@@ -84,7 +84,7 @@ inline void expert_math(uint32_t core) {
     }
     if (core >= 96) {
 #else
-    constexpr uint32_t up_width = 120;
+    constexpr uint32_t up_width = union_width;
     if (core < 4) {
 #endif
         router_score();
@@ -118,11 +118,11 @@ inline void expert_math(uint32_t core) {
             emit();
         }
         if (core < 84) {
-            cb_wait_front(5, 120);
+            cb_wait_front(5, union_width);
 #if defined(BFP8_UP) || defined(BFP8_DOWN)
             reconfig_data_format<SrcOrder::Reverse>(5, 15);
 #endif
-            product<5, 15, 120, 5>(row > 0);
+            product<5, 15, union_width, 5>(row > 0);
 #ifdef ROUTE_UNION
             if (row + 1 < groups) {
                 tile_regs_commit();
@@ -139,7 +139,7 @@ inline void expert_math(uint32_t core) {
 #else
             emit();
 #endif
-            cb_pop_front(5, 120);
+            cb_pop_front(5, union_width);
         }
     }
 #if !defined(ROUTE_UNION) && !defined(EARLY_SHARED)

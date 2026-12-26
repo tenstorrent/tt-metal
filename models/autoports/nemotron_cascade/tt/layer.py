@@ -65,6 +65,7 @@ def run(
     timing=None,
     embeddings=None,
     route_union=False,
+    union_wave=0,
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=False,
@@ -97,6 +98,12 @@ def run(
     if timing is not None:
         specs[36] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
+    if union_wave:
+        assert route_union and union_wave in (1, 2)
+        # A complete K column of up and all six down slices fit at once.
+        specs[5] = (90, ttnn.bfloat16)
+        specs[3] = (84, ttnn.bfloat16)
+        specs[15] = (90, ttnn.bfloat16)
     if mode == "MAMBA":
         # One gate and one X/B/C or dt tile per worker. Use the space for
         # the complete input projection column while RMS is in flight.
@@ -217,6 +224,8 @@ def run(
         defines.append(("STAGE_TIMES", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
+        if union_wave:
+            defines.append(("SIX_SLICES", str(union_wave)))
     if mode == "MOE":
         if aux[0].dtype == ttnn.bfloat8_b:
             defines.append(("BFP8_UP", "1"))

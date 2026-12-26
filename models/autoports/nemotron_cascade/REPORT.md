@@ -1,4 +1,4 @@
-Current item — joined per-stage timing and real traffic | 2026-12-26T03:37:15Z | Next — measure combined precision and wave changes | B1 32768 DRAM 57.96%
+Current item — six-slice batched decode | 2026-12-26T03:41:02Z | Next — expert bandwidth and precision comparison | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -198,3 +198,6 @@ FP32 residuals improve p95 in the two sensitive agent buckets. In aggregate the 
 | 16 | 32768 | 38.471 | 17.726 | 46.08% |
 
 Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FPU, 2.54%) and 13.958 s at 32768 (410.87 ms FPU, 2.94%). Long chunks include a logit read each 1024 tokens. The expected gain from joining the new T128 Mamba and attention projections alone is ~7.5 ms. Stage timing estimate 0.35 h. Measure wall-clock counters between programs and an empty series for dispatch overhead, and check logits against the uninstrumented path before interpreting timings.
+
+* 4a44cfa2e4e layer-by-layer, all 128 tokens. Each of the 52 programs in both modes was given the FP32 golden input, with persistent state. All ranks equal. Worst prompt/decode relative branch errors for Mamba 0.009653/0.008875, attention 0.019172/0.019172, experts 0.023990/0.023990. Worst branch correlation 0.999714 in layer 22. Largest full residual relative errors Mamba 0.003354/0.003323, attention 0.009500/0.009500 and experts 0.009373/0.009373. All 208 branch and residual checks passed.
+* B16 six-slice scheduling estimate 0.35 h. 4096 tokens, 34.19 ms vs 15.64 ms DRAM. With eight slices the first 20 workers read 168 up tiles in 24-tile windows while the other 80 read only 84. At six slices, all 90 active workers read 84 and the 84 down workers each read 90. With a complete window for each and direct producer writes, aim for 25% of the 18.55 ms total gap (4.64 ms). Compare all ranks to the original eight-slice pull schedule including zero, partial and full rows of valid inputs.

@@ -14,3 +14,10 @@ constexpr uint32_t expert_down_bytes = 1088;
 #else
 constexpr uint32_t expert_down_bytes = 2048;
 #endif
+
+#ifdef SIX_SLICES
+constexpr uint32_t union_slices = 6;
+#else
+constexpr uint32_t union_slices = 8;
+#endif
+constexpr uint32_t union_width = union_slices * 15;

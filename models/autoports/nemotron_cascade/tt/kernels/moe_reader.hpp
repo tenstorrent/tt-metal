@@ -8,7 +8,7 @@ inline void experts(uint32_t core) {
     cb_wait_front(14, 1);
     const auto* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(14));
     for (uint32_t group = 0; group < plan[0]; group++) {
-        const auto* ids = plan + 1 + group * 8;
+        const auto* ids = plan + 1 + group * union_slices;
 #else
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         cb_wait_front(14, 1);
@@ -17,7 +17,7 @@ inline void experts(uint32_t core) {
 #ifdef EARLY_SHARED
         constexpr uint32_t slices = 6;
 #else
-        constexpr uint32_t slices = 8;
+        constexpr uint32_t slices = union_slices;
 #endif
         for (uint32_t col = core; col < slices * 15; col += 100) {
             uint32_t first = (ids[col / 15] < 130 ? ids[col / 15] : 129) * 1260 + col % 15;

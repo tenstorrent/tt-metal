@@ -3,7 +3,7 @@
 #pragma once
 
 // One router per row. Exchange disjoint dense 130-way gate vectors and
-// membership bitsets. The root issues groups of eight unique expert slices.
+// membership bitsets. The root issues groups of six or eight unique expert slices.
 inline void expert_exchange(uint32_t core, uint32_t base) {
     if (core < BATCH_SIZE) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
@@ -54,8 +54,8 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
                 mask ^= 1u << bit;
             }
         }
-        out[0] = (count + 7) / 8;
-        while (count % 8) {
+        out[0] = (count + union_slices - 1) / union_slices;
+        while (count % union_slices) {
             out[++count] = 130;
         }
         exchange(core, scratch, schedule, 576);
@@ -68,12 +68,12 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18)) = plan[0];
     cb_push_back(18, 1);
     for (uint32_t group = 0; group < plan[0]; group++) {
-        cb_reserve_back(5, 120);
+        cb_reserve_back(5, union_width);
         if (group > 0) {
             barrier(core);
         }
-        for (uint32_t col = core; col < 120; col += 100) {
-            uint32_t id = plan[1 + group * 8 + col / 15];
+        for (uint32_t col = core; col < union_width; col += 100) {
+            uint32_t id = plan[1 + group * union_slices + col / 15];
             cb_reserve_back(13, 1);
             auto* gate = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(13));
             for (uint32_t row = 0; row < BATCH_SIZE; row++) {
@@ -82,11 +82,48 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             }
             cb_push_back(13, 1);
             cb_wait_front(6, 1);
+#ifndef SIX_SLICES
+            cb_pop_front(6, 1);
+#endif
+        }
+#ifdef SIX_SLICES
+#if SIX_SLICES == 1
+        barrier(core);
+        if (core < 84) {
+            for (uint32_t i = 0; i < union_width; i++) {
+                const auto peer = (i + core) % union_width;
+                pull(peer, base + (group % 8) * 2048, get_write_ptr(5) + peer * 2048);
+            }
+            noc_async_read_barrier();
+        }
+#else
+        // Each producer publishes to all 84 consumers. Before the next
+        // group, every receiving CB must be free again (barrier above).
+        if (core < union_width) {
+            const uint32_t src = get_read_ptr(6);
+            const uint32_t dst = get_write_ptr(5) + core * 2048;
+            for (uint32_t i = 0; i < 84; i++) {
+                const uint32_t peer = (i + core) % 84;
+#if BATCH_SIZE > 16
+                noc_async_write(src, peer_addr(peer, dst), 2048);
+#elif BATCH_SIZE == 16
+                noc_async_write(src, peer_addr(peer, dst), 1024);
+#else
+                noc_async_write(src, peer_addr(peer, dst), BATCH_SIZE * 32);
+                noc_async_write(src + 512, peer_addr(peer, dst + 512), BATCH_SIZE * 32);
+#endif
+            }
+        }
+#endif
+        barrier(core);
+        if (core < union_width) {
             cb_pop_front(6, 1);
         }
+#else
         pull_experts(core, base, group);
+#endif
         if (core < 84) {
-            cb_push_back(5, 120);
+            cb_push_back(5, union_width);
         }
     }
     stamp(5);
