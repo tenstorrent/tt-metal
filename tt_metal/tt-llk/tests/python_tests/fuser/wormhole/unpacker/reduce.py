@@ -12,6 +12,7 @@ from fuser.golden.unpack.unpack import unpack_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
 from helpers.llk_params import ReduceDimension, ReducePool
+from helpers.tile_constants import MAX_NUM_FACES
 
 
 class ReduceUnpacker(Unpacker):
@@ -33,6 +34,15 @@ class ReduceUnpacker(Unpacker):
             "llk_unpack_tilize.h",
         ]
 
+    def _src_dvalids_per_tile(self, compute_unit: FpuNode) -> int:
+        # Mirrors reduce_src_dvalids_per_tile in sources/reduce_test.cpp and
+        # _llk_unpack_AB_reduce_mop_config_: a swapped 4-face REDUCE_ROW posts one SrcA+SrcB handoff per tile,
+        # every other path one per data face.
+        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
+        if self.reverse_operands and num_faces == MAX_NUM_FACES:
+            return 1
+        return num_faces
+
     def perf_set_valid(
         self,
         operation: L1Operation,
@@ -40,12 +50,8 @@ class ReduceUnpacker(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
-        face_r_dim = compute_unit.src_a.tile_shape.face_r_dim
-        return (
-            f"_perf_unpack_loop_set_valid<false, true>(1);\n"
-            f"_perf_unpack_loop_set_valid<true, false>({face_r_dim * num_faces});\n"
-        )
+        dvalids = self._src_dvalids_per_tile(compute_unit)
+        return f"_perf_unpack_loop_set_valid<true, true>({dvalids});\n"
 
     def perf_clear_valid(
         self,
@@ -54,12 +60,8 @@ class ReduceUnpacker(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
-        face_r_dim = compute_unit.src_a.tile_shape.face_r_dim
-        return (
-            f"_perf_math_loop_clear_valid<false, true>(1);\n"
-            f"_perf_math_loop_clear_valid<true, false>({face_r_dim * num_faces});\n"
-        )
+        dvalids = self._src_dvalids_per_tile(compute_unit)
+        return f"_perf_math_loop_clear_valid<true, true>({dvalids});\n"
 
     def init(
         self,
