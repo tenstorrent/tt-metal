@@ -250,9 +250,15 @@ inline void read_q_block(Noc noc, const QAcc& q_acc, uint32_t q_row_start, const
                 for (uint32_t head = 0; head < num_heads; ++head) {
                     const uint32_t base = (head * q_len_tiles + q_row_start + q_row) * head_dim_tiles;
                     for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
-                        noc.async_read(
-                            q_acc, CoreLocalMem<uint32_t>(ptr), q_tile_bytes, {.page_id = base + dim_tile}, {});
+#ifdef TRANSPOSED_FP32_SCORE
+                        const auto target =
+                            addr + ((q_row * head_dim_tiles + dim_tile) * num_heads + head) * q_tile_bytes;
+#else
+                        const auto target = ptr;
                         ptr += q_tile_bytes;
+#endif
+                        noc.async_read(
+                            q_acc, CoreLocalMem<uint32_t>(target), q_tile_bytes, {.page_id = base + dim_tile}, {});
                     }
                 }
             }
@@ -275,6 +281,51 @@ inline void fill_w_group_const() {
 // Expand the gate columns in place once the group's first K chunk is published; compute's gate fold waits for
 // them. The weight row multicast must still complete before any column multicast or fabric wait.
 inline void expand_w_group() {
+#ifdef TRANSPOSED_FP32_SCORE
+    {
+        using namespace tt::constants;
+        constexpr uint32_t bf16_per_word = sizeof(uint32_t) / sizeof(uint16_t);
+        constexpr uint32_t face_row_words = FACE_WIDTH / bf16_per_word;
+        constexpr uint32_t face_words = FACE_HW / bf16_per_word;
+        constexpr uint32_t head_tiles_t = (num_heads + TILE_WIDTH - 1) / TILE_WIDTH;
+        CircularBuffer gates(cb_w);
+        const uint32_t addr = gates.get_write_ptr();
+        for (uint32_t row_end = q_tiles_per_unit; row_end > 0; --row_end) {
+            const uint32_t q_row = row_end - 1;
+            for (uint32_t tile_end = head_tiles_t; tile_end > 0; --tile_end) {
+                const uint32_t ht = tile_end - 1;
+                auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                    addr + (q_row * head_tiles_t + ht) * bf16_tile_bytes);
+                const uint32_t heads_in_tile = std::min<uint32_t>(TILE_WIDTH, num_heads - ht * TILE_WIDTH);
+                for (uint32_t pair_end = (heads_in_tile + 1) / 2; pair_end > 0; --pair_end) {
+                    const uint32_t h = 2 * (pair_end - 1);
+                    // the pair's column word in each row: faces 0 / 1 (rows 0-15), 2 / 3 (rows 16-31)
+                    const uint32_t col_word = (h / FACE_WIDTH) * face_words + (h % FACE_WIDTH) / bf16_per_word;
+                    uint32_t col[TILE_HEIGHT];
+                    for (uint32_t r = 0; r < FACE_HEIGHT; ++r) {
+                        col[r] = src[col_word + r * face_row_words];
+                        col[FACE_HEIGHT + r] = src[2 * face_words + col_word + r * face_row_words];
+                    }
+                    auto* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        addr + (q_row * num_heads + ht * TILE_WIDTH + h) * bf16_tile_bytes);
+                    const bool second = h + 1 < heads_in_tile;
+                    auto* d1 = d0 + (bf16_tile_bytes / sizeof(uint32_t));
+                    for (uint32_t j = 0; j < TILE_HEIGHT / 2; ++j) {
+                        const uint32_t a = col[2 * j], b = col[2 * j + 1];
+                        // queries 2j, 2j + 1: face 0's first row (j < 8), else face 1's
+                        const uint32_t w = j < face_row_words ? j : face_words + (j - face_row_words);
+                        d0[w] = (a & 0xFFFFu) | (b << 16);
+                        if (second) {
+                            d1[w] = (a >> 16) | (b & 0xFFFF0000u);
+                        }
+                    }
+                }
+            }
+        }
+        gates.push_back(w_group_tiles);
+    }
+    return;
+#endif
     constexpr uint32_t head_tiles = (num_heads + tt::constants::TILE_WIDTH - 1) / tt::constants::TILE_WIDTH;
     using namespace tt::constants;
     constexpr uint32_t bf16_per_word = sizeof(uint32_t) / sizeof(uint16_t);
@@ -732,7 +783,7 @@ void kernel_main() {
         constexpr uint32_t geom_chunk_local_elems = bc_chunk_local * 32 * geom_split * key_compression_ratio;
         const auto geom = ttnn::operations::experimental::indexer_score::causal_geometry_tiles(
             chunk_start_idx,
-            block_cyclic,
+            block_cyclic && key_compression_ratio != 2,
             meta_rotation_exact != 0,
             geom_sp,
             geom_chunk_local_elems,
@@ -748,8 +799,7 @@ void kernel_main() {
         // rows (those keys sit at s > t and the causal edge masks them) but NOT for pad rows, whose top-k
         // then differs from the scalar path's. Reading actual_end here reproduces the scalar bound exactly,
         // and narrows the scored extent at the same time. ceil to the 32-row write grid, matching
-        // write_k's clamp and the scalar path's own rounding. Tokens equal cache rows only at ratio 1,
-        // which validate_chunk_start_metadata enforces on this path.
+        // write_k's clamp and the scalar path's own rounding. At ratio two, only whole paired tiles are committed.
         // 0 = no bound supplied (full chunk): the host zeroes this slot rather than compiling a second
         // variant, so presence costs a compare here instead of a program hash split.
         const uint32_t valid_end_addr = get_common_arg_val<uint32_t>(vend_rt_base);
@@ -758,9 +808,14 @@ void kernel_main() {
             // a local above, and the four mailbox words are not written until below, so the page is free.
             const uint32_t valid_end =
                 trace_metadata::read_metadata_scalar_u32(noc, vend_args, valid_end_addr, derived_l1);
-            const uint32_t valid_end_tiles = (valid_end + 31) / 32;
-            if (valid_end_tiles < derived_kv_len_tiles) {
-                derived_kv_len_tiles = valid_end_tiles;
+            if constexpr (key_compression_ratio == 2) {
+                // K stripes need not match a query chunk. Use the absolute committed end directly.
+                derived_kv_len_tiles = valid_end / (32 * key_compression_ratio);
+            } else {
+                const uint32_t valid_end_tiles = (valid_end + 31) / 32;
+                if (valid_end_tiles < derived_kv_len_tiles) {
+                    derived_kv_len_tiles = valid_end_tiles;
+                }
             }
         }
         kv_len_tiles = derived_kv_len_tiles < k_len_tiles ? derived_kv_len_tiles : k_len_tiles;

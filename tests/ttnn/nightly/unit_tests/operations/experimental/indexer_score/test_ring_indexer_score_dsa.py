@@ -43,6 +43,9 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_in
     ST_T,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
+    _full_mesh_inputs,
+    _check_paired_keys_trace_replay,
+    check_transposed_fp32_scores,
     close_mesh_ccl,
     gather_device_outputs,
     open_mesh_ccl,
@@ -96,22 +99,6 @@ def _fused_dev_inputs(submesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
     k_local = _shard_k(submesh, k_host, dtype=k_dtype)  # [B,1,sll,D] per chip (the all-gather INPUT)
     # Indexed mode gathers one selected input slot into slot 0; batch-1 scratch also covers the ordinary B=1 path.
     k_gathered = _persistent_buffer(submesh, torch.zeros_like(k_host[:1]), dtype=k_dtype)
-    return q_dev, w_dev, k_local, k_gathered
-
-
-def _full_mesh_inputs(mesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
-    """Canonical flat row-major sequence shards plus a complete-mesh replicated gather scratch."""
-    shard = ttnn.ShardTensorToMesh(mesh, dim=2)
-    q_dev = ttnn.from_torch(q_g, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=shard)
-    w_dev = to_device(w_g, mesh, mesh_mapper=shard)
-    k_local = ttnn.from_torch(k_host, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=k_dtype, mesh_mapper=shard)
-    k_gathered = ttnn.from_torch(
-        torch.zeros_like(k_host[:1]),
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=k_dtype,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-    )
     return q_dev, w_dev, k_local, k_gathered
 
 
@@ -1943,3 +1930,17 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
             finally:
                 ttnn.release_trace(submesh, trace_id)
         _close_ring4_ccl(parent, submesh, stall_group)
+
+
+def test_indexer_score_full_mesh_paired_keys_trace_replay(expect_error):
+    shape = ring_parent_shape()
+    if shape not in ((2, 4), (8, 4)):
+        pytest.skip("paired-key replay requires a full 2x4 or 8x4 Blackhole mesh")
+    _check_paired_keys_trace_replay(shape, expect_error)
+
+
+def test_indexer_score_full_mesh_transposed_fp32(expect_error):
+    shape = ring_parent_shape()
+    if shape not in ((2, 4), (8, 4)):
+        pytest.skip("requires a full 2x4 or 8x4 Blackhole mesh")
+    check_transposed_fp32_scores(shape, expect_error)
