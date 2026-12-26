@@ -235,7 +235,7 @@ void switch_quasar_noc_att_for_full_dram(const Cluster& cluster, llrt::RunTimeOp
         quasar_emu::find_model(rtoptions.get_simulator_name()) == nullptr) {
         return;
     }
-    const uint64_t declared_dram_size = cluster.get_soc_desc(*chips.begin()).dram_bank_size;
+    const uint64_t declared_dram_size = cluster.get_soc_desc(*chips.begin()).get_dram_bank_size();
     if (!quasar_emu::backs_declared_dram(declared_dram_size)) {
         return;
     }
