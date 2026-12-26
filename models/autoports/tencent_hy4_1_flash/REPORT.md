@@ -80,11 +80,24 @@ Server settings as shipped (thinking on, temperature 0.9). 9ce1b20a885: 2026-12-
 |---|---|---|
 | 128 in / 128 out, 1 user, 5 requests | 161.6 tok/s, first token 81.4 ms: COMPLETE | 261.2 tok/s, 84.5 ms: COMPLETE |
 | the same, 100 requests in a row | 161.5 tok/s, 80.4 ms | 254.8 tok/s, 83.1 ms |
-| 1 and 16 users by prompt length (`serve/checks/sweep.py`) | not run | in this session |
+| 1 and 16 users by prompt length (`serve/checks/sweep.py`) | not run | table below |
 | 16 users while 32768-token prompts arrive (`serve/checks/mixed_load.py`) | not run | in this session |
 
 One token a step has a floor of 4.79 ms = 209 tok/s; the drafter passes it because one pass of the model gives several tokens (3.19 a round of 12.96 ms over the first 13,652 rounds of the session). The 128/128
 prompts are random tokens; what the drafter gains depends on the text, so the sweep on real text is the figure to go by.
+
+By users and prompt length on real text, 256 tokens each at temperature 0.9 (`serve/checks/sweep.py`; 0c4763cf7d0, drafter on, host CPUs busy):
+
+| Users | Prompt | Tokens/s per user | Total | First token cold, s: first / mean / last user | First token, prompt cached, s |
+|---|---|---|---|---|---|
+| 1 | 128 | 214.78 | 214.8 | 0.102 / 0.102 / 0.102 | 0.093 |
+| 1 | 4096 | 232.28 | 232.3 | 0.572 / 0.572 / 0.572 | 0.161 |
+| 1 | 32768 | 217.8 | 217.8 | 5.14 / 5.14 / 5.14 | 0.203 |
+| 1 | 131072 | 230.88 | 230.9 | 23.893 / 23.893 / 23.893 | 0.433 |
+| 16 | 128 | 44.1 | 705.6 | 0.094 / 0.708 / 1.333 | 1.126 |
+| 16 | 4096 | 42.8 | 684.8 | 0.596 / 4.925 / 9.271 | 1.673 |
+| 16 | 32768 | 43.6 | 697.7 | 5.372 / 44.039 / 82.592 | 1.93 |
+| 8 | 131072 | no result: with 256 tokens the users did not all decode at one time; again with longer replies | | | |
 
 First token at 128/128: about 60 of the 81 ms are the chunk on the boards, 7.6 the last prompt token through decode, about 11 the host.
 
@@ -149,7 +162,9 @@ Repeats with 16 different texts in use at 1000-1199, 2060-2259 and 3700-3899, an
 | Eval | Result | 95 % interval (Wilson) | Wall time | Steps sampled on the host | Build |
 |---|---|---|---|---|---|
 | GPQA-10 | 10 of 10 | 72-100 % | 358 s, 10 at once | 0 of 37,564 | 9ce1b20a885 |
+| GPQA-10 | 10 of 10, 74,697 tokens | 72-100 % | 308 s, 10 at once | 0 of 37,985 | 0c4763cf7d0, drafter on (2.59 tokens a round) |
 | SWE-bench Pro short | 2 of 2 | 34-100 % | 1,798 s, beside other load | mixed with checks, see HISTORY.md | 9ce1b20a885 |
+| SWE-bench Pro short | 2 of 2, audited; 113 requests, 0 errors, 39,841 tokens | 34-100 % | 785 s, 2 at once | none from 20:05Z on (before: counters shared with the API tests) | 0c4763cf7d0, drafter on |
 | SWE-bench Pro V1, 10 tasks (gate) | not run | | | | |
 | Terminal-Bench 2.1, 10 tasks (gate) | not run | | | | |
 | GPQA Diamond, 198 | not run | | | | |
@@ -244,7 +259,8 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 ## Known limits
 
 - A greedy reply can depend on whether other requests run at the same time: one user and 16 users are two programs with different rounding. The determinism check
-  therefore reports seven known differences (eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal.
+  therefore reports seven known differences (eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal: a request beside 15 others gave the same tokens and probabilities 4 of 4 times in all 14 cases
+  (`serve/checks/repeat_busy.py`, 0c4763cf7d0). `pair.py` prints `batch_repeats: false` in 10 of 13 cases and must not be read as that: its second run starts at a cached prefix, in other chunks.
 - One running request with `logprobs` has the whole batch sampled on the host: 16 users then get 150-190 tok/s together instead of 580-660.
 - Blackhole's path-reservation fault for overlapping multicasts: avoided in prefill; in decode two lanes still overlap, argued harmless (tt/kernels/multicasts.md).
 
