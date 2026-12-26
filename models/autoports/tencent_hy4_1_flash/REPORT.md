@@ -1,4 +1,4 @@
-Status: current: soak of 0c4763cf7d0 with the drafter on (30 min) | started at: 2026-12-26T19:11:00Z | next: server session 5 (drafter on and off) | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: server session 5 on 0c4763cf7d0: drafter on (checks, 22 API tests, speed, SWE short, GPQA-10), then off for the same speed points | started at: 2026-12-26T19:45:00Z | next: accuracy at 131072 on the boards | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -187,6 +187,17 @@ only (`reasoning_effort: no_think`, a switch the model's own template has); the 
 
 Never run until now: for a sparse item alone, test_dec16 returned before "streams after" (5e-3), "next input" (1e-2) and "next input identical on all cores"
 (since a086dfa15b8). They run again from a2d7cad1571 on and pass on both texts (4.4e-3, 5.5e-3, identical).
+
+## Stability
+
+Soak (`tests/test_soak.py`): one and 16 users in turns, new prompts in between, whole prompts read again in calls of 2048 with steps of 16 users between the calls; every token, and the logits behind whole
+prompts, compared with the first pass. One wrong token or a wait that gives up fails it. It was written after the server on 6ccbcdf5d03 stopped in a 16-user step after 18 minutes, and reproduced that stop. Every build is served only after it has passed.
+
+| Build | Drafter | Time | 16-user steps | One-user tokens | Prompts | Wrong | Longest step, ms |
+|---|---|---|---|---|---|---|---|
+| 9ce1b20a885 | none in the build | 30 min | 76,339 | 5,883 | 1,602 | 0 | 31 |
+| 6fa4716d2b4 | on | 30 min | 63,787 | 75,581 | 1,809 | 0 | 37 |
+| 0c4763cf7d0 | on, 2.77 tokens a round of 13.2 ms | 30 min | 50,476 | 54,480 | 1,399, 116 of them whole with 1,515 steps between their calls | 0 | 37 |
 
 ## Changes outside the model folder
 
