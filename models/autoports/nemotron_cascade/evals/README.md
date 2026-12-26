@@ -534,3 +534,13 @@ Run `python models/autoports/nemotron_cascade/evals/launch.py --rev 65950df9335 
 All fresh IDs were processed exactly once. The 72 logged Pro chunks spanned 57,018 IDs in 27 calls without gaps or repetitions. Neither suite had preemptions, regenerated history or unmatched decode events. Client and server token counts agree.
 
 The GPQA-10 estimate was 0.25–0.75 h including JIT, with 0.145 h spent answering. Short Pro took 0.075 h against 0.08 expected. Total device job 0.273 h. Monitoring and postprocessing 15:59:05–16:15:25 UTC, 0.272 h overlapping the run. The grading audit and tests occupied 0.023 h of that period, against 0.05 h estimated.
+
+### Earlier retained builds on the same frozen GPQA-10
+
+All runs use the fixed ten items, answer order, 65,536 cap and server-default thinking. Each completed suite is checked separately with `review_gpqa.py` against the original manifest and grader. Both the earlier `traffic.json` and later `traffic_audit.json` compare relay and server token counts.
+
+| Server | Harness | Passed, Wilson 95% | Generated | Wall s | Active tok/s user / total | Wall tok/s slot / total | Mean TTFT ms | Host samples / decode steps |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| db4ecd5fea7 | f501db147e7 | 9/10, 59.585–98.212% | 207,089 | 591.819 | 86.047 / 350.399 | 34.992 / 349.920 | 490.94 | 0/56,259 |
+
+Snapshot `20261226-164922-db4ecd5fea7` has ten valid final lines with reasoning. The only miss at zero-based task 4 stopped normally after 40,067 tokens. No cap, transport, text or repetition flags. All 1,959 prompt IDs were fresh and processed once. No host sampling on any of ten final prompt rows, no preemptions, no missing events and zero generation delta. Prefill/decode 0.765/590.950 s, prefill share 0.1293%, no overlap, idle 0.103 s and mean uncovered host gap 0.000538 ms. Device job 0.215 h including startup vs estimated 0.25–0.75 h. Grading audit and documentation 17:02:54–17:03:39 UTC, 0.013 h vs 0.03 h estimated.
