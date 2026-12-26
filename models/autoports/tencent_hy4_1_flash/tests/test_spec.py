@@ -2,6 +2,7 @@
 
   python tests/test_spec.py 0-4 [text] [long|model] [one] [twice] [time] [stages] [pool] [ram]     these layers between embedding and LM head
   python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N] [at=p,q]     several texts; layers: the N worst positions, or these, layer by layer
+  python tests/test_spec.py 0-41 long32k far=32512 ram [stages]     pass times at this position, and KL there
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
 
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
@@ -57,8 +58,15 @@ def main(layers, texts, a):
     blocks, rng = 12, np.random.default_rng(0)
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         t0 = time.time()
-        one = OneUser(m, Weights(m, ck), tab, layers, slots=4, bail=300_000_000, pool_blocks=4 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        far = [int(x[4:]) for x in a if x.startswith("far=")]
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=4, bail=300_000_000, pool_blocks=max(4 * blocks, far[0] // 256 + 2 if far else 0) + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
         v = Verify(one, bail=300_000_000)
+        if far:
+            one.d.write_table(0, 0, 1 + rng.permutation(far[0] // 256 + 2))
+            print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
+            far_time(v, Golden(texts[0]), far[0], a)
+            one.close()
+            return
         for s in range(4):
             one.d.write_table(s, 0, 1 + rng.permutation(blocks) + s * blocks)
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
@@ -72,6 +80,61 @@ def main(layers, texts, a):
             if not one_text(one, v, text, layers, span, a):
                 break
         one.close()
+
+
+def far_time(v, g, at, a):
+    """slot 0 filled to `at` by passes of 8 rows, then the times there, and against the reference where it has logits"""
+    m = v.m
+    tok = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int)
+    t0 = time.time()
+    for p in range(0, at, 8):
+        v.block(tok[p : p + 10], p, 0)
+        v.step()
+        if v.trace is None:
+            ttnn.synchronize_device(m)
+            if stuck(v, "first pass"):
+                return
+            v.capture()
+    ttnn.synchronize_device(m)
+    print(f"RES {at} positions written in {time.time() - t0:.1f} s", flush=True)
+    has = {int(p): i for i, p in enumerate(g.logit_positions())}
+    if all(at + i in has for i in range(96)):
+        got = []
+        for p in range(at, at + 96, 4):
+            v.block(tok[p : p + 6], p, 0)
+            v.step()
+            ttnn.synchronize_device(m)
+            got.append(v.read_logits()[:4].copy())
+        w = np.flatnonzero(g.model_mask[at + 1 : at + 97])  # the next token is the model's
+        kl, top1 = metrics.compare(np.stack([g.logits()[has[at + int(i)]] for i in w]).astype(np.float32), np.concatenate(got)[w])
+        print(f"RES passes of 4 rows from {at}, {len(w)} positions of the model: KL to fp32 mean {np.mean(kl):.4f} median {np.median(kl):.4f}, top-1 {100 * np.mean(top1):.1f} %", flush=True)
+    times(v, tok, at)
+    if "stages" in a:
+        stages(v, tok, at, 4, (SWA, MOE, DSA))
+
+
+def times(v, tok, end):
+    """ms per pass by its rows, from position `end`; False if a wait gave up"""
+    m = v.m
+    for r in (1, 2, 4, 8):
+        v.block(tok[end : end + r + 2], end, 0)
+        v.step()
+        ttnn.synchronize_device(m)
+        t0 = time.perf_counter()
+        for _ in range(40):  # every row goes on by its own token: the passes of a text written by the model
+            v.step()
+        ttnn.synchronize_device(m)
+        t1 = time.perf_counter()
+        w = int(v.d.read()[0, v.d.ix[v.d.r.hub], SM.UNI // 4 + 32])
+        t2 = time.perf_counter()
+        k = 24
+        for i in range(k):
+            p = end + (i * r) % 64
+            v.block(tok[p : p + r + 2], p, 0)
+            v.step()
+        ttnn.synchronize_device(m)
+        print(f"RES {r:2d} rows from position {end}: {(t1 - t0) / 40 * 1e3:.3f} ms per pass going on by itself, {(time.perf_counter() - t2) / k * 1e3:.3f} forced; experts of the last layer {w}", flush=True)
+    return not stuck(v, "times")
 
 
 def one_text(one, v, text, layers, span, a):
@@ -155,26 +218,8 @@ def one_text(one, v, text, layers, span, a):
             by_layer(one, v, g, tok, span, sorted(np.argsort(-kl)[:w].tolist()), ref, got)
         for w in [x[3:].split(",") for x in a if x.startswith("at=")]:
             by_layer(one, v, g, tok, span, sorted(int(p) - span[0] for p in w), ref, got)
-    if "time" in a:
-        end = span[1]
-        for r in (1, 2, 4, 8):
-            v.block(tok[end : end + r + 2], end, 0)
-            v.step()
-            ttnn.synchronize_device(m)
-            t0 = time.perf_counter()
-            for _ in range(40):  # every row goes on by its own token: the passes of a text written by the model
-                v.step()
-            ttnn.synchronize_device(m)
-            t1 = time.perf_counter()
-            w = int(v.d.read()[0, v.d.ix[v.d.r.hub], SM.UNI // 4 + 32])
-            t2 = time.perf_counter()
-            k = 24
-            for i in range(k):
-                go(end + (i * r) % 64, r, 0)
-            ttnn.synchronize_device(m)
-            print(f"RES {r:2d} rows from position {end}: {(t1 - t0) / 40 * 1e3:.3f} ms per pass going on by itself, {(time.perf_counter() - t2) / k * 1e3:.3f} forced; experts of the last layer {w}", flush=True)
-        if stuck(v, "times"):
-            return False
+    if "time" in a and not times(v, tok, span[1]):
+        return False
     if "stages" in a:
         for r in (4, 8):
             stages(v, tok, span[1], r, (SWA, MOE, DSA) if r == 4 else (SWA, DSA))

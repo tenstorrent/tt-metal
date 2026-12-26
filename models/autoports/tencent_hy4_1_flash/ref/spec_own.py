@@ -56,8 +56,11 @@ def state(texts, variant):
         pos = g.logit_positions()
         got = ref.logits(h[pos])
         kl = quant_sim.metrics.compare(g.logits(), got)[0]
-        old = np.load(f"{g.dir}/quant_{variant}.npz")["kl"]
-        print(f"{sq.name}: KL to fp32 {np.mean(kl):.4f}, that of quant_sim's own run {np.mean(old):.4f}, largest difference of a position {np.abs(kl - old).max():.1e}", flush=True)
+        line, old = f"{sq.name}: KL to fp32 {np.mean(kl):.4f}", f"{g.dir}/quant_{variant}.npz"
+        if os.path.exists(old):
+            old = np.load(old)["kl"]
+            line += f", that of quant_sim's own run {np.mean(old):.4f}, largest difference of a position {np.abs(kl - old).max():.1e}"
+        print(line, flush=True)
         torch.save({"lat": k["lat"], "krot": k["krot"], "hidden": h.clone(), "sel": [torch.cat(sq.selected[l]) for l in TARGET], "routes": k["routes"], "variant": variant}, f"{DIR}/{sq.name}.pt")
 
 
@@ -73,7 +76,7 @@ def noise(logits, tok, rng):
 
 def draft(texts):
     ck = hy_ref.Checkpoint()
-    out = {}
+    out = torch.load(f"{DIR}/drafts.pt", weights_only=False) if os.path.exists(f"{DIR}/drafts.pt") else {}
     ref = hy_ref.HyRef(ck, hy_ref.load_cfg())
     d32, d8 = DFly(ref), DFly(ref)
     head8 = quant_sim.bfp(ck.raw("lm_head.weight").float(), 7)  # also the target's
@@ -89,7 +92,8 @@ def draft(texts):
         anchors = anchors[torch.stack([mm[anchors + i] for i in range(N + 1)]).all(0)]
         hist = Hist(s["lat"], s["krot"], s["hidden"], s["sel"])
         res = {}
-        for b, a in enumerate(anchors.split(32)):
+        runs = torch.tensor_split(anchors, torch.from_numpy(np.flatnonzero(np.diff(anchors.numpy()) != 1) + 1))
+        for b, a in enumerate(x for r in runs for x in r.split(32 if T < 8192 else 8)):
             rows = torch.arange(int(a[0]), int(a[-1]) + N)  # row q - 1 decides the token of position q
             z = noise(F.linear(s["hidden"][rows], head8), toks[rows + 1], rng)
             noisy = lambda lg, pos: (lg / TEMP + z[pos - 1 - int(a[0])]).argmax(-1)
@@ -145,7 +149,7 @@ def replay(ds, t, k_of, stop=0.0):
 
 def report(texts):
     res = torch.load(f"{DIR}/drafts.pt", weights_only=False)
-    halves = {"below 2048": lambda a: a < 2048 - N, "past 2048": lambda a: a >= 2048}
+    halves = {"below 2048": lambda a: a < 2048 - N, "past 2048": lambda a: a >= 2048} if texts != ["long32k"] else {"past 2048": lambda a: a >= 32000}
     cut = lambda d, f: {k: v[f(d["anchors"])] for k, v in d.items()}
     for name, f in halves.items():
         print(f"\n{name}")

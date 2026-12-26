@@ -212,40 +212,52 @@ differ** from ordinary decoding, for drafts with and without the same noise; chi
 1563 late. A wrong rule put in on purpose (new noise after a rejection) gives 88,804 and 41,924. The ordinary runs' z of -2.2 and -2.1 are chance: 36 more, from 12 other
 models and seed sets, have mean -0.04 and standard deviation 0.92.
 
-### Which requests speculate
-| Request | Way | Why |
-|---|---|---|
-| Temperature 0 or above, top_p 1, no top_k; with or without seed | speculates while it is alone | the device's own draws. Same seed, same reply, as long as it stays alone |
-| top_k, top_p, penalties, min_p on the host sampler | ordinary step, host sampling, as today | the adapter offers no drafts after a step that was sampled on the host |
-| logprobs, structured output, forced tools, bad words, allowed ids, min_tokens | the same | the plan must also declare `logits`, else the plugin refuses them. The adapter must then serve one `logits` verify without drafts, after a commit of several tokens |
-| `logit_bias` | **refused by vLLM on a speculating launch**, for every user | cannot be changed here; also `min_p` above 1e-5. To be stated in the README |
-| Stop token, end of text, max_tokens | speculates | vLLM cuts the tokens of a pass at the first one that ends the reply (`check_stop` per token) |
-| Stop strings | speculates | the detokenizer cuts text and ids after the token that completes the string |
-| Engram rows (last three tokens) | speculates | rows of anchor and drafts come from the two tokens before the anchor, the anchor and the drafts, which the host's loop has |
+### Serving: vLLM is not told
+vLLM schedules one token per step as today, without `speculative_config`. The adapter keeps the tokens of a pass and gives out one per step, while the device runs the next
+pass. Plugin, scheduler and every API parameter stay as they are. (Told, vLLM would refuse `logit_bias` and `min_p` for every user, and a verify could not overlap any step.)
 
-### Async scheduling with a varying number of tokens
-What the plugin allows (`docs/SPEC_DECODE_CONTRACT.md` 4a, 4c-4f; `async_decode.py`):
-
-- A step may return 1 to 8 tokens per request: `custom_class` with `spec_ids_are_sampled`. The plugin's other way, blocks of a model of its own, is out: a fixed width
-  per step and no prefix caching.
-- **A verify never overlaps another step** (`overlap_ok=False`): read, walk, commit, proposal and the next submission run one after the other in Python. This is fixed;
-  the rule is needed because the next block starts at a count nobody knew.
-- But "a verify may be answered from a result computed at proposal time". So **the device runs one pass ahead of the plugin**: it accepts, drafts and starts the next pass
-  on its own, and the adapter hands out finished results. `propose_draft_tokens` returns the drafts the device has made already, `decode_forward` checks that the block
-  is the one being evaluated (anchor, position, drafts or a prefix of them) and submits the pass after it. Python's time is hidden as long as it is shorter than a pass.
-- The accepted count is found twice, on the device and by the plugin's walk, from the same ids. The adapter compares and stops on a difference.
-
-| Case | What happens |
+| Step the plugin asks for | Way |
 |---|---|
-| KV blocks | a pass that runs ahead writes at most 15 positions past the anchor of the step the scheduler knows. It allocated 8 for the step and 8 more (K + 1), which is just enough. The adapter still compares with the page table it was given and does not run ahead if a block is missing |
-| Block cut by the plugin (max_tokens, blocks) | a prefix of our drafts: its rows are valid as they are. The reply ends there, or the next step reloads |
-| Reply ended, one pass too many | positions past the end were written; they belong to nobody and are written again |
-| Second user joins | `k_by_rows ((1, 7), (16, 0))` drops the drafts, steps are the 16-user program's. The adapter waits for the pass that ran ahead, drops it, and reloads with the host's tokens. Everything is addressed by position, so the state is clean |
-| One user left | after its next ordinary step the adapter offers drafts again: load, one pass with one row, then on |
-| Snapshots for prefix caching | taken at a multiple of 256 that the host knows as committed, never from rows beyond the count |
+| bucket 1, token sampled on the device (temperature 0 or above, no top_k / top_p; with or without seed) | tokens of the passes |
+| anything that needs the host: top_k, top_p, min_p, penalties, bias, logprobs, structured output, forced tools | the one-user program, as today. The plugin asks for logits then, so the adapter needs no rule of its own |
+| bucket 16 | the 16-user program, as today |
 
-`written` and the id history of the adapter move by the accepted count when a pass is read. The stand-in backend gets the same loop first, with a drafter that is right
-or wrong at will, so joining, leaving, stopping and aborting are tested without the boards.
+**Can the engine do it?** Yes. Stand-in server on this host (random words, no boards), async decode, streaming client, one user:
+
+| Stand-in | tokens/s |
+|---|---|
+| a step takes no time: the engine's limit | 1170-1350, so 0.75-0.85 ms a step |
+| a step of 4.5 ms (222 at best) | 217 |
+| passes of 12.9 ms with 2.895 tokens (224 at best), given out one by one, two passes ahead at most | 220-228, mean 224 |
+| passes of 11.6 ms (249 at best) | 245-254, mean 250 |
+
+The engine loses nothing measurable: it empties the buffer in 2-4 ms and waits for the pass. The stand-in does not show the real backend's own work per pass (start a trace,
+read two published lines); today that is about 0.25 ms per step (154 served, 160 offline).
+
+**Loop.** A steady `decode` hands out a number n, `read_end` returns token n of the stream, waiting for a pass if it is not there. Whenever a pass has ended, or the plugin has taken
+tokens, the adapter submits passes until two are under way. A pass needs nothing from the host: accept, drafts and the next header are made on the device.
+The host finds the accepted count again, from the results and the drafts that the device publishes.
+
+Let v = the position the plugin believes in (steps submitted), A = the last known anchor, 5 rows at most per pass. A pass that is submitted while another one runs can write up to A + 9.
+
+| Question | Rule |
+|---|---|
+| Pages | The hub drops rows at or beyond `limit` = 256 x blocks in the slot's page table, which the host writes to the mailbox page and the hub reads at the start of every pass. The host submits a pass only if its anchor is below the limit in any case (A + 5 per pass under way). vLLM allocates the next block when it schedules the step at the edge; that step's page table raises the limit. So the run ahead pauses for one or two passes per 256 tokens, about 1 % |
+| Raw keys of the unfinished group | They have one place per slot and chip, which the group 4 further on overwrites. To go on at v in the ordinary way, the tokens from 4 (v / 4) on must still have theirs. So a pass is submitted only if A + 9 <= 4 (v / 4) + 15. This holds as soon as the plugin has taken all but about 3 tokens of the buffer, long before the pass that is running ends. Within a pass 4 rows at most are taken back, which the rule covers |
+| Rings, snapshots | A snapshot is taken at a block's edge at or before v, from a ring of 1024. Its window ends at the edge, and all in it was accepted. Rows ahead lie at most 255 + 15 behind the edge; the ring has room for 513 |
+| Latents, pooled keys | By position. All before v come from right tokens; those at v and later are written again before anything reads them (masks, and only groups before the own one are candidates) |
+| Engram history | The reload takes the last three tokens from the adapter's ids up to v. Feeds of dropped passes are answered and not used, as after a forced step today |
+| Seeds | t(q) depends on the logits of q, the seed and q. The logits are the same bits for any number of rows (test_spec), so the cut of the passes does not matter. A step of the one-user or 16-user program in between has other rounding, as between those two today |
+
+| Event | Thrown away | Then |
+|---|---|---|
+| Reply ends, abort, preemption | the buffer and up to two passes under way | the adapter submits no more before it releases the slot. What still runs writes only into blocks that were the slot's, and the device does it before anything of a later owner of these blocks |
+| Second user joins | the same | the new prompt waits for the passes under way, at most about 25 ms. All live rows then reload at v |
+| Reload with tokens in the buffer (sampling moves to the host, a prompt was read in between) | the same | the plugin has read all its steps before it reloads. The ordinary step starts at v with the ids given out |
+| One user left | nothing | reload: image load 0.4 ms, first pass with one row |
+
+A pass that is dropped costs time only while something else waits. While another prompt is read in chunks, every reload starts with a one-row pass (7.8 ms instead of 6.2): accepted, rare.
+The stand-in backend gets the same loop, with drafts right or wrong at will, wrong rows really written and the raw keys kept in 4 places, so that a broken rule shows on the host.
 
 ### State after a rejection
 Everything is addressed by position, so nothing is copied back:
@@ -396,8 +408,8 @@ Not run yet: a batch whose units do not fit (`HY41_SPEC_UNITS=40`; happens when 
 | Drafter: kernels (the pass's sources built a second time), weights, test against `ref/dfly.py` | 2.5-3 |
 | Accept and next pass on the device, confidence head, one trace for both programs | 1.5 |
 | Lists and last hidden state left by the pass | 0.5 |
-| Backend, adapter, stand-in backend, joining and leaving, served checks | 2.5-3 |
-| **Sum** | **7.5-9** |
+| Buffer and loop in the backend, stand-in with the same loop, joining and leaving, served checks | 2-2.5 |
+| **Sum** | **7-8.5** |
 
 Spent before this: 1.6 h (bound), about 3 h (pass), about 2 h (reference, acceptance, design). Order: drafter against the reference, loop, serving; off by default until the
 API tests and the same-text check pass. It speeds up one user only: at 16 users the experts are most of the step and grow with every row.
@@ -405,5 +417,5 @@ API tests and the same-text check pass. It speeds up one user only: at 16 users 
 ## Uncertain
 - **The drafter's time** (0.72 ms + 0.035 per draft) is computed from DRAM rates and the pass's latencies. Each 0.3 ms more costs 3 %.
 - **Sending the other program's kernels** (0.03-0.1 ms a pass) is an estimate.
-- **32K and up**: acceptance is measured to about 4200 tokens. The drafter sees 2048 positions, chosen by the target, at any length.
+- **32K and up**: acceptance is measured to about 4200 tokens. The drafter sees 2048 positions, chosen by the target, at any length. To be measured at 32768 on long32k's model-written part, with the pass time there.
 - **Texts**: four, all long science answers with thinking. The six short texts range from 2.2 (prose) to 4.1 (tool call) tokens per pass.
