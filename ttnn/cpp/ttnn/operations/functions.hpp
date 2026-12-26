@@ -501,7 +501,7 @@ static Tensor uniform(T low, T high, const ttnn::Shape& shape, const Layout layo
         // uniform_int_distribution can't take 8-bit types, so draw uint32 and narrow.
         auto rand_value = std::bind(
             std::uniform_int_distribution<uint32_t>(static_cast<uint32_t>(low), static_cast<uint32_t>(high)),
-            RANDOM_GENERATOR);
+            std::ref(RANDOM_GENERATOR));
         std::ranges::generate(output_buffer, [&] { return static_cast<T>(rand_value()); });
     } else {
         static_assert(sizeof(T) == 0, "uniform: unsupported element type");
