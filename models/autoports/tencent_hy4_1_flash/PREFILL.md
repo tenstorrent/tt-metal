@@ -93,6 +93,19 @@ Rounding, from the goldens of layers 0, 2, 5, 11 (mixed4k, code, first 2048 toke
 alone is off by 4-8 % by the weights' formats. Not included: the partial sums of the chips can be larger than their sum, then the error is
 too. To be decided with the profile of X.
 
+### Sparse attention past position 2048: prediction and plan (2026-12-26 10:40, before n1_lengths ran)
+
+Predicted time of a full 2048 chunk of the whole model on X, from 256 ms measured at position 0: at 2048 279 ms, at 32K 333-343, at 131K
+380-395, near 1M 640-660. Past 4K it rests on extrapolated group counts (real selections at 32K: only the last 16 tokens of long32k) and
+on scoring times measured with made-up keys. n1_lengths repeats a text at 131K and 1M; its scores may not be typical.
+
+| Order | Remedy | Expected per 2048 chunk, ms | Bits | State |
+|---|---|---|---|---|
+| 0 | probes: clocks inside the scoring; really chosen groups of a full chunk of long32k | - | - | approved |
+| 1 | choice: skip entries below the lowest of the chips' 128th best | 1-2 at 2048-4096, 7 from 32K | same sets | to be written |
+| 2 | scores: a histogram bounds the cut, one cut at the end, a second portion under way | 13 at 32K, 39 at 131K, 159 near 1M | same sets | only if the probe confirms the cause |
+| 3 | fixed cost per pass: weights kept in L1 over the four passes | 5 past 2048, 2.3 at 0 | same | after 2 |
+
 ### Chunks that start at any 256 edge (p_edge, served build 6589ac86be5)
 
 As behind a cached prefix; until then only prompts with chunks from multiples of 2048 had been judged. All seven pass, repeats equal.
