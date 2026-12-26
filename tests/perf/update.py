@@ -11,9 +11,9 @@ missing or errored case refuses the whole update unless forced. Updates never ru
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from tests.perf.compare import ERROR, MISSING, NEW, REGRESSION, STALE, CaseResult, Comparison
+from tests.perf.compare import ERROR, MISSING, NEW, PASS, REGRESSION, STALE, CaseResult, Comparison
 from tests.perf.contract import MetricSpec
 from tests.perf.golden import Environment, Golden
 
@@ -35,6 +35,16 @@ class UpdatePlan:
 def refuse_in_ci() -> None:
     if os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"):
         raise UpdateRefused("golden updates are never run in CI; update from a CI run with `--from-run` locally")
+
+
+def keep_confirmed_stale(comparison: Comparison, confirming: Comparison) -> Comparison:
+    """``comparison`` with STALE cases that are not also STALE in ``confirming`` passed, so they are not written."""
+    confirmed = {(r.case, r.metric) for r in confirming.results if r.status == STALE}
+    results = [
+        replace(r, status=PASS, first_status=STALE) if r.status == STALE and (r.case, r.metric) not in confirmed else r
+        for r in comparison.results
+    ]
+    return Comparison(results=results, config_errors=list(comparison.config_errors))
 
 
 def _closest_to_golden(result: CaseResult) -> float:

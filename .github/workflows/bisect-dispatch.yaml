@@ -25,6 +25,14 @@ on:
           - BH-LoudBox
           - BH-Quietbox-2
           - topology-6u
+          # Bare-metal perf runners (sku_config.yaml wh_n300_perf, bh_p150_perf), for perf bisects.
+          - N300-perf
+          - P150-perf
+          # The runners of sku_config.yaml wh_n150_civ2, wh_n300_civ2 and bh_p150b_civ2, for runtime unit and
+          # sanity bisects.
+          - N150-civ2
+          - N300-civ2
+          - P150b-civ2
         description: "Runner Type Label"
       commit-range:
         required: true
@@ -54,10 +62,16 @@ on:
         type: string
         default: ""
         description: "Comma-separated list of commits to automatically skip (e.g., abc123,def456)"
+      issue-number:
+        required: false
+        type: string
+        default: ""
+        description: "Issue to post the result on (set by runtime-perf-watch.yaml)"
 
 permissions:
   actions: write
   contents: write
+  issues: write
 
 run-name: "Bisect on ${{ inputs.runner-label }}"
 jobs:
@@ -72,12 +86,25 @@ jobs:
     steps:
       - id: config
         shell: bash
+        env:
+          RUNNER_LABEL: ${{ inputs.runner-label }}
         run: |
-          RUNNER_LABEL="${{ inputs.runner-label }}"
-
           # Determine runs-on labels based on runner type
 
-          if [[ "$RUNNER_LABEL" == "topology-6u" ]] || [[ "$RUNNER_LABEL" == "BH-LoudBox" ]] || [[ "$RUNNER_LABEL" == "BH-Quietbox-2" ]]; then
+          if [[ "$RUNNER_LABEL" == "N150-civ2" ]]; then
+            RUNS_ON='["tt-ubuntu-2204-N150-viommu-stable"]'
+          elif [[ "$RUNNER_LABEL" == "N300-civ2" ]]; then
+            RUNS_ON='["tt-ubuntu-2204-N300-viommu-stable"]'
+          elif [[ "$RUNNER_LABEL" == "P150b-civ2" ]]; then
+            RUNS_ON='["tt-ubuntu-2204-P150b-stable"]'
+          elif [[ "$RUNNER_LABEL" == "N300-perf" ]]; then
+            # Same labels as the wh_n300_perf SKU in .github/sku_config.yaml, so a perf bisect
+            # measures on the machine class its golden was recorded on.
+            RUNS_ON='["N300", "in-service", "bare-metal", "pipeline-perf"]'
+          elif [[ "$RUNNER_LABEL" == "P150-perf" ]]; then
+            # Same labels as the bh_p150_perf SKU.
+            RUNS_ON='["in-service", "arch-blackhole", "P150", "pipeline-perf"]'
+          elif [[ "$RUNNER_LABEL" == "topology-6u" ]] || [[ "$RUNNER_LABEL" == "BH-LoudBox" ]] || [[ "$RUNNER_LABEL" == "BH-Quietbox-2" ]]; then
             # Galaxy/topology-6u runners, BH-LoudBox, and BH-Quietbox-2 require bare-metal (not cloud-virtual-machine)
             RUNS_ON='["'$RUNNER_LABEL'", "in-service", "bare-metal"]'
           elif [[ "$RUNNER_LABEL" =~ ^(N150|N300|P150|P100|config-t3000)$ ]]; then
@@ -91,7 +118,7 @@ jobs:
           fi
 
           # Determine architecture name based on runner type
-          if [[ "$RUNNER_LABEL" =~ ^(N150|N300|config-t3000|topology-6u)$ ]] || [[ "$RUNNER_LABEL" == *"wormhole_b0"* ]]; then
+          if [[ "$RUNNER_LABEL" =~ ^(N150|N300|N300-perf|N150-civ2|N300-civ2|config-t3000|topology-6u)$ ]] || [[ "$RUNNER_LABEL" == *"wormhole_b0"* ]]; then
             ARCH_NAME="wormhole_b0"
           else
             ARCH_NAME="blackhole"
@@ -107,6 +134,8 @@ jobs:
     if: ${{ !cancelled() && needs.determine-runner-config.result == 'success' }}
     timeout-minutes: 1440
     runs-on: ${{ fromJSON(needs.determine-runner-config.outputs.runs-on-labels) }}
+    outputs:
+      culprit: ${{ steps.bisect.outputs.culprit }}
     container:
       image: ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:latest
       env:
@@ -209,10 +238,11 @@ jobs:
       - name: Download Gist Script
         if: ${{ contains(inputs.test-script, 'gist.github.com') || contains(inputs.test-script, 'gist.githubusercontent.com') }}
         shell: bash
+        env:
+          GIST_URL: ${{ inputs.test-script }}
         run: |
           set -euo pipefail
-          echo "Downloading gist from ${{ inputs.test-script }}"
-          GIST_URL="${{ inputs.test-script }}"
+          echo "Downloading gist from ${GIST_URL}"
 
           # Extract gist ID and filename from various URL formats
           if [[ "$GIST_URL" =~ gist\.github\.com/([^/]+)/([a-f0-9]+) ]]; then
@@ -256,11 +286,15 @@ jobs:
       - name: Validate Inputs
         id: validate
         shell: bash
+        env:
+          COMMIT_RANGE: ${{ inputs.commit-range }}
+          TIMEOUT: ${{ inputs.timeout }}
+          ATTEMPTS: ${{ inputs.attempts }}
+          TEST_SCRIPT: ${{ inputs.test-script }}
         run: |
           set -euo pipefail
 
           # Parse commit range from combined input
-          COMMIT_RANGE='${{ inputs.commit-range }}'
           IFS=', ' read -r GOOD_COMMIT BAD_COMMIT <<< "$COMMIT_RANGE"
 
           # Validate parsed values
@@ -296,9 +330,6 @@ jobs:
           echo "✓ Good commit is an ancestor of bad commit"
 
           # Validate timeout and attempts
-          TIMEOUT='${{ inputs.timeout }}'
-          ATTEMPTS='${{ inputs.attempts }}'
-
           if [ -z "$TIMEOUT" ]; then
             echo "ERROR: Timeout must be provided"
             exit 1
@@ -335,7 +366,6 @@ jobs:
           echo "✓ Attempts: $ATTEMPTS"
 
           # Validate test-script is provided
-          TEST_SCRIPT='${{ inputs.test-script }}'
           if [ -z "$TEST_SCRIPT" ]; then
             echo "ERROR: test-script must be provided"
             exit 1
@@ -356,11 +386,21 @@ jobs:
           echo "bad-commit=$BAD_COMMIT" >> $GITHUB_OUTPUT
 
       - name: Run Git Bisect
+        id: bisect
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GIT_COMMITTER_NAME: "GitHub Actions"
           GIT_COMMITTER_EMAIL: "actions@github.com"
+          GOOD_COMMIT: ${{ steps.validate.outputs.good-commit }}
+          BAD_COMMIT: ${{ steps.validate.outputs.bad-commit }}
+          TIMEOUT: ${{ inputs.timeout }}
+          ATTEMPTS: ${{ inputs.attempts }}
+          TEST_SCRIPT: ${{ inputs.test-script }}
+          TRACY: ${{ inputs.tracy }}
+          ND_MODE: ${{ inputs.nd-mode }}
+          DOWNLOAD_ARTIFACTS: ${{ inputs.download-artifacts }}
+          SKIP_COMMITS: ${{ inputs.skip-commits }}
         run: |
           set -euo pipefail
           trap 'rm -rf ./build_bisect' EXIT
@@ -370,27 +410,15 @@ jobs:
           chmod +x ./build_bisect/tt_bisect.sh
           chmod +x ./build_bisect/download_artifacts.sh
 
-          # Use parsed values from validation step
-          GOOD_COMMIT='${{ steps.validate.outputs.good-commit }}'
-          BAD_COMMIT='${{ steps.validate.outputs.bad-commit }}'
-          TIMEOUT='${{ inputs.timeout }}'
-          ATTEMPTS='${{ inputs.attempts }}'
-
           # Determine which script to run based on test-script input
           SCRIPT_PATH=""
-          TEST_SCRIPT='${{ inputs.test-script }}'
 
           if [[ "$TEST_SCRIPT" == *"gist.github.com"* ]] || [[ "$TEST_SCRIPT" == *"gist.githubusercontent.com"* ]]; then
             # It's a gist URL, use the downloaded gist script
             SCRIPT_PATH="/work/bisect_gist_script.sh"
           else
-            # It's an inline command, write it to a temporary script to avoid quoting issues
-            # Note: using heredoc with 'EOF' prevents variable expansion
-            cat > /work/bisect_command_script.sh << 'EOF'
-          #!/bin/bash
-          set -eo pipefail
-          ${{ inputs.test-script }}
-          EOF
+            # It's an inline command; written verbatim from the environment, so quotes in it survive
+            printf '#!/bin/bash\nset -eo pipefail\n%s\n' "$TEST_SCRIPT" > /work/bisect_command_script.sh
             chmod +x /work/bisect_command_script.sh
             SCRIPT_PATH="/work/bisect_command_script.sh"
           fi
@@ -402,38 +430,43 @@ jobs:
           bisect_args+=(-g "$GOOD_COMMIT")
           bisect_args+=(-r "$ATTEMPTS")
 
-          if [[ "${{ inputs.tracy }}" == 'true' ]]; then
+          if [[ "$TRACY" == 'true' ]]; then
             bisect_args+=(-p)
           fi
-          if [[ "${{ inputs.nd-mode }}" == 'true' ]]; then
+          if [[ "$ND_MODE" == 'true' ]]; then
             bisect_args+=(-n)
           fi
-          if [[ "${{ inputs.download-artifacts }}" == 'true' ]]; then
+          if [[ "$DOWNLOAD_ARTIFACTS" == 'true' ]]; then
             bisect_args+=(-a)
           fi
 
-          if [[ "${{ inputs.skip-commits }}" != '' ]]; then
-            bisect_args+=(-c "${{ inputs.skip-commits }}")
+          if [[ -n "$SKIP_COMMITS" ]]; then
+            bisect_args+=(-c "$SKIP_COMMITS")
           fi
 
           bisect_args+=(-s "$SCRIPT_PATH")
 
           # Run bisect with clean, properly quoted arguments
           set +e
-          ./build_bisect/tt_bisect.sh "${bisect_args[@]}"
-          BISECT_EXIT_CODE=$?
+          ./build_bisect/tt_bisect.sh "${bisect_args[@]}" 2>&1 | tee /work/bisect_output.log
+          BISECT_EXIT_CODE=${PIPESTATUS[0]}
           set -e
 
+          # For the issue report job: the first bad commit, if one was found.
+          CULPRIT=$(sed -n 's/^FOUND IT: \([0-9a-f]\{40\}\) is the first bad commit.*/\1/p' /work/bisect_output.log | tail -n 1)
+          echo "culprit=${CULPRIT}" >> "$GITHUB_OUTPUT"
+          echo "exit-code=${BISECT_EXIT_CODE}" >> "$GITHUB_OUTPUT"
+
           # Handle exit codes
-          if [ $BISECT_EXIT_CODE -eq 2 ]; then
+          if [ "$BISECT_EXIT_CODE" -eq 2 ]; then
             echo "════════════════════════════════════════════════════════════════"
             echo "Bisect completed with exit code 2"
             echo "Likely outcome: No problematic commit found, only skipped commits remain"
             echo "════════════════════════════════════════════════════════════════"
             exit 0
-          elif [ $BISECT_EXIT_CODE -ne 0 ]; then
+          elif [ "$BISECT_EXIT_CODE" -ne 0 ]; then
             echo "Bisect failed with exit code $BISECT_EXIT_CODE"
-            exit $BISECT_EXIT_CODE
+            exit "$BISECT_EXIT_CODE"
           fi
 
       - name: Upload ND results CSV
@@ -443,3 +476,52 @@ jobs:
           name: bisect-nd-results
           path: docker-job/bisect_nd_results.csv
           if-no-files-found: ignore
+
+  # Only for bisects started by runtime-perf-watch.yaml: post the outcome on its issue and, when a
+  # culprit was found, assign its author and ask the autofix agent for an analysis comment.
+  report-to-issue:
+    needs: [test-dispatch]
+    if: ${{ always() && inputs.issue-number != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ inputs.issue-number }}
+      CULPRIT: ${{ needs.test-dispatch.outputs.culprit }}
+      RESULT: ${{ needs.test-dispatch.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      COMMIT_RANGE: ${{ inputs.commit-range }}
+      RUNNER_LABEL: ${{ inputs.runner-label }}
+    steps:
+      - name: Post the bisect result
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::issue-number must be a number"; exit 1; }
+          login=""
+          if [[ "$CULPRIT" =~ ^[0-9a-f]{40}$ ]]; then
+            title=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CULPRIT}" --jq '.commit.message | split("\n")[0]')
+            login=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CULPRIT}" --jq '.author.login // empty')
+            [[ "$login" =~ ^[A-Za-z0-9-]+$ ]] || login=""
+            body=""
+            if [ -n "$login" ]; then
+              body="@${login}, the bisect points at your commit; please fix or revert it."$'\n\n'
+            fi
+            body+="Bisect on \`${RUNNER_LABEL}\` found the first bad commit: ${CULPRIT} (${title}). [Bisect run](${RUN_URL})."
+            body+=$'\n\n'"If nobody acts on this issue within the grace period, an AI-drafted fix may follow for review."
+            body+=$'\n\n'"<!-- runtime-perf-culprit:${CULPRIT} -->"
+          else
+            body="Bisect on \`${RUNNER_LABEL}\` for \`${COMMIT_RANGE}\` ended (${RESULT}) without a first bad commit. [Bisect run](${RUN_URL})."
+          fi
+          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "$body"
+          if [ -n "$login" ]; then
+            # Authors without access to the repository cannot be assigned; the mention above still reaches them.
+            gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --add-assignee "$login" ||
+              echo "::warning::could not assign @${login} to #${ISSUE}"
+          fi
+      # Analysis only: a comment for the author. A fix PR starts later, from runtime-perf-watch.yaml, only if
+      # nobody acts on the issue within the grace period.
+      - name: Ask the autofix agent for an analysis
+        if: ${{ needs.test-dispatch.outputs.culprit != '' }}
+        run: |
+          gh workflow run runtime-perf-autofix-agent.yaml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f issue-number="$ISSUE" -f culprit="$CULPRIT" -f mode=analysis
