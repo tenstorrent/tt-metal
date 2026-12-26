@@ -57,10 +57,14 @@ def main(eng):  # reads of the L1 buffer are 0.5 GB: few of them
             tab = None
         u = StepOnly(m, Weights(m, ck), tab, items)
         d = u.d
+        print("RES loaded")
         u.force(prompt, pos0, sampling=Sampling(T, seed))
-        first = u.step()  # compiles
+        u.step()  # compiles
+        print("RES submitted")
         bad = d.stuck_report()
+        print("RES first step done")
         u.capture()
+        print("RES traced")
         for i in range(1, STEPS):
             u.step()
         steps = d.last(M.HIST, 1024)[1 : STEPS + 1].tolist()
