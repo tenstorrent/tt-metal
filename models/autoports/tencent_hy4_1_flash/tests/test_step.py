@@ -9,7 +9,23 @@ from models.autoports.tencent_hy4_1_flash.tests.test_dec import gumbel, hc_ref
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as D
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
 from models.autoports.tencent_hy4_1_flash.tt.decode.sampling import seeds
+from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
+from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
+
+
+class StepOnly(OneUser):
+    """an item list without attention; without tables also without the host's loop"""
+
+    def __init__(self, m, weights, tables, items):
+        self.items = items
+        real, D.half_layers = D.half_layers, lambda *a, **k: items
+        try:
+            super().__init__(m, weights, tables, [0], bail=60_000_000)
+        finally:
+            D.half_layers = real
 
 
 def engram_add(ck, l, s, v, w={}):
@@ -33,43 +49,37 @@ def main(eng):  # reads of the L1 buffer are 0.5 GB: few of them
     items = [(D.START, 1 if eng else 0)] + ([(D.ENG, 1)] if eng else []) + [(D.HEAD, 42)]
     STEPS, prompt, pos0, T, seed = 24, [791, 6864, 315], 131070, 0.9, 0x123456789ABCDEF0
     with mesh("FABRIC_1D_RING", trace=60_000_000) as m:
-        d = D.Decode(m, ck, items, bail=60_000_000)
-        d.upload()
-        loop = None
         if eng:
-            from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
-
             t0 = time.time()
             tab = E.Tables(ram=False, populate=False, keep_warm=0)
-            a, b = (m.worker_core_from_logical_core(ttnn.CoreCoord(*c)) for c in ((0, 0), (10, 9)))
-            loop = E.TokenLoop(tab, list(m.get_device_ids()), [(a.x, a.y, b.x, b.y, d.l1.buffer_address() + M.EVR + i * M.EVS) for i in range(4)], max_bucket=16)
-            d.host_page = loop.host_addr(0)
-            print(f"RES engram tables and loop in {time.time() - t0:.1f} s")
-            loop.reload(1, [prompt], [1])
-        d.reload(prompt[-1], pos0, 1, temperature=T, seed=seed)
-        d.run()  # compiles; also the first step
-        print("RES compiled and run")
+            print(f"RES engram tables in {time.time() - t0:.1f} s")
+        else:
+            tab = None
+        u = StepOnly(m, Weights(m, ck), tab, items)
+        d = u.d
+        u.force(prompt, pos0, sampling=Sampling(T, seed))
+        first = u.step()  # compiles
         bad = d.stuck_report()
-        tr = ttnn.begin_trace_capture(m, cq_id=0)
-        d.run()
-        ttnn.end_trace_capture(m, tr, cq_id=0)
+        u.capture()
         for i in range(1, STEPS):
-            ttnn.execute_trace(m, tr, cq_id=0, blocking=False)
+            u.step()
         steps = d.last(M.HIST, 1024)[1 : STEPS + 1].tolist()
         lg = d.read_logits()
         hdr = d.last(M.HDR, 16 + 256)
-        t0 = time.perf_counter()
         n = 200
+        t0 = time.perf_counter()
         for i in range(n):
-            ttnn.execute_trace(m, tr, cq_id=0, blocking=False)
+            u.step()
         ttnn.synchronize_device(m)
         print(f"RES traced loop: {(time.perf_counter() - t0) / n * 1e6:.1f} us per step")
         bad |= d.stuck_report()
-        if loop:
-            seen = [int(loop.tokens(2 + i)[0]) for i in range(max(0, STEPS - 8), STEPS)]
-            print("RES tokens published to the host equal the device's:", seen == [s for s in steps[max(0, STEPS - 8) :]])
-            ok &= seen == steps[max(0, STEPS - 8) :]
-            loop.close()
+        if eng:
+            got = [u.token(u.feed - i) for i in range(8)]
+            want = d.last(M.HIST, 1024)
+            same = got == [int(want[(u.feed - 1 - i) & 1023]) for i in range(8)]
+            print("RES tokens published to the host equal the device's:", same)
+            ok &= same
+        u.close()
     # the same on the host, from the device's tokens
     hc = D.Hc(ck)
     hist, agree = list(prompt), []

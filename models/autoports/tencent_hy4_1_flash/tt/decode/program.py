@@ -7,8 +7,8 @@ import torch
 
 import ttnn
 from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
-from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
+from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels/")
 GRID = [(x, y) for y in range(10) for x in range(11)]
@@ -133,22 +133,17 @@ def half_layers(layers, start=False, head=False):
 class Decode:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0, rings=1):
+    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0, weights=None, rings=1):
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
         assert M.RINGS + (slots[0] + slots[1]) * BURST + APRON <= M.EVR
         self.size = M.EVR + 4 * M.EVS
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
         self.ix = {c: i for i, c in enumerate(GRID)}
-        self.weights, self.off = {}, {}
-        for l in sorted({l for k, l in items if k != START}):
-            img, self.off[l] = I.load(l)
-            a = torch.from_numpy(np.array(img).reshape(4, 1, -1, BURST).view(np.int32))
-            self.weights[l] = ttnn.from_torch(a, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
-        self.emb, self.hc = None, Hc(ck)
-        if any(k == START for k, _ in items):
-            e = ck.raw("model.embed_tokens.weight").float().numpy()
-            self.emb = ttnn.from_torch(torch.from_numpy(bf16(e).view(np.int16).reshape(1, 1, -1, 3072).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
+        self.w = (weights or Weights(m, ck)).layers(sorted({l for k, l in items if k != START}))
+        self.weights, self.off = self.w.buf, self.w.off
+        self.hc = Hc(ck)
+        self.emb = self.w.embedding() if any(k == START for k, _ in items) else None
         self._constants(ck)
         self.host_page = 0  # TokenLoop.host_addr(0): where chip 0 publishes the sampled tokens
         one = lambda n: torch.zeros((1, n), dtype=torch.int32)

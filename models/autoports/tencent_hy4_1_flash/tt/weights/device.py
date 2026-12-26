@@ -1,0 +1,46 @@
+"""The weight image of all layers, the LM head and the embedding on the devices: one copy, used by every program."""
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import torch
+
+import ttnn
+from . import image as I
+from . import layout as L
+
+
+class Weights:
+    """buf[l]: interleaved DRAM buffer (16 KB pages) per layer, L.HEAD for the LM head; off[l]: offsets inside a bank;
+    emb: embedding rows, bf16, one per 6144 B page, on every chip"""
+
+    def __init__(self, m, ck=None):
+        self.m, self.ck, self.buf, self.off, self.emb = m, ck, {}, {}, None
+
+    def _up(self, a, sharded):
+        mm = ttnn.ShardTensorToMesh(self.m, dim=0) if sharded else ttnn.ReplicateTensorToMesh(self.m)
+        return ttnn.from_torch(torch.from_numpy(a), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mm)
+
+    def layers(self, ls, readers=3):
+        """loads what is not there yet; files are read ahead by a few threads"""
+        ls = [l for l in ls if l not in self.buf]
+
+        def read(l):
+            img, off = I.load(l)
+            return np.fromfile(img.filename, np.int32).reshape(4, 1, -1, I.PAGE // 4), off
+
+        with ThreadPoolExecutor(readers) as ex:
+            todo = [ex.submit(read, l) for l in ls[:readers]]
+            for i, l in enumerate(ls):
+                a, self.off[l] = todo[i].result()
+                todo[i] = None  # a layer is 2.2 GB
+                if i + readers < len(ls):
+                    todo.append(ex.submit(read, ls[i + readers]))
+                self.buf[l] = self._up(a, True)
+        return self
+
+    def embedding(self):
+        if self.emb is None:
+            e = self.ck.raw("model.embed_tokens.weight")  # bf16 in the checkpoint: no conversion
+            self.emb = self._up(e.view(torch.int16).numpy().reshape(1, 1, -1, 3072).view(np.int32), False)
+        return self.emb
