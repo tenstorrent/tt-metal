@@ -2642,3 +2642,15 @@ program lengths against the original transfer.
   and ordinary writers. Sender mocks passed again after moving
   the receive slot. Eighteen SFPI builds included both grouped
   expert lengths with the existing stage timers.
+
+### Owner integration, 23:42 UTC
+
+Estimate 0.18 agent-hours through a joined check. Projected gain
+0.64 ms T128 and 6.84 ms T1024. Run `tt.test_prompt_owner`
+with the regular 256,000,000-byte trace region. Capture both
+transports in one allocation after warming all schedules. Switch
+only the prefill traces. Check all sampled IDs, prompt and
+three follow-up logits, state after selected lengths, prefix
+restoration, and packed clients including guard rows. Compare
+each packed call against independent unmodified serial traces
+on noncontiguous slots, with four forced continuations.
