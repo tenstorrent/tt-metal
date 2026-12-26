@@ -39,15 +39,25 @@ inline void mamba_collect(uint32_t core, uint32_t base) {
     cb_push_back(4, 81);
 }
 
-inline auto mamba_lanes(uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr); }
-
-inline void mamba_transpose(uint32_t src, uint32_t dst, bool row_to_col) {
-    auto* s = mamba_lanes(src);
-    auto* d = mamba_lanes(dst);
-    for (uint32_t i = 0; i < 32; ++i) {
-        uint32_t row = (i & 15) + (i / 16) * 256;
-        uint32_t col = (i & 15) * 16 + (i / 16) * 512;
-        d[row_to_col ? col : row] = s[row_to_col ? row : col];
+template <bool row_to_col>
+inline void mamba_transpose(uint32_t src, uint32_t dst) {
+    auto* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+    auto* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    // Pack/unpack two BF16 lanes per access. A column value occupies
+    // the low half-word, and neither consumer reads the other columns.
+    for (uint32_t face = 0; face < 2; ++face) {
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t row = face * 128 + i;
+            const uint32_t col = face * 256 + i * 16;
+            if constexpr (row_to_col) {
+                const uint32_t v = s[row];
+                d[col] = v;
+                d[col + 8] = v >> 16;
+            } else {
+                d[row] = (s[col] & 0xffffu) | (s[col + 8] << 16);
+            }
+        }
     }
 }
 
@@ -119,8 +129,8 @@ inline void mixer(uint32_t core) {
                 noc_async_read(peer_addr(idx, src), dst, 32);
                 noc_async_read(peer_addr(idx, src + 512), dst + 512, 32);
             }
-            mamba_transpose(x + j * 32, base, true);
-            mamba_transpose(projected + lane * 2048 + j * 32, base + 2048, true);
+            mamba_transpose<true>(x + j * 32, base);
+            mamba_transpose<true>(projected + lane * 2048 + j * 32, base + 2048);
             noc_async_read_barrier();
             cb_push_back(18, 10);
             if (j == 0) {
@@ -136,7 +146,7 @@ inline void mixer(uint32_t core) {
                 }
             }
             cb_wait_front(20, 1);
-            mamba_transpose(get_read_ptr(20), local + j * 32, false);
+            mamba_transpose<false>(get_read_ptr(20), local + j * 32);
             cb_pop_front(20, 1);
             // Assemble strided user rows into the primary worker's tile.
             if (core >= 32) {
@@ -160,7 +170,8 @@ inline void mixer(uint32_t core) {
     barrier(core);
     stamp(17);
     if (core < 32) {
-        for (uint32_t i = core & 16; i < (core & 16) + 16; ++i) {
+        for (uint32_t k = 0; k < 16; ++k) {
+            const uint32_t i = (core & 16) + ((core + k) & 15);
             mamba_pull(i, get_write_ptr(28), get_write_ptr(21) + i * 2048);
         }
         noc_async_read_barrier();
@@ -175,7 +186,8 @@ inline void mixer(uint32_t core) {
     barrier(core);
     stamp(18);
     if (core < 84) {
-        for (uint32_t i = 0; i < 32; ++i) {
+        for (uint32_t k = 0; k < 32; ++k) {
+            const uint32_t i = (core + k) & 31;
             mamba_pull(i, get_read_ptr(27), get_write_ptr(5) + i * 2048);
         }
         noc_async_read_barrier();
