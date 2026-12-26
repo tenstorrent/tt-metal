@@ -8,76 +8,28 @@
 #include <limits>
 
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
-#include "ckernel_sfpu_add.h"
 #include "ckernel_sfpu_conversions.h"
-#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_recip.h"
+#include "llk_defs.h"
+#include "llk_math_eltwise_sfpu_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// True when calculate_sfpu_binary_two_row can serve the call: a single-instruction op with no
-// bf16 rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
-// instead; every caller passes 8 rows per face.
-template <BinaryOp BINOP, bool bf16_rounding, int ITERATIONS>
-inline constexpr bool use_two_row_binary =
-    (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL) && !bf16_rounding &&
-    ITERATIONS % 2 == 0;
+// ADD/SUB/RSUB/MUL body recorded once per call and replayed per SFP row pair: SFPLOAD x2, SFPADD or SFPMUL, SFPSTORE.
+constexpr std::uint32_t SFPU_BINARY_REPLAY_START = 0;
+constexpr std::uint32_t SFPU_BINARY_REPLAY_LEN = 8;
+
+// SFPADD instr_mod1 bit 1 negates lreg_c, so a - b is one SFPADD.
+constexpr std::uint32_t SFPU_BINARY_MOD1_NEGATE_C = 0x2;
 
 /**
- * @brief ADD/SUB/MUL over two Dest rows per iteration.
- *
- * A row that takes no bf16 rounding is load, load, op, store, and the SFPU stalls on the
- * op -> store dependency on every row. Two rows per iteration, the pattern ckernel_sfpu_addcmul.h
- * uses, let the second row's op fill that stall: SFPLOAD x4, op x2, SFPSTORE x2 and one TTINCRWC
- * per two rows. Identical instructions on identical operands, only the issue order changes, so
- * the results are bit-identical to the one-row body.
- *
- * @tparam BINOP: ADD, SUB or MUL
- * @tparam ITERATIONS: number of sfpi rows to process (even)
- * @tparam TILE_SHAPE: destination tile shape used to calculate operand offsets
- */
-template <BinaryOp BINOP, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
-inline void calculate_sfpu_binary_two_row(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    static_assert(
-        use_two_row_binary<BINOP, false /*bf16_rounding*/, ITERATIONS>,
-        "two rows per iteration: ADD/SUB/MUL over an even row count");
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
-    const std::uint32_t off_in1 = dst_index_in1 * dst_tile_size_sfpi;
-    const std::uint32_t off_out = dst_index_out * dst_tile_size_sfpi;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d += 2) {
-        sfpi::vFloat a_in0 = sfpi::dst_reg[off_in0];
-        sfpi::vFloat a_in1 = sfpi::dst_reg[off_in1];
-        sfpi::vFloat b_in0 = sfpi::dst_reg[off_in0 + 1];
-        sfpi::vFloat b_in1 = sfpi::dst_reg[off_in1 + 1];
-        sfpi::vFloat a_res;
-        sfpi::vFloat b_res;
-        if constexpr (BINOP == BinaryOp::ADD) {
-            a_res = a_in0 + a_in1;
-            b_res = b_in0 + b_in1;
-        } else if constexpr (BINOP == BinaryOp::SUB) {
-            a_res = a_in0 - a_in1;
-            b_res = b_in0 - b_in1;
-        } else {
-            a_res = a_in0 * a_in1;
-            b_res = b_in0 * b_in1;
-        }
-        sfpi::dst_reg[off_out] = a_res;
-        sfpi::dst_reg[off_out + 1] = b_res;
-        sfpi::dst_reg += 2;
-    }
-}
-
-/**
- * @brief LLK caller for binary SFPU operations: ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16.
+ * @brief One face of a binary SFPU op: DIV, XLOGY, NEXTAFTER, NEXTAFTER_BF16, and ADD/SUB/RSUB with bf16 RNE narrowing.
  *
  * @note DIV special cases (matching BH semantics):
  *   - 0 / 0 -> NaN
@@ -93,7 +45,7 @@ inline void calculate_sfpu_binary_two_row(
  *
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
  * @tparam BINOP: selects which binary op to compute
- * @tparam ITERATIONS: number of sfpi rows to process (one call per face)
+ * @tparam ITERATIONS: number of sfpi rows to process (one face)
  * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB). NEXTAFTER
  *         requires it: a 16-bit Dest keeps only the high half of its fp32 step (NEXTAFTER_BF16 is that op).
  * @tparam dst_rounding_mode: bf16 narrowing applied to ADD/SUB/RSUB results (no-op if is_fp32_dest_acc_en).
@@ -107,13 +59,13 @@ template <
     bool is_fp32_dest_acc_en,
     DstRoundingMode dst_rounding_mode = DstRoundingMode::Default,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
-inline void calculate_sfpu_binary(
+inline void calculate_sfpu_binary_face(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
         BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL ||
             BINOP == BinaryOp::DIV || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER ||
             BINOP == BinaryOp::NEXTAFTER_BF16,
-        "calculate_sfpu_binary only supports ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16");
+        "calculate_sfpu_binary_face only supports ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16");
     static_assert(
         dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
             BINOP == BinaryOp::RSUB,
@@ -121,19 +73,8 @@ inline void calculate_sfpu_binary(
     static_assert(
         BINOP != BinaryOp::NEXTAFTER || is_fp32_dest_acc_en,
         "NEXTAFTER needs a 32-bit Dest (fp32_dest_acc_en); use NEXTAFTER_BF16 on a 16-bit Dest");
-    // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does
-    // (no narrowing), DIV always does on a 16-bit Dest and is excluded by use_two_row_binary.
+    // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; DIV always does on a 16-bit Dest.
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
-    if constexpr (BINOP == BinaryOp::ADD && !round_to_bf16_rne) {
-        // Through the op type, with the implied (Default) format; it walks two rows per iteration itself.
-        SfpuDestOp<AddFloatMath<>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
-            dst_index_in0, dst_index_in1, dst_index_out);
-        return;
-    }
-    if constexpr (use_two_row_binary<BINOP, round_to_bf16_rne, ITERATIONS>) {
-        calculate_sfpu_binary_two_row<BINOP, ITERATIONS, TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
-        return;
-    }
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
     [[maybe_unused]] constexpr float nan = std::numeric_limits<float>::quiet_NaN();
@@ -239,6 +180,95 @@ inline void calculate_sfpu_binary(
 }
 
 /**
+ * @brief LLK caller for binary SFPU operations: ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16, over
+ *        the faces selected by @p vector_mode.
+ *
+ * ADD/SUB/RSUB/MUL with no bf16 narrowing and a whole face of rows (ITERATIONS == 8) record their four-instruction
+ * body once per call and replay it once per SFP row pair through @ref _llk_math_eltwise_sfpu_replay_faces_; the
+ * SFPSTORE advances Dest through ADDR_MOD_6, programmed by @ref sfpu_binary_init. DIV, XLOGY, NEXTAFTER,
+ * NEXTAFTER_BF16, the NearestEven forms and any other row count run @ref calculate_sfpu_binary_face per face.
+ *
+ * The template parameters follow the BH order, so one Compute API call compiles on every arch;
+ * TILE_SHAPE is Quasar-only and comes last.
+ *
+ * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
+ * @tparam BINOP: selects which binary op to compute
+ * @tparam ITERATIONS: number of sfpi rows per face; the replayed forms need 8 (a whole face)
+ * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB)
+ * @tparam dst_rounding_mode: bf16 narrowing applied to ADD/SUB/RSUB results (no-op if is_fp32_dest_acc_en).
+ *         DIV ignores this and always rounds RNE, to match BH semantics.
+ * @tparam TILE_SHAPE: destination tile shape used to calculate operand offsets
+ * @param vector_mode: faces to process (RC, R, C, or one face)
+ */
+template <
+    [[maybe_unused]] bool APPROXIMATION_MODE,
+    BinaryOp BINOP,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    DstRoundingMode dst_rounding_mode = DstRoundingMode::Default,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline void calculate_sfpu_binary(
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode) {
+    static_assert(
+        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL ||
+            BINOP == BinaryOp::DIV || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER ||
+            BINOP == BinaryOp::NEXTAFTER_BF16,
+        "calculate_sfpu_binary only supports ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16");
+    static_assert(
+        dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
+            BINOP == BinaryOp::RSUB,
+        "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
+    constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
+    // The replayed body walks whole faces; a partial count (the fuser passes iterations // 4) keeps the per-face path.
+    if constexpr (
+        BINOP == BinaryOp::DIV || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER ||
+        BINOP == BinaryOp::NEXTAFTER_BF16 || round_to_bf16_rne ||
+        ITERATIONS * ckernel::math::SFP_ROWS != ckernel::FACE_R_DIM) {
+        _llk_math_eltwise_sfpu_apply_vector_mode_(
+            calculate_sfpu_binary_face<
+                APPROXIMATION_MODE,
+                BINOP,
+                ITERATIONS,
+                is_fp32_dest_acc_en,
+                dst_rounding_mode,
+                TILE_SHAPE>,
+            vector_mode,
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out);
+    } else {
+        constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+        // RSUB is SUB with the operands swapped.
+        constexpr bool swap_operands = BINOP == BinaryOp::RSUB;
+        const std::uint32_t off_a = (swap_operands ? dst_index_in1 : dst_index_in0) * tile_stride;
+        const std::uint32_t off_b = (swap_operands ? dst_index_in0 : dst_index_in1) * tile_stride;
+        const std::uint32_t off_out = dst_index_out * tile_stride;
+
+        constexpr std::uint32_t ROW_PAIR_STEP = ckernel::math::SFP_ROWS;
+        TTI_REPLAY(SFPU_BINARY_REPLAY_START, SFPU_BINARY_REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+        TT_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, off_a);
+        TT_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, off_b);
+        TT_SFPLOAD(p_sfpu::LREG2, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, off_a + ROW_PAIR_STEP);
+        TT_SFPLOAD(p_sfpu::LREG3, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, off_b + ROW_PAIR_STEP);
+        if constexpr (BINOP == BinaryOp::MUL) {
+            TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /*instr_mod1*/);
+            TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG2, 0 /*instr_mod1*/);
+        } else {
+            constexpr std::uint32_t add_mod = (BINOP == BinaryOp::ADD) ? 0u : SFPU_BINARY_MOD1_NEGATE_C;
+            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG0, add_mod);
+            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG2, add_mod);
+        }
+        TT_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, off_out);
+        TT_SFPSTORE(p_sfpu::LREG2, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /*done*/, off_out + ROW_PAIR_STEP);
+
+        _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS / 2, SFPU_BINARY_REPLAY_START, SFPU_BINARY_REPLAY_LEN, 2 * ckernel::math::SFP_ROWS>(vector_mode);
+    }
+}
+
+/**
  * @brief Float binary compare on Dest: y = (x0 OP x1) ? 1.0f : 0.0f, OP one of SfpuType::eq/ne/lt/gt/le/ge.
  *
  * IEEE semantics: -0 and +0 compare equal, a NaN operand makes every ordering and eq false and ne true.
@@ -310,6 +340,7 @@ inline void calculate_binary_comp_fp32(
  *       RNE and forces 0 * x = 0, Quasar truncates and keeps the product (so 0 * inf is NaN here).
  *
  * @tparam BINOP: must be MUL; kept to match the BH signature
+ * @param vector_mode: faces to process (RC, R, C, or one face)
  */
 template <
     bool APPROXIMATION_MODE,
@@ -318,7 +349,10 @@ template <
     bool is_fp32_dest_acc_en,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void calculate_sfpu_binary_mul(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode) {
     static_assert(BINOP == BinaryOp::MUL, "calculate_sfpu_binary_mul computes MUL only");
     calculate_sfpu_binary<
         APPROXIMATION_MODE,
@@ -326,7 +360,7 @@ inline void calculate_sfpu_binary_mul(
         ITERATIONS,
         is_fp32_dest_acc_en,
         DstRoundingMode::Default,
-        TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
+        TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
 }
 
 /**
@@ -346,7 +380,7 @@ template <
 inline void calculate_sfpu_binary_div(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(BINOP == BinaryOp::DIV, "calculate_sfpu_binary_div computes DIV only");
-    calculate_sfpu_binary<
+    calculate_sfpu_binary_face<
         APPROXIMATION_MODE,
         BinaryOp::DIV,
         ITERATIONS,
@@ -358,7 +392,11 @@ inline void calculate_sfpu_binary_div(
 /**
  * @brief Initialisation hook for binary SFPU kernels.
  * For DIV, programs the Newton-Raphson reciprocal constant; for XLOGY, the 32-bit Dest log constants in
- * vConstFloatPrgm0-2 (log_init); no-op for the other ops.
+ * vConstFloatPrgm0-2 (log_init); for ADD, SUB, RSUB and MUL, ADDR_MOD_6 for the replayed store of
+ * @ref calculate_sfpu_binary; no-op for the other ops.
+ *
+ * @note ADD, SUB, RSUB and MUL: ADDR_MOD_6 and replay slots 0..3 are shared, so run this init after any other SFPU
+ *       init and right before the op.
  *
  * @tparam APPROXIMATION_MODE: forwarded to the op-specific init
  * @tparam BINOP: selects which op's init to run
@@ -371,6 +409,9 @@ inline void sfpu_binary_init() {
         _init_reciprocal_</*APPROXIMATION_MODE=*/false>();
     } else if constexpr (BINOP == BinaryOp::XLOGY) {
         log_init<APPROXIMATION_MODE, false /*FAST_APPROX*/, true /*is_fp32_dest_acc_en*/>();
+    } else if constexpr (
+        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL) {
+        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
     }
 }
 

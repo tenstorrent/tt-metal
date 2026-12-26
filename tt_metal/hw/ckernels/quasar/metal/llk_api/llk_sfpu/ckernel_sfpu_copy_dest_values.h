@@ -49,17 +49,31 @@ template <
 inline void copy_dest_value(
     const std::uint32_t dst_index_in,
     const std::uint32_t dst_index_out,
-    [[maybe_unused]] const std::uint32_t dst_index_unused) {
+    [[maybe_unused]] const std::uint32_t dst_index_unused,
+    const VectorMode vector_mode = VectorMode::None) {
     constexpr std::uint32_t SFPMEM_MODE = _sfpu_sfpmem_type_<DATA_FORMAT>();
     constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t in_offset = dst_index_in * tile_stride;
     const std::uint32_t out_offset = dst_index_out * tile_stride;
 
+    if constexpr (ITERATIONS * ckernel::math::SFP_ROWS == ckernel::FACE_R_DIM && (ITERATIONS % 2 == 0)) {
+        constexpr std::uint32_t ROW_PAIR_STEP = ckernel::math::SFP_ROWS;
+        TTI_REPLAY(0, 4, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+        TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset);
+        TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset + ROW_PAIR_STEP);
+        TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, out_offset);
+        TT_SFPSTORE(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_6, 0 /* done */, out_offset + ROW_PAIR_STEP);
+        _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS / 2, 0, 4, 2 * ROW_PAIR_STEP>(vector_mode);
+    } else {
+        auto run_face = [&]() {
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        const std::uint32_t row = static_cast<std::uint32_t>(d) * ckernel::math::SFP_ROWS;
-        TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset + row);
-        TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, out_offset + row);
+            for (int d = 0; d < ITERATIONS; d++) {
+                const std::uint32_t row = static_cast<std::uint32_t>(d) * ckernel::math::SFP_ROWS;
+                TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset + row);
+                TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, out_offset + row);
+            }
+        };
+        _llk_math_eltwise_sfpu_apply_vector_mode_(run_face, vector_mode);
     }
 }
 
@@ -96,7 +110,9 @@ inline void copy_dest_value(
 }
 
 /** @brief No-op init; Dest-to-Dest copy programs no SFPU constants. */
-inline void copy_dest_value_init() {}
+inline void copy_dest_value_init() {
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
+}
 
 }  // namespace sfpu
 }  // namespace ckernel

@@ -139,10 +139,10 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
  * @tparam REPLAY_LEN: Length of the recorded body.
  * @param vector_mode: Faces to process, as for @ref _llk_math_eltwise_sfpu_apply_vector_mode_.
  */
-template <int ITERATIONS, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN>
+template <int ITERATIONS, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN, int ROWS_PER_REPLAY = SFP_ROWS>
 inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(const VectorMode vector_mode)
 {
-    static_assert(ITERATIONS * SFP_ROWS == FACE_R_DIM, "a face must be exactly ITERATIONS replays");
+    static_assert(ITERATIONS * ROWS_PER_REPLAY == FACE_R_DIM, "a face must be exactly ITERATIONS replays");
     const auto replay_face = [](const int replays)
     {
 #pragma GCC unroll 8
