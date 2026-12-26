@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Prep core of q head h, compute: norm, gains and RoPE of q and of the block's k; attention inside the block; sum of all parts, division.
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/clear_rows.hpp"
 void kernel_main() {
     const uint32_t h = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::T16, d::A16);
@@ -24,11 +25,17 @@ void kernel_main() {
                 copy_tile(d::A16, (k ? d::P_K : d::P_Q) + i, i);
             }
             c::norm_rope(d::P_GAIN / 2 + 8 * l + 4 * k, d::P_ROPE / 2);
+            if (k && ROWS < 16) {  // keys no query may see: the mask's 0 does not cancel an exp that overflows
+                clear_rows_init();
+                for (uint32_t i = 0; i < 4; ++i) {
+                    clear_rows(i);
+                }
+            }
             c::begin_pack();
             if (k) {
                 if constexpr (ROWS == 16) {  // the upper halves of 32-row tiles; prep_n.cpp has zeroed the lower ones
                     c::put(d::A16, d::P_K32, 4, 0, 2);
-                } else {  // whole 32-row tiles, rows ROWS .. of DEST are zero; the packer's loop needs an init, a format change keeps it
+                } else {  // whole 32-row tiles, rows ROWS .. of DEST cleared; the packer's loop needs an init, a format change keeps it
                     pack_init(d::T16);
                     c::put(d::T16, k32, 4);
                     pack_init(d::A16);

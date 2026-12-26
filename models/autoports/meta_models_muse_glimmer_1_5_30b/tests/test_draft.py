@@ -130,8 +130,10 @@ def attention(rig, dr, g, ctx, hidden):
     q, k, v = (w(x).reshape(R, -1, 128) for x in "qkv")  # [row, head, 128]
     dq = dr.tiles([dr.sd[0]], 364, 32, False)[:, 0].reshape(4, R, 8, 128).transpose(0, 1).reshape(R, 32, 128); print(f"OUT   q: {err(dq, q / 128**0.5)}, heads {[round(float((dq[:, h] * 128**0.5 - q[:, h]).norm() / q[:, h].norm()), 3) for h in range(32)]}")
     P = DR.PREP
-    dk, dv = (dr.peek(P, u, 8192).to(torch.int64).to(torch.int32).contiguous().view(torch.bfloat16).float().reshape(4, 8, 4, 2, 2, 16, 16)[:, :, :, 0, :, :R].permute(0, 1, 4, 2, 3, 5).reshape(4, 8, R, 128)
-              for u in (240 + 128 // R, 240))  # the upper faces of 4 tiles of 32 rows
+    raw = [dr.peek(P, u, 8192).to(torch.int64).to(torch.int32).contiguous().view(torch.bfloat16).float().reshape(4, 8, 4, 2, 2, 16, 16) for u in (240 + 128 // R, 240)]
+    dk, dv = (t[:, :, :, 0, :, :R].permute(0, 1, 4, 2, 3, 5).reshape(4, 8, R, 128) for t in raw)  # the upper faces of 4 tiles of 32 rows
+    rest = [max(float(t[:, :, :, 0, :, R:].abs().max()) if R < 16 else 0.0, float(t[:, :, :, 1].abs().max())) for t in raw]
+    print(f"OUT   block k, v: largest value in the rows past {R}: {rest}"); assert rest == [0, 0], rest
     for name, x, ref in (("k", dk, k), ("v", dv, v)):
         print(f"OUT   block {name}: {err(x.permute(2, 0, 1, 3).reshape(R, 32, 128), ref.repeat_interleave(4, 1))}")
     slots, res = dr.tiles(P, 24, 125, False).reshape(4, 8, R, 25, 5, 32), []
