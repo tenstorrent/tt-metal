@@ -23,15 +23,24 @@ inline void append(uint32_t src, uint32_t addr, uint32_t row, uint32_t pos, uint
     }
 }
 
-inline void receive(uint32_t child) {
+// For one child, count the consumed pages and the lower levels of its
+// reduction tree. Each alternates state banks once. Both banks are
+// exactly one state, so the reader pointers always return to their base.
+inline uint32_t published_state(uint32_t pages, uint32_t child) {
+    uint32_t steps = 1 + (pages - 1 - child) / group;
+    for (uint32_t stride = 1; !(child & stride) && child + stride < workers(pages); stride *= 2) {
+        ++steps;
+    }
+    return steps % 2 ? 17 : 20;
+}
+
+inline void receive(uint32_t child, uint32_t state) {
     cb_reserve_back(23, 1);
     cb_reserve_back(24, 1);
     cb_reserve_back(25, 4);
-    // The three source CBs each contain exactly one full state, so their
-    // read pointers always wrap back to their base even after a merge.
-    noc_async_read(peer_addr(child, get_read_ptr(17)), get_write_ptr(23), 4096);
-    noc_async_read(peer_addr(child, get_read_ptr(18)), get_write_ptr(24), 4096);
-    noc_async_read(peer_addr(child, get_read_ptr(19)), get_write_ptr(25), 4 * 4096);
+    noc_async_read(peer_addr(child, get_read_ptr(state)), get_write_ptr(23), 4096);
+    noc_async_read(peer_addr(child, get_read_ptr(state + 1)), get_write_ptr(24), 4096);
+    noc_async_read(peer_addr(child, get_read_ptr(state + 2)), get_write_ptr(25), 4 * 4096);
     noc_async_read_barrier();
     cb_push_back(23, 1);
     cb_push_back(24, 1);
@@ -96,7 +105,7 @@ inline void mixer(uint32_t core) {
             if (lane + stride < n) {
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 1);
                 stamp(11 + level * 2);
-                receive(core + stride);
+                receive(core + stride, published_state(pages, lane + stride));
                 stamp(12 + level * 2);
             }
         }
