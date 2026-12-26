@@ -130,6 +130,8 @@ sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_rec
 // predecessor and each coefficient load serves both rows. Every lane is evaluated and only lanes with
 // t <= threshold are stored, so the floor fixup is not nested in the threshold v_if (no CC push/pop);
 // the other lanes (t > threshold, NaN) keep x.
+// Each row has its own variables: a vFloat array can stay in memory (as a fused binary_ng activation it does), which
+// SFPU values cannot.
 template <bool UNIT_BETA>
 sfpi_inline void softplus_bf16_two_rows(const float beta, const float beta_reciprocal, const float threshold) {
     // UNIT_BETA (beta == 1 and 1/beta == 1, the default) drops the two products by 1 and their runtime SFPLOADIs,
@@ -143,110 +145,77 @@ sfpi_inline void softplus_bf16_two_rows(const float beta, const float beta_recip
             return s * v;
         }
     };
-    sfpi::vFloat y[2], p[2];
-    sfpi::vInt k[2];
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        sfpi::vFloat x = sfpi::dst_reg[i];
-        y[i] = mul(beta, x);
-    }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        y[i] = sfpi::setsgn(y[i], 0) * sfpi::vConstFloatPrgm0 + SOFTPLUS_BF16_EXP_BIAS;
-    }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        y[i] = sfpi::max(y[i], 0.0f);
-    }
+    sfpi::vFloat y0 = mul(beta, sfpi::dst_reg[0]);
+    sfpi::vFloat y1 = mul(beta, sfpi::dst_reg[1]);
+    y0 = sfpi::setsgn(y0, 0) * sfpi::vConstFloatPrgm0 + SOFTPLUS_BF16_EXP_BIAS;
+    y1 = sfpi::setsgn(y1, 0) * sfpi::vConstFloatPrgm0 + SOFTPLUS_BF16_EXP_BIAS;
+    y0 = sfpi::max(y0, 0.0f);
+    y1 = sfpi::max(y1, 0.0f);
     // softplus_exp2_bf16: k = trunc(y) as nearest-even plus a fixup, f = y - k in [0, 1) (left in y).
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        sfpi::vUInt16 ku = sfpi::convert<sfpi::vUInt16>(y[i], sfpi::RoundMode::Nearest);
-        k[i] = sfpi::vInt(ku);
-        y[i] = y[i] - sfpi::convert<sfpi::vFloat>(ku, sfpi::RoundMode::Nearest);
+    sfpi::vUInt16 ku0 = sfpi::convert<sfpi::vUInt16>(y0, sfpi::RoundMode::Nearest);
+    sfpi::vInt k0 = sfpi::vInt(ku0);
+    y0 = y0 - sfpi::convert<sfpi::vFloat>(ku0, sfpi::RoundMode::Nearest);
+    sfpi::vUInt16 ku1 = sfpi::convert<sfpi::vUInt16>(y1, sfpi::RoundMode::Nearest);
+    sfpi::vInt k1 = sfpi::vInt(ku1);
+    y1 = y1 - sfpi::convert<sfpi::vFloat>(ku1, sfpi::RoundMode::Nearest);
+    v_if(y0 < 0.0f) {
+        k0 = k0 - 1;
+        y0 = y0 + 1.0f;
     }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        v_if(y[i] < 0.0f) {
-            k[i] = k[i] - 1;
-            y[i] = y[i] + 1.0f;
-        }
-        v_endif
+    v_endif
+    v_if(y1 < 0.0f) {
+        k1 = k1 - 1;
+        y1 = y1 + 1.0f;
     }
+    v_endif
     // p(f) = 1 + f * (P1 + f * (P2 + f * P3)), u = setexp(p, k) (left in p).
+    sfpi::vFloat p0, p1;
     {
         const sfpi::vFloat c3 = SOFTPLUS_BF16_P3;
         const sfpi::vFloat c2 = SOFTPLUS_BF16_P2;
-#pragma GCC unroll 2
-        for (int i = 0; i < 2; i++) {
-            p[i] = y[i] * c3 + c2;
-        }
+        p0 = y0 * c3 + c2;
+        p1 = y1 * c3 + c2;
     }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        p[i] = y[i] * p[i] + sfpi::vConstFloatPrgm1;
-    }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        p[i] = y[i] * p[i] + SOFTPLUS_BF16_P0;
-    }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        p[i] = sfpi::setexp(p[i], k[i]);
-    }
+    p0 = y0 * p0 + sfpi::vConstFloatPrgm1;
+    p1 = y1 * p1 + sfpi::vConstFloatPrgm1;
+    p0 = y0 * p0 + SOFTPLUS_BF16_P0;
+    p1 = y1 * p1 + SOFTPLUS_BF16_P0;
+    p0 = sfpi::setexp(p0, k0);
+    p1 = sfpi::setexp(p1, k1);
     // h(u) = H0 + u * (H1 + u * (H2 + u * (H3 + u * H4))) (in y), q = u * h + 1, sp = u * q + max(t, 0).
     {
         const sfpi::vFloat c4 = SOFTPLUS_BF16_H4;
         const sfpi::vFloat c3 = SOFTPLUS_BF16_H3;
-#pragma GCC unroll 2
-        for (int i = 0; i < 2; i++) {
-            y[i] = p[i] * c4 + c3;
-        }
+        y0 = p0 * c4 + c3;
+        y1 = p1 * c4 + c3;
     }
     {
         const sfpi::vFloat c2 = SOFTPLUS_BF16_H2;
-#pragma GCC unroll 2
-        for (int i = 0; i < 2; i++) {
-            y[i] = p[i] * y[i] + c2;
-        }
+        y0 = p0 * y0 + c2;
+        y1 = p1 * y1 + c2;
     }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        y[i] = p[i] * y[i] + sfpi::vConstFloatPrgm2;
-    }
+    y0 = p0 * y0 + sfpi::vConstFloatPrgm2;
+    y1 = p1 * y1 + sfpi::vConstFloatPrgm2;
     {
         const sfpi::vFloat c0 = SOFTPLUS_BF16_H0;
-#pragma GCC unroll 2
-        for (int i = 0; i < 2; i++) {
-            y[i] = p[i] * y[i] + c0;
-        }
+        y0 = p0 * y0 + c0;
+        y1 = p1 * y1 + c0;
     }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        y[i] = p[i] * y[i] + 1.0f;
-    }
+    y0 = p0 * y0 + 1.0f;
+    y1 = p1 * y1 + 1.0f;
     // t = beta * x again (the same product) rather than holding it live across the chains.
-    sfpi::vFloat t[2];
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        sfpi::vFloat x = sfpi::dst_reg[i];
-        t[i] = mul(beta, x);
-    }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        p[i] = p[i] * y[i] + sfpi::max(t[i], 0.0f);
-    }
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        // SFPSTORE defaults to truncation.
-        p[i] = sfpi::convert<sfpi::vFloat16b>(mul(beta_reciprocal, p[i]), sfpi::RoundMode::Nearest);
-    }
+    sfpi::vFloat t0 = mul(beta, sfpi::dst_reg[0]);
+    sfpi::vFloat t1 = mul(beta, sfpi::dst_reg[1]);
+    p0 = p0 * y0 + sfpi::max(t0, 0.0f);
+    p1 = p1 * y1 + sfpi::max(t1, 0.0f);
+    // SFPSTORE defaults to truncation.
+    p0 = sfpi::convert<sfpi::vFloat16b>(mul(beta_reciprocal, p0), sfpi::RoundMode::Nearest);
+    p1 = sfpi::convert<sfpi::vFloat16b>(mul(beta_reciprocal, p1), sfpi::RoundMode::Nearest);
     // `t <= threshold` relies on vConstNeg1/LREG11 == -1.0 (re-established per launch by _init_sfpu_config_reg_).
-#pragma GCC unroll 2
-    for (int i = 0; i < 2; i++) {
-        v_if(t[i] <= threshold) { sfpi::dst_reg[i] = p[i]; }
-        v_endif
-    }
+    v_if(t0 <= threshold) { sfpi::dst_reg[0] = p0; }
+    v_endif
+    v_if(t1 <= threshold) { sfpi::dst_reg[1] = p1; }
+    v_endif
 }
 
 template <bool is_fp32_dest_acc_en>
