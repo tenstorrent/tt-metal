@@ -90,7 +90,7 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False):
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-        def launch():
+        def launch(timing=None):
             run(
                 mesh,
                 batch,
@@ -102,6 +102,7 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False):
                 down,
                 out,
                 metadata=slots,
+                timing=timing,
                 aux=aux,
                 extra_cbs=mamba.cbs(),
                 modes=modes,
@@ -124,6 +125,16 @@ def exercise(mesh, layer_index, steps, batch, benchmark=False):
         finally:
             ttnn.release_trace(mesh, trace)
         print(f"TP4 Mamba B={batch}, median us before collective={statistics.median(times):.3f} samples={times}")
+        timer = ttnn.from_torch(
+            torch.zeros(100, 32, dtype=torch.int32), device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+        )
+        launch(timer)
+        ts = torch.stack([ttnn.to_torch(t).to(torch.int64) for t in ttnn.get_device_tensors(timer)])
+        prev = 0
+        for k in (1, 2, 3, 10, 11, 12, 13, 14, 4, 7, 9):
+            d = ((ts[:, :32, k] - ts[:, :32, prev]) % 2**32).float()
+            print(f"SSM stage {prev}..{k} median cycles {d.median().item():.0f}, maximum {d.max().item():.0f}")
+            prev = k
     for pos in range(steps):
         replay(pos)
     replay(0)  # reset after a live trajectory

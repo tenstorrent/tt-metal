@@ -58,6 +58,7 @@ inline void mixer(uint32_t core) {
         }
     }
     barrier(core);
+    stamp(10);
     if (core < 48) {
         cb_pop_front(14, 1);
     }
@@ -86,7 +87,13 @@ inline void mixer(uint32_t core) {
             mamba_transpose(projected + core * 2048 + j * 32, base + 2048, true);
             noc_async_read_barrier();
             cb_push_back(18, 10);
+            if (j == 0) {
+                stamp(11);
+            }
             cb_wait_front(11, 4);
+            if (j == 0) {
+                stamp(12);
+            }
             if (slots[2 * j] >= 0 && slots[2 * j + 1] >= 0) {
                 for (uint32_t t = 0; t < 4; ++t) {
                     noc_async_write_page(((slots[2 * j] + 1) * 32 + core) * 4 + t, state, get_read_ptr(11) + 4096 * t);
@@ -105,9 +112,11 @@ inline void mixer(uint32_t core) {
     }
     barrier(core);
     cb_push_back(21, 32);
+    stamp(13);
     cb_reserve_back(5, 32);
     if (core < 32) {
         cb_wait_front(27, 1);
+        stamp(14);
         mamba_send(core, get_read_ptr(27), get_write_ptr(5) + core * 2048);
     }
     barrier(core);
