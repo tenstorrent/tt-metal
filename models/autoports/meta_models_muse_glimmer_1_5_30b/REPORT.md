@@ -271,6 +271,17 @@ another order is higher than itself in five of the six ranges (0.00591 over all)
 lies on the low side of chance here. An exp ten times more exact at the same cost (quartic, 14 instructions) was built and not taken: level at 131K and 32K,
 but the worst of five versions on the short texts (KL mean 0.00302, p95 0.00611). These texts do not separate the exps; tables in DESIGN.md.
 
+## Accuracy up to 262K tokens (served path, build b9)
+tests/test_long_accuracy.py long512k/part262k: the text above extended to 262144 tokens, prefill in chunks of 4096 tokens, then teacher-forced decode. The stretch at 263K is three questions with answers the model wrote elsewhere, set in at that depth.
+
+| positions | n | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| 8.9K-101.5K, five stretches (same values as above) | 3334 | 0.00136 | | 98.98 |
+| 262.9K-263.8K | 937 | 0.00064 | 0.00280 | 99.36 |
+| all | 4271 | 0.00120 | 0.00503 | 99.06 |
+
+Within the 32K bounds (0.00154 / 0.00615 / 98.94). The longest context DeepSWE reached was 324K. The reference for 395K and 524K is being computed; beyond that no fp32 reference fits the run's hours.
+
 ## Changes outside the model folder
 tt-metal: none by this run. `git diff bringup-base` also shows 43 deleted files of `models/demos/muse_glimmer_30b*`: they come from the setup commit 13cbb50ad31, not from this run.
 
@@ -289,7 +300,7 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 | setting | value | why |
 |---|---|---|
 | precision | weights and KV bfp8, matmuls HiFi3 in decode and prefill attention, HiFi2 in prefill's feed-forward, sums fp32 | within the accuracy bounds; HiFi2 in decode doubles the KL and saves about 1 % |
-| users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 131K so far |
+| users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 263K so far |
 | speculation | on: DFlash-2 drafter, up to 4 users at a time; the text is the plain text token for token | 1.8 to 3 times the tokens/s of plain decoding |
 | sampling | on the device, top_k up to 64 (the card's 1.0 / 0.95 / 64) | no step of the sweep or of the evals was sampled on the host |
 | thinking | on, at the card's `xhigh`; only a request can turn it off | the default prompt is unchanged token for token |
