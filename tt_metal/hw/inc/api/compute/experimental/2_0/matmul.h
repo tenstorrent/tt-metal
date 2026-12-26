@@ -65,6 +65,23 @@ ALWI void matmul_block_init(LLKOperand<F0, S0> in0, LLKOperand<F1, S1> in1, std:
         "matmul_block_init: unsupported in0 / in1 tile shape pair or block (Quasar: kt_dim < 256 when rt_dim > "
         "ct_dim).");
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "matmul_block_init: block exceeds Dest");
+#ifdef ARCH_BLACKHOLE
+    MATH((llk_math_matmul_block_init<
+          LLKOperand<F0, S0>::descriptor,
+          LLKOperand<F1, S1>::descriptor,
+          MATH_FIDELITY,
+          MM_THROTTLE,
+          ct_dim,
+          rt_dim,
+          kt_dim>(transpose)));
+    UNPACK((llk_unpack_AB_matmul_block_init<
+            LLKOperand<F0, S0>::descriptor,
+            LLKOperand<F1, S1>::descriptor,
+            ct_dim,
+            rt_dim,
+            kt_dim,
+            MATH_FIDELITY>(transpose)));
+#else
     MATH((llk_math_matmul_init<
           LLKOperand<F0, S0>::descriptor,
           LLKOperand<F1, S1>::descriptor,
@@ -72,6 +89,7 @@ ALWI void matmul_block_init(LLKOperand<F0, S0> in0, LLKOperand<F1, S1> in1, std:
           MM_THROTTLE>(transpose, ct_dim, rt_dim)));
     UNPACK((llk_unpack_AB_matmul_init<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         transpose, ct_dim, rt_dim, kt_dim, in0.l1_address, in1.l1_address)));
+#endif
 }
 
 // clang-format off
@@ -115,6 +133,24 @@ ALWI void matmul_block(
         (ct_dim == 1 && rt_dim == 1) || (detail::contiguous(in0) && detail::contiguous(in1)),
         "matmul_block: a block step needs contiguous operand tiles");
     // The tile index is folded into the per-tile "where" (Blackhole: base + index * stride, the same address).
+#ifdef ARCH_BLACKHOLE
+    UNPACK((llk_unpack_AB_matmul_block<
+            LLKOperand<F0, S0>::descriptor,
+            LLKOperand<F1, S1>::descriptor,
+            ct_dim,
+            rt_dim,
+            kt_dim,
+            MATH_FIDELITY>(
+        detail::tile_address(in0, in0_tile_index), detail::tile_address(in1, in1_tile_index), 0, 0)));
+    MATH((llk_math_matmul_block<
+          LLKOperand<F0, S0>::descriptor,
+          LLKOperand<F1, S1>::descriptor,
+          MATH_FIDELITY,
+          MM_THROTTLE,
+          ct_dim,
+          rt_dim,
+          kt_dim>(idst)));
+#else
     UNPACK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         detail::tile_address(in0, in0_tile_index),
         detail::tile_address(in1, in1_tile_index),
@@ -125,6 +161,7 @@ ALWI void matmul_block(
         kt_dim)));
     // Block execute takes no operand id; format-free, fixed MM_THROTTLE (no dynamic throttle).
     MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
+#endif
 }
 
 // clang-format off

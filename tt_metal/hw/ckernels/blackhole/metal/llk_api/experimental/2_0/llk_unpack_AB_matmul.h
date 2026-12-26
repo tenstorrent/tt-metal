@@ -82,3 +82,98 @@ inline void llk_unpack_AB_matmul(
         rt_dim,
         kt_dim);
 }
+
+template <ckernel::experimental::LLKMemDescriptor IN0_DESC, ckernel::experimental::LLKMemDescriptor IN1_DESC>
+inline void llk_unpack_AB_matmul_1x1_init(const std::uint32_t transpose = 0) {
+    SAN_HOOK(unsupported());
+    constexpr int partial_face_a = (IN1_DESC.shape.total_row_dim() < ckernel::TILE_R_DIM) ? 1 : 0;
+    constexpr int partial_face_b = (IN0_DESC.shape.total_row_dim() < ckernel::TILE_R_DIM) ? 1 : 0;
+    llk_unpack_AB_matmul_1x1_init_impl<partial_face_a, partial_face_b>(transpose, IN0_DESC.shape, IN1_DESC.shape);
+}
+
+template <ckernel::experimental::LLKMemDescriptor IN0_DESC, ckernel::experimental::LLKMemDescriptor IN1_DESC>
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_1x1(
+    const std::uint32_t base_ptr_in0,
+    const std::uint32_t base_ptr_in1,
+    const std::uint32_t tile_index_in0,
+    const std::uint32_t tile_index_in1) {
+    SAN_HOOK(unsupported());
+    constexpr int partial_face_a = (IN1_DESC.shape.total_row_dim() < ckernel::TILE_R_DIM) ? 1 : 0;
+    constexpr int partial_face_b = (IN0_DESC.shape.total_row_dim() < ckernel::TILE_R_DIM) ? 1 : 0;
+    constexpr std::uint32_t tile_size_a = ckernel::experimental::tile_stride_words(IN0_DESC.format, IN0_DESC.shape);
+    constexpr std::uint32_t tile_size_b = ckernel::experimental::tile_stride_words(IN1_DESC.format, IN1_DESC.shape);
+    llk_unpack_AB_matmul_1x1_impl<partial_face_a, partial_face_b>(
+        base_ptr_in0,
+        base_ptr_in1,
+        tile_index_in0,
+        tile_index_in1,
+        tile_size_a,
+        tile_size_b,
+        IN0_DESC.shape,
+        IN1_DESC.shape);
+}
+
+template <
+    ckernel::experimental::LLKMemDescriptor IN0_DESC,
+    ckernel::experimental::LLKMemDescriptor IN1_DESC,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    std::uint32_t kt_dim = 1,
+    MathFidelity math_fidelity = MathFidelity::LoFi>
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_block_init(const std::uint32_t transpose = 0) {
+    SAN_HOOK(unsupported());
+    constexpr ckernel::MatmulConfig cfg{
+        .ct_dim = ct_dim,
+        .rt_dim = rt_dim,
+        .kt_dim = kt_dim,
+        .fidelity = math_fidelity,
+        .dst_sync = DST_SYNC_MODE,
+        .k_gt_1 = (kt_dim > 1),
+        .runtime_transpose = true,
+        .in0_shape = IN0_DESC.shape,
+        .in1_shape = IN1_DESC.shape,
+        .in0_fmt = IN0_DESC.format,
+        .in1_fmt = IN1_DESC.format,
+    };
+    llk_unpack_AB_matmul_block_init_impl<cfg>(transpose, kt_dim, IN0_DESC.shape, IN1_DESC.shape);
+}
+
+template <
+    ckernel::experimental::LLKMemDescriptor IN0_DESC,
+    ckernel::experimental::LLKMemDescriptor IN1_DESC,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    std::uint32_t kt_dim = 1,
+    MathFidelity math_fidelity = MathFidelity::LoFi>
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_block(
+    const std::uint32_t base_ptr_in0,
+    const std::uint32_t base_ptr_in1,
+    const std::uint32_t tile_index_in0,
+    const std::uint32_t tile_index_in1) {
+    SAN_HOOK(unsupported());
+    constexpr ckernel::MatmulConfig cfg{
+        .ct_dim = ct_dim,
+        .rt_dim = rt_dim,
+        .kt_dim = kt_dim,
+        .fidelity = math_fidelity,
+        .dst_sync = DST_SYNC_MODE,
+        .k_gt_1 = (kt_dim > 1),
+        .runtime_transpose = true,
+        .in0_shape = IN0_DESC.shape,
+        .in1_shape = IN1_DESC.shape,
+        .in0_fmt = IN0_DESC.format,
+        .in1_fmt = IN1_DESC.format,
+    };
+    constexpr std::uint32_t tile_size_a = ckernel::experimental::tile_stride_words(IN0_DESC.format, IN0_DESC.shape);
+    constexpr std::uint32_t tile_size_b = ckernel::experimental::tile_stride_words(IN1_DESC.format, IN1_DESC.shape);
+    llk_unpack_AB_matmul_block_impl<cfg>(
+        base_ptr_in0,
+        base_ptr_in1,
+        tile_index_in0,
+        tile_index_in1,
+        tile_size_a,
+        tile_size_b,
+        kt_dim,
+        IN0_DESC.shape,
+        IN1_DESC.shape);
+}

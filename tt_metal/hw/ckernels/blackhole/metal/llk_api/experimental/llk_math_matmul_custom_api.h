@@ -43,7 +43,14 @@ inline void llk_math_matmul_init_no_mop(
     SAN_HOOK(unsupported());
     const MatmulNoMopGeom g = matmul_no_mop_geom(operandA, operandB);
     _llk_math_matmul_init_no_mop_<math_fidelity, THROTTLE_LEVEL>(
-        g.in0_tile_r_dim, g.in0_tile_c_dim, g.in1_tile_r_dim, g.in1_tile_c_dim, g.partial_face, transpose, ct_dim, rt_dim);
+        g.in0_tile_r_dim,
+        g.in0_tile_c_dim,
+        g.in1_tile_r_dim,
+        g.in1_tile_c_dim,
+        g.partial_face,
+        transpose,
+        ct_dim,
+        rt_dim);
 }
 
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0>
@@ -58,7 +65,14 @@ inline void llk_math_matmul_no_mop(
     // init/reinit (16x32 tiny tiles record a shorter face-row-confined replay than full 32x32 tiles).
     const MatmulNoMopGeom g = matmul_no_mop_geom(operandA, operandB);
     _llk_math_matmul_no_mop_<math_fidelity, THROTTLE_LEVEL>(
-        dst_index, ct_dim, rt_dim, g.in0_tile_r_dim, g.in0_tile_c_dim, g.in1_tile_r_dim, g.in1_tile_c_dim, g.partial_face);
+        dst_index,
+        ct_dim,
+        rt_dim,
+        g.in0_tile_r_dim,
+        g.in0_tile_c_dim,
+        g.in1_tile_r_dim,
+        g.in1_tile_c_dim,
+        g.partial_face);
 }
 
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0>
@@ -73,6 +87,87 @@ inline void llk_math_matmul_reinit_no_mop(
     // tiles (SDPA reinits the QK^T matmul between q-subblocks). Mirrors llk_math_matmul_init_no_mop.
     const MatmulNoMopGeom g = matmul_no_mop_geom(operandA, operandB);
     matmul_configure_addrmod_reinit<math_fidelity, THROTTLE_LEVEL>(
-        transpose, g.in0_tile_r_dim, g.in0_tile_c_dim, g.in1_tile_r_dim, g.in1_tile_c_dim, g.partial_face);
+        transpose,
+        g.in0_tile_r_dim,
+        g.in0_tile_c_dim,
+        g.in1_tile_r_dim,
+        g.in1_tile_c_dim,
+        g.partial_face,
+        ct_dim,
+        rt_dim);
     math::reset_counters(p_setrwc::SET_ABD_F);
+}
+
+// Compile-time specialized Blackhole no-MOP matmul API: eliminates per-execute 8-load TensorShape derivation,
+// folds TT_OP_REPLAY length to a compile-time immediate, and supports k_steps hoisting.
+template <
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    std::uint32_t kt_dim,
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    ckernel::TensorShape In0Shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    ckernel::TensorShape In1Shape = ckernel::DEFAULT_TENSOR_SHAPE>
+inline void llk_math_matmul_init_no_mop_static(const bool transpose = false) {
+    SAN_HOOK(unsupported());
+    constexpr ckernel::MatmulConfig cfg{
+        .ct_dim = ct_dim,
+        .rt_dim = rt_dim,
+        .kt_dim = kt_dim,
+        .fidelity = math_fidelity,
+        .dst_sync = DST_SYNC_MODE,
+        .throttle = THROTTLE_LEVEL,
+        .runtime_transpose = true,
+        .in0_shape = In0Shape,
+        .in1_shape = In1Shape,
+    };
+    _llk_math_matmul_init_no_mop_static_<cfg>(transpose ? 1u : 0u);
+}
+
+template <
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    std::uint32_t kt_dim,
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    ckernel::TensorShape In0Shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    ckernel::TensorShape In1Shape = ckernel::DEFAULT_TENSOR_SHAPE>
+inline void llk_math_matmul_reinit_no_mop_static(const bool transpose = false) {
+    SAN_HOOK(unsupported());
+    constexpr ckernel::MatmulConfig cfg{
+        .ct_dim = ct_dim,
+        .rt_dim = rt_dim,
+        .kt_dim = kt_dim,
+        .fidelity = math_fidelity,
+        .dst_sync = DST_SYNC_MODE,
+        .throttle = THROTTLE_LEVEL,
+        .runtime_transpose = true,
+        .in0_shape = In0Shape,
+        .in1_shape = In1Shape,
+    };
+    _llk_math_matmul_reinit_no_mop_static_<cfg>(transpose ? 1u : 0u);
+}
+
+template <
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    std::uint32_t kt_dim,
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    ckernel::TensorShape In0Shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    ckernel::TensorShape In1Shape = ckernel::DEFAULT_TENSOR_SHAPE>
+inline void llk_math_matmul_no_mop_static(const uint dst_index, const std::uint32_t k_steps = 1) {
+    SAN_HOOK(unsupported());
+    constexpr ckernel::MatmulConfig cfg{
+        .ct_dim = ct_dim,
+        .rt_dim = rt_dim,
+        .kt_dim = kt_dim,
+        .fidelity = math_fidelity,
+        .dst_sync = DST_SYNC_MODE,
+        .throttle = THROTTLE_LEVEL,
+        .runtime_transpose = true,
+        .in0_shape = In0Shape,
+        .in1_shape = In1Shape,
+    };
+    _llk_math_matmul_no_mop_static_<cfg>(dst_index, k_steps);
 }
