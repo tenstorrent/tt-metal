@@ -257,7 +257,7 @@ def main():
     p.add_argument("--out", default=str(WORK / "texts_short.json"))
     p.add_argument("--resume", action="store_true")
     a = p.parse_args()
-    torch.set_num_threads(8)
+    torch.set_num_threads(ref.THREADS)
     tok = AutoTokenizer.from_pretrained(ref.snapshot_dir())
     g = torch.Generator().manual_seed(20261225)
     m = ref.Model(dtype=torch.bfloat16)

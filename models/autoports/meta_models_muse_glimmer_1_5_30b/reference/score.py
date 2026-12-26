@@ -29,7 +29,7 @@ def main():
     p.add_argument("--texts", default=str(WORK / "texts_short.json"))
     p.add_argument("--out", default=str(WORK / "short"))
     a = p.parse_args()
-    torch.set_num_threads(8)
+    torch.set_num_threads(ref.THREADS)
     texts = [t for t in json.loads(Path(a.texts).read_text()) if t["split"] == "score"]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

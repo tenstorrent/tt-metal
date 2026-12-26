@@ -101,7 +101,7 @@ def main():
     p.add_argument("--tensors", default=",".join(INPUT_OF) + ",lm_head")
     a = p.parse_args()
     want = a.tensors.split(",")
-    torch.set_num_threads(8)
+    torch.set_num_threads(ref.THREADS)
     out = WORK / {7: "gptq_bf8", 3: "gptq_bf4"}[a.bits]
     out.mkdir(parents=True, exist_ok=True)
     W = ref.Weights()

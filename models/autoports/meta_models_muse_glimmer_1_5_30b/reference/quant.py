@@ -115,7 +115,7 @@ def main():
     p.add_argument("--verbose", action="store_true")
     p.add_argument("configs", nargs="+")
     a = p.parse_args()
-    torch.set_num_threads(8)
+    torch.set_num_threads(ref.THREADS)
     texts, refs = load_set(a.tokens, a.texts.split(",") if a.texts else None, a.set)
     W = ref.Weights()
     print(f"{sum(len(t['ids']) for t in texts)} tokens, {sum(len(r['pos']) for r in refs)} scored, matmuls {a.mats}")
@@ -139,7 +139,10 @@ def main():
             f.write(json.dumps(s) + "\n")
         print(
             f"{name:24s} {s['kl_mean']:9.5f} {s['kl_p95']:9.5f} {s['kl_p50']:9.5f} {100 * s['top1']:7.2f} {s['gain']:7.4f}  "
-            f"{spec} ({s['secs']} s)",
+            f"{spec} ({s['secs']} s) | "
+            + " ".join(
+                f"{n} {v['kl_mean']:.4f}/{v['kl_p95']:.4f}/{100 * v['top1']:.1f}" for n, v in s["per_text"].items()
+            ),
             flush=True,
         )
 

@@ -4,8 +4,8 @@
 """Long-context reference: an agentic prefix of exactly N tokens, then a question about it and the model's answer.
 
 python long_context.py N    (32768, 131072, ...) runs what is missing of
- 1. build    work/ref/long_N/prefix.json   chat with real source files as tool outputs, exactly N tokens
- 2. prefix   work/ref/long_N/kv_XX.safetensors   fp32 K, V per layer after the prefix (sliding layers: last 2047);
+ 1. build    work/ref/longNk/prefix.json   chat with real source files as tool outputs, exactly N tokens
+ 2. prefix   work/ref/longNk/kv_XX.safetensors   fp32 K, V per layer after the prefix (sliding layers: last 2047);
              resumes from the last checkpoint of the hidden states
  3. generate the question and the model's own answer (bf16 matmuls, the card's sampling) from that cache
  4. score    fp32 log-probs of all positions of question and answer: compare.py's format, positions absolute
@@ -13,11 +13,13 @@ python long_context.py N    (32768, 131072, ...) runs what is missing of
 
 import argparse
 import json
+import resource
 import time
 from pathlib import Path
 
 import model as ref
 import torch
+from compare import BUCKETS
 from gen_texts import EOS, EOT, MODEL, SITE, SYS, TOOL, TOOLS, USER, sample
 from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer
@@ -44,6 +46,16 @@ FILES = [
     "urllib3/response.py",
     "sympy/series/limits.py",
 ]
+# At about these positions the user asks something else and the model's own (short set) answer follows: scored buckets
+# inside the prefix.
+INSERTS = {
+    8000: ("reason_nmr", "code_lru"),
+    16000: ("reason_genetics", "code_cpp"),
+    32000: ("reason_orbit", "code_lru_b"),
+    64000: ("reason_spin", "reason_nmr_b"),
+    100000: ("reason_genetics_b", "code_cpp_b"),
+    160000: ("reason_orbit_b", "reason_spin_b"),
+}
 QUESTION = (
     "Answer from what you have read, without calling tools again. 1. Quote the signature of the first public function "
     "defined in {first} and say what it returns. 2. In {mid}, name the exception classes that are raised and in which "
@@ -67,18 +79,20 @@ def build(n, tok):
         kinds.extend([kind] * len(t))
 
     add(enc("<|start|>user" + rest), USER)
-    used = []
+    used, pos = [], []
+    short = {t["name"]: t for t in json.loads((WORK / "texts_short.json").read_text())}
+    todo = [(t, names) for t, names in INSERTS.items() if t < 0.8 * n]
     for f in FILES * 4:
         lines = (SITE / f).read_text().replace("<|", "< |").splitlines()[:1200]
         used.append(f)
-        for a in range(0, len(lines), 400):
+        for a in range(0, len(lines), 150):
             call = (
                 f'<|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name="read_file">\n'
                 f'<atem:parameter name="path">{f}</atem:parameter>\n<atem:parameter name="start">{a + 1}'
-                f'</atem:parameter>\n<atem:parameter name="end">{min(a + 400, len(lines))}</atem:parameter>\n'
+                f'</atem:parameter>\n<atem:parameter name="end">{min(a + 150, len(lines))}</atem:parameter>\n'
                 f"</atem:invoke>\n</atem:function_calls><|eot|>"
             )
-            body = "\n".join(f"{a + 1 + i}\t{l}" for i, l in enumerate(lines[a : a + 400]))
+            body = "\n".join(f"{a + 1 + i}\t{l}" for i, l in enumerate(lines[a : a + 150]))
             add(enc(call), MODEL)
             out = enc(f'<|start|>tool read_file<|message|><tool_output name="read_file">\n{body}')
             room = n - len(ids) - len(close) - len(tail)
@@ -90,12 +104,24 @@ def build(n, tok):
                 add(tail, MODEL)
                 assert len(ids) == len(kinds) == n, (len(ids), n)
                 files = list(dict.fromkeys(used))
-                return dict(ids=ids, kinds=kinds, files=files)
+                return dict(ids=ids, kinds=kinds, files=files, pos=pos)
             add(out + close, TOOL)
+            if todo and len(ids) >= todo[0][0]:
+                add(enc("<|start|>assistant to=user<|message|>I have read this part.<|eot|>"), MODEL)
+                for name in todo.pop(0)[1]:
+                    t = short[name]
+                    b = t["kinds"].index(USER)
+                    start = len(ids)
+                    ids += t["ids"][b:]
+                    kinds += t["kinds"][b:]
+                    pos += range(start, len(ids) - 1)  # user question and model-written answer
+                    if ids[-1] != EOT:
+                        add([EOT], MODEL)
+                add(enc("<|start|>user<|message|>Thanks. Please go on reading the files.<|eot|>"), USER)
 
 
 @torch.no_grad()
-def run_prefix(ids, W, d):
+def run_prefix(ids, pos, W, d):
     ck = sorted(d.glob("hidden_*.pt"))
     first = int(ck[-1].stem.split("_")[1]) if ck else 0
     x = torch.load(ck[-1]) if ck else W.embed(torch.tensor(ids))
@@ -112,8 +138,20 @@ def run_prefix(ids, W, d):
             for c in ck:
                 c.unlink()
             ck = [d / f"hidden_{i + 1:02d}.pt"]
+    save_file(score_rows(x, sorted(pos), W), str(d / "prefix_rows.safetensors"))
     for c in ck:
         c.unlink()
+
+
+def score_rows(x, rows, W, q0=0):
+    """Log-probs after rows (indices into x) in compare.py's format."""
+    nw, head, lps, lses = W.final_norm(), W.lm_head(), [], []
+    rows = torch.tensor(rows, dtype=torch.long)
+    for c in rows.split(512):
+        l = ref.softcap(ref.raw_logits(x[c], nw, head))
+        lses.append(l.logsumexp(-1))
+        lps.append((l - lses[-1][:, None]).half())
+    return dict(pos=(rows + q0).int(), logprobs=torch.cat(lps), lse=torch.cat(lses))
 
 
 def load_kv(d):
@@ -137,19 +175,21 @@ def generate(prompt, n, kv, count, seed=1):
 
 
 @torch.no_grad()
-def score(ids, n, kv, W, f):
+def score(ids, n, kv, W, d, f):
     x = W.embed(torch.tensor(ids[n:]))
     for i in range(ref.CFG.n_layers):
         x, _ = ref.decoder_layer(x, W.layer(i), i, q0=n, past=kv[i])
-    l = ref.softcap(ref.raw_logits(x[:-1], W.final_norm(), W.lm_head()))
-    lse = l.logsumexp(-1)
-    lp = (l - lse[:, None]).half()
-    save_file(dict(pos=torch.arange(n, len(ids) - 1).int(), logprobs=lp, lse=lse), str(f))
-    tgt = torch.tensor(ids[n + 1 :])
-    print(
-        f"{len(lp)} scored positions from {n}, NLL {-lp.gather(1, tgt[:, None]).float().mean():.3f}, "
-        f"top-1 = text {100 * (lp.argmax(-1) == tgt).float().mean():.1f}%"
-    )
+    new = score_rows(x, range(len(ids) - 1 - n), W, q0=n)
+    old = load_file(str(d / "prefix_rows.safetensors"))
+    out = {k: torch.cat([old[k], new[k]]) for k in new}
+    save_file(out, str(f))
+    nll = -out["logprobs"].gather(1, torch.tensor(ids)[out["pos"].long() + 1][:, None])[:, 0].float()
+    for lo, hi in BUCKETS:
+        m = (out["pos"] >= lo) & (out["pos"] < hi)
+        if m.any():
+            print(
+                f"positions {out['pos'][m].min()}..{out['pos'][m].max()}: {int(m.sum())} scored, NLL {nll[m].mean():.3f}"
+            )
 
 
 def main():
@@ -157,8 +197,8 @@ def main():
     p.add_argument("n", type=int)
     p.add_argument("--new", type=int, default=640)
     a = p.parse_args()
-    torch.set_num_threads(8)
-    d = WORK / f"long_{a.n}"
+    torch.set_num_threads(ref.THREADS)
+    d = WORK / f"long{a.n // 1024}k"
     d.mkdir(parents=True, exist_ok=True)
     tok = AutoTokenizer.from_pretrained(ref.snapshot_dir())
     W = ref.Weights()
@@ -168,8 +208,9 @@ def main():
     print(a.n, "tokens from", pre["files"], flush=True)
     if not (d / "kv_51.safetensors").exists():
         t = time.time()
-        run_prefix(pre["ids"], W, d)
-        print(f"prefix: {time.time() - t:.0f} s", flush=True)
+        run_prefix(pre["ids"], pre["pos"], W, d)
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+        print(f"prefix: {time.time() - t:.0f} s, peak RSS {rss:.0f} GB (mapped weight files included)", flush=True)
     kv, name = load_kv(d), f"agent_{a.n}"
     if not (d / "texts.json").exists():
         f = pre["files"]
@@ -186,7 +227,7 @@ def main():
         (d / "texts.json").write_text(json.dumps([t]))
         (d / "answer.txt").write_text(tok.decode(q + new))
     t = json.loads((d / "texts.json").read_text())[0]
-    score(t["ids"], a.n, kv, W, d / f"{name}.safetensors")
+    score(t["ids"], a.n, kv, W, d, d / f"{name}.safetensors")
 
 
 if __name__ == "__main__":

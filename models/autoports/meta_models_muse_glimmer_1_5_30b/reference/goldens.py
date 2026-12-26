@@ -47,7 +47,7 @@ def main():
     p.add_argument("--out", default="/home/ttuser/bringup-muse-opus56/work/ref/goldens")
     p.add_argument("--layers", default="0,1,2,3,7,27,51")
     a = p.parse_args()
-    torch.set_num_threads(8)
+    torch.set_num_threads(ref.THREADS)
     keep = [int(x) for x in a.layers.split(",")]
     tok = AutoTokenizer.from_pretrained(ref.snapshot_dir())
     W = ref.Weights()

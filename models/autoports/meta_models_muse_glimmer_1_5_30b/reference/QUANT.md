@@ -30,6 +30,22 @@ KV cache, weights bfp8 (table above: bf16 cache):
 **Reading so far: bfp8 for every weight.** No tensor group survives plain bfp4: the cheapest, lm_head, has 4.3x the p95 of the
 bfp8 baseline, the layer groups 28x to 53x. A bfp8 KV cache costs 1.8x in p95: keep it bf16 if the DRAM time allows.
 
+## 2K-4K tokens (`work/ref/mid`)
+
+Cells: KL mean / KL p95 / top-1 %. `chain_a`: reasoning and code, 7 turns, 2626 scored. `chain_agent`: agentic with tool
+outputs (not scored), 921 scored. `golden_long`: raw source code pasted by the user, 2862 scored.
+
+| config | chain_a | chain_agent | golden_long |
+|---|---|---|---|
+| bf16 weights and cache | 0.0001 / 0.0004 / 99.73 | 0.0004 / 0.0003 / 99.78 | 0.0061 / 0.0082 / 99.16 |
+| bfp8 weights, bf16 KV | 0.0007 / 0.0022 / 99.05 | 0.0006 / 0.0009 / 99.57 | 0.0390 / 0.0881 / 97.31 |
+| bfp8 weights, bfp8 KV | 0.0012 / 0.0031 / 98.90 | 0.0020 / 0.0015 / 99.13 | 0.0305 / 0.0761 / 97.17 |
+
+* `golden_long` is a stress text, not a bound: past position 2560 it gives KL 0.027 with full-precision weights and only the
+  matmul activations in bf16, and 0.157 with bfp8 weights. The chain texts do not jump at the 2048 window edge.
+* KL means are carried by a few positions (medians are about 1e-5), so differences between similar configs on one text are
+  noise: bfp8 KV looks better than bf16 KV on `golden_long`. Use p95 and top-1, and several texts.
+
 Weight error (relative L2): bfp8 0.75%, bfp4 11.6% in all tensors and layers sampled; block direction (W or W^T) changes it
 by 1-2% of itself, except k and v of layer 51 (11.7% and 12.2% along outputs, 14.5% and 15.0% along inputs); choosing the exponent by squared error instead of the maximum gives bfp4 11.0%. The weights have no
 outlier structure that a cheap rescaling could exploit. Error feedback (GPTQ, `gptq.py`) cuts the *output* error of bfp4

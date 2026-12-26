@@ -28,6 +28,9 @@ from safetensors import safe_open
 HF_HOME = os.environ.get("HF_HOME", "/home/ttuser/bringup-muse-opus56/hf")
 
 
+THREADS = int(os.environ.get("REF_THREADS", 6))  # leaves cores to the server and the evals
+
+
 def snapshot_dir():
     return sorted(glob.glob(f"{HF_HOME}/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/*"))[0]
 

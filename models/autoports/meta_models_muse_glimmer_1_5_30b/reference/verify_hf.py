@@ -27,7 +27,7 @@ def main():
     p.add_argument("--tokens", type=int, default=2400)
     p.add_argument("--layers", type=int, default=52)
     a = p.parse_args()
-    torch.set_num_threads(8)
+    torch.set_num_threads(ref.THREADS)
     tok = AutoTokenizer.from_pretrained(ref.snapshot_dir())
     ids = tok(Path(hf.__file__).read_text(), return_tensors="pt").input_ids[:, : a.tokens]
     T = ids.shape[1]
