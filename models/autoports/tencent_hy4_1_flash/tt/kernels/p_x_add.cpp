@@ -11,7 +11,7 @@ constexpr uint32_t IN = 1, OUT = 2;
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(0), total = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(IN, OUT);
-    copy_tile_init(IN);
+    copy_init(IN);
     [[maybe_unused]] uint32_t seen[(PT / NR + 31) / 32 + 1] = {};
     for (uint32_t n = 0; n < total; ++n) {
         [[maybe_unused]] volatile uint32_t* tr = W32(B + PTRL + (n % INBOX) * 16);

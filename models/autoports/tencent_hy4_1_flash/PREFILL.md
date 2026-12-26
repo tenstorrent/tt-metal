@@ -37,18 +37,20 @@ Experts get uneven token counts: at 2048 tokens the largest expert gets 576 toke
 | B. Every weight stream multicast to all cores, tokens split over cores | 510 MB into every core: about 6 ms at one NoC's 86 GB/s | no |
 | C. One core takes one expert and up to `cap` of its tokens, reads its 8 slices one after another, adds into one output | 98 MB in, 98 MB out; simulated below | chosen |
 
-Scheme C simulated (104 cores, 375 GB/s because more than 32 readers only reach 350-380, 40 GB/s per core), us, layer 2 of mixed4k:
+Who reads for scheme C, simulated, us, tasks of 16-row units (4.5 us per slice and 16 tokens), 3 weight slots per worker:
 
-| Chunk | Ideal | cap 64 | cap 128 | cap 256 |
-|---|---|---|---|---|
-| 128 | 1112 | 1172 | 1172 | 1172 |
-| 512 | 1330 | 1398 | 1362 | 1354 |
-| 1024 | 1354 | 1550 | 1452 | 1376 |
-| 2048 | 1359 | 2102 | 1554 | 1448 |
-| 4096 | 1359 | 3422 | 2102 | 1537 |
+| Chunk (mixed4k, layer 2) | DRAM floor, one read of each expert | 78 workers, 32 bank-side cores read and forward (490 GB/s): cap 96 / 128 | 104 workers read directly (375 GB/s): cap 96 / 128 |
+|---|---|---|---|
+| 128 | 815 | 864 / 864 | 1160 / 1160 |
+| 512 | 974 | 1045 / 1040 | 1368 / 1360 |
+| 1024 | 991 | 1094 / 1084 | 1440 / 1440 |
+| 2048 | 995 | 1427 / 1376 | 1725 / 1552 |
+| 4096 | 995 | 2314 / 2228 | 2564 / 2098 |
 
-Every split of an expert reads its weights again. A later step can let the first core of a split expert forward the slices.
-Reading through the 32 bank-side cores (489-511 GB/s) instead of directly would cut the DRAM part by about a quarter.
+Chosen: 32 readers forward, 78 workers. Every split of an expert reads its weights again; a later step can let the first core of a
+split expert pass the slices on. The sums of a token's 16 experts are added on the 32 reader cores, whose compute is free.
+NoC writes that add into the receiver's L1 (NOC_CMD_L1_ACC_AT_EN) would have made that unnecessary: the probe (tools/probes/p_acc.py)
+hung in its first adding case, 110 senders with fp32, cause not looked into; not used.
 
 Static matrices: the FPU limits, their bytes are small (25 MB per attention), so the weights move:
 2D matmul, tokens over the 11 grid columns (64 token rows: 6 per column, 97 %; 128: 12, 97 %), output columns over the 10 grid rows.
@@ -72,7 +74,8 @@ does). 4096 is the same program with twice the rows; it is worth having only if 
 ## L1 per core in the experts stage, 2048 tokens (1,426 KB usable)
 
 Residual fp32 229 KB; expert inputs' and sums' home copies 57 + 114; ring of 3 slices 365; task inputs and outputs bf16:
-cap 96: 288 + 288, total 1341 KB; cap 128: 384 + 384, total 1533 KB, does not fit. So cap 96 unless the residual shrinks.
+cap 96: 288 + 288, total 1341 KB; cap 128: 384 + 384, total 1533 KB, does not fit. Row-major copies of 32 rows in and out add 192 KB,
+so part of the residual has to sit on the 32 reader cores, which need less. Start with cap 96.
 At 4096 tokens the residual and home copies double (800 KB): needs the residual in bf16 or in DRAM during this stage.
 
 ## State left for decode
