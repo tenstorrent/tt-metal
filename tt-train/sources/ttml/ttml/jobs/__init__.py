@@ -27,9 +27,9 @@ module of its own (``job``, ``callbacks``, ``config``, ``device``, ``checkpoint`
 
 Code outside ttml registers them as a plug-in, which ``load_plugins`` loads (see ``ttml.jobs.plugins``).
 
-A preset (``ttml.jobs.presets``) is how to train a model on a kind of hardware with a method: the config's mesh,
-runner and precision, and the limits it was run at. ``apply_preset(name, job)`` lays a job over one; a plug-in
-registers its own with ``register_preset``.
+A preset (``ttml.jobs.presets``) binds a registered trainable model to how it trains on a kind of hardware with a
+method: the config's mesh, components, and the limits it was run at. ``apply_preset(name, job)`` lays a job over one; a
+plug-in registers its own with ``register_trainable_model`` and ``register_preset``.
 """
 
 from .callbacks import JobCallback

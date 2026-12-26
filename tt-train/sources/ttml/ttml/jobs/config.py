@@ -391,7 +391,7 @@ def _multi_rank_active() -> bool:
     return False
 
 
-def read_device(yaml_config: Mapping[str, Any]) -> Any:
+def read_device(yaml_config: Mapping[str, Any], *, _check_runtime_env: bool = True) -> Any:
     """``device_config``, read with ``ttml.common.config.DeviceConfig``: data parallel (``enable_ddp``), with tensor
     parallel (``enable_tp``) or not, or FSDP (``enable_fsdp``, with ``fsdp_replicate_params``). The parallelism
     ``ttml.jobs`` doesn't run yet is refused here, before a device opens: FSDP with tensor parallel has no test yet."""
@@ -427,7 +427,7 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
         "device_config.enable_sp": device.enable_sp,
         "device_config.moe_axis": device.moe_axis >= 0,
         "multihost_config": _multihost_enabled(yaml_config),
-        "multi-rank distributed context": _multi_rank_active(),
+        "multi-rank distributed context": _check_runtime_env and _multi_rank_active(),
     }
     if on := [key for key, value in refused.items() if value]:
         raise ValueError(f"ttml.jobs doesn't run {', '.join(on)} yet")

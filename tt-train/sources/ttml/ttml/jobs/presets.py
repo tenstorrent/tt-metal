@@ -49,12 +49,15 @@ import logging
 import math
 import os
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Optional
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
+
+from ttml.common.utils import NON_SEQ_ITERABLES
 
 from ._block import Block, NonEmptyStr, StrictInt, read_block
 
@@ -77,7 +80,7 @@ class _StrategyPresetRules:
     register their own component schema and job mapping without changing ``Preset.from_mapping`` or ``apply_preset``."""
 
     config_key: str
-    validate_components: Callable[[Mapping[str, Any], Any, str], None]
+    validate_components: Callable[[Mapping[str, Any], Any, str], dict[str, Any]]
     apply_components: Callable[["Preset", dict[str, Any]], None]
     method_of: Callable[[Mapping[str, Any]], str]
 
@@ -154,8 +157,13 @@ class TrainableModel:
         stripped = model.strip()
         if stripped == self.id:
             return None
-        expanded = Path(stripped).expanduser() if stripped else None
-        if self.hf_config is None or expanded is None or not expanded.is_dir():
+        if self.hf_config is None or not stripped:
+            return ""
+        try:
+            expanded = Path(stripped).expanduser()
+            if not expanded.is_dir():
+                return ""
+        except OSError:
             return ""
         try:
             config = json.loads((expanded / "config.json").read_text(encoding="utf-8"))
@@ -203,17 +211,37 @@ class TrainableModel:
 # ── Presets & limits ──
 
 
-class GeneralLimits(Block):
+class _FrozenBlock(Block):
+    """Immutable strict Pydantic block so registered presets cannot be mutated in place."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True)
+
+
+class GeneralLimits(_FrozenBlock):
     """Run-wide bring-up bounds checked against every job using the preset."""
 
     max_sequence_length: StrictInt = Field(gt=0, multiple_of=32)
 
 
-class LoraLimits(Block):
+class LoraLimits(_FrozenBlock):
     """Model LoRA bring-up bounds checked against ``sft_config.lora``."""
 
     max_rank: Optional[StrictInt] = Field(default=None, gt=0)
-    target_modules: Optional[list[NonEmptyStr]] = Field(default=None, min_length=1)
+    target_modules: Optional[tuple[NonEmptyStr, ...]] = Field(default=None, min_length=1)
+
+    @field_validator("target_modules", mode="before")
+    @classmethod
+    def _reject_non_sequence(cls, value: Any) -> Any:
+        if value is not None and (isinstance(value, NON_SEQ_ITERABLES) or not isinstance(value, Sequence)):
+            raise ValueError(f"must be a sequence of projection names, got {value!r}")
+        return value
+
+    @field_validator("target_modules", mode="after")
+    @classmethod
+    def _normalize_targets(cls, value: Optional[tuple[str, ...]]) -> Optional[tuple[str, ...]]:
+        if value is None:
+            return None
+        return tuple(dict.fromkeys(v.strip() for v in value))
 
     @model_validator(mode="after")
     def _at_least_one_bound(self) -> "LoraLimits":
@@ -222,21 +250,21 @@ class LoraLimits(Block):
         return self
 
 
-class ModelLimits(Block):
+class ModelLimits(_FrozenBlock):
     """Model-scoped bring-up bounds (e.g. LoRA rank and allowed projection targets)."""
 
     lora: Optional[LoraLimits] = None
 
 
-class OptimizerLimits(Block):
+class OptimizerLimits(_FrozenBlock):
     """Optimizer-scoped bring-up bounds (extensible for future optimizer constraints)."""
 
 
-class LossLimits(Block):
+class LossLimits(_FrozenBlock):
     """Loss-scoped bring-up bounds (extensible for future loss constraints)."""
 
 
-class Limits(Block):
+class Limits(_FrozenBlock):
     """Bring-up bounds verified for a preset, partitioned by scope: ``general``, ``model``, ``optimizer``, ``loss``."""
 
     general: GeneralLimits
@@ -287,7 +315,7 @@ class Preset:
     @property
     def device_config(self) -> Mapping[str, Any]:
         """The ``device_config`` fields (``device`` minus ``type``) forwarded to ``ttml.jobs``."""
-        return _freeze({k: v for k, v in self.device.items() if k != "type"})
+        return MappingProxyType({k: v for k, v in self.device.items() if k != "type"})
 
     @property
     def model_component(self) -> Mapping[str, Any]:
@@ -352,8 +380,8 @@ class Preset:
         merged: dict[str, Any] = {}
         if self.optimizer_type is not None:
             merged["type"] = self.optimizer_type
-        merged.update(_thaw(self.optimizer_options))
-        return _freeze(merged)
+        merged.update(self.optimizer_options)
+        return MappingProxyType(merged)
 
     @property
     def loss_component(self) -> Mapping[str, Any]:
@@ -457,14 +485,14 @@ class Preset:
         if device_cfg_fields:
             probe["device_config"] = dict(device_cfg_fields)
         try:
-            device = read_device(probe)
+            device = read_device(probe, _check_runtime_env=False)
         except (TypeError, ValueError, RuntimeError) as error:
             raise ValueError(f"{source}: {error}") from None
         if device.enable_fsdp and header.method == "lora":
             raise ValueError(f"{source}: LoRA under FSDP isn't supported yet")
 
         if components_block:
-            rules.validate_components(components_block, device, source)
+            components_block = rules.validate_components(components_block, device, source)
 
         return cls(
             name=header.name.strip(),
@@ -673,7 +701,7 @@ def method_of(config: Mapping[str, Any]) -> str:
 # ── Shared component validators & appliers (reusable across general and future specialized trainers) ──
 
 
-def _validate_model_component(model: Any, device: Any, source: str) -> None:
+def _validate_model_component(model: Any, device: Any, source: str) -> dict[str, Any]:
     """Validate ``components.model``: built-in or external provider, runner/placement, ``reduce_dtype``, and options."""
     from .config import read_precision, read_transformer
 
@@ -683,8 +711,11 @@ def _validate_model_component(model: Any, device: Any, source: str) -> None:
         raise ValueError(
             f"{source}: of components.model, a preset sets {list(_MODEL_KEYS)} only; {extra} are the job's"
         )
-    if "provider" in model and (not isinstance(model["provider"], str) or not model["provider"].strip()):
-        raise ValueError(f"{source}: components.model.provider must be a non-empty string")
+    normalized: dict[str, Any] = {}
+    if "provider" in model:
+        if not isinstance(model["provider"], str) or not model["provider"].strip():
+            raise ValueError(f"{source}: components.model.provider must be a non-empty string")
+        normalized["provider"] = model["provider"].strip()
     if "options" in model:
         if not isinstance(model["options"], Mapping):
             raise ValueError(f"{source}: components.model.options must be a mapping")
@@ -692,7 +723,14 @@ def _validate_model_component(model: Any, device: Any, source: str) -> None:
             _check_finite_values(model["options"], "components.model.options")
         except ValueError as error:
             raise ValueError(f"{source}: {error}") from None
-    tf_fields = {k: model[k] for k in _MODEL_TRANSFORMER_KEYS if k in model}
+        normalized["options"] = model["options"]
+    tf_fields: dict[str, Any] = {}
+    for key in _MODEL_TRANSFORMER_KEYS:
+        if key in model:
+            val = model[key]
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{source}: components.model.{key} must be a non-empty string")
+            tf_fields[key] = val.strip()
     if tf_fields:
         try:
             transformer = read_transformer({"training_config": {}, "transformer_config": tf_fields})
@@ -703,14 +741,23 @@ def _validate_model_component(model: Any, device: Any, source: str) -> None:
                 f"{source}: components.model.embedding_placement {transformer.embedding_placement!r} "
                 "requires device.enable_tp: true"
             )
+        normalized.update(tf_fields)
+        if transformer.embedding_placement is not None:
+            normalized["embedding_placement"] = transformer.embedding_placement
     if "reduce_dtype" in model:
+        raw_reduce = model["reduce_dtype"]
+        if not isinstance(raw_reduce, str) or not raw_reduce.strip():
+            raise ValueError(f"{source}: components.model.reduce_dtype must be a non-empty string")
+        reduce_dtype = raw_reduce.strip()
         try:
-            read_precision({"training_config": {"precision": {"reduce_dtype": model["reduce_dtype"]}}})
+            read_precision({"training_config": {"precision": {"reduce_dtype": reduce_dtype}}})
         except (TypeError, ValueError, RuntimeError) as error:
             raise ValueError(f"{source}: components.model.reduce_dtype: {error}") from None
+        normalized["reduce_dtype"] = reduce_dtype
+    return normalized
 
 
-def _validate_optimizer_component(opt: Any, source: str) -> None:
+def _validate_optimizer_component(opt: Any, source: str) -> dict[str, Any]:
     """Validate ``components.optimizer``: built-in or external ``type``, ``master_dtype``, and ``options``."""
     from .config import read_precision
 
@@ -720,13 +767,21 @@ def _validate_optimizer_component(opt: Any, source: str) -> None:
         raise ValueError(
             f"{source}: of components.optimizer, a preset sets {list(_OPTIMIZER_KEYS)} only; {extra} are the job's"
         )
-    if "type" in opt and (not isinstance(opt["type"], str) or not opt["type"].strip()):
-        raise ValueError(f"{source}: components.optimizer.type must be a non-empty string")
+    normalized: dict[str, Any] = {}
+    if "type" in opt:
+        if not isinstance(opt["type"], str) or not opt["type"].strip():
+            raise ValueError(f"{source}: components.optimizer.type must be a non-empty string")
+        normalized["type"] = opt["type"].strip()
     if "master_dtype" in opt:
+        raw_master = opt["master_dtype"]
+        if not isinstance(raw_master, str) or not raw_master.strip():
+            raise ValueError(f"{source}: components.optimizer.master_dtype must be a non-empty string")
+        master_dtype = raw_master.strip()
         try:
-            read_precision({"training_config": {"precision": {"master_dtype": opt["master_dtype"]}}})
+            read_precision({"training_config": {"precision": {"master_dtype": master_dtype}}})
         except (TypeError, ValueError, RuntimeError) as error:
             raise ValueError(f"{source}: components.optimizer.master_dtype: {error}") from None
+        normalized["master_dtype"] = master_dtype
     if "options" in opt:
         if "type" not in opt:
             raise ValueError(f"{source}: components.optimizer.options requires components.optimizer.type")
@@ -741,11 +796,13 @@ def _validate_optimizer_component(opt: Any, source: str) -> None:
             _check_finite_values(opt["options"], "components.optimizer.options")
         except ValueError as error:
             raise ValueError(f"{source}: {error}") from None
+        normalized["options"] = opt["options"]
     if "type" not in opt and "master_dtype" not in opt:
         raise ValueError(f"{source}: components.optimizer must set 'type' and/or 'master_dtype'")
+    return normalized
 
 
-def _validate_loss_component(loss: Any, source: str) -> None:
+def _validate_loss_component(loss: Any, source: str) -> dict[str, Any]:
     """Validate ``components.loss``: built-in or external ``type`` and optional ``options``."""
     if not isinstance(loss, Mapping):
         raise ValueError(f"{source}: components.loss must be a mapping")
@@ -754,6 +811,7 @@ def _validate_loss_component(loss: Any, source: str) -> None:
     loss_type = loss.get("type")
     if not isinstance(loss_type, str) or not loss_type.strip():
         raise ValueError(f"{source}: components.loss.type must be a non-empty string")
+    normalized: dict[str, Any] = {"type": loss_type.strip()}
     if "options" in loss:
         if not isinstance(loss["options"], Mapping):
             raise ValueError(f"{source}: components.loss.options must be a mapping")
@@ -761,20 +819,24 @@ def _validate_loss_component(loss: Any, source: str) -> None:
             _check_finite_values(loss["options"], "components.loss.options")
         except ValueError as error:
             raise ValueError(f"{source}: {error}") from None
+        normalized["options"] = loss["options"]
+    return normalized
 
 
-def _validate_sft_components(components: Mapping[str, Any], device: Any, source: str) -> None:
+def _validate_sft_components(components: Mapping[str, Any], device: Any, source: str) -> dict[str, Any]:
     """Validate ``components`` for the built-in ``sft`` preset strategy: ``model``, ``optimizer``, and ``loss``."""
     if extra := sorted(set(components) - set(_SFT_COMPONENTS)):
         raise ValueError(
             f"{source}: of components, an sft preset sets {list(_SFT_COMPONENTS)} only; {extra} are unsupported"
         )
+    normalized: dict[str, Any] = {}
     if "model" in components:
-        _validate_model_component(components["model"], device, source)
+        normalized["model"] = _validate_model_component(components["model"], device, source)
     if "optimizer" in components:
-        _validate_optimizer_component(components["optimizer"], source)
+        normalized["optimizer"] = _validate_optimizer_component(components["optimizer"], source)
     if "loss" in components:
-        _validate_loss_component(components["loss"], source)
+        normalized["loss"] = _validate_loss_component(components["loss"], source)
+    return normalized
 
 
 def _ensure_mapping(parent: dict[str, Any], key: str, path: str) -> dict[str, Any]:
@@ -916,6 +978,17 @@ def _strategy_rules(strategy: str, source: str) -> _StrategyPresetRules:
     return rules
 
 
+def _target_allowed(target: str, allowed: set[str]) -> bool:
+    """Return True when *target* is in *allowed*, or is a dot-qualified HF path whose leaf projection is in *allowed*."""
+    if target in allowed:
+        return True
+    if "." in target:
+        parts = target.split(".")
+        if all(parts) and parts[-1] in allowed:
+            return True
+    return False
+
+
 def _check_model_limits(preset: Preset, config: Mapping[str, Any], *, strategy_key: str) -> None:
     """Check ``limits.model`` bounds (currently LoRA rank and allowed projection targets) against *config*."""
     model_limits = preset.limits.model
@@ -938,8 +1011,19 @@ def _check_model_limits(preset: Preset, config: Mapping[str, Any], *, strategy_k
     if lora_limits.target_modules is not None:
         allowed = set(lora_limits.target_modules)
         targets = raw_lora.get("target_modules")
-        if isinstance(targets, (list, tuple)):
-            disallowed = sorted(t for t in targets if t not in allowed)
+        if targets is not None:
+            if isinstance(targets, NON_SEQ_ITERABLES) or not isinstance(targets, Sequence):
+                raise ValueError(
+                    f"training_config.{strategy_key}.lora.target_modules must be a sequence of projection names, "
+                    f"got {targets!r}"
+                )
+            bad_items = [t for t in targets if not isinstance(t, str) or not t.strip()]
+            if bad_items:
+                raise ValueError(
+                    f"training_config.{strategy_key}.lora.target_modules must contain non-empty strings, "
+                    f"got {bad_items!r}"
+                )
+            disallowed = sorted({t.strip() for t in targets if not _target_allowed(t.strip(), allowed)})
             if disallowed:
                 raise ValueError(
                     f"training_config.{strategy_key}.lora.target_modules {disallowed} are not in {name}'s "
@@ -964,31 +1048,36 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     raw_training = config.get("training_config")
     if raw_training is not None and not isinstance(raw_training, Mapping):
         raise ValueError(f"training_config must be a mapping, got {raw_training!r}")
-    if isinstance(raw_training, Mapping):
-        foreign = sorted(k for k in strategy_config_keys() if k != rules.config_key and k in raw_training)
-        if foreign:
-            raise ValueError(
-                f"the preset {preset.name!r} is for strategy {preset.strategy!r} "
-                f"(training_config.{rules.config_key}), not {foreign}"
-            )
-        if not isinstance(raw_training.get(rules.config_key), Mapping):
-            raise ValueError(
-                f"the preset {preset.name!r} is for strategy {preset.strategy!r}: "
-                f"job needs a mapping at training_config.{rules.config_key}"
-            )
+    if raw_training is None:
+        raise ValueError(
+            f"the preset {preset.name!r} is for strategy {preset.strategy!r}: "
+            f"job needs a mapping at training_config.{rules.config_key}"
+        )
+    foreign = sorted(k for k in strategy_config_keys() if k != rules.config_key and k in raw_training)
+    if foreign:
+        raise ValueError(
+            f"the preset {preset.name!r} is for strategy {preset.strategy!r} "
+            f"(training_config.{rules.config_key}), not {foreign}"
+        )
+    if not isinstance(raw_training.get(rules.config_key), Mapping):
+        raise ValueError(
+            f"the preset {preset.name!r} is for strategy {preset.strategy!r}: "
+            f"job needs a mapping at training_config.{rules.config_key}"
+        )
 
-    # 1. Apply device topology (device minus `type`).
+    # 1. Apply device topology (device minus `type`). The preset owns device_config unconditionally.
     device_cfg = preset.device_config
-    if device_cfg:
-        raw_device = config.get("device_config")
-        if raw_device is None:
+    raw_device = config.get("device_config")
+    if raw_device is None:
+        if device_cfg:
             config["device_config"] = _thaw(device_cfg)
-        elif isinstance(raw_device, Mapping):
-            if raw_device:
-                raise ValueError(f"the preset {preset.name!r} sets device_config {sorted(raw_device)}: the job may not")
+    elif isinstance(raw_device, Mapping):
+        if raw_device:
+            raise ValueError(f"the preset {preset.name!r} sets device_config; the job may not set {sorted(raw_device)}")
+        if device_cfg:
             config["device_config"] = _thaw(device_cfg)
-        else:
-            raise ValueError(f"device_config must be a mapping, got {raw_device!r}")
+    else:
+        raise ValueError(f"device_config must be a mapping, got {raw_device!r}")
 
     # 2. Apply strategy-scoped components (and strategy defaults such as cross_entropy loss).
     rules.apply_components(preset, config)

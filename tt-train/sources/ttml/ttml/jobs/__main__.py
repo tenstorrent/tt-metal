@@ -8,8 +8,8 @@
 
 ``ttml.jobs.config`` describes the layout; the file is read as train.py reads its own (``${VAR}`` expanded, a
 relative path also looked up under ``tt-train/configs``). The config is checked before a device opens; progress goes
-to stdout. ``--preset <name>`` lays the file, a job, over a registered preset (``ttml.jobs.presets``), and
-``--list-presets`` lists them. ``--plugin`` loads a plug-in
+to stdout. ``--preset <name>`` lays the file, a job, over a registered preset (``ttml.jobs.presets``), ``--list-models``
+lists the registered trainable models, and ``--list-presets`` lists the registered presets. ``--plugin`` loads a plug-in
 (``module`` or ``module:function``) whose components the config names, as ``$TTML_JOBS_PLUGINS`` and installed
 plug-in packages do (see ``ttml.jobs.plugins``).
 """
@@ -124,16 +124,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     load_plugins(args.plugin)
-    if args.list_models:
-        for model in trainable_models():
-            print(f"{model.id} ({model.source})")
-        return 0
-    if args.list_presets:
-        for preset in presets():
-            print(
-                f"{preset.name}: {preset.strategy}/{preset.method} on {preset.device_type}, {preset.model_id}; "
-                f"max_sequence_length={preset.limits.max_sequence_length} ({preset.source})"
-            )
+    if args.list_models or args.list_presets:
+        if args.list_models:
+            for model in trainable_models():
+                print(f"{model.id} ({model.source})")
+        if args.list_presets:
+            for preset in presets():
+                print(
+                    f"{preset.name}: {preset.strategy}/{preset.method} on {preset.device_type}, {preset.model_id}; "
+                    f"max_sequence_length={preset.limits.max_sequence_length} ({preset.source})"
+                )
         return 0
     if args.config is None:
         parser.error("a config is needed, unless --list-presets or --list-models")

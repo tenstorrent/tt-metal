@@ -114,7 +114,15 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
         assert settings.optimizer["type"] == "AdamW", preset.name
         assert settings.loss is not None and settings.loss.type == "cross_entropy", preset.name
         if preset.method == "lora":
-            assert preset.allowed_lora_targets is not None and "q_proj" in preset.allowed_lora_targets, preset.name
+            assert preset.allowed_lora_targets == (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+            ), preset.name
         plan_mesh(settings.device).check_batch(settings.data.batch_size, "training_config.batch_size")
         too_long = _job(
             preset.model_id,
@@ -140,6 +148,14 @@ def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_
         preset.device["mesh_shape"] = [1, 1]  # type: ignore[index]
     with expect_error(TypeError, "does not support item assignment"):
         preset.components["model"] = {}  # type: ignore[index]
+    from pydantic import ValidationError
+
+    with expect_error(ValidationError, "frozen"):
+        preset.limits.general.max_sequence_length = 999999  # type: ignore[misc]
+    with expect_error(ValidationError, "frozen"):
+        preset.limits.model.lora.max_rank = 999  # type: ignore[misc,union-attr]
+    assert isinstance(preset.limits.model.lora.target_modules, tuple)
+    assert preset.max_lora_rank == 8 and preset.model_type is None
 
     tuple_preset = register_preset(
         {
@@ -171,7 +187,10 @@ def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_
 @pytest.mark.parametrize(
     "job,message",
     [
-        ({**_job(), "device_config": {"mesh_shape": [1, 1]}}, r"sets device_config \['mesh_shape'\]: the job may not"),
+        (
+            {**_job(), "device_config": {"mesh_shape": [1, 1]}},
+            r"sets device_config; the job may not set \['mesh_shape'\]",
+        ),
         (
             {**_job(), "transformer_config": {"max_sequence_length": 128, "runner_type": "default"}},
             r"sets transformer_config \['runner_type'\]: the job may not",
@@ -708,6 +727,11 @@ def test_the_command_line_lists_presets_and_rejects_bad_cli_args(tmp_path, capsy
     out = capsys.readouterr().out
     assert "llama-3.1-8b-instruct/sft-p150-lora-1k: sft/lora on p150, meta-llama/Llama-3.1-8B-Instruct;" in out
 
+    assert main(["--list-models", "--list-presets"]) == 0
+    both_out = capsys.readouterr().out
+    assert "meta-llama/Llama-3.1-8B-Instruct (" in both_out
+    assert "llama-3.1-8b-instruct/sft-p150-lora-1k: sft/lora on p150" in both_out
+
     with expect_error(SystemExit, "2"):
         main([])
     job_file = tmp_path / "job.yaml"
@@ -716,8 +740,8 @@ def test_the_command_line_lists_presets_and_rejects_bad_cli_args(tmp_path, capsy
         main([str(job_file), "--preset", "nonexistent"])
 
 
-def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry, tmp_path, expect_error):
-    """Edge cases: null YAML blocks, batch_size=None default, validation_batch_size, model_config clash, strict types."""
+def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry, tmp_path, monkeypatch, expect_error):
+    """Edge cases: null YAML blocks, model_config clash, strict types, allowlist guards, MPI env, and rollback."""
     register_trainable_model({"id": "org/guarded", "hf_config": {"model_type": "llama", "tie_word_embeddings": False}})
     preset = register_preset(
         {
@@ -794,6 +818,94 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     ]:
         with expect_error(ValueError, pat):
             register_preset(bad_preset)
+
+    # Set / mixed-type / unhashable target_modules cannot bypass or crash _check_model_limits; qualified HF paths match leaf.
+    for bad_targets, pat in [
+        ({"lm_head"}, "must be a sequence of projection names"),
+        (["q_proj", 123], "must contain non-empty strings"),
+        ([{"a": 1}], "must contain non-empty strings"),
+        (["model.layers.0.self_attn.k_proj"], r"lora\.target_modules \['model\.layers\.0\.self_attn\.k_proj'\]"),
+    ]:
+        bad_job = _job("org/guarded")
+        bad_job["training_config"]["sft_config"]["lora"]["target_modules"] = bad_targets
+        with expect_error(ValueError, pat):
+            apply_preset(preset, bad_job)
+    qual_job = _job("org/guarded")
+    qual_job["training_config"]["sft_config"]["lora"]["target_modules"] = ["model.layers.0.self_attn.q_proj"]
+    assert read_config(apply_preset(preset, qual_job)).model.lora.target_modules == ["model.layers.0.self_attn.q_proj"]
+
+    # Preset with device: {type: p150} (no extra keys) still owns device_config and refuses job overrides.
+    minimal_dev = register_preset(
+        {
+            **PRESET,
+            "preset": {**PRESET["preset"], "name": "test/minimal-dev", "model": "org/guarded"},
+            "device": {"type": "p150"},
+        }
+    )
+    with expect_error(ValueError, r"sets device_config; the job may not set \['enable_fsdp'\]"):
+        apply_preset(minimal_dev, {**_job("org/guarded"), "device_config": {"enable_fsdp": True}})
+
+    # Explicit null values in components.model and components.optimizer are rejected.
+    for key, comp, pat in [
+        ("model", {"runner_type": None}, "components.model.runner_type must be a non-empty string"),
+        ("model", {"reduce_dtype": None}, "components.model.reduce_dtype must be a non-empty string"),
+        ("optimizer", {"master_dtype": None}, "components.optimizer.master_dtype must be a non-empty string"),
+    ]:
+        null_p = yaml.safe_load(yaml.safe_dump(PRESET))
+        null_p["preset"]["name"] = f"test/null-{key}-{next(iter(comp))}"
+        null_p["components"] = {key: comp}
+        with expect_error(ValueError, pat):
+            register_preset(null_p)
+
+    # Empty / null training_config fails on strategy check before model coverage, and huge paths don't raise OSError.
+    for empty_job in ({}, {"training_config": None}):
+        with expect_error(ValueError, "is for strategy 'sft'.*training_config.sft_config"):
+            apply_preset(preset, empty_job)
+    assert not preset.covers("a" * 5000)
+
+    # Presets preserve a job's custom loss when components.loss is omitted, normalize whitespace on components/targets,
+    # and can be registered/loaded even when MPI env vars are set (while read_config still refuses multi-rank).
+    custom_loss_job = _job("org/guarded")
+    custom_loss_job["training_config"]["sft_config"]["loss"] = {"type": "custom_loss", "options": {"k": 1}}
+    assert apply_preset(preset, custom_loss_job)["training_config"]["sft_config"]["loss"] == {
+        "type": "custom_loss",
+        "options": {"k": 1},
+    }
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "4")
+    monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
+    mpi_preset = register_preset(
+        {
+            "preset": {"name": "test/mpi-spaced", "model": "org/guarded", "method": "lora"},
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {
+                "general": {"max_sequence_length": 128},
+                "model": {"lora": {"max_rank": 4, "target_modules": ["  q_proj  ", "q_proj"]}},
+            },
+            "components": {
+                "model": {"provider": "  hf  ", "model_type": "  llama  ", "runner_type": "  memory_efficient  "},
+                "optimizer": {"type": "  AdamW  ", "master_dtype": "  float32  "},
+                "loss": {"type": "  cross_entropy  "},
+            },
+        }
+    )
+    assert mpi_preset.model_provider == "hf" and mpi_preset.model_type == "llama"
+    assert mpi_preset.optimizer_type == "AdamW" and mpi_preset.loss_type == "cross_entropy"
+    assert mpi_preset.allowed_lora_targets == ("q_proj",) and mpi_preset.max_lora_rank == 4
+
+    # Extra top-level keys on TrainableModel and atomic rollback on _load_builtin_models.
+    with expect_error(ValueError, r"unexpected \['extra'\]"):
+        register_trainable_model({"model": {"id": "org/extra"}, "extra": 1})
+    broken_models = tmp_path / "broken_models"
+    broken_models.mkdir()
+    (broken_models / "01_ok.yaml").write_text(yaml.safe_dump({"model": {"id": "org/staged-ok"}}))
+    (broken_models / "02_bad.yaml").write_text("model: [unterminated\n")
+    registry._MODELS.clear()
+    registry._builtin_models_loaded = False
+    monkeypatch.setattr(registry, "builtin_models_dir", lambda: broken_models)
+    for _ in range(2):
+        with expect_error(ValueError, r"02_bad\.yaml: invalid YAML"):
+            registry._load_builtin_models()
+    assert not registry._MODELS and not registry._builtin_models_loaded
 
 
 @pytest.mark.requires_device

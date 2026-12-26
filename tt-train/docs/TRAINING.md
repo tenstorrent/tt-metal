@@ -326,8 +326,9 @@ A HuggingFace model of a type ttml doesn't build yet:
 4. Register a model provider via `ttml.jobs.register_model_provider("<name>", ...)` from a plug-in, then fine-tune it:
    `python -m ttml.jobs recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT adapters and HF models
    from the same spec), resume and the training server come with it.
-5. Register a preset for each kind of hardware and method it trains on, from the plug-in, with the limits it was run
-   at: a training server deployed on that hardware offers it.
+5. Register the trainable model (`ttml.jobs.register_trainable_model`) and a preset (`ttml.jobs.register_preset`) for
+   each kind of hardware and method it trains on, from the plug-in, with the limits it was run at: a training server
+   deployed on that hardware offers it.
 
 ## The run
 
