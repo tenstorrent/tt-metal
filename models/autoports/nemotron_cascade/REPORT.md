@@ -1,4 +1,4 @@
-Current item — measure real routed unions under changing server load | 2026-12-26T14:28:24Z | Next — profile physical context and verify GPQA | B1 32768 DRAM 61.05%
+Current item — reconcile physical and served timing records | 2026-12-26T14:31:44Z | Next — run 1048576-token benchmark after Tau3 | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1224,3 +1224,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * Served traffic instrumentation estimate .4 h. Packetize each of 23 routed union counts at its producer. Four bytes per layer on the same completion barrier, and 1472 B extra on the existing asynchronous ID readback per decode. At 512 GB/s the device payload adds .003 µs and no extra kernel. Check against full independent per-token routing records at B16. Opt in for diagnostics only pending measurement of wall cost. Count KV reads by the sum of active contexts and state by active users. A low utilization at a long position could be due to many short requests sharing a bucket. Use actual active rows, including the tails of the 16-user sweep and engine speculation.
 * Tau3 trial started at 14:20:43 on db4ecd5fea7. First seven completions include five passes, a verifier miss and one empty agent answer on retail/18, with matched history. Preserve transcript and classify the latter separately. The CPU reference resumed at layer 20, took 297.18/182.72 s for 20/21. Estimated completion 03:16 UTC December 27. The CPU scheduler tests admit the 16 near-limit requests serially and peak at two with 131072-token prompts. Estimate 3.72–4.00 h on the full served grid, reserve 4.4 h including setup.
+
+* Evidence tools estimate .22 h. 8bb7acd9a02 checked 104 isolated layers from db4ecd5fea7 plus the 713e9e17892 timing trial. The cold T128 summary now takes its own marker when five distinct served prompts follow. Group markers by benchmark too, since the final T1024 at 1047552 is both the end of a full trajectory and a separate restored-suffix trial. Cross-check restored timing keys and report every restored stage. Measured 0.083 h to this point including the union logger, accounting and tests after 14:26. CPU union check of B1 and a three-live B4 matched direct roofline calculations for both, 7.607623 ms combined. Reload tests passed padding, signed seeds, new ownership, cancellation and compaction.

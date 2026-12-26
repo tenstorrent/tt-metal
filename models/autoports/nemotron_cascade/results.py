@@ -69,13 +69,24 @@ def measurements(log, *, complete):
     assert regular[128]["seconds"] == statistics.median(regular[128]["samples"][1:])
     # The initial T128 fixture may be followed by five distinct client
     # replay prompts at the same position. Keep its own first marker.
-    traced = {}
-    for event in events:
-        if "timeline_us" in event:
-            key = event["length"], event["context"], event["batch"]
-            if key in traced and key != (128, 0, 1):
-                raise ValueError(f"Unexpected duplicate timing at {key}")
-            traced.setdefault(key, event)
+    traced, restored = {}, {}
+    for i, event in enumerate(events):
+        if "timeline_us" not in event:
+            continue
+        key = event["length"], event["context"], event["batch"]
+        # A suffix replay ends with its own timing record after the
+        # route counters. At the maximum position its T1024 also occurs
+        # as the final cold chunk. Keep both measurements independent.
+        if i + 2 < len(events) and "restored_width" in events[i + 2]:
+            route, sample = events[i + 1], events[i + 2]
+            assert key == (route["length"], route["context"], 1)
+            assert key == (sample["restored_width"], sample["context"], 1)
+            assert key not in restored and "experts" in route
+            restored[key] = event
+            continue
+        if key in traced and key != (128, 0, 1):
+            raise ValueError(f"Unexpected duplicate timing at {key}")
+        traced.setdefault(key, event)
     rows = []
     for length in SPEC["prefill_lengths"]:
         if not complete and length not in regular:
@@ -108,6 +119,7 @@ def measurements(log, *, complete):
     for e in events:
         if "restored_width" not in e:
             continue
+        assert (e["restored_width"], e["context"], 1) in restored
         seconds = statistics.median(e["samples"])
         assert seconds == e["seconds"]
         limit = max(e["fpu_seconds"], e["dram_seconds"])
@@ -128,14 +140,20 @@ def measurements(log, *, complete):
         table(["Restored", "Suffix", "FPU ms", "DRAM ms", "With repeat reads ms", "Elapsed ms", "Utilization"], rows)
     # Profiled intervals exclude timer overhead. Keep the uninstrumented
     # total above as authoritative, even when it differs from their sum.
-    for family in ("decode", "prompt"):
+    for family in ("decode", "prompt", "restored suffix"):
         rows = []
         if family == "decode":
             selected = [(traced[0, e["context"], e["batch"]], e) for e in physical]
+        elif family == "restored suffix":
+            if not restored:
+                continue
+            selected = [(mark, None) for mark in restored.values()]
         else:
             selected = [(traced[n, 0, 1], None) for n in regular if (n, 0, 1) in traced]
         for mark, point in selected:
             label = mark["length"] if point is None else f'B{mark["batch"]} at {mark["context"]}'
+            if family == "restored suffix":
+                label = f'{mark["length"]} at {mark["context"]}'
             for part, measured, floor in stages(mark, point, mhz):
                 rows.append((label, part, f"{measured:.2f}", f"{floor:.2f}", f"{measured-floor:.2f}"))
         table([family.title(), "Stage", "Measured µs", "Floor µs", "Gap µs"], rows)
