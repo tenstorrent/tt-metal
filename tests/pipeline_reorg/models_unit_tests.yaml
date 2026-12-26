@@ -1750,6 +1750,7 @@
     pytest --timeout 300 models/tt_dit/tests/models/sd35/test_vae_sd35.py
     pytest --timeout 300 models/tt_dit/tests/models/sd35/test_attention_sd35.py
     pytest --timeout 300 models/tt_dit/tests/models/sd35/test_transformer_sd35.py::test_sd35_transformer_block
+    pytest --timeout 300 models/tt_dit/tests/models/sd35/test_pos_embed_sd35.py
   model: sd35
   model_family: Stable Diffusion
   skus:

@@ -185,8 +185,10 @@ class StableDiffusion3Pipeline(PipelineAPIMixin):
         checkpoint_name = config.checkpoint_name
 
         checkpoint = SD35Checkpoint(checkpoint_name)
+        latent_size = (self._height // _VAE_SCALE_FACTOR, self._width // _VAE_SCALE_FACTOR)
         self.transformers = [
-            checkpoint.build(ccl_manager=mgr, parallel_config=self.dit_parallel_config) for mgr in self.ccl_managers
+            checkpoint.build(ccl_manager=mgr, parallel_config=self.dit_parallel_config, latent_size=latent_size)
+            for mgr in self.ccl_managers
         ]
         self.synchronize_devices()
 
