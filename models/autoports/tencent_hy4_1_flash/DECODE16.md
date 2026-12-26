@@ -41,7 +41,8 @@ ties to even, so a tie depends on the sum so far (24956 values differed; mean er
 ## Engram rows
 The host writes flag and rows to the hub only (`EVR + g EVS`); its own multicasts have no path reservation and can deadlock with the
 dispatcher's. The hub waits for the feed number (all bits set: the host's loop has ended) and sends the 48 KB of the layer at hand to
-all cores at `EVB`, a different address than its own copy. Each W core lays out its chip's quarter as tiles.
+all cores at `EVB`, a different address than its own copy. For 16 users the host writes half tiles (engram.cpp, height 16), so a W core
+copies its chip's quarter in one piece.
 
 ## Sparse attention for 16 users (12 layers; first version built, second designed)
 DRAM state is the one-user program's, unchanged (`d_map.h`): group g on chip g % 4, latents and keys in pool pages through the slot's

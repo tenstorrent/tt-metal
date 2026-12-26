@@ -56,10 +56,8 @@ void kernel_main() {
         if (kind == START) continue;
         if (kind == ENG) {
             wait_for(B + S_EV, ++eng);
-            // this chip's 384 values of every user, as 12 tiles: 32 B at a time
-            noc_async_write_one_packet_set_state(get_noc_addr(B + TEV), 32);
-            for (uint32_t u = 0; u < U; ++u)
-                for (uint32_t k = 0; k < 24; ++k) noc_async_write_one_packet_with_state(B + EVB + 3072 * u + 768 * chip + 32 * k, B + TEV + k * 512 + u * 32);
+            // this chip's 384 values of every user: the host writes half tiles (engram.cpp, tiles of height 16)
+            noc_async_write(B + EVB + 12 * H16 * chip, get_noc_addr(B + TEV), 12 * H16);
             noc_async_write_barrier();
             give(HE);
             take(H);

@@ -207,7 +207,7 @@ def main(l, what, chain, big=None):
             v = D.bf16(st("engram_vec", t))
             v[~act] = 0x7FC0
             d.put([d.r.hub], M.EVR, np.array([1000], np.uint32))
-            d.put([d.r.hub], M.EVR + 64, v)
+            d.put([d.r.hub], M.EVR + 64, faces(v))  # as the host's loop writes them for 16 users
         if kind == D.DSA:
             d.put(D.GRID, M.ROPE, np.concatenate([faces(a) for a in rope(t).astype(np.float32)]))
             sp.fill(d, t, act)
