@@ -169,8 +169,11 @@ the chips far apart. Not seen; would mostly be a hang. In prefill the host now w
 ## Defect: rows written by the host after a change of program (found by reading 2026-12-26 06:20Z, fixed in ee330d86fab)
 
 Proof on the boards (09:24Z, p_fswi3): after a change of program 0 words of the L1 image differ from DRAM in all 4 transitions tested, with late rows
-provoked; an order that waits only behind the write leaves 12,304 wrong words. A change takes 5.4 to 5.8 ms. The same job then stopped the boards while
-trying the oldest order on purpose; that this is the old defect is likely, not shown.
+provoked; an order that waits only behind the write leaves 12,304 wrong words. A change takes 0.12 ms (one user to prefill), 0.41 (prefill to one), 0.51
+(one to 16) and 0.40 (16 to one), medians of 50, largest 2.0 ms (the 5.4 to 5.8 ms reported here before was with rows held back on purpose). Final check on
+the code of 6ccbcdf5d03 (p_fswi4, 11:32Z, three layers): 0 words differ in all four changes; rows held back 0.5 to 4 ms: 20 of 20 runs bit-equal; chip 2 held
+back 5 ms: 6 of 6. With the oldest order, tried on purpose behind that, 2 of 4 chunks of 2048 tokens were wrong, exactly the two whose rows were still open,
+so that part of the old defect is shown; the stop that followed is still not explained.
 
 After every decode step the host's engram thread writes the rows for a possible next step into the L1 of one core. A change to another program
 (one user, 16 users, prefill) waited for the chips, not for this thread, so rows could land in the data the next program had just loaded: at
