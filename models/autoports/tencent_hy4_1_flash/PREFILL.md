@@ -403,6 +403,32 @@ Expected from the branch: p_flay5's times of layer 2 against this profile, times
 Floors: tools/prefill_floor.py; for the choice of experts two instructions per key on 330 threads (5 us a layer). The sparse attention's
 floor doubles from position 2048 on (3.0 ms), where it scores all earlier groups; its time there is not profiled yet.
 
+### Long prompts: what a chunk is expected to cost behind token 2048 (written before p_lengths has run)
+
+One layer alone, chunk of 2048, sum of the four passes, us: position 0: 4,110; position 2048: 6,700 to 6,960 (12 runs). So the second
+chunk costs about 27 ms more than the first (10 layers with attention). Measured in the whole model: 8,193 tokens in 1,514.8 ms, 379 a chunk.
+
+What grows with the position p, ms per chunk (4 passes, 10 layers):
+
+| | 32K | 131K | 1M | From |
+|---|---|---|---|---|
+| Scoring all earlier groups, FPU as the kernel does it (4 phases, 6 cores a tile row) | 1.3 | 5.2 | 41.4 | floor of this scheme |
+| Reading the pooled keys, once per tile row | 0.3 | 1.4 | 11.1 | floor of this scheme |
+| Looking at every score once, 2 cycles | 0.4 | 1.5 | 11.7 | floor of this scheme |
+| Attention over the chosen groups, 0.62 us per group of the busiest set of rows + 300 us a pass | 42 to 131 | the same | the same | see below |
+
+The last line decides, and its size is not known: 32 neighbouring tokens choose together 197 groups per chip near 4K (mixed4k, layers 1 and
+5; 141 near 2K), and every one of them is read and multicast. The goldens have no stage files at 32K. Per chunk: 42 ms at 200 groups per
+chip, 72 at 400, 131 at 800.
+
+| Tokens | Chunks | FPU floor, s | Expected today, s | Expected utilization | Measured, s |
+|---|---|---|---|---|---|
+| 4,096 | 2 | 0.099 | 0.71 | 14 % | |
+| 8,192 | 4 | 0.204 | - | - | 1.515 (8,193 tokens), 13 % |
+| 32,768 | 16 | 0.837 | 6.1 to 7.5 | 11 to 14 % | |
+| 131,072 | 64 | 3.42 | 25 to 31 | 11 to 14 % | |
+| 1,048,576 | 512 | 31.9 | 210 to 270 | 12 to 15 % | |
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
