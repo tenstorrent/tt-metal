@@ -32,6 +32,11 @@ void kernel_main() {
     uint32_t active_blocks = read_tile_value(cb_id_ctrl, 0U, 0U);
     cb_pop_front(cb_id_ctrl, 1U);
 
+    // A core that got no block has nothing to tilize, and the helper takes at least one block.
+    if (active_blocks == 0U) {
+        return;
+    }
+
     compute_kernel_lib::tilize<
         tiles_per_chunk,
         cb_id_in0,
