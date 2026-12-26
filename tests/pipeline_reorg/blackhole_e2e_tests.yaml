@@ -200,6 +200,9 @@
     pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_relay_chunk_scan.py -k "loudbox and not perf" -vvv --tb=short || exit_code=$?
     pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_recurrence.py::test_distributed_recurrence_split_interval_matches_reference -k "mesh-4x2" -vvv --tb=short || exit_code=$?
     pytest models/demos/deepseek_v3_d_p/tests/test_prefill_block_loop.py -k "fabric2d-mesh-2x4-2link and layer0 and device" -vvv --tb=short || exit_code=$?
+    # GLM-5.4's first rank splicing stored image rows over its token embeddings on SP2xTP4 (layer 0, random weights).
+    # Kept last: a failure can leave the devices unreset (tt-metal#57706).
+    pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_media_splice.py -vvv --tb=short || exit_code=$?
     exit $exit_code
   skus:
     bh_loudbox:
