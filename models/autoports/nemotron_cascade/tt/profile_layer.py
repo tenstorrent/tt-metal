@@ -16,15 +16,17 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def profile(mesh, weights, source, idx, batch, reps, union):
+def profile(mesh, weights, source, idx, batch, reps, union, context=0):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
-    print("profile", idx, kind, "B", batch, flush=True)
+    if context and (kind != "*" or not 0 < context < 1048576):
+        raise ValueError("Only synthetic GQA histories of 1..1048575 preceding tokens are supported")
+    print("profile", idx, kind, "B", batch, "context", context, flush=True)
     timing = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
     data = source["hidden"][idx, :batch]
     inputs = upload(mesh, torch.nn.functional.pad(data, (0, 0, 0, 32 - batch)))
     meta = torch.full((16, 2), -1, dtype=torch.int32)
     meta[:batch, 0] = torch.arange(batch)
-    meta[:batch, 1] = 0
+    meta[:batch, 1] = context
     args = dict(metadata=ttnn.to_device(host_tensor(mesh, meta.view(1, 32)), mesh))
     if idx == 52:
         gamma = upload(mesh, weights["backbone.norm_f.weight"].expand(32, -1))
@@ -37,8 +39,22 @@ def profile(mesh, weights, source, idx, batch, reps, union):
         args.update(collective=Collective(mesh, batch), route_union=union and idx == 1)
         if kind == "*":
             table = torch.zeros((16, 8192), dtype=torch.int32)
-            table[:, 0] = torch.arange(16)
-            args.update(pages=ttnn.to_device(host_tensor(mesh, table), mesh), aux=attention.prepare(mesh, 16, 128))
+            pages = context // 128 + 1
+            count = batch * pages
+            if count <= 8192:
+                table[:batch, :pages] = torch.arange(count).view(batch, pages)
+            else:
+                # Exercise full-length reads at large synthetic batches. Each
+                # sequence reads its own KV stream, sharing read-only pages.
+                count = pages + batch - 1
+                table[:batch, : pages - 1] = torch.arange(pages - 1)
+                table[:batch, pages - 1] = torch.arange(pages - 1, count)
+                print("shared prefix pages", pages - 1)
+            if context:
+                cache = [upload(mesh, torch.randn(count, 128, 128, dtype=torch.bfloat16)) for _ in range(2)]
+            else:
+                cache = attention.prepare(mesh, count, 128)
+            args.update(pages=ttnn.to_device(host_tensor(mesh, table), mesh), aux=cache)
 
     def step(site, clock=None):
         run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
@@ -67,7 +83,10 @@ def profile(mesh, weights, source, idx, batch, reps, union):
         assert all(torch.equal(t, ranks[0]) for t in ranks)
         actual = ranks[0].float()
         gold = source["hidden"][idx + 1, :batch]
-        print("first row residual relative L2", float((actual[0] - gold[0]).norm() / gold[0].norm()))
+        if context:
+            print("synthetic first row norm", float(actual[0].norm()))
+        else:
+            print("first row residual relative L2", float((actual[0] - gold[0]).norm() / gold[0].norm()))
         assert torch.isfinite(actual).all()
     step(0, timing)
     step(1, timing)
@@ -89,6 +108,7 @@ def profile(mesh, weights, source, idx, batch, reps, union):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--layers", nargs="+", type=int, default=[1, 0, 5, 52])
+    parser.add_argument("--contexts", type=int, nargs="+", default=[0])
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--reps", type=int, default=40)
     parser.add_argument("--union", action="store_true")
@@ -105,6 +125,8 @@ if __name__ == "__main__":
         source = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
         weights = Weights()
         for i in opts.layers:
-            profile(dev, weights, source, i, opts.batch, opts.reps, opts.union)
+            for ctx in opts.contexts if i == 5 else [0]:
+                torch.manual_seed(502)
+                profile(dev, weights, source, i, opts.batch, opts.reps, opts.union, context=ctx)
     finally:
         ttnn.close_mesh_device(dev)
