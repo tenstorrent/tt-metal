@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <pthread.h>
+#include <sched.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -11,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -134,6 +138,51 @@ TEST(ThreadPoolTest, ParallelForUsesWorkers) {
     });
     auto on_caller = std::count(ran_on.begin(), ran_on.end(), std::this_thread::get_id());
     EXPECT_LT(on_caller, static_cast<int64_t>(ran_on.size()));
+}
+
+// With the caller on any worker's CPU, including a non-root one with its own subtree, each call runs once and most run
+// on the workers: the caller runs the calls of the worker it shares a CPU with, and the others are still woken.
+TEST(ThreadPoolTest, ParallelForWithCallerOnEachWorkerCpu) {
+    // A wake tree two levels deep, where participant 1 has 4 children: if the tree stopped passing over the caller's
+    // participant, the caller would also run those, more than half the calls.
+    constexpr uint32_t NUM_WORKERS = 9;
+    auto thread_pool = create_device_bound_thread_pool(DEFAULT_CONTEXT_ID, NUM_WORKERS);
+    std::vector<uint32_t> device_ids(NUM_WORKERS);
+    std::iota(device_ids.begin(), device_ids.end(), 0);
+    std::vector<int> worker_cpus(NUM_WORKERS, -1);
+    for (uint32_t worker = 0; worker < NUM_WORKERS; worker++) {
+        thread_pool->enqueue([&worker_cpus, worker] { worker_cpus[worker] = sched_getcpu(); }, worker);
+    }
+    thread_pool->wait();
+    std::sort(worker_cpus.begin(), worker_cpus.end());
+    if (std::unique(worker_cpus.begin(), worker_cpus.end()) != worker_cpus.end()) {
+        GTEST_SKIP() << "Workers share CPUs on this host";
+    }
+    cpu_set_t saved;
+    ASSERT_EQ(pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved), 0);
+    // However the test ends, later tests mustn't inherit the pin.
+    struct RestoreAffinity {
+        const cpu_set_t& saved;
+        ~RestoreAffinity() { pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved); }
+    } restore{saved};
+    for (const int cpu : worker_cpus) {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(cpu, &one);
+        ASSERT_EQ(pthread_setaffinity_np(pthread_self(), sizeof(one), &one), 0);
+        std::vector<std::atomic<int>> runs(NUM_WORKERS);
+        std::vector<std::thread::id> ran_on(NUM_WORKERS);
+        thread_pool->parallel_for(device_ids, [&runs, &ran_on](size_t call) {
+            runs[call]++;
+            ran_on[call] = std::this_thread::get_id();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        for (uint32_t call = 0; call < NUM_WORKERS; call++) {
+            EXPECT_EQ(runs[call].load(), 1) << "call " << call << ", caller on CPU " << cpu;
+        }
+        const auto on_caller = std::count(ran_on.begin(), ran_on.end(), std::this_thread::get_id());
+        EXPECT_LE(on_caller, NUM_WORKERS / 2) << "caller on CPU " << cpu;
+    }
 }
 
 // Worker placement over explicit per-node CPU lists, as thread_binding::pick_cpu sees them.
