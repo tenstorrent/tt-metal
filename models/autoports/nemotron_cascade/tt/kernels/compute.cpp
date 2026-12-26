@@ -85,6 +85,29 @@ inline void norm_terms(uint32_t first) {
 }
 #endif
 
+#if RMS_MULTICAST == 2
+constexpr int rms_stride = 2 * ((BATCH_SIZE + 3) / 4);
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// Keep only column zero from each four-row stripe. A 256-byte
+// stripe spans two SFPU vectors, with column zero in the first.
+// Sums stay left-to-right in producer order across tile boundaries.
+template <int stride>
+inline void cascade_decode_stripes() {
+#pragma GCC unroll 4
+    for (int i = 0; i < stride; i += 2) {
+        sfpi::vFloat sum = sfpi::dst_reg[i];
+#pragma GCC unroll 11
+        for (int k = 1; k < 12; ++k) {
+            sum += sfpi::dst_reg[stride * k + i];
+        }
+        sfpi::dst_reg[i] = sum;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+#endif
+
 inline void normalize(uint32_t core) {
 #ifdef BATCH_ROUTER
     if (core < 48) {
@@ -146,7 +169,14 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(7);
         copy_init(7);
         copy_tile(7, 0, 0);
-#if NORM_GROUP >= 2
+#if RMS_MULTICAST == 2
+        constexpr int tiles = (12 * rms_stride + 31) / 32;
+        static_assert(tiles >= 1 && tiles <= 3);
+        for (int i = 1; i < tiles; ++i) {
+            copy_tile(7, i, i);
+        }
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_decode_stripes, (rms_stride), 0, VectorMode::None));
+#elif NORM_GROUP >= 2
         norm_terms<7, 3, false>(1);
         norm_terms<7, 3, false>(4);
         norm_terms<7, 3, false>(7);

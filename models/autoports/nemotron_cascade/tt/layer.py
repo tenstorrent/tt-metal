@@ -692,18 +692,18 @@ def run(
             modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
 
-    rms_multicast = (
-        collective is not None
-        and batch <= 16
-        and mode in ("MAMBA", "MOE", "ATTENTION")
-        and os.getenv("CASCADE_RMS_MULTICAST", "0") == "1"
-    )
+    rms_multicast = 0
+    if collective is not None and batch <= 16 and mode in ("MAMBA", "MOE", "ATTENTION"):
+        rms_multicast = int(os.getenv("CASCADE_RMS_MULTICAST", "0"))
+        if rms_multicast not in (0, 1, 2):
+            raise ValueError("Invalid decode RMS multicast mode")
 
     def descriptor(name, config, group, runtime):
+        rms = rms_multicast and (name == "writer" or (name == "compute" and rms_multicast == 2))
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / (name + ".cpp")),
             core_ranges=group,
-            defines=defines + [("RMS_MULTICAST", "1")] if rms_multicast and name == "writer" else defines,
+            defines=defines + [("RMS_MULTICAST", str(rms_multicast))] if rms else defines,
             compile_time_args=(
                 [xy(i, i) for i in range(10)] if name == "writer" or (share_up and name == "reader") else []
             ),

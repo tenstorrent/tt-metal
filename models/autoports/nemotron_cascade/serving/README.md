@@ -2077,3 +2077,19 @@ The default and override CPU scheduler checks passed again after
 changing the setting. They cover cancellation, prompt-only cache
 publication, prefix clipping, saturated and primed capacity, the
 largest inputs, long-running decode, and the active 16-user limit.
+
+### Packing decode RMS reductions
+
+* 20:32:18 UTC, estimate 0.20 h through full replay. The compact
+  stripe idea from aee2e164c29 can also trim 9–11 copy_tile calls
+  from the second decode reduction. Twelve aligned stripes of
+  4/8/16 rows × 16 FP32 columns occupy 3072/6144/12288 bytes.
+  Pack them directly into the consumer's 1/2/3 tiles during
+  multicast. Sum the even SFPU vectors in the same producer
+  order and leave inverse RMS and scaling unchanged. At ~0.1 µs
+  per avoided FP32 copy and a shorter SFPU loop, aim to save
+  35–75 µs over the 52 layers in addition to the multicast gain.
+  `CASCADE_RMS_MULTICAST=2` opts in. The CPU layout replay
+  matched 14,800 active row sums exactly with NaNs in inactive
+  lanes. Offline SFPI compilation passed for B1 Mamba, B16 GQA
+  and compressed B6 experts including the grouped TP add.

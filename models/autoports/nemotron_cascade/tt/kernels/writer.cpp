@@ -168,7 +168,13 @@ void kernel_main() {
 #ifdef RMS_MULTICAST
         // CB7 starts at the same offset on every worker. Each producer
         // writes one disjoint RMS stripe, including its local copy.
-        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, BATCH_SIZE * 64);
+#if RMS_MULTICAST == 2
+        // Four-row alignment preserves the SFPU lane of each partial.
+        constexpr uint32_t stride = 256 * ((BATCH_SIZE + 3) / 4);
+#else
+        constexpr uint32_t stride = 4096;
+#endif
+        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * stride, BATCH_SIZE * 64);
 #endif
     }
     barrier(core);

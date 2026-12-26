@@ -18,7 +18,7 @@ from .model import Model
 
 def variants(width, handoff, rms):
     if rms:
-        return ("control", "multicast")
+        return ("control", "stripes" if rms == 2 else "multicast")
     if handoff:
         return ("control", "active", "full")
     return ("control", "draw") if width == 1 else ("control", "tp", "draw")
@@ -37,7 +37,7 @@ def prepare(m, widths, handoff, rms):
 
     def select(width, name):
         if rms:
-            os.environ["CASCADE_RMS_MULTICAST"] = "1" if name == "multicast" else "0"
+            os.environ["CASCADE_RMS_MULTICAST"] = {"control": "0", "multicast": "1", "stripes": "2"}[name]
             return
         if handoff:
             assert m.ring_pool.worker_gates and m.residual_dtype == ttnn.float32
@@ -173,7 +173,16 @@ def run(mesh, handoff=False, rms=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--rms", action="store_true", help="Compare 12 RMS multicasts with the 84-by-12 peer reads")
+    mode.add_argument(
+        "--packed-rms",
+        action="store_const",
+        const=2,
+        dest="rms",
+        help="Pack the RMS partials before the final reduction",
+    )
+    mode.add_argument(
+        "--rms", action="store_const", const=1, help="Compare 12 RMS multicasts with the 84-by-12 peer reads"
+    )
     mode.add_argument(
         "--handoff",
         action="store_true",
