@@ -276,11 +276,49 @@ class FullSync:
         return self.ttnn.ComputeConfigDescriptor(**config)
 
 
+def place_direct(directory):
+    path = directory / "attention_compute.hpp"
+    body = path.read_text()
+    a = body.index("    for (uint32_t page = leaf;")
+    b = body.index("        cb_pop_front(q, 4);", a)
+    body = (
+        body[:a]
+        + """    // The last leaf on this worker retains the writer's expected
+            // bank parity. Other leaves finish in a left-child stack
+            // slot. Each new left subtree is one level above the last
+            // completed right sibling, or at level zero for even leaves.
+            const bool save = leaf + 1 < end;
+            for (uint32_t page = leaf; page < pages; page += 96) {
+                const bool direct = save && !(leaf & 1) && page + 96 >= pages;
+                const uint32_t next = direct ? 37 : 37 - state;
+                page_step(page == leaf, page == pages - 1 && pos % 128 != 127, state, next);
+                state = next;
+            }
+            for (uint32_t stride = 1, level = 0; stride < width; stride *= 2, ++level) {
+                if (leaf & stride) {
+                    const uint32_t saved = 37 + level * 3;
+                    const bool direct = save && !(leaf & (stride * 2));
+                    const uint32_t next = direct ? saved + 3 : 37 - state;
+                    merge_child(saved, next, state);
+                    state = next;
+                } else if (save) {
+                    break;
+                }
+            }
+        }
+"""
+        + body[b:]
+    )
+    path.write_text(body)
+
+
 def score_kernels(original, name):
     """Reuse the complete-page prefill arithmetic but visit eight active rows."""
     directory = Path.cwd() / f"gqa-full-{name}"
     shutil.copytree(original, directory)
-    if name == "sync":
+    if name in ("stack", "joined"):
+        place_direct(directory)
+    if name in ("sync", "stack"):
         return directory
     maximum = directory / "attention_max.hpp"
     source = maximum.read_text()
@@ -310,7 +348,7 @@ def score_kernels(original, name):
 """
         + body[end:].replace("        sub_exp_block<scale>(m, new_m, f, 1);\n        cb_pop_front(m, 1);\n", "")
     )
-    if name == "pv":
+    if name in ("pv", "joined"):
         values = (directory / "attention_prefill_fused.hpp").read_text()
         assert values.count("band < 8;") == 1
         values = values.replace("band < 8;", "band < 2;")
@@ -342,7 +380,7 @@ def main():
     parser.add_argument("--reps", type=int, default=10)
     parser.add_argument("--against", help="A local ancestor with the same CB layout and compatible headers")
     parser.add_argument("--merge-studies", choices=MERGE_STUDIES, nargs="+", default=[])
-    parser.add_argument("--score-studies", choices=("sync", "qk", "pv"), nargs="+", default=[])
+    parser.add_argument("--score-studies", choices=("stack", "sync", "qk", "pv", "joined"), nargs="+", default=[])
     args = parser.parse_args()
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -372,12 +410,12 @@ def main():
         if args.merge_studies:
             variants.extend(study_kernels(original, mode) for mode in args.merge_studies)
             variants.append(original)
-        full_sync = {score_kernels(original, mode): mode for mode in args.score_studies}
-        if full_sync:
-            variants.extend(full_sync)
+        studies = {score_kernels(original, mode): mode for mode in args.score_studies}
+        if studies:
+            variants.extend(studies)
             variants.append(original)
         for variant in variants:
-            layer.ttnn = FullSync(ttnn) if variant in full_sync else ttnn
+            layer.ttnn = FullSync(ttnn) if studies.get(variant) in ("sync", "qk", "pv", "joined") else ttnn
             layer.KERNELS = variant
             print("Mixer kernels", variant, flush=True)
             torch.manual_seed(794)

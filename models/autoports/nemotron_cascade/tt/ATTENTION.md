@@ -629,3 +629,20 @@ The test-only descriptor supplies full synchronization when selected.
 `test_attention --score-studies sync qk pv` generates three independent
 copies of the active kernels and compares their outputs with the
 original half-sync layer at the beginning and end of the run.
+
+### Direct placement of left subtrees
+
+At B16 and 32K, each worker processes 16 virtual leaves. Copying each
+of 15 completed left subtrees into its stack bank transfers 737,280
+bytes in L1. That is 17.07 µs at 32 B/cycle, excluding synchronization.
+Instead, pack the last page of an even leaf to bank 37, or complete the
+last merge of an odd leaf directly into the next stack slot. Retain the
+usual parity on the rightmost leaf of each worker. Expect 17–30 µs at
+B16 and 4–8 µs for four users, no B1 benefit. The private host simulation
+covered all 1,516,605 valid worker assignments for 1..8,193 pages and
+6..96 dyadic slots, checked no occupied stack slot is overwritten,
+the same ordered final leaves and parity, and no unconsumed state.
+Probe with `--score-studies stack sync qk pv joined`, where the first
+uses the original half-sync arithmetic and the final uses both changes.
+Estimate 0.05 h, implementation and host checks 20:01:14–20:02:01 UTC
+(0.013 h).
