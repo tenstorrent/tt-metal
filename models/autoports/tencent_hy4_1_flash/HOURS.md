@@ -32,3 +32,4 @@
 | Selection for 16 users: new tokens' keys and pooled keys on the spare K cores (subagent) | 0.5 | 0.1 | off the critical path | compiles; board run waiting |
 | Prefill, whole model at 128 tokens (three agents) | 8 | about 9 | first token about 0.1 s instead of 0.87 s | correct: 88 ms, 96 ms with the first token from decode; KL against the same prompt forced through decode 0.004 |
 | Prefill at 128 tokens served | 0.3 | 0.3 | first token 0.87 s -> 0.1 s | 98 ms, 157 tokens/s, determinism probe passes: on by default |
+| 16-user program: first correct whole model (sliding window all users at once, sparse attention one user after the other) | 6 | about 4.5 | 16 users | passes: rows bit-exact, accuracy as one user; 26.4 ms per step on copies of four texts |

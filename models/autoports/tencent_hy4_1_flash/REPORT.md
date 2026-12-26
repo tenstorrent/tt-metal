@@ -66,3 +66,10 @@ row, prompts through decode). To be repeated on the final build. Log: work/serve
 157.3 tokens/s, first token 97.6 ms (means of five requests): tier COMPLETE (>= 49.5 tokens/s and first token <= about 278 ms).
 The determinism probe passes on the same server: 7 requests alone and together, and two sessions continued from the prefix cache
 against a cold prefill, no differing token. Longer prompts still go mostly through decode until 512 and 2048 tokens are in.
+
+## 16-user program, whole model (2026-12-26 04:10Z, tests/test_step16.py, commit 3931465b735)
+
+4105 forced steps, 15 rows in use, copies of four texts in other rows and slots started at other steps: 12559 of 12559 compared
+rows bit for bit equal. Against fp32, KL mean / top-1: reason 0.0107 / 96.2, code 0.0097 / 98.1, agentic 0.0134 / 97.2, mixed4k
+0.0389 / 93.0: as the one-user program. Free run 26.4 ms per step, with rows that are copies of four texts (fewer distinct experts
+than 16 different users read): not yet a figure for the table of batch 16.
