@@ -263,6 +263,12 @@ def run(
             blocks = x.shape[-2] // 32
             assert down_depth in (30, 45, 60, 75, 90)
             bf.update({6: 2, 15: down_depth, 17: 1, 50: blocks})
+            if early_scatter == 1 and ring_finish & 1:
+                # Reserve a second 17-tile staging window after routing.
+                # The four bias pages at the front of CB11 retire before
+                # any of these writes, even on a partial prompt.
+                assert specs[11] == (4, ttnn.float32)
+                fp[11] = 9
             if local_moves & 2:
                 bf[22] = 6
             fp[16] = blocks

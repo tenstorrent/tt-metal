@@ -194,16 +194,29 @@ inline void row_send(uint32_t core, uint32_t src, uint32_t dst, uint32_t first, 
 // K ranges, without changing the per-tile offsets used by matmul.
 constexpr uint32_t group_width = LOCAL_RELAY == 3 ? 15 : 5;
 constexpr uint32_t group_span = (84 + group_width - 1) / group_width;
-inline void relay_input(uint32_t core) {
+#ifdef EARLY_SCATTER
+inline uint32_t staging_base(uint32_t begin) {
+#if EARLY_SCATTER == 1 && (RING_FINISH & 1)
+    // Completion of one horizontal ring does not retire CB7 on the
+    // other rows. Split successive scatters across two retired windows.
+    // Every owner crosses a full-grid barrier after the up product,
+    // before the same window can be written two waves later.
+    if ((begin / 6) & 1) {
+        return get_write_ptr(11);
+    }
+#endif
+    return get_write_ptr(7);
+}
+#endif
+inline void relay_input(uint32_t core, uint32_t begin) {
     const auto base = get_write_ptr(2);
     const auto lane = core % group_width;
     const auto start = core - lane;
 #ifdef EARLY_SCATTER
-    // Only CB7's first 17 BF16 tiles are used. All twelve FP32
-    // partials have been retired by batch_router. The owner sends
-    // its segment directly while placing its own copy into CB2.
-    static_assert(group_span <= 24 && group_width == 5);
-    const auto initial = get_write_ptr(7);
+    // All norm partials and biases have retired. Send the owner's
+    // segment directly while placing its own local copy into CB2.
+    static_assert(group_span <= 17 && group_width == 5);
+    const auto initial = staging_base(begin);
     const auto offset = lane * group_span;
     const auto size = 84 - offset > group_span ? group_span : 84 - offset;
     noc_async_read(get_noc_addr(initial), base + offset * 2048, size * 2048);
@@ -248,14 +261,14 @@ inline void relay_input(uint32_t core) {
 }
 #endif
 
-inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
+inline void assign_tile(uint32_t core, uint32_t index, uint32_t src, uint32_t begin) {
 #ifdef ABLATE_EXPERT
     if (get_arg_val<uint32_t>(19) & 2) {
         return;
     }
 #endif
 #ifdef EARLY_SCATTER
-    const uint32_t dst = get_write_ptr(7) + 2048 * (core % group_span);
+    const uint32_t dst = staging_base(begin) + 2048 * (core % group_span);
 #else
     const uint32_t dst = get_write_ptr(2) + 2048 * core;
 #endif
@@ -485,14 +498,14 @@ inline void long_writer(uint32_t core) {
                 const uint32_t record = list[slice];
                 auto entries = plan + (record & 65535);
                 if (contiguous_tile(entries, (record >> 16) & 255)) {
-                    assign_tile(core, slice, get_read_ptr(50) + row_bytes<2>(entries[0]));
+                    assign_tile(core, slice, get_read_ptr(50) + row_bytes<2>(entries[0]), begin);
                     continue;
                 }
 #endif
 #if !defined(PIPE_GATHER) && !defined(READER_GATHER)
                 move_rows<2, false>(plan, list[slice], get_read_ptr(50), staging);
 #endif
-                assign_tile(core, slice, staging);
+                assign_tile(core, slice, staging, begin);
             }
         }
     };
@@ -523,7 +536,7 @@ inline void long_writer(uint32_t core) {
 #endif
 #ifdef LOCAL_RELAY
         if (core < n * 15) {
-            relay_input(core);
+            relay_input(core, begin);
         }
         // The last incoming hop completes this local column. All writers
         // rendezvous after up consumes CB2 and before CB5 reuses it.
