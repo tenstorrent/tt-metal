@@ -120,6 +120,28 @@ def attn_inputs(g, hc, l, p):
     return s, post.astype(np.float32), x.astype(np.float32)  # Decode.put copies bits
 
 
+def turn(k, first, theta=1e4, step=1):
+    """[n, 64] rotated by the angles of positions first, first + step, .."""
+    a = (first + step * np.arange(len(k)))[:, None] * theta ** (-np.arange(0, 64, 2) / 64)
+    e, o = k[:, ::2], k[:, 1::2]
+    return np.stack([e * np.cos(a) - o * np.sin(a), o * np.cos(a) + e * np.sin(a)], -1).reshape(len(k), 64)
+
+
+def sparse_keys(ck, l, x):
+    """a sparse layer's latents, rotated keys, token keys and pooled keys of positions 0.. from its inputs"""
+    w = lambda n: ck.raw(f"model.layers.{l}.self_attn." + n).float().numpy()
+    c = "compressed_indexer."
+    rms = lambda y, n: y / np.sqrt((y.astype(np.float64) ** 2).mean(-1, keepdims=True) + 1e-5) * w(n)
+    x = x.astype(np.float32)
+    y = x @ w("kv_a_proj_with_mqa.weight").T
+    tk = rms(x @ w(c + "token_key_projection.weight").T, c + "token_key_norm.weight")
+    t = tk[: len(tk) // 4 * 4].reshape(-1, 4, 128)
+    e = t @ w(c + "key_gate_projection.weight").T + w(c + "intra_group_ape")
+    e = np.exp(e - e.max(1, keepdims=True))
+    k = rms((t @ w(c + "key_value_projection.weight").T * e / e.sum(1, keepdims=True)).sum(1), c + "key_norm.weight")
+    return rms(y[:, :512], "kv_a_layernorm.weight"), turn(y[:, 512:].astype(np.float64), 0, 1e7), tk, np.concatenate([k[:, :64], turn(k[:, 64:], 0, 1e7, 4)], 1)
+
+
 def keys(ck, l, x, first):
     """latents [positions, 512] and rotated keys [positions, 64] of an SWA layer from its inputs"""
     w = lambda n: ck.raw(f"model.layers.{l}.self_attn." + n).float().numpy()
@@ -149,9 +171,14 @@ def layers(a, b, tok, reps, prefix=False):
     s, post, x = (v[0] for v in attn_inputs(g, hc, a, slice(tok, tok + 1)))
     s1 = g.resid_in(b + 1)[tok].numpy()
     items = D.half_layers(range(a, b + 1))
-    assert all(k in (D.SWA, D.MOE) for k, _ in items)
+    assert all(k in (D.SWA, D.MOE, D.DSA) for k, _ in items)
     first = max(0, tok - 1023)
     past = {l: keys(ck, l, attn_inputs(g, hc, l, slice(first, tok + 1))[2], first) for k, l in items if k == D.SWA}
+    sparse = {l: sparse_keys(ck, l, attn_inputs(g, hc, l, slice(0, tok + 1))[2]) for k, l in items if k == D.DSA}
+    if 5 in sparse:
+        e = [np.linalg.norm(v[: tok // 4] - g.stage(5, n)[: len(v)][: tok // 4].numpy()) / np.linalg.norm(v[: tok // 4]) for v, n in zip(sparse[5], ("latent", "k_rot", "index_token_keys", "index_group_keys"))]
+        print("RES host latents and keys of layer 5 against the golden stage:", " ".join(f"{v:.1e}" for v in e))
+        ok &= max(e) < 1e-4
     if a == 2:
         e = [np.linalg.norm(v - g.stage(2, n)[first : tok + 1].numpy()) / np.linalg.norm(v) for v, n in zip(past[2], ("latent", "k_rot"))]
         print(f"RES host latents and keys of layer 2 against the golden stage: {e[0]:.1e} {e[1]:.1e}")
@@ -165,10 +192,14 @@ def layers(a, b, tok, reps, prefix=False):
         d.put(D.GRID, M.X, D.bf16(x))
         d.put(D.GRID, M.S_X, np.array([1], np.uint32))
         d.put(D.GRID, M.HDR, np.array([tok], np.uint32))
-        inv = 1e4 ** (-np.arange(0, 64, 2) / 64) * tok
-        d.put(D.GRID, M.ROPE, np.concatenate([np.cos(inv).repeat(2), np.sin(inv).repeat(2)]).astype(np.float32))
+        inv = [t ** (-np.arange(0, 64, 2) / 64) * tok for t in (1e4, 1e7)]
+        d.put(D.GRID, M.ROPE, np.concatenate([f(v).repeat(2) for v in inv for f in (np.cos, np.sin)]).astype(np.float32))
         for i in range(4):
             d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
+        if sparse:
+            d.write_table(0, 0, np.random.default_rng(0).permutation(np.arange(1, d.pool_blocks))[: tok // 256 + 1])
+        for l, (lat, kr, tk, key) in sparse.items():
+            d.fill_pool(l, 0, lat[:-1], kr[:-1], key[: tok // 4], tk[tok // 4 * 4 : tok])
         for l, (lat, kr) in past.items():
             d.fill_ring(l, 0, first, lat[:-1], kr[:-1])
         if prefix:  # where does a chain go wrong: 1, 2, .. items from the same start
@@ -188,7 +219,7 @@ def layers(a, b, tok, reps, prefix=False):
         d.run()
         got = d.read()
         stuck(d, got)
-        ring = ttnn.to_torch(ttnn.get_device_tensors(d.ring)[0]).numpy().reshape(len(past), 32, -1).astype(np.int64).astype(np.uint32)
+        ring = ttnn.to_torch(ttnn.get_device_tensors(d.ring)[0]).numpy().reshape(max(len(past), 1), 32, -1).astype(np.int64).astype(np.uint32)
         d.upload()
         n = reps * len(items)
         d.run(n)
