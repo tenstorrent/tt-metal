@@ -17,11 +17,13 @@ differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
             rounds stop ahead of every edge and go on behind it
   times=N:  edge (and its rounds) N times in one process
   exact:    with text: in the last sparse layer the 511 best groups, chosen on the host from the scores that the device computed (lower group first among equals), against the
-            device's lists: every row of the 64 positions in passes of 4 rows, and every 8th position of the one-user program. HY41_SPEC_FIRST=1: save and against take the
-            lists of the first five sparse layers; the first one's input does not depend on the window HY41_SPEC_YLO, so its groups must not either
+            device's lists: every row of the 64 positions in passes of 4 rows, and every 8th position of the one-user program. Always on with save and against
   rows:     with text and save=F: what the window layers keep of the 64 positions (a direct function of each layer's input), pass and one-user program, to F_rows_P.npz
   most=P:   with text: no length beyond P
-  save=F, against=F: the logits of the single rows to a file, or compared with those of another run (HY41_SPEC_UNITS and HY41_SPEC_YLO must not change them)
+  save=F, against=F: logits of the single rows and lists of the first five sparse layers to a file, or compared with those of another run. HY41_SPEC_UNITS must not change
+            the bits. HY41_SPEC_YLO does, and the comparison of the bits then fails: a group is listed as certain or as a candidate, certain ones first, so another window means
+            another order of the list and of the sums. What it must not change is checked beside it: the groups of the first sparse layer (its input is the same) and that the
+            last one's are the exact choice
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
 import faulthandler, json, os, sys, time
 import numpy as np, ttnn
@@ -48,6 +50,9 @@ def main(what):
     known, kept = dict(np.load(against)) if against else {}, {}
     looked = np.zeros(3, np.int64)  # further parts, cuts outside the first window of scores, all cuts
     share = np.zeros(2, np.int64)  # of the passes of 4 rows, layers 25 to 41, chips: in parts, all
+    if save or against:  # their lists are those of the first five sparse layers
+        assert "rounds" not in what, "the drafter needs the lists that save and against replace"
+        os.environ["HY41_SPEC_FIRST"], what = "1", [*what, "exact"]
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SIXTEEN", "0")
     os.environ["HY41_POOL_TOKENS"] = str((1 << 20) + 8192 if {"text", "forks", "edge", "pages"} & set(what) else 1 << 20)
@@ -190,6 +195,7 @@ def main(what):
             runs = {"single rows again": passes(seq, P, slot, [1], count=N)} | {k: passes(seq, P, slot, s, count=N) for k, s in plans.items()}
             runs["row 0 before 3 wrong drafts"] = passes(seq, P, slot, [4], wrong=True, count=N)
             look(name, P)
+            kept["first"] = np.ones(1)  # the lists are those of the first sparse layers
             kept[f"{name}_{P}"], kept[f"{name}_{P}_lists"] = one, l1
             if against:
                 d = (known[f"{name}_{P}"].view(np.uint32) != one.view(np.uint32)).any(1)
@@ -204,6 +210,9 @@ def main(what):
                     far_ = np.array([len(np.setdiff1d(p, q)) for p, q in zip(a, c)]).reshape(l1.shape[:3]).sum(0)
                     print(f"RES       {name} {P}: by layer, positions of {N} with other groups {(far_ > 0).sum(0).tolist()}, groups of 512 mean {far_.mean(0).round(1).tolist()}, most {far_.max(0).tolist()}; lists of the first of them: {int((order & ~sets).reshape(l1.shape[:3])[:, :, 0].sum())} in another order", flush=True)
                     bad.extend([(name, P, "against, groups")] if sets.any() else [])
+                same = "first" in known and old is not None and not sets.reshape(l1.shape[:3])[:, :, 0].any()
+                print(f"RES {'ok   ' if same else 'WRONG'} {name} {P}: the same groups in the first sparse layer as in the other run{'' if 'first' in known else ', whose file has no lists of it'}", flush=True)
+                bad.extend([] if same else [(name, P, "groups of the first sparse layer")])
             far = np.arange(N) + P >> 2 > 511  # these choose 511 groups, and have their own one
             for what_, l in {"single rows": l1, **{k: v[1] for k, v in runs.items()}}.items():
                 n = l[..., 0][:, far].sum(0)  # over the chips
