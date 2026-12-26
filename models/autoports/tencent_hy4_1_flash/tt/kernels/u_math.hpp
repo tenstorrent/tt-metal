@@ -366,7 +366,7 @@ inline void u_split() {
     for (int p = 0; p < 32; ++p) {
         vFloat v = dst_reg[0], h = sfpi::convert<sfpi::vFloat16b>(v, sfpi::RoundMode::Nearest);
         dst_reg[0] = h;
-        dst_reg[96] = sfpi::convert<sfpi::vFloat16b>(v - h, sfpi::RoundMode::Nearest);
+        dst_reg[96] = vFloat(sfpi::convert<sfpi::vFloat16b>(v - h, sfpi::RoundMode::Nearest));  // vFloat: see u_dsa_out_
         dst_reg++;
     }
 }

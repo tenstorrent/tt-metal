@@ -50,12 +50,12 @@ def main(layers, n, ram):
     whole = layers == list(range(42))
     ck, g = Checkpoint(), [Golden(t) for t in TEXTS]
     tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
-    text, start = np.arange(16) % 4, np.arange(16) // 4 * 3  # rows 4-15: copies, 3, 6, 9 steps later
-    size = np.array([0 if u == UNUSED else min(n, len(g[text[u]].tokens)) - 4 * (u % 3) for u in range(16)])
+    text, start = np.arange(16) % 4, np.arange(16) // 4 * (0 if "together" in sys.argv else 3)  # rows 4-15: copies, 3, 6, 9 steps later
+    size = np.array([0 if u == UNUSED else min(n, len(g[text[u]].tokens)) - 4 * (u // 4 % 3) for u in range(16)])
     slot = np.random.default_rng(1).permutation(16)
     hist = [np.r_[120002, 120002, g[t].tokens] for t in text]
     at = [scored(g[t], n) for t in range(4)]
-    need = np.where(size > 0, (size + 511) // 256 + 1, 0)  # blocks of 256 tokens, with room for the free run
+    need = np.where((size > 0) | (np.arange(16) == UNUSED), (size + 511) // 256 + 1, 0)  # blocks of 256 tokens, with room for the free run
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         t0 = time.time()
         one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=int(need.sum()) + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
@@ -72,6 +72,7 @@ def main(layers, n, ram):
             six.force([hist[u][p[u] : p[u] + 3] if p[u] >= 0 else [PAD_ID] * 3 for u in range(16)], p.tolist(), slot.tolist(), [GREEDY] * 16)
             return p
 
+        raw = [{} for _ in range(16)]
         keep, got, t0 = [set(a[0].tolist()) for a in at], [{} for _ in range(16)], time.time()
         for k in range(int((start + size).max())):
             p = force(k)
@@ -80,6 +81,9 @@ def main(layers, n, ram):
                 return one, six
             if any(p[u] >= 0 and (p[u] in keep[text[u]] or p[u] < 40 or p[u] % 64 == 63) for u in range(16)):
                 x = six.read_logits()
+                for u in range(0, 16, 4):
+                    if 0 <= p[u] < 8:
+                        raw[u][int(p[u])] = x[u]
                 for u in range(16):
                     if p[u] >= 0 and (p[u] in keep[text[u]] or p[u] < 40 or p[u] % 64 == 63):
                         got[u][int(p[u])] = x[u] if u < 4 or p[u] not in got[u % 4] else rel(x[u], got[u % 4][int(p[u])])
@@ -91,6 +95,13 @@ def main(layers, n, ram):
         print(f"RES forced {k + 1} steps in {time.time() - t0:.1f} s")
         if stuck(six.d, "forced steps"):
             return one, six
+        if n < 50:  # what the one-user program makes of the first text, in the slot nobody uses
+            for q in range(min(n, 8)):
+                one.force(hist[0][q : q + 3], q, int(slot[UNUSED]))
+                one.step()
+                ttnn.synchronize_device(m)
+                x = one.d.read_logits()
+                print(f"RES   position {q}: difference to the one-user program, rows 0, 4, 8, 12", [float(f"{rel(raw[u][q], x):.1e}") if q in raw[u] else None for u in (0, 4, 8, 12)])
         same = [v for u in range(4, 16) for v in got[u].values()]
         check("copies in other rows and slots, later steps: logits bit for bit", len(same) and all(v == 0.0 for v in same), f"{sum(v == 0.0 for v in same)} of {len(same)} rows")
         if any(v != 0.0 for v in same):
