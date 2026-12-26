@@ -1745,6 +1745,174 @@ TEST_F(DispatchContextFixture, SDFDTransitionDrainsInFlightWorkload) {
     run_blank_workload();
 }
 
+// Builds programs around a kernel that spins on one core until another program sets its flag, then records
+// whether the release came or the spin ran out. The spin is bounded, so a wrong wait fails a test instead of hanging
+// it.
+class AsyncSlowDispatchFixture : public DispatchContextFixture {
+protected:
+    // Values the kernels below write.
+    static constexpr uint32_t kReleased = 2;
+    static constexpr uint32_t kGaveUp = 3;
+    static constexpr CoreCoord kWaitingCore{0, 0};
+    static constexpr CoreCoord kOtherCore{1, 0};
+
+    void SetUp() override {
+        if (MetalContext::instance().rtoptions().get_fast_dispatch()) {
+            GTEST_SKIP() << "This test can only be run with Slow Dispatch mode.";
+        }
+        if (MetalContext::instance().get_cluster().is_mock_or_emulated()) {
+            GTEST_SKIP() << "This test requires real hardware.";
+        }
+        mesh_device_ = MeshDevice::create(MeshDeviceConfig(MeshShape(1, 1)));
+        const uint32_t page_size = ::tt::tile_size(DataFormat::UInt32);
+        ShardSpecBuffer shard_spec(
+            CoreRangeSet(CoreRange(kWaitingCore, kWaitingCore)),
+            {page_size, 1},
+            ShardOrientation::ROW_MAJOR,
+            {page_size, 1},
+            {1, 1});
+        flag_buf_ = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = page_size},
+            DeviceLocalBufferConfig{
+                .page_size = page_size,
+                .buffer_type = BufferType::L1,
+                .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED),
+                .bottom_up = false},
+            mesh_device_.get());
+        EnqueueWriteMeshBuffer(
+            mesh_device_->mesh_command_queue(0), flag_buf_, std::vector<uint32_t>(page_size / sizeof(uint32_t), 0));
+        Finish(mesh_device_->mesh_command_queue(0));
+        experimental::DispatchContext::get().enable_asynchronous_slow_dispatch(mesh_device_.get());
+    }
+
+    void TearDown() override {
+        flag_buf_.reset();
+        mesh_device_.reset();
+        DispatchContextFixture::TearDown();
+    }
+
+    void add_waiting_kernel(Program& program, uint32_t max_spins) {
+        auto kernel = CreateKernelFromString(
+            program,
+            R"(
+#include "api/dataflow/dataflow_api.h"
+#include "dev_mem_map.h"
+void kernel_main() {
+    uint32_t flag_addr = get_arg_val<uint32_t>(0);
+#ifdef ARCH_QUASAR
+    flag_addr += MEM_L1_UNCACHED_BASE;
+#endif
+    volatile tt_l1_ptr uint32_t* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag_addr);
+    const uint32_t max_spins = get_arg_val<uint32_t>(1);
+    uint32_t result = 3;
+    for (uint32_t i = 0; i < max_spins; ++i) {
+        invalidate_l1_cache();
+        if (flag[0] == 1) {
+            result = 2;
+            break;
+        }
+    }
+    flag[1] = result;
+}
+)",
+            kWaitingCore,
+            kConfig);
+        SetRuntimeArgs(program, kernel, kWaitingCore, {static_cast<uint32_t>(flag_buf_->address()), max_spins});
+    }
+
+    void add_blank_kernel(Program& program) {
+        CreateKernel(program, "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp", kOtherCore, kConfig);
+    }
+
+    void add_release_kernel(Program& program) {
+        auto kernel = CreateKernelFromString(
+            program,
+            R"(
+#include "api/dataflow/dataflow_api.h"
+void kernel_main() {
+    noc_inline_dw_write(get_noc_addr(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2)), 1);
+    noc_async_write_barrier();
+}
+)",
+            kOtherCore,
+            kConfig);
+        const CoreCoord waiting = waiting_virtual_core();
+        SetRuntimeArgs(
+            program,
+            kernel,
+            kOtherCore,
+            {static_cast<uint32_t>(waiting.x),
+             static_cast<uint32_t>(waiting.y),
+             static_cast<uint32_t>(flag_buf_->address())});
+    }
+
+    void launch(Program&& program) {
+        MeshWorkload workload;
+        workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+        // A non-blocking launch must not outlive the workload it runs.
+        workloads_.push_back(std::move(workload));
+    }
+
+    // Reads straight from L1: going through the queue would wait for the programs in flight.
+    uint32_t waiting_result() const {
+        std::array<uint32_t, 2> flag{};
+        MetalContext::instance().get_cluster().read_core(
+            flag.data(),
+            sizeof(flag),
+            tt_cxy_pair(mesh_device_->get_devices()[0]->id(), waiting_virtual_core()),
+            flag_buf_->address());
+        return flag[1];
+    }
+
+    CoreCoord waiting_virtual_core() const {
+        return mesh_device_->get_devices()[0]->worker_core_from_logical_core(kWaitingCore);
+    }
+
+    const DataMovementConfig kConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default};
+    std::shared_ptr<MeshDevice> mesh_device_;
+    std::shared_ptr<MeshBuffer> flag_buf_;
+    std::vector<MeshWorkload> workloads_;
+};
+
+// WHAT: a program spins on one core until the second of two programs on another core releases it.
+// WHY:  that second launch used to wait for every program in flight, not only the one it overlaps, so it never started
+//       and both hung.
+// EXPECT: the release arrives before the first program gives up, and Finish still waits for that program.
+TEST_F(AsyncSlowDispatchFixture, LaunchDoesNotWaitForDisjointProgram) {
+    Program waiting = CreateProgram();
+    add_waiting_kernel(waiting, 100'000'000);
+    launch(std::move(waiting));
+
+    Program first = CreateProgram();
+    add_blank_kernel(first);
+    launch(std::move(first));
+
+    Program second = CreateProgram();
+    add_release_kernel(second);
+    launch(std::move(second));
+
+    Finish(mesh_device_->mesh_command_queue(0));
+    EXPECT_EQ(waiting_result(), kReleased) << "The second launch waited for a program it shares no cores with";
+}
+
+// WHAT: a program is still running on one core when a program that reuses only its other core is launched.
+// WHY:  the later program may read what the earlier one writes, so it must not start before all of it is done.
+// EXPECT: the earlier program has finished by the time the launch returns.
+TEST_F(AsyncSlowDispatchFixture, LaunchWaitsForAllCoresOfOverlappingProgram) {
+    Program earlier = CreateProgram();
+    add_waiting_kernel(earlier, 20'000'000);
+    add_blank_kernel(earlier);
+    launch(std::move(earlier));
+
+    Program later = CreateProgram();
+    add_blank_kernel(later);
+    launch(std::move(later));
+
+    EXPECT_EQ(waiting_result(), kGaveUp) << "The launch did not wait for the running core of the program it overlaps";
+    Finish(mesh_device_->mesh_command_queue(0));
+}
+
 // WHAT: two 1x1 submeshes on different chips. Submesh B launches a long SD workload without waiting, then fast
 //       dispatch is started from submesh A.
 // WHY:  the firmware bring-up rewrites the mailboxes of every active chip, but A's session can only drain A's

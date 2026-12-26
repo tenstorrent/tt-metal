@@ -109,7 +109,11 @@ private:
     void enqueue_mesh_workload_impl(
         MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 
-    std::unordered_map<ChipId, std::vector<std::vector<CoreCoord>>> logical_cores_for_previous_workload_;
+    // Logical cores of one program, indexed by programmable core type.
+    using ProgramCores = std::vector<std::vector<CoreCoord>>;
+    // Programs launched on each device and not waited for yet. They share no cores, since a launch first waits for the
+    // ones it overlaps. Without asynchronous slow dispatch there is at most one.
+    std::unordered_map<ChipId, std::vector<ProgramCores>> programs_in_flight_;
 
     bool asynchronous_slow_dispatch_enabled_ = false;
     bool configure_only_ = false;

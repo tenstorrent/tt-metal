@@ -131,7 +131,7 @@ class _Isolation:
 
     Fast dispatch puts the prefetcher on its own sub-device and stalls only on the receiver. Slow
     dispatch has no sub-devices and uses asynchronous slow dispatch instead: launches stop blocking,
-    and one waits only when its cores intersect the previous program's. Sender and receiver are
+    and one waits only for the running programs whose cores it intersects. Sender and receiver are
     disjoint, so the consumer starts while the prefetcher is still pushing.
     """
 
@@ -186,14 +186,15 @@ def test_minimal_pipe_completion(device, num_layers, num_receivers):
         # The op takes one weight per tensor kind; the address table carries every layer's copy.
         ttnn.dram_prefetcher(tt_weights[:1] + [tt_addrs], num_layers, prefetcher_pipes=pipes)
         isolation.stall_on_workers()
-        # One consumer drains every layer. Under async slow dispatch a second consumer launch would wait
-        # for the sender to exit, and the sender waits for that consumer's credits.
-        ttnn.experimental.test_tensor_prefetcher_pipe_consumer(
-            device,
-            num_iters=num_layers * layout.num_blocks,
-            page_size_bytes=layout.entry_size,
-            prefetcher_pipes=pipes,
-        )
+        # One consumer launch per layer: the sender is still running, waiting for credits from the next layer,
+        # when the second one starts.
+        for _ in range(num_layers):
+            ttnn.experimental.test_tensor_prefetcher_pipe_consumer(
+                device,
+                num_iters=layout.num_blocks,
+                page_size_bytes=layout.entry_size,
+                prefetcher_pipes=pipes,
+            )
         ttnn.synchronize_device(device)
 
 
