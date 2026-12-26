@@ -198,14 +198,14 @@ void kernel_main() {
         }
     }
 #endif
-#ifdef MAMBA_DUAL_UP
+#ifdef DUAL_INPUT_K
     // Use this processor's NoC while the math core applies the scale.
     // The peer-pull collector drains outstanding reads before releasing CB2.
     if (core < WIDTH) {
         const InterleavedAddrGen<true> w = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
-        cb_reserve_back(53, MAMBA_DUAL_UP);
-        for (uint32_t i = 0; i < MAMBA_DUAL_UP; ++i) {
-            noc_async_read_page((84 - MAMBA_DUAL_UP + i) * WIDTH + core, w, get_write_ptr(53) + 2048 * i);
+        cb_reserve_back(53, DUAL_INPUT_K);
+        for (uint32_t i = 0; i < DUAL_INPUT_K; ++i) {
+            noc_async_read_page((84 - DUAL_INPUT_K + i) * WIDTH + core, w, get_write_ptr(53) + 2048 * i);
         }
     }
 #endif
@@ -216,14 +216,14 @@ void kernel_main() {
         cb_push_back(54, 15);
     }
 #endif
-#ifdef MAMBA_DUAL_UP
+#ifdef DUAL_INPUT_K
     if (core < WIDTH) {
 #ifdef DECODE_RING
         // The optional relay uses writes only. Explicitly retire the
         // independent weight stream before the math core sees its tail.
         noc_async_read_barrier();
 #endif
-        cb_push_back(53, MAMBA_DUAL_UP);
+        cb_push_back(53, DUAL_INPUT_K);
     }
 #endif
     stamp(2);

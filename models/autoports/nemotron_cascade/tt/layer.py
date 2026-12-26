@@ -124,6 +124,7 @@ def run(
     full_cache=False,
     routes=None,
     mamba_probe=None,
+    qkv_tiles=0,
     packed_head_clients=0,
 ):
     def xy(x, y):
@@ -304,6 +305,12 @@ def run(
                 specs[cb] = (specs[cb][0], tensor.dtype)
     if full_columns and mode in ("ATTENTION", "LM_HEAD"):
         specs[3] = (84, ttnn.bfloat16)
+    if qkv_tiles:
+        assert mode == "ATTENTION" and batch == 1 and full_columns and qkv_tiles in (12, 24, 36)
+        # CB3 wraps after this column. All 32 output-projection tiles
+        # fit before the next wrap, and CB53 retires with the QKV input.
+        specs[3] = (84 - qkv_tiles, ttnn.bfloat16)
+        specs[53] = (qkv_tiles, ttnn.bfloat16)
     if mode == "LM_HEAD":
         assert 1 <= head_workers <= 100 and head_depth in (84, 168, 252)
         if isinstance(up, tuple):
@@ -407,8 +414,9 @@ def run(
     if mamba_probe:
         assert mode == "MAMBA"
         defines.append(("MAMBA_PROBE", str(mamba_probe)))
-    if mode == "MAMBA" and late_k:
-        defines.append(("MAMBA_DUAL_UP", str(late_k)))
+    dual_input = late_k if mode == "MAMBA" else qkv_tiles
+    if dual_input:
+        defines.append(("DUAL_INPUT_K", str(dual_input)))
     if fp32_input:
         defines.append(("FP32_INPUT", "1"))
     if fp32_output:

@@ -228,8 +228,8 @@ void kernel_main() {
 #else
     constexpr uint32_t workers = 100;
 #endif
-#ifdef MAMBA_DUAL_UP
-    constexpr uint32_t input_k = 84 - MAMBA_DUAL_UP;
+#ifdef DUAL_INPUT_K
+    constexpr uint32_t input_k = 84 - DUAL_INPUT_K;
 #else
     constexpr uint32_t input_k = 84;
 #endif

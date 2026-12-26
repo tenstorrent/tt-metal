@@ -238,8 +238,8 @@ inline void project(uint32_t input, uint32_t kt) {
     matmul_init(input, weight_cb);
     tile_regs_acquire();
     for (uint32_t k = 0; k < kt; k += 4) {
-#ifdef MAMBA_DUAL_UP
-        const uint32_t weights = k >= 84 - MAMBA_DUAL_UP ? 53 : 3;
+#ifdef DUAL_INPUT_K
+        const uint32_t weights = k >= 84 - DUAL_INPUT_K ? 53 : 3;
 #else
         constexpr uint32_t weights = weight_cb;
 #endif
