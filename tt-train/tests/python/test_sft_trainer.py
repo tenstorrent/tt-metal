@@ -2,15 +2,19 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Smoke tests for ttml.datasets and ttml.trainers (no device required)."""
+"""Smoke tests for ttml.datasets and ttml.trainers (only the checkpoint round trip needs a device)."""
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import ttml
+import ttnn
 
 from ttml.datasets.dataloader import Batch, TTMLDataloader
 from ttml.datasets.hf_dataloader import InMemoryDataloader, sft_collate_fn
+from tp_block import device_slices, fresh_tp
 
 
 # ---------------------------------------------------------------------------
@@ -341,3 +345,70 @@ def test_sft_trainer_deprecated_lr_schedule(monkeypatch, expect_error):
         assert _stepped_lrs(monkeypatch, lr=0.5, lr_schedule=lambda step: absolute_lrs[step]) == absolute_lrs
     with expect_error(ValueError, "not both"):
         _stepped_lrs(monkeypatch, lr_lambda=lambda step: 1.0, lr_schedule=lambda step: 1.0)
+
+
+@pytest.mark.requires_device
+def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
+    """The default saver and loader restore a real parameter's values (needs a device)."""
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    monkeypatch.undo()  # this test builds a real module, so drop the device-free Tensor stub
+
+    params = ttml.modules.LinearLayer(64, 96).parameters()
+
+    def read():
+        return {name: np.asarray(param.to_numpy(ttnn.DataType.FLOAT32)) for name, param in params.items()}
+
+    trainer = object.__new__(SFTTrainer)
+    trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
+    trainer._checkpoint_saver = None
+    trainer._checkpoint_loader = None
+    trainer.model = SimpleNamespace(parameters=lambda: params)
+    trainer.step = 2
+    saved = read()
+
+    trainer._save_checkpoint()
+    for name, param in params.items():
+        ttml.autograd.assign_numpy(param, np.zeros_like(saved[name]))
+    assert trainer.load_checkpoint(str(tmp_path / "step_2.pkl")) == 2
+
+    for name, array in read().items():
+        np.testing.assert_array_equal(array, saved[name])
+
+
+@pytest.mark.requires_device
+def test_checkpoint_round_trip_tensor_parallel(monkeypatch, tmp_path, tp_mesh):
+    """The default saver and loader restore every device's slice of a tensor-parallel block."""
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    monkeypatch.undo()  # this test builds real modules, so drop the device-free Tensor stub
+
+    def trainer_for(model):
+        trainer = object.__new__(SFTTrainer)
+        trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
+        trainer._checkpoint_saver = None
+        trainer._checkpoint_loader = None
+        trainer.model = model
+        trainer.step = 0
+        return trainer
+
+    def read(params):
+        return {name: device_slices(p.get_value(ttml.autograd.PreferredPrecision.NATIVE)) for name, p in params.items()}
+
+    model, params, _ = fresh_tp(64)
+    saver = trainer_for(model)
+    saver.step = 2
+    saver._save_checkpoint()
+    saved = read(params)
+
+    restored_model, restored_params, _ = fresh_tp(64)
+    before = read(restored_params)
+    assert any(
+        not np.array_equal(a, b) for name in saved for a, b in zip(saved[name], before[name])
+    ), "the fresh block already equals the saved one"
+
+    assert trainer_for(restored_model).load_checkpoint(str(tmp_path / "step_2.pkl")) == 2
+
+    for name, slices in read(restored_params).items():
+        for device, (got, expected) in enumerate(zip(slices, saved[name], strict=True)):
+            np.testing.assert_array_equal(got, expected, err_msg=f"{name} on device {device}")
