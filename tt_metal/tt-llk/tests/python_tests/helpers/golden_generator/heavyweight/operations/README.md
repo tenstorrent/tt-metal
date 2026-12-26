@@ -379,6 +379,19 @@ it looks: because
 `dest_to_l1` really packs, a format-converting copy is **requantized onto the
 output lattice**, which a golden that only casts dtypes is not.
 
+**Tilize.** `DataCopySpec(..., tilize_ct_dim=N)` says the input holds whole rows
+of `N` tiles, as `test_unpack_tilize_quasar.py` writes it, and the unpacker
+reorders them into tiles. A row spans tiles, so the chain unpacks the whole
+operand in one step (`l1_to_srcA(in0..in0_tK)` or `l1_to_dest(...)`), then MOVs and
+packs a tile at a time. Each datum is decoded from its stored position first,
+so an MX datum keeps the block scale of its own row, and the pack then
+requantizes the tiles onto the output lattice. That second quantization is why
+an MX tilize does not simply return its quantized input.
+
+**Untilize.** `DataCopySpec(..., untilize_ct_dim=N)` is the mirror image: the
+copy runs a tile at a time, and the pack takes every Dest tile in one step and
+writes them as whole rows of `N` tiles (`dest_to_l1(out..out_tK)`).
+
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python

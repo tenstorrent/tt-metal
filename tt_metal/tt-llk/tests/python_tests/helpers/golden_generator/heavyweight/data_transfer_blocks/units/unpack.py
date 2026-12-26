@@ -15,7 +15,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import DestAccumulation
 
-from ..l1_support import Geometry, L1Buffer, L1Support
+from ..l1_support import Geometry, L1Buffer, L1Support, rows_to_tiles
 from ..storage import (
     DEST_32_BIT_FORMATS,
     DEST_MANTISSA_BITS,
@@ -269,7 +269,7 @@ class Unpack:
                     f"{sorted(str(f) for f in SRC_STORAGE_FORMATS)}."
                 )
             )
-        values = self.l1.read(l1_bytes, l1_format, geometry)
+        values = rows_to_tiles(self.l1.read(l1_bytes, l1_format, geometry), geometry)
         return to_src_storage(values, src_format, self.src_mantissa(src_format))
 
     def l1_to_srcs(
@@ -339,7 +339,10 @@ class Unpack:
                 )
         # The argument pins the layout read, the way l1_to_srcs pins its own:
         # one dest_acc, not one in the signature and another in the geometry.
-        values = self.l1.read(l1_bytes, l1_format, geometry.but(dest_acc=dest_acc))
+        values = rows_to_tiles(
+            self.l1.read(l1_bytes, l1_format, geometry.but(dest_acc=dest_acc)),
+            geometry,
+        )
         # Truncate here. Unlike the FPU's write to Dest, this path has no
         # rounding stage, and a plain cast would round.
         keep = DEST_MANTISSA_BITS.get(dest_format)
