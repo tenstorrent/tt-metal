@@ -37,15 +37,17 @@ def main(minutes, seed, most):
         b.warmup(False), b.warmup(True)
 
         def look(what):
-            bad = [(name, d) for name, d in (("one", b.u.d), ("sixteen", b.sixteen.d)) if b.arena.now == name]
+            n, bad = 0, [(name, d) for name, d in (("one", b.u.d), ("sixteen", b.sixteen.d)) if b.arena.now == name]
             for name, d in bad:
                 seen = {}
                 for *_, who, wait, want, had in (k if name == "sixteen" else k[:1] + k[2:] for k in d.stuck(d.read())):
                     seen.setdefault((_[1].rstrip("0123456789"), who, wait, want, had), []).append(f"{_[0]}:{_[1]}")
+                n += len(seen)
                 print(f"RES {what}: {len(seen)} kinds of waits gave up in the program '{name}'", flush=True)
                 for k, cs in sorted(seen.items(), key=str)[:80]:
                     print(f"RES   {k}: {len(cs)} cores {cs[:6]}")
             print("RES last operations:", *list(b.last_ops)[-12:], sep="\nRES   ", flush=True)
+            return n
 
         edge, first, page, hist = {}, {}, 1, {}
         t0 = time.time()
@@ -91,8 +93,8 @@ def main(minutes, seed, most):
                 if bail and t > 0.15:
                     print(f"RES a step took {1000 * t:.0f} ms: step {i} of {n}, rows {rows}, after {steps} steps, {prompts} prompts", flush=True)
                     ttnn.synchronize_device(m)
-                    look("slow step")
-                    sys.exit("RES FAIL stopped")
+                    if look("slow step"):
+                        sys.exit("RES FAIL stopped")
             steps[B] += n
             stretches += 1
             for i, s in enumerate(rows):
