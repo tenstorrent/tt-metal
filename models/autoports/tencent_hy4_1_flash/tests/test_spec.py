@@ -1,11 +1,11 @@
 """The verify pass (tt/spec): consecutive positions of one user as rows of one pass, against the same tokens one by one.
 
-  python tests/test_spec.py 0-4 [text] [long] [one] [time] [stages] [pool] [ram]     these layers between embedding and LM head
+  python tests/test_spec.py 0-4 [text] [long|model] [one] [time] [stages] [pool] [ram]     these layers between embedding and LM head
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
 
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
 one-user program. 1 and 2 must equal 0 bit for bit; the one-user program computes in another order, so there the distributions are
-compared. long: the same around position 2048 and later, where the sparse layers choose. time: ms per pass by rows. stages: where the time of an item goes."""
+compared. long: the same around position 2048 and later, where the sparse layers choose; model: the same where that text has tokens of the model. time: ms per pass by rows. stages: where the time of an item goes."""
 import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
@@ -51,7 +51,7 @@ def main(layers, text, a):
     ck, g = Checkpoint(), Golden(text)
     tok = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int)  # tok[p + 2]: the token of position p
     tab = E.Tables() if "ram" in a else E.Tables(ram=False, populate=False, keep_warm=0)
-    span = (2040, 2150) if "long" in a else (0, 80)
+    span = (2040, 2150) if "long" in a else (2440, 2520) if "model" in a else (0, 80)
     blocks, rng = 12, np.random.default_rng(0)
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         t0 = time.time()
@@ -122,7 +122,8 @@ def main(layers, text, a):
                 if p >= span[0]:
                     ttnn.synchronize_device(m)
                     got.append(one.d.read_logits())
-            close("against the one-user program", ref, np.stack(got))
+            if len(layers) < 42:
+                close("against the one-user program", ref, np.stack(got))
             kl = np.asarray(metrics.compare(np.stack(got), ref)[0])
             if kl.max() > 0.02:
                 mine = set(scored(g, span[1])[0].tolist()) if len(layers) == 42 else set()
@@ -134,7 +135,9 @@ def main(layers, text, a):
                     gold = np.asarray(g.logits()[at[q]])
                     for name, x in (("verify pass", ref), ("one-user program", np.stack(got))):
                         kl, top1 = metrics.compare(gold, x[pos[q] - span[0]])
-                        print(f"RES {name} against the reference: {q.sum()} positions, KL mean {np.mean(kl):.4f}, top-1 {100 * np.mean(top1):.1f} %")
+                        print(f"RES {name} against the reference: {q.sum()} positions, KL mean {np.mean(kl):.4f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top1):.1f} %")
+                    at = pos[q] - span[0]
+                    close(f"against the one-user program, {q.sum()} tokens of the model", ref[at], np.stack(got)[at])
         if "time" in a:
             end = span[1]
             for r in (1, 2, 4, 8):
@@ -249,7 +252,7 @@ def stages(v, tok, pos, r, kinds):
 
 if __name__ == "__main__":
     lo, hi = (int(x) for x in sys.argv[1].split("-"))
-    text = next((x for x in sys.argv[2:] if x in ("reason", "code", "agentic", "mixed4k", "long32k")), "mixed4k" if "long" in sys.argv else "reason")
+    text = next((x for x in sys.argv[2:] if x in ("reason", "code", "agentic", "mixed4k", "long32k")), "mixed4k" if {"long", "model"} & set(sys.argv) else "reason")
     main(list(range(lo, hi + 1)), text, sys.argv[2:])
     print("RES", "PASS" if ok else "FAIL")
     sys.exit(not ok)

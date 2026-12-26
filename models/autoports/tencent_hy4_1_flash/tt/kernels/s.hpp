@@ -27,7 +27,7 @@ constexpr uint32_t S_XG = 144, S_WTS = 304, S_QIN = 32, S_IDS = 48, S_MSG = 64, 
 constexpr uint32_t S_KO = 144, S_KV = 48, S_QS = 64;                                                                                // W: o from the K cores; user core: the owners' parts of the token's latent
 constexpr uint32_t S_KROT = 144, S_KQ = 160, S_KTOK = 176, S_KWIN = 192;                                                  // K cores; KWIN: set by the core itself
 // sparse layers, one job per user: S_QF hub: users' query factors here (cleared by the hub); S_DO W: chips' sums, 4 a job; S_GO W and
-// window K cores: jobs that all 24 K cores have finished; S_KJ K core 0: the cores' reports of that, two a core
+// K cores: jobs that all 24 K cores have finished; S_KJ K core 0: the cores' reports of that, two a core
 constexpr uint32_t S_QF = 240, S_DO = 240, S_GO = 256, S_KJ = 272;
 constexpr uint32_t S_NONE = 0x240;  // every core: takes a multicast's flag that nobody waits for (never S_SRC itself: the hub's own copy of it comes late)
 constexpr uint32_t STUCK = 0x200, STATE = 0x280, STAMPS = 0x400;
