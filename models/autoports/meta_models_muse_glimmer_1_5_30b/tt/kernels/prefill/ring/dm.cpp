@@ -361,7 +361,9 @@ void kernel_main() {
             ring(true, 8 * R);
             ts(9);
             if (NH == 2) sum(1 - h);
-            tok_wait(CB_TC);
+            if (DBG & 4) ts(35);
+            tok_wait(CB_TC);  // silu(gate) * up
+            if (DBG & 4) ts(36);
             ring(true, 6 * R);
             ts(10);
             ar_start();

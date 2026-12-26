@@ -689,7 +689,7 @@ void kernel_main() {
             packed();
             if (NH == 2) sum(1 - H);
             ffn_act();
-            mm_ring<D_FID>(6, 8, 1, 2);  // six K-tiles alone cost less than the fp32 pack
+            mm_ring<D_FID>(6, 8, 1, 1);
             packed();
             ar_pack();
             pend[H] = true;
