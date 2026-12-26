@@ -15,6 +15,9 @@ void keys(const Job& J) {
         const uint32_t pg = J.sub * 16 + J.slot[u];
         const uint64_t part = get_noc_addr_from_bank_id<true>(pg & 7, arg(A_PART) + (pg >> 3) * dsa::PARTPAGE);
         run();
+        // Nothing makes a user core wait before it sends the next key here, 10 layers later at the earliest: if one came while this one was in use, it
+        // is noted where waits that gave up are
+        if (*W(B + KIN + u * KINS + 1024) != J.seq) (void)V_GIVE_UP(clock() + 0x80000000, B + KIN + u * KINS + 1024, J.seq);
         noc_async_write_one_packet(B + KW_OUT, part + r * 256, 256);
         if (r == 3) {
             const uint32_t e = (pos >> 8) * 2;

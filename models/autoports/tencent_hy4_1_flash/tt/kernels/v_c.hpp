@@ -92,8 +92,12 @@ void item(uint32_t seq) {
     const uint32_t B = get_common_arg_val<uint32_t>(V_ARG0 + A_VB);
     [[maybe_unused]] volatile uint32_t* st = W(B + STAMPS + (seq & 7) * 128 + 64);
     for (uint32_t pass = 0; ; ++pass) {
-        wait_eq(B + SEGH + 12, tag(seq, pass));
-        const uint32_t ns = W(B + SEGH)[0], last = W(B + SEGH)[1];
+        const uint32_t a = B + SEGH + 8, want = segments(seq, pass);
+        [[maybe_unused]] const uint32_t t0 = now();
+        uint32_t x;
+        do { ckernel::invalidate_data_cache(); } while ((int32_t)((x = *W(a)) - want) < 0 && !(V_GIVE_UP(t0, a, want)));
+        const bool here = (x ^ want) < 64;
+        const uint32_t ns = here ? x >> 1 & 31 : 0, last = here ? x & 1 : (x ^ want) >> 12;  // later: a pass of this item, or another one
         uint32_t o = B + SCORES;
         for (uint32_t s = 0; s < ns; ++s) {
             volatile uint32_t* g = W(B + SEG + s * 32);

@@ -32,6 +32,10 @@ struct Job { uint32_t seq, sub; const volatile uint32_t *pos, *slot; };     // s
 // K cores, from A_VB. CUT [user]: lo, hi, shift, flags (1 final, 2 tie), tied score, -, -, tag
 constexpr uint32_t CUT = 0, SEGH = 0x200, SEG = 0x210, BUSY = 0x420, STAMPS = 0x440, PT = 0x840, HS = 0x1440, LO = 0x1C40, ADR = 0x2880,
                    KRING = 0x3080, Q = KRING + RINGP * KEYPAGE, QS = 0x1440, QTAG = 0x140C, SCORES = Q + U * QS, SHORT = SCORES + CHUNK * 256, NSHORT = 640 + 3 * U, NTMP = SHORT + NSHORT * 8, LOK = NTMP + 512, VB_SIZE = LOK + CAP * 8;
+// SEGH: segments, last pass, segments() | segments << 1 | last pass (one word for the compute threads), tag. Nobody waits for a compute thread
+// on a core that has no batches in a pass, so a thread that comes late can find a later pass or item here: then there was nothing for it
+constexpr uint32_t segments(uint32_t seq, uint32_t pass) { return tag(seq, pass) << 6; }  // seq modulo 2^20
+static_assert(U < 32);
 enum Seg : uint32_t { S_U, S_B0, S_NB, S_PT, S_N, S_REL };                  // user, first batch, batches, its page table entries, groups on this chip, which of the user's cores
 constexpr uint32_t WQ = 4096;                                               // in Q: 4 tiles, then the weight tile
 static_assert(LO + 16 + PRIOR * 4 + CAP * 8 <= ADR && KRING % 64 == 0 && Q % 16 == 0);

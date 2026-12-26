@@ -31,7 +31,8 @@ void item(const Job& J) {
         invalidate_l1_cache();
         W(B + BUSY)[0] = 1;
         h[0] = ns, h[1] = u == U;
-        (void)h[1];
+        h[2] = segments(J.seq, pass) | ns << 1 | (u == U);
+        (void)h[2];
         h[3] = tag(J.seq, pass);
         uint32_t head = 1, tail = 1, fly = 0, s = 0, k = 0;  // segment, block in it
         while (s < ns || fly) {
