@@ -4,6 +4,67 @@
 #include "moe_prompt_plan.hpp"
 
 namespace prompt_moe {
+#ifdef WHOLE_EXPERTS
+// An expert is loaded once per complete 32 rows plus its final tail.
+// A token can revisit its current wave, but never an earlier one. Thus
+// every token sees exactly the same sequence of FP32 multiply-adds.
+inline uint32_t assign_whole(Words plan, Words counts, Words seen, Words entries) {
+    uint32_t total = 0;
+    for (uint32_t e = 0; e < 128; e++) {
+        for (uint32_t i = 0; i < counts[e]; i += 32) {
+            auto list = entries + 128 * e + i;
+            const uint32_t n = counts[e] - i < 32 ? counts[e] - i : 32;
+            uint32_t earliest = 0;
+            for (uint32_t j = 0; j < n; j++) {
+                auto mark = seen[list[j] >> 16] >> 8;
+                earliest = mark > earliest ? mark : earliest;
+            }
+            uint32_t g = earliest ? earliest - 1 : 0;
+            auto w = plan + header + stride * g;
+            if (w[0] < 6 && w[1] + n > 32 && earliest) {
+                uint32_t added = 0;
+                for (uint32_t j = 0; j < n; j++) {
+                    added += (seen[list[j] >> 16] >> 8) != earliest;
+                }
+                if (w[1] + added > 32) {
+                    g++;
+                    w += stride;
+                }
+            }
+            while (g < total && (w[0] == 6 || w[1] + n > 32 && g + 1 != earliest)) {
+                ++g;
+                w += stride;
+            }
+            if (g >= 63) {
+                // The fixed buffer holds 67 waves including four shared.
+                // Roll back this plan and use the bounded greedy scheduler.
+                clear(reinterpret_cast<uint32_t>(plan), 18 * 2048);
+                clear(reinterpret_cast<uint32_t>(seen), 128 * 4);
+                return 0;
+            }
+            total = total > g ? total : g + 1;
+            const uint32_t used = w[0];
+            w[2 + used] = e;
+            w[0] = used + 1;
+            auto weights = reinterpret_cast<Halves>(w + 40) + 32 * used;
+            for (uint32_t j = 0; j < n; j++) {
+                const uint32_t pair = list[j];
+                const uint32_t token = pair >> 16;
+                uint32_t mark = seen[token];
+                uint32_t row = mark & 255;
+                if ((mark >> 8) != g + 1) {
+                    row = w[1];
+                    w[1] = row + 1;
+                    w[8 + row] = token;
+                    seen[token] = ((g + 1) << 8) | row;
+                }
+                weights[row] = static_cast<uint16_t>(pair);
+            }
+        }
+    }
+    return total;
+}
+#endif
 // Turn 128 top-six decisions into ascending expert lists. Within one
 // wave a token occupies exactly one row, even if it uses multiple experts.
 inline void schedule(uint32_t addr) {
@@ -31,39 +92,44 @@ inline void schedule(uint32_t addr) {
     }
     uint32_t group = 0, used = 0, n = 0;
     auto w = plan + header;
-    for (uint32_t e = 0; e < experts; ++e) {
-        uint32_t l = 0;
-        while (l < counts[e]) {
-            uint32_t first = l;
+#ifdef WHOLE_EXPERTS
+    group = assign_whole(plan, counts, seen, entries);
+    w += stride * group;
+    if (!group)
+#endif
+        for (uint32_t e = 0; e < experts; ++e) {
+            uint32_t l = 0;
             while (l < counts[e]) {
-                auto pair = entries[128 * e + l];
-                uint32_t token = pair >> 16;
-                uint32_t mark = seen[token];
-                uint32_t row = mark & 255;
-                if ((mark >> 8) != group + 1) {
-                    if (n == 32) {
-                        break;
+                uint32_t first = l;
+                while (l < counts[e]) {
+                    auto pair = entries[128 * e + l];
+                    uint32_t token = pair >> 16;
+                    uint32_t mark = seen[token];
+                    uint32_t row = mark & 255;
+                    if ((mark >> 8) != group + 1) {
+                        if (n == 32) {
+                            break;
+                        }
+                        row = n++;
+                        w[8 + row] = token;
+                        seen[token] = ((group + 1) << 8) | row;
                     }
-                    row = n++;
-                    w[8 + row] = token;
-                    seen[token] = ((group + 1) << 8) | row;
+                    reinterpret_cast<Halves>(w + 40)[32 * used + row] = static_cast<uint16_t>(pair);
+                    ++l;
                 }
-                reinterpret_cast<Halves>(w + 40)[32 * used + row] = static_cast<uint16_t>(pair);
-                ++l;
-            }
-            if (l != first) {
-                w[2 + used] = e;
-                used++;
-            }
-            if (l < counts[e] || used == 6 || e == 129) {
-                w[0] = used;
-                w[1] = n;
-                ++group;
-                w += stride;
-                used = n = 0;
+                if (l != first) {
+                    w[2 + used] = e;
+                    used++;
+                }
+                if (l < counts[e] || used == 6 || e == 129) {
+                    w[0] = used;
+                    w[1] = n;
+                    ++group;
+                    w += stride;
+                    used = n = 0;
+                }
             }
         }
-    }
 #ifdef PAIR_SHARED
     if (used) {
         w[0] = used;
@@ -86,7 +152,7 @@ inline void schedule(uint32_t addr) {
         w += stride;
     }
 #endif
-    // Every wave except the last finishes six slices or covers 32
+    // In the greedy fallback every full wave finishes six slices or covers 32
     // distinct assignments. At most 32 spills plus ceil(162/6) waves.
     plan[0] = group;
     exchange(0, addr, addr, (header + stride * group) * 4);
@@ -289,9 +355,14 @@ inline void prompt_writer(uint32_t core) {
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[20] = plan[0];
 #endif
+    uint32_t slices = 0;
     for (uint32_t g = 0; g < plan[0]; ++g) {
         list[g + 1] = plan[header + g * stride];
+        slices += list[g + 1];
     }
+#ifdef STAGE_TIMES
+    words(get_write_ptr(36))[21] = slices;
+#endif
     cb_push_back(18, 1);
     for (uint32_t g = 0; g < plan[0]; ++g) {
         auto wave = plan + header + stride * g;

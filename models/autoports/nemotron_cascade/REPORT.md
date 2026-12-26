@@ -1,4 +1,4 @@
-Current item — six-slice batched decode | 2026-12-26T03:41:02Z | Next — expert bandwidth and precision comparison | B1 32768 DRAM 57.96%
+Current item — avoid split expert weight reads | 2026-12-26T03:44:06Z | Next — validate packed exchanges and server results | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -8,8 +8,8 @@ Interim results. All release gates remain missed until demonstrated on a single 
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 15 passes, 1 failure, 6 unfinished on a diagnostic B16-only server | Missed | 36e17092431 |
 | DRAM, B1 at 32768 | ≥50% | 57.96% real prefix, 5.988 ms | Met in trial, final check pending | 4a44cfa2e4e |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 84.81 tokens/s | Missed | a5f2b6bce90 |
-| Served first token, same point | ≤56 ms | 284.19 ms | Missed | a5f2b6bce90 |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 173.53 tokens/s | Missed | 4a44cfa2e4e |
+| Served first token, same point | ≤56 ms | 100.13 ms | Missed | 4a44cfa2e4e |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | No score yet | Missed | — |
 | Terminal-Bench 2.1 | ≥3/10 | No score yet | Missed | — |
@@ -201,3 +201,6 @@ Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FP
 
 * 4a44cfa2e4e layer-by-layer, all 128 tokens. Each of the 52 programs in both modes was given the FP32 golden input, with persistent state. All ranks equal. Worst prompt/decode relative branch errors for Mamba 0.009653/0.008875, attention 0.019172/0.019172, experts 0.023990/0.023990. Worst branch correlation 0.999714 in layer 22. Largest full residual relative errors Mamba 0.003354/0.003323, attention 0.009500/0.009500 and experts 0.009373/0.009373. All 208 branch and residual checks passed.
 * B16 six-slice scheduling estimate 0.35 h. 4096 tokens, 34.19 ms vs 15.64 ms DRAM. With eight slices the first 20 workers read 168 up tiles in 24-tile windows while the other 80 read only 84. At six slices, all 90 active workers read 84 and the 84 down workers each read 90. With a complete window for each and direct producer writes, aim for 25% of the 18.55 ms total gap (4.64 ms). Compare all ranks to the original eight-slice pull schedule including zero, partial and full rows of valid inputs.
+
+* 4a44cfa2e4e served trial, T1024 enabled, BF16 residuals, 1:12 scheduling, default thinking. Five fresh 128/128 requests mean 173.5267 tokens/s per user and total, 100.129 ms to first token, 0/635 decode steps sampled by host, no preemptions. Ratios 50.01% and 28.16% relative to theoretical floors. Prefix hit 42.59 ms vs 1795.68 ms cold and identical 24-token responses including all 16 concurrent copies. The extra host-side first-token sampler includes vocabulary sorting. A 60-row CPU probe took median 10.32 ms with 4 threads. Target device sampling to remove this delay.
+* Ordered expert scheduling estimate 0.25 h. CPU probe on all short goldens, always pair shared reads. Greedy pack issued 128.70 slices and 28.83 waves. Placing up to 32 rows of an expert together in the first eligible wave reduced this to ~118.52 slices and 28.39 waves. At 512 GB/s the expected BF16 weight floor gain is 2.36 ms at T128 before accounting for the extra planning pass. Delaying only the spill without backfilling would take 32.39 waves. Preserve per-token order and fall back to the original bounded plan if 63 routed waves are exhausted.

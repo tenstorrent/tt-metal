@@ -69,6 +69,7 @@ def run(
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=False,
+    whole_experts=False,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -241,6 +242,9 @@ def run(
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if whole_experts:
+            assert pair_shared and not long_prompt
+            defines.append(("WHOLE_EXPERTS", "1"))
         if route_pipeline:
             defines.append(("PIPELINE_ROUTER", "1"))
         if ablation is not None:
