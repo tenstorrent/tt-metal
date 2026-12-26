@@ -45,8 +45,10 @@ class CollectivePool:
         count = 10 if prompt_pairs else 4
         self.helpers = [ttnn.CoreCoord(10, y) for y in range(count)]
         self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
+        if stripe_pairs is None:
+            stripe_pairs = os.getenv("CASCADE_TP_PAIR_STRIPE", "0") == "1"
         if worker_pairs is None:
-            worker_pairs = os.getenv("CASCADE_TP_WORKER_PAIRS", "0") == "1"
+            worker_pairs = os.getenv("CASCADE_TP_WORKER_PAIRS", "0" if stripe_pairs else "1") == "1"
         worker_pairs = prompt_pairs and worker_pairs
         # A worker inbox aliases no static CBs. Extending the same L1 shard
         # to the worker grid retains the helper-only address and stride.
@@ -65,8 +67,6 @@ class CollectivePool:
             memory_config=memory,
         )
         self.sem = ttnn.create_global_semaphore(mesh, grid, 0)
-        if stripe_pairs is None:
-            stripe_pairs = os.getenv("CASCADE_TP_PAIR_STRIPE", "0") == "1"
         # An odd sender uses its partner's site. Its arrival counter must
         # survive a packet beating the local launch, just like the first.
         self.partner_sem = ttnn.create_global_semaphore(mesh, grid, 0) if prompt_pairs and stripe_pairs else None
@@ -76,6 +76,8 @@ class CollectivePool:
                 raise ValueError("Worker pairs require 4096-byte fabric payloads and 32-row sites")
             if self.partner_sem is not None:
                 raise ValueError("Select only one paired receiver layout")
+            # Prompt packets target x=0..9 while decode packets target
+            # x=10. These counters occupy distinct L1 on each worker.
             self.worker_gates = [self.sem] + [ttnn.create_global_semaphore(mesh, grid, 0) for _ in range(3)]
 
 

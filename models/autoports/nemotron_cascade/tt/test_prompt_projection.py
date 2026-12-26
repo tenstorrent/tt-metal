@@ -53,7 +53,7 @@ def exercise(mesh, args):
         mesh,
         prompt_pairs=args.paired,
         stripe_pairs=True if args.compare_stripe else None,
-        worker_pairs=True if args.compare_workers else None,
+        worker_pairs=True if args.compare_workers else False if args.compare_probe else None,
     )
     collective = Collective(mesh, 32, pool)
     sampler = Sampler(mesh)
@@ -287,6 +287,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.sender_sweep:
         args.compare_workers = True
+        os.environ.setdefault("CASCADE_TP_SENDER_SCHEDULE", "0")
+    if args.pipeline_sweep:
+        os.environ.setdefault("CASCADE_POST_PIPELINE", "0")
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(

@@ -1099,3 +1099,32 @@ B2 must keep all-rank delivery to avoid skipping a rank in the completion
 protocol. Ten SFPI builds passed. The standalone
 `tt.sampler --small-batches` tests fully populated, nearly full,
 singleton and empty intermediate buckets with twenty trace repeats.
+
+### Projection and sampler measurements for the next candidate
+
+* 12:35:00–12:35:35, 06b94e1bf0c with early worker pairs, 0.010 h
+  device, 0.56 h queued. Standalone FP32 Mamba/GQA post at T1024
+  took 677.852/679.118 µs before overlapping projection groups,
+  519.293/519.041 µs with the pipeline and NoC0 reads, and
+  538.102/536.604 µs with NoC1 reads. NoC0 also reduced T512 from
+  345.576/344.811 to 281.777/281.767, T256 from 177.921/179.005
+  to 163.157/162.583 µs. This is 4.61 ms saved per T1024 over
+  23 Mamba and 6 GQA calls, above the isolated 4.35 ms estimate.
+  Every rank and row was identical after repeated traces. Use
+  CASCADE_POST_PIPELINE=1, CASCADE_TP_WORKER_PAIRS=1 and
+  CASCADE_TP_SENDER_SCHEDULE=2 by default with NoC0 reads.
+  Set each to 0 for the prior control. Direct partials also take
+  worker pairs but skip the pipeline. The four worker gates live
+  at x=0..9, disjoint from x=10 decode receivers and their counters.
+  A 576-case CPU descriptor test passed after changing defaults.
+* 12:35:35–12:36:30, 06b94e1bf0c, 0.015 h device after 0.56 h
+  queue for the combined sampler and decode TP job. All B1/B16
+  decode TP variants passed exact FP32 residual comparisons. In
+  24 MoE layers at B1, transport 0/1/2/3 took 2.8095/2.8078/
+  2.8355/2.8150 ms. Full B16 took 15.8708/15.8688/15.8595/
+  15.8795 ms and 5 active users took 9.1799/9.1537/9.2011/9.1628.
+  The gain was small and inconsistent. Retain transport 0.
+  B16 full stochastic sampler 835.67→777.50 µs with the row table,
+  repeated logits 847.65→824.56 µs. Nine active rows 783.57→744.00
+  and 805.78→824.56. Every ID and metadata check passed. Repeat
+  with intermediate buckets before selecting defaults.

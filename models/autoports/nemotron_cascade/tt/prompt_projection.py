@@ -186,7 +186,7 @@ def _run(
         and fp_output
         and weight is not None
         and scan is None
-        and os.getenv("CASCADE_POST_PIPELINE", "0") == "1"
+        and os.getenv("CASCADE_POST_PIPELINE", "1") == "1"
     )
     cbs = [_cb(2, 128 if post else 168), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
     if post:
@@ -228,7 +228,7 @@ def _run(
         worker_gates = [ttnn.get_global_semaphore_address(s) for s in collective.pool.worker_gates]
         flags.append(("WORKER_PAIRS", "1"))
     if sender_schedule is None:
-        sender_schedule = int(os.getenv("CASCADE_TP_SENDER_SCHEDULE", "0")) if worker_pairs else 0
+        sender_schedule = int(os.getenv("CASCADE_TP_SENDER_SCHEDULE", "2")) if worker_pairs else 0
     if sender_schedule not in (0, 1, 2) or (sender_schedule and not worker_pairs):
         raise ValueError("The packet launch schedule requires worker-pair receivers")
     if sender_schedule >= 2:
