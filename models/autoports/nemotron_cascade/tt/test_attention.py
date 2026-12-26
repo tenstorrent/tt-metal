@@ -347,12 +347,14 @@ def score_kernels(original, name):
         + body[start:end]
         + """
         if (!first) {
-            sub_exp_block<scale>(m, new_m, f, 1);
+            cascade_factor<scale, factor_vectors>(m, new_m, f, 1);
             cb_pop_front(m, 1);
         }
     }
 """
-        + body[end:].replace("        sub_exp_block<scale>(m, new_m, f, 1);\n        cb_pop_front(m, 1);\n", "")
+        + body[end:].replace(
+            "        cascade_factor<scale, factor_vectors>(m, new_m, f, 1);\n        cb_pop_front(m, 1);\n", ""
+        )
     )
     if name in ("pv", "joined"):
         values = (directory / "attention_prefill_fused.hpp").read_text()
@@ -387,7 +389,10 @@ def main():
     parser.add_argument("--against", help="A local ancestor with the same CB layout and compatible headers")
     parser.add_argument("--merge-studies", choices=MERGE_STUDIES, nargs="+", default=[])
     parser.add_argument("--score-studies", choices=("stack", "sync", "qk", "pv", "joined"), nargs="+", default=[])
+    parser.add_argument("--unity-pair", action="store_true", help="Compare corrected factors over eight vs all rows")
     args = parser.parse_args()
+    if args.unity_pair and (args.against or args.merge_studies or args.score_studies):
+        parser.error("--unity-pair uses its own three-run comparison")
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     torch.set_num_threads(2)
@@ -408,7 +413,7 @@ def main():
 
         original = layer.KERNELS
         baseline = None
-        if (args.against or args.merge_studies or args.score_studies) and not (
+        if (args.against or args.merge_studies or args.score_studies or args.unity_pair) and not (
             args.layers or args.positions or args.extra_cases
         ):
             raise ValueError("Select at least one bitwise comparison")
@@ -424,7 +429,12 @@ def main():
         if studies:
             variants.extend(studies)
             variants.append(original)
-        for variant in variants:
+        if args.unity_pair:
+            variants = [original] * 3
+        for run_index, variant in enumerate(variants):
+            if args.unity_pair:
+                os.environ["CASCADE_UNITY"] = ("2", "1", "2")[run_index]
+                print("Compare corrected decode", os.environ["CASCADE_UNITY"], flush=True)
             layer.ttnn = FullSync(ttnn) if studies.get(variant) in ("sync", "qk", "pv", "joined") else ttnn
             layer.KERNELS = variant
             print("Mixer kernels", variant, flush=True)

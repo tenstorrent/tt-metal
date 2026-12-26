@@ -14,6 +14,7 @@
 #define SDPA_FP32_SCORE_MATH 1
 #define SDPA_FP32_ONLINE_BF16_OUTPUT 1
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "attention_correction.hpp"
 
 #include "attention_prefill_fused.hpp"
 
@@ -43,8 +44,8 @@ inline void merge_pair(uint32_t state, uint32_t child_m, uint32_t next) {
     reconfig_data_format_srca(state);
     pack_reconfig_data_format(next);
     max_block<VectorMode::C>(state, child_m, next, heads);
-    sub_exp_block<scale>(state, next, f, heads);
-    sub_exp_block<scale>(child_m, next, child_f, heads);
+    cascade_factor<scale>(state, next, f, heads);
+    cascade_factor<scale>(child_m, next, child_f, heads);
     online_mul_add_fp32<heads, 1, false, false>(state + 1, f, next + 1);
     online_mul_add_fp32<heads, 1, true, false>(child_l, child_f, next + 1);
     online_mul_add_fp32<heads, 4, false, true>(state + 2, f, next + 2);
@@ -137,7 +138,7 @@ void kernel_main() {
             }
             masked_page<heads, scale>(state, next, page != lane);
             if (page != lane) {
-                sub_exp_block<scale>(state, next, f, heads);
+                cascade_factor<scale>(state, next, f, heads);
                 cb_pop_front(state, heads);
                 online_mul_add_fp32<heads, 1, true, false>(state + 1, f, next + 1);
                 online_mul_add_fp32<heads, 4, true, true>(state + 2, f, next + 2);

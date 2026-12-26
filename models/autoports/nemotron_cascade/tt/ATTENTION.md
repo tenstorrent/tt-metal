@@ -737,3 +737,83 @@ at zero. It leaves all masked pages and reduction topology unchanged.
 when capturing its second set of traces. Test generation preserves
 the archived probe bodies. Estimate 0.10 h implementation, 0.07 h
 device. Source and host checks from 21:31:14–21:33:47 UTC, 0.043 h.
+
+### Exact against the original and corrected controls
+
+Snapshot `20261226-215037-c63c2dd3bdf` completed 21:50:37–21:53:13 UTC
+(0.043 h on device after 0.326 h waiting). The fixed branch and the
+corrected-unity branch each ran against its own arithmetic control.
+All 100 rank groups matched their respective controls, all 80
+split and KV comparisons passed, and each projected checkpoint
+history also passed the FP32 checks. Each corrected branch therefore
+preserves its *own* reference operation. Only the first family
+preserves the original output. Times below are medians in ms with
+T1024 and 1,047,552 prior tokens.
+
+| Control | Mode | ms | BF16 changes against original on six projected 8K histories |
+|---|---|---:|---:|
+| Original | Reference | 146.997 | 0 |
+| Original | Indexed once | 141.355 | 0 |
+| Original | Fixed multiply | 132.551 | 0 |
+| Original | Fixed multiply, early PV and fused difference | 127.071 | 0 |
+| Original | Reference repeat | 147.020 | 0 |
+| Corrected | Reference | 150.292 | 410 |
+| Corrected | Grouped PV | 116.941 | 410 |
+| Corrected | Grouped PV and fused difference | 115.005 | 410 |
+| Corrected | Grouped PV, early PV and fused difference | 113.782 | 410 |
+| Corrected | Reference repeat | 150.341 | 410 |
+
+The joint corrected case passed after clearing the upper half of
+DEST before the second grouped PV. Corrected means a full-page
+factor of exactly 1 for an unchanged peak. The denominator here is
+25,165,824 BF16 values. This test does not establish equivalence
+on all model logits. At 32K T1024 the fixed early path beat the
+corrected grouped early path 5.645 to 5.802 ms. At 131K the corrected
+path took 17.685 ms vs 18.092 for fixed. At 1M the corrected path
+saved a further 13.289 ms over fixed. The original repeated-control
+gain was 19.949 ms at 1M. Proceed with the fixed-factor implementation
+for the joined tests. No changed arithmetic is selected by these runs.
+
+### Short polynomial verification
+
+The same snapshot tested 409,600 raw FP32 centers on every chip after
+the scheduling fix. Measured raw errors use FP64 host exp. The
+projected comparison uses the six real weight sets and the 1M
+comparison uses synthetic queries, all measured against original BF16.
+
+| Degree | Raw maximum absolute / relative | Raw BF16 changes | Projected changes / 25,165,824 | 1M changes / 4,194,304 | T1024 at 1M ms |
+|---|---:|---:|---:|---:|---:|
+| Original | 3.795e−8 / 7.435e−8 | 0 | 0 | 0 | 146.896 |
+| 5 | 1.187e−7 / 1.890e−7 | 2 | 1,854 | 22,604 | 138.204 |
+| 4 | 4.138e−6 / 5.377e−6 | 174 | 80,564 | 118,704 | 134.627 |
+
+The degree-five and degree-four variants saved 8.692 and 12.269 ms
+respectively. Relative differences in the BF16 outputs at the limit
+were 0.000146 and 0.000383. Each passed its raw error, underflow,
+split, cache and FP32 projection checks. Combining either polynomial
+with corrected unity would require a separate accuracy qualification.
+The production candidate retains the original probability exponential.
+Result analysis 21:53:13–21:53:59 UTC (0.013 h vs 0.03 h estimated).
+
+### Full correction trial
+
+`CASCADE_UNITY=1` opts into the probability kernel's accurate FP32
+exponential for every online correction. Includes complete and masked
+pages and both sides of all tree merges on prefill and decode. The
+eight active decode heads require four SFPU iterations per face.
+`CASCADE_UNITY=2` uses eight per face and the straightforward
+ungrouped update for a bitwise control. Zero leaves the current
+arithmetic in place. Packed T128 and T32 traces use the same correction
+and are the short-split controls. Estimate a further 13 ms per T1024
+at the limit. Additional work over seven decode merge levels is
+bounded by 14 calls × (eight 22-instruction vectors plus setup),
+roughly 2–4 µs at 1.35 GHz before subtracting the replaced polynomial.
+Per-page updates add one such call. Verify this separately on B1/B16
+before choosing a production default.
+
+The two arithmetic modes each run their own strict split, rank and
+cache checks. An optional independent comparison of 31 final prompt
+and 93 forced decode positions measures drift to the original
+arithmetic. It does not provide a substitute for FP32 qualification.
+Setup estimate 0.14 h, device 0.18 h across three slots. Source work
+21:54:34–21:58:25 UTC, 0.064 h.

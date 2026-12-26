@@ -40,8 +40,12 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
             sub_binary_tile(prev, peak, prev, VectorMode::C);
             binop_with_scalar_tile_init();
             mul_unary_tile(prev, scale, VectorMode::C);
+#ifdef CASCADE_UNITY
+            cascade_exp_column<8>(prev);
+#else
             exp_tile_init<false>();
             MATH((exp_tile_first_column<false, 0x3F80>(prev)));
+#endif
         }
         tile_regs_commit();
         tile_regs_wait();

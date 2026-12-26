@@ -89,6 +89,14 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
         PACK((llk_pack_reconfig_l1_acc(0)));
         PACK((llk_pack_relu_config(ReluConfig::none())));
         if (early_pv || h + 1 < heads) {
+#ifdef CASCADE_UNITY
+            // A second grouped PV accumulates in 4..7. The last head's
+            // probabilities must be retired before reusing those slots.
+            if (early_pv && h + 1 == heads) {
+                PACK(TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK));
+                PACK(TT_ZEROACC(p_zeroacc::CLR_HALF, 1, 0, ADDR_MOD_1, curr / 4));
+            }
+#endif
             // Retain the next QK product or the first PV product.
             // The latter occupies DST0..3 on exit from the final head.
             tile_regs_wait();
@@ -108,28 +116,68 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
     cb_push_back(next + 1, heads);
 }
 
-// Only the first column of this tile contains scaled differences.
-// Check for either signed zero on all rows, while PV is in flight.
-// With no peak changes, the legacy polynomial evaluates to its
-// constant term 0x3f800001. Transmit one uniform branch decision.
-inline bool stationary(uint32_t factor, uint32_t h) {
-    uint32_t same = 0;
+// Check both signed zeros in the scaled differences. All threads
+// consume the same decision. On the corrected path, all heads are
+// checked together to permit a grouped PV when no row changed.
+inline uint32_t stationary_mask(uint32_t factor, uint32_t first, uint32_t count) {
+    uint32_t mask = 0;
 #ifdef TRISC_UNPACK
-    const auto addr = get_tile_l1_byte_address(get_operand_id(factor), h);
-    auto values = reinterpret_cast<volatile uint32_t*>(addr);
-    uint32_t difference = 0;
+    for (uint32_t h = first; h < first + count; ++h) {
+        const auto addr = get_tile_l1_byte_address(get_operand_id(factor), h);
+        auto values = reinterpret_cast<volatile uint32_t*>(addr);
+        uint32_t difference = 0;
 #pragma GCC unroll 16
-    for (uint32_t row = 0; row < 16; ++row) {
-        difference |= values[row * 16] | values[512 + row * 16];
+        for (uint32_t row = 0; row < 16; ++row) {
+            difference |= values[row * 16] | values[512 + row * 16];
+        }
+        mask |= static_cast<uint32_t>((difference & 0x7fffffffu) == 0) << h;
     }
-    same = (difference & 0x7fffffffu) == 0;
-    mailbox_write(ckernel::ThreadId::MathThreadId, same);
-    mailbox_write(ckernel::ThreadId::PackThreadId, same);
+    mailbox_write(ckernel::ThreadId::MathThreadId, mask);
+    mailbox_write(ckernel::ThreadId::PackThreadId, mask);
 #endif
-    MATH(same = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    PACK(same = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    return same;
+    MATH(mask = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK(mask = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    return mask;
 }
+
+#ifdef CASCADE_UNITY
+// Given the first PV in slots 0..3, issue the second in 4..7.
+// Reuse the same MOP for the second pair. The prior numerator and
+// all column sums receive one FP32 addition, with no scale changes.
+template <uint32_t scores, uint32_t v>
+inline void unchanged_group(uint32_t state, uint32_t next, uint32_t out) {
+    for (uint32_t pair = 0; pair < heads / 2; ++pair) {
+        if (pair) {
+            tile_regs_acquire();
+            matmul_block_k<true>(scores, v, pair * 8, 0, 0, false, 4, 1, 4, 4, 4);
+        }
+        matmul_block_k<true>(scores, v, pair * 8 + 4, 0, 4, false, 4, 1, 4, 4, 4);
+        tile_regs_commit();
+        tile_regs_wait();
+        if (!pair) {
+            PACK((llk_pack_reconfig_l1_acc(1)));
+        }
+        for (uint32_t j = 0; j < 8; ++j) {
+            pack_tile(j, out);
+        }
+        tile_regs_release();
+    }
+    reconfig_data_format_srca(state + 1);
+    copy_init(state + 1);
+    tile_regs_acquire();
+    for (uint32_t h = 0; h < heads; ++h) {
+        copy_tile(state + 1, h, h);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t h = 0; h < heads; ++h) {
+        pack_tile(h, next + 1);
+    }
+    PACK((llk_pack_reconfig_l1_acc(0)));
+    tile_regs_release();
+}
+
+#endif
 
 // All complete-page updates overwrite one fixed bank. The previous
 // contents of each head have been loaded before any stores retire.
@@ -148,6 +196,7 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
         cb_reserve_back(out, heads * 4);
     }
     pack_reconfig_data_format(out);
+    uint32_t unchanged = 0;
     for (uint32_t h = 0; h < heads; ++h) {
         if (!early_pv || h) {
             reconfig_data_format(v, scores);
@@ -156,10 +205,23 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
             matmul_block_k<true>(scores, v, h * 4, 0, 0, false, 4, 1, 4, 4, 4);
         }
         if (!initial) {
-            const bool unchanged = stationary(factor, h);
+#ifdef CASCADE_UNITY
+            if (!h) {
+                unchanged = stationary_mask(factor, 0, heads);
+                if (unchanged == ((1u << heads) - 1)) {
+                    unchanged_group<scores, v>(state, next, out);
+                    break;
+                }
+            }
+#else
+            unchanged = stationary_mask(factor, h, 1);
+#endif
             reconfig_data_format_srca(factor);
             copy_init(factor);
-            if (unchanged) {
+            if ((unchanged >> h) & 1) {
+#ifdef CASCADE_UNITY
+                copy_tile(state + 1, h, 6);
+#else
                 for (uint32_t j = 0; j < 4; ++j) {
                     copy_tile(out, h * 4 + j, 4 + j);
                 }
@@ -168,10 +230,15 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
                 copy_tile(state + 1, h, 5);
                 copy_tile(next + 1, h, 6);
                 ckernel::cascade_fixed_add<5, 6, 1>();
+#endif
             } else {
                 copy_tile(factor, h, 4);
+#ifdef CASCADE_UNITY
+                cascade_exp_column<8>(4);
+#else
                 exp_tile_init<false>();
                 MATH((exp_tile_first_column<false, 0x3F80>(4)));
+#endif
                 for (uint32_t j = 0; j < 4; j += 2) {
                     copy_tile(out, h * 4 + j, 5);
                     copy_tile(out, h * 4 + j + 1, 6);
@@ -186,12 +253,22 @@ inline void output_page(uint32_t state, uint32_t next, bool initial, uint32_t ou
         }
         tile_regs_commit();
         tile_regs_wait();
+#ifdef CASCADE_UNITY
+        if ((unchanged >> h) & 1) {
+            PACK((llk_pack_reconfig_l1_acc(1)));
+        }
+#endif
         for (uint32_t j = 0; j < 4; ++j) {
             pack_tile(j, out);
         }
         if (!initial) {
             pack_tile(6, next + 1);
         }
+#ifdef CASCADE_UNITY
+        if ((unchanged >> h) & 1) {
+            PACK((llk_pack_reconfig_l1_acc(0)));
+        }
+#endif
         tile_regs_release();
     }
     cb_pop_front(v, 16);

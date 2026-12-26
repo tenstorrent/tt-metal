@@ -7,6 +7,7 @@
 #define SDPA_FP32_SCORE_MATH 1
 #define SDPA_FP32_ONLINE_BF16_OUTPUT 1
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "attention_correction.hpp"
 
 #include "attention_pair.hpp"
 #include "attention_state.hpp"
@@ -14,6 +15,11 @@ namespace cascade_attention {
 constexpr uint32_t scale = 0x3db504f3;  // 1/sqrt(128) as float32.
 constexpr uint32_t q = 11, k = 13, v = 14, mask = 15, scores = 16;
 constexpr uint32_t f = 26;
+#if defined(CASCADE_UNITY) && CASCADE_UNITY == 2
+constexpr uint32_t factor_vectors = 8;
+#else
+constexpr uint32_t factor_vectors = 4;
+#endif
 
 // Decode has eight live query heads in rows 0..7. The upper two faces
 // contain every live score. Keep the exact FP32 exponential, but load a
@@ -82,7 +88,7 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
     matmul_blocks(scores, v, new_o, 1, 4, 4, 1, 1, 4, 1, 4, false);
     cb_pop_front(scores, 4);
     if (!first) {
-        sub_exp_block<scale>(m, new_m, f, 1);
+        cascade_factor<scale, factor_vectors>(m, new_m, f, 1);
         cb_pop_front(m, 1);
         update_page(m, f, new_m);
     }
@@ -106,9 +112,15 @@ __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, 
     copy_tile(child_m, 0, 1);
     binary_max_tile_init();
     ckernel::cascade_merge_factors<scale>();
+#ifdef CASCADE_UNITY
+    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
+    exp_tile<false, false, InputClamping::ClampToNegative, factor_vectors>(0, VectorMode::C);
+    exp_tile<false, false, InputClamping::ClampToNegative, factor_vectors>(1, VectorMode::C);
+#else
     exp_tile_init<false>();
     ckernel::cascade_exp_eight(0);
     ckernel::cascade_exp_eight(1);
+#endif
 
     ckernel::cascade_save_factors<true>();
     tile_regs_commit();

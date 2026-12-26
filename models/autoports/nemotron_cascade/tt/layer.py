@@ -676,6 +676,12 @@ def run(
             defines.append(("PUSH_WAVE", "1"))
         if pair_shared:
             defines.append(("PAIR_SHARED", "1"))
+    if mode == "ATTENTION":
+        unity = int(os.getenv("CASCADE_UNITY", "0"))
+        if unity not in (0, 1, 2):
+            raise ValueError("Expected CASCADE_UNITY 0, 1 (eight rows) or 2 (control)")
+        if unity:
+            defines.append(("CASCADE_UNITY", str(unity)))
     if full_cache:
         assert mode == "ATTENTION"
         defines.append(("BENCHMARK_FULL_CACHE", "1"))

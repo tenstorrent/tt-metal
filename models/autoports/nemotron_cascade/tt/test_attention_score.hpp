@@ -34,8 +34,12 @@ inline void complete_scores(bool first, uint32_t state, uint32_t next) {
         sub_binary_tile(5, 4, 5, VectorMode::C);
         binop_with_scalar_tile_init();
         mul_unary_tile(5, scale, VectorMode::C);
+#ifdef CASCADE_UNITY
+        cascade_exp_column<4>(5);
+#else
         exp_tile_init<false>();
         MATH((exp_tile_first_column<false, 0x3F80>(5)));
+#endif
     }
     exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
     for (uint32_t t = 0; t < 4; ++t) {

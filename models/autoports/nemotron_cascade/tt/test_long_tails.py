@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare counted tails with the original sequence of shorter prefill traces."""
 
+import argparse
 import os
 import statistics
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -17,7 +19,7 @@ from .prefix import PromptCache
 from .test_packed import exact, states
 
 
-def test(mesh):
+def test(mesh, *, save_logits=None, compare_logits=None):
     data = torch.load("/tmp/cascade-reference/bench-context.pt", mmap=True, weights_only=True)
     rows = (data["tokens"] if isinstance(data, dict) else data).flatten().int()
     m = Model(mesh, 16, 1048576, prefix_slots=2)
@@ -37,15 +39,17 @@ def test(mesh):
         # Build a separate control without the dynamic kernel defines.
         # Warm both sets of programs before capturing either one.
         fixed = os.getenv("CASCADE_FIXED_PEAK", "0")
-        print("Long counted traces use fixed peak", fixed, "static control 0", flush=True)
+        unity = int(os.getenv("CASCADE_UNITY", "0"))
+        control_env = dict(CASCADE_LONG_TAILS="0", CASCADE_FIXED_PEAK="0", CASCADE_UNITY="2" if unity else "0")
+        print("Fixed peak", fixed, "unity", unity, "static control", control_env, flush=True)
         m.warmup(1, sample=True)
         configure(False)
-        with patch.dict(os.environ, CASCADE_LONG_TAILS="0", CASCADE_FIXED_PEAK="0"):
+        with patch.dict(os.environ, control_env):
             p.warmup()
         configure(True)
         g.prepare_traces((1,), True)
         configure(False)
-        with patch.dict(os.environ, CASCADE_LONG_TAILS="0", CASCADE_FIXED_PEAK="0"):
+        with patch.dict(os.environ, control_env):
             for group in groups:
                 for head in (False, True):
                     key = (group.length, head)
@@ -90,6 +94,8 @@ def test(mesh):
                     other = ("static", *key)
                     m.traces[key], m.traces[other] = m.traces[other], m.traces[key]
 
+        outputs = {}
+
         def compare(pos, length, *, check_state=False):
             end = pos + length
             boundary = (end - 1) // 128 * 128
@@ -117,7 +123,10 @@ def test(mesh):
             assert torch.isfinite(expected).all()
             assert not torch.equal(chain(poison), expected)
             select(True)
-            exact(chain(active), expected, "prefill and decode")
+            actual = chain(active)
+            exact(actual, expected, "prefill and decode")
+            if save_logits or compare_logits:
+                outputs[pos, length] = actual.clone()
             checked = 0
             if check_state:
                 for name, tensor in states(m):
@@ -209,11 +218,46 @@ def test(mesh):
                 else:
                     exact(result, control[r], "headless continuation")
         print("headless T1024", [statistics.mean(a) for a in trials], trials, flush=True)
+        if save_logits:
+            with save_logits.open("xb") as stream:
+                torch.save(outputs, stream)
+        if compare_logits:
+            # Arithmetic drift across two different builds is a diagnostic.
+            # Each build must independently satisfy all bitwise checks above.
+            baseline = torch.load(compare_logits, weights_only=True, map_location="cpu")
+            assert baseline.keys() == outputs.keys()
+            for name, indexes in (("prefill", slice(0, 1)), ("decode", slice(1, 4))):
+                old = torch.cat([baseline[k][indexes] for k in outputs]).double()
+                new = torch.cat([outputs[k][indexes] for k in outputs]).double()
+                assert old.shape == new.shape
+                lp, lq = old.log_softmax(-1), new.log_softmax(-1)
+                kl = (lp.exp() * (lp - lq)).sum(-1)
+                assert torch.isfinite(kl).all()
+                print(
+                    "Cross-build",
+                    name,
+                    "positions",
+                    len(kl),
+                    "exact rows",
+                    int((old == new).all(-1).sum()),
+                    "top-1 matches",
+                    int((old.argmax(-1) == new.argmax(-1)).sum()),
+                    "KL mean/p95/max",
+                    float(kl.mean()),
+                    float(kl.quantile(0.95)),
+                    float(kl.max()),
+                    flush=True,
+                )
     finally:
         m.close()
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--save-logits", type=Path)
+    mode.add_argument("--compare-logits", type=Path)
+    options = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(
@@ -223,6 +267,6 @@ if __name__ == "__main__":
         trace_region_size=256000000,
     )
     try:
-        test(device)
+        test(device, save_logits=options.save_logits, compare_logits=options.compare_logits)
     finally:
         ttnn.close_mesh_device(device)
