@@ -670,9 +670,10 @@ std::optional<ring_joint::ChunkedSlidingHaloLayout> build_runtime_halo_layout(
 }
 
 // The fused all-gather bakes its out_ready semaphore addresses into the reader (arg 2) and writer (arg 4),
-// and each sliding halo exchange bakes semaphores[2] into its reader (arg 0) and writer (arg 2). The
-// caller's semaphores can change between dispatches (e.g. a CCLManager pool hands out a different slot
-// per call), so record those slots once here and re-apply the current addresses on cache hits.
+// and each sliding halo exchange bakes semaphores[2] into its reader (arg 0) and writer (arg 2) and
+// semaphores[3] into its writer (arg 4). The caller's semaphores can change between dispatches (e.g. a
+// CCLManager pool hands out a different slot per call), so record those slots once here and re-apply the
+// current addresses on cache hits.
 ag_dyn::SemaphoreArgPatch record_ring_joint_semaphore_arg_patch(
     Program& program,
     const ttnn::prim::RingJointSDPAParams& args,
@@ -698,6 +699,12 @@ ag_dyn::SemaphoreArgPatch record_ring_joint_semaphore_arg_patch(
                 kNeighborHaloWriterKernelIndex + 2 * exchange,
                 ag_dyn::kHaloWriterSemaphoreArg,
                 ag_dyn::kHaloSemaphoreIdx);
+            ag_dyn::record_semaphore_arg_slot(
+                patch,
+                program,
+                kNeighborHaloWriterKernelIndex + 2 * exchange,
+                ag_dyn::kHaloWriterCreditSemaphoreArg,
+                ag_dyn::kHaloCreditSemaphoreIdx);
         }
     } else {
         ag_dyn::record_all_gather_semaphore_arg_slots(patch, program, kFirstAllGatherKernelIndex);
@@ -3819,6 +3826,82 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                 .initial_value = 0,
             });
         }
+        // Receiver-ready credits to exchanges feeding this device.
+        const bool halo_fabric_1d = tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device));
+        std::vector<std::vector<RingAttentionHaloCredit>> exchange_credits(halo_exchange_count);
+        std::optional<ttnn::MeshCoordinate> credit_transport_coord;
+        for (uint32_t hop = 1; hop <= halo_remote_hops; ++hop) {
+            const uint32_t sender_rank = (transport_rank + ring_size - hop) % ring_size;
+            const auto sender_exchanges =
+                plan_halo_exchanges(*mesh_device, args, chunked_sliding_halo_layout, sender_rank);
+            TT_FATAL(
+                halo_links_per_exchange(sender_exchanges, ag_attrs.num_links) == links_per_exchange,
+                "Sliding halo sender {} uses a different link count",
+                sender_rank);
+            const auto sender_exchange =
+                std::find_if(sender_exchanges.begin(), sender_exchanges.end(), [&](const auto& exchange) {
+                    return exchange.hop <= hop && hop < exchange.hop + exchange.hop_count;
+                });
+            TT_FATAL(
+                sender_exchange != sender_exchanges.end(), "Sliding halo sender {} has no hop {}", sender_rank, hop);
+            // Reverse data path; a 1D ring may wrap.
+            bool credit_backward = !sender_exchange->send_backward;
+            uint32_t credit_distance = sender_exchange->send_backward ? ring_size - hop : hop;
+            if (direction_exchanges[credit_backward].empty() && !direction_exchanges[!credit_backward].empty() &&
+                ag_attrs.topology == ttnn::ccl::Topology::Ring && halo_fabric_1d) {
+                credit_backward = !credit_backward;
+                credit_distance = ring_size - credit_distance;
+            }
+            // Lane-first exchange sends; else exchange 0 connects.
+            uint32_t credit_exchange = 0;
+            if (direction_exchanges[credit_backward].empty()) {
+                credit_transport_coord = credit_backward ? backward_coord : forward_coord;
+                TT_FATAL(credit_transport_coord.has_value(), "Sliding halo credit has no fabric neighbour");
+            } else {
+                credit_exchange = direction_exchanges[credit_backward].front();
+            }
+            const auto sender_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
+                tensor_args.input_q,
+                coord,
+                credit_backward ? -static_cast<int32_t>(credit_distance) : static_cast<int32_t>(credit_distance),
+                ag_attrs.topology,
+                ag_attrs.cluster_axis);
+            TT_FATAL(sender_coord.has_value(), "Sliding halo credit has no route to ring device {}", sender_rank);
+            auto credit_route = std::get<0>(ttnn::ccl::get_forward_backward_line_unicast_configuration(
+                coord, sender_coord.value(), std::nullopt, mesh_device));
+            if (halo_fabric_1d) {
+                credit_route[1] = credit_distance;
+            }
+            const auto [sender_core_range, sender_cores] = ttnn::ccl::choose_worker_cores(
+                links_per_exchange,
+                1,
+                mesh_device,
+                ag_attrs.sub_device_id,
+                halo_exchange_core_grid_offset(static_cast<uint32_t>(sender_exchange - sender_exchanges.begin())),
+                std::nullopt,
+                ag_attrs.core_allocation_strategy);
+            std::vector<CoreCoord> sender_noc;
+            sender_noc.reserve(sender_cores.size());
+            for (const auto& core : sender_cores) {
+                sender_noc.push_back(mesh_device->worker_core_from_logical_core(core));
+            }
+            log_debug(
+                tt::LogOp,
+                "Sliding halo credit: device={} -> sender={} hop={} ({} {}), via exchange {}{}",
+                transport_rank,
+                sender_rank,
+                hop,
+                credit_backward ? "backward" : "forward",
+                credit_distance,
+                credit_exchange,
+                direction_exchanges[credit_backward].empty() ? " (own connection)" : "");
+            exchange_credits[credit_exchange].push_back(RingAttentionHaloCredit{
+                .send_backward = credit_backward,
+                .route_arg0 = credit_route[0],
+                .route_arg1 = credit_route[1],
+                .sender_noc = std::move(sender_noc),
+            });
+        }
         for (uint32_t exchange = 0; exchange < halo_exchange_count; ++exchange) {
             const auto& plan = halo_exchanges[exchange];
             const uint32_t destination_rank = (transport_rank + plan.hop) % ring_size;
@@ -3873,6 +3956,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                 .chain_semaphore_id = halo_chain_semaphore_id,
                 .successor_noc_x = static_cast<uint32_t>(exchange_successor.x),
                 .successor_noc_y = static_cast<uint32_t>(exchange_successor.y),
+                .credits_expected = plan.hop_count,
+                .credits = std::move(exchange_credits[exchange]),
+                .credit_transport_coord = exchange == 0 ? credit_transport_coord : std::nullopt,
                 .slot_id = tensor_args.has_metadata() ? &tensor_args.slot_id.value() : nullptr,
                 .kv_actual_isl = tensor_args.has_metadata() ? &tensor_args.kv_actual_isl.value() : nullptr,
                 .kv_cache_num_layers = args.kv_cache_num_layers,

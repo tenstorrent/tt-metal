@@ -323,9 +323,19 @@ void ring_attention_neighbor_halo_exchange_helper(
 
     TT_FATAL(!input_tensors.empty() && input_tensors.size() == output_tensors.size(), "Invalid halo tensor list");
     TT_FATAL(
-        semaphores.size() >= 3,
-        "Neighbor halo requires three global semaphores: backward all-gather, forward all-gather, and dedicated halo. "
-        "Sliding-window models must allocate 3 semaphores; non-halo models may allocate 2");
+        semaphores.size() >= 4,
+        "Neighbor halo requires four global semaphores: backward all-gather, forward all-gather, halo arrivals and "
+        "halo receiver credits. Sliding-window models must allocate 4 semaphores; non-halo models may allocate 2");
+    for (const auto& credit : halo.credits) {
+        TT_FATAL(
+            credit.sender_noc.size() == num_links,
+            "Neighbor halo credit has {} sender cores for {} links",
+            credit.sender_noc.size(),
+            num_links);
+        TT_FATAL(
+            credit.send_backward == halo.send_backward || halo.credit_transport_coord.has_value(),
+            "Neighbor halo credit against the data direction needs a second fabric connection");
+    }
     TT_FATAL(
         halo.derives_cache_batch_on_device() == halo.derives_start_on_device(),
         "Neighbor halo slot_id and kv_actual_isl metadata must be supplied together");
@@ -475,6 +485,7 @@ void ring_attention_neighbor_halo_exchange_helper(
     // semaphores[0]/[1] coordinate the backward/forward all-gather directions. Keep halo
     // arrivals on semaphores[2] so the protocols cannot consume each other's signals.
     const auto& halo_semaphore = semaphores.at(2);
+    const auto& credit_semaphore = semaphores.at(3);
     for (uint32_t link = 0; link < num_links; ++link) {
         KernelDescriptor::RTArgList reader_args;
         reader_args.push_back(static_cast<uint32_t>(
@@ -497,6 +508,8 @@ void ring_attention_neighbor_halo_exchange_helper(
             halo_semaphore.address()));  // smuggled-rta-ok: re-applied via override_runtime_arguments()
 
         writer_args.push_back(link);
+        writer_args.push_back(static_cast<uint32_t>(
+            credit_semaphore.address()));  // smuggled-rta-ok: re-applied via override_runtime_arguments()
 
         std::vector<uint32_t> halo_input_Wt;
         halo_input_Wt.reserve(num_inputs);
@@ -651,26 +664,28 @@ void ring_attention_neighbor_halo_exchange_helper(
         for (const auto& output : output_tensors) {
             writer_args.push_back(output.mesh_tensor());
         }
-        std::vector<uint32_t> fabric_args;
         // FabricConnectionManager consumes flags in forward-then-backward order. The linear
         // wrap sender uses the backward connection, so its sender descriptor must follow the
         // backward flag instead of the forward one.
-        writer_args.push_back(halo.send_backward ? 0u : 1u);
-        if (halo.send_backward) {
-            writer_args.push_back(1u);
-        }
-        tt::tt_fabric::append_fabric_connection_rt_args(
-            *mesh_device,
-            mesh_device->get_fabric_node_id(target_device_coord),
-            mesh_device->get_fabric_node_id(transport_device_coord),
-            halo.link_base + link,
-            desc,
-            worker_cores[link],
-            fabric_args);
-        writer_args.append(fabric_args);
-        if (!halo.send_backward) {
-            writer_args.push_back(0u);
-        }
+        const std::optional<MeshCoordinate> data_neighbour = transport_device_coord;
+        const auto append_connection = [&](const std::optional<MeshCoordinate>& neighbour) {
+            writer_args.push_back(neighbour.has_value() ? 1u : 0u);
+            if (!neighbour.has_value()) {
+                return;
+            }
+            std::vector<uint32_t> fabric_args;
+            tt::tt_fabric::append_fabric_connection_rt_args(
+                *mesh_device,
+                mesh_device->get_fabric_node_id(target_device_coord),
+                mesh_device->get_fabric_node_id(neighbour.value()),
+                halo.link_base + link,
+                desc,
+                worker_cores[link],
+                fabric_args);
+            writer_args.append(fabric_args);
+        };
+        append_connection(halo.send_backward ? halo.credit_transport_coord : data_neighbour);
+        append_connection(halo.send_backward ? data_neighbour : halo.credit_transport_coord);
         // Link hand-off, read by the writer straight after the fabric args; both flags are 0 when
         // this hop owns its link.
         writer_args.push_back(static_cast<uint32_t>(halo.waits_for_predecessor));
@@ -678,6 +693,15 @@ void ring_attention_neighbor_halo_exchange_helper(
         writer_args.push_back(halo.chain_semaphore_id);
         writer_args.push_back(halo.successor_noc_x);
         writer_args.push_back(halo.successor_noc_y);
+        writer_args.push_back(halo.credits_expected);
+        writer_args.push_back(halo.credits.size());
+        for (const auto& credit : halo.credits) {
+            writer_args.push_back(static_cast<uint32_t>(credit.send_backward));
+            writer_args.push_back(credit.route_arg0);
+            writer_args.push_back(credit.route_arg1);
+            writer_args.push_back(credit.sender_noc[link].x);
+            writer_args.push_back(credit.sender_noc[link].y);
+        }
         writer_kernel.emplace_runtime_args(worker_cores[link], writer_args);
     }
 

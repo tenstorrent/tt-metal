@@ -746,7 +746,8 @@ void bind_sdpa(nb::module_& mod) {
             scale (float, optional): Scale factor for QK^T. Defaults to None.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Defaults to None.
             dim (int): Dimension along which to perform the ring all-gather operation.
-            multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): Global semaphores for multi-device synchronization.
+            multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): Global semaphores for multi-device synchronization:
+                backward and forward all-gather, plus halo arrivals and halo receiver credits with sliding_window_size.
             num_links (int): Number of communication links to use for ring all-gather.
             cluster_axis (int): Axis of the mesh device along which to perform the all-gather.
             mesh_device (ttnn.MeshDevice): Multi-device mesh for distributed computation.
