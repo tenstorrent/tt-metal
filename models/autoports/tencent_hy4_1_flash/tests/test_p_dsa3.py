@@ -80,7 +80,7 @@ def main(layer, T, start, end, text):
         st = D.Stage(m_, size)
         same = lambda v, page: D.dram(m_, np.repeat(np.ascontiguousarray(v).reshape(1, -1, page // v.itemsize), 4, 0), page)
         gt = dsa.tiles(pad(gate.reshape(n, -1)))
-        t = dict(chunk=same(dsa.chunk_page(start, end, slot), 4096), qa=same(bf16(dsa.tiles(pad(gold("q_a_norm")))), 65536), rope=same(dsa.ropes(start, T)[0], 8192), wa=same(dsa3.weights(I.Source(), layer), dsa3.WPAGE),
+        t = dict(chunk=same(dsa.chunk_page(start, end, slot), 4096), qa=same(bf16(dsa.tiles(pad(gold("q_a_norm")))), 2048), rope=same(dsa.ropes(start, T)[0], 8192), wa=same(dsa3.weights(I.Source(), layer), dsa3.WPAGE),
                  sel=D.dram(m_, lists, dsa3.LISTPAGE), gate=D.dram(m_, bf16(gt.reshape(R, 4, 64, 1024).transpose(1, 0, 2, 3)), 2048), sink=D.dram(m_, dsa3.sinks(sink.numpy()), 64))  # fmt: skip
         pl = [D.dram(m_, pool, dsa.GROUP), None, None, same(table, dsa.PTPAGE)]
         st.write(mem)

@@ -13,7 +13,7 @@ void kernel_main() {
     (void)W32(B + SINK)[0];
     for (uint32_t r = r0; r < r1; ++r) {
         cb_reserve_back(H_G, 1);
-        for (uint32_t j = 0; j < 8; ++j) noc_async_read(page(carg(A_GATE), T16, r * 64 + me.y * 8 + j), B + P_GATE + ((r - r0) & 1) * 8 * T16 + j * T16, T16);
+        for (uint32_t j = 0; j < 8; ++j) noc_async_read(page(carg(A_GATE), T16, (carg(A_ROW0) + r) * 64 + me.y * 8 + j), B + P_GATE + ((r - r0) & 1) * 8 * T16 + j * T16, T16);
         noc_async_read_barrier();
         cb_push_back(H_G, 1);
     }

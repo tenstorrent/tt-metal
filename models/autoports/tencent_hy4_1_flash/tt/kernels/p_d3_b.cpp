@@ -13,8 +13,8 @@ void kernel_main() {
     for (uint32_t i = 0; i < rows_of(me.set()); ++i) {
         const uint32_t r = me.set() + i * SETS;
         cb_reserve_back(H_Q, 1);
-        noc_async_read(page(carg(A_QA), QPAGE, r), B + P_QN, QPAGE);
-        noc_async_read(page(carg(A_ROPE), KRPAGE, r), B + P_ROPE, KRPAGE);
+        for (uint32_t i = 0; i < 32; ++i) noc_async_read(page(carg(A_QA), T16, (carg(A_ROW0) + r) * 32 + i), B + P_QN + i * T16, T16);
+        noc_async_read(page(carg(A_ROPE), KRPAGE, carg(A_ROW0) + r), B + P_ROPE, KRPAGE);
         noc_async_read_barrier();
         cb_push_back(H_Q, 1);
     }

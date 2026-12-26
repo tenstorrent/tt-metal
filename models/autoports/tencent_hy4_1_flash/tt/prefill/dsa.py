@@ -1,5 +1,5 @@
 """Prefill's sparse attention (kernels p_d*): L1 maps, constants, programs. Stage 1: norms, rope, keys and the state decode reads."""
-import numpy as np, ttnn
+import numpy as np, torch, ttnn
 
 from ..decode.program import bf16
 from . import device as D
@@ -64,13 +64,24 @@ def chunk_page(start, end, slot):
     return a
 
 
+def buffers(l1, base, tiles_, shakes):
+    """circular buffers {index: tile format} and handshakes {index: count}, all on the control block: the kernels address tiles
+    explicitly and only count with the handshakes, so no buffer's own memory is ever touched"""
+
+    def buf(i, size, **k):
+        d = ttnn.cb_descriptor_from_sharded_tensor(i, l1, address_offset=base, total_size=size)
+        d.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=i, **k)]
+        return d
+
+    tile = ttnn.Tile((32, 32))
+    size = tile.get_tile_size
+    return [buf(i, size(d), data_format=d, page_size=size(d), tile=ttnn.TileDescriptor(tile)) for i, d in tiles_.items()] + [buf(i, 16 * n, data_format=ttnn.uint32, page_size=16) for i, n in shakes.items()]
+
+
 def program1(l1, base, defs, t, pool, stride, sub):
     """t: DRAM tensors chunk (chunk_page), const, rope, ropek, qa, hw, gate [tile rows x 64 tiles of the chip's heads]; pool: decode's (latents, keys, token keys, page table); stride: decode's pool_stride"""
     fmt = {0: ttnn.bfloat8_b, 1: ttnn.bfloat16, 2: ttnn.float32, 3: ttnn.float32, 4: ttnn.bfloat16, 5: ttnn.float32, 6: ttnn.bfloat8_b}
-    size = lambda d: ttnn.Tile((32, 32)).get_tile_size(d)
-    f = lambda i, d: ttnn.CBDescriptor(total_size=size(d), core_ranges=D.FULL, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
-    h = lambda i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=D.FULL, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
-    cbs = [f(i, d) for i, d in fmt.items()] + [h(i, 2) for i in range(7, 12)] + [h(12, 16)]
+    cbs = buffers(l1, base, fmt, {**{i: 2 for i in range(7, 12)}, 12: 16})
     common = [l1.buffer_address() + base, *(t[k].buffer_address() for k in ("const", "rope", "ropek")), pool[0].buffer_address() + sub * stride[0], pool[1].buffer_address() + sub * stride[1],
               pool[2].buffer_address(), pool[3].buffer_address(), t["qa"].buffer_address(), t["hw"].buffer_address(), t["gate"].buffer_address(), sub, t["chunk"].buffer_address()]  # fmt: skip
 
@@ -80,3 +91,87 @@ def program1(l1, base, defs, t, pool, stride, sub):
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
 
     return D.per_chip(build)
+
+
+def same(m, a, page):
+    """the same pages on every chip"""
+    a = np.ascontiguousarray(a)
+    return D.dram(m, np.repeat(a.reshape(1, -1, page // a.itemsize), 4, 0), page)
+
+
+class Fixed:
+    """what the attentions of all chunk sizes share in DRAM: 19 MB per layer and chip"""
+
+    def __init__(self, m, ck, layers, stop=41):
+        """stop: the layer of which only the state is needed"""
+        from ..weights.image import Source
+        from . import dsa2, dsa3
+
+        src = Source()
+        w = lambda l: lambda k: ck.raw(f"model.layers.{l}.self_attn.{k}").float().numpy()
+        self.const = {l: same(m, constants(w(l)), T32) for l in layers}
+        rest = [l for l in layers if l != stop]
+        self.wq = {l: same(m, dsa2.weights(src, l), dsa2.WPAGE) for l in rest}
+        self.wa = {l: same(m, dsa3.weights(src, l), dsa3.WPAGE) for l in rest}
+        self.sink = {l: D.dram(m, dsa3.sinks(w(l)("learnable_sink_param").reshape(32)), 64) for l in rest}
+        self.ones = same(m, dsa2.ones(), T16)
+
+
+class Dsa:
+    """The sparse attention of one chunk size, for chain.Chain: from gate, q_a, kv_a of the first matmul to gate x values, and the state
+    that decode reads. Chunks begin at a multiple of 256; start + T is at most `reach`."""
+
+    def __init__(self, m, ck, T, l1, base, layers, pool, page, fixed=None, reach=131072):
+        """pool: decode's program, or an object with its pool (latents, keys, token keys, page table), pool_stride and dsa (the layers
+        in the pool, in order). page: the chunk page. fixed: a Fixed that other chunk sizes use too"""
+        from ..weights import image as I
+        from . import dsa2, dsa3, plan as PL
+
+        self.m, self.T, self.R, self.base, self.reach, self.pool = m, T, T // 32, base, reach, pool
+        self.st, self.fix = D.Stage(m, 0, l1), fixed or Fixed(m, ck, layers)
+        self.xy = {c: D.noc(m, c) for c in D.GRID}
+        xy = [self.xy[c] for c in D.GRID]
+        P, _ = PL.plan(layers[0], ["gate", "q_a", "kv_a"], 6, I.offsets(layers[0]))
+        self.d1, e1 = l1_map(self.R, max(len(q) for _, q, _ in P))
+
+        def mapped(mod):  # the size of the shuffle's table is part of the map
+            for pages in (1, 2, 3, 4):
+                d, e = mod.l1_map(self.R, *([reach] if mod is dsa3 else []), pages)
+                a = mod.exchange(self.R, d, xy, base)
+                n = a.shape[2] * 4 // 16384
+                if n <= pages:
+                    t = D.dram(m, a, 16384)
+                    # it counts in the frame's words at the start of the block, which nobody resets
+                    return d, e, t, D.shuffle_program(self.st, t, n, 0, base + d["P_SHUF"])
+            raise AssertionError("the shuffle's table is too large")
+
+        self.d2, e2, self.t2, self.s2 = mapped(dsa2)
+        self.d3, e3, self.t3, self.s3 = mapped(dsa3)
+        self.home, self.end, self.ends = base + self.d3["P_HOME"], base + max(e1, e2, e3), (e1, e2, e3)
+        z = lambda pages, size: same(m, np.zeros((pages, size // 4), np.uint32), size)
+        R = self.R
+        self.t = dict(chunk=page, rope=z(R, KRPAGE), ropek=z(R, KRPAGE), qa=z(R * 32, T16), hw=z(R, T32), gate=z(R * 64, T16), ones=self.fix.ones, sel=z(T, dsa2.LISTPAGE))
+
+    def control(self, plan):
+        return control(self.xy, plan)
+
+    def inputs(self, start):
+        """host work per chunk: the rotary tables"""
+        assert start % 256 == 0 and start + self.T <= self.reach
+        for k, a in zip(("rope", "ropek"), ropes(start, self.T)):
+            a = np.repeat(np.ascontiguousarray(a, np.float32).reshape(1, 1, -1, KRPAGE // 4), 4, 0).view(np.int32)
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(a), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0)), self.t[k])
+
+    def programs(self, layer, state_only=False):
+        from . import dsa2, dsa3
+
+        f, p, stride, sub, l1 = self.fix, self.pool.pool, self.pool.pool_stride, self.pool.dsa.index(layer), self.st.l1
+        t = dict(self.t, const=f.const[layer])
+        out = [("keys and state", program1(l1, self.base, self.d1, t, p, stride, sub), [*t.values(), *p, l1])]
+        if state_only:
+            return out
+        t.update(wq=f.wq[layer], wa=f.wa[layer], sink=f.sink[layer])
+        io = [*t.values(), *p, l1]
+        a, b = dsa2.programs(self.st, self.base, self.d2, t, p, stride, sub)
+        c, d = dsa3.programs(self.st, self.base, self.d3, t, p, stride, sub, self.home)
+        return out + [("scores", a, io), ("lists", self.s2, [self.t2, l1]), ("choice", b, io), ("sparse attention", c, io), ("parts", self.s3, [self.t3, l1]), ("sum of parts", d, io)]

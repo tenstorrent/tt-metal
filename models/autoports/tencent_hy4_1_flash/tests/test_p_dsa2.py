@@ -22,7 +22,7 @@ def main(layer, T, start, end, text):
     g, n, R, rng = Golden(text), end - start, T // 32, np.random.default_rng(0)
     gold = lambda k, a=start, b=end: g.stage(layer, k)[a:b].float().numpy()
     team, perq = dsa2.shape(R)
-    defs, size = dsa2.l1_map(R, 4096)
+    defs, size = dsa2.l1_map(R)
     size += 4096
     scored, blocks, layers, sub, slot = (end - 1) // 4 > 511, 24, 2, 1, 3
     nb = -(-end // 256)
@@ -45,7 +45,7 @@ def main(layer, T, start, end, text):
         mem[:, :, 0x200 // 4 :][:, :, :110] = [xy[c][0] | xy[c][1] << 16 for c in D.GRID]
         st = D.Stage(m, size)
         same = lambda a, page: D.dram(m, np.repeat(np.ascontiguousarray(a).reshape(1, -1, page // a.itemsize), 4, 0), page)
-        t = dict(qa=same(bf16(dsa.tiles(pad(qn, 1024))), 65536), hw=same(dsa.tiles(pad(hw, 32)), 4096), wq=same(dsa2.weights(I.Source(), layer), dsa2.WPAGE), rope=same(dsa.ropes(start, T)[0], 8192),
+        t = dict(qa=same(bf16(dsa.tiles(pad(qn, 1024))), 2048), hw=same(dsa.tiles(pad(hw, 32)), 4096), wq=same(dsa2.weights(I.Source(), layer), dsa2.WPAGE), rope=same(dsa.ropes(start, T)[0], 8192),
                  ones=same(dsa2.ones(), 2048), sel=same(np.zeros((T, dsa2.LISTPAGE // 4), np.uint32), dsa2.LISTPAGE), chunk=same(dsa.chunk_page(start, end, slot), 4096))  # fmt: skip
         pool = [None, D.dram(m, keys, dsa2.KEYPAGE), None, same(table, dsa.PTPAGE)]
         st.write(mem)
@@ -80,7 +80,7 @@ def main(layer, T, start, end, text):
             tl = (((start + r * 32 + 31) // 4 + 3 - c >> 2) + 31) >> 5
             for q in range(32):
                 if r * 32 + q < n:
-                    o = defs["P_SCIN"] // 4 + q % perq * tl * 32
+                    o = defs["P_SCIN"] // 4 + q % perq * defs["PD_PI"] * team * 32
                     v = mid[c, r * team + q // perq, o : o + tl * 32]
                     ids = np.arange(tl * 32) * 4 + c
                     s[r * 32 + q, ids[ids < own[r * 32 + q]]] = v[ids < own[r * 32 + q]]

@@ -7,15 +7,17 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     W32(B + C_CHUNK)[0] = 1;
-    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), chunk(B, 0), chunk(B, 1));
+    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), chunk(B, 0), chunk(B, 1), carg(A_ROW0));
+    const uint32_t row = carg(A_ROW0) + me.r;
     if (!me.on() || !me.scored()) return;
-    noc_async_read(page(carg(A_HW), T32, me.r), B + P_HW, T32);
+    noc_async_read(page(carg(A_HW), T32, row), B + P_HW, T32);
     for (uint32_t h = 0; h < 16; ++h) noc_async_read(page(carg(A_ONES), T16, h), B + P_ONES + h * T16, T16);
     if (me.heads()) {
-        noc_async_read(page(carg(A_QA), QPAGE, me.r), B + P_QN, QPAGE);
-        noc_async_read(page(carg(A_ROPE), KRPAGE, me.r), B + P_ROPE, KRPAGE);
+        for (uint32_t i = 0; i < 32; ++i) noc_async_read(page(carg(A_QA), T16, row * 32 + i), B + P_QN + i * T16, T16);
+        noc_async_read(page(carg(A_ROPE), KRPAGE, row), B + P_ROPE, KRPAGE);
     }
-    noc_async_read(page(carg(A_PT), PTPAGE, chunk(B, 2)), B + P_PT, PTPAGE);
+    // all cores read this one page, so no more of it than there is
+    noc_async_read(page(carg(A_PT), PTPAGE, chunk(B, 2)), B + P_PT, umin((((me.end + 255) >> 8) * 2 + 63) & ~63u, PTPAGE));
     noc_async_read_barrier();
     invalidate_l1_cache();
     push(H_IN);

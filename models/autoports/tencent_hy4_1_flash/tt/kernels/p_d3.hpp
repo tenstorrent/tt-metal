@@ -13,7 +13,7 @@ constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096, BLOCK = BT * T16, QPAGE = 
 constexpr uint32_t PART = 9 * T16;  // 8 value tiles, 1 of row sums
 enum : uint32_t { CHUNK = 0x80, CHUNK2 = 0xC0, C_READY = 0x510, C_CR = 0x520 /* and 0x530 */, F_ROW = 0x540, F_HALF = 0x550, F_SRC = 0x560,
                   STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, SINK = 0x500, CTL = 0x1000 };
-enum : uint32_t { A_B, A_CHUNK, A_QA, A_ROPE, A_W, A_LAT, A_PT, A_SEL, A_GATE, A_SINK, A_OUT };
+enum : uint32_t { A_B, A_CHUNK, A_QA, A_ROPE, A_W, A_LAT, A_PT, A_SEL, A_GATE, A_SINK, A_OUT, A_ROW0 };
 enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6, H_W = 7, H_Q = 8, H_HALF = 9, H_L1 = 10, H_G = 11 };
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 constexpr uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }

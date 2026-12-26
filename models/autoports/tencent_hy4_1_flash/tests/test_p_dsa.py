@@ -54,7 +54,7 @@ def main(layer, T, start, end, text):
         same = lambda a, page: D.dram(m, np.repeat(np.ascontiguousarray(a).reshape(1, -1, page // a.itemsize), 4, 0), page)
         ro, rk = dsa.ropes(start, T)
         z = lambda pages, page: same(np.zeros((pages, page // 4), np.uint32), page)
-        t = dict(const=same(dsa.constants(lambda k: w(k).numpy()), 4096), rope=same(ro, 8192), ropek=same(rk, 8192), qa=z(R, dsa.QPAGE), hw=z(R, 4096), gate=z(R * 64, 2048), chunk=same(dsa.chunk_page(start, end, slot), 4096))
+        t = dict(const=same(dsa.constants(lambda k: w(k).numpy()), 4096), rope=same(ro, 8192), ropek=same(rk, 8192), qa=z(R * 32, 2048), hw=z(R, 4096), gate=z(R * 64, 2048), chunk=same(dsa.chunk_page(start, end, slot), 4096))
         FILL = 0x11223344
         fill = lambda pages, page: same(np.full((pages, page // 4), FILL, np.uint32), page)
         pool = [fill(layers * blocks * 16, dsa.GROUP), fill(layers * blocks, dsa.KEYPAGE), fill(16 * layers, dsa.PARTPAGE), same(table, dsa.PTPAGE)]

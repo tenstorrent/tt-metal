@@ -9,7 +9,7 @@ void kernel_main() {
     noc_async_read(page(carg(A_CHUNK), 4096, 0), B + CHUNK, 64);
     noc_async_read_barrier();
     invalidate_l1_cache();
-    const uint32_t start = W32(B + CHUNK)[0], end = W32(B + CHUNK)[1], slot = W32(B + CHUNK)[2];
+    const uint32_t start = W32(B + CHUNK)[0] + carg(A_ROW0) * 32, end = W32(B + CHUNK)[1], slot = W32(B + CHUNK)[2];
     noc_async_read(page(carg(A_PT), PTPAGE, slot), B + S_PT, PTPAGE);
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -34,7 +34,7 @@ void kernel_main() {
         // 1. which tokens want which group
         uint32_t hi = 0;
         if (nq) {
-            for (uint32_t q = 0; q < nq; ++q) noc_async_read(page(carg(A_SEL), LISTPAGE, r * 32 + q), B + S_LISTS + q * LISTPAGE, LISTPAGE);
+            for (uint32_t q = 0; q < nq; ++q) noc_async_read(page(carg(A_SEL), LISTPAGE, (carg(A_ROW0) + r) * 32 + q), B + S_LISTS + q * LISTPAGE, LISTPAGE);
             noc_async_read_barrier();
             invalidate_l1_cache();
             for (uint32_t q = 0; q < nq; ++q) {

@@ -68,7 +68,7 @@ inline void mm(uint32_t in0, uint32_t in1, uint32_t i1, uint32_t ct, uint32_t kt
 void kernel_main() {
     B = get_common_arg_val<uint32_t>(A_B);
     do { ckernel::invalidate_data_cache(); } while (W32(B + C_CHUNK)[0] == 0);
-    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), chunk(B, 0), chunk(B, 1));
+    const Me me(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), chunk(B, 0), chunk(B, 1), get_common_arg_val<uint32_t>(A_ROW0));
     if (!me.on() || !me.scored()) return;
     compute_kernel_hw_startup<SrcOrder::Reverse>(F16, F8, O32);
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
@@ -121,6 +121,7 @@ void kernel_main() {
         // up to 3 score tiles at once, whose keys lie side by side in the ring
         const uint32_t ct = umin(umin(3, n - i), KSLOTS - i % KSLOTS);
         cb_wait_front(H_KEY, ct);
+        cb_reserve_back(H_SC, ct);
         for (uint32_t h = 0; h < 16; ++h) {
             mm_init(F16, F8, 1, ct, 4, 4);
             tile_regs_acquire();
@@ -132,7 +133,7 @@ void kernel_main() {
             SFPU(weigh, 0, VectorMode::RC_custom, ct);
             math_done();
             pack_reconfig_l1_acc(h > 0);
-            for (uint32_t c = 0; c < ct; ++c) store(O32, P_SC + (i + c) * T32, c);
+            for (uint32_t c = 0; c < ct; ++c) store(O32, P_SC + (i % SCR + c) * T32, c);
             tile_regs_release();
         }
         pack_reconfig_l1_acc(0);
@@ -140,10 +141,10 @@ void kernel_main() {
         packed();
         begin(F32D);
         tile_regs_acquire();
-        for (uint32_t c = 0; c < ct; ++c) load(F32D, P_SC + (i + c) * T32, c);
+        for (uint32_t c = 0; c < ct; ++c) load(F32D, P_SC + (i % SCR + c) * T32, c);
         SFPU(plus96, 0, VectorMode::RC_custom, ct);
         math_done();
-        for (uint32_t c = 0; c < ct; ++c) store(O32, P_SC + (i + c) * T32, c);
+        for (uint32_t c = 0; c < ct; ++c) store(O32, P_SC + (i % SCR + c) * T32, c);
         tile_regs_release();
         for (uint32_t c = 0; c < ct; ++c) signal(H_SC);
         i += ct;

@@ -86,7 +86,7 @@ void kernel_main() {
     }
     if (me.q()) {
         pop(H_DONEQ);
-        noc_async_write(B + P_QN, page(carg(A_QA), QPAGE, me.q_row()), QPAGE);
+        for (uint32_t i = 0; i < 32; ++i) noc_async_write(B + P_QN + i * T16, page(carg(A_QA), T16, me.q_row() * 32 + i), T16);
     }
     // the gates of this core's block of the matmul's output, in its order
     for (uint32_t r = 0, n = 0; r < me.rows(); ++r)

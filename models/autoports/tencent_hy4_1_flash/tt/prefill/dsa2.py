@@ -3,9 +3,10 @@ import numpy as np, ttnn
 
 from ..weights.wpack import pack
 from . import device as D, shuffle as S
+from .dsa import buffers
 
 T8, T16, T32 = 1088, 2048, 4096
-XS, LISTPAGE, KEYPAGE, WPAGE, KSLOTS, PRIOR = 3136, 1088, 2176, 16 * T8, 6, 511
+XS, LISTPAGE, KEYPAGE, WPAGE, KSLOTS, PRIOR, SCR = 3136, 1088, 2176, 16 * T8, 6, 511, 12
 
 
 def shape(R):
@@ -13,11 +14,12 @@ def shape(R):
     return team, -(-32 // team)
 
 
-def l1_map(R, reach, pages=1):
-    """reach: the largest end of a chunk these programs are for. Offsets from the stage's base -> (defines, end, scratch of the shuffle). `pages`: of the shuffle's table per core"""
+def l1_map(R, pages=1):
+    """Offsets from the stage's base -> (defines, end, scratch of the shuffle). `pages`: of the shuffle's table per core"""
     team, perq = shape(R)
-    tiles = -(-(-(-reach // 16)) // 32)
-    d = dict(PD_R=R)
+    pi = max(80 // team, 1)  # score tiles of each member in a portion
+    port = pi * team
+    d = dict(PD_R=R, PD_PI=pi, PD_SCR=SCR)
 
     def lay(at, regions):
         for name, size in regions:
@@ -27,11 +29,11 @@ def l1_map(R, reach, pages=1):
     # scores lie where the inputs of the queries were: scoring starts when all queries are made, on every core of the team. What
     # the shuffle needs lies there as well: it starts when all chips have entered it
     a = lay(4096, [("P_QN", 32 * T16), ("P_WQ", 2 * 8 * WPAGE), ("P_ROPE", 2 * T32)])
-    b = lay(4096, [("P_SC", -(-tiles // team) * T32), ("P_SCIN", perq * tiles * 128)])
+    b = lay(4096, [("P_SC", SCR * T32), ("P_SCIN", perq * port * 128)])
     c = lay(4096, [("P_SHUF", pages * 16384 + 16 * 4096)])
     e = lay(max(a, b, c), [("P_IQ", 64 * T16), ("P_ONES", 16 * T16), ("P_HW", T32), ("P_WT", 16 * T32), ("P_PT", 8192), ("P_KRAW", 4 * KEYPAGE), ("P_KEYS", KSLOTS * 4 * T8)])
     lay(max(a, b, c), [("P_LIST", perq * LISTPAGE)])  # second program
-    return d, lay(e, [("P_SORT", 4 * max(tiles * 32, 2048)), ("P_EX", 4 * perq * XS)])
+    return d, lay(e, [("P_SORT", 10 * (PRIOR + port * 32)), ("P_EX", 4 * perq * XS)])
 
 
 def weights(src, layer):
@@ -48,7 +50,7 @@ def ones():
     return np.ascontiguousarray(a).reshape(16, -1)
 
 
-def exchange(R, defs, xy):
+def exchange(R, defs, xy, base=0):
     """shuffle table: every chip's lists to the same place on the other chips"""
     team, perq = shape(R)
     runs = []
@@ -58,20 +60,17 @@ def exchange(R, defs, xy):
             for j in range(-(-32 // perq)):
                 n = min(perq, 32 - j * perq) * XS
                 for o in range(0, n, S.PKT):
-                    a = defs["P_EX"] + c * perq * XS + o
+                    a = base + defs["P_EX"] + c * perq * XS + o
                     v.append((r * team + j, a, r * team + j, a, S.ALL, min(S.PKT, n - o)))
         runs.append(v)
     return S.tables(runs, xy)
 
 
-def programs(st, base, defs, t, pool, stride, sub):
+def programs(st, base, defs, t, pool, stride, sub, row0=0):
     """[program a, program b]; t: DRAM tensors chunk, qa, hw, wq, rope, ones, sel. Between them the shuffle with `exchange`'s table"""
     fmt = {0: ttnn.bfloat8_b, 1: ttnn.bfloat16, 2: ttnn.float32, 3: ttnn.float32, 4: ttnn.bfloat16, 5: ttnn.float32, 6: ttnn.bfloat8_b}
-    size = lambda d: ttnn.Tile((32, 32)).get_tile_size(d)
-    f = lambda i, d: ttnn.CBDescriptor(total_size=size(d), core_ranges=D.FULL, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=size(d), tile=ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
-    h = lambda i, n: ttnn.CBDescriptor(total_size=16 * n, core_ranges=D.FULL, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
-    cbs = [f(i, d) for i, d in fmt.items()] + [h(i, n) for i, n in {7: 1, 8: 2, 9: 16, 10: 1, 11: 1, 12: KSLOTS, 13: 8}.items()]
-    common = [st.l1.buffer_address() + base, *(t[k].buffer_address() for k in ("qa", "hw", "wq", "rope", "ones")), pool[1].buffer_address() + sub * stride[1], pool[3].buffer_address(), t["sel"].buffer_address(), t["chunk"].buffer_address()]
+    cbs = buffers(st.l1, base, fmt, {7: 1, 8: 2, 9: 16, 10: 1, 11: 1, 12: KSLOTS, 13: SCR})
+    common = [st.l1.buffer_address() + base, *(t[k].buffer_address() for k in ("qa", "hw", "wq", "rope", "ones")), pool[1].buffer_address() + sub * stride[1], pool[3].buffer_address(), t["sel"].buffer_address(), t["chunk"].buffer_address(), row0]
 
     def build(c, second):
         rt = {x: [i, c] for i, x in enumerate(D.GRID)}
