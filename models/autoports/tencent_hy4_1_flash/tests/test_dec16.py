@@ -102,6 +102,7 @@ class Sparse:
         self.l, self.toks = l, toks
         self.lat, self.kr, self.gk, self.tk = st("latent"), st("k_rot"), st("index_group_keys"), st("index_token_keys")
         self.sel, self.q = st("index_selected")[toks], st("q")[toks].astype(np.float64)
+        self.iq, self.hw = (st(n)[toks].astype(np.float64) for n in ("index_q", "index_head_w"))
         self.rows = np.concatenate([D.bf16(self.lat), D.bf16(self.kr)], 1)
 
     def fill(self, d, t, act):
@@ -158,20 +159,38 @@ class Sparse:
         bad = [int((a != b).sum()) for a, b in zip(got, self.h)]
         check("pool in DRAM: the new rows and keys and nothing else", not any(bad), f"{bad} words differ")
 
-    def o(self, d, t, parts=False, own_q=None):
+    def chosen(self, d, u, n, users, raw):
+        """the groups user u attended to at position n, from its core's lists on the four chips; and how they differ from the reference's:
+        [(group, its score in the reference - the last chosen one's)]"""
+        out, inv = [], {int(b): k for k, b in enumerate(d.table[self.slot[u], : n // 256 + 1])}
+        for c, (h, G) in enumerate(zip(*(raw(users[u], M.VUK + at, k) for at, k in ((D.V.HDR2, 1), (D.V.LST, 512))))):
+            out += [(inv[int(y) >> 4] * 16 + (int(y) & 15)) * 4 + c for y in G[: h[0]]]
+        own, i, off = n // 4, int(np.flatnonzero(self.toks == n)[0]), []
+        assert len(set(out)) == len(out) and own in out
+        if own > 511:
+            s = (np.maximum(self.iq[i].reshape(16, 128) @ self.gk[:own].T.astype(np.float64), 0) * self.hw[i].reshape(-1, 1)).sum(0)
+            cut = np.sort(s)[-511]
+            off = [(g, float(s[g] - cut)) for g in sorted(set(out) ^ {int(x) for x in self.sel[i] if x >= 0} ^ {own})]
+        return np.array(sorted(out)), off
+
+    def o(self, d, t, parts=False, own_q=None, own_groups=None, own_row=None):
         """[16, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64. own_q [32, 576]: the device's query,
-        then also over the latents as the pool holds them (bf16)"""
+        then also over the latents as the pool holds them (bf16); own_groups, own_row [576]: over the groups the device chose and the new
+        token's row as it wrote it"""
         w = lambda n: d.hc.w(f"model.layers.{self.l}.self_attn." + n).astype(np.float64)
         kv, sink, out = w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192], np.exp(w("learnable_sink_param").reshape(-1, 1)), []
         for n in t:
             i, own = int(np.flatnonzero(self.toks == n)[0]), int(n) // 4
-            gr = np.r_[np.arange(own) if own <= 511 else self.sel[i][self.sel[i] >= 0], own]
+            gr = np.r_[np.arange(own) if own <= 511 else self.sel[i][self.sel[i] >= 0], own] if own_groups is None else own_groups
             p = (gr[:, None] * 4 + np.arange(4)).reshape(-1)
             p = p[p <= n]
             q = self.q[i]
             qv = np.einsum("hk,hkl->hl", q[:, :192], kv)
             if own_q is not None:
                 a = (self.rows[p].astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+                if own_row is not None:
+                    assert p[-1] == n
+                    a[-1] = own_row
                 z = np.exp(own_q.astype(np.float64) @ a.T / 16)
                 return z @ a[:, :512], z.sum(1)
             z = np.exp((qv @ self.lat[p].T + q[:, 192:] @ self.kr[p].T) / 16)
@@ -327,6 +346,16 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         rep("divisors, from the device's query", den, np.stack([x[1] for x in mine]), 1e-2)
         rep("sums, from the device's query", num.reshape(16, -1), np.stack([x[0] for x in mine]).reshape(16, -1), 1e-2)
         rep("sums, from the device's query, per head", num.reshape(-1, 512), np.stack([x[0] for x in mine]).reshape(-1, 512), 1e-2)
+        # the reference's groups and its own new row are not what the device attended over: past 2048 the two choose a few groups differently, near the
+        # cut. With the device's own list and row what is left is the kernels' arithmetic
+        lists = [sp.chosen(d, u, int(t[u]), users, r.raw) for u in range(16)]
+        off = [x for _, x in lists]
+        far = max((abs(g) for x in off for _, g in x), default=0)
+        print(f"RES   groups chosen that the reference does not choose, per user: {[len(x) // 2 for x in off]}, the farthest {far:.3f} from the cut in the reference's scores")
+        mine = [sp.o(d, t[u : u + 1], own_q=q18[u], own_groups=lists[u][0], own_row=lat[u]) for u in range(16)]
+        rep("divisors, from the device's query, groups and row", den, np.stack([x[1] for x in mine]), 1e-2)
+        rep("divisors, from the device's query, groups and row, per head", den.reshape(-1, 1), np.stack([x[1] for x in mine]).reshape(-1, 1), 1e-2)
+        rep("sums, from the device's query, groups and row, per head", num.reshape(-1, 512), np.stack([x[0] for x in mine]).reshape(-1, 512), 1e-2)
         alone = np.array([format_share(ck, g, l, int(n))[0] for n in t])
         print(f"RES   the formats alone, fp64 otherwise, worst head at these positions: query on the latents {alone[:, 0].max():.1e}, sums {alone[:, 1].max():.1e} (row {alone[:, 1].argmax()}). Information, not a limit")
         ol = h(M.OL, 512)
