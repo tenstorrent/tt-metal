@@ -28,13 +28,14 @@ using namespace ckernel;
 namespace hal_lib
 {
 
-template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>
-inline constexpr std::uint32_t matmul_mvmul_op = hal::fpu::MatrixUnit.operation().matmul<hal::fpu::Matmul {.address_modifier = AddrMode, .release = Release}>();
+template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None, std::uint16_t DestRow = 0>
+inline constexpr std::uint32_t matmul_mvmul_op =
+    hal::fpu::MatrixUnit.operation().matmul<hal::fpu::Matmul {.address_modifier = AddrMode, .dest_row_offset = DestRow, .release = Release}>();
 
-template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>
+template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None, std::uint16_t DestRow = 0>
 inline __attribute__((always_inline)) void matmul_mvmul()
 {
-    hal::fpu::MatrixUnit.matmul<hal::fpu::Matmul {.address_modifier = AddrMode, .release = Release}>();
+    hal::fpu::MatrixUnit.matmul<hal::fpu::Matmul {.address_modifier = AddrMode, .dest_row_offset = DestRow, .release = Release}>();
 }
 
 // Reset SrcA/SrcB/Dest and the fidelity phase, releasing one source.
@@ -283,6 +284,73 @@ inline void matmul_configure_addrmod(
 }
 
 /**
+ * @brief Whether the unthrottled matmul uses the low-power MVMUL order: full 32x32 tiles, with or without transpose.
+ *
+ * Each SrcA face stays for 4 consecutive MVMULs (2 in the order of the tiny tiles) and SrcB's rows stay when SrcA
+ * moves to the next face, so fewer source bits toggle. Every DEST row accumulates the same products in the same order,
+ * so results are bit-identical, at the same cycle count. The MVMULs' own offsets address DEST. An 8-row DEST block
+ * comes back after 8 MVMULs (it must not within 6: the FPU would stall on the read after write).
+ */
+inline constexpr bool matmul_low_power_order(
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const bool partial_face)
+{
+    return (in0_tile_r_dim == TILE_R_DIM) && (in0_tile_c_dim == TILE_C_DIM) && (in1_tile_r_dim == TILE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM) &&
+           !partial_face;
+}
+
+/** @brief DEST row of a tile's last MVMUL (B3A3) in the low-power order. */
+inline constexpr std::uint16_t MATMUL_LOW_POWER_LAST_DEST_ROW = 48;
+
+/** @brief Address mods 0, 1, 2 and 4 of the low-power order (@ref matmul_low_power_order); DEST does not step. */
+inline void matmul_configure_low_power_addrmod(const bool transpose)
+{
+    constexpr hal_lib::addr_mod::Math next_srcb_rows {.srcb = {.incr = 8}};
+    constexpr hal_lib::addr_mod::Math next_srcb_face_pair {.srcb = {.incr = 24}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_srcb_rows>();
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srcb_face_pair>();
+    if (transpose)
+    {
+        // faces in the order A0 A2 A1 A3: srca 0, 32, 16 (32 + 48 wraps at 64), 48
+        constexpr hal_lib::addr_mod::Math next_srca_face_transposed {.srca = {.incr = 32}};
+        constexpr hal_lib::addr_mod::Math next_srca_face_transposed_wrap_srcb {.srca = {.incr = 48}, .srcb = {.incr = 48}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_transposed>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_srca_face_transposed_wrap_srcb>();
+    }
+    else
+    {
+        constexpr hal_lib::addr_mod::Math next_srca_face {.srca = {.incr = 16}};
+        constexpr hal_lib::addr_mod::Math next_srca_face_wrap_srcb {.srca = {.incr = 16}, .srcb = {.incr = 48}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_srca_face_wrap_srcb>();
+    }
+}
+
+/** @brief The first 15 MVMULs of a tile in the low-power order; the 16th (DEST row 48) resets the counters. */
+inline __attribute__((always_inline)) void matmul_low_power_mvmuls()
+{
+    constexpr auto keep = hal::fpu::SourceRelease::None;
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 0>();  // A0
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 8>();  // A0
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 32>(); // A0
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2, keep, 40>(); // A0, next face, srcb stays
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 56>(); // A1
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 16>(); // A1
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 24>(); // A1
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4, keep, 48>(); // A1, next face, srcb 16
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 0>();  // A2
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 8>();  // A2
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 32>(); // A2
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2, keep, 40>(); // A2, next face, srcb stays
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 56>(); // A3
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 16>(); // A3
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 24>(); // A3
+}
+
+/**
  * @brief Build the matmul MOP: records the per-tile MVMUL sequence into the replay buffer and wraps it in a ckernel_template.
  *
  * The recorded MVMUL order depends on the in0/in1 face geometry; the inner loop count is the number of fidelity
@@ -331,13 +399,20 @@ inline void matmul_configure_mop(
         ((is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16)) -
         (ROW_MOP ? 1 : 0);
 
+    // Fewer source bit toggles for full tiles; the no-MOP matmul records the same order
+    const bool low_power = matmul_low_power_order(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+
     const hal::replay::BufferRange replay_range {ckernel::math::replay_buf_offset, replay_buf_len};
     hal::replay::record(
         replay_range,
         // Lambda function to load reply buffer
-        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]
+        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim, low_power]
         {
-            if (is_in1_32x16)
+            if (low_power)
+            {
+                matmul_low_power_mvmuls();
+            }
+            else if (is_in1_32x16)
             {
                 if (is_in0_16x32)
                 {
@@ -409,17 +484,39 @@ inline void matmul_configure_mop(
             {
                 if constexpr (high_fidelity)
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // B3A3 or B3A2 // reset srca/srcb/dest, increment phase (addr_mod_5)
+                    // reset srca/srcb/dest, increment phase (addr_mod_5)
+                    if (low_power)
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::None, MATMUL_LOW_POWER_LAST_DEST_ROW>();
+                    }
+                    else
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>();
+                    }
                 }
                 else if (reuse_a)
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // B3A3 or B3A2 // reset srca/srcb/dest, increment
-                                                                                                            // phase (addr_mod_5), clear src A
+                    // reset srca/srcb/dest, increment phase (addr_mod_5), release the source
+                    if (low_power)
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA, MATMUL_LOW_POWER_LAST_DEST_ROW>();
+                    }
+                    else
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>();
+                    }
                 }
                 else
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // B3A3 or B2A1 // reset srca/srcb/dest, increment
-                                                                                                            // phase (addr_mod_5), clear src A
+                    // reset srca/srcb/dest, increment phase (addr_mod_5), release the source
+                    if (low_power)
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB, MATMUL_LOW_POWER_LAST_DEST_ROW>();
+                    }
+                    else
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>();
+                    }
                 }
             }
         });
@@ -431,18 +528,23 @@ inline void matmul_configure_mop(
 
     if constexpr (ROW_MOP)
     {
+        // Full tiles only (matmul_row_mop_supports_tile), so always the low-power order
+        constexpr std::uint16_t last_row = MATMUL_LOW_POWER_LAST_DEST_ROW;
         // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in B3A3
         // (reset srca/srcb, dest to the tile base, increment phase: addr_mod_5).
         const std::uint32_t row_tiles = reuse_a ? ct_dim : rt_dim;
         // B3A3 of a tile's last phase: clear the per-tile source, reset srca/srcb/fidelity, dest to the next tile (addr_mod_6).
         // Stored for a single-tile row too; the MOP never issues it there.
-        const std::uint32_t last_phase_op = reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA>
-                                                    : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB>;
+        const std::uint32_t last_phase_op = reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA, last_row>
+                                                    : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB, last_row>;
         // B3A3 of the row's last tile: also release the reused source and reset all counters to the block base
         // (addr_mod_3), replacing the per-tile path's end-of-row SETRWC.
-        hal::mop::program(hal::mop::loop(row_tiles, hal::mop::loop(inner_loops, replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>))
-                              .patch(hal::mop::last_inner, last_phase_op)
-                              .patch(hal::mop::last_outer, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>));
+        hal::mop::program(
+            hal::mop::loop(
+                row_tiles,
+                hal::mop::loop(inner_loops, replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::None, last_row>))
+                .patch(hal::mop::last_inner, last_phase_op)
+                .patch(hal::mop::last_outer, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both, last_row>));
         return;
     }
 
@@ -803,8 +905,11 @@ inline void _llk_math_matmul_init_(
         LLK_ASSERT_BLOCK(llk_assert_matmul_row_mop_rt_dim = rt_dim);
     }
 
-    matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, row_mop>(
-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, row_mop>(transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    if (THROTTLE_LEVEL == 0 && matmul_low_power_order(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+    {
+        matmul_configure_low_power_addrmod(transpose);
+    }
 
     // The throttled replay sequence is written for full 32x32 tiles and wedges the math thread on any
     // other geometry; throttling is only a throughput cap, so those tiles take the unthrottled MOP.

@@ -136,6 +136,12 @@ inline void matmul_configure_addrmod_no_mop(
         constexpr hal_lib::addr_mod::Math wrap_srcb {.srca = {.incr = 32, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb>();
     }
+
+    if constexpr (THROTTLE_LEVEL == 0)
+    {
+        // Full tiles only here: the order matmul_configure_mop also records, so a reinit after either init fits
+        matmul_configure_low_power_addrmod(transpose);
+    }
 }
 
 template <MathFidelity math_fidelity = MathFidelity::LoFi, int THROTTLE_LEVEL = 0>
@@ -204,12 +210,19 @@ inline void matmul_configure_mop_custom(
 
     const std::uint32_t replay_buf_len = matmul_no_mop_replay_len(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 
+    // Fewer source bit toggles for full tiles; the MOP matmul records the same order
+    const bool low_power = matmul_low_power_order(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+
     hal::replay::record(
         hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len},
         // Lambda function to load reply buffer
-        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32]
+        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32, low_power]
         {
-            if (is_in1_32x16)
+            if (low_power)
+            {
+                matmul_low_power_mvmuls();
+            }
+            else if (is_in1_32x16)
             {
                 if (is_in0_16x32)
                 {
@@ -277,17 +290,41 @@ inline void matmul_configure_mop_custom(
 
             if constexpr (high_fidelity)
             {
-                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // reset srca/srcb/dest, increment phase (addr_mod_5)
+                // reset srca/srcb/dest, increment phase (addr_mod_5)
+                if (low_power)
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::None, MATMUL_LOW_POWER_LAST_DEST_ROW>();
+                }
+                else
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>();
+                }
             }
             else
             {
                 if (reuse_a)
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // reset + increment phase (addr_mod_5), clear src A
+                    // reset srca/srcb/dest, increment phase (addr_mod_5), release the source
+                    if (low_power)
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA, MATMUL_LOW_POWER_LAST_DEST_ROW>();
+                    }
+                    else
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>();
+                    }
                 }
                 else
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // reset + increment phase (addr_mod_5), clear src B
+                    // reset srca/srcb/dest, increment phase (addr_mod_5), release the source
+                    if (low_power)
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB, MATMUL_LOW_POWER_LAST_DEST_ROW>();
+                    }
+                    else
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>();
+                    }
                 }
             }
         });
