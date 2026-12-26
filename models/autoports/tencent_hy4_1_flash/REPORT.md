@@ -1,4 +1,4 @@
-Status: current: qualification of build ee330d86fab (prefill 128 + 512), then its server session | started at: 2026-12-26T06:30:00Z | next: prefill on by default, 16-user speed sweep, second sparse version, 2048-token chunks | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: server session with prefill at 128 + 512 (build ee330d86fab) | started at: 2026-12-26T07:06:30Z | next: 16-user speed sweep and mixed load, second sparse version, 2048-token chunks | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -189,3 +189,26 @@ Worst-case stack depth over the linked code, firmware frames included, against e
 Overflows existed only in the second 16-user sparse version (HY41_SPARSE=2, never the default, never served) before 3de1564990d, by up to 1104 B,
 silently into the selection's notes; results of those builds are not used. Since then its u_k_b has 180 B left. Validated on the known fault of
 8c582356650 (1076 B). Not covered: an array written past its end; for 130 compute variants the buffer formats come from a build with other defines.
+
+## Prefill at 128 and 512 tokens, qualified (2026-12-26 07:06Z, build ee330d86fab; kernel jobs on 73fad0f51f3, same kernels)
+
+| Prompt | Prefill ms | With first token ms | KL to forced decode | KL to fp32: prefilled / forced |
+|---|---|---|---|---|
+| code 129 | 87.1 | 95.1 | 0.0043 | 0.0317 / 0.0299 |
+| reason 300 | 136.9 | 147.2 | 0.0010 | 0.0072 / 0.0085 |
+| code 513 | 138.9 | 146.7 | 0.0002 | 0.0068 / 0.0058 |
+| code 641 | 224.1 | 232.7 | 0.0008 | 0.0040 / 0.0052 |
+| agentic 1500 | 417.7 | 425.5 | 0.0021 | 0.0132 / 0.0119 |
+
+KL over the 101 or 151 assistant tokens behind each prompt. Experts and weights right for every token in 24 cases (layers 2, 5, 11; 4 texts); six-layer
+chains 13.09 ms (128) and 19.96 ms (512), 53,952 expert tasks without a wrong sum, same bits on used memory. Soak: 600 mixed chunks in 76 s with
+1-user and 16-user steps between them, no stop; a fixed prompt directly behind a 16-user step has the same bits all 13 times. A sum falsified on
+purpose ends in an exception after 31.9 s. Memory per chip 684 MB with traces.
+Not shown by this: the same soak was not run on the old counter, so its rate of hangs is unknown; 76 s is short against hours of serving; the 16
+users sat at position 50, long contexts in all slots are the next soak.
+
+## Second 16-user sparse version, 42 layers to 4096 positions (6cf56eb5ccf, log 1226_062535_step16)
+
+PASS, 12559 of 12559 rows bit for bit. KL mean / top-1: reason 0.0106 / 96.4, code 0.0095 / 98.2, agentic 0.0136 / 96.9, mixed4k 0.0352 / 94.1
+(version 1: 0.0107 / 96.2, 0.0097 / 98.1, 0.0134 / 97.2, 0.0389 / 93.0). Not the default yet: times with 16 different texts, more text beyond
+position 2048 and 32K come first.
