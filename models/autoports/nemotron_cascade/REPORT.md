@@ -1,4 +1,4 @@
-Current item — avoid split expert weight reads | 2026-12-26T03:44:06Z | Next — validate packed exchanges and server results | B1 32768 DRAM 57.96%
+Current item — check expert encoding against CPU | 2026-12-26T03:46:44Z | Next — validate packed exchanges and API results | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -204,3 +204,4 @@ Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FP
 
 * 4a44cfa2e4e served trial, T1024 enabled, BF16 residuals, 1:12 scheduling, default thinking. Five fresh 128/128 requests mean 173.5267 tokens/s per user and total, 100.129 ms to first token, 0/635 decode steps sampled by host, no preemptions. Ratios 50.01% and 28.16% relative to theoretical floors. Prefix hit 42.59 ms vs 1795.68 ms cold and identical 24-token responses including all 16 concurrent copies. The extra host-side first-token sampler includes vocabulary sorting. A 60-row CPU probe took median 10.32 ms with 4 threads. Target device sampling to remove this delay.
 * Ordered expert scheduling estimate 0.25 h. CPU probe on all short goldens, always pair shared reads. Greedy pack issued 128.70 slices and 28.83 waves. Placing up to 32 rows of an expert together in the first eligible wave reduced this to ~118.52 slices and 28.39 waves. At 512 GB/s the expected BF16 weight floor gain is 2.36 ms at T128 before accounting for the extra planning pass. Delaying only the spill without backfilling would take 32.39 waves. Preserve per-token order and fall back to the original bounded plan if 63 routed waves are exhausted.
+* Packed-weight cross-check estimate 0.15 h, part of the 0.6 h precision probe. Up and down separately and together, compare each rank's partial against an independent CPU rounding implementation feeding BF16 weights into the same kernel. Compare the resulting branch to the full-precision golden as a separate check. Reordering BF16 expert columns is low priority. On 3889d169879 the best contiguous vs current stream rates for down were 379.63 vs 375.48 GB/s, up 384.36 vs 384.99 GB/s. At B1 the down difference would save only ~14 µs for all 23 layers.
