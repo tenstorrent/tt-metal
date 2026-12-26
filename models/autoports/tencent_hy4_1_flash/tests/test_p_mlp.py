@@ -34,7 +34,8 @@ def one(m, layer, T, text, cap):
     g, ck = Golden(text), Checkpoint()
     w = lambda n: ck.raw(n).float().numpy()
     img, off = I.load(layer)
-    gold = {n: g.stage(layer, n)[:T].numpy() for n in ("ffn_in", "top_ids", "top_w", "moe_in", "moe_sum", "moe_up", "shared_out", "router_logits")}
+    # the MLP takes every token by itself, so a text of fewer than T tokens (reason: 2027) is used again from its start
+    gold = {n: g.stage(layer, n).numpy()[np.arange(T) % len(g.stage(layer, n))] for n in ("ffn_in", "top_ids", "top_w", "moe_in", "moe_sum", "moe_up", "shared_out", "router_logits")}
     R, bad = T // 32, []
     print(f"RES --- layer {layer}, {text}, {T} tokens", flush=True)
     wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
