@@ -14,3 +14,4 @@
 | Attention over the latents, one user, in the decode program (subagent) | 2 | 1.4 | ~3 us stage | 4.1 us; off the critical path (the gate's matmul ends 8 us later); all decode tests pass |
 | Whole sliding-window layers chained (3 layers, values checked) | 0.5 | 0.4 | near the DRAM floor, 124 us | 134 us per layer; a lane counting bug (deadlock from step 2 with engram) found and fixed |
 | W cores' matmuls at three fidelity phases | 0.1 | 0.05 | 6-8 us per layer | 134 -> 130 us, same error; two phases: 126 us, to be judged on the whole model |
+| Later: decode program that stays resident between steps (gate by a host word) | 1 | | 73 us of dispatch per step, ~1.2 % | bound measured (test_step stamps), not built |
