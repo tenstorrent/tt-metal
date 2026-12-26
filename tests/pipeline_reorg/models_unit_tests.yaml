@@ -2613,6 +2613,7 @@
       models/experimental/vibevoice/tests/pcc/test_acoustic_tokenizer_pcc.py \
       models/experimental/vibevoice/tests/pcc/test_semantic_tokenizer_pcc.py \
       models/experimental/vibevoice/tests/pcc/test_connector_pcc.py \
+      models/experimental/vibevoice/tests/pcc/test_prefill_tail.py \
       models/experimental/vibevoice/tests/pcc/test_dpm_scheduler_pcc.py
   model: vibevoice-1.5b
   model_family: VibeVoice

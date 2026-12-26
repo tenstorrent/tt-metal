@@ -854,6 +854,8 @@ class TTVibeVoiceLM:
         kv_cache: Optional[KVCache],
         layer_idx: int,
         start_pos: int = 0,
+        *,
+        is_prefill: bool = False,
     ) -> ttnn.Tensor:
         """Single Qwen2 attention block — all ops on device.
 
@@ -901,7 +903,7 @@ class TTVibeVoiceLM:
             q = _apply_rope_interleaved_ttnn(q, cos_tt, sin_tt, self._rope_trans_f32)
             k = _apply_rope_interleaved_ttnn(k, cos_tt, sin_tt, self._rope_trans_f32)
 
-        if S > 1:
+        if S > 1 or is_prefill:
             # ── Prefill: fp32 manual attention reading the fixed-cache prefix ──
             # The chunk's K/V is written into the preallocated cache at its (tile-
             # aligned) offset, then we read the whole [0:start_pos+S] prefix and run
@@ -1100,6 +1102,8 @@ class TTVibeVoiceLM:
         cos_sin_tt: Optional[Tuple[ttnn.Tensor, ttnn.Tensor]],
         kv_cache: Optional[KVCache],
         start_pos: int = 0,
+        *,
+        is_prefill: bool = False,
     ) -> ttnn.Tensor:
         """Full transformer layer with pre-norm residuals."""
         lw = self.w.layers[layer_idx]
@@ -1114,7 +1118,7 @@ class TTVibeVoiceLM:
             compute_kernel_config=_HIFI4,
             memory_config=ttnn.L1_MEMORY_CONFIG if S == 1 else ttnn.DRAM_MEMORY_CONFIG,
         )
-        attn_out = self._attention_layer(x_norm, lw, cos_sin_tt, kv_cache, layer_idx, start_pos)
+        attn_out = self._attention_layer(x_norm, lw, cos_sin_tt, kv_cache, layer_idx, start_pos, is_prefill=is_prefill)
         x = ttnn.add(x, attn_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
         # Pre-norm + FFN
@@ -1136,6 +1140,8 @@ class TTVibeVoiceLM:
         kv_cache: Optional[KVCache] = None,
         return_last_hidden: bool = False,
         compute_logits: bool = True,
+        *,
+        is_prefill: bool = False,
     ) -> Tuple[ttnn.Tensor, Optional[ttnn.Tensor]]:
         """Run transformer forward pass.
 
@@ -1144,6 +1150,7 @@ class TTVibeVoiceLM:
             start_pos: position offset for RoPE (for decode mode)
             kv_cache: optional KVCache for decode
             return_last_hidden: if True, return (last_hidden, logits) else (logits, None)
+            is_prefill: use prefill attention even for a one-token chunk
 
         Returns:
             (logits [B, 1, S, vocab], last_hidden or None)
@@ -1167,7 +1174,7 @@ class TTVibeVoiceLM:
         if x.dtype == ttnn.float32:
             x = ttnn.typecast(x, ttnn.bfloat16)
         for layer_idx in range(cfg.num_hidden_layers):
-            x = self._transformer_layer(x, layer_idx, cos_sin_tt, kv_cache, start_pos)
+            x = self._transformer_layer(x, layer_idx, cos_sin_tt, kv_cache, start_pos, is_prefill=is_prefill)
 
         # Final norm
         x = ttnn.rms_norm(
@@ -1691,6 +1698,7 @@ class TTVibeVoiceLM:
                 kv_cache=kv_cache,
                 return_last_hidden=return_last_hidden,
                 compute_logits=(end >= S),  # only the final chunk's logits are consumed
+                is_prefill=True,
             )
         self._release_causal_mask()  # decode never reads it; don't hold [S, S_total] fp32 for the run
         return logits, last_hidden
