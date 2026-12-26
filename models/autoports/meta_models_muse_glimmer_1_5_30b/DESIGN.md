@@ -82,3 +82,21 @@ Cores: streams 26, hubs 2, prep 16 (one per user, columns 3-4, rows 0-7), SDPA 6
 4. Reduce in two fixed levels (8 x 8 by core index): leader u % 8 of each group, then prep core u: divide, gate, and the
    32 K-tiles of row u go through the collector to the strips.
 5. Streams: O matmul, all-reduce, post norm, residual.
+
+### Whole step, first complete version (commit f9590762446; bfp8 weights and KV, HiFi4)
+Traced steps without the sampler, tests/test_decode_model.py; floor = weight + KV bytes / 512 GB/s:
+
+| context | batch 1 ms | util | batch 16 ms | util |
+|---|---|---|---|---|
+| 128 | 15.46 | 0.896 | 22.79 | 0.610 |
+| 4096 | 15.72 | 0.886 | 23.19 | 0.648 |
+| 32768 | 15.95 | 0.885 | 27.00 | 0.674 |
+| 131072 | 16.83 | 0.879 | 42.22 | 0.688 |
+| 1048512 | 25.79 | 0.819 | 180.2 | 0.724 |
+
+Teacher-forced from position 0 on the 14 short texts (5409 positions, 16 rows at once) against fp32: KL mean 0.0024, p95 0.0056,
+top-1 98.85 %. The fp32 CPU model with bfp8 weights alone gives 0.0023 / 0.0062 / 98.7 % on 4 of these texts.
+
+Bugs found on the way (each had a clean-looking symptom): tokens written past a 64-B L1 tensor into sync words (stale slices);
+prep cores not counting the head's norm multicast (stale 1 / rms from the 2nd launch); masked garbage keys (inf * 0); SDPA
+waiting for a tail block that could not land in a ring shorter than the user's blocks (hang at 131072).
