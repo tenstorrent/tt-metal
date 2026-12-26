@@ -512,3 +512,62 @@ FP32 strongly favors continuing the established loop. It leaves
 the cause of entering the loop unresolved. Estimated 1.4 h.
 Log timestamps 12:16:14.528 to 13:36:59.744 UTC give 4845.22 s
 (1.346 h) alongside the million-token run and shorter controls.
+
+### Residual empty replies after restoring history
+
+For the db4ecd5fea7 run, records 101 and 105 used their original
+agent prompts. Rendering the history again produced identical IDs,
+so both forms share the same reference calculation. Records 512
+and 1231 are user-simulator completions with no visible content.
+The final stop diagnostics use 14,851 and 32,031 prompt IDs with 92
+and 178 retokenized completion IDs, respectively. The API counted
+93 and 179 generated IDs, including the candidate stops. Only the
+length was verified for each generated prefix.
+
+```bash
+umask 077
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+L=/tmp/nemotron-cascade-qb2/20261226-141753-db4ecd5fea7
+Q=/tmp/cascade-20261226-evals
+python "$M/evals/residual_tau.py" "$L" "$Q/tau-db4-7.jsonl" 105 101
+python "$M/evals/residual_tau.py" "$L" "$Q/tau-db4-10.jsonl" 512
+python "$M/evals/residual_tau.py" "$L" "$Q/tau-db4-18.jsonl" 1231
+nice -n19 python "$R/tau_prefill.py" "$W" "$Q/tau-db4-7.jsonl" "$D/tau-task7.pt" --side agent --threads 2
+for task in 10 18; do
+  nice -n19 python "$R/tau_prefill.py" "$W" "$Q/tau-db4-$task.jsonl" "$D/tau-task$task.pt" --side user --candidate-stop --threads 2
+done
+python - "$D" <<'PY'
+import sys, torch
+from pathlib import Path
+for task in (7, 10, 18):
+    f = torch.load(Path(sys.argv[1]) / f"tau-task{task}.pt", weights_only=True)
+    for key, row in f["logits"].items():
+        p = row[0].double().softmax(-1)
+        print(f["labels"][key][0]["index"], int(p.argmax()), p[[2, 11, 13, 1784]].tolist())
+PY
+```
+
+Probabilities below use FP64 softmax on the FP32 logits. IDs 2 and 11
+are stops and ID 13 closes the thinking field.
+
+| Record | IDs in | Top | P(2) | P(11) | P(13) | P(1784) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 101 | 5397 | 1784 | 1.1e-9 | .001274 | .111801 | .876889 |
+| 105 | 5471 | 11 | 5.7e-9 | .597915 | .323432 | .001028 |
+| 512 | 14943 | 13 | 7.81e-8 | .051985 | .946707 | 1.0e-9 |
+| 1231 | 32209 | 13 | 1.32e-8 | .058528 | .941389 | 1.0e-10 |
+
+The agent case in row 105 prefers stopping by .614458 logits.
+On row 101, closing the thinking field immediately was second by
+2.05966 logits. Rows 512 and 1231 favor closing the thinking field
+over stopping by 2.902037 and 2.777851 logits. The observed stops
+are plausible samples from these distributions. These are selected
+failures, so the probabilities cannot estimate the total rate.
+
+The prior `a4e2ccd7b24` CPU calculation with its elapsed-time fix
+ran rows 101 and 105 together. The `322cf231dc3` candidate-stop
+option ran rows 512 and 1231 separately. Estimates 0.24, 0.25
+and 0.6 h respectively. Actual wall times with two low-priority
+threads were 568.79, 817.45 and 2070.41 s (0.960 h total). Active
+preparation and analysis took 0.05 h. No settings changed for
+these checks.
