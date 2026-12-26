@@ -40,7 +40,8 @@ def main():
         "TT_MODEL_CLASS_OVERRIDES": f"{hf_config.ARCH}={ADAPTER}",
         "TT_DECODE_SLOT_ORDER": "1",
         "TT_PREFILL_WAIT_FOR_GRID": "1",
-        "VLLM_SERVER_DEV_MODE": "1",
+        # 1 opens vLLM's endpoints for development (/reset_prefix_cache, /sleep, ...). Only the checks need them: set it for those
+        "VLLM_SERVER_DEV_MODE": os.environ.get("VLLM_SERVER_DEV_MODE", "0"),
         "HF_HUB_OFFLINE": "1",
         "VLLM_NO_USAGE_STATS": "1",
         "DO_NOT_TRACK": "1",

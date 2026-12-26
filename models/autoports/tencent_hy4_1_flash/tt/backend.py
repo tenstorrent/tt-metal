@@ -117,7 +117,7 @@ class DeviceBackend(Backend):
             from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 
             self.sixteen = SixteenUsers(self.u, bail=self.bail)
-        sizes = os.environ.get("HY41_PREFILL", "")  # chunk sizes, e.g. "128,512,2048"; empty: prompts through decode
+        sizes = os.environ.get("HY41_PREFILL", "128,512,2048")  # chunk sizes; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
 

@@ -96,7 +96,8 @@ At 1M the first sparse version selects for one user after the other; 16 users at
 ## Defect: prefill can stop a chip (first seen 2026-12-26 04:15Z, cause found 04:54Z, fix in work)
 
 Seen twice: in the whole-model test with chunks of 128 and 512 tokens, and at 04:47Z on the server (build 2daf31a9dd6, 128 tokens) when
-17 requests arrived together. HY41_PREFILL is off by default since then: prompts go through decode.
+17 requests arrived together. HY41_PREFILL is off by default since then: prompts go through decode. (On again by default since
+2026-12-26 14:10Z, chunks of 128, 512 and 2048, after 9ce1b20a885 passed its server session with it.)
 
 Cause: a hardware bug of Blackhole (tt-isa-documentation, WormholeB0/NoC/Atomics.md, "a response can carry the wrong Result"): the add
 of an atomic is always right and its response is counted, but the value it returns can be another word if the target core has an atomic
