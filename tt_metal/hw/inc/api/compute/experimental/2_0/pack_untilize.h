@@ -80,7 +80,11 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_block(
-    LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0) {
+    LLKOperand<InFormat, InShape> in,
+    LLKOperand<OutFormat, OutShape> out,
+    std::uint32_t block_c_index,
+    std::uint32_t input_tile_index,
+    std::uint32_t output_tile_index) {
     static_assert(is_legal_tile_shape(InShape), "pack_untilize_block: illegal input tile shape.");
     static_assert(is_legal_tile_shape(OutShape), "pack_untilize_block: illegal output tile shape.");
     static_assert(
@@ -100,7 +104,7 @@ ALWI void pack_untilize_block(
                     DST_ACCUM_MODE,
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE>(detail::tile_address(in, c), c)));
+                    EltwiseBinaryReuseDestType::NONE>(detail::tile_address(in, input_tile_index + c), c)));
             MATH((llk_math_eltwise_unary_datacopy<
                   LLKOperand<InFormat, InShape>::descriptor,
                   DataCopyType::A2D,
@@ -110,7 +114,7 @@ ALWI void pack_untilize_block(
         tile_regs_commit<DST_ACCUM_MODE>();
         tile_regs_wait();
         PACK((llk_pack_untilize<LLKOperand<OutFormat, OutShape>::descriptor, DST_ACCUM_MODE, block_ct_dim, full_ct_dim>(
-            1 /*block_rt_dim*/, detail::tile_address(out, 0), block_c_index)));
+            1 /*block_rt_dim*/, detail::tile_address(out, output_tile_index), block_c_index)));
         tile_regs_release<DST_ACCUM_MODE>();
     }
 }
@@ -149,9 +153,10 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
 
 // clang-format off
 /**
- * Id-free pack-untilize of one block. Pair with pack_untilize_src_to_dest_init. Owns the column loop and self-syncs DEST. Reads from
- * in.l1_address (unpack base; offset per column tile by InShape's stride) and writes the block's first row-major
- * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only.
+ * Id-free pack-untilize of one block. Pair with pack_untilize_src_to_dest_init. Owns the column loop and self-syncs DEST. Reads
+ * the block_ct_dim tiles of in from tile input_tile_index on and writes the block's row-major rows from tile
+ * output_tile_index of out on (both count tiles from the operand's first tile; at 0 the block starts at the operand,
+ * as with a DFB front / back). block_rt_dim must be 1 (no in/out row stride). Blackhole only.
  * Contiguous out (stride 1, asserted): bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives
  * stride_tiles > 1.
  *
@@ -162,6 +167,8 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
  * | Function   | in                       | Input operand (tilized; unpack base)                 | LLKOperand |             | True     |
  * | Function   | out                      | Output operand (first row-major tile address)        | LLKOperand |             | True     |
  * | Function   | block_c_index            | Block column index (when full_ct_dim > block_ct_dim) | uint32_t   | >= 0        | False    |
+ * | Function   | input_tile_index         | First tile of in to read                             | uint32_t   | >= 0        | False    |
+ * | Function   | output_tile_index        | Tile of out where the block's tile row starts        | uint32_t   | >= 0        | False    |
  */
 // clang-format on
 template <
@@ -173,8 +180,13 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_block(
-    LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0) {
-    detail::pack_untilize_block<block_ct_dim, full_ct_dim, block_rt_dim>(in, out, block_c_index);
+    LLKOperand<InFormat, InShape> in,
+    LLKOperand<OutFormat, OutShape> out,
+    std::uint32_t block_c_index = 0,
+    std::uint32_t input_tile_index = 0,
+    std::uint32_t output_tile_index = 0) {
+    detail::pack_untilize_block<block_ct_dim, full_ct_dim, block_rt_dim>(
+        in, out, block_c_index, input_tile_index, output_tile_index);
 }
 
 // clang-format off
@@ -228,7 +240,8 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
 /**
  * Id-free pack-untilize of a block whose source is DEST (not an L1 operand). Packs (untilizes)
  * block_rt_dim tile-rows already in DEST (selected by tile_dst_ct_offset / tile_dst_rt_offset) out to the
- * row-major output at out.l1_address.
+ * row-major output, from tile output_tile_index of out on (counted in tiles from out's first tile; at 0 the block
+ * starts at out, as with a DFB back, which is where the legacy pack_untilize_dest writes).
  *
  * There is no input LLKOperand. The caller owns DEST synchronization (tile_regs_acquire/commit/wait/release).
  * Per-tile-row output stride is derived from the output descriptor (one tile's L1 size). Pair with
@@ -249,6 +262,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * | Function   | out                | Output operand (first row-major output tile address)          | LLKOperand |                                         | True                  |
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)      | uint32_t   | >= 0                                    | False (default = 0)   |
  * | Function   | tile_dst_rt_offset | Runtime offset of the tile index in DEST from which to pack    | uint32_t   | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
+ * | Function   | output_tile_index  | Tile of out where the block's first tile row starts            | uint32_t   | >= 0                                    | False (default = 0)   |
  */
 // clang-format on
 template <
@@ -263,7 +277,10 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_block(
-    LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0, std::uint32_t tile_dst_rt_offset = 0) {
+    LLKOperand<OutFormat, OutShape> out,
+    std::uint32_t block_c_index = 0,
+    std::uint32_t tile_dst_rt_offset = 0,
+    std::uint32_t output_tile_index = 0) {
     static_assert(diagonal == false, "pack_untilize_dest_block: diagonal is only supported on WH.");
     static_assert(is_legal_tile_shape(OutShape), "pack_untilize_dest_block: illegal output tile shape.");
     static_assert(
@@ -285,7 +302,7 @@ ALWI void pack_untilize_dest_block(
           narrow_row,
           row_num_datums,
           tile_dst_ct_offset,
-          dense>(block_rt_dim, detail::tile_address(out, 0), block_c_index, tile_dst_rt_offset)));
+          dense>(block_rt_dim, detail::tile_address(out, output_tile_index), block_c_index, tile_dst_rt_offset)));
 }
 
 // clang-format off
