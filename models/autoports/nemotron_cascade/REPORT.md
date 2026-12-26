@@ -1,4 +1,4 @@
-Current item — measure cold and restored prompts through 1048576 tokens | 2026-12-26T14:55:31Z | Next — integrated fp32 replay and served checks on 65950df9335 | B1 32768 DRAM 61.05%
+Current item — measure cold and restored prompts through 1048576 tokens | 2026-12-26T14:55:31Z | Next — integrated fp32 replay and served checks on 65950df9335 | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 430.89 s | Met in trial, final check pending | d6654d01b53 |
-| DRAM, B1 at 32768 | ≥50% | 61.05% real prefix, 5.4375 ms | Met in trial, final check pending | 713e9e17892 |
+| DRAM, B1 at 32768 | ≥50% | 61.34% real prefix, 5.4114 ms | Met in trial, final check pending | db4ecd5fea7 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
 | Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
 | GPQA Diamond | ≥159/198 | 198 prompts verified, scoring pending | Missed | — |
@@ -1249,3 +1249,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 2028.616 s evaluation. 550514 generated IDs, active 78.103 tokens/s/user, 310.765 total. Wall 45.229 per slot and 271.374 total. Mean first token 242.39 ms. Cached 24712960/25753318 (95.96%). All 1040358 uncached tokens submitted once. No preemptions. 0/202080 host decode steps and 0/1651 host final prompt samples. Active intervals 259.200 s prefill (12.87% summed share), 1754.388 s decode with 46.765 s overlap, 61.794 s idle. Exposed host gap .05888 ms per step. All 41396 eligible same-speaker histories restored. Stock retries reproduced identical sequences on tasks 7, 10 and 18. No HTTP errors or length stops. Two other conversations exhausted the 200-step budget.
 * Retail/18, turn 105, FP32 gave EOS .59791 vs close-thought .32343. Turn 101 had no visible thought. FP32 assigned the closing marker .11180 as runner-up, in the nucleus. Two-thread CPU cost 568.79 s. Retail/87 after 46 user turns, the final thought re-tokenizes to 92 IDs plus one stop for a 93-ID reply. At the candidate position 14943, FP32 gives close-thought .94671 and EOS .05198. Both are inside top-p .95. This supports the plausibility of stopping but does not prove the exact ID path. Last incomplete telecom case under investigation. The next harness retains exact prompt and reply IDs for this check, with stock seed handling, retry counts and deadlines.
 * Physical sweep estimate .65 h. The independent 128/4096/32768/131072/1048576 prompts include just one vocabulary read each. A separate pass checks every 1024-token endpoint independently and sums all per-program clocks. Expected full-prompt time ~650 s for each of three passes. Include token-by-token real-route decode at 1 and 16 and 256/512/1024 restored suffixes with repeated end-page restoration, plus five recorded served prompts. Use db4ecd5fea7 for this first full trial, then repeat on the shipping build. Maximum context on the server always includes output tokens.
+
+* db4ecd5fea7 physical job started at 14:55:50. At 32768, all 138 routed experts summed over the 23 layers, 1699537920 B, 3.3194 ms DRAM vs 5.4114 ms measured or 61.34%. With 16 users, 1224 routed experts, 8998429440 B, 17.5751 ms vs 23.8351 or 73.74%. Five served 128/128 client replays, seed 1798290881678920142, measured 90.4261 distinct experts per layer. Compulsory reads 22.6735 ms, 24.1553 ms including duplicate slices. TTFT floor 25.7971 ms vs mean 54.4012 ms (47.42%), decode 3.12357 ms vs 5.26626 (59.31%). Independently, the tier convention yields COMPLETE as above. No use of the all-experts estimate for that measured point.
