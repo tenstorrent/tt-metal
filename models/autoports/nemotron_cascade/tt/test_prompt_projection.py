@@ -80,7 +80,16 @@ def exercise(mesh, args):
         if "project" in args.cases:
 
             def first(timing=None):
-                project(mesh, x, layer, projected, timing=timing, multicast=args.multicast, **embed)
+                project(
+                    mesh,
+                    x,
+                    layer,
+                    projected,
+                    timing=timing,
+                    multicast=args.multicast,
+                    read_noc0=args.read_noc0,
+                    **embed,
+                )
 
             print(f"project {kind}", flush=True)
             first()
@@ -121,6 +130,7 @@ def exercise(mesh, args):
                     collective,
                     timing=timing,
                     multicast=args.multicast,
+                    read_noc0=args.read_noc0,
                     **embed,
                 )
 
@@ -153,6 +163,7 @@ if __name__ == "__main__":
     parser.add_argument("--embed", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--multicast", action="store_true")
+    parser.add_argument("--read-noc0", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

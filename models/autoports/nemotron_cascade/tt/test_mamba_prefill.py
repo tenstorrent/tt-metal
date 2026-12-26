@@ -10,7 +10,7 @@ import torch
 
 
 @torch.inference_mode()
-def exercise(mesh, index, length, benchmark, prefix=False):
+def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
     from transformers import DynamicCache
 
     import ttnn
@@ -45,7 +45,7 @@ def exercise(mesh, index, length, benchmark, prefix=False):
     metadata = ttnn.from_torch(meta, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
     def run():
-        mamba_prefill.run(mesh, inp, out, aux, metadata, capacity)
+        mamba_prefill.run(mesh, inp, out, aux, metadata, capacity, read_noc0=read_noc0)
 
     def download(t):
         return torch.stack([ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(t)])
@@ -96,7 +96,7 @@ def exercise(mesh, index, length, benchmark, prefix=False):
             tags = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             start = upload(mesh, projected[:, begin:end], True)
             result = upload(mesh, torch.zeros(4, n, 1024), True)
-            mamba_prefill.run(mesh, start, result, saved, tags, n)
+            mamba_prefill.run(mesh, start, result, saved, tags, n, read_noc0=read_noc0)
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
         first = part(0, split, save=3)
@@ -143,6 +143,7 @@ def main():
     p.add_argument("--layer", nargs="+", type=int, default=[0])
     p.add_argument("--benchmark", action="store_true")
     p.add_argument("--prefix", action="store_true")
+    p.add_argument("--read-noc0", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
     dev = ttnn.open_mesh_device(
@@ -154,7 +155,7 @@ def main():
     try:
         for i in args.layer:
             for n in args.length:
-                exercise(dev, i, n, args.benchmark, args.prefix)
+                exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0)
     finally:
         ttnn.close_mesh_device(dev)
 

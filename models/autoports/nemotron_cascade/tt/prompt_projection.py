@@ -86,7 +86,7 @@ def _ring(collective, kernels, cbs):
     return desc
 
 
-def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast):
+def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast, read_noc0):
     post = collective is not None
     if width not in (40, 81, 84):
         raise ValueError("Expected TP4 Mamba, attention, or output projection")
@@ -132,10 +132,10 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
     compute.unpack_to_dest_mode = modes
     cfg = {
         "reader": ttnn.DataMovementConfigDescriptor(
-            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0 if read_noc0 else ttnn.NOC.NOC_1
         ),
         "writer": ttnn.DataMovementConfigDescriptor(
-            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1 if read_noc0 else ttnn.NOC.NOC_0
         ),
         "compute": compute,
     }
@@ -159,12 +159,38 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
     return output
 
 
-def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=False):
+def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=False, read_noc0=False):
     """Normalize and multiply 128 token rows by one input projection."""
-    return _run(mesh, x, layer["up"], layer["gamma"], output, layer["width"], None, ids, embeddings, timing, multicast)
+    return _run(
+        mesh,
+        x,
+        layer["up"],
+        layer["gamma"],
+        output,
+        layer["width"],
+        None,
+        ids,
+        embeddings,
+        timing,
+        multicast,
+        read_noc0,
+    )
 
 
-def post(mesh, x, mixed, layer, output, collective, ids=None, embeddings=None, *, timing=None, multicast=False):
+def post(
+    mesh,
+    x,
+    mixed,
+    layer,
+    output,
+    collective,
+    ids=None,
+    embeddings=None,
+    *,
+    timing=None,
+    multicast=False,
+    read_noc0=False,
+):
     """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
     return _run(
         mesh,
@@ -178,4 +204,5 @@ def post(mesh, x, mixed, layer, output, collective, ids=None, embeddings=None, *
         embeddings,
         timing,
         multicast,
+        read_noc0,
     )

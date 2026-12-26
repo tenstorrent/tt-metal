@@ -5,7 +5,7 @@
 from pathlib import Path
 
 
-def run(mesh, projected, output, aux, metadata, length):
+def run(mesh, projected, output, aux, metadata, length, *, read_noc0=False):
     """Process length physical rows with [slot, start, tail, restore, save] metadata.
 
     In the final block tail in 1..31 masks the remaining rows from the
@@ -64,13 +64,13 @@ def run(mesh, projected, output, aux, metadata, length):
         (
             "reader",
             ttnn.DataMovementConfigDescriptor(
-                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0 if read_noc0 else ttnn.NOC.NOC_1
             ),
         ),
         (
             "writer",
             ttnn.DataMovementConfigDescriptor(
-                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1 if read_noc0 else ttnn.NOC.NOC_0
             ),
         ),
         ("compute", cfg),
