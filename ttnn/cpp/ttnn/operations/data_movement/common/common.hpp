@@ -620,6 +620,12 @@ bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec);
 bool needs_interleaved_row_staging(
     const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
 
+// True for a HEIGHT_SHARDED config whose shard is wider than the logical row: each row is then padded up to
+// the shard width, so its NoC transfer pitch isn't 64 B-aligned on BH and rows after the first land off
+// boundary (#69720). A spec-less config has no width to measure, so it reports false. Covers shard_spec and
+// nd_shard_spec.
+bool height_shard_wider_than_row(const tt::tt_metal::MemoryConfig& memory_config, uint32_t row_width);
+
 namespace detail {
 
 // False when no ROW_MAJOR tensor with this config has rows that span several pages. An ND shard spec can be

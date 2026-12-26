@@ -11,6 +11,7 @@
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_utils.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 
@@ -136,8 +137,15 @@ Tensor unary_impl(
                           input_tensor,
                           MemoryConfig(TensorMemoryLayout::INTERLEAVED, input_tensor.memory_config().buffer_type()))
                     : input_tensor;
-            const bool output_pages_by_row = !output_memory_config.is_sharded() ||
-                                             output_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+            // A HEIGHT_SHARDED output wider than the row pads each row up to the shard width, so the pitch
+            // isn't 64 B-aligned on BH; reshard it instead of writing it directly (#69720). sharded_memory_config
+            // holds the resolved (full-width for spec-less) output spec.
+            const bool hs_wider = ttnn::operations::data_movement::height_shard_wider_than_row(
+                sharded_memory_config, input_tensor.logical_shape()[-1]);
+            const bool output_pages_by_row =
+                (!output_memory_config.is_sharded() ||
+                 output_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) &&
+                !hs_wider;
             auto interleaved = prim::unary(
                 input_interleaved,
                 op_chain,
