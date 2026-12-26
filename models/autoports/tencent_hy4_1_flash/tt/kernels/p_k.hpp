@@ -8,7 +8,7 @@
 #include <cstdint>
 constexpr uint32_t R = PK_R, PER = PK_PER, G = PK_G, PASSES = PK_PASSES, ATT = PK_ATT, SL = PK_ATT + 16;
 constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096;
-constexpr uint32_t WPAGE = 16 * T8, LPAGE = 20 * T16, QPAGE = 32 * T16, OPAGE = 8 * T16, KRPAGE = 2 * T32, CPAGE = 6 * T32 + 64;
+constexpr uint32_t WPAGE = 16 * T8, LPAGE = 20 * T16, QPAGE = 32 * T16, OPAGE = 8 * T16, KRPAGE = 2 * T32;
 constexpr uint32_t WQ_PAGES = 16, WKV_PAGES = 14, HEAD_PAGES = 30;
 constexpr uint32_t QROW = 6 * T16 + 2 * T32, KROW = 6 * T8, VROW = 8 * T16, PROW = KROW + VROW, PRODS = 3, GSLOTS = 16;
 // control block
@@ -18,7 +18,7 @@ enum : uint32_t {
     F_SRC = 0xE0, F_SRC2 = 0xF0, SINK = 0x100, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, TILECOLS = 0x400, CHUNK = 0x500 /* start, end, slot, ring: from the chunk page, the last word of the line says that they are here */, CTL = 0x600
 };
 // TILECOLS: per output column of this core's input block: kind (0 gate, 1 q_a, 2 kv_a) << 8 | tile index
-enum : uint32_t { A_B, A_W, A_CONST, A_ROPE, A_RING, A_QA, A_LAT, A_KR, A_G, A_O, A_CHUNK, A_RINGPAGE, A_CPAGE, A_WPAGE };  // A_RINGPAGE: the layer's first page, rings of 32 pages follow
+enum : uint32_t { A_B, A_W, A_CONST, A_ROPE, A_RING, A_QA, A_LAT, A_KR, A_G, A_O, A_CHUNK, A_RINGPAGE, A_CPAGE, A_WPAGE };  // A_RINGPAGE: the layer's first page, rings of 32 pages follow. A_CPAGE: the layer's 7 pages of constants: weights of the norms (q 4, k 2), sink terms
 // circular buffers: formats at explicit addresses, then handshakes of 16 B pages
 enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6,
                   H_TASK = 7, H_DONE = 8, H_GATE = 9, H_W = 10, H_QA = 11, H_LAT = 12, H_PROD = 13, H_KV = 14, H_KR = 15, H_G = 16, H_OUT = 17, H_L1 = 18 };

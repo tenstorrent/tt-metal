@@ -10,7 +10,7 @@ from ..weights.wpack import pack
 GRID = [(x, y) for y in range(10) for x in range(11)]
 
 T8, T16, T32 = 1088, 2048, 4096
-WPAGE, LPAGE, QPAGE, OPAGE, KRPAGE, CPAGE = 16 * T8, 20 * T16, 32 * T16, 8 * T16, 2 * T32, 6 * T32 + 64
+WPAGE, LPAGE, QPAGE, OPAGE, KRPAGE = 16 * T8, 20 * T16, 32 * T16, 8 * T16, 2 * T32
 HEAD_PAGES = 30
 
 
@@ -33,7 +33,7 @@ def l1_map(R, cols, base):
 
     r0 = 4096
     e0 = lay(r0, [("P_IN", per * cols * T32), ("P_QRAW", 32 * T32), ("P_KRAW", 2 * 18 * T32), ("P_QN", QPAGE), ("P_LN", 2 * (LPAGE + KRPAGE)), ("P_GN", 16 * T16),
-                  ("P_NW", CPAGE), ("P_ROPE", 2 * KRPAGE), ("P_ACC", T32), ("P_ZERO", T32), ("P_PRIOR", LPAGE + KRPAGE), ("P_CHUNK", 64)])  # fmt: skip
+                  ("P_NW", 7 * T32), ("P_ROPE", 2 * KRPAGE), ("P_ACC", T32), ("P_ZERO", T32), ("P_PRIOR", LPAGE + KRPAGE), ("P_CHUNK", 64)])  # fmt: skip
     SL, home = att + 16, 2 * per * OPAGE
     c = lay(r0, [("P_K", SL * 6 * T8), ("P_V", SL * 8 * T16), ("P_KR", max(SL * KRPAGE, 2 * QPAGE)), ("P_Q", att * (6 * T16 + 2 * T32))])
     d.update(P_QA=d["P_KR"], P_LAT=d["P_KR"], P_PROD=d["P_KR"] + 2 * 16 * T16)
@@ -60,16 +60,16 @@ def weights(src, layer):
 
 
 def constants(q_norm, lat_norm, sink):
-    """[4 chips, CPAGE]: norm weights as SFPU planes (value of column c in 4 equal rows; 8 hidden tiles per tile), exp(sink) of the chip's heads"""
+    """[4 chips, 7, T32]: norm weights as SFPU planes (value of column c in 4 equal rows; 8 hidden tiles per tile), exp(sink) of the chip's heads"""
     w = np.concatenate([q_norm, lat_norm]).astype(np.float32).reshape(6, 8, 32)
     t = np.zeros((6, 4, 16, 16), np.float32)
     for k in range(8):
         for c in range(4):  # columns 16 (c / 2) + c % 2 + 2 lane
             p = 4 * k + c
             t[:, p // 8, p % 8 // 2 * 4 :][:, :4, p % 2 :: 2] = w[:, k, None, c // 2 * 16 + c % 2 : c // 2 * 16 + 16 : 2]
-    a = np.zeros((4, CPAGE), np.uint8)
-    a[:, : 6 * T32] = t.reshape(-1).view(np.uint8)
-    a[:, 6 * T32 :] = np.exp(np.asarray(sink, np.float32).reshape(4, 16)).view(np.uint8)
+    a = np.zeros((4, 7, T32), np.uint8)
+    a[:, :6] = t.reshape(-1).view(np.uint8).reshape(6, T32)
+    a[:, 6, :64] = np.exp(np.asarray(sink, np.float32).reshape(4, 16)).view(np.uint8)
     return a
 
 

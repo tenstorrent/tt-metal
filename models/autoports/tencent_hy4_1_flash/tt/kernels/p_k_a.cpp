@@ -15,7 +15,10 @@ void kernel_main() {
     const Me me(get_arg_val<uint32_t>(0), start);
     auto stamp = [&](uint32_t i) { W32(B + STAMP_A)[i] = get_timestamp_32b(); };
     // 1. constants, rope rows of my k rows; my raw tiles to the owners of their rows
-    noc_async_read(page(get_common_arg_val<uint32_t>(A_CONST), CPAGE, get_common_arg_val<uint32_t>(A_CPAGE)), B + P_NW, CPAGE);
+    for (uint32_t i = me.owns_q() ? 0 : me.n_k() ? 4 : 6; i < 7; ++i) {  // no core has rows of both kinds
+        if (i == 4 && me.owns_q()) i = 6;
+        noc_async_read(page(get_common_arg_val<uint32_t>(A_CONST), T32, get_common_arg_val<uint32_t>(A_CPAGE) + i), B + P_NW + i * T32, i == 6 ? 64 : T32);
+    }
     for (uint32_t i = 0; i < me.n_k(); ++i) noc_async_read(page(ROPE, KRPAGE, me.k_row(i)), B + P_ROPE + i * KRPAGE, KRPAGE);
     if (me.prior() >= 0) {
         const uint32_t row = (start / 32 - me.P + me.prior()) & 31;

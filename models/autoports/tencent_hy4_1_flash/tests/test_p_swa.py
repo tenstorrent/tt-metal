@@ -103,7 +103,7 @@ def main(layer, T, start, end, text, reps):
                     for c in range(4):
                         mem[c, i, at : at + 1024] = tl[seg][r, hf // 32 + (c * 128 if seg == "gate" else 0)].view(np.uint32)
         st = D.Stage(m, size + 4096)  # the stage's block starts 4096 bytes into the shared one, as in the chain
-        t = dict(w=D.dram(m, swa.weights(src, layer), swa.WPAGE), const=D.dram(m, swa.constants(w("q_a_layernorm.weight"), w("kv_a_layernorm.weight"), w("learnable_sink_param")), swa.CPAGE),
+        t = dict(w=D.dram(m, swa.weights(src, layer), swa.WPAGE), const=D.dram(m, swa.constants(w("q_a_layernorm.weight"), w("kv_a_layernorm.weight"), w("learnable_sink_param")), swa.T32),
                  rope=D.dram(m, np.repeat(swa.rope_table(start, T)[None], 4, 0), swa.KRPAGE), ring=D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE))  # fmt: skip
         z = lambda pages, page: ttnn.from_torch(torch.zeros((1, 1, pages, page // 4), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
         t.update({k: z(*v) for k, v in swa.parked(R).items()}, chunk=D.dram(m, np.tile(np.array([start, end, 7, 1] + [0] * 12, np.uint32), (4, 1)), 64))

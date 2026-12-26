@@ -90,23 +90,26 @@ inline void inverse_rms(int n, std::integer_sequence<int, g...>) {
 }
 inline void inverse_rms_q(int n) { inverse_rms<1024>(n, std::make_integer_sequence<int, 8>{}); }
 inline void inverse_rms_k(int n) { inverse_rms<512>(n, std::make_integer_sequence<int, 8>{}); }
-// tiles 0, 1 times tile 3 (1 / rms) times the weights of tile 2: plane 4 t + quarter of columns, t = tile % 8
-template <int p, int T, int K>
+// tiles 0, 1 times tile 3 (1 / rms) times the weights of tile 2: plane 4 t + quarter of columns, t = tile % 8. The pair's 8 weight planes
+// go to the front first, so there is one copy of the long code.
+template <int p, int K>
 sfpi_inline void scale_plane() {
     constexpr int t = p / 32, q = p % 32;
-    vFloat v = vFloat(dst_reg[p]) * dst_reg[96 + plane_of(group_of(q))] * dst_reg[64 + 4 * (T + t) + quarter_of(q)];
+    vFloat v = vFloat(dst_reg[p]) * dst_reg[96 + plane_of(group_of(q))] * dst_reg[64 + 4 * t + quarter_of(q)];
     if constexpr (K == 16) dst_reg[p] = nearest16(v);
     else dst_reg[p] = keep<K>(v);
 }
-template <int T, int K, int... p>
-sfpi_inline void scale_all(std::integer_sequence<int, p...>) { (scale_plane<p, T, K>(), ...); }
+template <int K, int... p>
+sfpi_inline void scale_all(std::integer_sequence<int, p...>) { (scale_plane<p, K>(), ...); }
+template <int T, int... p>
+sfpi_inline void front(std::integer_sequence<int, p...>) { ((dst_reg[64 + p] = vFloat(dst_reg[64 + 4 * T + p])), ...); }
 template <int K>
 inline void scale(uint32_t t) {
-    using S = std::make_integer_sequence<int, 64>;
-    if (t == 0) scale_all<0, K>(S{});
-    else if (t == 2) scale_all<2, K>(S{});
-    else if (t == 4) scale_all<4, K>(S{});
-    else scale_all<6, K>(S{});
+    using S = std::make_integer_sequence<int, 8>;
+    if (t == 2) front<2>(S{});
+    else if (t == 4) front<4>(S{});
+    else if (t == 6) front<6>(S{});
+    scale_all<K>(std::make_integer_sequence<int, 64>{});
 }
 inline void scale_q(uint32_t t) { scale<17>(t); }  // 7 bits: SrcB of a two-phase matmul
 inline void scale_k(uint32_t t) { scale<16>(t); }
