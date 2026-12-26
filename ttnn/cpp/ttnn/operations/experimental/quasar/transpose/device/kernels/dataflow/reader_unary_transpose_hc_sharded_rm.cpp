@@ -5,9 +5,10 @@
 // Metal 2.0 conversion (in place; this kernel is transpose-owned). The device-side NoC + local-copy
 // logic is unchanged; only the resource bindings move to the Metal 2.0 namespaces (dfb::/args::).
 // In the special case cb_in (dfb::cb_in) is the borrowed input shard and cb_out (dfb::cb_out) the borrowed output
-// shard, both accessed by L1 address; the generic path binds the two shards as tensors. The variable-length per-core
-// NoC-coordinate / stick-offset lists arrive as positional runtime varargs (get_vararg); their counts are recovered
-// from named args.
+// shard, both accessed by L1 address; the generic path binds the two shards as tensors. The special case's
+// variable-length per-core NoC-coordinate / stick-offset lists arrive as positional runtime varargs (get_vararg); the
+// generic path's shard NoC coordinates are the same for every core and arrive as common varargs (get_common_vararg).
+// Their counts are recovered from named args.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -110,7 +111,7 @@ void kernel_main() {
     uint32_t curr_c = get_arg(args::curr_c);
     uint32_t curr_h = get_arg(args::curr_h);
     uint32_t curr_n = get_arg(args::curr_n);
-    // Varargs (per core): [shard_noc_x(num_cores) | shard_noc_y(num_cores)], indexed by shard id.
+    // Common varargs: [shard_noc_x(num_cores) | shard_noc_y(num_cores)], indexed by shard id.
 
     constexpr uint32_t CH = C * H;
 
@@ -130,8 +131,8 @@ void kernel_main() {
         uint32_t shard_id = i_stick / num_sticks_per_core;
         uint32_t stick_id_in_shard = i_stick - (shard_id * num_sticks_per_core);
 
-        uint32_t worker_x_physical = get_vararg(shard_id);
-        uint32_t worker_y_physical = get_vararg(num_cores + shard_id);
+        uint32_t worker_x_physical = get_common_vararg(shard_id);
+        uint32_t worker_y_physical = get_common_vararg(num_cores + shard_id);
 
         uint32_t l1_read_addr = input_shard_addr + stick_id_in_shard * stick_size_bytes;
 
