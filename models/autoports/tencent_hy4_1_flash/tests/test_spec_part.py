@@ -163,7 +163,7 @@ def main(n, nseeds):
         for s in range(16):
             L, sampling = LENGTHS[s], Sampling(0.9, 3000 + s)
             again(s)
-            for i in range(0, 80, 4):
+            for i in range(0, min(80, n - 3), 4):
                 v.block(text[s][L + i : L + i + 6], L + i, s, sampling)
                 x = v.tokens(v.step())
                 sync()
