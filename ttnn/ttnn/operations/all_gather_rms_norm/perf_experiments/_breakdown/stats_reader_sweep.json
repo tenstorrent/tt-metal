@@ -1,0 +1,7 @@
+{"op": "all_gather_rms_norm", "case": "[1,1,640,1408] bf16 x4 gathered: stats reader, 20 stats cores x 176 tiles (one row each)",
+ "work_bytes": 7208960, "top": 5, "max_l1_bytes": 131072,
+ "candidates": [
+   {"name": "current_batch4", "family": "dram_read", "cores": 20, "bytes": 2048, "batch": 4, "noc": 0, "placement": "interleaved"},
+   {"name": "stats_reader", "family": "dram_read", "cores": 20, "bytes": 2048, "noc": 0, "placement": "interleaved"}
+ ],
+ "vary": {"batch": [4, 8, 16, 32, 44]}}

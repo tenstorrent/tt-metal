@@ -69,10 +69,12 @@ void kernel_main() {
                 const uint32_t n = (seg_end - b) < norm_block ? (seg_end - b) : norm_block;
                 cb_wait_front(cb_out, norm_block);
                 uint32_t rptr = get_read_ptr(cb_out);
+#ifndef AGR_ABL_NORM_DM
                 for (uint32_t i = 0; i < n; ++i) {
                     noc_async_write(rptr, out.get_noc_addr(b + i), tile_bytes);
                     rptr += tile_bytes;
                 }
+#endif
                 noc_async_write_barrier();
                 cb_pop_front(cb_out, norm_block);
             }

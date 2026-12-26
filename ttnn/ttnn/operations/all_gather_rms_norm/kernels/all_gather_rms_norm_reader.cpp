@@ -100,10 +100,12 @@ void kernel_main() {
                 }
                 cb_reserve_back(cb_in, block_size);
                 uint32_t wptr = get_write_ptr(cb_in);
+#ifndef AGR_ABL_STATS_RD
                 for (uint32_t i = 0; i < n; ++i) {
                     noc_async_read(src_addr(t, b0 + i), wptr, x_tile);
                     wptr += x_tile;
                 }
+#endif
                 noc_async_read_barrier();
                 cb_push_back(cb_in, block_size);
             }
@@ -141,14 +143,19 @@ void kernel_main() {
                 const uint32_t c0 = b - t * GWt;
                 cb_reserve_back(cb_xn, norm_block);
                 uint32_t wptr = get_write_ptr(cb_xn);
+#ifndef AGR_ABL_NORM_DM
                 for (uint32_t i = 0; i < n; ++i) {
                     noc_async_read(src_addr(t, c0 + i), wptr, x_tile);
                     wptr += x_tile;
                 }
+#endif
                 if constexpr (has_gamma) {
                     cb_reserve_back(cb_gamma, norm_block);
                     const uint32_t gbase = get_write_ptr(cb_gamma);
                     for (uint32_t i = 0; i < n; ++i) {
+#ifdef AGR_ABL_NORM_DM
+                        break;
+#endif
                         if constexpr (gamma_is_rm) {
                             noc_async_read(g_acc.get_noc_addr(c0 + i), gbase + i * g_tile, stick_bytes);
                         } else {

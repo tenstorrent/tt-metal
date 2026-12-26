@@ -81,6 +81,16 @@ void kernel_main() {
         dfb_eps.wait_front(1);
         for (uint32_t ncht = 0; ncht < n_stats_rows; ncht++) {
             MaybeDeviceZoneScope("AGR-C-STATS");
+#ifdef AGR_ABL_STATS_C
+            // ablation: consume the row's blocks, emit an (unwritten) 1/RMS tile
+            for (uint32_t bstart = 0; bstart < Wt; bstart += block_size) {
+                dfb_in.wait_front(block_size);
+                dfb_in.pop_front(block_size);
+            }
+            dfb_ex2pe_b.reserve_back(1);
+            dfb_ex2pe_b.push_back(1);
+            continue;
+#endif
             // ---- layernorm_large_tensor.cpp:295-345 (RMSNORM branch) ----
             for (uint32_t bstart = 0; bstart < Wt; bstart += block_size) {
                 const uint32_t bsize = (Wt - bstart) < block_size ? (Wt - bstart) : block_size;
@@ -162,6 +172,18 @@ void kernel_main() {
             for (uint32_t b = idx; b < seg_end; b += norm_block) {
                 const uint32_t n = (seg_end - b) < norm_block ? (seg_end - b) : norm_block;
                 const auto shape = ckl::IterationShape::tiles(n).block_size(norm_block, ckl::BlockTailSync::FullBlock);
+#ifdef AGR_ABL_NORM_C
+                (void)shape;
+                dfb_xn.wait_front(norm_block);
+                dfb_xn.pop_front(norm_block);
+                if constexpr (has_gamma) {
+                    dfb_gamma.wait_front(norm_block);
+                    dfb_gamma.pop_front(norm_block);
+                }
+                dfb_out.reserve_back(norm_block);
+                dfb_out.push_back(norm_block);
+                continue;
+#endif
                 if constexpr (has_gamma) {
                     ckl::eltwise_chain(
                         shape,

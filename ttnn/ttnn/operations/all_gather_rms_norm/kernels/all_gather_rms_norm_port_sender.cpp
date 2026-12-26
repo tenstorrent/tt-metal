@@ -115,6 +115,21 @@ void kernel_main() {
                 const uint64_t dst = out.get_noc_addr(out_page, 0, 0);
                 volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[h];
                 h = (h + 1 == group) ? 0 : h + 1;
+#ifdef AGR_ABL_XPORT
+                // ablation: no payload; the row's arrival increment still goes (header only)
+                (void)src;
+                (void)dst;
+                if (last_of_row) {
+                    const uint32_t s = r / rows_per_stats;
+                    const uint32_t slot = r - s * rows_per_stats;
+                    const uint32_t e = get_arg_val<uint32_t>(stats_idx + s);
+                    const uint64_t cnt = get_noc_addr(e >> 16, e & 0xffff, counters + (slot * G + p) * 4);
+                    hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{cnt, 1, true});
+                    conn.wait_for_empty_write_slot();
+                    conn.send_payload_flush_non_blocking_from_address(
+                        reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+                }
+#else
                 if (last_of_row) {
                     const uint32_t s = r / rows_per_stats;
                     const uint32_t slot = r - s * rows_per_stats;
@@ -127,6 +142,7 @@ void kernel_main() {
                 }
                 conn.wait_for_empty_write_slot();
                 conn.send_current_slot_non_blocking(src, bytes, reinterpret_cast<uint32_t>(hdr));
+#endif
                 --chunks_left;
                 if (++unflushed == group || chunks_left == 0) {
                     noc_async_writes_flushed();

@@ -491,6 +491,11 @@ def create_mesh_program_descriptor(
     # (AGRMS_ZONES=1). The whole-op timing protocol (eval/ccl_perf.py) builds without them: with every RISC writing
     # stage markers the profiler buffer loses programs.
     zone_defs = [] if os.environ.get("AGRMS_ZONES") == "1" else [("KERNEL_LIB_NO_PERF_ZONES", "1")]
+    # Ablation (perf breakdown only; never set in production): AGRMS_ABLATE=xport,stats_rd,stats_c,norm_dm,norm_c
+    # stubs that stage's payload and keeps its synchronization (CB handshakes, landing / rinv semaphores).
+    zone_defs = zone_defs + [
+        (f"AGR_ABL_{a.strip().upper()}", "1") for a in os.environ.get("AGRMS_ABLATE", "").split(",") if a.strip()
+    ]
 
     # worker runtime args (identical on every chip except the chip position p)
     targets = {t: [] for t in range(Mt)}

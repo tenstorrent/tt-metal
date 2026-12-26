@@ -52,7 +52,9 @@ void kernel_main() {
                 cb_reserve_back(cb, run_pages * need);
                 wptr = get_write_ptr(cb);
             }
+#ifndef AGR_ABL_XPORT
             noc_async_read(in.get_noc_addr(in_page), wptr + batch * chunk_bytes, n * page_bytes);
+#endif
             --chunks_left;
             if (++batch == need) {
                 noc_async_read_barrier();
