@@ -57,6 +57,8 @@ void kernel_main() {
     constexpr uint32_t Wt = get_compile_time_arg_val(15);          // tile-columns of the GATHERED row (stock's Wt)
     constexpr uint32_t inv_w_bits = get_compile_time_arg_val(16);  // bits of 1.0f / W, W = true gathered width
     constexpr uint32_t cb_ex2pe_b = get_compile_time_arg_val(17);  // the broadcast 1/RMS tile, for the writer
+    constexpr uint32_t last_tile_is_partial = get_compile_time_arg_val(18);  // stock: W % 32 > 0 -> scaler tile 1
+    constexpr uint32_t num_scaler_tiles = last_tile_is_partial ? 2 : 1;
 
     size_t a = 0;
     const uint32_t n_stats_rows = get_arg_val<uint32_t>(a++);
@@ -77,7 +79,7 @@ void kernel_main() {
     if (n_stats_rows > 0) {
         constexpr auto in_input = ckl::input(
             cb_in, ckl::WaitPolicy::PerBlockSize, ckl::PopPolicy::PerBlockSize, ckl::InputTileMapping::Block);
-        dfb_scaler.wait_front(1);
+        dfb_scaler.wait_front(num_scaler_tiles);
         dfb_eps.wait_front(1);
         for (uint32_t ncht = 0; ncht < n_stats_rows; ncht++) {
             MaybeDeviceZoneScope("AGR-C-STATS");
@@ -108,7 +110,8 @@ void kernel_main() {
                 reconfig_data_format(cb_scaler, cb_xmm2);
                 reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_xmm2, cb_scaler, cb_accumulate);
                 for (uint32_t i = 0; i < bsize; ++i) {
-                    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_xmm2, cb_scaler, i, 0, dst0);
+                    const uint32_t scaler_tile_idx = (bstart + i == Wt - 1 && last_tile_is_partial) ? 1 : 0;
+                    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_xmm2, cb_scaler, i, scaler_tile_idx, dst0);
                 }
 
                 dfb_xmm2.pop_front(static_cast<uint16_t>(block_size));
@@ -146,7 +149,7 @@ void kernel_main() {
                 ckl::IterationShape::one_tile(), dfb_ex2pe, dfb_ex2pe_b);
             // the writer pops the broadcast tile once it has shipped it to the row's normalize workers
         }
-        dfb_scaler.pop_front(1);
+        dfb_scaler.pop_front(num_scaler_tiles);
         dfb_eps.pop_front(1);
     }
 
