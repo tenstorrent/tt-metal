@@ -47,6 +47,11 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     routes[6] = 128;
     routes[7] = 129;
     routes[14] = routes[15] = 0x3f80;
+#ifdef LOG_ROUTES
+    const InterleavedAddrGen<true> trace = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 64};
+    noc_async_write_page(row, trace, dest);
+    noc_async_write_barrier();
+#endif
 }
 
 #ifdef ROUTE_UNION

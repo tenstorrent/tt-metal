@@ -63,6 +63,8 @@ def run(
     timing=None,
     embeddings=None,
     route_union=False,
+    full_cache=False,
+    routes=None,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -87,6 +89,9 @@ def run(
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=[fmt]))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
+    if routes is not None:
+        assert mode == "MOE" and len(args) == 18
+        args += [routes]
     if embeddings is not None:
         assert len(args) < 30
         args += [0] * (29 - len(args)) + embeddings
@@ -103,6 +108,11 @@ def run(
         defines.append(("STAGE_TIMES", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
+    if full_cache:
+        assert mode == "ATTENTION"
+        defines.append(("BENCHMARK_FULL_CACHE", "1"))
+    if routes is not None:
+        defines.append(("LOG_ROUTES", "1"))
     configs = {
         "reader": ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
