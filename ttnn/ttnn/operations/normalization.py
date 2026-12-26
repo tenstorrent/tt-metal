@@ -188,6 +188,12 @@ _TILE_WIDTH = 32
 
 def _apply_affine(normalized, weight, bias):
     """Apply per-channel scale/shift, slicing padded parameters to the hidden width."""
+    if normalized.ndim == 0:
+        if weight is not None:
+            normalized = normalized * weight
+        if bias is not None:
+            normalized = normalized + bias
+        return normalized
     if weight is not None:
         weight = weight.reshape(-1)[: normalized.shape[-1]]
         normalized = normalized * weight.reshape(*([1] * (normalized.ndim - 1)), normalized.shape[-1])
