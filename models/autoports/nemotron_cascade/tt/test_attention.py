@@ -148,6 +148,65 @@ def comparison_kernels(original, revision):
     return directory
 
 
+MERGE_STUDIES = ("short", "early", "factor", "both", "overlap")
+
+
+def study_kernels(original, name):
+    """Generate a private kernel tree. The production build has no experiment flags."""
+    directory = Path.cwd() / f"gqa-merge-{name}"
+    shutil.copytree(original, directory)
+    if name in ("short", "early", "both", "overlap"):
+        path = directory / "attention_writer.hpp"
+        body = path.read_text()
+        begin = body.index("    noc_async_read(", body.index("inline void receive("))
+        end = body.index("    cb_push_back(25, 4);", begin)
+        early = name in ("early", "overlap")
+        read = """
+    // A rank has eight query rows. Only the upper eight rows of each
+    // face in the top half of the tile participate in later arithmetic.
+    constexpr uint32_t live = 8 * 16 * sizeof(float);
+    noc_async_read(peer_addr(child, get_read_ptr(state)), get_write_ptr(23), live);
+    noc_async_read(peer_addr(child, get_read_ptr(state + 1)), get_write_ptr(24), live);
+"""
+        announce = """
+    noc_async_read_barrier();
+    cb_push_back(23, 1);
+    cb_push_back(24, 1);
+"""
+        products = """
+    const uint32_t first = get_read_ptr(state + 2);
+    const uint32_t target = get_write_ptr(25);
+    for (uint32_t tile = 0; tile < 4; ++tile) {
+        for (uint32_t face = 0; face < 2; ++face) {
+            const auto offset = tile * 4096 + face * 1024;
+            noc_async_read(peer_addr(child, first + offset), target + offset, live);
+        }
+    }
+"""
+        read += announce + products + "    noc_async_read_barrier();\n" if early else products + announce
+        path.write_text(body[:begin] + read + body[end:])
+    if name in ("factor", "both", "overlap"):
+        path = directory / "attention_compute.hpp"
+        body = path.read_text()
+        start = body.index("namespace cascade_attention")
+        body = body[:start] + Path(__file__).with_name("test_attention_factor.hpp").read_text() + body[start:]
+        begin = body.index("    binary_max_tile_init();", body.index("void merge_child("))
+        end = body.index("    tile_regs_commit();", begin)
+        body = (
+            body[:begin]
+            + """
+    binary_max_tile_init();
+    ckernel::cascade_merge_factors<scale>();
+    exp_tile_init<false>();
+    ckernel::cascade_exp_eight(0);
+    ckernel::cascade_exp_eight(1);
+"""
+            + body[end:]
+        )
+        path.write_text(body)
+    return directory
+
+
 def main():
     import ttnn
 
@@ -162,6 +221,7 @@ def main():
     parser.add_argument("--profile", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=10)
     parser.add_argument("--against", help="A local ancestor with the same CB layout and compatible headers")
+    parser.add_argument("--merge-studies", choices=MERGE_STUDIES, nargs="+", default=[])
     args = parser.parse_args()
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -183,9 +243,12 @@ def main():
 
         original = layer.KERNELS
         baseline = None
-        if args.against and not (args.layers or args.positions or args.extra_cases):
+        if (args.against or args.merge_studies) and not (args.layers or args.positions or args.extra_cases):
             raise ValueError("Select at least one bitwise comparison")
         variants = [comparison_kernels(original, args.against), original] if args.against else [original]
+        if args.merge_studies:
+            variants.extend(study_kernels(original, mode) for mode in args.merge_studies)
+            variants.append(original)
         for variant in variants:
             layer.KERNELS = variant
             print("Mixer kernels", variant, flush=True)
