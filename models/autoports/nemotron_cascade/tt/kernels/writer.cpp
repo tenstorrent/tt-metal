@@ -9,17 +9,64 @@
 #include "attention_writer.hpp"
 #endif
 
-inline void collect(uint32_t core, uint32_t active, uint32_t n, uint32_t dst) {
-    cb_reserve_back(dst, active * n);
+#ifndef POST_ONLY
+// CB6 has eight entries. Cores 0..11 write seven norm tiles first.
+// All workers observe the producer's payload before any wrap can occur.
+inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
+#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY) || defined(LM_HEAD)
+    noc_async_read(peer_addr(worker, source), target, 2048);
+#elif BATCH_SIZE == 16
+    noc_async_read(peer_addr(worker, source), target, 1024);
+#else
+    noc_async_read(peer_addr(worker, source), target, 32 * BATCH_SIZE);
+    noc_async_read(peer_addr(worker, source + 512), target + 512, 32 * BATCH_SIZE);
+#endif
+}
+
+template <uint32_t N>
+inline void collect(uint32_t core, uint32_t active, uint32_t dst, uint32_t base) {
+    cb_reserve_back(dst, active * N);
     if (core < active) {
-        cb_wait_front(6, n);
-        exchange_rows(core, get_read_ptr(6), get_write_ptr(dst) + core * n * 2048, n);
-        noc_async_write_barrier();
-        cb_pop_front(6, n);
+        cb_wait_front(6, N);
     }
     barrier(core);
-    cb_push_back(dst, active * n);
+    auto dest = get_write_ptr(dst);
+    for (uint32_t i = 0; i < active; i++) {
+        uint32_t peer = (i + core) % active;
+        uint32_t src = base + (N == 1 && peer < 12 ? 7 * 2048 : 0);
+#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY) || defined(LM_HEAD)
+        noc_async_read(peer_addr(peer, src), dest + peer * N * 2048, N * 2048);
+#else
+        for (uint32_t t = 0; t < N; t++) {
+            pull(peer, src + t * 2048, dest + (peer * N + t) * 2048);
+        }
+#endif
+    }
+    noc_async_read_barrier();
+    barrier(core);
+    if (core < active) {
+        cb_pop_front(6, N);
+    }
+    cb_push_back(dst, active * N);
 }
+
+#ifdef MOE
+inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool separate = false) {
+    barrier(core);
+    if (core < 84) {
+        for (uint32_t i = 0; i < 120; i++) {
+            uint32_t col = (i + core) % 120;
+            uint32_t peer = col % 100;
+            uint32_t offset =
+                ((peer < 12 ? 7 : 0) + group * (peer < 20 ? 2 : 1) + col / 100 + (separate ? group : 0)) % 8;
+            pull(peer, base + offset * 2048, get_write_ptr(5) + col * 2048);
+        }
+        noc_async_read_barrier();
+    }
+    barrier(core);
+}
+#endif
+#endif
 
 #ifdef MOE
 #include "moe_writer.hpp"
@@ -34,30 +81,34 @@ void kernel_main() {
 #ifdef POST_ONLY
     constexpr uint32_t width = 84;
 #else
+    const uint32_t base = get_read_ptr(6);
     cb_reserve_back(7, 12);
     if (core < 12) {
         cb_wait_front(33, 1);
-#if defined(PROJECTION_ONLY) || defined(LM_HEAD) || BATCH_SIZE > 16
-        // Projection ablations also validate the padded rows against CPU.
-        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, 4096);
-#else
-        // Only column zero of the first 16 rows participates in the scale.
-        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, BATCH_SIZE * 64);
-#endif
-        noc_async_write_barrier();
-        cb_pop_front(33, 1);
     }
     barrier(core);
+    if (core < 12) {
+#if defined(PROJECTION_ONLY) || defined(LM_HEAD) || BATCH_SIZE > 16
+        constexpr uint32_t bytes = 4096;
+#else
+        constexpr uint32_t bytes = BATCH_SIZE * 64;
+#endif
+        for (uint32_t i = 0; i < 12; i++) {
+            noc_async_read(peer_addr(i, get_read_ptr(33)), get_write_ptr(7) + i * 4096, bytes);
+        }
+        noc_async_read_barrier();
+        cb_pop_front(33, 1);
+    }
     cb_push_back(7, 12);
     stamp(1);
-    collect(core, 12, 7, 2);
+    collect<7>(core, 12, 2, base);
     stamp(2);
 #ifdef MOE
-    expert_exchange(core);
+    expert_exchange(core, base);
     constexpr uint32_t width = 84;
 #else
 #if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
-    collect(core, WIDTH, 1, 4);
+    collect<1>(core, WIDTH, 4, base);
     stamp(3);
     mixer(core);
     stamp(4);

@@ -52,7 +52,7 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
 #ifdef ROUTE_UNION
 #include "moe_union.hpp"
 #else
-inline void expert_exchange(uint32_t core) {
+inline void expert_exchange(uint32_t core, uint32_t base) {
     if (core == 0) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
         cb_reserve_back(11, 4);
@@ -93,11 +93,9 @@ inline void expert_exchange(uint32_t core) {
             gate[row * 16] = route[8 + col / 15];
             cb_push_back(13, 1);
             cb_wait_front(6, 1);
-            exchange_rows(core, get_read_ptr(6), get_write_ptr(5) + col * 2048);
-            noc_async_write_barrier();
             cb_pop_front(6, 1);
         }
-        barrier(core);
+        pull_experts(core, base, row, true);
         stamp(5);
         if (core < 84) {
             cb_push_back(5, 120);

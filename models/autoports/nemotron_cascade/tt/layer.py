@@ -126,9 +126,7 @@ def run(
             kernel_source=str(KERNELS / (name + ".cpp")),
             core_ranges=cores,
             defines=defines,
-            compile_time_args=(
-                [xy(i, i) for i in range(10)] if name == "writer" and mode in ("ATTENTION", "MOE", "MAMBA") else []
-            ),
+            compile_time_args=([xy(i, i) for i in range(10)] if name == "writer" else []),
             runtime_args=rt,
             config=config,
         )

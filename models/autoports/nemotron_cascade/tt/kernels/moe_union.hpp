@@ -4,7 +4,7 @@
 
 // One router per row. Exchange disjoint dense 130-way gate vectors and
 // membership bitsets. The root issues groups of eight unique expert slices.
-inline void expert_exchange(uint32_t core) {
+inline void expert_exchange(uint32_t core, uint32_t base) {
     if (core < BATCH_SIZE) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
         for (uint32_t i = 0; i < 4; i++) {
@@ -82,11 +82,9 @@ inline void expert_exchange(uint32_t core) {
             }
             cb_push_back(13, 1);
             cb_wait_front(6, 1);
-            exchange_rows(core, get_read_ptr(6), get_write_ptr(5) + col * 2048);
-            noc_async_write_barrier();
             cb_pop_front(6, 1);
         }
-        barrier(core);
+        pull_experts(core, base, group);
         if (core < 84) {
             cb_push_back(5, 120);
         }

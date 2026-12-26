@@ -14,12 +14,6 @@ inline void exchange(uint32_t core, uint32_t src, uint32_t dest, uint32_t bytes)
     noc_async_write_multicast_loopback_src(src, grid_addr(dest), bytes, 100);
 }
 
-// One packet per tile group. Splitting each row into two face transfers
-// costs more than the payload savings on this grid.
-inline void exchange_rows(uint32_t core, uint32_t src, uint32_t dest, uint32_t tiles = 1) {
-    exchange(core, src, dest, 2048 * tiles);
-}
-
 inline void barrier(uint32_t core) {
     noc_async_write_barrier();
     auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
@@ -38,7 +32,7 @@ inline void barrier(uint32_t core) {
     }
 }
 
-#if defined(ATTENTION) || defined(MOE) || defined(MAMBA)
+#if defined(ATTENTION) || defined(MOE) || defined(MAMBA) || defined(PROJECTION_ONLY) || defined(LM_HEAD)
 inline uint64_t peer_addr(uint32_t core, uint32_t offset) {
     // NoC0 translated worker columns need not be contiguous. The host
     // supplies the ten diagonal coordinates of the Cartesian worker grid.
