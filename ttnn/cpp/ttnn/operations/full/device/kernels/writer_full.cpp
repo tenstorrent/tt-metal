@@ -64,7 +64,7 @@ void kernel_main() {
 
     uint32_t end_id = start_id + num_pages_per_core;
     for (std::uint32_t i = start_id; i < end_id; i++) {
-        noc.async_write(dfb, s, s.get_aligned_page_size(), {}, {.page_id = i});
+        noc.async_write(dfb, s, page_size, {}, {.page_id = i});
     }
     noc.async_writes_flushed();
     dfb.pop_front(1);
