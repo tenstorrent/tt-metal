@@ -192,6 +192,36 @@ Bounds: the exchanges keep their measured time and the links serve one exchange 
 every fourth tile row, 88 cores share it and none has more than 2 rows instead of 6: 1.6 ms less at 2048 (bound). It also cuts the room for the four chips' parts from
 432 to 144 KB, which the second overlap needs. Nothing in the kernels' notes ties a row to its neighbours; to be checked in the code before building.
 
+### 32,768 tokens through the server and without it (2026-12-26 20:45, from the served session of 0c4763cf7d0)
+
+5.33 s in the server (random tokens, 19:49) against 5.04 s without it (long32k, p_late_host2). The served build has the queued calls. Of the 0.29 s:
+
+| Part | Seconds | From |
+|---|---|---|
+| The server on real text | 0.10 | sweep.py on the same build at 20:20: 5.14 s first token; 15 more prompts behind each other 5.13 to 5.20 s apart (stats.json, seats) |
+| - of it, request to first call and last call to client | 0.07 | stand-in server, no boards: 14-18 ms before, 52-63 ms behind |
+| - of it, rest (scheduler, page writes, a snapshot every 16,384 tokens, a pool of 1.5M tokens instead of 65,536) | 0.03 | difference; not taken apart |
+| Not the server | 0.18 | the random prompt of 19:49 took that much longer than the text of 20:20. Cause not known: random tokens may choose other experts and groups, or the host was busier. At 4096 tokens there is no such difference (0.580 and 0.572) |
+
+The time between two calls (3 ms with the stand-in) is hidden behind the running chunk. What could still be had in the server is therefore about 0.07 s of 5.14, most of it
+between the last call and the client. p_len_now times random tokens and long32k on one opening and settles the 0.18 s.
+
+131,072 tokens in the same sweep: 23.89 s, 373 ms a chunk, FPU utilization 0.14 (floor 3.42 s). Expected were 25 to 31 s.
+
+### What was withdrawn from the queue on the evening of 26.12., and what is therefore not known
+
+The evals fix the build from 27.12. 04:00Z on; only what is measured and committed by 02:30Z can be in it.
+
+- p_dsaclk, p_lists (A) and p_page2 (C): neither can be built and qualified by then. A and C stay on paper; their gains in the list below are expected, not measured.
+- p_fmclk: clocks for at most 1.2 ms at 128 tokens; the same reason.
+- p_b8_ch512, p_b8_ch128: the rule for bfp8 asks for the residual at 2048 and for the KL; times at 128 and 512 come with the prompts.
+- p_dsab0, p_dsab1 (B before and after, a layer): replaced by whole prompts, p_rel_same: today's build with empty lists and B only (P_OUT16=1); KL lines and checksums of the
+  logits at 4K, 32K and 131K have to be those of the build without them (p_len_now), the times say what they give.
+- p_dsafresh2 (sparse attention of X on memory full of garbage): p_dsabfr_b asks it of the code to be served. **If today's build is served instead, this test is missing for it.**
+- The 1M part of p_n1_lengths (two runs, over 10 minutes): tests/test_long.py reads 1,047,808 tokens of a real text and prints the seconds between its forks.
+
+Queued in this order: p_len_now, p_rel_same, p_rel_b8, p_rel_ch2048, p_late_ab2, p_fmix_b, p_dsabfr_b, p_dsaedge3. Branch pf-rel = today's build + empty lists + B + bfp8 outputs.
+
 ### What waits for prefill, in order of expected gain per hour (2026-12-26 15:38)
 
 All gains are expected unless marked as measured; ms per 2048 chunk. Hours: work left, without waiting for boards. "Bound": not an expected gain (added 16:15).
@@ -205,13 +235,13 @@ All gains are expected unless marked as measured; ms per 2048 chunk. Hours: work
 | B, choice skips what cannot win | 0-1.6 | 7 | 0.2 | built, jobs queued |
 | Boundary beside both shuffles | bound 7.3 (512: 1.8, 128: 0.2) | the same | 4 | on paper |
 | Passes take every fourth tile row | bound 1.6 | the same | 1.5 | on paper |
-| A, scores | 0 | 6-9 (131K: 20-35) | 2 | designed; waits for p_dsaclk |
+| A, scores | 0 | 6-9 (131K: 20-35) | 2 | designed; its probe p_dsaclk withdrawn |
 | Experts: large and small tasks in turns | bound 5 | same | 0.5 | probe p_fmix queued; bits change, KL rule. Two slices before packing: measured, dropped. Split experts read once: about 85 us a layer expected on today's list, below the limit of 100; looked at again behind this |
 | bfp8 inputs | 3.6 | 3.6 | 1.5 | only if the outputs stay |
-| C, weights kept over the passes | 1.8-3.1 | 4.3-5.6 | 2 | designed; waits for p_page2 |
+| C, weights kept over the passes | 1.8-3.1 | 4.3-5.6 | 2 | designed; its probe p_page2 withdrawn |
 | Parts beside the next pass, behind "every fourth tile row" | bound about 6 | the same | 6 | on paper; L1 has to be laid out anew |
 | Matmul 3 beside shuffle 2 | bound 1.6 (512: 1.0, 128: 0.7) | the same | 2 | on paper |
-| Attention matmul at 128 | 1.2 at 128 tokens only | - | 1.5 | clocks queued |
+| Attention matmul at 128 | 1.2 at 128 tokens only | - | 1.5 | its clocks p_fmclk withdrawn |
 
 ### Where the time of a 512 chunk goes on X (p_n1_prof512, 2026-12-26 14:06, one run)
 
@@ -849,10 +879,10 @@ chip, 79 at 400, 144 at 800.
 
 | Tokens | Chunks | FPU floor, s | Expected today, s | Expected utilization | Measured, s |
 |---|---|---|---|---|---|
-| 4,096 | 2 | 0.099 | 0.71 | 14 % | |
+| 4,096 | 2 | 0.099 | 0.71 | 14 % | 0.572 to the first token in the server (17 %) |
 | 8,192 | 4 | 0.204 | - | - | 1.515 (8,193 tokens), 13 % |
-| 32,768 | 16 | 0.837 | 6.1 to 7.5 | 11 to 14 % | |
-| 131,072 | 64 | 3.42 | 25 to 31 | 11 to 14 % | |
+| 32,768 | 16 | 0.837 | 6.1 to 7.5 | 11 to 14 % | 5.04 (17 %); 5.14 to the first token in the server |
+| 131,072 | 64 | 3.42 | 25 to 31 | 11 to 14 % | 23.89 to the first token in the server (14 %) |
 | 1,048,576 | 512 | 31.9 | 210 to 270 | 12 to 15 % | |
 
 ### Short chunks: the matmuls, not the attention, are the largest gap at 128 tokens
