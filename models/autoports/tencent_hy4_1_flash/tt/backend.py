@@ -28,7 +28,7 @@ class OneUser:
         self.m, self.layers = m, list(layers)
         self.d = D.Decode(m, weights.ck, D.half_layers(self.layers, start=start, head=True), weights=weights, rings=slots, bail=bail, arena=arena, **({"pool_blocks": pool_blocks} if pool_blocks else {}))
         self.d.upload()
-        self.feed, self.trace, self.loop = 0, None, None  # feed: the last number given out
+        self.feed, self.forced, self.trace, self.loop = 0, 0, None, None  # feed: the last number given out
         if tables is None:  # tests of steps without engram layers
             return
         a = m.worker_core_from_logical_core(ttnn.CoreCoord(*self.d.r.root))  # one core: see dec.hpp, evw_at
@@ -41,6 +41,9 @@ class OneUser:
         if self.d.arena and self.d.arena.load("one"):
             ttnn.synchronize_device(self.m)  # the host's rows must not come before the image that clears their flags
         self.feed += 1
+        self.forced += 1
+        if self.forced % 8 == 0:  # the host's loop holds a limited number of reloads
+            ttnn.synchronize_device(self.m)
         if self.loop:
             self.loop.reload(self.feed, [[int(t) for t in last3]], [1])
         self.d.reload(int(last3[2]), pos, self.feed, slot, sampling.temperature, sampling.seed)
@@ -113,8 +116,6 @@ class DeviceBackend(Backend):
         for p in range(start, end):
             self.u.force(t[p - start : p - start + 3], p, slot, sampling if p == end - 1 and want == "token" else GREEDY)
             feed = self.u.step()
-            if p % 8 == 7:  # the host's loop holds a limited number of reloads
-                ttnn.synchronize_device(self.m)
         self.rows = None
         self._count("prefill_tokens_by_decode", end - start)
         if want == "token":
