@@ -88,7 +88,7 @@ class Decode:
         # the SDPA cores compute part of the FFN's first matmuls while DRAM would idle (common.hpp): needs whole layers
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
         self.kv_ring = kv_ring or (int(os.environ.get("MUSE_KVRING", 4 if groups else 5)) if self.help else 10)  # 5 and not 6: room for the drafter's buffers
-        self.maxb = (self.kv_ring + 1) // 2  # KV blocks per accumulation: the rest of the ring fills meanwhile
+        self.maxb = int(os.environ.get("MUSE_MAXB", (self.kv_ring + 1) // 2))  # KV blocks per accumulation: the rest of the ring fills meanwhile
         self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
