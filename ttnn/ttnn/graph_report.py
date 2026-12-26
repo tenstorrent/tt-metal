@@ -291,6 +291,7 @@ def get_tt_metal_git_report_metadata() -> dict[str, str]:
 
 # String so we can follow semver-like bumps (was int on an older branch).
 # Bump when the visualizer schema changes. Each import writes a fresh DB, so there is no migration path to maintain.
+# Indexes alone don't bump it: they change no table or column a reader sees, only how fast it reads them.
 # 3.1 — buffer_chunks (#46376) plus rank on buffer_chunks for multi-host merges.
 # 3.2 - git hash and remote URL in report_metadata (#43830)
 # 3.3 - rank on local/global_tensor_comparison_records (#45448)
@@ -1171,6 +1172,43 @@ def _prepare_stack_traces_with_source_refs(
 
     source_files_batch = list(source_files_by_path.items())
     return source_files_batch, stack_rows
+
+
+# The lookups ttnn-visualizer makes on every request: without them SQLite builds a temporary index over the whole
+# table each time (all of ``buffers`` to find one tensor's size) or scans it (all of ``buffer_chunks`` for one
+# operation). Created once every row is in, by ``_create_report_indexes``: building an index over loaded rows costs
+# less than updating it on each insert. The database is built offline from the capture, so the model run pays nothing.
+# Columns with a handful of distinct values (``device_id``, ``buffer_type``) don't lead an index: no lookup narrows on
+# them alone. tenstorrent/ttnn-visualizer#2779.
+#
+# ``idx_stack_traces_source_file_id`` is not here: ``create_database_schema`` creates it with its table, which holds
+# one row per operation, so keeping it up to date on insert costs little, and comparison-only databases
+# (``write_comparison_records``) that never reach the end of an import still get it.
+_REPORT_INDEXES_SQL = (
+    # A tensor's size and an operation's buffers: ``operation_id`` with ``device_id`` and ``address``, the lookup
+    # ttnn-visualizer's ``DatabaseQueries.query_tensors`` and ``query_buffers`` make. ``buffer_type``,
+    # ``max_size_per_bank`` and ``rank`` are carried so that its whole-table reads
+    # (``query_buffer_totals_by_operation``, ``iter_buffer_sizes``, ``iter_l1_extents_by_operation``), which SQLite
+    # walks in ``operation_id`` order through this index, never visit the table: without them each row costs a second
+    # lookup, and those reads run slower than with no index at all.
+    "CREATE INDEX IF NOT EXISTS idx_buffers_operation_device_address "
+    "ON buffers (operation_id, device_id, address, buffer_type, max_size_per_bank, rank)",
+    # The next allocation at an address after an operation (``query_next_buffer``).
+    "CREATE INDEX IF NOT EXISTS idx_buffers_address_operation ON buffers (address, operation_id)",
+    # One operation's chunks (``query_buffer_chunks``). ``address`` is left out: it narrows a few thousand rows to a
+    # few, and would add a third to the index's size.
+    "CREATE INDEX IF NOT EXISTS idx_buffer_chunks_operation ON buffer_chunks (operation_id)",
+    # Joins from a tensor to the operations that read and write it, and to its device addresses (``query_tensors``).
+    "CREATE INDEX IF NOT EXISTS idx_input_tensors_tensor ON input_tensors (tensor_id)",
+    "CREATE INDEX IF NOT EXISTS idx_output_tensors_tensor ON output_tensors (tensor_id)",
+    "CREATE INDEX IF NOT EXISTS idx_device_tensors_tensor ON device_tensors (tensor_id)",
+)
+
+
+def _create_report_indexes(cursor: sqlite3.Cursor) -> None:
+    """Index the tables ttnn-visualizer reads by key. Call after the rows are inserted; see ``_REPORT_INDEXES_SQL``."""
+    for statement in _REPORT_INDEXES_SQL:
+        cursor.execute(statement)
 
 
 def create_database_schema(cursor: sqlite3.Cursor) -> None:
@@ -2871,7 +2909,10 @@ def import_report(
     finished import holds only these captures, never rows left from an earlier import into the same directory, and a
     failed one leaves whatever file ``output_dir`` already held as it was, whatever its schema, even if it is not a
     SQLite database. Until the move, the earlier database and the new one are both on disk, so a re-import needs room
-    for two copies, which matters for large multi-rank captures.
+    for two copies, which matters for large multi-rank captures. Indexing the loaded tables also sorts them in SQLite's
+    temporary directory (``SQLITE_TMPDIR``, else ``TMPDIR``, else ``/var/tmp`` or ``/tmp``), up to the size of the
+    largest index: 160 MB for one 500 MB DeepSeek report. A small tmpfs there fails the import with "database or disk is
+    full"; point ``SQLITE_TMPDIR`` at a disk with room.
 
     The cluster descriptor and mesh mapping YAMLs are staged and published the same way. The database records which
     YAMLs its import published, and publishing removes the ones the replaced database recorded that this import doesn't
@@ -3233,6 +3274,7 @@ def _import_report(report_path: Path, output_dir: Path, db_path: Path, generate_
             "INSERT OR REPLACE INTO report_metadata VALUES (?, ?)",
             (_YAML_FILES_METADATA_KEY, json.dumps(staged.yaml_names())),
         )
+        _create_report_indexes(cursor)
         conn.commit()
         imported = True
         summary = [f"Imported {total_stats['files']} report(s) into {db_path}"]
