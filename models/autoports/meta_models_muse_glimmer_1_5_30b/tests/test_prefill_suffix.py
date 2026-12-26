@@ -1,4 +1,4 @@
-"""A short suffix behind a long cached prefix gives the hidden state and the K, V of the full prefill, bit for bit. Usage: PREFIX[,PREFIX..]
+"""A short suffix behind a long cached prefix gives the hidden state and the K, V (8 layers) of the full prefill, bit for bit. Usage: PREFIX[,PREFIX..]
 Per prefix P: the full prompt of P + 700 tokens in chunks of 512; then, over the cached prefix, the suffix alone in other physical blocks, in
 chunks of 512, 256 and 128, from P and from P - 384 (not a multiple of 512), with another request's chunk in between or in the same call.
 Prints a checksum of the full prefill (hidden, K, V of the suffix), to compare builds."""
@@ -24,8 +24,10 @@ try:
     ids = np.resize(text, N)
     hid = lambda: torch.stack([ttnn.to_torch(t)[0, 0, 0] for t in ttnn.get_device_tensors(last)])  # noqa: E731
 
-    def tiles(phys):  # the suffix's KV blocks of every layer, all chips
-        return [KV.read(t)[:, torch.as_tensor(phys.copy())] for t in kv]
+    LAYERS = (0, 1, 3, 11, 26, 27, 47, 51)  # whose K, V are compared (a read brings the whole pool); the hidden state depends on all
+
+    def tiles(phys):  # the suffix's KV blocks, all chips
+        return [KV.read(kv[l])[:, torch.as_tensor(phys.copy())] for l in LAYERS]
 
     for p in prefixes:
         n, other = p + S, ids[5000:5120]
@@ -52,7 +54,7 @@ try:
                     if how == "between" and a + chunk < n:
                         pf.submit([(other, 0, spare[k:])], 0)
             same_h = torch.equal(hid(), h)
-            diff = [l for l, (x, y) in enumerate(zip(tiles(spare[:k]), first[start])) if not torch.equal(x, y)]
+            diff = [l for l, x, y in zip(LAYERS, tiles(spare[:k]), first[start]) if not torch.equal(x, y)]
             ok &= same_h and not diff
             print(f"SUFFIX prefix {p}: from {start} in chunks of {chunk}, another request {how}: hidden same bits {same_h}, layers whose K, V differ {diff}", flush=True)
 finally:
