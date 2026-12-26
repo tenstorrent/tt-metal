@@ -11,6 +11,7 @@ The device behind it (`dev`): tt/spec/program.py Verify, or the stand-in of test
   raise_limit(limit)                                   rows below this position may be written from the next submitted round on
   line(feed, timeout_s) -> 16 ids                      the published line; timeout_s 0: None if it is not there yet"""
 import threading
+import time
 
 import numpy as np
 
@@ -29,6 +30,7 @@ class Run:
         self.limit = BLOCK * blocks
         self.tok, self.drafted, self.way, self.first = {}, [], [], True  # first: the round behind block() has one row
         self.rounds = self.given = 0  # for the statistics: rounds read, tokens they brought
+        self.last, self.timed, self.took, self.longest = None, 0, 0.0, 0.0  # the line before was here at `last`; rounds timed, their s, the longest
         dev.block([int(t) for t in last3], pos, slot, sampling, drafts=k, limit=self.limit)
         self.submit()
 
@@ -78,9 +80,12 @@ class Run:
         t = self.dev.line(feed, timeout_s)
         if t is None:
             return False
+        now = time.perf_counter()
         with self.lock:
             if not self.way or self.way[0] != feed:
                 return True  # the other thread has taken it
+            if self.last is not None:  # this round was submitted before the line of the one before was read
+                self.timed, self.took, self.longest = self.timed + 1, self.took + now - self.last, max(self.longest, now - self.last)
             acc, pos = int(t[8]), int(t[9])
             p = self.anchor + acc + 1
             if acc > (0 if self.first else len(self.drafted)) or p & 0xFFFF != pos or (acc and int(t[1]) != self.drafted[acc - 1]):
@@ -91,6 +96,7 @@ class Run:
             self.rounds, self.given = self.rounds + 1, self.given + acc + 1
             self.drafted, self.first = [int(x) for x in t[3 : 3 + self.k] if x != NONE], False
             self.way.pop(0)
+            self.last = now if self.way else None
             self.anchor = p
         return True
 
@@ -102,7 +108,8 @@ class Stream:
         """columns: width of a slot's page table"""
         self.dev, self.k, self.run, self.log = dev, drafts, None, log
         self.table = np.zeros((slots, columns), np.int32)
-        self.stats = dict.fromkeys(("spec_starts", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread"), 0)
+        self.stats = dict.fromkeys(("spec_starts", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread", "spec_rounds_timed", "spec_rounds_s"), 0)
+        self.longest = 0.0
 
     def pages(self, slot, first_col, blocks):
         """write_pages: a round writes ahead of the plugin, so it needs to know where the slot's blocks end. The adapter writes a request's whole
@@ -152,6 +159,7 @@ class Stream:
             with r.lock:
                 for k, n in self._read(r).items():
                     self.stats[k] += n
+                self.longest = max(self.longest, r.longest)
                 self.stats["spec_tokens_dropped"] += max(0, r.anchor - r.v)
                 self.stats["spec_rounds_unread"] += len(r.way)
 
@@ -161,9 +169,13 @@ class Stream:
 
     @staticmethod
     def _read(r):
-        return dict(spec_rounds_read=r.rounds, spec_tokens_read=r.given)
+        return dict(spec_rounds_read=r.rounds, spec_tokens_read=r.given, spec_rounds_timed=r.timed, spec_rounds_s=r.took)
 
     def counts(self):
-        """acceptance: spec_tokens_read / spec_rounds_read tokens a round. Waste: dropped tokens, and rounds nobody waited for"""
-        now = self._read(self.run) if self.run else {}
-        return {k: n + now.get(k, 0) for k, n in self.stats.items()}
+        """acceptance: spec_tokens_read / spec_rounds_read tokens a round. Waste: dropped tokens, and rounds nobody waited for.
+        Times: from one round's line to the next one's as the host sees them, for rounds that were under way already: late reads of the host are in it"""
+        run = self.run
+        now = self._read(run) if run else {}
+        out = {k: n + now.get(k, 0) for k, n in self.stats.items()}
+        s = out.pop("spec_rounds_s")
+        return dict(out, spec_round_ms_mean=round(1e3 * s / max(1, out["spec_rounds_timed"]), 3), spec_round_ms_longest=round(1e3 * max(self.longest, run.longest if run else 0.0), 3))
