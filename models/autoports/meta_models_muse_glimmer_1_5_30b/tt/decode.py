@@ -189,11 +189,20 @@ class Decode:
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
 
         def sdpa(cores):
-            q16(47, 4 * maxb, cores), q32(48, 5 * (n if self.groups else 1), cores), q32(49, 5, cores), q32(50, 8, cores), q32(53, 5, cores)
+            q16(47, 4 * maxb, cores), q32(49, 5, cores), q32(50, 8, cores), q32(53, 5, cores)
             tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores), f32(59, 12, cores)
             cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
+            if not self.groups:
+                q32(48, 5, cores)
 
         kvring = lambda cores: cb(self.kv_ring * KVB, cores, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))  # noqa: E731
+
+        def sums():  # groups: partial sums of every row between the chunks of shared blocks
+            if self.groups:
+                for cores in ([c for c in sd if c in sc], [c for c in sd if c not in sc]):
+                    if cores:
+                        q32(48, 5 * n, cores)
+
         act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
         if self.halves & 1:
             q16(24, 5 * n, self.cores)
@@ -203,7 +212,7 @@ class Decode:
             act(4, 208, hub), act(21, 208, hub), act(2, 208, sc), act_f(sc), act(22, 32, sc)
             private(), tok(16, h0), f32(17, 1, h0)
             if self.halves & 1:
-                prep(), q32(54, -(-n // 8) * 40, sd), sdpa(sd), kvring(sd)
+                prep(), q32(54, -(-n // 8) * 40, sd), sdpa(sd), kvring(sd), sums()
             ring(st)
         else:
             # The helpers' weights take what the landing buffers leave: buffers of one kind of core lie beside those of the others,
@@ -234,8 +243,11 @@ class Decode:
             hring(0), pad(156 * t16, [c for c in strip if c not in helpers[0]])
             assert self.help[0] * 2 * 24 * m >= 156 * t16
             sdpa(strip), hring(1)
-            kvring(strip), kvring([c for c in sd if c in helpers[1]]), kvring([c for c in sd if c not in sc and c not in helpers[1]])
+            kvring(strip), kvring([c for c in sd if c in helpers[1]]), kvring([c for c in sd if c not in sc and c not in helpers[1]]), sums()
             ring(st)
+        if os.environ.get("MUSE_L1"):
+            kinds = dict(stream=st, hub=HUBS, prep=PREP, sdpa_strip=[c for c in sd if c in sc], sdpa_inner=[c for c in sd if c not in sc])
+            print("L1 left", {k: self.room - max(end.get(c, 0) for c in v) for k, v in kinds.items() if v}, "of", self.room, flush=True)
         assert max(end.values()) <= self.room, (max(end.values()), self.room)
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
