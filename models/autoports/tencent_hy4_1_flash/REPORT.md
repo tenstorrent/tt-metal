@@ -99,8 +99,19 @@ position 2048 on top-1 not more than 1 point below that before it. They hold for
 
 The error is that of the bfp4 experts: with only the experts in bfp4 the host simulation gives nearly all of it, with everything in bfp8 it is 0.0019 (two of the texts). Prefilled against forced
 prompts: at most 0.0023 above forced decode, against fp32.
-**Not known yet:** accuracy on the model's own text behind about 4,200 tokens. fp32 references are being computed for 15,820 own tokens between 16K and 36K
-(own_swe32k) and 640 behind 130,432 (own_131k).
+**At 32K on the model's own text** (own_swe32k: one agent run of swe-short-2, 36,864 tokens, 17,509 of the model's own; one user, all tokens through decode, build fd5149841c9,
+log 1226_164659_own32k_decode). Inside the bounds everywhere, and closer to fp32 than on the four replies:
+
+| Positions | Scored | KL mean | KL p95 | Largest | Top-1, % |
+|---|---|---|---|---|---|
+| 2,048-8,191 | 274 | 0.0050 | | 0.29 | 98.2 |
+| 8,192-16,383 | 1,415 | 0.0064 | 0.031 | 0.29 | 97.0 |
+| 16,384-32,767 | 13,447 | 0.0087 | 0.040 | 0.89 | 97.2 |
+| 32,768-36,863 | 2,373 | 0.0066 | 0.035 | 0.93 | 98.4 |
+| all | 17,509 | 0.0082 | 0.039 | 0.93 | 97.4 |
+
+It is one text. Behind a prefilled prompt and with 16 users: queued. Free run at 36,864: 6.36 ms per step.
+**Not known yet:** accuracy at 131,072; the fp32 reference for 640 own tokens behind 130,432 (own_131k) is running.
 
 ## 5. Evals
 
