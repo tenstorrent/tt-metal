@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "moe_format.hpp"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/relu.h"
@@ -71,7 +72,10 @@ inline void expert_math(uint32_t core) {
 #ifdef EARLY_SHARED
     constexpr uint32_t up_width = 90;
     if (core < 30) {
-        product<2, 3, 84, 4>();
+#ifdef BFP8_UP
+        reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
+#endif
+        product<2, expert_up, 84, 4>();
         relu_tile_init();
         relu_tile(0);
         mul_binary_tile_init();
@@ -94,12 +98,18 @@ inline void expert_math(uint32_t core) {
 #endif
     for (uint32_t row = 0; row < groups; row++) {
         for (uint32_t col = core; col < up_width; col += 100) {
-            product<2, 3, 84, 4>(false, true);
+#if defined(BFP8_UP) || defined(BFP8_DOWN)
+            reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
+#endif
+            product<2, expert_up, 84, 4>(false, true);
             relu_tile_init();
             relu_tile(0);
             mul_binary_tile_init();
             row_mul(0, 0, 0);
             cb_wait_front(13, 1);
+#ifdef BFP8_UP
+            reconfig_data_format_srca(13);
+#endif
             copy_init(13);
             copy_tile(13, 0, 1);
             sfpu_bcast_col_init();
@@ -109,6 +119,9 @@ inline void expert_math(uint32_t core) {
         }
         if (core < 84) {
             cb_wait_front(5, 120);
+#if defined(BFP8_UP) || defined(BFP8_DOWN)
+            reconfig_data_format<SrcOrder::Reverse>(5, 15);
+#endif
             product<5, 15, 120, 5>(row > 0);
 #ifdef ROUTE_UNION
             if (row + 1 < groups) {
@@ -133,6 +146,9 @@ inline void expert_math(uint32_t core) {
     if (core < 84) {
         cb_wait_front(16, 1);
         tile_regs_acquire();
+#ifdef BFP8_DOWN
+        reconfig_data_format_srca(16);
+#endif
         copy_init(16);
         copy_tile(16, 0, 0);
         emit();

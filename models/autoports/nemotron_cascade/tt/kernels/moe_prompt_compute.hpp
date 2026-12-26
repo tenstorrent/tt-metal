@@ -35,25 +35,28 @@ inline void prompt_compute(uint32_t core) {
 #endif
         if (core < width) {
             cb_wait_front(2, 90);
-            reconfig_data_format<SrcOrder::Reverse>(2, 3);
+            reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
 #ifdef ABLATE_EXPERT
             if (get_arg_val<uint32_t>(19) & 4) {
                 tile_regs_acquire();
-                matmul_init(2, 3);
+                matmul_init(2, expert_up);
                 for (uint32_t k = 0; k < 84; k += 4) {
-                    cb_wait_front(3, 4);
-                    cb_pop_front(3, 4);
+                    cb_wait_front(expert_up, 4);
+                    cb_pop_front(expert_up, 4);
                 }
             } else
 #endif
             {
-                product<2, 3, 84, 4>();
+                product<2, expert_up, 84, 4>();
             }
             relu_tile_init();
             relu_tile(0);
             mul_binary_tile_init();
             mul_binary_tile(0, 0, 0);
             cb_wait_front(13, 1);
+#ifdef BFP8_UP
+            reconfig_data_format_srca(13);
+#endif
             copy_init(13);
             copy_tile(13, 0, 1);
             sfpu_bcast_col_init();

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "moe_format.hpp"
 
 inline void experts(uint32_t core) {
 #ifdef ROUTE_UNION
@@ -28,7 +29,7 @@ inline void experts(uint32_t core) {
             constexpr uint32_t span = 12;
 #endif
             for (uint32_t k = 0; k < depth; k += span) {
-                fetch(3, get_arg_val<uint32_t>(16), first + k * 15, span, 15);
+                fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, span, 15);
             }
         }
         if (core < 84) {
@@ -39,7 +40,7 @@ inline void experts(uint32_t core) {
 #endif
             for (uint32_t e = 0; e < early; e++) {
                 const uint32_t first = (ids[e] < 130 ? ids[e] : 129) * 1260 + core;
-                fetch(15, get_arg_val<uint32_t>(17), first, 15, 84);
+                fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), first, 15, 84);
             }
         }
 #ifndef ROUTE_UNION

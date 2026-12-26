@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP over each expert's intermediate dimension, with two shared slices."""
 
+import os
+
 import torch
 
 import ttnn
@@ -20,6 +22,10 @@ def prepare(mesh, state):
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
 
+    precision = os.environ.get("CASCADE_EXPERT_PRECISION", "bf16")
+    if precision not in ("bf16", "up", "down", "both"):
+        raise ValueError(f"Unknown expert precision {precision}")
+
     def packed(kind):
         # Each rank owns 464 columns of each expert. Zero pad to 15 tiles.
         down = kind == "down"
@@ -34,7 +40,8 @@ def prepare(mesh, state):
         w = state[f"shared_experts.{kind}_proj.weight"]
         for j, part in enumerate((w.T if down else w).chunk(2, dim=0)):
             copy(128 + j, part)
-        return upload(mesh, buf if down else buf.transpose(-1, -2), True)
+        dtype = ttnn.bfloat8_b if precision in (kind, "both") else ttnn.bfloat16
+        return upload(mesh, buf if down else buf.transpose(-1, -2), True, dtype=dtype)
 
     return gate, packed("up"), packed("down"), bias
 

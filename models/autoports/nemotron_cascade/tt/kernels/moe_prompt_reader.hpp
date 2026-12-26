@@ -28,12 +28,12 @@ inline void prompt_reader(uint32_t core) {
         if (core < n * 15) {
             const uint32_t first = (list[core / 15] >> 24) * 1260 + core % 15;
             for (uint32_t k = 0; k < 84; k += 12) {
-                fetch(3, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+                fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
             }
         }
         if (core < 84) {
             for (uint32_t i = 0; i < n; i++) {
-                fetch(15, get_arg_val<uint32_t>(17), (list[i] >> 24) * 1260 + core, 15, 84);
+                fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), (list[i] >> 24) * 1260 + core, 15, 84);
             }
         }
     }
@@ -43,12 +43,12 @@ inline void prompt_reader(uint32_t core) {
         if (core < wave[0] * 15) {
             const uint32_t first = wave[2 + core / 15] * 1260 + core % 15;
             for (uint32_t k = 0; k < 84; k += 12) {
-                fetch(3, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+                fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
             }
         }
         if (core < 84) {
             for (uint32_t i = 0; i < wave[0]; ++i) {
-                fetch(15, get_arg_val<uint32_t>(17), wave[2 + i] * 1260 + core, 15, 84);
+                fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), wave[2 + i] * 1260 + core, 15, 84);
             }
         }
     }

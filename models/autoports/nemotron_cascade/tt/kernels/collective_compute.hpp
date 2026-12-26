@@ -30,7 +30,7 @@ inline void collective_sum(uint32_t core) {
     cb_wait_front(34, 4);
     cb_wait_front(35, 1);
     tile_regs_acquire();
-#ifdef FP32_INPUT
+#if defined(FP32_INPUT) || defined(BFP8_DOWN)
     reconfig_data_format_srca(34);
 #endif
     copy_init(34);

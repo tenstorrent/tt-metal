@@ -111,7 +111,7 @@ void kernel_main() {
     if (core < 30) {
         const auto tile = (128 + core / 15) * 1260 + core % 15;
         for (uint32_t k = 0; k < 84; k += 12) {
-            fetch(3, get_arg_val<uint32_t>(16), tile + 15 * k, 12, 15);
+            fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), tile + 15 * k, 12, 15);
         }
     } else if (core >= 96) {
         for (uint32_t k = 0; k < 84; k += 12) {
@@ -120,7 +120,7 @@ void kernel_main() {
     }
     if (core < 84) {
         for (uint32_t e = 128; e < 130; e++) {
-            fetch(51, get_arg_val<uint32_t>(17), e * 1260 + core, 15, 84);
+            fetch<expert_down_bytes>(51, get_arg_val<uint32_t>(17), e * 1260 + core, 15, 84);
         }
     }
 #else

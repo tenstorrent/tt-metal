@@ -38,6 +38,15 @@ def seed(m):
     ttnn.synchronize_device(m.mesh)
 
 
+def weight_tiles(m):
+    up, down = next(layer["aux"][:2] for layer in m.layers if layer["mode"] == "MOE")
+
+    def size(t):
+        return 1088 if t.dtype == ttnn.bfloat8_b else 2048
+
+    return dict(head_tile=size(m.head), up_tile=size(up), down_tile=size(down))
+
+
 def counts(log, batch):
     result = []
     for t in log:
@@ -116,14 +125,7 @@ def run(mesh, options):
                         union.append(counts(log, batch))
                 duration = statistics.median(samples)
                 floor = (
-                    statistics.mean(
-                        sum(
-                            decode(
-                                batch, context, u, head_tile=1088 if m.head.dtype == ttnn.bfloat8_b else 2048
-                            ).values()
-                        )
-                        for u in union
-                    )
+                    statistics.mean(sum(decode(batch, context, u, **weight_tiles(m)).values()) for u in union)
                     * 1000
                     / DRAM
                 )

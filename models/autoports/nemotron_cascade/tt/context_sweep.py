@@ -19,7 +19,7 @@ import ttnn
 
 from ..roofline import DRAM, SPEC, decode, prefill
 from .model import Model, host_tensor
-from .sweep import counts
+from .sweep import counts, weight_tiles
 
 
 def prepare(m, batches, append_guard):
@@ -94,7 +94,7 @@ def branch(m, tokens, context, batch, routes, repeats):
         else:
             torch.testing.assert_close(output, reference, atol=0, rtol=0)
             samples.append(ms)
-    parts = decode(batch, context, union, head_tile=1088 if m.head.dtype == ttnn.bfloat8_b else 2048)
+    parts = decode(batch, context, union, **weight_tiles(m))
     floor = sum(parts.values()) * 1000 / DRAM
     print(
         json.dumps(

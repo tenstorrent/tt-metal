@@ -135,6 +135,14 @@ def run(
         if late:
             specs[15] = (90 - late, ttnn.bfloat16)
             specs[54] = (late, ttnn.bfloat16)
+    if mode == "MOE":
+        if aux[0].dtype == ttnn.bfloat8_b:
+            # Router weights are BF16. Keep its FIFO separate from the experts.
+            specs[55] = (specs[3][0], ttnn.bfloat8_b)
+            specs[3] = (24, ttnn.bfloat16)
+        for cb, tensor in ((53, aux[0]), (15, aux[1]), (51, aux[1]), (54, aux[1])):
+            if cb in specs:
+                specs[cb] = (specs[cb][0], tensor.dtype)
     if full_columns and mode in ("ATTENTION", "LM_HEAD"):
         specs[3] = (84, ttnn.bfloat16)
     if mode == "LM_HEAD":
@@ -204,6 +212,11 @@ def run(
         defines.append(("STAGE_TIMES", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
+    if mode == "MOE":
+        if aux[0].dtype == ttnn.bfloat8_b:
+            defines.append(("BFP8_UP", "1"))
+        if aux[1].dtype == ttnn.bfloat8_b:
+            defines.append(("BFP8_DOWN", "1"))
     if mode == "LM_HEAD" and up.dtype == ttnn.bfloat8_b:
         defines.append(("BFP8_HEAD", "1"))
     if mode == "LM_HEAD" and x.shape[-2] > 32:

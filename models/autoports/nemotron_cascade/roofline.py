@@ -18,7 +18,7 @@ TOP = 6
 DRAM = 512e9
 
 
-def decode(batch, context, unions, *, head_tile=2048):
+def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048):
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
     return {
@@ -32,8 +32,8 @@ def decode(batch, context, unions, *, head_tile=2048):
         "KV": ATTN * batch * context * 128 * 2 * 2,
         "O": ATTN * 1024 * D * 2,
         "router": MOE * (128 * D * 2 + 128 * 4),
-        "shared": MOE * SHARED * 2 * D * HIDDEN * 2,
-        "routed": sum(unions) * 2 * D * HIDDEN * 2,
+        "shared": MOE * SHARED * (D * HIDDEN // 1024) * (up_tile + down_tile),
+        "routed": sum(unions) * (D * HIDDEN // 1024) * (up_tile + down_tile),
         "head": (V // 4 // 32) * (D // 32) * head_tile,
     }
 
