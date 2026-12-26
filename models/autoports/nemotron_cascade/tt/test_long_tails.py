@@ -19,14 +19,17 @@ from .prefix import PromptCache
 from .test_packed import exact, states
 
 
-def test(mesh, *, save_logits=None, compare_logits=None):
+def test(mesh, *, save_logits=None, compare_logits=None, long_prefix=0):
     data = torch.load("/tmp/cascade-reference/bench-context.pt", mmap=True, weights_only=True)
     rows = (data["tokens"] if isinstance(data, dict) else data).flatten().int()
+    if not (0 <= long_prefix <= min(len(rows) - 10240, 1048576 - 2048)) or long_prefix % 1024:
+        raise ValueError("Long prefix must be a multiple of 1024 with room for the continuation and poisoned rows")
+    num_pages = max(24, long_prefix // 128 + 16)
     m = Model(mesh, 16, 1048576, prefix_slots=2)
     try:
         g = DeviceGenerator(m, 16, 1048576)
         g.prefix = PromptCache(16, 2)
-        g.allocate_cache(24, 128)
+        g.allocate_cache(num_pages, 128)
         p = m.prompt
         groups = (p.bulk, *p.intermediate)
         limits = tuple(group.tail_min for group in groups)
@@ -81,7 +84,7 @@ def test(mesh, *, save_logits=None, compare_logits=None):
                 assert packed[4].active == 3
             print("Packed and serial prefill exact", actual.numel(), flush=True)
 
-        table = torch.randperm(23, generator=torch.Generator().manual_seed(8003)).int() + 1
+        table = torch.randperm(num_pages - 1, generator=torch.Generator().manual_seed(8003)).int() + 1
         p.prefill(rows[:128], 0, 6, table, save=18, save_at=128)
 
         def select(counted):
@@ -218,6 +221,37 @@ def test(mesh, *, save_logits=None, compare_logits=None):
                 else:
                     exact(result, control[r], "headless continuation")
         print("headless T1024", [statistics.mean(a) for a in trials], trials, flush=True)
+        if long_prefix:
+            # Exercise multiple updates on all twelve page stripes, and
+            # at 16K or longer also traverse the 96-leaf decode tree twice.
+            def prime(counted):
+                select(counted)
+                start = time.perf_counter()
+                logits = p.prefill(rows[:long_prefix], 0, 6, table, save=18, save_at=long_prefix)
+                print(
+                    "Long prefix",
+                    long_prefix,
+                    "counted",
+                    counted,
+                    "elapsed",
+                    time.perf_counter() - start,
+                    flush=True,
+                )
+                return logits
+
+            baseline = prime(False)
+            assert torch.isfinite(baseline).all()
+            cache = dict(states(m))
+            exact(prime(True), baseline, "long prefix")
+            size = 0
+            for key, tensor in states(m):
+                exact(tensor, cache.pop(key), key)
+                size += tensor.numel()
+            assert not cache
+            print("Long prefix logits and full cache exact", size, flush=True)
+            for length in (255, 511, 1023):
+                compare(long_prefix, length, check_state=length == 1023)
+
         if save_logits:
             with save_logits.open("xb") as stream:
                 torch.save(outputs, stream)
@@ -257,6 +291,12 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--save-logits", type=Path)
     mode.add_argument("--compare-logits", type=Path)
+    parser.add_argument(
+        "--long-prefix",
+        type=int,
+        default=0,
+        help="Also prime this many tokens before tail checks",
+    )
     options = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -267,6 +307,11 @@ if __name__ == "__main__":
         trace_region_size=256000000,
     )
     try:
-        test(device, save_logits=options.save_logits, compare_logits=options.compare_logits)
+        test(
+            device,
+            save_logits=options.save_logits,
+            compare_logits=options.compare_logits,
+            long_prefix=options.long_prefix,
+        )
     finally:
         ttnn.close_mesh_device(device)
