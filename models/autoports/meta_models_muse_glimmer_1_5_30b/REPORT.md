@@ -31,6 +31,16 @@ Class: the test asks more than the API promises on this text. It still counts as
 1 / 2 / 4 users 5.13 / 4.31 / 3.21 tokens per step (after the first 300 tokens 4.34 / 3.83 / 3.03; the fp32 drafter on other replies 4.07 / 3.53 / 2.78),
 21.9 / 21.6 / 21.6 ms per step, so 4.28 / 5.02 / 6.73 ms per token and user against 14.2 / ~15 / ~15 of plain decoding.
 
+## Long evals
+| eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
+|---|---|---|---|---|---|---|---|
+| DeepSWE v1.1, 20 tasks | b7 | **15/20 = 75.0 %** [53.1, 88.8], the same after the audit | at least 11: **met** | 74.1 % (113 tasks, 4 attempts each) | 1.03 h (estimated 4.6 h at 20 tok/s) | 297 with 4 agents, tool time included | 0 of 133548 |
+
+DeepSWE on b7: 1669 requests, no garbled reply, loop, cut-off or special token; no agent timeout, no harness error, no preemption; 98.9 % of 188.8 M prompt tokens from the prefix cache; the largest
+context was 323,862 tokens (median 146,142), beyond the 131K where accuracy is measured so far. Speculation gave 2.9 tokens per cycle and user, with up to 4 users. The scan's one flag, "server down 5 s", is one
+connection that failed within 5 ms while the server answered others, probably an idle connection closed as it was reused; the retry succeeded. By language: Go 5/6, TypeScript 5/6, Python 4/6, Rust 1/1, JavaScript 0/1.
+Differences from the card's setup: 20 of 113 tasks, one attempt each; the rest in evals/EVALS.md.
+
 ## Defects found and fixed in the model
 - **Wrong logits at long contexts with several users, in every build up to b3** (found 2026-12-26 04:48Z, fixed in 917078ee5f4). An SDPA core waited for a
   user's last KV block by comparing 16-bit counters, which fails once its reads are more than 60 blocks behind. On the old kernel
