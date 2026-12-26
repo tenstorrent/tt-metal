@@ -10,18 +10,29 @@
 * loop pass 2 reuses the pass-1 blocks with two-bank attention. Each layer keeps its own history
   and shares one workspace for attention. Completion IDs follow pass order.
 * stage placement (``loop_passes``): a stage running only passes >= 2 (G2) builds its loop layers as shared layers
-  and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it.
+  and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it;
+* media (first rank, eager): image rows read from the media embedding store replace the token embeddings at the
+  chunk's media refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it
+  embeds with DeepSeek's ``TtParallelEmbedding``. The rows are the GLM-5.3-Flash tower's at 6144
+  (``glm53_flash/multimodal``).
 """
 
 from __future__ import annotations
 
 import functools
+from collections import Counter
 from typing import Optional
 
+import numpy as np
+import torch
 from loguru import logger
 from tracy import signpost
 
 import ttnn
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
+from models.demos.common.prefill.media.plan import plan_media_splice
+from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_media
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     LoopStep,
     loop_count,
@@ -36,7 +47,9 @@ from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
+from models.demos.glm53_flash.multimodal import format as media_format
 
 
 def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple]) -> list:
@@ -113,6 +126,15 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 buffer_type=ttnn.BufferType.DRAM,
             )
             self.loop_index_sets = [ttnn.allocate_tensor_on_device(spec, self.mesh_device) for _ in range(num_sets)]
+
+        # Media (first rank): the runtime arms media_refs_hook for one forward, whose image rows are read from
+        # media_embedding_reader; a chunk whose rows cannot be served is reported to chunk_failure_sink (None raises).
+        self.media_embedding_reader = None
+        self.media_refs_hook = None
+        self.chunk_failure_sink = None
+        self.media_failures = Counter()
+        self._media_buffers: Optional[MediaSpliceBuffers] = None
+        self._media_rows = 0  # rows per chip the splice's buffers were built for
 
     def _mtp_ack_base(self) -> int:
         # MTP follows all logical passes even though its local cache follows the physical layers.
@@ -330,6 +352,96 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if read_profiler:
                 ttnn.ReadDeviceProfiler(self.mesh_device)
         return h, indexer_indices
+
+    def forward(self, token_ids, *args, **kwargs):
+        """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
+        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. With
+        ``input_is_embedded`` (MTP's union trunk) it splices that embedding, which the splice never writes."""
+        media_refs, self.media_refs_hook = self.media_refs_hook, None
+        if media_refs:
+            self._check_media()
+            chunk = PrefillChunk(kwargs.get("cache_user_id", 0), kwargs["actual_start"], kwargs["actual_end"])
+            if not kwargs.get("input_is_embedded"):
+                token_ids = ttnn.unsqueeze_to_4D(self.embed(token_ids))
+            token_ids = self._splice_media(token_ids, [chunk], media_refs)
+            kwargs["input_is_embedded"] = True
+        return super().forward(token_ids, *args, **kwargs)
+
+    def _check_media(self) -> None:
+        if not self.is_first_rank:
+            raise ValueError("media is spliced on the first rank only")
+        if self.is_balanced:
+            # plan_media_splice places rows by the block-cyclic chunk layout; a balanced layout reorders positions.
+            raise ValueError("a media splice needs the block-cyclic layout; is_balanced=True does not take media")
+
+    def _splice_media(self, hidden, chunks, media_refs, rows_of=None):
+        """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
+        positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``media_embedding_reader``, and a
+        chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed)."""
+        rows = hidden.shape[2]
+        if self._media_buffers is not None and rows != self._media_rows:
+            raise ValueError(f"the media splice buffers were built for {self._media_rows} rows per chip, not {rows}")
+        failed = {}
+        if rows_of is None:
+            if self.media_embedding_reader is None:
+                raise ValueError("media refs need a media_embedding_reader")
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                media_refs,
+                image_rows(media_format, self.embed.emb_dim),
+                self.chunk_failure_sink,
+                self.media_failures,
+            )
+        if media_refs:
+            sp = tuple(self.mesh_device.shape)[self.sp_axis]
+            plan = plan_media_splice(list(media_refs), list(chunks), rows_of, sp, rows // len(chunks), by_position=True)
+            if self._media_buffers is None:
+                self._media_buffers = MediaSpliceBuffers(
+                    self.mesh_device,
+                    sp=sp,
+                    hidden=self.embed.emb_dim,
+                    s_total=plan.is_img.numel(),
+                    mesh_shape=tuple(self.mesh_device.shape),
+                    sp_axis=self.sp_axis,
+                    tp_axis=self.tp_axis,
+                    by_position=True,
+                )
+                self._media_rows = rows
+            self._media_buffers.refill(plan)
+            hidden = splice_media(hidden, self._media_buffers)
+        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
+        return hidden
+
+    def warm_media(self, refs, chunk_size: int) -> None:
+        """Compile the splice for one chunk (its shapes are fixed by the chunk, not by ``refs``): embed zeros, splice
+        zero rows, free the result. Reads no store and runs no layer. The splice's buffers stay allocated."""
+        shape = tuple(self.mesh_device.shape)
+        sp = shape[self.sp_axis]
+        ids = ttnn.from_torch(
+            torch.zeros(sp, 1, chunk_size // sp, dtype=torch.int32),
+            device=self.mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, mesh_shape=shape, dims=mesh_shard_dims(0, self.sp_axis)
+            ),
+        )
+        zeros = np.zeros((max((ref.num_tokens for ref in refs), default=0), self.embed.emb_dim), np.uint16)
+        hidden = self._splice_media(
+            ttnn.unsqueeze_to_4D(self.embed(ids)),
+            [PrefillChunk(0, 0, chunk_size)],
+            refs,
+            rows_of=lambda ref: zeros[: ref.num_tokens],
+        )
+        ttnn.deallocate(hidden)
+        ttnn.deallocate(ids)
+
+    def release_media(self) -> None:
+        """Free the splice's device buffers. Idempotent."""
+        buffers, self._media_buffers = self._media_buffers, None
+        if buffers is not None:
+            buffers.release()
 
     def forward_packed(self, *args, **kwargs):
         raise NotImplementedError("a packed forward does not run the GLM-5.4 loop; use forward() per chunk")

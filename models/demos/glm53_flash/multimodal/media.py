@@ -1,0 +1,201 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""GLM-5.4 media module for the encoder service: GLM-5.3-Flash's image processor and vision tower, projected to 6144.
+
+GLM-5.4's own vision tower is not wired in yet. Until it is, images go through Flash's processor
+(HF ``Glm5NextImageProcessor``, whose defaults are Flash's ``processor_config.json``, with its token budget bound to
+the tower's cap) and Flash's tower with ``out_hidden_size=6144`` on seeded synthetic weights
+(``synthetic_vision_weights``), and the prompt uses Flash's image token: its chat template renders
+``<|begin_of_image|><|image|><|end_of_image|>``, and ``expansion`` gives the number of image tokens the one
+``<|image|>`` expands to.
+
+load builds the tower on the chip that the service opened. encode runs it on each image and writes the image's stored
+value (format.py). With model_options.stub_embeddings, encode writes stand-in embeddings instead and needs no chip.
+Only load and encode import ttnn, so a process that only prepares images runs without it.
+"""
+
+import gc
+import hashlib
+import traceback
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torchvision.transforms.v2 import functional as tvF
+from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
+
+from models.demos.glm53_flash.multimodal import format as media_format
+from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MERGE_TOKENS
+from models.demos.glm53_flash.tt.vllm_config import DEFAULT_VISION_BATCH_PATCHES
+
+HIDDEN = 6144  # the tower's out_hidden_size: GLM-5.4's (and GLM-5.3's) embedding width
+# An image is scaled down to at most the served tower's per-call cap rather than split into row bands, which restart
+# the rotary positions.
+MAX_PATCHES = DEFAULT_VISION_BATCH_PATCHES
+
+
+def _clear_frames(error: BaseException) -> None:
+    """Clear the local variables of the frames in error's traceback, and in those of the errors it chains.
+
+    The frames of a failed load or encode hold the tower's device tensors. The tracebacks still show their lines.
+    """
+    pending, seen = [error], set()
+    while pending:
+        error = pending.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        traceback.clear_frames(error.__traceback__)
+        pending += [error.__cause__, error.__context__]
+
+
+@dataclass(frozen=True)
+class GLMImage:
+    pixels: np.ndarray
+    """Resized and padded RGB image, uint8 [3, height, width]; height and width are multiples of 28."""
+
+    @property
+    def grid(self) -> tuple[int, int]:
+        """Patch rows and columns (14x14 patches)."""
+        return self.pixels.shape[1] // 14, self.pixels.shape[2] // 14
+
+    @property
+    def n_patches(self) -> int:
+        return self.grid[0] * self.grid[1]
+
+    @property
+    def n_tokens(self) -> int:
+        return self.n_patches // MERGE_TOKENS
+
+
+def _stub_rows(item: GLMImage, hidden: int) -> np.ndarray:
+    """Stand-in embeddings for item, seeded by its pixels: bf16 bits as uint16, [n_tokens, hidden]."""
+    digest = hashlib.sha256(np.asarray(item.pixels.shape).tobytes() + item.pixels.tobytes()).digest()
+    gen = torch.Generator().manual_seed(int.from_bytes(digest[:8], "little"))
+    rows = torch.randn(item.n_tokens, hidden, generator=gen) * 0.02
+    return rows.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+
+
+class GLM54Media:
+    """The GLM-5.4 media module that the encoder service calls.
+
+    The encoder service must not call load, encode or close from several threads at once.
+    """
+
+    def __init__(self, hf_config: dict):
+        hidden = hf_config.get("text_config", hf_config)["hidden_size"]
+        if hidden != HIDDEN:
+            raise ValueError(f"the tower projects to {HIDDEN}; the model's hidden_size is {hidden}")
+        self.hidden = HIDDEN
+        self.placeholder_token_ids = {"image": IMAGE_TOKEN_ID}
+        self.device_params = {}  # one chip, no fabric, no trace
+        self._processor = Glm5NextImageProcessor(max_image_tokens=MAX_PATCHES // MERGE_TOKENS)
+        self._stub = False
+        self._tower = None
+
+    def prepare_image(self, image) -> GLMImage:
+        """The processor's RGB conversion, resize and pad, as uint8: normalizing and patchifying wait for encode."""
+        p = self._processor
+        rgb = tvF.pil_to_tensor(p.convert_to_rgb(image)).unsqueeze(0)
+        resized = p.resize(
+            rgb,
+            resample=p.resample,
+            factor=p.patch_size * p.merge_size * p.patch_expand_factor,
+            temporal_factor=p.temporal_patch_size,
+            min_image_tokens=p.min_image_tokens,
+            max_image_tokens=p.max_image_tokens,
+        )
+        return GLMImage(resized[0].numpy())
+
+    def expansion(self, item: GLMImage) -> list[tuple[int, int]]:
+        return [(IMAGE_TOKEN_ID, item.n_tokens)]
+
+    def stored_nbytes(self, item: GLMImage) -> int:
+        return media_format.stored_nbytes(item.n_tokens, self.hidden)
+
+    def pixel_values(self, item: GLMImage) -> tuple[torch.Tensor, torch.Tensor]:
+        """The processor's ``pixel_values`` [n_patches, 1176] and ``image_grid_thw`` [1, 3] of item."""
+        p = self._processor
+        x = p.rescale_and_normalize(
+            torch.from_numpy(item.pixels).unsqueeze(0), True, p.rescale_factor, True, p.image_mean, p.image_std
+        )
+        patches, grid_h, grid_w = p.patchify(x, p.patch_size, p.merge_size, p.temporal_patch_size)
+        return patches[0], torch.tensor([[1, grid_h, grid_w]])
+
+    def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
+        """Build the tower on mesh_device (one chip, opened with device_params) and compile it for every patch bucket.
+
+        weights_path is not read: the tower runs on seeded synthetic weights (options["seed"], default 0).
+        options["stub_embeddings"] makes encode write stand-in embeddings, with no chip. If the build or the warm-up
+        fails, load frees what it put on the chip before it raises.
+        """
+        if kind not in self.placeholder_token_ids:
+            raise ValueError(f"GLM-5.4 does not accept {kind}")
+        if self._stub or self._tower is not None:
+            raise RuntimeError("load after load: close first")
+        if options.get("stub_embeddings"):
+            self._stub = True
+            return
+        if mesh_device is None:
+            raise ValueError("mesh_device is None: load runs the tower on the chip that the caller opened")
+        from models.demos.glm53_flash.tt.multimodal import (
+            VISION_PATCH_BUCKET,
+            _tower_call,
+            release_vision_tower,
+            vision_pad_patches,
+        )
+        from models.demos.glm53_flash.tt.vision import GLM53VisionConfig, TtVisionTower, synthetic_vision_weights
+
+        try:
+            cfg = GLM53VisionConfig(out_hidden_size=HIDDEN)
+            self._tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=options.get("seed", 0)))
+            for n in range(VISION_PATCH_BUCKET, MAX_PATCHES + 1, VISION_PATCH_BUCKET):  # every padded shape encode runs
+                grid = torch.tensor([[1, 32, n // 32]])
+                _tower_call(self._tower, torch.zeros(n, cfg.patch_dim), grid, pad_to=vision_pad_patches(n))
+        except BaseException as error:
+            tower, self._tower = self._tower, None
+            if tower is not None:
+                release_vision_tower(tower)
+            _clear_frames(error)
+            gc.collect()
+            raise
+
+    def encode(self, items: list[GLMImage], out: list[memoryview]) -> None:
+        """Write each item's stored value into its slot in out: format.Header("image"), then its tokens' embeddings.
+
+        A slot is a writable, C-contiguous memoryview of stored_nbytes(item) bytes. Every slot is checked before
+        anything is written. If encode raises, the caller must not use the slots of that call.
+        """
+        for item, buf in zip(items, out, strict=True):
+            if buf.readonly or not buf.c_contiguous or buf.nbytes != self.stored_nbytes(item):
+                raise ValueError(
+                    f"a slot of {buf.nbytes} B (readonly={buf.readonly}, c_contiguous={buf.c_contiguous}) for an image "
+                    f"of {item.n_tokens} tokens: encode needs a writable, C-contiguous {self.stored_nbytes(item)} B"
+                )
+        if not (self._stub or self._tower is not None):
+            raise RuntimeError("encode before load, or after close")
+        for item, buf in zip(items, out):
+            buf = buf.cast("B")
+            media_format.Header(media_format.MediaKind.IMAGE).write(buf)
+            rows = media_format.embeddings(buf, self.hidden)
+            rows[:] = _stub_rows(item, self.hidden) if self._stub else self._embeddings(item)
+
+    def _embeddings(self, item: GLMImage) -> np.ndarray:
+        """The tower's [n_tokens, hidden] embeddings of item, bf16 bits as uint16."""
+        from models.demos.glm53_flash.tt.multimodal import _tower_call, vision_pad_patches
+
+        try:
+            (rows,) = _tower_call(self._tower, *self.pixel_values(item), pad_to=vision_pad_patches(item.n_patches))
+        except BaseException as error:
+            _clear_frames(error)
+            raise
+        return rows.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+
+    def close(self) -> None:
+        """Free the tower's device tensors. The chip is the caller's: close leaves it open."""
+        tower, self._tower, self._stub = self._tower, None, False
+        if tower is not None:
+            from models.demos.glm53_flash.tt.multimodal import release_vision_tower
+
+            release_vision_tower(tower)
