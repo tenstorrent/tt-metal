@@ -46,6 +46,8 @@ constexpr std::uint8_t BFD_ID_UNP2_SLICE1 = 26;
 std::uint32_t volatile* const cfg = reinterpret_cast<std::uint32_t volatile*>(TENSIX_CFG_BASE);
 // Points to the buffer table
 buffer_descriptor_u volatile* const bd_table = reinterpret_cast<buffer_descriptor_u volatile*>(cfg + BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_ADDR32);
+// Local SRAM shadow of word 0 (tile format + base) so callers can query a programmed BFD without reading MMIO cfg space.
+inline std::uint32_t bd_table_word0_shadow[32] = {};
 
 /**
  * @brief helper function used to compute z-dim for buf_desc from TensorShape.
@@ -136,6 +138,7 @@ inline void program_bfd(const TensorShape& tensor_shape, const std::uint32_t l1_
             (ckernel::TRISC_ID == 3 && BFD_ID >= BFD_ID_PACK1 && BFD_ID <= BFD_ID_UNP2_SLICE1),
         "BFD id not owned by the compiling thread (math owns none)");
     const auto buf_desc = construct_buf_desc<MODE>(tensor_shape, l1_base_addr, l1_data_format);
+    bd_table_word0_shadow[BFD_ID] = buf_desc.words[0];
     bd_table[BFD_ID].words[0] = buf_desc.words[0];
     bd_table[BFD_ID].words[1] = buf_desc.words[1];
     bd_table[BFD_ID].words[2] = buf_desc.words[2];
