@@ -1,4 +1,4 @@
-Current item — expert wave critical path | 2026-12-26T03:57:04Z | Next — select precision probe for served accuracy | B1 32768 DRAM 57.92%
+Current item — integrate six-slice batched decode | 2026-12-26T03:58:10Z | Next — confirm packed precision and routing | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -323,3 +323,6 @@ Mean marker interval 0.904 µs.
 | Total | 36730.15 | 17726.26 | 19003.90 |
 
 Mean marker interval 0.901 µs.
+
+* 6ab0b8a5390 tested six-slice schedules on layers 1 and 22. Traced B16 µs 1434/1152 baseline, 1146/904 with full windows and pulls, 1059/829 with direct writes. Five valid rows 847/695 down to 590/511. All-zero batch regressed 258/260 to 273/274, a case without usable decode results. B32 2438/2068 down to 1477/1225. All output bits matched on all ranks including after repeated traces. Adopt direct writes in batched expert programs, estimated 7.55 ms B16 gain at 32768 (27% of 27.65 ms), greater than the initial 4.64 ms aim. Check the joined layer, caches and concurrent responses.
+* be89bf34c3b long GQA on separate K and V NoCs. At 1048576 cached tokens, per layer B1 2169→1385 µs and B16 33060→21160 µs. Error against fp32 at position 1048575 relative L2 0.001776 and every B4/B8/B16 row matches B1 exactly. B16 after 32768 1112→858 µs. Use split for long batches, leaving B1 32768 unsplit at ~176 µs.

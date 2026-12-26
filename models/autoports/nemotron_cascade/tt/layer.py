@@ -65,7 +65,7 @@ def run(
     timing=None,
     embeddings=None,
     route_union=False,
-    union_wave=0,
+    union_wave=None,
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
@@ -101,6 +101,8 @@ def run(
     if timing is not None:
         specs[36] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
+    if union_wave is None:
+        union_wave = 2 if route_union else 0
     if union_wave:
         assert route_union and union_wave in (1, 2)
         # A complete K column of up and all six down slices fit at once.
