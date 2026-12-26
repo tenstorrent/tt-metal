@@ -15,7 +15,8 @@ from models.demos.blackhole.deepseek_v41_flash.tt import tier_io as TIO
 
 
 class BlockJob:
-    def __init__(self, ix, tier, items, dup, need, ar, gen):
+    def __init__(self, ix, tier, items, dup, need, ar, gen, hwant=None):
+        self.hwant = hwant  # (TierDemand, kind): a halo record read in the same ids upload / events as the blocks
         self.ix, self.tier, self.items, self.dup, self.need, self.ar, self.gen = (
             ix,
             tier,
@@ -68,11 +69,29 @@ class BlockJob:
             else:
                 self._finish(d, True)
         c_["tier_demoted"] += n
+        if self.hwant is not None:
+            self._commit_halo()
         c_["tier_us_blocks"] = c_.get("tier_us_blocks", 0) + int(1e6 * (time.perf_counter() - t0))
         c_["tier_worker_jobs"] += 1
         if ix.tier_gen != self.gen:
             tier.wipe()
             c_["tier_flush_wiped"] += 1
+
+    def _commit_halo(self):
+        d, kind = self.hwant
+        ix, c_ = self.ix, self.ix.counters
+        self.hwant = None
+        ok = False
+        if ix.tier_gen == self.gen:
+            try:
+                ok = self.tier.demote_halo(
+                    TIO.JobIO(halos={(kind, d.digest): self.ar.halo()}), kind, d.digest, b_zone=d.b_zone
+                )
+            except Exception:  # noqa: BLE001
+                ok = False
+            c_["tier_demote_halos" if ok else "tier_demote_fail"] += 1
+        c_["tier_worker_halo_jobs"] += 1
+        ix.tier_halo_landed(d, kind)
 
     def _finish(self, d, ok):
         self.finished.add(d.digest)
@@ -82,6 +101,10 @@ class BlockJob:
         if self.ar is not None:
             self.ar.abort(why)
         self.ix.counters["tier_worker_aborted"] += 1
+        if self.hwant is not None:  # (given up: the block finishes without that record)
+            d, kind = self.hwant
+            self.hwant = None
+            self.ix.tier_halo_landed(d, kind)
         self.ix.tier_requeue([d for d in self.items if d.digest not in self.finished])
 
 

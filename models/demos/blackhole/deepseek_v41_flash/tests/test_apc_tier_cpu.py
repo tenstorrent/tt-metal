@@ -131,7 +131,7 @@ class DevIO(AP.LocatedIO, T.DeviceTierIO):
         self.pend[kind] += 1
         return FakeAsync(self, kind, payload, n)
 
-    def read_set_async(self, locs):
+    def read_set_async(self, locs, halo=None):
         locs = list(locs)
         assert 0 < len(locs) <= self.nb_async and len({l.row for l in locs}) == 1
         assert self.pend["sets"] == 0, "split read while another one owns the staging"
@@ -145,16 +145,27 @@ class DevIO(AP.LocatedIO, T.DeviceTierIO):
             ).copy()
             for l in locs
         ]
-        return self._ar("sets", pay, len(locs))
+        ar = self._ar("sets", pay, len(locs))
+        if halo is not None:
+            kind, hl = halo
+            slot = hl.halo_a if kind == "a" else hl.halo_b
+            assert slot >= 0 and self.pend["halo"] == 0
+            self.calls.append(("folded_halo", kind))
+            ar.kinds = ("sets", "halo")
+            self.pend["halo"] += 1
+            ar.hpay = np.frombuffer(self.dev.halos[(hl.row, kind, slot)], dtype=np.uint8).copy()
+        return ar
 
-    def read_halo_async(self, kind, digest):
-        l = self.loc(digest)
+    def read_halo_async(self, kind, digest, loc=None):
+        l = loc or self.loc(digest)
         slot = l.halo_a if kind == "a" else l.halo_b
         if slot < 0:
             return None
         assert self.pend["halo"] == 0
         self.calls.append(("read_halo_async", digest))
-        return self._ar("halo", np.frombuffer(self.dev.halos[(l.row, kind, slot)], dtype=np.uint8).copy(), 1)
+        ar = self._ar("halo", None, 1)
+        ar.hpay = np.frombuffer(self.dev.halos[(l.row, kind, slot)], dtype=np.uint8).copy()
+        return ar
 
     def write_block(self, digest, src, meta):
         if self._pre("write_block", digest):
@@ -178,14 +189,15 @@ class DevIO(AP.LocatedIO, T.DeviceTierIO):
 
 class FakeAsync:
     def __init__(self, io, kind, payload, n):
-        self.io, self.kind, self.payload, self.n, self.landed = io, kind, payload, n, False
+        self.io, self.kinds, self.payload, self.n, self.landed, self.hpay = io, (kind,), payload, n, False, None
 
     def wait(self, timeout=None):
         if not self.landed:
             if not self.io.hold.wait(timeout if timeout else 10.0):
                 return False
             self.landed = True
-            self.io.pend[self.kind] -= 1
+            for k in self.kinds:
+                self.io.pend[k] -= 1
         return True
 
     def abort(self, why=None):
@@ -195,7 +207,7 @@ class FakeAsync:
         return self.payload
 
     def halo(self):
-        return self.payload
+        return self.hpay
 
 
 class FakePool:
@@ -1855,3 +1867,33 @@ def test_inline_read_waits_for_a_split_read_in_flight_before_using_the_staging(m
         io._acv.notify_all()
     th.join(5)
     assert done == [True]
+
+
+def test_async_flush_folds_a_waiting_halo_record_into_the_next_block_set(mk):
+    w = mk()
+    wk = _worker()
+    t1, t2 = toks(11, 2100), toks(12, 2100)
+    w.prefill(0, "A", t1, flush=False)
+    assert w.idx.tier_flush_async(wk) == 4  # (A's blocks: the set has no halo to carry yet)
+    assert wk.drain(5) and len(w.idx._tier_hw) == 4  # the 4 records of A wait for their reads
+    w.prefill(1, "B", t2, flush=False)
+    w.io.calls.clear()
+    assert w.idx.tier_flush_async(wk) == 4  # B's set carries one of A's records in the same job
+    assert ("folded_halo", "a") in w.io.calls and not [c for c in w.io.calls if c[0] == "read_halo_async"]
+    assert wk.drain(5)
+    assert w.idx.counters["tier_worker_enq_halos"] == 1 and w.idx.counters["tier_worker_halo_jobs"] == 1
+    n = _drain_async(w, wk)
+    assert w.idx.tier_pending() == 0 and not w.idx._tier_hw
+    for t in (t1, t2):
+        ds = w.digests(t, 2048)
+        assert all(w.tier.has("k", d) and w.tier.has("a", d) for d in ds)
+    for t in (t1, t2):
+        d0 = w.digests(t, 512)[0]
+        ls = w.tier.acquire([("a", d0)])
+        try:
+            assert bytes(ls[0].view) == pat("a", d0, HB)
+        finally:
+            ls[0].release()
+    assert all(b.tpin == 0 and b.halo_pins == 0 for r in w.idx._rows for b in r.blocks.values())
+    w.idx.check()
+    wk.close()

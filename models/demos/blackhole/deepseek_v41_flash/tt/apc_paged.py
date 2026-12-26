@@ -1064,24 +1064,11 @@ class BlockIndex:
         t0 = time.perf_counter()
         n_enq = 0
         gen = self.tier_gen
+        want = None
         if worker.has_room() and io.async_free("halo"):
-            w = self.tier_halo_next()
-            if w is not None:
-                d, kind = w
-                ar = None
-                try:
-                    io.set_locs({d.digest: d.loc})
-                    ar = io.read_halo_async(kind, d.digest)
-                except Exception:  # noqa: BLE001
-                    c_["tier_demote_fail"] += 1
-                if ar is None:
-                    self.tier_halo_landed(d, kind)
-                elif worker.submit(TJ.HaloJob(self, tier, d, kind, ar, gen)):
-                    c_["tier_worker_enq_halos"] += 1
-                else:
-                    ar.abort()
-                    self.tier_halo_unpop(d, kind)
-                    c_["tier_worker_refused"] += 1
+            want = (
+                self.tier_halo_next()
+            )  # (the record is the scarce state: it goes first, in the set's ids upload when a set is read too)
         if not (worker.has_room() and io.async_free("sets")):
             c_["tier_worker_busy"] += 1
         elif self._tier_q:
@@ -1098,20 +1085,39 @@ class BlockIndex:
                 ar = None
                 try:
                     if need:
-                        ar = io.read_set_async([d.loc for d in need])
+                        ar = io.read_set_async([d.loc for d in need], halo=(want[1], want[0].loc) if want else None)
                 except Exception:  # noqa: BLE001 - the blocks go back to the queue, the next tick tries again
                     c_["tier_prefetch_fail"] += 1
                     self._tier_requeue(items)
                     items = []
                 if items:
-                    if worker.submit(TJ.BlockJob(self, tier, items, dup, need, ar, gen)):
+                    folded = want if (want is not None and ar is not None) else None
+                    if worker.submit(TJ.BlockJob(self, tier, items, dup, need, ar, gen, hwant=folded)):
                         n_enq += len(items)
                         c_["tier_worker_enq_blocks"] += len(items)
+                        if folded is not None:
+                            c_["tier_worker_enq_halos"] += 1
+                            want = None
                     else:
                         if ar is not None:
                             ar.abort()
                         self._tier_requeue(items)
                         c_["tier_worker_refused"] += 1
+        if want is not None:  # (no set to carry it: a halo-only read)
+            d, kind = want
+            ar = None
+            try:
+                ar = io.read_halo_async(kind, d.digest, loc=d.loc)
+            except Exception:  # noqa: BLE001
+                c_["tier_demote_fail"] += 1
+            if ar is None:
+                self.tier_halo_landed(d, kind)
+            elif worker.submit(TJ.HaloJob(self, tier, d, kind, ar, gen)):
+                c_["tier_worker_enq_halos"] += 1
+            else:
+                ar.abort()
+                self.tier_halo_unpop(d, kind)
+                c_["tier_worker_refused"] += 1
         c_["tier_us_enqueue"] = c_.get("tier_us_enqueue", 0) + int(1e6 * (time.perf_counter() - t0))
         return n_enq
 

@@ -77,17 +77,33 @@ class FakeOps:
         self._do(run)
         return object()
 
-    def gather(self, pool, ids, out, n, c0, row_b):
+    def set_ids_segs(self, dev_ids, segs):
+        self.calls.append(("set_ids_segs", len(segs)))
+        segs = [(r, off, np.array(v)) for r, off, v in segs]
+
+        def run():
+            for (r, c), a in dev_ids.arr.items():
+                a[:] = SKIP
+                for row, off, vals in segs:
+                    if r == row:
+                        a[0, off : off + len(vals)] = vals
+
+        self._do(run)
+        return object()
+
+    def gather(self, pool, ids, out, n, c0, row_b, ids_off=None, nmax=None):
         assert pool.arr[(0, 0)].shape[1] == row_b == out.shape[-1]
-        assert c0 % 16 == 0 and c0 + n <= ids.shape[-1]
+        io_ = int(ids_off or 0)
+        assert c0 % 16 == 0 and io_ % 16 == 0 and io_ + c0 + n <= ids.shape[-1]
+        assert nmax is None or n <= nmax
         self.calls.append(("gather", n, c0))
 
         def run():
             for k, a in pool.arr.items():
                 i_ = ids.arr[k][0]
                 for i in range(n):
-                    if i_[c0 + i] != SKIP:
-                        out.arr[k][c0 + i] = a[i_[c0 + i]]
+                    if i_[io_ + c0 + i] != SKIP:
+                        out.arr[k][c0 + i] = a[i_[io_ + c0 + i]]
 
         self._do(run)
 
@@ -849,3 +865,66 @@ def test_async_abort_still_waits_for_the_landing_so_the_staging_is_never_reused_
     ar = io.read_set_async(list(locs.values()))
     ar.abort("shutdown")
     assert io.async_free("sets") and ar.landed
+
+
+def test_split_read_uses_one_ids_upload_and_carries_a_halo_record_in_the_same_job():
+    io, apc, ops, pool = make_apc(lazy=True)
+    io.build()
+    locs = _blocks(NPAGES // 4)
+    hl = AP.TierLoc(2, (), -1, 3, 1)  # the halo record lives on ANOTHER mesh row than the blocks
+    io.set_locs({**locs, "h": hl})
+    direct, dh = {}, {}
+    for d in locs:
+        b = bytearray(829440)
+        assert io.read_block(d, memoryview(b))
+        direct[d] = bytes(b)
+    for kind in "ab":
+        hb = bytearray(TS.HALO_PAYLOAD_BYTES)
+        l2 = AP.TierLoc(2, (), -1, 3, 1)
+        assert io.read_halo(kind, "h", memoryview(hb))
+        dh[kind] = bytes(hb)
+    names = list(locs)[: io.async_blocks()]
+    for kind in "ab":
+        ops.calls.clear()
+        ar = io.read_set_async([locs[d] for d in names], halo=(kind, hl))
+        kinds = [c[0] for c in ops.calls]
+        assert (
+            kinds.count("set_ids_segs") == 1 and "set_ids" not in kinds
+        )  # ONE ids upload for the blocks and the record
+        assert not io.async_free("sets") and not io.async_free("halo")
+        assert ar.wait(5.0) and io.async_free("sets") and io.async_free("halo")
+        assert [bytes(o) for o in ar.blocks()] == [direct[d] for d in names]
+        assert bytes(ar.halo()) == dh[kind], kind
+    # a plain set read carries no halo and leaves its staging free
+    ar = io.read_set_async([locs[names[0]]])
+    assert io.async_free("halo") and ar.wait() and ar.h_halo is None
+
+
+def test_merged_ids_offsets_and_the_split_gathers_never_touch_the_other_segments():
+    io, apc, ops, pool = make_apc(lazy=False)
+    io.build()
+    st = io.sb if io.sb is not None else io.s1
+    lay = io.lay
+    assert st.rd_key_off == st.nb * lay.lat_rows and st.rd_halo_off == st.rd_key_off + lay.key_rows(st.nb)
+    assert st.rd_key_off % 16 == 0 and st.rd_halo_off % 16 == 0
+    locs = _blocks(NPAGES // 4)
+    io.set_locs(locs)
+    ar = io.read_set_async(list(locs.values())[:3])
+    assert ar.wait()
+    ids = st.rd_ids.arr[(1, 0)][0]
+    assert (ids[st.rd_key_off : st.rd_key_off + 8] != SKIP).any() and (ids[: 3 * lay.lat_rows] != SKIP).all()
+    assert (ids[3 * lay.lat_rows : st.rd_key_off] == SKIP).all()  # the unused latent ids are SKIP
+
+
+def test_offset_gather_kernel_is_the_plain_gather_plus_an_ids_offset():
+    import os
+
+    d = os.path.join(os.path.dirname(TIO.__file__), "paged_kernels")
+    a = open(os.path.join(d, "row_gather_raw.cpp")).read().splitlines()
+    b = open(os.path.join(d, "row_gather_raw_o.cpp")).read()
+    assert "ids_off = get_common_arg_val<uint32_t>(6)" in b and "(ids_off + c0) * 4" in b
+    body = [l for l in a if l.strip() and not l.lstrip().startswith("//")]
+    for l in body:  # every code line of the plain kernel is in the offset one (except the two lines the offset changes)
+        if "c0 = get_common_arg_val<uint32_t>(4)" in l or "offset_bytes = c0 * 4" in l:
+            continue
+        assert l in b, l
