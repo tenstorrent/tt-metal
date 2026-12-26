@@ -86,6 +86,7 @@ void ring(bool all, uint32_t tiles) {
             if (land) {
                 cb_reserve_back(CB_IN, 8 * R);
                 cb_push_back(CB_IN, 8 * R);
+                if ((DBG & 4) && seq == 0) ts(100 + rx);
                 rx++;
             }
         }
@@ -93,6 +94,7 @@ void ring(bool all, uint32_t tiles) {
         if (tx < ntx && tx < rx && q < *crd + IN_SLOTS) {
             noc_async_write(in + ((seq + tx) % IN_SLOTS) * SLOT, at_xy(rdn, in + (q % IN_SLOTS) * SLOT), bytes);
             inc_xy(rdn, get_semaphore(SEM_RARR));
+            if ((DBG & 4) && seq == 0) ts(200 + tx);
             tx++;
         }
     }
@@ -277,6 +279,12 @@ void kernel_main() {
         pulled[h] = word(7)[h];
     }
     ts(0);
+    if (DBG & 8) {
+        tok_wait(CB_TC);
+        ts(1);
+        *word(4) = ts_i;
+        return;
+    }
     {  // the call's control pages and the constant tiles
         const InterleavedAddrGen<true> gc = {.bank_base_address = get_common_arg_val<uint32_t>(NL + 1), .page_size = CTRL_BYTES};
         for (uint32_t h = 0; h < NH; ++h) noc_async_read(gc.get_noc_addr(h), ar + O_CTRL + h * CTRL_BYTES, CTRL_BYTES);

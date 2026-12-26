@@ -147,8 +147,7 @@ ALWI uint32_t groups_left() {
 ALWI uint32_t at_group(uint32_t g, uint32_t left) { return g * 24 - (g >= left ? W_SLOTS * 24 : 0); }
 
 // Ring blocks added up in DEST before the fp32 pack: packing with L1 accumulation costs about as much as the product
-// of one 6 to 8 K-tile block. IN_SLOTS and the blocks of every stage are multiples of it, so a batch never wraps.
-constexpr uint32_t BB = 2;
+// of one 6 to 8 K-tile block. BB blocks at a time; IN_SLOTS and the blocks of every stage are multiples of it, so a batch never wraps.
 struct Blk { uint32_t in, k; };  // first activation tile; first K-tile counted from the weight CB's read pointer
 
 // sum over the batch of [R, ks] x [ks, cols], weight groups from the read pointer on; added up in P + base
@@ -575,6 +574,13 @@ void kernel_main() {
     role = get_arg_val<uint32_t>(3);
     h0 = get_arg_val<uint32_t>(4);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_IN, CB_W, CB_A32);
+    if (DBG & 8) {  // the weight stream alone
+        const uint32_t n = NL * NH * (156 + (s < 24 ? 26 : 0) + ((4 * h0) % 3 ? 12 : 11));
+        for (uint32_t g = 0; g < n; ++g) { cb_wait_front(CB_W, 24); cb_pop_front(CB_W, 24); }
+        packed();
+        tc_push();
+        return;
+    }
     td_wait();
     for (uint32_t h = 0; h < NH; ++h) {
         const uint32_t c = h * CTRL_BYTES / 4;

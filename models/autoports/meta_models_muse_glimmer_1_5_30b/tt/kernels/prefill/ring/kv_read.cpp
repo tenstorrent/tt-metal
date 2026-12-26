@@ -5,6 +5,7 @@
 // the chunk's own blocks last (after the KV cores have written them). The list of physical blocks is a DRAM page.
 #include "dm.hpp"
 void kernel_main() {
+    if (DBG & 8) return;
     const InterleavedAddrGen<true> gl = {.bank_base_address = get_common_arg_val<uint32_t>(NL), .page_size = LIST_BYTES};
     const uint32_t list = get_write_ptr(CB_A32);  // per half-chunk 5 words: counts of sliding / global, new blocks, first ids; 15: words used
     noc_async_read(gl.get_noc_addr(0), list, 64);

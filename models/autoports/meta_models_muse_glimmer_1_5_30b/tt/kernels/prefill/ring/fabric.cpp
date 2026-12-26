@@ -17,6 +17,7 @@ using Hdr = tt::tt_fabric::LowLatencyPacketHeader;
 constexpr uint32_t NCL = 52, NB = 8, PKT = 8192, QB = 2 * R * 2048;  // clients, ring slots, packet, quarter bytes
 
 void kernel_main() {
+    if (DBG & 8) return;
     using namespace tt::tt_fabric;
     size_t a = 0;
     const uint32_t sync = get_arg_val<uint32_t>(a++);

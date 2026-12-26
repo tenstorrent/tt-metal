@@ -6,12 +6,12 @@
 // a group to its compute kernel when it lands and forwards it to the next core of the chain (same ring slot).
 #include "dm.hpp"
 
-constexpr uint32_t SLOT = 24 * 1088, NS = W_SLOTS, TRIDS = 4, BURST = 16384;
+constexpr uint32_t SLOT = 24 * 1088, NS = W_SLOTS, TRIDS = W_TRIDS, BURST = 16384;
 
 void kernel_main() {
     if (DBG & 2) return;
     const uint32_t s = get_arg_val<uint32_t>(0);
-    const bool reader = get_arg_val<uint32_t>(1), has_dn = get_arg_val<uint32_t>(2);
+    const bool reader = get_arg_val<uint32_t>(1), has_dn = W_FWD && get_arg_val<uint32_t>(2);
     const uint32_t up = get_arg_val<uint32_t>(3), dn = get_arg_val<uint32_t>(4);
     const uint32_t base = get_write_ptr(CB_W);
     vu32* arr = sem_ptr(SEM_WARR);
@@ -57,7 +57,7 @@ void kernel_main() {
                 noc_async_read_set_trid(trid);
                 for (uint32_t o = 0, n = 24 * tb; o < n; o += BURST) {
                     const uint32_t len = n - o < BURST ? n - o : BURST;
-                    noc_async_read_one_packet_set_state<true>(na, len, bank & 3);
+                    noc_async_read_one_packet_set_state<true>(na, len, W_VC ? s & 3 : bank & 3);
                     noc_async_read_one_packet_with_state_with_trid<false, false>(na, a + o, dst + o, trid);
                 }
                 issued++;

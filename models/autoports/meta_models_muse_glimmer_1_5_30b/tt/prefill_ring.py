@@ -65,8 +65,11 @@ def crs(cores):
 
 
 # ---- the activation ring of a team: streams in the order the blocks travel (NoC1 runs towards -x, -y). The order is the
-# same in all teams because the four cores of a weight chain consume one stream.
-RING = LEFT[::-1] + RIGHT[::-1] + MID[3:] + MID[:3]
+# same in all teams because the four cores of a weight chain consume one stream. NoC1 routes y, then x: a hop's x links are
+# in the row of its destination. Middle columns (6, 5, 4), right column, left column, back: x only falls until the wrap,
+# and only the hop from (4, .) into the right column, on row 8, is shared by the four teams.
+_down = [8, 7, 6, 5, 4, 3, 2, 1, 0, 9]
+RING = MID[5:2:-1] + MID[2::-1] + [RIGHT[y] for y in _down] + [LEFT[y] for y in _down]
 RPOS = {s: i for i, s in enumerate(RING)}
 
 
@@ -253,7 +256,8 @@ class Prefill:
              "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
-        d |= {"EXP_FAST": self.fid["EXP"], "DBG": self.fid["DBG"]} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
+        d |= {"EXP_FAST": self.fid["EXP"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
+              "W_FWD": int(os.environ.get("PF_FWD", 1)), "BB": int(os.environ.get("PF_BB", 2))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
         defs = [(k, str(v)) for k, v in d.items()]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
         fmt = lambda n, dt, pg: ttnn.CBFormatDescriptor(CB[n], dt, pg)  # noqa: E731
@@ -386,6 +390,8 @@ def print_profile(pf, chips=(0,)):
         assert len(d) == 104 and (d[:, 16] == n).all(), (len(d), n)
         t = d[:, 256 : 256 + 2 * n].reshape(104, n, 2)
         t0 = t[:, 0, 1].min()
+        if os.environ.get("PF_HOPS"):  # with PF_DBG=4: every hop of the first ring
+            torch.save(t, os.environ["PF_HOPS"])
         prev = 0.0
         for i in range(n):
             u = (t[:, i, 1] - t0).float() / 1350
