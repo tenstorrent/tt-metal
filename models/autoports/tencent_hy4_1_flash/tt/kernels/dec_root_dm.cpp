@@ -6,6 +6,7 @@ using bnd::H_K; using bnd::H_P; using bnd::H_STATS; using bnd::word_of;
 using bnd::PL_AA; using bnd::PL_BASE; using bnd::PL_FD; using bnd::PL_K; using bnd::PL_M; using bnd::PL_OO; using bnd::PL_POST; using bnd::PL_POST2; using bnd::PL_SA; using bnd::PL_SCALE; using bnd::PL_U;
 void kernel_main() {
     DEC_ARGS;
+    DEC_WHO(DM0);
     const uint32_t x0 = get_arg_val<uint32_t>(0), y0 = get_arg_val<uint32_t>(1), x1 = get_arg_val<uint32_t>(2), y1 = get_arg_val<uint32_t>(3), nd = get_arg_val<uint32_t>(4);
     const uint64_t box = get_noc_multicast_addr(x1, y1, x0, y0, 0);  // NoC 1: from the far corner
     auto bcast = [&](uint32_t from, uint32_t to, uint32_t len, uint32_t sem, uint32_t v) {

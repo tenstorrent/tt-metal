@@ -5,6 +5,7 @@ using namespace dec;
 using bnd::H_K; using bnd::H_P; using bnd::H_STATS;
 void kernel_main() {
     DEC_ARGS;
+    DEC_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), lane = get_arg_val<uint32_t>(1), root = get_common_arg_val<uint32_t>(A_ROOT);
     uint32_t in = 0, in2 = 0, p = 0, ex = 0;  // counters waited for
     auto to_lane = [&](uint32_t len, uint32_t slot) {

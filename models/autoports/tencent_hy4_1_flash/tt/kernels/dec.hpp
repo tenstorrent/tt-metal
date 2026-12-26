@@ -20,6 +20,8 @@ enum Tab : uint32_t { T_KIND, T_CONST, T_BIAS, T_STATIC, T_BURSTS, T_EXPERTS, T_
 // semaphores (16 B apart). Every core: X. W: Q PAIR OL GU MX ID MS. Owner: K IN IN2 P. Lane: O FAB x4. Root: G XG QIN LX IDS MSG. Topk: SC
 constexpr uint32_t S_X = 0, S_K = 16, S_Q = 32, S_PAIR = 48, S_OL = 64, S_GU = 80, S_MX = 96, S_ID = 112, S_MS = 128, S_IN = 144, S_IN2 = 160,
                    S_P = 176, S_O = 192, S_FAB = 208, S_G = 272, S_XG = 288, S_QIN = 304, S_LX = 320, S_IDS = 336, S_MSG = 352, S_SC = 368, S_SRC = 480;
+// DEC_BAIL (tests): a wait longer than this many cycles notes (counter address, wanted, had) once per RISC and goes on
+constexpr uint32_t STUCK = 0x200;      // [who] x 16 B
 constexpr uint32_t STAMPS = 0x400;  // [who 0-3][item % 4][16]
 enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
 constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return STAMPS + who * 256 + (item & 3) * 64 + k * 4; }

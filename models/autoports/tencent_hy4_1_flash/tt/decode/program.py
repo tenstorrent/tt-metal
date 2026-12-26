@@ -86,8 +86,9 @@ class Hc:
 class Decode:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(48, 16), fly=3):
+    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0):
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
+        self.defs = [("DEC_BAIL", str(bail))] if bail else []
         self.size = M.RINGS + slots[0] * BURST + APRON + slots[1] * BURST
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
         self.ix = {c: i for i, c in enumerate(GRID)}
@@ -142,6 +143,8 @@ class Decode:
                 self.put([core], M.TABLE + i * 32, np.array(row, np.uint32))
 
     def upload(self):
+        if getattr(self, "l1", None) is not None:
+            ttnn.deallocate(self.l1)
         full = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))])
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(full, [1, self.size // 4], ttnn.ShardOrientation.ROW_MAJOR))
         self.full = full
@@ -149,6 +152,20 @@ class Decode:
 
     def read(self):
         return np.stack([ttnn.to_torch(x).numpy().reshape(110, -1).astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(self.l1)])
+
+    def stuck(self, mem):
+        """waits that gave up: (chip, core, role, RISC, counter, wanted, had)"""
+        names = {v: k for k, v in vars(M).items() if k.startswith("S_")}
+        role = {c: "W" for c in self.r.W} | {c: "own" for c in self.r.own} | {c: "lane" for c in self.r.lanes} | {self.r.root: "root", self.r.topk: "topk"}
+        out = []
+        for ch in range(4):
+            for c in role:
+                for who in range(3):
+                    a, want, had = mem[ch, self.ix[c], (M.STUCK + 16 * who) // 4 :][:3]
+                    if a:
+                        off = int(a) - self.l1.buffer_address()
+                        out.append((ch, c, f"{role[c]}{(self.r.W if c in self.r.W else self.r.own if c in self.r.own else self.r.lanes if c in self.r.lanes else [c]).index(c)}", ["DM0", "DM1", "TR"][who], names.get(off, hex(off)), int(want), int(had)))
+        return out
 
     def xy(self, c):
         v = self.m.worker_core_from_logical_core(ttnn.CoreCoord(*c))
@@ -182,7 +199,7 @@ class Decode:
             ra = ttnn.RuntimeArgs()
             for x, y in cores:
                 ra[x][y] = args((x, y))
-            ks.append(K(kernel_source=KD + src, source_type=K.SourceType.FILE_PATH, core_ranges=crs(cores), compile_time_args=list(ct), defines=list(defs), runtime_args=ra, common_runtime_args=common, config=config))
+            ks.append(K(kernel_source=KD + src, source_type=K.SourceType.FILE_PATH, core_ranges=crs(cores), compile_time_args=list(ct), defines=list(defs) + self.defs, runtime_args=ra, common_runtime_args=common, config=config))
 
         def dm(noc, risc):
             return ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[N.NOC_0, N.NOC_1][noc])

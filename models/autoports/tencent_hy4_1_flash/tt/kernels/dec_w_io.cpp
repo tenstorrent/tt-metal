@@ -5,6 +5,7 @@ using namespace dec;
 constexpr uint32_t H = 16;
 void kernel_main() {
     DEC_ARGS;
+    DEC_WHO(DM1);
     const uint32_t w = get_arg_val<uint32_t>(0), r = w & 3, bank = w >> 2;
     const uint32_t root = get_common_arg_val<uint32_t>(A_ROOT);
     auto owner = [&](uint32_t o, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + o), B + addr); };

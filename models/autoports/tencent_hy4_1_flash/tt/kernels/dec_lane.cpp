@@ -6,6 +6,7 @@
 using namespace dec;
 void kernel_main() {
     DEC_ARGS;
+    DEC_WHO(SEND ? DM0 : DM1);
     const uint32_t me = get_arg_val<uint32_t>(0);
     uint32_t ex = 0, own = 0, it = 0;
 #if SEND
@@ -23,8 +24,12 @@ void kernel_main() {
     // use(c, src): hand out chip c's packet
     auto exchange = [&](uint32_t n, auto use) {
         own += n;
+        const uint32_t t0 = get_timestamp_32b();
         for (uint32_t todo = 0xF; todo;) {
             invalidate_l1_cache();
+#ifdef DEC_BAIL
+            if (get_timestamp_32b() - t0 > DEC_BAIL) { wait_for(B + S_O, own + 1000); todo = 0; break; }
+#endif
             for (uint32_t c = 0; c < 4; ++c) {
                 if (!(todo >> c & 1) || !(c == chip ? reached(B + S_O, own) : reached(B + S_FAB + 16 * c, ex + 1))) continue;
                 todo &= ~(1u << c);

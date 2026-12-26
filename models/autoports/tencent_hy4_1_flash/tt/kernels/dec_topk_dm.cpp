@@ -5,6 +5,7 @@ using namespace dec;
 using bnd::H_P; using bnd::H_STATS; using bnd::word_of;
 void kernel_main() {
     DEC_ARGS;
+    DEC_WHO(DM0);
     const uint32_t root = get_common_arg_val<uint32_t>(A_ROOT);
     uint32_t moe = 0;
     for (uint32_t it = item0; it < item0 + items; ++it) {

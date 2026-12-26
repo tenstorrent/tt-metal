@@ -21,6 +21,14 @@ def rep(name, a, b, lim):
     print(f"RES {name:30s} rel err per chip {' '.join(f'{v:.1e}' for v in e)}  limit {lim:.0e} {'ok' if good else 'BAD'}")
 
 
+def stuck(d, mem):
+    global ok
+    k = d.stuck(mem)
+    if k:
+        ok = False
+        print(f"RES STUCK {len(k)} waits; first 12: {k[:12]}")
+
+
 def hc_ref(s, start):
     """[4, 3072] streams -> pre, post weights and the next input"""
     fn, base, scale, n = start
@@ -46,7 +54,7 @@ def main(l, what, tok, chain):
         s1, nxt = st("resid_mid"), hc.start(l, False)
     with mesh("FABRIC_1D_RING") as m:
         t0 = time.time()
-        d = D.Decode(m, ck, [(kind, l)])
+        d = D.Decode(m, ck, [(kind, l)], bail=30_000_000)
         r = d.r
         for k, c in enumerate(r.own):
             for j in range(2):
@@ -59,9 +67,11 @@ def main(l, what, tok, chain):
         print(f"RES set up in {time.time() - t0:.1f} s")
         d.run(0, 1)
         got = d.read()
+        stuck(d, got)
         d.upload()
         d.run(0, chain)
         tm = d.read()
+        stuck(d, tm)
     f = lambda c, off, n, dt=np.float32: got[:, d.ix[c]].copy().view(dt)[:, off // np.dtype(dt).itemsize :][:, :n]
     h = lambda c, off, n: (f(c, off, n, np.uint16).astype(np.uint32) << 16).view(np.float32)
     parts = lambda cs, off, n: np.stack([f(c, off, n) for c in cs], 1).astype(np.float64)  # [chip, core, n]

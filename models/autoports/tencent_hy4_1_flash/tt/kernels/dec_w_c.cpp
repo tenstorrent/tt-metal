@@ -78,7 +78,19 @@ uint32_t B;
 inline uint32_t volatile* L(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
 inline void wait_sem(uint32_t s, uint32_t v) {
 #ifdef TRISC_UNPACK
-    while ((int32_t)(*L(B + s) - v) < 0) invalidate_l1_cache();
+#ifdef DEC_BAIL
+    const uint32_t t0 = now();
+#endif
+    while ((int32_t)(*L(B + s) - v) < 0) {
+        invalidate_l1_cache();
+#ifdef DEC_BAIL
+        if (now() - t0 > DEC_BAIL) {
+            volatile uint32_t* k = L(B + dec::STUCK + 16 * dec::TR);
+            if (k[0] == 0) { k[1] = v; k[2] = *L(B + s); k[0] = B + s; }
+            return;
+        }
+#endif
+    }
 #endif
 }
 uint32_t item;
