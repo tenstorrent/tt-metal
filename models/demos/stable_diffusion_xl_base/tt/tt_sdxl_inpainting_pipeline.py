@@ -23,7 +23,7 @@ from models.demos.stable_diffusion_xl_base.tt.tt_sdxl_img2img_pipeline import (
 
 @dataclass
 class TtSDXLInpaintingPipelineConfig(TtSDXLImg2ImgPipelineConfig):
-    strength = 0.99
+    strength: float = 0.99
     _torch_pipeline_type = StableDiffusionXLInpaintPipeline
 
 
