@@ -63,10 +63,11 @@ from ._block import Block, NonEmptyStr, StrictInt, read_block
 logger = logging.getLogger(__name__)
 
 # What a preset may set, by block: the rest of the config is the job's.
+_PRESET_TRAINING_SHARED_KEYS = ("precision", "optimizer")
 PRESET_KEYS = {
     "device_config": None,  # all of it
     "transformer_config": ("model_type", "runner_type", "embedding_placement"),
-    "training_config": ("precision", "optimizer", "sft_config"),
+    "training_config": (*_PRESET_TRAINING_SHARED_KEYS, "sft_config"),
 }
 _PRESET_SFT_KEYS = ("model", "loss")
 _PRESET_SFT_MODEL_KEYS = ("provider", "options")
@@ -252,7 +253,7 @@ class Preset:
                 raise ValueError(f"{source}: {error}") from None
         strategy = header.strategy.strip()
         rules = _strategy_rules(strategy, source)
-        allowed_training = ("precision", "optimizer", rules.config_key)
+        allowed_training = (*_PRESET_TRAINING_SHARED_KEYS, rules.config_key)
         config = {key: value for key, value in raw.items() if key != "preset"}
         for block, value in config.items():
             if block not in PRESET_KEYS:
@@ -565,6 +566,7 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     may not set what the preset sets, and its model, method and size must be ones the preset was run at."""
     from .config import DEFAULT_BATCH_SIZE, _get_or, _whole, read_device, read_transformer
     from .device import plan_mesh
+    from .strategies import strategy_config_keys
 
     if not isinstance(job, Mapping):
         raise ValueError(f"the job config must be a mapping, got {job!r}")
@@ -577,11 +579,25 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     raw_training = config.get("training_config")
     if raw_training is not None and not isinstance(raw_training, Mapping):
         raise ValueError(f"training_config must be a mapping, got {raw_training!r}")
-    if (
-        isinstance(raw_training, Mapping)
-        and raw_training.get("model_config") is not None
-        and preset.config.get("transformer_config") is not None
-    ):
+    if not isinstance(raw_training, Mapping):
+        raise ValueError(
+            f"the preset {preset.name!r} is for strategy {preset.strategy!r}: "
+            f"job requires training_config.{rules.config_key} as a mapping"
+        )
+    other_strategies = sorted(
+        k for k in strategy_config_keys() if k != rules.config_key and raw_training.get(k) is not None
+    )
+    if other_strategies:
+        raise ValueError(
+            f"the preset {preset.name!r} is for strategy {preset.strategy!r} (training_config.{rules.config_key}), "
+            f"but the job sets {other_strategies}"
+        )
+    if not isinstance(raw_training.get(rules.config_key), Mapping):
+        raise ValueError(
+            f"the preset {preset.name!r} is for strategy {preset.strategy!r}: "
+            f"job requires training_config.{rules.config_key} as a mapping"
+        )
+    if raw_training.get("model_config") is not None and preset.config.get("transformer_config") is not None:
         raise ValueError(
             f"the preset {preset.name!r} sets transformer_config: a job using it may not also set "
             "training_config.model_config (use inline transformer_config instead)"

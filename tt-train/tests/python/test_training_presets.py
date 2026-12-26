@@ -433,6 +433,72 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
     s_loss = read_config(apply_preset(p_loss, job_loss_opts))
     assert s_loss.loss is not None and s_loss.loss.type == "my_custom_loss" and s_loss.loss.options == {"margin": 0.5}
 
+    # Job omitting optimizer entirely inherits a complete preset-pinned optimizer; non-mapping job optimizer / loss
+    # and non-finite model.options are refused; strategy mismatch (missing/non-mapping sft_config or foreign strategy)
+    # is refused before merging.
+    full_opt_preset = yaml.safe_load(yaml.safe_dump(PRESET))
+    full_opt_preset["preset"].update(name="test/full-opt-full", method="full")
+    full_opt_preset["training_config"]["optimizer"] = {"type": "AdamW", "lr": 1e-4}
+    p_full_opt = register_preset(full_opt_preset)
+    job_no_opt = _job(lora=False)
+    del job_no_opt["training_config"]["optimizer"]
+    assert read_config(apply_preset(p_full_opt, job_no_opt)).optimizer == {"type": "AdamW", "lr": 1e-4}
+
+    with expect_error(ValueError, "training_config.optimizer must be a mapping"):
+        apply_preset(preset, _job(optimizer="bad"))
+    bad_loss_job = _job(optimizer={"lr": 1e-4})
+    bad_loss_job["training_config"]["sft_config"]["loss"] = "bad"
+    with expect_error(ValueError, "training_config.sft_config.loss must be a mapping"):
+        apply_preset(preset, bad_loss_job)
+
+    bad_model_opts = yaml.safe_load(yaml.safe_dump(PRESET))
+    bad_model_opts["preset"]["name"] = "test/nan-model-opts"
+    bad_model_opts["training_config"]["sft_config"] = {"model": {"options": {"x": float("nan")}}}
+    with expect_error(ValueError, "must not contain non-finite float"):
+        register_preset(bad_model_opts)
+
+    for bad_strategy_job in (
+        {"training_config": {"model_source": "org/model", "batch_size": 2, "max_steps": 1}},
+        {"training_config": {"model_source": "org/model", "sft_config": "bad"}},
+    ):
+        with expect_error(ValueError, "is for strategy 'sft'.*training_config.sft_config"):
+            apply_preset(p_full_opt, bad_strategy_job)
+
+    # Foreign registered strategy block on a job is refused even if sft_config is absent or present.
+    strategies_mod = importlib.import_module("ttml.jobs.strategies")
+
+    class _ForeignStrategy:
+        name = "foreign_test"
+        config_key = "foreign_config"
+
+        def read_config(self, cfg):
+            return cfg
+
+        def resume_identity(self, cfg):
+            return {}
+
+        def prepare(self, cfg, *, dataset=None):
+            return None
+
+        def build_trainer(self, prepared, built, callbacks):
+            return None
+
+    saved_strats = dict(strategies_mod._STRATEGIES)
+    saved_by_key = dict(strategies_mod._BY_CONFIG_KEY)
+    try:
+        strategies_mod.register_strategy(_ForeignStrategy())
+        foreign_job = {
+            "training_config": {"model_source": "org/model", "foreign_config": {"x": 1}},
+            "transformer_config": {"max_sequence_length": 64},
+        }
+        with expect_error(ValueError, r"is for strategy 'sft'.*foreign_config"):
+            apply_preset(p_full_opt, foreign_job)
+    finally:
+        strategies_mod._STRATEGIES.clear()
+        strategies_mod._STRATEGIES.update(saved_strats)
+        strategies_mod._BY_CONFIG_KEY.clear()
+        strategies_mod._BY_CONFIG_KEY.update(saved_by_key)
+
 
 def test_a_name_is_registered_once_malformed_yaml_and_atomic_builtin_load(
     registry, tmp_path, monkeypatch, expect_error
