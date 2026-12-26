@@ -9,7 +9,8 @@ text "same": one token over and over: all tokens want the same few experts and t
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with. "random": the same with random tokens.
 
 served: the memory of the server: 16 users, a pool of 6144 blocks (1.5M tokens).
-once: an own_* text is read once instead of four times, so without the check of repeats and without the forced run; with twice also a second time, for the repeat. The KL of every scored position of an own_* text is
+once: an own_* text is read once instead of four times, so without the check of repeats and without the forced run; with twice also a second time, for the repeat. keep=TEXT: its reference is not opened; the logits of
+its scored positions go to work/own/kept_<P_TAG>TEXT_N.npz and tests/p_kept.py judges them once the reference is confirmed. The KL of every scored position of an own_* text is
 kept in work/own, with P_TAG in the name, for tests/p_pair.py.
 noforce: without the forced run, for long prompts: repeats are judged, the KL against the golden is only shown.
 
@@ -51,7 +52,7 @@ def check_golden(text):
 
 
 def main(cases, sizes):
-    for text in {c[0] for c in cases} - {"rep", "random", "same"}:
+    for text in {c[0] for c in cases} - {"rep", "random", "same"} - {x[5:] for x in sys.argv if x.startswith("keep=")}:
         check_golden(text)
     ck, tab, bad = Checkpoint(), E.Tables(), []
     n = next((int(x[7:]) for x in sys.argv if x.startswith("stress=")), 0)
@@ -303,17 +304,21 @@ def one(m, u, p, g, text, n, more, sizes, edge=0):
             ttnn.synchronize_device(m)
             print(f"forced decode: {i + 1} of {n - 1} tokens", flush=True)
     b = tail() if forced else None
+    if f"keep={text}" in sys.argv:
+        out = f"/home/ttuser/bringup-hy41-opus56/work/own/kept_{os.environ.get('P_TAG', '')}{text}_{n}.npz"
+        np.savez(out, at=at[mine], logits=a[mine])
+        print(f"RES {text} {n}: logits of {mine.sum()} positions kept in {out}, NOT JUDGED", flush=True)
     again = 3 if not once else 1 if "twice" in sys.argv else 0
     for _ in range(again):
         if not np.array_equal(a, prefilled()):
             bad.append("repeat")
     where = {int(q): i for i, q in enumerate(g.logit_positions())}
-    ref = None if text == "same" else np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
+    ref = None if text == "same" or f"keep={text}" in sys.argv else np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
     kl = {}
     pairs = [("prefilled against the golden", ref, a[mine])]
     if forced:
         pairs = [("prefilled against forced", b[mine], a[mine]), *pairs, ("forced against the golden", ref, b[mine])]
-    for name, x, y in pairs[: 1 if ref is None else None]:
+    for name, x, y in [q for q in pairs if q[1] is not None and (ref is not None or "golden" not in q[0])]:
         k, top1 = metrics.compare(x, y)
         kl[name[:9] + name[-6:]] = k.mean()
         if name == "prefilled against the golden" and text.startswith("own_"):
