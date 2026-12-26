@@ -375,7 +375,13 @@ GatherPlan build_gather_plan(
     if (!args.linearized_mesh_ring) {
         const uint32_t axis = args.cluster_axis;
         const uint32_t other_axis = 1 - axis;
-        closed_ring = axis_topology[axis] == tt::tt_fabric::Topology::Ring && mesh_shape[axis] > 2;
+        // get_axis_topology answers Ring only on a straight axis. This op routes each hop to its neighbour, so under
+        // TORUS_XY a folded axis (the 4x1 view of a 2x2 QuietBox, 1x8 of a 2x4 LoudBox) closes too when its closing
+        // link is wired.
+        closed_ring = mesh_shape[axis] > 2 &&
+                      (axis_topology[axis] == tt::tt_fabric::Topology::Ring ||
+                       (args.fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY &&
+                        ::ttnn::ccl::is_axis_wrap_wired(*mesh_device, axis)));
         for (uint32_t o = 0; o < mesh_shape[other_axis]; ++o) {
             std::vector<Coord> members;
             members.reserve(mesh_shape[axis]);
