@@ -89,7 +89,7 @@ def run(
     ablation=None,
     full_cache=False,
     routes=None,
-    mamba_probe=0,
+    mamba_probe=None,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -118,7 +118,9 @@ def run(
         # One gate and one X/B/C or dt tile per worker. Use the space for
         # the complete input projection column while RMS is in flight.
         specs[4] = (2, ttnn.bfloat16)
-        late_k = (mamba_probe >> 3) * 12
+        # Fetch the end of the input column on the writer's idle NoC.
+        # B16 uses a shorter burst to leave room for the larger exchange.
+        late_k = (36 if batch == 1 else 12) if mamba_probe is None else (mamba_probe >> 3) * 12
         if late_k:
             specs[53] = (late_k, ttnn.bfloat16)
         specs[3] = (84 - late_k, ttnn.bfloat16)
@@ -231,8 +233,8 @@ def run(
     if mamba_probe:
         assert mode == "MAMBA"
         defines.append(("MAMBA_PROBE", str(mamba_probe)))
-        if late_k:
-            defines.append(("MAMBA_DUAL_UP", str(late_k)))
+    if mode == "MAMBA" and late_k:
+        defines.append(("MAMBA_DUAL_UP", str(late_k)))
     if fp32_input:
         defines.append(("FP32_INPUT", "1"))
     if fp32_output:

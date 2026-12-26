@@ -217,7 +217,7 @@ def main():
         nargs="+",
         type=int,
         choices=[p + k for p in range(6) for k in (0, 8, 16, 24)],
-        default=[0],
+        default=[None],
         help="Bit mask. 1 fuses state products, 2 multicasts rows, 4 uses point-to-point. Add 8 per 12 BRISC K tiles.",
     )
     args = parser.parse_args()
@@ -255,7 +255,7 @@ def main():
                     args.solo,
                     probe,
                 )
-                if args.also_stagger and (probe & 7) in (0, 1):
+                if args.also_stagger and (probe is None or (probe & 7) in (0, 1)):
                     exercise(
                         dev,
                         index,
