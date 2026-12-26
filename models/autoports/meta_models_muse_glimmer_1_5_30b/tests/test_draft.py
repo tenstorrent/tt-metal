@@ -73,12 +73,13 @@ class Rig:
         return dict(taps=self.taps, pos=self.pos, state=self.state, table=self.table, table_width=PT, kv=self.kv, record=self.record, tokens=self.tokens, embed_rows=self.rows,
                     head=self.head if head else None, dtypes=self.dtypes, fidelity=self.fidelity, rows=self.nr)
 
-    def load(self, g, ctx, feats, complete, blocks_of=None):
-        """inputs of a case; complete: the cache also holds the rows the last verify committed (stage B alone). blocks_of: per group the
+    def load(self, g, ctx, feats, complete, blocks_of=None, junk=1.0):
+        """inputs of a case; complete: the cache also holds the rows the last verify committed (stage B alone). junk: size of the random
+        keys in the rows that hold none. blocks_of: per group the
         physical blocks another load has filled; the cache stays as it is"""
         R = self.nr; n = R // len(g["groups"]); rng = np.random.default_rng(1); perm = rng.permutation(BLOCKS); self.where = []
         pos, npos, lead, tok, starts = [], [], [], [], [0] * 16; taps = []
-        k = torch.randn(5, 4, 2, BLOCKS * 128, 128); v = torch.randn(5, 4, 2, BLOCKS * 128, 128); table = np.zeros((R, PT * 64), np.int64)
+        k = junk * torch.randn(5, 4, 2, BLOCKS * 128, 128); v = torch.randn(5, 4, 2, BLOCKS * 128, 128); table = np.zeros((R, PT * 64), np.int64)
         for i, (s, acc, first) in enumerate(g["groups"].tolist()):
             r = i * n; nb = (s + n) // 128 + 2; blocks = blocks_of[i] if blocks_of else perm[:nb]; perm = perm[nb:]; table[r : r + n, :nb] = blocks; starts[r] = first
             p = torch.arange(s if complete else s - acc); phys = torch.tensor(blocks)[p // 128] * 128 + p % 128; keep = p >= first
@@ -109,6 +110,9 @@ class Rig:
     def load_record(self):
         """a launch puts its drafts where it found the mask tokens"""
         D.l1_sharded(self.mesh, [DR.WALK], self.rec, ttnn.uint32, into=self.record)
+
+    def record_now(self):
+        return ttnn.to_torch(ttnn.get_device_tensors(self.record)[0]).reshape(-1)[48 : 48 + self.nr].tolist()
 
     def stored(self, l, x):
         """per group: k, v [4 chips, accepted rows, 128] as the cache holds them now"""
