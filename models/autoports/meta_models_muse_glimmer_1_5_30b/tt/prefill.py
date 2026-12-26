@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 import ttnn
+from loguru import logger
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
 from ttnn._experimental.fabric_mux import KernelBuildOptLevel as OptLevel
 
@@ -113,7 +114,7 @@ class Plan:
     w_slots: int = 0
     in_slots: int = int(os.environ.get("PF_IN", 3))
     kv_half: int = 3  # half the KV ring, in blocks: three cores work on a head's blocks at a time, so 4 blocks in the ring stall them
-    limit: int = 1_250_000  # CB bytes: leaves 200 KB at the top of L1 to decode and the sampler
+    limit: int = 1_250_000  # CB bytes, at most: Prefill passes less where the decode lanes' buffers leave less
     regions: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -267,7 +268,10 @@ class Prefill:
         self.buckets = [128 * r * n for r, n in self.BUCKETS]
         self.max_tokens = self.buckets[-1]
         self.traces, self.compiled = {}, set()
-        self.progs = {b: self.build(Plan(*b)) for b in self.BUCKETS} if last is not None else {}
+        free = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank // 64 * 64  # every lane exists by now
+        plans = {b: Plan(*b, limit=min(Plan.limit, free)) for b in self.BUCKETS} if last is not None else {}
+        logger.info("Muse prefill: {} KB of L1 free; slots of the weight ring {}", free >> 10, {128 * r * n: p.w_slots for (r, n), p in plans.items()})
+        self.progs = {b: self.build(p) for b, p in plans.items()}
 
     def rm(self, x, dt):
         return ttnn.from_torch(x, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
