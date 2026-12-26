@@ -26,6 +26,9 @@ void kernel_main() {
                 *at(r, c) = 0;
             }
         }
+        while (*at(ROWS - 1, 31) != 0) {  // the zeros are in L1 before the unpacker is told
+            invalidate_l1_cache();
+        }
         d::push(d::T_EV);
         cb_wait_front(d::INV_OUT, 1);
         for (uint32_t r = 0; r < ROWS; ++r) {

@@ -64,7 +64,20 @@ no softcap, no multiplier; 4.84 against 3.56 tokens per step at K = 15 in fp32)
 Stream core: activations 364 (hidden 208 + feed-forward 156, which also hold the taps' 260, the attention output and the
 logits), Q 32 (every core), landing 64, residual and sums 60, gate / up 24, convolution constants 60, context k, v and RoPE 20 ->
 ~625, weight ring ~620. SDPA: 364 (strip) + 32 + 680 K, V + 22 rows + 80 masks, exp and sums = 1180. Prep: sums 125. Owners < 100.
-Persistent: 4 KB of sync words per core, `starts` 64 B on (6, 0). Everything else is program buffers, shared with the other lanes.
+Persistent (class Shared): 3904 B of sync words, 4096 B of the norm root's sums on (5, 0), `starts` 64 B on (6, 0); the allocator takes an
+address on every core at once, so 8.1 KB per core, for all drafter programs of a mesh together. It was 8.9 KB for each program, 17.9 KB per
+lane. Everything else is program buffers, shared with the other lanes.
+
+## 8 rows beside 16, one state
+`Drafter(rows=8)` and `Drafter(rows=16)` are four programs (A + B and B of each). They share weights, RoPE tables, cache, `starts` and Shared,
+and any may follow any other: a launch leaves only the cache, the record and its counters behind.
+- Counters only grow, and other chips increment some of them, so a program cannot start them anew. A launch with stage A counts 2 gathers,
+  1 norm and 1 all-reduce more than one without. Every RISC therefore keeps two numbers, its launches and those with stage A, and derives
+  each counter from them. The owners of rows 8-15 run in the 8-row programs too, only to count.
+- The root's tiles have another layout at 8 rows. After use it sets all 32 columns to "empty", and clears the 6 that no core sends just
+  before the row sum, so both layouts find the same state.
+- At 8 rows the block's k needs a packer init for 32-row tiles, not only a format change.
+- Not covered: a program with stage A alone has no owners, so it needs a Shared of its own (plain lanes).
 
 ## Schedule (us, from the decode program's measured gathers, landings and hand-offs; 650-tile ring = 36 us of DRAM)
 | part | DRAM alone | expected |
