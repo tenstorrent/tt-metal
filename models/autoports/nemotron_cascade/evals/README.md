@@ -653,3 +653,71 @@ than usage and a reconstructed task 31 token falls outside the device
 nucleus. The new protocol records the IDs directly. Neither diagnostic
 changes a score or the frozen selection. Review and links 22:03:22–22:03:58
 UTC, 0.010 h vs 0.01 h estimated.
+
+## Tail-expert short run on c6f141e3fee
+
+`20261226-230622-c6f141e3fee` used the same archived server and harness
+revision. The server retained thinking, template and card sampling
+defaults. This was the first live Diamond trial under the 131,072
+completion cap with seven clients. Use
+`python check_gpqa_ids.py "$SNAPSHOT/gpqa10" "$CHECKPOINT"` from here
+on a completed capture. The CPU checker added in 6d39185be33 renders
+the native chat template, compares prompt IDs, checks both stop IDs
+and reconstructs the decoded reply including the thought delimiter.
+It prints only counts.
+
+All ten frozen prompt hashes, template ID sequences and answer
+permutations matched. Every completion stopped with ID 11 and had
+one matching final answer line. Task 4 chose the wrong option
+after 49,541 IDs. No repeated suffixes, truncation, invalid
+responses, text discrepancies or grading flags. The local reply
+log including readiness probe and raw IDs occupied 1,448,211 bytes.
+Both this run's scoring and the retrospective check use the full
+log with no retokenization. These IDs can drive the
+[recorded-stream teacher](../reference/gpqa_stream.py).
+
+All 101 Pro requests were reconstructed with their usage counts.
+All commands matched their logged trajectories. OpenLibrary used
+58 commands and changed only the MARC publisher parser. The
+network flag at command 54 was an XML namespace string in a
+local test. Vuls used 43 commands and changed only the Ubuntu
+support dates in `config/os.go`. The first Go build could not
+find the binary. Locating the existing compiler and updating
+PATH resolved that. Neither trajectory fetched a fix or installed
+packages. Fresh verifiers passed all 59 and 60 required tests.
+Both size groups scored 1/1, Wilson 20.65–100%. No matching
+trailing repetitions. The local `audit.json` and `audited_score.json`
+record both clean verdicts. `gates.validate_suite` reproduced both
+suite scores after clean server shutdown.
+
+| Metric | Diamond 10 | Pro 2 |
+|---|---:|---:|
+| Audited | 9/10 | 2/2 |
+| Wilson 95% | 59.58–98.21% | 34.24–100% |
+| Wall s | 383.820 | 290.951 |
+| Generated | 148,074 | 26,734 |
+| Mean TTFT ms | 242.31 | 194.61 |
+| Active tok/s per user / total | 104.166 / 386.349 | 220.488 / 220.432 |
+| Wall tok/s per slot / total | 55.113 / 385.790 | 91.885 / 91.885 |
+| Host / all decode steps | 0 / 49,544 | 0 / 26,734 |
+| Host / all prompt final rows | 0 / 10 | 0 / 101 |
+| Prompt / cached / fresh | 1,959 / 0 / 1,959 | 2,429,306 / 2,340,608 / 88,698 |
+| Prefill / decode s | 0.507 / 383.205 | 14.840 / 120.737 |
+| Prefill share of active union | 0.1322% | 10.9460% |
+| Overlap / idle s | 0 / 0.108 | 0 / 155.373 |
+| Mean uncovered host gap ms | 0.000682 | 0.003170 |
+
+No preemptions, request timeouts, missing ready events, regenerated
+history, prompt recompute, client/server count discrepancy or
+profile counter discrepancy. Pro's logged chunks covered 55,578
+tokens across 26 requests in 68 pieces without gaps or repeats.
+The 155.373 s outside active prefill and decode includes agent
+commands, environment and verifier time.
+
+Device job 23:06:22–23:22:13 UTC, 0.264 h including startup and
+cleanup. Diamond 0.107 h vs 0.25–0.75 h estimate and Pro 0.081 h
+vs 0.08 h estimate. Build the stream checker and validate synthetic
+captures 23:06:43–23:07:34, then check live prompts 23:11:57–23:12:19
+and run full checker 23:17:46–23:18:01 (0.024 h vs 0.05 h).
+Pro audit, timing extraction and reporting 23:18:08–23:19:04 and
+23:20:33–23:20:49 then 23:22:26–23:23:33 (0.039 h vs 0.07 h).
