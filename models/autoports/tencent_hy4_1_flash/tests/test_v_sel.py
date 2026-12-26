@@ -384,6 +384,8 @@ def check(P, seats, pos, kg, rg, ug):
         v = us(s[:, b] - t0[0, 0, i])
         print(f"RES   K {n:25s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
     full = s[:, 15]
+    b = s[:, 24:28].astype(float).sum(0)
+    print(f"RES   K b cycles to count a batch: {b[0] / max(b[2], 1):.0f} without notes ({b[2]:.0f} batches), {b[1] / max(b[3], 1):.0f} with ({b[3]:.0f})")
     print(f"RES   K noted scores per core {s[:, 14].min()}..{s[:, 14].max()}; looks at all scores of one of the {sum(p == last for p, *_ in split(pos[-1], 0))} (user, core) pairs: no notes {(full & 255).sum()}, cut below the threshold {(full >> 8).sum()}")
     print("RES", "FAIL " + "; ".join(sorted(set(fail))[:12]) if fail else "PASS")
     sys.exit(bool(fail))
