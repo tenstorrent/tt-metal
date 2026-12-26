@@ -1,4 +1,4 @@
-Current item — restrict host prefill conversion to requested logits | 2026-12-26T13:05:33Z | Next — review multi-user overlap and server trial | B1 32768 DRAM 61.05%
+Current item — verify early shared projection outputs across every live batch size | 2026-12-26T13:09:13Z | Next — run API, mixed-load and determinism checks on db4ecd5fea7 | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1142,3 +1142,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 | decode | ATTENTION | 6 | 0.9999567 | 0.0095003 | 0.9998168 | 0.0191723 | 19 | 1.0000629 |
 
 * Last prompt row conversion, estimate .1 h. The direct host logits path was joining all 32 output rows before converting them to FP32 and returning one row. Full-width storage 16 MiB vs 512 KiB. On 60 comparisons of four BF16 shards of [32,32768], CPU only, six threads median/p95 in ms 2.845/5.284→.021/.038, one thread 7.551/10.291→.026/.140. Move row selection ahead of host concatenation. Still read the same four device outputs. The device sampler is unaffected. Keep full-row checks in the independent comparison. Target ~2 ms improvement for direct prompt calls under CPU load.
+
+* 0824990a2a4 started 13:08:59 UTC. Compare 24 TP programs (23 layers, plus first on the opposite mailbox) with 0–16 active rows in shuffled positions. The control schedule groups both shared projections with routed choices. New variants compute them during gate selection on workers 64–93, with different publication points. The early down inputs occupy a separate buffer until the routed sum is complete. The overlap requires 120 KiB additional L1.
