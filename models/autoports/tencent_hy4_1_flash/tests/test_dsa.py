@@ -4,7 +4,8 @@
 
 W cores are played by d_standin.cpp. A text: its golden stages. A number: a context of that many tokens made of the golden
 keys and latents of mixed4k, repeated with noise. Blocks lie at random places of the pool; the tested tokens' rows are
-garbage before. Checks: the scores, the chosen groups against an exact choice from the device's own scores (equal scores:
+garbage before. Token keys of an unfinished group exist only for the last position, so any other group that a run closes needs all
+its four tokens in the list (2047 alone is a run of its own). Checks: the scores, the chosen groups against an exact choice from the device's own scores (equal scores:
 lower id), the output per head against fp64 on that choice, attn_heads against the golden, the new rows in DRAM."""
 import faulthandler, functools, os, re, sys, threading
 import numpy as np, torch, ttnn
@@ -123,7 +124,7 @@ def main():
     size = int(what) if what.isdigit() else len(Golden(what).tokens)
     positions = [int(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else None
     if positions is None:
-        positions = [p for p in (0, 3, 5, 2047, 2049, 2052, 3333, 4095, size - 1) if p < size][:8]  # first: chips without any token
+        positions = [p for p in (0, 1, 2, 3, 5, 2049, 3333, 4095, size - 1) if p < size][:8]  # first: chips without any token
         positions = sorted(set(positions))
     G = inputs(layer, what, positions)
     N, T, pos = len(positions), G["T"], G["pos"]
