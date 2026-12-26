@@ -1,4 +1,4 @@
-Current item — replay concurrent admissions through the shipping snapshot policy | 2026-12-26T06:59:08Z | Next — monitor Pro verifiers and first Terminal run | B1 32768 DRAM 59.93%
+Current item — monitor SWE-bench Pro, Terminal-Bench and Tau3 through completion | 2026-12-26T07:07:30Z | Next — run accumulated precision, timing and prefix diagnostics | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -1007,3 +1007,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * 13a6138670b uses the 128 original slots, protects all pending hits via weak references, and prefers to evict already extended prompts. A second missed prefix appeared after a 39027-token completion. Estimate 0.1 h to check actual reservation and restore behavior against bounded and unlimited simulations, with request lifetimes derived from the log. Keep a byte-exact model of saved and restored IDs independent of the policy.
 
 * 07:00:06 UTC, 666 completed Pro requests, 40622602 input IDs. All lengths and all 666 actual LRU cache counts reproduced, 39446912 hit IDs. Candidate 13a6138670b recovered both task-1 misses of 54016 and 77440 IDs in the CPU replay, reducing submitted tokens from 1175690 to 1044234 (11.18%). Its 39578368 hit IDs equal the simulated unlimited case. Restored prefix plus new suffix reproduced every input ID. Arrival order in an intermediate log excludes requests yet to finish. The test models just snapshot admissions and lifetime with all matching KV assumed present.
+
+* Active Pro tasks reached 103k and 114k output tokens as of 07:07 UTC. At ~187 output tokens/s and projected 75k–100k outputs per task, estimate 3.4–4.5 h for SWE30 alone. Six concurrent Pro agents continue unchanged. Reserve another complete pass for the final model. The 1048576 CPU golden reached layer 11 at 06:22 UTC and is computing the second full attention layer.
