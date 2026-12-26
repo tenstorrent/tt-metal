@@ -369,6 +369,7 @@ class Gemma4DecoderLayer:
         continuation=None,
         seq_shard=False,
         kv_write_table=None,
+        prefill_traced=False,
     ):
         """
         Decoder layer forward pass.
@@ -514,7 +515,7 @@ class Gemma4DecoderLayer:
 
             # MoE: router(residual) → dense_routing → experts(normed_input, routing)
             with deferred_tp_reduce() if moe_rows is not None else contextlib.nullcontext():
-                expert_output = self.moe(residual_for_router, expert_input)
+                expert_output = self.moe(residual_for_router, expert_input, prefill_traced=prefill_traced)
             expert_input.deallocate(True)
             if moe_rows is not None:
                 moe_rows.deallocate(True)
