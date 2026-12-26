@@ -183,3 +183,28 @@ expert matrices converted lost four top-1 matches versus the BF16
 residual control. Converting only the up projection preserved the
 short match count and changed the agent count by one. The two texts
 support a device measurement but cannot establish a shipping default.
+
+The supplemental `--fp32-residual` run, estimated 0.1 h and measured
+0.12 h using the same 5910def7ec2 control, keeps the entire residual stream in FP32. It
+isolates compression from residual rounding and still favors trying
+only the up projection first. The baseline uses original coefficients
+and matches all short and agentic argmax tokens.
+
+| Sample | Expert matrices in BFP8_B | Head | Mean KL | p95 KL | Top-1 | Largest bucket p95 |
+|---|---|---|---:|---:|---:|---:|
+| short | baseline | BF16 | 0.000000 | 0.000000 | 128/128 | 0.000000 |
+| short | baseline | BFP8_B | 0.000232 | 0.000710 | 127/128 | 0.000710 |
+| short | up | BF16 | 0.001734 | 0.005610 | 127/128 | 0.005610 |
+| short | up | BFP8_B | 0.001867 | 0.005995 | 127/128 | 0.005995 |
+| short | both | BF16 | 0.003367 | 0.009543 | 124/128 | 0.009543 |
+| short | both | BFP8_B | 0.003581 | 0.010371 | 124/128 | 0.010371 |
+| short | down | BF16 | 0.004023 | 0.017233 | 124/128 | 0.017233 |
+| short | down | BFP8_B | 0.004179 | 0.016181 | 124/128 | 0.016181 |
+| agent | baseline | BF16 | 0.000000 | 0.000000 | 479/479 | 0.000000 |
+| agent | baseline | BFP8_B | 0.000021 | 0.000114 | 479/479 | 0.000340 |
+| agent | up | BF16 | 0.012937 | 0.006066 | 474/479 | 0.045897 |
+| agent | up | BFP8_B | 0.012973 | 0.005228 | 475/479 | 0.044910 |
+| agent | both | BF16 | 0.013351 | 0.026489 | 474/479 | 0.129825 |
+| agent | both | BFP8_B | 0.013392 | 0.026390 | 474/479 | 0.131638 |
+| agent | down | BF16 | 0.009986 | 0.009899 | 472/479 | 0.090408 |
+| agent | down | BFP8_B | 0.010047 | 0.010026 | 473/479 | 0.090007 |

@@ -147,6 +147,20 @@ shared projection changes affect all reported whole-program times.
   trajectory and `--batch 16 --stagger --steps 32 --solo
   /tmp/cascade-reference/solo.pt` to repeat.
 
+* Decoder pipeline, estimate 0.25 h, 0.05 h to implement from 03:13:30,
+  first device check 03:25:34 after the shared queue. For B16 five
+  additional users per worker spent 75465 cycles on repeated update
+  and vector preparation, leaving a target of 40k cycles if the next
+  vectors and previous writeback overlap the current state arithmetic.
+  At 35d307170c3 prefetching all six users, double buffering vectors
+  and output state, and sending the gate directly to its consumers
+  gave 40699 cycles for that interval. Whole mixer cycles went from
+  123996 to 79967 at B16 and 27197 to 24127 at B1. The full layer
+  before TP measured 156.311 and 70.902 microseconds, also including
+  changes to the common projection code. After 128 B1 steps and 392
+  active staggered B16 rows, partial outputs and both persistent
+  caches were unchanged bit for bit on all four chips.
+
 ## Four-tile prompt projections
 
 Estimate 0.75 h, started 02:34:40. For T128 read each column of
@@ -204,3 +218,27 @@ partial mode also accepts MoE results.
   every group. Program times in the same order were 1872.078,
   1831.526, 1436.146, 1441.426 and 711.658 µs. Each post kept the
   two fabric connections open for 32 alternating TP exchanges.
+* NoC and gather sweep, estimated 0.2 h. Actual 0.10 h to implement,
+  0.22 h including queue and checks. The 24.121 µs single-row
+  staggered NoC0 unicast probe at 74bf7760273 suggested 96.5 µs
+  per 128-token gather instead of 203 µs with grid multicast or
+  321 µs with peer reads. At 27264b28d91, every variant matched
+  the baseline exactly including the FP32 residual. Times in µs
+  below include the matmul and all non-gather work. The writer
+  uses the opposite NoC from the reader.
+
+| Operation | Read NoC | Peer reads | Grid | Striped | Staggered unicast |
+|---|---:|---:|---:|---:|---:|
+| Mamba input | 1 | 415.911 | 261.488 | 169.225 | 145.249 |
+| Mamba input | 0 | 245.797 | 252.998 | 165.491 | 180.338 |
+| Attention input | 1 | 182.960 | 246.404 | 166.250 | 92.763 |
+| Attention input | 0 | 170.440 | 247.499 | 154.854 | 124.169 |
+| Mamba output | 1 | 264.929 | 188.805 | 164.313 | 191.864 |
+| Mamba output | 0 | 210.743 | 189.947 | 166.992 | 175.728 |
+| Attention output | 1 | 255.724 | 187.265 | 167.194 | 189.526 |
+| Attention output | 0 | 212.711 | 192.226 | 165.090 | 175.045 |
+
+At 1f5953ecc9b the defaults select NoC0 unicast from 84 input
+producers and NoC0 striped multicast from 32 output producers.
+The two attention output striped choices differed by 2.1 µs,
+within run variation.
