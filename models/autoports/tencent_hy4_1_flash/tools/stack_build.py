@@ -70,10 +70,12 @@ def variants(bail, names):
             def __init__(self, kernel_source, compile_time_args, defines, config, **k):
                 self.runtime_args = k["runtime_args"]
                 record(prog, kernel_source, defines, compile_time_args, config)
+                got[-1]["opt"] = k.get("opt_level")
                 got[-1]["cores"] = [[x, y, len(a)] for x, c in self.runtime_args.items() for y, a in c.items()]
                 got[-1]["common"] = len(k["common_runtime_args"])
 
         t.KernelDescriptor, t.RuntimeArgs = K, Args
+        t._ttnn.operations.experimental.fabric_mux.KernelBuildOptLevel = Any(**{o: "-" + o for o in ("O0", "O1", "O2", "O3", "Os", "Ofast", "Oz")})
         t.Tile = lambda shape: Any(get_tile_size=lambda d: 1024)
         t.CBFormatDescriptor = lambda buffer_index, **k: cbs.append(buffer_index)
         return t
@@ -137,7 +139,7 @@ LOAD = {}
 # ---- compile and link
 def build(v, tree, out):
     k = v["src"][:-4]
-    h = hashlib.sha1(json.dumps([v[x] for x in ("src", "defs", "ct", "risc", "noc")] + [v.get("fid"), v.get("full")]).encode()).hexdigest()[:16]
+    h = hashlib.sha1(json.dumps([v[x] for x in ("src", "defs", "ct", "risc", "noc")] + [v.get("fid"), v.get("full"), v.get("opt")]).encode()).hexdigest()[:16]
     d = f"{out}/tt-metal-cache{KEY}/kernels/{k}/{h}"
     v["dir"] = d
     like = v["like"]
@@ -166,6 +168,7 @@ def build(v, tree, out):
             cpu, opt, fw, objs = ["-mcpu=tt-bh", "-fno-tree-loop-distribute-patterns"], "-O2", r + "k", ["noc.o"] if b else []
             inc = INC + INC2
         gpp = S.BIN + "g++"
+        opt = v.get("opt") or opt
         cc = [gpp, opt, *FLAGS, *WARN, *cpu, "-I.", "-I..", *[f"-I{CK}/{i}" for i in inc], f"-I{CK}/{H}/firmware/src/tt-1xx", f"-I{kd}", *DEFS, *own, *ct, f'-DFULL_KERNEL_NAME="{k}/{h}/"', "-c", "-o", f"{fw}.o", f"{CK}/{H}/firmware/src/tt-1xx/{fw}.cc"]
         ld = [gpp, opt, f"-Wl,--just-symbols={CK}/tt_metal/pre-compiled/{KEY}/{r}/{r}_weakened.elf", *FLAGS, "-Wl,-z,max-page-size=16", "-Wl,-z,common-page-size=16", "-nostartfiles", *cpu, "-Wno-stringop-overflow", f"-T{CK}/runtime/hw/toolchain/blackhole/kernel_{r}.ld", "-Wl,--emit-relocs", *[f"{CK}/runtime/hw/lib/blackhole/{o}" for o in objs + ["substitutes.o"]], f"{fw}.o", "-o", f"{r}.elf"]
         for c in (cc, ld):
