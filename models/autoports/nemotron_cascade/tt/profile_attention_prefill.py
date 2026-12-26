@@ -39,7 +39,9 @@ def specialize(original, target, cut):
         raise ValueError(cut)
     shutil.copytree(original, target)
     path = target / "attention_prefill_fused.hpp"
-    source = path.read_text()
+    source = path.read_text().replace(
+        '#include "attention_prefill_overlap.hpp"', (target / "attention_prefill_overlap.hpp").read_text()
+    )
     if cut in ("resident", "empty"):
         # Both ping-pong slots have already been filled by the first two
         # pages of each lane. Keep their contents for the remaining full pages.
@@ -82,12 +84,15 @@ def specialize(original, target, cut):
         )
     if cut in ("fill", "no_qk", "no_pv", "no_exp", "no_max", "no_factor"):
         source = '#include "api/compute/eltwise_unary/fill.h"\n' + source
-    if cut in ("no_qk", "no_pv"):
+    if cut == "no_qk":
+        # Zero accumulation is already necessary for the two halves.
+        # Omit only the two FPU issue sites and keep both handshakes.
+        assert source.count("matmul_block_k<true>(q, k,") == 2
+        source = "".join(line for line in source.splitlines(keepends=True) if "matmul_block_k<true>(q, k," not in line)
+    if cut == "no_pv":
         # Preserve release and pack counts. Clear each product with a
         # bounded replacement whose cost is measured separately.
-        args, following = (
-            ("q, k", "        binary_max_tile_init();") if cut == "no_qk" else ("scores, v", "        if (!initial) {")
-        )
+        args, following = "scores, v", "        if (!initial) {"
         source = omit(
             source,
             f"        matmul_block_init<true>({args},",
@@ -107,22 +112,18 @@ def specialize(original, target, cut):
             + """
         fill_tile_init();
         for (uint32_t j = 0; j < 4; ++j) {
-            fill_tile(7, 1.0f);
+            fill_tile(peak, 1.0f);
         }
 """
             + source[start:]
         )
     if cut == "no_exp":
+        # The raw centered scores are sufficient for a timing-only
+        # exercise. Keep both packs and all handshakes unchanged.
         source = omit(
             source,
-            "        exp_tile_init<false, 0x3F800000",
-            "        if (!initial) {",
-            """
-        fill_tile_init();
-        for (uint32_t j = 0; j < 4; ++j) {
-            fill_tile(j, 1.0f);
-        }
-""",
+            "        exp_packthread_tile_init<",
+            "        PACK(TTI_STALLWAIT(p_stall::STALL_PACK",
         )
     if cut == "no_max":
         source = omit(
@@ -131,7 +132,7 @@ def specialize(original, target, cut):
             "        if (!initial) {",
             """
         fill_tile_init();
-        fill_tile(4, 0.0f);
+        fill_tile(peak, 0.0f);
 """,
         )
     if cut == "no_factor":
@@ -141,11 +142,11 @@ def specialize(original, target, cut):
             "        }",
             """
             fill_tile_init();
-            fill_tile(5, 1.0f);
+            fill_tile(prev, 1.0f);
 """,
         )
     if cut == "no_scale":
-        source = omit(source, "        sfpu_bcast_col_init();", "        exp_tile_init<false,")
+        source = omit(source, "        sfpu_bcast_col_init();", "        if (!initial) {")
     if cut == "no_sum_packs":
         source = omit(
             source,

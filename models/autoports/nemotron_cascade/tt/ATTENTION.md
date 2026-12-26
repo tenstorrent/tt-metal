@@ -395,3 +395,17 @@ Model the mixer as the larger of 85 µs plus 10.4 µs per page on the busiest wo
 The reader uses positions already loaded on every core to assign groups of 6, 12, 24, 48 or 96 workers. Start with six per live row. Double the group of the busiest fitting row until no useful expansion fits. Retain exactly the original 96-stripe order, partial-state merges and rounding on all ranks. Inactive rows share a zero-filled output at worker 96. There is no new host work, collective or metadata transfer.
 
 The offline C++ assignment test checked every active mask at launch widths 1, 2, 4, 5, 6, 8 and 16. It verified disjoint intervals, root and lane assignments and zero-row sources. At every page count 0 through 8,193 and each possible group width, a second test reconstructed the exact parenthesized merge expression and checked each worker's published state bank against the compute schedule. Use `python -m models.autoports.nemotron_cascade.tt.test_attention_batch --sdpa 4096 32768 --study --mixed` to compare native and adaptive execution. The mixed vectors use nearest observed five- and six-user page-count profiles to the marginal 25th, 50th and 75th percentiles. Additional cases mix threshold crossings, sparse inactive rows, holes and permutations. Analysis and design estimate 0.22 h, observed 12:51:05–12:58:30 (0.124 h). The joint prefill study adaptation also took 12:38:15–12:39:46 (0.025 h).
+
+### Combining exact SFPU corrections with FPU overlap
+
+Run db227f20c59 in `20261226-125750-db227f20c59` with `python -m models.autoports.nemotron_cascade.tt.test_attention_prefill --wide --cases 0,1024 127,1024 4096,1024 32768,1024 --sweep-lengths 128 1024 --layers 19 --reps 1 --study 0 1 3 4 7`. Device 12:57:50–12:59:14 (0.023 h) after 0.118 h in queue. Medians in ms from three trace timings per condition.
+
+| Variant | T128 after 131,072 | Final T128 at 1M | T1024 cold | T1024 after 32,768 | T1024 after 131,072 | Final T1024 at 1M |
+|---|---:|---:|---:|---:|---:|---:|
+| Seven-wave baseline | 3.470 | 25.722 | 0.959 | 6.889 | 23.559 | 178.293 |
+| Numerator | 3.377 | 24.834 | 0.959 | 6.707 | 22.904 | 172.655 |
+| Both corrections | 3.343 | 24.630 | 0.961 | 6.638 | 22.629 | 170.686 |
+| QK overlap | 3.284 | 24.210 | 0.956 | 6.558 | 22.291 | 167.838 |
+| Combined | 3.151 | 23.100 | 0.950 | 6.321 | 21.335 | 160.117 |
+
+The combined savings of 18.176 ms at 1M come close to the 19.5 ms budget. T1024 outputs at 0, 127, 4,096 and 32,768 matched static T128 launches byte for byte, including every KV page on every rank. The long T1024 FP32 comparison had PCC 0.99999875 and relative error 0.00179. Real layer 19 checked against FP32 at T128 with and without residual addition, PCC 0.99996507 and 0.99999011. Keep the combined path with no dispatch flag. The updated timing probe removes QK products using the already cleared halves and omits the exponential on the packer. Neither omission needs replacement fills. The newer isolated cuts also leave both handshakes intact. Cleanup and probe adaptation estimate 0.05 h, actual 13:00:43–13:02:10 (0.024 h).
