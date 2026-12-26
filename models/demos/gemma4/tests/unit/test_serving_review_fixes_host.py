@@ -1060,3 +1060,18 @@ def test_continuation_sdpa_walks_a_long_chunk_in_fixed_pieces(monkeypatch):
     assert names.count("chunked_sdpa") == 3 and names.count("concat") == 1 and names.count("pad") == 1
     assert [values[1] for op, values in ops if op == "full"] == [piece, 2 * piece], "piece offsets, not positions"
     assert chunk_start not in {v for _, values in ops for v in values}
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_eos", "expected"),
+    [([1, 106, 50], [1, 106, 50]), (106, [1, 106]), (None, [1])],
+)
+def test_default_stop_tokens_use_checkpoint_and_tokenizer(monkeypatch, checkpoint_eos, expected):
+    def load_config(path):
+        assert path == "checkpoint"
+        if checkpoint_eos is None:
+            raise OSError("No generation configuration")
+        return SimpleNamespace(eos_token_id=checkpoint_eos)
+
+    monkeypatch.setattr(generator_mod.GenerationConfig, "from_pretrained", load_config)
+    assert generator_mod.default_stop_tokens(SimpleNamespace(eos_token_id=1), "checkpoint") == expected
