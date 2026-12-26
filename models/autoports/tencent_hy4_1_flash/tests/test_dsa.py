@@ -295,6 +295,7 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
         if os.environ.get("DSA_SAVE"):
             np.savez(os.environ["DSA_SAVE"], dev=dev, ref=ref, kg=kg[0], q=q, hw=hw, keyq=keyq[:own])
         print(f"RES scores of {own} groups: range {ref.min():.2f}..{ref.max():.2f}, error max {e.max():.1e} mean {e.mean():.1e}")
+        print("RES   largest errors, group device reference:", ", ".join(f"{g} {dev[g]:.3f} {ref[g]:.3f}" for g in np.argsort(-e)[:4]), "; groups closed by this run:", [int(v) // 4 for v in pos if v % 4 == 3])
         fail += ["scores"] * bool(not e.max() < 0.05)
         want = set(np.lexsort((np.arange(own), -y.astype(np.int64)))[:511].tolist())
     else:
