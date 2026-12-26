@@ -10,9 +10,11 @@ void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(0), len = get_common_arg_val<uint32_t>(1), gap = get_common_arg_val<uint32_t>(2), most = get_common_arg_val<uint32_t>(3), linked = get_common_arg_val<uint32_t>(4),
                    mega = get_common_arg_val<uint32_t>(5), reserve = get_common_arg_val<uint32_t>(6);
     const uint32_t x0 = get_arg_val<uint32_t>(0), y0 = get_arg_val<uint32_t>(1), x1 = get_arg_val<uint32_t>(2), y1 = get_arg_val<uint32_t>(3), dests = get_arg_val<uint32_t>(4), me = get_arg_val<uint32_t>(5),
-                   vc = get_arg_val<uint32_t>(6), next = get_arg_val<uint32_t>(7), first = get_arg_val<uint32_t>(8);
+                   vc = get_arg_val<uint32_t>(6), next = get_arg_val<uint32_t>(7), first = get_arg_val<uint32_t>(8),
+                   dests2 = get_arg_val<uint32_t>(13);  // a second box, in turn with the first one; `most` counts in cores of the first one
     const bool turns = next != 0;
-    const uint64_t box = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0) : get_noc_multicast_addr(x1, y1, x0, y0, 0);
+    auto rect = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return noc_index == 0 ? get_noc_multicast_addr(a, b, c, d, 0) : get_noc_multicast_addr(c, d, a, b, 0); };
+    const uint64_t box = rect(x0, y0, x1, y1), box2 = dests2 ? rect(get_arg_val<uint32_t>(9), get_arg_val<uint32_t>(10), get_arg_val<uint32_t>(11), get_arg_val<uint32_t>(12)) : 0;
     volatile tt_l1_ptr uint32_t* r = W32(B + RESULT);
     for (uint32_t i = 0; i < 16; ++i) r[i] = 0;
     uint32_t rnd = 0x9E3779B9u * (me + 1), sent = 0, own = 0, most_wait = 0, stuck = 0, turn = first;
@@ -31,7 +33,7 @@ void kernel_main() {
     auto unacked = [&] { return noc_nonposted_writes_acked[noc_index] - NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED); };
     auto send = [&](uint32_t src, uint32_t dst, uint32_t n, bool more) {
         if (!until(1, [&] { return noc_cmd_buf_ready(noc_index, write_cmd_buf); })) return false;
-        ncrisc_noc_fast_write<noc_mode>(noc_index, write_cmd_buf, src, box | dst, n, vc, true, more, dests, reserve);
+        ncrisc_noc_fast_write<noc_mode>(noc_index, write_cmd_buf, src, (dests2 && (sent & 1) ? box2 : box) | dst, n, vc, true, more, dests2 && (sent & 1) ? dests2 : dests, reserve);
         return true;
     };
     while (!stuck && time < end) {
