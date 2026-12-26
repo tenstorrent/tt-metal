@@ -919,3 +919,21 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   --benchmark --profile --fp32 --cases post direct --dual-sweep`
   compares all outputs with the default transport and its FP32
   checks, including repeated trace execution.
+* 06:21–06:23 UTC, estimate 0.06 h, actual 0.03 h. Integrated measured
+  routing into the served point summary. The command
+  `python -m models.autoports.nemotron_cascade.serving.summary point.jsonl
+  --point-log /path/to/context_sweep/job.log` checks the seed, five
+  trial observations, clock, storage, client latency and exact traffic
+  reconstructed from the 23 expert unions in each prompt. Use the log
+  from `tt.context_sweep --point /same/point.jsonl`. The separate
+  measured-routing result is the model's 128/128 TTFT floor. The
+  first line retains the all-expert estimate and the inference-server
+  tier, which uses the original BF16-equivalent parameter counts.
+  Mixed head storage is now the CLI default to match the model.
+  For uncompressed controls specify `--bf16-head`. Verified d6654d01b53
+  050121 and 053602 logs, mean 91.087 routed experts, compulsory
+  22.82673 ms and issued 25.62494 ms, measured-routing TTFT floor
+  25.95030 ms, 51.31% share. Seed, traffic, storage and clock mismatches
+  were rejected. The twelve dual-sender SFPI compile checks for
+  5e9ab388976 also passed offline. The paired receiver trial entered
+  the device queue at 06:20:40 UTC.

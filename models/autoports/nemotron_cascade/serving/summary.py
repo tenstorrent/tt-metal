@@ -4,10 +4,12 @@
 
 import argparse
 import json
+import math
 import statistics
 from pathlib import Path
 
 from ..roofline import DRAM, MOE, TOP, decode, prefill
+from ..stages import prompt_bytes, read
 
 # The inference-server convention uses the original BF16-equivalent weights
 # even when a device stores compressed tiles. It defines a separate ceiling.
@@ -46,6 +48,7 @@ def point(trials, tiles, mhz):
     f = floors(128, tiles, mhz)
     data = dict(
         name="128x128",
+        weight_basis="all experts (estimate)",
         **f,
         step_ms=step_ms,
         ttft_ms=ttft_ms,
@@ -71,10 +74,70 @@ def point(trials, tiles, mhz):
     return data
 
 
-def report(path, tiles, mhz):
+def replay_floors(log, cases, point_result, tiles, mhz):
+    """Recompute individual expert traffic from the five matching prompt replays."""
+    markers = []
+    storage = None
+    matched = None
+    for event in read(log):
+        if "storage" in event:
+            storage = event["storage"]
+            measured_mhz = event["mhz"]
+            markers.clear()
+        elif "experts" in event:
+            markers.append(event)
+        elif "served_point" in event and event["seed"] == cases[0]["seed"]:
+            if matched is not None or storage is None or len(markers) < 5:
+                raise ValueError("Missing or ambiguous prompt timing records")
+            if not math.isclose(measured_mhz, mhz):
+                raise ValueError("Clock disagrees with prompt replay")
+            if storage != {"head_tile": 2048, "up_tile": 2048, "down_tile": 2048, **tiles}:
+                raise ValueError("Storage disagrees with prompt replay")
+            matched = (event, markers[-5:], storage)
+    if not matched:
+        raise ValueError("No expert replay for this served seed")
+    record, markers, storage = matched
+    assert all(c["seed"] == record["seed"] for c in cases)
+    assert math.isclose(record["ttft_ms"], point_result["ttft_ms"])
+    embedding = 128 * decode(1, 128, [TOP] * MOE, **storage)["embedding"]
+    observations = []
+    for idx, (trial, marker) in enumerate(zip(record["trials"], markers, strict=True)):
+        assert trial["trial"] == idx and marker["length"] == 128 and marker["context"] == 0
+        compulsory, issued = prompt_bytes(marker, storage)
+        weight = (compulsory + embedding) * 1000 / DRAM
+        values = dict(
+            expert_mean=statistics.mean(marker["experts"]),
+            weight_ms=weight,
+            packed_ms=(issued + embedding) * 1000 / DRAM,
+            ttft_floor_ms=max(point_result["fpu_ms"], weight) + point_result["step_floor_ms"],
+        )
+        assert all(math.isclose(v, trial[k]) for k, v in values.items())
+        observations.append(values)
+    means = {k: statistics.mean(t[k] for t in observations) for k in observations[0]}
+    share = means["ttft_floor_ms"] / point_result["ttft_ms"]
+    assert math.isclose(means["ttft_floor_ms"], record["mean_floor_ms"])
+    assert math.isclose(share, record["share"])
+    return dict(
+        name="128x128 measured routing",
+        weight_basis="distinct experts per prompt",
+        seed=record["seed"],
+        **means,
+        fpu_ms=point_result["fpu_ms"],
+        step_floor_ms=point_result["step_floor_ms"],
+        ttft_ms=point_result["ttft_ms"],
+        ttft_share=share,
+        trials=observations,
+    )
+
+
+def report(path, tiles, mhz, point_log=None):
     with path.open() as source:
         rows = [json.loads(line) for line in source]
-    yield point([r for r in rows if r["name"] == "128x128"], tiles, mhz)
+    cases = [r for r in rows if r["name"] == "128x128"]
+    client = point(cases, tiles, mhz)
+    yield client
+    if point_log is not None:
+        yield replay_floors(point_log, cases, client, tiles, mhz)
     for r in rows:
         if "error" in r:
             yield r
@@ -116,15 +179,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("results", type=Path, help="point.jsonl or sweep.jsonl")
     p.add_argument("--mhz", type=float, default=1350)
+    p.add_argument("--point-log", type=Path, help="tt.context_sweep --point replay job.log for this measurement")
     p.add_argument("--bfp8", nargs="+", choices=("up", "down", "head"), default=[])
-    p.add_argument("--mixed-head", action="store_true", help="64 BF16 and 960 BFP8_B tile columns per rank")
+    head = p.add_mutually_exclusive_group()
+    head.add_argument(
+        "--mixed-head", action="store_true", help="64 BF16 and 960 BFP8_B tile columns per rank (default)"
+    )
+    head.add_argument("--bf16-head", action="store_true", help="All BF16 columns for uncompressed controls")
     args = p.parse_args()
-    if args.mixed_head and "head" in args.bfp8:
-        p.error("--mixed-head and --bfp8 head are mutually exclusive")
+    if (args.mixed_head or args.bf16_head) and "head" in args.bfp8:
+        p.error("--mixed-head, --bf16-head and --bfp8 head are mutually exclusive")
     tiles = {name + "_tile": 1088 for name in args.bfp8}
-    if args.mixed_head:
+    if not args.bf16_head and "head" not in args.bfp8:
         tiles["head_tile"] = (64 * 2048 + 960 * 1088) // 1024
-    for item in report(args.results, tiles, args.mhz):
+    for item in report(args.results, tiles, args.mhz, args.point_log):
         print(json.dumps(item))
 
 
