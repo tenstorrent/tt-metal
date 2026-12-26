@@ -24,15 +24,15 @@ class Arena:
         self.now = None
 
     def load(self, name):
-        """puts the program's image into L1 unless that is what L1 holds already. Returns when nothing of the program before can arrive any
-        more. First the chips: all have ended it and loaded, so none sends to one that has not. Then the host: it has answered the last
-        token with engram rows, which no program waits for. Steps that follow one of the same program pay nothing"""
+        """puts the program's image into L1 unless that is what L1 holds already; behind it L1 is the image, and nothing of the program
+        before can arrive any more. Steps that follow one of the same program pay nothing"""
         if self.now == name:
             return False
-        self._copy(name)
-        ttnn.synchronize_device(self.m)
+        ttnn.synchronize_device(self.m)  # the program before has ended on all chips, so its last token is out
         if self.settle:
-            self.settle()
+            self.settle()  # and answered: no program waits for those engram rows, and the host writes them into L1
+        self._copy(name)
+        ttnn.synchronize_device(self.m)  # all chips have loaded: none sends to one that has not
         return True
 
     def _copy(self, name):
