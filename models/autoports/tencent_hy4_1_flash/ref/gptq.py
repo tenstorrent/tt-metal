@@ -293,14 +293,15 @@ def table(n=4096):
 def tune(layers, step, every=5):
     """Options judged on calibration text alone: fitted without every `every`-th sequence, error energy over plain bfp4 on those, for the
     model's tokens, all others, by how many tokens an expert had in the fit, and the share of (token, expert) pairs that get worse than 4x."""
-    grid = [{}, dict(n0=500), dict(n0=1500), dict(own=0.5), dict(own=0.5, n0=500), dict(dn_damp=0.1), dict(gu_damp=0.1), dict(mix=0.3), dict(mix=0.7), dict(other=1.0)]  # fmt: skip
+    grid = [{}, dict(n0=500), dict(n0=1500), dict(own=0.5), dict(own=0.5, n0=500), dict(dn_damp=0.1), dict(gu_damp=0.1), dict(mix=0.3), dict(mix=0.7), dict(other=1.0), dict(n0=500, other=1.0), dict(n0=1500, other=1.0)]  # fmt: skip
     ck, names, edges = hy_ref.Checkpoint(), ["plain", *map(json.dumps, grid)], [0, 100, 400, 1600, 1 << 40]
     for l in layers:
         x, ids, w, roles, seq = calib_all(l)
         ids, use = ids.long(), [s["seq"] for s in sequences() if not s.get("held_out")]
         test = torch.isin(seq, torch.tensor(use[every // 2 :: every]))
         fit = torch.isin(seq, torch.tensor(use)) & ~test
-        Ls = [Layer(ck, l, x[fit], ids[fit], w[fit], roles[fit] == 2, OPT | o) for o in grid]
+        data = x[fit], ids[fit], w[fit], roles[fit] == 2  # one copy for all
+        Ls = [Layer(ck, l, *data, OPT | o) for o in grid]
         x, ids, w, mine = x[test], ids[test], w[test], roles[test] == 2
         at, one, n = by_expert(ids), Ls[0], 0
         e2, worse = torch.zeros(len(names), 2, 4), torch.zeros(len(names))
@@ -337,6 +338,9 @@ def run(layers):
         p, t0 = codes_path(l), time.time()
         if os.path.exists(p):
             continue
+        while not os.path.exists(f"{CALIB}/layer_{l:02d}.safetensors"):  # `calib` may still be on its way
+            time.sleep(10)
+        t0 = time.time()
         x, ids, w, roles = calib_data(l)
         L = Layer(ck, l, x, ids.long(), w, roles == 2)
         n = int(np.prod(GU))
