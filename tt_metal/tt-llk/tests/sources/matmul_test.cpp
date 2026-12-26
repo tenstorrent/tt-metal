@@ -77,7 +77,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // in0 and in1 tiles sit in full-size L1 slots of their own formats. Only mixed-format rows
             // (MATMUL_IN0_OWN_SLOT, full-height in0) stride in0 by its own slot, TILE_SIZE_UNPACK_A. Every other row
             // strides both by TILE_SIZE_UNPACK_B: TILE_SIZE_UNPACK_A is scaled for tiny in0, which is only swept in
-            // in1's format. The choice is compile time, so those rows build the same single-stride loop as before.
+            // in1's format. The choice is compile time, so those rows build a single-stride loop.
             constexpr bool in0_own_stride     = MATMUL_IN0_OWN_SLOT && in0_tile_r_dim > FACE_R_DIM;
             const std::uint32_t in0_slot_size = in0_own_stride ? TILE_SIZE_UNPACK_A : TILE_SIZE_UNPACK_B;
             LLK_ASSERT(L1_ADDRESS(buffer_A[1]) - addr_a == in0_slot_size, "in0 tiles are not one in0 slot apart");
