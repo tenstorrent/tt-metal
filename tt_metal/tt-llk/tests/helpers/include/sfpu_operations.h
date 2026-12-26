@@ -832,6 +832,13 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
         // Typecast selects its concrete init from the (IN, OUT) format pair.
         call_unary_typecast_operation_init<TYPECAST_IN, TYPECAST_OUT, APPROX_MODE, is_fp32_dest_acc_en>();
     }
+#ifdef ARCH_BLACKHOLE
+    else if constexpr (OPERATION == SfpuType::identity)
+    {
+        // identity_tile_init: writes the SFPLOADMACRO program the Blackhole identity kernels run.
+        llk_math_eltwise_unary_sfpu_init<OPERATION, is_fp32_dest_acc_en>();
+    }
+#endif
     else if constexpr (
         OPERATION == SfpuType::floor || OPERATION == SfpuType::ceil || OPERATION == SfpuType::trunc || OPERATION == SfpuType::frac ||
         OPERATION == SfpuType::round || OPERATION == SfpuType::add1 || OPERATION == SfpuType::relu_max || OPERATION == SfpuType::relu_min ||
