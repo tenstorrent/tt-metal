@@ -46,7 +46,7 @@ def close(name, a, b, judge=True):
     d = np.abs(a - b).max(1) / np.abs(b).max(1)
     print(f"RES {name}: KL mean {np.mean(kl):.2e} max {np.max(kl):.2e}, top-1 {100 * np.mean(top1):.1f} %, largest difference of a logit, median {np.median(d):.1e}", flush=True)
     if not judge:
-        return check(f"{name}: finite (KL not judged: no next token here is the model's)", np.isfinite(a).all())
+        return check(f"{name}: finite (KL not judged: output of a tool)", np.isfinite(a).all())
     check(name, np.isfinite(a).all() and np.mean(kl) < 0.02 and np.mean(top1) >= 0.9)  # the logits of a few layers are so flat that KL alone sees nothing
 
 
@@ -145,9 +145,9 @@ def one_text(one, v, text, layers, span, a):
             same = (runs[0] == runs[1]).all(1)
             check("one-user program, the text twice: the same logits bit for bit", same.all(), f"{same.sum()} of {n}")
             print(f"RES   not the same at positions {(span[0] + np.flatnonzero(~same)).tolist()}, KL there by position {[(int(span[0] + i), round(float(k), 3)) for i, k in enumerate(metrics.compare(runs[0], runs[1])[0]) if k > 1e-2]}", flush=True)
-        # KL says something only where the next token is written by the model. A span without one (mixed4k 2040-2149: output of a tool, where fp32 itself is wrong
-        # by 7.3 nats a token, so that tiny errors turn its predictions over) is there for the same bits from all rows and repeats; own_* are judged in its place
-        close("against the one-user program", ref, got, judge=len(layers) < 42 or bool(np.isin(np.arange(*span), scored(g, span[1])[0]).any()))
+        # Every span keeps its limit but one: mixed4k 2040-2149 is the output of a tool, where fp32 itself is wrong by 7.3 nats a token, so that tiny errors turn its
+        # predictions over. It is there for the same bits from all rows and repeats; own_chem and own_quantum are judged at these positions in its place
+        close("against the one-user program", ref, got, judge=not (text == "mixed4k" and span == (2040, 2150)))
         kl = np.asarray(metrics.compare(got, ref)[0])
         if len(layers) == 42:
             against_reference(g, span, ref, got, kl)
