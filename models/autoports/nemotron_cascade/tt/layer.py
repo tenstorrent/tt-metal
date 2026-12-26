@@ -109,7 +109,7 @@ def run(
     early_collect=None,
     pair_read=None,
     compact_io=None,
-    norm_group=0,
+    norm_group=None,
     shared_depth=48,
     decode_ring=None,
     ablation=None,
@@ -392,6 +392,10 @@ def run(
         else:
             assert mode in ("MAMBA", "ATTENTION") and not split and not prompt_groups
         defines.append(("DECODE_RING", "1"))
+    if norm_group is None:
+        # Narrow the inverse and combine dispatches only where profiling
+        # exposed a gain outside the concurrent weight streams.
+        norm_group = 3 if early_shared and active_math else 0
     if norm_group:
         assert norm_group in (1, 2, 3) and batch <= 16 and not prompt_groups and active_math
         defines.append(("NORM_GROUP", str(norm_group)))
