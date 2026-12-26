@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 W = "/home/ttuser/bringup-hy41-opus56/work/spec"
-SPANS = ((96, 24), (2200, 24))  # first anchor, how many; every 5th position: all places in a group of 4 are met
+SPANS = ((96, 24), (600, 24), (2200, 24))  # first anchor, how many; every 5th position: all places in a group of 4 are met
 
 
 def anchors():
@@ -112,24 +112,32 @@ def rounds(ttnn, m, one, v, tok, text):
     gave_up("end")
     # time: pass and drafter in turn, going on by themselves
     ttnn.synchronize_device(m)
-    for k in (4, 2):
-        v.block(tok[at : at + 3], at, 0, drafts=k)
-        for _ in range(2):
-            v.step(), v.draft()
-        ttnn.synchronize_device(m)
-        t0 = time.perf_counter()
-        for _ in range(40):
-            v.step(), v.draft()
-        ttnn.synchronize_device(m)
-        t1 = time.perf_counter()
-        h = v.header()
-        print(f"RES pass of {k + 1} rows and {k} drafts: {(t1 - t0) / 40 * 1e3:.3f} ms, now at position {h[SM.H_POS]} (from {at})", flush=True)
+    # a round as served is one trace; the pass alone: the same number of rows, each going on by its own token, no drafter
+    v.block(tok[at : at + 3], at, 0, drafts=4)
+    v.round()
+    ttnn.synchronize_device(m)
+    v.capture_round()
+    for again in range(2):  # the second time the host's engram pages are in memory in any case
+        for k in (4, 3, 2, 1):
+            ms = []
+            for what in ("round", "pass"):
+                v.block(tok[at : at + 3] if what == "round" else tok[at : at + k + 3], at, 0, drafts=k if what == "round" else 0)
+                for _ in range(2):
+                    v.round() if what == "round" else v.step()
+                ttnn.synchronize_device(m)
+                t0 = time.perf_counter()
+                for _ in range(40):
+                    v.round() if what == "round" else v.step()
+                ttnn.synchronize_device(m)
+                ms.append((time.perf_counter() - t0) / 40 * 1e3)
+                if what == "round":
+                    h = v.header()
+            print(f"RES {k} drafts, {k + 1} rows, from {at}, time {again + 1}: round {ms[0]:.3f} ms, pass alone {ms[1]:.3f} ms, now at position {h[SM.H_POS]}", flush=True)
     gave_up("rounds")
     # the loop: a greedy text by single rows, and the same through tt/spec/loop.py
     from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
     from models.autoports.tencent_hy4_1_flash.tt.spec.loop import Stream
 
-    v.capture_round()
     for sampling in (Sampling(0.0, 0), Sampling(0.9, 1234567)):
         n, last = 160, [int(x) for x in tok[at : at + 3]]
         v.block(last, at, 0, sampling)
@@ -187,7 +195,7 @@ def check(text, file):
     b8 = ref_logits(d)
     dev = z["logits"]
     bad = False
-    for name, sel in (("below 2048", p.numpy() < 2048), ("past 2048", p.numpy() >= 2048)):
+    for name, sel in (("below 2048", p.numpy() < 2048), ("past 2048", p.numpy() >= 2048), ("prompt, 96-211", p.numpy() < 212), ("the model's own text, 600-715", (p.numpy() >= 600) & (p.numpy() < 2048))):
         for i in range(4):
             if not sel.any():
                 continue
