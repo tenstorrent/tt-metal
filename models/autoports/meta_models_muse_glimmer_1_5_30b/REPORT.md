@@ -1,4 +1,4 @@
-**Status:** current item: serve build b10 (speculation for up to 16 users, faster norms), all short checks and the full sweep | started: 2026-12-26T19:14Z | next: gated evals on build b10 | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: long evals on build b10: DeepSWE (20), Terminal-Bench (10), Omniscience (300), GPQA (198) | started: 2026-12-26T19:58Z | next: a shorter 32-row cycle, final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -26,6 +26,7 @@ Measured on build b7 (91acb4cd8a9), the current ship candidate; measured again o
 | b7 | 91acb4cd8a9 | **22/22** | 9/10 [59.6, 98.2]; one flag read: a Russian phrase the model quotes on purpose | 2/2 [34.2, 100], audited; no request flagged | **123.2 tok/s, first token 30.2 ms** (28.5 to 31.3) | both speculation lanes; determinism probe passed; cold first token 0.26 / 1.08 / 4.63 s at 2K / 8K / 32K; mixed load as b6 (worst 5 s 5.6 tok/s); SWE tasks in 11 min |
 | b8 | d8c63fe5ca2 | **22/22** | 8/10 [49.0, 94.3]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **135 ± 10 tok/s, first token 26.5 ms** (25.7 to 27.6), 40 requests; on natural text 158 ± 12 tok/s, 26.8 ms | prefill: 2-tile score sections, shorter exp, KV chains (all bit-equal); logit_bias and min_p served beside speculation, checked live (serve/host_params.py); determinism probe passed, 14 of 14; cold first token 0.26 / 1.05 / 4.45 s at 2K / 8K / 32K; mixed load: 15 users 22.0 tok/s each with one 32K arrival (first token 4.95 s), 12 users 8.95 with four at once (5.0 to 19.9 s), worst 5 s 5.6 |
 | b9 | 85c7ccb2847 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **140 ± 9 tok/s, first token 27.5 ms** (26.0 to 29.9), 40 requests; on natural text 156 ± 12, 27.3 ms | KV blocks spread over the DRAM banks; a request's length limit matched by row; determinism probe passed, 14 of 14; logit_bias and min_p checked live; cold first token 0.26 / 1.06 / 4.51 s at 2K / 8K / 32K; mixed load as b8 (21.7 and 8.8 tok/s, worst 5 s 5.6); **16 users at 32K on the used server 47.0 tok/s each, 36.5 before** |
+| b10 | 01da36d90d3 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **135 ± 8 tok/s, first token 26.8 ms** (25.3 to 28.2), 40 requests; on natural text 177 ± 16, 27.3 ms | speculation for up to 16 users; determinism probe passed, 14 of 14; logit_bias and min_p checked live; cold first token 0.26 / 1.07 / 4.55 s at 2K / 8K / 32K; mixed load: 15 users 27.3 tok/s each with one 32K arrival (first token 5.3 s), 12 users 12.6 with four at once (5.3 to 21.5 s), worst 5 s **6.8** (5.6 before) |
 
 The 128/128 rates of b2 to b7 are means of 5 requests. With speculation (b4 on) one request runs at 77 to 587 tok/s, depending on how predictable its reply is, so 5 requests cannot tell 113 from 135: b7 and b8 have the same decode
 code. From b8 on: 40 requests, ± the standard error. The first token does not have this problem.
@@ -80,36 +81,33 @@ sampling: (surprise - fp32's entropy) / its deviation is between -1.0 and +1.5 p
 itself goes on with the loop of omni-227 (surprise 0.000 per token over its last 1349 tokens), gives the stray `<|message|>` 1.5 % (rank 11), and expects 37 +- 3 `???` in the last 800 positions of each reply where 31 were
 served. Not compared: the broken characters in gpqa-079, half an emoji within the same `"???"` habit, 47,000 tokens into the reply.
 
-## Served speed (build b8, `serve/bench.py`, natural text, card sampling, nothing cached)
-At least 24 requests per point; tokens/s are harmonic means over the requests, after the first token. All requests of a point arrive together, so the first token includes waiting for the others' prompts.
-Steps sampled on the host: 0 of 9747.
+## Served speed (build b10, `serve/bench.py`, natural text, card sampling, nothing cached)
+At least 16 requests per point; tokens/s are harmonic means over the requests, after the first token. All requests of a point arrive together, so the first token includes waiting for the others' prompts. The sweep ran last, after the API tests,
+GPQA-10 and the SWE tasks on the same server. Steps sampled on the host in the sweep: 0.
 
-| tokens in | users | tokens/s per user | tokens/s in total | first token, mean s | longest s |
-|---|---|---|---|---|---|
-| 128 | 1 | 181.0 | 181 | 0.03 | 0.03 |
-| 128 | 2 | 153.1 | 334 | 0.08 | 0.15 |
-| 128 | 4 | 115.1 | 480 | 0.15 | 0.20 |
-| 128 | 8 | 65.6 | 525 | 0.26 | 0.31 |
-| 128 | 16 | 59.2 | 948 | 0.49 | 0.52 |
-| 4096 | 1 | 194.4 | 194 | 0.52 | 0.53 |
-| 4096 | 2 | 150.9 | 351 | 0.83 | 1.17 |
-| 4096 | 4 | 121.3 | 512 | 1.46 | 2.42 |
-| 4096 | 8 | 63.5 | 508 | 2.68 | 4.81 |
-| 4096 | 16 | 56.6 | 905 | 5.08 | 9.56 |
-| 32768 | 1 | 175.0 | 175 | 4.60 | 4.65 |
-| 32768 | 2 | 163.0 | 382 | 7.25 | 9.94 |
-| 32768 | 4 | 126.2 | 529 | 12.58 | 20.60 |
-| 32768 | 8 | 44.4 | 355 | 23.17 | 41.54 |
-| 32768 | 16 | 36.5 | 584 | 44.31 | 83.91 |
+| tokens in | users | tokens/s per user | the same on b8 | tokens/s in total | first token, mean s | longest s |
+|---|---|---|---|---|---|---|
+| 128 | 1 | 171.3 | 181.0 | 171 | 0.03 | 0.03 |
+| 128 | 2 | 165.8 | 153.1 | 362 | 0.07 | 0.15 |
+| 128 | 4 | 151.1 | 115.1 | 633 | 0.13 | 0.20 |
+| 128 | 8 | 101.2 | 65.6 | 872 | 0.25 | 0.30 |
+| 128 | 16 | 69.5 | 59.2 | 1132 | 0.47 | 0.50 |
+| 4096 | 1 | 178.0 | 194.4 | 178 | 0.51 | 0.53 |
+| 4096 | 2 | 168.3 | 150.9 | 361 | 0.83 | 1.16 |
+| 4096 | 4 | 140.2 | 121.3 | 588 | 1.45 | 2.39 |
+| 4096 | 8 | 91.6 | 63.5 | 800 | 2.73 | 4.99 |
+| 4096 | 16 | 64.5 | 56.6 | 1040 | 5.38 | 10.34 |
+| 32768 | 1 | 196.4 | 175.0 | 196 | 4.59 | 4.64 |
+| 32768 | 2 | 155.3 | 163.0 | 355 | 7.26 | 9.94 |
+| 32768 | 4 | 125.8 | 126.2 | 533 | 12.60 | 20.58 |
+| 32768 | 8 | 87.2 | 44.4 | 743 | 23.47 | 42.70 |
+| 32768 | 16 | 49.3 | 36.5 | 794 | 45.76 | 87.81 |
 
-Build b9 at the end of its other checks, on the same server (API tests, GPQA-10, SWE tasks), 1 / 16 users: 151 / 59.2 tokens/s per user at 128 tokens, 187 / 56.9 at 4096, 181 / **47.0** at 32768; first token as above.
-The other values are level with b8: at 1 user the standard error is about 8 %.
+At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users get 64.7 tokens/s each at 4K (a cycle of 28.0 ms, 1.81
+tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
 
-At 32768 tokens with 8 and 16 users this server was slower than its decode program: 22.5 and 27.4 ms per step, against 17.35 and 21.1 on a fresh server. Most of that was one DRAM bank holding all blocks
-of a prompt (next section); fixed after b8.
-
-**128 in / 128 out, 1 user, warm:** first token 26.5 ms, floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
-itself. 135 +- 10 tokens/s with speculation; the plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
+**128 in / 128 out, 1 user, warm:** first token 26.5 to 27.5 ms (b8 to b10), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
+itself. 135 to 140 +- 9 tokens/s with speculation; the plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
 and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
 
 **First token at 1 user, cold:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
@@ -356,3 +354,4 @@ the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Bl
 - current item: KV blocks spread over the DRAM banks, speculation for up to 8 users | started: 2026-12-26T15:27Z
 - current item: serve build b9 (KV blocks spread over the banks), all short checks and a sweep on the used server | started: 2026-12-26T16:35Z
 - current item: drafter for up to 8 users (room for 8 groups, a race in its head), 32-row speculation program | started: 2026-12-26T17:36Z
+- current item: serve build b10 (speculation for up to 16 users, faster norms), all short checks and the full sweep | started: 2026-12-26T19:14Z
