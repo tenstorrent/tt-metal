@@ -146,3 +146,36 @@ def test_quasar_matmul_2d_sharded_output_narrow_out_block(device, out_block_w):
         ttnn_input_a, ttnn_input_b, program_config=program_config, memory_config=output_memory_config
     )
     assert_with_pcc(torch_output, ttnn.to_torch(output).float(), 0.999)
+
+
+def test_quasar_linear_2d_fused_activation_after_post_processed_bias(device):
+    """On Quasar the 2D multicast config adds the bias after the matmul, so the config's fused ReLU has to run after
+    that add too: relu(a @ b + bias), not relu(a @ b) + bias. The bias is as large as the product, so a wrong order
+    cannot hide in the PCC."""
+    torch.manual_seed(0)
+    grid_x, grid_y = 4, 4
+    per_core_M, per_core_N = 1, 4
+    M, K, N = 32 * per_core_M * grid_y, 512, 32 * per_core_N * grid_x
+    torch_input_a = torch.randn(1, 1, M, K, dtype=torch.bfloat16)
+    torch_input_b = torch.randn(1, 1, K, N, dtype=torch.bfloat16)
+    torch_bias = torch.randn(1, 1, 1, N, dtype=torch.bfloat16) * K**0.5
+    torch_output = torch.relu(torch_input_a.float() @ torch_input_b.float() + torch_bias.float())
+    program_config = qsr.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(grid_x, grid_y),
+        in0_block_w=2,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=per_core_N,
+        per_core_M=per_core_M,
+        per_core_N=per_core_N,
+        transpose_mcast=False,
+        fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
+    )
+    output = ttnn.experimental.quasar.linear(
+        ttnn.from_torch(torch_input_a, layout=ttnn.TILE_LAYOUT, device=device),
+        ttnn.from_torch(torch_input_b, layout=ttnn.TILE_LAYOUT, device=device),
+        bias=ttnn.from_torch(torch_bias, layout=ttnn.TILE_LAYOUT, device=device),
+        program_config=program_config,
+    )
+    assert_with_pcc(torch_output, ttnn.to_torch(output).float(), 0.999)

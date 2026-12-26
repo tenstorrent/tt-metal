@@ -311,16 +311,21 @@ static ttnn::Tensor bound_matmul(
         post_process_bias = true;
     }
 
-    // Activations the op does not fuse run after it, in order: a unified config's when the bias is added after the op
-    // (the kernels run it on the finished sum), then the caller's unless a user grid has the op fuse it into its auto
-    // config with the bias. The op is passed only an activation it fuses.
+    // Activations the op does not fuse run after it, in order: the program config's when the bias is added after the
+    // op (an activation left fused would run before the bias: act(A x B) + bias), then the caller's unless a user grid
+    // has the op fuse it into its auto config with the bias. The op is passed only an activation it fuses.
     std::vector<ttnn::operations::unary::EltwiseUnaryWithParam> activations_after_op;
     if (post_process_bias && parameters.program_config.has_value()) {
-        auto* unified = std::get_if<MatmulUnifiedProgramConfig>(&parameters.program_config.value());
-        if (unified != nullptr && unified->fused_activation.has_value()) {
-            activations_after_op.push_back(unified->fused_activation.value());
-            unified->fused_activation = std::nullopt;
-        }
+        std::visit(
+            [&](auto& config) {
+                if constexpr (requires { config.fused_activation; }) {
+                    if (config.fused_activation.has_value()) {
+                        activations_after_op.push_back(config.fused_activation.value());
+                        config.fused_activation = std::nullopt;
+                    }
+                }
+            },
+            parameters.program_config.value());
     }
     if (parameters.user_fused_activation.has_value() &&
         (!parameters.user_core_coord.has_value() || post_process_bias)) {
