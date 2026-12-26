@@ -743,6 +743,18 @@ where the buffer is free from the start, only the columns that have tokens. Expe
 of the weights; with tokens in only 4 of 11 columns the FPU of the busiest cores needs 129 us a layer, 5.4 ms for 42 layers, so that
 is the floor of this split. The model's test: p_fmm2, one core per row asking for room should take about 80 us off both matmuls.
 
+The attention matmul with all its weights asked for at once: not built. It helped o_proj (170 -> 116 us at 128 tokens) because each of its
+steps lies in one DRAM bank, so that step by step an eighth of the DRAM works. The attention matmul's steps lie in all 8 banks, as
+matmul 1's do, and matmul 1 gained only 3 us of 45. By that ratio about 8 of 120 us are to be expected, less than the 15 set as the limit.
+What it waits for at 128 tokens is not measured; a grid row sends its weights in 144 turns one after the other (o_proj 96, matmul 1 32).
+
+What it would take to use more grid columns at 128 tokens: 4 tile rows give work to 4 of 11 columns, as a core takes whole tile rows and
+its grid row's share of the output columns. Two groups of 4 columns could each take half of these output columns (80 cores instead of 40).
+For that the plan has to split the outputs into 20 parts, every input has to reach both groups, everything that looks for the outputs (glue,
+shuffles, the attention's control block) needs the new places, and each group needs senders of its own whose multicasts do not cross the other's.
+Bound: half of the slowest core's FPU time, 30 us (attention) and 23 us (o_proj) a layer, 2.2 ms a chunk, if nothing else improves; with
+everything but the reading of the weights gone (sliding layers: 40 and 34 us at 460 GB/s, of 120 and 116) at most 162 us, 6.8 ms.
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
