@@ -92,9 +92,9 @@ struct SfpuSrcsOpCommon {
     // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD done bit and the
     // srcs_wr_done SFPNOP).
     static constexpr bool hw_clears_valids = false;
-    // True when the op has load() / op_store() phases instead of calculate() and releases the SrcS read bank on its last
-    // load (done=1). run() then issues the unpack ahead of the loads. The bank-release rule is in ckernel_sfpu_add.h
-    // (split_release).
+    // True when the op has load() / op_store() phases instead of calculate() and releases the SrcS read bank on its
+    // last load (done=1). run() then issues the unpack ahead of the loads. The bank-release rule is in
+    // ckernel_sfpu_add.h (split_release).
     //
     // A split_release op must also declare `static constexpr bool unpack_pair_ahead` (no default, so a missing member
     // is a compile error in run()), which picks how far ahead the unpack runs:
@@ -188,25 +188,16 @@ inline constexpr bool srcs_has_loadmacro = false;
 template <typename MATH>
 inline constexpr SfpuImpl srcs_default_impl = SfpuImpl::Sfpi;
 
-/** @brief Layout the math of a SrcS op is picked on: Int32 slices hold sign-magnitude values (SM32 math). */
-template <sfpi::DataLayout LAYOUT>
-inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
-
 /**
- * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout.
+ * @brief The SrcS op type of an op tag on a layout.
  *
  * @tparam OP: Op tag (ckernel::op).
  * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices, see @ref srcs_layout.
  * @tparam IMPL: Sfpi, LoadMacro or Tti, see @ref resolve_sfpu_impl; defaults to @ref srcs_default_impl.
  */
-template <
-    typename OP,
-    sfpi::DataLayout LAYOUT,
-    SfpuImpl IMPL = srcs_default_impl<math_for_t<OP, srcs_math_layout<LAYOUT>>>>
-using srcs_op_t = SfpuSrcsOp<
-    math_for_t<OP, srcs_math_layout<LAYOUT>>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, srcs_math_layout<LAYOUT>>>>()>;
+template <typename OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = srcs_default_impl<math_for_t<OP, LAYOUT>>>
+using srcs_op_t =
+    SfpuSrcsOp<math_for_t<OP, LAYOUT>, LAYOUT, resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, LAYOUT>>>()>;
 
 /**
  * @brief SrcS op type whose first input is a Dest tile: out = MATH(dest, in), in from L1, out to L1.
@@ -224,7 +215,7 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT>
         std::is_same_v<typename MATH::value_type, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<DEST_LAYOUT>, sfpi::vFloat>,
-        "a Dest input is supported for float ops: Int32 is encoded differently in Dest and SrcS");
+        "a Dest input is supported for float ops");
 
     // One slice; dest_step is the SFPI step of its first row in the lent Dest section.
     sfpi_inline static void calculate(const int dest_step) {

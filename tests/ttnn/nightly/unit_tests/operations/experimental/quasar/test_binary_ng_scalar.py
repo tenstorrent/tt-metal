@@ -74,8 +74,9 @@ def test_scalar_fp32_interleaved(device, op_name, scalar):
     # (non-commutative) guards an a/scalar operand swap; two scalars exercise the program-hash scalar fold.
     # Reuses _run_scalar (fp32 is exact enough for the file's _PCC[float32] = 0.9999).
     #
-    # int32 tensor-scalar is not covered: the gate refuses every int32 op, because the Metal 2.0 factory
-    # unpacks Int32 through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
+    # int32 tensor-scalar is not covered: the gates refuse int32 with a scalar (the native gate admits int32 only
+    # as a plain tensor-tensor add), because the Metal 2.0 factory unpacks Int32 through SrcA, and Quasar cannot
+    # do that (32-bit data unpacks only to Dest or SrcS).
     _run_scalar(device, op_name, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32, [2, 1, 64, 128], scalar)
 
 
