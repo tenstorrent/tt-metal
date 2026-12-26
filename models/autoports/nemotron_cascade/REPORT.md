@@ -1,4 +1,4 @@
-Current item — verify expert counters and test joint relay and reader placement | 2026-12-26T16:18:54Z | Next — compare post-attention precision against the fp32 bounds | B1 32768 DRAM 61.34%
+Current item — check precision changes after the last attention against the fp32 bounds | 2026-12-26T16:20:57Z | Next — exact HTTP logit replay across mixed and BF16 heads | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -1299,3 +1299,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 166391ec561, 34.007 s. Exact T1024 vs eight T128 pieces on all four ranks. E1/E8 in ms for original, reader prepares before up, after up, and one step ahead. With varied rows 3.31344/3.39195, 3.33771/3.34374, 3.55411/3.58629, 3.23876/3.31052. Identical rows 1.96098/1.96083, 1.98693/1.97033, 1.97324/1.97397, 1.97567/1.97993. First exchange across all waves with the one-step lead dropped from 1612790 to 1456897 clocks in E1 and 1528392 to 1395396 in E8. Projects to 1.80 ms saved per T1024 for varied rows vs 2.53 estimated.
 * 09f75e38f89, 52.012 s. Horizontal relay trials with the same data, plus T128 and seven truncated lengths. T1024 E1/E8 original 3.31642/3.39348 ms, cached packet state 3.30310/3.37757, unroll three 3.30169/3.37147, split into two rings 3.52251/3.60466. Unrolling saves .422 ms vs .87 expected. T128 E1/E8/E51 1.63369/1.52875/1.61010 to 1.62765/1.52120/1.60928, projected .110 ms vs .95 expected, both half-rings slower here as well. All exact. Keep the ten-worker ring. Compare with contiguous transfers before choosing a candidate.
 * Joint T1024 experiment estimate .12 h. The gains from packing on the reader and using stateful packets add to 2.22 ms over 23 layers if independent. Compare with and without the packet change on five distinct layers, including the shared-heavy stress. Then measure the complete model.
+
+* d8af9ab2355, 126.021 s. At 4096 with real state, B1 4.70469 ms vs 3.14738 floor, 66.90%. B16 20.50353 vs 15.48783 ms or 75.54%. Every union count from the asynchronous layout matched full route traces on all four ranks on four passes with 16 active rows. Estimate .28 h for an instrumented server sweep through 131072 and both mixed waves. The extra readback is diagnostic. Validate the live-row and total KV counts and report submission overhead against the same prompt seed.
+* dc8a1160b03 started at 16:20:42. Test BFP8_B on expert projections only beyond the last KV-producing layer. Require every full-sequence and bucket limit.
