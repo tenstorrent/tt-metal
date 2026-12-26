@@ -75,19 +75,28 @@ def parse_memory_section(section: str) -> Dict[str, Dict[str, float]]:
     # Extract metrics for each phase
     phases = ["MODEL_CREATION", "OPTIMIZER_CREATION", "FORWARD_PASS", "BACKWARD_PASS"]
 
+    snapshots = []  # (log position, phase, micro step suffix or None, values)
     for phase in phases:
-        phase_pattern = rf"--- {phase} ---\s*\n\s*DRAM: Segment Peak ([^,]+), Allocations ([^,]+), Deallocations ([^,]+), Segment Change ([^\n]+)\s*\n\s*DRAM: Cumulative Peak ([^,]+), Cumulative Current ([^\n]+)"
-        match = re.search(phase_pattern, section)
-
-        if match:
-            metrics[phase] = {
-                "segment_peak": parse_size_mb(match.group(1)),
-                "allocations": parse_size_mb(match.group(2)),
-                "deallocations": parse_size_mb(match.group(3)),
-                "segment_change": parse_size_mb(match.group(4)),
-                "cumulative_peak": parse_size_mb(match.group(5)),
-                "cumulative_current": parse_size_mb(match.group(6)),
+        phase_pattern = rf"--- {phase}(_micro_\d+)? ---\s*\n\s*DRAM: Segment Peak ([^,]+), Allocations ([^,]+), Deallocations ([^,]+), Segment Change ([^\n]+)\s*\n\s*DRAM: Cumulative Peak ([^,]+), Cumulative Current ([^\n]+)"
+        for match in re.finditer(phase_pattern, section):
+            values = {
+                "segment_peak": parse_size_mb(match.group(2)),
+                "allocations": parse_size_mb(match.group(3)),
+                "deallocations": parse_size_mb(match.group(4)),
+                "segment_change": parse_size_mb(match.group(5)),
+                "cumulative_peak": parse_size_mb(match.group(6)),
+                "cumulative_current": parse_size_mb(match.group(7)),
             }
+            snapshots.append((match.start(), phase, match.group(1), values))
+    snapshots.sort(key=lambda snapshot: snapshot[0])
+
+    # With gradient accumulation, take forward and backward from one micro step:
+    # the first that reaches the highest cumulative peak.
+    passes = [s for s in snapshots if s[1] in ("FORWARD_PASS", "BACKWARD_PASS")]
+    peak_step = max(passes, key=lambda s: s[3]["cumulative_peak"])[2] if passes else None
+    for _, phase, step, values in snapshots:
+        if step in (None, peak_step):
+            metrics.setdefault(phase, values)
 
     # Extract overall DRAM peak
     peak_match = re.search(r"Overall DRAM Peak:\s*([^\n,]+)", section)
