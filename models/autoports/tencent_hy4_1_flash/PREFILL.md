@@ -126,11 +126,10 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P1 experts stage (scheme C) on layer 2, real routes | 3 | 0.6 | 1.43 ms simulated at 2048, 0.86 at 128 | 1.77 ms, 0.96 ms |
 | P2 2D matmul engine reading the decode image; router, pre, shared gate and up done, post, down, o_proj, dense MLP open | 3 | 0.4 so far | 85 % of FPU floor | 81 % attention set, 54 % MLP set |
 | P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | 0.5 | errors at bf16 rounding; shuffles 7.6 + 5.7 us at 128 tokens (wire) | both correct, not yet chained; boundary 35 us, shuffles 34-51 us at 128 |
-| P6a chain of all layers, traces, interface, prompt test at 128 tokens | 2 | 1.1 | 48 ms estimated, 200 ms target | 88.3 ms, correct |
 | P4 SWA attention and its rings | 3 | | | |
 | P5 DSA index, selection, attention, state | 4 | | | |
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
-| P6b all 42 layers, chunk sizes, entry point for the generator | 3 | | | |
+| P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 so far (02:36-03:34, 128 tokens) | about 48 ms estimated at 128, target 200 | 88.3 ms at 128 tokens, correct |
 
 ## Measured (layer 2, mixed4k, all 4 chips; slowest core and chip; no fabric traffic beside it)
 
