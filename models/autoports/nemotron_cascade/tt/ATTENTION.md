@@ -322,3 +322,32 @@ The last 1M T1024 mixer uses 96 active workers in eight waves. Its 34.36 GB KV p
 There are 64 independent four-head tasks. Assign 63 to nine groups of 12 workers in seven waves. Give each of the two remaining workers half of the earliest task. Each processes 12 serial stripes of two heads, saving partial states locally and merging them in exactly the original order. This costs 24 head-stripes per helper vs 28 on regular workers. The extra KV traversal adds at most 1/64 to the read payload. Project 203.5 × 7/8 = 178.1 ms per final T1024 mixer before imbalance and intercore overhead, saving about 25 ms. Measure both the exact tree and throughput before selection. Estimate 0.35 h.
 
 Designed and checked 05:57:23–06:04:00 UTC (0.110 h). A host C++ test verified scheduling and causal limits for every start 0 through 1,700 and matching merge trees for each active count 1 through 12. A descriptor test compared nine existing lengths against the previous defaults and checked the new ranges, per-core CB requirements of 762 and 612 KiB, and unique runtime argument coverage on 110 workers. The seven-wave program is experimental and only requested by `test_attention_prefill --wide`.
+
+## Long prefill stage measurements
+
+At b364b45487c, `python -m models.autoports.nemotron_cascade.tt.profile_attention_prefill --reps 1` ran 12:01:50–12:02:48 UTC (0.016 h) in the serialized device runner. Snapshot `20261226-120150-b364b45487c` contains the complete generated timing cuts and samples. All times are medians of three traced measurements at T1024 after 1,047,552 tokens. The unmodified baseline and repeat passed the FP32 checks, including the sampled rank with PCC 0.99999845 and relative error 0.00178. Timing cuts cannot produce usable model answers.
+
+| Configuration | Time ms | Saving ms |
+|---|---:|---:|
+| Actual fused program | 203.576 | 0 |
+| Actual fused program after all cuts | 203.596 | −0.020 |
+| Reuse resident KV | 203.476 | 0.100 |
+| Drain KV with minimal math | 89.859 | 113.717 |
+| Minimal KV and math | 2.417 | 201.159 |
+| Add four replacement fills | 210.167 | −6.591 |
+| Omit QK, fill four slots | 191.909 | 11.667 |
+| Omit PV, fill four slots | 191.171 | 12.406 |
+| Omit exponential, fill four slots | 145.465 | 58.112 |
+| Omit centering | 185.628 | 17.949 |
+| Omit max, fill one slot | 195.248 | 8.328 |
+| Omit denominator packing | 201.223 | 2.353 |
+| Omit prior numerator correction | 165.325 | 38.251 |
+| Omit old-state rescaling factor, fill one slot | 196.944 | 6.632 |
+
+The original prediction was 98 ms for the reader at 350 GB/s and at least 49.7 ms for accurate SFPU exponentials. The measured reader costs 89.859 ms or about 382 GB/s including setup. Resident KV saves only 0.100 ms. Exponential omission saves 58.112 ms even after four replacement fills. Correcting by the separate four-fill calibration gives a rough 64.70 ms estimate. QK and PV cost about 18.26 and 19.00 ms with the same correction against a HiFi4 floor of 16.55 ms each. The next tests address worker occupancy and SFPU work. These differences cannot be added because the tested stages overlap.
+
+## Live decode batches
+
+In the first Pro30 run, 310,056/446,910 decode steps had five or six active rows. Their actual B16 kernel allocates six workers per row. Running a B6 kernel doubles this to 12 workers per row. At 32,768, six users require 100,663,296 bytes of KV per attention chip, giving a 196.61 µs floor. Twelve workers per user at 16,000 cycles per page and 1,350 MHz imply 253 µs per user before synchronization or reduction. Six workers imply 506 µs. Sixteen workers might reach the bandwidth floor, a rough 56 µs additional opportunity. The 96-leaf virtual reduction tree requires identical ordering even when a physical group is smaller. Measure native and padded widths first.
+
+Use `python -m models.autoports.nemotron_cascade.tt.test_attention_batch --sdpa 4096 32768`. Synthetic one-hot projections at mixed positions check each row against FP32 SDPA and solo bit patterns. Then run real layer 5 weights on the first eight hidden inputs with FP32 residuals, randomized page mappings and BF16 KV. Compare outputs of the complete layer including TP across all ranks against B1. For active rows 2, 4, 5, 6 and 8, measure the native bucket (5 uses 6), padded B16, and B8 for 5–6. Report the median of five two-site trace timings plus three timing samples of the mixer alone. Estimate 0.10 h. Test design and host check 12:28:54–12:31:06 (0.037 h).
