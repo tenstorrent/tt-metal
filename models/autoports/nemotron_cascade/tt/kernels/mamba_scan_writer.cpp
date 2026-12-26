@@ -13,19 +13,20 @@ void kernel_main() {
         }
         if (core < 48) {
             cb_wait_front(14, 1);
-            exchange(core, get_read_ptr(14), get_write_ptr(15) + core * 2048, 2048);
         } else if (core == 48) {
             cb_wait_front(16, 2);
-            exchange(core, get_read_ptr(16), get_write_ptr(17), 8192);
         }
         barrier(core);
-        if (core < 48) {
-            cb_pop_front(14, 1);
-        }
-        if (core == 48) {
-            cb_pop_front(16, 2);
-        }
         if (core < 32) {
+            // The delayed pops at the next barrier keep remote producers
+            // from overwriting these single-tile buffers on the next chunk.
+            noc_async_read(peer_addr(48, get_read_ptr(16)), get_write_ptr(17), 8192);
+            noc_async_read(peer_addr(core, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t peer = 32 + (i / 4) * 8 + (core / 16) * 4 + i % 4;
+                noc_async_read(peer_addr(peer, get_read_ptr(14)), get_write_ptr(15) + peer * 2048, 2048);
+            }
+            noc_async_read_barrier();
             cb_push_back(15, 48);
             cb_reserve_back(18, 3);
             auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(17));
@@ -42,18 +43,28 @@ void kernel_main() {
             cb_push_back(18, 3);
             cb_reserve_back(21, 32);
             cb_wait_front(20, 1);
-            exchange(core, get_read_ptr(20), get_write_ptr(21) + core * 2048, 2048);
         }
         barrier(core);
+        if (core < 48) {
+            cb_pop_front(14, 1);
+        } else if (core == 48) {
+            cb_pop_front(16, 2);
+        }
         if (core < 32) {
-            cb_pop_front(20, 1);
+            for (uint32_t peer = core & 16; peer < (core & 16) + 16; ++peer) {
+                noc_async_read(peer_addr(peer, get_read_ptr(20)), get_write_ptr(21) + peer * 2048, 2048);
+            }
+            noc_async_read_barrier();
             cb_push_back(21, 32);
             cb_wait_front(27, 1);
             noc_async_write_page(b * 32 + core, out, get_read_ptr(27));
             noc_async_write_barrier();
             cb_pop_front(27, 1);
         }
-        barrier(core);  // all workers have consumed the multicast windows
+        barrier(core);
+        if (core < 32) {
+            cb_pop_front(20, 1);
+        }
     }
     if (core < 32) {
         cb_wait_front(11, 4);

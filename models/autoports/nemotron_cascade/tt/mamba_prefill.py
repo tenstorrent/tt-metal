@@ -69,7 +69,8 @@ def run(mesh, projected, output, aux, metadata, length):
             ttnn.KernelDescriptor(
                 kernel_source=str(Path(__file__).parent / "kernels" / f"mamba_scan_{name}.cpp"),
                 core_ranges=cores,
-                defines=[("BATCH_SIZE", "1")],
+                defines=[("BATCH_SIZE", "1")] + ([("MAMBA", "1")] if name == "writer" else []),
+                compile_time_args=[xy(i, i) for i in range(10)] if name == "writer" else [],
                 runtime_args=runtime,
                 config=config,
             )
