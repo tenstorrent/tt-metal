@@ -416,3 +416,77 @@ checked complete shapes and missed this additional guard. The fix
 at c57a960995b converts to a tuple before slicing. The old standalone
 test request pinned to 4d1820e18d9 was canceled while waiting on the
 job lock, before any device access.
+
+At c57a960995b both mixed-precision production-loader tests passed
+on all ranks, bit for bit. BFP8_B up with BF16 down took 1.7016 s
+on assembly and 0.0877 s on a hit. BF16 up with BFP8_B down took
+1.2890 and 0.1638 s. These timings include the remaining layer
+tensors. A full BF16 checkpoint initialization with four projection
+files present took 96.19 s. The subsequent complete warm load took
+9.84 s. The 46 BF16 archives occupied 61.73 GB, with about 620 GiB
+free on disk after adding two BFP8_B sample projections. Loader correction
+and validation estimate 0.05 h, active 0.02 h, about 0.15 h elapsed
+including device contention.
+
+## Combined grouped prompt path
+
+The c57a960995b probe with `tt.test_prompt_projection --paired
+--length 128 --fp32 --benchmark --embed` used the one-hop forwarding
+schedule. Mamba and attention post times measured 103.617 and
+104.545 µs, down from 126.207 and 126.404 µs without pairing.
+Direct expert TP took 82.937 µs. Projection inputs matched T32.
+All ranks returned identical residuals, direct expert TP matched
+the CPU reduction bit for bit. At de283426328, grouped prompts
+allocate the paired pool, using both receiver sites on each link.
+The small 32-row kernels still exchange one tile row per link.
+
+For the compact prompt scan, 32 half-head workers each reading the
+same 8192-byte prefix matrix taxed one source by 262144 bytes per
+block. The 32-byte/cycle link floor alone was 8192 cycles. One
+broadcast, interleaving B/C reads with RMS work, and replacing a
+redundant trailing barrier with the next iteration's barrier targeted
+15–25 µs less per T128. Implemented at 4d1820e18d9, estimate 0.15 h,
+active 0.04 h. Timings at c57a960995b used a NoC0 reader throughout.
+
+| Prompt rows | Original µs | Compact µs | Compact and broadcast µs |
+|---:|---:|---:|---:|
+| 32 | 45.819 | 35.405 | 30.384 |
+| 128 | 125.579 | 106.478 | 92.008 |
+| 1024 | 860.419 | 761.247 | 663.404 |
+
+This saves about 4.53 ms across 23 layers per T1024 block.
+`tt.test_mamba_prefill --compare-compact --compare-broadcast
+--benchmark` checked that outputs, convolution history and FP32
+state matched exactly. T128 used `--prefix --counted` with the 15
+valid lengths above. At 0eaf2b46165 both flags became defaults.
+A separate decode review at 23d1a05cac9 added a read barrier
+before publishing writer-issued projection weights only when
+using a write-only activation relay. The original activation
+reads already drained those transactions. Estimate 0.02 h,
+active 0.01 h including offline compile of the writer.
+
+The 0eaf2b46165 full 52-layer tests ran with T1024 local expert moves set
+to three, paired prompt TP, compact SSD with prefix broadcast and
+both residual precisions. `tt.test_bulk` compared the terminal logits
+for one T1024 with eight T128 calls. It also resumed 1152 tokens from
+a snapshot at 896 and checked against a cold pass. Both comparisons
+were bit-exact. Times below are medians in milliseconds with the
+original weights and first 1024 tokens of the long trajectory. They
+include the logits path, with a snapshot write in the T1024 case.
+These are model timings. The main report measures served speed.
+
+| Residual | T1024 (5 samples) | Eight T128 (3 samples) |
+|---|---:|---:|
+| FP32 | 213.61 | 389.42 |
+| BF16 | 211.54 | 380.32 |
+
+`tt.test_tail` checked the wide path at live counts 33, 48, 64, 65,
+80, 95, 96, 97, 111, 126, 127 and 128 at a cold start and after
+a 128-token restored prefix. In all 48 cases the last prompt and
+three subsequent teacher-forced decode distributions matched the
+32-row path bit for bit. For example, FP32 residuals and a restored
+prefix measured 38.08 ms at 33 live tokens vs 50.97 ms for two
+32-row blocks. With 128 live tokens the figures were 52.83 ms and
+116.07 ms. The 33-token threshold remains enabled. Integration
+estimate 0.1 h. Device execution including compilation took 184.03 s
+(0.051 h) after 0.17 h of queue wait.
