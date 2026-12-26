@@ -190,6 +190,7 @@ class Speculator:
                 tokens[r], pos[r : r + size] = s.tokens[-1], s.end + np.arange(size)
                 starts[r] = self.cover.start(s.blocks, s.end)
                 params[r : r + size] = [s.params] * size
+            self.table[:] = 0  # no block of a longer request that had these rows before
             self._table()
             self.gen.spec_start(size, tokens, pos, leaders, starts, self.table[: self.rows], params)
             self.resident = True
