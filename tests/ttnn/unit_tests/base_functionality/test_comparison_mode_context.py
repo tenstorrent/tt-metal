@@ -241,6 +241,68 @@ def test_reduction_with_scalar_in_comparison_mode(device, operation, torch_input
     assert isinstance(output_tensor, ttnn.Tensor)
 
 
+@pytest.mark.parametrize(
+    "operation, torch_operation",
+    [(ttnn.cumsum, torch.cumsum), (ttnn.cumprod, torch.cumprod)],
+    ids=["cumsum", "cumprod"],
+)
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype, torch_input_dtype, torch_output_dtype",
+    [
+        (ttnn.bfloat16, ttnn.float32, torch.bfloat16, torch.float32),
+        (ttnn.float32, ttnn.bfloat16, torch.float32, torch.bfloat16),
+    ],
+    ids=["bf16_to_fp32", "fp32_to_bf16"],
+)
+def test_accumulation_golden_casts_input_before_accumulating(
+    operation, torch_operation, input_dtype, output_dtype, torch_input_dtype, torch_output_dtype
+):
+    torch.manual_seed(0)
+    torch_input = torch.randn(1024, dtype=torch_input_dtype)
+    if torch_operation is torch.cumprod:
+        torch_input = 1.0 + 0.02 * torch_input
+
+    # The device casts the input to dtype before accumulating, so the golden must do the same rather than
+    # accumulating in the input dtype and casting only the output.
+    golden_function = ttnn.get_golden_function(operation)
+    expected = torch_operation(torch_input, dim=0, dtype=torch_output_dtype)
+    actual = golden_function(torch_input, 0, dtype=output_dtype)
+
+    assert actual.dtype == expected.dtype
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "operation, torch_operation",
+    [(ttnn.cumsum, torch.cumsum), (ttnn.cumprod, torch.cumprod)],
+    ids=["cumsum", "cumprod"],
+)
+def test_accumulation_golden_keeps_int32_without_dtype(operation, torch_operation):
+    torch_input = torch.tensor([1, -1, 0, 1] * 16, dtype=torch.int32)
+
+    # torch promotes int32 to int64 when dtype is omitted; the device keeps the input dtype.
+    golden_function = ttnn.get_golden_function(operation)
+    expected = torch_operation(torch_input, dim=0, dtype=torch.int32)
+    actual = golden_function(torch_input, 0)
+
+    assert actual.dtype == torch.int32
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "reverse_order, expected",
+    [(False, [2**31 + 1, 2, 6]), (True, [6, 6, 3])],
+    ids=["forward", "reverse"],
+)
+def test_cumprod_golden_keeps_uint32_without_dtype(reverse_order, expected):
+    torch_input = torch.tensor([2**31 + 1, 2, 3], dtype=torch.uint32)
+    golden_function = ttnn.get_golden_function(ttnn.cumprod)
+    actual = golden_function(torch_input, 0, reverse_order=reverse_order)
+
+    assert actual.dtype == torch.uint32
+    assert actual.tolist() == expected
+
+
 @pytest.mark.requires_fast_runtime_mode_off
 def test_selu_with_non_default_parameters_in_comparison_mode(device):
     torch_input = torch.full((1, 1, 32, 32), -1.0, dtype=torch.bfloat16)
