@@ -22,6 +22,11 @@ on:
         type: boolean
         default: false
         description: "Run only tests marked release_ready"
+      sku:
+        required: false
+        type: string
+        default: ""
+        description: "Logical SKU whose registry entries run (default bh_<sp-config>); bh_sc4_roce runs the RoCE entries on the RDMA workers"
 
 permissions:
   id-token: write
@@ -29,12 +34,13 @@ permissions:
 
 jobs:
   load-test-matrix:
-    name: Load Test Matrix for ${{ inputs.sp-config }}
+    name: Load Test Matrix for ${{ inputs.sku || inputs.sp-config }}
     runs-on: ubuntu-slim
     outputs:
       matrix: ${{ steps.filter-tests.outputs.matrix }}
     env:
       TESTS_YAML_PATH: ./tests/pipeline_reorg/fabric_multihost_exabox_tests.yaml
+      SKU: ${{ inputs.sku || format('bh_{0}', inputs.sp-config) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -45,11 +51,11 @@ jobs:
 
       - name: Validate SKU exists
         run: |
-          if ! grep -q "bh_${{ inputs.sp-config }}:" .github/sku_config.yaml; then
-            echo "::error::SKU 'bh_${{ inputs.sp-config }}' not found in .github/sku_config.yaml"
+          if ! grep -q "^  ${SKU}:" .github/sku_config.yaml; then
+            echo "::error::SKU '${SKU}' not found in .github/sku_config.yaml"
             exit 1
           fi
-          echo "✓ SKU 'bh_${{ inputs.sp-config }}' exists in sku_config.yaml"
+          echo "✓ SKU '${SKU}' exists in sku_config.yaml"
 
 
       # Matrix script from upstream main, not this branch (#57555, #57579);
@@ -71,7 +77,7 @@ jobs:
         uses: ./ci-main/.github/actions/prepare-test-matrix
         with:
           tests-yaml: ${{ env.TESTS_YAML_PATH }}
-          enabled-skus: "bh_${{ inputs.sp-config }}"
+          enabled-skus: ${{ env.SKU }}
           sku-config: ./.github/sku_config.yaml
 
       - name: Filter tests by sp_config
@@ -82,7 +88,7 @@ jobs:
         run: |
           FILTERED=$(echo "$MATRIX" | jq -c --arg sp "${{ inputs.sp-config }}" '[.[] | select(.sp_config == $sp)]')
           if [ "$FILTERED" = "[]" ]; then
-            echo "::error::No tests found for sp_config '${{ inputs.sp-config }}' in ${TESTS_YAML_PATH}"
+            echo "::error::No tests found for sp_config '${{ inputs.sp-config }}' on SKU '${SKU}' in ${TESTS_YAML_PATH}"
             exit 1
           fi
           if [ "$RELEASE_READY_ONLY" = "true" ]; then
@@ -109,14 +115,19 @@ jobs:
       LD_LIBRARY_PATH: /home/user/tt-metal/build/lib
       PYTHONPATH: /home/user/tt-metal
       # Per-job NFS scratch for logs + automapper empty cwd / ranklogs.
-      PIPELINE_DIR: /ci/fabric-${{ github.run_id }}-${{ inputs.sp-config }}-${{ strategy.job-index }}
-      TTRUN_CWD: /ci/fabric-${{ github.run_id }}-${{ inputs.sp-config }}-${{ strategy.job-index }}/ttrun-cwd
+      PIPELINE_DIR: /ci/fabric-${{ github.run_id }}-${{ inputs.sku || inputs.sp-config }}-${{ strategy.job-index }}
+      TTRUN_CWD: /ci/fabric-${{ github.run_id }}-${{ inputs.sku || inputs.sp-config }}-${{ strategy.job-index }}/ttrun-cwd
       TTRUN_PY: /home/user/tt-metal/ttnn/ttnn/distributed/ttrun.py
     strategy:
       fail-fast: false
       matrix:
         test-group: ${{ fromJson(needs.load-test-matrix.outputs.matrix) }}
     runs-on: ${{ matrix.test-group.runs_on }}
+    # The RoCE pool has one quad per size: a second RoCE job at the same time waits in Volcano and fails its container
+    # init, so RoCE jobs (this lane's and TM Fabric's) queue behind each other; other entries keep a group of their own.
+    concurrency:
+      group: ${{ inputs.sku == 'bh_sc4_roce' && 'exabox-roce-sc4-8kw' || format('fabric-{0}-{1}-{2}', github.run_id, inputs.sku || inputs.sp-config, strategy.job-index) }}
+      cancel-in-progress: false
     # SC4 container initialization provisions remote worker pods and counts against
     # the job timeout. Two days; other supercluster configs keep the six-hour default.
     timeout-minutes: ${{ inputs.sp-config == 'sc4' && 2880 || 360 }}
@@ -164,7 +175,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: fabric-${{ inputs.sp-config }}-${{ strategy.job-index }}-${{ github.run_id }}
+          name: fabric-${{ inputs.sku || inputs.sp-config }}-${{ strategy.job-index }}-${{ github.run_id }}
           if-no-files-found: warn
           retention-days: 14
           path: ${{ env.PIPELINE_DIR }}/

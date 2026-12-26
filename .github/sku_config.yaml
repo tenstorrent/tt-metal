@@ -203,6 +203,13 @@ skus:
     runs_on:
       - exabox-multihost-ci-sc4-14kw
 
+  # Like bh_sc4, but the RoCE pool: ttop-ssh workers with RDMA (/dev/infiniband, the host's verbs library,
+  # unlimited memlock; tenstorrent/tt-orchestration#670, release multihost-roce-ci). Opt in per test; the
+  # regular pools have no RDMA. multihost-roce-ci-* labels mark RoCE multihost routing; do not reuse.
+  bh_sc4_roce:
+    runs_on:
+      - exabox-multihost-roce-ci-sc4-8kw
+
   # exabox-multihost-ci-* labels mark multihost routing; do not reuse for other runners.
   bh_sc16:
     runs_on:

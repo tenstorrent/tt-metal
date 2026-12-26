@@ -85,6 +85,11 @@ on:
         required: false
         default: ""
         type: string
+      run-mpi-roce-sc4:
+        description: "Run the MPI transport tests over RoCE on an SC4 quad of the RoCE pool (takes a quad; off by default)"
+        required: false
+        default: false
+        type: boolean
       run-fabric-perf-tests:
         description: "Run T3K fabric perf ubench (fabric_perf_tests.yaml)"
         required: false
@@ -180,6 +185,7 @@ jobs:
       # with at least one SKU box checked. Unchecking every SKU box on dispatch
       # skips the HW load-test-matrix and per-SKU legs (CPU-only still respects
       # its own toggle above).
+      run-mpi-roce-sc4: ${{ github.event_name == 'workflow_dispatch' && inputs.run-mpi-roce-sc4 == true }}
       run-fabric-hw-tests: ${{
         github.event_name == 'schedule' && false
         || (github.event_name == 'workflow_dispatch' && (
