@@ -163,9 +163,12 @@ class Model:
         self._inputs(
             torch.zeros(batch, dtype=torch.int32), torch.full((batch,), -1, dtype=torch.int32), list(range(batch))
         )
+        # Reserve the sampler's sharded L1 inbox before validating the first
+        # decode program's static circular buffers. Logits-only calls omit it.
+        sampler = self.sampler if sample else None
         self._forward(batch, head=True)
-        if sample:
-            self.sampler.run(self.logits, self.ids, self.meta, batch)
+        if sampler is not None:
+            sampler.run(self.logits, self.ids, self.meta, batch)
         ttnn.synchronize_device(self.mesh)
 
     def _trace(self, batch, head, sample=False):
@@ -179,10 +182,12 @@ class Model:
         # Invalid slots are side-effect free even when the first call is a resume.
         self._copy(torch.full((1, 32), -1, dtype=torch.int32), self.meta)
 
+        sampler = self.sampler if sample else None
+
         def enqueue():
             self._forward(batch, head=head)
-            if sample:
-                self.sampler.run(self.logits, self.ids, self.meta, batch)
+            if sampler is not None:
+                sampler.run(self.logits, self.ids, self.meta, batch)
 
         enqueue()
         ttnn.synchronize_device(self.mesh)
