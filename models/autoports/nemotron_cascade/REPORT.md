@@ -1,4 +1,4 @@
-Current item — independent expert sensitivity calibration | 2026-12-26T05:27:05Z | Next — decode goldens and short evaluation audit | B1 32768 DRAM 59.93%
+Current item — layer and agent trajectory audit | 2026-12-26T05:30:28Z | Next — review kernel probes and HTTP replay | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -14,7 +14,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | SWE-bench Pro V1 | ≥13/30 | No score yet | Missed | — |
 | Terminal-Bench 2.1 | ≥3/10 | No score yet | Missed | — |
 
-Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. Accuracy at 32768 and at the maximum, and the 16-user mixed admission target of 5 tokens/s per user, remain under test.
+Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The d6654d01b53 trial passed accuracy at 32768 and sustained at least 10.70 tokens/s for existing users during overlapping prompt admission. The maximum-context fp32 run is in progress.
 
 ### Environment and scope
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 04:56:58 UTC
+### Accounting through 2026-12-26 05:30:28 UTC
 
-$376.7146 API-equivalent · 720,586,904 tokens
+$427.7307 API-equivalent · 818,645,516 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -115,7 +115,19 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | mixed head and B1 expert candidate | 5199519 | 5156411 | 0 | 10314 | 5209833 | 2.8200 | 0.0309 |
 | retain T1024 expert weights across repeated slices | 4099704 | 4068943 | 0 | 11212 | 4110916 | 2.3221 | 0.0237 |
 | joined B16 and prompt network validation | 20406113 | 20282932 | 0 | 34239 | 20440352 | 10.4682 | 0.0873 |
-| Total (elapsed) | 719295574 | 714382000 | 0 | 1291330 | 720586904 | 376.7146 | 3.2839 |
+| integrated timing and exact logits at d6654d01b53 | 3896654 | 3875135 | 0 | 5919 | 3902573 | 1.9590 | 0.0254 |
+| whole prompt timing with every chunk checked | 9760857 | 9725135 | 0 | 15573 | 9776430 | 4.7987 | 0.0467 |
+| d6654d01b53 service qualification | 6104758 | 6084329 | 0 | 6927 | 6111685 | 2.8742 | 0.0272 |
+| dense shared expert tiles while d6654d01b53 serves | 12608545 | 12547668 | 0 | 16121 | 12624666 | 6.1509 | 0.0604 |
+| 256 and 512 token prompt groups | 8753248 | 8711177 | 0 | 17334 | 8770582 | 4.5144 | 0.0425 |
+| B16 expert input and routing under TP | 15111517 | 15054675 | 0 | 26296 | 15137813 | 7.5284 | 0.0657 |
+| operating instructions and checkpoint selection | 8076271 | 8018985 | 0 | 10951 | 8087222 | 4.1039 | 0.0701 |
+| B1 peer reads and early norm retirement | 2372305 | 2340573 | 0 | 5170 | 2377475 | 1.3969 | 0.0389 |
+| pipelined token gathers for large expert prompts | 2921601 | 2895591 | 0 | 4470 | 2926071 | 1.5451 | 0.0259 |
+| B1 joined gather and retirement comparison | 7194115 | 7164512 | 0 | 8458 | 7202573 | 3.4409 | 0.0419 |
+| short-prompt expert scheduling | 12613365 | 12286866 | 0 | 16004 | 12629369 | 8.1669 | 0.0573 |
+| independent expert sensitivity calibration | 8493920 | 8440005 | 0 | 18233 | 8512153 | 4.5366 | 0.0563 |
+| Total (elapsed) | 817202730 | 811526651 | 0 | 1442786 | 818645516 | 427.7307 | 3.8423 |
 
 <!-- cost end -->
 
@@ -869,3 +881,33 @@ Mean marker interval 0.904 µs.
 * T128 schedule estimate 0.45 h. The serial schedule consumes 1.999 ms across 23 layers. CPU simulation on short goldens gives 28.391 waves per layer with one scheduler, 29.478 with two independent contiguous ranges of IDs, 30.870 with four and 33.261 with eight. All read 118.522 slices, preserving the order of contributions to every row. At 10 µs extra transfer cost per wave, predict a net gain near 0.5 ms after parallelizing the assignment over two to four workers, allowing 10–15 µs per layer for extra communication. Eight is unlikely to improve. Keep the original bounded path for overflow and leave the device settings unchanged for the evals.
 
 * Independent quantization estimate 0.75 h. Uniform BFP8 expert projections failed the declared KL or agreement limits. Test whether local sensitivity can predict a safe subset with no access to evaluation prompts, scores or accuracy fixtures during selection. Use one new synthetic technical conversation. Rank each of 46 matrices (23 layers × up/down) by the p95 relative error it induces alone at its residual output. Try the lowest quarter (11 matrices) in a single adapter replay, keeping the gate BF16. Ideal saving 11 × 8 × 1260 × 960 / 512 GB/s = 208 µs at B1, or 3.08 ms on the 118.5-slice T128 profile. Projection probe ratios suggest 0.16 ms and 2.7 ms. Enforce all existing bounds, including cache, served comparisons and independent SWE accuracy before choosing. This probe is separate from the evaluation build.
+
+
+### Layer and trajectory audit at d6654d01b53
+
+The standalone 128-token test replaces each incoming residual with its CPU golden, retains recurrent and KV history, and includes the TP sum. Checks require PCC above 0.999 and relative L2 below 0.03 for both branch and residual. The worst layer and gain refer to the largest relative branch error. The separate batch replay compares every layer and logit with the corresponding solo row.
+
+| Pass | Family | Layers | Min residual PCC | Max residual rel L2 | Min branch PCC | Max branch rel L2 | Worst branch layer | Worst branch gain |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| prompt | MAMBA | 23 | 0.9999939 | 0.0033536 | 0.9999534 | 0.0096531 | 21 | 1.0000743 |
+| prompt | MOE | 23 | 0.9999568 | 0.0093734 | 0.9997141 | 0.0239900 | 22 | 0.9995975 |
+| prompt | ATTENTION | 6 | 0.9999567 | 0.0095004 | 0.9998167 | 0.0191723 | 19 | 1.0000632 |
+| decode | MAMBA | 23 | 0.9999946 | 0.0033228 | 0.9999614 | 0.0088748 | 28 | 1.0005597 |
+| decode | MOE | 23 | 0.9999568 | 0.0093734 | 0.9997141 | 0.0239900 | 22 | 0.9995975 |
+| decode | ATTENTION | 6 | 0.9999567 | 0.0095003 | 0.9998168 | 0.0191723 | 19 | 1.0000629 |
+
+On the vLLM adapter the scoring mask excludes tool outputs. Positions refer to the logit predicting the next token. All three overall and bucket checks passed. Short 124/128, agent 471/479 and long 353/358 top-1 agreements. Each cached replay matched cold prefill for every logit.
+
+| Input | Positions | Scored | Top-1 | KL mean | KL p95 |
+|---|---|---:|---:|---:|---:|
+| short | 0–127 | 128 | 96.875% | 0.0091844 | 0.0172588 |
+| agent | 511–638 | 110 | 95.455% | 0.0228089 | 0.0821100 |
+| agent | 639–766 | 128 | 100.000% | 0.0020926 | 0.0008127 |
+| agent | 767–894 | 112 | 97.321% | 0.0389300 | 0.0782848 |
+| agent | 895–1022 | 128 | 100.000% | 0.0008179 | 0.0012444 |
+| agent | 1023–1023 | 1 | 100.000% | 0.0001256 | 0.0001256 |
+| long | 32767–32894 | 128 | 97.656% | 0.0020873 | 0.0004692 |
+| long | 32895–33022 | 112 | 100.000% | 0.0022695 | 0.0000307 |
+| long | 33023–33140 | 118 | 98.305% | 0.0025995 | 0.0010319 |
+
+Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited 2/2 (100%, Wilson 95% interval 34.24–100%). OpenLibrary 59/59 tests, Vuls 60/60. Each command matched its recorded tool call, with no fetched fixes. These tasks do not overlap the frozen gate sample. Eval 277.125 s, including tools and verification. Serving rate during active generation 178.49 tokens/s/user and 178.25 total. Wall rate 70.18 both. TTFT 386.55 ms. Host steps 0/19449. All 83 prompt samples used the device. No preemption, 2132096 cached out of 2224292 input IDs, each of 92196 new tokens computed once. Prefill accounted for 28.084 of 136.658 active seconds. Mean exposed decode gap .00379 ms. A separate replay will hold every prompt and target token fixed for the precision comparison.
