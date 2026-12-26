@@ -106,11 +106,12 @@ def case(m, fixed, layer, T, start, end, text):
         ttnn.release_trace(m, tid)
         return (time.perf_counter() - t0) / 50 * 1e6
 
-    # the first k programs; the last trace holds all of them
-    ks = range(len(progs) + 1) if len(progs) < 8 else (0, 1, 7, len(progs))
-    at = [timed([load, *progs[:k]]) for k in ks]
-    took = dict(load=at[0], all=at[-1])
-    print("RES us per program:", ", ".join(f"{progs[k - 1][0]} {b - a:.0f}" for k, a, b in zip(ks[1:], at, at[1:])) if len(progs) < 8 else f"stage 1 {at[1] - at[0]:.0f}, first pass {at[2] - at[1]:.0f}, the other passes {at[3] - at[2]:.0f}")
+    # the first k programs, for every k: what each adds; the last trace holds all of them
+    at = [timed([load, *progs[:k]]) for k in range(len(progs) + 1)]
+    took, by = dict(load=at[0], all=at[-1]), {}
+    for (name, *_), a, b in zip(progs, at, at[1:]):
+        by.setdefault(name, []).append(b - a)
+    print("RES us per program, all passes:", ", ".join(f"{k} {sum(v):.0f}" + (f" ({' '.join(f'{x:.0f}' for x in v)})" if len(v) > 1 else "") for k, v in by.items()))
     outs.append(output(st.read()))
     print(f"RES as a trace: {took['all'] - took['load']:.0f} us per layer (50 runs, without the load of {took['load']:.0f} us)")
     sel = np.stack([ttnn.to_torch(q).numpy().reshape(T, -1) for q in ttnn.get_device_tensors(A.t["sel"])]).astype(np.int64).astype(np.uint32)
