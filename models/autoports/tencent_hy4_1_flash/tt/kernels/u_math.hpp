@@ -5,6 +5,7 @@
 #include "bnd_compute.hpp"
 #include "u.hpp"
 #ifdef TRISC_MATH
+#include "sfpu/ckernel_sfpu_converter.h"
 namespace ckernel::sfpu {
 template <int... p>
 sfpi_inline void u_zero(int at, std::integer_sequence<int, p...>) { ((dst_reg[at + p] = 0.0f), ...); }
@@ -22,6 +23,18 @@ template <int n, int... p>
 sfpi_inline void u_acc_(std::integer_sequence<int, p...>) { (u_acc_plane<p>(std::make_integer_sequence<int, n>{}), ...); }
 template <int n>
 inline void u_acc() { u_acc_<n>(std::make_integer_sequence<int, 16>{}); }
+
+// the same less a constant in every term
+template <int p, int... t>
+sfpi_inline void u_acc_big_plane(vFloat c, std::integer_sequence<int, t...>) {
+    vFloat s = dst_reg[224 + p];
+    ((s = s + (vFloat(dst_reg[32 * t + p]) - c), s = s + (vFloat(dst_reg[32 * t + 16 + p]) - c)), ...);
+    dst_reg[224 + p] = s;
+}
+template <int n, int... p>
+sfpi_inline void u_acc_big_(vFloat c, std::integer_sequence<int, p...>) { (u_acc_big_plane<p>(c, std::make_integer_sequence<int, n>{}), ...); }
+template <int n>
+inline void u_acc_big(uint32_t c) { u_acc_big_<n>(Converter::as_float(c), std::make_integer_sequence<int, 16>{}); }
 
 // the four chips' parts, one full tile each (two hidden tiles) -> tile 0
 template <int... p>
@@ -300,7 +313,7 @@ sfpi_inline void u_rope_(std::integer_sequence<int, p...>) { ((u_rope_plane<p>()
 inline void u_rope() { u_rope_(std::make_integer_sequence<int, 32>{}); }
 
 // ---- W cores
-inline void u_zero4() { for (int p = 0; p < 128; ++p) dst_reg[p] = 0.0f; }
+inline void u_fill(uint32_t bits) { for (int p = 0; p < 16; ++p) dst_reg[p] = Converter::as_float(bits); }  // a half tile
 // shared expert: half tiles 0-3 = the four readers' parts of [gate | up] -> face 0 of tile 0: silu(gate) up
 template <int p>
 sfpi_inline void u_glu_plane() {

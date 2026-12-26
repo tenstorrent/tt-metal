@@ -91,7 +91,7 @@ def rope(pos):
     return np.stack([np.stack([f(p * th ** (-np.arange(0, 64, 2) / 64)).repeat(2) for p in pos]) for th in (1e4, 1e7) for f in (np.cos, np.sin)])
 
 
-def main(l, what, chain):
+def main(l, what, chain, big=None):
     g, ck = Golden("reason"), Checkpoint()
     kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE, "eng": D.ENG, "start": D.START}[what]
     toks = np.random.default_rng(16).permutation(len(g.tokens) - 600)[:31] + 600
@@ -142,7 +142,7 @@ def main(l, what, chain):
     OL = {t: latents_out(g, ck, l, t) for t in toks} if kind == D.SWA else {}
     with mesh("FABRIC_1D_RING") as m:
         t0 = time.time()
-        d = D.Decode16(m, ck, [(kind, l)], bail=30_000_000)
+        d = D.Decode16(m, ck, [(kind, l)], bail=30_000_000, big=big)
         print(f"RES set up in {time.time() - t0:.1f} s")
         got = []
         for name, t, row, act in sets:
@@ -189,15 +189,19 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL):
     W = d.r.W
     if kind == D.MOE:
         rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 2e-2)
-        ids = r.raw(W[0], M.IDS, 256, np.uint16).reshape(4, 16, 16)
-        w = r.raw(W[0], M.IDS + 512, 256, np.float32).reshape(4, 16, 16)
+        ids = np.stack([r.raw(c, M.TIDS, 16, np.uint16) for c in d.r.user], 1)
+        w = np.stack([r.raw(c, M.TIDS + 32, 16, np.float32) for c in d.r.user], 1)
         want, ww = st("top_ids", t), st("top_w", t)
         same = [set(ids[0, u].tolist()) == set(want[u].tolist()) for u in range(16)]
         check("ids the same on all chips", (ids == ids[:1]).all() and (w == w[:1]).all())
         check("experts chosen as the reference", sum(same) >= 15, f"{sum(same)} of 16 users; {len(np.unique(ids[0]))} distinct experts")
         dense = lambda i, v: np.stack([np.bincount(a, b, 512) for a, b in zip(i.astype(np.int64), v)])
         rep("routing weights", np.stack([dense(ids[0], w[0])[same]]), dense(want, ww)[same], 5e-3)
-        ex = r.parts(W, M.OEX, 1536).sum((0, 1))
+        big = d.big(l)
+        part = r.parts(W, M.OEX, 1536) - big
+        ex = part.sum((0, 1))
+        grid = big / 1.5 * 2.0**-23
+        check("experts' partial sums far below their constant", abs(part).max() < big / 12, f"largest {abs(part).max():.3f} of {big / 3:.2f}; mean of sum - reference {(ex - st('moe_sum', t)).mean() / grid:.1f} grid steps, the reference's rms {np.sqrt((ex**2).mean()) / grid:.0f}")
         rep("moe_sum (bfp4 experts)", ex, st("moe_sum", t), 0.25)
         ms = np.concatenate([r.b16(W[0], M.MS, 384)[c] for c in range(4)], 1)
         rep("moe_sum as used", ms, ex, 5e-3)
@@ -249,13 +253,13 @@ def times(d, r, chain, kind):
         z1 = S(c.W, 2, it - n, 0).min(1)
         print(f"RES time per item (chained, last {n}): {np.round((z - z1) / 1350 / n, 2)} us")
         if kind == D.MOE:
-            u = len(np.unique(r.raw(c.W[0], M.IDS, 256, np.uint16)[0]))
+            u = int(r.raw(c.W[0], M.UNI + 128, 1)[0, 0])
             print(f"RES last item: {u} distinct experts; DRAM at 512 GB/s: {u * 1.944 + 13:.0f} us")
     else:
         z = S([c.hub], 0, it, 6).min(1)
     rows = {
-        D.MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("W io: latents sent", c.W, 1, 0), ("owner: latents summed, sent", c.own[:16], 0, 0), ("lane: latents out", c.lanes, 0, 0), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: scores here", c.user, 0, 0), ("user: chosen", c.user, 0, 1), ("user: weights sent", c.user, 0, 2),
-                ("hub: ids sent", [c.hub], 0, 1), ("reader: ids here", c.W, 0, 0), ("reader: table ready", c.W, 0, 2), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3),
+        D.MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("W io: latents sent", c.W, 1, 0), ("owner: latents summed, sent", c.own[:16], 0, 0), ("lane: latents out", c.lanes, 0, 0), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: scores here", c.user, 0, 0), ("user: chosen", c.user, 0, 1),
+                ("hub: set sent", [c.hub], 0, 1), ("user: weights sent", c.user, 0, 2), ("hub: weights sent", [c.hub], 0, 5), ("reader: set here", c.W, 0, 0), ("reader: list ready", c.W, 0, 2), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3),
                 ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
         D.SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("owner: kv_a summed, sent", c.own[:18], 0, 0), ("user: kv_a here", c.user, 0, 0), ("user: token row sent", c.user, 0, 1), ("K: window read", c.k, 1, 0), ("K: token row here", c.k, 1, 1), ("W io: query sent", c.W, 1, 1), ("K: query here", c.k, 0, 0), ("K: exponentials done", c.k, 0, 1), ("K: first o packed", c.k, 0, 2), ("K: o sent", c.k, 0, 3), ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
     }.get(kind, [])
@@ -387,4 +391,4 @@ if __name__ == "__main__":
         layers(int(a[0]), int(a[2]), int(a[3]) if len(a) > 3 else 2)
     if a[1] == "head":
         head()
-    main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 6)
+    main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 6, float(a[3]) if len(a) > 3 else None)

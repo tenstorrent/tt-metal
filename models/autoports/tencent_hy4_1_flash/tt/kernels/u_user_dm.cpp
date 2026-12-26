@@ -21,7 +21,6 @@ void kernel_main() {
     U_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), hub = get_common_arg_val<uint32_t>(A_HUB);
     uint32_t &moe = cnt[0], &g = cnt[1], &kv = cnt[2];
-    const uint32_t ends = TIDS + 96 + 4 * (me & 3);  // a NoC write keeps the place within 16 B
     volatile tt_l1_ptr uint32_t *t = L(B + UT), *o = L(B + UO), *gs = L(B + GS);
     auto send_k = [&](uint32_t from) {  // 512 B of the owners' message
         noc_async_write(B + from, at(hub, B + K + 512 * me), 512);
@@ -54,22 +53,26 @@ void kernel_main() {
             stamp(B, DM0, it, 0);
             volatile tt_l1_ptr uint16_t* n = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + TIDS);
             volatile tt_l1_ptr uint32_t* w = L(B + TIDS + 32);
-            if ((int32_t)L(B + HDR + 4 * H_POS)[me] >= 0) {
-                const uint32_t row = B + SCORES + me * 64;
-                Best best;
+            volatile tt_l1_ptr uint32_t* bits = L(B + TIDS + 128);
+            const bool used = (int32_t)L(B + HDR + 4 * H_POS)[me] >= 0;  // a row that is not in use chooses nothing
+            const uint32_t row = B + SCORES + me * 64;
+            for (uint32_t j = 0; j < 16; ++j) bits[j] = 0;
+            Best best;
+            if (used) {
                 best.scan(row, 0, 16);
                 wait_for(B + S_HALF, moe);  // the other RISC's 16 best of the second half
                 invalidate_l1_cache();
                 for (uint32_t i = 0; i < TOPK; ++i) best.add((int32_t)L(B + THALF)[i], L(B + THALF)[TOPK + i]);
-                stamp(B, DM0, it, 1);
+                for (uint32_t i = 0; i < TOPK; ++i) bits[best.id[i] >> 5] |= 1u << (best.id[i] & 31);
+            }
+            (void)bits[15];
+            noc_async_write(B + TIDS + 128, at(hub, B + UBITS + 64 * me), 64);
+            count_up(at(hub, B + S_IDS));
+            stamp(B, DM0, it, 1);
+            if (used) {
                 volatile tt_l1_ptr uint32_t *b = L(B + TBIAS + e[T_SUB] * 2048), *q = L(B + TB), *r = L(B + TO);
-                uint32_t to[4] = {0, 0, 0, 0};  // grouped by the reader that will take them
-                for (uint32_t i = 0; i < TOPK; ++i) ++to[best.id[i] & 3];
-                to[1] += to[0]; to[2] += to[1]; to[3] += to[2];
-                *L(B + ends) = to[0] | to[1] << 8 | to[2] << 16 | to[3] << 24;
-                uint32_t place[4] = {0, to[0], to[1], to[2]};
-                for (uint32_t j = 0; j < TOPK; ++j) {
-                    const uint32_t id = best.id[j], i = place[id & 3]++;
+                for (uint32_t i = 0; i < TOPK; ++i) {
+                    const uint32_t id = best.id[i];
                     n[i] = id;
                     q[word_of(i)] = L(row)[id / 16 * 256 + id % 16];
                     q[word_of(16 + i)] = b[id];
@@ -77,18 +80,27 @@ void kernel_main() {
                 give(H_P);
                 take(H_STATS);
                 invalidate_l1_cache();
-                for (uint32_t i = 0; i < TOPK; ++i) w[i] = r[word_of(i)];
-            } else {  // a row that is not in use chooses nothing
+                const uint32_t uw = B + UW + 4 * (me & 3);  // a NoC write keeps the place within 16 B
+                for (uint32_t i = 0; i < TOPK; ++i) L(uw + 16 * i)[0] = w[i] = r[word_of(i)];
+                (void)L(uw + 16 * (TOPK - 1))[0];
+                wait_for(B + S_ID, moe);
+                invalidate_l1_cache();
+                const volatile tt_l1_ptr uint32_t* uni = L(B + UNI);
+                Tx tx;
+                tx.begin(4);
+                const uint32_t to = Tx::core(hub);
+                for (uint32_t i = 0; i < TOPK; ++i) {
+                    const uint32_t id = best.id[i], j = id >> 5;
+                    tx.send(to, uw + 16 * i, B + TWH + 64 * (uni[16 + j] + bits_in(uni[j] & ((1u << (id & 31)) - 1))) + 4 * me);
+                }
+                tx.end();
+            } else {
                 give(H_P);
                 take(H_STATS);
                 for (uint32_t i = 0; i < TOPK; ++i) n[i] = 0xFFFF, w[i] = 0;
-                *L(B + ends) = 0;
+                wait_for(B + S_ID, moe);
             }
-            (void)w[TOPK - 1];
-            noc_async_write(B + TIDS, at(hub, B + IDS + 32 * me), 32);
-            noc_async_write(B + TIDS + 32, at(hub, B + IDS + 512 + 64 * me), 64);
-            noc_async_write(B + ends, at(hub, B + IDS + 1536 + 4 * me), 4);
-            count_up(at(hub, B + S_IDS));
+            count_up(at(hub, B + S_WTS));
             stamp(B, DM0, it, 2);
         }
         wait_for(B + S_G, g += OWN);

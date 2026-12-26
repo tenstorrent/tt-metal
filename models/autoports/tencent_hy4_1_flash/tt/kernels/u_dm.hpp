@@ -83,6 +83,11 @@ struct Tx {
         n = 0;
     }
 };
+inline uint32_t bits_in(uint32_t v) {
+    v -= v >> 1 & 0x55555555;
+    v = (v & 0x33333333) + (v >> 2 & 0x33333333);
+    return ((v + (v >> 4)) & 0x0F0F0F0F) * 0x01010101 >> 24;
+}
 // CB handshakes with the compute kernel: one page = one event
 inline void give(uint32_t cb) { cb_reserve_back(cb, 1); cb_push_back(cb, 1); }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }

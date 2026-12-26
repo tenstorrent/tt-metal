@@ -119,8 +119,26 @@ void kernel_main() {
             bcast(MX, 48 * H16, S_MX, moe);
             stamp(B, DM0, it, 0);
             wait_for(B + S_IDS, U * moe);
-            bcast(IDS, IDS_BYTES, S_ID, moe);
-            stamp(B, DM0, it, 1);
+            {
+                invalidate_l1_cache();
+                volatile tt_l1_ptr uint32_t *uni = L(B + UNI), *b = L(B + UBITS);
+                uint32_t n = 0;
+                for (uint32_t j = 0; j < 16; ++j) {
+                    uint32_t v = 0;
+                    for (uint32_t u = 0; u < U; u += 4) v |= b[16 * u + j] | b[16 * u + 16 + j] | b[16 * u + 32 + j] | b[16 * u + 48 + j];
+                    uni[j] = v;
+                    uni[16 + j] = n;
+                    n += bits_in(v);
+                }
+                uni[32] = n;
+                (void)uni[32];
+                bcast(UNI, UNI_BYTES, S_ID, moe);
+                stamp(B, DM0, it, 1);
+                wait_for(B + S_WTS, U * moe);
+                if (n) bcast(TW, 64 * n, S_TW, moe, TWH); else bcast(TW, 64, S_TW, moe, TWH);
+                stamp(B, DM0, it, 5);
+                for (uint32_t i = 0; i < 16 * n; ++i) L(B + TWH)[i] = 0;
+            }
             wait_for(B + S_MSG, 6 * moe);
             bcast(MS, 12 * H16, S_MS, moe);
             stamp(B, DM0, it, 2);

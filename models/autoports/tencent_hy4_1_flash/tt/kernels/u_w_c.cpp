@@ -57,6 +57,21 @@ inline void wait_sem(uint32_t s, uint32_t v) {
     }
 #endif
 }
+inline void wait_all(uint32_t s, uint32_t v) {  // on every thread that calls it
+#ifdef U_BAIL
+    const uint32_t t0 = now();
+#endif
+    do {
+        invalidate_l1_cache();
+#ifdef U_BAIL
+        if (now() - t0 > U_BAIL) {
+            volatile uint32_t* k = L(B + d16::STUCK + 16 * d16::TR);
+            if (k[0] == 0) { k[1] = v; k[2] = *L(B + s); k[0] = B + s; }
+            return;
+        }
+#endif
+    } while ((int32_t)(*L(B + s) - v) < 0);
+}
 uint32_t item;
 #define STAMP_U(k) UNPACK((*L(B + d16::stamp_at(d16::TR, item, k)) = now()))
 #define STAMP_P(k) PACK((ckernel::tensix_sync(), *L(B + d16::stamp_at(d16::TR, item, k)) = now()))
@@ -171,27 +186,23 @@ void shared_down(uint32_t out) {
 }
 // this core's routed experts (x_compute.cpp), from their own ring
 uint32_t slot = 0, round_ = 0;
-void experts(uint32_t x, uint32_t out) {
+void experts_begin(uint32_t out, uint32_t big) {  // see OEX in u.hpp
+    sfpu_begin(DH32);
+    pack_reconfig_data_format<true>(OUT);
+    tile_regs_acquire();
+    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, u_fill, 0, VectorMode::RC_custom, big)));
+    tile_regs_commit();
+    tile_regs_wait();
+    wr(OUT, B + out);
+    for (uint32_t j = 0; j < 48; ++j) pack_tile<true>(0, OUT, j);
+    tile_regs_release();
+}
+void experts(uint32_t x, uint32_t out, uint32_t reader) {
     constexpr uint32_t BURSTS = 8, GU = 144 * 576, ROW = 3 * 576, BLOCK = 12 * 288;
-    volatile uint32_t* meta = L(B + d16::META);
     const uint32_t ring = B + d16::RINGS + SLOTS_S * BURST + APRON;
     PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init)));
-    while (meta[0] != round_ + 1) invalidate_l1_cache();
-    invalidate_l1_cache();
-    const uint32_t n = meta[1];
-    if (n == 0) {  // no user of the 16 chose an expert of this core
-        sfpu_begin(DH32);
-        pack_reconfig_data_format<true>(OUT);
-        wr(OUT, B + out);
-        for (uint32_t j = 0; j < 48; j += 4) {
-            tile_regs_acquire();
-            BSFPU(u_zero4);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t c = 0; c < 4; ++c) pack_tile<true>(c, OUT, j + c);
-            tile_regs_release();
-        }
-    }
+    wait_all(S_ID, round_ + 1);
+    const uint32_t n = (L(B + d16::UNI)[32] + 3 - reader) / 4;
     for (uint32_t e = 0; e < n; ++e) {
         uint32_t have = 0, freed = 0;
         const uint32_t base = ring + slot * BURST;
@@ -222,12 +233,13 @@ void experts(uint32_t x, uint32_t out) {
 #ifdef TRISC_PACK
         TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_SYNC | p_stall::STALL_CFG | p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
         TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
-        sfpu::x_activation<16>(meta + 4 + 16 * e);
+        if (e == 0) wait_all(S_TW, round_ + 1);  // the weights come after the numbers
+        sfpu::x_activation<16>(L(B + d16::TW) + 16 * (4 * e + reader));
         TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
 #endif
         pack_reconfig_l1_acc(0);
         pack_y();
-        pack_reconfig_l1_acc(e > 0);
+        pack_reconfig_l1_acc(1);
         wr(OUT, B + out);
         reconfig_full_operand<SrcOrder::Reverse>(Y, W4H);
         UNPACK((xp::down_init()));
@@ -301,8 +313,9 @@ void kernel_main() {
             shared_down(OSD);
             ready();
             STAMP_P(2);
+            experts_begin(OEX, t[T_BIG]);
             wait_sem(S_MX, moe + 1);
-            experts(MX, OEX);
+            experts(MX, OEX, w & 3);
             ready();
             STAMP_P(4);
             wait_sem(S_MS, moe + 1);

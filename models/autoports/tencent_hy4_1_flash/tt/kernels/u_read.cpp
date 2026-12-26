@@ -1,17 +1,16 @@
-// W core, data movement: everything this core reads from its DRAM bank (dec_read.cpp for 16 users). Which reader takes an
-// expert depends only on its number (id % 4) and each reader takes its experts in ascending order: a user's sum is then made
-// of the same numbers in the same order whoever the neighbours are (their experts add exact zeros to it).
+// W core, data movement: everything this core reads from its DRAM bank (dec_read.cpp for 16 users). The experts that some user
+// needs, in ascending order, go to the bank's four readers in turn: equal work whatever they are.
 #include "u_dm.hpp"
 using namespace d16;
 constexpr uint32_t ROLE = DM0;
 constexpr uint32_t BURST = 16384, SS = 8, SE = 12, FLY = get_compile_time_arg_val(0), SLOTS_S = get_compile_time_arg_val(1), SLOTS_E = get_compile_time_arg_val(2),
                    APRON = get_compile_time_arg_val(3);
-constexpr uint32_t EXPERT = 124416, XB = (EXPERT + BURST - 1) / BURST, LAST = EXPERT - (XB - 1) * BURST, NQ = 128;  // NQ: experts of one reader
+constexpr uint32_t EXPERT = 124416, XB = (EXPERT + BURST - 1) / BURST, LAST = EXPERT - (XB - 1) * BURST, NQ = 64;  // NQ: experts of one reader, at most 16 x 16 / 4
 static_assert(SLOTS_E % XB == 0);
 struct Ring {
     uint32_t cb, base, slots, wr = 0, ld = 0, fly = 0;
 };
-uint8_t list[NQ], rank_of[NQ];  // id / 4 of the experts to read, and back
+uint16_t list[NQ];  // the experts to read
 void kernel_main() {
     U_ARGS;
     U_WHO(ROLE);
@@ -25,9 +24,7 @@ void kernel_main() {
     uint32_t si = 0, sp = 0;              // static: item, burst
     uint32_t& round = cnt[0];
     uint32_t xi = 0, e = 0, n = 0, p = 0;  // experts: item, next expert of n, burst
-    // the ids of a round are looked at in small steps between reads: 0 waiting, 1-16 users' ids, 17-32 users' weights
-    uint32_t step = 0;
-    uint32_t bits[NQ / 32];
+    uint32_t step = 0, rank = 0;  // the set is looked at in small steps between reads: 0 waiting, then one word at a time
     auto next_moe = [&]() { while (xi < items && entry(B, item0 + xi, ntab)[T_KIND] != MOE) ++xi; };
     next_moe();
     auto next_static = [&]() { while (si < items && entry(B, item0 + si, ntab)[T_BURSTS] == 0) ++si; };
@@ -46,15 +43,12 @@ void kernel_main() {
         r.fly++;
         fly++;
     };
-    volatile tt_l1_ptr uint32_t *meta = L(B + META), *table = L(B + META + 16);
-    const volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(B + IDS);
-    const volatile tt_l1_ptr uint32_t* w = L(B + IDS + 512);
-    const volatile tt_l1_ptr uint8_t* ends = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(B + IDS + 1536);
+    const volatile tt_l1_ptr uint32_t* uni = L(B + UNI);
     uint32_t xbase = 0;
     while (si < items || xi < items || fly || e < n) {
         if (fly < FLY) {
             if (e < n && cb_pages_reservable_at_back(SE, x.fly + 1)) {
-                issue(x, xbase + (4 * list[e] + reader) * EXPERT + p * BURST, p == XB - 1 ? LAST : BURST);
+                issue(x, xbase + list[e] * EXPERT + p * BURST, p == XB - 1 ? LAST : BURST);
                 if (++p == XB) p = 0, ++e;
                 continue;
             }
@@ -79,40 +73,20 @@ void kernel_main() {
             cb_push_back(r.cb, 1);
             continue;
         }
-        if (xi >= items || (step == 0 && e < n)) continue;
+        if (xi >= items || (step == 0 && (e < n || p))) continue;
         if (step == 0) {
             invalidate_l1_cache();
             if (!reached(B + S_ID, round + 1)) continue;
             stamp(B, ROLE, item0 + xi, 0);
-            for (uint32_t i = 0; i < NQ / 32; ++i) bits[i] = 0;
+            xbase = entry(B, item0 + xi, ntab)[T_EXPERTS];
+            n = e = rank = 0;
             step = 1;
-        } else if (step <= U) {
-            const uint32_t u = step - 1;
-            for (uint32_t i = reader ? ends[4 * u + reader - 1] : 0, z = ends[4 * u + reader]; i < z; ++i) {
-                const uint32_t id = ids[u * TOPK + i];
-                bits[id >> 7] |= 1u << (id >> 2 & 31);
-            }
-            if (++step > U) {
-                uint32_t k = 0;
-                for (uint32_t j = 0; j < NQ / 32; ++j)
-                    for (uint32_t b = bits[j]; b; b &= b - 1) {
-                        const uint32_t q = 32 * j + __builtin_ctz(b);
-                        rank_of[q] = k;
-                        for (uint32_t i = 0; i < U; ++i) table[k * U + i] = 0;
-                        list[k++] = q;
-                    }
-                n = k;
-                e = p = 0;
-                xbase = entry(B, item0 + xi, ntab)[T_EXPERTS];
-            }
         } else {
-            const uint32_t u = step - U - 1;
-            for (uint32_t i = reader ? ends[4 * u + reader - 1] : 0, z = ends[4 * u + reader]; i < z; ++i) table[rank_of[ids[u * TOPK + i] >> 2] * U + u] = w[u * TOPK + i];
-            if (++step > 2 * U) {
-                meta[1] = n;
-                (void)table[n ? n * U - 1 : 0];
-                (void)meta[1];
-                meta[0] = ++round;
+            const uint32_t j = step - 1;
+            for (uint32_t b = uni[j]; b; b &= b - 1, ++rank)
+                if ((rank & 3) == reader) list[n++] = 32 * j + __builtin_ctz(b);
+            if (++step > 16) {
+                ++round;
                 stamp(B, ROLE, item0 + xi, 2);
                 step = 0;
                 ++xi;

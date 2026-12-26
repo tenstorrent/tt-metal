@@ -17,12 +17,15 @@ inline void to_pack() { tile_regs_commit(); tile_regs_wait(); }
 inline void st(uint32_t cb, uint32_t t, uint32_t addr) { wr_at(cb, addr); pack_tile<true>(t, cb, 0); }
 
 // n half tiles in a row at `from`, in order -> half tile 7, left in DEST
-void sum_halves(uint32_t from, uint32_t n) {
+void sum_halves(uint32_t from, uint32_t n, uint32_t big = 0) {  // big: a float to take off every term
     BSFPU(u_acc_zero);
     for (uint32_t t = 0; t < n / 2; t += 6) {
         const uint32_t m = n / 2 - t < 6 ? n / 2 - t : 6;
         for (uint32_t i = 0; i < m; ++i) ld(F32T, from + (t + i) * T32, i);
-        if (m == 6) BSFPU(u_acc<6>)
+#define ACC_BIG(m) MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, u_acc_big<m>, 0, VectorMode::RC_custom, big)))
+        if (big) {
+            if (m == 6) ACC_BIG(6); else ACC_BIG(4);
+        } else if (m == 6) BSFPU(u_acc<6>)
         else if (m == 5) BSFPU(u_acc<5>)
         else if (m == 4) BSFPU(u_acc<4>)
     }
@@ -214,7 +217,7 @@ void kernel_main() {
                     for (uint32_t j = 0; j < 2; ++j) {
                         begin_sfpu();
                         tile_regs_acquire();
-                        sum_halves(B + IN + j * WS * H32, WS);
+                        sum_halves(B + IN + j * WS * H32, WS, t[T_BIG]);
                         to_pack();
                         pack_reconfig_data_format<true>(OH16);
                         st(OH16, 7, B + (me / 6 == chip ? P2 + chip * P2ST : PO) + j * H16);

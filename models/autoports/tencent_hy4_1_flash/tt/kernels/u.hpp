@@ -12,14 +12,15 @@ enum Arg : uint32_t { A_BASE, A_MBOX, A_ITEMS, A_TABLE, A_CHIP, A_HUB, A_LOGITS,
                    ntab = get_common_arg_val<uint32_t>(d16::A_TABLE), chip = get_common_arg_val<uint32_t>(d16::A_CHIP);     \
     (void)B; (void)items; (void)ntab; (void)chip;
 constexpr uint32_t TABLE = 0x1000;  // 32 B per item, every core
-enum Tab : uint32_t { T_KIND, T_CONST, T_SUB, T_STATIC, T_BURSTS, T_EXPERTS, T_FLAGS };  // as in dec.hpp
+enum Tab : uint32_t { T_KIND, T_CONST, T_SUB, T_STATIC, T_BURSTS, T_EXPERTS, T_FLAGS, T_BIG };  // as in dec.hpp. BIG: see OEX
 
 // semaphores (16 B apart): counters that only grow
 constexpr uint32_t S_X = 0, S_SRC = 480, S_H = 496;                                                                      // all; hub's scratch
 constexpr uint32_t S_Q = 16, S_PAIR = 32, S_OL = 48, S_GU = 64, S_MX = 80, S_ID = 96, S_MS = 112;                        // W
 constexpr uint32_t S_K = 128, S_IN = 144, S_IN2 = 160, S_EI = 176, S_NX = 192, S_ITEM = 208;                             // owner
 constexpr uint32_t S_SC = 288, S_G = 304, S_HALF = 208;                                                                                // user core
-constexpr uint32_t S_XG = 144, S_QIN = 32, S_IDS = 48, S_MSG = 64, S_KM = 320, S_BW = 336, S_LX = 352, S_BEST = 416;      // hub, LX and BEST: 4 chips (Q, MX, ID, MS, K, SC, X, H are multicast: no other use of their addresses anywhere)
+constexpr uint32_t S_TW = 224;                                                                                           // W: weights (multicast)
+constexpr uint32_t S_XG = 144, S_WTS = 304, S_QIN = 32, S_IDS = 48, S_MSG = 64, S_KM = 320, S_BW = 336, S_LX = 352, S_BEST = 416;      // hub, LX and BEST: 4 chips (Q, MX, ID, TW, MS, K, SC, X, H are multicast: no other use of their addresses anywhere)
 constexpr uint32_t S_KO = 144, S_KV = 48;                                                                                // W: o from the K cores; user core: the owners' parts of the token's latent
 constexpr uint32_t S_KROT = 144, S_KQ = 160, S_KTOK = 176, S_KWIN = 192;                                                  // K cores; KWIN: set by the core itself
 constexpr uint32_t STUCK = 0x200, STATE = 0x280, STAMPS = 0x400;
@@ -35,7 +36,9 @@ constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_TOKEN = 16, MB_POS = 32, MB_SL
 constexpr uint32_t X = 0x2000;                               // 96 half tiles bf16
 constexpr uint32_t MX = 0x1A000, Q = MX, OL = MX + 0x8000;   // latents of the MoE: 48 half tiles; attention: normed query 32. OL: W only
 constexpr uint32_t SCORES = 0x26000, MS = 0x26000;           // 16 half tiles fp32; later in the item the experts' sum, 12 half tiles bf16
-constexpr uint32_t IDS = 0x2E000, IDS_BYTES = 1600;          // u16 [16][16] grouped by reader (id % 4), fp32 weights [16][16], u8 [16][4] ends of the groups
+// the experts that some user needs: a bit per expert [16 words], before each word the number of bits below it [17 words, the last one: all].
+// Rank k in this set: reader k % 4 of every bank takes it. Weights: fp32 [rank][user], at TW
+constexpr uint32_t UNI = 0x2E000, UNI_BYTES = 144;
 constexpr uint32_t K = 0x2E800;                              // per user 512 B: rows 0-3 u_i, rows 4-7 k_i, repeated over 16 columns
 constexpr uint32_t ROPE = 0x30800;                           // full tiles [theta][cos, sin], 64 values per user
 constexpr uint32_t PARM = 0x34800;                           // fp32 tile, a face each: 1/T, noise (0 or 1), seed 0, seed 1; rows = users
@@ -47,10 +50,13 @@ constexpr uint32_t EVR = 0x112000, EVS = 49216, HIGH = 0x142400, EVB = HIGH + 0x
 
 // W cores. Items reuse the same space; the io RISC has sent everything before the next item starts
 constexpr uint32_t OOP = PRIV;                                                                               // 96 half tiles fp32 (192 KB)
+// OEX: the experts' sum. Which experts a reader adds up depends on the other users, so the sum must not depend on the grouping: it
+// starts from a constant T_BIG = 1.5 x 2^m, far larger than any sum. Every addition is then rounded to the same grid 2^(m-23), which
+// makes all of them exact in any order; the owners take the constant off
 constexpr uint32_t OEX = PRIV, OSD = OEX + 48 * H32, OPR = OSD + 24 * H32, OGU = OPR + 16 * H32, OPO = OGU + 3 * H32;
 constexpr uint32_t OEG = PRIV, OHD = PRIV, TEV = HIGH;                                                       // TEV: this chip's engram inputs, 12 half tiles bf16
 constexpr uint32_t RINGS = PRIV + 96 * H32;
-constexpr uint32_t GUIN = HIGH, META = GUIN + 4 * 3 * H32;                                                   // META: ready, count, -, -, weights [n][16]
+constexpr uint32_t GUIN = HIGH, TW = EVB;
 constexpr uint32_t OKV = HIGH, OQB = OKV + 18 * H32, OG = OQB + 4 * H32, OV = OG + 4 * H32, QP = OV + 4 * H32, OQV = QP + 6 * H16, OQR = OQV + 8 * H32,
                    AO = OQR + 2 * H32, OQA = AO + 4 * H16;
 constexpr uint32_t OPD = HIGH, DGI = OPD + 8 * H32;                                                          // layer 0
@@ -69,13 +75,14 @@ constexpr uint32_t ECO_BYTES = 6 * H32;  // per layer: j x [rows 0-3 nn, 4-7 sca
 constexpr uint32_t GI = PRIV, GS = GI + WS * H16, UT = GS + T32, UO = UT + 4 * T32, TB = UO + T32, TO = TB + T32, TIDS = TO + T32, THALF = TIDS + 256, HCB = THALF + 512,
                    TBIAS = HCB + 128 * 64;
 // attention: the token's latent and rotary part (fp32, 576 values in order), its cos and sin, the row the K core keeps (640 bf16), the latent norms
-constexpr uint32_t LATS = 18, ULAT = TBIAS + 42 * 2048, UROT = ULAT + T32, UTOK = UROT + T32, LNW = UTOK + 2048;
+constexpr uint32_t LATS = 18, ULAT = TBIAS + 42 * 2048, UROT = ULAT + T32, UTOK = UROT + T32, LNW = UTOK + 2048, UW = LNW + 42 * 2048;  // UW: weights on their way, 16 B apart
 // K cores (u_k.hpp), core c serves user c. Constants: KSINK exp(sink) of the 16 heads per attention layer. State: none, the rings are in DRAM
 constexpr uint32_t KUNIT = 40960, KSLOT = 1040, KNQ = 20, KTOKEN = 1280;
 constexpr uint32_t KTOK = PRIV, KSINK = KTOK + 0x800, KQ = KSINK + 0xC00, KP = KQ + KNQ * KSLOT, KSUM = KP + 16 * KSLOT, KT = KSUM + 16 * 1024, KO = KT + 2048, KL = KO + 16 * 1024, KEND = KL + 16 * KUNIT;
 // hub
 constexpr uint32_t QIN = PRIV, QS = QIN + WS * H32, RHI = QS + T32, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, QWS = EMB + 0x1000, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,
                    TOK = BESTS + 512, LINE = TOK + 128, HIST = LINE + 128;  // QWS: 16 KB per attention layer. HIST: [256 feeds][16]
+constexpr uint32_t UBITS = QWS + 42 * 16384, TWH = UBITS + 1024;  // the users' bits [16][16 words], the weights before their multicast (zeros between items)
 // lanes
 constexpr uint32_t LS1 = PRIV, LS2 = LS1 + 8 * H32, LS3 = LS2 + 12 * P2ST, LSE = LS3 + 2 * 16 * PST, LSB = LSE + 5 * 16 * PST, LCNT = LSB + 256;  // LCNT: a counter per slot (16 owners, the hub), 16 B apart
 }  // namespace d16

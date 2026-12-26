@@ -58,9 +58,10 @@ class Roles:
 class Decode16:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(38, 16), fly=3, bail=0, weights=None, arena=None, rings=16, ring=None):
+    def __init__(self, m, ck, items, slots=(38, 16), fly=3, bail=0, weights=None, arena=None, rings=16, ring=None, big=None):
         """rings: slots of latents per sliding-window layer. ring: the one-user program's rings (Decode.ring, same layout), to share them"""
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
+        self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in u.hpp
         self.defs = [("U_BAIL", str(bail))] if bail else []
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
@@ -81,7 +82,7 @@ class Decode16:
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.swa, self.rings = [l for k, l in items if k == SWA], rings
         self.ring = ring if ring is not None else ttnn.empty((1, 1, max(len(self.swa), 1) * rings * 32, M.KUNIT // 4), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        assert M.KEND <= M.EVR and M.LNW + 42 * 2048 <= M.EVR
+        assert M.KEND <= M.EVR and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
         self._table()
@@ -193,19 +194,19 @@ class Decode16:
             for rd in range(4):
                 static = self.weights[l].buffer_address() + self.off[l]["streams"][rd][0] + x["skip"] if x else 0
                 experts = self.emb.buffer_address() if kind == START else self.weights[l].buffer_address() + self.off[l].get("expert_base", 0)
-                row = np.array(self.rows[i] + [static, -(-x["n"] // BURST) if x else 0, experts, int(i in lasts), 0], np.uint32)
+                row = np.array(self.rows[i] + [static, -(-x["n"] // BURST) if x else 0, experts, int(i in lasts), int(np.float32(self.big(l) if kind == MOE else 0).view(np.uint32))], np.uint32)
                 self.put([c for c in GRID if (self.r.W.index(c) % 4 if c in self.r.noc else 0) == rd], M.TABLE + i * 32, row)
 
     def upload(self):
         """puts the L1 contents the program starts from in place. With an arena (tt/decode/arena.py) they are kept in DRAM as image
         "sixteen": every counter starts again from zero with it, so the image reaches over all packets' last words and the slots
-        that must hold zeros; behind it only the host's feed flags and the readers' word for the experts' table are cleared.
+        that must hold zeros; behind it only the host's feed flags are cleared.
         After a switch of programs the next step must be a reload()."""
         if self.arena:
             assert self.arena.size >= self.size
             self.l1 = self.arena.l1
-            used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.KL)
-            self.arena.put("sixteen", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] + [M.META] if a >= used])
+            used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.KL, M.TWH + 16384)
+            self.arena.put("sixteen", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] if a >= used])
             return self.arena.load("sixteen")
         if getattr(self, "l1", None) is not None:
             ttnn.deallocate(self.l1)
