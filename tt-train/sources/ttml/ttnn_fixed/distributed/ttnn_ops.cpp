@@ -143,6 +143,35 @@ ttnn::Tensor fused_matmul_buffer(const ttnn::Shape& shape) {
     return core::empty(shape, &ttml::autograd::ctx().get_device(), ttnn::DRAM_MEMORY_CONFIG);
 }
 
+// all_gather_minimal_matmul_outer_dim_async on `axis`, with the axis' links, topology and semaphores and the matmul
+// kernel config. `buffer` is the gather buffer of this call.
+ttnn::Tensor outer_dim_gather_matmul(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& gathered,
+    const ttnn::Tensor& buffer,
+    const uint32_t axis,
+    const bool transpose_b,
+    const bool gather_in0 = false,
+    const bool copy_local_stripe = false) {
+    auto [ccl_resources, num_links, topology] = get_fused_matmul_ccl(axis);
+    return ttml::metal::all_gather_minimal_matmul_outer_dim_async(
+        input,
+        gathered,
+        buffer,
+        ccl_resources.get_all_gather_matmul_semaphores(axis),
+        axis,
+        topology,
+        /* config */ std::nullopt,
+        /* memory_config */ std::nullopt,
+        /* dtype */ std::nullopt,
+        /* compute_kernel_config */ core::ComputeKernelConfig::matmul(),
+        num_links,
+        transpose_b,
+        gather_in0,
+        copy_local_stripe,
+        ccl_resources.get_all_gather_matmul_barrier_semaphore());
+}
+
 }  // namespace
 
 ttnn::Tensor all_gather(const ttnn::Tensor& tensor, const int dim, const std::optional<uint32_t> cluster_axis) {
@@ -184,8 +213,6 @@ ttnn::Tensor all_gather_matmul(
     }
     const uint32_t ring_size = mesh_device->shape()[axis.value()];
 
-    auto [ccl_resources, num_links, topology] = get_fused_matmul_ccl(axis.value());
-
     const auto& stripe_shape = gathered.logical_shape();
     TT_FATAL(stripe_shape.rank() >= 2U, "All gather matmul needs a gathered tensor of rank >= 2");
     ttnn::Shape gathered_shape(stripe_shape);
@@ -200,6 +227,7 @@ ttnn::Tensor all_gather_matmul(
         // blocks have to divide the stripe. Its gather buffer is laid out as the transpose of the second operand,
         // however `gathered` holds it. Sub-blocks of 2 x 2 fit the rows a core gets for any even count: a taller one
         // wastes work when it does not divide them.
+        auto [ccl_resources, num_links, topology] = get_fused_matmul_ccl(axis.value());
         const uint32_t stripe_width = stripe_shape[dim];
         TT_FATAL(
             stripe_width > 0U && stripe_width % tt::constants::TILE_WIDTH == 0U,
@@ -259,22 +287,7 @@ ttnn::Tensor all_gather_matmul(
             .at(0);
     }
 
-    return ttml::metal::all_gather_minimal_matmul_outer_dim_async(
-        input,
-        gathered,
-        fused_matmul_buffer(gathered_shape),
-        ccl_resources.get_all_gather_matmul_semaphores(axis.value()),
-        axis.value(),
-        topology,
-        /* config */ std::nullopt,
-        /* memory_config */ std::nullopt,
-        /* dtype */ std::nullopt,
-        /* compute_kernel_config */ core::ComputeKernelConfig::matmul(),
-        num_links,
-        transpose_b,
-        /* gather_in0 */ false,
-        /* copy_local_stripe */ false,
-        ccl_resources.get_all_gather_matmul_barrier_semaphore());
+    return outer_dim_gather_matmul(input, gathered, fused_matmul_buffer(gathered_shape), axis.value(), transpose_b);
 }
 
 ttnn::Tensor all_reduce(const ttnn::Tensor& tensor, const std::optional<uint32_t> cluster_axis) {
@@ -342,7 +355,8 @@ ttnn::Tensor reduce_scatter(const ttnn::Tensor& tensor, const int dim, const std
         /* cluster_axis */ cluster_axis);
 }
 
-bool supports_matmul_reduce_scatter(const uint32_t M, const uint32_t N, const std::optional<uint32_t> cluster_axis) {
+bool supports_matmul_reduce_scatter(
+    const uint32_t M, const uint32_t N, const std::optional<uint32_t> cluster_axis, const bool rows_are_sharded) {
     const auto axis = axis_or_the_only_one(cluster_axis);
     if (!axis.has_value()) {
         return false;
@@ -351,16 +365,24 @@ bool supports_matmul_reduce_scatter(const uint32_t M, const uint32_t N, const st
     const uint32_t ring_size = mesh_device.shape()[axis.value()];
     // Two devices are each other's only neighbour; more have to be wired as a ring.
     const bool ring = ring_size == 2U || (ring_size > 2U && is_cluster_axis_ring(mesh_device, axis.value()));
-    return ring && is_axis_local(mesh_device, axis.value()) && M % (ring_size * tt::constants::TILE_HEIGHT) == 0U &&
+    const uint32_t row_unit = rows_are_sharded ? tt::constants::TILE_HEIGHT : ring_size * tt::constants::TILE_HEIGHT;
+    return ring && is_axis_local(mesh_device, axis.value()) && M % row_unit == 0U &&
            N % tt::constants::TILE_WIDTH == 0U;
 }
 
 ttnn::Tensor matmul_reduce_scatter(
-    const ttnn::Tensor& input, const ttnn::Tensor& weight, const std::optional<uint32_t> cluster_axis) {
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& weight,
+    const std::optional<uint32_t> cluster_axis,
+    const bool transpose_a,
+    const bool transpose_b) {
     const auto axis = axis_or_the_only_one(cluster_axis);
     TT_FATAL(axis.has_value(), "Matmul reduce scatter should not be called for a single device case");
     auto& ccl_resources = ttml::autograd::ctx().get_ccl_resources(axis);
-    const ttnn::Shape product_shape({1U, 1U, input.logical_shape()[-1], weight.logical_shape()[-1]});
+    // The buffer holds the whole product: the rows of every batch entry of `input` (its dims before the last two).
+    const uint32_t product_rows =
+        transpose_a ? input.logical_shape()[-1] : input.logical_volume() / input.logical_shape()[-1];
+    const ttnn::Shape product_shape({1U, 1U, product_rows, weight.logical_shape()[transpose_b ? -2 : -1]});
     return ttml::metal::minimal_matmul_row_reduce_scatter_async(
         input,
         weight,
@@ -372,10 +394,34 @@ ttnn::Tensor matmul_reduce_scatter(
         /* memory_config */ std::nullopt,
         /* dtype */ std::nullopt,
         core::ComputeKernelConfig::matmul(),
-        /* transpose_a */ true,
-        /* transpose_b */ false,
+        transpose_a,
+        transpose_b,
         /* bidirectional */ true,
         ccl_resources.get_matmul_reduce_scatter_barrier_semaphore());
+}
+
+std::pair<ttnn::Tensor, std::optional<ttnn::Tensor>> all_gather_rows_matmul(
+    const ttnn::Tensor& gathered,
+    const ttnn::Tensor& weight,
+    const std::optional<uint32_t> cluster_axis,
+    const bool transpose_b,
+    const bool keep_gathered) {
+    const auto axis = axis_or_the_only_one(cluster_axis);
+    TT_FATAL(axis.has_value(), "All gather rows matmul should not be called for a single device case");
+
+    ttnn::Shape whole_shape(gathered.logical_shape());
+    whole_shape[-2] *= ttml::autograd::ctx().get_device().shape()[axis.value()];
+
+    const auto buffer = fused_matmul_buffer(whole_shape);
+    auto out = outer_dim_gather_matmul(
+        /* input: the second operand */ weight,
+        /* gathered: the first operand */ gathered,
+        buffer,
+        axis.value(),
+        transpose_b,
+        /* gather_in0 */ true,
+        /* copy_local_stripe */ keep_gathered);
+    return {std::move(out), keep_gathered ? std::optional<ttnn::Tensor>(buffer) : std::nullopt};
 }
 
 ttnn::Tensor mesh_partition(const ttnn::Tensor& tensor, const int dim, const std::optional<uint32_t> cluster_axis) {

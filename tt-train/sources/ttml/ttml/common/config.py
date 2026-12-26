@@ -56,6 +56,11 @@ class DeviceConfig:
         self.fsdp_fused_linear = bool(device_config.get("fsdp_fused_linear", False))
         if self.fsdp_fused_linear and not self.enable_fsdp:
             raise ValueError("fsdp_fused_linear needs enable_fsdp")
+        # The sequence-parallel linear layers run their sequence all-gather / reduce-scatter inside the matmul
+        # (``ttml.parallel.fuse_sequence_parallel``).
+        self.sp_fused_linear = bool(device_config.get("sp_fused_linear", False))
+        if self.sp_fused_linear and not self.enable_sp:
+            raise ValueError("sp_fused_linear needs enable_sp")
         if self.enable_cp and (self.enable_ddp or self.enable_fsdp or self.enable_sp):
             raise ValueError("enable_cp runs alone or with enable_tp; DDP, FSDP and SP with CP are not supported yet")
 
