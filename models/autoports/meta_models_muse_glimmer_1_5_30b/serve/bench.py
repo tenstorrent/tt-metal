@@ -8,10 +8,11 @@ point  128 in / 128 out, 1 user, after a warm-up request: mean of --points reque
        predictable a reply is, so it varies from request to request: read tokens_s_each and the standard error.
 text   the same with 128-token pieces of tt-metal's documentation as prompts, instead of random tokens.
 cold   time to first token at 2048, 8192, 32768 (and --long lengths) tokens in, 1 user, nothing cached.
-sweep  --users concurrent requests of each --context tokens in, 128 out: decode rate while all of them decode.
+sweep  --users concurrent requests of each --context tokens of documentation in, 128 out: decode rate while all of them decode;
+       repeated until --sweep-requests are measured (4 above 32768 tokens).
 mixed  16 users: 16 - A decode without a pause while the other A places take one new cold 32768-token prompt after the
        other. Per decoding user: tokens/s over the whole time and in the worst 5 s; for the arrivals: first token.
-Prompts are random token ids, sampling is the server's default recipe, eos is ignored. The JSON also holds the share
+Prompts are random token ids unless noted, sampling is the server's default recipe, eos is ignored. The JSON also holds the share
 of decode steps sampled on the host in each part (from the server's stats file, if --stats points at it).
 """
 from __future__ import annotations
@@ -47,18 +48,22 @@ async def point(http, a, rng, new=prompt):
                 standard_error_tokens_s=round(err / step, 2), tokens_s_each=spread([1 / x for x in each]), requests=len(rs))  # fmt: skip
 
 
-async def text(http, a, rng):
-    docs = sorted((Path(__file__).resolve().parents[4] / "tech_reports").rglob("*.md"))
+async def pieces(http, a, rng):
+    """A maker of prompts like client.prompt, from the documentation's text: a different piece every time."""
     ids = []
-    for d in rng.sample(docs, 12):
-        async with http.post(f"{a.base}/tokenize", json=dict(model=MODEL, prompt=d.read_text()[:20000], add_special_tokens=False)) as r:
+    for d in sorted((Path(__file__).resolve().parents[4] / "tech_reports").rglob("*.md")):
+        async with http.post(f"{a.base}/tokenize", json=dict(model=MODEL, prompt=d.read_text(), add_special_tokens=False)) as r:
             ids += (await r.json())["tokens"]
 
     def piece(n, rng):
-        k = rng.randrange(len(ids) - n)
-        return ids[k : k + n]
+        k = rng.randrange(len(ids))
+        return (ids[k:] + ids * (n // len(ids) + 1))[:n]
 
-    return await point(http, a, rng, piece)
+    return piece
+
+
+async def text(http, a, rng):
+    return await point(http, a, rng, await pieces(http, a, rng))
 
 
 async def cold(http, a, rng):
@@ -72,28 +77,33 @@ async def cold(http, a, rng):
 
 
 async def sweep(http, a, rng):
-    out = []
+    out, new = [], await pieces(http, a, rng)
     for n in a.context:
         for users in a.users:
-            # Everyone keeps decoding until the last one has its 128 tokens, so the window has all users in it.
-            rs = [Reply(0.0) for _ in range(users)]
-            tasks = [asyncio.create_task(complete(http, a.base, prompt(n, rng), a.sweep_max, r, **RECIPE)) for r in rs]
-            t0 = time.perf_counter()
-            while not all(len(r.at) >= 128 for r in rs):
+            each, total, ttft, t0 = [], [], [], time.perf_counter()
+            for _ in range(max(1, (a.sweep_requests if n <= 32768 else 4) // users)):
+                # Everyone keeps decoding until the last one has its 128 tokens, so the window has all users in it.
+                rs = [Reply(0.0) for _ in range(users)]
+                tasks = [asyncio.create_task(complete(http, a.base, new(n, rng), a.sweep_max, r, **RECIPE)) for r in rs]
+                while not all(len(r.at) >= 128 for r in rs):
+                    for t in tasks:
+                        if t.done():
+                            t.result()
+                            raise RuntimeError("a user finished before the last one had 128 tokens: raise --sweep-max")
+                    await asyncio.sleep(0.005)
+                lo, hi = max(r.at[0] for r in rs), time.perf_counter()
                 for t in tasks:
-                    if t.done():
-                        t.result()
-                        raise RuntimeError("a user finished before the last one had 128 tokens: raise --sweep-max")
-                await asyncio.sleep(0.02)
-            lo, hi = max(r.at[0] for r in rs), time.perf_counter()
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            rates = [sum(lo < x <= hi for x in r.at) / (hi - lo) for r in rs]
-            out.append(dict(context=n, users=users, tokens_s_user=spread(rates), tokens_s_total=round(sum(rates), 1),
-                            ttft_s=spread([r.ttft for r in rs]), window_s=round(hi - lo, 2)))  # fmt: skip
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                rates = [sum(lo < x <= hi for x in r.at) / (hi - lo) for r in rs]
+                each += rates
+                total.append(sum(rates))
+                ttft += [r.ttft for r in rs]
+                await asyncio.sleep(0.5)
+            # the mean over requests is that of the time per token (a few very predictable replies would dominate the mean rate)
+            out.append(dict(context=n, users=users, requests=len(each), tokens_s_user=round(st.harmonic_mean(each), 1), tokens_s_each=spread(each),
+                            tokens_s_total=round(st.harmonic_mean(total), 1), ttft_s=spread(ttft)))  # fmt: skip
             print("  sweep", out[-1], f"{time.perf_counter() - t0:.1f} s", flush=True)
-            await asyncio.sleep(0.5)
     return out
 
 
@@ -176,6 +186,7 @@ if __name__ == "__main__":
     p.add_argument("--long", type=ints, default=[])
     p.add_argument("--repeat", type=int, default=5)
     p.add_argument("--points", type=int, default=40)
+    p.add_argument("--sweep-requests", type=int, default=24)
     p.add_argument("--sweep-max", type=int, default=20000)
     p.add_argument("--arrival", type=int, default=32768)
     p.add_argument("--arrivals", type=ints, default=[1, 4])
