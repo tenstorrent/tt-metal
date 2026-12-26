@@ -228,11 +228,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // Depths and formats come from the CB plan in sdpa_fw_config.cpp, the same table l1_bytes summed when
     // resolve_chunks checked the L1 budget. The mask, gate and intermediates CBs are only created when the
     // config uses them (depth 0 otherwise).
-    for (const SDPAForwardCb& cb : cb_plan(cb_tiles(shape, plan.chunks))) {
-        if (cb.tiles > 0U) {
-            desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
-        }
-    }
+    ttml::metal::push_cbs(desc, all_cores, cb_plan(cb_tiles(shape, plan.chunks)));
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels

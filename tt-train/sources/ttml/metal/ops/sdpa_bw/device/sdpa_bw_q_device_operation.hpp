@@ -44,6 +44,7 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler = std::nullopt,
     const std::optional<ttnn::Tensor>& gate = std::nullopt,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate = std::nullopt);
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate = std::nullopt,
+    uint32_t heads_per_item = 0U);  // 0 = the program factory's pick
 
 }  // namespace ttnn::prim

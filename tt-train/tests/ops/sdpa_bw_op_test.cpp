@@ -8,12 +8,14 @@
 
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <xtensor-blas/xlinalg.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "metal/common/sdpa_bw_grouping.hpp"
 #include "metal/operations.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
@@ -528,6 +530,8 @@ struct SDPABackwardTestConfig {
     // gives s == 0.5 exactly.
     float gate_min = -2.0F;
     float gate_max = 2.0F;
+    // Forced grouping (0 = the program factory's pick).
+    ttml::metal::SDPABackwardProgramConfig program_config{};
 };
 
 void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
@@ -569,10 +573,12 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
 
     xt::xarray<float> query_tensor = ttml::test_utils::make_uniform_xarray<float>(query_shape, -1.0F, 1.0F, seed);
 
-    xt::xarray<float> key_tensor = ttml::test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed);
+    // Each input gets its own seed: the generator's values depend only on the seed and the position, so with equal
+    // head dims one seed would make dO == Q and V == K bit for bit, and a swapped operand would go unnoticed.
+    xt::xarray<float> key_tensor = ttml::test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed + 1U);
 
     const std::array<std::size_t, 4> value_shape{B, kvNH, Sk, vD};
-    xt::xarray<float> value_tensor = ttml::test_utils::make_uniform_xarray<float>(value_shape, -1.0F, 1.0F, seed);
+    xt::xarray<float> value_tensor = ttml::test_utils::make_uniform_xarray<float>(value_shape, -1.0F, 1.0F, seed + 2U);
 
     // Create attention mask in kernel-expected format (1, 1, S, Sk) - broadcasted across batches/heads
     // For AttentionMaskType::None the kernel attends everywhere, so the float and composite
@@ -585,12 +591,12 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     } else if (Sk == S) {
         attn_mask_tensor = generate_attn_mask(query_tensor);
     } else {
-        attn_mask_tensor = make_random_attn_mask(S, Sk, seed + 2U);
+        attn_mask_tensor = make_random_attn_mask(S, Sk, seed + 4U);
     }
 
     const std::array<std::size_t, 4> grad_output_shape{B, qNH, S, vD};
     xt::xarray<float> grad_output_tensor =
-        ttml::test_utils::make_uniform_xarray<float>(grad_output_shape, -1.0F, 1.0F, seed);
+        ttml::test_utils::make_uniform_xarray<float>(grad_output_shape, -1.0F, 1.0F, seed + 3U);
 
     const xt::xarray<float> scale_query_tensor = scale_tensor(query_tensor, scale_factor);
     const auto scaled_query = core::from_xtensor(scale_query_tensor, device);
@@ -605,8 +611,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     // Forward: Y = O * s with s = sigmoid(G), G shaped like grad_output (B, qNH, S, vD).
     // Backward receives dY (grad_output) and Y (attn_output). The ungated float reference below is
     // fed dO = dY * s, which is the gradient that reaches the attention block. The gate gradient
-    // is dG = dY * O * s * (1 - s). Use a different seed so G != dY (same shape, same seed would
-    // produce identical tensors and make the gate check vacuous).
+    // is dG = dY * O * s * (1 - s). G has its own seed too, so G != dY.
     const bool use_gate = config.use_gate;
     xt::xarray<float> gate_sigmoid;
     xt::xarray<float> effective_grad_output_tensor = grad_output_tensor;
@@ -615,7 +620,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
         const xt::xarray<float> gate_tensor =
             config.gate_min == config.gate_max ? xt::xarray<float>(xt::full_like(grad_output_tensor, config.gate_min))
                                                : ttml::test_utils::make_uniform_xarray<float>(
-                                                     grad_output_shape, config.gate_min, config.gate_max, seed + 1U);
+                                                     grad_output_shape, config.gate_min, config.gate_max, seed + 5U);
         gate_sigmoid = 1.0F / (1.0F + xt::exp(-gate_tensor));
         effective_grad_output_tensor = grad_output_tensor * gate_sigmoid;
         gate = core::from_xtensor(gate_tensor, device);
@@ -675,7 +680,10 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
         mask_type,
         mask_type == ttml::metal::AttentionMaskType::Arbitrary ? std::make_optional(attn_mask) : std::nullopt,
         dropout_probability,
-        gate);
+        gate,
+        /*preallocated_grad_gate=*/std::nullopt,
+        /*grads=*/{},
+        config.program_config);
 
     // Convert forward kernel outputs for comparison
     const xt::xarray<float> kernel_attn_output_cpu = core::to_xtensor(kernel_attn_output);
@@ -1186,6 +1194,42 @@ INSTANTIATE_TEST_SUITE_P(
             .use_gate = true}),
     [](const ::testing::TestParamInfo<SDPABackwardTestConfig>& info) { return info.param.test_name; });
 
+// Forced grouping (several query heads per dQ item, several K/V rows per dK/dV item) against the float reference,
+// independently of the bitwise comparison with the one-head, one-row backward in SDPABackwardGroupingTest; the
+// one-head, one-row row checks that layout itself. 6 batches x 6 query heads (3 per K/V head) x 16 sequence tiles =
+// 576 Q rows and 6 x 2 x 16 = 192 K/V rows, more than the 130 cores of a p150, so both kernels pair rows.
+class SDPABackwardGroupedReferenceTest : public SDPABackwardGateTest {};
+
+TEST_P(SDPABackwardGroupedReferenceTest, MatchesReference) {
+    run_sdpa_backward_test(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GroupedShapes,
+    SDPABackwardGroupedReferenceTest,
+    ::testing::Values(
+        SDPABackwardTestConfig{
+            .batch_size = 6U,
+            .sequence_length = 512U,
+            .query_dim = 64U,
+            .key_value_dim = 64U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 2U,
+            .test_name = "NIGHTLY_Heads3_Rows2",
+            .mask_type = ttml::metal::AttentionMaskType::Causal,
+            .program_config = {.heads_per_item = 3U, .kv_rows_per_item = 2U}},
+        SDPABackwardTestConfig{
+            .batch_size = 6U,
+            .sequence_length = 512U,
+            .query_dim = 64U,
+            .key_value_dim = 64U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 2U,
+            .test_name = "Heads1_Rows1",
+            .mask_type = ttml::metal::AttentionMaskType::Causal,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 1U}}),
+    [](const ::testing::TestParamInfo<SDPABackwardTestConfig>& info) { return info.param.test_name; });
+
 // ========== Negative Shape-Mismatch Tests ==========
 
 TEST_F(SDPABackwardTest, ShapeMismatch_GradOutputLastDim) {
@@ -1657,6 +1701,7 @@ struct SDPABackwardSkipCase {
     uint32_t sequence_length = 64U;
     uint32_t qk_head_dim = 64U;
     uint32_t v_head_dim = 64U;
+    ttml::metal::SDPABackwardProgramConfig program_config{};
 };
 
 // gtest prints a failing row's parameter through this; without it the row prints as raw bytes.
@@ -1675,7 +1720,9 @@ struct SdpaBwSkipInputs {
     std::optional<ttnn::Tensor> gate;
 };
 
-SdpaBwSkipInputs make_sdpa_bw_skip_inputs(const SDPABackwardSkipCase& c, uint32_t seed) {
+// With run_forward = false the attention output and the intermediates are random too, for checks that only need the
+// shapes (no sdpa_fw launch).
+SdpaBwSkipInputs make_sdpa_bw_skip_inputs(const SDPABackwardSkipCase& c, uint32_t seed, bool run_forward = true) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
     const std::size_t B = c.batch_size, qNH = c.num_query_heads, kvNH = c.num_kv_heads, S = c.sequence_length;
@@ -1694,15 +1741,28 @@ SdpaBwSkipInputs make_sdpa_bw_skip_inputs(const SDPABackwardSkipCase& c, uint32_
     if (c.use_gate) {
         gate = uniform({B, qNH, S, c.v_head_dim}, -2.0F, 2.0F, seed + 4U);
     }
-    const auto fw =
-        metal::sdpa_fw(query, key, value, c.mask_type, attn_mask, 0.0F, /*return_intermediates=*/true, gate);
+    ttnn::Tensor attn_output;
+    ttnn::Tensor intermediates;
+    if (run_forward) {
+        const auto fw =
+            metal::sdpa_fw(query, key, value, c.mask_type, attn_mask, 0.0F, /*return_intermediates=*/true, gate);
+        attn_output = fw[0].value();
+        intermediates = fw[1].value();
+    } else {
+        constexpr std::size_t kIntermediateWidth = 32U;  // one logsumexp tile per query row
+        attn_output = uniform({B, qNH, S, c.v_head_dim}, -1.0F, 1.0F, seed + 5U);
+        intermediates = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+            ttml::test_utils::make_uniform_xarray<float>(
+                std::array<std::size_t, 4>{B, qNH, S, kIntermediateWidth}, -1.0F, 1.0F, seed + 6U),
+            device);
+    }
     return SdpaBwSkipInputs{
         .grad_output = uniform({B, qNH, S, c.v_head_dim}, -1.0F, 1.0F, seed + 3U),
-        .attn_output = fw[0].value(),
+        .attn_output = attn_output,
         .query = query,
         .key = key,
         .value = value,
-        .intermediates = fw[1].value(),
+        .intermediates = intermediates,
         .attn_mask = attn_mask,
         .gate = gate};
 }
@@ -1711,7 +1771,10 @@ using SdpaBwGrads = std::array<std::optional<ttnn::Tensor>, 4>;  // grad_Q, grad
 constexpr std::array<const char*, 4> kSdpaBwGradNames{"grad_Q", "grad_K", "grad_V", "grad_gate"};
 
 SdpaBwGrads run_sdpa_bw(
-    const SDPABackwardSkipCase& c, const SdpaBwSkipInputs& in, const ttml::metal::SDPABackwardGrads& grads) {
+    const SDPABackwardSkipCase& c,
+    const SdpaBwSkipInputs& in,
+    const ttml::metal::SDPABackwardGrads& grads,
+    const ttml::metal::SDPABackwardProgramConfig& program_config = {}) {
     auto [dQ, dK, dV, dG] = ttml::metal::sdpa_bw(
         in.grad_output,
         in.attn_output,
@@ -1724,7 +1787,8 @@ SdpaBwGrads run_sdpa_bw(
         0.0F,
         in.gate,
         /*preallocated_grad_gate=*/std::nullopt,
-        grads);
+        grads,
+        program_config);
     return {std::move(dQ), std::move(dK), std::move(dV), std::move(dG)};
 }
 
@@ -1928,6 +1992,281 @@ INSTANTIATE_TEST_SUITE_P(
             .use_gate = true,
             .v_head_dim = 32U}),
     [](const ::testing::TestParamInfo<SDPABackwardSkipCase>& info) { return info.param.name; });
+
+// ========== GQA reuse: several query heads per dQ item, several K/V rows per dK/dV item ==========
+// With causal light/heavy pairing a dQ work item can cover heads_per_item query heads of one K/V group (each K/V row
+// is read once for all of them) and a dK/dV work item kv_rows_per_item consecutive K/V rows (the Q-side suffix is read
+// once for all of them). Per head and per K/V row the kernels do the same arithmetic in the same order as with one, so
+// each row must match the one-head, one-row backward bit for bit; that backward is the one the reference tests above
+// check. The forced config must build new programs; a second input set, alive at the same time, must then hit the
+// cache and match its own one-head, one-row backward (override_runtime_arguments with the grouped work split).
+// Unless noted, 4 batches x 2 K/V heads x 32 sequence tiles = 256 K/V rows and 4 x 8 x 32 = 1024 Q rows, more than
+// there are cores; grouped, that is 1024 / 2 / 2 = 256 dQ pairs at two heads per item (several per core) but at most
+// 64 dK/dV pairs, one per core.
+
+class SDPABackwardGroupingTest : public SDPABackwardTest, public ::testing::WithParamInterface<SDPABackwardSkipCase> {};
+
+TEST_P(SDPABackwardGroupingTest, MatchesOneHeadOneRowBackward) {
+    using namespace ttml;
+    const SDPABackwardSkipCase& c = GetParam();
+    auto* device = &autograd::ctx().get_device();
+    device->enable_program_cache();
+    const uint32_t seed = autograd::ctx().get_generator()() ^ static_cast<uint32_t>(std::hash<std::string>{}(c.name));
+
+    const auto in_a = make_sdpa_bw_skip_inputs(c, seed);
+    const auto in_b = make_sdpa_bw_skip_inputs(c, seed + 10U);
+    const metal::SDPABackwardGrads grads{.query = c.grad_q, .key = c.grad_k, .value = c.grad_v, .gate = c.grad_gate};
+    const metal::SDPABackwardProgramConfig one_head_one_row{.heads_per_item = 1U, .kv_rows_per_item = 1U};
+    const auto ref_a = run_sdpa_bw(c, in_a, grads, one_head_one_row);
+    const auto ref_b = run_sdpa_bw(c, in_b, grads, one_head_one_row);
+
+    const auto entries_before = device->num_program_cache_entries();
+    const auto grouped_a = run_sdpa_bw(c, in_a, grads, c.program_config);
+    const auto entries_after_first = device->num_program_cache_entries();
+    // A picked config hashes as 0 and builds new programs whatever it resolves to, so only forced ones prove it.
+    if (c.program_config.heads_per_item != 0U && c.program_config.kv_rows_per_item != 0U) {
+        ASSERT_GT(entries_after_first, entries_before) << "the grouped run reused the one-head, one-row programs";
+    }
+    {
+        SCOPED_TRACE("first input set");
+        expect_requested_grads(c, grouped_a, ref_a);
+    }
+
+    const auto grouped_b = run_sdpa_bw(c, in_b, grads, c.program_config);
+    EXPECT_EQ(device->num_program_cache_entries(), entries_after_first)
+        << "second grouped run at identical shapes compiled a new program instead of hitting the cache";
+    {
+        SCOPED_TRACE("second input set (program-cache hit)");
+        expect_requested_grads(c, grouped_b, ref_b);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GroupingCases,
+    SDPABackwardGroupingTest,
+    ::testing::Values(
+        // The whole group of four heads per item, four K/V rows per item: rows past the item's first see the causal
+        // diagonal in later Q rows.
+        SDPABackwardSkipCase{
+            .name = "Heads4_Rows4",
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 4U, .kv_rows_per_item = 4U}},
+        // Gated, V rows one tile wide: the per-head prologue pops dY, Y and G per head and keeps each head's gated dO
+        // for the K/V loop; the KV kernel's grouped rows read the gated dO.
+        SDPABackwardSkipCase{
+            .name = "Gate_Heads4_Rows2_SmallV",
+            .use_gate = true,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .v_head_dim = 32U,
+            .program_config = {.heads_per_item = 4U, .kv_rows_per_item = 2U}},
+        // Two heads per dQ item, two K/V rows per dK/dV item, with both grads. 8 batches x 4 K/V heads x 32 sequence
+        // tiles in items of two rows: 256 dK/dV pairs, several per core.
+        SDPABackwardSkipCase{
+            .name = "Heads2_Rows2_ManyPairsPerCore",
+            .batch_size = 8U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 4U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 2U}},
+        // An odd head count per item at head dim 256: the dQ and dK rows are two DST blocks each, so the heads' and
+        // rows' accumulator offsets cross blocks. 3 x 2 K/V heads x 32 tiles = 192 K/V rows, more than the 130 cores
+        // of a p150, so dK/dV pairs there too; 576 Q rows.
+        SDPABackwardSkipCase{
+            .name = "Heads3_Rows2_D256",
+            .batch_size = 3U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 3U, .kv_rows_per_item = 2U}},
+        // Multi-head attention (one query head per K/V head, so one head per dQ item) on 24 sequence tiles, not a
+        // power of two: 6 items of four rows per sequence. Q/K 192 wide and V 128 wide, as DeepSeek's MLA per chip:
+        // the Q/K rows take DST blocks of three tiles and the V rows of four.
+        SDPABackwardSkipCase{
+            .name = "MHA_Rows4_St24_QK192_V128",
+            .batch_size = 2U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 8U,
+            .sequence_length = 768U,
+            .qk_head_dim = 192U,
+            .v_head_dim = 128U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 4U}},
+        // Eight query heads per dQ item and eight K/V rows per dK/dV item, as GRPO Qwen3-32B picks on a p150's 130
+        // cores. 4 batches x 2 K/V heads x 32 sequence tiles = 256 K/V rows, so both kernels pair on 110 and 130 cores.
+        SDPABackwardSkipCase{
+            .name = "Heads8_Rows8",
+            .batch_size = 4U,
+            .num_query_heads = 16U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 8U, .kv_rows_per_item = 8U}},
+        // Without grad_Q the Q kernel only computes u_scaler, so its forced heads_per_item is ignored; the K/V rows
+        // are still grouped.
+        SDPABackwardSkipCase{
+            .name = "FrozenQ_HeadsIgnored_Rows2",
+            .grad_q = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 2U}},
+        // grad_Q alone: the grouped Q kernel without the u_scaler output; no KV kernel.
+        SDPABackwardSkipCase{
+            .name = "OnlyQ_Heads2",
+            .grad_k = false,
+            .grad_v = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 1U}},
+        // grad_K alone and grad_V alone on grouped K/V rows (the Q kernel without grad_Q is never paired).
+        SDPABackwardSkipCase{
+            .name = "OnlyK_Rows2",
+            .grad_q = false,
+            .grad_v = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 2U}},
+        SDPABackwardSkipCase{
+            .name = "OnlyV_Rows8",
+            .grad_q = false,
+            .grad_k = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 8U}},
+        // The per-chip Qwen3.8-27B TP4 shape (6 query heads per K/V head, head dim 256) at 8k:
+        // the whole group per dQ item and the pick's K/V rows.
+        SDPABackwardSkipCase{
+            .name = "NIGHTLY_Qwen_PerChip_8k_Heads6",
+            .batch_size = 1U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 1U,
+            .sequence_length = 8192U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 6U, .kv_rows_per_item = 0U}},
+        // The same shape with the program factory's picks.
+        SDPABackwardSkipCase{
+            .name = "NIGHTLY_Qwen_PerChip_8k_Picked",
+            .batch_size = 1U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 1U,
+            .sequence_length = 8192U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 0U, .kv_rows_per_item = 0U}}),
+    [](const ::testing::TestParamInfo<SDPABackwardSkipCase>& info) { return info.param.name; });
+
+// What the cost model picks at the training shapes it changes, with every candidate fitting L1: on the 110 cores of a
+// p100 and the QuietBox 2, and on the 130 of a p150 (Merge Gate). The device rows above check that a pick runs
+// correctly, not which one it is; these pin it, so a change to the model's constants shows up here. Arguments as the
+// program factories pass them: the dQ pick takes batch * kv_heads * (St / 2) group pairs, the dK/dV pick as many row
+// pairs.
+TEST(SDPABackwardGroupingPickTest, PicksAtTrainingShapes) {
+    using namespace ttml::metal::sdpa_bw_grouping;
+    const auto fits_all = [](uint32_t) { return true; };
+    struct Pick {
+        uint32_t heads_per_item, kv_rows_per_item;
+    };
+    struct Shape {
+        const char* name;
+        uint32_t batch, q_heads, kv_heads, seq_len, qk_dim, v_dim;
+        Pick on_110, on_130;  // expected picks on 110 cores and on a p150's 130
+    };
+    for (const Shape& c : std::initializer_list<Shape>{
+             // Qwen3.8-27B TP4 per chip: grouped at 8k and 16k, one head and one row at 1k.
+             {"qwen3_8_tp4_s1k", 1U, 6U, 1U, 1024U, 256U, 256U, {1U, 1U}, {1U, 1U}},
+             {"qwen3_8_tp4_s8k", 1U, 6U, 1U, 8192U, 256U, 256U, {3U, 2U}, {6U, 2U}},
+             {"qwen3_8_tp4_s16k", 1U, 6U, 1U, 16384U, 256U, 256U, {6U, 4U}, {6U, 2U}},
+             // DeepSeek-V2-Lite 16B per chip: MHA (nothing to group in dQ), qk 192 / v 128.
+             {"deepseek_16b_s4k", 2U, 2U, 2U, 4096U, 192U, 128U, {1U, 4U}, {1U, 2U}},
+             // GRPO Qwen3-32B FSDP and the gated Qwen3.5 attention.
+             {"grpo_qwen3_32b_s1k", 8U, 64U, 8U, 1024U, 128U, 128U, {8U, 2U}, {8U, 8U}},
+             {"qwen3_5_gated_s1k", 1U, 16U, 4U, 1024U, 256U, 256U, {4U, 1U}, {2U, 1U}},
+         }) {
+        const uint32_t St = c.seq_len / 32U;
+        const uint64_t pairs = uint64_t{c.batch} * c.kv_heads * (St / 2U);
+        const uint32_t heads_per_group = c.q_heads / c.kv_heads;
+        for (const auto& [cores, expected] : {std::pair{110U, c.on_110}, std::pair{130U, c.on_130}}) {
+            SCOPED_TRACE(fmt::format("{} on {} cores", c.name, cores));
+            EXPECT_EQ(
+                pick_heads_per_item(heads_per_group, pairs, St, c.qk_dim / 32U, c.v_dim / 32U, cores, fits_all),
+                expected.heads_per_item);
+            EXPECT_EQ(
+                pick_kv_rows_per_item(St, pairs, heads_per_group, c.qk_dim / 32U, c.v_dim / 32U, cores, fits_all),
+                expected.kv_rows_per_item);
+        }
+    }
+    constexpr uint32_t kCores = 110U;
+    // Candidates that do not fit L1 are skipped, and one head or one row (main's layout) is always a candidate.
+    EXPECT_EQ(pick_kv_rows_per_item(512U, 256U, 6U, 8U, 8U, kCores, [](uint32_t r) { return r <= 2U; }), 2U);
+    EXPECT_EQ(pick_heads_per_item(6U, 256U, 512U, 8U, 8U, kCores, [](uint32_t) { return false; }), 1U);
+    EXPECT_EQ(pick_kv_rows_per_item(512U, 256U, 6U, 8U, 8U, kCores, [](uint32_t) { return false; }), 1U);
+}
+
+// A forced heads_per_item / kv_rows_per_item that the shape or the work split cannot use is rejected, not ignored.
+// Only the shapes matter, so the inputs skip the forward.
+TEST_F(SDPABackwardTest, Validation_RejectsUnusableGrouping) {
+    using namespace ttml;
+    const SDPABackwardSkipCase causal{
+        .name = "causal", .batch_size = 4U, .num_query_heads = 8U, .num_kv_heads = 2U, .sequence_length = 1024U};
+    const auto in = make_sdpa_bw_skip_inputs(causal, 7U, /*run_forward=*/false);
+    const auto run = [&](const SDPABackwardSkipCase& c, const SdpaBwSkipInputs& inputs, uint32_t heads, uint32_t rows) {
+        return run_sdpa_bw(c, inputs, {}, {.heads_per_item = heads, .kv_rows_per_item = rows});
+    };
+    EXPECT_THAT(
+        [&] { run(causal, in, 3U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 3 must divide the 4 query heads per key/value head")));
+    EXPECT_THAT(
+        [&] { run(causal, in, 1U, 3U); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(
+            "kv_rows_per_item 3 must divide the 32 key sequence tiles into an even number of items")));
+    // 32 sequence tiles in items of 32 rows: one item per sequence, which cannot pair.
+    EXPECT_THAT(
+        [&] { run(causal, in, 1U, 32U); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("kv_rows_per_item 32 must divide")));
+
+    // Causal, but 1 x 8 heads x 8 sequence tiles = 64 Q rows: no more rows than cores, so nothing is paired.
+    const SDPABackwardSkipCase few_rows{
+        .name = "few_rows", .batch_size = 1U, .num_query_heads = 8U, .num_kv_heads = 2U, .sequence_length = 256U};
+    const auto in_few_rows = make_sdpa_bw_skip_inputs(few_rows, 7U, /*run_forward=*/false);
+    EXPECT_THAT(
+        [&] { run(few_rows, in_few_rows, 2U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 2 needs causal attention with light/heavy pairing")));
+
+    // One head per item and one row per item is main's layout, which any shape takes: 3 sequence tiles cannot pair.
+    const SDPABackwardSkipCase odd_tiles{
+        .name = "odd_tiles", .batch_size = 1U, .num_query_heads = 8U, .num_kv_heads = 2U, .sequence_length = 96U};
+    const auto in_odd_tiles = make_sdpa_bw_skip_inputs(odd_tiles, 7U, /*run_forward=*/false);
+    EXPECT_NO_THROW(run(odd_tiles, in_odd_tiles, 1U, 1U));
+
+    // Without a causal mask nothing is paired.
+    SDPABackwardSkipCase no_mask = causal;
+    no_mask.mask_type = metal::AttentionMaskType::None;
+    const auto in_no_mask = make_sdpa_bw_skip_inputs(no_mask, 7U, /*run_forward=*/false);
+    EXPECT_THAT(
+        [&] { run(no_mask, in_no_mask, 2U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 2 needs causal attention with light/heavy pairing")));
+    EXPECT_THAT(
+        [&] { run(no_mask, in_no_mask, 1U, 2U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("kv_rows_per_item 2 needs causal attention with light/heavy pairing")));
+}
 
 // The Q op called without `outputs` produces grad_Q and u_scaler, plus grad_gate and the gated dO when given a gate:
 // a gated caller that then feeds the KV op the gated dO, as sdpa_bw does, must get it. The defaulted call has to
