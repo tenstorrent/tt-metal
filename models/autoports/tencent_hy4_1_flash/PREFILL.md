@@ -257,6 +257,22 @@ own_swe32k 32,768 and own_bio 512. Empty lists and B change no bit. They gain le
 | 32,769 (random tokens) | 5.188 | 5.177 | 0.7 |
 | 131,072 (long32k repeated) | 24.456 | 24.353 | 1.6 |
 
+**Outcome 2, 22:40Z: the branch goes in** (merged into bringup as d5da20123ad; tt/prefill and p_* are byte for byte those of 80ce3b1addd, which the jobs below ran).
+
+| Question | Job | Result | Asked for |
+|---|---|---|---|
+| bfp8: accuracy | p_rel_b8_2 against p_rel_same2 | KL 0.01297 -> 0.01303: +0.00006, 95 % -0.00018 to +0.00033; same top token 96.57 -> 96.51 %; 11,619 positions | upper end at most 0.001 |
+| Memory full of garbage, bfp8 build | p_dsabfr_b | PASS | pass |
+| Uneven edges, sizes 2048, 512 and 128 mixed, lists sent and not sent | p_dsaedge3 | PASS: 8 steps, no word differs, no counts disagree; up to 4096 tokens only | pass |
+| bfp8: gain | p_rel_ab: layers 0-5, 150 rounds | median of the differences 0.981 ms (medians 37.88 and 36.95) x 82 / 12 = **6.71 ms a chunk**, 95 % 5.82 to 8.51 | at least 5.00 |
+
+- Expected were 4.7. The same thing in whole prompts, one opening each: 4.7, 5.9, 6.1, 6.1. The chain says more than all four; why is not known. Read it as 5 to 7 ms, not as 6.71.
+- The whole branch against the build before it: 6.8 to 7.7 ms a chunk; 32,768 tokens 5.013 -> 4.903 s, 32,769 5.053 -> 4.930, random 5.188 -> 5.080, 131,072 24.456 -> 23.963 (test, without the server).
+- The two bfp8 runs of a round differ by 0.149 ms in the median, by their place in the round; the order bf16, bfp8, bfp8, bf16 cancels that as far as it grows evenly.
+- The residual behind layer 5 is 3.93e-2 off fp32 with bfp8 and 3.85e-2 with bf16: bfp8 does cost accuracy per layer, a fiftieth of what is there already; the KL does not show it.
+- Order of events: p_dsaedge3 is in the table of rules above, and I merged at 22:40 without looking for its result; it passed at 22:42:35. Nothing had been measured or served from the merge by then.
+- Still open for this build: the 16 path cases (p_paths_in), a condition for the evals of their own.
+
 ### Plan for long prompts, 27.12. 05:00Z to 22:00Z (written 26.12. 21:55Z, on paper; main picks at 01:00Z)
 
 **In short.** Build the sparse attention first (P5: scores, then hand-over with the exponentials beside the FPU), the boundary beside both shuffles at the same time (P4).
@@ -709,6 +725,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 for 128 tokens (02:36-03:34); then 3.5 (03:34-07:06, much of it waiting for the boards) for the stop, the clearing bug, 512 tokens and the soak | about 48 ms estimated at 128, target 200 | 87.1 ms at 128 tokens, 138.9 at 512, correct (ee330d86fab) |
 | P6c defect past 2048, qualification of 128/512/2048, order of work by gap, long prompts on paper, multicast audit | - (not planned) | 2.5 so far (07:06-09:35, about 1 of it waiting for the boards) | - | three sizes qualified (8c3ef958bc6); the defect was decode's; one stage of prefill rewritten for the multicast rule, not run yet |
 | P6d the multicast rule in every stage, merge and qualification of X (6ccbcdf5d03), then pf-next (bf8 outputs, no list exchange up to 2048, shorter choice), reviews of the sparse attention's next steps | - (not planned) | 2.2 so far (09:35-11:50, 0.7 of it with the boards at the server or at other jobs) | X: 13.06 / 19.91 / 51.73 ms for six layers before, no expectation for the sum written down; pf-next: in its section | X: 9.41 / 14.42 / 37.85 ms, same bits, qualified; pf-next: not run yet |
+| P6e pf-next cut down to what could be judged in time (empty lists, B, bfp8 half layers), its tests and merge; host's share of the first token and the early start; profiles at 128, 512, 2048; long prompts and their plan; list and tests of paths never taken | - (not planned) | 10.9 on the clock (11:50-22:45), much of it waiting for the boards | bfp8 4.8 to 4.9 ms a 2048 chunk; empty lists + B 4.6 to 7 | bfp8 6.71 in the chain, 4.7 to 6.1 in prompts; empty lists + B 0.7 to 2.2; 32,768 tokens 5.01 -> 4.90 s |
 
 ## Measured (layer 2, mixed4k, all 4 chips; slowest core and chip; no fabric traffic beside it)
 
