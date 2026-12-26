@@ -33,6 +33,7 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then echo "launch.sh: port 
 A=models.autoports.meta_models_muse_glimmer_1_5_30b.tt
 export PYTHONPATH="$CK:$M/serve" MESH_DEVICE=P300x2 TT_METAL_HOME=$CK TT_METAL_TRACE_ALLOC_TRACKING=1
 export TT_MODEL_CLASS_OVERRIDES="MuseGlimmerTextForCausalLM=$A.generator_vllm:MuseGlimmerForCausalLM"
+export MUSE_TT_CACHE=${MUSE_TT_CACHE:-$W/work/tt_cache}
 export MUSE_KV_POOL_TOKENS=${MUSE_KV_POOL_TOKENS:-1048576}
 export MUSE_REPLY_LOG=${MUSE_REPLY_LOG:-$RUN/replies.jsonl} MUSE_STATS_FILE=${MUSE_STATS_FILE:-$RUN/stats.json}
 export VLLM_SERVER_DEV_MODE=1 VLLM_NO_USAGE_STATS=1 PYTHONUNBUFFERED=1 # /reset_prefix_cache; loopback only
