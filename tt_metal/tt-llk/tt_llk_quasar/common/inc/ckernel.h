@@ -39,7 +39,7 @@ constexpr std::uint8_t MATH_SEMAPHORE        = 1;
 constexpr std::uint8_t PC_BUF_SEMAPHORE_BASE = 32; // base address for semaphores in PC buffer. FIXME: must be kept in sync with SEM_COUNT parameter... ugly...
 constexpr std::uint8_t PARAM_ITERATIONS      = 0;
 
-volatile std::uint32_t *const reg_base        = reinterpret_cast<volatile std::uint32_t *>(0xFFB10000);
+volatile std::uint32_t *const reg_base        = reinterpret_cast<volatile std::uint32_t *>(0xFFB10000U);
 volatile std::uint32_t *const pc_buf_base     = reinterpret_cast<volatile std::uint32_t *>(PC_BUF_BASE);
 volatile std::uint32_t *const regfile         = reinterpret_cast<volatile std::uint32_t *>(REGFILE_BASE);
 volatile std::uint32_t *const instrn_buffer   = reinterpret_cast<volatile std::uint32_t *>(INSTRN_BUF_BASE);
@@ -59,7 +59,7 @@ inline void mmio_register_write(register_space_e space, std::uint32_t addr, std:
 
 inline void sync_regfile_write(const std::uint32_t index)
 {
-    volatile std::uint32_t foo     = 0xdeadbeef;
+    volatile std::uint32_t foo     = 0xdeadbeefU;
     volatile std::uint32_t *fooptr = &foo;
     *fooptr                        = regfile[index];
 }
@@ -149,7 +149,7 @@ inline std::uint64_t read_wall_clock()
 
 inline void tensix_sync()
 {
-    volatile std::uint32_t foo     = 0xdeadbeef;
+    volatile std::uint32_t foo     = 0xdeadbeefU;
     volatile std::uint32_t *fooptr = &foo;
     // Write to pc buffer to push all writes ahead of us.. otherwise, the pc buffer read can bypass older writes
     pc_buf_base[1] = foo;
@@ -165,7 +165,7 @@ inline void invalidate_data_cache()
 
 inline void mop_sync()
 {
-    volatile std::uint32_t foo     = 0xdeadbeef;
+    volatile std::uint32_t foo     = 0xdeadbeefU;
     volatile std::uint32_t *fooptr = &foo;
     // Write to pc buffer to push all writes ahead of us.. otherwise, the pc buffer read can bypass older writes
     pc_buf_base[2] = foo;
@@ -274,7 +274,7 @@ constexpr std::uint32_t TRACK_ALL                 = 0x1F;
 // TENSIX_TRISC_SYNC fields are DisableTrack* (reset 0 = tracking on), so the enable mask is written inverted.
 // Tracking is on at reset; firmware re-enables TRACK_ALL before every kernel.
 template <std::uint32_t bitmask>
-inline void set_ttsync_enables(std::uint32_t thread_id = 0xdeadface)
+inline void set_ttsync_enables(std::uint32_t thread_id = 0xdeadfaceU)
 {
     static_assert((bitmask & ~TRACK_ALL) == 0, "The given bitmask targets bits outside the allowable range");
     volatile t6_debug_regs_t *t6dbg = RISCV_DEBUG_REGS;
@@ -695,7 +695,7 @@ inline void time_waster(int num_iters)
     {
         // FWLOG1("Just wasting time... i = %d", i);
         dont_optimize_me_away = *some_random_l1_address;
-        if (dont_optimize_me_away == 0xFACEBEEF)
+        if (dont_optimize_me_away == 0xFACEBEEFU)
         {
             // This condition should hopefully keep the C++ compiler from
             // optimizing out the loop (I'm banking on the fact that it's
@@ -789,16 +789,16 @@ inline void init_prng_seed(const std::uint32_t seed)
     constexpr std::uint32_t PRNG_SFPU_CID_START = 128;
     constexpr std::uint32_t PRNG_SFPU_NUM_CIDS  = 64;
     // All ones is the XNOR-LFSR lock-up state.
-    constexpr std::uint32_t PRNG_LFSR_LOCKUP_SEED = 0xFFFFFFFF;
+    constexpr std::uint32_t PRNG_LFSR_LOCKUP_SEED = 0xFFFFFFFFU;
     auto cfg                                      = reinterpret_cast<std::uint32_t volatile *>(TENSIX_CFG_BASE);
     for (std::uint32_t i = 0; i < PRNG_SFPU_NUM_CIDS; i++)
     {
         // murmur3 fmix32 of seed + i * golden ratio, so neighbouring lanes get unrelated seeds.
-        std::uint32_t lane_seed = seed + i * 0x9E3779B9;
+        std::uint32_t lane_seed = seed + i * 0x9E3779B9U;
         lane_seed ^= lane_seed >> 16;
-        lane_seed *= 0x85EBCA6B;
+        lane_seed *= 0x85EBCA6BU;
         lane_seed ^= lane_seed >> 13;
-        lane_seed *= 0xC2B2AE35;
+        lane_seed *= 0xC2B2AE35U;
         lane_seed ^= lane_seed >> 16;
         // The override drives the bus while enabled, so point it at the next lane before changing the data:
         // that lane briefly loads the previous seed and is then overwritten, the previous lane is untouched.
