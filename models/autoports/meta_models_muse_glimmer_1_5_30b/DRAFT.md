@@ -110,6 +110,11 @@ and its own context K, V; reference/draft_accept.py report --skip 300: `steps` i
 | bfp8, bfp4, bfp8 | 2.77 / 3.54 / 3.97 | 2.94 / 4.21 / 5.33 | 75-98 % | 2.35 |
 | bfp8, bfp8, bfp4 | 2.77 / 3.48 / 4.11 | 2.97 / 4.22 / 5.35 | 68-98 % | - |
 | bfp8, bfp4, bfp4 | 2.78 / 3.51 / 3.93 | 2.95 / 4.23 / 5.32 | 64-97 % | 2.03 |
+| the same, LoFi | 2.77 / 3.50 / 3.96 | 2.95 / 4.22 / 5.31 | 81 % (mean) | 2.01 |
+| bfp4, bfp4, bfp4 (LoFi and HiFi2 give the same drafts) | 2.74 / 3.46 / 3.96 | 2.94 / 4.19 / 5.29 | 76 % (mean) | 1.85 with the queries' change below |
+
+`steps` at K = 15 moves by +-3 % from noise (10 texts). By tokens per time, over a verify cycle of 19.3 ms plus the drafter: bfp8 / bfp4 / bfp4
+is best at K = 3 and 7 (+4 % over all bfp8) and level at K = 15; all bfp4 loses more than it saves. **Recommended: bfp8, bfp4, bfp4, LoFi.**
 
 **Where 2.83 ms go** (bfp8, us; floor: DRAM at 512 GB/s)
 | part | measured | floor |
@@ -128,7 +133,10 @@ Stage A alone: 0.33 ms per launch.
 **Attempts at speed** (expected / measured, ms)
 | change | expected | measured | kept |
 |---|---|---|---|
-| bfp4 feed-forward weights | -0.49 | -0.48 | |
-| bfp4 head copy (192 MB of DRAM) | -0.33 | -0.32 | |
+| bfp4 feed-forward weights | -0.49 | -0.48 | yes |
+| bfp4 head copy (192 MB of DRAM) | -0.33 | -0.32 | yes |
 | LoFi for the weights' products, bfp8 | small, DRAM bound | +0.01 (noise) | no |
-| LoFi with bfp4 feed-forward and head | -0.1 | -0.02 | |
+| queries in one flight from the collector; the prep cores' eight multicasts blocked each other for up to 55 us | -0.05 to -0.2 | -0.07 bfp8, -0.08 bfp4 | yes |
+| 1 / rms applied after the first convolution, so the normed input is made while the slices travel (98ef77c5bd2) | -0.02 per layer | none; drafts wrong (0 of 15, residual off by 1.55): rows r and r - 1 need their own rms | no, taken back |
+| fc, context, convolution kernels, q k v, o in bfp4 too | -0.26 by DRAM | -0.07: the layers are latency bound then | no |
+| LoFi with bfp4 feed-forward and head | -0.1 | -0.02 | yes |

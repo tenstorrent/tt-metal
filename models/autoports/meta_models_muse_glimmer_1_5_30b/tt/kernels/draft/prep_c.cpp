@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Prep core of q head h, compute: norm, gains and RoPE of q and of the block's k; attention inside the block; sum of all parts, division.
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+static_assert(ROWS == 16, "the block's k tiles are packed as the upper halves of 32-row tiles");
 void kernel_main() {
     const uint32_t h = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::T16, d::A16);
@@ -26,7 +27,7 @@ void kernel_main() {
             c::norm_rope(d::P_GAIN / 2 + 8 * l + 4 * k, d::P_ROPE / 2);
             c::begin_pack();
             if (k) {
-                c::put(d::T16, k32, 4);  // rows R .. 31 of DEST are zero
+                c::put(d::A16, d::P_K32, 4, 0, 2);
             } else {
                 c::put(d::A16, q, 4);
             }

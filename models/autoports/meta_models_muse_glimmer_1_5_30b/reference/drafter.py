@@ -147,14 +147,15 @@ class Drafter:
             tap["hidden"] = out
         return out
 
-    def select(self, hidden, anchors, scaled=True, tap=None):
-        """scaled: the target's logit transform 20*tanh(raw*0.196/20) on the unary logits (DRAFTER.md)."""
+    def select(self, hidden, anchors, scaled=False, tap=None):
+        """scaled: the target's logit transform 20*tanh(raw*0.196/20) on the unary logits; the drafter was not made for it
+        (DRAFTER.md). None: both."""
         B, K, _ = hidden.shape
         raw, ids = ref.matmul_t(hidden.reshape(B * K, -1), self.head).topk(TOPK, -1)
         raw, ids = raw.view(B, K, TOPK), ids.view(B, K, TOPK)
         scores = {s: self.scores(hidden, anchors, ids, ref.softcap(raw) if s else raw) for s in (True, False)}
         if tap is not None:
-            tap.update(cand_ids=ids.int(), cand_raw=raw, scores=scores[True], scores_unscaled=scores[False])
+            tap.update(cand_ids=ids.int(), cand_logits=raw, scores=scores[False])
         return ids, raw, scores[scaled] if scaled is not None else scores
 
     def scores(self, hidden, anchors, ids, unary):
@@ -178,7 +179,7 @@ def walk(ids, scores):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--text", default="agent_requests")
-    p.add_argument("--starts", default="1903,2060")
+    p.add_argument("--starts", default="1370,2060")
     p.add_argument("--feats", default=str(WORK / "fp32"))
     a = p.parse_args()
     torch.set_num_threads(ref.THREADS)
