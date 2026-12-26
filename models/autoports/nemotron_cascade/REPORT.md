@@ -1,4 +1,4 @@
-Current item — check integrated kernels against fp32 and prior logits | 2026-12-26T12:56:45Z | Next — verify server and prefix determinism | B1 32768 DRAM 61.05%
+Current item — overlap shared experts with top-six selection at B2–16 | 2026-12-26T12:59:17Z | Next — check integrated adapter and server | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1121,3 +1121,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * ce940c4b019 long input relay, 37.01 s. E1/E8 ms direct 3.7503/3.8553, three groups of five with local fanout 3.8251/3.9282, ring within each group 3.3604/3.4690, single owner fanout 4.0695/4.2231. Repeated inputs direct 2.2642/2.2655 vs ring 1.9679/1.9662. Matched all ranks. Adopt ring for T1024, projected 8.93 ms vs expected 2.77 ms. At 1350 MHz the individual hops transfer 17 BF16 tiles per worker or less. Across four hops, 136 KiB peak sent per worker. Half-rows use a consistent NoC direction.
 * acad736487e selects split SSD normalization with timestep gathering and lookahead. At 92b0ad03c1b T128 92.231→74.232, T1024 669.566→527.977 µs, exact states. Integrated test estimate .1 h for the five adapter fixtures, batch and layer checks, .4 h for server tests after JIT caching, .12 h for short Pro. A prefix replay comparison at both head precisions adds ~.23 h. Preserve the previous logits, samples and fp32 bounds. The scheduler change is intended to eliminate decode pages from prefix hits on replay.
+
+* 33c22b0785f initial joint prompt probe, 161.03 s including cold JIT. One-pass 4096 prefill 631.94 ms (FPU 41.90 ms, 6.63%). B1/16 after 4096 5.0465/20.9983 ms, 62.37/73.76%. All restored suffixes exact. Initial T128 samples 79.82/78.05/73.38/74.00/73.43/48.71 ms, instrumented sum 41.16 ms. Recheck after settling. This snapshot predates relay, shared tails, new SSD and intermediate buckets. db4ecd5fea7 pinned for joint fp32 and server validation.
+* Union prefetch estimate 0.45 h. B16 E sum 16.248 ms vs 13.498 ms compulsory read time. Both shared experts are known before routing. Move both up and down reads before the schedule is ready, and overlap their activation transport with selection. The two 15-tile slices per layer cost 23 × 2 × 1260 × 4096 / 512 GB/s = 463.68 µs. Expect ~0.32 ms saving with a residual cost for the final shared matmuls. Keep FP32 accumulation in ascending order. Test with 1–16 live requests, including holes and empty capture.
