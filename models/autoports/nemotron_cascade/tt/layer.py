@@ -613,6 +613,9 @@ def run(
             defines.append(("ABLATE_EXPERT", "1"))
         if long_prompt:
             defines.append(("LONG_PROMPT", str(blocks)))
+            if independent_rows:
+                assert blocks == 4 and batch_router and parallel_bucket and retain_down == 2
+                defines.append(("SINGLE_PAGE_BUCKETS", "1"))
         if push_wave:
             defines.append(("PUSH_WAVE", "1"))
         if pair_shared:

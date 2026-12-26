@@ -71,7 +71,14 @@ inline void shared_projection(uint32_t core, uint32_t count, bool pad) {
 inline void prompt_compute(uint32_t core) {
 #ifdef LONG_PROMPT
     constexpr uint32_t blocks = LONG_PROMPT;
+#ifdef SINGLE_PAGE_BUCKETS
+#if !defined(BATCH_ROUTER) || !defined(PARALLEL_BUCKET) || RETAIN_DOWN != 2
+#error "Independent page buckets need paired router blocks and retained down columns"
+#endif
+    static_assert(blocks == 4);
+#else
     static_assert(blocks == 8 || blocks == 16 || blocks == 32);
+#endif
 #else
     constexpr uint32_t blocks = 4;
 #endif

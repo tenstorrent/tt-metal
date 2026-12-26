@@ -1,4 +1,4 @@
-Current item — Diamond error analysis and prompt grouping | 2026-12-26T18:59:07Z | Next — QKV and precision comparisons | B1 32768 DRAM 66.17%
+Current item — compile and verify single-page independent row lists | 2026-12-26T18:59:47Z | Next — QKV and precision comparisons | B1 32768 DRAM 66.17%
 
 ## Release gates
 
@@ -1375,3 +1375,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 5382.087 s including startup, 5190.967 s measured wall, 2994400 generated IDs, 48163 uncached inputs, no replay or preemption. Host samples 0/244265 steps. TTFT .185684 s, 44.263 t/s/user and 579.412 active total, 576.848 including waits. The job used 14 clients at temperature 1, top-p .95 and default thinking. The card does not specify the GPQA wrapper, answer extraction, prompt or output budget. See [the eval records](evals/README.md) for remaining differences.
 * The #143 user prompt contains a Unicode line separator, which broke an ad hoc text scanner. Evaluation already uses physical JSON lines. 31f2bf93cf1 and e0faf4824fe fixed secondary readers with tests for all three non-LF Unicode separators. The other post-run defect affected gates.validate_suite with flags. In-memory tuples had been serialized to arrays. 1179e17b150 emits lists in memory and on disk, retaining all flags. Recomputed the identical full saved object from all 198 task records, with all original checks.
 * At 18:19 UTC the resumed CPU calculation saved layer 26. Through layer 32 at 18:48. Two quadratic attention layers remain.
+
+* f0d5b1d131a, 71.022 s all exact. T128 E1/8/51 ms originally 1.63272/1.52793/1.60900, no extra up/down local waits 1.62806/1.52117/1.60556. Projected .114 ms. T1024 E1/8/22/43/51 originally 3.23975/3.30929/3.17492/3.20850/3.21535, both local completions 3.14155/3.20675/3.07697/3.10459/3.12656. ~2.26 ms model gain vs 1.28 expected, promising enough for inclusion in the next integrated prompts. Preserve both product retirement barriers.
+* 7d83c6734a6 failed to compile at 18:58:56, 9.003 s. The new single-page independent packing had a four-block layout in the dataflow program but the compute variant only supported 8/16/32. No alternative output was produced. TT_THROW triggered allocation and open-device checks, reset and the 60 s delay in job.py. Estimate .09 h to introduce an explicit single-page mode in both compute and dataflow with additional shape requirements. Run the original eight lengths and homogeneous comparison unmodified.
