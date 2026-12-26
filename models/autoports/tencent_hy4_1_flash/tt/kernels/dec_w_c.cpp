@@ -3,9 +3,9 @@
 #include "x_llk.h"
 #include "dec.hpp"
 constexpr uint32_t BURST = 16384, SLOTS_S = get_compile_time_arg_val(0), SLOTS_E = get_compile_time_arg_val(1), APRON = get_compile_time_arg_val(2);
-// CBs. Weights: bfp8, bfp8 half tiles, bfp4, bfp4 half tiles. IN bf16 1x32, OUT fp32 1x32, Y the gated activations;
+// CBs. Weights: bfp8, bfp8 half tiles, bfp4, bfp4 half tiles. CIN bf16 1x32, OUT fp32 1x32, Y the gated activations;
 // D32, D16 fp32 into DEST (32x32, 16x16); B16 bf16 16x16. H: results ready, to the io RISC; HL: packed data read back here
-constexpr uint32_t W8 = 0, W8H = 1, W4 = 2, W4H = 9, IN = 4, OUT = 6, Y = 10, SS = 8, SE = 12, D32 = 13, D16 = 14, B16 = 15, H = 16, HL = 17;
+constexpr uint32_t W8 = 0, W8H = 1, W4 = 2, W4H = 9, CIN = 4, OUT = 6, Y = 10, SS = 8, SE = 12, D32 = 13, D16 = 14, B16 = 15, H = 16, HL = 17;
 
 #ifdef TRISC_MATH
 namespace sd {  // xp::down_init for bfp8: all four fidelity phases, up to 8 rows
@@ -112,18 +112,18 @@ struct Static {  // position in the static stream
 // [1 x 32 NR] @ [32 NR x 32 NC], bfp8, blocks of CT columns
 template <uint32_t NR, uint32_t NC, uint32_t CT>
 void mm(uint32_t in, uint32_t out) {
-    reconfig_full_operand<SrcOrder::Reverse>(IN, W8);
+    reconfig_full_operand<SrcOrder::Reverse>(CIN, W8);
     pack_reconfig_data_format<true>(OUT);
-    rd(IN, B + in);
+    rd(CIN, B + in);
     wr(OUT, B + out);
     for (uint32_t c = 0; c < NC; c += CT) {
         const uint32_t cc = NC - c < CT ? NC - c : CT;
-        if (c == 0 || cc != CT) matmul_block_init(IN, W8, 0, cc, 1, NR);
+        if (c == 0 || cc != CT) matmul_block_init(CIN, W8, 0, cc, 1, NR);
         tile_regs_acquire();
         for (uint32_t k = 0; k < NR; ++k) {
             S.need(cc * 1088);
             rd(W8, S.addr());
-            matmul_block(IN, W8, k, 0, 0, 0, cc, 1, NR);
+            matmul_block(CIN, W8, k, 0, 0, 0, cc, 1, NR);
             S.adv(cc * 1088);
         }
         tile_regs_commit();
@@ -190,16 +190,16 @@ void experts(uint32_t x, uint32_t out) {
         };
         need(ROW);
         if (e == 0) STAMP_U(3);
-        reconfig_full_operand<SrcOrder::Reverse>(IN, W4);
+        reconfig_full_operand<SrcOrder::Reverse>(CIN, W4);
         pack_reconfig_data_format<true>(OUT);
-        UNPACK((llk_unpack_AB_matmul_init(IN, W4, 0, 3, 1, 48)));
-        MATH((llk_math_matmul_init<MathFidelity::HiFi2>(IN, W4, 0, 3, 1), xp::phases_0_2()));
-        rd(IN, B + x);
+        UNPACK((llk_unpack_AB_matmul_init(CIN, W4, 0, 3, 1, 48)));
+        MATH((llk_math_matmul_init<MathFidelity::HiFi2>(CIN, W4, 0, 3, 1), xp::phases_0_2()));
+        rd(CIN, B + x);
         tile_regs_acquire();
         for (uint32_t k = 0; k < 48; ++k) {
             need((k + 1) * ROW);
             rd(W4, base + k * ROW);
-            UNPACK((llk_unpack_AB_matmul(IN, W4, k, 0, 3, 1, 48)));
+            UNPACK((llk_unpack_AB_matmul(CIN, W4, k, 0, 3, 1, 48)));
             MATH((llk_math_matmul<MathFidelity::HiFi2>(0, 3, 1)));
             done((k + 1) * ROW);
         }
@@ -248,7 +248,7 @@ void kernel_main() {
     B = get_common_arg_val<uint32_t>(A_BASE);
     const uint32_t item0 = get_common_arg_val<uint32_t>(A_ITEM0), items = get_common_arg_val<uint32_t>(A_ITEMS), ntab = get_common_arg_val<uint32_t>(A_TABLE);
     const uint32_t w = get_arg_val<uint32_t>(0), part = w & 1;
-    compute_kernel_hw_startup<SrcOrder::Reverse>(IN, W8, OUT);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(CIN, W8, OUT);
     uint32_t moe = 0, att = 0;
     for (item = item0; item < item0 + items; ++item) {
         volatile uint32_t* t = L(B + TABLE + item % ntab * 32);
