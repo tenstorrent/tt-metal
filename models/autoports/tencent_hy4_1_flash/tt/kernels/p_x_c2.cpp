@@ -28,7 +28,8 @@ void kernel_main() {
 #define PHASE(i) UNPACK((ph[i] += now() - mark, mark = now()))
     for (uint32_t t = 0;; ++t) {
         volatile uint32_t* h = hdr(B, t);
-        while (h[0] != t + 1) invalidate_l1_cache();
+        do invalidate_l1_cache();  // at least once: the task's weights behind this word are read too
+        while (h[0] != t + 1);
         const uint32_t units = h[1], blocks = (units + 1) / 2;
         if (units == 0) break;
         nunits += blocks;

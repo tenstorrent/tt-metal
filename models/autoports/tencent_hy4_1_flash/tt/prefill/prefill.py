@@ -45,7 +45,7 @@ class Prefill:
         pad = np.full(2 + 128, 120002, np.int32)
         for T, c in self.chains.items():
             c.inputs(pad, 0, 128, 0, self.tables)
-            self.arena.load("prefill")
+            self._load()
             c.run(say and (lambda l, name: None), say and (lambda l, name, T=T: say(f"{T} tokens, layer {l}: {name}")))
             ttnn.synchronize_device(self.m)
         for T, c in self.chains.items():
@@ -53,9 +53,15 @@ class Prefill:
                 say(f"{T} tokens: trace")
             c.trace()
 
+    def _load(self):
+        """prefill's counters into L1 if another program has been there. All chips have to be through with it before one of them starts:
+        the first shuffle counts on the other chips, where the count would be lost, or fall into what decode is still using"""
+        if self.arena.load("prefill"):
+            ttnn.synchronize_device(self.m)
+
     def chunk(self, slot, tokens, start, n):
         assert start % BLOCK == 0 and 0 < n <= self.sizes[-1] and len(tokens) == n + 2
         c = self.chains[next(T for T in self.sizes if n <= T)]
         c.inputs(np.asarray(tokens, np.int32), start, start + n, slot, self.tables)
-        self.arena.load("prefill")
+        self._load()
         c.go()

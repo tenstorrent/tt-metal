@@ -77,6 +77,13 @@ def one(m, layer, T, text, cap):
     return bad
 
 
+def wrong_weights(ids, wts, scores):
+    """tokens whose weights are not 3.998 * score / sum of the chosen scores (p_g_topk.cpp); NaN counts as wrong"""
+    s = np.take_along_axis(scores, ids.astype(np.int64) % 512, 1)
+    want = 3.998 * s / s.sum(1, keepdims=True)
+    return np.flatnonzero(~(np.abs(wts - want) <= 1e-5 * np.abs(want).max(1, keepdims=True)).all(1)).tolist()
+
+
 def look(name, f, M, gold, T):
     """intermediate results against the goldens"""
     x = f.st.read().view(np.uint8).reshape(4, 110, -1)
@@ -110,6 +117,8 @@ def look(name, f, M, gold, T):
         s = np.stack([np.stack([f32(0, r, M.u + 48 * 2048 + 65536 + k * 4096) for k in range(16)]) for r in range(f.R)])
         print(f"RES shuffle 1: pre {worst(untile(t), gold['moe_in'])}; score {worst(untile(s), 1 / (1 + np.exp(-gold['router_logits'].astype(np.float32))))}", flush=True)
         k = np.stack([np.stack([[f32(h, r, M.u + 48 * 2048 + j * 4096) for j in range(16)] for r in range(f.R)]) for h in range(4)])
+        z = np.stack([np.stack([[f32(h, r, M.u + 48 * 2048 + 65536 + j * 4096) for j in range(16)] for r in range(f.R)]) for h in range(4)])
+        M.scores = [untile(v) for v in z]
         M.seen = [np.sort(np.argsort(-untile(v), 1, kind="stable")[:, :16], 1) for v in k]  # what glue 2 has to choose, from what it is given
     elif name == "glue 2":
         X, n = M.X, T // 32
@@ -121,8 +130,11 @@ def look(name, f, M, gold, T):
         same = np.array([len(set(p) & set(q)) for p, q in zip(ids[0].tolist(), gold["top_ids"].tolist())])
         print(f"RES top 16: chips equal {(ids == ids[:1]).all() and (wts == wts[:1]).all()}, tokens with the golden set {(same == 16).mean():.3f}, experts in common {same.mean():.2f} of 16, weights' error where the sets agree {rel(a, b)[same == 16].max(initial=0):.1e}")
         v = np.stack([wide(x[:, t % 110, X + 0x12000 + t // 110 * 3072 :][:, :3072]) for t in range(T)], 1)
-        M.off = off = [(h, t) for h in range(4) for t in range(T) if not np.array_equal(np.sort(ids[h, t]), M.seen[h][t])]
+        off = [(h, t) for h in range(4) for t in range(T) if not np.array_equal(np.sort(ids[h, t]), M.seen[h][t])]
         print(f"RES top 16 against the keys that arrived: {len(off)} of {4 * T} tokens differ {'FAIL' if off else 'PASS'}; chip, token: {off[:12]}")
+        w = [(h, t) for h in range(4) for t in wrong_weights(ids[h], wts[h], M.scores[h])]
+        print(f"RES weights against the scores that arrived: {len(w)} of {4 * T} tokens differ {'FAIL' if w else 'PASS'}; chip, token: {w[:12]}")
+        M.off = off + w
         print(f"RES routed input rows: chips equal {(v == v[:1]).all()}, error against the golden mean {rel(v[0], gold['moe_in']).mean():.2e} max {rel(v[0], gold['moe_in']).max():.2e}", flush=True)
     else:
         at = S.mm_home(f.R, 6, M.m2.home)

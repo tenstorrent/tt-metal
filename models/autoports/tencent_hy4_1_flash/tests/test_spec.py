@@ -1,6 +1,7 @@
 """The verify pass (tt/spec): consecutive positions of one user as rows of one pass, against the same tokens one by one.
 
-  python tests/test_spec.py 0-4 [text] [long] [one] [time] [stages] [ram]     these layers between embedding and LM head
+  python tests/test_spec.py 0-4 [text] [long] [one] [time] [stages] [pool] [ram]     these layers between embedding and LM head
+  python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
 
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
 one-user program. 1 and 2 must equal 0 bit for bit; the one-user program computes in another order, so there the distributions are
@@ -68,6 +69,11 @@ def main(layers, text, a):
             ttnn.synchronize_device(m)
             return v.read_logits()[:n].copy()
 
+        if "score" in a:
+            for name in ("reason", "code"):
+                score_text(one, v, Golden(name), name, 600)
+            one.close()
+            return
         # the way to the first position: 8 rows per pass, 5 in slot 1
         for s in (0, 1, 2):
             for p in range(0, span[0], 5 if s == 1 else 8):
@@ -76,6 +82,8 @@ def main(layers, text, a):
                     if stuck(v, "first pass"):
                         return
                     v.capture()
+        if "pool" in a:
+            pool_diff(v, span[0], (0, 1, 2))
         n = span[1] - span[0]
         ref = []
         for i in range(n):
@@ -115,6 +123,10 @@ def main(layers, text, a):
                     ttnn.synchronize_device(m)
                     got.append(one.d.read_logits())
             close("against the one-user program", ref, np.stack(got))
+            kl = np.asarray(metrics.compare(np.stack(got), ref)[0])
+            if kl.max() > 0.02:
+                mine = set(scored(g, span[1])[0].tolist()) if len(layers) == 42 else set()
+                print("RES   positions with more than 0.02 (position, KL, is it a token of the model):", [(span[0] + int(i), round(float(kl[i]), 3), span[0] + int(i) in mine) for i in np.flatnonzero(kl > 0.02)])
             if len(layers) == 42:
                 pos, at = scored(g, span[1])
                 q = pos >= span[0]
@@ -147,6 +159,62 @@ def main(layers, text, a):
             for r in (4, 8):
                 stages(v, tok, span[1], r, (SWA, MOE, DSA) if r == 4 else (SWA, DSA))
         one.close()
+
+
+def pool_diff(v, n, slots):
+    """sparse layers: latents, pooled keys and the last token keys of tokens 0..n-1, slot against slot, by position"""
+    d = v.one.d
+    pool = [np.stack([ttnn.to_torch(x).numpy()[0, 0].astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(p)]) for p in d.pool[:3]]
+    P, KP = d.pool_blocks, d.key_pages
+    for i, l in enumerate(d.dsa):
+        state = []
+        for s in slots:
+            b = d.table[s, np.arange(n // 256 + 1)].astype(int)
+            lat = pool[0].reshape(4, len(d.dsa), P, 16, -1)[:, i, b].view(np.uint16).reshape(4, len(b), 16, 36, 4, 16)  # chip, block, group, piece, token
+            lat = lat.transpose(1, 2, 0, 4, 3, 5).reshape(-1, 576)[:n]
+            pg = pool[1].reshape(4, len(d.dsa), KP, -1)[:, i, b].view(np.uint8).reshape(4, len(b), 4, 544)
+            m, ex = pg[..., 32:].reshape(4, len(b), 4, 2, 16, 16), pg[..., :32].reshape(4, len(b), 4, 2, 16)
+            key = np.concatenate([m, ex[..., None]], -1).transpose(1, 4, 0, 2, 3, 5).reshape(-1, 8 * 17)[: n // 4]  # by group
+            state.append((lat, key))
+        for s, (lat, key) in list(zip(slots, state))[1:]:
+            x, y = np.flatnonzero((lat != state[0][0]).any(1)), np.flatnonzero((key != state[0][1]).any(1))
+            check(f"layer {l}, slot {s} against slot {slots[0]}: latents and pooled keys the same", not len(x) and not len(y), f"positions {len(x)} {x[:12].tolist()}, groups {len(y)} {y[:24].tolist()}, by first position mod 20 {np.bincount(y * 4 % 20, minlength=20).tolist()}")
+
+
+def score_text(one, v, g, name, n):
+    """a text through passes of 8 rows (slot 0) and token by token through the one-user program (slot 3): both against the reference on the
+    tokens the model wrote"""
+    tok = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int)
+    pos, at = scored(g, n)
+    out = [{}, {}]
+    want = set(pos.tolist())
+    for p in range(0, n, 8):
+        v.block(tok[p : p + 10], p, 0)
+        v.step()
+        if want & set(range(p, p + 8)):
+            ttnn.synchronize_device(v.m)
+            x = v.read_logits()
+            out[0].update({p + i: x[i].copy() for i in range(8) if p + i in want})
+        elif p % 64 == 0:
+            ttnn.synchronize_device(v.m)
+    if stuck(v, f"{name}, passes"):
+        return
+    for p in range(n):
+        one.force(tok[p : p + 3], p, 3)
+        one.step()
+        if p in want:
+            ttnn.synchronize_device(v.m)
+            out[1][p] = one.d.read_logits().copy()
+    x, y = (np.stack([o[int(q)] for q in pos]) for o in out)
+    gold = np.asarray(g.logits()[at])
+    kl = []
+    for who, z in (("verify pass", x), ("one-user program", y)):
+        k, top1 = metrics.compare(gold, z)
+        kl.append(np.mean(k))
+        print(f"RES {name}, {who} against the reference: {len(pos)} positions, KL mean {np.mean(k):.4f} p95 {np.percentile(k, 95):.4f} max {np.max(k):.3f}, top-1 {100 * np.mean(top1):.2f} %", flush=True)
+    k, top1 = metrics.compare(y, x)
+    print(f"RES {name}, verify pass against the one-user program: KL mean {np.mean(k):.4f} max {np.max(k):.3f}, top-1 {100 * np.mean(top1):.2f} %; the same token {int((x.argmax(1) == y.argmax(1)).sum())} of {len(pos)}")
+    check(f"{name}: the pass is as close to the reference as the one-user program", kl[0] < 1.15 * kl[1] + 1e-3, f"KL {kl[0]:.4f} and {kl[1]:.4f}")
 
 
 def stages(v, tok, pos, r, kinds):
