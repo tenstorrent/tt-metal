@@ -407,8 +407,8 @@ tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the m
 | no weight products | 40.1 | 15.8 | 1346-1349 | 94-105 | 113-128 | 65-70 |
 | weight stream alone | 30.6 | 11.2 | 1349 | 87-98 | 106-119 | 64-69 |
 
-- Cause: power. The clock is below 1350 in exactly the runs whose power reaches about 125 W, and stays at 1346-1349 in the two below 105 W.
-  Current is at a third of its limit and temperature 17 C or more below. The firmware lowers voltage and clock together (about 715 mV against 830).
+- Cause: power. The runs without pauses whose mean power is at 114-128 W, about the limit, clock at 960-1235 MHz; the two at 87-105 W stay
+  at 1346-1349. The paused run's 99-107 W include the pauses (samples 46-221 W), so it says nothing for or against. Current is at a third of its limit and temperature 17 C or more below. The firmware lowers voltage and clock together (about 715 mV against 830).
 - At the limit a chunk cannot be faster than its energy / 500 W: 29.6 J -> 59 ms, measured 61. So at short starts, where the clock is
   low, hiding a wait gains only the static power of the time saved, and the clock then drops further. That fits the shorter exp giving nothing at 32768.
 - What the program can change is energy per chunk. The weight products and what goes with them (unpack, DEST, packs) are 13.8 of the
