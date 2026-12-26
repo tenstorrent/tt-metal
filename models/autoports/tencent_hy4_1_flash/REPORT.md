@@ -169,5 +169,6 @@ the chips far apart. Not seen; would mostly be a hang. In prefill the host now w
 After every decode step the host's engram thread writes the rows for a possible next step into the L1 of one core. A change to another program
 (one user, 16 users, prefill) waited for the chips, not for this thread, so rows could land in the data the next program had just loaded: at
 2048 tokens in the residual, at 512 and 128 in shuffle tables and counters. Can be silent. Fix: loading a program's L1 image also waits until the
-thread has answered the last step. Whether the switches between the one-user and the 16-user program were exposed too (servers of 05:05Z and
-05:37Z) is being worked out.
+thread has answered the last step, before the image is copied (first version 6cf56eb5ccf waited behind the copy; being corrected).
+Not affected, by reading: switches between the one-user and the 16-user program (servers of 05:05Z and 05:37Z, GPQA-10). The host writes only to
+core (5,5), where these programs keep nothing but such rows in that range, and the thread answers steps in order. Only prefill is exposed.
