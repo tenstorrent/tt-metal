@@ -497,6 +497,25 @@ At 80 the step takes 6.60 and the pass with one row 7.77 ms. So one row costs 1.
 without all of the 1.77 ms would take 11.2 ms, 236 instead of 204 tokens/s past 2048. That is a ceiling: how much of it several rows need is not measured. Start and head are what is left after subtracting items measured
 in cut programs from a free run, so they carry both errors (0.02 ms with 4 rows cannot be right). By design the one-user step spreads a row's window attention over 16 K cores, the pass over two at most.
 
+### Soak of the backend with HY41_SPEC=3 (6fa4716d2b4, `1226_151445_spec.log`)
+PASS: 30 minutes, 63,787 steps of 16 users, 75,581 tokens of one user in 712 starts, 1,809 prompts, 0 wrong, no wait gave up. 26,696 rounds read, 2.85 tokens a round; from one line of a round to the next
+13.26 ms mean as the host sees them, 29.9 ms the longest. 569 tokens dropped and 893 rounds unread at the ends of stretches. "Wrong" means: against the same slot's single rows of the pass.
+Given + dropped is 111 more than read: tokens still under way when a stretch stops and read afterwards are not counted as read. The figures are for prompts cut at arbitrary places, not for served texts.
+
+The one-user program chooses another token within 400 in 15 of 16 slots. What the stored results say about that (11,188 positions of the four own texts; no board time):
+
+| | below 2048 | from 2048 on | all |
+|---|---|---|---|
+| exactly one of the two programs has fp32's top-1: they differ for certain | 76 (1.12 %) | 50 (1.13 %) | 126 (1.13 %) |
+| the one-user step is the one that agrees with fp32 / the pass is | 38 / 38 | 22 / 28 | **60 / 66** |
+| neither has it: whether they differ is not known | 248 | 174 | 422 (3.8 %) |
+
+- 103 of the 126 are near ties: fp32's two best logits are less than 0.5 apart (15 % of all positions are).
+- Greedy slots: 7 partings in 586 steps, 1.2 % a step. As expected.
+- Slots at temperature 0.9: 8 in 273 steps, 2.9 % a step. Expected about 1.4-2.0 %, if the difference of the two programs has the shape of the one-user step's error against fp32, scaled to the share above. As early as
+  this by chance: 4 to 13 %. **Not settled.**
+- The pass's logits were not kept (`own_pass.npz` has KL and top-1 only), so the KL between the two programs and the 422 positions need a run.
+
 ### Bound for the window attention (on paper, nothing built)
 Stamps, us after the item's input: one-user step layer 6 at position 1000 (`1226_014948_dec.log`), pass with 4 rows layer 40 (`1226_140943_spec.log`). No stamps with one row exist yet; up to 4 rows
 each row has the same two K cores, so the K stages should be the same with one row. That is inferred, not measured.
