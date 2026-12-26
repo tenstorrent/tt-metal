@@ -619,7 +619,9 @@ ttnn::device_operation::ProgramArtifacts SortProgramFactorySingleRowSingleCore::
             {
                 {"Wt", Wt},
                 {"descending", static_cast<uint32_t>(attributes.descending)},
-                {"stable", static_cast<uint32_t>(attributes.stable)},
+                // Padding sentinel (±inf, or 0/65535 for uint16) can equal real data; the index-aware
+                // comparator keeps returned indices in [0, n) when padded, matching the other factories.
+                {"stable", static_cast<uint32_t>(attributes.stable || attributes.sort_dim_padded)},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count"}},
         .hw_config = ComputeHardwareConfig{compute_hw_config},
