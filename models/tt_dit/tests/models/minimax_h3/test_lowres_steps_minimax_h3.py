@@ -1362,7 +1362,7 @@ def _same_passes(run, today, *names):
     return len(run.passes) == len(today.passes) and all(same)
 
 
-def test_fast_sound_changes_the_sound_of_a_lightx2v_fast_request_and_not_its_picture(monkeypatch):
+def test_fast_sound_changes_the_sound_of_a_lightx2v_fast_request_and_not_its_picture_schedule(monkeypatch):
     fast = _asks(3, 1, "euler")
     # On one live pipeline: the switch is read at each request, and unset again it is as before.
     today, last, grid4, again = _fast_sound_requests(monkeypatch, (None, "last", "grid4", None), fast)

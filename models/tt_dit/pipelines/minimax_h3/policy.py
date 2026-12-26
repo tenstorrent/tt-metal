@@ -764,7 +764,9 @@ def refine_sound_listed(env: Mapping[str, str], weights: str | None, recipe: tup
 #: `grid4`: the sound steps once down the model's own grid over the forwards of both passes (3 + 1: 1.00, 0.90, 0.75,
 #: 0.50 at shift 3), so the refine pass takes it as the first stage left it, not clean and under no fresh noise.
 #: `even4`: the same in even steps (1.00, 0.75, 0.50, 0.25), whose small last step leaves less noise in a voice. The
-#: picture's schedule and noise are the same for all four. A job of any other kind keeps its sound; one with a
+#: picture's schedule and noise are the same for all four, but the model sees sound and picture together, so `grid4`
+#: and `even4` change a seed's picture too. Set it per request: `grid4` and `even4` refuse an LCM job and a file with
+#: its own steps (HyperFlow, Flash, PDD), of one pass or two; any other one-pass job keeps its sound. One with a
 #: reference soundtrack has the refine pass's already, so `last` changes nothing there.
 FAST_SOUND_ENV = "MINIMAX_H3_FAST_SOUND"
 FAST_SOUNDS = ("last", "grid4", "even4")
