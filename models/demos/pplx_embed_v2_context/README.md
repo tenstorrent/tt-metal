@@ -175,12 +175,13 @@ vectors; median over changing images after warm-up. Not timed: PNG decoding and 
 
 | Worker grid | Images per call | ms per call | Images/s |
 |---|---|---|---|
-| 11x10 (p300c, one chip) | 1 | 9.2 | 109 |
-| 11x10 (p300c, one chip) | 4 | 31.2 | 128 |
+| 11x10 (p300c, one chip) | 1 | 9.0 | 111 |
+| 11x10 (p300c, one chip) | 4 | 30.9 | 130 |
 | 12x10 (p150) | 1 | 9.0 | 111 |
-| 12x10 (p150) | 4 | 49.8 | 80 |
+| 12x10 (p150) | 4 | 27.1 | 147 |
 
-The path was tuned on the 11x10 grid; calls with 4 images are not tuned for 12x10 yet.
+The host checks and converts the pixels on torch's threads. With several processes on one host, set `OMP_NUM_THREADS` so
+that processes x threads is at most the number of cores; otherwise some calls take several times longer.
 
 Accuracy against HF fp32 (cosine per band, int8 vectors), on 24 images that are not part of the tests (photos, generated
 images, plots, screenshots, printed text, handwriting, nearly blank pages): mean over the images 0.997 to 0.998 on both

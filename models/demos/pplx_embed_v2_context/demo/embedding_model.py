@@ -36,6 +36,8 @@ from models.demos.pplx_embed_v2_context.tt.model import PplxContextualModelTT
 # ttnn.open_device kwargs that the bench (tests/perf/bench.py) and the other tools open the device with. The text
 # forward runs as a metal trace (tt/model.py); its command buffers live in the trace region.
 DEVICE_PARAMS = {"trace_region_size": 256 * 1024 * 1024}
+FAST_ROWS = 16384  # images x padded length up to which the text layers take their fast path
+
 # Kernel-config ring. Every program's binaries / runtime args / CB configs are staged in a per-core ring between
 # the KERNEL_CONFIG base and the allocator's L1 base (69 KB default on Blackhole). With that default the GDN
 # recurrence program's config does not fit next to the conv program's, so dispatch waited ~12 us before each
@@ -49,6 +51,19 @@ if _RING_KB > 69:
 
 if os.environ.get("PPLX_CQS", "2") == "2":
     DEVICE_PARAMS["num_command_queues"] = 2
+
+
+def image_groups(features: dict) -> list[dict]:
+    """Splits a call with more rows than FAST_ROWS into equal groups of images, as large as fit. Images of different
+    sizes and numbers without such a group stay one call: every change of shape would replace the captured trace."""
+    n, length = features["input_ids"].shape
+    grid, rows = features["image_grid_thw"], -(-length // 32) * 32
+    if n * rows <= FAST_ROWS or not bool((grid == grid[0]).all()):
+        return [features]
+    size = max((s for s in range(2, n) if n % s == 0 and s * rows <= FAST_ROWS), default=n)
+    # position_ids is [3, images, length]; pixel_values has the patches of all images in dim 0
+    parts = {k: v.chunk(n // size, dim=1 if k == "position_ids" else 0) for k, v in features.items()}
+    return [{k: v[i] for k, v in parts.items()} for i in range(n // size)]
 
 
 class HFInputPrep:
@@ -85,7 +100,12 @@ class TtPplxContextualEmbedder:
     def run_features(
         self, features: dict, task: str, normalize: bool = False, return_projected: bool = False
     ) -> list[torch.Tensor] | tuple[list[torch.Tensor], list[torch.Tensor]]:
-        """One device forward on HF-prepared features -> per-row vectors (and projected floats)."""
+        """One device forward on HF-prepared features -> per-row vectors (and projected floats). Large image calls
+        run in groups (image_groups)."""
+        groups = image_groups(features) if task == "image" else [features]
+        if len(groups) > 1:
+            parts = [self.run_features(g, task, normalize, return_projected) for g in groups]
+            return tuple(sum(p, []) for p in zip(*parts)) if return_projected else sum(parts, [])
         inputs = self.model.prepare(features, "image" if task == "image" else task)
         t0 = time.perf_counter()
         out = self.model(inputs, normalize=normalize, return_projected=return_projected, borrow=True)

@@ -100,3 +100,13 @@ def test_wrong_frames_raise(embedder):
         embedder.run_features(bad, "image")
     want = embedder.run_features(f, "image")
     assert same(want, embedder.run_features(f, "image")) and fast.BYTE_PIXELS
+
+
+def test_large_call_runs_in_groups(embedder):
+    """16 images have more rows than the fast text path takes: the call equals two calls with 8 images."""
+    ims = [photo(i) for i in range(16)]
+    got, projected = embedder.run_features(feats(embedder, ims), "image", return_projected=True)
+    halves = [embedder.run_features(feats(embedder, ims[i : i + 8]), "image") for i in (0, 8)]
+    assert len(got) == len(projected) == 16 and same(got, halves[0] + halves[1])
+    mixed = feats(embedder, ims[:15] + [photo(20, (2048, 512))])
+    assert len(em.image_groups(mixed)) == 1
