@@ -1,4 +1,4 @@
-Current item — two readers per routed projection | 2026-12-26T03:20:23Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
+Current item — all-layer golden replay | 2026-12-26T03:22:28Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -146,3 +146,31 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * Vocabulary projection estimate 0.3 h. On split NoCs, median worker ~416k cycles after normalization and maximum 650k. 1024 output columns leave a final wave of 24. Try 94 (84 in the final wave), 86 (78) and 64 workers. Also reorder each worker's 84 K tiles to span all eight banks and increase read window to two columns. 176 MB at 485 GB/s is 363 µs. Maximum recoverable 176 µs from 539.45 µs. Verify all output bits.
 * Scheduler reliability estimate 0.08 h. Repeated slurm_load_jobs socket timeouts at 03:17 affected clean post-checks and prevented queued launches. Retry exactly the same squeue check on socket timeout only. An allocation change or a denial stops the job immediately. The board lock, open-handle check and reset rules are unchanged.
 * Two readers per B1 expert worker estimate 0.35 h. Between routing and activation exchange, the BRISC can read the last 36 of 84 up weights and optionally 15 or 30 of 90 down weights. The earlier split-stream K probe suggests 461 GB/s up and 454 down vs 385 and 373 with a single reader. Upper bound (15.48 MB per projection) ~14 µs per layer or 0.32 ms per step. Check whether the extra traffic blocks the exchange.
+* Whole-stack golden replay estimate 0.25 h. At every boundary replace the joined residual with the corresponding CPU golden cast to its configured type. Run T128 prefill and then 128 individual tokens through all fused layers. Measure both the residual and the branch relative to each input using the same isolated-layer checks.
+
+### Cached adapter accuracy trials
+
+Full weights in BF16 on device, FP32 reference from original checkpoint, HiFi4, FP32 accumulation. Both variants use the grouped prefill and traced recurrent decoder through CachedCascadeForCausalLM. Each restored run matches its cold run bit for bit over all vocabulary logits. The replay requests logits directly, so all 1919 decode steps per variant have host readback. The first 128 positions combine reasoning and Python. The 512- and 32768-token contexts use multi-turn Python tool interactions. Tool output predictions are excluded. KL is in nats. Cache hits cover 384 and 32640 tokens.
+
+| Residual and commit | Positions | Scored | KL mean | KL p95 | Top-1 |
+|---|---:|---:|---:|---:|---:|
+| FP32 e4345295df4 | 0–127 | 128 | 0.009021 | 0.017089 | 96.88% |
+| FP32 e4345295df4 | 511–638 | 110 | 0.022813 | 0.082106 | 95.45% |
+| FP32 e4345295df4 | 639–766 | 128 | 0.002090 | 0.000813 | 100.00% |
+| FP32 e4345295df4 | 767–894 | 112 | 0.039271 | 0.078265 | 97.32% |
+| FP32 e4345295df4 | 895–1022 | 128 | 0.000815 | 0.001068 | 100.00% |
+| FP32 e4345295df4 | 1023–1023 | 1 | 0.000197 | 0.000197 | 100.00% |
+| FP32 e4345295df4 | 32767–32894 | 128 | 0.002084 | 0.000479 | 97.66% |
+| FP32 e4345295df4 | 32895–33022 | 112 | 0.002270 | 0.000031 | 100.00% |
+| FP32 e4345295df4 | 33023–33140 | 118 | 0.002600 | 0.001032 | 98.31% |
+| BF16 72748bd7944 | 0–127 | 128 | 0.004766 | 0.016257 | 96.88% |
+| BF16 72748bd7944 | 511–638 | 110 | 0.034316 | 0.136974 | 97.27% |
+| BF16 72748bd7944 | 639–766 | 128 | 0.002969 | 0.001090 | 99.22% |
+| BF16 72748bd7944 | 767–894 | 112 | 0.040554 | 0.134979 | 97.32% |
+| BF16 72748bd7944 | 895–1022 | 128 | 0.000661 | 0.001085 | 100.00% |
+| BF16 72748bd7944 | 1023–1023 | 1 | 0.000124 | 0.000124 | 100.00% |
+| BF16 72748bd7944 | 32767–32894 | 128 | 0.003103 | 0.000756 | 98.44% |
+| BF16 72748bd7944 | 32895–33022 | 112 | 0.001301 | 0.000062 | 100.00% |
+| BF16 72748bd7944 | 33023–33140 | 118 | 0.003906 | 0.001130 | 99.15% |
+
+FP32 residuals improve p95 in the two sensitive agent buckets. In aggregate the BF16 trial matched 124/128, 472/479 and 355/358 vs 124/128, 471/479 and 353/358 with FP32 residuals. Long top-1 and p95 remain inside the measured short range. Compare speed on both and check maximum context before finalizing precision.
