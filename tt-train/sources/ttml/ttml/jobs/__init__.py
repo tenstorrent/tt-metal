@@ -57,7 +57,18 @@ from .model import (
     register_model_provider,
 )
 from .plugins import PluginError, load_plugins, registered_components
-from .presets import Preset, apply_preset, find_presets, get_preset, presets, register_preset
+from .presets import (
+    Preset,
+    TrainableModel,
+    apply_preset,
+    find_presets,
+    get_preset,
+    get_trainable_model,
+    presets,
+    register_preset,
+    register_trainable_model,
+    trainable_models,
+)
 from .strategies import JobStrategy, PreparedRun, register_strategy
 from .strategies.sft import LossSettings, SFTSettings, register_loss
 
@@ -80,12 +91,14 @@ __all__ = [
     "Preset",
     "RunSettings",
     "SFTSettings",
+    "TrainableModel",
     "TrainingJob",
     "apply_preset",
     "dataset_provider_names",
     "export_training_checkpoint",
     "find_presets",
     "get_preset",
+    "get_trainable_model",
     "load_plugins",
     "presets",
     "read_config",
@@ -94,5 +107,7 @@ __all__ = [
     "register_model_provider",
     "register_preset",
     "register_strategy",
+    "register_trainable_model",
     "registered_components",
+    "trainable_models",
 ]

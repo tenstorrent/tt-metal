@@ -2,50 +2,41 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Presets: how to train a model on a kind of hardware with a method, and the limits it was tested at.
+"""Trainable models and training presets: what models are offered as trainable, how each trains on a kind of hardware
+with a strategy and method, and the limits it was verified at.
 
-A preset is decoupled from ``train.py``'s ``training_config`` / ``transformer_config`` layout. It holds three top-level
-blocks:
+Each trainable model is registered separately (under ``tt-train/configs/training_models/`` or via
+``register_trainable_model``), once per model id, with its optional ``hf_config`` covering local copies and exported
+fine-tunes:
 
-- ``preset``: identity, covered models (hub ids and optional ``hf_config`` for local checkpoints), ``device_type``,
-  ``method`` (``lora`` or ``full``), ``strategy`` (default ``sft``), and tested ``limits``;
-- ``device``: the mesh and parallelism (``mesh_shape``, ``enable_ddp``, ``enable_fsdp``, ``enable_tp``, ...);
-- ``components``: optional pinned implementations and execution settings per component:
-  - ``model``: ``provider``, ``model_type``, ``runner_type``, ``embedding_placement``, ``reduce_dtype``, ``options``;
-  - ``optimizer``: ``type``, ``master_dtype``, ``options`` (merged at key level so the job still supplies
-    hyperparameters such as ``lr``);
-  - ``loss``: ``type``, ``options``.
+    model:
+      id: meta-llama/Llama-3.1-8B-Instruct
+      hf_config:
+        model_type: llama
+        hidden_size: 4096
+        ...
 
-``tt-train/configs/training_presets/llama_3_1_8b/p150_lora.yaml``:
+Each preset binds one registered trainable model to a strategy, device type, method, tested limits, device mesh, and
+optional component configuration — decoupled from ``train.py``'s ``training_config`` / ``transformer_config`` layout:
 
     preset:
-      name: llama-3.1-8b/p150-lora
-      models: [meta-llama/Llama-3.1-8B-Instruct, meta-llama/Llama-3.1-8B]
-      hf_config:                      # the values in their config.json the limits depend on: a local directory
-        model_type: llama             # whose config.json has them (a copy or a fine-tune) is covered too
-        hidden_size: 4096
-        intermediate_size: 14336
-        num_hidden_layers: 32
-        num_attention_heads: 32
-        num_key_value_heads: 8
-        vocab_size: 128256
-        tie_word_embeddings: false
+      name: llama-3.1-8b-instruct/sft-p150-lora-1k
+      model: meta-llama/Llama-3.1-8B-Instruct
+      strategy: sft
       device_type: p150
-      method: lora                    # lora: sft_config.lora is set; full: every weight trains
-      limits:                         # the largest job it was run at
-        max_sequence_length: 1024     # transformer_config.max_sequence_length
-        max_tokens_per_device: 2048   # training_config.batch_size per data-parallel device, times that length
+      method: lora
+      limits:
+        max_sequence_length: 1024
+        max_tokens_per_device: 2048
     device:
       mesh_shape: [1, 1]
     components:
       model:
         runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass
 
-``register_preset`` registers one, from a YAML file or a mapping: a plug-in registers its own from its plug-in module.
-The built-in ones are the files under ``tt-train/configs/training_presets``. ``apply_preset(name, job)`` lays a job over
-a preset, with no device and before anything is downloaded: the job may not set what the preset sets, its model must
-be one the preset covers (a hub id it names, or a local directory whose ``config.json`` has its ``hf_config``) and its
-method the preset's, and it must stay within the limits.
+Under ``components``, the general trainer uses ``model``, ``loss``, and ``optimizer`` (each built-in or external). Each
+component owns its own validator and applier so future specialized trainers (``components.trainer``) can reuse the exact
+same contract for whichever components remain composable (e.g. ``optimizer`` when only forward and loss are fused).
 """
 
 from __future__ import annotations
@@ -112,7 +103,7 @@ def _check_finite_values(value: Any, path: str) -> None:
 
 
 def _freeze(value: Any) -> Any:
-    """Recursively wrap mappings in ``MappingProxyType`` and sequences in tuples so registered presets stay immutable."""
+    """Recursively wrap mappings in ``MappingProxyType`` and sequences in tuples so registered objects stay immutable."""
     if isinstance(value, Mapping):
         return MappingProxyType({k: _freeze(v) for k, v in value.items()})
     if isinstance(value, (list, tuple)):
@@ -127,6 +118,89 @@ def _thaw(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_thaw(v) for v in value]
     return copy.deepcopy(value)
+
+
+# ── Trainable model catalog ──
+
+
+class TrainableModelHeader(Block):
+    """A registered trainable model's ``model`` block."""
+
+    id: NonEmptyStr
+    hf_config: Optional[dict[str, Any]] = Field(default=None, min_length=1)
+    description: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class TrainableModel:
+    """One model registered as trainable: its canonical id, optional ``hf_config`` for local checkpoints, and source."""
+
+    id: str
+    source: str
+    hf_config: Optional[Mapping[str, Any]] = None
+    description: Optional[str] = None
+
+    def covers(self, model: str) -> bool:
+        """Whether *model* matches this trainable model: its exact ``id``, or a local HuggingFace directory whose
+        ``config.json`` has every value ``hf_config`` lists. A hub id is matched by name only: nothing is downloaded."""
+        return self._not_covered(model) is None
+
+    def _not_covered(self, model: Any) -> Optional[str]:
+        """None when *model* matches; else the end of a refusal saying why ("" when the name alone says it)."""
+        if not isinstance(model, str):
+            return ""
+        stripped = model.strip()
+        if stripped == self.id:
+            return None
+        expanded = Path(stripped).expanduser() if stripped else None
+        if self.hf_config is None or expanded is None or not expanded.is_dir():
+            return ""
+        try:
+            config = json.loads((expanded / "config.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return ": it has no config.json"
+        except (OSError, ValueError) as error:
+            return f": its config.json can't be read ({error})"
+        if not isinstance(config, dict):
+            return ": its config.json is not a JSON object"
+        wrong = [
+            f"{key} {config[key]!r}, not {_thaw(value)!r}" if key in config else f"no {key}"
+            for key, value in self.hf_config.items()
+            if key not in config or not _strict_equal(config[key], value)
+        ]
+        return f": its config.json has {'; '.join(wrong)}" if wrong else None
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any], source: str) -> "TrainableModel":
+        """Parse a ``TrainableModel`` from ``{"model": {"id": ..., ...}}`` or flat ``{"id": ..., ...}``."""
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{source}: a trainable model needs a mapping (id, optional hf_config)")
+        if "model" in raw:
+            if extra := sorted(set(raw) - {"model"}):
+                raise ValueError(f"{source}: a trainable model file sets 'model' only; unexpected {extra}")
+            body = raw["model"]
+            path = "model"
+        else:
+            body = raw
+            path = "model"
+        try:
+            header = read_block(TrainableModelHeader, body, path)
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from None
+        if header.hf_config is not None:
+            try:
+                _check_finite_values(header.hf_config, "model.hf_config")
+            except ValueError as error:
+                raise ValueError(f"{source}: {error}") from None
+        return cls(
+            id=header.id.strip(),
+            source=source,
+            hf_config=_freeze(header.hf_config) if header.hf_config is not None else None,
+            description=header.description,
+        )
+
+
+# ── Presets ──
 
 
 class Limits(Block):
@@ -150,21 +224,20 @@ class PresetHeader(Block):
     """A preset's ``preset`` block."""
 
     name: NonEmptyStr
-    models: list[NonEmptyStr] = Field(min_length=1)
-    hf_config: Optional[dict[str, Any]] = Field(default=None, min_length=1)
+    model: NonEmptyStr
+    strategy: NonEmptyStr = "sft"
     device_type: NonEmptyStr
     method: Literal["lora", "full"]
     limits: Limits
-    strategy: NonEmptyStr = "sft"
     description: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class Preset:
-    """A registered preset: its header, device topology, pinned components, and where it came from."""
+    """A registered preset: one trainable model, its strategy/device/method/limits, mesh, and pinned components."""
 
     name: str
-    models: tuple[str, ...]
+    trainable_model: TrainableModel
     device_type: str
     method: str
     limits: Limits
@@ -172,63 +245,72 @@ class Preset:
     components: Mapping[str, Any]
     source: str
     description: Optional[str] = None
-    hf_config: Optional[Mapping[str, Any]] = None
     strategy: str = "sft"
 
     @property
-    def model(self) -> Mapping[str, Any]:
+    def model_id(self) -> str:
+        """The registered trainable model id this preset targets."""
+        return self.trainable_model.id
+
+    @property
+    def hf_config(self) -> Optional[Mapping[str, Any]]:
+        """The ``hf_config`` from this preset's registered trainable model, or None."""
+        return self.trainable_model.hf_config
+
+    @property
+    def model_component(self) -> Mapping[str, Any]:
         """The ``components.model`` block pinned by this preset (empty mapping when unset)."""
         return self.components.get("model") or MappingProxyType({})
 
     @property
     def model_provider(self) -> Optional[str]:
         """The ``components.model.provider`` this preset pins, or None when the job picks it."""
-        return self.model.get("provider")
+        return self.model_component.get("provider")
 
     @property
     def model_options(self) -> Mapping[str, Any]:
         """The ``components.model.options`` this preset pins (empty mapping when unset)."""
-        return self.model.get("options") or MappingProxyType({})
+        return self.model_component.get("options") or MappingProxyType({})
 
     @property
     def model_type(self) -> Optional[str]:
         """The ``components.model.model_type`` override this preset pins, or None."""
-        return self.model.get("model_type")
+        return self.model_component.get("model_type")
 
     @property
     def runner_type(self) -> Optional[str]:
         """The ``components.model.runner_type`` this preset pins, or None."""
-        return self.model.get("runner_type")
+        return self.model_component.get("runner_type")
 
     @property
     def embedding_placement(self) -> Optional[str]:
         """The ``components.model.embedding_placement`` this preset pins, or None."""
-        return self.model.get("embedding_placement")
+        return self.model_component.get("embedding_placement")
 
     @property
     def reduce_dtype(self) -> Optional[str]:
         """The ``components.model.reduce_dtype`` this preset pins, or None."""
-        return self.model.get("reduce_dtype")
+        return self.model_component.get("reduce_dtype")
 
     @property
-    def optimizer(self) -> Mapping[str, Any]:
+    def optimizer_component(self) -> Mapping[str, Any]:
         """The ``components.optimizer`` block pinned by this preset (empty mapping when unset)."""
         return self.components.get("optimizer") or MappingProxyType({})
 
     @property
     def optimizer_type(self) -> Optional[str]:
         """The ``components.optimizer.type`` this preset pins, or None when the job picks it."""
-        return self.optimizer.get("type")
+        return self.optimizer_component.get("type")
 
     @property
     def optimizer_options(self) -> Mapping[str, Any]:
         """The ``components.optimizer.options`` this preset pins (empty mapping when unset)."""
-        return self.optimizer.get("options") or MappingProxyType({})
+        return self.optimizer_component.get("options") or MappingProxyType({})
 
     @property
     def master_dtype(self) -> Optional[str]:
         """The ``components.optimizer.master_dtype`` this preset pins, or None."""
-        return self.optimizer.get("master_dtype")
+        return self.optimizer_component.get("master_dtype")
 
     @property
     def optimizer_config(self) -> Mapping[str, Any]:
@@ -242,19 +324,19 @@ class Preset:
         return _freeze(merged)
 
     @property
-    def loss(self) -> Mapping[str, Any]:
+    def loss_component(self) -> Mapping[str, Any]:
         """The ``components.loss`` block pinned by this preset (empty mapping when unset)."""
         return self.components.get("loss") or MappingProxyType({})
 
     @property
     def loss_type(self) -> Optional[str]:
         """The ``components.loss.type`` this preset pins, or None when the job picks it."""
-        return self.loss.get("type")
+        return self.loss_component.get("type")
 
     @property
     def loss_options(self) -> Mapping[str, Any]:
         """The ``components.loss.options`` this preset pins (empty mapping when unset)."""
-        return self.loss.get("options") or MappingProxyType({})
+        return self.loss_component.get("options") or MappingProxyType({})
 
     @property
     def precision(self) -> Mapping[str, Any]:
@@ -267,54 +349,34 @@ class Preset:
         return MappingProxyType(prec)
 
     def covers(self, model: str) -> bool:
-        """Whether the preset trains *model*: a name in ``models``, or a local HuggingFace directory whose
-        ``config.json`` has every value ``hf_config`` lists (a copy or a fine-tune of one of them). A hub id is
-        covered by its name only: nothing is downloaded."""
-        return self._not_covered(model) is None
+        """Whether the preset trains *model* (delegates to its registered ``TrainableModel``)."""
+        return self.trainable_model.covers(model)
 
     def _not_covered(self, model: Any) -> Optional[str]:
-        """None when the preset covers *model*; else the end of a refusal saying why ("" when the name says it)."""
-        if not isinstance(model, str):
-            return ""
-        stripped = model.strip()
-        if stripped in self.models:
-            return None
-        expanded = Path(stripped).expanduser() if stripped else None
-        if self.hf_config is None or expanded is None or not expanded.is_dir():
-            return ""
-        try:
-            config = json.loads((expanded / "config.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return ": it has no config.json"
-        except (OSError, ValueError) as error:
-            return f": its config.json can't be read ({error})"
-        if not isinstance(config, dict):
-            return ": its config.json is not a JSON object"
-        wrong = [
-            f"{key} {config[key]!r}, not {_thaw(value)!r}" if key in config else f"no {key}"
-            for key, value in self.hf_config.items()
-            if key not in config or not _strict_equal(config[key], value)
-        ]
-        return f": its config.json has {'; '.join(wrong)}" if wrong else None
+        return self.trainable_model._not_covered(model)
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any], source: str) -> "Preset":
+    def from_mapping(
+        cls, raw: Mapping[str, Any], source: str, *, resolve_model: Optional[Callable[[str], TrainableModel]] = None
+    ) -> "Preset":
         """A preset from its YAML's content; ``ValueError`` naming what's wrong and *source*."""
         from .config import read_device
 
         if not isinstance(raw, Mapping) or "preset" not in raw:
-            raise ValueError(f"{source}: a preset needs a preset block (name, models, device_type, method, limits)")
+            raise ValueError(f"{source}: a preset needs a preset block (name, model, device_type, method, limits)")
         try:
             header = read_block(PresetHeader, raw["preset"], "preset")
         except ValueError as error:
             raise ValueError(f"{source}: {error}") from None
-        if header.hf_config is not None:
-            try:
-                _check_finite_values(header.hf_config, "preset.hf_config")
-            except ValueError as error:
-                raise ValueError(f"{source}: {error}") from None
+
         strategy = header.strategy.strip()
         rules = _strategy_rules(strategy, source)
+
+        lookup = resolve_model or get_trainable_model
+        try:
+            trainable = lookup(header.model.strip())
+        except ValueError as error:
+            raise ValueError(f"{source}: preset.model: {error}") from None
 
         extra_blocks = sorted(set(raw) - {"preset", *PRESET_BLOCKS})
         if extra_blocks:
@@ -351,7 +413,7 @@ class Preset:
 
         return cls(
             name=header.name.strip(),
-            models=tuple(m.strip() for m in header.models),
+            trainable_model=trainable,
             device_type=header.device_type.strip().lower(),
             method=header.method,
             limits=header.limits,
@@ -359,43 +421,94 @@ class Preset:
             components=_freeze(components_block),
             source=source,
             description=header.description,
-            hf_config=_freeze(header.hf_config) if header.hf_config is not None else None,
             strategy=strategy,
         )
 
 
+# ── Registries & built-in loading ──
+
+_MODELS: dict[str, TrainableModel] = {}
+_builtin_models_loaded = False
 _PRESETS: dict[str, Preset] = {}
 _builtins_loaded = False
 _lock = threading.RLock()
 
 
-def builtin_presets_dir() -> Optional[Path]:
-    """``tt-train/configs/training_presets``: under ``$TT_METAL_RUNTIME_ROOT``, or next to this source tree."""
+def _configs_subdir(name: str) -> Optional[Path]:
     candidates = []
     if root := os.environ.get("TT_METAL_RUNTIME_ROOT"):
-        candidates.append(Path(root) / "tt-train" / "configs" / "training_presets")
+        candidates.append(Path(root) / "tt-train" / "configs" / name)
     resolved = Path(__file__).resolve()
     if len(resolved.parents) > 4:
-        candidates.append(resolved.parents[4] / "configs" / "training_presets")  # tt-train/
+        candidates.append(resolved.parents[4] / "configs" / name)  # tt-train/
     return next((path for path in candidates if path.is_dir()), None)
 
 
-def _parse_preset_source(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
-    if isinstance(source, Mapping):
-        return Preset.from_mapping(source, "a preset mapping")
+def builtin_models_dir() -> Optional[Path]:
+    """``tt-train/configs/training_models``: under ``$TT_METAL_RUNTIME_ROOT``, or next to this source tree."""
+    return _configs_subdir("training_models")
+
+
+def builtin_presets_dir() -> Optional[Path]:
+    """``tt-train/configs/training_presets``: under ``$TT_METAL_RUNTIME_ROOT``, or next to this source tree."""
+    return _configs_subdir("training_presets")
+
+
+def _load_yaml_source(path: Path) -> Any:
     import yaml
 
-    path = Path(source)
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as error:
         raise ValueError(f"{path}: invalid YAML: {error}") from error
-    return Preset.from_mapping(loaded, str(path))
+
+
+def _parse_model_source(source: str | os.PathLike | Mapping[str, Any]) -> TrainableModel:
+    if isinstance(source, Mapping):
+        return TrainableModel.from_mapping(source, "a trainable model mapping")
+    path = Path(source)
+    return TrainableModel.from_mapping(_load_yaml_source(path), str(path))
+
+
+def _parse_preset_source(
+    source: str | os.PathLike | Mapping[str, Any], *, resolve_model: Optional[Callable[[str], TrainableModel]] = None
+) -> Preset:
+    if isinstance(source, Mapping):
+        return Preset.from_mapping(source, "a preset mapping", resolve_model=resolve_model)
+    path = Path(source)
+    return Preset.from_mapping(_load_yaml_source(path), str(path), resolve_model=resolve_model)
+
+
+def _load_builtin_models() -> None:
+    global _builtin_models_loaded
+    with _lock:
+        if _builtin_models_loaded:
+            return
+        directory = builtin_models_dir()
+        if directory is None:
+            _builtin_models_loaded = True
+            logger.warning("no tt-train/configs/training_models found: only registered trainable models are available")
+            return
+        staged: dict[str, TrainableModel] = {}
+        for path in sorted(directory.rglob("*.yaml")):
+            entry = _parse_model_source(path)
+            if entry.id in staged:
+                raise ValueError(
+                    f"a trainable model named {entry.id!r} is already registered ({staged[entry.id].source})"
+                )
+            if entry.id in _MODELS:
+                raise ValueError(
+                    f"a trainable model named {entry.id!r} is already registered ({_MODELS[entry.id].source})"
+                )
+            staged[entry.id] = entry
+        _MODELS.update(staged)
+        _builtin_models_loaded = True
 
 
 def _load_builtins() -> None:
     global _builtins_loaded
     with _lock:
+        _load_builtin_models()
         if _builtins_loaded:
             return
         directory = builtin_presets_dir()
@@ -417,9 +530,41 @@ def _load_builtins() -> None:
         _builtins_loaded = True
 
 
+def register_trainable_model(source: str | os.PathLike | Mapping[str, Any]) -> TrainableModel:
+    """Register the trainable model in the YAML file or mapping *source*, and return it. Each model id is registered
+    once: registering it again raises ``ValueError``."""
+    with _lock:
+        _load_builtin_models()
+        entry = _parse_model_source(source)
+        if entry.id in _MODELS:
+            raise ValueError(f"a trainable model named {entry.id!r} is already registered ({_MODELS[entry.id].source})")
+        _MODELS[entry.id] = entry
+        return entry
+
+
+def trainable_models() -> list[TrainableModel]:
+    """Every registered trainable model, built-ins included, sorted by id."""
+    with _lock:
+        _load_builtin_models()
+        return [_MODELS[model_id] for model_id in sorted(_MODELS)]
+
+
+def get_trainable_model(model_id: str) -> TrainableModel:
+    """The trainable model registered as *model_id*; ``ValueError`` naming the registered ones when missing."""
+    with _lock:
+        _load_builtin_models()
+        if isinstance(model_id, str) and model_id in _MODELS:
+            return _MODELS[model_id]
+        registered = sorted(_MODELS)
+    raise ValueError(
+        f"no trainable model named {model_id!r}; registered: {registered} "
+        "(register it with ttml.jobs.register_trainable_model)"
+    )
+
+
 def register_preset(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
-    """Register the preset in the YAML file *source*, or in the mapping *source*, and return it. A name is
-    registered once: registering it again raises ``ValueError``."""
+    """Register the preset in the YAML file *source*, or in the mapping *source*, and return it. Its ``preset.model``
+    must already be registered via ``register_trainable_model``. A preset name is registered once."""
     with _lock:
         _load_builtins()
         preset = _parse_preset_source(source)
@@ -470,99 +615,111 @@ def method_of(config: Mapping[str, Any]) -> str:
     return "lora" if sft.get("lora") is not None else "full"
 
 
-def _validate_sft_components(components: Mapping[str, Any], device: Any, source: str) -> None:
-    """Validate ``components`` for the built-in ``sft`` preset strategy: ``model``, ``optimizer``, and ``loss``."""
+# ── Shared component validators & appliers (reusable across general and future specialized trainers) ──
+
+
+def _validate_model_component(model: Any, device: Any, source: str) -> None:
+    """Validate ``components.model``: built-in or external provider, runner/placement, ``reduce_dtype``, and options."""
     from .config import read_precision, read_transformer
 
+    if not isinstance(model, Mapping) or not model:
+        raise ValueError(f"{source}: components.model must be a non-empty mapping")
+    if extra := sorted(set(model) - set(_MODEL_KEYS)):
+        raise ValueError(
+            f"{source}: of components.model, a preset sets {list(_MODEL_KEYS)} only; {extra} are the job's"
+        )
+    if "provider" in model and (not isinstance(model["provider"], str) or not model["provider"].strip()):
+        raise ValueError(f"{source}: components.model.provider must be a non-empty string")
+    if "options" in model:
+        if not isinstance(model["options"], Mapping):
+            raise ValueError(f"{source}: components.model.options must be a mapping")
+        try:
+            _check_finite_values(model["options"], "components.model.options")
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from None
+    tf_fields = {k: model[k] for k in _MODEL_TRANSFORMER_KEYS if k in model}
+    if tf_fields:
+        try:
+            transformer = read_transformer({"training_config": {}, "transformer_config": tf_fields})
+        except (TypeError, ValueError, RuntimeError) as error:
+            raise ValueError(f"{source}: {error}") from None
+        if transformer.embedding_placement not in (None, "replicated") and not device.enable_tp:
+            raise ValueError(
+                f"{source}: components.model.embedding_placement {transformer.embedding_placement!r} "
+                "requires device.enable_tp: true"
+            )
+    if "reduce_dtype" in model:
+        try:
+            read_precision({"training_config": {"precision": {"reduce_dtype": model["reduce_dtype"]}}})
+        except (TypeError, ValueError, RuntimeError) as error:
+            raise ValueError(f"{source}: components.model.reduce_dtype: {error}") from None
+
+
+def _validate_optimizer_component(opt: Any, source: str) -> None:
+    """Validate ``components.optimizer``: built-in or external ``type``, ``master_dtype``, and ``options``."""
+    from .config import read_precision
+
+    if not isinstance(opt, Mapping) or not opt:
+        raise ValueError(f"{source}: components.optimizer must be a non-empty mapping")
+    if extra := sorted(set(opt) - set(_OPTIMIZER_KEYS)):
+        raise ValueError(
+            f"{source}: of components.optimizer, a preset sets {list(_OPTIMIZER_KEYS)} only; {extra} are the job's"
+        )
+    if "type" in opt and (not isinstance(opt["type"], str) or not opt["type"].strip()):
+        raise ValueError(f"{source}: components.optimizer.type must be a non-empty string")
+    if "master_dtype" in opt:
+        try:
+            read_precision({"training_config": {"precision": {"master_dtype": opt["master_dtype"]}}})
+        except (TypeError, ValueError, RuntimeError) as error:
+            raise ValueError(f"{source}: components.optimizer.master_dtype: {error}") from None
+    if "options" in opt:
+        if "type" not in opt:
+            raise ValueError(f"{source}: components.optimizer.options requires components.optimizer.type")
+        if not isinstance(opt["options"], Mapping):
+            raise ValueError(f"{source}: components.optimizer.options must be a mapping")
+        if forbidden := sorted(set(opt["options"]) & {"type", "master_dtype"}):
+            raise ValueError(
+                f"{source}: components.optimizer.options may not contain {forbidden} "
+                "(set them directly on components.optimizer)"
+            )
+        try:
+            _check_finite_values(opt["options"], "components.optimizer.options")
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from None
+    if "type" not in opt and "master_dtype" not in opt:
+        raise ValueError(f"{source}: components.optimizer must set 'type' and/or 'master_dtype'")
+
+
+def _validate_loss_component(loss: Any, source: str) -> None:
+    """Validate ``components.loss``: built-in or external ``type`` and optional ``options``."""
+    if not isinstance(loss, Mapping):
+        raise ValueError(f"{source}: components.loss must be a mapping")
+    if extra := sorted(set(loss) - set(_LOSS_KEYS)):
+        raise ValueError(f"{source}: of components.loss, a preset sets {list(_LOSS_KEYS)} only; {extra} are the job's")
+    loss_type = loss.get("type")
+    if not isinstance(loss_type, str) or not loss_type.strip():
+        raise ValueError(f"{source}: components.loss.type must be a non-empty string")
+    if "options" in loss:
+        if not isinstance(loss["options"], Mapping):
+            raise ValueError(f"{source}: components.loss.options must be a mapping")
+        try:
+            _check_finite_values(loss["options"], "components.loss.options")
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from None
+
+
+def _validate_sft_components(components: Mapping[str, Any], device: Any, source: str) -> None:
+    """Validate ``components`` for the built-in ``sft`` preset strategy: ``model``, ``optimizer``, and ``loss``."""
     if extra := sorted(set(components) - set(_SFT_COMPONENTS)):
         raise ValueError(
             f"{source}: of components, an sft preset sets {list(_SFT_COMPONENTS)} only; {extra} are unsupported"
         )
-
     if "model" in components:
-        model = components["model"]
-        if not isinstance(model, Mapping) or not model:
-            raise ValueError(f"{source}: components.model must be a non-empty mapping")
-        if extra := sorted(set(model) - set(_MODEL_KEYS)):
-            raise ValueError(
-                f"{source}: of components.model, a preset sets {list(_MODEL_KEYS)} only; {extra} are the job's"
-            )
-        if "provider" in model and (not isinstance(model["provider"], str) or not model["provider"].strip()):
-            raise ValueError(f"{source}: components.model.provider must be a non-empty string")
-        if "options" in model:
-            if not isinstance(model["options"], Mapping):
-                raise ValueError(f"{source}: components.model.options must be a mapping")
-            try:
-                _check_finite_values(model["options"], "components.model.options")
-            except ValueError as error:
-                raise ValueError(f"{source}: {error}") from None
-        tf_fields = {k: model[k] for k in _MODEL_TRANSFORMER_KEYS if k in model}
-        if tf_fields:
-            try:
-                transformer = read_transformer({"training_config": {}, "transformer_config": tf_fields})
-            except (TypeError, ValueError, RuntimeError) as error:
-                raise ValueError(f"{source}: {error}") from None
-            if transformer.embedding_placement not in (None, "replicated") and not device.enable_tp:
-                raise ValueError(
-                    f"{source}: components.model.embedding_placement {transformer.embedding_placement!r} "
-                    "requires device.enable_tp: true"
-                )
-        if "reduce_dtype" in model:
-            try:
-                read_precision({"training_config": {"precision": {"reduce_dtype": model["reduce_dtype"]}}})
-            except (TypeError, ValueError, RuntimeError) as error:
-                raise ValueError(f"{source}: components.model.reduce_dtype: {error}") from None
-
+        _validate_model_component(components["model"], device, source)
     if "optimizer" in components:
-        opt = components["optimizer"]
-        if not isinstance(opt, Mapping) or not opt:
-            raise ValueError(f"{source}: components.optimizer must be a non-empty mapping")
-        if extra := sorted(set(opt) - set(_OPTIMIZER_KEYS)):
-            raise ValueError(
-                f"{source}: of components.optimizer, a preset sets {list(_OPTIMIZER_KEYS)} only; {extra} are the job's"
-            )
-        if "type" in opt and (not isinstance(opt["type"], str) or not opt["type"].strip()):
-            raise ValueError(f"{source}: components.optimizer.type must be a non-empty string")
-        if "master_dtype" in opt:
-            try:
-                read_precision({"training_config": {"precision": {"master_dtype": opt["master_dtype"]}}})
-            except (TypeError, ValueError, RuntimeError) as error:
-                raise ValueError(f"{source}: components.optimizer.master_dtype: {error}") from None
-        if "options" in opt:
-            if "type" not in opt:
-                raise ValueError(f"{source}: components.optimizer.options requires components.optimizer.type")
-            if not isinstance(opt["options"], Mapping):
-                raise ValueError(f"{source}: components.optimizer.options must be a mapping")
-            if forbidden := sorted(set(opt["options"]) & {"type", "master_dtype"}):
-                raise ValueError(
-                    f"{source}: components.optimizer.options may not contain {forbidden} "
-                    "(set them directly on components.optimizer)"
-                )
-            try:
-                _check_finite_values(opt["options"], "components.optimizer.options")
-            except ValueError as error:
-                raise ValueError(f"{source}: {error}") from None
-        if "type" not in opt and "master_dtype" not in opt:
-            raise ValueError(f"{source}: components.optimizer must set 'type' and/or 'master_dtype'")
-
+        _validate_optimizer_component(components["optimizer"], source)
     if "loss" in components:
-        loss = components["loss"]
-        if not isinstance(loss, Mapping):
-            raise ValueError(f"{source}: components.loss must be a mapping")
-        if extra := sorted(set(loss) - set(_LOSS_KEYS)):
-            raise ValueError(
-                f"{source}: of components.loss, a preset sets {list(_LOSS_KEYS)} only; {extra} are the job's"
-            )
-        loss_type = loss.get("type")
-        if not isinstance(loss_type, str) or not loss_type.strip():
-            raise ValueError(f"{source}: components.loss.type must be a non-empty string")
-        if "options" in loss:
-            if not isinstance(loss["options"], Mapping):
-                raise ValueError(f"{source}: components.loss.options must be a mapping")
-            try:
-                _check_finite_values(loss["options"], "components.loss.options")
-            except ValueError as error:
-                raise ValueError(f"{source}: {error}") from None
+        _validate_loss_component(components["loss"], source)
 
 
 def _ensure_mapping(parent: dict[str, Any], key: str, path: str) -> dict[str, Any]:
@@ -605,10 +762,8 @@ def _merge_pinned_mapping(
     target.update(_thaw(pinned))
 
 
-def _apply_sft_components(preset: Preset, config: dict[str, Any]) -> None:
-    """Translate ``preset.components`` into the current ``train.py``-style SFT job config."""
-    # 1. Model transformer fields (model_type, runner_type, embedding_placement) -> transformer_config.
-    tf_pinned = {k: preset.model[k] for k in _MODEL_TRANSFORMER_KEYS if k in preset.model}
+def _apply_model_component(preset: Preset, config: dict[str, Any], *, strategy_key: str) -> None:
+    tf_pinned = {k: preset.model_component[k] for k in _MODEL_TRANSFORMER_KEYS if k in preset.model_component}
     if tf_pinned:
         raw_training = config.get("training_config")
         if isinstance(raw_training, Mapping) and raw_training.get("model_config") is not None:
@@ -618,40 +773,68 @@ def _apply_sft_components(preset: Preset, config: dict[str, Any]) -> None:
             )
         _merge_pinned_mapping(preset.name, config, "transformer_config", tf_pinned, path="transformer_config")
 
-    # 2. Precision derived from model.reduce_dtype & optimizer.master_dtype -> training_config.precision.
-    pinned_precision = preset.precision
-    pinned_opt = preset.optimizer_config
-    pinned_model = {k: preset.model[k] for k in ("provider", "options") if k in preset.model}
-    pinned_loss = {k: preset.loss[k] for k in _LOSS_KEYS if k in preset.loss}
-
-    if not (pinned_precision or pinned_opt or pinned_model or pinned_loss):
-        return
-
-    training = _ensure_mapping(config, "training_config", "training_config")
-    if pinned_precision:
-        _merge_pinned_mapping(preset.name, training, "precision", pinned_precision, path="training_config.precision")
-    if pinned_opt:
-        _merge_pinned_mapping(preset.name, training, "optimizer", pinned_opt, path="training_config.optimizer")
-    if pinned_model or pinned_loss:
-        sft = _ensure_mapping(training, "sft_config", "training_config.sft_config")
-        if pinned_model:
+    pinned_model = {k: preset.model_component[k] for k in ("provider", "options") if k in preset.model_component}
+    if preset.reduce_dtype is not None or pinned_model:
+        training = _ensure_mapping(config, "training_config", "training_config")
+        if preset.reduce_dtype is not None:
             _merge_pinned_mapping(
                 preset.name,
-                sft,
+                training,
+                "precision",
+                {"reduce_dtype": preset.reduce_dtype},
+                path="training_config.precision",
+            )
+        if pinned_model:
+            strat_block = _ensure_mapping(training, strategy_key, f"training_config.{strategy_key}")
+            _merge_pinned_mapping(
+                preset.name,
+                strat_block,
                 "model",
                 pinned_model,
-                path="training_config.sft_config.model",
+                path=f"training_config.{strategy_key}.model",
                 empty_mapping_keys=("options",),
             )
-        if pinned_loss:
-            _merge_pinned_mapping(
-                preset.name,
-                sft,
-                "loss",
-                pinned_loss,
-                path="training_config.sft_config.loss",
-                empty_mapping_keys=("options",),
-            )
+
+
+def _apply_optimizer_component(preset: Preset, config: dict[str, Any]) -> None:
+    if preset.master_dtype is None and not preset.optimizer_config:
+        return
+    training = _ensure_mapping(config, "training_config", "training_config")
+    if preset.master_dtype is not None:
+        _merge_pinned_mapping(
+            preset.name,
+            training,
+            "precision",
+            {"master_dtype": preset.master_dtype},
+            path="training_config.precision",
+        )
+    if preset.optimizer_config:
+        _merge_pinned_mapping(
+            preset.name, training, "optimizer", preset.optimizer_config, path="training_config.optimizer"
+        )
+
+
+def _apply_loss_component(preset: Preset, config: dict[str, Any], *, strategy_key: str) -> None:
+    pinned_loss = {k: preset.loss_component[k] for k in _LOSS_KEYS if k in preset.loss_component}
+    if not pinned_loss:
+        return
+    training = _ensure_mapping(config, "training_config", "training_config")
+    strat_block = _ensure_mapping(training, strategy_key, f"training_config.{strategy_key}")
+    _merge_pinned_mapping(
+        preset.name,
+        strat_block,
+        "loss",
+        pinned_loss,
+        path=f"training_config.{strategy_key}.loss",
+        empty_mapping_keys=("options",),
+    )
+
+
+def _apply_sft_components(preset: Preset, config: dict[str, Any]) -> None:
+    """Translate ``preset.components`` into the current ``train.py``-style SFT job config."""
+    _apply_model_component(preset, config, strategy_key="sft_config")
+    _apply_optimizer_component(preset, config)
+    _apply_loss_component(preset, config, strategy_key="sft_config")
 
 
 _STRATEGY_PRESET_RULES: dict[str, _StrategyPresetRules] = {
@@ -677,6 +860,7 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     may not set what the preset sets, and its model, method and size must be ones the preset was run at."""
     from .config import DEFAULT_BATCH_SIZE, _get_or, _whole, read_device, read_transformer
     from .device import plan_mesh
+    from .strategies import strategy_config_keys
 
     if not isinstance(job, Mapping):
         raise ValueError(f"the job config must be a mapping, got {job!r}")
@@ -689,8 +873,6 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     raw_training = config.get("training_config")
     if raw_training is not None and not isinstance(raw_training, Mapping):
         raise ValueError(f"training_config must be a mapping, got {raw_training!r}")
-    from .strategies import strategy_config_keys
-
     if isinstance(raw_training, Mapping):
         foreign = sorted(k for k in strategy_config_keys() if k != rules.config_key and k in raw_training)
         if foreign:
@@ -726,7 +908,7 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     source = training.get("model_source")
     if (why := preset._not_covered(source)) is not None:
         local = " or a local directory whose config.json has its hf_config" if preset.hf_config else ""
-        raise ValueError(f"{name} trains {list(preset.models)}{local}, not {source!r}{why}")
+        raise ValueError(f"{name} trains {preset.model_id!r}{local}, not {source!r}{why}")
     if (method := rules.method_of(config)) != preset.method:
         raise ValueError(f"{name} is for {preset.method} training, and the job's is {method}")
     length = read_transformer(config).max_sequence_length

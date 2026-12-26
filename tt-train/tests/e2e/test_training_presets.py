@@ -41,7 +41,7 @@ PUBLIC_MODEL_MIRRORS: dict[str, tuple[str, str]] = {
 
 
 def _resolve_model_dir(preset) -> str:
-    model_id = preset.models[0]
+    model_id = preset.model_id
     if model_id in PUBLIC_MODEL_MIRRORS:
         mirror_id, revision = PUBLIC_MODEL_MIRRORS[model_id]
         return resolve_hf_dir(mirror_id, revision)
