@@ -3,8 +3,10 @@
 """Validate contiguous prompt projections and TP against B32 blocks."""
 
 import argparse
+import os
 import statistics
 import time
+from unittest.mock import patch
 
 import torch
 
@@ -223,6 +225,17 @@ def exercise(mesh, args):
                         return last(timer, probe, mode)
 
                     compare_probe(launch, residual, got, f"{case} {kind}", stages, 84, suffix)
+            if args.dual_sweep:
+                for transport in (1, 2):
+                    name = f"{case} {kind} dual {transport}"
+                    with patch.dict(os.environ, CASCADE_TP_DUAL=str(transport)):
+                        last()
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+                        if args.benchmark:
+                            benchmark(mesh, last, name, length)
+                        if args.profile:
+                            profile(last, stages, 84)
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
             assert torch.equal(got, shards(residual))
             if not direct:
                 sweep(last, residual, got, f"post {kind}")
@@ -245,6 +258,7 @@ if __name__ == "__main__":
     compare.add_argument("--compare-stripe", action="store_true")
     compare.add_argument("--compare-workers", action="store_true")
     compare.add_argument("--sender-sweep", action="store_true")
+    compare.add_argument("--dual-sweep", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--multicast", action="store_true", default=None)
     mode.add_argument("--direct", action="store_false", dest="multicast")

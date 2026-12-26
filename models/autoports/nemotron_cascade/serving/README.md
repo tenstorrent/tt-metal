@@ -876,3 +876,46 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   Repeat with `serving.check_scheduler --teacher DIR` using a teacher
   run directory. Compare HTTP logits against cold adapter on hardware
   separately to check the numerical effect.
+
+### Maximum served length and host preparation
+
+* 06:12–06:15 UTC, 0.08 h estimated, 0.05 h actual. On 408416b37a5
+  the complete CPU scheduler capacity and admission probes still pass.
+  vLLM online completion validation, rendering and MessagePack encoding
+  preserved all IDs at 131072 + 128, 1048448 + 128 and 1048575 + 1.
+  The last two requests used about 5.98 MB of JSON and took 130 and
+  83 ms respectively to process on CPU. Summing 1024 iterations of the
+  plugin's growing int32 history gather, real snapshot preparation and
+  CPU part of page-table padding took 2.045 s cold, 0.351 s warm.
+  On the warm run, individual totals were 113, 232 and 6.5 ms.
+  No TT submission or transfer in the CPU experiment. Against an
+  estimated 825 s prompt, the maximum measured host preparation is
+  below 0.25% even before overlap. Keep the exact full-history guard.
+* Plan 4.4 h for `serving/validate.sh sweep`, including the 18 distinct
+  near-limit prompts. The d6654 joined 7.005 s at P32768 implies about
+  0.19 s of non-attention work per 1024 rows after accounting for
+  GQA. Six GQA layers growing from 0.993 to 203.497 ms apiece add
+  0.61 s on average per 1024 over the entire 1M prompt. Suggestions
+  for the runner are `--timeout 23400 --idle 300`. The 1M HTTP read
+  timeout is 12 h. The actual server sweep remains pending.
+
+### Concurrent prompt fabric issue
+
+* 06:15–06:20 UTC, estimate 0.35 h including board validation,
+  implementation 0.08 h. At d73048ca887, T1024 paired post stages
+  6–10 took approximately 15.6 µs per 32-row exchange. Each helper
+  writes two copies of 86,016 B over one NoC, 3.98 µs at 32 B/cycle
+  and 1350 MHz. The opt-in `CASCADE_TP_DUAL=1` prototype uses both
+  data movers, one direction each, to halve the issue floor and
+  overlap credit stalls. Mode 2 also reuses NoC command state across
+  packets in each row. Keep the default 0 pending tests. Prediction
+  1–3 µs per row, or 0.21–0.62 ms over 52 layers at T128 and
+  1.7–5.0 ms at T1024. Mock CPU setup validated 480 connections
+  across 30 descriptor cases, including expert writers 1 and 3.
+  With mock fabric calls the actual C++ sender matched payload
+  sizes, destinations, routing commands, source offsets and gate
+  counts for 12 variants spanning both directions and local and
+  worker-pair delivery. Hardware test `tt.test_prompt_projection
+  --benchmark --profile --fp32 --cases post direct --dual-sweep`
+  compares all outputs with the default transport and its FP32
+  checks, including repeated trace execution.

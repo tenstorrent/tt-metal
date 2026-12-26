@@ -61,6 +61,19 @@ void kernel_main() {
     auto fabric = FabricConnectionManager::build_from_args<
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
     PacketHeaderPool::reset();
+#if TP_DUAL
+    static_assert(PAIRED && OVERLAP_ROWS);
+    // The two data movers use independent NoCs, connection state and
+    // packet header banks. Publish a row only when both are finished.
+    constexpr uint32_t depth = chunks < 12 ? chunks : 12;
+    static_assert(depth <= NUM_PACKET_HEADERS / MaxDMProcessorsPerCoreType);
+    volatile PACKET_HEADER_TYPE* headers[depth];
+    for (uint32_t i = 0; i < depth; ++i) {
+        headers[i] = PacketHeaderPool::allocate_header();
+    }
+    auto* completed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    auto& conn = TP_REVERSE ? fabric.get_backward_connection() : fabric.get_forward_connection();
+#else
     constexpr uint32_t depth = chunks < 4 ? chunks : 4;
     volatile PACKET_HEADER_TYPE* forward[depth];
     volatile PACKET_HEADER_TYPE* backward[depth];
@@ -68,6 +81,7 @@ void kernel_main() {
         forward[h] = PacketHeaderPool::allocate_header();
         backward[h] = PacketHeaderPool::allocate_header();
     }
+#endif
     fabric.open_finish();
     for (uint32_t row = 0; row < 4 * GROUPS; ++row) {
 #if WORKER_PAIRS
@@ -111,9 +125,24 @@ void kernel_main() {
                 gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
             }
 #endif
+#if TP_DUAL
+            // Monotone launch-local counters let both RISCs observe all
+            // deposits. The ordinary paired helper shares semaphore 6
+            // between the initial deposit and the second ACK. The first
+            // cannot be acknowledged until both directions have sent.
+            const uint32_t round = row / 4;
+            const uint32_t occurrences = (!WORKER_PAIRS && gate == local) ? 2 * round + 1 + (row % 4 == 3) : round + 1;
+            noc_semaphore_wait_min(gate, 42 * occurrences);
+#else
             noc_semaphore_wait(gate, 42);
             noc_semaphore_set(gate, 0);
+#endif
         }
+#if TP_DUAL && TP_STATEFUL
+        // A row has no intervening NoC operations besides fabric sends.
+        // Restore command state after the previous row's notification.
+        conn.setup_stateful_send_cmd_bufs();
+#endif
         for (uint32_t c = 0; c < chunks; ++c) {
             const uint32_t h = c % depth;
             const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
@@ -127,13 +156,24 @@ void kernel_main() {
             const uint8_t hops = (link + c) % 2 ? 1 : 2;
             // The boundary flush retires all writes using the previous
             // header bank. No further flush is needed within the bank.
-            if (c >= depth && (!GROUP_WRITES || h == 0)) {
+            if (c >= depth && (!(GROUP_WRITES || TP_DUAL) || h == 0)) {
                 noc_async_writes_flushed();
             }
+            const auto op = tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dest, sem, 1, true};
+#if TP_DUAL
+            const uint8_t count = TP_REVERSE ? 3 - hops : hops;
+            headers[h]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, count});
+            headers[h]->to_noc_fused_unicast_write_atomic_inc(op, size);
+            conn.wait_for_empty_write_slot();
+#if TP_STATEFUL
+            conn.send_current_slot_stateful_non_blocking(source + chunk * c, size, (uint32_t)headers[h]);
+#else
+            conn.send_current_slot_non_blocking(source + chunk * c, size, (uint32_t)headers[h]);
+#endif
+#else
             forward[h]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
             backward[h]->to_chip_multicast(
                 tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(3 - hops)});
-            const auto op = tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dest, sem, 1, true};
             forward[h]->to_noc_fused_unicast_write_atomic_inc(op, size);
             backward[h]->to_noc_fused_unicast_write_atomic_inc(op, size);
             auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* header) {
@@ -143,8 +183,18 @@ void kernel_main() {
             };
             send(fabric.get_forward_connection(), forward[h]);
             send(fabric.get_backward_connection(), backward[h]);
+#endif
         }
         noc_async_writes_flushed();
+#if TP_DUAL
+        // Only the forward RISC performs remote or multicast notification.
+        // The local completion marker is never reset during the launch.
+        if constexpr (TP_REVERSE) {
+            noc_semaphore_set(completed, row + 1);
+            continue;
+        }
+        noc_semaphore_wait_min(completed, row + 1);
+#endif
 #if WORKER_PAIRS
         // Workers may consume earlier rows while this sender is in flight.
         // Only the fourth row needs to fence reuse of the outgoing buffer.

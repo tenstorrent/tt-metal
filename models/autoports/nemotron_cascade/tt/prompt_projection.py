@@ -32,6 +32,9 @@ def _ring(
     pool = collective.pool
     mesh = collective.mesh
     pairs = pool.prompt_pairs
+    dual = int(os.getenv("CASCADE_TP_DUAL", "0"))
+    if dual not in (0, 1, 2) or (dual and not (pairs and overlap_rows)):
+        raise ValueError("Dual-direction transport requires four row slots and paired helpers")
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 4, 6, 7, 8)]
     base = pool.buf.buffer_address()
@@ -67,56 +70,71 @@ def _ring(
             sender = helper >= 8 if pairs else helper < 2
             if worker_gates and not sender:
                 continue
-            args = ttnn.RuntimeArgs()
-            args[core.x][core.y] = [
-                base + rank * (4096 if worker_gates else collective.payload),
-                gate,
-                coords[link],
-                coords[link + 2],
-                link,
-                *corners,
-            ]
-            if pairs:
-                args[core.x][core.y].extend([base, coords[link + 4], coords[link + 6], helper])
-            if stripe_pairs:
-                args[core.x][core.y].extend([partner_gate, rank % 2])
-            if worker_gates:
-                args[core.x][core.y].extend(inboxes[link * 21 : (link + 1) * 21] + worker_gates)
-            kernel = ttnn.KernelDescriptor(
-                kernel_source=str(KERNELS / "prompt_sender.cpp"),
-                core_ranges=_grid(core.x, core.y, core.x, core.y),
-                compile_time_args=[4096 if worker_gates else collective.chunk],
-                defines=[
-                    ("SENDER", str(int(sender))),
-                    ("GROUPS", str(groups)),
-                    ("PAIRED", str(int(pairs))),
-                    ("OVERLAP_ROWS", str(int(overlap_rows))),
-                    ("STRIPE_PAIRS", str(int(stripe_pairs))),
-                    ("WORKER_PAIRS", str(int(bool(worker_gates)))),
-                    ("GROUP_WRITES", str(int(sender_schedule > 0))),
-                    ("EARLY_ROWS", str(int(sender_schedule >= 2))),
-                ],
-                runtime_args=args,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
-                ),
-            )
-            program.kernels = [*program.kernels, kernel]
-            if sender:
-                fabric = []
-                for delta in (1, -1):
-                    fabric.append(1)
-                    fabric.extend(
-                        ttnn.setup_fabric_connection(
-                            mesh_device=mesh,
-                            src_fabric_node_id=mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, rank)),
-                            dst_fabric_node_id=mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, (rank + delta) % 4)),
-                            link_idx=link,
-                            program_descriptor=program,
-                            worker_core=core,
+            # Keep both endpoints on the same helper. In dual mode the two
+            # RISCs issue one direction each, using separate credit state.
+            for direction in (1, -1) if dual and sender else (0,):
+                args = ttnn.RuntimeArgs()
+                args[core.x][core.y] = [
+                    base + rank * (4096 if worker_gates else collective.payload),
+                    gate,
+                    coords[link],
+                    coords[link + 2],
+                    link,
+                    *corners,
+                ]
+                if pairs:
+                    args[core.x][core.y].extend([base, coords[link + 4], coords[link + 6], helper])
+                if stripe_pairs:
+                    args[core.x][core.y].extend([partner_gate, rank % 2])
+                if worker_gates:
+                    args[core.x][core.y].extend(inboxes[link * 21 : (link + 1) * 21] + worker_gates)
+                transport = dual if sender else 0
+                kernel = ttnn.KernelDescriptor(
+                    kernel_source=str(KERNELS / "prompt_sender.cpp"),
+                    core_ranges=_grid(core.x, core.y, core.x, core.y),
+                    compile_time_args=[4096 if worker_gates else collective.chunk],
+                    defines=[
+                        ("SENDER", str(int(sender))),
+                        ("TP_DUAL", str(int(bool(transport)))),
+                        ("TP_STATEFUL", str(int(transport == 2))),
+                        ("TP_REVERSE", str(int(direction == -1))),
+                        ("GROUPS", str(groups)),
+                        ("PAIRED", str(int(pairs))),
+                        ("OVERLAP_ROWS", str(int(overlap_rows))),
+                        ("STRIPE_PAIRS", str(int(stripe_pairs))),
+                        ("WORKER_PAIRS", str(int(bool(worker_gates)))),
+                        ("GROUP_WRITES", str(int(sender_schedule > 0))),
+                        ("EARLY_ROWS", str(int(sender_schedule >= 2))),
+                    ],
+                    runtime_args=args,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=(
+                            ttnn.DataMovementProcessor.RISCV_1
+                            if direction == -1
+                            else ttnn.DataMovementProcessor.RISCV_0
+                        ),
+                        noc=ttnn.NOC.NOC_1 if direction == -1 else ttnn.NOC.NOC_0,
+                    ),
+                )
+                program.kernels = [*program.kernels, kernel]
+                if sender:
+                    fabric = []
+                    for delta in (1, -1):
+                        if direction and direction != delta:
+                            fabric.append(0)
+                            continue
+                        fabric.append(1)
+                        fabric.extend(
+                            ttnn.setup_fabric_connection(
+                                mesh_device=mesh,
+                                src_fabric_node_id=mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, rank)),
+                                dst_fabric_node_id=mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, (rank + delta) % 4)),
+                                link_idx=link,
+                                program_descriptor=program,
+                                worker_core=core,
+                            )
                         )
-                    )
-                program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
+                    program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
         coord = ttnn.MeshCoordinate(0, rank)
         desc[ttnn.MeshCoordinateRange(coord, coord)] = program
     return desc
