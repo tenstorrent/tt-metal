@@ -96,7 +96,7 @@ class Collective:
             )
         program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
 
-    def program(self, desc, site, *, fp32_input=False):
+    def program(self, desc, site, *, fp32_input=False, writers=None):
         if site not in (0, 1):
             raise ValueError("Alternate site 0 and site 1")
         buf, sem = self.pool.buf, self.pool.sem
@@ -111,7 +111,8 @@ class Collective:
             program = ttnn.ProgramDescriptor(kernels=list(desc.kernels), cbs=cbs, semaphores=semaphores)
             writer = program.kernels[1].runtime_args
             for i in range(84):
-                rt = writer[i % 10][i // 10]
+                owner = program.kernels[writers[i]].runtime_args if writers else writer
+                rt = owner[i % 10][i // 10]
                 rt[10] = base
                 for link, target in enumerate(self.pool.targets[2 * site : 2 * site + 2]):
                     rt[11 + link] = target.x + (target.y << 8)

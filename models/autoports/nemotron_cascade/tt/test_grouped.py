@@ -34,6 +34,7 @@ def test(mesh, weights, data, index, buffer):
             buffer_wave=buffer,
             routes=routes if clock is not None else None,
             read_noc0=options.noc0,
+            split=options.split,
             **a,
         )
 
@@ -128,6 +129,7 @@ if __name__ == "__main__":
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-buffer", action="store_true")
+    p.add_argument("--split", type=int, default=0, choices=[0, 1, 50, 60, 70])
     options = p.parse_args()
     torch.set_num_threads(4)
     dev = ttnn.open_mesh_device(

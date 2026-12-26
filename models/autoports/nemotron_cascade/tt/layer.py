@@ -68,6 +68,7 @@ def run(
     buffer_wave=False,
     full_columns=False,
     active_math=False,
+    split=0,
     full_cache=False,
     routes=None,
 ):
@@ -194,21 +195,52 @@ def run(
         if collective is not None:
             modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
-    kernels = [
-        ttnn.KernelDescriptor(
+
+    def descriptor(name, config, group, runtime):
+        return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / (name + ".cpp")),
-            core_ranges=cores,
+            core_ranges=group,
             defines=defines,
             compile_time_args=([xy(i, i) for i in range(10)] if name == "writer" else []),
-            runtime_args=rt,
+            runtime_args=runtime,
             config=config,
         )
-        for name, config in configs.items()
-    ]
+
+    writers = None
+    if split:
+        # Each core still has a dedicated read NoC. Keep the paired BRISC
+        # on the opposite NoC so the read and write counters stay private.
+        assert read_noc0
+        writers = [1 if (i % 7 < 4 if split == 1 else i < split) else 3 for i in range(100)]
+        kernels = []
+        for side in [0, 1]:
+            subset = ttnn.RuntimeArgs()
+            rectangles = []
+            for y in range(10):
+                x = 0
+                while x < 10:
+                    if writers[y * 10 + x] != 1 + 2 * side:
+                        x += 1
+                        continue
+                    start = x
+                    while x < 10 and writers[y * 10 + x] == 1 + 2 * side:
+                        subset[x][y] = [y * 10 + x, *addresses]
+                        x += 1
+                    rectangles.append(ttnn.CoreRange(ttnn.CoreCoord(start, y), ttnn.CoreCoord(x - 1, y)))
+            group = ttnn.CoreRangeSet(rectangles)
+            for name, engine in [("reader", 1), ("writer", 0)]:
+                cfg = ttnn.DataMovementConfigDescriptor(
+                    processor=[ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1][engine],
+                    noc=[ttnn.NOC.NOC_0, ttnn.NOC.NOC_1][side ^ (1 - engine)],
+                )
+                kernels.append(descriptor(name, cfg, group, subset))
+        kernels.append(descriptor("compute", configs["compute"], cores, rt))
+    else:
+        kernels = [descriptor(name, config, cores, rt) for name, config in configs.items()]
     desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
     if collective is not None:
-        desc = collective.program(desc, site, fp32_input=fp32_input)
+        desc = collective.program(desc, site, fp32_input=fp32_input, writers=writers)
     ttnn.generic_op(tensors + [output], desc)
 
 

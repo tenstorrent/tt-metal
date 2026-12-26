@@ -82,6 +82,7 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
     args["read_noc0"] = read_noc0
     args["full_columns"] = opts.full_columns
     args["active_math"] = opts.active_math
+    args["split"] = opts.split
 
     def step(site, clock=None):
         run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
@@ -169,6 +170,7 @@ if __name__ == "__main__":
     parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--full-columns", action="store_true")
     parser.add_argument("--active-math", action="store_true")
+    parser.add_argument("--split", type=int, default=0, choices=[0, 1, 50, 60, 70])
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
