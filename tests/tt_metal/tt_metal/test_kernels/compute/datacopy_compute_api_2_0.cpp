@@ -18,11 +18,12 @@
 // pack_init, 21 = one
 // run with each section packed twice to the same output tiles, the second time with L1 accumulation on (out = 2 x in).
 // 40 = one run through the tile forms (copy_src_to_dest_tile / copy_direct_to_dest_tile and pack_tile per tile).
-// Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 42 = one run that
-// transposes each tile (tiles_per_section 1): transpose_init / transpose_tile, or for a Float32 input at a 32-bit Dest
-// the copy to Dest followed by the legacy Dest-only transpose_dest. 43 = one run with the packer first set up for a
-// 16-row output tile; pack_reconfig_data_format<DST_ACCUM_MODE, true>(out0) brings it back to out0's shape.
-// 44 = 42 with transpose_init<false /*transpose_of_faces*/>: every 16x16 face transposed in place.
+// 42 = one run that transposes each tile (tiles_per_section 1): for a Float32 input at a 32-bit Dest the copy to Dest
+// followed by transpose_dest_init / transpose_dest_tile; else (Blackhole only) transpose_init / transpose_tile.
+// 44 = 42 with transpose_of_faces false: every 16x16 face transposed in place.
+// Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 43 = one run with the
+// packer first set up for a 16-row output tile; pack_reconfig_data_format<DST_ACCUM_MODE, true>(out0) brings
+// it back to out0's shape.
 // LTA (host define): in0 / out0 are resident L1 tensors read through LocalTensorAccessor, with no DFBs and no DM
 // kernels; one run of num_tiles / tiles_per_section full sections (mode is ignored).
 // 30 (host define MID) = compute -> compute: per section, in0 -> copy -> pack -> the self-loop DFB mid, then
@@ -37,10 +38,9 @@
 #include "api/compute/experimental/2_0/hw_startup.h"
 #include "api/compute/experimental/2_0/pack.h"
 #include "api/compute/experimental/2_0/tile_move_copy.h"
+#include "api/compute/experimental/2_0/transpose.h"
 #ifndef ARCH_QUASAR
 #include "api/compute/experimental/2_0/reconfig_data_format.h"
-#include "api/compute/experimental/2_0/transpose.h"
-#include "api/compute/transpose_dest.h"
 #endif
 #include "tests/tt_metal/tt_metal/test_kernels/compute/compute_api_2_0_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -54,7 +54,7 @@ namespace ex = ckernel::experimental;
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t MODE = get_arg(args::mode);
 #ifdef ARCH_QUASAR
-static_assert(MODE < 41 || MODE > 44, "modes 41 to 44 are Blackhole-only: their bodies are empty on Quasar");
+static_assert(MODE != 41 && MODE != 43, "modes 41 and 43 are Blackhole-only: their bodies are empty on Quasar");
 #endif
 
 // N tiles of `in` into Dest[0 .. N): the block copy, or what MODE 40 - 42 put in its place.
@@ -76,23 +76,27 @@ void copy_to_dest(In in) {
         }
         return;
     }
-#ifndef ARCH_QUASAR
-    if constexpr (MODE == 41) {
-        ex::reconfig_data_format_srca(in);
-    } else if constexpr (MODE == 42 || MODE == 44) {
+    if constexpr (MODE == 42 || MODE == 44) {
         static_assert(N == 1);
         if constexpr (DIRECT<In>) {
-            static_assert(MODE == 42);
             // A 32-bit register format does not fit SrcA: unpack to Dest, then transpose there. transpose_dest_init
             // reprograms math, so the copy is re-inited per tile.
             copy_init(in);
             copy_block<1>(in, 0);
-            transpose_dest_init<true /*is_32bit*/, true /*transpose_of_faces*/>();
-            transpose_dest<true /*is_32bit*/, true /*transpose_of_faces*/>(0);
+            ex::transpose_dest_init<MODE == 42 /*transpose_of_faces*/>();
+            ex::transpose_dest_tile<MODE == 42 /*transpose_of_faces*/>(0);
         } else {
+#ifndef ARCH_QUASAR
             ex::transpose_tile(in, 0, 0);
+#else
+            static_assert(DIRECT<In>, "Quasar runs modes 42 and 44 only on a direct-path input (transpose in Dest)");
+#endif
         }
         return;
+    }
+#ifndef ARCH_QUASAR
+    if constexpr (MODE == 41) {
+        ex::reconfig_data_format_srca(in);
     }
 #endif
     copy_block<N>(in, 0);

@@ -35,9 +35,11 @@
 //     Float16_b only).
 //   * _reconfig: S2 with reconfig_data_format_srca(in) before every section's copy (same format: the copy must
 //     survive).
-//   * _transpose: S1 with every tile transposed: transpose_init / transpose_tile; _fp32in (a 32-bit register
-//     format does not fit SrcA): copy_direct_to_dest_block under one Dest borrow, then the legacy Dest-only
-//     transpose_dest. _inface: transpose_init<false>, every 16x16 face transposed in place (bf16 at a 32-bit Dest).
+//   * _transpose: S1 with every tile transposed: transpose_init / transpose_tile. _inface: transpose_init<false>,
+//     every 16x16 face transposed in place (bf16 at a 32-bit Dest).
+// Both architectures: _fp32in_transpose / _fp32in_inface (a 32-bit register format does not fit SrcA):
+// copy_direct_to_dest_block under one Dest borrow, then transpose_dest_init / transpose_dest_tile (_inface:
+// transpose_of_faces false).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -184,6 +186,9 @@ std::vector<CopyCase> copy_cases() {
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .loop = true});
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .scratch = true});
     cases.push_back({.s = 7, .full_sync = false, .fp32 = true, .mix = true});
+    for (std::uint32_t variant : {42u, 44u}) {  // Float32 tiles transposed in Dest (44: within each face only)
+        cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = variant});
+    }
     return cases;
 }
 
@@ -212,7 +217,9 @@ std::vector<CopyCase> bh_copy_cases() {
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 43});
     cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .variant = 44});
     cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = 42});
-    cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 42});
+    for (std::uint32_t variant : {42u, 44u}) {
+        cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = variant});
+    }
     return cases;
 }
 

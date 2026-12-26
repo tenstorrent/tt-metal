@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "llk_math_unary_datacopy_api.h"  // legacy CB-id API + unified datacopy impls
+#include "llk_math_transpose_dest_api.h"  // llk_math_transpose_dest_init / llk_math_transpose_dest (no operand)
 #include "data_format_derive.h"
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
 #include "sanitizer/api.h"

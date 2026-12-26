@@ -10,6 +10,7 @@
 
 #include "experimental/2_0/llk_hw_configure.h"
 #include "llk_math_eltwise_unary_datacopy.h"
+#include "llk_math_transpose_dest_api.h"  // llk_math_transpose_dest (takes no operand)
 #include "llk_math_unary_broadcast.h"
 
 /**
@@ -80,4 +81,18 @@ inline void llk_math_unpack_to_dest(const std::uint32_t dst_index) {
          ckernel::trisc::
              get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>()),
         "copy: Dest tile exceeds the Dest section");
+}
+
+/**
+ * @brief Init of the Dest-only transpose of 32-bit data: the moves' ALU setup, then the LLK init. For 32-bit Dest data
+ * the moves' formats do not depend on the data's format (the LLK sets them itself), so this takes no operand. A
+ * following math init sees another tracked ALU state and programs its own.
+ */
+template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
+inline void llk_math_transpose_dest_init() {
+    static_assert(
+        EN_32BIT_DEST && DST_ACCUM_MODE,
+        "transpose_dest (Quasar 2.0): 32-bit Dest data only; a 16-bit format takes transpose_init / transpose_tile.");
+    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(DataFormat::Float32, DataFormat::Float32);
+    _llk_math_transpose_dest_init_<transpose_of_faces, EN_32BIT_DEST>();
 }
