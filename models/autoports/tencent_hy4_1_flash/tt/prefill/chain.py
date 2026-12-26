@@ -140,9 +140,11 @@ class Chain:
         for k in self.A:
             self.att[k].inputs(start)
 
-    def run(self, each=None):
-        """untraced; each(layer, name): called behind every program"""
+    def run(self, each=None, before=None):
+        """untraced; each(layer, name): called behind every program, before(layer, name): in front of it"""
         for l, name, p, io in self.progs:
+            if before:
+                before(l, name)
             ttnn.generic_op(io, p)
             if each:
                 ttnn.synchronize_device(self.m)

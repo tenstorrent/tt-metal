@@ -1,5 +1,6 @@
 """Prefill, a run of layers with their attentions: from the golden residual (or the token ids, from layer 0 on) to the residual behind each layer.
-  python -m ...tests.test_p_chain first last T text      (tools/djob.sh)"""
+  python -m ...tests.test_p_chain first last T text [tokens]      (tools/djob.sh)
+tokens: how many of the chunk's T are there, the rest is padding; compared are only these"""
 import os, sys, time
 import numpy as np
 
@@ -24,7 +25,7 @@ def residual(x, f, R):
     return np.stack([untile(a) for a in s], 1)
 
 
-def main(first, last, T, text):
+def main(first, last, T, text, used_tokens=None):
     import ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
@@ -33,6 +34,7 @@ def main(first, last, T, text):
     from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
     g, ck, ls, R = Golden(text), Checkpoint(), list(range(first, last + 1)), T // 32
+    N = used_tokens or T
     ids = np.asarray(g.tokens[:T]).astype(np.int32)
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         st = Stage(m, SIZE)
@@ -66,7 +68,7 @@ def main(first, last, T, text):
             for r in range(R):
                 for j, core in enumerate(gr[r % (R // 4)]):
                     by[r // (R // 4), core, f.res : f.res + 4 * n * 4096] = np.ascontiguousarray(s4[:, r, j * n : j * n + n]).reshape(-1).view(np.uint8)
-        c.inputs(np.r_[[120002, 120002], ids].astype(np.int32), 0, T, 0, Tables(ram=False))
+        c.inputs(np.r_[[120002, 120002], ids[:N]].astype(np.int32), 0, N, 0, Tables(ram=False))
         bad, seen = [], {}
 
         def tile(x, chip, core, off, wide):
@@ -75,6 +77,7 @@ def main(first, last, T, text):
             return untile((v.view(np.float32) if wide else (v.view(np.uint16).astype(np.uint32) << 16).view(np.float32)).reshape(1, 1, 1024))
 
         def report(what, l, got, want):
+            got, want = got[:N], want[:N]
             e = rel(got, want)
             print(f"RES layer {l:2d} {what}: {e.mean():.3e} mean, {np.median(e):.3e} median, {e.max():.3e} max, {int((~np.isfinite(got)).sum())} not finite", flush=True)
             if not np.isfinite(got).all():
@@ -112,7 +115,7 @@ def main(first, last, T, text):
                 off = [np.sqrt((((v - want) ** 2).reshape(R, 32, 96, 32).sum((1, 3)) / (want**2).reshape(R, 32, 96, 32).sum((1, 3)))) for v in got]
                 for h in range(4):  # tiles that are wrong, by tile row; a packet carries two
                     for r in range(R):
-                        w = np.flatnonzero(off[h][r] > 0.05)
+                        w = np.flatnonzero(off[h][r] > 0.05) if r * 32 + 32 <= N else []
                         if len(w):
                             print(f"RES   chip {h} tile row {r}: {len(w)} wrong tiles {w.tolist()}", flush=True)
             if l not in stages:
@@ -134,7 +137,7 @@ def main(first, last, T, text):
                 report("residual behind the attention", l, residual(x(), f, R), gold("resid_mid"))
 
         st.fill(mem)
-        c.run(each)
+        c.run(each, lambda l, name: print(f"layer {l} {name}", flush=True))  # the last line of a run that hangs
         used = lambda: ttnn.get_memory_view(m, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank * 8
         t0, was = time.perf_counter(), used()
         c.trace()
@@ -148,8 +151,8 @@ def main(first, last, T, text):
             c.go()
             ttnn.synchronize_device(m)
             us.append((time.perf_counter() - t) * 1e3)
-        e = rel(residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R), g.resid_in(last + 1)[:T].numpy())
-        print(f"RES SUMMARY layers {first}-{last} {text} T {T}: residual at the end {e.mean():.3e} mean, {np.median(e):.3e} median; as a trace {min(us):.2f} ms (all {[round(u, 2) for u in us]}), {len(c.progs)} programs, capture {t1 - t0:.1f} s, trace {size} bytes per chip", flush=True)
+        e = rel(residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R)[:N], g.resid_in(last + 1)[:N].numpy())
+        print(f"RES SUMMARY layers {first}-{last} {text} T {T}, {N} tokens: residual at the end {e.mean():.3e} mean, {np.median(e):.3e} median; as a trace {min(us):.2f} ms (all {[round(u, 2) for u in us]}), {len(c.progs)} programs, capture {t1 - t0:.1f} s, trace {size} bytes per chip", flush=True)
         if not np.isfinite(e).all() or e.mean() > 0.1:
             bad.append("end")
     print("RES", "FAIL" if bad else "PASS", bad)
@@ -158,4 +161,4 @@ def main(first, last, T, text):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    main(int(a[0]), int(a[1]), int(a[2]), a[3])
+    main(int(a[0]), int(a[1]), int(a[2]), a[3], int(a[4]) if len(a) > 4 else None)
