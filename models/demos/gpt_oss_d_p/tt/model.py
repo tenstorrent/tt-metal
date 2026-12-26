@@ -31,7 +31,7 @@ from .rms_norm import RMSNorm
 def compute_per_device_vocab(vocab_size, num_tp):
     """Per-device vocab width: tile-aligned then rounded to next power of 2.
 
-    Power-of-2 rounding enables ttnn.topk's multi-core path (bitonic sort requires power-of-2 width).
+    Power-of-2 rounding enables ttnn.topk's W-split path (bitonic sort requires power-of-2 width).
     Must match lm_head weight padding and TTSampling device-offset strides.
     """
     per_device = (((vocab_size + num_tp - 1) // num_tp + 31) // 32) * 32

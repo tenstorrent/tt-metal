@@ -202,8 +202,8 @@ std::vector<Tensor> post_topk_transform_tensor(
 // Large-k routing onto ttnn::experimental::topk_large_indices (Blackhole)
 // ---------------------------------------------------------------------------
 //
-// The device op's multi-core bitonic path is gated at k <= 64 (plus pow2 width
-// and width < 65536), so every larger k runs the single-core factory: k=512 at
+// The device op's W-split bitonic path is gated at k <= 64 (plus pow2 width
+// and width < 65536), so every larger k runs the H-split factory: k=512 at
 // W=65536 measures ~158 ms on one core. topk_large_indices is a Blackhole-only
 // multi-core top-k that has NONE of those gates (arbitrary width up to 2^30,
 // k up to 2048; internally it splits rows across the grid when rows exceed it
@@ -248,20 +248,20 @@ std::vector<Tensor> post_topk_transform_tensor(
 // input width; every other stage works on [rows, k_rounded <= 2048] tensors
 // (topk_route_finish reads 64 B per selected element, not whole rows).
 
-// k <= 64 keeps the device op's fast multi-core bitonic path for pow2 widths
-// at or above multi_core_min_width (plus the grid/L1 cost check). Below that
-// floor the stock op either falls to the single-core factory — linear in
+// k <= 64 keeps the device op's fast W-split bitonic path for pow2 widths
+// at or above w_split_min_width (plus the grid/L1 cost check). Below that
+// floor the stock op either falls to the H-split factory — linear in
 // width (~137 ns/elem measured on p150a: 695 us at W=5000, 1.38 ms at 10000,
 // 6.87 ms at 50000, 9.49 ms at 65536) while the routed composite is tens of
 // microseconds — or, for pow2 low-tile-row cells eligible via the Ht-aware
-// gate, runs a multi-core bitonic that the composite still beats (measured
-// at W=4096: 70–166 us stock multi-core vs 47–48 us composite; numbers at
+// gate, runs a W-split bitonic that the composite still beats (measured
+// at W=4096: 70–166 us stock W-split vs 47–48 us composite; numbers at
 // the wide-arm predicate below). The small-k arm therefore routes every
 // >= small_k_route_min_padded_width cell below the plain
-// multi_core_min_width floor, pow2 or not; eligible pow2 cells at or above
+// w_split_min_width floor, pow2 or not; eligible pow2 cells at or above
 // the floor keep the stock bitonic path.
 constexpr uint32_t large_k_route_min_k_exclusive = 64;
-// Small-k arm floor (on the tile-padded width): below this the single-core
+// Small-k arm floor (on the tile-padded width): below this the H-split
 // fallback is already sub-ms and the routed composite's fixed envelope is
 // not an empirically proven win. Measured win region starts at W=5000
 // (695 us stock vs tens of us routed); 4096 keeps a conservative floor.
@@ -325,33 +325,32 @@ bool should_route_to_topk_large_indices(
         // whatever the stock op would run, at padded width >=
         // small_k_route_min_padded_width:
         //  * structurally ineligible widths (non-pow2, >= 65535, or a pow2
-        //    below multi_core_min_width with more than
-        //    multi_core_low_ht_max_tile_rows tile rows): stock falls to the
-        //    linear single-core factory (~137 ns/elem) while the composite is
+        //    below w_split_min_width with more than
+        //    w_split_low_ht_max_tile_rows tile rows): stock falls to the
+        //    linear H-split factory (~137 ns/elem) while the composite is
         //    tens of microseconds.
-        //  * the pow2 [small_k_route_min_padded_width, multi_core_min_width)
+        //  * the pow2 [small_k_route_min_padded_width, w_split_min_width)
         //    low-tile-row cell: structurally eligible for the stock
-        //    multi-core bitonic via the Ht-aware relaxation, but the
+        //    W-split bitonic via the Ht-aware relaxation, but the
         //    composite still wins it — measured on p150a (bf16 largest W=4096, 3 Tracy
         //    trials, <0.2% spread): 70.3 -> 46.8 us (k=32, 1 tile row) up to
         //    165.5 -> 48.0 us (k=64, 2 tile rows).
         // Both collapse to evaluating the SHARED
-        // ttnn::prim::topk_multicore_structurally_eligible helper with the
+        // ttnn::prim::topk_w_split_structurally_eligible helper with the
         // low-Ht relaxation disabled (num_tile_rows pinned above
-        // multi_core_low_ht_max_tile_rows), i.e. the plain
-        // multi_core_min_width floor — which also keeps this router aligned
+        // w_split_low_ht_max_tile_rows), i.e. the plain
+        // w_split_min_width floor — which also keeps this router aligned
         // with the models/common/sampling/_utils.py mirror
         // (topk_would_route_to_large_indices). Eligible cells at width >=
-        // multi_core_min_width keep the stock bitonic; cells that fail only
-        // verify_multi_core_cost (grid/L1 feasibility) stay on the stock path
+        // w_split_min_width keep the stock bitonic; cells that fail only
+        // verify_w_split_cost (grid/L1 feasibility) stay on the stock path
         // (conservative). When routing is declined for other
         // reasons (sub_core_grids, preallocated outputs, non-bf16, smallest,
         // stable), the device op's own Ht-aware eligibility still upgrades
-        // low-tile-row cells from single-core to multi-core.
-        const bool multicore_ineligible_ignoring_low_ht_arm = !ttnn::prim::topk_multicore_structurally_eligible(
-            padded_width, ttnn::prim::constants::multi_core_low_ht_max_tile_rows + 1, k);
-        const bool wide_arm =
-            multicore_ineligible_ignoring_low_ht_arm && padded_width >= small_k_route_min_padded_width;
+        // low-tile-row cells from H-split to W-split.
+        const bool w_split_ineligible_ignoring_low_ht_arm = !ttnn::prim::topk_w_split_structurally_eligible(
+            padded_width, ttnn::prim::constants::w_split_low_ht_max_tile_rows + 1, k);
+        const bool wide_arm = w_split_ineligible_ignoring_low_ht_arm && padded_width >= small_k_route_min_padded_width;
         if (!wide_arm) {
             return false;
         }
@@ -704,12 +703,12 @@ std::vector<Tensor> topk(
 
     // Blackhole routing onto ttnn::experimental::topk_large_indices covers
     // two regions where the composite measures faster than the device op:
-    // k in (64, 2048] (above the device op's multi-core k <= 64 gate), and
+    // k in (64, 2048] (above the device op's W-split k <= 64 gate), and
     // k <= 64 calls whose padded width is >= small_k_route_min_padded_width
-    // but fails the plain multi_core_min_width bitonic gate (>= 65535,
-    // non-pow2, or pow2 below multi_core_min_width). The router evaluates
+    // but fails the plain w_split_min_width bitonic gate (>= 65535,
+    // non-pow2, or pow2 below w_split_min_width). The router evaluates
     // that gate without the device op's Ht-aware low-tile-row relaxation:
-    // the composite also beats the stock multi-core bitonic on those
+    // the composite also beats the stock W-split bitonic on those
     // low-tile-row cells. See the comment block on
     // should_route_to_topk_large_indices for the full predicate and contract.
     if (operations::reduction::topk::CMAKE_UNIQUE_NAMESPACE::should_route_to_topk_large_indices(

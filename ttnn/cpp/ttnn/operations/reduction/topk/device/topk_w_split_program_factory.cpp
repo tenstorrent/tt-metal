@@ -59,13 +59,13 @@ static inline TopKCoreDistribution cores_utilized(
     std::uint32_t tile_width = 32) {
     const auto config_opt = find_topk_core_config(
         width, min_dim, max_dim, k, core_range, l1_size, value_tile_size, index_tile_size, tile_width);
-    // select_program_factory only picks the multi-core factory after verify_multi_core_cost
+    // select_program_factory only picks the W-split factory after verify_w_split_cost
     // succeeded with the same arguments, so a valid config must exist here. The old fallback
     // fabricated a config with selected_x/selected_y = 0 (and an unsigned-underflow-prone core
     // count), which only failed later with a confusing "Failed to select local cores range".
     TT_FATAL(
         config_opt.has_value(),
-        "TopK multi-core factory selected but no valid core configuration exists for width={} k={} grid={}",
+        "TopK W-split factory selected but no valid core configuration exists for width={} k={} grid={}",
         width,
         k,
         core_range.str());
@@ -85,7 +85,7 @@ static inline TopKCoreDistribution cores_utilized(
 // final core.) Allocated per call like the outputs, so they hold L1 only while the op runs. Mirrors the core
 // selection and gather formats of create_program_artifacts, whose borrowed DFBs check placement and size.
 std::tuple<std::optional<Tensor>, std::optional<Tensor>>
-TopKDeviceOperation::TopKMultiCoreProgramFactory::create_gather_tensors(
+TopKDeviceOperation::TopKWSplitProgramFactory::create_gather_tensors(
     const TopkParams& operation_attributes, const TopkInputs& tensor_args, const Tensor& index_tensor) {
     const auto& args = operation_attributes;
     const auto& input_tensor = tensor_args.input;
@@ -137,7 +137,7 @@ TopKDeviceOperation::TopKMultiCoreProgramFactory::create_gather_tensors(
     return {std::move(gathered_values), std::move(gathered_indices)};
 }
 
-ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgramFactory::create_program_artifacts(
+ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKWSplitProgramFactory::create_program_artifacts(
     const TopkParams& operation_attributes, const TopkInputs& tensor_args, tensor_return_value_t& tensor_return_value) {
     const auto& args = operation_attributes;
     auto& output_tensors = tensor_return_value;
@@ -147,7 +147,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     const auto& index_tensor = std::get<1>(output_tensors).mesh_tensor();
     TT_FATAL(
         std::get<2>(output_tensors).has_value(),
-        "TopK multi-core factory needs the gathered values tensor from create_output_tensors");
+        "TopK W-split factory needs the gathered values tensor from create_output_tensors");
     const auto& gathered_values_tensor = std::get<2>(output_tensors)->mesh_tensor();
 
     // Data format configuration for all dataflow buffers
@@ -180,7 +180,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     // the intermediate DFBs and the NoC gather), splitting values/indices back apart only on the
     // final core. This makes stable=true CHEAPER than the comparator-stable network (the tie-break
     // rides inside the key, index tiles stop travelling, and the LLK regains full replay
-    // compression). Eligibility is keyed on the INDEX dtype, not on "multicore", so it fails safe
+    // compression). Eligibility is keyed on the INDEX dtype, not on the W-split factory, so it fails safe
     // if the width gate ever changes: bf16-family values (16-bit key half) and u16 indices only;
     // fp32 inputs / 32-bit indices keep the comparator-stable network.
     const bool fused_stable_keys = args.stable && !has_fp32_values && index_cb_data_format == tt::DataFormat::UInt16;
@@ -247,12 +247,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     all_cores_range_set = all_cores_range_set.merge(final_cores_range_set);
 
     validate_reduce_op_program_grid(
-        "TopK multi-core",
-        all_cores_range_set,
-        device.compute_with_storage_grid_size(),
-        &first_core_range_set,
-        false,
-        {});
+        "TopK W-split", all_cores_range_set, device.compute_with_storage_grid_size(), &first_core_range_set, false, {});
 
     // Calculate processing dimensions in tile units
     const std::uint32_t Wt_local = local_topk_input_size / tile_width;  // Width tiles per local core
@@ -297,7 +292,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     const TensorParamName GATHERED_INDICES_TENSOR{"gathered_indices"};
 
     ProgramSpec spec;
-    spec.name = "topk_multi_core";
+    spec.name = "topk_w_split";
 
     // ==================================================================================
     // DATAFLOW BUFFERS
@@ -458,7 +453,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     if (!fused_stable_keys) {
         TT_FATAL(
             std::get<3>(output_tensors).has_value(),
-            "TopK multi-core factory needs the gathered indices tensor from create_output_tensors");
+            "TopK W-split factory needs the gathered indices tensor from create_output_tensors");
         spec.tensor_parameters.push_back(TensorParameter{
             .unique_id = GATHERED_INDICES_TENSOR, .spec = std::get<3>(output_tensors)->mesh_tensor().tensor_spec()});
     }

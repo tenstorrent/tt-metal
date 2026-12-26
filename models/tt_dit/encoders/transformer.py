@@ -34,7 +34,7 @@ WORKAROUND_MIN_DECODE_CHUNK_SIZE = 64
 # (-inf), which the SFPU does not evaluate to 0, and the output becomes all zeros. A finite value
 # avoids that.
 MASK_VALUE = -(2.0**127)
-# Largest top-k the decode step selects on the device, the multi-core limit of `ttnn.topk`.
+# Largest top-k the decode step selects on the device, the W-split limit of `ttnn.topk`.
 MAX_DEVICE_TOP_K = 64
 
 LINEAR_DTYPE = ttnn.bfloat8_b

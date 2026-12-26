@@ -52,58 +52,58 @@ tt::DataFormat index_cb_data_format_for(
                                                                         : tt::DataFormat::UInt32;
 }
 
-// The multi-core factory has not been brought up on Quasar, which always takes the single-core factory.
+// The W-split factory has not been brought up on Quasar, which always takes the H-split factory.
 // Shared by select_program_factory and validate_on_program_cache_miss so the two cannot disagree on which
 // factory runs.
-bool multicore_factory_supported_on_arch(const tt::ARCH arch) { return arch != tt::ARCH::QUASAR; }
+bool w_split_factory_supported_on_arch(const tt::ARCH arch) { return arch != tt::ARCH::QUASAR; }
 }  // namespace
 
 /**
- * @brief Selects the optimal program factory (single-core vs multi-core) for TopK execution
+ * @brief Selects the optimal program factory (H-split vs W-split) for TopK execution
  *
  * This function analyzes the input tensor, operation parameters, and hardware constraints
  * to determine the most efficient execution strategy. It implements a hierarchical decision
- * tree that prioritizes multi-core execution when beneficial and feasible.
+ * tree that prioritizes W-split execution when beneficial and feasible.
  *
- * MULTICORE EXECUTION REQUIREMENTS:
+ * W-SPLIT EXECUTION REQUIREMENTS:
  * Requirements #1-#3 (shape/K structure) are implemented by the shared
- * ttnn::prim::topk_multicore_structurally_eligible() helper (topk_utils.cpp),
+ * ttnn::prim::topk_w_split_structurally_eligible() helper (topk_utils.cpp),
  * with thresholds named in topk_constants.hpp. The same helper gates
  * validate_on_program_cache_miss and the composite router in topk.cpp, so the
  * three sites cannot drift. (The router evaluates it with the low-tile-row
  * relaxation deliberately disabled: the composite measured faster than the
- * stock multi-core bitonic on that cell — see
+ * stock W-split bitonic on that cell — see
  * should_route_to_topk_large_indices in topk.cpp.)
  *
- * 1. DIMENSION SIZE: Input dimension >= multi_core_min_width, OR the input has
- *    at most multi_core_low_ht_max_tile_rows tile rows and the dimension is
- *    >= multi_core_low_ht_min_width (the single-core factory parallelizes
+ * 1. DIMENSION SIZE: Input dimension >= w_split_min_width, OR the input has
+ *    at most w_split_low_ht_max_tile_rows tile rows and the dimension is
+ *    >= w_split_low_ht_min_width (the H-split factory parallelizes
  *    across tile rows, so low-tile-row shapes column-split instead)
  *    - Ensures sufficient work to justify parallel execution overhead
  *
  * 2. DIMENSION SIZE: Reduced dimension must be < 65535 and a power of two
- *    - Required by the multi-core bitonic sort network (16-bit element indices)
+ *    - Required by the W-split bitonic sort network (16-bit element indices)
  *    - Both 16-bit (UInt16) and 32-bit (UInt32/INT32) index outputs are supported
  *
- * 3. K VALUE LIMIT: K <= multi_core_max_k (64)
- *    - Multi-core algorithm has optimized paths for small K values
+ * 3. K VALUE LIMIT: K <= w_split_max_k (64)
+ *    - W-split algorithm has optimized paths for small K values
  *    - Larger K values may not benefit from parallel execution
  *
- * 4. MEMORY AND CORE CONSTRAINTS: Pass verify_multi_core_cost() checks
+ * 4. MEMORY AND CORE CONSTRAINTS: Pass verify_w_split_cost() checks
  *    - Work must be divisible across available cores without remainder
  *    - Memory costs (gather + local per core) must fit within L1 cache limits
  *    - Contiguous rectangular core arrangement must be possible
  *    - Split size must meet minimum dimension per core requirements
  *    - Must be genuinely multi-core beneficial (require > 1 core)
  *
- * 5. ARCHITECTURE: not Quasar (multicore_factory_supported_on_arch)
- *    - The multi-core factory has not been brought up on Quasar
+ * 5. ARCHITECTURE: not Quasar (w_split_factory_supported_on_arch)
+ *    - The W-split factory has not been brought up on Quasar
  *
- * If any condition fails, falls back to single-core execution.
+ * If any condition fails, falls back to H-split execution.
  *
  * @param args Operation attributes (K, dimension, memory config, core grids)
  * @param tensor_args Input and output tensor specifications
- * @return Program factory for either multi-core or single-core execution
+ * @return Program factory for either W-split or H-split execution
  */
 TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_factory(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
@@ -120,25 +120,25 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
     const uint32_t reduced_width = input_shape[args.dim];
     const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const uint32_t num_tile_rows = input_shape.volume() / reduced_width / tile_height;
-    bool multicore_supported = topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k);
-    multicore_supported &= multicore_factory_supported_on_arch(input_tensor.device()->arch());
+    bool w_split_supported = topk_w_split_structurally_eligible(reduced_width, num_tile_rows, args.k);
+    w_split_supported &= w_split_factory_supported_on_arch(input_tensor.device()->arch());
 
-    // The multi-core path takes the first (and only supported) core range below; a
-    // malformed grid (zero or multiple ranges) falls back to single-core here and is
+    // The W-split path takes the first (and only supported) core range below; a
+    // malformed grid (zero or multiple ranges) falls back to H-split here and is
     // reported loudly by validate_on_program_cache_miss. Guarding before ranges().at(0)
     // matters because program-hash computation can reach this before validation runs.
-    multicore_supported &= (args.sub_core_grids.ranges().size() == 1);
+    w_split_supported &= (args.sub_core_grids.ranges().size() == 1);
 
     // Check requirement #4: Memory and core availability constraints
     // Only perform expensive verification if basic requirements are met
-    if (multicore_supported) {
+    if (w_split_supported) {
         auto* device = input_tensor.device();
 
         // Determine data formats for memory cost calculation
         const tt::DataFormat value_cb_data_format =
             tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
         // The index CB uses UInt16 for 16-bit indices and UInt32 for 32-bit indices (UINT32/INT32 share the
-        // same 4-byte layout). Multi-core supports both widths; use the width that will actually be allocated
+        // same 4-byte layout). W-split supports both widths; use the width that will actually be allocated
         // so the memory-cost analysis reflects the real footprint.
         const tt::DataFormat index_cb_data_format = index_cb_data_format_for(args, tensor_args);
 
@@ -148,10 +148,10 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
 
         const auto core_range = args.sub_core_grids.ranges().at(0);
 
-        // Perform comprehensive multi-core feasibility analysis
+        // Perform comprehensive W-split feasibility analysis
         // This checks: memory constraints, core availability, work divisibility,
         // and ensures optimal core grid arrangement is possible
-        multicore_supported &= verify_multi_core_cost(
+        w_split_supported &= verify_w_split_cost(
             reduced_width,                            // Total width to process
             ttnn::prim::constants::min_dim_per_core,  // Minimum split size
             reduced_width / 2,                        // Maximum split size
@@ -164,10 +164,10 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
     }
 
     // Select program factory based on feasibility analysis
-    if (multicore_supported) {
-        return TopKMultiCoreProgramFactory{};
+    if (w_split_supported) {
+        return TopKWSplitProgramFactory{};
     }
-    return TopKSingleCoreProgramFactory{};
+    return TopKHSplitProgramFactory{};
 }
 
 void TopKDeviceOperation::validate_on_program_cache_miss(
@@ -352,16 +352,16 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
     // preallocated UINT16 output); UINT32/INT32 outputs use the 32-bit path with a correspondingly larger tile.
     bool uint16_output = (resolve_index_dtype(args, tensor_args) == DataType::UINT16);
 
-    // Try multi-core execution first when the architecture runs the multi-core
-    // factory and the shape/K structure is multi-core eligible. These are the same
+    // Try W-split execution first when the architecture runs the W-split
+    // factory and the shape/K structure is W-split eligible. These are the same
     // shared predicates select_program_factory uses, so the allocator-aware L1 check
     // and the core-range validation below cover exactly the shapes that will
-    // actually run the multi-core factory.
+    // actually run the W-split factory.
     const uint32_t reduced_width = input_shape[args.dim];
     const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const uint32_t num_tile_rows = input_shape.volume() / reduced_width / tile_height;
-    if (multicore_factory_supported_on_arch(input_tensor.device()->arch()) &&
-        topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k)) {
+    if (w_split_factory_supported_on_arch(input_tensor.device()->arch()) &&
+        topk_w_split_structurally_eligible(reduced_width, num_tile_rows, args.k)) {
         auto* device = input_tensor.device();
 
         // Set up data formats for memory cost calculations
@@ -379,8 +379,8 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
 
         const auto core_range = args.sub_core_grids.ranges().at(0);
 
-        // Check if multi-core execution is feasible with current memory and core constraints
-        can_run = verify_multi_core_cost(
+        // Check if W-split execution is feasible with current memory and core constraints
+        can_run = verify_w_split_cost(
             reduced_width,                            // Dimension size
             ttnn::prim::constants::min_dim_per_core,  // Min split size
             reduced_width / 2,                        // Max split size
@@ -391,23 +391,23 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
             index_tile_size,  // Index tile size
             input_tensor.tensor_spec().tile().get_width());
 
-        // Fallback to single-core if multi-core is not feasible
+        // Fallback to H-split if W-split is not feasible
         if (!can_run) {
-            can_run = ttnn::prim::verify_single_core_cost(input_tensor, args.k, uint16_output);
+            can_run = ttnn::prim::verify_h_split_cost(input_tensor, args.k, uint16_output);
         }
     } else {
-        // Multi-core is not used, check single-core feasibility
-        can_run = ttnn::prim::verify_single_core_cost(input_tensor, args.k, uint16_output);
+        // W-split is not used, check H-split feasibility
+        can_run = ttnn::prim::verify_h_split_cost(input_tensor, args.k, uint16_output);
     }
 
     // Final check: ensure the operation can be executed with available resources
     TT_FATAL(can_run, "Not enough cores or cache size available to run TopK operation");
 
     // A Tensor prefetcher op signal is raised by the writer that writes the outputs, and one signal releases one
-    // wait, so exactly one core may write them. The multi-core factory writes from its final core only; the
-    // single-core factory spreads tile rows over cores, so it needs a single tile row (or a single core).
+    // wait, so exactly one core may write them. The W-split factory writes from its final core only; the
+    // H-split factory spreads tile rows over cores, so it needs a single tile row (or a single core).
     if (args.prefetcher_signal_addr.has_value() &&
-        std::holds_alternative<TopKSingleCoreProgramFactory>(select_program_factory(args, tensor_args))) {
+        std::holds_alternative<TopKHSplitProgramFactory>(select_program_factory(args, tensor_args))) {
         const uint32_t num_writer_cores =
             std::get<0>(tt::tt_metal::split_work_to_cores(args.sub_core_grids, num_tile_rows, true));
         TT_FATAL(
@@ -475,13 +475,13 @@ TopKDeviceOperation::tensor_return_value_t TopKDeviceOperation::create_output_te
         };
     }();
 
-    // The multi-core factory's final core gathers the local cores' results in L1 tensors of its own, freed after
+    // The W-split factory's final core gathers the local cores' results in L1 tensors of its own, freed after
     // the call. A command list would replay their addresses after that, so recording this path is rejected.
-    if (std::holds_alternative<TopKMultiCoreProgramFactory>(select_program_factory(args, tensor_args))) {
+    if (std::holds_alternative<TopKWSplitProgramFactory>(select_program_factory(args, tensor_args))) {
         ttnn::device_operation::detail::throw_if_recording_command_list(
-            "topk (multi-core factory: per-call L1 gather tensors)");
+            "topk (W-split factory: per-call L1 gather tensors)");
         auto [gathered_values, gathered_indices] =
-            TopKMultiCoreProgramFactory::create_gather_tensors(args, tensor_args, indices);
+            TopKWSplitProgramFactory::create_gather_tensors(args, tensor_args, indices);
         return {values, indices, std::move(gathered_values), std::move(gathered_indices)};
     }
     return {values, indices, std::nullopt, std::nullopt};

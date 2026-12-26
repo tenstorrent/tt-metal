@@ -360,8 +360,8 @@ XFAIL: dict[str, dict[str, str]] = {
         "01_1x1x64x256_bf16_i-dram_01f7ad": "layernorm_distributed builds Gen1 compute configs only",
     },
     "ttnn.topk": {
-        "03_1x1x32x64_f32_i-dram_239699": "Quasar topk supports BFLOAT16 input only (#63025)",
-        "05_1x1x32x96_f32_i-dram_ab4cbc": "Quasar topk supports BFLOAT16 input only (#63025)",
+        "03_1x1x32x64_f32_i-dram_cfab73": "Quasar topk supports BFLOAT16 input only (#63025)",
+        "05_1x1x32x96_f32_i-dram_0382ac": "Quasar topk supports BFLOAT16 input only (#63025)",
     },
     "ttnn.transformer.chunk_gated_delta_rule": {
         "00_1x512x64_bf16_i-dram_032b5b": _DMK,

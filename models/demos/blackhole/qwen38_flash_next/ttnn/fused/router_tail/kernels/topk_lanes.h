@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Router tail: the single-core topk LLK's local sort with a pass mask.
+// Router tail: the H-split topk LLK's local sort with a pass mask.
 //
 // `_bitonic_topk_phases_steps` (ckernel_sfpu_topk.h) sorts the two DST value tiles in four passes (face, col), each
 // the complete bitonic network for eight of the tile's 32 token columns on disjoint DST rows. Skipping a pass leaves
