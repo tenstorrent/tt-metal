@@ -20,12 +20,15 @@
 template <
     ckernel::CustomMmDestLayout layout = ckernel::CustomMmDestLayout::Default,
     bool finalize = ckernel::custom_mm_split_acc(layout),
-    ckernel::experimental::LLKMemDescriptor IN0_DESC>
+    ckernel::experimental::LLKMemDescriptor IN0_DESC,
+    ckernel::MathFidelity fidelity = ckernel::MathFidelity::LoFi,
+    bool hifi2_dest_scratch = false>
 inline void llk_math_custom_mm(
     const std::uint32_t dst_index,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim,
     const std::uint32_t in1_num_faces) {
     SAN_HOOK(unsupported());
-    llk_math_custom_mm_impl<layout, finalize>(IN0_DESC.shape.face_r_dim, dst_index, kt_dim, ct_dim, in1_num_faces);
+    llk_math_custom_mm_impl<layout, finalize, fidelity, hifi2_dest_scratch>(
+        IN0_DESC.shape.face_r_dim, dst_index, kt_dim, ct_dim, in1_num_faces);
 }

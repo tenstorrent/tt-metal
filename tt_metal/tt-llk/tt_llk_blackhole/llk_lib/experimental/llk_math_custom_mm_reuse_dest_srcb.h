@@ -11,6 +11,7 @@
 #include "ckernel_template.h"
 #include "cmath_common.h"
 #include "experimental/llk_custom_mm_common.h"
+#include "experimental/llk_math_custom_mm.h"
 #include "hal/cfg.h"
 #include "hal/counters/rwc.h"
 #include "hal/fpu.h"
@@ -67,7 +68,7 @@ inline __attribute__((always_inline)) void custom_mm_reuse_set_dest_offset(const
 // - rt_dim: 1
 // - nt_dim: 1 to 16
 // - kt_dim: any integer from 1 to 256 (inclusive)
-// - fidelity: LoFi only
+// - fidelity: LoFi only (the producing custom_mm may be HiFi2, see CUSTOM_MM_REUSE_REPLAY_OFFSET)
 
 inline void custom_mm_reuse_dest_srcb_configure_addrmod()
 {
@@ -89,19 +90,40 @@ inline void custom_mm_reuse_dest_srcb_configure_addrmod()
 // FPU half of the math replay buffer: [replay_buf_offset, replay_buf_offset + 16).
 constexpr std::uint32_t CUSTOM_MM_REUSE_FPU_REPLAY_LEN = 16;
 constexpr std::uint32_t CUSTOM_MM_REUSE_REPLAY_LEN     = 4;
-// Top-anchored so custom_mm's program, which sits at the window base, cannot overwrite
-// it.  That is what lets this one load before the first matmul instead of between them.
+// Top-anchored (slots 12..15 of the FPU half) so a LoFi custom_mm program, which sits at the window base (at most 11
+// slots: a full in1 tile with 8-row in0 faces), cannot overwrite it.  That is what lets this one load before the first
+// matmul instead of between them.
+// A HiFi2 custom_mm program takes 13 to 16 slots, so it and this program overwrite each other.  Around a HiFi2
+// custom_mm, load this program after the matmul (load_replay = true) and re-run _llk_math_custom_mm_init_ before the
+// next custom_mm call; _replay_init_ ahead of the matmul is not supported.  Under LLK asserts both orders are checked:
+// this op asserts no custom_mm program load has reached its slots since it loaded, and custom_mm asserts its init ran
+// again.
 constexpr std::uint32_t CUSTOM_MM_REUSE_REPLAY_OFFSET = ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_FPU_REPLAY_LEN - CUSTOM_MM_REUSE_REPLAY_LEN;
-// custom_mm's longest program is a full in1 tile with 8-row in0 faces.
 static_assert(
-    CUSTOM_MM_REUSE_REPLAY_OFFSET >= ckernel::math::replay_buf_offset + ckernel::custom_mm_replay_buf_len(8, ckernel::MAX_NUM_FACES),
-    "replay program overlaps custom_mm's at the window base");
+    CUSTOM_MM_REUSE_REPLAY_OFFSET >= custom_mm_replay_end(ckernel::MathFidelity::LoFi), "replay program overlaps custom_mm's LoFi one at the window base");
 static_assert(
     CUSTOM_MM_REUSE_REPLAY_OFFSET + CUSTOM_MM_REUSE_REPLAY_LEN <= ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_FPU_REPLAY_LEN,
     "replay program runs past the FPU half of the math replay window");
+static_assert(
+    custom_mm_replay_end(ckernel::MathFidelity::HiFi2) <= ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_FPU_REPLAY_LEN,
+    "custom_mm's HiFi2 program runs past the FPU half of the math replay window");
+
+// Under LLK asserts: this program is about to overwrite the top of the FPU replay half.  A HiFi2 custom_mm, whose
+// program reaches there, must run its init again before its next call, and custom_mm program loads count from here.
+inline void custom_mm_reuse_dest_srcb_note_replay_load()
+{
+    const std::uint32_t mode = llk_assert_custom_mm_math_mode;
+    const bool hifi2         = (mode & 0xff) == static_cast<std::uint32_t>(ckernel::MathFidelity::HiFi2);
+    if (hifi2 && custom_mm_replay_end(ckernel::MathFidelity::HiFi2) > CUSTOM_MM_REUSE_REPLAY_OFFSET)
+    {
+        llk_assert_custom_mm_math_mode = CUSTOM_MM_MATH_MODE_REPLAY_OVERWRITTEN;
+    }
+    llk_assert_custom_mm_replay_end = 0;
+}
 
 inline void custom_mm_reuse_dest_srcb_configure_mop()
 {
+    LLK_ASSERT_BLOCK(custom_mm_reuse_dest_srcb_note_replay_load());
     // One output tile = 4 MVMULs (2 SrcA faces along K x 2 along N), all
     // accumulating into the 16 DEST rows of that tile.
     hal::replay::record<hal::replay::BufferRange {CUSTOM_MM_REUSE_REPLAY_OFFSET, CUSTOM_MM_REUSE_REPLAY_LEN}>(
@@ -154,6 +176,10 @@ inline void _llk_math_custom_mm_reuse_dest_srcb_(
     static_assert(
         in0_tile_r_dim == 1 || in0_tile_r_dim == 2 || in0_tile_r_dim == 4 || in0_tile_r_dim == 8,
         "custom_mm_reuse_dest_srcb: in0 tile height must be 1, 2, 4 or 8");
+
+    LLK_ASSERT(
+        llk_assert_custom_mm_replay_end <= CUSTOM_MM_REUSE_REPLAY_OFFSET,
+        "custom_mm_reuse_dest_srcb: a HiFi2 custom_mm init overwrote the replay program; load it after the matmul (load_replay = true)");
 
     const std::uint32_t dest_buffer_base = get_dest_buffer_base();
     namespace sync                       = hal::sync;

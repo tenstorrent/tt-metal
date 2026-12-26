@@ -2361,7 +2361,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_transpose": "perf_unpack_transpose"},
     },
     "perf_custom_mm": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "c_dimm",
             "clear_src",
@@ -2383,6 +2383,7 @@ PERF_TEST_SCHEMAS = {
             "k_dimm",
             "loop_factor",
             "marker",
+            "math_fidelity",
             "num_calls",
             "num_faces",
             "num_faces_A",
@@ -2396,9 +2397,10 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_custom_mm": "perf_custom_mm"},
+        "column_defaults": {"math_fidelity": "MathFidelity.LoFi"},
     },
     "perf_custom_mm_reuse_dest_srcb": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -2411,6 +2413,7 @@ PERF_TEST_SCHEMAS = {
             "in0_tile_r_dim",
             "loop_factor",
             "marker",
+            "math_fidelity",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
@@ -2423,6 +2426,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_custom_mm_reuse_dest_srcb": "perf_custom_mm_reuse_dest_srcb"
         },
+        "column_defaults": {"math_fidelity": "MathFidelity.LoFi"},
     },
     "perf_sdpa_custom_mm_reuse_dest_srcb": {
         "version": 1,
