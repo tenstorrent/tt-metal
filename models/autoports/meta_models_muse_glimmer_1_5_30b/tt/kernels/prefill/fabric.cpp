@@ -17,7 +17,6 @@ using Hdr = tt::tt_fabric::LowLatencyPacketHeader;
 constexpr uint32_t NCL = 52, NB = 8, PKT = 8192, QB = 2 * R * 2048;  // clients, ring slots, packet, quarter bytes
 
 void kernel_main() {
-    if (DBG & 8) return;
     using namespace tt::tt_fabric;
     size_t a = 0;
     const uint32_t sync = get_arg_val<uint32_t>(a++);
@@ -48,7 +47,7 @@ void kernel_main() {
     uint8_t st[NCL], pk[NCL];  // job index within the current all-reduce; packet within the job
     uint16_t round[NCL];
     for (uint32_t i = 0; i < NCL; ++i) st[i] = pk[i] = 0, round[i] = 0;
-    const uint32_t rounds = 2 * NL * NH;
+    const uint32_t rounds = 2 * NL;
     uint32_t done = 0, cur = 0, rd = 0, sent = 0, freed = 0;  // packets read / sent / left L1
     const uint32_t up1 = dir == 0 ? (me + 1) & 3 : (me + 3) & 3, up2 = (me + 2) & 3;
     while (done < NCL * rounds || sent < rd) {
@@ -64,10 +63,8 @@ void kernel_main() {
                 if (rd_word(sync + 16 * (8 + c)) < 2u * round[c] + (st[c] == 2 ? 2 : 1)) continue;
                 const uint32_t q = st[c] == 0 ? up1 : up2, off = pk[c] * PKT;
                 const uint32_t len = QB - off < PKT ? QB - off : PKT, k = rd % NB;
-                const uint32_t hf = round[c] & (NH - 1), set = hf * 4 * QB;  // the half-chunk's buffers
-                const uint32_t src = set + (st[c] == 2 ? ar + O_AGR + me * QB : ar + O_ARO + q * QB);
-                const uint32_t dst = set + (st[c] == 2 ? ar + O_AGR : ar + O_RSI) + me * QB + off;
-                const uint32_t cnt = sync + 16 * ((st[c] == 2 ? 1 : 0) + hf * 5);
+                const uint32_t src = st[c] == 2 ? ar + O_AGR + me * QB : ar + O_ARO + q * QB;
+                const uint32_t dst = (st[c] == 2 ? ar + O_AGR : ar + O_RSI) + me * QB + off;
                 noc_async_read_set_trid(1 + k);
                 noc_async_read_one_packet_set_state<true>(at_xy(cl[c], 0), len, 1);
                 noc_async_read_one_packet_with_state_with_trid<false, false>(at_xy(cl[c], 0), src + off, ring + k * PKT, 1 + k);
@@ -77,7 +74,7 @@ void kernel_main() {
                 h[k]->to_noc_fused_unicast_write_atomic_inc(
                     NocUnicastAtomicIncFusedCommandHeader{
                         safe_get_noc_addr(cl[c] & 0xFF, cl[c] >> 8, dst, 0),
-                        safe_get_noc_addr(cl[c] & 0xFF, cl[c] >> 8, cnt, 0), 1, false},
+                        safe_get_noc_addr(cl[c] & 0xFF, cl[c] >> 8, sync + 16 * (st[c] == 2 ? 1 : 0), 0), 1, false},
                     len);
                 const bool last = off + len == QB;
                 fifo[k] = {static_cast<uint8_t>(c), last, static_cast<uint16_t>(len)};
@@ -97,7 +94,7 @@ void kernel_main() {
                 const uint32_t len = fifo[k].len;
                 conn.send_payload_without_header_non_blocking_from_address(ring + k * PKT, len);
                 conn.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(h[k]), sizeof(Hdr));
-                if (fifo[k].last) inc_xy(cl[fifo[k].c], sync + 16 * 7 + 4 * dir);
+                if (fifo[k].last) inc_xy(cl[fifo[k].c], get_semaphore(SEM_PULL));
                 sent++;
             }
         }

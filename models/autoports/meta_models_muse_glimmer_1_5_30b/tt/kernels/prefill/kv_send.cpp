@@ -5,7 +5,6 @@
 // 96 attention cores release the ring half by half (two semaphores, by the parity of the half).
 #include "dm.hpp"
 void kernel_main() {
-    if (DBG & 8) return;
     const uint32_t x0 = get_arg_val<uint32_t>(0), y0 = get_arg_val<uint32_t>(1), x1 = get_arg_val<uint32_t>(2), y1 = get_arg_val<uint32_t>(3);
     const uint32_t listb = get_common_arg_val<uint32_t>(0);
     const InterleavedAddrGen<true> gl = {.bank_base_address = listb, .page_size = LIST_BYTES};
@@ -14,8 +13,7 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     uint32_t total = 0;
-    for (uint32_t l = 0; l < NL; ++l)
-        for (uint32_t h = 0; h < NH; ++h) total += rd_word(tmp + 20 * h + 4 * ((L0 + l) % 4 == 3));
+    for (uint32_t l = 0; l < NL; ++l) total += rd_word(tmp + 4 * (2 + ((L0 + l) % 4 == 3)));
     const uint32_t base = get_read_ptr(CB_KV);
     vu32* word = sem_ptr(SEM_KVN);
     const uint64_t fl = get_noc_multicast_addr(x1, y1, x0, y0, get_semaphore(SEM_KVN));

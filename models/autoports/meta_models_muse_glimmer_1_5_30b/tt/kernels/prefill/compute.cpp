@@ -30,14 +30,10 @@ constexpr uint32_t BC = O_BC / 4096, NW = O_NW / 4096, QIN = O_Q / 4096, GIN = O
 constexpr uint32_t MRG = O_MRG / 4096, QN = O_NUM / 4096;
 constexpr uint32_t XN = O_XN / 2048, CST = O_CST / 2048, CS = O_CS / 2048, ARO = O_ARO / 2048, RSI = O_RSI / 2048;
 constexpr uint32_t AGR = O_AGR / 2048, Q2 = O_Q2 / 2048, P4 = O_P4 / 2048;
-constexpr uint32_t XH = 8 * R, ARH = 8 * R, CSH = 4 * R, QH = 4 * R;  // tiles per half-chunk in X, the all-reduce buffers, CS, Q / G
 constexpr uint32_t J = CST + 8, M_LT = 9, M_UT = 10, M_Z = 11;  // constant tiles: rows of ones 0..7, all ones, masks
 
-// Out of line: the program must fit the 69 KB kernel-config ring.
-#define OUTLINE __attribute__((noinline))
-
 template <ckernel::MathFidelity F>
-OUTLINE void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt) {
+ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt) {
     reconfig_data_format<SrcOrder::Reverse>(in0, in1);
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, rt, kt)));
     MATH((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, transpose, ct, rt)));
@@ -48,34 +44,30 @@ ALWI void mm(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst,
     UNPACK(({ for (uint32_t k = 0; k < steps; ++k) llk_unpack_AB_matmul(in0, in1, i0 + k, i1 + k * stride, ct, rt, kt); }));
     MATH((llk_math_matmul<F, MM_THROTTLE>(dst, ct, rt, steps)));
 }
-OUTLINE void out_fmt(uint32_t cb) { pack_reconfig_data_format(cb); }
-OUTLINE void bin_fmt(uint32_t a, uint32_t b) { reconfig_data_format(a, b); }
+ALWI void out_fmt(uint32_t cb) { pack_reconfig_data_format(cb); }
+ALWI void bin_fmt(uint32_t a, uint32_t b) { reconfig_data_format(a, b); }
 ALWI void to_pack() { tile_regs_commit(); tile_regs_wait(); }
 ALWI void put(uint32_t dst, uint32_t cb, uint32_t idx) { pack_tile<true>(dst, cb, idx); }
 ALWI void td_wait() { cb_wait_front(CB_TD, 1); cb_pop_front(CB_TD, 1); }
 ALWI void tc_push() { cb_reserve_back(CB_TC, 1); cb_push_back(CB_TC, 1); }
 // everything packed so far is in L1 before the unpacker goes on
-OUTLINE void packed() { cb_reserve_back(CB_TP, 1); cb_push_back(CB_TP, 1); cb_wait_front(CB_TP, 1); cb_pop_front(CB_TP, 1); }
-OUTLINE void copy_fmt() { reconfig_data_format_srca(CB_D32); copy_init(CB_D32); }
+ALWI void packed() { cb_reserve_back(CB_TP, 1); cb_push_back(CB_TP, 1); cb_wait_front(CB_TP, 1); cb_pop_front(CB_TP, 1); }
+ALWI void copy_fmt() { reconfig_data_format_srca(CB_D32); copy_init(CB_D32); }
 
 ALWI uint32_t ctl(uint32_t w) { return read_tile_value(CB_A32, O_CTRL / 4096, w); }
 
-uint32_t s, team, me, role, h0, H = 0;  // H: the half-chunk being worked on
+uint32_t s, team, me;
+uint32_t wi = 0;  // tile offset of the next weight inside the CB's front group
 
-// tile (row i, column c) of the reduce-scatter layout: quarter c / 2, then rows, then 2 columns
-constexpr uint32_t qi(uint32_t i, uint32_t c) { return (c / 2) * 2 * R + i * 2 + (c & 1); }
-
-// sums of squares of each token over `cols` tiles from tile `base` of CB_A32, row by row, or over the 8 tiles of the
-// reduce-scatter layout in CB_A16 (cols = 0): SQ (one tile per row) -> U (row i = the 32 tokens of tile row i)
-OUTLINE void token_sums(uint32_t base, uint32_t cols) {
-    const uint32_t cb = cols ? CB_A32 : CB_A16;
-    auto idx = [&](uint32_t i, uint32_t c) { return base + (cols ? i * cols + c : qi(i, c)); };
+// sums of squares of each token over `cols` tiles: SQ (one tile per row) -> U (row i = the 32 tokens of tile row i)
+template <typename F>
+ALWI void token_sums(uint32_t cb, uint32_t cols, F idx) {
     bin_fmt(cb, cb);
     mul_init(cb, cb, true);
     out_fmt(CB_A32);
     for (uint32_t i = 0; i < R; ++i) {
         tile_regs_acquire();
-        for (uint32_t c = 0; c < (cols ? cols : 8); ++c) mul_tiles(cb, cb, idx(i, c), idx(i, c), 0);
+        for (uint32_t c = 0; c < cols; ++c) mul_tiles(cb, cb, idx(i, c), idx(i, c), 0);
         to_pack();
         put(0, CB_A32, SQ + i);
         tile_regs_release();
@@ -83,7 +75,7 @@ OUTLINE void token_sums(uint32_t base, uint32_t cols) {
     packed();
 }
 // U -> team reduction -> BC (one tile per row: every column = 1 / rms of the token)
-OUTLINE void norm_scale(uint32_t eps) {
+void norm_scale(uint32_t eps) {
     mm_init<HIFI4>(CB_A16, CB_A32, 1, 1, 1, 1);
     out_fmt(CB_A32);
     tile_regs_acquire();
@@ -121,14 +113,14 @@ OUTLINE void norm_scale(uint32_t eps) {
 constexpr uint32_t EPS5 = 0x3727c5ac, EPS8 = 0x322bcc77;  // 1e-5, 1e-8
 
 // out = X * BC, 4 tiles per DEST section
-OUTLINE void scale_x(uint32_t cb_out, uint32_t out) {
+void scale_x(uint32_t cb_out, uint32_t out) {
     bin_fmt(CB_A32, CB_A32);
     mul_init(CB_A32, CB_A32, true);
     out_fmt(cb_out);
     for (uint32_t i = 0; i < R; ++i) {
         for (uint32_t c = 0; c < 8; c += 4) {
             tile_regs_acquire();
-            for (uint32_t t = 0; t < 4; ++t) mul_tiles(CB_A32, CB_A32, X + H * XH + i * 8 + c + t, BC + i, t);
+            for (uint32_t t = 0; t < 4; ++t) mul_tiles(CB_A32, CB_A32, X + i * 8 + c + t, BC + i, t);
             to_pack();
             for (uint32_t t = 0; t < 4; ++t) put(t, cb_out, out + i * 8 + c + t);
             tile_regs_release();
@@ -136,92 +128,63 @@ OUTLINE void scale_x(uint32_t cb_out, uint32_t out) {
     }
 }
 void pre_norm() {
-    token_sums(X + H * XH, 8);
+    token_sums(CB_A32, 8, [](uint32_t i, uint32_t c) { return X + i * 8 + c; });
     norm_scale(EPS5);
     scale_x(CB_A16, XN);
     tc_push();
 }
 
-// groups of n tiles left before a ring wraps, seen from its read pointer (unpack thread)
-ALWI uint32_t groups_left(uint32_t cb, uint32_t n) {
-    uint32_t left = 0;
-    UNPACK(({
-        const auto& c = get_local_cb_interface(cb);
-        left = (c.fifo_limit - c.fifo_rd_ptr) / (n * c.fifo_page_size);
-    }));
-    return left;
-}
-// tile index of group g behind the read pointer
-ALWI uint32_t at_group(uint32_t g, uint32_t left) { return g * 24 - (g >= left ? W_SLOTS * 24 : 0); }
-
-// Sum over `n` ring blocks of [R, ks] x [ks, cols], added up in P + base. k0: K-tile behind the weight CB's read pointer where its weights start (those of the blocks are contiguous).
+// SUMMA matmul: nb activation blocks of ks K-tiles x R rows, cols output columns -> fp32 sums at P + base.
 template <ckernel::MathFidelity F>
-OUTLINE void mm_block(uint32_t ks, uint32_t cols, uint32_t k0, uint32_t base, uint32_t n) {
-    const uint32_t ct = cols == 8 ? 4 : 3, kg = 24 / cols, left = groups_left(CB_W, 24);
-    const uint32_t bleft = groups_left(CB_IN, 8 * R);
-    for (uint32_t i = 0; i < R; ++i) {
-        for (uint32_t c = 0; c < cols; c += ct) {
-            tile_regs_acquire();
-            for (uint32_t q = 0; q < n; ++q) {
-                const uint32_t in = (q - (q >= bleft ? IN_SLOTS : 0)) * 8 * R + i * ks;
-                for (uint32_t k = 0; k < ks && !(DBG & 1);) {  // DBG: bounds for PREFILL.md, 1 no products, 2 no weight stream
-                    const uint32_t kk = k0 + q * ks + k, o = kk % kg, m = kg - o < ks - k ? kg - o : ks - k;
-                    mm<F>(CB_IN, CB_W, in + k, at_group(kk / kg, left) + o * cols + c, 0, ct, 1, ks, m, cols);
-                    k += m;
-                }
-            }
-            to_pack();
-            for (uint32_t t = 0; t < ct; ++t) put(t, CB_A32, P + base + i * cols + c + t);
-            tile_regs_release();
-        }
-    }
-}
-ALWI void w_wait(uint32_t groups) { if (!(DBG & 2)) cb_wait_front(CB_W, groups * 24); }
-ALWI void w_pop(uint32_t groups) { if (!(DBG & 2)) cb_pop_front(CB_W, groups * 24); }
-// Matmul over the activation ring: 26 blocks of ks K-tiles; `sets` weight matrices of `cols` columns share them, their
-// groups interleaved block by block (weights.cpp). n: ring blocks per DEST section, more than one only for one matrix.
-template <ckernel::MathFidelity F>
-void mm_ring(uint32_t ks, uint32_t cols, uint32_t sets, uint32_t n) {
-    const uint32_t gb = ks * cols / 24;  // groups per block and matrix
-    mm_init<F>(CB_IN, CB_W, 0, cols == 8 ? 4 : 3, 1, ks);
+void mm_stage(uint32_t nb, uint32_t ks, uint32_t cols, uint32_t base, uint32_t ntiles) {
+    const uint32_t ct = cols == 8 ? 4 : 3;
+    const uint32_t kg = 24 / cols;  // K-tiles per weight group
+    mm_init<F>(CB_IN, CB_W, 0, ct, 1, 8);
     out_fmt(CB_A32);
     pack_reconfig_l1_acc(0);
-    for (uint32_t b = 0; b < 26; b += n) {
-        cb_wait_front(CB_IN, n * 8 * R);
-        for (uint32_t m = 0; m < sets; ++m) {
-            w_wait(n * gb);
-            mm_block<F>(ks, cols, 0, m * cols * R, n);
-            w_pop(n * gb);
-        }
-        if (b == 0) pack_reconfig_l1_acc(1);
-        cb_pop_front(CB_IN, n * 8 * R);
-    }
-    pack_reconfig_l1_acc(0);
-}
-// o_proj: 8 blocks of 4 K-tiles from head h0 on, 3 K-tiles to a group, the last group of head 7 padded
-template <ckernel::MathFidelity F>
-void mm_o() {
-    const uint32_t n = (4 * h0) % 3 ? 12 : 11;
-    mm_init<F>(CB_IN, CB_W, 0, 4, 1, 4);
-    out_fmt(CB_A32);
-    pack_reconfig_l1_acc(0);
-    uint32_t k = (4 * h0) % 3, popped = 0;  // K position in the group sequence
-    for (uint32_t b = 0; b < 8; ++b) {
+    uint32_t k0 = 0, popped = 0;  // K position of this block; groups popped
+    for (uint32_t b = 0; b < nb; ++b, k0 += ks) {
         cb_wait_front(CB_IN, 8 * R);
-        w_wait((k + 4 + 2) / 3 - popped);
-        mm_block<F>(4, 8, k - 3 * popped, 0, 1);
+        const uint32_t g1 = (k0 + ks + kg - 1) / kg;
+        cb_wait_front(CB_W, (g1 - popped) * 24);
+        // the ring may wrap between groups: tile index of group g relative to the read pointer
+        uint32_t left = 0;
+        UNPACK(({
+            const auto& c = get_local_cb_interface(CB_W);
+            left = (c.fifo_limit - c.fifo_rd_ptr) / (24 * c.fifo_page_size);
+        }));
+        for (uint32_t i = 0; i < R; ++i) {
+            for (uint32_t c = 0; c < cols; c += ct) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < ks;) {
+                    const uint32_t kk = k0 + k, g = kk / kg - popped, o = kk % kg;
+                    const uint32_t n = kg - o < ks - k ? kg - o : ks - k;
+                    uint32_t wb = g * 24;
+                    UNPACK(({ if (g >= left) wb -= W_SLOTS * 24; }));
+                    mm<F>(CB_IN, CB_W, i * ks + k, wb + o * cols + c, 0, ct, 1, ks, n, cols);
+                    k += n;
+                }
+                to_pack();
+                for (uint32_t t = 0; t < ct; ++t) put(t, CB_A32, P + base + i * cols + c + t);
+                tile_regs_release();
+            }
+        }
         if (b == 0) pack_reconfig_l1_acc(1);
-        k += (h0 + b) % 8 == 7 ? 5 : 4;
-        const uint32_t full = b == 7 ? n : k / 3;
         cb_pop_front(CB_IN, 8 * R);
-        w_pop(full - popped);
-        popped = full;
+        const uint32_t full = b + 1 == nb ? ntiles / 24 : (k0 + ks) / kg;
+        if (full > popped) {
+            cb_pop_front(CB_W, (full - popped) * 24);
+            popped = full;
+        }
     }
     pack_reconfig_l1_acc(0);
 }
 
-// partial at P -> the reduce-scatter's buffers of this half-chunk
-void ar_pack() {
+// tile (row i, column c) of the reduce-scatter layout: quarter c / 2, then rows, then 2 columns
+constexpr uint32_t qi(uint32_t i, uint32_t c) { return (c / 2) * 2 * R + i * 2 + (c & 1); }
+
+// partial at P -> chip sums at AGR (reduce-scatter + all-gather over fabric), added to x as a normed update
+void reduce_and_add() {
     copy_fmt();
     out_fmt(CB_A16);
     for (uint32_t i = 0; i < R; ++i) {
@@ -231,36 +194,30 @@ void ar_pack() {
             to_pack();
             for (uint32_t t = 0; t < 4; ++t) {
                 const uint32_t q = (c + t) / 2;
-                put(t, CB_A16, H * ARH + (q == me ? RSI + me * 2 * R + i * 2 + (t & 1) : ARO + qi(i, c + t)));
+                put(t, CB_A16, q == me ? RSI + me * 2 * R + i * 2 + (t & 1) : ARO + qi(i, c + t));
             }
             tile_regs_release();
         }
     }
-    packed();
     tc_push();
-}
-// the four chips' quarters -> this chip's quarter of the sum
-void ar_sum(uint32_t h) {
     td_wait();
     bin_fmt(CB_A16, CB_A16);
     add_init(CB_A16, CB_A16, true);
-    out_fmt(CB_A16);
-    const uint32_t in0 = h * ARH + RSI, out = h * ARH + AGR + me * 2 * R;
     for (uint32_t t = 0; t < 2 * R; t += 2) {
         tile_regs_acquire();
         for (uint32_t d = 0; d < 2; ++d) {
-            add_tiles(CB_A16, CB_A16, in0 + t + d, in0 + 2 * R + t + d, d);
-            add_tiles(CB_A16, CB_A16, in0 + 4 * R + t + d, in0 + 6 * R + t + d, d);
+            add_tiles(CB_A16, CB_A16, RSI + t + d, RSI + 2 * R + t + d, d);
+            add_tiles(CB_A16, CB_A16, RSI + 4 * R + t + d, RSI + 6 * R + t + d, d);
         }
         to_pack();
-        for (uint32_t d = 0; d < 2; ++d) put(d, CB_A16, out + t + d);
+        for (uint32_t d = 0; d < 2; ++d) put(d, CB_A16, AGR + me * 2 * R + t + d);
         tile_regs_release();
     }
     tc_push();
+    td_wait();
 }
-void post_norm() {
-    td_wait();  // all-gather complete
-    token_sums(AGR + H * ARH, 0);
+void post_norm(uint32_t which) {
+    token_sums(CB_A16, 8, [](uint32_t i, uint32_t c) { return AGR + qi(i, c); });
     norm_scale(EPS8);
     // S = (1 / rms) x (1 + w): row 0 of the weight tiles against column 0 of BC
     mm_init<HIFI4>(CB_A32, CB_A32, 0, 4, 1, 1);
@@ -280,9 +237,9 @@ void post_norm() {
     for (uint32_t i = 0; i < R; ++i) {
         for (uint32_t c = 0; c < 8; c += 4) {
             tile_regs_acquire();
-            for (uint32_t t = 0; t < 4; ++t) mul_tiles(CB_A32, CB_A16, P + i * 8 + c + t, AGR + H * ARH + qi(i, c + t), t);
+            for (uint32_t t = 0; t < 4; ++t) mul_tiles(CB_A32, CB_A16, P + i * 8 + c + t, AGR + qi(i, c + t), t);
             to_pack();
-            for (uint32_t t = 0; t < 4; ++t) put(t, CB_A32, X + H * XH + i * 8 + c + t);
+            for (uint32_t t = 0; t < 4; ++t) put(t, CB_A32, X + i * 8 + c + t);
             tile_regs_release();
         }
     }
@@ -293,7 +250,7 @@ void post_norm() {
 // q or k of the core's rows: rms over 128 dims, scale, rope -> Q2 (bf16) or KO (bfp8)
 template <uint32_t QK_SCALE, uint32_t QK_EPS>
 void qk_norm(bool rope, uint32_t cb_out, uint32_t out) {
-    token_sums(QIN + H * QH, 4);
+    token_sums(CB_A32, 4, [](uint32_t i, uint32_t c) { return QIN + i * 4 + c; });
     mm_init<HIFI4>(CB_A32, CB_A16, 0, 1, 1, 1);
     for (uint32_t i = 0; i < R; ++i) {
         tile_regs_acquire();
@@ -311,7 +268,7 @@ void qk_norm(bool rope, uint32_t cb_out, uint32_t out) {
     out_fmt(rope ? CB_A32 : cb_out);
     for (uint32_t i = 0; i < R; ++i) {
         tile_regs_acquire();
-        for (uint32_t d = 0; d < 4; ++d) mul_tiles(CB_A32, CB_A32, QIN + H * QH + i * 4 + d, BC + i, d);
+        for (uint32_t d = 0; d < 4; ++d) mul_tiles(CB_A32, CB_A32, QIN + i * 4 + d, BC + i, d);
         to_pack();
         for (uint32_t d = 0; d < 4; ++d) put(d, rope ? CB_A32 : cb_out, (rope ? QN : out) + i * 4 + d);
         tile_regs_release();
@@ -322,7 +279,7 @@ void qk_norm(bool rope, uint32_t cb_out, uint32_t out) {
         out_fmt(cb_out);
         for (uint32_t i = 0; i < R; ++i) {
             for (uint32_t d = 0; d < 2; ++d) {
-                const uint32_t a = QN + i * 4 + d, b = a + 2, c = CS + H * CSH + i * 4 + d, sn = c + 2;
+                const uint32_t a = QN + i * 4 + d, b = a + 2, c = CS + i * 4 + d, sn = c + 2;
                 mul_init(CB_A32, CB_A16, true);
                 tile_regs_acquire();
                 mul_tiles(CB_A32, CB_A16, a, c, 0);
@@ -343,141 +300,11 @@ void qk_norm(bool rope, uint32_t cb_out, uint32_t out) {
     }
 }
 
-struct Seg { uint32_t p0, p1; };
-struct Rows { uint32_t nseg, pos[R], seg_of[R]; Seg seg[R]; } rows[NH];  // a half has R blocks, so at most R segments
+struct Seg { uint32_t p0, p1; } seg[8];
+uint32_t nseg, row_pos[R], row_seg[R];
 
-// 2^(m - 1) = C0 + C1 m + C2 m^2 on [1, 2), relative error 1.8e-3
-constexpr uint32_t EXP_C2 = 0x3eac3526, EXP_C1 = 0xbc69e658, EXP_C0 = 0x3f2df91e;
-#ifdef TRISC_PACK
-// exp(x), |x| < 88, with 1.4e-3 rms relative error before the bf16 rounding (2.1e-3 after; the exact exp rounded to bf16
-// has 1.7e-3): z = round(256 (x / ln2 + 127)) holds exponent and 8 mantissa bits, a quadratic in m = 1 + frac corrects
-// 1 + frac to 2^frac. Two vectors interleaved, 10 instructions each. Runs on the pack thread.
-inline void fast_exp_init() {  // ADDR_MOD_6 / 7: the pack thread's invariants, dest += 2 / 0
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG12, 0x43b8, 0xaa3b);  // 256 / ln2
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG13, 0x46fe, 0x0000);  // 256 * 127
-    sfpu::_sfpu_load_config32_(p_sfpu::LREG14, EXP_C2 >> 16, EXP_C2 & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, EXP_C1 >> 16);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, EXP_C1 & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, EXP_C0 >> 16);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, EXP_C0 & 0xFFFF);
-    load_replay_buf<NoExec>(0, 20, [] {
-        constexpr uint32_t A = p_sfpu::LREG0, A1 = p_sfpu::LREG1, A2 = p_sfpu::LREG2;
-        constexpr uint32_t B = p_sfpu::LREG3, B1 = p_sfpu::LREG4, B2 = p_sfpu::LREG5;
-        TTI_SFPLOAD(A, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
-        TTI_SFPLOAD(B, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
-        TTI_SFPMAD(A, p_sfpu::LREG12, p_sfpu::LREG13, A, 0);
-        TTI_SFPMAD(B, p_sfpu::LREG12, p_sfpu::LREG13, B, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, A, A, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, B, B, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT16);
-        TTI_SFPSHFT(15, 0, A, 1);
-        TTI_SFPSHFT(15, 0, B, 1);
-        TTI_SFPSETEXP(127, A, A1, 1);  // m
-        TTI_SFPSETEXP(127, B, B1, 1);
-        TTI_SFPMAD(A1, p_sfpu::LREG14, p_sfpu::LREG6, A2, 0);
-        TTI_SFPMAD(B1, p_sfpu::LREG14, p_sfpu::LREG6, B2, 0);
-        TTI_SFPMAD(A2, A1, p_sfpu::LREG7, A1, 0);
-        TTI_SFPMAD(B2, B1, p_sfpu::LREG7, B1, 0);
-        TTI_SFPSETEXP(0, A1, A, 2);  // mantissa of 2^frac under the exponent bits of z
-        TTI_SFPSETEXP(0, B1, B, 2);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, A, A, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_EVEN, 0, p_sfpu::LCONST_0, B, B, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        TTI_SFPSTORE(A, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-        TTI_SFPSTORE(B, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
-    });
-}
-inline void fast_exp_face() {
-    TTI_REPLAY(0, 20, 0, 0);
-    TTI_REPLAY(0, 20, 0, 0);
-    TTI_REPLAY(0, 20, 0, 0);
-    TTI_REPLAY(0, 20, 0, 0);
-}
-#endif
-ALWI void exp_init() {
-#if EXP_FAST
-    PACK((fast_exp_init()));
-#else
-    exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
-#endif
-}
-ALWI void exp_tiles(uint32_t n) {  // DEST tiles 0..n-1, before they are packed
-#if EXP_FAST
-    PACK(({ for (uint32_t t = 0; t < n; ++t) _llk_math_eltwise_unary_sfpu_params_(fast_exp_face, t, VectorMode::RC); }));
-#else
-    for (uint32_t t = 0; t < n; ++t) exp_packthread_tile<false, false, InputClamping::ClampToNegative, 8, false>(t);
-#endif
-    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-}
-
-// home core of a head, sigmoid(gate) -> G. On the math thread, so the pack thread's exp must be finished.
-void gate_sigmoid() {
-    packed();
-    copy_fmt();
-    out_fmt(CB_A32);
-    pack_reconfig_l1_acc(0);
-    for (uint32_t t = 0; t < 4 * R; t += 4) {
-        tile_regs_acquire();
-        for (uint32_t d = 0; d < 4; ++d) copy_tile(CB_D32, GIN + H * QH + t + d, d);
-        sigmoid_tile_init();
-        for (uint32_t d = 0; d < 4; ++d) sigmoid_tile(d);
-        to_pack();
-        for (uint32_t d = 0; d < 4; ++d) put(d, CB_A32, GIN + H * QH + t + d);
-        tile_regs_release();
-    }
-    packed();
-}
-// home core of a head: the three shares -> sum(e v) * (sigmoid(gate) / sum(e)) -> xn (K-tiles of o_proj)
-void merge_heads() {
-    td_wait();
-    copy_fmt();
-    out_fmt(CB_A32);
-    for (uint32_t i = 0; i < R; ++i) {
-        const uint32_t t = 4 * R + i;
-        tile_regs_acquire();
-        copy_tile(CB_D32, NUM + t, 0);
-        copy_tile(CB_D32, MRG + t, 1);
-        copy_tile(CB_D32, MRG + 5 * R + t, 2);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
-        add_binary_tile(0, 2, 0);
-        recip_tile_init();
-        recip_tile(0);
-        to_pack();
-        put(0, CB_A32, BC + i);
-        tile_regs_release();
-        copy_init(CB_D32);
-    }
-    packed();
-    bin_fmt(CB_A32, CB_A32);
-    mul_init(CB_A32, CB_A32, true);
-    const uint32_t f = QIN + H * QH;  // q has been used up
-    for (uint32_t i = 0; i < R; ++i) {
-        tile_regs_acquire();
-        for (uint32_t d = 0; d < 4; ++d) mul_tiles(CB_A32, CB_A32, GIN + H * QH + i * 4 + d, BC + i, d);
-        to_pack();
-        for (uint32_t d = 0; d < 4; ++d) put(d, CB_A32, f + i * 4 + d);
-        tile_regs_release();
-    }
-    packed();
-    out_fmt(CB_A16);
-    for (uint32_t i = 0; i < R; ++i) {
-        tile_regs_acquire();
-        for (uint32_t d = 0; d < 4; ++d) {
-            const uint32_t t = i * 4 + d;
-            mul_tiles(CB_A32, CB_A32, NUM + t, f + t, d);
-            mul_tiles(CB_A32, CB_A32, MRG + t, f + t, d);
-            mul_tiles(CB_A32, CB_A32, MRG + 5 * R + t, f + t, d);
-        }
-        to_pack();
-        for (uint32_t d = 0; d < 4; ++d) put(d, CB_A16, XN + i * 4 + d);
-        tile_regs_release();
-    }
-    tc_push();
-}
-
-// this core's share (head role / 3, KV blocks with position % 3 == role % 3): exp-weighted value sums and exp sums.
-// The exponential runs on the pack thread while the FPU works on the next tile row.
+// this core's share (head s / 3, KV blocks with position % 3 == s % 3): exp-weighted value sums and exp sums
 void attend(bool glob) {
-    const Rows& w = rows[H];
     out_fmt(CB_A32);
     for (uint32_t i = 0; i < 5 * R; ++i) {
         tile_regs_acquire();
@@ -485,52 +312,40 @@ void attend(bool glob) {
         put(0, CB_A32, NUM + i);
         tile_regs_release();
     }
-    exp_init();
+    exp_tile_init<EXP_APPROX>();
     for (uint32_t pass = 0; pass < 2; ++pass) {  // blocks of earlier calls, then this chunk's own
-        if (pass && role % 3 == 0) {  // while the chunk's own blocks are on their way
-            gate_sigmoid();
-            exp_init();
-        }
-        for (uint32_t g = 0; g < w.nseg; ++g) {
-            const uint32_t lo = glob ? 0 : (w.seg[g].p0 > 16 ? w.seg[g].p0 - 16 : 0);
-            for (uint32_t b = pass ? w.seg[g].p0 : lo; b < (pass ? w.seg[g].p1 : w.seg[g].p0); ++b) {
+        for (uint32_t g = 0; g < nseg; ++g) {
+            const uint32_t lo = glob ? 0 : (seg[g].p0 > 16 ? seg[g].p0 - 16 : 0);
+            for (uint32_t b = pass ? seg[g].p0 : lo; b < (pass ? seg[g].p1 : seg[g].p0); ++b) {
                 cb_wait_front(CB_KV, 32);
-                if (b % 3 == role % 3) {
-                    uint32_t live = 0, masked = 0;
-                    auto mask = [&](uint32_t i, uint32_t t) -> uint32_t {
-                        const int32_t e = static_cast<int32_t>(4 * b + t) - static_cast<int32_t>(w.pos[i]);
-                        return e > 0 ? M_Z : e == 0 ? M_LT : (!glob && e == -64) ? M_UT : (!glob && e < -64) ? M_Z : 0;
-                    };
+                if (b % 3 == s % 3) {
+                    uint32_t live = 0;
                     mm_init<ATT_FID>(CB_A16, CB_KV, 1, 4, 1, 4);
                     out_fmt(CB_A16);
                     pack_reconfig_l1_acc(0);
                     for (uint32_t i = 0; i < R; ++i) {
-                        const int32_t rel = static_cast<int32_t>(4 * b) - static_cast<int32_t>(w.pos[i]);
-                        if (w.seg_of[i] != g || rel > 0 || (!glob && rel + 3 < -64)) continue;
+                        const int32_t rel = static_cast<int32_t>(4 * b) - static_cast<int32_t>(row_pos[i]);
+                        if (row_seg[i] != g || rel > 0 || (!glob && rel + 3 < -64)) continue;
                         live |= 1u << i;
-                        for (uint32_t t = 0; t < 4; ++t) masked |= (mask(i, t) != 0) << i;
                         tile_regs_acquire();
                         mm<ATT_FID>(CB_A16, CB_KV, Q2 + i * 4, 0, 0, 4, 1, 4, 4, 4);
+                        exp_tile_init<EXP_APPROX>();
+                        for (uint32_t t = 0; t < 4; ++t) exp_tile<EXP_APPROX>(t);
+                        bool masked = false;
+                        for (uint32_t t = 0; t < 4; ++t) {
+                            const int32_t e = rel + static_cast<int32_t>(t);
+                            const uint32_t m = e > 0 ? M_Z : e == 0 ? M_LT : (!glob && e == -64) ? M_UT : (!glob && e < -64) ? M_Z : 0;
+                            if (m) {
+                                if (!masked) mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_A16);
+                                masked = true;
+                                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_A16, CST + m, t);
+                            }
+                        }
                         to_pack();
-                        exp_tiles(4);
                         for (uint32_t t = 0; t < 4; ++t) put(t, CB_A16, P4 + i * 4 + t);
                         tile_regs_release();
-                    }
-                    if (masked) {
-                        packed();
-                        bin_fmt(CB_A16, CB_A16);
-                        mul_init(CB_A16, CB_A16, true);
-                        for (uint32_t i = 0; i < R; ++i) {
-                            if (!(masked >> i & 1)) continue;
-                            tile_regs_acquire();
-                            for (uint32_t t = 0; t < 4; ++t) {
-                                const uint32_t m = mask(i, t);
-                                mul_tiles(CB_A16, CB_A16, P4 + i * 4 + t, m ? CST + m : J, t);
-                            }
-                            to_pack();
-                            for (uint32_t t = 0; t < 4; ++t) put(t, CB_A16, P4 + i * 4 + t);
-                            tile_regs_release();
-                        }
+                        if (masked) mm_init<ATT_FID>(CB_A16, CB_KV, 1, 4, 1, 4);
+                        else MATH((llk_math_matmul_init<ATT_FID, MM_THROTTLE>(CB_A16, CB_KV, 1, 4, 1)));
                     }
                     if (live) {
                         packed();
@@ -545,16 +360,16 @@ void attend(bool glob) {
                             for (uint32_t t = 0; t < 4; ++t) put(t, CB_A32, NUM + i * 4 + t);
                             tile_regs_release();
                         }
-                        // row sums of the same rounded values: ones have no low mantissa bits, so LoFi equals HiFi2
-                        mm_init<LOFI>(CB_A16, CB_A16, 0, 1, 1, 4);
+                        mm_init<ATT_FID>(CB_A16, CB_A16, 0, 1, 1, 4);
                         for (uint32_t i = 0; i < R; ++i) {
                             if (!(live >> i & 1)) continue;
                             tile_regs_acquire();
-                            mm<LOFI>(CB_A16, CB_A16, P4 + i * 4, J, 0, 1, 1, 4, 4, 0);
+                            mm<ATT_FID>(CB_A16, CB_A16, P4 + i * 4, J, 0, 1, 1, 4, 4, 0);
                             to_pack();
                             put(0, CB_A32, NUM + 4 * R + i);
                             tile_regs_release();
                         }
+                        packed();
                     }
                 }
                 cb_pop_front(CB_KV, 32);
@@ -565,6 +380,52 @@ void attend(bool glob) {
     packed();
     tc_push();
 }
+// home core of a head: the three shares -> sum(e v) / sum(e) * sigmoid(gate) -> xn (K-tiles of o_proj)
+void merge_heads() {
+    td_wait();
+    copy_fmt();
+    out_fmt(CB_A32);
+    auto sum3 = [](uint32_t t) {
+        copy_tile(CB_D32, NUM + t, 0);
+        copy_tile(CB_D32, MRG + t, 1);
+        copy_tile(CB_D32, MRG + 5 * R + t, 2);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        add_binary_tile(0, 2, 0);
+    };
+    for (uint32_t i = 0; i < R; ++i) {
+        copy_init(CB_D32);
+        tile_regs_acquire();
+        sum3(4 * R + i);
+        recip_tile_init();
+        recip_tile(0);
+        to_pack();
+        put(0, CB_A32, BC + i);
+        tile_regs_release();
+    }
+    packed();
+    out_fmt(CB_A16);
+    for (uint32_t i = 0; i < R; ++i) {
+        for (uint32_t d = 0; d < 4; ++d) {
+            copy_init(CB_D32);
+            tile_regs_acquire();
+            sum3(i * 4 + d);
+            copy_init(CB_D32);
+            copy_tile(CB_D32, BC + i, 1);
+            copy_tile(CB_D32, GIN + i * 4 + d, 2);
+            sigmoid_tile_init();
+            sigmoid_tile(2);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
+            mul_binary_tile(0, 2, 0);
+            to_pack();
+            put(0, CB_A16, XN + i * 4 + d);
+            tile_regs_release();
+        }
+    }
+    tc_push();
+}
+
 // silu(gate) * up -> xn (6 K-tiles of down_proj)
 void ffn_act() {
     copy_fmt();
@@ -591,111 +452,68 @@ void kernel_main() {
     s = get_arg_val<uint32_t>(0);
     team = get_arg_val<uint32_t>(1);
     me = get_arg_val<uint32_t>(2);
-    role = get_arg_val<uint32_t>(3);
-    h0 = get_arg_val<uint32_t>(4);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_IN, CB_W, CB_A32);
-    if (DBG & 8) {  // the weight stream alone
-        const uint32_t n = NL * NH * (156 + (s < 24 ? 26 : 0) + ((4 * h0) % 3 ? 12 : 11));
-        for (uint32_t g = 0; g < n; ++g) { cb_wait_front(CB_W, 24); cb_pop_front(CB_W, 24); }
-        packed();
-        tc_push();
-        return;
-    }
     td_wait();
-    for (uint32_t h = 0; h < NH; ++h) {
-        const uint32_t c = h * CTRL_BYTES / 4;
-        Rows& w = rows[h];
-        w.nseg = ctl(c);
-        for (uint32_t g = 0; g < w.nseg; ++g) w.seg[g] = {ctl(c + 16 + 4 * g), ctl(c + 17 + 4 * g)};
-        for (uint32_t i = 0; i < R; ++i) {
-            const uint32_t g = team * R + i;
-            w.pos[i] = ctl(c + 64 + 4 * (g / 4)) * 4 + g % 4;
-            w.seg_of[i] = ctl(c + 64 + 4 * (g / 4) + 2);
-        }
+    nseg = ctl(0);
+    for (uint32_t g = 0; g < nseg; ++g) seg[g] = {ctl(16 + 4 * g), ctl(17 + 4 * g)};
+    for (uint32_t i = 0; i < R; ++i) {
+        const uint32_t g = team * R + i;
+        row_pos[i] = ctl(64 + 4 * (g / 4)) * 4 + g % 4;
+        row_seg[i] = ctl(64 + 4 * (g / 4) + 2);
     }
-    for (H = 0; H < NH; ++H) {
-        td_wait();
 #if !IN_TENSOR
-        const uint32_t x = X + H * XH;
-        reconfig_data_format_srca(CB_A16);
-        out_fmt(CB_A32);
-        tilize_init(CB_A16, 8, CB_A32);
-        for (uint32_t i = 0; i < R; ++i) tilize_block(CB_A16, 8, CB_A32, O_P / 2048 + i * 8, x + i * 8);
-        tilize_uninit(CB_A16, CB_A32);
-        packed();
-        token_sums(X + H * XH, 8);
-        norm_scale(EPS5);
-        scale_x(CB_A32, x);
-        packed();
-        tc_push();
+    reconfig_data_format_srca(CB_A16);
+    out_fmt(CB_A32);
+    tilize_init(CB_A16, 8, CB_A32);
+    for (uint32_t i = 0; i < R; ++i) tilize_block(CB_A16, 8, CB_A32, O_P / 2048 + i * 8, X + i * 8);
+    tilize_uninit(CB_A16, CB_A32);
+    packed();
+    token_sums(CB_A32, 8, [](uint32_t i, uint32_t c) { return X + i * 8 + c; });
+    norm_scale(EPS5);
+    scale_x(CB_A32, X);
+    packed();
 #endif
-    }
-    bool pend[2] = {false, false}, summed[2] = {false, false};
-    auto sum = [&](uint32_t h) {
-        if (pend[h] && !summed[h]) {
-            ar_sum(h);
-            summed[h] = true;
-        }
-    };
-    auto close = [&](uint32_t h) {  // the open all-reduce of half h, then its post norm
-        if (pend[h]) {
-            sum(h);
-            post_norm();
-            pend[h] = summed[h] = false;
-        }
-    };
     for (uint32_t l = 0; l < NL; ++l) {
         const bool glob = (L0 + l) % 4 == 3;
-        for (H = 0; H < NH; ++H) {
-            close(H);
-            pre_norm();
-            if (s < 24) {
-                mm_ring<QKVG_FID>(8, 3, 1, 1);
-            } else {
-                for (uint32_t b = 0; b < 26; ++b) { cb_wait_front(CB_IN, 8 * R); cb_pop_front(CB_IN, 8 * R); }
-            }
-            packed();
-            if (NH == 2) sum(1 - H);
-            tc_push();  // q, k, v, gate columns ready to go
-            td_wait();  // this core's inputs have arrived
-            if (role < 24) {
-                qk_norm<0x3d88be71 /* 1 / 3.87^2 */, 0x38b33ba5 /* 1e-5 * 128 / 3.87^2 */>(!glob, CB_A16, Q2);
-                attend(glob);
-                if (role % 3 == 0) merge_heads();
-            } else if (role == 24) {
-                qk_norm<0x3c000000 /* 1 / 128 */, EPS5>(!glob, CB_KO, 0);
-                tc_push();
-            } else {
-                copy_fmt();
-                out_fmt(CB_KO);
-                for (uint32_t i = 0; i < R; ++i) {
-                    tile_regs_acquire();
-                    for (uint32_t d = 0; d < 4; ++d) copy_tile(CB_D32, QIN + H * QH + i * 4 + d, d);
-                    to_pack();
-                    for (uint32_t d = 0; d < 4; ++d) put(d, CB_KO, i * 4 + d);
-                    tile_regs_release();
-                }
-                tc_push();
-            }
-            mm_o<O_FID>();
-            packed();
-            ar_pack();
-            pend[H] = true;
+        pre_norm();
+        if (s < 24) {
+            mm_stage<QKVG_FID>(26, 8, 3, 0, 624);
+        } else {
+            for (uint32_t b = 0; b < 26; ++b) { cb_wait_front(CB_IN, 8 * R); cb_pop_front(CB_IN, 8 * R); }
         }
-        for (H = 0; H < NH; ++H) {
-            close(H);
-            pre_norm();
-            mm_ring<GU_FID>(8, 6, 2, 1);
-            packed();
-            if (NH == 2) sum(1 - H);
-            ffn_act();
-            mm_ring<D_FID>(6, 8, 1, 1);
-            packed();
-            ar_pack();
-            pend[H] = true;
+        tc_push();  // q, k, v, gate columns ready to go
+        td_wait();  // this core's inputs have arrived
+        if (s < 24) {
+            qk_norm<0x3d88be71 /* 1 / 3.87^2 */, 0x38b33ba5 /* 1e-5 * 128 / 3.87^2 */>(!glob, CB_A16, Q2);
+            attend(glob);
+            if (s % 3 == 0) merge_heads();
+        } else if (s == 24) {
+            qk_norm<0x3c000000 /* 1 / 128 */, EPS5>(!glob, CB_KO, 0);
+            tc_push();
+        } else {
+            copy_fmt();
+            out_fmt(CB_KO);
+            for (uint32_t i = 0; i < R; ++i) {
+                tile_regs_acquire();
+                for (uint32_t d = 0; d < 4; ++d) copy_tile(CB_D32, QIN + i * 4 + d, d);
+                to_pack();
+                for (uint32_t d = 0; d < 4; ++d) put(d, CB_KO, i * 4 + d);
+                tile_regs_release();
+            }
+            tc_push();
         }
+        mm_stage<O_FID>(8, 4, 8, 0, 264);
+        reduce_and_add();
+        post_norm(0);
+        pre_norm();
+        mm_stage<GU_FID>(26, 8, 6, 0, 1248);
+        mm_stage<GU_FID>(26, 8, 6, 6 * R, 1248);
+        packed();
+        ffn_act();
+        mm_stage<D_FID>(26, 6, 8, 0, 1248);
+        reduce_and_add();
+        post_norm(1);
     }
-    for (H = 0; H < NH; ++H) close(H);
     packed();
     tc_push();
 }
