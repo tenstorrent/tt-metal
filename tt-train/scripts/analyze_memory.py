@@ -33,7 +33,7 @@ def bytes_to_mb(bytes_val: float) -> float:
     return bytes_val / (1024 * 1024)
 
 
-def extract_number_of_parameters(content: str, start_pos: int) -> Optional[int]:
+def extract_number_of_parameters(content: str, start_pos: int, floor_pos: int = 0) -> Optional[int]:
     """Extract number of parameters from the logs.
 
     Supports both the legacy "Total parameters: N" line and the current training-header
@@ -41,8 +41,8 @@ def extract_number_of_parameters(content: str, start_pos: int) -> Optional[int]:
     startup, far above the per-step memory summary, so fall back to a whole-file search
     when the windowed lookup before `start_pos` comes up empty.
     """
-    search_start = max(0, start_pos - 1000)
-    for text in (content[search_start:start_pos], content):
+    search_start = max(floor_pos, start_pos - 1000)
+    for text in (content[search_start:start_pos], content[floor_pos:]):
         text = text.replace(",", "")
         match = re.search(r"Total parameters:\s*(\d+)", text) or re.search(r"\bparams\s+(\d+)", text)
         if match:
@@ -50,15 +50,15 @@ def extract_number_of_parameters(content: str, start_pos: int) -> Optional[int]:
     return None
 
 
-def extract_available_device_memory_mb(content: str, start_pos: int) -> Optional[float]:
+def extract_available_device_memory_mb(content: str, start_pos: int, floor_pos: int = 0) -> Optional[float]:
     """Extract the available device memory from the logs.
 
     Supports both the legacy "Available Device Memory: N MB" line and the current
     training-header "memory  N MB" row. Falls back to a whole-file search like
     extract_number_of_parameters, for the same reason.
     """
-    search_start = max(0, start_pos - 1000)
-    for text in (content[search_start:start_pos], content):
+    search_start = max(floor_pos, start_pos - 1000)
+    for text in (content[search_start:start_pos], content[floor_pos:]):
         text = text.replace(",", "")
         match = re.search(r"Available Device Memory:\s+([\d.]+)\s*MB", text) or re.search(
             r"\bmemory\s+([\d.]+)\s*MB", text
@@ -106,16 +106,28 @@ def find_memory_summaries(
     # Find all occurrences of memory usage summaries
     pattern = r"=== Memory Usage Summary ===.*?Overall DRAM Peak[^\n]*"
     matches = re.finditer(pattern, content, re.DOTALL)
+    previous_end, num_params, device_memory_mb = 0, None, None
 
     for match in matches:
         section = match.group(0)
         metrics = parse_memory_section(section)
 
-        # Try to extract number of parameters
-        num_params = extract_number_of_parameters(content, match.start())
-
-        # Try to extract the available device memory
-        device_memory_mb = extract_available_device_memory_mb(content, match.start())
+        # A concatenated log brings its own header after the previous summary.
+        # A later summary of the same log has none, so it keeps the previous values.
+        # With redirected output the header can be flushed after the summary, so
+        # search the whole file when there is still no value.
+        header = content[: match.start()]
+        num_params = (
+            extract_number_of_parameters(header, match.start(), previous_end)
+            or num_params
+            or extract_number_of_parameters(content, match.start())
+        )
+        device_memory_mb = (
+            extract_available_device_memory_mb(header, match.start(), previous_end)
+            or device_memory_mb
+            or extract_available_device_memory_mb(content, match.start())
+        )
+        previous_end = match.end()
 
         # Try to find a section name (e.g., "tinyllama (memory_efficient)")
         name_search_start = max(0, match.start() - 1000)
@@ -526,23 +538,26 @@ def main(raw_args=None):
     if device_memory_bytes is None:
         raise ValueError("Error: Device memory not provided and could not be extracted from logs")
 
-    # Determine optimizer size (default: 2 * model_size, bf16)
-    optimizer_size_bytes = args.optimizer_size if args.optimizer_size is not None else (2 * model_size_bytes)
-
-    # Gradients size (default: same as model_size for bf16, will be compared with logs)
-    gradients_size_bytes = args.gradients_size if args.gradients_size is not None else model_size_bytes
-
-    # Analyze each summary
+    # Analyze each summary with the sizes and device memory of its own log
     visualization_data = []
     for name, metrics, num_params, device_memory in summaries:
+        summary_model_size = num_params * 2 if args.model_size is None and num_params else model_size_bytes
+        summary_device_memory = device_memory_bytes
+        if args.device_memory is None and device_memory is not None:
+            summary_device_memory = device_memory * (1024 * 1024)
+
+        # Optimizer size defaults to 2 * model_size (bf16), gradients size to model_size
+        optimizer_size_bytes = args.optimizer_size if args.optimizer_size is not None else 2 * summary_model_size
+        gradients_size_bytes = args.gradients_size if args.gradients_size is not None else summary_model_size
+
         breakdown = analyze_memory_summary(
             name,
             metrics,
             num_params,
-            model_size_bytes,
+            summary_model_size,
             optimizer_size_bytes,
             gradients_size_bytes,
-            device_memory_bytes,
+            summary_device_memory,
             args.use_actual_sizes,
         )
         if breakdown:
