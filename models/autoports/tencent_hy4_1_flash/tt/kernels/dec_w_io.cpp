@@ -14,22 +14,22 @@ void kernel_main() {
     auto peer = [&](uint32_t q, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + OWNERS + q), B + addr); };
     auto kcore = [&](uint32_t c) { return get_arg_val<uint32_t>(1 + OWNERS + 4 + c); };
     auto to_owners = [&](uint32_t n, uint32_t src) {  // this core's row of the partial sums
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t o = (i + w * 3) % n;  // start at different owners
-            noc_async_write(B + src + 256 * o, owner(o, IN + 256 * w), 256);
-            noc_semaphore_inc(owner(o, S_IN), 1);
-        }
+        auto o = [&](uint32_t i) { return (i + w * 3) % n; };  // start at different owners
+        write_and_count(
+            n, [&](uint32_t i) { noc_async_write(B + src + 256 * o(i), owner(o(i), IN + 256 * w), 256); }, [&](uint32_t i) { return owner(o(i), S_IN); });
     };
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
         if (kind == START) continue;
         if (kind == ENG) {
             take(H);
-            for (uint32_t j = 0; j < 15; ++j) {  // tile t of 5 matrices x 96 hidden tiles
-                const uint32_t t = 15 * w + j, m = t / 96, h = t % 96;
-                noc_async_write(B + OEG + 128 * j, owner(h >> 1, EI + 256 * m + 128 * (h & 1)), 128);
-                noc_semaphore_inc(owner(h >> 1, S_EI), 1);
-            }
+            write_and_count(
+                15,
+                [&](uint32_t j) {  // tile t of 5 matrices x 96 hidden tiles
+                    const uint32_t t = 15 * w + j, m = t / 96, h = t % 96;
+                    noc_async_write(B + OEG + 128 * j, owner(h >> 1, EI + 256 * m + 128 * (h & 1)), 128);
+                },
+                [&](uint32_t j) { return owner((15 * w + j) % 96 >> 1, S_EI); });
         } else if (kind == HEAD) {
             take(H);
             stamp(B, DM1, it, 0);
@@ -42,7 +42,7 @@ void kernel_main() {
             b[65] = chip * 30208 + w * 960 + (uint32_t) reinterpret_cast<volatile tt_l1_ptr float*>(b)[best + 1];
             b[64] = b[best];
             noc_async_write(B + OBEST + 256, at(root, B + BW + 16 * w), 16);
-            noc_semaphore_inc(at(root, B + S_BW), 1);
+            count_up(at(root, B + S_BW));
             // the host reads the logits only when it samples itself
             noc_async_write(B + OHD, get_noc_addr_from_bank_id<true>(w & 7, get_common_arg_val<uint32_t>(A_LOGITS) + (w >> 3) * 3840), 3840);
             noc_async_writes_flushed();
@@ -52,25 +52,19 @@ void kernel_main() {
             to_owners(8, OPR);  // latent in (6 owners) and router logits (2)
             stamp(B, DM1, it, 0);
             take(H);
-            for (uint32_t q = 0; q < 4; ++q) {  // shared expert: gate and up are split over the bank's readers
-                noc_async_write(B + OGU, peer(q, GUIN + 512 * r), 384);
-                noc_semaphore_inc(peer(q, S_GU), 1);
-            }
+            write_and_count(  // shared expert: gate and up are split over the bank's readers
+                4, [&](uint32_t q) { noc_async_write(B + OGU, peer(q, GUIN + 512 * r), 384); }, [&](uint32_t q) { return peer(q, S_GU); });
             take(H);
-            for (uint32_t j = 0; j < 12; ++j) {
-                noc_async_write(B + OSD + 256 * j, owner(12 * r + j, IN2 + 256 * bank), 256);
-                noc_semaphore_inc(owner(12 * r + j, S_IN2), 1);
-            }
+            write_and_count(
+                12, [&](uint32_t j) { noc_async_write(B + OSD + 256 * j, owner(12 * r + j, IN2 + 256 * bank), 256); }, [&](uint32_t j) { return owner(12 * r + j, S_IN2); });
             stamp(B, DM1, it, 1);
             take(H);
             stamp(B, DM1, it, 2);
             to_owners(24, OEX);
             take(H);
-            for (uint32_t j = 0; j < 3; ++j) {
-                const uint32_t t = 3 * w + j;
-                noc_async_write(B + OPO + 128 * j, owner(t >> 1, IN2 + 256 * 8 + 128 * (t & 1)), 128);
-                noc_semaphore_inc(owner(t >> 1, S_IN2), 1);
-            }
+            write_and_count(
+                3, [&](uint32_t j) { noc_async_write(B + OPO + 128 * j, owner(3 * w + j >> 1, IN2 + 256 * 8 + 128 * (3 * w + j & 1)), 128); },
+                [&](uint32_t j) { return owner(3 * w + j >> 1, S_IN2); });
             stamp(B, DM1, it, 3);
         } else if (kind == DENSE) {
             take(H);
@@ -78,7 +72,7 @@ void kernel_main() {
         } else {
             take(H);
             noc_async_write(B + OQA, at(root, B + QIN + 128 * w), 128);
-            noc_semaphore_inc(at(root, B + S_QIN), 1);
+            count_up(at(root, B + S_QIN));
             take(H);  // kv_a: to the latent core
             for (uint32_t g = 0; g < 9; ++g) noc_async_write(B + OKV + 256 * g, at(kcore(kmap::K), B + LIN + 8192 * g + 256 * w), 256);
             noc_async_writes_flushed();
@@ -87,10 +81,9 @@ void kernel_main() {
             stamp(B, DM1, it, 0);
             {
                 const uint32_t part = w & 1;  // the head's plain query: 4 tiles from part 0, 2 from part 1
-                for (uint32_t q = r & 2; q < (r & 2) + 2; ++q) {
-                    noc_async_write(B + AO, peer(q, QP + 256 * part), part ? 128 : 256);
-                    noc_semaphore_inc(peer(q, S_PAIR), 1);
-                }
+                write_and_count(
+                    2, [&](uint32_t q) { noc_async_write(B + AO, peer((r & 2) + q, QP + 256 * part), part ? 128 : 256); },
+                    [&](uint32_t q) { return peer((r & 2) + q, S_PAIR); });
                 noc_async_writes_flushed();
             }
             // the head's scores input, 32 values to each K core: row w / 2 of its q tile, in two faces

@@ -40,10 +40,10 @@ void kernel_main() {
         noc_async_writes_flushed();
         ++ex;
     };
-    auto to_owner = [&](uint32_t c, uint32_t src, uint32_t k) {
-        const uint32_t xy = get_arg_val<uint32_t>(1 + k);
-        noc_async_write(src + k * PART, at(xy, B + P + ex % GENS * 512 + c * PART), PART);
-        noc_semaphore_inc(at(xy, B + S_P), 1);
+    auto to_owners = [&](uint32_t c, uint32_t src, uint32_t k0, uint32_t n) {
+        write_and_count(
+            n, [&](uint32_t k) { noc_async_write(src + (k0 + k) * PART, at(get_arg_val<uint32_t>(1 + k0 + k), B + P + ex % GENS * 512 + c * PART), PART); },
+            [&](uint32_t k) { return at(get_arg_val<uint32_t>(1 + k0 + k), B + S_P); });
     };
 #endif
     for (it = item0; it < item0 + items; ++it) {
@@ -56,7 +56,7 @@ void kernel_main() {
 #else
             exchange(1, [&](uint32_t c, uint32_t src) {
                 noc_async_write(src, at(root, B + BESTS + 16 * c), 16);
-                noc_semaphore_inc(at(root, B + S_BEST), 1);
+                count_up(at(root, B + S_BEST));
             });
 #endif
             continue;
@@ -68,7 +68,7 @@ void kernel_main() {
                 exchange(OWNERS / LANES, 128);
 #else
                 exchange(OWNERS / LANES, [&](uint32_t c, uint32_t src) {
-                    for (uint32_t k = 0; k < OWNERS / LANES; ++k) to_owner(c, src, k);
+                    to_owners(c, src, 0, OWNERS / LANES);
                 });
 #endif
             }
@@ -81,13 +81,13 @@ void kernel_main() {
 #else
             exchange(4, [&](uint32_t c, uint32_t src) {
                 for (uint32_t k = 0; k < 3; ++k) noc_async_write(src + 256 * k, at(root, B + LX + (6 * c + 2 * k + me) * 128), 128);
-                noc_semaphore_inc(at(root, B + S_LX), 1);
                 noc_async_write(src + 768, at(topk, B + SCORES + 512 * c + 256 * me), 256);
+                count_up(at(root, B + S_LX));
                 noc_semaphore_inc(at(topk, B + S_SC), 1);
             });
             stamp(B, DM1, it, 0);
             exchange(12, [&](uint32_t c, uint32_t src) {
-                for (uint32_t k = 3 * chip; k < 3 * chip + 3; ++k) to_owner(c, src, k);
+                to_owners(c, src, 3 * chip, 3);
             });
             stamp(B, DM1, it, 1);
 #endif
@@ -96,7 +96,7 @@ void kernel_main() {
         exchange(OWNERS / LANES, 128);
 #else
         exchange(OWNERS / LANES, [&](uint32_t c, uint32_t src) {
-            for (uint32_t k = 0; k < OWNERS / LANES; ++k) to_owner(c, src, k);
+            to_owners(c, src, 0, OWNERS / LANES);
         });
         stamp(B, DM1, it, 2);
 #endif

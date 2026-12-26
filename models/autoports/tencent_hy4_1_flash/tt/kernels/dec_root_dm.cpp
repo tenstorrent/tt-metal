@@ -66,7 +66,7 @@ void kernel_main() {
             L(B + BEST)[1] = L(b)[1];
             const uint32_t lane = get_arg_val<uint32_t>(5);
             noc_async_write(B + BEST, at(lane, B + LS + (ex % GENS * 4 + chip) * PKT), 16);
-            noc_semaphore_inc(at(lane, B + S_O), 1);
+            count_up(at(lane, B + S_O));
             wait_for(B + S_BEST, 4 * heads);
             invalidate_l1_cache();
             *L(B + TOK) = L(pick(B + BESTS, 4, 16))[1];

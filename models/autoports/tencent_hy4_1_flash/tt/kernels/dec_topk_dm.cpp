@@ -37,7 +37,7 @@ void kernel_main() {
         invalidate_l1_cache();
         for (uint32_t i = 0; i < TOPK; ++i) w[i] = o[word_of(i)];
         noc_async_write(B + TIDS, at(root, B + IDSRC), 96);
-        noc_semaphore_inc(at(root, B + S_IDS), 1);
+        count_up(at(root, B + S_IDS));
         noc_async_writes_flushed();
         stamp(B, DM0, it, 2);
     }

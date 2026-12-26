@@ -10,7 +10,7 @@ void kernel_main() {
     uint32_t &in = cnt[0], &in2 = cnt[1], &ei = cnt[2], &p = cnt[3], &ex = cnt[4], &k = cnt[5];
     auto to_lane = [&](uint32_t from, uint32_t len, uint32_t slot) {
         noc_async_write(B + from, at(lane, B + LS + (ex % GENS * 4 + chip) * PKT + (me >> 1) * slot), len);
-        noc_semaphore_inc(at(lane, B + S_O), 1);
+        count_up(at(lane, B + S_O));
         ++ex;
     };
     auto group = [&](uint32_t region) { return at(root, B + region + me / 16 * T32 + me % 16 / 4 * 1024 + me % 4 * 256); };  // 256 B of 48
@@ -36,7 +36,7 @@ void kernel_main() {
             take(H_STATS);
             noc_async_write(B + ES + 2048, group(GI), 256);
             noc_async_write(B + ES + 2048 + 256, group(FI), 256);
-            noc_semaphore_inc(at(root, B + S_G), 1);
+            count_up(at(root, B + S_G));
             wait_for(B + S_K, ++k);
             give(H_K);
         } else {
@@ -62,7 +62,7 @@ void kernel_main() {
                         give(H_P);
                         take(H_STATS);
                         noc_async_write(B + XO, at(root, B + MSG + me % 6 * 128), 128);
-                        noc_semaphore_inc(at(root, B + S_MSG), 1);
+                        count_up(at(root, B + S_MSG));
                         stamp(B, DM0, it, 2);
                     }
                 } else {
@@ -92,7 +92,7 @@ void kernel_main() {
         const uint32_t fd = B + FI + me / 8 * T32 + me % 8 / 4 * 2048 + me % 4 * 256;
         noc_async_write(B + FO, at(root, fd), 256);
         noc_async_write(B + FO + 1024, at(root, fd + 1024), 256);
-        noc_semaphore_inc(at(root, B + S_G), 1);
+        count_up(at(root, B + S_G));
         wait_for(B + S_K, ++k);
         stamp(B, DM0, it, 7);
         give(H_K);
@@ -100,7 +100,7 @@ void kernel_main() {
             take(H_STATS);
             noc_async_write(B + XO + 64 * j, at(root, B + X + 128 * me + 64 * j), 64);
         }
-        noc_semaphore_inc(at(root, B + S_XG), 1);
+        count_up(at(root, B + S_XG));
         stamp(B, DM0, it, 8);
     }
     noc_async_full_barrier();

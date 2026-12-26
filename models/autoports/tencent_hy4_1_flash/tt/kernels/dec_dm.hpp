@@ -44,6 +44,21 @@ inline void seeds(uint32_t seed0, uint32_t seed1, uint32_t pos, uint32_t& s0, ui
     s0 = fmix(seed0 ^ fmix(pos));
     s1 = fmix(seed1 ^ (s0 * 0x9E3779B9u + pos));
 }
+// A count may overtake the data written just before it: the two leave from different command buffers. So data first, then
+// wait until it has left, then count.
+inline void count_up(uint64_t a) {
+    noc_async_writes_flushed();
+    noc_semaphore_inc(a, 1);
+}
+template <class W, class C>
+inline void write_and_count(uint32_t n, W write, C counter) {
+    for (uint32_t i = 0; i < n; i += 8) {
+        const uint32_t e = i + 8 < n ? i + 8 : n;
+        for (uint32_t j = i; j < e; ++j) write(j);
+        noc_async_writes_flushed();
+        for (uint32_t j = i; j < e; ++j) noc_semaphore_inc(counter(j), 1);
+    }
+}
 // CB handshakes with the compute kernel: one page = one event
 inline void give(uint32_t cb) { cb_reserve_back(cb, 1); cb_push_back(cb, 1); }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
