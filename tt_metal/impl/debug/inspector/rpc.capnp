@@ -16,33 +16,34 @@ struct KernelArg {
     value @1 :UInt32;
 }
 
+# What is known about the args of a kernel when it is built: the compile-time args and the names of the runtime args.
+# Some kernels have thousands of named args, too many to send over RPC for every live kernel. So Inspector writes them
+# to the file kernelArgsFileName in KernelData.path, the kernel's directory in the kernel cache.
+struct KernelArgs {
+    compileTimeArgs @0 :List(KernelArg);  # positional, then named
+    # Entry i is the name of arg word i, empty if it has none. Words past the end, like varargs, have no name.
+    runtimeArgNames @1 :List(Text);
+    commonRuntimeArgNames @2 :List(Text);
+}
+
+# Later builds of Metal reuse a kernel's directory, and a file that is already there is kept. So change the name
+# whenever KernelArgs, or what Inspector writes to it, changes.
+const kernelArgsFileName :Text = "kernel_args_v1.capnp.bin";
+
 struct RuntimeArgCount {
-    core @0 :LogicalCoord;
+    coreRanges @0 :List(LogicalCoreRange);
     count @1 :UInt32;  # without the watcher count word
-}
-
-# Values live in L1 at kernel_config_base + rta_offset.
-struct RuntimeArgs {
-    names @0 :List(Text);  # names[i] names word i, empty if unnamed; words past the end, like varargs, are unnamed
-    counts @1 :List(RuntimeArgCount);  # kernel cores not listed have no args
-}
-
-# Values live in L1 at kernel_config_base + crta_offset.
-struct CommonRuntimeArgs {
-    names @0 :List(Text);  # like RuntimeArgs.names
-    count @1 :UInt32;  # the same on every core of the kernel, without the watcher count word
 }
 
 struct KernelData {
     watcherKernelId @0 :Int32;
     name @1 :Text;
     path @2 :Text;
-    source @3 :Text;
-    programId @4 :UInt64;
-    processorElfPaths @5 :List(Text);
-    compileTimeArgs @6 :List(KernelArg);  # positional, then named
-    runtimeArgs @7 :RuntimeArgs;
-    commonRuntimeArgs @8 :CommonRuntimeArgs;
+    programId @3 :UInt64;
+    processorElfPaths @4 :List(Text);
+    # How many args there are. Values live in L1, at kernel_config_base + rta_offset (crta_offset for common ones).
+    runtimeArgCounts @5 :List(RuntimeArgCount);  # kernel cores not listed have no args
+    commonRuntimeArgCount @6 :UInt32;  # the same on every core of the kernel, without the watcher count word
 }
 
 enum BinaryStatus {
@@ -256,8 +257,11 @@ struct SystemMeshData {
 }
 
 interface Inspector {
-    # Get programs currently alive
-    getPrograms @0 () -> (programs :List(ProgramData));
+    # Get programs currently alive, one page at a time: Cap'n Proto refuses messages over 64 MiB, and all programs
+    # together can take more. Pages are in program id order. Start with firstProgramId 0, and go on with the
+    # nextProgramId of each page until that is 0. ProgramData and KernelData have to stay small enough for any one
+    # program to fit in a message.
+    getPrograms @0 (firstProgramId :UInt64) -> (programs :List(ProgramData), nextProgramId :UInt64);
 
     # Get mesh devices currently alive
     getMeshDevices @1 () -> (meshDevices :List(MeshDeviceData));

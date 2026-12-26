@@ -11,7 +11,9 @@
 #include <tt-umd/types/xy_pair.hpp>
 #include <atomic>
 #include <cstddef>
+#include <map>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,6 +30,14 @@ class Data {
 public:
     ~Data();
 
+    // Fills in one page of getPrograms: the programs from first_program_id on that fit in page_words. A program that is
+    // larger than that gets a page of its own. Pointers between the segments of the message are not counted.
+    static void populate_programs_page(
+        rpc::Inspector::GetProgramsResults::Builder results,
+        const std::map<uint64_t, ProgramData>& programs_data,
+        uint64_t first_program_id,
+        uint64_t page_words);
+
 private:
     // `context` must outlive this object.
     Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash);
@@ -36,7 +46,8 @@ private:
 
     void serialize_rpc();
     RpcServer& get_rpc_server();
-    void rpc_get_programs(rpc::Inspector::GetProgramsResults::Builder& results);
+    void rpc_get_programs(
+        rpc::Inspector::GetProgramsParams::Reader params, rpc::Inspector::GetProgramsResults::Builder results);
     void rpc_get_mesh_devices(rpc::Inspector::GetMeshDevicesResults::Builder& results);
     void rpc_get_sockets(rpc::Inspector::GetSocketsResults::Builder& results);
     void rpc_get_global_semaphores(rpc::Inspector::GetGlobalSemaphoresResults::Builder& results);
@@ -51,8 +62,14 @@ private:
     void rpc_get_configuration(rpc::Inspector::GetConfigurationResults::Builder& results);
     void rpc_get_system_mesh(rpc::Inspector::GetSystemMeshResults::Builder& results);
 
+    // Writes what rpc::KernelArgs holds about `kernel` to a file in kernel_dir, the directory of its build. Does
+    // nothing if the file is already there.
+    void write_kernel_args(const Kernel& kernel, const std::string& kernel_dir) noexcept;
+
     static rpc::BinaryStatus convert_binary_status(ProgramBinaryStatus status);
+    static void populate_program(rpc::ProgramData::Builder out, const ProgramData& program_data, uint64_t program_id);
     static void populate_kernel(rpc::KernelData::Builder out, const KernelData& kernel_data, uint64_t program_id);
+    static void populate_kernel_args(rpc::KernelArgs::Builder out, const Kernel& kernel);
     static void populate_core_ranges(
         ::capnp::List<rpc::LogicalCoreRange>::Builder list, const CoreRangeSet& core_range_set);
     static void populate_core_info(rpc::CoreInfo::Builder& out, const CoreInfo& info, uint32_t event_id);
@@ -85,7 +102,7 @@ private:
     std::mutex dispatch_s_core_info_mutex;
     // mutex to protect prefetcher core info
     std::mutex prefetcher_core_info_mutex;
-    std::unordered_map<uint64_t, inspector::ProgramData> programs_data;
+    std::map<uint64_t, inspector::ProgramData> programs_data;  // ordered, for getPrograms to page through
     std::unordered_map<int, uint64_t> kernel_id_to_program_id;
     std::unordered_set<const distributed::MeshBuffer*> mesh_buffers_data;
     bool mesh_buffer_logging_enabled{false};

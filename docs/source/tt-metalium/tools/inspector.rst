@@ -103,9 +103,13 @@ Limitations
 
 Inspector data is designed to be available even after the Metal host runtime exits.
 To achieve this, data is serialized to disk in the ``generated/inspector`` directory.
-Methods of the ``Inspector`` interface that do not require arguments are automatically serialized during Metal runtime exit.
+The compile-time args and the arg names of kernels are not in that directory. Inspector writes them to a file in each kernel's directory in the kernel cache, where ``tt-triage`` reads them. If you save the data for later, keep the kernel cache too, at the same path.
+Methods of the ``Inspector`` interface that do not require arguments are automatically serialized when a dispatch times out.
 If you add a method that requires arguments, you must implement serialization and deserialization for that data yourself.
 Serialization should be implemented in the Metal host runtime code, and deserialization in the ``tt-triage`` tool.
+
+Cap'n Proto refuses messages over 64 MiB. If your method returns a list that can grow past that, return it in pages, as ``getPrograms`` does.
+The code that saves its pages is in ``generate_rpc_server.py``, and ``tools/triage/inspector_data.py`` puts them back together.
 
 It is acceptable to add methods that require arguments and query Metal host runtime state during execution, and use this data in
 ``tt-triage`` scripts to provide insights into the system's state during execution.

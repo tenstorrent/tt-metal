@@ -188,16 +188,17 @@ Inspector is the part of Metal's host runtime that keeps track of what the host 
 Triage gets Inspector's data in one of two ways, tried in this order:
 
 1. Live, over RPC, while the process is still running. The port is 50051 plus the MPI rank.
-2. From the files Metal serializes while it runs (`<method>.capnp.bin`), when the process is gone. Only methods without parameters are serialized. Triage looks in `--inspector-log-path`, else `$TT_METAL_LOGS_PATH/generated/inspector`, else `<tmp>/tt-metal/inspector`. Metal writes the files to `$TT_METAL_LOGS_PATH/generated/inspector`, which defaults to the current directory, so set the same `TT_METAL_LOGS_PATH` for both, or pass `--inspector-log-path`.
+2. From the files Metal serializes while it runs (`<method>.capnp.bin`), when the process is gone. Only methods without parameters are serialized, and `getPrograms`, whose parameter only selects a page. Triage looks in `--inspector-log-path`, else `$TT_METAL_LOGS_PATH/generated/inspector`, else `<tmp>/tt-metal/inspector`. Metal writes the files to `$TT_METAL_LOGS_PATH/generated/inspector`, which defaults to the current directory, so set the same `TT_METAL_LOGS_PATH` for both, or pass `--inspector-log-path`.
 
 With neither, the `inspector_data` script raises `InspectorException`, and the scripts that depend on it don't run.
 
 A script uses Inspector through the `inspector_data` provider: `inspector_data = get_inspector_data(args, context)`, then it calls the RPC methods on that object. The methods are defined in `tt_metal/impl/debug/inspector/rpc.capnp` (`tools/triage/inspector.capnp` is a symlink to it). Triage and Metal always come from the same build, so a script doesn't need a fallback for an older schema.
 
-Three things to know when using it:
+Four things to know when using it:
 
 - Inspector speaks Metal device ids, which are not tt-exalens's ids under `TT_METAL_VISIBLE_DEVICES`. Translate with `metal_device_id_mapping` (`get_unique_id`, `has_metal_device_id`) and `run_checks.get_device_by_unique_id`.
 - Most scripts don't need to call Inspector themselves. `dispatcher_data.get_cached_core_data(risc_location)` already combines it with what the core reports: the kernel, go message, launch slot, mailboxes, `kernel_config_base`, `programmable_core_type` and `host_assigned_id`. `dispatcher_data.risc_enabled(risc_name)` and `is_idle_in_default_view(risc_location)` say what the default view hides. Architecture differences live in `DispatcherData1xx` and its Wormhole and Blackhole subclasses.
+- Compile-time args and the names of all args aren't in the RPC data, because some kernels have thousands of them. Inspector writes them to a file in the kernel's directory in the kernel cache (`KernelData.path`), which `inspector_data.read_kernel_args` reads. `kernel_args_provider` combines them with the values of runtime args in L1.
 - If a script needs host data that Inspector doesn't have, add it to Inspector (the page above shows how). Don't hardcode or guess it in triage: hardcoded values drift when Metal changes.
 
 ## Output
@@ -376,7 +377,7 @@ If you don't want to execute your script directly, you can still do so by runnin
 - While iterating, run one test on one config: `pytest tools/tests/triage/test_triage.py -k "test_x and <param id>"`. `-k` matches substrings, so `sim_add2_slow` also selects `sim_add2_slow_lwassert`; add `and not lwassert`. The full file takes minutes.
 - To test new data, plant it in the hang app with known values and assert exact rows. In `test_dump_semaphores`, a program semaphore starts at 7 and is bumped twice to 9, and a global one is set to 3.
 - No unit tests of decoders or behavior on synthetic data. A drift test against metal's headers is the only test wanted for hardcoded addresses, and stopgap code gets none.
-- Other suites: `test_sqlite_serializer.py`, `test_additional_scripts_directory.py`, `test_hang_report.py`, `test_ttrun_rank.py`.
+- Other suites: `test_sqlite_serializer.py`, `test_additional_scripts_directory.py`, `test_hang_report.py`, `test_ttrun_rank.py`, `test_inspector_data.py`. The last one uses synthetic data, because the hang apps have neither more than 64 MiB of programs nor Inspector files that are cut short.
 
 ## Checking a change on a real hang
 
