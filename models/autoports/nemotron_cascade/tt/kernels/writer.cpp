@@ -108,7 +108,11 @@ void kernel_main() {
     constexpr uint32_t width = 84;
 #else
 #if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
+#ifdef MAMBA
+    mamba_collect(core, base);
+#else
     collect<1>(core, WIDTH, 4, base);
+#endif
     stamp(3);
     mixer(core);
     stamp(4);

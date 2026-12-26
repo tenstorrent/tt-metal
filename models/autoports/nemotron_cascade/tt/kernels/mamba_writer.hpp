@@ -13,6 +13,32 @@ inline void mamba_pull(uint32_t peer, uint32_t src, uint32_t dst) {
     }
 }
 
+// The mixer consumes one XBC tile per convolution worker, one gate
+// tile per recurrent worker, and the final dt tile on worker 48.
+// The first twelve producers wrote seven normalization tiles to CB6.
+inline void mamba_collect(uint32_t core, uint32_t base) {
+    cb_reserve_back(4, 81);
+    if (core < 81) {
+        cb_wait_front(6, 1);
+    }
+    barrier(core);
+    const uint32_t dst = get_write_ptr(4);
+    if (core < ssm_workers) {
+        const uint32_t lane = core % 32;
+        mamba_pull(lane, base + (lane < 12 ? 7 * 2048 : 0), dst + lane * 2048);
+    }
+    if (core <= 48) {
+        const uint32_t field = 32 + core;
+        mamba_pull(field, base, dst + field * 2048);
+    }
+    noc_async_read_barrier();
+    barrier(core);
+    if (core < 81) {
+        cb_pop_front(6, 1);
+    }
+    cb_push_back(4, 81);
+}
+
 inline auto mamba_lanes(uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr); }
 
 inline void mamba_transpose(uint32_t src, uint32_t dst, bool row_to_col) {
