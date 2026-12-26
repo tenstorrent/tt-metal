@@ -320,7 +320,10 @@ def run(
     *,
     device,
 ):
-    torch_tensor = torch_random(expand_specs["shape"], -10, 10, dtype=torch.bfloat16)
+    if dtype in (ttnn.int32, ttnn.uint32):
+        torch_tensor = random_torch_tensor(dtype, expand_specs["shape"])
+    else:
+        torch_tensor = torch_random(expand_specs["shape"], -10, 10, dtype=torch.bfloat16)
     expanded_tensor = torch_tensor.expand(expand_specs["size"])
 
     ttnn_tensor = ttnn.from_torch(torch_tensor, device=device, layout=layout, dtype=dtype)

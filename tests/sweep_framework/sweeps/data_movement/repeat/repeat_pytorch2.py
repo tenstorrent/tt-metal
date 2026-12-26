@@ -74,7 +74,10 @@ def run(
     repeat_dims = repeat_specs["repeats"]  # Number of repetitions for each dimension
 
     # Create a random tensor of the specified shape
-    tensor = torch_random(shape, -0.1, 0.1, dtype=torch.bfloat16)
+    if dtype in (ttnn.int32, ttnn.uint32):
+        tensor = random_torch_tensor(dtype, shape)
+    else:
+        tensor = torch_random(shape, -0.1, 0.1, dtype=torch.bfloat16)
 
     # Apply repeat using PyTorch's repeat function
     torch_output_tensor = tensor.repeat(*repeat_dims)
