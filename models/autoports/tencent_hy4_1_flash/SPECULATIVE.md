@@ -635,7 +635,8 @@ each row has the same two K cores, so the K stages should be the same with one r
 - **The way back: 9.9 us, and not only here.** Experts and sparse items end with the same steps. With one row the experts' item is 10.0 us longer than the one-user step's, the same size; that it is the same
   cost is inferred, not stamped. Over all 88 items it would be 0.87 ms.
   4 rows need part of it: if it grew evenly with the rows, working on 4 instead of 8 would save 5.6 us an item, 0.5 ms. That share is a guess.
-- **Not explained: 19 us an item with 4 rows.** Layer 40 takes 75 us, the mean of the 30 is 94 and the median 105 at 2520 (one row: 76.7). 0.58 ms a pass. `parts` now prints the stages of every window item for both programs (62523344d03, queued).
+- **Not explained: 19 us an item with 4 rows.** Layer 40 takes 75 us, the mean of the 30 is 94 and the median 105 at 2520 (one row: 76.7). 0.58 ms a pass. `parts` prints the stages of every window
+  item for both programs, and of the way back in every window, sparse, experts and dense item (66ddeee7b09, queued).
 
 Of the 0.76 ms of one row: K cores 0.32, way back 0.30, gate and o_proj 0.08, not explained 0.07. What each is worth in a round with 3 drafts past 2048 (12.99 ms, 204 tokens/s):
 
@@ -665,6 +666,7 @@ API tests and the same-text check pass. It speeds up one user only: at 16 users 
     4.62 (difference -0.61 +-0.33). Whether the pass misses more groups at a position has nothing to do with its KL there (correlation -0.04). The other 11 sparse layers were not compared.
   - It sits in few positions: the median difference is 0, the pass is worse at 53.8 %, and 50 of the 2,048 positions make 76 % of the sum. They are positions where both programs are far from fp32.
   - It does not come back on own_swe32k: +0.00011 over 17,509 positions, and no stretch of 2,048 scored positions there exceeds +0.00072.
-  - The run ended with exit code 1 after these results: its second text, mixed4k, has no stored reference for the groups any more, so that control is missing.
+  - The run ended with exit code 1 after these results: the stored stages of its second text, mixed4k, never covered layer 41, so that control did not run. The reference now comes from that layer's stored fp32 input
+    (`ref/group_reference.py`; it gives the layer's stored output to 5e-7 at all positions but 3743, where two groups tie at the cut), and a text without one stops the test before the boards open (66ddeee7b09, queued).
 - **32K and up**: acceptance is measured on one text (long32k, 954 anchors). The drafter sees 2048 positions, chosen by the target, at any length. The time of a pass there is to be measured from a current commit.
 - **Texts**: four, all long science answers with thinking. The six short texts range from 2.2 (prose) to 4.1 (tool call) tokens per pass.
