@@ -39,7 +39,7 @@ One sample per task. Use default thinking, retaining prior reasoning in the serv
 | GPQA Diamond 84.8% | Seeded answer permutation, direct question, require final Answer line. Group by available evaluator ratings. No agent. |
 | SWE Pro V1 59.4% | mini-swe-agent 2.1.0 with stock SWE-bench config adapted to /app. Scale's V1 images and run scripts, fresh verifier, required tests are fail-to-pass plus pass-to-pass. Agent sees one base commit. 250 steps, 180 s per shell command, 7,200 s agent, 3,600 s verifier. |
 | Terminal-Bench 2.1 85.3% | mini-swe-agent 2.4.6 stock mini config, 250 steps and 180 s per shell command. The card also names Claude Code 2.1.332, omitted here. Run each pinned task's image and test script via Docker, using CPU, memory and time limits from its task.toml. |
-| τ³ 72.9% | tau2-bench v1.0.1, 200 steps, 10 errors, 7,200 s. Cascade 3 serves the agent, user and any assertion judge. User and judge use temperature 0. Reasoning history is limited to what each client transmits. |
+| τ³ 72.9% | tau2-bench v1.0.1, 200 steps, 10 errors, 7,200 s. Cascade 3 serves the agent, user and any assertion judge. Agent and user use temperature 1 with matched same-speaker reasoning. The assertion judge uses 0. The initial trial below used a different client configuration. |
 
 ## Input validation
 
@@ -363,3 +363,32 @@ The server exited cleanly at 11:59:21 UTC after writing all timestamps. Combined
 Each suite's `accounting.json` contains its trace statistics. `traffic_audit.json` compares the original server and relay counters. The wall rates use server outputs, and per-slot rates divide by configured workers. Active total rate uses inter-token samples divided by decode interval union plus uncovered gaps. Active per-user rate uses inverse mean vLLM ITL across requests. Timing intervals reflect host-visible submission through ready or completion markers, including queue waits and delayed observation. Simultaneous phases overlap, so both the prefill fraction with overlap counted twice and its share of the union appear above. No decode step lacks a ready event.
 
 Terminal had one unfinished request at the boundary. The server counted 173,367 steps, two more than those starting inside the timing window. Its completed-request KV metric recorded 610,211 new tokens, 22,964 fewer than the 633,175 actually submitted. The six detached requests left 10,611 decode steps with five active rows despite four workers. Terminal's chunk records include only requests with logged usage. The other two suites matched step counts, server and client traffic and observed cache use exactly.
+
+### τ³ history and sampling controls
+
+The HTTP diagnostic used d6654d01b53 with probe cd695eb4414. Use the same serialized runner and server settings as above. The server accepted all 80 requests and exited with code zero. Results remain in `/tmp/nemotron-cascade-qb2/20261226-121318-d6654d01b53/user_probe.jsonl`. The original snapshot and generated requests remain local.
+
+```bash
+CASCADE_BULK=1 CASCADE_FP32_RESIDUAL=1 CASCADE_EXPERT_PRECISION=bf16 CASCADE_BFP8_HEAD=mixed \
+python models/autoports/nemotron_cascade/job.py --rev d6654d01b53 --timeout 3600 --idle 360 -- bash -ec '
+git -C "$TT_METAL_HOME" show cd695eb4414:models/autoports/nemotron_cascade/evals/tau_probe.py >tau_probe.py
+exec "$TT_METAL_HOME/python_env/bin/python" tau_probe.py /tmp/nemotron-cascade-qb2/20261226-060709-d6654d01b53/tau/replies.jsonl'
+```
+
+Valid means the reply contains content or a tool call. The first six rows use the natural-stop cases. The last uses the old capped requests. All use the same prompt template, default thinking, top-p 0.95 and original seeds. The samples are deliberately selected failures, so these counts do not estimate task accuracy.
+
+| Speaker | Prior reasoning | Temperature | Valid | Single-token EOS ID 11 | Reached 65,536 | Tokens generated |
+|---|---|---:|---:|---:|---:|---:|
+| User | Omitted | 0 | 0/14 | 13 | 0 | 3,245 |
+| User | Omitted | 1 | 2/14 | 12 | 0 | 855 |
+| User | Retained | 0 | 13/14 | 0 | 1 | 71,404 |
+| User | Retained | 1 | 14/14 | 0 | 0 | 11,780 |
+| Agent | Omitted | 1 | 2/11 | 4 | 0 | 850 |
+| Agent | Retained | 1 | 11/11 | 0 | 0 | 4,233 |
+| Previously capped user | Retained | 1 | 1/2 | 0 | 1 | 66,891 |
+
+On the first user failure, the original 577-token prompt at temperature zero returned only ID 11. Restoring that speaker's prior reasoning increased the prompt to 719 tokens and elicited answers of 60 and 61 tokens at temperatures 0 and 1. On the first agent one-token failure, the original 15,117-token prompt emitted only ID 11. The 15,514-token prompt with retained reasoning yielded a 585-token tool call. Both retained prompts began their answers with ID 1784. The earlier task 8 capped prompt now yielded a usable 1,355-token answer. Task 4 remained capped on its old transcript. This remaining failure motivated verifying complete fresh trajectories from turn one.
+
+Harness bfe285b6d44 uses temperature 1 and retained exact same-speaker reasoning for both simulated user and agent. The judge stays at 0. The server's thinking setting and history template, task list, validators, retry policy and limits remain unchanged. The relay's matching key includes the task, persona, system prompt, prior messages and tool call arguments. A new trial clears previous reasoning. Neither side sees the other's reasoning. The `history_restored` count in each reply row records how many previous assistant turns were matched. The same process never injects reasoning into other suites. Replaying the original 676 calls offline recovered prior reasoning on 516 calls, including all 80 invalid ones.
+
+Probe estimate 0.05 h, queue 11:25:52–12:13:18 (0.791 h), device session 12:13:18–12:34:59 (0.361 h). Two long replies dominated the time. Relay implementation and local testing estimate 0.15 h. The initial fixture and code ran 11:06:48–11:07:04 and 11:13:34–11:14:16. Further tests ran 12:16:14–12:16:22 and 12:19:02–12:21:41 (0.063 h combined). A local five-turn fixture through the actual tau2 worker recovered 0, 0, 1, 1 and 2 prior thoughts in turn order, received the stock stop and yielded reward 0 for its intentionally unsolved conversation. No fixture contributes any benchmark score. The committed `check_tau.py` verified same-speaker restoration and isolation by task, session, function, call ID and argument changes. `check_disconnect.py` and `validate.py --docker` passed again.
