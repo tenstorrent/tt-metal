@@ -386,7 +386,7 @@ main session if the pool of 1.5M tokens still fits; free memory with that pool i
 
 | Part, 2048 tokens at position 0 | Now, ms | Floor, ms | Gap, ms | prefill-fast takes off (expected), ms | Gap then, ms |
 |---|---|---|---|---|---|
-| Sparse attention, all of it (11 layers: choice of groups, lists, attention, parts) | 44.5 | 1.5 | 43.0 | - | 43.0 |
+| Sparse attention, all of it (11 layers: choice of groups, lists, attention, parts) | 44.5 | 5.1 | 39.4 | - | 39.4 |
 | Choice of 16 experts (glue 2) | 42.5 | 0.2 | 42.3 | 38.0 | 4.3 |
 | Shuffles out and in | 53.2 | 17.0 | 36.2 | 9.2 | 27.0 |
 | Experts | 73.2 | 39.8 | 33.4 | - | 33.4 |
@@ -395,31 +395,32 @@ main session if the pool of 1.5M tokens still fits; free memory with that pool i
 | o_proj, matmuls 1 to 3 | 22.3 | 14.1 | 8.2 | - | 8.2 |
 | Boundaries | 9.6 | 1.6 | 8.0 | 2.1 | 5.9 |
 | Attention matmul | 16.3 | 9.9 | 6.4 | - | 6.4 |
-| Sum of these lines | 304.4 | 97.3 | 207.1 | 64.6 | 142.5 |
+| Sum of these lines | 304.4 | 100.9 | 203.5 | 64.6 | 138.9 |
 
 Now: the profile above (ee330d86fab). Not in the lines: engram 10.0, parking 6.8, conversions and layer 0's MLP, about 6 (no floors).
 Expected from the branch: p_flay5's times of layer 2 against this profile, times 41 layers. Its whole layer gained more, 1.84 ms or
 75 ms for 41 layers, so 252 to 262 ms are expected for the chunk.
 Floors: tools/prefill_floor.py; for the choice of experts two instructions per key on 330 threads (5 us a layer). The sparse attention's
-floor doubles from position 2048 on (3.0 ms), where it scores all earlier groups; its time there is not profiled yet.
+floor is P5's, with the links: 0.46 ms a layer at position 0 and 0.79 from 2048 on (8.7 ms for 11 layers), DRAM not counted; the 1.5 and
+3.0 ms that stood here first were the FPU alone. Alone it takes 6.7 to 6.9 ms a layer at 2048-4095.
 
 ### Long prompts: what a chunk is expected to cost behind token 2048 (written before p_lengths has run)
 
 One layer alone, chunk of 2048, sum of the four passes, us: position 0: 4,110; position 2048: 6,700 to 6,960 (12 runs). So the second
-chunk costs about 27 ms more than the first (10 layers with attention). Measured in the whole model: 8,193 tokens in 1,514.8 ms, 379 a chunk.
+chunk costs about 30 ms more than the first (11 layers with attention; layer 41 only writes its state). Measured in the whole model: 8,193 tokens in 1,514.8 ms, 379 a chunk.
 
-What grows with the position p, ms per chunk (4 passes, 10 layers):
+What grows with the position p, ms per chunk (4 passes, 11 layers):
 
 | | 32K | 131K | 1M | From |
 |---|---|---|---|---|
-| Scoring all earlier groups, FPU as the kernel does it (4 phases, 6 cores a tile row) | 1.3 | 5.2 | 41.4 | floor of this scheme |
-| Reading the pooled keys, once per tile row | 0.3 | 1.4 | 11.1 | floor of this scheme |
-| Looking at every score once, 2 cycles | 0.4 | 1.5 | 11.7 | floor of this scheme |
-| Attention over the chosen groups, 0.62 us per group of the busiest set of rows + 300 us a pass | 42 to 131 | the same | the same | see below |
+| Scoring all earlier groups, FPU as the kernel does it (4 phases, 6 cores a tile row) | 1.4 | 5.7 | 45.5 | floor of this scheme |
+| Reading the pooled keys, once per tile row | 0.3 | 1.5 | 12.2 | floor of this scheme |
+| Looking at every score once, 2 cycles | 0.4 | 1.7 | 12.9 | floor of this scheme |
+| Attention over the chosen groups, 0.62 us per group of the busiest set of rows + 300 us a pass | 46 to 144 | the same | the same | see below |
 
 The last line decides, and its size is not known: 32 neighbouring tokens choose together 197 groups per chip near 4K (mixed4k, layers 1 and
-5; 141 near 2K), and every one of them is read and multicast. The goldens have no stage files at 32K. Per chunk: 42 ms at 200 groups per
-chip, 72 at 400, 131 at 800.
+5; 141 near 2K), and every one of them is read and multicast. The goldens have no stage files at 32K. Per chunk: 46 ms at 200 groups per
+chip, 79 at 400, 144 at 800.
 
 | Tokens | Chunks | FPU floor, s | Expected today, s | Expected utilization | Measured, s |
 |---|---|---|---|---|---|
