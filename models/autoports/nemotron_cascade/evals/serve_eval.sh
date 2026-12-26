@@ -29,7 +29,7 @@ with socket.socket() as sock:
 PY
 printf 'server %s\nharness %s\nstarted %s\n' "$server_rev" "$harness" "$(date -u +%FT%TZ)" > evaluator.txt
 # The recorder writes buffered event records without new device fences.
-export CASCADE_PROFILE_DECODE=1 CASCADE_PROFILE_PREFILL=1
+export CASCADE_PROFILE_DECODE=1 CASCADE_PROFILE_PREFILL=1 CASCADE_PROFILE_PREFILL_EVENTS=1
 suites=("$@")
 bash "$model/serving/serve.sh" --prefix &
 server=$!
