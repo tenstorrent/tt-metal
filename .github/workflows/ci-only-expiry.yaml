@@ -1,0 +1,137 @@
+name: CI-only expiry
+
+# Daily sweep of ci-only/<branch> branches (DSCI-150). Guide: .github/CI_ONLY.md.
+# Must stay uneditable: CI-jailor's Vault role is bound to this file on main.
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # daily, 06:00 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-only-expiry
+  cancel-in-progress: false
+
+env:
+  # The CI-jailor GitHub App's bot login (slug from the app name; check once OSPO creates it).
+  CI_ONLY_APP_LOGIN: ci-jailor[bot]
+
+jobs:
+  expire:
+    if: github.repository == 'tenstorrent/tt-metal' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest # ubuntu-slim can't join the tailnet
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/ci-only
+
+      - id: app
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
+
+      # CI-jailor's activity is the state: its latest event on a branch must be the branch's current head, and
+      # its latest branch_creation there is the time added. ci-only/<branch> belongs to the open PR from <branch>
+      # into main. PR checks run first, so branches without one are cleaned up even if the activity read fails.
+      - name: Delete expired, closed-PR and unrecognized branches
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          teardown=.github/scripts/ci-only/teardown.sh
+          err="$RUNNER_TEMP/err"
+          status=0
+
+          refs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/ci-only/" \
+                    --jq '.[] | "\(.ref) \(.object.sha)"')"
+
+          # Newest first. time_period=month covers every branch younger than 7 days.
+          events="$RUNNER_TEMP/events.json"
+          login_q="$(jq -rn --arg l "$CI_ONLY_APP_LOGIN" '$l | @uri')"
+          if gh api --paginate "repos/${GITHUB_REPOSITORY}/activity?actor=${login_q}&time_period=month&per_page=100" \
+               --jq '.[]' 2>"$err" | jq -s . > "$events"; then
+            activity=true
+          else
+            cat "$err" >&2
+            echo "::error::Could not read the repository activity; only PR checks run"
+            activity=false
+            status=1
+          fi
+
+          # fd 3, so nothing in the loop can read the list from stdin.
+          while read -r ref sha <&3; do
+            [ -n "$ref" ] || continue
+            branch="${ref#refs/heads/}"
+            head="${branch#ci-only/}"
+            if ! [[ "$head" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::warning::Unexpected branch ${branch}; /ci-test never creates this name"
+              continue
+            fi
+
+            # Newest first; filtered again here because the head filter is loose.
+            head_q="$(jq -rn --arg h "${GITHUB_REPOSITORY_OWNER}:${head}" '$h | @uri')"
+            if ! prs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${head_q}&base=main&state=all&per_page=100" |
+                          jq -c --arg h "$head" --arg r "$GITHUB_REPOSITORY" \
+                            '[.[] | select(.head.ref == $h and .head.repo.full_name == $r) | {number, state}]')"; then
+              echo "::error::Could not look up the PR for ${branch}; left in place"
+              status=1
+              continue
+            fi
+            pr="$(jq -r 'map(select(.state == "open")) | .[0].number // empty' <<< "$prs")"
+            if [ -z "$pr" ]; then
+              last="$(jq -r '.[0].number // empty' <<< "$prs")"
+              bash "$teardown" "$branch" "$last" "there is no open PR from ${head} into main" || status=1
+              continue
+            fi
+
+            [ "$activity" = true ] || continue
+            read -r last_type last_sha < <(jq -r --arg r "$ref" \
+              'map(select(.ref == $r)) | .[0] // {} | "\(.activity_type // "none") \(.after // "none")"' "$events")
+            added="$(jq -r --arg r "$ref" \
+                       'map(select(.ref == $r and .activity_type == "branch_creation")) | .[0].timestamp // ""' "$events")"
+            if [ -z "$added" ] || [ "$last_type" = branch_deletion ] || [ "$last_sha" != "$sha" ]; then
+              # Re-read before deleting: a /ci-test update between the ref list and the activity read, or an
+              # activity feed that lags the move, would otherwise make a good branch look unrecognized.
+              if ! now_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}" --jq .object.sha 2>"$err")"; then
+                if grep -q "HTTP 404" "$err"; then
+                  echo "${branch} was deleted during the sweep"
+                else
+                  cat "$err" >&2
+                  echo "::error::Could not re-read ${branch}; left in place"
+                  status=1
+                fi
+                continue
+              fi
+              if [ "$now_sha" != "$sha" ]; then
+                echo "${branch} moved during the sweep; the next sweep checks it"
+                continue
+              fi
+              ref_q="$(jq -rn --arg r "$ref" '$r | @uri')"
+              if ! now_last="$(gh api "repos/${GITHUB_REPOSITORY}/activity?ref=${ref_q}&actor=${login_q}&per_page=1" \
+                                 --jq '.[0] // {} | "\(.activity_type // "none") \(.after // "none")"' 2>"$err")"; then
+                cat "$err" >&2
+                echo "::error::Could not re-read the activity for ${branch}; left in place"
+                status=1
+                continue
+              fi
+              if [ -n "$added" ] && [ "${now_last#* }" = "$sha" ]; then
+                echo "${branch}: the activity caught up; the next sweep checks its age"
+                continue
+              fi
+              bash "$teardown" "$branch" "$pr" "it was not set up by /ci-test" || status=1
+            elif jq -en --arg t "$added" '($t | fromdateiso8601) <= now - 7 * 86400' >/dev/null; then
+              bash "$teardown" "$branch" "$pr" "it expired 7 days after it was added" || status=1
+            fi
+          done 3<<< "$refs"
+          exit "$status"
