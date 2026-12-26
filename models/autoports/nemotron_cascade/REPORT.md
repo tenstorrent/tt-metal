@@ -1,4 +1,4 @@
-Current item — whole prompt timing with every chunk checked | 2026-12-26T04:58:29Z | Next — qualification server at d6654d01b53 | B1 32768 DRAM 59.61%
+Current item — d6654d01b53 service qualification | 2026-12-26T05:01:17Z | Next — short SWE and per-layer controls | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 497.18 s | Met in trial, final check pending | 4a44cfa2e4e |
-| DRAM, B1 at 32768 | ≥50% | 59.61% real prefix, 5.822 ms | Met in trial, final check pending | c57a960995b |
+| DRAM, B1 at 32768 | ≥50% | 59.93% real prefix, 5.539 ms | Met in trial, final check pending | d6654d01b53 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 184.37 tokens/s | Met in trial, final check pending | c57a960995b |
 | Served first token, same point | ≤56 ms | 56.035 ms | Missed | c57a960995b |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
@@ -626,3 +626,223 @@ Measure joined timing, then compare every raw logit of both cached and cold resp
 * 32c3951a36c T1024 retaining down weights. E1/8 in ms 5.312/5.406→4.739/4.986, with overlapping gathers 4.555/4.777. Repeated rows 4.435/4.436→4.262/4.257→3.979/3.998. All rank data identical vs 128-row groups. Expected ~15.9 ms per 1024 at the full-model level vs 5.2 predicted. Enable both after d6654d01b53. Verify again with four-way routing and the full KV pool.
 
 * Whole prefill attribution estimate 0.3 h development and 1.0 h device at 1M, including controls. Existing growing sweep reads vocabulary logits for every 1024 rows and attributes the last chunk. At ~8 ms per head plus host delivery, that adds ~0.25 s per 32768. Add an independent cold sweep with the normal headless interiors, only one readout and progress boundaries every 16384 tokens. Time all programs on a separate pass and compare every 1024th vocabulary row to the original sweep exactly, summing only the final head. Keep the original per-chunk evidence.
+
+### Measured program times at d6654d01b53
+
+The 1×4 mesh used FP32 residuals, original BF16 experts and a mixed vocabulary projection averaging 1148 bytes per tile. Timings on the physical reference prefix include no host sampling. The separate marked runs agree exactly with their unmarked outputs. Trace allocation tracking enabled. Three independent one-step samples per batch and decode context after restoring the exact state. Prompt throughput below includes a logit read at each 1024 boundary. FPU floor at 1350 MHz and 64 cycles per HiFi4 matrix tile on 110 cores per chip.
+
+| Batch | Context | DRAM floor ms | Measured ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 4096 | 3.1474 | 5.2222 | 60.27% |
+| 16 | 4096 | 15.4878 | 22.0157 | 70.35% |
+| 1 | 32768 | 3.3194 | 5.5389 | 59.93% |
+| 16 | 32768 | 17.5751 | 24.9168 | 70.54% |
+
+| Prompt | Elapsed s | FPU floor s | Utilization |
+|---:|---:|---:|---:|
+| 128 | .050822 | .001304 | 2.57% |
+| 4096 | .806101 | .041900 | 5.20% |
+| 32768 | 7.005061 | .410865 | 5.87% |
+
+B1 at 32768 improved by 0.284 ms vs c57a960995b, a little above the 0.21 ms estimate for vocabulary and expert gathers alone. B16 improved 0.796 ms. Measured B16 expert time including communication at 32768 fell by just 0.045 ms, much less than projected from E1/22 alone. Check whether traffic to and from helpers or smaller unions limit the gain. At 128 the marker estimate fell from 48.84 to 45.12 ms. At 32768 prompt time fell by 3.349 s.
+
+#### Prefill 128 starting at 0
+
+| Program family | Measured µs | FPU floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.input | 1909.03 | 269.78 | 1639.26 |
+| MAMBA.mixer | 2089.98 | 13.96 | 2076.03 |
+| MAMBA.output | 2356.77 | 106.58 | 2250.19 |
+| ATTENTION.input | 419.05 | 34.75 | 384.29 |
+| ATTENTION.mixer | 479.11 | 1.65 | 477.46 |
+| ATTENTION.output | 612.50 | 27.80 | 584.69 |
+| MOE.expert | 34986.45 | 812.66 | 34173.78 |
+| MOE.reduce | 2017.29 | 0.00 | 2017.29 |
+| vocabulary | 250.09 | 37.07 | 213.02 |
+| Total | 45120.26 | 1304.26 | 43816.00 |
+
+Mean marker interval 0.904 µs.
+Weight and prior-state floor 26.605 ms, 28.551 ms with repeated slice reads.
+Expert workers spent 1424.3 µs on normalization and routing, 1998.9 µs on scheduling, 2232.9 µs on the first wave, 29107.1 µs on remaining waves and 38.4 µs on output.
+
+#### Prefill 1024 starting at 3072
+
+| Program family | Measured µs | FPU floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.input | 12874.21 | 2158.22 | 10715.99 |
+| MAMBA.mixer | 15063.73 | 111.65 | 14952.07 |
+| MAMBA.output | 17382.13 | 852.63 | 16529.50 |
+| ATTENTION.input | 3152.81 | 278.03 | 2874.78 |
+| ATTENTION.mixer | 13144.06 | 595.78 | 12548.28 |
+| ATTENTION.output | 4501.78 | 222.43 | 4279.36 |
+| MOE.expert | 113754.60 | 6501.30 | 107253.29 |
+| MOE.reduce | 13694.28 | 0.00 | 13694.28 |
+| vocabulary | 250.26 | 37.07 | 213.19 |
+| Total | 193817.86 | 10757.12 | 183060.74 |
+
+Mean marker interval 0.906 µs.
+Weight and prior-state floor 29.974 ms, 75.506 ms with repeated slice reads.
+Expert workers spent 8920.1 µs on normalization and routing, 1203.4 µs on scheduling, 2183.9 µs on the first wave, 100886.0 µs on remaining waves and 259.1 µs on output.
+
+#### Writer stages at B1 after 4096
+
+| Stage | Time µs | DRAM charged µs | Difference µs |
+|---|---:|---:|---:|
+| MAMBA norm and gather | 855.74 | 0.25 | 855.49 |
+| MAMBA input | 132.50 | 625.97 | -493.47 |
+| MAMBA mixer | 399.79 | 25.30 | 374.49 |
+| MAMBA output | 41.37 | 247.30 | -205.93 |
+| MAMBA TP and residual | 146.69 | 0.00 | 146.69 |
+| ATTENTION norm and gather | 139.39 | 0.06 | 139.33 |
+| ATTENTION input | 106.15 | 80.64 | 25.51 |
+| ATTENTION mixer | 309.10 | 24.58 | 284.53 |
+| ATTENTION output | 10.85 | 64.51 | -53.66 |
+| ATTENTION TP and residual | 38.70 | 0.00 | 38.70 |
+| MOE norm and gather | 517.35 | 0.24 | 517.11 |
+| MOE selection | 279.17 | 30.93 | 248.23 |
+| MOE expert projections | 1724.74 | 1854.72 | -129.98 |
+| MOE TP and residual | 139.81 | 0.00 | 139.81 |
+| head norm and gather | 17.22 | 0.01 | 17.21 |
+| Vocabulary projection | 194.94 | 192.86 | 2.08 |
+| Total | 5053.52 | 3147.38 | 1906.14 |
+
+TP and residual include 17.82 µs to publish, 172.28 µs waiting, 62.77 µs to read contributions and 72.33 µs to add and store.
+
+#### Decode B1 after 4096
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 1622.89 | 898.82 | 724.08 |
+| ATTENTION.decode | 615.22 | 169.79 | 445.43 |
+| MOE.decode | 2695.67 | 1885.90 | 809.77 |
+| vocabulary | 213.31 | 192.87 | 20.44 |
+| Total | 5147.10 | 3147.38 | 1999.72 |
+
+Mean marker interval 0.901 µs.
+
+#### Writer stages at B16 after 4096
+
+| Stage | Time µs | DRAM charged µs | Difference µs |
+|---|---:|---:|---:|
+| MAMBA norm and gather | 1011.21 | 0.41 | 1010.80 |
+| MAMBA input | 337.74 | 625.97 | -288.23 |
+| MAMBA mixer | 1436.70 | 384.79 | 1051.91 |
+| MAMBA output | 41.26 | 247.30 | -206.03 |
+| MAMBA TP and residual | 357.39 | 0.00 | 357.39 |
+| ATTENTION norm and gather | 181.80 | 0.06 | 181.74 |
+| ATTENTION input | 137.56 | 80.64 | 56.92 |
+| ATTENTION mixer | 847.30 | 393.22 | 454.08 |
+| ATTENTION output | 11.17 | 64.51 | -53.34 |
+| ATTENTION TP and residual | 91.73 | 0.00 | 91.73 |
+| MOE norm and gather | 895.61 | 0.24 | 895.37 |
+| MOE selection | 890.40 | 30.93 | 859.46 |
+| MOE expert projections | 14816.78 | 13466.88 | 1349.90 |
+| MOE TP and residual | 533.57 | 0.00 | 533.57 |
+| head norm and gather | 44.51 | 0.01 | 44.50 |
+| Vocabulary projection | 174.16 | 192.86 | -18.71 |
+| Total | 21808.90 | 15487.83 | 6321.07 |
+
+TP and residual include 22.91 µs to publish, 750.01 µs waiting, 136.14 µs to read contributions and 73.64 µs to add and store.
+
+#### Decode B16 after 4096
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 3231.36 | 1258.46 | 1972.89 |
+| ATTENTION.decode | 1297.93 | 538.43 | 759.50 |
+| MOE.decode | 17170.31 | 13498.06 | 3672.25 |
+| vocabulary | 219.95 | 192.87 | 27.08 |
+| Total | 21919.55 | 15487.83 | 6431.72 |
+
+Mean marker interval 0.901 µs.
+
+#### Prefill 1024 starting at 31744
+
+| Program family | Measured µs | FPU floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.input | 12857.84 | 2158.22 | 10699.62 |
+| MAMBA.mixer | 15060.28 | 111.65 | 14948.63 |
+| MAMBA.output | 17390.70 | 852.63 | 16538.07 |
+| ATTENTION.input | 3153.55 | 278.03 | 2875.51 |
+| ATTENTION.mixer | 49471.41 | 5340.85 | 44130.56 |
+| ATTENTION.output | 4528.97 | 222.43 | 4306.55 |
+| MOE.expert | 113479.12 | 6501.30 | 106977.82 |
+| MOE.reduce | 13682.28 | 0.00 | 13682.28 |
+| vocabulary | 248.50 | 37.07 | 211.43 |
+| Total | 229872.65 | 15502.19 | 214370.46 |
+
+Mean marker interval 0.906 µs.
+Weight and prior-state floor 29.803 ms, 75.496 ms with repeated slice reads.
+Expert workers spent 8905.7 µs on normalization and routing, 1203.4 µs on scheduling, 2182.1 µs on the first wave, 100667.7 µs on remaining waves and 258.8 µs on output.
+
+#### Writer stages at B1 after 32768
+
+| Stage | Time µs | DRAM charged µs | Difference µs |
+|---|---:|---:|---:|
+| MAMBA norm and gather | 854.69 | 0.25 | 854.44 |
+| MAMBA input | 132.46 | 625.97 | -493.51 |
+| MAMBA mixer | 399.73 | 25.30 | 374.43 |
+| MAMBA output | 41.35 | 247.30 | -205.95 |
+| MAMBA TP and residual | 144.76 | 0.00 | 144.76 |
+| ATTENTION norm and gather | 208.92 | 0.06 | 208.86 |
+| ATTENTION input | 148.86 | 80.64 | 68.22 |
+| ATTENTION mixer | 507.19 | 196.61 | 310.59 |
+| ATTENTION output | 10.82 | 64.51 | -53.69 |
+| ATTENTION TP and residual | 41.01 | 0.00 | 41.01 |
+| MOE norm and gather | 515.98 | 0.24 | 515.74 |
+| MOE selection | 281.24 | 30.93 | 250.31 |
+| MOE expert projections | 1723.40 | 1854.72 | -131.32 |
+| MOE TP and residual | 133.51 | 0.00 | 133.51 |
+| head norm and gather | 17.31 | 0.01 | 17.30 |
+| Vocabulary projection | 193.38 | 192.86 | 0.51 |
+| Total | 5354.61 | 3319.41 | 2035.20 |
+
+TP and residual include 17.86 µs to publish, 166.32 µs waiting, 62.73 µs to read contributions and 72.36 µs to add and store.
+
+#### Decode B1 after 32768
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 1619.65 | 898.82 | 720.84 |
+| ATTENTION.decode | 927.88 | 341.82 | 586.06 |
+| MOE.decode | 2688.77 | 1885.90 | 802.87 |
+| vocabulary | 211.89 | 192.87 | 19.01 |
+| Total | 5448.19 | 3319.41 | 2128.78 |
+
+Mean marker interval 0.902 µs.
+
+#### Writer stages at B16 after 32768
+
+| Stage | Time µs | DRAM charged µs | Difference µs |
+|---|---:|---:|---:|
+| MAMBA norm and gather | 1005.37 | 0.41 | 1004.96 |
+| MAMBA input | 341.97 | 625.97 | -284.00 |
+| MAMBA mixer | 1430.81 | 384.79 | 1046.02 |
+| MAMBA output | 41.29 | 247.30 | -206.01 |
+| MAMBA TP and residual | 369.66 | 0.00 | 369.66 |
+| ATTENTION norm and gather | 163.49 | 0.06 | 163.43 |
+| ATTENTION input | 120.25 | 80.64 | 39.61 |
+| ATTENTION mixer | 4388.90 | 3145.73 | 1243.17 |
+| ATTENTION output | 11.17 | 64.51 | -53.34 |
+| ATTENTION TP and residual | 194.86 | 0.00 | 194.86 |
+| MOE norm and gather | 889.84 | 0.24 | 889.60 |
+| MOE selection | 852.01 | 30.93 | 821.08 |
+| MOE expert projections | 14114.16 | 12801.60 | 1312.56 |
+| MOE TP and residual | 489.26 | 0.00 | 489.26 |
+| head norm and gather | 41.74 | 0.01 | 41.73 |
+| Vocabulary projection | 176.81 | 192.86 | -16.06 |
+| Total | 24631.60 | 17575.06 | 7056.54 |
+
+TP and residual include 22.89 µs to publish, 821.67 µs waiting, 135.74 µs to read contributions and 73.48 µs to add and store.
+
+#### Decode B16 after 32768
+
+| Program family | Measured µs | DRAM floor µs | Gap µs |
+|---|---:|---:|---:|
+| MAMBA.decode | 3236.14 | 1258.46 | 1977.68 |
+| ATTENTION.decode | 4908.52 | 3290.94 | 1617.58 |
+| MOE.decode | 16379.28 | 12832.78 | 3546.50 |
+| vocabulary | 219.85 | 192.87 | 26.97 |
+| Total | 24743.79 | 17575.06 | 7168.73 |
+
+Mean marker interval 0.904 µs.
