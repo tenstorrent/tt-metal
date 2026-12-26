@@ -141,13 +141,13 @@ class LMHead1D(LightweightModule):
                 )
                 outputs.append(ttnn.sharded_to_interleaved(output, memory_config=cfg.output_memcfg))
             else:
-                # Auto path (simple API; always on Quasar): interleaved output directly
+                # Auto path (simple API; always on Quasar): interleaved output directly. MX weights keep bf16 logits.
                 output = linear(
                     x,
                     weight,
                     compute_kernel_config=cfg.compute_kernel_config,
                     memory_config=cfg.output_memcfg,
-                    dtype=cfg.lm_head_dtype,
+                    dtype=ttnn.bfloat16 if ttnn.is_mx_dtype(cfg.lm_head_dtype) else cfg.lm_head_dtype,
                 )
                 outputs.append(output)
 

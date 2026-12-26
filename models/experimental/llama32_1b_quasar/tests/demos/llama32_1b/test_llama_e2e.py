@@ -123,6 +123,9 @@ def _install_quasar_tilize_from_torch(monkeypatch):
                         out_memcfg = ttnn.DRAM_MEMORY_CONFIG
             except Exception as e:
                 logger.warning(f"[llama-e2e][quasar] DRAM-sharded weight memcfg check failed ({e})")
+            # MX weights are packed on the host (TILE-only formats, no device tilize): upload them as they are.
+            if out_dtype in ttnn.MX_DTYPES:
+                return orig_from_torch(tensor, *args, **dict(kwargs, memory_config=out_memcfg))
             # A fingerprint of the exact weight/config so a failing case is identifiable in the log.
             try:
                 shp = tuple(tensor.shape)

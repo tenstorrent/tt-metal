@@ -771,28 +771,24 @@ class Llama32_1BTransformer1D(LightweightModule):
         ttnn.SetDefaultDevice(mesh_device)
         cache_path = Path(cache_dir) if cache_dir else None
         if is_quasar():
-            # Quasar HW does not support the legacy block-float formats bf8_b / bf4_b (it uses MX formats).
-            # A bf8_b/bf4_b tensor cannot live in a Quasar Gen2 DFB (is_data_format_supported == false ->
-            # TT_FATAL). Upload every block-float weight as bf16 (a supported format) for bring-up. Also
-            # bypass the LazyWeight cache: its key does not encode the dtype, so a cached bf8_b tensor would
-            # reload as bf8_b regardless of this override.
+            # Quasar has no bf8_b / bf4_b (a Gen2 DFB rejects them, TT_FATAL); its block formats are MX. Store the
+            # block-float matmul weights as MXINT8 (8-bit mantissas sharing one scale per 32 values), which halves
+            # their DRAM reads against bf16; the KV cache stays bf16.
             import dataclasses as _dc
 
             _bf = (ttnn.bfloat8_b, ttnn.bfloat4_b)
-            _repl = {f.name: ttnn.bfloat16 for f in _dc.fields(precision) if getattr(precision, f.name, None) in _bf}
+            _repl = {
+                f.name: ttnn.bfloat16 if f.name == "kv_cache_dtype" else ttnn.mxint8
+                for f in _dc.fields(precision)
+                if getattr(precision, f.name, None) in _bf
+            }
             if _repl:
                 precision = _dc.replace(precision, **_repl)
-                logger.info(
-                    f"[quasar] block-float weight dtypes -> bf16 (bf8_b/bf4_b unsupported on Quasar): {sorted(_repl)}"
-                )
+                logger.info(f"[quasar] block-float dtypes -> {_repl}")
             if cache_path is not None:
-                # The LazyWeight cache key does not encode the dtype, so reusing the existing (bf8_b) cache
-                # would reload bf8_b and defeat the override. Give Quasar its OWN bf16 cache subdir instead
-                # of disabling the cache: the first run uploads fresh + caches the bf16 weights, later runs
-                # load them from cache (a fresh weight upload is ~70s on the functional sim, so caching
-                # matters). The bf8_b cache (WH/BH) is left untouched.
-                cache_path = cache_path / "quasar_bf16"
-                logger.info(f"[quasar] using Quasar bf16 weight cache subdir: {cache_path}")
+                # Quasar keeps its own weight cache subdir, apart from the WH/BH one.
+                cache_path = cache_path / "quasar_mx"
+                logger.info(f"[quasar] using Quasar weight cache subdir: {cache_path}")
         num_dev = mesh_device.get_num_devices()
         tt_ccl = get_tt_ccl(mesh_device) if num_dev > 1 else None
         topology = default_topology(mesh_device)
