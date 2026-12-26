@@ -219,4 +219,6 @@ class Generator:
     def close(self) -> None:
         for lane in (*self.lanes.values(), self.head):
             lane.release()
-        self.pf.release()
+        for tid in self.pf.traces.values():
+            ttnn.release_trace(self.mesh, tid)
+        self.pf.traces.clear()
