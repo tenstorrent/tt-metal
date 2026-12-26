@@ -1,9 +1,17 @@
 """One fused prefill layer (or a run of layers) against the fp32 goldens. Usage: LAYERS TEXT TOKENS R [prof]"""
+import importlib
 import os, sys, time
 import torch, ttnn
 from safetensors import safe_open
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L, prefill as P
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
+
+P = importlib.import_module(os.environ.get("PF_MODULE", "models.autoports.meta_models_muse_glimmer_1_5_30b.tt.prefill"))
+
+def plan_of(r):
+    """R (tile rows per core) or RxN (N half-chunks in flight)"""
+    return P.Plan(*map(int, str(r).split("x")))
+
 
 WORK = os.path.expanduser("~/bringup-muse-opus56/work")
 
@@ -38,7 +46,7 @@ def kv_read(t, chip, table, n):
 
 def main():
     layers = [int(x) for x in sys.argv[1].split(",")]
-    text, n, R = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+    text, n, R = sys.argv[2], int(sys.argv[3]), sys.argv[4]
     prof = len(sys.argv) > 5
     ck = L.Checkpoint()
     mesh = open_mesh()
@@ -48,10 +56,10 @@ def main():
             nb = -(-n // 128)
             kv = {l: kv_tensor(mesh, max(64, nb + 8))}
             pf = P.Prefill(mesh, ck, w, kv)
-            plan = P.Plan(R)
+            plan = plan_of(R)
             x = golden(text, l, "input")[:n]
             table = torch.randperm(max(64, nb + 8))[: nb + 1]
-            C, out = 128 * R, []
+            C, out = plan_of(R).tokens, []
             mk = lambda: ttnn.from_torch(torch.zeros(1, 1, C, L.H), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                                          memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=pf.rep)  # fmt: skip
             xi, xo = mk(), mk()

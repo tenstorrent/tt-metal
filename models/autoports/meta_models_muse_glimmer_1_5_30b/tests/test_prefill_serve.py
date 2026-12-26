@@ -1,12 +1,15 @@
 """Prefill through its serving interface (warmup, submit, `last`) with decode's head-only program behind it.
 Usage: [TIME_TOKENS] [MAX_POS] [LAYERS]"""
+import importlib, os
 import sys, time
 import numpy as np, torch, ttnn
 from safetensors import safe_open
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, kv as KV, layout as L, prefill as P
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, kv as KV, layout as L
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_layer import WORK, golden, kv_read, rel
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_model import kl
+
+P = importlib.import_module(os.environ.get("PF_MODULE", "models.autoports.meta_models_muse_glimmer_1_5_30b.tt.prefill"))
 
 
 def rotate(k, pos, sign):

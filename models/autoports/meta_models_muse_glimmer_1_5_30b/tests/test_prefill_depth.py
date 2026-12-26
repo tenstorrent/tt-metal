@@ -1,15 +1,18 @@
 """Where does the prefill's error grow? The first N layers from token ids against the golden input of layer N, by
 position. Usage: TEXT TOKENS R N[,N2,..]"""
+import importlib, os
 import sys
 import torch, ttnn
 from safetensors import safe_open
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L, prefill as P
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_layer import WORK, golden, kv_read, kv_tensor, rel
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_layer import WORK, golden, kv_read, kv_tensor, rel, plan_of
+
+P = importlib.import_module(os.environ.get("PF_MODULE", "models.autoports.meta_models_muse_glimmer_1_5_30b.tt.prefill"))
 
 
 def main():
-    text, n, R, Ns = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), [int(x) for x in sys.argv[4].split(",")]
+    text, n, R, Ns = sys.argv[1], int(sys.argv[2]), sys.argv[3], [int(x) for x in sys.argv[4].split(",")]
     ck = L.Checkpoint()
     g = safe_open(f"{WORK}/ref/goldens/{text}/common.safetensors", "pt")
     ids, mesh = g.get_tensor("ids")[:n], open_mesh()
@@ -19,12 +22,12 @@ def main():
                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
         nb = -(-n // 128)
         kv = {l: kv_tensor(mesh, nb + 8) for l in range(max(Ns))}
-        pf, C, table = P.Prefill(mesh, ck, w, kv, embed=emb), 128 * R, torch.arange(nb + 1)
+        pf, C, table = P.Prefill(mesh, ck, w, kv, embed=emb), plan_of(R).tokens, torch.arange(nb + 1)
         xo = ttnn.from_torch(torch.zeros(1, 1, C, L.H), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                              memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=pf.rep)  # fmt: skip
         for N in Ns:
             pf.layers = list(range(N))
-            prog, out = pf.build(P.Plan(R), x_out=xo), []
+            prog, out = pf.build(plan_of(R), x_out=xo), []
             for a in range(0, n, C):
                 c = ids[a : a + C].tolist()
                 pf.run(prog, [(c, a, table)])

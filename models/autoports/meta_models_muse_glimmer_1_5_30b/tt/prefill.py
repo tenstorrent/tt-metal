@@ -94,6 +94,10 @@ class Plan:
         assert self.w_slots >= 4, (R, fixed)
 
     @property
+    def tokens(self):
+        return 128 * self.R
+
+    @property
     def ctrl_bytes(self):
         return (512 + 128 * self.R) * 4
 

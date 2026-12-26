@@ -1,12 +1,15 @@
 """All layers of the fused prefill against the fp32 reference. Usage: TEXT TOKENS R[,R2,..] [LAYERS] [TIME_TOKENS]
 The embedding and all layers run on the device; the final norm and LM head run on the host in fp32 here (from the device's
 last hidden state), so the KL is that of the layers alone. Every bucket must give the same bits (resume == full)."""
+import importlib
 import os, sys, time
 import torch, ttnn
 from safetensors import safe_open
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L, prefill as P
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_layer import WORK, kv_read, kv_tensor, rel
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_prefill_layer import WORK, kv_read, kv_tensor, rel, plan_of
+
+P = importlib.import_module(os.environ.get("PF_MODULE", "models.autoports.meta_models_muse_glimmer_1_5_30b.tt.prefill"))
 
 
 def host_logits(h, norm, head):
@@ -20,7 +23,7 @@ def kl(ref, got):
 
 
 def main():
-    text, n, Rs = sys.argv[1], int(sys.argv[2]), [int(r) for r in sys.argv[3].split(",")]
+    text, n, Rs = sys.argv[1], int(sys.argv[2]), sys.argv[3].split(",")
     nl = int(sys.argv[4]) if len(sys.argv) > 4 else L.LAYERS
     time_n = int(sys.argv[5]) if len(sys.argv) > 5 else 0  # also time a cold prompt of this many tokens (repeated text)
     ck = L.Checkpoint()
@@ -44,10 +47,10 @@ def main():
         print(f"loaded {time.time() - t0:.1f} s", flush=True)
         first = None
         for R in Rs:
-            C = 128 * R
+            C = plan_of(R).tokens
             xo = ttnn.from_torch(torch.zeros(1, 1, C, L.H), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                                  memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=pf.rep)  # fmt: skip
-            prog = pf.build(P.Plan(R), x_out=xo)
+            prog = pf.build(plan_of(R), x_out=xo)
             for rep in range(2):  # the first pass compiles
                 out, ms = [], []
                 for a in range(0, n, C):
@@ -65,7 +68,7 @@ def main():
                 first = state
             else:
                 print(f"R {R} == R {Rs[0]} bit for bit (x, KV of 3 layers): {[torch.equal(p, q) for p, q in zip(first, state)]}", flush=True)
-            if R >= 2 and n >= 256:  # two users of different length and start in one call == the same positions alone
+            if plan_of(R).tokens >= 256 and n >= 256:  # two users of different length and start in one call == the same positions alone
                 a0, other = (n - 1) // 128 * 128, perm[nb + 1 :]
                 last = pf.run(prog, [(ids[:100].tolist(), 0, other), (ids[a0:n].tolist(), a0, table)])
                 y = ttnn.to_torch(ttnn.get_device_tensors(xo)[0])[0, 0]
@@ -81,7 +84,7 @@ def main():
                     bad += not torch.equal(y, x[a : a + C])
                     if i % 20 == 19:
                         print(f"STRESS R {R}: {i + 1} chunks at {a}, {bad} differ, {time.time() - t0:.1f} s", flush=True)
-            if time_n and R == max(Rs):
+            if time_n and R == Rs[-1]:
                 tt, tab = (ids.tolist() * (time_n // n + 1))[:time_n], torch.arange(blocks)
                 ttnn.synchronize_device(mesh)
                 ms = []
