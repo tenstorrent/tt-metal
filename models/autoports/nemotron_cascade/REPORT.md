@@ -1,4 +1,4 @@
-Current item — split NoC reads | 2026-12-26T02:53:27Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
+Current item — activation exchange | 2026-12-26T02:54:58Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
 
 ## Release gates
 
@@ -116,3 +116,4 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * Packed wave buffering estimate 0.25 h. Reuse the 90-tile L1 activation buffer for the up input and down input at disjoint times. Increase up and down weight windows from 24/30 tiles to 84/90. At 230 GB/s, one 90-column wave takes ~135 µs DRAM vs 186 µs measured, an overlap opportunity up to ~1.58 ms per layer at 31 waves. Measure both sizes with the same activation alias.
 * 606ad8a75d8 all 131072 logits equal for a 129-token prompt followed by one step solo, padded, copied across 16 users, and in a staggered batch with different page and slot assignments. Each intermediate residual also matched.
 * Two-network DRAM probe estimate 0.15 h. Split the seven 12-tile K segments across two NoCs in each worker, and compare with splitting columns. Going from 235 to 450 GB/s would save 3.05 ms for 1.5 GB of weights. Even at 400 GB/s, an additional 50 GB/s is worth 0.42 ms. Test the routed, Mamba and head shapes, and short vs many waves.
+* Activation exchange estimate 0.2 h. 84 × 100 peer pulls requiring two 32-byte requests each could use one 544-byte request or a compact 64-byte row. A ~30 µs normalization tail also includes FP32 scale computation. Halving the tail across 53 sites would recover ~0.8 ms. Measure isolated pulls, direct writes, multicasts and single-packet alternatives including the 16- and 32-row cases.
