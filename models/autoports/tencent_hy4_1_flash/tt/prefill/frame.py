@@ -16,7 +16,8 @@ from ..cores import w_cores
 from ..weights.image import Source
 from ..weights.wpack import pack
 from . import shuffle as S
-from .device import FULL, GRID, Stage, compute, dm, dram, kernel, shuffle_program
+from .constants import boundary_constants
+from .device import FULL, GRID, Stage, boundary_program, compute, dm, dram, kernel, shuffle_program
 from .place import send_nocs
 from .plan import Chunk, plan
 
@@ -157,6 +158,61 @@ class Frame:
         return shuffle_program(self.st, tab, pages, CTL, scratch, images), tab, pages * PAGE + 16 * 4096
 
 
+def constants(hc, m):
+    """all boundaries in DRAM, 97 pages each: 2 l = after the attention of layer l, 2 l + 1 = after its MLP; 84 = before layer 0"""
+    b = [boundary_constants(*hc.after(l, attn)) for l in range(42) for attn in (True, False)]
+    b.append(boundary_constants(np.zeros(3072, np.float32), *hc.start(0, True)))
+    return dram(m, np.repeat(np.stack(b)[None], 4, 0), PAGE)
+
+
+class Edge:
+    """between two halves of a layer: the output's parts to the tokens' owners, the boundary, the next normed input to every chip.
+    out_at: layout of the output (bf16), ending at `end`; home: of the next matmul's inputs (6 tiles per step); images: its tables; t: step number"""
+
+    def __init__(self, f, out_at, end, home, images, t):
+        self.f, R = f, f.R
+        g, n = S.groups(R)
+        d, at = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp), end
+        sizes = dict(B_PART=4 * n * 2048, B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=2 * n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
+        for k, v in sizes.items():
+            last = dict(B_PART=t + 1, B_OUT=t + 2).get(k, t + 1)
+            d[k], at = at, f.region(f"{k} {t}", at, v, t if k == "B_PART" else t + 1, last)
+        self.scratch = f.top - PAGE - 65536
+        f.region(f"scratch {t}", self.scratch, PAGE + 65536, t, t)
+        f.region(f"scratch {t + 2}", self.scratch, PAGE + 65536, t + 2, t + 2)
+        f.region(f"next home {t}", home, -(-16 // S.ROWS) * S.per(R) * 6 * 2048, t + 2, t + 3)
+        self.d = d
+        self.out, self.tab1, a = f.shuffle(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)), self.scratch)
+        self.into, self.tab2, b = f.shuffle(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)), self.scratch, images)
+        self.images = [i[0] for i in images]
+        assert max(a, b) <= PAGE + 65536
+
+    def programs(self, consts, index):
+        l1 = self.f.st.l1
+        return [("shuffle out", self.out, [self.tab1, l1]), ("boundary", boundary_program(self.f.st, self.f.R, self.d, CTL, consts, index), [consts, l1]), ("shuffle in", self.into, [self.tab2, *self.images, l1])]
+
+
+class Oproj:
+    """gate x values -> output, bf16; its inputs in mm_home(R, 8, m.home)"""
+
+    def __init__(self, f, layer0, offs, t):
+        R = f.R
+        P, steps = plan(layer0, ["o_proj"], 8, offs)
+        h, o, c = Matmul.sizes(R, P, steps, 8)
+        home = IMG + MIMG
+        out = home + h
+        f.region("tables o", IMG, MIMG, t - 1, t); f.region("home o", home, h, t - 1, t); f.region("out o", out, o, t, t + 1); f.region("buffers o", out + o, c, t, t)  # fmt: skip
+        self.f, self.m = f, Matmul(R, P, steps, 8, IMG, home, out, out + o, f.xy)
+        self.out = out + o
+        self.end = f.region("out o bf16", self.out, o // 2, t + 1, t + 2)
+        self.glue = f.glue({i: [(0, self.m.rows[x] * self.m.cols, out, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m.rows[x]})
+        self.out_at = S.mm_out(R, P, self.m.cols, "o_proj", self.out)
+
+    def programs(self, weights):
+        l1 = self.f.st.l1
+        return [("o_proj", self.f.matmul(self.m, weights), [weights, l1]), ("o_proj to bf16", self.glue, [l1, l1])]
+
+
 class Mlp:
     """the MLP half of the layers with experts, for one chunk size. m1.home: matmul 1's inputs, out: the output in bf16"""
 
@@ -237,7 +293,7 @@ class Mlp:
                         t32 += [(i, at + (d * p + q) * 4096, r, (ukey if d else usc) + (4 * c + hf // 32) * 4096, hop) for d in (0, 1) for hop in (0, S.ALL)]
                     else:  # hf = first gate output of 16: half a tile of y, two faces
                         k, half = hf // 32, hf % 32 // 16
-                        core, off = k // 6 % S.ROWS * S.COLS + x, self.yh + (q * 6 + k % 6) * 2048 + half * 512
+                        core, off = k // 6 % S.ROWS * S.COLS + x, f.yh + (q * 6 + k % 6) * 2048 + half * 512
                         y += [(i, at + q * 2048 + v * 1024, core, off + v * 1024, 0) for v in (0, 1)]
             runs.append(S.merge(t16, 2048) + S.merge(t32, 4096) + S.merge(y, 512))
         coord = np.array([f.xy[c][0] | f.xy[c][1] << 8 for c in GRID + self.readers + self.workers], np.uint32)
@@ -264,7 +320,7 @@ class Mlp:
         self.scratch2 = self.v + 192 * 1024
         f.region("tables 2, 3", IMG, 2 * MIMG, 7, 8); f.region("home 2", home2, h2, 8, 8); f.region("parts", parts, 4 * h2, 7, 8); f.region("out 2", out2, o2, 8, 9); f.region("buffers 2, 3", cb2, max(c2, c3), 8, 8); f.region("scratch 2", self.scratch2, PAGE + 65536, 7, 7)  # fmt: skip
         self.m2 = Matmul(R, self.P2, s2, 6, IMG, home2, out2, cb2, f.xy)
-        self.m3 = Matmul(R, self.P3, s3, 6, IMG + MIMG, self.yh, out2, cb2, f.xy, keep=True)
+        self.m3 = Matmul(R, self.P3, s3, 6, IMG + MIMG, f.yh, out2, cb2, f.xy, keep=True)
         self.img1, self.img2, self.img3 = f.image(self.m1.image), f.image(self.m2.image), f.image(self.m3.image)
         to = S.mm_home(R, 6, 0)
         runs = []
@@ -279,7 +335,7 @@ class Mlp:
         assert n <= PAGE + 65536
         self.glue4 = f.glue({i: [(3, self.m2.rows[x] * 6, parts, 2048, home2, 2048, h2, 0)] for i, (x, y) in enumerate(GRID) if y < s2 and self.m2.rows[x]}, fmt=B16)
         self.out = cb2
-        f.region("out", self.out, o2 // 2, 9, 10)
+        self.end = f.region("out", self.out, o2 // 2, 9, 10)
         self.glue5 = f.glue({i: [(0, self.m2.rows[x] * self.m2.cols, out2, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m2.rows[x]})
         self.out_at = S.mm_out(R, self.P2, self.m2.cols, "post", self.out)
 
@@ -294,6 +350,10 @@ class Mlp:
                     t = np.stack([np.repeat(h[None], 16, 0) for h in (v[:16], v[16:], v[:16], v[16:])]).astype(np.float32)
                     im[c, i, r * 4096 : r * 4096 + 4096] = t.reshape(-1).view(np.uint8)
         return im
+
+    def images(self, bias):
+        """what the shuffle before matmul 1 has to load; bias: DRAM tensor of bias_image"""
+        return [(*self.img1, IMG), (bias, 1, self.bias)]
 
     def _rows(self, mode, rows, tiles, src=0):
         f, at = self.f, crs(GRID[: self.f.R])

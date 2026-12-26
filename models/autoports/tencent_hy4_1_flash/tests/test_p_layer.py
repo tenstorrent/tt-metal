@@ -1,0 +1,101 @@
+"""Prefill, a whole layer but for its attention: golden gate x values in, new residual and the next layer's normed input out.
+  python -m ...tests.test_p_layer layer T text [repeats]      (tools/djob.sh)"""
+import sys, time
+import numpy as np
+
+from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tests.test_p_mlp import wide
+from models.autoports.tencent_hy4_1_flash.tests.test_p_mm import tiles, untile
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import Hc, bf16
+from models.autoports.tencent_hy4_1_flash.tt.prefill import shuffle as S
+from models.autoports.tencent_hy4_1_flash.tt.prefill.constants import planes
+from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
+
+
+def rel(a, r):
+    a, r = a.reshape(len(a), -1), r.reshape(len(r), -1)
+    return np.linalg.norm(a - r, axis=-1) / np.linalg.norm(r, axis=-1)
+
+
+def main(layer, T, text, repeats):
+    import ttnn
+    from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
+
+    g, ck = Golden(text), Checkpoint()
+    w = lambda n: ck.raw(n).float().numpy()
+    img, off = I.load(layer)
+    st = lambda n: g.stage(layer, n)[:T].float().numpy()
+    v = (st("attn_heads").reshape(T, -1) * st("attn_gate").reshape(T, -1)).reshape(T, 4, -1)
+    s0, post, want = g.resid_in(layer)[:T].numpy(), st("attn_hc_post_w"), g.resid_in(layer + 1)[:T].numpy()
+    R, bad = T // 32, []
+    gr, n = S.groups(R)
+    with mesh("FABRIC_1D_RING") as m:
+        wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
+        down = F.dram(m, F.down_pages(layer), 16384)
+        hc = Hc(ck)
+        two = np.stack([F.boundary_constants(*hc.after(layer, a)) for a in (True, False)])
+        consts = F.dram(m, np.repeat(two[None], 4, 0), 16384)
+        f = F.Frame(m, T)
+        f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
+        M = F.Mlp(f, layer, off)
+        O = F.Oproj(f, layer, off, 21)
+        bias = F.dram(m, M.bias_image(layer, w), 16384)
+        e1 = F.Edge(f, O.out_at, O.end, M.m1.home, M.images(bias), 23)
+        e2 = F.Edge(f, M.out_at, M.end, F.IMG + F.MIMG, [], 11)
+        mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
+        by = mem.view(np.uint8)
+        by[:, :, F.IMG : F.IMG + F.MIMG] = O.m.image
+        at = S.mm_home(R, 8, O.m.home)
+        for c in range(4):
+            h = bf16(tiles(v[:, c]))
+            for r in range(R):
+                for k in range(h.shape[1]):
+                    i, o = at(r, k)
+                    by[c, i, o : o + 2048] = h[r, k].view(np.uint8)
+        s4 = np.stack([tiles(s0[:, i]) for i in range(4)])
+        for r in range(R):
+            for j, core in enumerate(gr[r % (R // 4)]):
+                b = by[r // (R // 4), core]
+                b[f.res : f.res + 4 * n * 4096] = np.ascontiguousarray(s4[:, r, j * n : j * n + n]).reshape(-1).view(np.uint8)
+                b[f.pp + 4096 : f.pp + 8192] = planes(post[r * 32 : r * 32 + 32].T).view(np.uint8)
+        t0 = time.perf_counter()
+        progs = [*O.programs(wt), *e1.programs(consts, 0), *M.programs(wt, down, off["expert_base"]), *e2.programs(consts, 1)]
+        print(f"RES {len(progs)} programs described in {(time.perf_counter() - t0) * 1e3:.0f} ms", flush=True)
+        for rep in range(repeats):
+            if rep:  # the counters only ever count up
+                mem[:, :, : F.IMG // 4] = f.st.read()[:, :, : F.IMG // 4]
+            f.st.fill(mem)
+            ttnn.synchronize_device(m)
+            t0 = time.perf_counter()
+            for name, p, io in progs:
+                ttnn.generic_op(io, p)
+                if rep == 0:
+                    ttnn.synchronize_device(m)
+            ttnn.synchronize_device(m)
+            print(f"RES run {rep}: {(time.perf_counter() - t0) * 1e3:.2f} ms on the host's clock", flush=True)
+            x = f.st.read().view(np.uint8).reshape(4, 110, -1)
+            s1, h1 = np.zeros((4, R, 96, 1024), np.float32), np.zeros((4, R, 96, 1024), np.float32)
+            at1 = S.mm_home(R, 6, F.IMG + F.MIMG)
+            for r in range(R):
+                for j, core in enumerate(gr[r % (R // 4)]):
+                    s1[:, r, j * n : j * n + n] = np.ascontiguousarray(x[r // (R // 4), core, f.res : f.res + 4 * n * 4096]).view(np.float32).reshape(4, n, 1024)
+                for k in range(96):
+                    i, o = at1(r, k)
+                    h1[:, r, k] = wide(x[:, i, o : o + 2048])
+            got = np.stack([untile(a) for a in s1], 1)
+            e, same = rel(got, want), bool((h1 == h1[:1]).all())
+            line = f"RES SUMMARY layer {layer} {text} T {T}, attention from the golden: residual {e.mean():.3e} mean, {e.max():.3e} max; the layer's update alone {np.linalg.norm(got - want) / np.linalg.norm(want - s0):.3e}; chips' next inputs equal {same}"
+            if layer + 1 in (1, 2, 5, 11):
+                line += f"; next normed input {rel(untile(h1[0]), g.stage(layer + 1, 'attn_in')[:T].float().numpy()).mean():.3e} mean"
+            print(line, flush=True)
+            if not (np.isfinite(e).all() and e.mean() < 0.05 and same):
+                bad.append(rep)
+    print("RES", "FAIL" if bad else "PASS", bad)
+    sys.exit(bool(bad))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    main(int(a[0]), int(a[1]), a[2], int(a[3]) if len(a) > 3 else 3)
