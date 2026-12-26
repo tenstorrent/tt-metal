@@ -108,6 +108,12 @@ inline void cascade_decode_stripes() {
 #endif
 #endif
 
+#if defined(EXPERT_FACES) && defined(TRISC_MATH)
+namespace ckernel::sfpu {
+#include "norm_stripes.hpp"
+}  // namespace ckernel::sfpu
+#endif
+
 inline void normalize(uint32_t core) {
 #ifdef BATCH_ROUTER
     if (core < 48) {
@@ -169,7 +175,11 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(7);
         copy_init(7);
         copy_tile(7, 0, 0);
-#ifdef PACK_RMS
+#ifdef EXPERT_FACES
+        // CB7 still wraps after all twelve slots. The long expert
+        // sequence reuses this region for retired activation packets.
+        MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_prompt_stripes, (12), 0, VectorMode::None));
+#elif defined(PACK_RMS)
         constexpr int tiles = (12 * rms_stride + 31) / 32;
         static_assert(tiles >= 1 && tiles <= 3);
         for (int i = 1; i < tiles; ++i) {

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "moe_prompt_plan.hpp"
+#ifdef EXPERT_FACES
+#include "norm_column.hpp"
+#endif
 #ifdef SPARSE_EXCHANGE
 #include "moe_sparse.hpp"
 #endif
@@ -458,7 +461,15 @@ inline void batch_router(uint32_t core) {
     for (uint32_t first = 0; first < blocks; first += 4) {
         if (core < 48) {
             cb_wait_front(33, 1);
+#ifdef EXPERT_FACES
+            // Column zero never touches the fourth face. Reuse it
+            // until all writes complete at the following grid barrier.
+            const auto stripe = get_read_ptr(33) + 3072;
+            norm_column(get_read_ptr(33), stripe, true);
+            noc_async_write(stripe, peer_addr(48 + core / 12, get_write_ptr(7) + 256 * (core % 12)), 128);
+#else
             noc_async_write(get_read_ptr(33), peer_addr(48 + core / 12, get_write_ptr(7) + 4096 * (core % 12)), 4096);
+#endif
         }
 #ifdef OVERLAP_GATE
         // The previous gate scores and the next partial norms occupy
@@ -475,7 +486,11 @@ inline void batch_router(uint32_t core) {
             cb_reserve_back(7, 12);
             cb_push_back(7, 12);
             cb_wait_front(8, 1);
+#ifdef EXPERT_FACES
+            exchange(core, get_read_ptr(8), get_write_ptr(57) + 4096 * (core - 48) + 3072, 128);
+#else
             exchange(core, get_read_ptr(8), get_write_ptr(57) + 4096 * (core - 48), 4096);
+#endif
         }
 #if OVERLAP_GATE == 1
         if (first) {
@@ -488,6 +503,12 @@ inline void batch_router(uint32_t core) {
         }
         if (core < 84) {
             cb_reserve_back(57, 4);
+#ifdef EXPERT_FACES
+            for (uint32_t i = 0; i < 4; ++i) {
+                const auto tile = get_write_ptr(57) + 4096 * i;
+                norm_column(tile, tile + 3072, false);
+            }
+#endif
             cb_push_back(57, 4);
 #ifdef OVERLAP_GATE
             if (first) {

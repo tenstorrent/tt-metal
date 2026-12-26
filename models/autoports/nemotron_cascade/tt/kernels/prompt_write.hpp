@@ -7,25 +7,7 @@
 
 #ifndef POST
 #if PROMPT_NORM & 3
-// Only column zero participates in the next row operation. Retain
-// full precision, moving a contiguous vector per tile. Reserve the
-// first two vectors for local sends and the rest for received data.
-inline void norm_column(uint32_t tile, uint32_t flat, bool sending) {
-    auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
-    auto* vec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flat);
-    for (uint32_t half = 0; half < 2; ++half) {
-#pragma GCC unroll 8
-        for (uint32_t i = 0; i < 16; ++i) {
-            const uint32_t r = half * 16 + i;
-            const uint32_t col = half * 512 + i * 16;
-            if (sending) {
-                vec[r] = src[col];
-            } else {
-                src[col] = vec[r];
-            }
-        }
-    }
-}
+#include "norm_column.hpp"
 #endif
 
 inline void normalize(uint32_t core, uint32_t group) {

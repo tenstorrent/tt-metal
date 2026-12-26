@@ -3,6 +3,7 @@
 """Time single-page MoE schedules inside a full prompt trace with identical real and synthetic inputs."""
 
 import argparse
+import os
 import statistics
 import time
 from pathlib import Path
@@ -17,7 +18,15 @@ from . import prompt as prompt_module
 from .model import Model
 
 
-def inputs(root, seed):
+def inputs(root, seed, length):
+    if length > 128:
+        tokens = torch.load(root / "bench-context.pt", weights_only=True, mmap=True)["tokens"].int().flatten()
+        for i in range(5):
+            yield f"bench-{i}", tokens[i * 4096 : i * 4096 + length]
+        for n in (length - 31, length - 1):
+            yield f"partial-{n}", tokens[:n]
+        yield "repeated", tokens[:1].repeat(length)
+        return
     for i in range(5):
         yield f"point-{i}", torch.tensor(prompt(128, seed + i + 1), dtype=torch.int32)
     for name in ("short", "swe-full", "agent", "bench-context"):
@@ -30,17 +39,20 @@ def inputs(root, seed):
         yield f"partial-{n}", tokens[:n]
 
 
-def compare(m, seed, root):
+def compare(m, seed, root, length, faces):
     mesh = m.mesh
     m.allocate_cache(8225, 128)
-    page = m.prompt.wide
+    page = next(p for p in (m.prompt.wide, *m.prompt.intermediate, m.prompt.bulk) if p.length == length)
     m._table(torch.arange(8192, dtype=torch.int32).view(1, -1))
-    page.inputs(torch.zeros(128, dtype=torch.int32), 0, 0)
+    page.inputs(torch.zeros(length, dtype=torch.int32), 0, 0)
     original = prompt_module.run
-    modes = ["control", "rank", "separate", "staged"]
+    modes = ["control", "packed"] if faces else ["control", "rank", "separate", "staged"]
     traces = []
 
     def schedule(mode):
+        if faces:
+            return patch.dict(os.environ, CASCADE_EXPERT_FACES=str(int(mode == "packed")))
+
         def step(*args, **kwargs):
             if kwargs.get("prompt_groups"):
                 independent = mode in ("separate", "staged")
@@ -76,7 +88,7 @@ def compare(m, seed, root):
             m.traces["page", mode] = trace
             traces.append(trace)
     print("modes", modes, flush=True)
-    for name, tokens in inputs(root, seed):
+    for name, tokens in inputs(root, seed, length):
         page.inputs(tokens, 0, 0)
         clocks = [[] for t in traces]
         row = (tokens.numel() - 1) % 32
@@ -101,6 +113,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--seed", required=True, type=int)
     p.add_argument("--root", type=Path, default=Path("/tmp/cascade-reference"))
+    p.add_argument("--faces", type=int, choices=[128, 256, 512, 1024])
     args = p.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -113,7 +126,7 @@ if __name__ == "__main__":
     try:
         model = Model(dev, 16, 1048576, prefix_slots=128)
         try:
-            compare(model, args.seed, args.root)
+            compare(model, args.seed, args.root, args.faces or 128, bool(args.faces))
         finally:
             model.close()
     finally:
