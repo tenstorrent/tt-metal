@@ -190,6 +190,7 @@ void kernel_main() {
                 }
             }
         } else {
+            next(H_P);  // the item's constants are here
             if (kind == MOE) {
                 if (me < LATO) {
                     next(H_P);

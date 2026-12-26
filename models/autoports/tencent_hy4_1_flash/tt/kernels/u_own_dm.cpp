@@ -56,6 +56,7 @@ void kernel_main() {
             wait_for(B + S_K, ++k);
             give(H_K);
         } else {
+            give(H_P);  // the constants
             if (kind == MOE) {
                 if (me < LATO) {
                     wait_for(B + S_IN, in += WS);
