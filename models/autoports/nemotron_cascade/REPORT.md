@@ -1,4 +1,4 @@
-Current item — fuse grouped expert residual and TP into the expert program | 2026-12-26T06:16:29Z | Next — test paired 128 and 1024-token reductions and exact output | B1 32768 DRAM 59.93%
+Current item — monitor first long trial and queued kernel comparisons | 2026-12-26T06:18:56Z | Next — verify 131072 benchmark and first-inserted page replay | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 05:30:28 UTC
+### Accounting through 2026-12-26 06:18:56 UTC
 
-$427.7307 API-equivalent · 818,645,516 tokens
+$496.9101 API-equivalent · 948,907,323 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -126,8 +126,31 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | pipelined token gathers for large expert prompts | 2921601 | 2895591 | 0 | 4470 | 2926071 | 1.5451 | 0.0259 |
 | B1 joined gather and retirement comparison | 7194115 | 7164512 | 0 | 8458 | 7202573 | 3.4409 | 0.0419 |
 | short-prompt expert scheduling | 12613365 | 12286866 | 0 | 16004 | 12629369 | 8.1669 | 0.0573 |
-| independent expert sensitivity calibration | 8493920 | 8440005 | 0 | 18233 | 8512153 | 4.5366 | 0.0563 |
-| Total (elapsed) | 817202730 | 811526651 | 0 | 1442786 | 818645516 | 427.7307 | 3.8423 |
+| independent expert sensitivity calibration | 8493920 | 8440005 | 0 | 18233 | 8512153 | 4.5366 | 0.0564 |
+| layer and agent trajectory audit | 3271339 | 3259578 | 0 | 4561 | 3275900 | 1.5804 | 0.0174 |
+| selective expert precision and active-row checks | 5002028 | 4978791 | 0 | 6783 | 5008811 | 2.4487 | 0.0258 |
+| active-row residual and norm transfers | 12756134 | 12692243 | 0 | 26345 | 12782479 | 6.6418 | 0.0887 |
+| measured cold TTFT bounds and dense expert tiles | 2269264 | 2256843 | 0 | 5958 | 2275222 | 1.2404 | 0.0097 |
+| contiguous expert tiles and weight reuse | 7454853 | 7418438 | 0 | 9289 | 7464142 | 3.6303 | 0.0362 |
+| intermediate prompt defaults and B16 routing | 2944713 | 2932512 | 0 | 3864 | 2948577 | 1.4252 | 0.0138 |
+| B16 gate defaults and paired Pro replay | 6692774 | 6664089 | 0 | 9673 | 6702447 | 3.2820 | 0.0284 |
+| skip inactive routes in partially filled decode batches | 3743503 | 3726240 | 0 | 9189 | 3752692 | 1.9962 | 0.0359 |
+| overlap gate decisions with next normalization | 4499356 | 4483846 | 0 | 6481 | 4505837 | 2.1769 | 0.0340 |
+| profile physical suffixes at each decode context | 11667543 | 11628044 | 0 | 16266 | 11683809 | 5.6178 | 0.0856 |
+| record active clocks and prepare long evaluations | 6609920 | 6596057 | 0 | 4190 | 6614110 | 2.9169 | 0.0392 |
+| long benchmark queue and B1 gather selection | 7143141 | 7120142 | 0 | 7682 | 7150823 | 3.3393 | 0.0240 |
+| B1 transfer selection and grouped expert overlap | 4913045 | 4892270 | 0 | 8131 | 4921176 | 2.4483 | 0.0188 |
+| T128 scheduling and 131072 profiling | 2082095 | 2074736 | 0 | 4147 | 2086242 | 1.0546 | 0.0114 |
+| increase down-projection read-ahead on long prompts | 11490816 | 11389456 | 0 | 28488 | 11519304 | 6.5062 | 0.0612 |
+| diagnose 131072 benchmark setup abort | 4160070 | 4036990 | 0 | 12049 | 4172119 | 3.0814 | 0.0366 |
+| reduce long prompt expert input traffic with row multicasts | 3162513 | 3108142 | 0 | 10002 | 3172515 | 2.0783 | 0.0215 |
+| omit inactive routes in padded decode and verify HTTP logits against fp32 | 7043893 | 6961828 | 0 | 18548 | 7062441 | 4.1832 | 0.0406 |
+| localize a served multi-turn prefix mismatch to physical KV pages | 4230638 | 4152603 | 0 | 9977 | 4240615 | 2.6844 | 0.0305 |
+| select compact transfers by decode layer and overlap long routing | 6130301 | 6073562 | 0 | 14674 | 6144975 | 3.4703 | 0.0332 |
+| generate release tables from logged physical contexts and saved logits | 2885946 | 2844276 | 0 | 8534 | 2894480 | 1.8124 | 0.0263 |
+| share identical expert columns across adjacent long-prompt lanes | 6243735 | 6172688 | 0 | 11772 | 6255507 | 3.5083 | 0.0482 |
+| fuse grouped expert residual and TP into the expert program | 3616895 | 3593003 | 0 | 10689 | 3627584 | 2.0559 | 0.0407 |
+| Total (elapsed) | 947217245 | 940583028 | 0 | 1690078 | 948907323 | 496.9101 | 4.6501 |
 
 <!-- cost end -->
 
@@ -970,3 +993,6 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 
 * 5ffae393714 split-column reads, 3 variants compiled offline for both data engines. Exhaustive C++ enumeration covered every equal-expert pattern over the prior and current waves up to 12 records with tails, 4095 configurations per variant. No asymmetric transfers. Device timing queued.
 * Expert TP fusion estimate 0.9 h. d6654d01b53 E reduction including residual takes 2.017 ms at T128 and 13.682 ms at T1024. Keep 32-bit residual input and final output. Remove the two BF16 partial traversals, 23×2×2688×2 bytes per row. At 512 GB/s this represents 62 µs and 495 µs respectively plus 23 dispatches at ~0.90 µs apiece. Actual overlap and fabric launch savings unknown. T1024 estimate 439 BF16 tiles per core (899072 bytes) including expert and reduction FIFOs, no extra TP inbox. First fuse the existing four-row exchange on the same cores after E accumulation. Keep the original accumulation order, narrow each partial to BF16 before summation, test against a separately timed post program.
+
+* Expert TP 07a31716c5a. Offline compilation succeeded at 128 and 1024. Device queue contains two-/six-slice staging at ae082b60c3b, a marked 131072 sweep at 713e9e17892, row multicast at 238c8661388, the nine-turn reproducer at 0ce073d0e78, B1 selective transfers at 0302988f421, paired columns at 5ffae393714, and expert TP across all four sizes at 07a31716c5a. No unmeasured variant enters the shipping path.
+* Long trial d6654d01b53, bf5e5444f77 harness, started model at 06:07:09, first six Pro tasks at 06:08:51. Monitoring overlaps ongoing engineering. Count wall time once. CPU replay of the pinned scheduler showed 2828/16657 page hits originating in decode. 408416b37a5 introduces a model-local scheduler with prompt-only publication, keeping 16657 prompt pages, identical starts on all 83 requests and zero decoded pages. Verify on device. The final maximum-length served sweep is estimated at 4.4 h for 18 near-limit prompts plus the shorter lengths. Reserve at least 6.5 h for that sweep alone.
