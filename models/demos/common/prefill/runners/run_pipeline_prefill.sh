@@ -106,16 +106,9 @@ if [ "${PP_DRY_RUN:-0}" != "0" ]; then
   exit 0
 fi
 
+# tt-run forwards PREFILL_* and TT_* to every rank. GLM54_HF_MODEL has neither prefix, so pass it to mpirun.
 FWD_ENV=""
-[ -n "${PREFILL_MANIFEST:-}" ] && FWD_ENV="${FWD_ENV} -x PREFILL_MANIFEST"
-[ -n "${PREFILL_MODEL:-}" ] && FWD_ENV="${FWD_ENV} -x PREFILL_MODEL"
-[[ -v PREFILL_INDEXER_CACHE_DTYPE ]] && FWD_ENV="${FWD_ENV} -x PREFILL_INDEXER_CACHE_DTYPE"
-[ -n "${PREFILL_MODEL_DESCRIPTOR_PATH:-}" ] && FWD_ENV="${FWD_ENV} -x PREFILL_MODEL_DESCRIPTOR_PATH"
-
-# Propagate only the checkpoint and cache selectors. Open MPI inherits their exported values by name.
-for key in PREFILL_HF_MODEL PREFILL_TTNN_CACHE GLM54_HF_MODEL TT_GLM54_PREFILL_TTNN_CACHE; do
-  [[ -v "$key" ]] && FWD_ENV+=" -x $key"
-done
+[[ -v GLM54_HF_MODEL ]] && FWD_ENV=" -x GLM54_HF_MODEL"
 
 exec python3 ttnn/ttnn/distributed/ttrun.py \
   --tcp-interface "$TCP_IFACE" \

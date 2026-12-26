@@ -81,6 +81,7 @@ ENV_PASSTHROUGH_PREFIXES = (
     "RELIABILITY_MODE",  # Fabric reliability mode: the one rtoptions env var without a TT_ prefix
     "DEEPSEEK_",  # DeepSeek model vars (e.g., DEEPSEEK_V3_HF_MODEL, DEEPSEEK_V3_CACHE)
     "MESH_",  # Mesh config (e.g., MESH_DEVICE)
+    "PREFILL_",  # Prefill runner settings
 )
 
 # Environment variables that should NOT be passed through even if they match ENV_PASSTHROUGH_PREFIXES.
@@ -2757,6 +2758,7 @@ def legacy_flow(
         - ARCH_*: Architecture variables (e.g., ARCH_NAME)
         - WH_*: Wormhole-specific variables (e.g., WH_ARCH_YAML)
         - TTNN_*: TTNN-specific variables (e.g., TTNN_CONFIG_OVERRIDES)
+        - PREFILL_*: Prefill runner settings (e.g., PREFILL_MANIFEST)
 
         Exception: The following TT_* variables are BLOCKED from automatic pass-through because
         they are managed by tt-run or should only be set via rank binding env_overrides:

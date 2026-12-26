@@ -96,6 +96,7 @@ Environment variables in the launch shell are automatically forwarded when their
 - `RELIABILITY_MODE` (the fabric reliability-mode variable, the one runtime option without a `TT_` prefix)
 - `DEEPSEEK_`
 - `MESH_`
+- `PREFILL_`
 
 This is why variables such as `ARCH_NAME`, `TTNN_CONFIG_OVERRIDES`, `DEEPSEEK_V3_HF_MODEL`, and `MESH_DEVICE` are available on remote ranks without manual `-x` wiring.
 
