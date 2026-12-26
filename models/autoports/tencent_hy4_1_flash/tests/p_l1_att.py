@@ -303,9 +303,8 @@ def d3a(b, P):
             for nme, size, src in (("P_W", 30 * WPAGE, "b"), ("P_QN", 32 * T16, "b"), ("P_ROPE", 2 * T32, "b"), ("P_ONES", T16, "b"), ("P_Q", 6 * T16, "c"), ("P_QV", 18 * T16, "c"), ("P_E", HALF * T16, "c"), ("P_N", 17 * T32, "c")):
                 a("W", nme, D[nme], size, src, sync=nme)
             a("W", "part", D["P_PART"], n * PART, "c", own=True)
-        for m in range(4 if n else 0):  # nothing orders them: a sender waits for half N - 2, not for the one before it, and the sets do not wait
-            for box in ((0, 8, 7, 9), (8, 0, 9, 7)) if s == 2 else ((0, s * 4, 7, s * 4 + 3),):
-                b.cast("p_d3_s.cpp", 0, sender_core(s, m), box, ("sender", s, m, box))
+        for box in (((0, 8, 7, 9), (8, 0, 9, 7)) if s == 2 else ((0, s * 4, 7, s * 4 + 3),)) if n else ():  # sender 0 alone, acknowledged
+            b.cast("p_d3_s.cpp", 0, sender_core(s, 0), box, ("set", s))
         for m in range(4):
             a = lambda kind, label, off, size, src, p=0, **v: b.add(kind, label, sender_core(s, m), B + off, size, "p_d3_" + src, p, **v)
             a("R", ("image", "zero"), 0x200, 0x1C0, "*", fresh=False)

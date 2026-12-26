@@ -150,7 +150,7 @@ def tree(noc, at, rect):
     return way | {(i, j) for j in rows for i in go(x0, x1, 12)}
 
 
-CASTS = {"p_m_w.cpp": 2, "p_m_h.cpp": 2, "p_k_a.cpp": 4, "p_k_b.cpp": 1, "p_d3_s.cpp": 1, "p_x_work.cpp": 2}  # calls in the text, as modelled
+CASTS = {"p_m_w.cpp": 2, "p_m_h.cpp": 2, "p_k_a.cpp": 4, "p_k_b.cpp": 1, "p_d3_s.cpp": 3, "p_x_work.cpp": 2}  # calls in the text, as modelled
 
 
 def crossings(name, book):
