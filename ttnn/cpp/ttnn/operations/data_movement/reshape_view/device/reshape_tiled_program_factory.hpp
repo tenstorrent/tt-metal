@@ -26,4 +26,28 @@ struct ReshapeViewTiledProgramFactory {
     static uint32_t num_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input);
 };
 
+// This factory runs a tiled reshape that keeps the last dim, from [A, R_in, C]
+// to [B, R_out, C] for rank-3 tensors with standard 32x32 tiles. Each output
+// row is one input row, in order. The kernels compute which input rows each
+// output tile takes from the shapes, passed as runtime args, so it needs no
+// host-built page map and no DRAM for one. For interleaved tensors its
+// binaries do not depend on the shapes; a sharded tensor's accessor compiles
+// its shard shape in. reshape.cpp's native_takes_row_factory keeps the calls
+// this accepts away from codegen; both use reshape_tiled_rows_layout.
+bool reshape_view_tiled_keeps_last_dim(const ReshapeViewParams& operation_attributes, const Tensor& input);
+bool reshape_view_tiled_keeps_last_dim(
+    const Tensor& input, const ttnn::Shape& output_shape, const ttnn::Shape& output_padded_shape);
+
+// Whether a tensor has the layout the row factory's kernels index: TILE layout
+// with standard 32x32 tiles of 16x16 faces, rank 2 or more, and its last two
+// dims padded to whole tiles and no further. Upper dims aren't checked.
+bool reshape_tiled_rows_layout(const Tensor& tensor);
+
+struct ReshapeViewTiledRowsProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const ReshapeViewParams& operation_attributes,
+        const ReshapeViewInputs& tensor_args,
+        Tensor& tensor_return_value);
+};
+
 }  // namespace ttnn::prim
