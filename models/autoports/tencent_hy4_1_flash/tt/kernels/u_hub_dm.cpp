@@ -159,9 +159,10 @@ void kernel_main() {
                 {
                     uint32_t j = it + 1;
                     while (entry(B, j, ntab)[T_KIND] != MOE) ++j;
-                    volatile tt_l1_ptr uint32_t *to = L(B + guess_at(moe)), *best = L(B + GBEST + entry(B, j, ntab)[T_SUB] * 32);
-                    for (uint32_t i = 0; i < GPLACE / 4; ++i) to[i] = best[i];
-                    (void)to[GPLACE / 4 - 1];
+                    volatile tt_l1_ptr uint16_t *to = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + guess_at(moe)),
+                                                *best = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + GBEST + entry(B, j, ntab)[T_SUB] * 32);
+                    for (uint32_t i = 0; i < GPLACE / 2; ++i) { const uint32_t v = best[i]; to[i] = v <= 512 ? v : 0; }  // bounded here, so for readers and compute kernels alike
+                    (void)to[GPLACE / 2 - 1];
                 }
                 bcast(UNI, UNI_BYTES + 2 * GPLACE, S_ID, moe);
 #else

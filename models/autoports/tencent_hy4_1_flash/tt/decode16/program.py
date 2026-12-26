@@ -271,7 +271,7 @@ class Decode16:
         if self.arena:
             assert self.arena.size >= self.size
             self.l1 = self.arena.l1
-            used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + S.L_SIZE, M.KL, M.TWH + 16384, *([M.UUN, M.VBK + V.VB_SIZE, M.LDSA_END] if self.dsa and self.sparse == 2 else []))
+            used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + S.L_SIZE, M.KL, M.TWH + 16384, *([M.UUN, M.VBK + V.VB_SIZE, M.LDSA_END] if self.dsa and self.sparse == 2 else []), *([M.GEND] if ("U_GUESS", "0") not in self.defs and self.sparse == 2 else []))  # the hub's scores of the experts start from zero too
             if self.mem.shape[2] < self.arena.size // 4:  # its last page is a whole one
                 self.mem = np.concatenate([self.mem, np.zeros((4, 110, self.arena.size // 4 - self.mem.shape[2]), np.uint32)], 2)
             self.arena.put("sixteen", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] if a >= used])
