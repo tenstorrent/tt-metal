@@ -296,7 +296,9 @@ and a copy over its own L1, which stops the chips. Evidence:
 The qualification passed step 86 only with rows below 2048, where nothing is selected. This hole is in HY41_SPARSE=2, the default since 36c5173fa85. The older mode HY41_SPARSE=1 has one of the same kind in
 another place (tiles' flags under window data, tt/kernels/flags.md), never seen to act; it is not served any more and will be removed. Fix: a flag
 no count can equal, and the histograms' own flags cleared before the query goes out; it goes in together with a second hole found on the way (a K core without
-work did not wait for its compute threads). All other programs are being searched for flags that old data can equal.
+work did not wait for its compute threads): 9ce1b20a885. test_v_sel: the three cases that stop the old kernels pass on the fixed ones.
+Search for the same in all programs (tt/kernels/flags.md, tests/test_flags.py, test_flags16.py): one-user decode and prefill have none, by reading; the verify
+pass (not served yet) had one, fixed; the served 16-user program's 169 waits are listed by the test, none left. A wait without an entry fails the test.
 
 "batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
 be reset while requests run), so its chunks differ. Expected to explain the difference; to be checked with a cache key per run.
