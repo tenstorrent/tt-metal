@@ -251,8 +251,8 @@ def verify_model(
         covering, selected_preset, model_provider, model_options, model_type
     )
     raw_device_config = (
-        _thaw(selected_preset.device)
-        if selected_preset is not None and selected_preset.device
+        _thaw(selected_preset.device_config)
+        if selected_preset is not None and selected_preset.device_config
         else {"mesh_shape": [1, 1]}
     )
 
@@ -312,12 +312,12 @@ def verify_model(
     _run(checks, "the layout reads every tensor", every_tensor_read)
 
     def tensor_parallel() -> str:
-        tp_presets = [p for p in covering if p.device.get("enable_tp")]
+        tp_presets = [p for p in covering if p.device_config.get("enable_tp")]
         if not tp_presets:
             raise _NotApplicable("no preset of the model uses tensor parallel")
         sizes = set()
         for p in tp_presets:
-            tp_device = read_device({"training_config": {}, "device_config": _thaw(p.device)})
+            tp_device = read_device({"training_config": {}, "device_config": _thaw(p.device_config)})
             tp_mesh = plan_mesh(tp_device)
             p_provider = p.model_provider or provider_name
             if "options" in p.model_component:
@@ -363,7 +363,14 @@ def verify_model(
             if model_block:
                 sft["model"] = model_block
             if p.method == "lora":
-                sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets) or ["q_proj"]}
+                lora_limits = p.limits.model.lora if p.limits.model is not None else None
+                rank = min(8, lora_limits.max_rank) if lora_limits and lora_limits.max_rank is not None else 8
+                if lora_limits and lora_limits.target_modules is not None:
+                    allowed = set(lora_limits.target_modules)
+                    targets = [t for t in resolved_lora_targets if t in allowed] or list(lora_limits.target_modules)
+                else:
+                    targets = list(resolved_lora_targets) or ["q_proj"]
+                sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
             optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in p.optimizer_config}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.
             for source in dict.fromkeys([model_name, source_dir] if p.hf_config else [model_name]):
@@ -728,7 +735,18 @@ def _reuse_checks(
             not mesh.fsdp and bool(lora_targets) and (selected_preset is None or selected_preset.method == "lora")
         )
         if use_lora:
-            sft["lora"] = {"r": 4, "alpha": 8, "target_modules": list(lora_targets)}
+            lora_limits = (
+                selected_preset.limits.model.lora
+                if selected_preset is not None and selected_preset.limits.model is not None
+                else None
+            )
+            rank = min(4, lora_limits.max_rank) if lora_limits and lora_limits.max_rank is not None else 4
+            if lora_limits and lora_limits.target_modules is not None:
+                allowed = set(lora_limits.target_modules)
+                targets = [t for t in lora_targets if t in allowed] or list(lora_limits.target_modules)
+            else:
+                targets = list(lora_targets)
+            sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
         if selected_preset is not None and selected_preset.loss_type is not None:
             sft["loss"] = {"type": selected_preset.loss_type, "options": _thaw(selected_preset.loss_options)}
         transformer: dict[str, Any] = {"max_sequence_length": base_settings.max_sequence_length}
