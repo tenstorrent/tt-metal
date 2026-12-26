@@ -8,16 +8,19 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
-#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
+#include <internal/fabric.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -27,7 +30,6 @@
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
-#include "ttnn/operations/experimental/ccl/dit_fused_norm_common/dit_fused_norm_fabric.hpp"
 #include "ttnn/operations/math.hpp"
 
 using namespace tt::tt_metal;
@@ -450,10 +452,85 @@ std::vector<std::pair<TensorParamName, const MeshTensor*>> program_tensors(
     return tensors;
 }
 
-ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
+// The words FabricConnectionManager::build_from_args reads: per side, a flag, then the link's Ethernet channel and two
+// semaphore ids.
+constexpr uint32_t kFabricConnectionWords = 8;
+// The words of one ttnn::ccl::get_forward_backward_line_mcast_configuration route.
+constexpr uint32_t kRouteWords = 6;
+
+// The forwarder run args that differ between chips: ring index, routes, and the connections of each forwarder.
+KernelRunArgs chip_run_args(
+    const DitFusedDistributedRmsnormParams& args, const Tensor& input_tensor, const ttnn::MeshCoordinate& coord) {
+    auto* mesh_device = input_tensor.device();
+    const uint32_t device_index =
+        ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, coord, args.cluster_axis);
+    // Empty past the ends of a line.
+    const auto forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
+        input_tensor, coord, /*offset=*/1, args.topology, args.cluster_axis);
+    const auto backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
+        input_tensor, coord, /*offset=*/-1, args.topology, args.cluster_axis);
+
+    uint32_t num_targets_forward = 0;
+    uint32_t num_targets_backward = 0;
+    if (args.topology == ttnn::ccl::Topology::Linear) {
+        ttnn::ccl::LineTopology line_topology(args.ring_size, device_index);
+        num_targets_forward = line_topology.get_distance_to_end_of_line(ttnn::ccl::LineDirection::FORWARD);
+        num_targets_backward = line_topology.get_distance_to_end_of_line(ttnn::ccl::LineDirection::BACKWARD);
+    } else if (args.topology == ttnn::ccl::Topology::Ring) {
+        num_targets_forward = tt::div_up(args.ring_size - 1, 2);
+        num_targets_backward = args.ring_size - 1 - num_targets_forward;
+        if (device_index % 2 == 0) {
+            std::swap(num_targets_forward, num_targets_backward);
+        }
+    }
+    const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_mcast_configuration(
+        coord, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
+
+    KernelRunArgs run_args{.kernel = KernelSpecName{"forwarder"}};
+    run_args.common_runtime_arg_values = {{"my_device_index", device_index}};
+    run_args.common_runtime_array_arg_values = {
+        {"forward_route", std::vector<uint32_t>(forward_route.begin(), forward_route.end())},
+        {"backward_route", std::vector<uint32_t>(backward_route.begin(), backward_route.end())},
+    };
+
+    // Each forwarder's connections are on its own routing plane: forwarder f uses link f.
+    const auto sizing = compute_sizing(args, input_tensor);
+    const auto grid_size = mesh_device->compute_with_storage_grid_size();
+    const auto self = mesh_device->get_fabric_node_id(coord);
+    for (uint32_t f = 0; f < sizing.num_forwarders; f++) {
+        const auto core = placed_core(grid_size, sizing.num_workers + f);
+        std::vector<uint32_t> words;
+        for (const auto& neighbor : {forward_coord, backward_coord}) {
+            words.push_back(neighbor.has_value() ? 1u : 0u);
+            if (neighbor.has_value()) {
+                // Allocates its semaphores in this descriptor, which is dropped: the kernel puts in the ids of the
+                // program's own ones.
+                ProgramDescriptor unused;
+                tt::tt_fabric::append_fabric_connection_rt_args(
+                    *mesh_device,
+                    self,
+                    mesh_device->get_fabric_node_id(*neighbor),
+                    /*link_idx=*/f,
+                    unused,
+                    core,
+                    words);
+            }
+        }
+        TT_FATAL(
+            words.size() <= kFabricConnectionWords,
+            "A forwarder's fabric connections take {} words, expected at most {}",
+            words.size(),
+            kFabricConnectionWords);
+        words.resize(kFabricConnectionWords, 0u);
+        run_args.runtime_array_arg_values["fabric_connections"][core] = std::move(words);
+    }
+    return run_args;
+}
+
+// The program of every chip. The forwarder's per-chip run args are those of `mesh_coordinate`.
+std::pair<ProgramSpec, ProgramRunArgs> build_program(
     const DitFusedDistributedRmsnormParams& args,
     const ttnn::MeshCoordinate& mesh_coordinate,
-    const ttnn::MeshCoordinateRange& program_range,
     const DitFusedDistributedRmsnormInputs& tensor_args,
     std::vector<Tensor>& tensor_return_value,
     const std::vector<GlobalSemaphore>& global_semaphores) {
@@ -518,46 +595,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     // offset of one batch's whole cos/sin block; 0 for the broadcast case.
     const bool rope_per_batch = fuse_rope && batch > 1 && (rope_cos->logical_shape()[0] == batch);
 
-    // ------------------------------------------------------------------------
-    // Ring topology: my position + forward/backward fabric neighbors.
-    // ------------------------------------------------------------------------
     auto* mesh_device = input_tensor.device();
-
-    std::optional<ttnn::MeshCoordinate> forward_coord = std::nullopt;
-    std::optional<ttnn::MeshCoordinate> backward_coord = std::nullopt;
-    std::optional<tt::tt_fabric::FabricNodeId> forward_fabric_node_id = std::nullopt;
-    std::optional<tt::tt_fabric::FabricNodeId> backward_fabric_node_id = std::nullopt;
-    uint32_t device_index = 0;
-    if (args.ring_size > 1 && !args.per_head_norm) {
-        forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            input_tensor, mesh_coordinate, /*offset=*/1, args.topology, args.cluster_axis);
-        backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            input_tensor, mesh_coordinate, /*offset=*/-1, args.topology, args.cluster_axis);
-        device_index =
-            ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, mesh_coordinate, args.cluster_axis);
-        if (forward_coord.has_value()) {
-            forward_fabric_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
-        }
-        if (backward_coord.has_value()) {
-            backward_fabric_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
-        }
-    }
-
-    uint32_t num_targets_forward = 0;
-    uint32_t num_targets_backward = 0;
-    if (args.ring_size > 1 && !args.per_head_norm) {
-        if (args.topology == ttnn::ccl::Topology::Linear) {
-            ttnn::ccl::LineTopology line_topology(args.ring_size, device_index);
-            num_targets_forward = line_topology.get_distance_to_end_of_line(ttnn::ccl::LineDirection::FORWARD);
-            num_targets_backward = line_topology.get_distance_to_end_of_line(ttnn::ccl::LineDirection::BACKWARD);
-        } else if (args.topology == ttnn::ccl::Topology::Ring) {
-            num_targets_forward = tt::div_up(args.ring_size - 1, 2);
-            num_targets_backward = args.ring_size - 1 - num_targets_forward;
-            if (device_index % 2 == 0) {
-                std::swap(num_targets_forward, num_targets_backward);
-            }
-        }
-    }
 
     // ------------------------------------------------------------------------
     // Core allocation
@@ -1032,8 +1070,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const ScratchpadSpecName PACKET{"packet"};
     const ScratchpadSpecName TILE_ROW_MAP{"tile_row_map"};
     const GlobalSemaphoreParamName OUT_READY{"out_ready"};
-    const tt::tt_metal::experimental::FabricConnectionsSpecName FORWARD{"forward"};
-    const tt::tt_metal::experimental::FabricConnectionsSpecName BACKWARD{"backward"};
 
     const uint32_t H_full = W * args.ring_size;
     // Per-head norm reduces over head_dim only, so the AVG scalar divides by
@@ -1328,8 +1364,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
                 ttnn::ccl::is_axis_straight(*mesh_device, args.cluster_axis),
             "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
-        const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_mcast_configuration(
-            mesh_coordinate, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
 
         KernelSpec forwarder_spec{
             .unique_id = FORWARDER,
@@ -1337,7 +1371,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/dataflow/"
                 "dit_fused_norm_forwarder.cpp",
             // Rounds and present counts come from the common row count, num_workers and workers_per_forwarder.
-            .compiler_options = {.defines = {{"DIT_NORM_RUNTIME_ROWS", "1"}}},
+            .compiler_options = {.defines = {{"DIT_NORM_RUNTIME_ROWS", "1"}, {"DIT_NORM_FABRIC_RUNTIME_ARGS", "1"}}},
             .compile_time_args =
                 {
                     {"ring_size", args.ring_size},
@@ -1355,15 +1389,19 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                         {
                             {.name = "worker_noc_x", .size = workers_per_forwarder},
                             {.name = "worker_noc_y", .size = workers_per_forwarder},
+                            {.name = "fabric_connections", .size = kFabricConnectionWords},
                         },
                     .common_runtime_array_args =
                         {
-                            {.name = "forward_route", .size = static_cast<uint32_t>(forward_route.size())},
-                            {.name = "backward_route", .size = static_cast<uint32_t>(backward_route.size())},
+                            {.name = "forward_route", .size = kRouteWords},
+                            {.name = "backward_route", .size = kRouteWords},
                         },
                 },
             .hw_config = ttnn::create_writer_datamovement_config(),
         };
+        for (const auto& [name, value] : tt::tt_metal::internal::get_fabric_kernel_defines(*mesh_device)) {
+            forwarder_spec.compiler_options.defines.insert({name, value});
+        }
         forwarder_spec.semaphore_bindings = {
             SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM, .accessor_name = "arrival"},
             SemaphoreBinding{.semaphore_spec_name = GO_SEM, .accessor_name = "go"},
@@ -1374,37 +1412,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         forwarder_spec.scratchpad_bindings.push_back(
             ScratchpadBinding{.scratchpad_spec_name = PACKET, .accessor_name = "packet"});
 
-        // Each forwarder's fwd+bwd connections on its own routing plane: forwarder f uses link f.
-        const auto local_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-        tt::tt_metal::Table<tt::tt_metal::NodeCoord, uint32_t> links;
-        for (uint32_t f = 0; f < num_forwarders; f++) {
-            links.emplace(forwarder_cores[f], f);
-        }
-        for (const auto& [side, neighbor] :
-             {std::pair{FORWARD, forward_fabric_node_id}, std::pair{BACKWARD, backward_fabric_node_id}}) {
-            if (!neighbor.has_value()) {
-                continue;
-            }
-            spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
-                .unique_id = side,
-                .targets =
-                    ttnn::experimental::ccl::dit_fused_norm_fabric_target(*mesh_device, local_node_id, *neighbor),
-                .links = links,
-            });
-            forwarder_spec.advanced_options.fabric_connection_bindings.push_back(
-                tt::tt_metal::experimental::FabricConnectionBinding{
-                    .fabric_connections_spec_name = side,
-                    .accessor_name = side.get(),
-                });
-        }
-
-        KernelRunArgs forwarder_run_args{.kernel = FORWARDER};
-        forwarder_run_args.common_runtime_arg_values = {
-            {"num_tile_rows", num_tile_rows}, {"my_device_index", device_index}};
-        forwarder_run_args.common_runtime_array_arg_values = {
-            {"forward_route", std::vector<uint32_t>(forward_route.begin(), forward_route.end())},
-            {"backward_route", std::vector<uint32_t>(backward_route.begin(), backward_route.end())},
-        };
+        KernelRunArgs forwarder_run_args = chip_run_args(args, input_tensor, mesh_coordinate);
+        forwarder_run_args.common_runtime_arg_values.emplace("num_tile_rows", num_tile_rows);
         std::vector<CoreCoord> worker_virtual(num_workers);
         for (uint32_t i = 0; i < num_workers; i++) {
             worker_virtual[i] = mesh_device->worker_core_from_logical_core(worker_cores[i]);
@@ -1438,6 +1447,13 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             SemaphoreSpec{.unique_id = ARRIVAL_SEM, .target_nodes = fabric_cores},
             SemaphoreSpec{.unique_id = GO_SEM, .target_nodes = fabric_cores},
         };
+        // The fabric connections' own semaphores.
+        for (const char* name : {"forward_teardown", "forward_cursor", "backward_teardown", "backward_cursor"}) {
+            const SemaphoreSpecName semaphore{name};
+            spec.semaphores.push_back(SemaphoreSpec{.unique_id = semaphore, .target_nodes = forwarder_core_set});
+            forwarder_spec.semaphore_bindings.push_back(
+                SemaphoreBinding{.semaphore_spec_name = semaphore, .accessor_name = name});
+        }
         spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = OUT_READY});
         run_args.global_semaphore_args.emplace(OUT_READY, std::cref(global_semaphores.at(0)));
 
@@ -1447,19 +1463,19 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         run_args.kernel_run_args.push_back(std::move(forwarder_run_args));
     }
 
-    return {.range = program_range, .spec = std::move(spec), .run_params = std::move(run_args)};
+    return {std::move(spec), std::move(run_args)};
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
-ttnn::device_operation::MeshWorkloadArtifacts
-DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload_artifacts(
+DitFusedDistributedRmsnormMeshWorkloadFactory::cached_mesh_workload_t
+DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload(
     const DitFusedDistributedRmsnormParams& operation_attributes,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const DitFusedDistributedRmsnormInputs& tensor_args,
-    std::vector<Tensor>& tensor_return_value,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    std::vector<Tensor>& tensor_return_value) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
 
     // The physical route is fixed for a cached workload. Resolve ring
     // availability only here, not on every invocation of the operator.
@@ -1470,36 +1486,52 @@ DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload_artifacts(
     } else {
         resolved_args.topology = ttnn::ccl::Topology::Linear;
     }
-    // The GlobalSemaphore is bound from the caller's attributes, where a cache hit finds it again.
-    const auto& global_semaphores = operation_attributes.global_semaphores;
 
+    auto& mesh_device = *tensor_args.input.device();
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
+    const auto add_program = [&](const ttnn::MeshCoordinateRange& range) {
+        const auto [spec, run_args] = build_program(
+            resolved_args,
+            range.start_coord(),
+            tensor_args,
+            tensor_return_value,
+            operation_attributes.global_semaphores);
+        Program program(mesh_device, spec);
+        program.set_program_run_args(run_args);
+        workload.add_program(range, std::move(program));
+        shared_variables.emplace(range, shared_variables_t{});
+    };
     for (const auto& range : tensor_coords.ranges()) {
-        // Local normalization has no device-specific routing or runtime arguments.
-        // Reuse one program across each participating range, including per-head TP>1.
+        // Local normalization has no per-chip run args.
         if (is_local_norm(resolved_args)) {
-            artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_program(
-                resolved_args, range.start_coord(), range, tensor_args, tensor_return_value, global_semaphores));
+            add_program(range);
             continue;
         }
-        // One program per chip: the chip's device index, fabric routes and fabric sides differ.
+        if (!tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(mesh_device, range)) {
+            for (const auto& coord : range) {
+                add_program(ttnn::MeshCoordinateRange(coord));
+            }
+            continue;
+        }
+        add_program(range);
+        // Set once: cache hits do not touch these args, so they keep their values.
         for (const auto& coord : range) {
-            artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_program(
-                resolved_args,
-                coord,
-                ttnn::MeshCoordinateRange(coord),
-                tensor_args,
-                tensor_return_value,
-                global_semaphores));
+            if (coord != range.start_coord()) {
+                ProgramRunArgs values;
+                values.kernel_run_args.push_back(chip_run_args(resolved_args, tensor_args.input, coord));
+                workload.update_program_run_args_for_device(range, coord, values);
+            }
         }
     }
-    return artifacts;
+    return cached_mesh_workload_t{std::move(workload), std::move(shared_variables)};
 }
 
-tt::tt_metal::ProgramRunArgs DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments(
+void DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached_workload,
     const DitFusedDistributedRmsnormParams& operation_attributes,
     const DitFusedDistributedRmsnormInputs& tensor_args,
-    std::vector<Tensor>& tensor_return_value,
-    const ttnn::MeshCoordinateRange& /*range*/) {
+    std::vector<Tensor>& tensor_return_value) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
     ProgramRunArgs run_args;
     for (const auto& [name, mesh_tensor] : program_tensors(operation_attributes, tensor_args, tensor_return_value)) {
@@ -1512,11 +1544,17 @@ tt::tt_metal::ProgramRunArgs DitFusedDistributedRmsnormMeshWorkloadFactory::over
     std::vector<const char*> kernels = {"reader", "writer", "compute"};
     if (!is_local_norm(operation_attributes)) {
         kernels.push_back("forwarder");
+        // Callers ping-pong it per launch, so the program hash excludes it.
+        run_args.global_semaphore_args.emplace(
+            GlobalSemaphoreParamName{"out_ready"}, std::cref(operation_attributes.global_semaphores.at(0)));
     }
     for (const char* kernel : kernels) {
         run_args.kernel_run_args.push_back(KernelRunArgs{
             .kernel = KernelSpecName{kernel}, .common_runtime_arg_values = {{"num_tile_rows", num_tile_rows}}});
     }
-    return run_args;
+    const auto validation = ttnn::device_operation::program_args_validation_mode();
+    for (auto& [range, program] : cached_workload.workload.get_programs()) {
+        program.update_program_run_args(run_args, validation);
+    }
 }
 }  // namespace ttnn::experimental::prim
