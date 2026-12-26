@@ -15,6 +15,61 @@ API page (field-list + dtypes table + example — rows 3/4/5)
 
 .. autofunction:: ttnn_like.remainder
 
+C++ page with a kernel API argument table (data type, valid range, required)
+----------------------------------------------------------------------------
+
+.. cpp:function:: void tt_metal_copy(int src_addr, int size)
+
+   Copies a block of L1.
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Argument
+        - Description
+        - Data type
+        - Valid range
+        - required
+      * - src_addr
+        - the address to copy from
+        - uint32_t
+        - 0..L1 size
+        - True
+      * - size
+        - how many bytes to copy
+        - `uint32_t <https://en.cppreference.com/w/cpp/types/integer>`__
+        -
+        - False
+
+C++ page with a compute API table ("Param Type | Name | Description" first)
+---------------------------------------------------------------------------
+
+.. cpp:function:: template<bool reuse_dest> void tt_metal_add_tiles(int icb)
+
+   Adds two tiles.
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Param Type
+        - Name
+        - Description
+        - Type
+        - Valid Range
+        - Required
+      * - Template
+        - reuse_dest
+        - whether to reuse the destination register
+        - bool
+        - true or false
+        - False
+      * - Function
+        - icb
+        - the input circular buffer
+        - uint32_t
+        - 0 - 31
+        - True
+
 C++ page (breathe-shaped parameter table)
 -----------------------------------------
 
