@@ -94,6 +94,7 @@ position 2048 on top-1 not more than 1 point below that before it. They hold for
 | host simulation, weight formats only | 0.0169 | 95.6 | KL 0.0155 | ref/ |
 | one user | 0.0167 | 95.64 | 0.0153 / 95.43 | 1226_105042_model |
 | 16 users | 0.0169 | 95.69 | 95.43 | 1226_120927_step16 |
+| 16 users, new settings (HY41_ROT=4, HY41_SUM=1 outside the router; under comparison in pairs) | 0.0170 | 95.51 | 95.34 | 1226_173654_step16 |
 | verify pass of the drafter | 0.0169 | 95.69 | 0.0158 / 95.57 | 1226_132957_spec |
 | 16 users, behind 32,768 (long32k, hand-written turns, 383 positions) | 0.0183 | 95.56 | | 1226_120919_step16 |
 
@@ -124,7 +125,8 @@ The same text behind a prefilled prompt, one user, paired by position with the r
 
 Through the drafter's verify pass (3e0a69de436, 1226_172035_spec), the same text, paired with the one-user run: from position 0 KL 0.0083, top-1 97.36, difference +0.00011 (+-0.00020) over 17,509
 positions; behind 16,384 prefilled tokens 0.0085 / 97.40, +0.00006 (+-0.00021) over 15,820; one position above KL 1 in each run (1.48, 1.18), where the one-user step is far off too (0.81, 0.93).
-With 16 users: queued.
+With 16 users in use, two rows with this text 37 steps apart beside 14 rows of other texts (0c4763cf7d0, 1226_173701_step16): KL 0.0082, p95 0.040, largest 0.98, top-1 97.35 over 17,509 positions;
+from 30K on 0.0058 / 98.4 (3,770). Both rows bit for bit equal at every position.
 **Not known yet:** accuracy at 131,072; the fp32 reference for 640 own tokens behind 130,432 (own_131k) is running.
 
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
