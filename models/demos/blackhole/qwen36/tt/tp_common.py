@@ -17,8 +17,6 @@ from models.tt_transformers.tt.ccl import tt_all_reduce
 
 # Hardware constants
 TILE_SIZE = 32
-DRAM_CORES = 8
-DRAM_GRID = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(DRAM_CORES - 1, 0))})
 
 
 # Compute kernel configs
@@ -216,26 +214,11 @@ def _find_grid(n_tiles, target=32):
 
 
 # DRAM-sharded config builders
-def create_dram_sharded_mem_config(k, n):
-    """WIDTH_SHARDED DRAM memory config for a weight matrix [k, n]."""
-    padded_n = _roundup(n, TILE_SIZE * DRAM_CORES)
-    shard_spec = ttnn.ShardSpec(
-        DRAM_GRID,
-        (k, padded_n // DRAM_CORES),
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-    return ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        ttnn.BufferType.DRAM,
-        shard_spec,
-    )
-
-
-def create_dram_sharded_matmul_program_config(m, k, n, num_cores=None):
-    """DRAM-sharded matmul program config (decode, small M)."""
+def create_dram_sharded_matmul_program_config(mesh_device, m, k, n, num_cores=None):
+    """DRAM-sharded matmul program config (decode, small M), for weights from ttnn.dram_sharded_memory_config."""
     m_tiles = math.ceil(m / TILE_SIZE)
     k_tiles = math.ceil(k / TILE_SIZE)
-    n_padded = _roundup(n, TILE_SIZE * DRAM_CORES)
+    n_padded = _roundup(n, TILE_SIZE * mesh_device.dram_grid_size().x)
     n_tiles = n_padded // TILE_SIZE
 
     if num_cores is None:

@@ -150,8 +150,8 @@ class TtLlamaAttention(LightweightModule):
         assert self.num_devices == 32
 
         # wqkv: 4096 x 3072 (2 devices): width-sharded on 12 banks, 3072 over 12 banks.
-        wqkv_mem_config = configuration.create_dram_sharded_mem_config(
-            configuration.dim, configuration.qkv_size // configuration.num_devices
+        wqkv_mem_config = ttnn.dram_sharded_memory_config(
+            configuration.mesh_device, (configuration.dim, configuration.qkv_size // configuration.num_devices)
         )
 
         qkv_list = []
@@ -231,8 +231,8 @@ class TtLlamaAttention(LightweightModule):
         self.use_fused_all_gather_matmul = self.model_config["USE_FUSED_ALL_GATHER_MATMUL"]
         pt_wo = self.state_dict[wo_str].transpose(-1, -2).unsqueeze(0).unsqueeze(0)
 
-        wo_mem_config = configuration.create_dram_sharded_mem_config(
-            configuration.dim // configuration.num_devices, configuration.dim
+        wo_mem_config = ttnn.dram_sharded_memory_config(
+            configuration.mesh_device, (configuration.dim // configuration.num_devices, configuration.dim)
         )
 
         self.wo = ttnn.as_tensor(
