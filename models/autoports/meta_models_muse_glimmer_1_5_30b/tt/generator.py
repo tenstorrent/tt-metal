@@ -20,10 +20,11 @@ from loguru import logger
 import ttnn
 
 from . import decode as D
+from . import draft as DR
 from . import kv as KV
 from . import layout as L
 from .device import FABRIC
-from .prefill import Prefill
+from .prefill import Prefill, draft_weights
 from .sampler import Sampler
 from .sampling_ref import RowParams
 from .spec import MASK_TOKEN, Accept
@@ -223,11 +224,20 @@ class Generator:
         for r in sorted(self.decode_batch_sizes, reverse=True):  # the largest one's sampler buffers serve them all
             if r <= self.max_batch:
                 self.lanes[r] = Lane(mesh, r, self.lanes[self.max_batch].sampler if self.lanes else None, **kw)
-        self.spec = None
+        self.spec, context = None, None
         if os.environ.get("MUSE_SPECULATE") == "1":
-            self.spec = SpecLane(mesh, self.lanes[self.max_batch].sampler, None, **kw)
+            drafter = None
+            if os.environ.get("MUSE_DRAFTER", "0") == "1":  # without: cycles of one token (tests)
+                c = cache_dir()
+                dw = DR.load_weights(mesh, self.ck.get("norm.weight").float(), f"{c}/spec")
+                cache = [[KV.allocate(mesh, -(-num_blocks // L.BANKS) * L.BANKS) for _ in range(2)] for _ in range(DR.LAYERS)]
+                context = draft_weights(mesh, f"{c}/draft_ctx") | {"cache": cache}
+                drafter = lambda lane: DR.Draft(mesh, dw, taps=lane.dec.taps, pos=lane.dec.pos, state=lane.dec.state, table=lane.dec.table,  # noqa: E731
+                                                table_width=lane.dec.pt_w, kv=cache, record=lane.accept.record, tokens=lane.sampler.tokens,
+                                                embed_rows=self.w["embed"][0], head=self.w["head"])  # fmt: skip
+            self.spec = SpecLane(mesh, self.lanes[self.max_batch].sampler, drafter, **kw)
         self.head = Lane(mesh, 1, self.lanes[self.max_batch].sampler, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
-        self.pf = Prefill(mesh, self.ck, self.w["weights"], self.kv, embed=self.w["embed"][0], last=self.last, max_pos=self.max_seq_len)
+        self.pf = Prefill(mesh, self.ck, self.w["weights"], self.kv, embed=self.w["embed"][0], last=self.last, max_pos=self.max_seq_len, draft=context)
         self.current = None  # the lane that holds the live rows
         ttnn.synchronize_device(mesh)
         logger.info("Muse KV and programs ready in {:.0f} s", time.monotonic() - t0)
