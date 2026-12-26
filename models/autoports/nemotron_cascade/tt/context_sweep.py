@@ -52,30 +52,38 @@ def prepare(m, batches, append_guard, timeline=None, suffixes=False):
                 i += 1
 
     for b in batches:
+        print("warm decode", b, flush=True)
         m.warmup(b, sample=True)
     instrument(True)
     for b in batches:
         if timeline:
+            print("warm marked decode", b, flush=True)
             timeline.decode_markers(lambda batch=b: m.warmup(batch))
         else:
             m.warmup(b)
+    print("warm prompt", flush=True)
     m.prompt.warmup()
     if timeline:
+        print("warm marked prompt", flush=True)
         timeline.warmup(m, suffixes)
     for b in batches:
         if timeline:
+            print("capture marked decode", b, flush=True)
             m.traces["route", b] = timeline.capture(lambda batch=b: m._forward(batch), False)
         else:
             m._trace(b, True)
             m.traces["route", b] = m.traces.pop((b, True))
     instrument(False)
     for b in batches:
+        print("capture decode", b, flush=True)
         m._trace(b, True)
     for p in (m.prompt, m.prompt.wide, m.prompt.bulk, *m.prompt.intermediate):
         if p:
+            print("capture prompt", p.length, flush=True)
             p.trace(False)
             p.trace(True)
             if timeline and (p.length in (128, 1024) or (suffixes and p.length in (256, 512))):
+                print("capture marked prompt", p.length, flush=True)
                 m.traces["timed", p.length] = timeline.capture(lambda group=p: group.forward(True), True)
     return routes
 
@@ -399,7 +407,9 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4),
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
         l1_small_size=24576,
-        trace_region_size=192000000,
+        # Keep both regular and counter-instrumented traces, including
+        # the two intermediate prompt lengths and both decode batches.
+        trace_region_size=320000000 if options.breakdown or options.detail else 192000000,
     )
     try:
         run(dev, options)

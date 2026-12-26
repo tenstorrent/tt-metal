@@ -1,4 +1,4 @@
-Current item — increase down-projection read-ahead on long prompts | 2026-12-26T05:58:36Z | Next — 131072 measurements and calibrated precision | B1 32768 DRAM 59.93%
+Current item — diagnose 131072 benchmark setup abort | 2026-12-26T06:02:16Z | Next — evaluate low precision and B16 padding | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -945,3 +945,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * The 1048576 CPU fp32 reference completed layer 5 at 05:57:29 UTC without nonfinite rows. First attention time 12669.96 s including the checkpoint. Observed mean seconds Mamba 194.81, MoE 308.87. Remaining 20 Mamba, 21 MoE and 5 attention predict 20.48 h to completion around December 27 at 02:27 UTC. Keep eight CPU threads.
 
 * Down-weight staging estimate 0.3 h. b067d65e298 E1 2181488 cycles from wave start to publication, or 29.93 µs/wave. Six up columns per projection group demand 6 × 1260 × 2048 bytes or 30.24 µs at peak. The reader may be blocked on a third dissimilar down slice while the math workers finish the current wave. Grow the 30-tile down window in 15-tile increments to 90, enough to span all six. If only one in four of 54 wave starts can move forward by 10 µs, that recovers 3.11 ms per 1024 prompt over 23 layers. Check local SRAM headroom with both the full receive pool and sampler before selecting a shipping depth.
+
+* 2ac43adec84 at 05:57:27 UTC stopped before the first prompt after 106.02 s. The final diagnostic was a fatal nanobind error without a Python frame. The wrapper reset the four boards before the next job. Investigation estimate 0.3 h. Distinguish a program warmup failure from exhaustion of the 192 MB diagnostic trace region. This benchmark added four regular traces since d6654d01b53 for 256 and 512 tokens. The suffix probe adds two more marked traces. Record every capture and reserve extra space in this benchmark alone.
