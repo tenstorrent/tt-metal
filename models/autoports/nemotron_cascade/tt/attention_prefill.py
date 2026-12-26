@@ -61,7 +61,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
         ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / ("attention_prefill_" + name + ".cpp")),
             core_ranges=cores,
-            defines=[("Q_HEADS", str(heads))],
+            defines=[("Q_HEADS", str(heads)), ("BATCH_SIZE", "32")],
             runtime_args=rt,
             config=config,
         )
