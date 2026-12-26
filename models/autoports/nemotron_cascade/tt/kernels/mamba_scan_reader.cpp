@@ -179,7 +179,11 @@ void kernel_main() {
         if (need_history || core == 48) {
             noc_async_read_page(offset + page, in, src);
         }
+#ifdef EARLY_GATE
+        if (lane < 32) {
+#else
         if (worker < 32) {
+#endif
             noc_async_read_page(offset + core, in, get_write_ptr(4) + gate * 2048);
         }
         noc_async_read_barrier();

@@ -30,6 +30,7 @@ def exercise(
     push_bc=0,
     pair_carry=False,
     share_decay=0,
+    scan_overlap=0,
 ):
     from transformers import DynamicCache
 
@@ -84,6 +85,7 @@ def exercise(
             push_bc=push_bc,
             pair_carry=pair_carry,
             share_decay=share_decay,
+            scan_overlap=scan_overlap,
             timing=timer,
         )
 
@@ -155,6 +157,7 @@ def exercise(
                 push_bc=push_bc,
                 pair_carry=pair_carry,
                 share_decay=share_decay,
+                scan_overlap=scan_overlap,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -218,6 +221,7 @@ def exercise(
                 push_bc=push_bc if physical == length else 0,
                 pair_carry=pair_carry and physical == length,
                 share_decay=share_decay if physical == length else 0,
+                scan_overlap=scan_overlap if physical == length else 0,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -315,6 +319,7 @@ def main():
     p.add_argument("--push-defer", action="store_true")
     p.add_argument("--push-lookahead", action="store_true")
     p.add_argument("--compare-pair-carry", action="store_true")
+    p.add_argument("--compare-overlap", type=int, choices=(0, 1, 2, 3), nargs="+", default=[])
     p.add_argument("--compare-decay", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
@@ -412,8 +417,9 @@ def main():
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
-                for share in args.compare_decay:
-                    print(f"SSD shared B {share=}", flush=True)
+                schedules = [(share, 0) for share in args.compare_decay] + [(2, mask) for mask in args.compare_overlap]
+                for share, mask in schedules:
+                    print(f"SSD shared B {share=} {mask=}", flush=True)
                     other = exercise(
                         dev,
                         i,
@@ -432,6 +438,7 @@ def main():
                         push_bc=1,
                         pair_carry=True,
                         share_decay=share,
+                        scan_overlap=mask,
                     )
                     for a, b in zip(first, other, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)

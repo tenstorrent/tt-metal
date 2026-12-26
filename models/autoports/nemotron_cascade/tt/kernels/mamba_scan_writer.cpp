@@ -101,7 +101,11 @@ void kernel_main() {
 #ifdef LOOKAHEAD_CONV
         const bool conv = (core >= 32 && core < 48) || channel < 32;
         constexpr uint32_t x_offset = scan_norm_offset;
+#ifdef EARLY_DECAY
+        if (conv) {
+#else
         if (conv || (core < 32 && b > 0)) {
+#endif
             cb_wait_front(14, 1);
         }
 #else
@@ -111,12 +115,23 @@ void kernel_main() {
             cb_wait_front(14, 1);
         }
 #endif
+#ifdef EARLY_GATE
+        if (core < 32) {
+            cb_reserve_back(38, 1);
+        }
+        if (channel < 32) {
+            // The second barrier for the previous block witnessed
+            // every CB20 result, including its final use of the gate.
+            cb_wait_front(37, 1);
+            noc_async_write(get_read_ptr(37), peer_addr(channel, get_write_ptr(38)), 4096);
+        }
+#endif
 #ifdef PUSH_SCAN_BC
         if (core >= 32 && core < 48) {
             // CB15 on these producers is never advanced. Alternate
             // destination halves because b-1 still consumes B and C
             // during its carry update after the second barrier. The
-            // first barrier of b-1 required completed carries for b-2.
+            // second barrier of b-1 required completed carries for b-2.
             const uint32_t dst = get_write_ptr(15) + ((b & 1) * 48 + core) * 2048;
 #if PUSH_SCAN_BC == 1
 #ifdef SHARE_SCAN_DECAY
@@ -146,7 +161,7 @@ void kernel_main() {
         }
 #endif
         if (core < 48) {
-#ifdef SPLIT_SCAN_NORM
+#if defined(SPLIT_SCAN_NORM) && !defined(EARLY_DECAY)
             // CB14 on the state worker signals completion of the prior
             // scan. Drain each snapshot before consuming that state.
             if (core < 32 && b != 0) {
@@ -170,6 +185,14 @@ void kernel_main() {
         }
         barrier(core);
         stamp(2);
+#ifdef EARLY_GATE
+        if (core < 32) {
+            cb_push_back(38, 1);
+        }
+        if (channel < 32) {
+            cb_pop_front(37, 1);
+        }
+#endif
         if (core < 32 || helper) {
             // The delayed pops at the next barrier keep remote producers
             // from overwriting these single-tile buffers on the next chunk.
@@ -246,6 +269,16 @@ void kernel_main() {
             cb_push_back(18, 3);
             stamp(3);
         }
+#ifdef EARLY_DECAY
+        if (core < 32 && b > 0) {
+            // Launch the next shared W and scaled B while paired
+            // updates are in flight. Reuse neither carry for a
+            // snapshot until the prior FP32 state is complete.
+            cb_wait_front(14, 1);
+            snapshot(b - 1);
+            cb_pop_front(14, 1);
+        }
+#endif
         if (channel < 32) {
 #ifdef DEFER_SCAN_WRITE
             if (b > 0) {
@@ -279,8 +312,9 @@ void kernel_main() {
 #endif
         if (core < 32) {
 #ifdef SHARE_SCAN_DECAY
-            // Prior carry completion at the first barrier guarantees
-            // the previous CB26 generation is no longer in use.
+            // EARLY_DECAY alternates CB26 halves on both helper
+            // and state workers. Otherwise the previous carry had
+            // already retired at the first barrier.
             cb_reserve_back(26, 4);
 #if SHARE_SCAN_DECAY == 2
             cb_reserve_back(33, 1);

@@ -39,6 +39,7 @@ def run(
     pair_carry=None,
     packed_start=None,
     share_decay=None,
+    scan_overlap=0,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -99,7 +100,13 @@ def run(
     if share_decay and not (share_decay in (1, 2) and can_share):
         raise ValueError("Shared decay requires compact pipelined scan with unicast B/C and convolution lookahead")
     counted = length == 128 or (length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "1") == "1")
+    if scan_overlap and not (scan_overlap in (1, 2, 3) and share_decay == 2 and pair_carry and defer_write):
+        raise ValueError("Scan overlap requires shared decay matrix, paired carry and deferred writes")
     fp, bf = scan_buffers(length, compact)
+    if scan_overlap & 1:
+        bf[26] *= 2
+    if scan_overlap & 2:
+        fp.update({37: 2, 38: 1})
     if counted:
         bf[9] = 1
     if push_bc:
@@ -176,6 +183,8 @@ def run(
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])
                 + ([("PAIR_CARRY", "1")] if pair_carry else [])
+                + ([("EARLY_DECAY", "1")] if scan_overlap & 1 else [])
+                + ([("EARLY_GATE", "1")] if scan_overlap & 2 else [])
                 + ([("SHARE_SCAN_DECAY", str(share_decay))] if share_decay else [])
                 + ([("WIDE_CARRY", "1")] if wide_carry else [])
                 + ([("GATHER_PIPELINE", "1")] if gather_pipeline else [])

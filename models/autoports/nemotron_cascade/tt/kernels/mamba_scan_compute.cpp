@@ -157,6 +157,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     cb_wait_front(28, 4);
     cb_wait_front(31, 1);
     cb_wait_front(33, 1);
+#ifdef EARLY_GATE
+    cb_wait_front(38, 1);
+#endif
     tile_regs_acquire();
     matrix(33, 22, 0, 0, 1, false, 0);
     matrix(15, 28, C, 0, 4, true, 1);
@@ -166,7 +169,9 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
     copy_from(15, core, 1);
-#ifdef COMPACT_SCAN
+#ifdef EARLY_GATE
+    copy_from(38, 0, 2);
+#elif defined(COMPACT_SCAN)
     copy_tile(4, 0, 2);
 #else
     copy_tile(4, core, 2);
@@ -175,11 +180,16 @@ inline void scan(uint32_t core, uint32_t prior, uint32_t next) {
     mul_unary_tile(1, skip);
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
+#ifndef EARLY_GATE
     silu_tile_init();
     silu_tile(2);
+#endif
     mul_binary_tile_init();
     mul_binary_tile(0, 2, 0);
     output(20);
+#ifdef EARLY_GATE
+    cb_pop_front(38, 1);
+#endif
     cb_pop_front(33, 1);
     cb_pop_front(28, 4);
 
@@ -377,6 +387,15 @@ void kernel_main() {
 #endif
             for (uint32_t t = 0; t < uint32_t(first) + uint32_t(more); ++t) {
                 cb_wait_front(4, input_tiles);
+#ifdef EARLY_GATE
+                // Move the gate to the same lookahead worker as X.
+                // Retain FP32 until the original product with the readout.
+                tile_regs_acquire();
+                cascade_ssm::copy_from(4, 0, 0);
+                silu_tile_init();
+                silu_tile(0);
+                cascade_ssm::output(37);
+#endif
                 cascade_ssm::conv(channel);
                 cb_pop_front(4, input_tiles);
             }
