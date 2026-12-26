@@ -105,6 +105,28 @@ inline void wait_feed(uint32_t s, uint32_t v) {  // the host sets all bits to re
     }
 #endif
 }
+// OL comes as 16 packets of 64 B, one from each K core, without a count: the last word of each tells that it is there
+inline void clear_o() {
+    for (uint32_t d = 0; d < 16; ++d) L(B + dec::OL + d * 64 + 60)[0] = kmap::EMPTY;
+}
+inline void wait_o() {
+#ifdef TRISC_UNPACK
+    const uint32_t t0 = now();
+    for (uint32_t d = 0; d < 16;) {
+        invalidate_l1_cache();
+        const uint32_t a = B + dec::OL + d * 64 + 60;
+        if (*L(a) != kmap::EMPTY) { ++d; continue; }
+#ifdef DEC_BAIL
+        if (now() - t0 > DEC_BAIL) {
+            volatile uint32_t* k = L(B + dec::STUCK + 16 * dec::TR);
+            if (k[0] == 0) { k[1] = 0; k[2] = *L(a); k[0] = a; }
+            return;
+        }
+#endif
+    }
+    (void)t0;
+#endif
+}
 uint32_t item;
 #define STAMP_U(k) UNPACK((*L(B + dec::stamp_at(dec::TR, item, k)) = now()))
 #define STAMP_P(k) PACK((ckernel::tensix_sync(), *L(B + dec::stamp_at(dec::TR, item, k)) = now()))

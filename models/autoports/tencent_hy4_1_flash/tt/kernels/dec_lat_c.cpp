@@ -6,6 +6,7 @@ using namespace bnd;
 constexpr uint32_t C_B32 = 13;  // bf16 32x32
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(dec::A_BASE), items = get_common_arg_val<uint32_t>(dec::A_ITEMS), ntab = get_common_arg_val<uint32_t>(dec::A_TABLE);
+    invalidate_l1_cache();
     volatile uint32_t* state = reinterpret_cast<volatile uint32_t*>(B + dec::STATE + 32 * dec::TR);
     const uint32_t item0 = state[7];
     compute_kernel_hw_startup(C_DST, C_B32);
