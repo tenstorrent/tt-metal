@@ -1,4 +1,4 @@
-Current item — vocabulary read balance | 2026-12-26T03:17:43Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
+Current item — allocation check reliability | 2026-12-26T03:18:19Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -144,3 +144,4 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * e4345295df4 via cached adapter, FP32 residuals, per-trajectory aggregate KL mean/p95, top-1. Reasoning 0.009021/0.017089, 124/128. Chat 0.015198/0.019542, 471/479. At 32768 0.002312/0.000826, 353/358. Aligned cold vs restored maximum logit delta 0.0 at both 384 and 32640, two physical hits. The logit-only comparison uses host readback throughout (1919/1919 steps).
 * b392c8fde44 E1 1024-token FP32-input projection matched eight separate T128 calls bit for bit. Median 9.749 ms across 320 assignment tiles at a 3.226 ms floor. Identical-input stress 8.090 ms across 256 tiles. First-wave cycles 56436 to pack inputs, 12404 until all activations ready, 48462 exchanging activations, 88082 on six ordered down projections with gather and scatter. RMS/router 1.29 ms, scheduling 0.35 ms.
 * Vocabulary projection estimate 0.3 h. On split NoCs, median worker ~416k cycles after normalization and maximum 650k. 1024 output columns leave a final wave of 24. Try 94 (84 in the final wave), 86 (78) and 64 workers. Also reorder each worker's 84 K tiles to span all eight banks and increase read window to two columns. 176 MB at 485 GB/s is 363 µs. Maximum recoverable 176 µs from 539.45 µs. Verify all output bits.
+* Scheduler reliability estimate 0.08 h. Repeated slurm_load_jobs socket timeouts at 03:17 affected clean post-checks and prevented queued launches. Retry exactly the same squeue check on socket timeout only. An allocation change or a denial stops the job immediately. The board lock, open-handle check and reset rules are unchanged.

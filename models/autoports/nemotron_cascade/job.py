@@ -16,7 +16,16 @@ RUN = Path("/tmp/nemotron-cascade-qb2")
 
 
 def check():
-    allocation = sp.check_output(["squeue", "-h", "-j", "312892", "-o", "%T %N"], text=True)
+    for attempt in range(8):
+        try:
+            allocation = sp.check_output(["squeue", "-h", "-j", "312892", "-o", "%T %N"], text=True, stderr=sp.PIPE)
+            break
+        except sp.CalledProcessError as error:
+            print(error.stderr.strip(), flush=True)
+            if "socket timed out" not in error.stderr.lower() or attempt == 7:
+                raise
+            time.sleep(12)
+
     if allocation.strip() != "RUNNING qb2-120-p04t04":
         raise RuntimeError(f"Allocation changed: {allocation}")
     check_devices = sp.run(["lsof", "-w", "-nP", *map(str, Path("/dev/tenstorrent").glob("[0-9]*"))])
