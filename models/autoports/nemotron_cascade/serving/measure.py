@@ -111,6 +111,13 @@ def prompt(length, seed):
     return random.Random(seed).choices(range(1000, 31000), k=length)
 
 
+def probe_cases():
+    return [
+        (prompt(30000 if i == 0 else 128 + 39 * i, 55663 + i), 10400 if i in (0, 3) else 320 + 80 * i)
+        for i in range(10)
+    ]
+
+
 def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None):
     gate = threading.Barrier(len(cases))
     events = [threading.Event() for _ in cases]
@@ -256,10 +263,7 @@ def main():
             many = record("repeated", cases * 16, greedy=True)
             compare(cold * 16, many)
         elif args.mode == "probe":
-            cases = [
-                (prompt(30000 if i == 0 else 128 + 39 * i, 55663 + i), 10400 if i in (0, 3) else 320 + 80 * i)
-                for i in range(10)
-            ]
+            cases = probe_cases()
             concurrent = record("staggered", cases, greedy=True, stagger=True)
             if args.baseline:
                 expected = json.loads(args.baseline.read_text().splitlines()[0])

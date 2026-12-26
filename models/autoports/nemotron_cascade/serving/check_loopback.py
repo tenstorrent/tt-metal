@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+import torch
+
 from . import measure
 
 
@@ -111,6 +113,30 @@ def check(directory, server):
 
     rows = case("probe", "first")
     assert server.peak == 10
+    from .check_generator import check as check_generator
+
+    class Greedy:
+        def __init__(self):
+            self.logits = torch.zeros(1, 1, 131072)
+
+        def step(self, token):
+            self.logits.zero_()
+            self.logits[0, 0, (int(token) + 1) % 131072] = 1
+            return self.logits
+
+        def prefill(self, chunks, positions, slots, table):
+            assert len(chunks[0]) <= 1024 and positions[0] % 1024 == 0
+            self.end = positions[0] + len(chunks[0])
+            return self.step(chunks[0][-1])
+
+        def decode(self, tokens, positions, slots, table):
+            assert positions[0] == self.end
+            self.end += 1
+            return self.step(tokens[0, 0])
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        check_generator(Greedy(), measure.probe_cases(), rows[0]["rows"])
+
     assert len(rows[0]["rows"]) == 10 and rows[0]["rows"][0]["requested"] == 10400
     starts = [r["start"] for r in rows[0]["rows"]]
     assert max(starts) - min(starts) > 0.3
@@ -139,6 +165,7 @@ def check(directory, server):
 
 
 if __name__ == "__main__":
+    torch.set_num_threads(1)
     with Server() as server, tempfile.TemporaryDirectory() as directory:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()

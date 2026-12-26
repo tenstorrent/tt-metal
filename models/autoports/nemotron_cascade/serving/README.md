@@ -251,3 +251,13 @@ retained even when later checks succeed.
 * 03:11:08, estimate 0.07 h. After warming all decode buckets and prompt
   variants, pre-capture the intermediate and final traces for each enabled
   prompt length. This moves lazy capture out of the first live request.
+* 03:12:39, d5dc2cb3865 CPU mock verified eager-before-capture ordering and
+  length 32/128/1024 intermediate and final traces. Elapsed 0.025 h with queue.
+* 03:12:03–03:13:28, generator cross-check preparation, estimate 0.1 h, actual
+  0.024 h. The loopback fixture independently reproduced all 26,720 IDs from
+  ten staggered requests via cold, 1,024-token prompt chunks and one-token
+  decode. To compare against actual hardware, set CASCADE_COMPARE_GENERATOR=1
+  for `validate.sh probe`. The script reclaims the server's mesh first. It
+  invokes the generator directly, using its logits and host argmax for every
+  output in the first live record. An accepted JSONL can also be passed as
+  CASCADE_PROBE_BASELINE for comparison against an earlier live run.

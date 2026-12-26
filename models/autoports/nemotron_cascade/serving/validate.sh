@@ -34,6 +34,8 @@ for test_name in "$@"; do
     cmd=("$python" "$here/measure.py" "$test_name" "$PWD" "$PWD/$test_name.jsonl")
     if [[ $test_name == chat ]]; then
         cmd=("$python" -m models.autoports.nemotron_cascade.serving.check_chat)
+    elif [[ $test_name == probe && -n ${CASCADE_PROBE_BASELINE:-} ]]; then
+        cmd+=(--baseline "$CASCADE_PROBE_BASELINE")
     elif [[ $test_name == api ]]; then
         cmd=(bash "$here/api.sh" "$PWD/api")
     fi
@@ -41,4 +43,9 @@ for test_name in "$@"; do
     "${cmd[@]}" 2>&1 | tee "$test_name.log" || status=1
     date -u
 done
+if [[ ${CASCADE_COMPARE_GENERATOR:-0} == 1 && -f probe.jsonl ]]; then
+    shutdown_server
+    trap - EXIT
+    "$python" -m models.autoports.nemotron_cascade.serving.check_generator "$PWD/probe.jsonl" 2>&1 | tee generator.log || status=1
+fi
 exit "$status"
