@@ -1,4 +1,4 @@
-Current item — monitor first long trial and queued kernel comparisons | 2026-12-26T06:18:56Z | Next — verify 131072 benchmark and first-inserted page replay | B1 32768 DRAM 59.93%
+Current item — model snapshot eviction under six concurrent SWE users | 2026-12-26T06:30:04Z | Next — validate retention against the remainder of the long trial | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -996,3 +996,7 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 
 * Expert TP 07a31716c5a. Offline compilation succeeded at 128 and 1024. Device queue contains two-/six-slice staging at ae082b60c3b, a marked 131072 sweep at 713e9e17892, row multicast at 238c8661388, the nine-turn reproducer at 0ce073d0e78, B1 selective transfers at 0302988f421, paired columns at 5ffae393714, and expert TP across all four sizes at 07a31716c5a. No unmeasured variant enters the shipping path.
 * Long trial d6654d01b53, bf5e5444f77 harness, started model at 06:07:09, first six Pro tasks at 06:08:51. Monitoring overlaps ongoing engineering. Count wall time once. CPU replay of the pinned scheduler showed 2828/16657 page hits originating in decode. 408416b37a5 introduces a model-local scheduler with prompt-only publication, keeping 16657 prompt pages, identical starts on all 83 requests and zero decoded pages. Verify on device. The final maximum-length served sweep is estimated at 4.4 h for 18 near-limit prompts plus the shorter lengths. Reserve at least 6.5 h for that sweep alone.
+
+* At 06:29 UTC the Pro trial had six tasks in flight, three complete of which two passed, ~242k tokens generated, no host sampling over 45639 decode steps. A long reasoning response crossed 128 intervening prefill admissions, and the next OpenLibrary request missed 54016 reusable IDs of a 54080-token prompt. Check the actual cache policy and possible savings. At 0.21–0.28 s per 1024 cold tokens, the one miss alone costs 11–15 s. CPU analysis estimate 0.2 h. Requests are logged without server token IDs in this harness revision, so check re-rendered lengths against reported usage before simulating admissions.
+
+* Snapshot simulation at 06:30:59 UTC. The first 391 completed Pro requests were sorted by arrival. Re-rendered prompt lengths agreed with all 391 usage records. An admission-order simulation with 128 LRU slots matched all 391 reported cache counts, 13273472/13898423 IDs. The 54080-token request lasted 573.11 s and the subsequent 75987-token request hit zero. Evicting an already extended snapshot first recovered 54016 tokens (422 pages), 13327488 hits, equal to the simulated unlimited-history upper bound. This estimate assumes attention blocks are present. Measure actual savings on the repeat rather than crediting these to throughput.
