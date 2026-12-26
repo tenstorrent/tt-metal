@@ -1,4 +1,4 @@
-Status: current: wrong number of chosen groups in the drafter's pass when more than 128 scores are equal; the other programs checked for the same | started at: 2026-12-26T23:00:00Z | next: prefill paths, soak of the build, session 6 with the gated evals, accuracy at 131072 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: stop in the test of the drafter's pass with rows on both sides of position 2048 | started at: 2026-12-26T23:00:00Z | next: prefill paths, soak of the build, session 6 with the gated evals, accuracy at 131072 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -310,9 +310,9 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - **Reference at 131,072 (own_131k): one of its controls failed at its first limit and stays recorded as failed.** The first 2,048 tokens computed alone differ from the long run by KL 0.0131 at position 1,715 (limit 0.01; mean
   1.2e-5, limit 1e-4). Cause shown: in layer 27 the scores of the 16th and 17th expert are 4.5e-8 apart, below what fp32 resolves; with the other expert taken the short run gives the long run's state to 1.5e-6. A second
   control (2,304 tokens alone) agrees on all 2,048 positions, KL at most 2.7e-8. So the reference is used. No second fp32 run covers the 640 scored positions near 131,072.
-- **Open, found 22:58Z: the drafter's pass chooses a wrong number of groups when more than 128 scores are exactly equal** (d5da20123ad and every build before; `tests/test_spec_far.py ties`, 1226_212811_spec): lists of 144 to
-  3,477 groups instead of 512, on a page table that repeats 16 blocks 160 and 256 times. Every pass did the same, so comparing rows or repeats showed nothing; only a count of the groups did. Cause not known yet; a list may run
-  over its place in memory. The one-user program, the 16-user program and prefill have code for equal scores too and are being checked. No evals on a build with this open.
+- **Open, 22:58Z: a test of the drafter's pass stood still for more than 3 minutes until its time limit** (`tests/test_spec_far.py edge`, bf654be3850, 1226_212811_spec): rows on both sides of position 2,048 in one batch.
+  The pass, the prefill of 1,792 tokens before it or the test itself: not known yet, the case is run again alone. No evals with the drafter while this is open. The same log says "groups instead of 512" for more than 128
+  equal scores: that was a mistake in the test's new count (it added over positions, not chips), not a finding; the bits of those cases agree (0 of 64 differ), the number of groups is still to be counted.
 - **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
   has more than 72 units of the rows' chosen groups; the next part was read into the memory from which the last one was still being sent, so a row's tokens depended on what the other rows contain. Now nobody reads before all
   cores have finished the part. Same tokens, logits of 4 rows against single rows, positions that differ (`tests/test_spec_far.py`):
