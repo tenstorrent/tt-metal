@@ -84,6 +84,7 @@ class History:
 def cases(path):
     history = History()
     selected = {}
+    capped_users = {}
     with path.open() as source:
         for line in source:
             row = json.loads(line)
@@ -101,6 +102,8 @@ def cases(path):
                 and not message.get("tool_calls")
             ):
                 selected.setdefault((task, persona(request)), (request, full))
+            if n and row.get("finish_reason") == "length" and persona(request) == "user":
+                capped_users.setdefault(task, full)
             history.save(task, full, message)
     if not selected:
         raise ValueError("No empty simulated user replies with matched histories")
@@ -114,6 +117,9 @@ def cases(path):
             ("full1", full, 1.0),
         ]
         if side == "user" or temp == 1.0
+    ] + [
+        (task, "capped_user_full1", req | {"temperature": 1.0, "return_token_ids": True})
+        for task, req in sorted(capped_users.items())
     ]
 
 
