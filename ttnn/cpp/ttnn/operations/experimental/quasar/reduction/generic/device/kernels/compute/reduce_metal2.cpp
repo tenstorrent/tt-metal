@@ -2,60 +2,84 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Metal 2.0 fork of reduce.cpp. Identical compute; CB indices → dfb:: bindings (in / scaler / out, no
-// self-loop), CTAs → named args.
+// Column / scalar reduce (SUM, AVG, MAX) on the 2.0 compute API (Quasar): ResNet's global average pool
+// (avg_pool2d over the whole input -> pool_sum -> SUM over H, then REDUCE_POST_MUL by 1 / (H * W)).
+//
+// REDUCE_COL: NC * Wt output tiles in groups of at most GROUP columns (one Dest section). The reader sends a group row
+// by row (Ht rows of the group's tiles); tile i of every row accumulates into Dest[i].
+// REDUCE_SCALAR: NC output tiles, each from Ht * Wt tiles accumulated into Dest[0].
+// Each data tile is reduced with the one scaler tile; the outputs are packed one tile per `out` entry.
 
 #include <cstdint>
-#include "api/compute/cb_api.h"
-#include "api/dataflow/circular_buffer.h"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+
+#include "api/compute/common.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/compute/experimental/2_0/reduce.h"
+#include "api/compute/experimental/2_0/sfpu.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/llk_operand_from_tokens.h"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "experimental/kernel_args.h"
 
+namespace ex = ckernel::experimental;
+
 void kernel_main() {
-    compute_kernel_hw_startup(dfb::in, dfb::scaler, dfb::out);
+    using In = LLKOperandFrom<dfb::in>;
+    using Sc = LLKOperandFrom<dfb::scaler>;
+    using Out = LLKOperandFrom<dfb::out>;
+    constexpr std::uint32_t Ht = get_arg(args::Ht);
+    constexpr std::uint32_t Wt = get_arg(args::Wt);
+    constexpr std::uint32_t NC = get_arg(args::NC);
+    constexpr bool is_col = REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL;
+    static_assert(
+        is_col || REDUCE_DIM == ckernel::ReduceDim::REDUCE_SCALAR, "reduce_metal2: REDUCE_COL or REDUCE_SCALAR");
+    constexpr std::uint32_t outs = is_col ? NC * Wt : NC;           // output tiles
+    constexpr std::uint32_t tiles_per_out = is_col ? Ht : Ht * Wt;  // data tiles accumulated into one output
+    // Outputs that share a Dest section. The reader derives the same group size.
+    constexpr std::uint32_t GROUP = is_col ? compute_kernel_lib::DEST_AUTO_LIMIT : 1;
 
     DataflowBuffer in(dfb::in);
     DataflowBuffer scaler(dfb::scaler);
     DataflowBuffer out(dfb::out);
+    ckernel::compute_kernel_hw_startup(in.template front<In>(), scaler.template front<Sc>(), out.template back<Out>());
 
-    uint32_t Ht = get_arg(args::Ht);
-    uint32_t Wt = get_arg(args::Wt);
-    uint32_t NC = get_arg(args::NC);
-
-    // the right post_mul bits? JIT kernel, so this shows on rerun with no ninja. If RPM_OFF prints
-    // (or bits != 0x3ca72f05) while the host factory said use_post_mul=true, the compiled kernel is
-    // stale/wrong (hash/cache). If RPM_ON with correct bits but output is still x1.15, the bug is in
-    // the reduce/GAPOOL sum, not the post-mul.
+    scaler.wait_front(1);
+    ex::reduce_init<REDUCE_OP, REDUCE_DIM>(
+        in.template front<In>(), scaler.template front<Sc>(), out.template back<Out>());
 #ifdef REDUCE_POST_MUL
-#else
+    using PostMul = ckernel::op::BinopWithScalar<ckernel::sfpu::MUL>;
+    ex::sfpu_dest_init<PostMul, Out::descriptor.shape>();
 #endif
 
-    compute_kernel_lib::reduce<
-        REDUCE_OP,
-        REDUCE_DIM,
-        dfb::in,
-        dfb::scaler,
-        dfb::out,
-        compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
-        compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT>(
-        in,
-        scaler,
-        out,
-        compute_kernel_lib::ReduceInputBlockShape::of(Ht, Wt, NC),
-        compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
-        compute_kernel_lib::NoAccumulation{},
-#ifdef REDUCE_POST_MUL
-        [](uint32_t dst_idx) {
-            constexpr uint32_t post_mul_scaler_bits = get_arg(args::post_mul_scaler_bits);
-            constexpr DataFormat reduce_format = static_cast<DataFormat>(unpack_src_format[dfb::in]);
-            compute_kernel_lib::detail::reduce_post_mul_tile<reduce_format>(dst_idx, post_mul_scaler_bits);
+    for (std::uint32_t first = 0; first < outs; first += GROUP) {
+        const std::uint32_t n = outs - first < GROUP ? outs - first : GROUP;
+        ckernel::tile_regs_acquire();
+        for (std::uint32_t t = 0; t < tiles_per_out; ++t) {
+            for (std::uint32_t i = 0; i < n; ++i) {
+                in.wait_front(1);
+                ex::reduce_tile<REDUCE_OP, REDUCE_DIM>(
+                    in.template front<In>(), scaler.template front<Sc>(), 0, 0, i);
+                in.pop_front(1);
+            }
         }
-#else
-        compute_kernel_lib::NoOp{}
+        ckernel::tile_regs_commit();
+        ckernel::tile_regs_wait();
+#ifdef REDUCE_POST_MUL
+        ex::tile_regs_borrow<ckernel::DstClient::PACK, ckernel::DstClient::SFPU>();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            ex::sfpu_dest_tile<PostMul, Out::descriptor.shape>(i, get_arg(args::post_mul_scaler_bits));
+        }
+        ex::tile_regs_return<ckernel::DstClient::PACK, ckernel::DstClient::SFPU>();
 #endif
-    );
-
-    // The reduce helper waits on the scaler DFB but never pops it (the single scaler tile is reused for
-    // the whole reduction). Pop it here so the DFB is left balanced.
-    scaler.pop_front(1);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            out.reserve_back(1);
+            ex::pack_tile(out.template back<Out>(), 0, i);
+            out.push_back(1);
+        }
+        ckernel::tile_regs_release();
+    }
+    ex::reduce_uninit();
+    scaler.pop_front(1);  // the reduces above are the unpacks between its wait and this pop
 }
