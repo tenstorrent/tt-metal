@@ -291,3 +291,18 @@ The nine-variant script took 04:56:22–04:58:28 UTC (0.035 h) plus 0.041 h wait
 ## Two and four prompt waves
 
 The joined trace study adds T256 and T512 between existing T128 and T1024 programs. Use the same four-head, 12-lane geometry for each, giving two or four fully covered 96-worker waves. No kernel changes are required. From 25.6 ms per final T128 at one million, project 51.2/102.4 ms per layer before savings in dispatch and common setup. KV payload floors 16.78 and 33.55 ms. Expect more impact in the joined trace than in SDPA alone. Keep the new lengths optional in serving pending timing and accuracy qualification. The host C++ test exercised the actual geometry header at each prefix from 0 to 4,095 and every 971 tokens thereafter through the context limit. All rows, head groups, lane assignments and active counts matched separate T128 calls for T128, T256, T512 and T1024. Estimate 0.06 h, setup and host checks 05:07:49–05:08:25 (0.010 h).
+
+## Static prefill and KV bank results
+
+Run 31713b8c614 from 05:32:12 to 05:36:01 UTC. Estimated 0.05 h active for both checks, observed 0.064 h after 0.509 h queued. First, the static prefill combination passed all 24 synthetic bitwise comparisons including full cache and all six real FP32 layers. T128 cold measured 41.58 µs. T1024 cold measured 992.51 µs and at 32k, 131k and the end of 1M it took 7.772, 26.751 and 203.497 ms respectively. The peak floor on the full 110-core chip is 28.9 ms for the end of 1M. The current 96 active workers imply 33.1 ms.
+
+Then measure the bank schedule probe in the same snapshot. All four schedules agreed bit for bit on layer 19, B1 at 131,071 and B16 at 32,768 with the latter rows also matching B1. Medians below include projections and TP, in µs.
+
+| Batch | Prior | Original | Rotate | Reverse V | Paired |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 131,072 | 290.846 | 287.770 | 290.919 | 290.104 |
+| 1 | 1,048,576 | 1449.093 | 1465.831 | 1431.798 | 1441.985 |
+| 16 | 131,072 | 2798.562 | 2802.220 | 2812.097 | 2784.607 |
+| 16 | 1,048,576 | 21650.523 | 21795.965 | 21563.935 | 21180.869 |
+
+Keep the paired schedule for the dual-network path. Its 1M saving was 7.11 µs at B1 against 68 expected and 469.65 µs at B16 against 364 expected. Every B16 1M sample with paired reads (21.154–21.235 ms) beat all baseline samples (21.355–21.728 ms). Median B16 mixer cycles dropped from 27.66 to 26.62 million. The B1 benefit is marginal. Single-network scheduling remains sequential. These changes postdate the d6654d01b53 evaluation build.

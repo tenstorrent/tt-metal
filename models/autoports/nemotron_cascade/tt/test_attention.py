@@ -162,7 +162,6 @@ def main():
     parser.add_argument("--profile", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=10)
     parser.add_argument("--against", help="A local ancestor with the same CB layout and compatible headers")
-    parser.add_argument("--bank-orders", type=int, nargs="+", choices=[1, 2, 3])
     args = parser.parse_args()
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -187,14 +186,6 @@ def main():
         if args.against and not (args.layers or args.positions or args.extra_cases):
             raise ValueError("Select at least one bitwise comparison")
         variants = [comparison_kernels(original, args.against), original] if args.against else [original]
-        for order in args.bank_orders or []:
-            import shutil
-
-            directory = Path.cwd() / f"gqa-order-{order}"
-            shutil.copytree(original, directory)
-            header = directory / "attention_dataflow.hpp"
-            header.write_text(f"#define GQA_BANK_ORDER {order}\n" + header.read_text())
-            variants.append(directory)
         for variant in variants:
             layer.KERNELS = variant
             print("Mixer kernels", variant, flush=True)
