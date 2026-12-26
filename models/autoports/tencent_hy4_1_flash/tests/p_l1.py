@@ -417,9 +417,9 @@ def matmul(b, P, name, mm):
         nc, n = len(mm.P[y][0]), int(im[i, 0x800:0x804].view(np.uint32)[0])
         for at, size in ((0x200, 32 * nc), (0x700, 40), (0x800, 16 + 16 * n)):
             b.add("R", ("image", "zero"), i, B0 + at, size, "p_m_*", 0)
-        b.add("A", "counters m", i, B0, 0x40, "p_m_*", 0, sync="mm", fresh=True) if 0 else None
-        b.add("R", ("zero",), i, B0, 0x40, "p_m_*", 0, sync="mm")
-        b.add("W", "counters m", i, B0, 0x40, "p_m_*", 0, sync="mm")
+        b.add("A", "counters m", i, B0, 0x60, "p_m_*", 0, sync="mm", fresh=True) if 0 else None
+        b.add("R", ("zero",), i, B0, 0x60, "p_m_*", 0, sync="mm")
+        b.add("W", "counters m", i, B0, 0x60, "p_m_*", 0, sync="mm")
         b.add("W", "stamps", i, B0 + 0x100, 0x14, "p_m_*", 0, sync="stamps")
         b.add("W", "cb0", i, cb0.off, cb0.size, "p_m_h.cpp", 0, sync="cb0")
         b.add("R", ("cb0",), i, cb0.off, 2 * r * kb * 2048 if r == rows_ else 0, "p_m_c.cpp", 0, sync="cb0", fresh=False)
