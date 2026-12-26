@@ -44,6 +44,7 @@ def main(first, last, T, text):
         if swa:
             rings = dram(m, np.zeros((4, len(swa) * 32 * 40960), np.uint8), 40960)
             att["swa"] = Swa(m, ck, T, st.l1, 0x1000, swa, (rings, 1, swa), page)
+            att["swa"].defs.setdefault("ROUND_V", 1)  # until the class sets it
         if dsa:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.dsa import Dsa
 

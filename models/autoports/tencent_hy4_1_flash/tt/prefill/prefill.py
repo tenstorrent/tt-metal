@@ -33,6 +33,7 @@ class Prefill:
             att = {}
             if swa:
                 att["swa"] = sliding.Swa(mesh, ck, T, arena.l1, F.IMG, swa, (decode.ring, decode.rings, decode.swa), self.page, fixed=wfix)
+                att["swa"].defs.setdefault("ROUND_V", 1)  # until the class sets it
             if dsa:
                 att["dsa"] = sparse.Dsa(mesh, ck, T, arena.l1, F.IMG, dsa, decode, self.page, fixed=dfix)
             self.chains[T] = Chain(mesh, fixed, weights, T, arena.l1, arena.size, att, self.page)
