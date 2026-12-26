@@ -392,6 +392,21 @@ an MX tilize does not simply return its quantized input.
 copy runs a tile at a time, and the pack takes every Dest tile in one step and
 writes them as whole rows of `N` tiles (`dest_to_l1(out..out_tK)`).
 
+**Transpose on unpack.** `DataCopySpec(..., transpose=Transpose.Yes)` is the
+kernel's `UNPACK_TRANS_FACES` with `UNPACK_TRANS_WITHIN_FACE`. The unpack step
+transposes every 32x32 tile on its way into the src register
+(`l1_to_srcA(in0).T`). The unpacker transposes only into a src register, so a
+copy that unpacks straight to Dest refuses it.
+
+**Transpose in Dest.** `DataCopySpec(..., transpose_dest_faces=F)` runs the
+kernel's `transpose_dest` on each tile after the copy. It always transposes
+within each face, and `F` is `MATH_TRANSPOSE_FACES`: `Transpose.Yes` also swaps
+faces 1 and 2, which together transpose the tile. A 16-bit Dest goes through
+SrcB and back with a MOV (`dest_to_srcB(dest)` then `transpose_dest(dest)`). A 32-bit
+Dest is a single step, because the kernel moves each datum as its high and
+low halves and it comes back whole, which no single Dest to src conversion
+models.
+
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python
