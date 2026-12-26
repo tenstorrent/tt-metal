@@ -18,7 +18,7 @@ differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
   most=P:   with text: no length beyond P
   save=F, against=F: the logits of the single rows to a file, or compared with those of another run (HY41_SPEC_UNITS and HY41_SPEC_YLO must not change them)
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
-import json, os, sys, time
+import faulthandler, json, os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -56,18 +56,27 @@ def main(what):
         def passes(seq, P, slot, sizes, wrong=False, count=N):
             """logits and lists of every position; sizes: rows of the passes, the last one goes on"""
             b.snapshot_load(1, slot, P)
-            x, l, i, sizes = [], [], 0, list(sizes)
+            x, l, i, sizes, took = [], [], 0, list(sizes), []
             while i < count:
                 n = min(sizes[0], count - i)
                 sizes = sizes[1:] or sizes
                 t = [int(q) for q in seq[i : i + n + 2]]
                 if wrong:
                     t = t[:3] + [(q * 7 + 11) % 100000 for q in t[3:]]
+                t1, first = time.time(), v.trace is None
+                faulthandler.dump_traceback_later(60)  # nothing moves: where the host waits; the queue's watchdog ends the job
                 v.block(t, P + i, slot, GREEDY)
                 v.tokens(v.step())
-                if v.trace is None:
+                if first:
                     v.capture()
                 ttnn.synchronize_device(m)
+                faulthandler.cancel_dump_traceback_later()
+                took.append(time.time() - t1)
+                if took[-1] > 0.15 and not first:  # a wait that gives up takes HY41_BAIL cycles, 0.2 s
+                    k = v.d.stuck(v.d.read())
+                    print(f"RES slow pass: {n} rows from {P + i}, {1000 * took[-1]:.0f} ms, {len(k)} waits gave up", *k[:40], sep="\nRES   ", flush=True)
+                    if k:
+                        sys.exit("RES FAIL waits gave up")
                 k = 1 if wrong else n
                 if n == 4:
                     units = (lists()[:, :, :, 0] + 7 >> 3).sum(1)
@@ -75,6 +84,7 @@ def main(what):
                 x.append(v.read_logits()[:k].copy())
                 l.append(lists()[:, :k].copy())
                 i += k
+            print(f"RES       {len(took)} passes of {n} rows from {P}: median {1000 * np.median(took):.1f} ms, longest {1000 * max(took):.0f} ms [{time.time() - t0:.0f} s]", flush=True)
             return np.concatenate(x), np.concatenate(l, 1)
 
         def ordinary(seq, P, slot, count=N):
@@ -100,7 +110,7 @@ def main(what):
                 bad.extend([(name, P, "against")] if d.any() else [])
             far = np.arange(N) + P >> 2 > 511  # these choose 511 groups, and have their own one
             for what_, l in {"single rows": l1, **{k: v[1] for k, v in runs.items()}}.items():
-                n = l[:, far, :, 0].sum(0)
+                n = l[..., 0][:, far].sum(0)  # over the chips
                 if (n != 512).any():
                     print(f"RES WRONG {name} {P}: {what_}: {sorted(set(n.ravel().tolist()))[:6]} groups instead of 512", flush=True)
                     bad.append((name, P, what_, "groups"))
@@ -172,7 +182,12 @@ def main(what):
         if "edge" in what:
             ids, P = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][:4096]].astype(np.int32), 1792
             b.write_pages(0, 0, np.r_[np.arange(1, 11), 0])
+            print(f"RES edge: starts [{time.time() - t0:.0f} s]", flush=True)
+            faulthandler.dump_traceback_later(60)
             b.prefill(0, ids[: P + 2], 0, P, "none", None)
+            ttnn.synchronize_device(m)
+            faulthandler.cancel_dump_traceback_later()
+            print(f"RES edge: {P} tokens read [{time.time() - t0:.0f} s]", flush=True)
             b.snapshot_save(0, P, 1)
             b.write_pages(1, 0, np.r_[np.arange(1, 8), 20, 21, 22, 0])
             compare("edge", P, ids[P:], 1, {f"{k}, then 4 rows": [k, 4] for k in (1, 2, 3)}, 300)
