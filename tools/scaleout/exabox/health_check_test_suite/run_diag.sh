@@ -34,6 +34,11 @@
 #                   + AER errors over the run + ETH status read
 #                   + sys-triage bundle, if the host has the package and BMC credentials:
 #                   everything, for the logs on a bug report
+#   install         the deployment qualification, by hand (test_runner.sh is a shim onto it):
+#                   -glx_reset + full GDDR patterns + gddr_retention + gddr_act_c3 + eth link_up
+#                   + eth bandwidth (10 links per chip) + PCIe read and write on every MMIO chip,
+#                   each on 5 boots (--boots), a -glx_reset and a snapshot before each further one;
+#                   NOC data integrity and the DIDT runner install config once. Tests only.
 #   pre_bmc_reboot  data collection before a BMC reboot, no resets: snapshot
 #                   + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
@@ -52,7 +57,7 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
 show_help() {
     cat <<EOF
-Usage: $0 {flash|daily|weekly|full|pre_bmc_reboot|post_bmc_reboot} [diag_runner.py options]
+Usage: $0 {flash|daily|weekly|full|install|pre_bmc_reboot|post_bmc_reboot} [diag_runner.py options]
 
 Tiers:
   flash           Quick ETH link health, the unit read as found: snapshot validate + two
@@ -72,6 +77,11 @@ Tiers:
   full            weekly with gddr_act_all in place of gddr_act_c3 and the galaxy load at
                   plain length + AER errors over the run + ETH status + sys-triage:
                   everything, for the logs on a bug report
+  install         The deployment qualification, by hand: -glx_reset + full GDDR pattern set
+                  + gddr_retention + gddr_act_c3 + eth link_up + eth bandwidth (10 links per chip)
+                  + PCIe read and write on every MMIO chip, each on 5 boots (--boots), stopping
+                  at a failure; NOC data integrity and DIDT runner (install config) once.
+                  Tests only: no load, triage or QSFP tests.
   pre_bmc_reboot  Data collection before a BMC reboot: snapshot + triage + QSFP tests
                   + sys-triage. No resets, no tests.
   post_bmc_reboot The same as pre_bmc_reboot for now, run after the BMC reboot.
@@ -120,6 +130,12 @@ Forwarded options (see diag_runner.py --help for details):
   --tt-metal-path PATH   Override tt-metal repo root (for unit_tests_deployment binary)
   --gddr-mbytes N        MB tested per GDDR controller by the GDDR tests (DRAM_TEST_MBYTES;
                          default: the test's own 32 MB of each 4 GB controller)
+  --boots N              Boots every retest test runs on, counting the first run, in place of
+                         the tier's counts (install: 5); 1 runs each test once
+  --eth-expected-links N Ethernet links each chip must have up in the ETH tests
+                         (ETH_TEST_EXPECTED_LINKS; install: 10); 0 does not count them
+  --mgd PATH             Mesh graph descriptor for every test and the DIDT runner, relative to
+                         --tt-metal-path (default: \$TT_MESH_GRAPH_DESC_PATH, else the single BH galaxy one)
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)
   --triage-dir PATH      Triage scripts dir (default: \$HC_TRIAGE_DIR, else tools/scaleout/kmd_triage)
   --trays LIST           Bus-bar load: --trays LIST added to each part step of the stage config
@@ -158,13 +174,13 @@ EOF
 
 TIER="${1:-}"
 case "$TIER" in
-    flash|daily|weekly|full|pre_bmc_reboot|post_bmc_reboot|light|medium|deploy|pre_reboot) ;;
+    flash|daily|weekly|full|install|pre_bmc_reboot|post_bmc_reboot|light|medium|deploy|pre_reboot) ;;
     -h|--help|"")
         show_help
         exit 0
         ;;
     *)
-        echo "Error: unknown tier '$TIER'. Expected: flash, daily, weekly, full, pre_bmc_reboot, post_bmc_reboot" >&2
+        echo "Error: unknown tier '$TIER'. Expected: flash, daily, weekly, full, install, pre_bmc_reboot, post_bmc_reboot" >&2
         show_help
         exit 1
         ;;

@@ -33,7 +33,7 @@ A name that isn't defined there fails at import, so a typo stops
 Adding or renaming a tier also means updating, by hand, the tier lists in
 run_diag.sh (its case statement and --help), run_diag_docker.sh (both case
 statements, the sys-triage tier check and --help) and run_health_check.py's
---tier choices, plus the tier table in HEALTH_CHECK.md.
+--tier choices (less MANUAL_ONLY_TIERS), plus the tier table in HEALTH_CHECK.md.
 tools/scaleout/exabox/tests/test_diag_tiers.py fails until they agree with
 TIERS.
 """
@@ -127,6 +127,24 @@ class Tier:
     # left, whether or not they passed.
     erisc_debug: bool = False
 
+    # Ethernet links each chip must have up in the ETH tests (ETH_TEST_EXPECTED_LINKS); None leaves them uncounted.
+    # --eth-expected-links, then a count the caller exported, override it.
+    eth_expected_links: int | None = None
+
+    # FAIL a gtest step with any skipped testcase, as the deployment test does. Otherwise only a step where nothing
+    # ran FAILs.
+    skipped_fails: bool = False
+
+    # Any FAIL on the first boot (its pre-test resets or tests) ends the boots: no retest round runs, as the deployment
+    # test stops at its first failing iteration. Otherwise the tests that passed still rerun. A failing round ends them
+    # either way.
+    stop_at_failure: bool = False
+
+    # A test that could not run (a setup error: a missing binary, a DIDT step that does not collect) fails the run and,
+    # with stop_at_failure, ends the boots: a qualification must run every test. The check stays a setup error, not a
+    # fault of the unit. Intended skips (--skip-reset, --skip-tests) are not setup errors. Otherwise it is a WARN.
+    incomplete_fails: bool = False
+
 
 _WEEKLY = Tier(
     resets=("-glx_reset", "-glx_reset", "-glx_reset"),
@@ -159,6 +177,18 @@ _WEEKLY = Tier(
     firmware_reads=True,
     erisc_debug=True,
 )
+
+# The deployment test's per-iteration tests, in its order less NOC; each runs on every boot of an install run.
+_INSTALL_BOOT_TESTS = (
+    "gddr_full",
+    "gddr_retention",
+    "gddr_act_c3",
+    "eth_link_up",
+    "eth_bandwidth",
+    "pcie_read_all",
+    "pcie_write_all",
+)
+INSTALL_BOOTS = 5
 
 TIERS: dict[str, Tier] = {
     # Quick ETH link health, based on Veljko Cankovic's script: the unit read as
@@ -203,6 +233,23 @@ TIERS: dict[str, Tier] = {
         eth_status=True,
         load_mode="full",
     ),
+    # The deployment qualification, run by hand: it replaces tests/tt_metal/tt_metal/deployment/test_runner.sh, now a
+    # shim onto it. Tests only: no load, links, post-test reset, triage, ETH status, QSFP, firmware, AER or ERISC debug
+    # steps. Every per-boot test runs on INSTALL_BOOTS boots (the first run, then a retest round per boot, each after
+    # -glx_reset and a snapshot); a failure ends the rounds. NOC and DIDT run once, on the first boot: NOC can leave
+    # chips wedged, which the next boot's reset or the DIDT runner's own recovers, and the DIDT runner goes last
+    # because it resets before each of its attempts. PCIe is measured on every MMIO chip, and every chip must have
+    # its 10 ETH links up.
+    "install": Tier(
+        resets=("-glx_reset",),
+        tests=(*_INSTALL_BOOT_TESTS, "noc_integrity", "didt_runner_install"),
+        retest=_INSTALL_BOOT_TESTS,
+        retest_boots=tuple((t, INSTALL_BOOTS) for t in _INSTALL_BOOT_TESTS),
+        eth_expected_links=10,
+        skipped_fails=True,
+        stop_at_failure=True,
+        incomplete_fails=True,
+    ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
     # would wipe the state the triage, QSFP and sys-triage phases are there to
     # record, and a stress test on a unit already headed for a power cycle only
@@ -223,6 +270,9 @@ TIERS: dict[str, Tier] = {
         erisc_debug=True,
     ),
 }
+
+# Tiers the fleet harness (run_health_check.py) does not offer: run by hand with run_diag.sh.
+MANUAL_ONLY_TIERS = frozenset({"install"})
 
 # Old names, accepted until the exabox-infra and tt-orchestration callers move
 # over. The report records the new name.
@@ -293,9 +343,12 @@ def _validate() -> None:
             problems.append(f"{name}: eth_summary needs eth_status")
         if tier.load_mode not in ("", *BUSBAR_STEPS):
             problems.append(f"{name}: unknown load_mode {tier.load_mode!r}")
+        if tier.eth_expected_links is not None and tier.eth_expected_links < 0:
+            problems.append(f"{name}: eth_expected_links {tier.eth_expected_links} is negative")
     problems += [
         f"{old}: alias for unknown tier {new!r}" for old, new in DEPRECATED_TIER_ALIASES.items() if new not in TIERS
     ]
+    problems += [f"{t}: manual-only tier is not in TIERS" for t in MANUAL_ONLY_TIERS if t not in TIERS]
     if problems:
         raise ValueError("tiers.py: " + "; ".join(problems))
 

@@ -53,7 +53,7 @@ Shipped configs, in `tests/didt/runner_configs/`:
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
 | `weekly` | every step | exabox health check `weekly` and `full`; the default |
-| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | exabox health check `install`, the deployment test suite |
 
 ### Results
 

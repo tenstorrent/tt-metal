@@ -32,7 +32,7 @@ sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
 from fixtures import run_weekly  # noqa: E402
-from tiers import DEPRECATED_TIER_ALIASES, TIERS, select_stages  # noqa: E402
+from tiers import DEPRECATED_TIER_ALIASES, INSTALL_BOOTS, MANUAL_ONLY_TIERS, TIERS, select_stages  # noqa: E402
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
 
@@ -62,6 +62,60 @@ class TestDidtRunnerTiers(unittest.TestCase):
                 self.assertIn("didt_runner_weekly", TIERS[tier].tests)
                 self.assertNotIn("didt_runner_daily", TIERS[tier].tests)
                 self.assertNotIn("didt_matmul_galaxy", TIERS[tier].tests)
+
+
+class TestInstallTier(unittest.TestCase):
+    """install replaces tests/tt_metal/tt_metal/deployment/test_runner.sh: its per-iteration tests on every boot, NOC
+    and DIDT once."""
+
+    PER_BOOT = (
+        "gddr_full",
+        "gddr_retention",
+        "gddr_act_c3",
+        "eth_link_up",
+        "eth_bandwidth",
+        "pcie_read_all",
+        "pcie_write_all",
+    )
+
+    def test_runs_the_deployment_tests(self):
+        tier = TIERS["install"]
+        self.assertEqual(set(tier.tests), {*self.PER_BOOT, "noc_integrity", "didt_runner_install"})
+        self.assertEqual(tier.tests[-1], "didt_runner_install")
+
+    def test_every_per_boot_test_runs_on_every_boot(self):
+        tier = TIERS["install"]
+        self.assertEqual(set(tier.retest), set(self.PER_BOOT))
+        self.assertEqual(dict(tier.retest_boots), {t: INSTALL_BOOTS for t in self.PER_BOOT})
+        self.assertEqual(INSTALL_BOOTS, 5)
+
+    def test_noc_and_didt_run_once(self):
+        for name in ("noc_integrity", "didt_runner_install"):
+            self.assertNotIn(name, TIERS["install"].retest)
+
+    def test_skipped_testcases_fail_install_only(self):
+        self.assertEqual({name for name, tier in TIERS.items() if tier.skipped_fails}, {"install"})
+
+    def test_tests_only(self):
+        tier = TIERS["install"]
+        self.assertEqual((tier.post_test_resets, tier.triage, tier.load_mode), ((), (), ""))
+        self.assertFalse(
+            tier.eth_status
+            or tier.eth_after_reset
+            or tier.qsfp_tests
+            or tier.sys_triage
+            or tier.erisc_debug
+            or tier.aer_diff
+            or tier.links
+            or tier.firmware_reads
+        )
+
+    def test_counts_ten_links_per_chip(self):
+        self.assertEqual(TIERS["install"].eth_expected_links, 10)
+        self.assertEqual({name for name, tier in TIERS.items() if tier.eth_expected_links is not None}, {"install"})
+
+    def test_didt_install_config_exists(self):
+        self.assertTrue((SUITE_DIR.parents[3] / "tests" / "didt" / "runner_configs" / "install.json").is_file())
 
 
 class TestShellWrappersAgree(unittest.TestCase):
@@ -107,15 +161,16 @@ class TestShellWrappersAgree(unittest.TestCase):
     def test_docker_qsfp_tiers(self):
         # run_diag_docker.sh sets WANT_QSFP, which installs the syseng package and
         # warns about missing BMC API credentials, on every tier but these.
-        self.assertEqual({name for name, tier in TIERS.items() if not tier.qsfp_tests}, {"flash"})
+        self.assertEqual({name for name, tier in TIERS.items() if not tier.qsfp_tests}, {"flash", "install"})
         text = (SUITE_DIR / "run_diag_docker.sh").read_text()
-        self.assertIn("[[ ${TIER} != flash ]]", text)
+        self.assertIn("    flash|install) ;;", text)
 
     def test_only_flash_prints_the_eth_summary(self):
         self.assertEqual({name for name, tier in TIERS.items() if tier.eth_summary}, {"flash"})
 
-    def test_every_tier_ends_with_the_erisc_debug_dump(self):
-        self.assertEqual({name for name, tier in TIERS.items() if not tier.erisc_debug}, set())
+    def test_every_tier_but_install_ends_with_the_erisc_debug_dump(self):
+        # install runs tests only.
+        self.assertEqual({name for name, tier in TIERS.items() if not tier.erisc_debug}, {"install"})
 
     def test_run_health_check_tier_choices(self):
         # parse_args() builds and parses in one go, so read the call instead.
@@ -128,7 +183,8 @@ class TestShellWrappersAgree(unittest.TestCase):
         ]
         self.assertEqual(len(calls), 1, calls)
         kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in calls[0].keywords if kw.arg in ("choices", "default")}
-        self.assertEqual(set(kwargs["choices"]), ACCEPTED)
+        # The fleet harness does not offer the tiers run by hand.
+        self.assertEqual(set(kwargs["choices"]), ACCEPTED - MANUAL_ONLY_TIERS)
         self.assertIn(kwargs["default"], TIERS)
 
     def test_run_health_check_times_out_each_load_tier_on_its_own(self):
@@ -170,6 +226,192 @@ class TestDiagRunnerCli(unittest.TestCase):
                         skip_sys_triage=True,
                     )
                 self.assertEqual(report["tier"], new)
+
+    def _dry_install(self, tmp: Path, with_rc: bool = False, **kwargs):
+        """A dry install run against a fake checkout: the binaries exist, so every test passes on the first boot.
+        Returns the report, or (exit code, report) with *with_rc*."""
+        from diag.device_tests import DEPLOYMENT_BIN_CANDIDATES
+        from diag_runner import run_diag
+
+        binary = tmp / DEPLOYMENT_BIN_CANDIDATES[0]
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc, report = run_diag(
+                "install",
+                input_snapshot=tmp / "missing.json",
+                output=tmp / "out" / "report.json",
+                snapshot_out=tmp / "snapshot.json",
+                dry_run=True,
+                tt_smi_path="/usr/bin/true",
+                tt_metal_path=tmp,
+                **kwargs,
+            )
+        return (rc, report) if with_rc else report
+
+    def _boots_run(self, report: dict) -> dict[str, int]:
+        """Boots each test ran on: the first run plus its retest rounds."""
+        runs = {c["name"]: 1 for c in report["phases"]["tests"]["checks"]}
+        for c in report["phases"].get("retest", {}).get("checks", []):
+            base = c["name"].split("_after_reset")[0]
+            if base in runs and "_after_reset" in c["name"]:
+                runs[base] += 1
+        return runs
+
+    def test_install_runs_five_boots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._dry_install(Path(tmp))
+        runs = self._boots_run(report)
+        for name in TIERS["install"].retest:
+            self.assertEqual(runs[name], 5, name)
+        self.assertEqual((runs["noc_integrity"], runs["didt_runner_install"]), (1, 1))
+        self.assertEqual(report["retest_boots"], {n: 5 for n in TIERS["install"].retest})
+        self.assertEqual(report["eth_expected_links"], 10)
+
+    def test_boots_overrides_the_tier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._dry_install(Path(tmp), boots=3)
+        runs = self._boots_run(report)
+        self.assertEqual({runs[n] for n in TIERS["install"].retest}, {3})
+        self.assertEqual(set(report["retest_boots"].values()), {3})
+
+    def test_one_boot_is_no_retest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._dry_install(Path(tmp), boots=1)
+        retest = report["phases"]["retest"]
+        self.assertEqual(retest["status"], "SKIP")
+        self.assertEqual([c["name"] for c in retest["checks"]], ["retest"])
+
+    def test_retest_rounds_keep_the_test_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgd = Path(tmp) / "custom.textproto"
+            mgd.write_text("")
+            report = self._dry_install(Path(tmp), boots=2, gddr_mbytes=1024, eth_expected_links=0, mgd=mgd)
+            mgd = str(mgd.resolve())
+        for phase, suffix in (("tests", ""), ("retest", "_after_reset")):
+            checks = {c["name"]: c for c in report["phases"][phase]["checks"]}
+            with self.subTest(phase):
+                env = checks[f"gddr_full{suffix}"]["data"]["env_overrides"]
+                self.assertEqual((env["DRAM_TEST_MBYTES"], env["TT_MESH_GRAPH_DESC_PATH"]), ("1024", mgd))
+                env = checks[f"eth_link_up{suffix}"]["data"]["env_overrides"]
+                self.assertEqual((env["ETH_TEST_EXPECTED_LINKS"], env["TT_MESH_GRAPH_DESC_PATH"]), ("0", mgd))
+        self.assertEqual(report["mgd"], mgd)
+
+    def test_missing_descriptor_stops_before_the_run(self):
+        from diag_runner import DiagConfigError, run_diag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out" / "r.json"
+            with self.assertRaises(DiagConfigError):
+                run_diag("install", tt_metal_path=Path(tmp), mgd=Path("missing.textproto"), dry_run=True, output=out)
+            self.assertFalse(out.parent.exists(), "the run started before the check")
+
+    def test_a_first_boot_failure_ends_the_boots(self):
+        # As test_runner.sh stopped at its first failing iteration: no retest round for the tests that passed.
+        from diag.model import Check
+
+        def first_boot(tt_metal, names, phase, *a, **kw):
+            for name in names:
+                phase.add(Check(name=name, status="FAIL" if name == "gddr_full" else "PASS"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.run_tests", first_boot):
+            report = self._dry_install(Path(tmp))
+        retest = report["phases"]["retest"]
+        self.assertEqual((retest["status"], [c["name"] for c in retest["checks"]]), ("SKIP", ["retest"]))
+        self.assertIn("gddr_full failed or did not run on the first boot", retest["checks"][0]["details"])
+
+    def test_a_test_that_did_not_run_fails_the_run_and_ends_the_boots(self):
+        # A qualification must run every test: a setup error (here mem_bench not built) is no pass.
+        from diag.model import Check, setup_error
+
+        def first_boot(tt_metal, names, phase, *a, **kw):
+            for name in names:
+                missing = name == "pcie_read_all"
+                phase.add(setup_error(name, "mem_bench is not built", "pcie") if missing else Check(name, "PASS"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.run_tests", first_boot):
+            rc, report = self._dry_install(Path(tmp), with_rc=True)
+        self.assertEqual((report["overall_status"], rc), ("FAIL", 1))
+        self.assertEqual(report["incomplete"], ["pcie_read_all"])
+        self.assertIn("pcie_read_all did not run", report["verdict"][-1])
+        (check,) = [c for c in report["phases"]["tests"]["checks"] if c["name"] == "pcie_read_all"]
+        self.assertEqual(check["status"], "SKIP", "still a setup error, not a fault of the unit")
+        retest = report["phases"]["retest"]
+        self.assertIn("pcie_read_all failed or did not run on the first boot", retest["checks"][0]["details"])
+
+    def test_a_refused_repeat_boot_reset_fails_the_run(self):
+        # The reset gate refusing the reset before boot 2: those boots never ran, so the qualification is no pass.
+        from diag.model import Check
+
+        def refused(tt_smi, plan, phase, *a, **kw):
+            phase.add(Check(name="reset_1_glx_reset", status="SKIP", details="reset gate: busy"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag.retest.reset_loop", refused):
+            rc, report = self._dry_install(Path(tmp), with_rc=True)
+        self.assertEqual((report["overall_status"], rc), ("FAIL", 1))
+        self.assertEqual(report["incomplete"], ["retest_reset_ok"])
+        (ok,) = [c for c in report["phases"]["retest"]["checks"] if c["name"] == "retest_reset_ok"]
+        self.assertIn("reset gate: busy", ok["data"]["setup_error"])
+
+    def test_a_refused_first_reset_fails_the_run_and_ends_the_boots(self):
+        # The gate refusing the reset before the first boot's tests: the boot under test was never reset into.
+        from diag.model import Check
+        from diag.resets import REFUSED
+
+        def refused(tt_smi, plan, phase, *a, **kw):
+            phase.add(Check(name="reset_1_glx_reset", status="SKIP", details=f"{REFUSED}reset gate: busy"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.reset_loop", refused):
+            rc, report = self._dry_install(Path(tmp), with_rc=True)
+        self.assertEqual((report["overall_status"], rc), ("FAIL", 1))
+        self.assertIn("reset_1_glx_reset", report["incomplete"])
+        (check,) = report["phases"]["reset_loop"]["checks"]
+        self.assertEqual(check["data"]["setup_error"], "reset refused: reset gate: busy")
+        self.assertIn("reset_1_glx_reset failed or did not run", report["phases"]["retest"]["checks"][0]["details"])
+
+    def test_a_failed_snapshot_after_the_first_reset_ends_the_boots(self):
+        from diag.model import Check, Phase
+
+        def lost_chip(tt_smi, plan, phase, *a, post_reset_phases=None, **kw):
+            phase.add(Check(name="reset_1_glx_reset", status="PASS"))
+            snap = Phase(name="snapshot_after_reset_1")
+            snap.add(Check(name="pcie_device_count", status="FAIL"))
+            snap.rollup()
+            post_reset_phases.append((snap.name, snap))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.reset_loop", lost_chip):
+            report = self._dry_install(Path(tmp))
+        self.assertIn("pcie_device_count failed or did not run", report["phases"]["retest"]["checks"][0]["details"])
+
+    def test_only_install_fails_an_incomplete_run(self):
+        self.assertEqual({name for name, tier in TIERS.items() if tier.incomplete_fails}, {"install"})
+
+    def test_a_failed_first_reset_ends_the_boots(self):
+        from diag.model import Check
+
+        def failed_reset(tt_smi, plan, phase, *a, **kw):
+            phase.add(Check(name="reset_1_glx_reset", status="FAIL"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.reset_loop", failed_reset):
+            report = self._dry_install(Path(tmp))
+        retest = report["phases"]["retest"]
+        self.assertEqual(retest["status"], "SKIP")
+        self.assertIn("reset_1_glx_reset failed or did not run on the first boot", retest["checks"][0]["details"])
+
+    def test_an_exported_link_count_wins_over_the_tiers(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ETH_TEST_EXPECTED_LINKS": "8"}):
+            report = self._dry_install(Path(tmp), boots=1)
+            flag = self._dry_install(Path(tmp) / "flag", boots=1, eth_expected_links=0)
+        self.assertEqual((report["eth_expected_links"], flag["eth_expected_links"]), (8, 0))
+        (check,) = [c for c in report["phases"]["tests"]["checks"] if c["name"] == "eth_link_up"]
+        self.assertEqual(check["data"]["env_overrides"]["ETH_TEST_EXPECTED_LINKS"], "8")
+
+    def test_act_reports_go_to_the_run_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._dry_install(Path(tmp), boots=1)
+            logs = str((Path(tmp) / "out" / "logs").resolve())
+        (check,) = [c for c in report["phases"]["tests"]["checks"] if c["name"] == "gddr_act_c3"]
+        self.assertIn(f"STRESS_OUT_DIR={logs}", check["data"]["command"])
 
     def test_docker_wrapper_feature_probe_still_matches(self):
         # run_diag_docker.sh greps diag_runner.py for this flag to tell an image

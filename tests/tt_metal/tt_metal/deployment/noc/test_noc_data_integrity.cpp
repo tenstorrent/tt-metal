@@ -37,7 +37,7 @@ using namespace std;
 
 constexpr uint32_t MAX_DESTS = 64;
 constexpr const char* KERNEL_PATH = "tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp";
-// Exit code when devices are left open; test_runner.sh relies on it to skip tests that would hang.
+// Exit code when devices are left open; the exabox health check's noc_integrity check reads it and asks for a reset.
 constexpr int EXIT_DEVICES_LEFT_OPEN = 2;
 
 struct params {

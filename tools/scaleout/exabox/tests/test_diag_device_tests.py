@@ -12,6 +12,8 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import json
 import tempfile
@@ -224,6 +226,7 @@ class TestFaultParts(unittest.TestCase):
 FAKE_MEM_BENCH = """\
 #!/bin/sh
 for a in "$@"; do case "$a" in --benchmark_out=*) out="${a#--benchmark_out=}";; esac; done
+[ -n "$FAKE_HANG" ] && sleep 30
 if [ -n "$FAKE_ERROR" ]; then
     echo '{"benchmarks": [{"name": "b", "error_occurred": true, "error_message": "no device"}]}' > "$out"
 else
@@ -233,7 +236,7 @@ fi
 
 
 class TestMemBench(unittest.TestCase):
-    def run_fake(self, error=""):
+    def run_fake(self, error="", hang=""):
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             binary = tt_metal / MEM_BENCH_CANDIDATES[0]
@@ -241,9 +244,20 @@ class TestMemBench(unittest.TestCase):
             binary.write_text(FAKE_MEM_BENCH)
             binary.chmod(0o755)
             phase = Phase(name="tests")
-            with mock.patch.dict(os.environ, {"FAKE_ERROR": error}), redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {"FAKE_ERROR": error, "FAKE_HANG": hang}), redirect_stdout(io.StringIO()):
                 run_tests(tt_metal, ["pcie_read"], phase, dry_run=False, logs_dir=tt_metal / "logs")
         return phase.checks[0]
+
+    def test_a_hung_bench_is_stopped_at_its_limit(self):
+        with mock.patch("diag.device_tests.MEM_BENCH_TIMEOUT_S", 1), mock.patch(
+            "diag.device_tests.STEP_KILL_GRACE_S", 2
+        ):
+            t0 = time.monotonic()
+            check = self.run_fake(hang="1")
+        self.assertLess(time.monotonic() - t0, 20, "the bench was not stopped at its limit")
+        self.assertEqual((check.status, check.data["rc"], check.data["timed_out"]), (FAIL, 124, True))
+        self.assertIn("timeout after 1 s", check.details)
+        self.assertEqual(VERDICT_ROWS["F37"].when(asdict(check)), True)
 
     def test_bandwidth_is_recorded(self):
         check = self.run_fake()
@@ -255,6 +269,24 @@ class TestMemBench(unittest.TestCase):
         check = self.run_fake(error="1")
         self.assertEqual(check.status, FAIL)
         self.assertIn("no device", check.details)
+
+    def test_the_all_chip_benches_run_the_deployment_tests_full_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            binary = tt_metal / MEM_BENCH_CANDIDATES[0]
+            binary.parent.mkdir(parents=True)
+            binary.write_text(FAKE_MEM_BENCH)
+            binary.chmod(0o755)
+            phase = Phase(name="tests")
+            with redirect_stdout(io.StringIO()):
+                run_tests(tt_metal, ["pcie_read_all", "pcie_write_all"], phase, dry_run=False, logs_dir=tt_metal / "l")
+        for check, verb in zip(phase.checks, ("Reading", "Writing")):
+            with self.subTest(check.name):
+                self.assertEqual(check.status, PASS, check.details)
+                self.assertIn(" --full ", check.data["command"])
+                self.assertNotIn("--device-id", check.data["command"])
+                self.assertTrue(check.data["filter"].startswith(f"All MMIO Devices {verb} Host/"), check.data["filter"])
+                self.assertIn("all MMIO chips: 24.5 GB/s", check.details)
 
     def test_missing_binary_is_a_setup_error_not_a_pcie_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -344,8 +376,8 @@ sys.exit(0 if mode in ("pass", "empty") else 1)
 
 
 class TestDidtRunnerGrading(unittest.TestCase):
-    def run_fake(self, mode, name="didt_runner_daily", spec=None, config=None):
-        """*config*, when given, replaces the shipped daily.json in the fake tree."""
+    def run_fake(self, mode, name="didt_runner_daily", spec=None, config=None, **kwargs):
+        """*config*, when given, replaces the shipped daily.json in the fake tree. *kwargs* go to run_tests."""
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             runner = tt_metal / DIDT_RUNNER
@@ -367,7 +399,7 @@ class TestDidtRunnerGrading(unittest.TestCase):
             ), redirect_stderr(
                 io.StringIO()
             ):
-                run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "out" / "logs")
+                run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "out" / "logs", **kwargs)
             args = json.loads(args_file.read_text()) if args_file.is_file() else None
             if args and args[1].endswith(".json"):  # the config copy goes with the temp tree: keep its text
                 args[1] = (args[1], json.loads(Path(args[1]).read_text()))
@@ -403,6 +435,17 @@ class TestDidtRunnerGrading(unittest.TestCase):
         config["reset"]["cmd"] = "tt-smi -r"
         _, args, _ = self.run_fake("pass", config=config)
         self.assertEqual(args[:2], ["--config", "daily"])
+
+    def test_install_runs_the_install_config(self):
+        check, args, _ = self.run_fake("pass", name="didt_runner_install")
+        self.assertEqual(check.status, PASS, check.details)
+        self.assertEqual(args[:2], ["--config", "install"])
+        self.assertNotIn("--mgd", args)
+
+    def test_mgd_reaches_the_runner_as_its_mgd(self):
+        # The runner drops an inherited TT_MESH_GRAPH_DESC_PATH, so --mgd is how the caller's descriptor reaches it.
+        _, args, _ = self.run_fake("pass", name="didt_runner_install", mgd=Path("/x/custom.textproto"))
+        self.assertEqual(args[-2:], ["--mgd", "/x/custom.textproto"])
 
     def test_weekly_runs_the_weekly_config(self):
         check, args, _ = self.run_fake("pass", name="didt_runner_weekly")
@@ -487,7 +530,7 @@ class TestDidtRunnerGrading(unittest.TestCase):
         events = []
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             with mock.patch("diag.device_tests.capture", lambda *a: events.append(a)), mock.patch(
-                "diag.device_tests.run_didt_runner", lambda *a: events.append("runner")
+                "diag.device_tests.run_didt_runner", lambda *a, **_kw: events.append("runner")
             ):
                 run_tests(Path(tmp), ["didt_runner_daily"], Phase(name="tests"), False, Path(tmp) / "logs")
         reset = ("reset", "didt_runner_daily")
@@ -506,6 +549,338 @@ class TestDidtRunnerGrading(unittest.TestCase):
         self.assertLess(time.time() - start, 60)
         self.assertEqual(check.status, FAIL)
         self.assertIn("timeout after 1 s", check.details)
+
+
+# A step that wedges: it writes a line, then neither writes nor exits. HANG_IGNORES_TERM also ignores SIGTERM, as a
+# process stuck on a chip may.
+FAKE_HANG = """\
+#!/usr/bin/env python3
+import os, signal, time
+if "HANG_IGNORES_TERM" in os.environ:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("[ RUN      ] MeshDispatchFixture.TensixDeploymentEthernet00LinkUp", flush=True)
+time.sleep(600)
+"""
+
+
+class TestStepTimeout(unittest.TestCase):
+    """A step that never ends is a FAIL after its timeout, and the steps after it still run."""
+
+    def run_hang(self, names, hang, **environ):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            binary = tt_metal / DEPLOYMENT_BIN_CANDIDATES[0]
+            pytest_bin = tt_metal / "python_env/bin/pytest"
+            for path, text in ((binary, FAKE_BINARY), (pytest_bin, FAKE_PYTEST)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(FAKE_HANG if path == hang(binary, pytest_bin) else text)
+                path.chmod(0o755)
+            phase = Phase(name="tests")
+            start = time.monotonic()
+            with mock.patch.dict(os.environ, environ), mock.patch("diag.device_tests.STEP_TIMEOUT_S", 1), mock.patch(
+                "diag.device_tests.STEP_KILL_GRACE_S", 1
+            ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                os.environ["TT_MESH_GRAPH_DESC_PATH"] = "x"
+                with mock.patch.dict(PYTESTS, {"gddr_act_c3": {**PYTESTS["gddr_act_c3"], "timeout_s": 1}}):
+                    run_tests(tt_metal, names, phase, dry_run=False, logs_dir=tt_metal / "logs")
+            return {c.name: c for c in phase.checks}, time.monotonic() - start
+
+    def test_a_hung_gtest_fails_and_the_next_step_runs(self):
+        checks, took = self.run_hang(["eth_link_up", "gddr_act_c3"], lambda gtest, pytest: gtest)
+        self.assertLess(took, 30)
+        check = checks["eth_link_up"]
+        self.assertEqual(check.status, FAIL, check.details)
+        self.assertIn("timeout after 1 s", check.details)
+        self.assertEqual((check.data["rc"], check.data["timed_out"]), (124, True))
+        # The testcase it was in when it hung counts as failed.
+        self.assertEqual(check.data["testcases"]["failures"], ["MeshDispatchFixture.TensixDeploymentEthernet00LinkUp"])
+        self.assertEqual(checks["gddr_act_c3"].data["timed_out"], False)
+        self.assertIn("passed=0 failed=1", checks["gddr_act_c3"].details)
+
+    def test_a_hung_pytest_fails_and_the_next_step_runs(self):
+        checks, took = self.run_hang(["gddr_act_c3", "eth_link_up"], lambda gtest, pytest: pytest)
+        self.assertLess(took, 30)
+        check = checks["gddr_act_c3"]
+        self.assertEqual(check.status, FAIL, check.details)
+        self.assertFalse(check.details.startswith("not run:"), check.details)
+        self.assertIn("timeout after 1 s", check.details)
+        self.assertEqual(check.data["rc"], 124)
+        self.assertEqual(checks["eth_link_up"].status, PASS, checks["eth_link_up"].details)
+
+    def test_a_step_that_ignores_sigterm_is_killed(self):
+        checks, took = self.run_hang(["eth_link_up"], lambda gtest, pytest: gtest, HANG_IGNORES_TERM="1")
+        self.assertLess(took, 30)
+        check = checks["eth_link_up"]
+        self.assertIn("timeout after 1 s", check.details)
+        self.assertNotIn("still there", check.details)
+        self.assertIn("reset the boards", check.details)
+
+    def test_every_step_has_a_limit_above_its_healthy_run(self):
+        from diag.device_tests import STEP_TIMEOUT_S
+
+        for name, spec in {**TESTS, **PYTESTS}.items():
+            with self.subTest(name):
+                self.assertGreaterEqual(spec.get("timeout_s", STEP_TIMEOUT_S), 30 * 60)
+
+
+class TestRunStepOutput(unittest.TestCase):
+    """run_step_output keeps its deadline whatever the child does with its output."""
+
+    def run_script(self, script, timeout_s=1):
+        from diag.device_tests import run_step_output
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+        lines = []
+        start = time.monotonic()
+        with mock.patch("diag.device_tests.STEP_KILL_GRACE_S", 1):
+            rc, note = run_step_output(proc, timeout_s, lines.append)
+        return rc, note, lines, time.monotonic() - start
+
+    def test_a_step_that_keeps_logging_still_times_out(self):
+        rc, note, lines, took = self.run_script(
+            "import time\nwhile True:\n    print('x', flush=True)\n    time.sleep(0.001)"
+        )
+        self.assertEqual(rc, 124)
+        self.assertIn("timeout after 1 s", note)
+        self.assertLess(took, 15)
+        self.assertTrue(lines)
+
+    def test_output_that_is_not_utf8_is_read_through(self):
+        script = "import sys\nsys.stdout.buffer.write(b'bad \\xff\\xfe\\n')\nprint('after', flush=True)"
+        rc, note, lines, _ = self.run_script(script, timeout_s=30)
+        self.assertEqual((rc, note), (0, ""))
+        self.assertEqual(lines[-1], "after\n")
+
+    def test_a_step_that_closes_its_output_and_does_not_exit_times_out(self):
+        script = "import os, time\nprint('done', flush=True)\nos.close(1)\ntime.sleep(600)"
+        rc, note, lines, took = self.run_script(script)
+        self.assertEqual(rc, 124)
+        self.assertIn("timeout after 1 s", note)
+        self.assertEqual(lines, ["done\n"])
+        self.assertLess(took, 15)
+
+    def test_a_timeout_stops_the_steps_children_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            script = (
+                "import subprocess, sys, time\n"
+                "c = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)'])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(c.pid))\n"
+                "print('started', flush=True)\n"
+                "time.sleep(600)"
+            )
+            rc, note, _, took = self.run_script(script, timeout_s=2)
+            child = int(pid_file.read_text())
+        self.assertEqual(rc, 124)
+        self.assertLess(took, 15)
+        self.assertNotIn("still there", note)
+        # Killed; its new parent (init, launchd) reaps it a moment later.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_what_a_stopped_step_prints_on_its_way_out_is_kept(self):
+        script = (
+            "import signal, sys, time\n"
+            "def bye(*_):\n    print('backtrace of the hung dispatch', flush=True)\n    sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, bye)\n"
+            "print('started', flush=True)\n"
+            "time.sleep(600)"
+        )
+        rc, note, lines, _ = self.run_script(script)
+        self.assertEqual(rc, 124)
+        self.assertEqual(lines, ["started\n", "backtrace of the hung dispatch\n"])
+        self.assertIn("reset the boards", note)
+
+    def test_an_exception_in_the_step_kills_its_group(self):
+        from diag.device_tests import step_group_follows_suite
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
+        with self.assertRaises(KeyboardInterrupt):
+            with step_group_follows_suite(proc):
+                raise KeyboardInterrupt
+        self.assertEqual(proc.wait(timeout=10), -signal.SIGTERM, "SIGTERM first, so it can close its devices")
+
+    def test_a_sigint_to_the_suite_kills_the_steps_group_then_interrupts(self):
+        from diag.device_tests import step_group_follows_suite
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
+        with self.assertRaises(KeyboardInterrupt):
+            with step_group_follows_suite(proc):
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(5)
+        self.assertEqual(proc.wait(timeout=10), -signal.SIGTERM)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_a_step_that_ignores_sigterm_is_killed_on_a_cancel(self):
+        from diag.device_tests import step_group_follows_suite
+
+        code = (
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(600)"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True, stdout=subprocess.PIPE)
+        proc.stdout.readline()
+        with mock.patch("diag.device_tests.STEP_CANCEL_GRACE_S", 1), self.assertRaises(KeyboardInterrupt):
+            with step_group_follows_suite(proc):
+                raise KeyboardInterrupt
+        self.assertEqual(proc.wait(timeout=10), -signal.SIGKILL)
+
+    def test_a_signal_the_suite_ignores_leaves_the_step_alone(self):
+        from diag.device_tests import step_group_follows_suite
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
+        old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            with step_group_follows_suite(proc):
+                os.kill(os.getpid(), signal.SIGHUP)
+                time.sleep(0.5)
+                self.assertIsNone(proc.poll())
+        finally:
+            signal.signal(signal.SIGHUP, old)
+            proc.kill()
+            proc.wait()
+
+    def test_the_exit_code_of_a_finished_step_is_kept(self):
+        rc, note, lines, _ = self.run_script("print('a')\nraise SystemExit(3)", timeout_s=30)
+        self.assertEqual((rc, note, lines), (3, "", ["a\n"]))
+
+
+class TestGddrTimeout(unittest.TestCase):
+    def test_the_limit_scales_with_test_size_and_loops(self):
+        from diag.device_tests import GDDR_TIMEOUT_PER_32MB_S as per, gddr_timeout_s
+
+        self.assertEqual(gddr_timeout_s(100, {}), 100)
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "16"}), 100)
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "1024"}), 100 + 31 * per)
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "33"}), 100 + per)
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "64", "DRAM_TEST_LOOPS": "3"}), 100 + 5 * per)
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "lots", "DRAM_TEST_LOOPS": "0"}), 100)
+
+    def test_the_knobs_are_read_as_the_test_reads_them(self):
+        from diag.device_tests import GDDR_TIMEOUT_PER_32MB_S as per, c_uint, gddr_timeout_s
+
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "0x800"}), 100 + 63 * per)
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "64MB", "DRAM_TEST_LOOPS": "0x2"}), 100 + 3 * per)
+        self.assertEqual([c_uint(t) for t in ("010", " 7", "+9", "0", "x", "")], [8, 7, 9, 0, None, None])
+
+    def test_the_limit_stops_at_the_tests_own_size_cap(self):
+        from diag.device_tests import GDDR_TIMEOUT_PER_32MB_S as per, gddr_timeout_s
+
+        self.assertEqual(gddr_timeout_s(100, {"DRAM_TEST_MBYTES": "100000"}), 100 + 127 * per)
+        self.assertLess(gddr_timeout_s(90 * 60, {"DRAM_TEST_MBYTES": "4096"}), 9 * 3600)
+
+    def test_gddr_mbytes_raises_the_steps_limit(self):
+        checks = TestGtestGrading.run_fake(self, ["gddr_full"], dry_run=False, gddr_mbytes=1024)
+        from diag.device_tests import GDDR_TIMEOUT_PER_32MB_S
+
+        base = TESTS["gddr_full"]["timeout_s"]
+        self.assertEqual(checks["gddr_full"].data["timeout_s"], base + 31 * GDDR_TIMEOUT_PER_32MB_S)
+
+
+PLACEMENT_FATAL = (
+    "2026-12-24 10:54:50.776 | critical |          Always | TT_FATAL: Internal error: SAT placement: mesh 'M0' "
+    "(mesh 0) has no PGD grouping and no embeddable MGD fallback (assert.hpp:104)\n"
+)
+
+
+class TestMeshNotPlaced(unittest.TestCase):
+    """A step whose mesh could not be placed on the live ETH links never reached the chips: not run, no fault row."""
+
+    def grade_log(self, text, rc, passed, failed):
+        from diag.device_tests import grade
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "t.log"
+            log_path.write_text(text)
+            return grade(rc, passed, failed, log_path, "d")
+
+    def test_a_pytest_that_failed_on_placement_is_not_run(self):
+        status, details = self.grade_log(PLACEMENT_FATAL + "FAILED tests/x.py::t\n", 1, 0, 1)
+        self.assertEqual(status, FAIL)
+        self.assertTrue(details.startswith("not run: the mesh could not be placed"), details)
+        self.assertIn("mesh 'M0' (mesh 0) has no PGD grouping and no embeddable MGD fallback)", details)
+
+    def test_a_crash_on_placement_is_not_run(self):
+        status, details = self.grade_log(PLACEMENT_FATAL, -6, 0, 0)
+        self.assertTrue(details.startswith("not run: the mesh could not be placed"), details)
+
+    def test_a_placement_error_does_not_hide_a_data_error(self):
+        compare = "2026-12-24 10:55:01.000 | critical |  Test | chip 3 bank 2: read 0x0 expected 0xff\n"
+        self.assertEqual(self.grade_log(PLACEMENT_FATAL + compare, 1, 0, 2), (FAIL, "d"))
+
+    def test_a_step_where_something_passed_is_graded_as_before(self):
+        self.assertEqual(self.grade_log(PLACEMENT_FATAL, 1, 3, 1), (FAIL, "d"))
+
+    def test_the_verdict_names_no_hardware_row(self):
+        from diag.verdict import row_of
+
+        _, details = self.grade_log(PLACEMENT_FATAL, 1, 0, 1)
+        for name in ("gddr_act_c3", "pcie_read_all", "gddr_full"):
+            with self.subTest(name):
+                self.assertEqual(row_of({"name": name, "status": FAIL, "details": details}), ("", None))
+
+
+# The ETH tests' link count failing on two chips (as on a Galaxy without its QSFP cables).
+FAKE_MISSING_LINKS = """\
+#!/bin/sh
+echo "[ RUN      ] MeshDispatchFixture.TensixDeploymentEthernet00Bandwidth"
+echo "2026-12-24 12:24:16.555 | critical |            Test | missing links: chip[0 (0000:01:00.0), ubb: 1, chip: 1]: expected 10 links, got 4 (common.hpp:824)"
+echo "2026-12-24 12:24:16.555 | critical |            Test | missing links: chip[8 (unknown), ubb: 2, chip: 1]: expected 10 links, got 6 (common.hpp:824)"
+echo "2026-12-24 12:24:16.555 | critical |            Test | missing links: chip[9 (unknown), ubb: 2, chip: 2]: expected 10 links, got 6 (common.hpp:824)"
+echo "[  FAILED  ] MeshDispatchFixture.TensixDeploymentEthernet00Bandwidth (1 ms)"
+exit 1
+"""
+
+
+class TestMissingLinks(unittest.TestCase):
+    def run_eth(self, name):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            binary = tt_metal / DEPLOYMENT_BIN_CANDIDATES[0]
+            binary.parent.mkdir(parents=True)
+            binary.write_text(FAKE_MISSING_LINKS)
+            binary.chmod(0o755)
+            phase = Phase(name="tests")
+            with redirect_stdout(io.StringIO()):
+                run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "logs")
+        return phase.checks[0]
+
+    def test_a_failed_link_count_is_recorded_and_explained(self):
+        check = self.run_eth("eth_bandwidth")
+        self.assertEqual(check.status, FAIL)
+        self.assertEqual(
+            check.data["missing_links"],
+            [
+                {"chip": 0, "bdf": "0000:01:00.0", "expected": 10, "got": 4},
+                {"chip": 8, "bdf": "unknown", "expected": 10, "got": 6},
+                {"chip": 9, "bdf": "unknown", "expected": 10, "got": 6},
+            ],
+        )
+        self.assertTrue(check.details.startswith("3 chip(s) with fewer than 10 ETH links up (got 4-6): QSFP"))
+
+    def test_the_verdict_says_links_missing_not_bandwidth_low(self):
+        from diag.verdict import row_of
+
+        check = asdict(self.run_eth("eth_bandwidth"))
+        self.assertEqual(row_of(check)[0], "F36")
+
+    def test_a_non_eth_step_is_left_alone(self):
+        check = self.run_eth("gddr_full")
+        self.assertNotIn("missing_links", check.data)
 
 
 class TestGddrMbytes(unittest.TestCase):
@@ -535,6 +910,68 @@ class TestGddrMbytes(unittest.TestCase):
             "gddr_full"
         ]
         self.assertEqual(check.data["env_overrides"]["DRAM_TEST_MBYTES"], "2048")
+
+
+# One testcase passes and one skips; exits with $FAKE_RC (default 0).
+FAKE_PARTIAL = """\
+#!/bin/sh
+echo "[ RUN      ] F.A"
+echo "[       OK ] F.A (1 ms)"
+echo "[ RUN      ] F.B"
+echo "[  SKIPPED ] F.B (1 ms)"
+exit ${FAKE_RC:-0}
+"""
+
+
+class TestInstallSettings(unittest.TestCase):
+    """What the install tier passes run_tests: the ETH link count, the mesh descriptor and skip grading."""
+
+    run_fake = TestGtestGrading.run_fake
+
+    def run_partial(self, name, rc=0, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            binary = tt_metal / DEPLOYMENT_BIN_CANDIDATES[0]
+            binary.parent.mkdir(parents=True)
+            binary.write_text(FAKE_PARTIAL)
+            binary.chmod(0o755)
+            phase = Phase(name="tests")
+            with mock.patch.dict(os.environ, {"FAKE_RC": str(rc)}), redirect_stdout(io.StringIO()):
+                run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "logs", **kwargs)
+        return phase.checks[0]
+
+    def test_eth_expected_links_reaches_the_eth_tests_only(self):
+        checks = self.run_fake(["eth_link_up", "eth_bandwidth", "gddr_full"], dry_run=True, eth_expected_links=10)
+        for name in ("eth_link_up", "eth_bandwidth"):
+            with self.subTest(name):
+                self.assertEqual(checks[name].data["env_overrides"]["ETH_TEST_EXPECTED_LINKS"], "10")
+        self.assertNotIn("ETH_TEST_EXPECTED_LINKS", checks["gddr_full"].data["env_overrides"])
+
+    def test_mgd_overrides_the_callers_descriptor(self):
+        checks = self.run_fake(
+            ["eth_link_up", "gddr_full"],
+            dry_run=True,
+            env={"TT_MESH_GRAPH_DESC_PATH": "/ambient.textproto"},
+            mgd=Path("/x/custom.textproto"),
+        )
+        for name, check in checks.items():
+            with self.subTest(name):
+                self.assertEqual(check.data["env_overrides"]["TT_MESH_GRAPH_DESC_PATH"], "/x/custom.textproto")
+
+    def test_a_skipped_testcase_fails_only_with_skipped_fails(self):
+        self.assertEqual(self.run_partial("gddr_full").status, PASS)
+        check = self.run_partial("gddr_full", skipped_fails=True)
+        self.assertEqual(check.status, FAIL)
+        self.assertTrue(check.details.startswith("1 testcase(s) skipped"), check.details)
+        self.assertEqual(check.parts, [], "a skip is no fault of the unit")
+        self.assertTrue(check.data["skipped_only"])
+        self.assertFalse(self.run_partial("gddr_full").data.get("skipped_only"))
+
+    def test_a_noc_run_that_left_chips_wedged_says_to_reset(self):
+        check = self.run_partial("noc_integrity", rc=2)
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("chips left wedged: reset the boards (tt-smi -glx_reset)", check.details)
+        self.assertNotIn("wedged", self.run_partial("gddr_full", rc=2).details)
 
 
 if __name__ == "__main__":
