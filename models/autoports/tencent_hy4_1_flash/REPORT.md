@@ -313,6 +313,11 @@ the test itself had made by reading a block nobody had written; corrected). Text
 every digit as on 6ccbcdf5d03. Speed (1226_120931): 23.33 / 21.64 / 22.39 / 32.89 ms per step at 4K / 32K / 128K / 1M, as before. Open: the speed test's checksums
 beyond 4K differ from the old build's; suspected is the test (its rows write blocks that they also read at older places), corrected and queued on both builds.
 
+**Server session on 9ce1b20a885 (13:01Z on, running).** 100 requests of 128/128 in a row: 161.5 tok/s, TTFT 80.4 ms; the 128/128 point: 161.6 tok/s, TTFT 81.4 ms.
+TTFT by prompt length: 128 0.082 s, 512 0.121, 2048 0.302, 4096 0.615, 8192 1.275, 32768 5.701 (1-9% above the session on 6ccbcdf5d03; the fp32 reference ran on
+the host's CPUs at the same time, effect not separated). 22 API tests: 22 passed. Determinism: rc 1, the seven known differences between a request alone and beside
+others (two programs), token by token those of the last session. Pair test: every figure as in the last session.
+
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
 (found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit; the narrower checks added beside them stay. Last measured values
 (relative error against fp32, worst user):
@@ -323,8 +328,9 @@ beyond 4K differ from the old build's; suspected is the test (its rows write blo
 | decode, shared expert | 1e-2 | 8.9e-3, 9.0e-3: passes | 9b1ae11c845 (to 3e-2) | |
 | 16 users, divisors of the sparse attention | 1e-2 | 1.2e-2 to 1.9e-2: FAILS | dcc138826f9 (only shown) | inputs' rounding to bf16 gives up to 1.1e-2; from the device's own query 2.2e-3 |
 | 16 users, last job's sums per head | 1e-2 | 1.6e-2: FAILS | a086dfa15b8 (to 3e-2) | not split up for this program |
-| verify pass (not served), query and sums by head | 1e-2 | sums 1.4e-2 to 2.2e-2: FAILS | 0fe3c802b2e (to 1.3e-2 / 7.3e-2) | formats alone give 1.6e-2 to 2.7e-2 there; being restored |
-| verify pass (not served), mixed4k 2040-2149, KL | 0.02 | to be run again | b82f47fe6f0 (not judged) | output of a tool, not the model's text; being restored |
+| verify pass (not served), query and sums by head | 1e-2 | sums 1.4e-2 to 2.2e-2: FAILS | 0fe3c802b2e (to 1.3e-2 / 7.3e-2; back in 4b7b9495a55) | formats alone give 1.6e-2 to 2.7e-2 there |
+| verify pass (not served), mixed4k 2040-2149, KL | 0.02 | 0.283, top-1 92.7: FAILS | b82f47fe6f0 (not judged; back in e7ba3874d17) | output of a tool, where fp32 itself is wrong by 7.3 nats a token |
+| verify pass (not served), reason 0-79, KL | 0.02 | 0.0212: FAILS | not judged in log 1226_103137, whose PASS is therefore wrong | open |
 
 The bounds that decide what is served, KL and top-1 on own_* against fp32, were not changed by any of this.
 
