@@ -22,14 +22,22 @@ def job(name, conclusion="success", status="completed"):
     return cwr.JobResult(name=name, conclusion=conclusion, status=status)
 
 
-def run(jobs, run_id=1, branch="main", event="push", created_at="2026-10-13T00:00:00Z", conclusion="success"):
+def run(
+    jobs,
+    run_id=1,
+    branch="main",
+    event="push",
+    created_at="2026-10-13T00:00:00Z",
+    conclusion="success",
+    status="completed",
+):
     return cwr.WorkflowRun(
         id=run_id,
         url=f"https://example.invalid/runs/{run_id}",
         workflow_name="Sanity tests",
         branch=branch,
         conclusion=conclusion,
-        status="completed",
+        status=status,
         jobs=jobs,
         workflow_id=7,
         event=event,
@@ -174,11 +182,39 @@ def _run_cli(monkeypatch, capsys, branch_run, main_run, *flags):
     ids=["unmatched", "new", "same", "passing", "running", "main-skipped"],
 )
 def test_cli_exit_code_is_the_same_in_text_and_json_mode(monkeypatch, capsys, flags, branch_jobs, main_jobs, expected):
-    branch_run = run(branch_jobs, branch="feature", event="workflow_dispatch", conclusion="failure")
+    running = any(j.status != "completed" for j in branch_jobs)
+    conclusion = None if running else "failure" if any(j.conclusion == "failure" for j in branch_jobs) else "success"
+    branch_run = run(
+        branch_jobs,
+        branch="feature",
+        event="workflow_dispatch",
+        conclusion=conclusion,
+        status="in_progress" if running else "completed",
+    )
     code, out = _run_cli(monkeypatch, capsys, branch_run, run(main_jobs, run_id=10), *flags)
     assert code == expected
     if flags:
         json.loads(out)  # stdout is only the JSON document
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "conclusion, branch_jobs",
+    [("failure", []), ("failure", [job(ELTWISE), job(QB2, "skipped")]), ("startup_failure", [])],
+    ids=["empty", "no-failed-job", "startup-failure"],
+)
+def test_cli_requires_review_when_failed_run_has_no_failed_jobs(monkeypatch, capsys, flags, conclusion, branch_jobs):
+    branch_run = run(branch_jobs, branch="feature", conclusion=conclusion)
+    code, out = _run_cli(monkeypatch, capsys, branch_run, run([job(ELTWISE)]), *flags)
+
+    assert code == 1
+    if flags:
+        assert json.loads(out)[0]["unexplained_branch_failure"] is True
+    else:
+        assert "Branch workflow failed but no failed jobs were returned" in out
+        assert "review needed" in out
+        assert "Safe to merge" not in out
+        assert "All passing" not in out
 
 
 def test_cli_gh_failure_exits_1_without_a_verdict(monkeypatch, capsys):
