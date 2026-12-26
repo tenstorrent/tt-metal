@@ -1,4 +1,4 @@
-Current item — overlap gate decisions with next normalization | 2026-12-26T05:45:49Z | Next — paired HTTP replay and expert benchmarks | B1 32768 DRAM 59.93%
+Current item — profile physical suffixes at each decode context | 2026-12-26T05:47:51Z | Next — teacher replay comparison and long evals | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -928,3 +928,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * Sparse batch estimate 0.4 h. Decode uses buckets 1 and 16. At two or more active requests the 16-row router has been including expert choices of inactive rows when forming the union. Even if those rows are identical, up to six unnecessary routed matrices × 23 × 1260 × 4096 bytes cost 1.39 ms of peak DRAM time per step. Remove those bits while preserving both shared slices and every active route in ascending expert order. Measure B16 with shuffled active slots, including two, five and sixteen users. Require identical active rows. Keep an all-inactive warmup test.
 
 * Gate overlap estimate 0.4 h. T1024 normalization and routing on E1 take ~526k cycles, 390 µs per layer or 8.97 ms total. After publishing a 128-row block to the 16 gate workers, start the next 48 partial norms. Hold the previous scores until 64 selectors have finished both decisions, overlapping one with the four inverses and one with the four scale multiplies. At 4 µs overlapped per selector phase × 7 transitions × 23 layers the opportunity is 1.29 ms per chunk plus up to 0.2 ms in saved barriers. Measure a second schedule concentrating both decisions during scaling, preserving exact rank data.
+
+* Suffix benchmark estimate 0.3 h. Use the new 256 and 512 groups plus 1024 at 4096, 32768, 131072 and the last legal common start 1047552. A suffix cannot begin after a full 1048576 tokens in the shipping API. Restore the exact prior state before every repetition, verify instrumented logits, include final head and host transfer, and charge the actual touched matrices and one read of the cached KV. Use the same 8225-page physical reservation as the next server. The additional 17 pages for concurrent clipped prompts and the null block cost 6.375 MiB/chip. e4cda91ec9f passed 13 CPU scheduler simulations including the prior one-preemption case. Device confirmation is pending.
