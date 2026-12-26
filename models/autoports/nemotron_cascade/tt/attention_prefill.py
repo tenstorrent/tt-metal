@@ -9,7 +9,7 @@ import ttnn
 KERNELS = Path(__file__).parent / "kernels"
 
 
-def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=False):
+def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True):
     """Use the first position of metadata and row zero of page_table.
 
     Per-rank BF16 tile shapes are [T,1280], [T,1024] and two

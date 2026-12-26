@@ -58,7 +58,7 @@ def measure(mesh, step, reps):
         print("traced us", statistics.median(samples), samples, flush=True)
 
 
-def sweep(mesh, reps, lengths, wide=False):
+def sweep(mesh, reps, lengths, wide=True):
     """Profile the same live cache across chunk sizes at two long prefixes."""
     total = 1048576
     pages = total // 128
@@ -95,7 +95,7 @@ def sweep(mesh, reps, lengths, wide=False):
             layer.check(targets[0][rows], expected)
 
 
-def test(mesh, start, length, reps, real=None, tail=None, wide=False):
+def test(mesh, start, length, reps, real=None, tail=None, wide=True):
     print(f"Attention prefill start={start} length={length} real={real} tail={tail}", flush=True)
     total = start + length
     padded = 128 if tail is not None else (length + 31) // 32 * 32
@@ -194,7 +194,7 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, nargs="*", default=[5, 12, 19, 26, 33, 42])
     parser.add_argument("--sweep-lengths", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=5)
-    parser.add_argument("--wide", action="store_true")
+    parser.add_argument("--wide", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(316)
