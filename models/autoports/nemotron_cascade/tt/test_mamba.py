@@ -245,6 +245,9 @@ def main():
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument(
+        "--carry-sweep", action="store_true", help="B16 paired state reads, overlapped writes and local lag expansion."
+    )
+    parser.add_argument(
         "--overlap-sweep",
         action="store_true",
         help="Compare deferred B1 carry, both two-face read methods and grouped RMS with a saved solo run.",
@@ -286,6 +289,21 @@ def main():
         or args.probe != [None]
     ):
         parser.error("Bucket sweep requires a solo layer-0 dump and 8..128 steps, without other probes")
+    if args.carry_sweep:
+        if (
+            args.probe != [None]
+            or args.batch != 16
+            or args.bucket_sweep
+            or args.overlap_sweep
+            or not args.against
+            or not args.stagger
+            or not args.solo
+            or args.dump
+        ):
+            parser.error(
+                "Carry sweep requires --batch 16 --stagger --against <batch> --solo <solo>, without dump or other probes"
+            )
+        args.probe = [496 | (i << 13) for i in range(8)]
     if args.overlap_sweep:
         if (
             args.probe != [None]

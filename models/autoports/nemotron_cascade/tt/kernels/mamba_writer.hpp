@@ -195,6 +195,16 @@ inline void mixer(uint32_t core) {
             if (j + ssm_slices < BATCH_SIZE) {
                 gather_vectors(j + ssm_slices);
             }
+#if (MAMBA_PROBE & 8192) && BATCH_SIZE == 16
+            // Keep the previous four-page write in flight while the
+            // compute engine fills the second half of CB11. Never
+            // release a page until every DRAM write using it is done.
+            if (j >= ssm_slices) {
+                cb_wait_front(11, 8);
+                noc_async_write_barrier();
+                cb_pop_front(11, 4);
+            }
+#endif
             cb_wait_front(11, 4);
             if (j == 0) {
                 stamp(12);
@@ -221,8 +231,13 @@ inline void mixer(uint32_t core) {
                 noc_async_write(y + 512, peer_addr(lane, y + 512), 32);
             }
 #ifndef MAMBA_DEFER_STATE
-            noc_async_write_barrier();
-            cb_pop_front(11, 4);
+#if (MAMBA_PROBE & 8192) && BATCH_SIZE == 16
+            if (j + ssm_slices >= BATCH_SIZE)
+#endif
+            {
+                noc_async_write_barrier();
+                cb_pop_front(11, 4);
+            }
 #endif
         }
     }

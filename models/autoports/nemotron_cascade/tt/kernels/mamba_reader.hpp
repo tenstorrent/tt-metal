@@ -73,8 +73,20 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
             for (uint32_t t = 0; t < 3; ++t) {
                 const uint32_t src = buf + 128 + j * 192 + t * 64;
                 const uint32_t dst = get_write_ptr(12) + t * 2048 + j * 32;
+#if (MAMBA_PROBE & 32768) && BATCH_SIZE == 16
+                // Expand both local fragments by word, avoiding 96
+                // single-packet loopback transactions on each worker.
+                const auto* x = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+                auto* y = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+#pragma GCC unroll 8
+                for (uint32_t n = 0; n < 8; ++n) {
+                    y[n] = x[n];
+                    y[128 + n] = x[8 + n];
+                }
+#else
                 noc_async_read(get_noc_addr(src), dst, 32);
                 noc_async_read(get_noc_addr(src + 32), dst + 512, 32);
+#endif
             }
         }
         noc_async_read_barrier();
@@ -82,6 +94,22 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
     }
 #endif
     if (load_state && core < ssm_workers) {
+#if (MAMBA_PROBE & 16384) && BATCH_SIZE == 16
+        // Up to six states need 24 pages. Publish two states per
+        // burst, ending with one on the workers assigned five rows.
+        for (uint32_t j = core / 32; j < mamba_users; j += 2 * ssm_slices) {
+            const uint32_t n = j + ssm_slices < mamba_users ? 2 : 1;
+            cb_reserve_back(10, 4 * n);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t slot = active[j + i * ssm_slices];
+                for (uint32_t t = 0; t < 4; ++t) {
+                    noc_async_read_page((slot * 32 + core % 32) * 4 + t, state, get_write_ptr(10) + (4 * i + t) * 4096);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(10, 4 * n);
+        }
+#else
         for (uint32_t j = core / 32; j < mamba_users; j += ssm_slices) {
             cb_reserve_back(10, 4);
             for (uint32_t t = 0; t < 4; ++t) {
@@ -90,5 +118,6 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
             noc_async_read_barrier();
             cb_push_back(10, 4);
         }
+#endif
     }
 }
