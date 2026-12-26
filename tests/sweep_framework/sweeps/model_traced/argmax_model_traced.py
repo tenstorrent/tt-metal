@@ -5,7 +5,8 @@
 import torch
 import ttnn
 from tests.tt_eager.python_api_testing.sweep_tests.generation_funcs import gen_func_with_cast_tt
-from tests.ttnn.utils_for_testing import check_with_pcc, start_measuring_time, stop_measuring_time
+from tests.ttnn.utils_for_testing import start_measuring_time, stop_measuring_time
+from tests.sweep_framework.sweep_utils.argmax_utils import check_argmax_indices
 from models.common.utility_functions import torch_random
 from functools import partial
 
@@ -135,7 +136,7 @@ def run(
     if is_mesh_device:
         torch_output_tensor = reconcile_golden_to_actual(torch_output_tensor, output_tensor, input_a_tensor_placement)
 
-    # Check with PCC (for argmax, exact match is expected)
-    pcc = check_with_pcc(torch_output_tensor.to(torch.float32), output_tensor.to(torch.float32), 0.999)
+    # argmax returns integer indices, so compare them exactly instead of with PCC
+    check_result = check_argmax_indices(torch_output_tensor, output_tensor)
 
-    return [pcc, e2e_perf]
+    return [check_result, e2e_perf]
