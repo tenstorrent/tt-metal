@@ -100,19 +100,20 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             // prep core 0 gathers the queries and multicasts them at once: a multicast over the grid holds its path for ~0.8 us, and
-            // one with data and one with a flag from each of 16 cores follow each other
+            // one with data and one with a flag from each of 16 cores follow each other. 32 rows: in two flights, the SDPA cores work on
+            // the first while the second is computed
             const uint32_t fq = SYNC + 16 * (d::F_Q + u);
             *d::word(SYNC, d::F_Q + u) = n;
             if (U) {
                 noc_async_write(out, get_noc_addr(q_x, q_y, out), 4 * d::H16 + 272);
                 noc_async_write(fq, get_noc_addr(q_x, q_y, fq), 4);
-            } else if (!d::TWO || u) {
-                for (uint32_t w = 1; w < NV; ++w) {
-                    d::wait_ge(d::word(SYNC, d::F_Q + w), n);
+            } else {
+                constexpr uint32_t FLIGHT = NV / USERS;
+                for (uint32_t w = 1; w < FLIGHT; ++w) {
+                    d::wait_ge(d::word(SYNC, d::F_Q + u + w), n);
                 }
-                const uint32_t q = A_Q, f = SYNC + 16 * d::F_Q;
-                noc_async_write_multicast(q, all | q, NV * 5 * d::H16, 109, true);
-                noc_async_write_multicast(f, all | f, 16 * NV, 109);
+                noc_async_write_multicast(out, all | out, FLIGHT * 5 * d::H16, 109, true);
+                noc_async_write_multicast(fq, all | fq, 16 * FLIGHT, 109);
             }
             if constexpr (d::TWO) {
                 noc_async_writes_flushed();

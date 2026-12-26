@@ -85,7 +85,7 @@ void kernel_main() {
         const bool global = (l < 32 ? GLOBAL_LO >> l : GLOBAL_HI >> (l - 32)) & 1;
         for (uint32_t w = 0; w < USERS; ++w) {
             take(d::T_PIN);
-            cb_wait_front(d::P_INVX, 1);
+            cb_wait_front(d::P_INVX, w + 1);
             // 1 / sqrt(mean q^2 + eps rms(h)^2) (q is a function of the unnormalised h), times 3.87 / sqrt(128) in q's rows
             tile_regs_acquire();
             for (uint32_t i = 0; i < 4; ++i) {
@@ -96,7 +96,7 @@ void kernel_main() {
                 }
             }
             sum16(0);
-            copy_tile(d::P_INVX, 0, 1);
+            copy_tile(d::P_INVX, w, 1);
             mul(1, 1, 1);
             recip_tile_init();
             recip_tile(1, TOP);
@@ -146,7 +146,7 @@ void kernel_main() {
             }
             cb_pop_front(d::P_NRM, 1);
             tile_regs_acquire();
-            copy_tile(d::P_INVX, 0, 6);
+            copy_tile(d::P_INVX, w, 6);
             sfpu_mul_bcast_col_init();
             for (uint32_t i = 0; i < 4; ++i) {
                 copy_tile(d::P_IN, 12 * w + 8 + i, i);
@@ -159,8 +159,10 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(d::P_Q, 4);
             cb_push_back(d::P_KV, 8);
+        }
+        for (uint32_t w = 0; w < USERS; ++w) {  // the gates: nothing waits for them yet
             tile_regs_acquire();
-            copy_tile(d::P_INVX, 0, 6);
+            copy_tile(d::P_INVX, w, 6);
             for (uint32_t i = 0; i < 4; ++i) {
                 copy_tile(d::P_IN, 12 * w + 4 + i, i);
                 sfpu_mul_bcast_col_init();
@@ -176,8 +178,8 @@ void kernel_main() {
             }
             cb_push_back(d::P_G, 4);
             tile_regs_release();
-            cb_pop_front(d::P_INVX, 1);
         }
+        cb_pop_front(d::P_INVX, USERS);
         for (uint32_t w = 0; w < USERS; ++w) {
             take(d::T_R2);
             cb_wait_front(d::P_G, 4);

@@ -68,6 +68,8 @@ def timeline(dec):
     raw = D.read_sharded(dec.sync, dec.cores).to(torch.int64)[0, :, 0, 1024 : 1024 + 192] & 0xFFFFFFFF
     at = lambda cs: raw[[dec.cores.index(c) for c in cs]]  # noqa: E731
     t0 = at(dec.st)[:, 64 + 11].min()
+    n = len(dec.ids); t = at(dec.st)[:, 128:].double().mean(0) / 1350; per = t[1 : n + 1] - t[:n]; full = torch.tensor([L.is_global(l) for l in dec.ids])
+    print(f"MARK step: embedding {t[0] - t[60]:.0f}, sliding-window layers {per[~full].mean():.1f}, full-attention {per[full].mean():.1f} us, head {t[61] - t[n]:.0f}, all {t[61] - t[60]:.0f}", flush=True)
     kinds = [("stream n", dec.st, 64, {11: "h out", 12: "h in", 20: "partials in", 13: "qkvg out", 14: "o in", 15: "o part out", 16: "landed", 17: "inv", 1: "h2 out", 2: "h2 in",
                                        3: "inv2", 4: "f out", 5: "f in", 6: "down out", 7: "landed", 8: "sums", 9: "inv", 63: "next layer"}),
              ("prep n", D.PREP[: dec.valid], 64, {1: "qkvg in", 5: "Q ready", 2: "Q sent", 3: "sums in", 4: "row out"}),

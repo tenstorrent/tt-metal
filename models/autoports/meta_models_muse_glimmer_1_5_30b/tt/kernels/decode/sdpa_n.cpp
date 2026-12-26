@@ -34,6 +34,7 @@ void kernel_main() {
     uint32_t n = st[0];
     cb_wait_front(d::PT, 1);
     d::await_inputs();
+    d::place();
     const uint32_t pt = get_read_ptr(d::PT);
     const LocalCBInterface& k = get_local_cb_interface(d::KRING);
     const uint32_t ring = k.fifo_limit - k.fifo_size, slots = k.fifo_size / d::KVB;
@@ -44,11 +45,12 @@ void kernel_main() {
     uint16_t landed16 = 0;
     for (uint32_t l = 0; l < LAYERS; ++l) {
         d::mark_layer(l);
+        const bool global = d::is_global(l);
         ++n;
         uint32_t q = 0, o = 0, li = me, lo = me;  // next user to: get its query, send its sum, reduce, send the reduction
         bool marked = false;
         bool given = false;  // user q's query is with the compute kernel, its tail block is not
-        auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), d::logical(P, l, u)); };
+        auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), d::logical(P, global, u)); };
         auto any = [&](uint32_t u) {
             const d::Range r = d::range(l, d::position(u));
             bool x = false;
@@ -64,10 +66,10 @@ void kernel_main() {
             landed16 = now;
             if (q < NV) {
                 // the rows q .. e - 1 share their blocks; usually it is one row
-                const uint32_t e = d::unit_end(l, q), z = e - 1;
-                const bool unit = d::shares(l, q);
-                const uint32_t pos = d::position(z), C = d::logical(P, l, q);
-                const d::Range r = d::range(l, pos);
+                const uint32_t e = d::unit_end(global, q), z = e - 1;
+                const bool unit = d::shares(global, q);
+                const uint32_t C = d::logical(P, global, q);
+                const d::Range r = d::span(global, q, e);
                 const uint32_t nb = d::n_blocks(r, C);
                 const bool last = r.hi % d::SDPA == C, tail = last || d::straddles(r, q, C);
                 // never block here: the compute kernel may itself wait for this loop to drain its output
@@ -95,7 +97,7 @@ void kernel_main() {
                            landed >= (seq + nb) * (d::KVB / 64)) {
                     // the tail block, the last of this core's, has landed (the ring may be shorter than the user's blocks)
                     const uint32_t blk = ring + (seq + nb - 1) % slots * d::KVB;
-                    const uint32_t p = at(pt)[q * PT_W + r.hi / d::SDPA];
+                    const uint32_t p = at(pt)[d::entry(global, q, r.hi)];
                     const uint64_t dram = get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB);
                     const uint32_t block = last ? r.hi : r.hi - 1;
                     // the last row with a token in the block writes the tiles back, whole: another row's core may hold them too
@@ -133,7 +135,7 @@ void kernel_main() {
                 if (!mine(o)) {
                     ++o;
                 } else if (cb_pages_available_at_front(d::R_OUT, 2)) {
-                    const uint32_t C = d::logical(P, l, o), to = cores + 2 * (C / 8 * 8 + o % 8);
+                    const uint32_t C = d::logical(P, global, o), to = cores + 2 * (C / 8 * 8 + o % 8);
                     const uint32_t x = get_arg_val<uint32_t>(to), y = get_arg_val<uint32_t>(to + 1);
                     const uint32_t slot = o / 8 * 8 + C % 8;
                     noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + (d::R1_AT + slot) * d::VSUMS), d::VSUMS);

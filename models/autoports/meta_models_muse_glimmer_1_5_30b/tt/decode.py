@@ -209,7 +209,7 @@ class Decode:
             tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores)
             if self.rows <= 16:
                 f32(59, 12, cores)
-            cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
+            pt = n * (self.pt_w * 4 + 64 * (n > 16)); cb(pt, cores, fd(55, ttnn.uint8, pt))
             if not self.groups:
                 q32(48, 5, cores)
 

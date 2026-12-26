@@ -12,6 +12,11 @@ from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft_lane imp
 PROMPTS = [2100, 9000, 5300, 8185, 3500, 7300, 6200, 4090, 8300, 2047, 6500, 9100, 4500, 8000, 300, 5700]
 
 
+def residual(lane):
+    """the drafter's last one, bit for bit: [faces][rows][16 columns] (common.hpp, X); of 32 rows the last launch's: rows 16-31"""
+    return lane.drafter.full.peek(lane.dec.st, 464, 8 * 16 * 128).contiguous().numpy().astype(np.int64).reshape(-1, 16, 16)
+
+
 def go(g, R, live, size, start, tables, cycles):
     """-> per live group its cycles: (position of the anchor, the anchor, drafts)"""
     lane = g.spec_by_rows[R]; f = lane.dec.places; tok, pos, table = np.zeros(R, np.int32), np.full(R, -1, np.int32), np.zeros((R, 8192), np.int32)
@@ -27,8 +32,7 @@ def go(g, R, live, size, start, tables, cycles):
             r = q * size; out[q].append((int(rec[2 * f + r]), int(rec[3 * f + r]), rec[3 * f + r + 1 : 3 * f + r + size].tolist()))
         if i < cycles:
             g.read_finish(g.spec_cycle())
-    # the drafter's last residual, bit for bit: [faces][rows][16 columns] (common.hpp, X); of 32 rows the last launch's: rows 16-31
-    return out, lane.drafter.full.peek(lane.dec.st, 464, 8 * 16 * 128).contiguous().numpy().astype(np.int64).reshape(-1, 16, 16)
+    return out, residual(lane)
 
 
 if __name__ == "__main__":
@@ -37,7 +41,10 @@ if __name__ == "__main__":
     try:
         g = G.Generator.build(None, mesh, max_batch=16, max_seq_len=1 << 20); need = [(n + 33 * CYCLES + 32) // 128 + 1 for n in PROMPTS]
         g.allocate_kv(-(-sum(need) // 8) * 8 + 8, 128, 8192); free = iter(np.random.default_rng(0).permutation(sum(need)) + 1); tables = [[int(next(free)) for _ in range(n)] for n in need]
-        for traced in (False, True): g.warmup_prefill(traced); g.warmup_decode(traced)
+        g.warmup_prefill(False); g.warmup_decode(False)
+        for lane in g.spec_by_rows.values():
+            residual(lane)  # its program: none may be built once traces are captured
+        g.warmup_prefill(True); g.warmup_decode(True)
         text = [ids[977 * i : 977 * i + n] for i, n in enumerate(PROMPTS)]; start = [(len(t), fill(g, t, b)) for t, b in zip(text, tables)]
         for R, groups in SIZES:
             size = R // groups; both, x = go(g, R, range(groups), size, start, tables, CYCLES); t0 = time.time(); hs = [g.spec_cycle() for _ in range(CYCLES)]; g.read_finish(hs[-1]); ms = (time.time() - t0) / CYCLES * 1e3
