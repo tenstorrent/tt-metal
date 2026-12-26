@@ -16,8 +16,10 @@ from ..cores import w_cores
 from ..weights.image import Source
 from ..weights.wpack import pack
 from . import shuffle as S
-from .constants import boundary_constants
-from .device import FULL, GRID, Stage, boundary_program, compute, dm, dram, kernel, shuffle_program
+from ..weights import layout as L
+from .constants import boundary_constants, planes
+from .constants import tiles as tiles32
+from .device import FULL, GRID, Stage, bcbs, boundary_program, compute, dm, dram, kernel, shuffle_program
 from .place import send_nocs
 from .plan import Chunk, plan
 
@@ -245,6 +247,81 @@ class Start:
 
     def programs(self):
         return [("start", self.program, [self.ids, self.emb, self.f.st.l1])]
+
+
+def engram_constants(w, layers=L.ENGRAM):
+    """uint8 [layers * 96, PAGE]: per hidden tile three fp32 tiles of eight vectors (p_e.hpp)"""
+    out = np.zeros((len(layers), 96, PAGE), np.uint8)
+    for n, l in enumerate(layers):
+        p = f"model.layers.{l}.engram_layer."
+        g = lambda f: [w(p + f.format(i)).reshape(-1) for i in range(4)]
+        z = [np.zeros(3072, np.float32)]
+        sets = [g("key_projs.{}.bias") + [w(p + "value_proj.bias").reshape(-1)] + 3 * z, g("norm_key.{}.weight") + g("norm_query.{}.weight"), [w(p + "unified_pre_gamma").reshape(-1)] + g("unified_per_hc_scales.{}") + 3 * z]
+        for j, s in enumerate(sets):
+            v = np.repeat(np.stack(s).astype(np.float32), 4, 0)  # each vector in 4 equal rows
+            out[n, :, j * 4096 : j * 4096 + 4096] = tiles32(v).view(np.uint8)
+    return out.reshape(-1, PAGE)
+
+
+def engram_input(f, rows, ids, pad=120002):
+    """rows: uint16 [R, 48, 1024] tiles of one layer (engram Tables.tiles), ids [T] -> [4, pages, PAGE]: a chip's 12 columns, its masks"""
+    R = f.R
+    a = np.ascontiguousarray(rows.reshape(R, 4, 12, 1024).transpose(1, 0, 2, 3)).reshape(4, -1).view(np.uint8)
+    first = -(-a.shape[1] // PAGE)
+    out = np.zeros((4, first + -(-R // 16), PAGE), np.uint8)
+    out.reshape(4, -1)[:, : a.shape[1]] = a
+    m = (np.asarray(ids).reshape(4, R // 4, 32) != pad).astype(np.float32)
+    for c in range(4):
+        for r in range(R // 4):
+            out[c, first + r // 4, r % 4 * 4096 :][:4096] = planes(np.repeat(m[c, r][None], 4, 0)).view(np.uint8)
+    return out
+
+
+class Engram:
+    """in front of the attention of layers 1, 11, 21, 31: added to the residual; an Edge without output shuffle follows"""
+
+    def __init__(self, f, layer0, offs, t):
+        self.f, R = f, f.R
+        p, g, n = S.per(R), *S.groups(R)
+        P, steps = plan(layer0, ["engram"], 6, offs)
+        h, o, c = Matmul.sizes(R, P, steps, 6)
+        home = IMG + MIMG
+        out = home + h
+        f.region(f"tables e", IMG, MIMG, t, t + 1); f.region("home e", home, h, t, t + 1); f.region("out e", out, o, t + 1, t + 2); f.region("buffers e", out + o, c, t + 1, t + 1)  # fmt: skip
+        self.m = Matmul(R, P, steps, 6, IMG, home, out, out + o, f.xy)
+        self.img, cols = f.image(self.m.image), self.m.cols
+        b16 = out + o
+        end = f.region("out e bf16", b16, o // 2, t + 2, t + 3)
+        self.glue = f.glue({i: [(0, self.m.rows[x] * cols, out, 4096, b16, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m.rows[x]})
+        self.d, at = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_CTL=CTL), end
+        for k, v in dict(E_PART=20 * n * 2048, E_VAL=n * 4096, E_C=3 * n * 4096, E_SUM=13 * 4096, E_MSG=4096, E_SLOTS=(len(g[0]) + 1) // 2 * 4096, E_RES=8192, E_RET=8192, E_MASK=4096).items():
+            self.d[k], at = at, f.region(k, at, v, t + 3 if k == "E_PART" else t + 4, t + 4)
+        # names p_b.hpp wants; nothing of the boundary's own code runs here
+        self.d.update(B_S=0, B_PART=0, B_WN=0, B_F=0, B_V=0, B_OS=0, B_X=0, B_K=0, B_OUT=0)
+        self.end, self.home, self.steps, self.g, self.n = at, home, steps, g, n
+        src, scratch = S.mm_out(R, P, cols, "engram", b16), f.top - 2 * PAGE - 65536
+        f.region(f"scratch e", scratch, 2 * PAGE + 65536, t + 3, t + 3)
+        dst = lambda r, k, c: (g[r % (R // 4)][k % 96 // n], self.d["E_PART"] + ((k // 96 * 4 + c) * n + k % n) * 2048)
+        self.shuffle, self.tab, a = f.shuffle(S.to_owner(R, 480, src, dst), scratch)
+        assert a <= 2 * PAGE + 65536
+
+    def programs(self, weights, v, consts, index, zero):
+        """v: DRAM tensor of engram_input; consts: of engram_constants, index: which of its layers; zero: B_PART of the edge that follows"""
+        f, l1, R, p = self.f, self.f.st.l1, self.f.R, self.m.per
+        rt = {(x, y): [i, x * p, self.m.rows[x] if y < self.steps else 0, y] for i, (x, y) in enumerate(GRID)}
+        load = kernel("p_e_load.cpp", FULL, dm(1, 0), rt, [f.B(), v.buffer_address(), 1, self.img[0].buffer_address(), self.img[1], IMG], [("E_KB", 6), ("E_HOME", self.home)])
+        mask = -(-R * 12 * 2048 // PAGE)
+        members = {GRID[i]: (j, r, q) for r, q in enumerate(self.g) for j, i in enumerate(q)}
+        common, ks, d = [f.B(), consts.buffer_address(), index, v.buffer_address(), mask], [], [*self.d.items(), ("E_ZERO", zero)]
+        for root in (True, False):
+            mine = [c for c, (j, *_) in members.items() if (j == 0) == root]
+            at, e = crs(mine), d + [("ROOT", 1)] * root
+            ks += [kernel("p_e_dm.cpp", at, dm(0, 1), {c: [members[c][0]] + [f.xyl[i][0] | f.xyl[i][1] << 8 for i in members[c][2]] for c in mine}, common, e),
+                   kernel("p_e_rd.cpp", at, dm(1, 0), {c: [members[c][0] * self.n, members[c][1]] for c in mine}, common, e),
+                   kernel("p_e_c.cpp", at, compute("HiFi4", True, (0,)), {}, common, e)]  # fmt: skip
+        gate = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members))))
+        return [("engram load", ttnn.ProgramDescriptor(kernels=[load], semaphores=[], cbs=[]), [v, self.img[0], l1]), ("engram matmul", f.matmul(self.m, weights), [weights, l1]), ("engram to bf16", self.glue, [l1, l1]),
+                ("engram shuffle", self.shuffle, [self.tab, l1]), ("engram gates", gate, [consts, v, l1])]  # fmt: skip
 
 
 class Dense:
