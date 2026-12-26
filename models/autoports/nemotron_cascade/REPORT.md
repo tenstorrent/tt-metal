@@ -1,4 +1,4 @@
-Current item — omit inactive routes in padded decode and verify HTTP logits against fp32 | 2026-12-26T06:05:45Z | Next — review compact B1 input reads and router overlap | B1 32768 DRAM 59.93%
+Current item — localize a served multi-turn prefix mismatch to physical KV pages | 2026-12-26T06:08:11Z | Next — test prefill-only KV publication with exact multi-turn logits | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -953,3 +953,7 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 
 * 8d5a33885e8, padded B16 test, 20.00 s job time. Across all 23 E layers and one extra to close TP ping-pong, all active results exact in shuffled slots. Full 16 took 15.9127→15.8931 ms. At 15, 8, 5, 2, 1 and 0 active rows, saved 0.9111, 1.1519, 1.4458, 1.6200, 1.6442 and 1.4921 ms respectively, close to 1.39 ms peak read time for the six extra slices plus wave overhead. Use in B16 with real decode metadata. Verify complete model on active rows and repeat staggered serving.
 * d6654d01b53 adapter SWE replay took 103.02 s. Compare the whole prompt with the matching HTTP request and full precision CPU golden, including every supplied reply token. Expected time 0.1 h to add a reusable check. Compare the separately cropped 2011-token case only with its own reference.
+
+* 4fa67126937 paired reads with compact I/O. 84.02 s. All 16777216 logits exact, but base 5.00347, paired with full input 4.95171, compact variants 5.01221, 4.99919 and 4.98814 ms. The faster E and attention stages did not cover a 61–72 µs Mamba slowdown. Keep off as a global setting and test a combination specific to E and attention, with an observed bound near 65 µs.
+* fce56a05cac, 27.00 s. T1024 E1/E8 timing in ms on varied inputs. Default 3.9465/4.0440, first overlap 3.8399/3.9414, second overlap 3.8786/3.9787. Repeated inputs 2.3753/2.3811, 2.2695/2.2648, 2.3142/2.3153. All identical to eight 128-token calls. Choose the first for T1024, estimated saving 2.41 ms per prompt group.
+* d6654d01b53 server trial 054804, SWE task 0 turn 8, input 12693 and 488 recorded reply tokens. Prompt IDs and replies matched. Checking against fresh and directly restored adapter calls failed equality at 58249341/63963136 logits. Server matched the cold top choice on 486/488 rows, max absolute logit difference 2.671875. Treat as a serving defect. Inspect whether duplicate hashes in vLLM reuse attention blocks that included decode after the last recurrent snapshot. In this build vLLM BlockPool.get_cached_block returns the first cached copy. Reproduce with replayed physical pages versus only those built entirely by prefill, estimate 0.5 h. The first long benchmark took the device at 06:07:09 UTC. It remains diagnostic and will be repeated after a fix.
