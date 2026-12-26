@@ -261,3 +261,10 @@ p_big2048 on ee330d86fab: mixed4k with 2460 prompt tokens (2048 + 411 in a 512 c
 tokens, so "qualified" above holds only up to there. Prefill is not served until the cause is found. The server session was stopped at its start.
 Possibly the same: the verify pass at 2040-2150, and the served prompts of 2048 and 2049 tokens that differed alone and together without prefill.
 2048-token chunks, first numbers of the whole model: 3150 tokens 716.6 ms, 1500 tokens 352.1 ms (417.7 with 512); 816 MB per chip with traces.
+
+## Better rounding of the bfp4 experts: bound (08:00Z, host simulation)
+
+Of the KL of 0.0169 the bfp4 experts cause nearly all: on own_phys + own_bio 0.0186 as on the boards, 0.0183 with only the experts in bfp4, 0.0019 with
+everything in bfp8. Calibrated rounding (same format and size, no cost in speed) leaves 0.37 to 0.49 of the experts' output error on layers 2, 5
+and 11, 0.71 in the worst case (own_bio, layer 5), so an expected KL of about 0.008. Estimate calibrated on GPQA-10 replies; weights that ship are
+calibrated only on text we generate ourselves from prompts of no benchmark, since GPQA Diamond, SWE-bench Pro and Terminal-Bench are reported.
