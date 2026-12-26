@@ -83,9 +83,6 @@ def run(mesh, options):
                 layer["full_cache"] = 1048576 in options.contexts
         for batch in options.batch:
             slots = list(range(batch))
-            for layer in m.layers:
-                if layer["mode"] == "MOE":
-                    layer["route_union"] = batch > 1
             trace = m._trace(batch, True)
             for context in sorted(options.contexts, reverse=True):
                 assert context % 128 == 0

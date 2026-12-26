@@ -55,6 +55,13 @@ class Prompt:
         if head:
             run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
 
+    def warmup(self):
+        m = self.model
+        m._table(torch.tensor([[m.pages]], dtype=torch.int32))
+        self.inputs(torch.zeros(32, dtype=torch.int32), 0, m.capacity)
+        self.forward(True)
+        ttnn.synchronize_device(m.mesh)
+
     def trace(self, head):
         m = self.model
         key = (32, head)

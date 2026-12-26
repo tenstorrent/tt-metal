@@ -113,6 +113,7 @@ class Model:
                 site=i % 2,
                 ids=self.ids if not i else None,
                 embeddings=self.embeddings if not i else None,
+                route_union=batch > 1 and args["mode"] == "MOE",
                 **args,
             )
             x = y
@@ -129,6 +130,20 @@ class Model:
         from .sampler import Sampler
 
         return Sampler(self.mesh)
+
+    def warmup(self, batch, sample=False):
+        """Compile every program for this bucket before the first capture."""
+        if not self.pages:
+            raise RuntimeError("KV pool is unallocated")
+        if batch not in self.rings:
+            self.rings[batch] = Collective(self.mesh, batch, self.ring_pool)
+        self._inputs(
+            torch.zeros(batch, dtype=torch.int32), torch.full((batch,), -1, dtype=torch.int32), list(range(batch))
+        )
+        self._forward(batch, head=True)
+        if sample:
+            self.sampler.run(self.logits, self.ids, self.meta, batch)
+        ttnn.synchronize_device(self.mesh)
 
     def _trace(self, batch, head, sample=False):
         key = (batch, head, True) if sample else (batch, head)
