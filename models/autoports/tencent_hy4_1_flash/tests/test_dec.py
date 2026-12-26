@@ -139,19 +139,22 @@ def main(l, what, tok, chain):
             d.put(r.W, M.EVR + 64, D.bf16(st("engram_vec")))
         for i in range(4):
             d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
-        if kind == D.SWA:  # stand-in for the K cores
+        if kind == D.SWA:
             ol, qv = latents_out(g, ck, l, tok)
+            d.put(D.GRID, M.HDR, np.array([tok], np.uint32))
+            a = max(0, tok - 1023)
+            lat, kr = (g.stage(l, n)[a : tok + 1].numpy() for n in ("latent", "k_rot"))
+            fill = lambda: d.fill_ring(l, 0, a, lat[:-1], kr[:-1])
+            fill()
             inv = 1e4 ** (-np.arange(0, 64, 2) / 64) * tok
             d.put(D.GRID, M.ROPE, np.concatenate([np.cos(inv).repeat(2), np.sin(inv).repeat(2)]).astype(np.float32))
-            for c in range(4):
-                for k, core in enumerate(r.W):
-                    d.put([core], M.OL, D.bf16(ol[16 * c + k // 2]), c)
-            d.put(r.W, M.S_OL, np.array([1000], np.uint32))
         d.upload()
         print(f"RES set up in {time.time() - t0:.1f} s")
         d.run(1)
         got = d.read()
         stuck(d, got)
+        if kind == D.SWA:
+            ring = np.stack([ttnn.to_torch(x).numpy().reshape(32, -1).astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(d.ring)])
         d.upload()
         d.run(chain)
         tm = d.read()
@@ -193,8 +196,23 @@ def main(l, what, tok, chain):
         four = lambda a: np.repeat(np.asarray(a).reshape(1, -1), 4, 0)
         q = st("q")
         rep("q plain", four(core(M.QP, 192, h)[::2]), q[:, :192], 1e-2)
-        rep("q rope", four(core(M.OQR, 64)[1::2]), q[:, 192:], 1e-2)
-        rep("q . K^T", four(core(M.OQV, 256)), qv, 1e-2)
+        rep("q rope", four((core(M.OQR, 64, h) + core(M.OQR + 128, 64, h))[1::2]), q[:, 192:], 1e-2)
+        rep("q . K^T", four(core(M.OQV, 256, h)), qv, 1e-2)
+        row = h(r.lat, M.LTOK, 640)
+        rep("latent of the token", row[:, :512], lat[-1], 1e-2)
+        rep("k_rot of the token", row[:, 512:576] + row[:, 576:640], kr[-1], 1e-2)
+        o = core(M.OL, 512, h)
+        print("RES both W cores of a head got the same latents:", bool((o[::2] == o[1::2])[:, [i for i in range(512) if i % 32 < 30]].all()))
+        x = o[::2].copy()
+        x[:, 30::32], x[:, 31::32] = ol[:, 30::32], ol[:, 31::32]  # these two of 32 hold the marks again
+        rep("attention over the latents", four(x), ol, 1e-2)
+        e = np.linalg.norm(x - ol, axis=1) / np.linalg.norm(ol, axis=1)
+        print(f"RES   per head: median {np.median(e):.1e} max {e.max():.1e}")
+        want = d.ring_h[0].copy()
+        page = np.stack([D.ring_pages(np.where(np.arange(1024)[:, None] == tok % 1024, row_u16, want)) for row_u16 in f(r.lat, M.LTOK, 640, np.uint16)])
+        same = bool((page == ring).all())
+        ok &= same
+        print("RES ring in DRAM = before + the new row, bit for bit:", same)
         rep("gated heads", four(core(M.AO, 128, h)), st("attn_heads") * st("attn_gate"), 1e-2)
         rep("o_proj", four(parts(r.W, M.OOP, 3072).sum((0, 1))), st("o_proj"), 1e-2)
     if kind == D.ENG:

@@ -40,25 +40,28 @@ void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0);
     base = get_common_arg_val<uint32_t>(A_BASE);
     ring = get_common_arg_val<uint32_t>(A_RING);
-    const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O), res = get_common_arg_val<uint32_t>(A_RES);
+    const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O);
     const uint32_t L = base + OFF_L, D = base + OFF_D, T = base + OFF_T, SUM = base + OFF_SUM;
     const uint32_t user = SPREAD ? 0 : me;
     uint32_t kcore[K], wcore[2 * H];
     for (uint32_t c = 0; c < K; ++c) kcore[c] = Tx::core(kxy(c));
     for (uint32_t w = 0; w < 2 * H; ++w) wcore[w] = Tx::core(wxy(w >> 1, w & 1));
     uint32_t act = 0;  // layers with an active row so far
-    for (uint32_t s = 0; s < NSEQ; ++s) {
-        const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4;
-        volatile tt_l1_ptr uint32_t* st = W(res + s * 64);
-        const uint32_t first = W(e)[0] + W(e)[4 + 2 * user] * 32, kv = W(e)[1], dst = W(e)[2];
-        const int32_t pos = (int32_t)W(e)[5 + 2 * user];
+    for_layers(WHO_A, user, refresh, [&](const Layer& y) {
+        const uint32_t seq = y.seq, first = y.first, kv = y.kv, dst = y.dst;
+        const int32_t pos = y.pos;
+        volatile uint32_t* st = y.st;
         if (pos < 0) {
             skip_out(0, cnt_o, seq * 2 * H);
-            continue;
+            return;
         }
+#ifdef DEC_K
+        act = seq;  // all of them, over all launches
+#else
         act++;
+#endif
         // exp(sink) of the 16 heads goes with the partial sums: third face of the same tile, high and low parts
-        for (uint32_t i = 0; i < 16; ++i) W(T + 1024)[i] = W(W(e)[3])[i];
+        for (uint32_t i = 0; i < 16; ++i) W(T + 1024)[i] = W(y.sink)[i];
         const uint32_t p = pos, ip = (p >> 5) & 15, r = p & 31, pg = first + ((p >> 5) & 31);
         // the window, 16 units at window slot p % 512
         for (uint32_t k = 0; k < UNITS; ++k) {
@@ -148,6 +151,6 @@ void kernel_main() {
         }
         st[3] = get_timestamp_32b();  // o sent
         noc_async_write_barrier();
-    }
+    });
     noc_async_full_barrier();
 }

@@ -1,7 +1,9 @@
 // W core, compute: all products with weights, in place in the two rings, and the elementwise steps between them.
 #include "bnd_compute.hpp"  // SFPU math shared with the boundary
+#include "att_sfpu.hpp"
 #include "x_llk.h"
 #include "dec.hpp"
+#include "k_map.h"
 constexpr uint32_t BURST = 16384, SLOTS_S = get_compile_time_arg_val(0), SLOTS_E = get_compile_time_arg_val(1), APRON = get_compile_time_arg_val(2);
 // CBs. Weights: bfp8, bfp8 half tiles, bfp4, bfp4 half tiles. CIN bf16 1x32, OUT fp32 1x32, Y the gated activations;
 // D32, D16 fp32 into DEST (32x32, 16x16); B16 bf16 16x16. H: results ready, to the io RISC; HL: packed data read back here
@@ -66,12 +68,6 @@ sfpi_inline void gate_one() {
     dst_reg[32 + p] = y * dst_reg[32 + p];
 }
 inline void gate_mul() { gate_one<0>(); gate_one<1>(); gate_one<2>(); gate_one<3>(); }
-// tile 0 rows 0-3: 64 values; tile 1 rows 0-3 cos, 4-7 sin; pairs are neighbours
-inline void rope() {
-    vFloat x = dst_reg[0], y = dst_reg[1];
-    dst_reg[0] = x * dst_reg[32] - y * dst_reg[35];
-    dst_reg[1] = y * dst_reg[33] + x * dst_reg[34];
-}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -98,6 +94,28 @@ inline void wait_feed(uint32_t s, uint32_t v) {  // the host sets all bits to re
 #ifdef TRISC_UNPACK
     invalidate_l1_cache();
     if (*L(B + s) != 0xffffffff) wait_sem(s, v);
+#endif
+}
+// OL comes as 16 packets of 64 B, one from each K core, without a count: the last word of each tells that it is there
+inline void clear_o() {
+    for (uint32_t d = 0; d < 16; ++d) L(B + dec::OL + d * 64 + 60)[0] = kmap::EMPTY;
+}
+inline void wait_o() {
+#ifdef TRISC_UNPACK
+    const uint32_t t0 = now();
+    for (uint32_t d = 0; d < 16;) {
+        invalidate_l1_cache();
+        const uint32_t a = B + dec::OL + d * 64 + 60;
+        if (*L(a) != kmap::EMPTY) { ++d; continue; }
+#ifdef DEC_BAIL
+        if (now() - t0 > DEC_BAIL) {
+            volatile uint32_t* k = L(B + dec::STUCK + 16 * dec::TR);
+            if (k[0] == 0) { k[1] = 0; k[2] = *L(a); k[0] = a; }
+            return;
+        }
+#endif
+    }
+    (void)t0;
 #endif
 }
 uint32_t item;
@@ -129,7 +147,7 @@ struct Static {  // position in the static stream
 } S;
 
 // [1 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns
-template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088>
+template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT>
 void mm(uint32_t in, uint32_t out) {
     reconfig_full_operand<SrcOrder::Reverse>(CIN, W);
     pack_reconfig_data_format<true>(OUT);
@@ -361,26 +379,27 @@ void kernel_main() {
                 copy_tile(D16, 0, 0);
                 rd(D16, B + ROPE);
                 copy_tile(D16, 0, 1);
-                BSFPU(rope);
+                BSFPU((rope_split<0, 32, 64>));
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_reconfig_data_format<true>(D16);
-                wr(D16, B + OQR);
-                pack_tile<true>(0, D16, 0);
+                wr(B16, B + OQR);
+                pack_tile<true>(2, B16, 0);
                 tile_regs_release();
+                ready();
             }
             wait_sem(S_PAIR, 2 * (att + 1));
-            mm<6, 8, 4>(QP, OQV);
+            mm<6, 8, 4, W8, 1088, CIN>(QP, OQV);
             ready();
             STAMP_P(1);
             mm<96, 4, 4>(X, OG);  // while the K cores attend
             STAMP_P(3);
-            wait_sem(S_OL, att + 1);
+            wait_o();
             STAMP_U(4);
             mm<16, 4, 4>(OL, OV);
             sfpu_begin(D16);
             pack_reconfig_data_format<true>(B16);
             readback();
+            UNPACK((clear_o()));
             tile_regs_acquire();
             rd(D16, B + OG);
             copy_tile(D16, 0, 0);

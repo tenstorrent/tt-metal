@@ -4,18 +4,20 @@
 
 void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0), base = get_common_arg_val<uint32_t>(A_BASE);
-    const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O), res = get_common_arg_val<uint32_t>(A_RES);
+    const uint32_t cnt_o = get_common_arg_val<uint32_t>(A_CNT_O);
     const uint32_t Q = base + OFF_Q, P = base + OFF_P, user = SPREAD ? 0 : me;
     uint32_t kcore[K], wcore[2 * H];
     for (uint32_t c = 0; c < K; ++c) kcore[c] = Tx::core(kxy(c));
     for (uint32_t w = 0; w < 2 * H; ++w) wcore[w] = Tx::core(wxy(w >> 1, w & 1));
+#ifndef DEC_K  // there the host does it, once
     if constexpr (SPREAD) clear_q_tile(Q + me * SLOT);
-    for (uint32_t s = 0; s < NSEQ; ++s) {
-        const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4, dst = W(e)[2];
-        volatile tt_l1_ptr uint32_t* st = W(res + s * 64);
-        if ((int32_t)W(e)[5 + 2 * user] < 0) {
+#endif
+    for_layers(WHO_B, user, refresh, [&](const Layer& y) {
+        const uint32_t seq = y.seq, dst = y.dst;
+        volatile uint32_t* st = y.st;
+        if (y.pos < 0) {
             skip_out(8, cnt_o, seq * 2 * H);
-            continue;
+            return;
         }
         if constexpr (SPREAD) {
             wait_q_tile(Q + me * SLOT);
@@ -53,6 +55,6 @@ void kernel_main() {
         }
         st[9] = get_timestamp_32b();
         noc_async_write_barrier();
-    }
+    });
     noc_async_full_barrier();
 }

@@ -7,10 +7,17 @@ inline volatile tt_l1_ptr uint32_t* W(uint32_t a) { return reinterpret_cast<vola
 inline uint64_t at(uint32_t xy, uint32_t a) { return get_noc_addr(xy & 0xffff, xy >> 16, a); }
 inline uint32_t kxy(uint32_t c) { return get_common_arg_val<uint32_t>(A_KXY + c); }
 inline uint32_t wxy(uint32_t h, uint32_t part) { return get_common_arg_val<uint32_t>(A_WXY + 2 * h + part); }
+#ifdef COMPILE_FOR_BRISC
+constexpr uint32_t WHO = WHO_B;
+#else
+constexpr uint32_t WHO = WHO_A;
+#endif
+inline void refresh() { invalidate_l1_cache(); }
 inline void wait_count(uint32_t a, uint32_t v) {
+    Patience p;
     do {
         invalidate_l1_cache();
-    } while ((int32_t)(*W(a) - v) < 0);
+    } while ((int32_t)(*W(a) - v) < 0 && !p.over(WHO, a, v));
 }
 // Writes of one size from this RISC's NoC, one packet each, alternating between two command buffers, so that the address of
 // one packet is written while the other one leaves. Packets may overtake each other: every receiver looks at the packet's own
@@ -60,9 +67,11 @@ inline void count_up(uint64_t a) {
 // Bucket 1: my q tile, 16 heads x 2 rows of 16 values. A head's rows come from one command buffer over one path, so they
 // arrive in order and the last word of the second one tells that both are there.
 inline void wait_q_tile(uint32_t a) {
+    Patience p;
     for (uint32_t h = 0; h < H;) {
         invalidate_l1_cache();
         while (h < H && *W(a + 512 + h * 32 + 28) != EMPTY) ++h;
+        if (h < H && p.over(WHO, a + 512 + h * 32 + 28, 0)) return;
     }
 }
 inline void clear_q_tile(uint32_t a) {

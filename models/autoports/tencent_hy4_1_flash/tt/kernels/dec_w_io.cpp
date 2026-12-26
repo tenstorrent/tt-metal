@@ -1,6 +1,8 @@
 // W core, the other data-movement RISC (on the NoC its reader does not use): sends every result of the compute kernel to
-// where it is summed or used, in the order the compute kernel produces them. Args: core index, 48 owners, 4 cores of the bank
+// where it is summed or used, in the order the compute kernel produces them. Args: core index, 48 owners, 4 cores of the bank,
+// 16 K cores, latent core
 #include "dec_dm.hpp"
+#include "k_map.h"
 using namespace dec;
 constexpr uint32_t H = 16;
 void kernel_main() {
@@ -10,6 +12,7 @@ void kernel_main() {
     const uint32_t root = get_common_arg_val<uint32_t>(A_ROOT);
     auto owner = [&](uint32_t o, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + o), B + addr); };
     auto peer = [&](uint32_t q, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + OWNERS + q), B + addr); };
+    auto kcore = [&](uint32_t c) { return get_arg_val<uint32_t>(1 + OWNERS + 4 + c); };
     auto to_owners = [&](uint32_t n, uint32_t src) {  // this core's row of the partial sums
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t o = (i + w * 3) % n;  // start at different owners
@@ -76,7 +79,10 @@ void kernel_main() {
             take(H);
             noc_async_write(B + OQA, at(root, B + QIN + 128 * w), 128);
             noc_semaphore_inc(at(root, B + S_QIN), 1);
-            take(H);  // kv_a: to the latent core (attention block)
+            take(H);  // kv_a: to the latent core
+            for (uint32_t g = 0; g < 9; ++g) noc_async_write(B + OKV + 256 * g, at(kcore(kmap::K), B + LIN + 8192 * g + 256 * w), 256);
+            noc_async_writes_flushed();
+            noc_semaphore_inc(at(kcore(kmap::K), B + S_KV), 1);
             take(H);
             stamp(B, DM1, it, 0);
             {
@@ -87,7 +93,21 @@ void kernel_main() {
                 }
                 noc_async_writes_flushed();
             }
-            take(H);  // the head's scores input: to its K core (attention block)
+            // the head's scores input, 32 values to each K core: row w / 2 of its q tile, in two faces
+            auto to_k = [&](uint32_t src, uint32_t tile, uint32_t c) {
+                const uint32_t d = B + KBLK + kmap::OFF_Q + tile * kmap::SLOT + (w >> 1) * 32;
+                noc_async_write_one_packet_set_state(at(kcore(c), 0), 32);
+                noc_async_write_one_packet_with_state(B + src, d);
+                noc_async_write_one_packet_with_state(B + src + 32, d + 512);  // arrives second: K cores wait for its last word
+            };
+            if (w & 1) {
+                take(H);  // rotary part: high and low halves, 2 x 2 tiles
+                for (uint32_t t = 0; t < 4; ++t) to_k(OQR + 64 * t, 16 + t, t);
+                noc_async_writes_flushed();
+                for (uint32_t t = 0; t < 4; ++t) noc_semaphore_inc(at(kcore(t), B + KBLK + kmap::CNT_ROT), 1);
+            }
+            take(H);
+            for (uint32_t t = 0; t < 8; ++t) to_k(OQV + 64 * t, 8 * (w & 1) + t, 8 * (w & 1) + t);
             stamp(B, DM1, it, 1);
             take(H);
             stamp(B, DM1, it, 2);

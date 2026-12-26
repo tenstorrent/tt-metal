@@ -19,6 +19,7 @@ BURST, APRON = 16384, 8192
 def _offsets():
     """the uint32 constants of dec.hpp, so there is one map"""
     src, env = open(KD + "dec.hpp").read(), {}
+    src = open(KD + "k_map.h").read() + src.replace("kmap::", "")
     for body in re.findall(r"constexpr uint32_t ([^;(]*);", src):
         for part in body.split(","):
             k, v = part.split("=")
@@ -53,6 +54,18 @@ def rope_table():
     return np.ascontiguousarray(np.concatenate(out, 1), np.float32)[None, None]
 
 
+def ring_pages(rows):
+    """[1024, 640] bf16 bits (latent 512, k_rot high 64, low 64; row = position % 1024) -> the 32 DRAM pages of a ring, uint32"""
+    x = rows.reshape(32, 2, 16, 20, 2, 16)
+    return np.ascontiguousarray(x.transpose(0, 3, 1, 4, 2, 5)).reshape(32, -1).view(np.uint32)
+
+
+def hi_lo(x):
+    """fp32 -> two bf16 whose sum is x to 16 bits, along the last axis"""
+    h = bf16(x)
+    return np.concatenate([h, bf16(x - (h.astype(np.uint32) << 16).view(np.float32))], -1)
+
+
 def crs(cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
 
@@ -73,7 +86,7 @@ class Roles:
         self.root, self.topk = near[0], near[1]
         free = [c for c in free if c not in (self.root, self.topk)]
         self.own = free[:48]
-        self.k = free[48:72]
+        self.k, self.lat = free[48:64], free[64]  # K cores (attention over the latents), latent core
 
 
 class Hc:
@@ -120,7 +133,7 @@ def half_layers(layers, start=False, head=False):
 class Decode:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0):
+    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0, rings=1):
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
         assert M.RINGS + (slots[0] + slots[1]) * BURST + APRON <= M.EVR
@@ -143,6 +156,9 @@ class Decode:
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs([self.r.root]), [1, 16], ttnn.ShardOrientation.ROW_MAJOR))
         self.mbox = ttnn.from_torch(one(16), memory_config=mc, **kw)
         self.reloads = 0
+        # latents and rotated keys of the sliding-window layers: per layer (in table order) and slot a ring of 1024 positions, 32 pages
+        self.swa, self.rings = [l for k, l in items if k == SWA], rings
+        self.ring = ttnn.from_torch(torch.zeros((1, 1, max(len(self.swa), 1) * rings * 32, 10240), dtype=torch.int32), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
         self.logits = ttnn.from_torch(torch.zeros((1, 1, 32, 960), dtype=torch.int32), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
 
@@ -186,7 +202,12 @@ class Decode:
                     self.put([core], c + M.C_F, np.concatenate([tile(fn[:, h][:, :32]), tile(fn[:, h][:, 32:]), out_norm[h], n2[h]]))
                 self.put([r.root], M.HCB + i * 64, np.concatenate([base, scale]))
             if kind in (SWA, DSA):
-                self.put([r.root], M.QWS + sub * 4096, w(f"model.layers.{l}.self_attn.q_a_layernorm.weight"))
+                a = f"model.layers.{l}.self_attn."
+                self.put([r.root], M.QWS + sub * 4096, w(a + "q_a_layernorm.weight"))
+                self.put([r.lat], M.LNW + sub * 2048, w(a + "kv_a_layernorm.weight"))
+                sink = hi_lo(np.exp(w(a + "learnable_sink_param").reshape(4, 16)))
+                for c in range(4):
+                    self.put(r.k, M.KSINK + sub * 64, sink[c], c)
             elif kind == MOE:
                 b = w(f"model.layers.{l}.mlp.gate.e_score_correction_bias").reshape(-1)
                 self.put([r.topk], M.TBIAS + sub * 2048, b)
@@ -227,6 +248,12 @@ class Decode:
                 experts = self.emb.buffer_address() if kind == START else self.weights[l].buffer_address() + self.off[l]["expert_base"]
                 row = np.array(self.rows[i] + [static, -(-x["n"] // BURST) if x else 0, experts, int(i in lasts), 0], np.uint32)
                 self.put([c for c in GRID if (r.W.index(c) % 4 if c in r.noc else 0) == rd], M.TABLE + i * 32, row)
+        # receive buffers that announce themselves by their last word start out as "nothing here"
+        none = np.array([M.EMPTY], np.uint32)
+        for d in range(16):
+            self.put(r.W, M.OL + d * 64 + 60, none)
+            for h in range(16):
+                self.put([r.k[d]], M.KBLK + M.OFF_Q + d * M.SLOT + 512 + h * 32 + 28, none)
         assert len(self.items) <= 128 and M.CONSTS + len(self.items) * M.CONST_BYTES <= self.size
 
     def upload(self):
@@ -236,6 +263,15 @@ class Decode:
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(full, [1, self.size // 4], ttnn.ShardOrientation.ROW_MAJOR))
         self.full = full
         self.l1 = ttnn.from_torch(torch.from_numpy(self.mem.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.m, memory_config=mc, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0))
+
+    def fill_ring(self, layer, slot, first, latent, k_rot):
+        """rows of positions first.. (fp32 [n, 512], [n, 64]) of an SWA layer; rows not given are lost"""
+        a = np.zeros((self.ring.shape[-2] // 32, 1024, 640), np.uint16) if getattr(self, "ring_h", None) is None else self.ring_h
+        self.ring_h = a
+        a[self.swa.index(layer) * self.rings + slot, np.arange(first, first + len(latent)) % 1024] = np.concatenate([bf16(latent), hi_lo(k_rot)], 1)
+        x = np.concatenate([ring_pages(r) for r in a])[None, None]
+        h = ttnn.from_torch(torch.from_numpy(x.view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
+        ttnn.copy_host_to_device_tensor(h, self.ring)
 
     def read(self):
         return np.stack([ttnn.to_torch(x).numpy().reshape(110, -1).astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(self.l1)])
@@ -254,7 +290,7 @@ class Decode:
     def stuck(self, mem):
         """waits that gave up: (chip, core, role, RISC, counter, wanted, had)"""
         names = {v: k for k, v in vars(M).items() if k.startswith("S_")}
-        role = {c: "W" for c in self.r.W} | {c: "own" for c in self.r.own} | {c: "lane" for c in self.r.lanes} | {self.r.root: "root", self.r.topk: "topk"}
+        role = {c: "W" for c in self.r.W} | {c: "own" for c in self.r.own} | {c: "lane" for c in self.r.lanes} | {c: "K" for c in self.r.k} | {self.r.root: "root", self.r.topk: "topk", self.r.lat: "lat"}
         out = []
         for ch in range(4):
             for c in role:
@@ -262,7 +298,7 @@ class Decode:
                     a, want, had = mem[ch, self.ix[c], (M.STUCK + 16 * who) // 4 :][:3]
                     if a:
                         off = int(a) - self.l1.buffer_address()
-                        out.append((ch, c, f"{role[c]}{(self.r.W if c in self.r.W else self.r.own if c in self.r.own else self.r.lanes if c in self.r.lanes else [c]).index(c)}", ["DM0", "DM1", "TR"][who], names.get(off, hex(off)), int(want), int(had)))
+                        out.append((ch, c, f"{role[c]}{(self.r.W if c in self.r.W else self.r.own if c in self.r.own else self.r.lanes if c in self.r.lanes else self.r.k if c in self.r.k else [c]).index(c)}", ["DM0", "DM1", "TR"][who], names.get(off, hex(off)), int(want), int(had)))
         return out
 
     def xy(self, c):
@@ -271,7 +307,7 @@ class Decode:
 
     def _cbs(self):
         b8, b4, b16, f32 = ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.bfloat16, ttnn.float32
-        W, V = crs(self.r.W), crs(self.r.own + [self.r.root, self.r.topk])
+        W, V = crs(self.r.W), crs(self.r.own + [self.r.root, self.r.topk, self.r.lat])
 
         def cb(cores, i, dt, shape, pages=1):
             s = ttnn.Tile(shape).get_tile_size(dt)
@@ -286,16 +322,18 @@ class Decode:
         c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2)]
         c += [cb(V, *a) for a in ((0, f32, (32, 32)), (1, f32, (32, 32)), (2, f32, (16, 32)), (3, f32, (16, 32)), (4, f32, (32, 32)), (5, b16, (1, 32)), (6, b16, (16, 16)),
                                   (12, f32, (16, 16)), (13, b16, (32, 32)))]  # fmt: skip
+        KS = crs(self.r.k)
+        c += [cb(KS, *a) for a in ((0, b16, (16, 32)), (1, b16, (32, 32)), (2, b16, (16, 32)))] + [sync(KS, i, 8) for i in (3, 4)]
         return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
 
-    def program(self, chip, n):
+    def program(self, chip, items):
         r, m, P, N = self.r, self.m, ttnn.DataMovementProcessor, ttnn.NOC
         B = self.l1.buffer_address()
         page = self.host_page if chip == 0 else 0
-        common = [B, self.mbox.buffer_address(), n, len(self.items), chip, self.xy(r.root), self.xy(r.topk), self.logits.buffer_address(), self.ropet.buffer_address(), page & 0xFFFFFFFF, page >> 32]
+        common = [B, self.mbox.buffer_address(), items, len(self.items), chip, self.xy(r.root), self.xy(r.topk), self.logits.buffer_address(), self.ropet.buffer_address(), page & 0xFFFFFFFF, page >> 32]
         ks, K = [], ttnn.KernelDescriptor
 
-        def add(src, cores, args, config, ct=(), defs=()):
+        def add(src, cores, args, config, ct=(), defs=(), common=common):
             ra = ttnn.RuntimeArgs()
             for x, y in cores:
                 ra[x][y] = args((x, y))
@@ -304,22 +342,23 @@ class Decode:
         def dm(noc, risc):
             return ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[N.NOC_0, N.NOC_1][noc])
 
-        def cc(to_dest):
+        def cc(to_dest, fidelity=ttnn.MathFidelity.HiFi4):
             modes = [ttnn.UnpackToDestMode.Default] * 64
             for i in to_dest:
                 modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-            c = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True)
+            c = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True)
             c.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
             return c
 
         own = [self.xy(c) for c in r.own]
+        kl = [self.xy(c) for c in r.k + [r.lat]]
         # lanes first: the fabric connections are appended to kernel 0's arguments
         add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)], dm(1, 0), defs=[("SEND", "1")])
         add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)] + own[r.lanes.index(c) :: 2], dm(0, 1), defs=[("SEND", "0")])
         for n in (0, 1):  # NoC of the bank reads
             cs = [c for c in r.W if r.noc[c] == n]
             add("dec_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
-            add("dec_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]], dm(1 - n, n))
+            add("dec_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kl, dm(1 - n, n))
         add("dec_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14]), ct=[*self.slots, APRON])
         add("dec_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])], dm(1, 0))
         add("dec_own_prep.cpp", r.own, lambda c: [], dm(0, 1))
@@ -330,6 +369,12 @@ class Decode:
         add("dec_topk_dm.cpp", [r.topk], lambda c: [], dm(1, 0))
         add("dec_topk_half.cpp", [r.topk], lambda c: [], dm(0, 1))
         add("dec_topk_c.cpp", [r.topk], lambda c: [], cc([0]))
+        add("dec_lat_dm.cpp", [r.lat], lambda c: kl[:16], dm(1, 0))
+        add("dec_lat_c.cpp", [r.lat], lambda c: [], cc([0]))
+        # K cores: k_common.h has their arguments
+        kc = [B + M.KBLK, 0, self.ring.buffer_address(), 0, 0] + [v & 0xFF | v >> 8 << 16 for v in kl[:16] + [self.xy(c) for c in r.W]] + [B, items, len(self.items), self.rings]
+        for src, cfg in (("k_a.cpp", dm(0, 1)), ("k_b.cpp", dm(1, 0)), ("k_compute.cpp", cc([], ttnn.MathFidelity.HiFi3))):
+            add(src, r.k, lambda c: [r.k.index(c)], cfg, ct=[1, 1, 0, 0, 1, 2, 3, 4], defs=[("DEC_K", "1")], common=kc)
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
         for h, c in enumerate(r.lanes):
@@ -342,4 +387,4 @@ class Decode:
         for c in range(4):
             k = ttnn.MeshCoordinate(0, c)
             d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n or len(self.items))
-        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
+        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.ring, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)

@@ -15,15 +15,21 @@
 
 inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 inline volatile uint32_t* W(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
+inline void refresh() { ckernel::invalidate_data_cache(); }
 inline void wait_eq(uint32_t a, uint32_t v) {
+    ckernel::invalidate_data_cache();
+    if (*W(a) == v) return;
+    Patience p;
     do {
         ckernel::invalidate_data_cache();
-    } while (*W(a) != v);
+    } while (*W(a) != v && !p.over(WHO_C, a, v));
 }
 inline void wait_rows(uint32_t t) {  // the 16 rows of partial sums, marked in their last word
+    Patience p;
     for (uint32_t i = 0; i < 16;) {
         ckernel::invalidate_data_cache();
         while (i < 16 && *W(t + i * 64 + 60) != 0) ++i;
+        if (i < 16 && p.over(WHO_C, t + i * 64 + 60, 1)) return;
     }
 }
 inline void set_rd(uint32_t cb, uint32_t a) { get_local_cb_interface(cb).fifo_rd_ptr = a >> 4; }
@@ -144,7 +150,6 @@ inline void scale(uint32_t n) {  // tiles 0..n-1 times the reciprocals, two vect
 
 void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0), base = get_common_arg_val<uint32_t>(A_BASE);
-    [[maybe_unused]] const uint32_t res = get_common_arg_val<uint32_t>(A_RES);
     const uint32_t Q = base + OFF_Q, P = base + OFF_P, L = base + OFF_L, user = SPREAD ? 0 : me, c0 = SPREAD ? me : 0;
     // The order of every sum is fixed and the same in both buckets, so a user's o does not depend on the bucket.
     // (q tile, window tile): the rotary pairs first, q_rot arrives before qv
@@ -155,10 +160,11 @@ void kernel_main() {
     MATH((sfpi::vConstFloatPrgm0 = ckernel::sfpu::EXP_21F_ONE_LN2 / 16));
     MATH((sfpi::vConstFloatPrgm1 = ckernel::sfpu::EXP_21F_C1));
     MATH((sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2));
-    for (uint32_t s = 0; s < NSEQ; ++s) {
-        const uint32_t seq = s + 1, e = get_common_arg_val<uint32_t>(A_TABLE) + s * ENTRY * 4;
-        const int32_t pos = (int32_t)W(e)[5 + 2 * user];
-        if (pos < 0) continue;
+    for_layers(WHO_C, user, refresh, [&](const Layer& y) {
+        const uint32_t seq = y.seq;
+        const int32_t pos = y.pos;
+        [[maybe_unused]] volatile uint32_t* st = y.st;
+        if (pos < 0) return;
         [[maybe_unused]] const float bias = (float)(pos >= 511 ? 0 : pos - 511);  // - (positions that do not exist)
         matmul_block_init(CB_IN0, CB_IN1, 1, 1, 1, 1);
         UNPACK((wait_eq(base + WIN, seq)));
@@ -170,9 +176,9 @@ void kernel_main() {
                 UNPACK((set_rd(CB_IN0, Q + q * SLOT)));
                 UNPACK((set_rd(CB_IN1, L + i * UNIT + l * LT)));
                 matmul_block(CB_IN0, CB_IN1, 0, 0, 0, 1, 1, 1, 1);
-                if (i == 0 && j == NROT) UNPACK((W(res + s * 64)[10] = now()));
+                if (i == 0 && j == NROT) UNPACK((st[10] = now()));
             }
-            if (i == 0) UNPACK((W(res + s * 64)[11] = now()));
+            if (i == 0) UNPACK((st[11] = now()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(exp_sum, 0, VectorMode::None)));
             tile_regs_commit();
             tile_regs_wait();
@@ -206,11 +212,11 @@ void kernel_main() {
                 UNPACK((set_rd(CB_IN1, SPREAD ? base + OFF_D + k * LT : L + k * UNIT + d * LT)));
                 matmul_block(CB_IN0, CB_IN1, 0, 0, 0, 0, CT, 1, 1);
             }
-            if (d == 0) UNPACK((W(res + s * 64)[12] = now()));
+            if (d == 0) UNPACK((st[12] = now()));
             if constexpr (SPREAD) {
                 copy_init(CB_IN1, 0, 1);
                 UNPACK((wait_rows(base + OFF_T)));
-                UNPACK((W(res + s * 64)[13] = now()));
+                UNPACK((st[13] = now()));
                 UNPACK((set_rd(CB_IN1, base + OFF_T)));
                 copy_tile(CB_IN1, 0, 1);
                 MATH((_llk_math_eltwise_unary_sfpu_params_(recip_all<1>, 0, VectorMode::None, bias)));
@@ -228,5 +234,5 @@ void kernel_main() {
             cb_push_back(SIG_B, 1);
             tile_regs_release();
         }
-    }
+    });
 }
