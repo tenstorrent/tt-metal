@@ -15,7 +15,6 @@ mode, N = sys.argv[1], int(sys.argv[2])
 layers = range(4) if mode == "stages" else range(L.LAYERS)
 tool = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "clocks.py")
 log = open(f"{WORK}/prefill_long_clocks.txt", "w+")
-smp = subprocess.Popen([sys.executable, "-u", tool, "1500", "log"], stdout=log)
 
 
 def clock(a, b):
@@ -26,6 +25,7 @@ def clock(a, b):
 
 
 ck, mesh = L.Checkpoint(), open_mesh()
+smp = subprocess.Popen([sys.executable, "-u", tool, "1500", "log"], stdout=log, stderr=subprocess.DEVNULL)  # after open_mesh: if that fails nothing is left behind
 try:
     w = {l: {k: L.upload(mesh, lambda: 1 / 0, "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"} for l in layers}
     blocks = N // 128 + 8
