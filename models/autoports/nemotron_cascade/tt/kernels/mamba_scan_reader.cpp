@@ -39,6 +39,29 @@ void kernel_main() {
     }
 #endif
     if (core > 48) {
+#ifdef SPLIT_SCAN_NORM
+        const uint32_t channel = core - scan_norm_offset;
+        if (channel < 32) {
+#ifdef COUNTED_SCAN
+            if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= 128) {
+                blocks = (meta[2] + 31) / 32;
+            }
+            cb_reserve_back(9, 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9)) = blocks;
+            cb_push_back(9, 1);
+#endif
+            // These workers only consume the channel gain in tile 5.
+            const InterleavedAddrGen<true> gains = {
+                .bank_base_address = get_arg_val<uint32_t>(mamba_aux), .page_size = 64};
+            cb_reserve_back(13, 7);
+            const uint32_t dst = get_write_ptr(13) + 5 * 2048;
+            noc_async_read_page(channel * 7 + 5, gains, dst);
+            noc_async_read_barrier();
+            noc_async_read(get_noc_addr(dst + 32), dst + 512, 32);
+            noc_async_read_barrier();
+            cb_push_back(13, 7);
+        }
+#endif
 #ifdef MAMBA_FUSED_POST
         if (core < 84) {
             for (uint32_t g = 0; g < GROUPS; ++g) {

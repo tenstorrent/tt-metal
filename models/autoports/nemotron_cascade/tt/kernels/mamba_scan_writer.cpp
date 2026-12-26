@@ -5,6 +5,7 @@
 #endif
 #include "fabric.hpp"
 #include "profile.hpp"
+#include "mamba_lanes.hpp"
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
@@ -27,6 +28,18 @@ void kernel_main() {
 #endif
     const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(carry_arg), .page_size = 4096};
     bool saved = false;
+    const uint32_t channel = core - scan_norm_offset;
+    const auto snapshot = [&](uint32_t b) {
+        const auto* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(24));
+        const int32_t save = meta[4];
+        if (save > 0 && meta[5] == static_cast<int32_t>((b + 1) * 32) && b + 1 < blocks) {
+            const uint32_t base = get_read_ptr(29 + (b % 2));
+            for (uint32_t i = 0; i < 4; ++i) {
+                noc_async_write_page((static_cast<uint32_t>(save) * 32 + core) * 4 + i, state, base + i * 4096);
+            }
+            saved = true;
+        }
+    };
     stamp(0);
     for (uint32_t b = 0; b < blocks; ++b) {
         stamp(1);
@@ -35,6 +48,18 @@ void kernel_main() {
         }
         if (core < 48) {
             cb_wait_front(14, 1);
+#ifdef SPLIT_SCAN_NORM
+            // The prior scan completes before this convolution. The first
+            // barrier drains the snapshot before the next scan consumes it.
+            if (core < 32 && b != 0) {
+                snapshot(b - 1);
+            }
+#endif
+#if defined(MAMBA_FUSED_POST) && defined(SPLIT_SCAN_NORM)
+            if (core < 32 && b % 4 == 0) {
+                cb_reserve_back(49, 4);
+            }
+#endif
         } else if (core == 48) {
             cb_wait_front(16, 2);
 #ifdef PREFIX_BROADCAST
@@ -89,7 +114,11 @@ void kernel_main() {
             }
             cb_push_back(18, 3);
             stamp(3);
+        }
+        if (channel < 32) {
             cb_reserve_back(21, 32);
+        }
+        if (core < 32) {
             cb_wait_front(20, 1);
             stamp(4);
         }
@@ -99,12 +128,12 @@ void kernel_main() {
         } else if (core == 48) {
             cb_pop_front(16, 2);
         }
-        if (core < 32) {
+        if (channel < 32) {
             for (uint32_t lane = 0; lane < 16; ++lane) {
 #ifdef PREFIX_BROADCAST
-                const uint32_t peer = (core & 16) + ((core + lane) % 16);
+                const uint32_t peer = (channel & 16) + ((channel + lane) % 16);
 #else
-                const uint32_t peer = (core & 16) + lane;
+                const uint32_t peer = (channel & 16) + lane;
 #endif
                 noc_async_read(peer_addr(peer, get_read_ptr(20)), get_write_ptr(21) + peer * 2048, 2048);
             }
@@ -114,14 +143,21 @@ void kernel_main() {
             cb_wait_front(27, 1);
             stamp(6);
 #ifdef MAMBA_FUSED_POST
+#ifndef SPLIT_SCAN_NORM
             if (b % 4 == 0) {
                 cb_reserve_back(49, 4);
             }
+#endif
             const auto publish = [&](uint32_t row) {
-                noc_async_write(get_read_ptr(27), get_noc_addr(get_write_ptr(49) + 2048 * (row % 4)), 2048);
+                const uint32_t dst = get_write_ptr(49) + 2048 * (row % 4);
+#ifdef SPLIT_SCAN_NORM
+                noc_async_write(get_read_ptr(27), peer_addr(channel, dst), 2048);
+#else
+                noc_async_write(get_read_ptr(27), get_noc_addr(dst), 2048);
+#endif
             };
 #else
-            const auto publish = [&](uint32_t row) { noc_async_write_page(row * 32 + core, out, get_read_ptr(27)); };
+            const auto publish = [&](uint32_t row) { noc_async_write_page(row * 32 + channel, out, get_read_ptr(27)); };
 #endif
             publish(b);
 #ifdef COUNTED_SCAN
@@ -132,18 +168,10 @@ void kernel_main() {
                 }
             }
 #endif
-            // CB27 is pushed after scan finishes updating this block's
-            // FP32 carry. The next block cannot consume it until the
-            // writer has crossed the next block's first barrier.
-            const auto* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(24));
-            const int32_t save = meta[4];
-            if (save > 0 && meta[5] == static_cast<int32_t>((b + 1) * 32) && b + 1 < blocks) {
-                const uint32_t base = get_read_ptr(29 + (b % 2));
-                for (uint32_t i = 0; i < 4; ++i) {
-                    noc_async_write_page((static_cast<uint32_t>(save) * 32 + core) * 4 + i, state, base + i * 4096);
-                }
-                saved = true;
-            }
+#ifndef SPLIT_SCAN_NORM
+            // CB27 is pushed after this worker has updated the carry.
+            snapshot(b);
+#endif
             noc_async_write_barrier();
             cb_pop_front(27, 1);
         }
@@ -159,6 +187,9 @@ void kernel_main() {
         }
 #ifdef MAMBA_FUSED_POST
         if (b % 4 == 3 || b + 1 == blocks) {
+#ifdef SPLIT_SCAN_NORM
+            barrier(core);
+#endif
             if (core < 32) {
                 cb_push_back(49, 4);
             }

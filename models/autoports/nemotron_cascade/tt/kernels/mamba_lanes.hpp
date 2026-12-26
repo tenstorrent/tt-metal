@@ -28,3 +28,9 @@ constexpr uint32_t ssm_workers = 32 * ssm_slices;
 #if defined(MAMBA_PROBE) && (MAMBA_PROBE & 128) && BATCH_SIZE == 16 && defined(DECODE_RING)
 #define MAMBA_OUTPUT_RELAY 1
 #endif
+
+#ifdef SPLIT_SCAN_NORM
+constexpr uint32_t scan_norm_offset = 49;
+#else
+constexpr uint32_t scan_norm_offset = 0;
+#endif

@@ -196,7 +196,8 @@ void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup(4, 13, 14);
-    if (core > 48) {
+    const uint32_t channel = core - scan_norm_offset;
+    if (core > 48 && channel >= 32) {
 #ifdef MAMBA_FUSED_POST
         if (core < 84) {
             for (uint32_t group = 0; group < GROUPS; ++group) {
@@ -227,23 +228,32 @@ void kernel_main() {
 #else
     constexpr uint32_t input_tiles = 81;
 #endif
+    if (core > 48) {
+        cb_wait_front(13, 7);
+    }
     uint32_t prior = 10;
     for (uint32_t b = 0; b < blocks; ++b) {
-        cb_wait_front(4, input_tiles);
-        if (core < 48) {
-            cascade_ssm::conv(core);
-        } else {
-            cascade_ssm::prefix();
+        if (core <= 48) {
+            cb_wait_front(4, input_tiles);
+            if (core < 48) {
+                cascade_ssm::conv(core);
+            } else {
+                cascade_ssm::prefix();
+            }
+            if (core < 32) {
+                const uint32_t next = b + 1 == blocks ? 11 : 29 + (b % 2);
+                cascade_ssm::scan(core, prior, next);
+                prior = next;
+            }
         }
-        if (core < 32) {
-            const uint32_t next = b + 1 == blocks ? 11 : 29 + (b % 2);
-            cascade_ssm::scan(core, prior, next);
-            prior = next;
+        if (channel < 32) {
             cb_wait_front(21, 32);
-            cascade_ssm::group_norm(core);
+            cascade_ssm::group_norm(channel);
             cb_pop_front(21, 32);
         }
-        cb_pop_front(4, input_tiles);
+        if (core <= 48) {
+            cb_pop_front(4, input_tiles);
+        }
 #ifdef MAMBA_FUSED_POST
         if (b % 4 == 3 || b + 1 == blocks) {
             project_columns<32>(core);
@@ -256,7 +266,7 @@ void kernel_main() {
     if (core < 32) {
         cb_pop_front(19, 1);
     }
-    if (core < 48) {
+    if (core < 48 || channel < 32) {
         cb_pop_front(13, 7);
     }
     if (core == 48) {

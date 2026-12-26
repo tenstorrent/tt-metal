@@ -11,7 +11,16 @@ import torch
 
 @torch.inference_mode()
 def exercise(
-    mesh, index, length, benchmark, prefix=False, read_noc0=True, compact=False, counted=False, broadcast=False
+    mesh,
+    index,
+    length,
+    benchmark,
+    prefix=False,
+    read_noc0=True,
+    compact=False,
+    counted=False,
+    broadcast=False,
+    split_norm=False,
 ):
     from transformers import DynamicCache
 
@@ -57,6 +66,7 @@ def exercise(
             read_noc0=read_noc0,
             compact=compact,
             broadcast_prefix=broadcast,
+            split_norm=split_norm,
             timing=timer,
         )
 
@@ -110,7 +120,16 @@ def exercise(
             start = upload(mesh, projected[:, begin:end], True)
             result = upload(mesh, torch.zeros(4, n, 1024), True)
             mamba_prefill.run(
-                mesh, start, result, saved, tags, n, read_noc0=read_noc0, compact=compact, broadcast_prefix=broadcast
+                mesh,
+                start,
+                result,
+                saved,
+                tags,
+                n,
+                read_noc0=read_noc0,
+                compact=compact,
+                broadcast_prefix=broadcast,
+                split_norm=split_norm,
             )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
@@ -164,6 +183,7 @@ def exercise(
                 read_noc0=read_noc0,
                 compact=compact,
                 broadcast_prefix=broadcast,
+                split_norm=split_norm and physical == 128,
             )
             return download(target).reshape(4, physical, 1024)
 
@@ -208,9 +228,10 @@ def exercise(
         )
         run(timer)
         stamps = download(timer).long()[:, :32, :]
-        for i in range(8):
-            d = (stamps[:, :, i + 1] - stamps[:, :, i]) % 2**32
-            print(f"SSD final block {i}..{i+1} median cycles {d.median()} maximum {d.max()}")
+        stages = [0, 1, 2, 3, 4, 7, 8] if split_norm else list(range(9))
+        for i, j in zip(stages, stages[1:]):
+            d = (stamps[:, :, j] - stamps[:, :, i]) % 2**32
+            print(f"SSD final block {i}..{j} median cycles {d.median()} maximum {d.max()}")
 
     return actual, got_history, got_state
 
@@ -227,6 +248,7 @@ def main():
     p.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-noc", action="store_true")
     p.add_argument("--compare-compact", action="store_true")
+    p.add_argument("--compare-split", action="store_true")
     p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
@@ -250,6 +272,13 @@ def main():
                 if args.compare_broadcast:
                     print("SSD compact with prefix broadcast", flush=True)
                     second = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, True, args.counted, True)
+                    for a, b in zip(first, second, strict=True):
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
+                if args.compare_split:
+                    print("SSD separate normalization workers", flush=True)
+                    second = exercise(
+                        dev, i, n, args.benchmark, args.prefix, args.read_noc0, True, args.counted, True, True
+                    )
                     for a, b in zip(first, second, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
                 if args.compare_noc:

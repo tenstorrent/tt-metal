@@ -232,7 +232,9 @@ def _run(
         args.extend([0] * (30 - len(args)))
     source = "prompt"
     if scan is not None:
-        metadata, aux = scan
+        metadata, aux, split_norm = scan
+        if split_norm:
+            flags.append(("SPLIT_SCAN_NORM", "1"))
         if len(aux) != 4 or extra.shape[-2] != rows or extra.shape[-1] != 2592:
             raise ValueError("Expected a projected Mamba input and four auxiliary tensors")
         source = "mamba_scan"
@@ -367,7 +369,7 @@ def post(
     )
 
 
-def mamba_post(mesh, x, projected, layer, metadata, output, collective, ids=None, embeddings=None):
+def mamba_post(mesh, x, projected, layer, metadata, output, collective, ids=None, embeddings=None, *, split_norm=False):
     """Combine SSD, output projection, TP sum and residual in one grouped prompt program."""
     return _run(
         mesh,
@@ -383,5 +385,5 @@ def mamba_post(mesh, x, projected, layer, metadata, output, collective, ids=None
         None,
         True,
         overlap_rows=collective.pool.prompt_pairs,
-        scan=(metadata, layer["aux"]),
+        scan=(metadata, layer["aux"], split_norm),
     )

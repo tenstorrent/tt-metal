@@ -58,7 +58,9 @@ def exercise(mesh, args):
                 prompt_projection.post(mesh, x, mixed, layer, ref, collective, **embed)
 
             def fused():
-                prompt_projection.mamba_post(mesh, x, z, layer, meta, actual, collective, **embed)
+                prompt_projection.mamba_post(
+                    mesh, x, z, layer, meta, actual, collective, split_norm=args.split_norm, **embed
+                )
 
             def verify():
                 observed = shards(actual)
@@ -82,6 +84,16 @@ def exercise(mesh, args):
                 benchmark(mesh, current, f"split {idx}", n)
                 benchmark(mesh, fused, f"joined {idx}", n)
                 torch.testing.assert_close(verify(), cold, atol=0, rtol=0)
+            for through in range(256, n, 128):
+                meta = labels(0, 0, n, 0, 3, through)
+                current()
+                fused()
+                torch.testing.assert_close(verify(), cold, atol=0, rtol=0)
+                meta = labels(1, through, n, 3, 4, 0)
+                current()
+                fused()
+                verify()
+                print(f"Exact T{n} layer {idx} interior boundary {through}", flush=True)
             live_counts = (1, 33, 65, 95, 97, 127, 128) if n == 128 else (n,)
             for valid in live_counts:
                 meta = labels(1, 128, valid, 3, 4, 0)
@@ -95,6 +107,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--length", nargs="+", type=int, choices=(128, 256, 512, 1024), default=[128, 256, 512, 1024])
     parser.add_argument("--layer", nargs="+", type=int, default=[2, 0])
+    parser.add_argument("--split-norm", action="store_true")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     opts = parser.parse_args()

@@ -28,6 +28,7 @@ def run(
     compact=True,
     timing=None,
     broadcast_prefix=True,
+    split_norm=False,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -112,6 +113,7 @@ def run(
                 defines=[("BATCH_SIZE", "1")]
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
+                + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("PREFIX_BROADCAST", "1")] if broadcast_prefix else [])
                 + ([("COUNTED_SCAN", "1")] if length == 128 else [])
                 + ([("STAGE_TIMES", "1")] if timing is not None else []),
