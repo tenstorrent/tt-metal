@@ -1,9 +1,10 @@
 """A prompt read by prefill and continued by decode, against the same tokens forced through decode one by one, and against the goldens.
 
-  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N] [noforce]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
+  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N] [noforce] [served]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
 
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with.
 
+served: the memory of the server: 16 users, a pool of 6144 blocks (1.5M tokens).
 noforce: without the forced run, for long prompts: repeats are judged, the KL against the golden is only shown.
 
 Only the assistant's tokens are scored, as in test_model.py: in other text (mixed4k 128-189) both ways are 0.6 nats from fp32.
@@ -42,11 +43,12 @@ def main(cases, sizes):
         t0 = time.time()
         W = Weights(m, ck)
         arena = Arena(m, max(M.PM_TOP + 4 * M.PM_GEN, SIZE))
-        blocks = max(48 if n else 256, max(n + k for _, n, k in cases) // 256 + 18)  # stress reads the whole state often
-        u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=blocks, arena=arena, slots=16 if n else 1)
-        six = SixteenUsers(u, bail=300_000_000) if n else None
+        blocks, many = max(48 if n else 256, max(n + k for _, n, k in cases) // 256 + 18), n or "served" in sys.argv  # stress reads the whole state often
+        blocks = max(blocks, 6144) if "served" in sys.argv else blocks
+        u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=blocks, arena=arena, slots=16 if many else 1)
+        six = SixteenUsers(u, bail=300_000_000) if many else None
         u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks - 15)[: u.d.table.shape[1]])
-        for s in range(1, 16 if n else 0):
+        for s in range(1, 16 if many else 0):
             u.d.write_table(s, 0, [u.d.pool_blocks - s])
         taken = lambda: ttnn.get_memory_view(m, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 8
         was = taken()
