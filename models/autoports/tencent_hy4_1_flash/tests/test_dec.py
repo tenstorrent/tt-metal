@@ -130,7 +130,17 @@ def keys(ck, l, x, first):
     return lat / np.sqrt((lat.astype(np.float64) ** 2).mean(1, keepdims=True) + 1e-5) * w("kv_a_layernorm.weight"), rot
 
 
-def layers(a, b, tok, reps):
+def streams(d, got):
+    """[chip, 4, 3072]"""
+    v = np.zeros((4, 4, 3072), np.float32)
+    for k, c in enumerate(d.r.own):
+        for j in range(2):
+            x = got[:, d.ix[c]].copy().view(np.float32)[:, (M.V + j * 4096) // 4 :][:, :1024]
+            v[:, :, 64 * k + 32 * j :][:, :, :32] = x.reshape(4, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(4, 32, 32)[:, :4]
+    return v
+
+
+def layers(a, b, tok, reps, prefix=False):
     """whole layers a..b chained from the golden input of a, against the golden input of layer b + 1; `reps` passes for the time"""
     global ok
     g, ck = Golden("reason"), Checkpoint()
@@ -160,6 +170,19 @@ def layers(a, b, tok, reps):
             d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
         for l, (lat, kr) in past.items():
             d.fill_ring(l, 0, first, lat[:-1], kr[:-1])
+        if prefix:  # where does a chain go wrong: 1, 2, .. items from the same start
+            for n in range(1, len(items) + 1):
+                d.upload()
+                d.run(n)
+                got = d.read()
+                stuck(d, got)
+                l = items[n - 1][1]
+                want = g.resid_in(l + 1)[tok].numpy() if n % 2 == 0 else g.stage(l, "resid_mid")[tok].numpy() if l == 2 else None
+                v = streams(d, got)
+                if want is None:
+                    print(f"RES after {n} items: no reference, norm {np.linalg.norm(v[0]):.3e} (layer input {np.linalg.norm(g.resid_in(l)[tok].numpy()):.3e})")
+                else:
+                    rep(f"streams after {n} items", v, want, 0.1)
         d.upload()
         d.run()
         got = d.read()
@@ -361,5 +384,5 @@ if __name__ == "__main__":
     if a[1] == "head":
         head(int(a[2]) if len(a) > 2 else 1000)
     if a[1] == "layers":  # 2-4 layers [token] [passes]
-        layers(*map(int, a[0].split("-")), int(a[2]) if len(a) > 2 else 1000, int(a[3]) if len(a) > 3 else 3)
+        layers(*map(int, a[0].split("-")), int(a[2]) if len(a) > 2 else 1000, int(a[3]) if len(a) > 3 else 3, "prefix" in a)
     main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 1000, int(a[3]) if len(a) > 3 else 8)
