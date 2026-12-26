@@ -64,6 +64,8 @@ def streamed_block(layer, x):
             for part in x.split(2048):
                 part.copy_(layer(part[None], past_key_values=cache)[0])
     elif layer.block_type == "full_attention":
+        if len(x) > 65536:
+            return grouped_attention(layer, x)
         # Force the memory-linear CPU kernel. The math backend would allocate
         # attention scores of shape [1,32,T,T], already 128 GiB at T=32768.
         with patch("transformers.integrations.sdpa_attention.use_gqa_in_sdpa", return_value=False):
@@ -72,4 +74,33 @@ def streamed_block(layer, x):
     else:
         for part in x.split(32768):
             part.copy_(layer(part[None])[0])
+    return x
+
+
+def grouped_attention(layer, x, block=8192):
+    """Same causal SDPA per query-head group, bounding scratch at million-token length."""
+    attn = layer.mixer
+    length = len(x)
+    q = x.new_empty(length, 32, 128)
+    k = x.new_empty(length, 2, 128)
+    v = torch.empty_like(k)
+    for start in range(0, length, block):
+        sl = slice(start, start + block)
+        norm = layer.norm(x[sl])
+        for proj, dest in ((attn.q_proj, q), (attn.k_proj, k), (attn.v_proj, v)):
+            dest[sl].copy_(proj(norm).reshape_as(dest[sl]))
+    # Each group of 16 queries shares one KV head. Limit temporary SDPA
+    # output to 4 heads (2 GiB for 1M tokens) and reuse Q storage.
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.FLASH_ATTENTION):
+        for start in range(0, 32, 4):
+            query = q[:, start : start + 4].transpose(0, 1).unsqueeze(0)
+            j = start // 16
+            keys = k[:, j].expand(1, 4, -1, -1)
+            values = v[:, j].expand(1, 4, -1, -1)
+            result = F.scaled_dot_product_attention(query, keys, values, is_causal=True, scale=attn.scaling)
+            query.copy_(result)
+            del result
+    for start in range(0, length, block):
+        sl = slice(start, start + block)
+        x[sl].add_(attn.o_proj(q[sl].flatten(1)))
     return x

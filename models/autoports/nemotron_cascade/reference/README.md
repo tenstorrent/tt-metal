@@ -1,0 +1,63 @@
+# Cascade CPU accuracy reference
+
+The reference loads the original 13 safetensors shards at revision
+`382ac0c782af4bf77e1648df08cbfd219b99dcf1`. A single Hugging Face
+Nemotron-H block is materialized in fp32 at a time. Strict loading covers
+each parameter, including router correction biases and both expert projections.
+The checkpoint's Mamba configuration specifies `mamba_dt_limit=(0, inf)`.
+The installed Transformers 5.16.1 mixer instead applies the initialization
+lower bound of 0.001 to prefill, so the reference restores the checkpoint limit.
+Attention is causal, without a rotary embedding. Each Mamba norm covers 512
+channels after SiLU gating. The CPU environment has PyTorch 2.11.0+cpu.
+
+Run from the checkout root with the pinned environment active. The output
+directory is local scratch. The replay command opens all four devices and
+must run under the job wrapper after committing.
+
+```bash
+W=$(echo ../hf/hub/models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B/snapshots/382ac0c*)
+D=/tmp/cascade-reference
+mkdir -p "$D"
+R=models/autoports/nemotron_cascade/reference
+python "$R/goldens.py" "$W" "$D/short.pt"
+python "$R/trajectory.py" "$W" "$D/agent.pt" --context 512 --steps 512 --threads 3
+python "$R/trajectory.py" "$W" "$D/long.pt"
+python "$R/trajectory.py" "$W" "$D/max.pt" --context 1048192 --steps 384
+python "$R/../job.py" --timeout 7200 --idle 900 -- python -m models.autoports.nemotron_cascade.reference.compare "$D/short.pt" "$D/agent.pt" "$D/long.pt" "$D/max.pt"
+```
+
+The 128-token reasoning sample stores all 53 residual stream boundaries and
+all next-token logits. The longer trajectories use deterministic synthetic
+code reviews with generated numeric inputs, a tool call, tool response and
+a worked answer per turn. Score masks exclude logits predicting tool tokens.
+The short trajectory has 479 scored positions out of 513. The 32768-token
+prefill and 384 decode steps have 358 scored positions out of 385. The
+maximum trajectory uses 1048192 + 384 to end at the context limit. Logit
+positions are zero-based. The first row is the last prefill logit. The
+adapter replay checks both cold chunks and a second run split inside a chunk,
+and reports KL(fp32 || candidate) in nats and top-1 agreement. A split within
+a live request checks continuation state. It does not exercise independent
+HTTP requests or persisted prefix caching.
+
+## CPU validation and time
+
+Initial estimate 0.5 agent-hours. Work started 01:40:30 UTC 2026-12-26.
+The 128-token run took 25.22 s. The long run started at 01:43:44 UTC
+and took 475.59 s. The 512-token prompt run took 49.81 s with three
+threads. All 52 layers and logits were finite in each run. CPU artifact
+production used 0.20 elapsed hours overlapping development of the TT kernel.
+Source commit db6e4230748 includes the short and 32K implementations.
+
+For long texts, HF's SSD contraction would allocate intermediate tensors
+proportional to sequence length times chunk size times head count times
+state size. The CPU reference uses 128-token batched matrix products and
+propagates the fp32 SSM matrix at chunk boundaries. The largest isolated
+relative L2 error over the 23 Mamba blocks was 1.38e-7 versus the stock
+HF contraction on the 128-token goldens. A 2099-token layer-zero run
+crossing the 2048-token cache boundary had relative error 1.09e-7.
+The six attention blocks gave bit-identical results on the goldens with
+the memory-linear SDPA backend. Above 65536 tokens the CPU path processes
+four query heads at a time with their correct KV group, reusing the query
+buffer. This also agreed exactly on all six attention blocks at 128 tokens.
+The 1M run projects to roughly 31 host hours at the observed 32K rate,
+scaling the six attention blocks quadratically and the rest linearly.
