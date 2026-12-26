@@ -130,26 +130,32 @@ DEVICE_PERF_EXPECTATIONS = {
     },
     "vae_decode_1024x1024": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (561.13M..561.89M)
-        "wormhole": 561_509_000,
+        # HiFi2 VAE convs: estimate, 561_509_000 x 1.199 (HiFi2/LoFi measured with this test on one card)
+        "wormhole": 673_342_000,
         # median of 5 bh_p150 CI runs 2026-12-14 after #69408 (201.07M..201.28M)
         # CI runs 49219634450..49219748680
-        "blackhole": 201_104_000,
+        # HiFi2 VAE convs: estimate, 201_104_000 x 1.087 (HiFi2/LoFi measured with this test on one card)
+        "blackhole": 218_551_000,
     },
     "vae_decode_512x512": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (137.484M..137.484M)
-        "wormhole": 137_484_000,
+        # HiFi2 VAE convs: estimate, 137_484_000 x 1.202 (HiFi2/LoFi measured with this test on one card)
+        "wormhole": 165_253_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_encode_1024x1024": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (265.39M..265.66M)
-        "wormhole": 265_525_000,
+        # HiFi2 VAE convs: estimate, 265_525_000 x 1.183 (HiFi2/LoFi measured with this test on one card)
+        "wormhole": 314_142_000,
         # median of 5 bh_p150 CI runs 2026-12-14 after #69408 (103.61M..103.79M)
         # CI runs 49219634450..49219748680
-        "blackhole": 103_701_000,
+        # HiFi2 VAE convs: estimate, 103_701_000 x 1.079 (HiFi2/LoFi measured with this test on one card)
+        "blackhole": 111_904_000,
     },
     "vae_encode_512x512": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (63.76M..63.84M)
-        "wormhole": 63_800_000,
+        # HiFi2 VAE convs: estimate, 63_800_000 x 1.184 (HiFi2/LoFi measured with this test on one card)
+        "wormhole": 75_543_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "clip_encoder_1": {
