@@ -138,10 +138,6 @@ OUTLINE convolve(uint32_t side, uint32_t l, uint32_t cv, bool emit) {
             add_binary_tile(0, 4, 0, c::TOP);
             add_binary_tile(1, 5, 1, c::TOP);
         }
-        if (!side) {
-            inverse(4);
-            scale(2, 4);
-        }
         c::begin_pack();
         if (side) {
             c::put(d::F32, d::X / 2 + i, 2);
@@ -155,15 +151,8 @@ OUTLINE convolve(uint32_t side, uint32_t l, uint32_t cv, bool emit) {
         c::push(d::T_OUT);
     }
 }
-// HN = x * gain; x is on every strip: convolution kernels DK = x @ KP / rms(x); first convolution of HN / rms(x), out to the strips
+// x is on every strip: convolution kernels DK = x @ KP / rms(x); HN = x * gain / rms(x); first convolution, out to the strips
 OUTLINE prologue(uint32_t l, uint32_t cv) {
-    for (uint32_t b = 0; b < d::HC; b += 4) {  // while the slices travel: only 1 / rms is missing, the first convolution multiplies by it
-        tile_regs_acquire();
-        gained(d::X / 2 + b, l, d::ROW_GAIN + cv, b);
-        c::begin_pack();
-        c::put(d::A16, d::HT0 + b, 4);
-        tile_regs_release();
-    }
     matmul<d::WA, UA, d::HT, 2>(H);
     landed(d::HT);
     c::take(d::T_EV);
@@ -174,9 +163,18 @@ OUTLINE prologue(uint32_t l, uint32_t cv) {
     c::begin_pack();
     c::put(d::A16, d::DK, 2);
     tile_regs_release();
+    for (uint32_t b = 0; b < d::HC; b += 4) {
+        tile_regs_acquire();
+        gained(d::X / 2 + b, l, d::ROW_GAIN + cv, b);
+        inverse(4);
+        scale(4, 4);
+        c::begin_pack();
+        c::put(d::A16, d::HT0 + b, 4);
+        tile_regs_release();
+    }
+    ++n_inv;
     c::fence();
     convolve(0, l, cv, true);
-    ++n_inv;
 }
 void attention(uint32_t l) {
     prologue(l, 0);
