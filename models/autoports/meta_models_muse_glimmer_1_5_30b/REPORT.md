@@ -1,4 +1,4 @@
-**Status:** current item: drafter for up to 8 users (room for 8 groups, a race in its head), 32-row speculation program | started: 2026-12-26T17:36Z | next: build b10 with all short checks, gated evals on the final build | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: serve build b10 (speculation for up to 16 users, faster norms), all short checks and the full sweep | started: 2026-12-26T19:14Z | next: gated evals on build b10 | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -49,6 +49,11 @@ Class: the test asks more than the API promises on this text. It still counts as
 
 **5 to 8 users (8c24fca0156, after b8):** 8 groups of 2 rows with one draft each. Expected 85 tokens/s per user against 65 plain, from the acceptance; measured on the same prompts 1.82 tokens per cycle of 19.8 ms, 10.9 ms per token: 92 tokens/s per user. Bit-equal
 to plain decoding (DESIGN.md). Estimated 1 h, took 0.4 h. Off again the same hour, before any build served it: with 8 long requests the drafter put more KV blocks on a core than it has room for (found by reading the code; the 8-user case of tests/test_spec_deep.py hung the boards, 16:05Z). On again with a placement that bounds them (DRAFT.md).
+Back since build b10 with room for 8 groups (a579d478a1f; every context checked on the host, tests/test_draft_blocks.py).
+
+**5 to 16 users on 32 rows (build b10):** a second 16-row half in the same program: 16 groups of 2 rows for 9 to 16 users, 8 groups of 4 for 5 to 8. Bound before building: 25 to 29 ms per cycle at 4K; measured 28.0 / 31.0 / 43.5 / 156.8 ms at
+4K / 32K / 131K / 1M for 16 groups, 27.2 / 28.6 / 35.6 / 97.8 for 8 (tests/test_lanes.py). Same bits as one-row steps up to 1M (test_verify.py 32). Expected 15.3 / 16.9 / 23.9 ms per token for 16 users at 1.82 tokens per cycle, against 16.3 / 19.8 / 31
+plain. Estimated 3 to 6 h, took about 2. The same work found 0.3 ms per plain 16-row step: the norms' root waits for the last row's sums only (4d9c6cd4160, same bits).
 
 ## Long evals
 | eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
@@ -117,6 +122,9 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 | 131072 | 22.95 | 8.43 | 37 % |
 
 ## Defects found and fixed in the model
+- **A race in the drafter, every build with speculation up to b9** (texts right; found 2026-12-26 17:13Z by comparing repeated runs, fixed in 29e4e29915b). The collector told the first group of cores that a gather was complete before the second group had been sent
+  the same buffer; a stream with nothing to compute could overwrite its slice in between. The drafter's stored K, V of two layers were then slightly wrong for one cycle, about once in 1000 cycles, and a few drafts differed. 2 odd runs of 60
+  before the fix, 0 of 250 (10250 cycles) after it, and every text in all runs equal to plain decoding (tests/test_draft_repeat.py). The decode program's collector has the same loop; by reading, it is not exposed.
 - **A request could get another request's length limit** (every build with speculation, b4 to b8; found 2026-12-26 15:43Z by a host test, fixed in 2f9fa030a7a). The speculator looked up a request by position and last token only. Two
   requests at the same position with the same token (say, the same prompt sent twice at once with different `max_tokens`) could swap limits, and the longer one could get a token 0 inside its text. Not seen in a served
   check: the probe's and the evals' requests that run side by side differ or have equal limits. Now matched by the batch row the answer was given for; `test_twins_keep_their_own_limits` fails without the fix.
@@ -347,3 +355,4 @@ the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Bl
 - current item: serve build b8 (faster prefill attention, logit_bias and min_p beside speculation), all short checks | started: 2026-12-26T14:33Z
 - current item: KV blocks spread over the DRAM banks, speculation for up to 8 users | started: 2026-12-26T15:27Z
 - current item: serve build b9 (KV blocks spread over the banks), all short checks and a sweep on the used server | started: 2026-12-26T16:35Z
+- current item: drafter for up to 8 users (room for 8 groups, a race in its head), 32-row speculation program | started: 2026-12-26T17:36Z
