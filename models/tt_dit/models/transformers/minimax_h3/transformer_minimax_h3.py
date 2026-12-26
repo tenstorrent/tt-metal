@@ -752,3 +752,9 @@ class MiniMaxH3Transformer3DModel(Module):
         """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""
         for block in self.transformer_blocks:
             block.attn.set_vsa_prepass(prepass)
+
+    def set_static_block_routing(self, routing: dict | None) -> None:
+        """Bind one host-made block mask to every block's attention (`MiniMaxH3Attention.set_static_block_routing`);
+        None restores the dense ring attention. The token refiner's attention is local and is left alone."""
+        for block in self.transformer_blocks:
+            block.attn.set_static_block_routing(routing)
