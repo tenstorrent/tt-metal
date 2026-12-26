@@ -1,4 +1,4 @@
-Status: current: server session 5 on 0c4763cf7d0: drafter on (checks, 22 API tests, speed, SWE short, GPQA-10), then off for the same speed points | started at: 2026-12-26T19:45:00Z | next: accuracy at 131072 on the boards | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: two users in turns with the drafter (bits, speed), accuracy past 131072, end of the 1M table on the boards | started at: 2026-12-26T20:33:00Z | next: soak of the evals' build, accuracy at 131072 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -22,7 +22,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 | Users at once | 16 | 16 | 9ce1b20a885 |
 | Context per request | 131072 at least, 1048576 where accuracy holds | a 131,072-token prompt is served; accuracy there: reference running | 9ce1b20a885 |
 | Shared KV pool | 1,048,576 tokens | 1,572,864 | 9ce1b20a885 |
-| Mixed load, 16 users decoding while 32768-token prompts arrive | nobody below 5 tok/s | not run | - |
+| Mixed load, 16 users decoding while 32768-token prompts arrive | nobody below 5 tok/s | slowest 6.0 tok/s, 0 of 97 windows of 2 s below 5 | 0c4763cf7d0 |
 
 ## 1. Decode
 
@@ -81,7 +81,7 @@ Server settings as shipped (thinking on, temperature 0.9). 9ce1b20a885: 2026-12-
 | 128 in / 128 out, 1 user, 5 requests | 161.6 tok/s, first token 81.4 ms: COMPLETE | 261.2 tok/s, 84.5 ms: COMPLETE |
 | the same, 100 requests in a row | 161.5 tok/s, 80.4 ms | 254.8 tok/s, 83.1 ms |
 | 1 and 16 users by prompt length (`serve/checks/sweep.py`) | not run | table below |
-| 16 users while 32768-token prompts arrive (`serve/checks/mixed_load.py`) | not run | in this session |
+| 16 users while 32768-token prompts arrive (`serve/checks/mixed_load.py`) | not run | active users 23.2 tok/s on average, slowest 6.0 (0 of 97 windows of 2 s below 5), longest gap 0.49 s; the new prompts' first token after 18.6 s on average, 26.3 at most: 11.8 waiting for a slot, 6.8 reading |
 
 One token a step has a floor of 4.79 ms = 209 tok/s; the drafter passes it because one pass of the model gives several tokens (3.19 a round of 12.96 ms over the first 13,652 rounds of the session). The 128/128
 prompts are random tokens; what the drafter gains depends on the text, so the sweep on real text is the figure to go by.
