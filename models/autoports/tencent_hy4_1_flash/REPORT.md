@@ -337,7 +337,11 @@ Verify pass of the drafter (not served yet), all four own_* texts, passes of 4 a
 95.69 over 11,188 positions; below 2048 0.0177 / 95.77, from 2048 on 0.0158 / 95.57: inside the bounds, and as the two served programs (0.0167 / 95.64 and 0.0169 / 95.69).
 Paired by position with the one-user program: together KL +0.00023 (95% interval +0.00001 to +0.00045), top-1 +0.05 points; from 2048 on +0.00052 (+0.00016 to
 +0.00089), which comes from own_quantum (+0.00116, +0.00042 to +0.00190; the other texts contain 0): cause open. Changes between one user, pass, 16 users and prefill:
-12 of 12 bit for bit (log 1226_140008). The drafter's own program hung in its first run (1226_135945); a fault found in the code is fixed (dd73cdf633f), rerun queued.
+12 of 12 bit for bit (log 1226_140008). The drafter's own program hung in its first run (1226_135945); a fault found in the code is fixed (dd73cdf633f), and the rerun is right (1226_140937):
+the token streams of rounds with 2 and 4 drafts are those of single rows, greedy and at temperature 0.9 (160 tokens each, one text, past 2048). Measured there: greedy
+183 (4 drafts) and 186 tok/s (2 drafts), at 0.9 133 and 166, against about 160 without drafts; the 222-244 tok/s calculated before were too high. The pass takes 8.96 /
+10.42 / 13.54 / 20.31 ms for 1 / 2 / 4 / 8 rows at 2520 (4 rows were 11.88 before the K cores' multicasts became single writes); all 80 positions bit for bit the same
+for any number of rows (1226_140943). It is served only if it brings at least 10% at temperature 0.9.
 
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
 (found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
