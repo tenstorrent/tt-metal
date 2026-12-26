@@ -510,6 +510,25 @@ Floors: tools/prefill_floor.py; for the choice of experts two instructions per k
 floor is P5's, with the links: 0.46 ms a layer at position 0 and 0.79 from 2048 on (8.7 ms for 11 layers), DRAM not counted; the 1.5 and
 3.0 ms that stood here first were the FPU alone. Alone it takes 6.7 to 6.9 ms a layer at 2048-4095.
 
+### Experts at 2048 tokens: more room for the output does not help (p_finb1, probe 877e393d075, 26.12. 09:56)
+
+The stage takes about 1.8 ms a layer against a DRAM floor of 1.0. Its workers wait for room in the inbox of the adder cores before
+they send rows. A larger inbox, and a second block of 32 rows in the workers' output buffer, on one opening of the boards; layer 2,
+mixed4k, two runs each, us:
+
+| Inbox, rows | Output, blocks | Stage, slowest chip | Stage, mean of chips | Waiting for room, mean worker | Last weights used, mean worker | Last weights used, last worker |
+|---|---|---|---|---|---|---|
+| 32 (as built) | 1 (as built) | 1838, 1810 | 1797, 1795 | 346, 328 | 1711, 1719 | 1834, 1804 |
+| 64 | 1 | 1843, 1822 | 1801, 1787 | 249, 242 | 1721, 1713 | 1840, 1816 |
+| 128 | 1 | 1887, 1819 | 1811, 1787 | 174, 166 | 1705, 1702 | 1885, 1816 |
+| 32 | 2 | 1817, 1780 | 1777, 1770 | 647, 644 | 1665, 1659 | 1813, 1772 |
+| 128 | 2 | 1817, 1829 | 1754, 1737 | 206, 207 | 1644, 1627 | 1811, 1822 |
+
+At 512 tokens 32 rows take 1198 and 1216 us, 128 rows 1205 and 1253; at 128 tokens 968 and 963 against 949 and 961. All runs give the
+same error (max 4.8e-3 at 2048). The waiting for room halves, but the last worker ends no earlier, and it sets the time. The inbox
+stays at 32 rows: 128 would cost 288 KB on the 32 bank-side cores. A simulation of the stage had predicted 105 us less; it has the last
+worker 40 us behind the mean, the boards 85 to 195. Its bounds are not used until it reproduces this. Why the last worker is late: open.
+
 ### Long prompts: what a chunk is expected to cost behind token 2048 (written before p_lengths has run)
 
 One layer alone, chunk of 2048, sum of the four passes, us: position 0: 4,110; position 2048: 6,700 to 6,960 (12 runs). So the second
