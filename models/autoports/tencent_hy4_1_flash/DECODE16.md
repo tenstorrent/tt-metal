@@ -43,7 +43,7 @@ The host writes flag and rows to the hub only (`EVR + g EVS`); its own multicast
 dispatcher's. The hub waits for the feed number (all bits set: the host's loop has ended) and sends the 48 KB of the layer at hand to
 all cores at `EVB`, a different address than its own copy. Each W core lays out its chip's quarter as tiles.
 
-## Sparse attention for 16 users (12 layers; design, not built)
+## Sparse attention for 16 users (12 layers; first version built, second designed)
 DRAM state is the one-user program's, unchanged (`d_map.h`): group g on chip g % 4, latents and keys in pool pages through the slot's
 page table, unfinished groups' token keys per slot, slot and position from the header. An inactive row (position -1) runs no job.
 
@@ -57,12 +57,13 @@ Floor per chip and layer, 16 users with more than 2048 tokens each:
 | sum | 58 / 66 / 92 | |
 
 **First version: users one after the other on the one-user kernels.** The 24 cores of the one-user program's two boxes run `d_*` as
-they are (included, not edited), job number 16 x item + row; the first 16 are also the window K cores. New are the edges:
-- in: W cores -> owners as for the window layers (kv_a: latent 512, rotary 64, token key 128, head weights 16 values; the index query: 512 per chip), one row per user; user core u norms and turns its token,
-  writes it to the pool, and holds the user's index query, head weights, token key and query until its job starts;
-- order: a job starts when all 24 cores are done with the one before (their input areas are single), so user u's core sends only then;
-- out: the four chips' sums of head h go to the W cores of the owner chip, one area per user (4 x 1088 B x 16 = 68 KB per W core), which
-  divide and go on with gate and o_proj for all rows at once, as in a window layer.
+they are (included, not edited), one job per active user; the first 16 are also the window K cores. New are the edges:
+- in: every W core holds the 16 rows of its part of kv_a, index query and head queries, and sends a user's row to where the one-user
+  program's W cores put theirs (dec_w_io.cpp). The query's rms factor comes from the user cores through the hub, with the query;
+- order: the input areas of the 24 cores are single, so a job is sent when all of them have reported the one before (S_KJ on K core 0,
+  S_GO to the W and window cores) and its four partial sums have arrived (S_DO);
+- out: the four chips' sums of head h go to the W cores of the owner chip, one area per user (4352 B x 16 = 68 KB per W core), which
+  divide while the next job runs, and go on with gate and o_proj for all rows at once, as in a window layer.
 A user's arithmetic is that of a job alone, so rows and neighbours cannot matter.
 Time: head about 20 us, 16 jobs of about 28 us (one-user block at position 4095: input to columns sent), tail about 62 us (window layer:
 o to next input): **about 530 us per item**, 6.4 ms per step for 12.
@@ -77,8 +78,9 @@ o to next input): **about 530 us per item**, 6.4 ms per step for 12.
 Time, estimated: query 20, scores 9, lists 16-20, latents and attention 30, exchange 8, tail 62: **about 150 us per item** at 32K, 4.6 ms per
 step less than the first version. The tail is shared with the window layers.
 
-Risks: code space of the W cores (69.5 of 70.7 KB before the sparse kind; needs one shared matmul as `mm_any` in dec_w_c.cpp), L1 of the
-first 16 K cores (window latents 640 KB, sparse block 816 KB: its constants must be moved out of the way in an own copy of the map).
+Code space of the W cores: 63.8 of 70.7 KB with the sparse kind, since all plain products share one function (`mm_any`, 12.7 KB less;
+it needs `noclone`, else the compiler makes a copy per shape). L1 of the first 16 K cores: the sparse block keeps the one-user map's
+places, the window latents (640 KB) are split around its constants (KL, KL2 in u.hpp).
 
 | Step | Estimated h |
 |---|---|
@@ -101,6 +103,8 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | K cores in the program: rings in DRAM, latents through owners and user cores | 2 | 0.4 | - | SWA item without stand-in, o within 6.5e-3 of the reference, rings exact, 120 us |
 | Whole layers (SWA + experts) chained in the test | 0.3 | 0.1 | - | layers 2-4 pass, 528 us per layer at 157 experts (DRAM about 420) |
 | Experts dealt by rank in the union, exact sums, reads start before the weights | 0.7 | 0.6 | 37 us per MoE item (1.5 ms per step): spread of the readers' ends 53-105 us, head 6 us | spread 1.5 us, head 30 -> 23.7 us, 1.96 us per expert (DRAM 1.944) |
+| Window attention: query norm as a factor of the scores' exponent, results streamed to the owners, four units scored at once | 0.5 | 0.6 | about 29 us per item | 120 -> 98-102 us alone; layers 2-4 chained 528 -> 492 us per layer at 156 experts (DRAM 316 of it) |
+| Sparse attention, first version: jobs on the one-user kernels, W and lane edges, class SixteenUsers, test of whole steps | 2.5 | 0.4 so far | 530 us per item | first run: no stall, pool writes exact; query wrong (packer not set for its format), fixed, not yet run again |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the
