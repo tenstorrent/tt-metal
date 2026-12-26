@@ -436,3 +436,61 @@ One zero-shot streamed chat request per problem, thinking at the model default, 
 Run the ten tasks at once. Use 14 concurrent users for 198. Their combined maximum generated length is 917,504 tokens, leaving 131,072 of the shared million-token KV pool for prompts and alignment. From the kit's Nemotron median outputs by level, approximate 100,500 generated tokens across the short set and 2.08M across all 198 before allowing for the long tail. At 200–350 aggregate tokens/s the median-based work estimate is 5–8 minutes for ten and 1.7–2.9 hours for all 198. A few long replies and JIT make these underestimates. Allow about 15–45 minutes for the short test and refine the full-suite estimate after seeing actual answer lengths.
 
 Estimate 0.08 h for the integration, actual 14:17:46–14:20:26 UTC (0.044 h) including commits and testing alongside the τ³ startup. Both launcher choices, all 208 question constructions and final-line grading checks passed. An isolated loopback fixture exercised 10 and 198 streaming responses at 10 and 14 concurrent users. Every call had the requested content, usage, TTFT and finish reason. These were client tests without a model or score.
+
+## Text simulator validation on db4ecd5fea7
+
+The run in `20261226-141753-db4ecd5fea7` used the frozen a4140bf052e client. This is the text-only τ³ protocol described above, six independent stock workers, 20 sampled tasks and one trial each. Both speakers use the same model, full thinking, temperature 1 and top-p 0.95. Same-speaker history is retained as described above. Cascade 3 is also the assertion judge at temperature 0. The card reports 72.9% without naming matching simulator settings. The choice of agent pairing, local judge, single trial, sample, precise caps, temperatures, seeds and the extra client-side history retention are comparison limitations.
+
+**Incomplete.** The stock simulator returned nine positive rewards, eight zeroes and three infrastructure exceptions after retries, so the 20-task score is undefined. No pass threshold applies. The two diagnostics below show Wilson 95% intervals. The conservative fraction counts every unresolved case against all attempts. The valid-only fraction excludes the three unresolved cases. Neither supplies a complete score against the card.
+
+| Scope | Conservative | Valid only |
+|---|---|---|
+| All | 9/20, 45.00% [25.82, 65.79] | 9/17, 52.94% [30.96, 73.83] |
+| Airline | 3/4, 75.00% [30.06, 95.44] | 3/4, 75.00% [30.06, 95.44] |
+| Retail | 3/8, 37.50% [13.68, 69.43] | 3/6, 50.00% [18.76, 81.24] |
+| Telecom | 3/8, 37.50% [13.68, 69.43] | 3/7, 42.86% [15.82, 74.95] |
+
+Call counts and elapsed times include retries and grading. The index refers to the frozen order in `tau/run.json`. Run `python review_tau.py /tmp/nemotron-cascade-qb2/20261226-141753-db4ecd5fea7/tau` to verify the trial seeds, histories, grades and retry equality.
+
+| Index | Domain or ID | Outcome | Seconds | Calls | Generated IDs | Evidence |
+|---:|---|---|---:|---:|---:|---|
+| 0 | airline/15 | Pass | 286.9 | 26 | 17,958 | DB and communication passed |
+| 1 | airline/29 | Miss | 518.8 | 19 | 32,172 | DB mismatch on replacement booking after cancellation |
+| 2 | airline/17 | Pass | 204.1 | 18 | 12,887 | DB and communication passed |
+| 3 | airline/32 | Pass | 330.5 | 27 | 20,620 | DB and communication passed |
+| 4 | retail/99 | Pass | 334.5 | 24 | 20,886 | DB and natural-language checks passed |
+| 5 | retail/39 | Miss | 149.0 | 21 | 9,413 | Handoff without address change, DB and natural-language checks failed |
+| 6 | retail/11 | Pass | 97.2 | 19 | 5,777 | DB and natural-language checks passed |
+| 7 | retail/18 | Incomplete | 36.7 | 16 | 1,748 | Agent empty stop, four identical attempts |
+| 8 | retail/29 | Pass | 333.4 | 56 | 19,433 | Two exchanges. Long repeated farewells followed by a valid stop. DB and assertion passed |
+| 9 | retail/112 | Miss | 211.6 | 24 | 12,862 | Handoff without three required changes, DB mismatch |
+| 10 | retail/87 | Incomplete | 1149.2 | 412 | 82,024 | User reasoning alone, four identical attempts |
+| 11 | retail/64 | Miss | 166.5 | 18 | 9,912 | DB mismatch, exchange absent and pending-order item arguments unmatched |
+| 12 | telecom | Miss | 780.3 | 174 | 47,602 | Step limit during repeated closings |
+| 13 | telecom | Pass | 243.4 | 42 | 13,568 | All three environment checks passed |
+| 14 | telecom | Pass | 188.5 | 40 | 10,350 | All three environment checks passed |
+| 15 | telecom | Miss | 255.9 | 25 | 14,440 | Environment passed, required handoff absent |
+| 16 | telecom | Miss | 152.9 | 31 | 8,506 | Tenth failed tool call |
+| 17 | telecom | Miss | 562.6 | 183 | 38,149 | Step limit during repeated closings |
+| 18 | telecom | Incomplete | 1327.5 | 436 | 157,108 | User reasoning alone, four identical attempts |
+| 19 | telecom | Pass | 248.8 | 40 | 15,099 | All three environment checks passed |
+
+The run took 2,028.616 s. Mean first token was 242.39 ms. Active output was 78.103 tokens/s per user and 310.765 total. End-to-end throughput was 45.229 per slot and 271.374 total. Client and server counted the same 550,514 output IDs and 25,753,318 prompt IDs. Of those prompt IDs, 24,712,960 were cached (95.96%). All 1,040,358 uncached IDs were submitted once. The 556 logged chunks for 175 requests covered 457,428 IDs without gaps or repetition. No generated history was replayed. No preemptions or host samples occurred across 202,080 decode steps and 1,651 final prompt rows. The 2,007 prefill intervals summed after union to 259.200 s. Decode took 1,754.388 s. Their overlap was 46.765 s, leaving 1,966.822 s active and 61.794 s outside both. Prefill represented 12.87% of summed phase time. The uncovered host gap averaged 0.05888 ms across 200,107 eligible step pairs.
+
+All 1,651 requests completed successfully at HTTP level. None hit an output cap or showed an intra-response repetition or suspect-text flag. The 854 agent calls, 795 user calls and two judge calls had the intended temperatures. All 41,396 prior reasoning entries were reproduced independently. The three invalid tasks each exhausted the same three retries. Their final statuses match those on the first attempt. Every corresponding call matched across retries on decoded reasoning, content, tool name and arguments, token counts, seed, speaker and count of restored entries. Repeated attempts alone generated 180,660 IDs. The stock seed policy means retries can repeat invalid responses on a deterministic server.
+
+### Reproduction and residual stops
+
+In stock tau2-bench v1.0.1, `runner/batch.py` lines 517–518 seed the generator from TextRunConfig and draw one integer in [0, 1000000] per trial. We supplied the frozen 20261226 plus the zero-based task index. Lines 655 and 676 retain that value across automatic retries via `runner/progress.py`. Lines 527–528 of `orchestrator/orchestrator.py` use the same seed for both speakers. No retries were added or removed. New seeds for hallucination retries apply to full-duplex simulations only. The simulator treats an empty message as an infrastructure exception, including failures due to an empty model response.
+
+Run `python residual_tau.py /tmp/nemotron-cascade-qb2/20261226-141753-db4ecd5fea7 /tmp/db4-cpu.jsonl 105 101 512` from this directory to reconstruct the three probes. Each reply number is the zero-based record in replies.jsonl, including the endpoint probe. The script removes and reconstructs supplied reasoning independently and checks that the request matches exactly. It renders the entire original prompt and verifies its length against API usage. This build logged answer text and usage. The exact raw answer ID sequence is unavailable. Client 95c28b2c010 now requests these IDs only for local diagnosis, using the same mechanism as short Pro. The response sent to the simulator has the diagnostic fields removed. Both modes passed `check_tau.py`, including same-speaker history, replay IDs, seed preservation and task isolation. No grading, prompt, retry or server default changed.
+
+* **Task 7, retail/18.** The four attempts with seed 44973 each produced 437 tokens in four calls. Every corresponding turn had the same content, thoughts, tool names and token counts. The agent's initial 44-token turn, record 101, had no decoded reasoning. Its content plus EOS retokenizes to 43 IDs, or 44 with the closing thinking delimiter. FP32 on its 5,397-token prompt ranks that delimiter second with probability 0.111801 behind ID 1784 at 0.876889. Both are in the configured nucleus. The next agent turn stopped after one token on each attempt, records 105, 113, 122 and 130. No prior reasoning was available to restore on this side. With all 5,471 prompt tokens, FP32 ranks EOS ID 11 first with probability 0.597915 ahead of the delimiter at 0.323432, margin 0.614458 logits. The model can emit this invalid response even at reference precision.
+* **Task 10, retail/87.** The first 103 calls generated 20,506 IDs with seed 941997, including a long exchange of farewells. On user record 512 all 46 earlier user reasoning turns had been restored, and prompt length was 14,851. The call stopped after 93 generated IDs with no content or tool call. Reasoning retokenized to 92 IDs. At this reconstructed 14,943-token position, FP32 gave the closing delimiter 0.946707 probability and EOS ID 11 another 0.051985, margin 2.902037. The delimiter fell below the top-p cutoff alone, so EOS was in the sampling set. This does not establish the actual terminal ID.
+* **Task 16.** The agent used the available handoff function. The simulator then supplied its transfer stop marker as an undeclared tool name nine times, including one malformed doubled occurrence. The stock simulator requires the marker in content (`user/user_simulator.py`, line 194). Together with one earlier failed status call the run reached its ten-error limit and earned zero.
+
+CPU fixture adapter and validation 14:27:26–14:28:39 and 14:31:59–14:32:21 UTC, 0.026 h against 0.05 h estimated. CPU model execution is accounted for separately under reference work. Protocol diagnosis, replay capture and offline testing 14:32:31–14:34:50 UTC, 0.039 h against 0.08 h estimated.
+* **Task 18, telecom MMS.** The first 109 calls generated 39,277 IDs with seed 373251. User record 1231 had all 56 prior user reasoning turns restored and 32,031 prompt tokens. It stopped after 179 generated IDs without a tool or content. The retokenized thought has 178 IDs. As for task 10, this is consistent with a stop token before a closing delimiter. FP32 stop-position checks use a reconstructed suffix for both cases.
+* **Tasks 12 and 17, telecom.** Both reached 200 simulator steps during extended exchanges of closing remarks. Fresh request IDs, progressively longer prompts and changing prefix lengths distinguish the replies from repeated HTTP responses. In one ten-turn segment the assistant content and reasoning both repeated on every task 12 agent turn, even while the other speaker varied its phrasing. The evaluator awarded zero on both tasks.
+
+The original time estimate for the text rollout was 0.25–0.58 h. Actual measurement 0.564 h, inside a 0.616 h device job beginning at 14:17:53 UTC. The server closed cleanly after the shutdown signal at 14:54:45. The outer runner exited 1 because of incomplete simulation rewards. The original pre-restart launch was replaced before acquiring the device. Monitoring and post-run diagnosis 14:20:43–14:55:35 UTC (0.581 h, overlapping the run and attention work). The postprocessing audit script and table preparation took 0.043 h of that period against 0.08 h estimated.
