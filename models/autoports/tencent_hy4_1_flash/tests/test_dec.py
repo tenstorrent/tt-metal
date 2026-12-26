@@ -109,6 +109,7 @@ def head(tok):
 
 
 def main(l, what, tok, chain):
+    global ok
     g, ck = Golden("reason"), Checkpoint()
     st = lambda n: g.stage(l, n)[tok].numpy()
     hc = D.Hc(ck)
@@ -252,7 +253,9 @@ def times(d, tm, chain, kind):
                 ("topk: chosen", [r.topk], 0, 1), ("topk: weights sent", [r.topk], 0, 2), ("root: ids sent", [r.root], 0, 1), ("reader: ids here", r.W, 0, 0), ("W: shared expert done", r.W, 2, 2),
                 ("W: first expert starts", r.W, 2, 3), ("W: experts done", r.W, 2, 4), ("owner: experts' sums here", r.own[:24], 0, 1), ("lane: sum out", r.lanes, 1, 1), ("root: sum sent", [r.root], 0, 2),
                 ("W: sum here", r.W, 2, 5), ("W: up done", r.W, 2, 6)],
-        D.SWA: [("W: q_a, kv_a, gate done", r.W, 2, 1), ("root: q sent", [r.root], 0, 0), ("W: q here", r.W, 2, 2), ("W: scores' input done", r.W, 2, 3), ("W: latents here", r.W, 2, 4), ("W: o_proj done", r.W, 2, 5)],
+        D.SWA: [("root: q sent", [r.root], 0, 0), ("W: q here", r.W, 2, 2), ("lat: kv_a here", [r.lat], 0, 0), ("lat: token row sent", [r.lat], 0, 1), ("K: window read", r.k, 0, 0), ("K: token in window", r.k, 0, 1),
+                ("W: scores' input done", r.W, 2, 1), ("W io: scores' input sent", r.W, 1, 1), ("K: q tile here", r.k, 0, 4), ("K: scores issued", r.k, 0, 11), ("K: o packed", r.k, 0, 8), ("K: o sent", r.k, 0, 3),
+                ("W: gate done", r.W, 2, 3), ("W: latents here", r.W, 2, 4), ("W: o_proj done", r.W, 2, 5)],
     }.get(kind, [])
     rows += [("owner: sums here", r.own, 0, 3), ("owner: chip sum sent", r.own, 0, 4), ("owner: chips' sums here", r.own, 0, 5), ("owner: products done", r.own, 0, 6), ("root: all arrived", [r.root], 0, 3),
              ("root: summed", [r.root], 0, 4), ("root: scalars", [r.root], 0, 5), ("root: scalars sent", [r.root], 0, 6), ("owner: input sent", r.own, 0, 8), ("root: input sent", [r.root], 0, 7)]
