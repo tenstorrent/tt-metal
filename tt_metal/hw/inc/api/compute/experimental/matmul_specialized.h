@@ -113,48 +113,6 @@ ALWI void matmul_block_init(
 }
 
 /**
- * Experimental compile-time specialized single-k matmul_block.
- */
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    std::uint32_t kt_dim = 0,
-    bool transpose = false,
-    bool row_mop = false,
-    bool k_gt_1 = true>
-ALWI void matmul_block(
-    std::uint32_t in0_cb_id,
-    std::uint32_t in1_cb_id,
-    std::uint32_t in0_tile_index,
-    std::uint32_t in1_tile_index,
-    std::uint32_t idst,
-    std::uint32_t runtime_kt_dim = kt_dim,
-    std::uint32_t call_line = __builtin_LINE()) {
-#ifdef ARCH_BLACKHOLE
-    LLK_SAN_FUNCTION();
-    state_configure(in1_cb_id, in0_cb_id, call_line);
-#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    constexpr auto cfg = make_bh_matmul_cfg<ct_dim, rt_dim, kt_dim, transpose, row_mop, k_gt_1, MM_THROTTLE>();
-    UNPACK((llk_unpack_AB_matmul_block<cfg>(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, runtime_kt_dim)));
-    MATH((matmul_block_math_dynamic_throttle_static<ct_dim, rt_dim, kt_dim, transpose, row_mop, k_gt_1>(
-        in0_cb_id, in1_cb_id, idst, 1u)));
-#endif
-#else
-    ckernel::matmul_block<false>(
-        in0_cb_id,
-        in1_cb_id,
-        in0_tile_index,
-        in1_tile_index,
-        idst,
-        transpose ? 1u : 0u,
-        ct_dim,
-        rt_dim,
-        (kt_dim != 0) ? kt_dim : runtime_kt_dim,
-        call_line);
-#endif
-}
-
-/**
  * Experimental compile-time specialized fused multi-K-step matmul_block_k.
  * Hoists unpack CB/bank/tile-size/TMP_LO setup and math throttle check across all k_steps.
  */

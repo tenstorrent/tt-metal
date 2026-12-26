@@ -355,7 +355,7 @@ def test_matmul_block_static_f32_runtime_fmts(rt_dim, ct_dim, math_fidelity):
     )
 
 
-@pytest.mark.parametrize("mode", [3, 4])
+@pytest.mark.parametrize("mode", [3])
 @pytest.mark.parametrize(
     "rt_dim,ct_dim,dest_sync",
     [

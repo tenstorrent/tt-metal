@@ -325,7 +325,7 @@ def test_perf_matmul_block_static(perf_report, label, fmt, acc, sync, fid, rt, c
     _run_perf_pair(perf_report, 2, label, fmt, acc, sync, fid, rt=rt, ct=ct, kt=kt)
 
 
-@pytest.mark.parametrize("mode", [3, 4])
+@pytest.mark.parametrize("mode", [3])
 @pytest.mark.parametrize(
     "label,fmt,acc,sync,fid,rt,ct,kt",
     [

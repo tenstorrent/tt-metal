@@ -926,18 +926,6 @@ inline constexpr std::uint32_t matmul_spec_no_mop_linear_dst_stride(
     return stride;
 }
 
-inline void matmul_spec_validate_no_mop_contract(
-    const std::uint32_t in0_tile_r_dim = TILE_R_DIM,
-    const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
-    const std::uint32_t in1_tile_r_dim = TILE_R_DIM,
-    const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
-    const bool partial_face            = false)
-{
-    LLK_ASSERT(
-        in0_tile_r_dim == TILE_R_DIM && in0_tile_c_dim == TILE_C_DIM && in1_tile_r_dim == TILE_R_DIM && in1_tile_c_dim == TILE_C_DIM && !partial_face,
-        "Blackhole custom no-mop matmul currently supports only full 32x32 tiles with partial_face disabled");
-}
-
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool In1Alt = false, bool WriteBias = false>
 inline void matmul_spec_configure_addrmod_no_mop(
     const bool transpose,
@@ -1035,23 +1023,6 @@ inline void matmul_spec_configure_addrmod_no_mop(
         constexpr hal_lib::addr_mod::Math wrap_srcb {.srca = {.incr = 32, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
         hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, wrap_srcb, WriteBias>();
     }
-}
-
-template <MathFidelity math_fidelity = MathFidelity::LoFi, int THROTTLE_LEVEL = 0, bool In1Alt = false>
-inline void matmul_spec_configure_addrmod_reinit(
-    const bool transpose                        = false,
-    const std::uint32_t in0_tile_r_dim          = TILE_R_DIM,
-    const std::uint32_t in0_tile_c_dim          = TILE_C_DIM,
-    const std::uint32_t in1_tile_r_dim          = TILE_R_DIM,
-    const std::uint32_t in1_tile_c_dim          = TILE_C_DIM,
-    const bool partial_face                     = false,
-    [[maybe_unused]] const std::uint32_t ct_dim = 1,
-    [[maybe_unused]] const std::uint32_t rt_dim = 1)
-{
-    // Reinit must restore the address-modifier contract used by replay.
-    // Dynamic no-MOP never touches ADDR_MOD_6 in execute (keeps zero per-call FPU stalls); ADDR_MOD_5 rewinds dest.
-    matmul_spec_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL, In1Alt, false /*WriteBias*/>(
-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, 0u /*linear_dst_stride*/);
 }
 
 // Number of MVMULs (including the trailing fidelity/clear op) in the no-mop replay image for the given

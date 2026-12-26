@@ -110,15 +110,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             .dst_fmt   = SPEC_DST_FMT,
         };
         _llk_unpack_AB_matmul_block_init_<spec_cfg>(UNPACK_TRANSPOSE_FACES, KT_DIM, in0_tensor_shape, in1_tensor_shape);
-#if MATMUL_SPEC_MODE == 5
-        // Exercise lightweight unpack re-arm path before TILE_LOOP (matches SDPA mm_no_mop_reinit_short).
-        constexpr bool is_full_32x32 =
-            (in0_tile_r_dim == TILE_R_DIM) && (in0_tile_c_dim == TILE_C_DIM) && (in1_tile_r_dim == TILE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM);
-        _llk_unpack_AB_matmul_reinit_<0, 0, dest_sync, is_full_32x32>(
-            UNPACK_TRANSPOSE_FACES, SPEC_CT_DIM, SPEC_RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
-#endif
-#elif MATMUL_SPEC_MODE == 4
-        _llk_unpack_AB_matmul_init_<0, 0, dest_sync>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
 #endif
         PROFILER_SYNC();
     }
@@ -166,13 +157,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     };
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        _llk_unpack_AB_matmul_block_<spec_cfg>(
+                        _llk_unpack_AB_matmul_block_k_<spec_cfg>(
                             addr_a,
                             addr_b,
                             j /*tile_index_a*/,
                             j * SPEC_CT_DIM /*tile_index_b*/,
                             TILE_SIZE_UNPACK_B,
                             TILE_SIZE_UNPACK_B,
+                            1 /*k_steps*/,
+                            SPEC_CT_DIM /*in1_k_stride*/,
+                            1 /*in0_k_stride*/,
                             KT_DIM,
                             in0_tensor_shape,
                             in1_tensor_shape);
@@ -207,22 +201,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         KT_DIM,
                         in0_tensor_shape,
                         in1_tensor_shape);
-#elif MATMUL_SPEC_MODE == 4
-                    _llk_unpack_AB_matmul_k_<0, 0, dest_sync>(
-                        addr_a,
-                        addr_b,
-                        0 /*tile_index_a*/,
-                        0 /*tile_index_b*/,
-                        TILE_SIZE_UNPACK_B,
-                        TILE_SIZE_UNPACK_B,
-                        in0_tensor_shape,
-                        in1_tensor_shape,
-                        CT_DIM,
-                        RT_DIM,
-                        KT_DIM,
-                        KT_DIM /*k_steps*/,
-                        CT_DIM /*in1_k_stride*/,
-                        1 /*in0_k_stride*/);
 #endif
                 }
             }
@@ -278,8 +256,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             .dst_fmt   = SPEC_DST_FMT,
         };
         _llk_math_matmul_block_init_<spec_cfg>(UNPACK_TRANSPOSE_FACES, in0_tensor_shape, in1_tensor_shape);
-#elif MATMUL_SPEC_MODE == 4
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, false, dest_sync>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
 #elif MATMUL_SPEC_MODE == 5
         constexpr ckernel::MatmulConfig spec_cfg {
             .ct_dim    = SPEC_CT_DIM,
@@ -344,8 +320,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         .dst_fmt   = SPEC_DST_FMT,
                     };
                     _llk_math_matmul_block_<spec_cfg>(DST_INDEX, KT_DIM);
-#elif MATMUL_SPEC_MODE == 4
-                    _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, false>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
 #elif MATMUL_SPEC_MODE == 5
                     constexpr ckernel::MatmulConfig spec_cfg {
                         .ct_dim    = SPEC_CT_DIM,
