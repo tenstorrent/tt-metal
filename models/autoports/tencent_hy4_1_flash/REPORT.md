@@ -1,4 +1,4 @@
-Status: current: defect: prompts past 2048 tokens do not repeat bit for bit with prefill | started at: 2026-12-26T07:38:00Z | next: qualification again with prompts past 2048, then the server session | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: qualification of build 8c3ef958bc6 (decode fixed past 2048; prefill 128, 512, 2048) | started at: 2026-12-26T08:39:00Z | next: server session, 16-user speed sweep, long soak | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -254,13 +254,24 @@ Experts are counted in the last of 100 steps, ms are the mean of the 100. 32K is
 Above 4K each user's own 3840 tokens are repeated through the page table: all keys are read and scored, but it is not real long text.
 Gap at 32K, 6.7 ms, first split: fixed part of the experts 2.7, sparse attention 1.8, window attention 1.5, head and start 0.4, engram 0.3.
 
-## Defect: prefill past 2048 tokens does not repeat bit for bit (07:38Z, open)
+## Defect: decode past position 2048 did not repeat bit for bit (07:38Z to 08:39Z, fixed in 88d229b476c)
 
-p_big2048 on ee330d86fab: mixed4k with 2460 prompt tokens (2048 + 411 in a 512 chunk, tail by decode) gave other logits in 2 of 3 repeats; KL to fp32
-0.0077 (decode alone 0.0088), so accuracy does not show it. 3150, 1500, 513 and 129 tokens repeat. All repeat checks before used at most 1500
-tokens, so "qualified" above holds only up to there. Prefill is not served until the cause is found. The server session was stopped at its start.
-Possibly the same: the verify pass at 2040-2150, and the served prompts of 2048 and 2049 tokens that differed alone and together without prefill.
-2048-token chunks, first numbers of the whole model: 3150 tokens 716.6 ms, 1500 tokens 352.1 ms (417.7 with 512); 816 MB per chip with traces.
+Seen as prefill of 2460 tokens that gave other logits in 2 of 3 repeats. Prefill is not at fault: its whole state in DRAM is equal in 30 of 30 fills
+(2460, 3150, 2049, 1500 tokens, garbage written first). The one-user decode program was: from position 2048 on, all 20 of 20 rounds of the same 500
+steps differed (tests/test_repeat.py, 42 layers), logits by up to 20, up to 12 % of the top tokens; positions 1000-1499 were equal.
+Cause (found by the agent that wrote these kernels, by reading): the hub core multicasts the list of chosen token groups to all cores, itself included,
+rounded up to 16 bytes. If its own copy lands after it has added the token's own group, up to 3 old words overwrite that entry, and the new token
+attends to another group instead of the tokens just before it. Needs: no candidates left at the cut, a list length not a multiple of 4, a token that is
+not the first of its group. Direct proof (tests/test_choice.py): scores, histograms, cut and chosen groups right, only that entry wrong.
+Fix: the hub waits for its own copy. Also fixed on the way: 10 counts sent behind their data without a flush (c465b7f06c0; real, not the cause), and a
+send buffer for the histogram that a second round could overwrite (now two).
+After the fix: 0 of 30,000 positions differ (20 rounds at 1000-1499, 2060-2559, 3000-3499).
+Affected: everything measured with decode past position 2048 before 88d229b476c, one user and 16 users version 1: GPQA-10 of 05:22Z, the pair probe, the
+determinism check, accuracy past 2048 (own_* there: KL 0.0155, close to the simulation, but to be measured again). Version 2 of the 16 users sends its
+list another way. Why it was missed: rows and programs were compared within a step, repeats only up to 1500 tokens.
+Standing checks from here on: repeats of the same steps past 2048 (test_repeat.py), the soak with prompts of 2048, 2049 and 2460 tokens and the state.
+2048-token chunks, first numbers of the whole model: 8193 tokens 1514.8 ms, 7019 tokens 1483.9 ms, 3150 tokens 716.6 ms, 1500 tokens 352.1 ms (417.7
+with 512); 816 MB per chip with traces.
 
 ## Better rounding of the bfp4 experts: bound (08:00Z, host simulation)
 
