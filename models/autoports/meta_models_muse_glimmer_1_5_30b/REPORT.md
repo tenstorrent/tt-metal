@@ -126,6 +126,11 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 | 131072 | 22.95 | 8.43 | 37 % |
 
 ## Defects found and fixed in the model
+- **K, V stored in the wrong block at multiples of 8192 tokens, under speculation** (since 34d0fe80ae8: every build b4 to b10; found 2026-12-26 21:50Z by reading the kernel after a NaN in new code; fixed in a5e089cf685). In the 13 full-attention
+  layers up to 4 rows of a request share their blocks from 8192 tokens on. When these rows crossed a multiple of 8192, the ones before it were stored through the page-table entry 64 blocks further on. Where that entry is 0 (the null block)
+  the K, V of a few generated tokens were missing. The speculator's table was not cleared behind a request's blocks, so where the rows had held a request at least about 8192 tokens longer, the entry was an old block id: then **K, V of another
+  request, or of a cached prefix, could be overwritten**. Found by reading; no wrong served text is traced to it. tests/test_verify.py missed it because its one-row steps had just stored the right values in the same place; it now
+  stores wrong ones first. The long evals of b7 and b10 ran with this defect: they stand as measured, but the scores that count are those of the build with the fix.
 - **A race in the drafter, every build with speculation up to b9** (texts right; found 2026-12-26 17:13Z by comparing repeated runs, fixed in 29e4e29915b). The collector told the first group of cores that a gather was complete before the second group had been sent
   the same buffer; a stream with nothing to compute could overwrite its slice in between. The drafter's stored K, V of two layers were then slightly wrong for one cycle, about once in 1000 cycles, and a few drafts differed. 2 odd runs of 60
   before the fix, 0 of 250 (10250 cycles) after it, and every text in all runs equal to plain decoding (tests/test_draft_repeat.py). The decode program's collector has the same loop; by reading, it is not exposed.
