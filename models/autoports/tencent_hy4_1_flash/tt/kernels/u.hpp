@@ -17,8 +17,8 @@ enum Tab : uint32_t { T_KIND, T_CONST, T_SUB, T_STATIC, T_BURSTS, T_EXPERTS, T_F
 // semaphores (16 B apart): counters that only grow
 constexpr uint32_t S_X = 0, S_SRC = 480, S_H = 496;                                                                      // all; hub's scratch
 constexpr uint32_t S_Q = 16, S_PAIR = 32, S_OL = 48, S_GU = 64, S_MX = 80, S_ID = 96, S_MS = 112;                        // W
-constexpr uint32_t S_K = 128, S_IN = 144, S_IN2 = 160, S_EI = 176, S_NX = 192, S_ITEM = 208, S_FAB = 224;                // owner, FAB: 4 chips
-constexpr uint32_t S_SC = 288, S_G = 304;                                                                                // user core
+constexpr uint32_t S_K = 128, S_IN = 144, S_IN2 = 160, S_EI = 176, S_NX = 192, S_ITEM = 208;                             // owner
+constexpr uint32_t S_SC = 288, S_G = 304, S_HALF = 208;                                                                                // user core
 constexpr uint32_t S_XG = 144, S_QIN = 32, S_IDS = 48, S_MSG = 64, S_KM = 320, S_BW = 336, S_LX = 352, S_BEST = 416;      // hub, LX and BEST: 4 chips (Q, MX, ID, MS, K, SC, X, H are multicast: no other use of their addresses anywhere)
 constexpr uint32_t STUCK = 0x200, STATE = 0x280, STAMPS = 0x400;
 enum Who : uint32_t { DM0 = 0, DM1 = 1, TR = 2 };
@@ -33,7 +33,7 @@ constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_TOKEN = 16, MB_POS = 32, MB_SL
 constexpr uint32_t X = 0x2000;                               // 96 half tiles bf16
 constexpr uint32_t MX = 0x1A000, Q = MX, OL = MX + 0x8000;   // latents of the MoE: 48 half tiles; attention: normed query 32. OL: W only
 constexpr uint32_t SCORES = 0x26000, MS = 0x26000;           // 16 half tiles fp32; later in the item the experts' sum, 12 half tiles bf16
-constexpr uint32_t IDS = 0x2E000;                            // u16 [16][16] (0xFFFF: none), fp32 weights [16][16]
+constexpr uint32_t IDS = 0x2E000, IDS_BYTES = 1600;          // u16 [16][16] grouped by reader (id % 4), fp32 weights [16][16], u8 [16][4] ends of the groups
 constexpr uint32_t K = 0x2E800;                              // per user 512 B: rows 0-3 u_i, rows 4-7 k_i, repeated over 16 columns
 constexpr uint32_t ROPE = 0x30800;                           // full tiles [theta][cos, sin], 64 values per user
 constexpr uint32_t PARM = 0x34800;                           // fp32 tile, a face each: 1/T, noise (0 or 1), seed 0, seed 1; rows = users
@@ -54,17 +54,21 @@ constexpr uint32_t OKV = HIGH, OQB = OKV + 18 * H32, OG = OQB + 4 * H32, OV = OG
 constexpr uint32_t OPD = HIGH, DGI = OPD + 8 * H32;                                                          // layer 0
 constexpr uint32_t OBEST = HIGH, BESTW = OBEST + T32;                                                        // sampler
 // owners: 96 hidden values = 3 half tiles j. IN [j][W core], IN2 [j][8 banks, up projection, -], P [2][chip][j]
-constexpr uint32_t IN = PRIV, IN2 = IN + 3 * WS * H32, P = IN2 + 3 * 10 * H32, P2 = P + 2 * 4 * 3 * H16, PO = P2 + 4 * 2 * H16, XO = PO + 0x1000;
+// A packet between chips ends in 16 B whose first word is the item's number + 1: the same NoC write, so it lands last and tells
+// that the packet is there. (A fabric packet with an atomic of its own runs at less than half the rate.) PST, P2ST: room for a
+// packet of 3 and of 2 half tiles
+constexpr uint32_t PST = 3 * H16 + 64, P2ST = 2 * H16 + 64, TAIL = 16;
+constexpr uint32_t IN = PRIV, IN2 = IN + 3 * WS * H32, P = IN2 + 3 * 10 * H32, P2 = P + 2 * 4 * PST, PO = P2 + 4 * P2ST, XO = PO + 0x1000;
 constexpr uint32_t V = XO + 0x1000, VR = V + 6 * T32, WT = VR + 6 * T32, AH = WT + 6 * T32, SO = AH + 4 * H32;  // V [j][users 0-7, 8-15]: rows 4 u + stream
 constexpr uint32_t CO = SO + 4 * T32, CO_BYTES = 0x4800;  // two items' constants: F 3 tiles, N 3 half tiles (rows 0-3 output norm, 4-7 next norm, 8-11 score bias)
-constexpr uint32_t EI = CO + 2 * CO_BYTES, PE = EI + 5 * 3 * H32, ES = PE + 5 * 4 * 3 * H16, ECO = ES + 9 * T32;  // engram layers
+constexpr uint32_t EI = CO + 2 * CO_BYTES, PE = EI + 5 * 3 * H32, ES = PE + 5 * 4 * PST, SV = ES + 9 * T32, ECO = SV + 4 * T32;  // engram layers
 constexpr uint32_t ECO_BYTES = 6 * H32;  // per layer: j x [rows 0-3 nn, 4-7 scale gamma, 8-11 gamma, 12-15 b_4 / 4], j x [b_0..3 / 4]
 // user cores
-constexpr uint32_t GI = PRIV, GS = GI + WS * H16, UT = GS + T32, UO = UT + 4 * T32, TB = UO + T32, TO = TB + T32, TIDS = TO + T32, UK = TIDS + 256, HCB = UK + 512,
+constexpr uint32_t GI = PRIV, GS = GI + WS * H16, UT = GS + T32, UO = UT + 4 * T32, TB = UO + T32, TO = TB + T32, TIDS = TO + T32, THALF = TIDS + 256, HCB = THALF + 512,
                    TBIAS = HCB + 128 * 64;
 // hub
 constexpr uint32_t QIN = PRIV, QS = QIN + WS * H32, RHI = QS + T32, RLO = RHI + 4 * T32, EMB = RLO + 4 * T32, QWS = EMB + 0x1000, HUB2 = HIGH, BW = HUB2, BEST = BW + WS * 128, BESTS = BEST + 128,
                    TOK = BESTS + 512, LINE = TOK + 128, HIST = LINE + 128;  // QWS: 16 KB per attention layer. HIST: [256 feeds][16]
 // lanes
-constexpr uint32_t LS1 = PRIV, LS2 = LS1 + 8 * H32, LS3 = LS2 + 12 * H32, LSE = LS3 + 2 * 16 * 3 * H16, LSB = LSE + 5 * 16 * 3 * H16, LCNT = LSB + 256;  // LCNT: a counter per slot (16 owners, the hub), 16 B apart
+constexpr uint32_t LS1 = PRIV, LS2 = LS1 + 8 * H32, LS3 = LS2 + 12 * P2ST, LSE = LS3 + 2 * 16 * PST, LSB = LSE + 5 * 16 * PST, LCNT = LSB + 256;  // LCNT: a counter per slot (16 owners, the hub), 16 B apart
 }  // namespace d16

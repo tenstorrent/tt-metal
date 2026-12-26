@@ -228,12 +228,12 @@ def times(d, r, chain, kind):
     else:
         z = S([c.hub], 0, it, 6).min(1)
     rows = {
-        D.MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: scores here", c.user, 0, 0), ("user: chosen", c.user, 0, 1), ("user: weights sent", c.user, 0, 2),
+        D.MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("W io: latents sent", c.W, 1, 0), ("owner: latents summed, sent", c.own[:16], 0, 0), ("lane: latents out", c.lanes, 0, 0), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: scores here", c.user, 0, 0), ("user: chosen", c.user, 0, 1), ("user: weights sent", c.user, 0, 2),
                 ("hub: ids sent", [c.hub], 0, 1), ("reader: ids here", c.W, 0, 0), ("reader: table ready", c.W, 0, 2), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3),
-                ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
+                ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("lane: sums out", c.lanes, 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
         D.SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
     }.get(kind, [])
-    rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3),
+    rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("lane: output out", c.lanes, 0, 2), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3),
              ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3), ("owner: scalars here", c.own, 0, 7), ("owner: input sent", c.own, 0, 8), ("hub: input here", [c.hub], 0, 4), ("hub: input sent", [c.hub], 0, 7)]
     print("RES us after the item's input reached the first W core, last core of each chip (chip 0: first, median, last)")
     for n, cs, who, k in rows:

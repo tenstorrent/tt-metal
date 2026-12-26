@@ -113,13 +113,13 @@ void kernel_main() {
             stamp(B, DM0, it, 0);
         } else if (kind == MOE) {
             ++moe;
-            for (uint32_t c = 0; c < 4; ++c) wait_for(B + S_LX + 16 * c, 16 * moe);
+            for (uint32_t c = 0; c < 4; ++c) wait_for(B + S_LX + 16 * c, (c == chip ? 16 : 2) * moe);  // own owners, or the last packet of each lane
             stamp(B, DM0, it, 8);
             bcast(SCORES, 16 * H32, S_SC, moe);
             bcast(MX, 48 * H16, S_MX, moe);
             stamp(B, DM0, it, 0);
             wait_for(B + S_IDS, U * moe);
-            bcast(IDS, 1536, S_ID, moe);
+            bcast(IDS, IDS_BYTES, S_ID, moe);
             stamp(B, DM0, it, 1);
             wait_for(B + S_MSG, 6 * moe);
             bcast(MS, 12 * H16, S_MS, moe);

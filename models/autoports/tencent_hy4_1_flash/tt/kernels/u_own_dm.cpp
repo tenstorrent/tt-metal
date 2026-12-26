@@ -7,7 +7,7 @@ void kernel_main() {
     U_ARGS;
     U_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), lane = get_arg_val<uint32_t>(1), hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t &in = cnt[0], &in2 = cnt[1], &ei = cnt[2], &p = cnt[3], &k = cnt[4];
+    uint32_t &in = cnt[0], &in2 = cnt[1], &ei = cnt[2], &k = cnt[4];
     const uint32_t slot = me >> 1;
     auto to_lane = [&](uint32_t from, uint32_t len, uint32_t to) {
         noc_async_write(B + from, at(lane, B + to), len);
@@ -18,8 +18,14 @@ void kernel_main() {
             U, [&](uint32_t i) { const uint32_t u = (i + me) % U; noc_async_write(B + SO + u * 1024, at(get_arg_val<uint32_t>(2 + u), B + GI + me * 1024), 1024); },
             [&](uint32_t i) { return at(get_arg_val<uint32_t>(2 + (i + me) % U), B + S_G); });
     };
-    // counts per source chip: one per packet, in the order sent
-    auto from_peers = [&](uint32_t n) { for (uint32_t c = 0; c < 4; ++c) if (c != chip) wait_for(B + S_FAB + 16 * c, n); };
+    // packets of the four chips lie `step` apart from `base`; behind `len` bytes of data the item's number
+    auto to_peers = [&](uint32_t it, uint32_t base, uint32_t step, uint32_t len, uint32_t to) {
+        const uint32_t a = base + chip * step;
+        *L(B + a + len) = it + 1;
+        (void)*L(B + a + len);
+        to_lane(a, len + TAIL, to);
+    };
+    auto from_peers = [&](uint32_t it, uint32_t base, uint32_t step, uint32_t len) { for (uint32_t c = 0; c < 4; ++c) if (c != chip) wait_for(B + base + c * step + len, it + 1); };
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* t = entry(B, it, ntab);
         const uint32_t kind = t[T_KIND];
@@ -41,9 +47,9 @@ void kernel_main() {
             give(H_P);
             for (uint32_t m = 0; m < 5; ++m) {
                 take(H_STATS);
-                to_lane(PE + (m * 4 + chip) * 3 * H16, 3 * H16, LSE + (m * 16 + slot) * 3 * H16);
+                to_peers(it, PE + m * 4 * PST, PST, 3 * H16, LSE + (m * 16 + slot) * PST);
             }
-            from_peers(p += 5);
+            for (uint32_t m = 0; m < 5; ++m) from_peers(it, PE + m * 4 * PST, PST, 3 * H16);
             give(H_P);
             take(H_STATS);
             to_users();
@@ -69,17 +75,17 @@ void kernel_main() {
                     give(H_P);
                     take(H_STATS);
                     if (me / 6 == chip) {
-                        for (uint32_t c = 0; c < 4; ++c) if (c != chip) wait_for(B + S_FAB + 16 * c, p + 1);
+                        from_peers(it, P2, P2ST, 2 * H16);
                         give(H_P);
                         take(H_STATS);
                         noc_async_write(B + XO, at(hub, B + MS + me % 6 * 2 * H16), 2 * H16);
                         count_up(at(hub, B + S_MSG));
                         stamp(B, DM0, it, 2);
                     } else {
-                        to_lane(PO, 2 * H16, LS2 + slot * H32);
+                        *L(B + PO + 2 * H16) = it + 1;
+                        (void)*L(B + PO + 2 * H16);
+                        to_lane(PO, 2 * H16 + TAIL, LS2 + slot * P2ST);
                     }
-                    // a packet of this exchange came only if this owner's values are used on this chip
-                    if (me / 6 == chip) ++p;
                 }
                 noc_async_writes_flushed();
                 wait_for(B + S_IN2, in2 += 9);
@@ -89,9 +95,9 @@ void kernel_main() {
             stamp(B, DM0, it, 3);
             give(H_P);
             take(H_STATS);
-            to_lane(P + ((it & 1) * 4 + chip) * 3 * H16, 3 * H16, LS3 + ((it & 1) * 16 + slot) * 3 * H16);
+            to_peers(it, P + (it & 1) * 4 * PST, PST, 3 * H16, LS3 + ((it & 1) * 16 + slot) * PST);
             stamp(B, DM0, it, 4);
-            from_peers(++p);
+            from_peers(it, P + (it & 1) * 4 * PST, PST, 3 * H16);
             stamp(B, DM0, it, 5);
             give(H_P);
         }

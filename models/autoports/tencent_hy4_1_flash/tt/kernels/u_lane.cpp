@@ -1,5 +1,5 @@
 // fabric lane, one RISC: sends what the owners (or the hub) put into its slots to the core that uses it on the other chips,
-// each packet as soon as it is there. The receiver counts packets per source chip.
+// each packet as soon as it is there. Packets to the owners announce themselves by their last words (u.hpp).
 // Args: lane index, its 16 owners, the two fabric connections
 #include "fab_ring.hpp"
 #include "u_dm.hpp"
@@ -17,10 +17,10 @@ void kernel_main() {
     uint32_t sent[17];  // packets per slot, kept behind the counters between launches
     for (uint32_t i = 0; i < 17; ++i) sent[i] = L(B + LCNT + 17 * 16)[i];
     const bool right2 = me == 0;  // which way round serves the chip two hops away
-    auto all = [&](uint32_t src, uint32_t len, uint32_t to, uint32_t dst, uint32_t cnt_at) {
+    auto all = [&](uint32_t src, uint32_t len, uint32_t to, uint32_t dst, uint32_t cnt_at = 0) {  // cnt_at: also count there
         const uint32_t x = to & 0xFF, y = to >> 8;
-        (right2 ? r : l).send(src, len, x, y, dst, cnt_at, 2);
-        (right2 ? l : r).send(src, len, x, y, dst, cnt_at, 1);
+        (right2 ? r : l).send(src, len, x, y, dst, cnt_at, 2, 1, cnt_at != 0);
+        (right2 ? l : r).send(src, len, x, y, dst, cnt_at, 1, 1, cnt_at != 0);
     };
     // slots [first, first + n): send(slot) once its next packet is there, in the order of arrival
     auto phase = [&](uint32_t first, uint32_t n, auto send) {
@@ -52,17 +52,18 @@ void kernel_main() {
             if (me == 0) phase(16, 1, [&](uint32_t) { all(B + LSB, 128, hub, B + BESTS + 128 * chip, B + S_BEST + 16 * chip); });
             continue;
         }
-        const uint32_t cnt_at = B + S_FAB + 16 * chip;
         if (kind == ENG) {
             for (uint32_t m = 0; m < 5; ++m)
-                phase(0, 16, [&](uint32_t s) { all(B + LSE + (m * 16 + s) * 3 * H16, 3 * H16, xy[s], B + PE + (m * 4 + chip) * 3 * H16, cnt_at); });
+                phase(0, 16, [&](uint32_t s) { all(B + LSE + (m * 16 + s) * PST, 3 * H16 + TAIL, xy[s], B + PE + (m * 4 + chip) * PST); });
             continue;
         }
         if (kind == MOE) {
-            phase(0, LATO / 2, [&](uint32_t s) {  // latents and scores: to the hub, which sends them to everyone
+            uint32_t left = LATO / 2;  // latents and scores: to the hub, which sends them to everyone. The last packet counts
+            phase(0, LATO / 2, [&](uint32_t s) {
+                const uint32_t c = --left ? 0 : B + S_LX + 16 * chip;
                 const uint32_t o = 2 * s + me;
-                if (o < 12) all(B + LS1 + s * H32, H16, hub, B + MX + (12 * chip + o) * H16, B + S_LX + 16 * chip);
-                else all(B + LS1 + s * H32, H32, hub, B + SCORES + (4 * chip + o - 12) * H32, B + S_LX + 16 * chip);
+                if (o < 12) all(B + LS1 + s * H32, H16, hub, B + MX + (12 * chip + o) * H16, c);
+                else all(B + LS1 + s * H32, H32, hub, B + SCORES + (4 * chip + o - 12) * H32, c);
             });
             stamp(B, DM0, it, 0);
             // experts' sum: owners 6 c.. hold the part that chip c multiplies
@@ -77,9 +78,9 @@ void kernel_main() {
                     if (!(todo >> s & 1) || !reached(B + LCNT + 16 * s, sent[s] + 1)) continue;
                     todo &= ~(1u << s);
                     ++sent[s];
-                    const uint32_t d = ((2 * s + me) / 6 - chip) & 3, src = B + LS2 + s * H32, dst = B + P2 + chip * 2 * H16, x = xy[s] & 0xFF, y = xy[s] >> 8;
-                    if (d == 2) (right2 ? r : l).send(src, 2 * H16, x, y, dst, cnt_at, 1, 2);
-                    else (d == 1 ? r : l).send(src, 2 * H16, x, y, dst, cnt_at, 1);
+                    const uint32_t d = ((2 * s + me) / 6 - chip) & 3, src = B + LS2 + s * P2ST, dst = B + P2 + chip * P2ST, x = xy[s] & 0xFF, y = xy[s] >> 8;
+                    if (d == 2) (right2 ? r : l).send(src, 2 * H16 + TAIL, x, y, dst, 0, 1, 2, false);
+                    else (d == 1 ? r : l).send(src, 2 * H16 + TAIL, x, y, dst, 0, 1, 1, false);
                 }
 #ifdef U_BAIL
                 if (get_timestamp_32b() - t0 > U_BAIL) { wait_for(B + LCNT, sent[0] + 1000000); break; }
@@ -87,7 +88,7 @@ void kernel_main() {
             }
             stamp(B, DM0, it, 1);
         }
-        phase(0, 16, [&](uint32_t s) { all(B + LS3 + ((it & 1) * 16 + s) * 3 * H16, 3 * H16, xy[s], B + P + ((it & 1) * 4 + chip) * 3 * H16, cnt_at); });
+        phase(0, 16, [&](uint32_t s) { all(B + LS3 + ((it & 1) * 16 + s) * PST, 3 * H16 + TAIL, xy[s], B + P + ((it & 1) * 4 + chip) * PST); });
         stamp(B, DM0, it, 2);
     }
     noc_async_writes_flushed();

@@ -58,12 +58,12 @@ class Roles:
 class Decode16:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(38, 16), fly=3, bail=0, weights=None):
+    def __init__(self, m, ck, items, slots=(38, 16), fly=3, bail=0, weights=None, arena=None):
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("U_BAIL", str(bail))] if bail else []
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
-        self.size = M.END
+        self.size, self.arena = M.END, arena
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
         self.ix = {c: i for i, c in enumerate(GRID)}
         self.w = (weights or Weights(m, ck)).layers(sorted({l for k, l in items if k != START}))
@@ -179,6 +179,16 @@ class Decode16:
                 self.put([c for c in GRID if (self.r.W.index(c) % 4 if c in self.r.noc else 0) == rd], M.TABLE + i * 32, row)
 
     def upload(self):
+        """puts the L1 contents the program starts from in place. With an arena (tt/decode/arena.py) they are kept in DRAM as image
+        "sixteen": every counter starts again from zero with it, so the image reaches over all packets' last words and the slots
+        that must hold zeros; behind it only the host's feed flags and the readers' word for the experts' table are cleared.
+        After a switch of programs the next step must be a reload()."""
+        if self.arena:
+            assert self.arena.size >= self.size
+            self.l1 = self.arena.l1
+            used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024)
+            self.arena.put("sixteen", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] + [M.META] if a >= used])
+            return self.arena.load("sixteen")
         if getattr(self, "l1", None) is not None:
             ttnn.deallocate(self.l1)
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))])
@@ -250,11 +260,11 @@ class Decode16:
         def dm(noc, risc):
             return ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[N.NOC_0, N.NOC_1][noc])
 
-        def cc(to_dest, full=True):  # full: all eight fp32 tiles of DEST at once
+        def cc(to_dest, full=True, fidelity=ttnn.MathFidelity.HiFi4):  # full: all eight fp32 tiles of DEST at once
             modes = [ttnn.UnpackToDestMode.Default] * 64
             for i in to_dest:
                 modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-            c = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=full)
+            c = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=full)
             c.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
             return c
 
@@ -266,11 +276,12 @@ class Decode16:
             cs = [c for c in r.W if r.noc[c] == n]
             add("u_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
             add("u_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]], dm(1 - n, n))
-        add("u_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14], full=False), ct=[*self.slots, APRON])
+        add("u_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14], False, ttnn.MathFidelity.HiFi3), ct=[*self.slots, APRON])
         add("u_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])] + user, dm(1, 0))
         add("u_own_prep.cpp", r.own, lambda c: [r.own.index(c)], dm(0, 1))
         add("u_own_c.cpp", r.own, lambda c: [r.own.index(c)], cc([0, 1]))
         add("u_user_dm.cpp", r.user, lambda c: [r.user.index(c)], dm(1, 0))
+        add("u_user_half.cpp", r.user, lambda c: [r.user.index(c)], dm(0, 1))
         add("u_user_c.cpp", r.user, lambda c: [], cc([0]))
         add("u_hub_dm.cpp", [r.hub], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("u_hub_c.cpp", [r.hub], lambda c: [], cc([0]))

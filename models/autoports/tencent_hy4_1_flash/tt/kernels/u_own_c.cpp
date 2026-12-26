@@ -27,29 +27,48 @@ void sum_halves(uint32_t from, uint32_t n) {
         else if (m == 4) BSFPU(u_acc<4>)
     }
 }
-// the products of a boundary: V, W and F of this owner -> one face per user in SO
-void stats(uint32_t co) {
+// matmuls a[j] @ b[j]^T summed over the three hidden tiles j
+inline void products_begin() {
     readback();
     reconfig_full_operand<SrcOrder::Reverse>(IA, IB);
     pack_reconfig_data_format<true>(O32);
+    matmul_block_init(IA, IB, 1, 1, 1, 3);
+}
+inline void mul(uint32_t a, uint32_t sa, uint32_t b, uint32_t sb, uint32_t dst) {
+    for (uint32_t j = 0; j < 3; ++j) {
+        rd_at(IA, a + j * sa);
+        rd_at(IB, b + j * sb);
+        matmul_block(IA, IB, 0, 0, dst, 1, 1, 1, 3);
+    }
+}
+// the products of a boundary that need only the streams as they are: V.V^T and V.F^T, before the item's output arrives
+void stats_v(uint32_t co) {
+    products_begin();
     for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t v = B + VR + h * T32;
+        tile_regs_acquire();
+        mul(v, 2 * T32, v, 2 * T32, 0);
+        mul(v, 2 * T32, co, T32, 1);
+        to_pack();
+        st(O32, 0, B + SV + 2 * h * T32);
+        st(O32, 1, B + SV + (2 * h + 1) * T32);
+        tile_regs_release();
+    }
+}
+// the others, and all of them -> one face per user in SO
+void stats(uint32_t co) {
+    products_begin();
+    for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t v = B + VR + h * T32, w = B + WT + h * T32;
         reconfig_full_operand<SrcOrder::Reverse>(IA, IB);
         matmul_block_init(IA, IB, 1, 1, 1, 3);
         tile_regs_acquire();
-        const uint32_t v = B + VR + h * T32, w = B + WT + h * T32;
-        auto mul = [&](uint32_t a, uint32_t sa, uint32_t b, uint32_t sb, uint32_t dst) {
-            for (uint32_t j = 0; j < 3; ++j) {
-                rd_at(IA, a + j * sa);
-                rd_at(IB, b + j * sb);
-                matmul_block(IA, IB, 0, 0, dst, 1, 1, 1, 3);
-            }
-        };
-        mul(v, 2 * T32, v, 2 * T32, 0);
         mul(v, 2 * T32, w, 2 * T32, 1);
         mul(w, 2 * T32, w, 2 * T32, 2);
-        mul(v, 2 * T32, co, T32, 3);
         mul(w, 2 * T32, co, T32, 4);
-        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        begin_sfpu();
+        ld(F32T, B + SV + 2 * h * T32, 0);
+        ld(F32T, B + SV + (2 * h + 1) * T32, 3);
         BSFPU(u_stats);
         to_pack();
         st(O32, 5, B + SO + 2 * h * T32);
@@ -101,7 +120,7 @@ void kernel_main() {
                     else BSFPU(u_bias<3>)
                     to_pack();
                     pack_reconfig_data_format<true>(OH16);
-                    st(OH16, 0, B + PE + (m * 4 + chip) * 3 * H16 + j * H16);
+                    st(OH16, 0, B + PE + (m * 4 + chip) * PST + j * H16);
                     tile_regs_release();
                 }
                 done();
@@ -112,7 +131,7 @@ void kernel_main() {
                 for (uint32_t m = 0; m < 5; ++m) {
                     begin_sfpu(H16C);
                     tile_regs_acquire();
-                    for (uint32_t c = 0; c < 4; ++c) ld(H16C, B + PE + (m * 4 + c) * 3 * H16 + j * H16, c);
+                    for (uint32_t c = 0; c < 4; ++c) ld(H16C, B + PE + (m * 4 + c) * PST + j * H16, c);
                     BSFPU(u_sum4h);
                     to_pack();
                     pack_reconfig_data_format<true>(O32);
@@ -188,6 +207,7 @@ void kernel_main() {
                     tile_regs_release();
                     done();
                 }
+                stats_v(co);
                 if (me < EXO) {
                     next(H_P);
                     for (uint32_t j = 0; j < 2; ++j) {
@@ -196,7 +216,7 @@ void kernel_main() {
                         sum_halves(B + IN + j * WS * H32, WS);
                         to_pack();
                         pack_reconfig_data_format<true>(OH16);
-                        st(OH16, 7, B + (me / 6 == chip ? P2 + chip * 2 * H16 : PO) + j * H16);
+                        st(OH16, 7, B + (me / 6 == chip ? P2 + chip * P2ST : PO) + j * H16);
                         tile_regs_release();
                     }
                     done();
@@ -204,7 +224,7 @@ void kernel_main() {
                         next(H_P);
                         begin_sfpu(F16C);
                         tile_regs_acquire();
-                        for (uint32_t c = 0; c < 4; ++c) ld(F16C, B + P2 + c * 2 * H16, c);
+                        for (uint32_t c = 0; c < 4; ++c) ld(F16C, B + P2 + c * P2ST, c);
                         BSFPU(u_sum4);
                         to_pack();
                         pack_reconfig_data_format<true>(OF16);
@@ -214,6 +234,7 @@ void kernel_main() {
                     }
                 }
             }
+            if (kind != MOE) stats_v(co);
             next(H_P);
             for (uint32_t j = 0; j < 3; ++j) {
                 begin_sfpu();
@@ -221,7 +242,7 @@ void kernel_main() {
                 if (kind == MOE) sum_halves(B + IN2 + j * 10 * H32, 10); else sum_halves(B + IN + j * WS * H32, WS);
                 to_pack();
                 pack_reconfig_data_format<true>(OH16);
-                st(OH16, 7, B + P + ((item & 1) * 4 + chip) * 3 * H16 + j * H16);
+                st(OH16, 7, B + P + ((item & 1) * 4 + chip) * PST + j * H16);
                 tile_regs_release();
             }
             done();
@@ -229,7 +250,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < 3; ++j) {
                 tile_regs_acquire();
                 begin_sfpu(H16C);
-                for (uint32_t c = 0; c < 4; ++c) ld(H16C, B + P + ((item & 1) * 4 + c) * 3 * H16 + j * H16, c);
+                for (uint32_t c = 0; c < 4; ++c) ld(H16C, B + P + ((item & 1) * 4 + c) * PST + j * H16, c);
                 begin_sfpu(H32C);
                 ld(H32C, nw + j * H32, 4);
                 BSFPU(u_a);
@@ -242,6 +263,7 @@ void kernel_main() {
                 tile_regs_release();
             }
         }
+        if (kind == START || kind == ENG) stats_v(co);  // the streams are new
         stats(co);
         next(H_K);
         begin_sfpu();

@@ -1,54 +1,9 @@
 // user core, data movement (NoC 1): one user's routing (the 16 best of 512 scores) and scalars of every boundary. Args: user
-#include "u_dm.hpp"
+#include "u_best.hpp"
 #include "bnd.hpp"
 using namespace d16;
 using bnd::H_K; using bnd::H_P; using bnd::H_STATS; using bnd::word_of;
 using bnd::PL_AA; using bnd::PL_BASE; using bnd::PL_FD;  using bnd::PL_M; using bnd::PL_OO; using bnd::PL_POST; using bnd::PL_SA; using bnd::PL_SCALE;
-// the 16 largest of this user's 512 scores as a min-heap (dec_best.hpp). Scores lie in rows of 16
-struct Best {
-    int32_t key[TOPK];  // floats as integers in the same order
-    uint32_t id[TOPK];
-    int32_t lim;        // a raw value above it may belong here
-    static int32_t order(int32_t v) { return v ^ (int32_t)((uint32_t)(v >> 31) >> 1); }
-    inline void down(uint32_t i, int32_t v, uint32_t n) {
-        for (;;) {
-            uint32_t c = 2 * i + 1;
-            if (c >= TOPK) break;
-            if (c + 1 < TOPK && key[c + 1] < key[c]) ++c;
-            if (key[c] >= v) break;
-            key[i] = key[c]; id[i] = id[c];
-            i = c;
-        }
-        key[i] = v; id[i] = n;
-    }
-    // negative floats are negative integers in the wrong order: until 16 values >= 0 are in, everything is looked at
-    inline void set_lim() { lim = key[0] >= 0 ? key[0] : INT32_MIN; }
-    inline void add(int32_t raw, uint32_t n) {
-        const int32_t v = order(raw);
-        if (v > key[0]) { down(0, v, n); set_lim(); }
-    }
-    void scan(uint32_t row) {  // row: address of the user's values 0-15; the next 16 are a face further
-        const tt_l1_ptr int32_t* s = reinterpret_cast<const tt_l1_ptr int32_t*>(row);
-        for (uint32_t i = 0; i < TOPK; ++i) key[i] = order(s[i]), id[i] = i;
-        for (int32_t i = TOPK / 2 - 1; i >= 0; --i) down(i, key[i], id[i]);
-        set_lim();
-        for (uint32_t f = 1; f < 32; ++f) {
-            s += 256;
-            for (uint32_t j = 0; j < 16; j += 8) {  // eight at a time: a load's result takes several cycles
-                const uint32_t i = 16 * f + j;
-                const int32_t a = s[j], b = s[j + 1], c = s[j + 2], d = s[j + 3], e = s[j + 4], g = s[j + 5], h = s[j + 6], k = s[j + 7];
-                if (a > lim) add(a, i);
-                if (b > lim) add(b, i + 1);
-                if (c > lim) add(c, i + 2);
-                if (d > lim) add(d, i + 3);
-                if (e > lim) add(e, i + 4);
-                if (g > lim) add(g, i + 5);
-                if (h > lim) add(h, i + 6);
-                if (k > lim) add(k, i + 7);
-            }
-        }
-    }
-};
 // n consecutive words to the first values of planes p...: all loads first, a load's result takes several cycles
 template <uint32_t... p>
 inline void lay(volatile tt_l1_ptr uint32_t* t, const volatile tt_l1_ptr uint32_t* s) {
@@ -66,6 +21,7 @@ void kernel_main() {
     U_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), hub = get_common_arg_val<uint32_t>(A_HUB);
     uint32_t &moe = cnt[0], &g = cnt[1];
+    const uint32_t ends = TIDS + 96 + 4 * (me & 3);  // a NoC write keeps the place within 16 B
     volatile tt_l1_ptr uint32_t *t = L(B + UT), *o = L(B + UO), *gs = L(B + GS);
     auto send_k = [&](uint32_t from) {  // 512 B of the owners' message
         noc_async_write(B + from, at(hub, B + K + 512 * me), 512);
@@ -89,11 +45,19 @@ void kernel_main() {
             if ((int32_t)L(B + HDR + 4 * H_POS)[me] >= 0) {
                 const uint32_t row = B + SCORES + me * 64;
                 Best best;
-                best.scan(row);
+                best.scan(row, 0, 16);
+                wait_for(B + S_HALF, moe);  // the other RISC's 16 best of the second half
+                invalidate_l1_cache();
+                for (uint32_t i = 0; i < TOPK; ++i) best.add((int32_t)L(B + THALF)[i], L(B + THALF)[TOPK + i]);
                 stamp(B, DM0, it, 1);
                 volatile tt_l1_ptr uint32_t *b = L(B + TBIAS + e[T_SUB] * 2048), *q = L(B + TB), *r = L(B + TO);
-                for (uint32_t i = 0; i < TOPK; ++i) {
-                    const uint32_t id = best.id[i];
+                uint32_t to[4] = {0, 0, 0, 0};  // grouped by the reader that will take them
+                for (uint32_t i = 0; i < TOPK; ++i) ++to[best.id[i] & 3];
+                to[1] += to[0]; to[2] += to[1]; to[3] += to[2];
+                *L(B + ends) = to[0] | to[1] << 8 | to[2] << 16 | to[3] << 24;
+                uint32_t place[4] = {0, to[0], to[1], to[2]};
+                for (uint32_t j = 0; j < TOPK; ++j) {
+                    const uint32_t id = best.id[j], i = place[id & 3]++;
                     n[i] = id;
                     q[word_of(i)] = L(row)[id / 16 * 256 + id % 16];
                     q[word_of(16 + i)] = b[id];
@@ -106,10 +70,12 @@ void kernel_main() {
                 give(H_P);
                 take(H_STATS);
                 for (uint32_t i = 0; i < TOPK; ++i) n[i] = 0xFFFF, w[i] = 0;
+                *L(B + ends) = 0;
             }
             (void)w[TOPK - 1];
             noc_async_write(B + TIDS, at(hub, B + IDS + 32 * me), 32);
             noc_async_write(B + TIDS + 32, at(hub, B + IDS + 512 + 64 * me), 64);
+            noc_async_write(B + ends, at(hub, B + IDS + 1536 + 4 * me), 4);
             count_up(at(hub, B + S_IDS));
             stamp(B, DM0, it, 2);
         }

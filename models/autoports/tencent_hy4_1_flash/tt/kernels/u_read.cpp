@@ -49,6 +49,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t *meta = L(B + META), *table = L(B + META + 16);
     const volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(B + IDS);
     const volatile tt_l1_ptr uint32_t* w = L(B + IDS + 512);
+    const volatile tt_l1_ptr uint8_t* ends = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(B + IDS + 1536);
     uint32_t xbase = 0;
     while (si < items || xi < items || fly || e < n) {
         if (fly < FLY) {
@@ -87,9 +88,9 @@ void kernel_main() {
             step = 1;
         } else if (step <= U) {
             const uint32_t u = step - 1;
-            for (uint32_t i = 0; i < TOPK; ++i) {
+            for (uint32_t i = reader ? ends[4 * u + reader - 1] : 0, z = ends[4 * u + reader]; i < z; ++i) {
                 const uint32_t id = ids[u * TOPK + i];
-                if ((id & 3) == reader && id != 0xFFFF) bits[id >> 7] |= 1u << (id >> 2 & 31);
+                bits[id >> 7] |= 1u << (id >> 2 & 31);
             }
             if (++step > U) {
                 uint32_t k = 0;
@@ -106,10 +107,7 @@ void kernel_main() {
             }
         } else {
             const uint32_t u = step - U - 1;
-            for (uint32_t i = 0; i < TOPK; ++i) {
-                const uint32_t id = ids[u * TOPK + i];
-                if ((id & 3) == reader && id != 0xFFFF) table[rank_of[id >> 2] * U + u] = w[u * TOPK + i];
-            }
+            for (uint32_t i = reader ? ends[4 * u + reader - 1] : 0, z = ends[4 * u + reader]; i < z; ++i) table[rank_of[ids[u * TOPK + i] >> 2] * U + u] = w[u * TOPK + i];
             if (++step > 2 * U) {
                 meta[1] = n;
                 (void)table[n ? n * U - 1 : 0];
