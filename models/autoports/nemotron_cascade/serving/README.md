@@ -856,3 +856,23 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   with a recorded SWE2 reply log to repeat. Controls include salted
   simultaneous clients, raw text with identical markers, template
   overrides, offsets and truncation. These are CPU measurements.
+- 06:07–06:12 UTC (0.10 h estimated, 0.08 h actual). Audited attention
+  page provenance in the d6654 HTTP teacher replay. The plugin clips
+  attention hits to model snapshots. Upstream vLLM hashes generated KV
+  as well as prompt KV and serves the oldest duplicate. Identical token
+  hashes can thus select attention pages produced by decode during an
+  earlier turn together with Mamba state produced in prefill on a later
+  turn. The pinned scheduler with 8,208 pages and actual teacher IDs
+  reproduced every logged hit length. Of 16,657 reused pages, 2,828
+  across 77 of 83 requests held at least one token computed in decode.
+  For task 0 turn 8 these were physical pages 12, 13, 36, 65, 76 and 77
+  at positions 1408, 1536, 4224, 7808, 9088 and 9216. The new
+  `CascadeScheduler` caps hash publication at the original prompt length
+  on the local coordinator. No plugin modifications. Eligible saved
+  attention hits now agree with prefill provenance while generated KV
+  remains private and available throughout decoding. CPU tests passed
+  for three synthetic turns and 83 recorded turns, 0 of 16,657 reused
+  pages from decode, unchanged 81 hits and 2,132,096 restored tokens.
+  Repeat with `serving.check_scheduler --teacher DIR` using a teacher
+  run directory. Compare HTTP logits against cold adapter on hardware
+  separately to check the numerical effect.

@@ -26,9 +26,9 @@ if __name__ == "__main__":
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request, RequestStatus
     from vllm.v1.structured_output import StructuredOutputManager
-    from vllm_tt_plugin.scheduler import TTScheduler
 
     from ..tt.generator_vllm import CascadeForCausalLM
+    from .scheduler import CascadeScheduler
 
     physical_pages = CascadeForCausalLM.get_max_tokens_all_users() // 128 + CascadeForCausalLM.MAX_USERS
 
@@ -79,7 +79,7 @@ if __name__ == "__main__":
                 )
             ],
         )
-        return TTScheduler(
+        return CascadeScheduler(
             vllm_config=v,
             kv_cache_config=pages,
             block_size=128,
@@ -226,3 +226,9 @@ if __name__ == "__main__":
         from .check_capacity import check_capacity
 
         check_capacity(scheduler, request, physical_pages)
+
+    from .check_page_origin import audit
+
+    audit(scheduler(3), None)
+    if "--teacher" in sys.argv:
+        audit(scheduler(3), Path(sys.argv[sys.argv.index("--teacher") + 1]))

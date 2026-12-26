@@ -55,6 +55,7 @@ exec "$root/python_env/bin/python" -m "${server[@]}" \
     --model "$ckpt" --served-model-name "$name" --host 127.0.0.1 --port 8394 \
     --shutdown-timeout 60 --tensor-parallel-size 1 --dtype bfloat16 --max-model-len 1048576 --block-size 128 \
     --max-num-seqs 16 --max-num-batched-tokens 1024 --enable-chunked-prefill \
+    --scheduler-cls models.autoports.nemotron_cascade.serving.scheduler.CascadeScheduler \
     "$prefix" "$scheduling" --trust-remote-code \
     --default-chat-template-kwargs '{"enable_thinking":true,"truncate_history_thinking":false}' \
     --reasoning-parser nano_v3 --reasoning-parser-plugin "$ckpt/scripts/nano_v3_reasoning_parser.py" \
