@@ -47,6 +47,8 @@ def test(mesh, start, length, reps, real=None):
     table[0, :pages] = order
     pos = torch.full((1, 32), -1, dtype=torch.int32)
     pos[0, :2] = torch.tensor([11, start])
+    if padded == 32:
+        pos[0, 2] = length
     uploaded = layer.upload(mesh, qkv, real is not None)
     out = layer.upload(mesh, torch.zeros(padded, 1024))
     prior = torch.randn(2, pages * 128, 128, dtype=torch.bfloat16)
@@ -66,7 +68,7 @@ def test(mesh, start, length, reps, real=None):
     block_table = metadata(table)
 
     def step():
-        attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, length)
+        attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, max(length, 32))
 
     step()
     ttnn.synchronize_device(mesh)

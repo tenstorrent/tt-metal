@@ -6,7 +6,6 @@
 void kernel_main() {
     using namespace cascade_prefill;
     const auto core = get_arg_val<uint32_t>(0);
-    const auto length = get_arg_val<uint32_t>(9);
     const InterleavedAddrGen<true> qkv = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 2048};
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 2048};
     const InterleavedAddrGen<true> k = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
@@ -19,6 +18,8 @@ void kernel_main() {
     noc_async_read_page(0, meta, info);
     noc_async_read_barrier();
     const auto start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info)[1];
+    const uint32_t valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info)[2];
+    const uint32_t length = valid_length(get_arg_val<uint32_t>(9), valid);
     const auto pages = (start + length + 127) / 128;
     noc_async_read(table.get_noc_addr(0), map_base, ((pages + 15) / 16) * 64);
     noc_async_read_barrier();

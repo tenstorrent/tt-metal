@@ -5,6 +5,11 @@
 namespace cascade_prefill {
 constexpr uint32_t heads = Q_HEADS;
 constexpr uint32_t groups = 8 / heads;
+// A traced single tile can be partially filled. Preserve the static
+// length for larger chunks and for untraced partial dispatches.
+constexpr uint32_t valid_length(uint32_t length, uint32_t valid) {
+    return length == 32 && valid > 0 && valid < 32 ? valid : length;
+}
 constexpr uint32_t count(uint32_t length) { return ((length + 31) / 32) * groups; }
 // Pair long traversals with short ones, putting the last, partial wave
 // on the shortest queries to minimize tail imbalance.

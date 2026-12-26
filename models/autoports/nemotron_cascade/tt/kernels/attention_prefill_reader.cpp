@@ -41,16 +41,18 @@ inline void causal_mask(uint32_t first, uint32_t end, uint32_t page) {
 void kernel_main() {
     using namespace cascade_prefill;
     const auto core = get_arg_val<uint32_t>(0);
-    const auto length = get_arg_val<uint32_t>(9);
     const InterleavedAddrGen<true> qkv = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 2048};
     const InterleavedAddrGen<true> keys = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
     const InterleavedAddrGen<true> values = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 2048};
     cb_wait_front(0, 1);
     const uint32_t start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(0))[1];
+    const uint32_t valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(0))[2];
+    const uint32_t length = valid_length(get_arg_val<uint32_t>(9), valid);
     auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(1));
     cb_pop_front(0, 1);
     cb_reserve_back(3, 1);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[0] = start;
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[1] = length;
     cb_push_back(3, 1);
     const uint32_t total = count(length);
     for (uint32_t i = core; i < total; i += 100) {

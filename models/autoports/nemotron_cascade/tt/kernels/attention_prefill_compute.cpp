@@ -20,11 +20,11 @@ void kernel_main() {
     constexpr uint32_t q = 4, k = 5, v = 6, mask = 7, out = 8, scores = 9, f = 16;
     constexpr uint32_t scale = 0x3db504f3;
     const auto core = get_arg_val<uint32_t>(0);
-    const auto length = get_arg_val<uint32_t>(9);
-    const uint32_t total = count(length);
     compute_kernel_hw_startup(q, k, scores);
     cb_wait_front(3, 1);
     const uint32_t start = read_tile_value(3, 0, 0);
+    const uint32_t length = read_tile_value(3, 0, 1);
+    const uint32_t total = count(length);
     cb_pop_front(3, 1);
     matmul_init(q, k);
     for (uint32_t i = core; i < total; i += 100) {
