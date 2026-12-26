@@ -305,6 +305,50 @@ inline void pack_next(Words plan, Words list, uint32_t n) {
 }
 #endif
 
+#if OVERLAP_PREFIX & 2
+// All token addresses in a slice are strictly increasing. Consecutive
+// slices within one expert never overlap. Across experts, merge the
+// sorted address lists, stopping on the first write/read dependency.
+inline bool independent_prefix(Words plan, uint32_t left, uint32_t right) {
+    if ((left >> 24) == (right >> 24)) {
+        return true;
+    }
+    auto a = plan + (left & 65535);
+    auto b = plan + (right & 65535);
+    const auto end_a = a + ((left >> 16) & 255);
+    const auto end_b = b + ((right >> 16) & 255);
+    while (a < end_a && b < end_b) {
+        const auto i = *a >> 16;
+        const auto j = *b >> 16;
+        if (i == j) {
+            return false;
+        }
+        a += i < j;
+        b += j < i;
+    }
+    return true;
+}
+
+// The histogram uses at most 381 records in plan[1..381] and starts
+// the row lists at plan[512]. One worker publishes each wave's flags
+// into its own word of the unused header. Writes are retired by the
+// input scatter barrier before any down projections can consume them.
+constexpr uint32_t prefix_flags = 384;
+inline void prepare_prefix_flags(uint32_t core, uint32_t addr, Words plan, uint32_t count) {
+    const auto begin = 6 * core;
+    if (begin < count) {
+        const auto n = count - begin > 6 ? 6 : count - begin;
+        uint32_t flags = 0;
+        for (uint32_t j = 1; j < n; ++j) {
+            flags |= static_cast<uint32_t>(independent_prefix(plan, plan[begin + j], plan[begin + j + 1])) << j;
+        }
+        const auto at = addr + (prefix_flags + core) * 4;
+        plan[prefix_flags + core] = flags;
+        exchange(core, at, at, 4);
+    }
+}
+#endif
+
 }  // namespace prompt_moe
 
 inline void long_writer(uint32_t core) {
@@ -330,6 +374,9 @@ inline void long_writer(uint32_t core) {
     const auto plan = words(addr);
     const auto count = plan[0];
     cb_push_back(14, 18);
+#if OVERLAP_PREFIX & 2
+    prepare_prefix_flags(core, addr, plan, count);
+#endif
     cb_reserve_back(18, 1);
     words(get_write_ptr(18))[0] = count;
 #ifdef RETAIN_DOWN
@@ -516,6 +563,13 @@ inline void long_writer(uint32_t core) {
             scatter(begin + 6, next, list + 6);
         }
 #endif
+#if OVERLAP_PREFIX & 1
+        if (core < 84) {
+            cb_reserve_back(19, 1);
+            move_rows<4, false>(plan, list[0], get_write_ptr(16), get_write_ptr(19));
+            cb_push_back(19, 1);
+        }
+#endif
         if (core < n * 15) {
             cb_wait_front(21, 1);
         }
@@ -551,11 +605,16 @@ inline void long_writer(uint32_t core) {
         if (core < 84) {
             cb_reserve_back(5, 90);
             cb_push_back(5, 90);
+#if OVERLAP_PREFIX & 2
+            const auto flags = plan[prefix_flags + begin / 6] | (OVERLAP_PREFIX & 1);
+#endif
             for (uint32_t j = 0; j < n; j++) {
 #if RETAIN_DOWN == 2
                 // Two slices of a single expert have disjoint token lists.
                 // Prefetch the second prefix while computing the first.
-#if PIPE_GATHER >= 3
+#if OVERLAP_PREFIX & 2
+                if (!((flags >> j) & 1)) {
+#elif PIPE_GATHER >= 3 || (OVERLAP_PREFIX & 1)
                 if (j && (list[j] >> 24) != (list[j - 1] >> 24)) {
 #else
                 if (!j || (list[j] >> 24) != (list[j - 1] >> 24)) {
@@ -566,7 +625,11 @@ inline void long_writer(uint32_t core) {
                     cb_push_back(19, 1);
 #if RETAIN_DOWN == 2
                 }
+#if OVERLAP_PREFIX & 2
+                if ((flags >> (j + 1)) & 1) {
+#else
                 if (j + 1 < n && (list[j] >> 24) == (list[j + 1] >> 24)) {
+#endif
                     cb_reserve_back(19, 1);
                     move_rows<4, false>(plan, list[j + 1], get_write_ptr(16), get_write_ptr(19));
                     cb_push_back(19, 1);

@@ -95,6 +95,7 @@ def run(
     row_offsets=0,
     local_relay=0,
     early_scatter=0,
+    overlap_prefix=0,
     share_up=0,
     shared_tail=0,
     carry_expert=0,
@@ -550,6 +551,10 @@ def run(
             assert long_prompt and local_moves & 2 and local_relay in (1, 2, 3)
             assert not row_multicast and ablation is None and line_exchange == 8 and split == 4
             defines.append(("LOCAL_RELAY", str(local_relay)))
+        if overlap_prefix:
+            assert long_prompt and retain_down == 2 and parallel_bucket and not pipe_gather
+            assert overlap_prefix in (1, 2, 3) and ablation is None
+            defines.append(("OVERLAP_PREFIX", str(overlap_prefix)))
         if early_scatter:
             assert local_relay == 2 and long_prompt and reader_gather == 3 and batch_router
             assert early_scatter in (1, 2) and retain_down == 2 and not pipe_gather
