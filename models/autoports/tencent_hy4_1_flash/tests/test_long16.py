@@ -3,6 +3,7 @@
 """Accuracy of the 16-user program at 131,072 tokens: own_131k, 640 tokens the served model wrote behind a prompt of 130,432, against fp32 of the whole text.
 
   HY41_BAIL=300000000 python tests/test_long16.py [without]     (tools/djob.sh; tables in RAM)
+  python tests/test_long16.py score      no boards: the kept logits (<work>/long16) once more, against the reference as it is now
 
 As served (tt/backend.py): the prompt read by prefill in calls of 2048, its last token and the model's own ones through decode, forced. First the one-user
 program (not with `without`), then the prompt read again and the 16-user program: rows 2 and 11, two slots with a prompt read each, row 11 five steps
@@ -109,7 +110,8 @@ def run(b, rows, P, slot, one, sync=lambda: None):
     return single, got, differ, compared, held
 
 
-def judge(P, ref, single, got, differ, compared, held):
+def judge(P, ref, single, got, differ=None, compared=0, held=0):
+    """differ None: kept logits, of which row B's are not there"""
     ok = []
 
     def check(name, good, note=""):
@@ -130,13 +132,12 @@ def judge(P, ref, single, got, differ, compared, held):
         (k16, t16), (k1, t1) = res["16 users, row 2"], res["one user"]
         d, t = k16 - k1, t16 - t1
         print(f"RES 16 users - one user, in pairs: KL {d.mean():+.5f} +- {interval(d):.5f}; top-1 {t.mean():+.2f} +- {interval(t):.2f} points (right with one alone: 16 users {int((t > 0).sum())}, one user {int((t < 0).sum())})", flush=True)
+    if differ is None:
+        return all(ok)
     check(f"row {B}, {LATE} steps later, another slot, its own read of the prompt: every logit as in row {A}", not differ and compared == STEPS, f"{compared - len(differ)} of {compared} rows equal; first differences {differ[:5]}")
     check("logits of all rows in use are numbers at every step", held == STEPS + LATE, f"{held} of {STEPS + LATE}")
     OUT.mkdir(exist_ok=True)
     np.savez(OUT / "scores.npz", pos=P + np.arange(STEPS), **{f"{k}_{w}": v[i] for k, n in (("u16", "16 users, row 2"), ("u1", "one user")) if n in res for v in [res[n]] for i, w in enumerate(("kl", "top1"))})
-    np.save(OUT / "u16.npy", got)
-    if single is not None:
-        np.save(OUT / "u1.npy", single)
     return all(ok)
 
 
@@ -161,11 +162,26 @@ def main(one):
         out = run(b, rows, P, slot, one, lambda: ttnn.synchronize_device(m))
         ttnn.synchronize_device(m)
         bad = stuck(b.sixteen.d, "16 users") if b.arena.now == "sixteen" else True
+        OUT.mkdir(exist_ok=True)
+        (OUT / "u1.npy").unlink(missing_ok=True)
+        for name, x in (("u16", out[1]), ("u1", out[0])):
+            if x is not None:
+                np.save(OUT / f"{name}.npy", x)
         good = judge(P, ref, *out)
         b.close()
     print("RES", "PASS" if good and not bad else "FAIL", flush=True)
     sys.exit(not good or bool(bad))
 
 
+def score():
+    _, P, ref = texts()
+    one = OUT / "u1.npy"
+    good = judge(P, ref, np.load(one) if one.exists() else None, np.load(OUT / "u16.npy"))
+    print("RES", "PASS" if good else "FAIL", "(accuracy only)")
+    sys.exit(not good)
+
+
 if __name__ == "__main__":
+    if "score" in sys.argv:
+        score()
     main("without" not in sys.argv)
