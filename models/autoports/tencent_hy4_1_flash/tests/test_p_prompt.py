@@ -112,8 +112,9 @@ def stress(m, u, six, p, text, n, sizes, rounds):
 
     def check(i):
         nonlocal turn, others
-        for text, n in prompts:
-            kind, turn = turn % 2, turn + 1
+        turn += 1
+        for j, (text, n) in enumerate(prompts):  # every prompt meets the other garbage in the next check
+            kind = (turn + j) % 2
             say(f"check behind {i} chunks: {text} {n}")
             whole = st.read()
             for x, at, v in zip(whole, mine, JUNK[kind]):
