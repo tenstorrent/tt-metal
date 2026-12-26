@@ -117,7 +117,9 @@ def _kohya_to_lightx2v(key: str) -> str:
 
 
 def _diffusers_target(lightx2v_base_path: str, suffix: str) -> str:
-    """Map ``<lightx2v_base>.weight``/``.bias`` to the diffusers parameter key."""
+    """Map a lightx2v parameter to the diffusers key."""
+    if not suffix:
+        return wan_lightx2v_to_diffusers_key(lightx2v_base_path)
     weight_key = wan_lightx2v_to_diffusers_key(f"{lightx2v_base_path}.weight")
     if suffix == ".weight":
         return weight_key
@@ -126,7 +128,7 @@ def _diffusers_target(lightx2v_base_path: str, suffix: str) -> str:
 
 def _is_lora_key(raw_key: str) -> bool:
     key = _kohya_to_lightx2v(_strip_known_prefixes(raw_key))
-    return bool(_LOW_RANK_RE.match(key)) or key.endswith((".diff", ".diff_b"))
+    return bool(_LOW_RANK_RE.match(key)) or key.endswith((".diff", ".diff_b", ".diff_m"))
 
 
 def _has_lora_keys(state_dict: dict[str, torch.Tensor]) -> bool:
@@ -163,6 +165,8 @@ def fuse_lora_state_dict(
             direct_deltas.append((key[: -len(".diff_b")], ".bias", tensor))
         elif key.endswith(".diff"):
             direct_deltas.append((key[: -len(".diff")], ".weight", tensor))
+        elif key.endswith(".diff_m"):
+            direct_deltas.append((f"{key.removesuffix('.diff_m')}.modulation", "", tensor))
         elif key.endswith(".alpha"):
             alphas[key[: -len(".alpha")]] = tensor.item()
         else:
@@ -290,7 +294,8 @@ def _lora_stack_cache_namespace(specs_by_expert: dict[int, list[LoRASpec]]) -> s
             h.update(b"\x00")
             h.update(f"{spec.scale:.6f}".encode())
             h.update(b"\x00")
-    return f"Wan2.2-I2V-LoRA-{h.hexdigest()[:12]}"
+    # Rebuild caches created before modulation deltas were fused.
+    return f"Wan2.2-I2V-LoRA-v2-{h.hexdigest()[:12]}"
 
 
 class WanPipelineI2VLora(WanPipelineI2V):
@@ -369,7 +374,7 @@ class WanPipelineI2VLora(WanPipelineI2V):
             lora_sd = load_file(str(spec.path))
             if not _has_lora_keys(lora_sd):
                 raise RuntimeError(
-                    f"No LoRA-style keys (lora_A/lora_B, lora_down/lora_up, diff/diff_b) found in {spec.path}"
+                    f"No LoRA-style keys (lora_A/lora_B, lora_down/lora_up, diff/diff_b/diff_m) found in {spec.path}"
                 )
             previous_sd = fused_sd
             fused_sd, stats = fuse_lora_state_dict(previous_sd, lora_sd, scale=spec.scale, return_stats=True)
