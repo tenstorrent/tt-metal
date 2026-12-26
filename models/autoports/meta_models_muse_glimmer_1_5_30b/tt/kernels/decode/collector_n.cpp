@@ -7,8 +7,9 @@
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
 namespace {
 uint32_t sync, n_act, n_out, n_att;
-uint64_t rect[2];
-void gather(uint32_t dst, uint32_t tiles) {  // `tiles` per slice, to address dst of every strip core
+uint64_t rect[2], all;
+// `tiles` per slice, to address dst of every strip core; `wide`: the slices the helpers need to every core
+void gather(uint32_t dst, uint32_t tiles, bool wide = false) {
     const uint32_t len = tiles * d::TB16, buf = get_write_ptr(d::COL), f = sync + 16 * d::F_COL;
     ++n_act;
     for (uint32_t s = 0; s < d::STREAMS; s += GRP) {
@@ -19,6 +20,11 @@ void gather(uint32_t dst, uint32_t tiles) {  // `tiles` per slice, to address ds
         noc_async_writes_flushed();  // the counter's previous value has left
         n_out += n;
         *d::word(sync, d::F_COL) = n_out;
+        if (HELP && wide && s >= d::WIDE) {
+            noc_async_write_multicast(buf + s * len, all | (dst + s * len), n * len, 109);
+            noc_semaphore_set_multicast(f, all | f, 109);
+            continue;
+        }
         for (uint32_t r = 0; r < 2; ++r) {
             noc_async_write_multicast(buf + s * len, rect[r] | (dst + s * len), n * len, 30);
             noc_semaphore_set_multicast(f, rect[r] | f, 30);
@@ -55,7 +61,7 @@ void kernel_main() {
     {
         const uint32_t x0 = get_arg_val<uint32_t>(a++), y0 = get_arg_val<uint32_t>(a++);
         const uint32_t x1 = get_arg_val<uint32_t>(a++), y1 = get_arg_val<uint32_t>(a++);
-        const uint64_t all = get_noc_multicast_addr(x0, y0, x1, y1, 0);
+        all = get_noc_multicast_addr(x0, y0, x1, y1, 0);
         const uint32_t state = get_arg_val<uint32_t>(a++), tx = get_arg_val<uint32_t>(a++), ty = get_arg_val<uint32_t>(a++);
         const uint32_t tokens = get_arg_val<uint32_t>(a++);
         noc_async_read(get_noc_addr(tx, ty, tokens), POS + 64, 64);  // written by the sampler, or by the host
@@ -78,11 +84,11 @@ void kernel_main() {
     d::check(d::HUBIN, A_HUBIN);
     for (uint32_t l = 0; l < LAYERS; ++l) {
         if constexpr (HALVES & 1) {
-            gather(A_ACT_H, d::HC);
+            gather(A_ACT_H, d::HC, true);
             gather_attention();
         }
         if constexpr (HALVES & 2) {
-            gather(A_ACT_H, d::HC);
+            gather(A_ACT_H, d::HC, true);
             gather(A_ACT_F, d::FC);
         }
     }

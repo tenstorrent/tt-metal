@@ -14,6 +14,7 @@ constexpr uint32_t UNIT = 64, BURST = 16384;
 
 struct Stream {
     uint32_t cb, base, size, window;  // ring CB, base address, bytes, reads in flight
+    uint32_t tid0 = 1;                // first transaction id
     uint32_t pos = 0;                 // ring byte the next chunk goes to
     uint32_t issued = 0;              // units issued (monotonic, filler included)
     uint32_t n_issued = 0, n_done = 0;
@@ -33,7 +34,7 @@ struct Stream {
         issued = *get_cb_tiles_received_ptr(cb);
     }
     FORCE_INLINE bool retire() {
-        const uint32_t t = 1 + (n_done % window);
+        const uint32_t t = tid0 + (n_done % window);
         if (n_done == n_issued || !ncrisc_noc_read_with_transaction_id_flushed(noc_index, t)) {
             return false;
         }
@@ -60,7 +61,7 @@ struct Stream {
             }
 #endif
         }
-        const uint32_t t = 1 + (n_issued % window);
+        const uint32_t t = tid0 + (n_issued % window);
         if (e != cur_ep || len != cur_len) {
             noc_async_read_one_packet_set_state<true>(noc[e], len, vc);
             cur_ep = e;
@@ -100,9 +101,9 @@ struct Stream {
             }
         }
     }
-    // streams 24 / 25: group g in bank endpoint g % 4 at row g / 4
-    void run4(uint32_t src, uint32_t groups, uint32_t gb) {
-        for (uint32_t g = 0; g < groups; ++g) {
+    // streams 24 / 25: group g in bank endpoint g % 4 at row g / 4; groups g0 .. g0 + groups - 1
+    void run4(uint32_t src, uint32_t g0, uint32_t groups, uint32_t gb) {
+        for (uint32_t g = g0; g < g0 + groups; ++g) {
             contiguous(gb);
             uint32_t a = src + (g / 4) * gb;
             for (uint32_t left = gb; left;) {
@@ -123,10 +124,15 @@ struct Stream {
             left -= len;
         }
     }
-    void finish() {
+    // lands everything in flight; another stream may use the command buffer after it
+    void drain() {
         while (n_done != n_issued) {
             retire();
         }
+        cur_ep = 0xFF;
+    }
+    void finish() {
+        drain();
         noc_async_read_set_trid(0);
         noc_async_read_one_packet_set_state<true>(noc[0], 64, 1);  // firmware's VC
     }

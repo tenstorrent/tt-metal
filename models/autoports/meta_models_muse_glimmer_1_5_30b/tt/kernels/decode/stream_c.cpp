@@ -36,16 +36,16 @@ FORCE_INLINE void take(uint32_t t) {
 }
 // K x C weight tiles from the ring times K activation tiles of `in`, C columns left in DEST (acquired, not committed)
 template <uint32_t WCB, uint32_t U, uint32_t K, uint32_t C>
-void matmul(uint32_t in) {
+void matmul(uint32_t in, uint32_t k0 = 0) {  // K tiles from k0 on
     constexpr uint32_t KG = 24 / C;
     reconfig_full_operand<SrcOrder::Reverse>(in, WCB);
     matmul_block_init(in, WCB, 0, C, 1, KG);
     tile_regs_acquire();
     for (uint32_t k = 0; k < K; k += KG) {
-        cb_wait_front(in, k + KG < K ? k + KG : K);
+        cb_wait_front(in, k0 + (k + KG < K ? k + KG : K));
         ring::front<d::RING>(WCB, U);
         for (uint32_t j = 0; j < KG && k + j < K; ++j) {
-            matmul_block(in, WCB, k + j, j * C, 0, 0, C, 1, KG);
+            matmul_block(in, WCB, k0 + k + j, j * C, 0, 0, C, 1, KG);
         }
         ring::pop<d::RING>(U);
     }
@@ -226,13 +226,29 @@ template <uint32_t WCB, uint32_t U>
 void ffn() {
     cb_reserve_back(d::G, 2 * d::FC);
     for (uint32_t m = 0; m < 2; ++m) {
-        matmul<WCB, U, d::HT, d::FC>(d::ACT_H);
+        matmul<WCB, U, 4 * d::OWN, d::FC>(d::ACT_H);
         tile_regs_commit();
         tile_regs_wait();
         pack_at(d::G, m * d::FC, d::FC);
         tile_regs_release();
+        if constexpr (!HELP) {
+            matmul<WCB, U, 4 * HA, d::FC>(d::ACT_H, 4 * d::OWN);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_at(d::GH, m * d::FC, d::FC);
+            tile_regs_release();
+            matmul<WCB, U, 4 * HB, d::FC>(d::ACT_H, 4 * (d::OWN + HA));
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_at(d::GH, (2 + m) * d::FC, d::FC);
+            tile_regs_release();
+        }
     }
     cb_push_back(d::G, 2 * d::FC);
+    if constexpr (HELP) {
+        cb_wait_front(d::ACT_H, d::HT);
+        take(d::T_GH);
+    }
     cb_pop_front(d::ACT_H, d::HT);
     mark(1);
     cb_wait_front(d::G, 2 * d::FC);
@@ -244,6 +260,13 @@ void ffn() {
         for (uint32_t i = 0; i < 3; ++i) {  // DEST i = gate, 3 + i = up
             copy_tile(d::G, 3 * b + i, i);
             copy_tile(d::G, d::FC + 3 * b + i, 3 + i);
+        }
+        add_binary_tile_init();
+        for (uint32_t h = 0; h < 2; ++h) {
+            for (uint32_t i = 0; i < 6; ++i) {
+                copy_tile(d::GH, 12 * h + (i < 3 ? 0 : d::FC) + 3 * b + i % 3, 7);
+                add_binary_tile(i, 7, i, TOP);
+            }
         }
         sfpu_mul_bcast_col_init();
         for (uint32_t i = 0; i < 6; ++i) {

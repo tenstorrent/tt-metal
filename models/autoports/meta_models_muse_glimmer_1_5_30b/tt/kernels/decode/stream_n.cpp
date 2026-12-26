@@ -169,6 +169,7 @@ void kernel_main() {
     d::check(d::ACT_F, A_ACT_F);
     d::check(d::ACT_O, A_ACT_O);
     d::check(d::Q, A_Q);
+    d::check(d::GH, A_GH);
     volatile tt_l1_ptr uint32_t* st = d::word(sync, d::STATE);
     n_act = st[0], n_inv = st[4], n_ar = st[8], n_sum = 0, n_att = st[16];
     d::mark(sync, 0);
@@ -204,6 +205,12 @@ void kernel_main() {
             read_w(half++);
             recv_inv();
             d::mark(sync, 3);
+            if constexpr (HELP) {
+                d::wait_ge(d::word(sync, d::F_GH), n_att);
+                d::wait_ge(d::word(sync, d::F_GH + 1), n_att);
+                cb_reserve_back(d::T_GH, 1);
+                cb_push_back(d::T_GH, 1);
+            }
             exchange(d::ACT_F, d::T_F, d::FC, 4);
             collect(d::ACT_F, d::FC, 5);
             all_reduce(6);

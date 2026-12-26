@@ -17,9 +17,10 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
 namespace {
 constexpr VectorMode TOP = VectorMode::R;
-constexpr uint32_t UNITS = d::KVB / 64, MAXB = 8;  // blocks per accumulation
+constexpr uint32_t UNITS = d::KVB / 64;  // MAXB: blocks per accumulation, at most the ring
 FORCE_INLINE void take(uint32_t t) {
     cb_wait_front(t, 1);
     cb_pop_front(t, 1);
@@ -120,10 +121,36 @@ void attend(uint32_t u, uint32_t nb, bool mask_first, bool tail, bool mask_last)
         cb_pop_front(d::KRING, m * UNITS);
     }
 }
+// a helper's part of the FFN: 6 gate, then 6 up columns over n groups of K, activations from tile k0 of ACT_H on
+void help(uint32_t n, uint32_t k0) {
+    take(d::T_AH);
+    cb_reserve_back(d::HP, 12);
+    for (uint32_t m = 0; m < 2; ++m) {
+        reconfig_full_operand<SrcOrder::Reverse>(d::ACT_H, d::HW);
+        matmul_block_init(d::ACT_H, d::HW, 0, d::FC, 1, 4);
+        tile_regs_acquire();
+        for (uint32_t g = 0; g < n; ++g) {
+            ring::front<d::HRING>(d::HW, UM);
+            for (uint32_t j = 0; j < 4; ++j) {
+                matmul_block(d::ACT_H, d::HW, k0 + 4 * g + j, j * d::FC, 0, 0, d::FC, 1, 4);
+            }
+            ring::pop<d::HRING>(UM);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(d::HP);
+        for (uint32_t i = 0; i < d::FC; ++i) {
+            pack_tile<true>(i, d::HP, d::FC * m + i);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(d::HP, 12);
+}
 }  // namespace
 void kernel_main() {
     d::await_inputs();
     const uint32_t P = get_arg_val<uint32_t>(0), me = P % 8, grp = P / 8;
+    const uint32_t helps = HELP ? get_arg_val<uint32_t>(1) : 0, k0 = helps ? get_arg_val<uint32_t>(2) : 0;
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
     for (uint32_t l = 0; l < LAYERS; ++l) {
         for (uint32_t u = 0; u < NV; ++u) {
@@ -163,6 +190,9 @@ void kernel_main() {
                 first = false;
             }
             pack5(d::R1_OUT);
+        }
+        if (helps) {
+            help(helps, k0);
         }
     }
 }

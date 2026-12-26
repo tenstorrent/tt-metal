@@ -15,20 +15,35 @@ void kernel_main() {
     }
     d::mark(sync, 0);
     uint32_t next = 17;
+    // groups g0 .. g0 + n - 1 of tensor t at address a
+    auto run = [&](uint32_t a, uint32_t g0, uint32_t n, uint32_t gb) { ne == 1 ? s.run(a + g0 * gb, n, gb) : s.run4(a, g0, n, gb); };
     auto read = [&](uint32_t t) {
         const uint32_t base = get_arg_val<uint32_t>(next++), a = base + get_arg_val<uint32_t>(8 + 3 * t);
         const uint32_t g = get_arg_val<uint32_t>(9 + 3 * t), gb = get_arg_val<uint32_t>(10 + 3 * t);
 #if defined(STALL)  // DRAM idle time by where in the stream it falls: A in 4 parts, M in 13, head
         volatile tt_l1_ptr uint32_t* bin = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync + d::MARKS) + 8 + (t == 0 ? 0 : t == 1 ? 4 : 17);
-        const uint32_t part = ne > 1 ? g : t == 0 ? (g + 3) / 4 : t == 1 ? (g + 12) / 13 : g;
-        for (uint32_t o = 0; o < g; o += part, ++bin) {
-            const uint32_t n = g - o < part ? g - o : part, was = s.idle;
-            ne == 1 ? s.run(a + o * gb, n, gb) : s.run4(a, g, gb);
-            *bin = *bin + s.idle - was;
-        }
+        const uint32_t part = t == 0 ? 10 : t == 1 ? 12 : g;
 #else
-        ne == 1 ? s.run(a, g, gb) : s.run4(a, g, gb);
+        const uint32_t part = g;
 #endif
+        for (uint32_t o = 0; o < g; o += part) {
+            const uint32_t end = g - o < part ? g : o + part;
+            [[maybe_unused]] const uint32_t was = s.idle;
+            if (HELP && t == 1) {  // the helpers read groups OWN .. KGRP - 1 of gate and of up
+                for (uint32_t p = 0; p < 3; ++p) {
+                    const uint32_t lo = p * d::KGRP > o ? p * d::KGRP : o, hi_ = p * d::KGRP + (p < 2 ? d::OWN : d::KGRP), hi = hi_ < end ? hi_ : end;
+                    if (lo < hi) {
+                        run(a, lo, hi - lo, gb);
+                    }
+                }
+            } else {
+                run(a, o, end - o, gb);
+            }
+#if defined(STALL)
+            *bin = *bin + s.idle - was;
+            ++bin;
+#endif
+        }
     };
     for (uint32_t l = 0; l < LAYERS; ++l) {
         if constexpr (HALVES & 1) {

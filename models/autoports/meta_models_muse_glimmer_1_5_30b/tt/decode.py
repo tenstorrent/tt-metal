@@ -20,9 +20,11 @@ CC = ttnn.CoreCoord
 HUBS = [(5, 0), (6, 0)]
 PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
 SDPA, KVB = 64, 34816  # KV block j of user u is handled by SDPA core (j + 4 u) % 64
+PARTS = (8, 10)  # groups of 4 K rows of gate and of up that a stream core's two helpers compute (HA, HB of common.hpp)
+WIDE = 16  # activation slices from this one on go to every core
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
-FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54)
+FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54, 59, 60)
 
 
 def crs(cores):
@@ -72,16 +74,19 @@ def embed_tensors(mesh, ck, rows=None):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
-                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=10, window=4, dump=False):  # fmt: skip
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
         embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
         replicated row-major fp32 DRAM tensor [.., 6656]; head: the LM head tensor or None; tokens: (core,
         address) in L1 where the sampler leaves the 16 token ids, None: this class's own `tok`"""
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
-        self.fidelity, self.dtypes, self.window, self.kv_ring = fidelity, dtypes, window, kv_ring
+        self.fidelity, self.dtypes, self.window = fidelity, dtypes, window
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
-        ring_kb = ring_kb or (1100 if rows == 1 else 620)  # what L1 has left below the generator's persistent buffers
+        # the SDPA cores compute part of the FFN's first matmuls while DRAM would idle (common.hpp): needs whole layers
+        self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
+        self.kv_ring = kv_ring or (6 if self.help else 10)
+        ring_kb = ring_kb or (1100 if rows == 1 else 540 if self.help else 620)  # what L1 has left below the generator's persistent buffers
         self.ring = ring_kb * 1024 // RING_UNIT * RING_UNIT
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
@@ -92,6 +97,8 @@ class Decode:
         self.strip_cores = [(x, y) for (x0, y0), (x1, y1) in self.strips for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
         assert not set(HUBS + PREP) & set(self.strip_cores)
         self.sd = [c for c in p["free"] if c not in HUBS + PREP][:SDPA]
+        strip = [c for c in self.sd if c in self.strip_cores]
+        self.helpers = [strip[: L.STREAMS], [c for c in self.sd if c not in self.strip_cores][: L.STREAMS]]
         self.cores = [(x, y) for x in range(GRID[0]) for y in range(GRID[1])]
         self.tile, self.tile16 = ttnn.Tile((rows, 32)), ttnn.Tile((16, 32))
         self.sync = l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1280, dtype=torch.int32), ttnn.uint32)
@@ -151,30 +158,66 @@ class Decode:
         q16 = lambda i, k, cores: cb(k * 1024, cores, fd(i, ttnn.bfloat16, 1024, tq))  # noqa: E731
         q32 = lambda i, k, cores: cb(k * 2048, cores, fd(i, ttnn.float32, 2048, tq))  # noqa: E731
         tok = lambda i, cores, k=4: cb(16 * k, cores, fd(i, ttnn.uint8, 16))  # noqa: E731
-        act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
-        if self.halves & 1:
-            q16(24, 5 * n, self.cores)
-        act(4, 208, hub), act(21, 208, hub), act(2, 208, sc)
-        # the gated FFN activations; after the last layer the logits
-        cb(156 * t16, sc, fd(3, ttnn.bfloat16, t16, td), fd(26, ttnn.float32, t32, td))
-        act(22, 32, sc)
-        f32(6, 8, st), f32(7, 12, st), f32(8, 8, st), f32(9, 2, st), f32(10, 1, st), f32(23, 3, st)
-        for i in (11, 12, 13, 14):
-            tok(i, st)
-        tok(16, h0), f32(17, 1, h0)
-        if self.x_from is not None:
-            f32(27, 8, st)
-        if self.embed:
-            act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
-        if self.halves & 1:
+        maxb = min(8, self.kv_ring)
+        ring = lambda cores: cb(self.ring, cores, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m), fd(25, FMT[self.dtypes[2]], h))  # noqa: E731,E501
+
+        def private():  # stream cores
+            f32(6, 8, st), f32(7, 12, st), f32(8, 8, st), f32(9, 2, st), f32(10, 1, st), f32(23, 3, st), f32(60, 24, st)
+            for i in (11, 12, 13, 14, 61):
+                tok(i, st)
+            if self.x_from is not None:
+                f32(27, 8, st)
+            if self.embed:
+                act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
+
+        def prep():
             for i, k in ((30, 12), (31, 4), (32, 8), (33, 1), (34, 1), (37, 4), (38, 1), (39, 40)):
                 q32(i, k, pc)
             q16(35, 4, pc), cb(8 * 544, pc, fd(36, ttnn.bfloat8_b, 544, tq)), q16(40, 4, pc), tok(41, pc), tok(42, pc)
-            q32(54, -(-n // 8) * 40, sd)
-            q16(47, 32, sd), q32(48, 5, sd), q32(49, 5, sd), q32(50, 8, sd), q32(53, 5, sd), tok(51, sd), tok(52, sd), tok(56, sd)
-            cb(n * self.pt_w * 4, sd, fd(55, ttnn.uint8, n * self.pt_w * 4))
-            cb(self.kv_ring * KVB, sd, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))
-        cb(self.ring, st, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m), fd(25, FMT[self.dtypes[2]], h))
+
+        def sdpa(cores):
+            q16(47, 4 * maxb, cores), q32(48, 5, cores), q32(49, 5, cores), q32(50, 8, cores), q32(53, 5, cores)
+            tok(51, cores), tok(52, cores), tok(56, cores), tok(62, cores), f32(59, 12, cores)
+            cb(n * self.pt_w * 4, cores, fd(55, ttnn.uint8, n * self.pt_w * 4))
+
+        kvring = lambda cores: cb(self.kv_ring * KVB, cores, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))  # noqa: E731
+        act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
+        if self.halves & 1:
+            q16(24, 5 * n, self.cores)
+        # the gated FFN activations; after the last layer the logits
+        act_f = lambda cores: cb(156 * t16, cores, fd(3, ttnn.bfloat16, t16, td), fd(26, ttnn.float32, t32, td))  # noqa: E731
+        if not self.help:
+            act(4, 208, hub), act(21, 208, hub), act(2, 208, sc), act_f(sc), act(22, 32, sc)
+            private(), tok(16, h0), f32(17, 1, h0)
+            if self.halves & 1:
+                prep(), q32(54, -(-n // 8) * 40, sd), sdpa(sd), kvring(sd)
+            ring(st)
+        else:
+            # The helpers' weights take what the landing buffers leave: buffers of one kind of core lie beside those of the others,
+            # ACT_H's last slices (from WIDE on) and Q are free on every core, ACT_F lands in the helpers' weight buffer (it is
+            # filled after ACT_F has been used)
+            helpers = [set(self.helpers[i]) for i in range(2)]
+            strip = [c for c in sd if c in sc]
+            rest = [c for c in self.cores if c not in sc]
+            pad = lambda size, cores: cb(size, cores, fd(63, ttnn.uint8, 64)) if size and cores else None  # noqa: E731
+            hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))  # noqa: E731
+            q32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc), prep(), sdpa([c for c in sd if c not in sc])
+            tail = off[2] + WIDE * 8 * t16
+            for at in {end.get(c, 0) for c in rest}:
+                assert at <= tail
+                pad(tail - at, [c for c in rest if end.get(c, 0) == at])
+            keep = dict(off)
+            act(2, 208 - WIDE * 8, rest)
+            assert off[2] == tail
+            off.update(keep)
+            act(4, 208, hub), act(21, 208, hub), tok(16, h0), f32(17, 1, h0)
+            act(22, 32, sc), act_f(st)
+            hring(0), pad(156 * t16, [c for c in strip if c not in helpers[0]])
+            assert self.help[0] * 2 * 24 * m >= 156 * t16
+            sdpa(strip), hring(1)
+            kvring(strip), kvring([c for c in sd if c in helpers[1]]), kvring([c for c in sd if c not in sc and c not in helpers[1]])
+            ring(st)
+        self.l1_used = max(end.values())
         x = ttnn.cb_descriptor_from_sharded_tensor(5, self.x)
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
@@ -201,9 +244,10 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
+                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("MAXB", str(min(8, self.kv_ring))),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
-            INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54).items()]  # fmt: skip
+            INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54, GH=60).items()]  # fmt: skip
         if self.halves & 1:
             defs += [("PT_W", str(self.pt_w)), ("PT_PAGE", str(self.valid * self.pt_w * 4))]
         if self.dump is not None:
@@ -245,6 +289,17 @@ class Decode:
                 sb[c[0]][c[1]] = [i, self.table.buffer_address()] + kv
                 sn[c[0]][c[1]] = [i] + kv + xy(self.sd) + xy(PREP[: self.valid])
                 sc[c[0]][c[1]] = [i]
+                if self.help:
+                    h = next((h for h in range(2) if c in self.helpers[h]), None)
+                    if h is None:
+                        sb[c[0]][c[1]].append(0), sn[c[0]][c[1]].append(2), sc[c[0]][c[1]].append(0)
+                        continue
+                    s = self.helpers[h].index(c)
+                    g0, bk = 52 - PARTS[0] - PARTS[1] + (PARTS[0] if h else 0), [b for b, _ in banks_of(s)]
+                    row = int(L.place(lens["M"], s, torch.tensor([0]))[1][0]) * tb["M"]
+                    sb[c[0]][c[1]].extend([PARTS[h], g0, len(bk), i & 3] + (bk + [0] * 4)[:4] + [w["M"].buffer_address() + row for w in self.weights])
+                    sn[c[0]][c[1]].extend([h, v(st[s]).x, v(st[s]).y])
+                    sc[c[0]][c[1]].extend([PARTS[h], 4 * g0 - (0 if c in self.strip_cores else 8 * WIDE)])
         dm = lambda n: ttnn.DataMovementConfigDescriptor(  # noqa: E731
             processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[n],
             noc=(ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default)[n])  # fmt: skip
