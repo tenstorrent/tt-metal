@@ -237,6 +237,15 @@ pf-rel (80ce3b1addd) = today's build + empty lists + B + bfp8 outputs. P_OUT16=1
 Expected: bits equal; empty lists and B 4.6 ms on a first chunk, 7 at 32K; bfp8 4.8 to 4.9 ms, so just under its limit.
 The build of record until all of that is there is today's.
 
+**How the chain's difference becomes ms per 2048 chunk** (written 22:30Z, before any chain has run; main holds the rule to the letter: bfp8 alone, at least 5.0 ms). The two jobs as planned
+could not decide it: each times four traces on an opening of its own, the last such run spread over 1.5 ms, and 5 ms of the model are 0.73 ms of six layers. p_rel_ab replaces both,
+before either has run: one opening, both forms as traces of layers 0 to 5 (mixed4k, 2048 tokens from 0), 150 rounds of bf16, bfp8, bfp8, bf16.
+- One round's difference: mean of its two bf16 runs less mean of its two bfp8 runs, host clock from the start of the trace until all four chips are done.
+- The number: **median of the 150 differences x 82 / 12**. bfp8 changes the shuffle behind every half layer: 12 in the six layers, 82 in the model (layers 0 to 40; layer 41 leaves only state),
+  all of the same size, whatever the kind of layer and the position.
+- At least 5.00: the branch goes in, if p_dsabfr_b has passed. Below: it stays out of the first round. The interval of the median (10,000 draws) is shown, it does not decide.
+- Expected 4.7 (links 121 -> 64 us a shuffle, 82 of them); whole prompts gave 4.7 to 6.1.
+
 **Outcome 1, 22:00Z (p_len_now2 against p_rel_same2 with P_OUT16=1, one opening each):** all 19 logits checksums that both have are the same, and so is the KL of every position of
 own_swe32k 32,768 and own_bio 512. Empty lists and B change no bit. They gain less than the 3 ms a chunk that were asked for, so **alone they stay out**; the whole branch hangs on bfp8.
 
