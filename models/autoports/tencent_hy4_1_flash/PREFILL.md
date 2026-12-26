@@ -129,8 +129,9 @@ below are about 6 % too large (another text, and the profiler runs beside it).
 | Everything else | 1.9 | 0.0 | 1.9 |
 | Sum | 66.3 | about 35 | about 32 |
 
-Again about half of the floor of all three limits, and again the DRAM's: 34.8 ms for the whole model, the FPU's is 3.0. The matmuls together
-(attention, o_proj, 1 to 3) are the largest gap, 10.9 ms: they take 80 to 125 us for work of 15, whatever the number of tokens.
+Again about half of the floor of all three limits, and again the DRAM's: 34.8 ms for the whole model, the FPU's is 3.0. The matmuls'
+floors in the table are the FPU's. Reading their weights takes longer at 128 tokens: 1.0 ms (attention matmul), 0.9 (o_proj), 0.5 (1 to 3).
+Against those the matmuls are 9.8 ms too slow together, still the largest gap. An attention matmul takes 99 to 126 us and reads for 16 to 29.
 
 ### What a half layer adds, as bfp8 on its way to the tokens' owners (branch pf-next, e0b6c027fbe; written before any run)
 
