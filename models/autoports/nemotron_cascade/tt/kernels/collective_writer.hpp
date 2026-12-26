@@ -29,9 +29,20 @@ inline void collective_write(uint32_t core) {
     noc_async_write_barrier();
     cb_pop_front(6, 1);
     noc_semaphore_inc(helper(get_semaphore(6)), 1);
+#ifdef STAGE_TIMES
+#ifdef MOE
+    constexpr uint32_t published = 10;
+#else
+    constexpr uint32_t published = 5;
+#endif
+    stamp(published);
+#endif
 
     cb_reserve_back(34, 4);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link)), 1);
+#ifdef STAGE_TIMES
+    stamp(published + 1);
+#endif
     const uint32_t out = get_write_ptr(34);
     for (uint32_t rank = 0; rank < 4; ++rank) {
         const uint32_t offset = slots + rank * payload;

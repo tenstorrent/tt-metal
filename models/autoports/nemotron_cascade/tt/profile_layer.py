@@ -16,6 +16,24 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
+def collective_timing(ts, kind):
+    # Compare the last worker at each milestone on each chip. Raw wall clocks
+    # need not be aligned across chips. Subtract a local reference before max
+    # so readings remain ordered across the 32-bit counter wrap.
+    pub = 10 if kind == "E" else 5
+    stages = ts[:, :84, [7, pub, pub + 1, 8, 9]]
+    rel = (stages - stages[:, :1, :1] + 2**31) % 2**32 - 2**31
+    last = rel.amax(dim=1)
+    skew = last[:, 0] - rel[:, :, 0].median(dim=1).values
+    print("TP producer skew (last minus median cycles per chip)", skew.tolist())
+    print("TP tail cycles per chip [publish, wait for peers, read, add and store]", last.diff(dim=1).tolist())
+    # At each site, a helper starts sending only after receiving all 42
+    # contributions. The fastest observed post-publication wait bounds the
+    # communication component without charging early workers' idle time.
+    links = rel.view(len(ts), 2, 42, 5).amax(dim=2)
+    print("TP post-publication wait cycles per chip and link", (links[:, :, 2] - links[:, :, 1]).tolist())
+
+
 def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0=False):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     if context and (kind != "*" or not 0 < context <= 1048576):
@@ -99,6 +117,8 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
     step(1, timing)
     ttnn.synchronize_device(mesh)
     ts = torch.stack([ttnn.to_torch(t).to(torch.int64) for t in ttnn.get_device_tensors(timing)])
+    if kind != "head":
+        collective_timing(ts, kind)
     stages = {
         "M": [1, 2, 3, 4, 7, 8, 9],
         "E": [1, 2, 3, 4, 5, 6, 7, 8, 9],
