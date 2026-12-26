@@ -19,6 +19,7 @@
 #include "api/debug/assert.h"
 #include "flat_options.hpp"
 #include "expert_schedule.hpp"
+#include "lab_prof.hpp"
 
 void kernel_main() {
     moe_block_args::load();
@@ -81,14 +82,13 @@ void kernel_main() {
     // Prefer writing local head first (even feeders prefer west, odd feeders east).
     const uint32_t preferred_head = feeder_index & 1u;
 
+    uint32_t lab_wd = 0, lab_wc = 0, lab_fl = 0;  // (LAB: waiting for tilized x / head credits / writes leaving L1)
     for (uint32_t local_sb = 0; local_sb < feeder_super_blocks; ++local_sb) {
         const uint32_t global_sb = local_sb * num_feeders + feeder_index;
         const uint32_t active_row_tiles = sub_block_row_tiles(schedule, global_sb / nsb);
         ASSERT(active_row_tiles >= 1 && active_row_tiles <= xr);
         // Poll TRID retirements while waiting for tilizer to finish sb_cb.
-        while (!cb_pages_available_at_front(sb_cb, sb_tiles)) {
-            retire_batches(kMaxInflightBatches);
-        }
+        LAB_WAIT(lab_wd, while (!cb_pages_available_at_front(sb_cb, sb_tiles)) { retire_batches(kMaxInflightBatches); });
         cb_wait_front(sb_cb, sb_tiles);
         const uint32_t src = get_read_ptr(sb_cb);
         const uint32_t required_blocks = global_sb * blocks_per_super_block + blocks_per_super_block;
@@ -113,7 +113,7 @@ void kernel_main() {
                             noc_async_write_one_packet_with_trid(
                                 src + (m * sbt + k * kblk) * tb,
                                 get_noc_addr(dst_xy >> 16, dst_xy & 0xFFFF, dst + m * packet_bytes),
-                                packet_bytes,
+                                (flat_options::lab_flags & (1u << 26)) ? 64u : packet_bytes,  // LABFREE2
                                 trid,
                                 write_cmd_buf,
                                 noc_index,
@@ -128,13 +128,17 @@ void kernel_main() {
             }
             retire_batches(kMaxInflightBatches);
             if (!progress) {
-                invalidate_l1_cache();
+                LAB_WAIT(lab_wc, for (uint32_t i = 0; i < 4; ++i) { invalidate_l1_cache(); });
             }
         }
         // Only need data read out of local L1 before releasing sb_cb back to tilizer.
-        noc_async_writes_flushed();
+        LAB_WAIT(lab_fl, noc_async_writes_flushed());
         cb_pop_front(sb_cb, sb_tiles);
     }
+    LAB_REPORT("XI_WAIT_DATA", lab_wd);
+    LAB_REPORT("XI_WAIT_CREDIT", lab_wc);
+    LAB_REPORT("XI_FLUSH", lab_fl);
+    LAB_REPORT("XI_SBLOCKS", feeder_super_blocks * 1350);
 
     retire_batches(0);
     noc_async_write_set_trid(0);

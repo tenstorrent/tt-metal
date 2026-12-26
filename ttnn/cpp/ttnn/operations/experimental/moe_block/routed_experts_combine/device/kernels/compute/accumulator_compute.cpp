@@ -38,6 +38,7 @@
 //   one per row | the row's local token index (token / A: tokens are dealt to the accumulators round-robin)
 //   last        | 0xFFFFFFFF: no more rows (the compute does not know the row count)
 
+#define ACC_LIGHT 0
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
@@ -282,7 +283,7 @@ void kernel_main() {
             pack_reconfig_l1_acc(want);
             l1_acc = want;
         }
-        for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
+        for (uint32_t first = ACC_LIGHT ? tiles_per_row : 0; first < tiles_per_row; first += kDestTiles) {
             const uint32_t count = chunk_tiles<tiles_per_row>(first);
             tile_regs_acquire();
             for (uint32_t j = 0; j < count; ++j) {

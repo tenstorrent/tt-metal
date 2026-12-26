@@ -68,7 +68,7 @@ struct GateUpWeightReads {
             const uint32_t slot = stream_ring ? (l * per_e + ce) % ring_blocks : ((v >> 8) & 0xFF) * per_e + ce;
             const uint32_t dst = land + slot * blk + pc * pbytes;
             noc_async_read_set_trid(kGateUpReadFirstTrid + ri);
-            noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, pbytes);
+            noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, (flat_options::lab_flags & (1u << 22)) ? 64u : pbytes);  // LABFREE
             ++iss;
             ri = ri + 1 == depth ? 0 : ri + 1;
             if (++pc == pieces) {

@@ -79,6 +79,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/tile_constants.h"
@@ -155,8 +156,8 @@ inline uint32_t sub_block_row_tiles(const ExpertSchedule& schedule, uint32_t sub
 
 // The loads' ring regions from the order the loads retire in (see Ring regions); false if some load would wait on a
 // retirement that comes after its first use.
+template <uint32_t regions = flat_options::gate_up_ring_regions>
 inline bool assign_ring_regions(ExpertSchedule& schedule) {
-    constexpr uint32_t regions = flat_options::gate_up_ring_regions;
     constexpr uint8_t kNone = 0xFF;
     // (8-bit: entries < kMaxEntries < 255; the RISC's local memory holds the stack, the schedule and the pin copy)
     uint8_t retire_entry[flat_options::max_experts], retire_load[flat_options::max_experts];
@@ -383,6 +384,48 @@ inline void build_schedule(
     }
 }
 
+// LAB (FLAT_ORDER): reorder an unsplit schedule so the work so far tracks the weight loads so far. The entries are
+// sorted by decreasing sub-blocks: take the longest left while the work is at or behind its average, else the shortest
+// left. 1: work in sub-blocks, 2: in row tiles.
+template <uint32_t mode>
+inline void balance_unpinned_loads(ExpertSchedule& schedule) {
+    const uint32_t n = schedule.entries;
+    if (n != schedule.loads || n < 4) {
+        return;
+    }
+    auto work = [&](uint32_t e) -> uint32_t {
+        return mode == 2 ? (schedule.tokens[e] + kTileRows - 1) / kTileRows : schedule.sub_blocks[e];
+    };
+    uint32_t total = 0;
+    for (uint32_t e = 0; e < n; ++e) {
+        total += work(e);
+    }
+    uint8_t from[flat_options::max_experts];
+    uint32_t a = 0, b = n - 1, taken = 0;
+    // (the shortest stays last)
+    for (uint32_t at = 0; at + 1 < n; ++at) {
+        const bool longest = taken * n <= at * total;
+        const uint32_t e = longest ? a++ : --b;
+        from[at] = e;
+        taken += work(e);
+    }
+    from[n - 1] = n - 1;
+    auto permute = [&](auto& field) {
+        std::remove_reference_t<decltype(field[0])> copy[flat_options::max_experts];
+        for (uint32_t i = 0; i < n; ++i) {
+            copy[i] = field[i];
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            field[i] = copy[from[i]];
+        }
+    };
+    permute(schedule.tokens);
+    permute(schedule.first_row);
+    permute(schedule.expert);
+    permute(schedule.load_expert);
+    permute(schedule.sub_blocks);
+}
+
 // Reads the inputs (runtime args from `args`, see Inputs) into `scratch` (this RISC's two buffers of CB 7:
 // schedule_scratch) and builds the schedule: the plain order, pinned when it applies, its ring regions.
 template <uint32_t local_experts>
@@ -472,7 +515,19 @@ inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scra
             }
         }
     }
+    if constexpr (get_named_compile_time_arg_val("schedule_order") != 0) {
+        balance_unpinned_loads<get_named_compile_time_arg_val("schedule_order")>(schedule);
+    }
     assign_ring_regions(schedule);  // (the plain order: always assignable)
+    // The down ring may hold more loads than the gate/up ring: the order was checked with the gate/up regions, and an
+    // order valid with R regions is valid with more. Only the down cores' kernels have a down ring.
+    if constexpr (flat_options::down_weights_per_load && flat_options::down_weight_ring_blocks != 0) {
+        constexpr uint32_t per = flat_options::down_blocks_per_expert ? flat_options::down_blocks_per_expert : 1;
+        constexpr uint32_t down_regions = flat_options::down_weight_ring_blocks / per;
+        if constexpr (down_regions > flat_options::gate_up_ring_regions) {
+            assign_ring_regions<down_regions>(schedule);
+        }
+    }
 }
 
 // Hands the schedule to this core's compute kernel: one page of `page_cb` (schedule_meta.hpp).

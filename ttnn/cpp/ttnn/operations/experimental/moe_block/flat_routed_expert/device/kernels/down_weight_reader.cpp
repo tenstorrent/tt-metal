@@ -32,6 +32,7 @@
 #include "flat_options.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "y_row_major.hpp"
+#include "ksplit_rs.hpp"
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
@@ -66,10 +67,25 @@ void kernel_main() {
             pos_rank[j] += (b == pos_bank[j] && i < j);
         }
     }
+    // LAB (FLAT_LAB_FLAGS 16): the down weight reads on NoC 1 (y and the reduce-scatter stay on this RISC's NoC 0).
+    // The BRISC owns NoC 1: it never uses the read command buffer again once it has published the schedule (CB 6), so
+    // the reads start after that, and complete by transaction id (the response counter is not this RISC's alone).
+    constexpr bool reads_noc1 = (flat_options::lab_flags & 16) != 0;
+    // LAB (flag 32 too): a batch that found room in the ring at once (the compute is catching up with the reads) goes
+    // over NoC 1; one that waited for room (the ring was full) goes over NoC 0, off the h exchange's NoC
+    constexpr bool adaptive = reads_noc1 && (flat_options::lab_flags & 32) != 0;
+    // Bits 10-13 (sub-blocks, 0: off) with bit 14: NoC 1 only for a call whose experts average fewer sub-blocks than
+    // that. Short experts wait on their weights, and two NoCs deliver them faster at a low clock. Long experts wait on
+    // h, which has NoC 1 to itself when these reads stay on NoC 0.
+    constexpr uint32_t long_expert = (flat_options::lab_flags >> 10) & 15;
+    constexpr bool by_average = (flat_options::lab_flags & (1u << 14)) != 0;
+    static_assert(long_expert == 0 || by_average);
+    uint8_t read_noc = reads_noc1 ? 1 : noc_index;
+    constexpr uint32_t kReadTrid = 8;
     auto block_source = [&](uint32_t block) {
         const uint32_t j = block % banks;
         return get_noc_addr_from_bank_id<true>(
-            pos_bank[j], run_address + ((block / banks) * pos_count[j] + pos_rank[j]) * block_bytes);
+            pos_bank[j], run_address + ((block / banks) * pos_count[j] + pos_rank[j]) * block_bytes, read_noc);
     };
 
     constexpr uint32_t schedule_args = 3;
@@ -102,7 +118,16 @@ void kernel_main() {
     CombineProgress<> combine_progress;
     combine_progress.init(schedule, local_experts, true);
     uint32_t sub_blocks_written = 0;
+    // (LAB K-split: the team's reduce-scatter, polled here: RS args after the schedule args)
+    constexpr uint32_t ks = flat_options::down_ksplit;
+    TeamReduceScatter<ks, flat_options::row_tiles_per_sub_block> rs;
+    if constexpr (ks > 1) {
+        rs.init(flat_options::rs_arg_base, schedule.total_sub_blocks);
+    }
     auto poll_y = [&]() {
+        if constexpr (ks > 1) {
+            rs.poll();
+        }
         if constexpr (writes_y) {
             y_writer.issue(schedule);
             if (y_writer.retire(schedule)) {
@@ -113,7 +138,49 @@ void kernel_main() {
         }
     };
 
-    for (uint32_t block = 0; block < total;) {
+    if constexpr (reads_noc1 && long_expert != 0) {
+        read_noc = schedule.total_sub_blocks < long_expert * schedule.entries ? 1 : noc_index;
+    }
+    if constexpr (reads_noc1) {
+        while (*get_cb_tiles_received_ptr(tt::CBIndex::c_6) == 0) {
+            invalidate_l1_cache();
+        }
+    }
+    // LAB: a rolling window of reads by transaction id, each block published as it lands in order, instead of batches
+    // with a barrier (ids 1 .. 6 on this NoC: the reduce-scatter has 7, the y writer 8 ..)
+    constexpr uint32_t window = get_named_compile_time_arg_val("down_read_window");
+    static_assert(window == 0 || (window <= 6 && !reads_noc1));
+    if constexpr (window != 0) {
+        constexpr uint32_t w = window ? window : 1;
+        uint32_t issued = 0, landed = 0;
+        while (landed < total) {
+            invalidate_l1_cache();
+            while (issued < total && issued - landed < w &&
+                   cb_pages_reservable_at_back(in1_cb, (issued - landed + 1) * block_tiles)) {
+                uint32_t dst;
+                if constexpr (reads_per_load) {
+                    dst = destination(issued, 0);
+                } else {
+                    dst = ring_base + (issued % ring_blocks) * block_bytes;
+                }
+                noc_async_read_set_trid(1 + issued % w);
+                noc_async_read(block_source(expert_block(issued)), dst, (flat_options::lab_flags & (1u << 23)) ? 64u : block_bytes);
+                ++issued;
+            }
+            while (landed < issued) {
+                while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+                }
+                if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + landed % w)) {
+                    break;
+                }
+                cb_push_back(in1_cb, block_tiles);
+                ++landed;
+            }
+            poll_y();
+        }
+        noc_async_read_set_trid(0);
+    }
+    for (uint32_t block = window != 0 ? total : 0; block < total;) {
         uint32_t count = total - block < batch ? total - block : batch;
         if constexpr (reads_per_load) {
             // a batch must not straddle a load boundary: its reservation could need slots of the next load, which a
@@ -127,22 +194,54 @@ void kernel_main() {
             count = count < ring_left ? count : ring_left;
         }
         uint32_t landing[batch];
+        bool waited = false;
         for (uint32_t i = 0; i < count; ++i) {
             while (!cb_pages_reservable_at_back(in1_cb, (i + 1) * block_tiles)) {
+                waited = true;
                 poll_y();
             }
             cb_reserve_back(in1_cb, (i + 1) * block_tiles);
             landing[i] = destination(block + i, i);
         }
+        if constexpr (adaptive) {
+            read_noc = waited ? noc_index : 1;
+        }
+        const bool by_trid = reads_noc1 && read_noc != noc_index;
         for (uint32_t i = 0; i < count; ++i) {
-            noc_async_read(block_source(expert_block(block + i)), landing[i], block_bytes);
+            if (by_trid) {
+                noc_async_read_set_trid(kReadTrid + i, read_noc);
+            }
+            noc_async_read(block_source(expert_block(block + i)), landing[i], (flat_options::lab_flags & (1u << 23)) ? 64u : block_bytes, read_noc);  // LABFREE
         }
-        while (!ncrisc_noc_reads_flushed(noc_index)) {
-            poll_y();
+        if (by_trid) {
+            while (!noc_cmd_buf_ready(read_noc, read_cmd_buf)) {
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                while (!ncrisc_noc_read_with_transaction_id_flushed(read_noc, kReadTrid + i)) {
+                    poll_y();
+                }
+            }
+            invalidate_l1_cache();
+        } else {
+            while (!ncrisc_noc_reads_flushed(noc_index)) {
+                poll_y();
+            }
+            noc_async_read_barrier();
         }
-        noc_async_read_barrier();
         cb_push_back(in1_cb, count * block_tiles);
+        if constexpr (ks > 1) {
+            rs.poll();
+        }
         block += count;
+    }
+    if constexpr (reads_noc1) {
+        noc_async_read_set_trid(0, 1);
+    }
+    if constexpr (ks > 1) {
+        while (!rs.done()) {
+            poll_y();  // (the y writer too: compute waits on both)
+        }
+        noc_async_write_set_trid(0);
     }
     if constexpr (writes_y) {
         while (sub_blocks_written < schedule.total_sub_blocks) {

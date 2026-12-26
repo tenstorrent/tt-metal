@@ -21,6 +21,7 @@
 // rings): the port forwards them in its snapshots. Taken slots go back on the free list and to the sources with rows
 // still to grant.
 
+#define ACC_LIGHT 0
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -369,7 +370,7 @@ void kernel_main() {
         cb_reserve_back(cb_row, NT);
         cb_reserve_back(cb_meta, 1);
         const uint32_t token = local_token(tr);
-        noc_async_read(get_noc_addr(slot), row_dst(get_write_ptr(cb_row), token), row_bytes);
+        noc_async_read(get_noc_addr(slot), row_dst(get_write_ptr(cb_row), token), ACC_LIGHT ? 64 : row_bytes);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = token;
         noc_async_read_barrier();
         cb_push_back(cb_row, NT);
@@ -475,7 +476,7 @@ void kernel_main() {
             mp -= get_local_cb_interface(cb_meta).fifo_size;
         }
         const uint32_t token = local_token(tr);
-        noc_async_read(sn, row_dst(rp, token), row_bytes);  // the row
+        noc_async_read(sn, row_dst(rp, token), ACC_LIGHT ? 64 : row_bytes);  // the row
         mark_remote_slot_empty(sn);  // (the caller waits for both before the slot can be written again)
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mp)[0] = token;
         taken[k] = tk + 1;
@@ -505,7 +506,7 @@ void kernel_main() {
             mp -= get_local_cb_interface(cb_meta).fifo_size;
         }
         const uint32_t token = local_token(tr);
-        noc_async_read(sn, row_dst(rp, token), row_bytes);  // the row
+        noc_async_read(sn, row_dst(rp, token), ACC_LIGHT ? 64 : row_bytes);  // the row
         mark_remote_slot_empty(sn);  // (the caller waits for both before the slot can be written again)
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mp)[0] = token;
         own[i] = 0xFF;

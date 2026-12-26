@@ -23,6 +23,7 @@ x280_add_image(NAME firmware-pinned-input-prepare SOURCES src/x280_pinned_input.
 # Test-only images: the atomics micro-benchmark, which the active-image contract also runs, and
 # the deliberate non-conformer that traps and CEASEs hart 2.
 x280_add_image(NAME firmware-atomic-bench SOURCES src/atomic_bench.c)
+x280_add_image(NAME firmware-tensor-prefetcher SOURCES src/x280_tensor_prefetcher.c)
 x280_add_image(NAME firmware-active-session-fault SOURCES src/active_session_fault.c DEFINES X280_ACTIVE_FAULT_HART=2)
 
 add_test(
@@ -40,6 +41,7 @@ set(_x280_abi_headers
     x280_noc_coord.h
     x280_noc_ordering.h
     x280_hart_protocol.h
+    x280_tensor_prefetcher_abi.h
     x280.h
     noc.h
     rt/measurement.h
@@ -159,8 +161,8 @@ add_library(
 target_include_directories(x280_state PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 add_library(
-    x280_device
-    STATIC
+    x280_device_obj
+    OBJECT
     src/device/x280_runtime.cpp
     src/device/x280_chip.cpp
     src/device/x280_tile.cpp
@@ -171,13 +173,41 @@ add_library(
     src/device/x280_boot.cpp
     src/device/x280_pinned_input_prepare.cpp
 )
-target_link_libraries(x280_device PUBLIC x280_state PRIVATE TT::Metalium)
+target_link_libraries(
+    x280_device_obj
+    PUBLIC
+        x280_state
+    PRIVATE
+        TT::Metalium::HostDevCommon
+        umd::tt-umd
+        fmt::fmt-header-only
+        tt-logger::tt-logger
+        TT::STL
+)
 target_include_directories(
-    x280_device
+    x280_device_obj
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/device
         "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+        "${PROJECT_SOURCE_DIR}/tt_metal"
+        "${PROJECT_SOURCE_DIR}/tt_metal/api"
+        "${PROJECT_SOURCE_DIR}/tt_metal/api/tt-metalium"
+        "${PROJECT_SOURCE_DIR}/tt_metal/llrt"
+        "${PROJECT_SOURCE_DIR}/tt_metal/hw/inc"
 )
+
+set_target_properties(x280_state PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(x280_device_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Link x280_device objects once into libtt_metal.so so TensorPrefetcherManager and tests share one g_runtime.
+target_sources(tt_metal PRIVATE $<TARGET_OBJECTS:x280_device_obj>)
+target_link_libraries(tt_metal PRIVATE x280_state)
+add_dependencies(tt_metal x280_images)
+target_include_directories(impl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(impl PRIVATE TT_METAL_BUILD_X280=1 X280_IMAGE_DIR="${X280_IMAGE_DIR}")
+
+add_library(x280_device INTERFACE)
+target_link_libraries(x280_device INTERFACE x280_state TT::Metalium)
 # _x280_uses_images(<target>): <target> defaults to the images this build produces (X280_IMAGE_DIR).
 # A test property, not the runtime's: the runtime takes image paths from its caller.
 function(_x280_uses_images target)
@@ -259,6 +289,8 @@ _x280_device_test(x280_shape_test tests/device/test_x280_shape_hw.cpp)
 _x280_device_test(x280_pinned_input_test tests/device/test_x280_pinned_input_hw.cpp)
 _x280_device_test(x280_arc_test tests/device/test_x280_arc_hw.cpp)
 _x280_device_test(x280_pll_test tests/device/test_x280_pll_hw.cpp)
+_x280_device_test(x280_tp_coexistence_test tests/device/test_x280_tp_coexistence_hw.cpp)
+add_dependencies(x280_tp_coexistence_test drisc_service_elf)
 
 # Mock-cluster runtime root for the coordinate tests. Mock mode reads the SoC descriptor YAML, and
 # blackhole_140_arch.yaml lists the L2CPU tiles under router_only, so the tests run on an overlay
