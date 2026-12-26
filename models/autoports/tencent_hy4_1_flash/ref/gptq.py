@@ -7,7 +7,7 @@
   python gptq.py gate 2 5 11            relative error of moe_sum on the golden stages, plain bfp4 against GPTQ
   python gptq.py run [layers]           writes <work>/gptq/<recipe>/layer_LL.codes (about 2 GB each)
 
-Per expert e, with the tokens t routed to it and their routing weights w_t:
+Per expert e, with the tokens t routed to it and their routing weights w_t (tokens the model does not write count `other`):
   gate_up_proj  H = (1 - m) H_layer + m H_e, second moment of the latent input (H_layer: all tokens, H_e: w_t x_t)
   down_proj     H = s H_e + (1 - s) diag(H_e), second moment of w_t * (gated hidden values)
 The inputs are swept by descending diagonal; every block of 16 outputs takes the largest exponent or one less, whichever
@@ -35,7 +35,7 @@ CALIB, OUT = f"{WORK}/calib", f"{WORK}/gptq"
 RECIPE = "gptq1"
 NE, INT = 512, 1536
 GU, DN = (NE, INT, 2 * INT // 16, 9), (NE, INT, INT // 16, 9)
-OPT = dict(mix=0.3, gu_damp=0.03, own=0.6, dn_damp=0.03)
+OPT = dict(mix=0.5, gu_damp=0.03, own=0.7, dn_damp=0.03, other=0.3)
 THREADS = 6
 _lib = None
 
@@ -104,12 +104,14 @@ def by_expert(ids):
 class Layer:
     """Weights and calibration of one layer; codes(e) -> the two code arrays of an expert."""
 
-    def __init__(self, ck, l, x, ids, w, opt=OPT):
+    def __init__(self, ck, l, x, ids, w, model, opt=OPT):
         p = f"model.layers.{l}.mlp.experts."
         self.gu, self.dn = ck.raw(p + "gate_up_proj"), ck.raw(p + "down_proj")
-        self.x, self.w, self.o = x, w.flatten(), opt
+        self.x, self.o = x, opt
+        v = torch.where(model, 1.0, opt["other"])[:, None]
+        self.w = (w * v.sqrt()).flatten()
         self.at = by_expert(ids)
-        self.H = x.T @ x / len(x)
+        self.H = (x * v).T @ x / v.sum()
 
     def codes(self, e):
         o, slot = self.o, self.at[e]
@@ -121,12 +123,17 @@ class Layer:
         He = xw.T @ xw
         He *= self.H.diagonal().mean() / He.diagonal().mean()
         cg = sweep(self.gu[e], (1 - o["mix"]) * self.H + o["mix"] * He, o["gu_damp"])
-        a = hidden(decode(cg) if o.get("seq") else self.gu[e], x) * w
+        a = hidden(self.gu[e], x) * w
         Ha = a.T @ a / len(a)
         d = Ha.diagonal().clone()
         Ha *= o["own"]
         Ha.diagonal().copy_(d)
         return cg, sweep(self.dn[e], Ha, o["dn_damp"])
+
+
+def calib_roles():
+    src = json.load(open(f"{CALIB}/sources.json"))["sequences"]
+    return torch.cat([torch.from_numpy(np.load(f"{CALIB}/{s['seq']:02d}/roles.npy")) for s in src])
 
 
 def calib_data(l):
@@ -182,7 +189,7 @@ def apply(gu, dn, x, ids, w):
     return acc
 
 
-def gate(layers, opts=None, n_calib=None):
+def gate(layers):
     """moe_sum on golden stages (text the calibration has not seen), inputs and routing from the goldens."""
     from goldens import TEXTS, Golden
 
@@ -196,26 +203,21 @@ def gate(layers, opts=None, n_calib=None):
         def show(tag, out):
             e = [((a - b).norm() / b.norm()).item() for a, b in zip(out.split(lens), ref.split(lens))]
             m = ((out - ref)[model].norm() / ref[model].norm()).item()
-            print(f"layer {l} {tag:44s} " + " ".join(f"{t} {v:.4f}" for t, v in zip(TEXTS, e)) + f" | model tokens {m:.4f}", flush=True)
+            print(f"layer {l} {tag:60s} " + " ".join(f"{t} {v:.4f}" for t, v in zip(TEXTS, e)) + f" | model tokens {m:.4f}", flush=True)
 
         cx, ci, cw = calib_data(l)
         ci = ci.long()
-        if n_calib:
-            cx, ci, cw = cx[:n_calib], ci[:n_calib], cw[:n_calib]
-        L = Layer(ck, l, cx, ci, cw)
+        L = Layer(ck, l, cx, ci, cw, calib_roles() == 2)
         show("plain", apply(lambda e: decode(sweep(L.gu[e], modes=1)), lambda e: decode(sweep(L.dn[e], modes=1)), x, ids, w))
-        for o in opts or [OPT]:
-            t0 = time.time()
-            L.o, q = o, {}
+        t0, q = time.time(), {}
 
-            def both(e, i):
-                if i == 0:
-                    q[e] = L.codes(e)
-                return decode(q.pop(e)[1] if i else q[e][0])
+        def both(e, i):
+            if i == 0:
+                q[e] = L.codes(e)
+            return decode(q.pop(e)[1] if i else q[e][0])
 
-            out = apply(lambda e: both(e, 0), lambda e: both(e, 1), x, ids, w)
-            show(json.dumps(o).replace('"', ""), out)
-            print(f"   {time.time() - t0:.0f} s")
+        show(json.dumps(OPT).replace('"', ""), apply(lambda e: both(e, 0), lambda e: both(e, 1), x, ids, w))
+        print(f"   {time.time() - t0:.0f} s", flush=True)
         ck.unmap()
 
 
@@ -232,7 +234,7 @@ def run(layers):
         if os.path.exists(p):
             continue
         x, ids, w = calib_data(l)
-        L = Layer(ck, l, x, ids.long(), w)
+        L = Layer(ck, l, x, ids.long(), w, calib_roles() == 2)
         n = int(np.prod(GU))
         out = np.memmap(p + ".tmp", np.uint8, "w+", shape=(n + int(np.prod(DN)),))
         a, b = out[:n].reshape(GU), out[n:].reshape(DN)

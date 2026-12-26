@@ -77,3 +77,11 @@ predicts token i + 1. The texts are written by hand or are repo files; they are 
 - lm_head is stored in bf16 and applied in fp32 (`enable_lm_head_fp32`); it is not tied to the embedding.
 - System, user and tool tokens are predicted badly by this model and react strongly to tiny changes (KL up to 5.9 from the fp8
   round trip alone). Set accuracy bounds on `model_mask`.
+
+## Timings (Ryzen 9700X, 8 threads)
+- `long32k` (33152 tokens): 4685 s with other CPU jobs running beside it, 43 to 300 s per layer; the undisturbed layers took about 45 s.
+  By part: experts 1438 s, sparse attention 1438 s, attention projections 625 s, sliding attention 679 s. Peak RSS 13.7 GB.
+- The fp32 model at the last 640 positions of `long32k`: top-1 61.7%, NLL 1.45 on 639 model-written targets. That answer was written by
+  hand, so these numbers describe the text, not a defect.
+- 131072 tokens, extrapolated: 3 to 4 h on an idle host, 7 to 10 h beside other jobs; about 25 GB RSS. The spread comes from how many
+  groups 128 neighbouring queries select together (72% of the prefix at 32K).

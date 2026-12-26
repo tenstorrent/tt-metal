@@ -232,12 +232,13 @@ class Seq:
 
 
 class HyRef:
-    """`tf(checkpoint_name, tensor) -> tensor`: weight transform applied before use (quantisation studies)."""
+    """`tf(checkpoint_name, tensor) -> tensor`: weight transform applied before use (quantisation studies).
+    `experts(layer, "gate_up_proj" | "down_proj", e) -> [out, in]`: routed experts from elsewhere."""
 
-    def __init__(self, ckpt=None, cfg=None, tf=None, fp8=True, eng_vocab=None, log=None):
+    def __init__(self, ckpt=None, cfg=None, tf=None, fp8=True, eng_vocab=None, log=None, experts=None):
         self.ck = ckpt or Checkpoint()
         self.c = cfg or load_cfg()
-        self.tf, self.fp8, self.eng_vocab = tf, fp8, eng_vocab
+        self.tf, self.fp8, self.eng_vocab, self.experts = tf, fp8, eng_vocab, experts
         self.log = log or (lambda *_: None)
         self.times = {}
 
@@ -478,7 +479,9 @@ class HyRef:
             o += n
             tok = slot // c.k
             a, b = gu[e], dn[e]
-            if self.tf is not None:
+            if self.experts is not None:
+                a, b = self.experts(l, "gate_up_proj", e), self.experts(l, "down_proj", e)
+            elif self.tf is not None:
                 a, b = self.tf(gu_name, a), self.tf(dn_name, b)
             g, u = F.linear(x[tok], a.float()).chunk(2, -1)
             y = F.silu(g.clamp(max=c.clamp)) * u.clamp(-c.clamp, c.clamp)

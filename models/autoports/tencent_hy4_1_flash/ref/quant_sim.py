@@ -30,6 +30,7 @@ import time
 import numpy as np
 import torch
 
+import gptq
 import hy_ref
 import metrics
 from goldens import ROOT, Golden
@@ -56,6 +57,7 @@ VARIANTS = {
     "B": ALL8 | {"experts_gu": "bfp4"},
     "C": ALL8,
     "D": ALL8 | EXP4 | {"attn_gate": "bfp4", "o_proj": "bfp4"},
+    "G": ALL8 | EXP4,  # as A, the experts' bfp4 codes from gptq.py instead of plain rounding
     "nofp8": {},  # fp32 weights without the engram fp8 round trip (config.json: engram_fp8_embedding false)
     "hashlen": {},  # fp32 weights, hash multipliers drawn from the lookup table's length instead of its range
 }
@@ -151,6 +153,7 @@ def main():
     ap.add_argument("--report", action="store_true", help="table from the saved results")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
+    gptq.THREADS = a.threads
     if a.report:
         return report(a.texts.split(","))
     if a.selftest:
@@ -160,7 +163,8 @@ def main():
     runs = []
     for v in a.variants.split(","):
         ref = hy_ref.HyRef(ck, cfg, tf=Quant(VARIANTS[v]) if VARIANTS[v] else None, fp8=v != "nofp8",
-                           eng_vocab=120818 if v == "hashlen" else None)  # fmt: skip
+                           eng_vocab=120818 if v == "hashlen" else None,
+                           experts=gptq.Codes().expert if v == "G" else None)  # fmt: skip
         seqs = [hy_ref.Seq(g.tokens) for g in gold]
         ref.embed(seqs)
         runs.append((v, ref, seqs))
