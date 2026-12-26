@@ -1,4 +1,4 @@
-Current item — adopt bulk prefill and pipelined routing | 2026-12-26T03:54:08Z | Next — profile normalization payloads and decode schedules | B1 32768 DRAM 57.96%
+Current item — compact normalization traffic | 2026-12-26T03:54:45Z | Next — compare batched expert and precision probes | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -218,3 +218,5 @@ Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FP
 * 3687fad2eb7 BFP8_B vocabulary measured 213.03 µs at B1, 225.88 µs at B16 with 64 workers and depth 168, identical across layouts and worker counts. B1 gain 163.24 µs vs 236 µs estimate. B16 isolated output KL mean/p95 0.000679/0.001311, 15/16 top-1. This is an opt-in speed experiment pending end-to-end accuracy.
 * e8f9d1c1a56 pipelined expert routing reduced E1 128-row latency from 2.4954 to 2.4756 ms and 1024-row latency from 9.6175 to 9.3060 ms. T1024 repeated-row stress 7.7972 ms. Equivalent to ~0.46/7.16 ms gain across 23 layers vs 1.9/14.9 ms estimated. T128 exact vs four T32, T1024 exact vs eight baseline T128 for all ranks. Adopt both the pipeline and 1024-row chunking. The latter was already enabled during 4a44cfa2e4e served trials.
 * 2964e051829 B1 device stochastic sampler 151–153 µs vs ~423 µs. One-candidate nucleus 80.26 µs, B16 1.396–1.518 ms vs 2.49–2.63 ms. The first pass now includes histogram generation and each bin goes to its reducing worker. Combined with reducing replicated receive space this frees 48 KiB per sampler core.
+
+* Normalization traffic estimate 0.15 h. The T1024 pipeline still spends 1.308 million cycles in routing and RMS, 40.86k per block, vs 5376 cycles minimum for an 84-tile gate column. The row inverse depends only on column zero. Test the two left faces (2048 B) and gather/scatter of the 32 FP32 values (128 B) vs 4096 B multicast. A 20% reduction here would save 4.46 ms per 1024 tokens across all layers. Require unchanged top-k and per-rank outputs.

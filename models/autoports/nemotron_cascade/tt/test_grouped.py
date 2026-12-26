@@ -32,6 +32,7 @@ def test(mesh, weights, data, index, buffer):
             timing=clock,
             prompt_groups=True,
             route_pipeline=options.pipeline,
+            partial_layout=options.partial,
             line_exchange=options.lines,
             whole_experts=options.whole,
             buffer_wave=buffer,
@@ -135,6 +136,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--whole", action="store_true")
     p.add_argument("--lines", type=int, choices=[0, 3, 4, 5], default=0)
+    p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--noc0", action=argparse.BooleanOptionalAction, default=True)

@@ -69,6 +69,7 @@ def run(
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
+    partial_layout=0,
     whole_experts=False,
     line_exchange=0,
     buffer_wave=True,
@@ -251,6 +252,9 @@ def run(
             defines.append(("WHOLE_EXPERTS", "1"))
         if route_pipeline:
             defines.append(("PIPELINE_ROUTER", "1"))
+            if partial_layout:
+                assert partial_layout in (1, 2)
+                defines.append(("PACK_NORM", str(partial_layout)))
         if ablation is not None:
             defines.append(("ABLATE_EXPERT", "1"))
         if long_prompt:

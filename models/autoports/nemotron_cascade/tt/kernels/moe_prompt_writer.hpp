@@ -234,7 +234,24 @@ inline void route_pipeline(uint32_t core) {
         const bool more = b < blocks;
         if (more && partial) {
             cb_wait_front(33, 1);
+#if PACK_NORM == 1
+            // The two left faces include column zero of every row.
+            for (uint32_t half = 0; half < 2; half++) {
+                exchange(
+                    core, get_read_ptr(33) + half * 2048, get_write_ptr(7) + (core - 84) * 4096 + half * 2048, 1024);
+            }
+#elif PACK_NORM == 2
+            // CB9 on the partial producers and CB4 on the receiving
+            // workers are disjoint from all live router data.
+            const auto src = words(get_read_ptr(33));
+            auto packet = words(get_write_ptr(9));
+            for (uint32_t r = 0; r < 32; r++) {
+                packet[r] = src[offset(r)];
+            }
+            exchange(core, get_write_ptr(9), get_write_ptr(4) + (core - 84) * 128, 128);
+#else
             exchange(core, get_read_ptr(33), get_write_ptr(7) + (core - 84) * 4096, 4096);
+#endif
         }
         if (b && core >= 96) {
             cb_wait_front(10, 1);
@@ -246,6 +263,15 @@ inline void route_pipeline(uint32_t core) {
         if (core < 84) {
             if (more) {
                 cb_reserve_back(7, 12);
+#if PACK_NORM == 2
+                const auto packets = words(get_write_ptr(4));
+                const auto target = words(get_write_ptr(7));
+                for (uint32_t j = 0; j < 24; j++) {
+                    for (uint32_t r = 0; r < 16; r++) {
+                        target[j * 512 + r * 16] = packets[j * 16 + r];
+                    }
+                }
+#endif
                 cb_push_back(7, 12);
             }
             if (b && core < 32) {
