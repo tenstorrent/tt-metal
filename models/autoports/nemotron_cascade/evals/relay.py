@@ -12,8 +12,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 
 
+def read_replay(path):
+    """Reconstruct consecutive non-streamed trial requests with exact server token IDs."""
+    previous = {}
+    with path.open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            task = row["task"]
+            if task == "probe" or row.get("status") != 200:
+                continue
+            prefix = row["prompt_prefix_length"]
+            prior = previous.get(task, [])
+            if not 0 <= prefix <= len(prior):
+                raise ValueError(f"Invalid prompt prefix in {row['id']}")
+            prompt = prior[:prefix] + row["prompt_suffix_ids"]
+            emitted = row["token_ids"]
+            if len(prompt) != row["usage"]["prompt_tokens"] or len(emitted) != row["usage"]["completion_tokens"]:
+                raise ValueError(f"Server token IDs disagree with usage in {row['id']}")
+            previous[task] = prompt
+            yield row, prompt, emitted
+
+
 @contextmanager
-def relay(port, model, out):
+def relay(port, model, out, *, capture_ids=False):
+    previous = {}
     lock = threading.Lock()
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=7200) as upstream:
         models = upstream.get("/v1/models").raise_for_status().json()
@@ -34,6 +56,9 @@ def relay(port, model, out):
                     self.send_error(400)
                     return
                 task = match[1]
+                capture = capture_ids and task != "probe" and not payload.get("stream")
+                if capture:
+                    payload["return_token_ids"] = True
                 start = time.monotonic()
                 item = {"task": task, "request": payload, "timestamp": time.time()}
                 try:
@@ -67,8 +92,26 @@ def relay(port, model, out):
                             item["message"] = {"content": "".join(content), "reasoning": "".join(reasoning)}
                         else:
                             data = response.read()
-                            self.wfile.write(data)
                             result = json.loads(data)
+                            if capture and response.is_success:
+                                # The stock agent sees its ordinary response. Keep the IDs
+                                # only in the local log, keyed by the original request.
+                                prompt = result.pop("prompt_token_ids", None)
+                                emitted = result["choices"][0].pop("token_ids", None)
+                                if prompt is not None and emitted is not None:
+                                    prior = previous.get(task, [])
+                                    prefix = next(
+                                        (i for i, (a, b) in enumerate(zip(prior, prompt)) if a != b),
+                                        min(len(prior), len(prompt)),
+                                    )
+                                    previous[task] = prompt
+                                    item.update(
+                                        prompt_prefix_length=prefix,
+                                        prompt_suffix_ids=prompt[prefix:],
+                                        token_ids=emitted,
+                                    )
+                                data = json.dumps(result, ensure_ascii=False).encode()
+                            self.wfile.write(data)
                             if response.is_success:
                                 choice = result["choices"][0]
                                 item.update(

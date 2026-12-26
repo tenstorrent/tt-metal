@@ -143,7 +143,7 @@ def run(args):
         tasks=[t["id"] for t in tasks],
     )
     (args.out / "run.json").write_text(json.dumps(config, indent=2, default=str))
-    with relay(args.port, args.model, args.out) as url:
+    with relay(args.port, args.model, args.out, capture_ids=args.suite == "swe2") as url:
         ask(url + "/probe/v1", args.model, "Say hello.", 8)
         probe = json.loads((args.out / "replies.jsonl").read_text())
         if not (

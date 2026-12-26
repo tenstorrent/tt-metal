@@ -12,7 +12,7 @@ from pathlib import Path
 
 from evaluate import ask, grade
 from prepare import TASKS, WORK
-from relay import relay
+from relay import read_replay, relay
 from score import flags, wilson
 from trials import jobs, trial, worker
 
@@ -46,6 +46,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
         else:
             assert data["tools"][0]["function"]["name"] == "bash"
+            assert data["return_token_ids"]
             final = any(m["role"] == "assistant" for m in data["messages"])
             command = json.dumps({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" if final else "echo probe"})
             call = dict(id="call_0", type="function", function=dict(name="bash", arguments=command))
@@ -54,7 +55,8 @@ class Fixture(BaseHTTPRequestHandler):
                 dict(
                     base,
                     object="chat.completion",
-                    choices=[dict(index=0, message=message, finish_reason="tool_calls")],
+                    choices=[dict(index=0, message=message, finish_reason="tool_calls", token_ids=list(range(8)))],
+                    prompt_token_ids=list(range(9)) + [12 if final else 9],
                     usage=usage,
                 )
             )
@@ -74,7 +76,7 @@ def validate(docker):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with relay(server.server_port, "fixture", run) as url:
+            with relay(server.server_port, "fixture", run, capture_ids=True) as url:
                 result = ask(url + "/probe/v1", "fixture", "test", 8)
                 assert grade(result, "A")
                 reply = json.loads((run / "replies.jsonl").read_text())
@@ -88,6 +90,10 @@ def validate(docker):
                         assert not trial(job, out)
                         assert json.loads((out / "result.json").read_text())["exit_status"] == "Submitted"
                         turns = [json.loads(row) for row in (run / "replies.jsonl").read_text().splitlines()]
+                        ids = list(read_replay(run / "replies.jsonl"))
+                        assert len(ids) == 2 and ids[-1][0]["prompt_prefix_length"] == 9
+                        assert ids[0][1] == list(range(10)) and ids[-1][1] == list(range(9)) + [12]
+                        assert ids[-1][2] == list(range(8))
                         assert len(turns) == 3 and turns[-1]["request"]["messages"][-1]["role"] == "tool"
                         assert turns[-1]["request"]["messages"][-2]["reasoning_content"] == "fixture"
                     else:
