@@ -1,0 +1,190 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Build report tables from physical context measurements and saved adapter logits."""
+
+import argparse
+import math
+import statistics
+from pathlib import Path
+
+from .roofline import DRAM, SPEC, decode, prefill
+from .stages import read, stages
+
+
+def table(header, rows):
+    print("\n| " + " | ".join(header) + " |")
+    print("|" + "|".join(["---"] + ["---:"] * (len(header) - 1)) + "|")
+    for row in rows:
+        assert len(row) == len(header)
+        print("| " + " | ".join(map(str, row)) + " |")
+
+
+def measurements(log, *, complete):
+    events = list(read(log))
+    (config,) = [e for e in events if "storage" in e]
+    mhz = config["mhz"]
+    physical = [e for e in events if e.get("real_prefix")]
+    keys = [(e["context"], e["batch"]) for e in physical]
+    expected = [(c, b) for c in SPEC["decode_contexts"] for b in SPEC["batch_sizes"]]
+    assert keys and keys == expected[: len(keys)]
+    if complete:
+        assert keys == expected
+    rows = []
+    for e in physical:
+        (unions,) = e["unions"]
+        traffic = decode(e["batch"], e["context"], unions, **config["storage"])
+        assert traffic == e["bytes"]
+        size = sum(traffic.values())
+        floor = size * 1e3 / DRAM
+        ms = statistics.median(e["samples"])
+        assert ms == e["ms"] and math.isclose(floor, e["floor_ms"]) and math.isclose(e["util"], floor / ms)
+        rows.append(
+            (
+                e["context"],
+                e["batch"],
+                sum(unions),
+                size,
+                f"{floor:.4f}",
+                f"{ms:.4f}",
+                f"{ms-floor:.4f}",
+                f"{floor/ms:.2%}",
+            )
+        )
+    table(
+        [
+            "Prefix",
+            "Batch",
+            "Routed experts summed over layers",
+            "Bytes per chip",
+            "DRAM ms",
+            "Step ms",
+            "Gap ms",
+            "DRAM utilization",
+        ],
+        rows,
+    )
+    regular = {e["length"]: e for e in events if "length" in e and "seconds" in e}
+    whole = {e["whole_length"]: e for e in events if "whole_length" in e}
+    assert regular[128]["seconds"] == statistics.median(regular[128]["samples"][1:])
+    traced = {(e["length"], e["context"], e["batch"]): e for e in events if "timeline_us" in e}
+    rows = []
+    for length in SPEC["prefill_lengths"]:
+        if not complete and length not in regular:
+            continue
+        prompt = regular[length]
+        work = prefill(length)
+        floor = sum(work.values()) * 64 / (110 * mhz * 1e6)
+        if length > 128:
+            assert work == prompt["tiles"]
+            assert math.isclose(prompt["fpu_seconds"], floor)
+            if complete or length in whole:
+                prompt = whole[length]
+                assert math.isclose(prompt["fpu_seconds"], floor)
+                assert traced[length, 0, 1]["measured_chunks"] * 1024 == length
+        seconds = prompt["seconds"]
+        method = "single head" if length == 128 or length in whole else "head per chunk"
+        rows.append(
+            (
+                length,
+                method,
+                f"{floor:.6f}",
+                f"{seconds:.6f}",
+                f"{seconds-floor:.6f}",
+                f"{length/seconds:.2f}",
+                f"{floor/seconds:.2%}",
+            )
+        )
+    table(["Tokens", "Projection", "FPU s", "Elapsed s", "Gap s", "Tokens/s", "FPU utilization"], rows)
+    rows = []
+    for e in events:
+        if "restored_width" not in e:
+            continue
+        seconds = statistics.median(e["samples"])
+        assert seconds == e["seconds"]
+        limit = max(e["fpu_seconds"], e["dram_seconds"])
+        assert math.isclose(limit / seconds, e["util"])
+        rows.append(
+            (
+                e["context"],
+                e["restored_width"],
+                *(f"{e[k]*1000:.3f}" for k in ("fpu_seconds", "dram_seconds", "packed_seconds", "seconds")),
+                f"{limit/seconds:.2%}",
+            )
+        )
+    if complete:
+        assert [(r[0], r[1]) for r in rows] == [
+            (min(c, 1048576 - 1024), w) for c in SPEC["decode_contexts"] for w in (256, 512, 1024)
+        ]
+    if rows:
+        table(["Restored", "Suffix", "FPU ms", "DRAM ms", "With repeat reads ms", "Elapsed ms", "Utilization"], rows)
+    # Profiled intervals exclude timer overhead. Keep the uninstrumented
+    # total above as authoritative, even when it differs from their sum.
+    for family in ("decode", "prompt"):
+        rows = []
+        if family == "decode":
+            selected = [(traced[0, e["context"], e["batch"]], e) for e in physical]
+        else:
+            selected = [(traced[n, 0, 1], None) for n in regular if (n, 0, 1) in traced]
+        for mark, point in selected:
+            label = mark["length"] if point is None else f'B{mark["batch"]} at {mark["context"]}'
+            for part, measured, floor in stages(mark, point, mhz):
+                rows.append((label, part, f"{measured:.2f}", f"{floor:.2f}", f"{measured-floor:.2f}"))
+        table([family.title(), "Stage", "Measured µs", "Floor µs", "Gap µs"], rows)
+
+
+def accuracy(root, saved, fixtures):
+    import torch
+
+    from .reference.bounds import BOUNDS, check
+    from .reference.compare import compare
+
+    torch.set_num_threads(4)
+    summary, buckets = [], []
+    passed = True
+    for name in fixtures:
+
+        def load(path):
+            return torch.load(path, mmap=True, weights_only=True)
+
+        golden = load(root / f"{name}.pt")
+        logits = load(saved / f"{name}-cold.pt")
+        if name != "short":
+            torch.testing.assert_close(logits, load(saved / f"{name}-cached.pt"), atol=0, rtol=0)
+        result = compare(logits, golden, aggregate=True)
+        verdict = "Diagnostic"
+        if name in BOUNDS:
+            ok = check(name, result)
+            verdict = "Met" if ok else "Missed"
+            passed &= ok
+        overall = result["overall"]
+
+        def metrics(d):
+            return f'{d["top1"]:.3%}', f'{d["kl_mean"]:.7f}', f'{d["kl_p95"]:.7f}'
+
+        summary.append((name, f'{overall["matches"]}/{overall["count"]}', *metrics(overall), verdict))
+        for b in result["buckets"]:
+            buckets.append((name, f'{b["first"]}–{b["last"]}', b["count"], *metrics(b)))
+    stats = ["Top-1", "KL mean", "KL p95"]
+    table(["Input", "Matches", *stats, "Bounds"], summary)
+    table(["Input", "Positions", "Scored", *stats], buckets)
+    if not passed:
+        raise SystemExit("Adapter accuracy outside bounds")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    speed = sub.add_parser("speed")
+    speed.add_argument("log", type=Path)
+    speed.add_argument("--trial", action="store_true", help="Label incomplete development sweeps")
+    scores = sub.add_parser("accuracy")
+    scores.add_argument("reference", type=Path)
+    scores.add_argument("saved", type=Path)
+    scores.add_argument("--fixtures", nargs="+", default=["short", "agent", "long", "max", "swe-turn", "swe-full"])
+    args = parser.parse_args()
+    if args.action == "speed":
+        if args.trial:
+            print("Development sweep")
+        measurements(args.log, complete=not args.trial)
+    else:
+        accuracy(args.reference, args.saved, args.fixtures)

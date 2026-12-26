@@ -33,3 +33,13 @@ python "$model/job.py" --timeout 1200 --idle 240 -- python -m "$mod.tt.context_s
 ```
 
 Use `python -m "$mod.stages" /path/to/job.log --mhz 1350` to derive the per-program comparisons for this host clock. The 128/128 serving tier uses a separate BF16-equivalent ceiling. `--point /path/to/point.jsonl` on the context sweep reconstructs the actual five prompt expert unions. [Evaluation instructions](evals/README.md) cover the frozen tasks, local graders, and the recorded trajectory format.
+
+For the complete context grid, use the physical trajectory from the reference folder with `--tokens /tmp/cascade-reference/bench-context.pt --length 1048576 --mhz 1350 --detail --whole --suffixes` and a 7200-second job timeout. The extra private KV page in this device benchmark allows an append after a full 1048576-token prefix. The served maximum includes prompt plus generation.
+
+```bash
+python -m "$mod.results" speed /path/to/job.log
+python -m "$mod.results" accuracy /tmp/cascade-reference /path/to/adapter-logits
+python -m "$mod.reference.http_turn" /tmp/cascade-reference /path/to/http-replay --adapter /path/to/adapter-logits
+```
+
+Use `--trial` with the speed table generator for a partial development run. The full check requires all context points and one final head per measured prompt. The HTTP check uses all 488 teacher-forced response tokens on the selected SWE turn and compares them with cold and directly restored requests.
