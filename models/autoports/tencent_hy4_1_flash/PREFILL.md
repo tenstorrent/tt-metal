@@ -181,6 +181,9 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | same; layer 1, 3072-3584 | 512 | 1762 us (1864 before) | about 320 | same | 1.1e-2 max against fp64 on the device's choice; 2.77 groups |
 | same; layer 5, 2048-4096, four passes | 2048 | 6769 us (7341 before) | about 1300 | same | 1.90 groups |
 | HiFi3 instead of HiFi4 in the stream of latents | 512 | 1855 us against 1864 | | not kept | the same error, no gain: the FPU is not what stage 3 waits for |
+| Sparse attention, a chip's four senders share the joining of the lists; layer 5, 2048-4096, four passes | 2048 | 6714 us (6709-6722) against 6896 (6837-6957), six traced runs each, alternating | about 1300 | dsa-wip d6fc919a24d | errors and choices the same |
+| same; layer 1, 3072-3584 | 512 | 1740 against 1773 us, two runs each | about 320 | same | the same |
+| same, and no lists for tokens behind the end of the chunk; layer 1, 1792-2245 | 512 | 1408 against 1736 us, two runs each | | same | the same |
 | One scoring team in four reads the query weights and passes them on to three (dsa-wip ac2e7c08a21), on top of the senders sharing the joining | 2048 / 512 / 128 | 6686 / 1750 / 701 us against 6717 / 1733 / 679, one run each | | dropped, no gain shown | errors and choices the same |
 
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the

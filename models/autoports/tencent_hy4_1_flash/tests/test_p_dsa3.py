@@ -1,15 +1,60 @@
 """Prefill's sparse attention, stage 3, alone on all chips: gate x head values from golden queries, latents, choices and gates.
 
-  python -m models.autoports.tencent_hy4_1_flash.tests.test_p_dsa3 layer T start end text          (tools/djob.sh)
+  python -m models.autoports.tencent_hy4_1_flash.tests.test_p_dsa3 layer T start end text [count [half]]         (tools/djob.sh)
+count: 1 (default) with the clocks and hardware counters of the first program; half: blocks per half of the ring, if fewer than the map's.
 Everything that must not be read is large garbage: pool places of other blocks, lists of tokens behind the end, the L1 block.
 Checks the output against the same math in fp64 with fp32 weights on the same choice, and against the golden."""
-import sys, threading
+import os, re, sys, threading
 import numpy as np
 
 from models.autoports.tencent_hy4_1_flash.tests.test_p_dsa import print, stalled
 
 
-def main(layer, T, start, end, text):
+def budget(w, hc, sd):
+    """where the time of the first program goes: rows that add up to its wall time, for the mean of a kind of processors and for the one
+    that ends last, mean over the chips. w: [4 chips, 110, 1024] the counters' page (P_CNT in p_d3.hpp)"""
+    M32, clk = 1 << 32, lambda cores, risc: w[:, cores, risc * 32 : risc * 32 + 32]
+    kinds = [("heads, compute", hc, 2, "start and first weights|wait query inputs|q|qv, last weights|wait halves|scores, exp|sums over latents|values"),
+             ("heads, NCRISC", hc, 0, "wait compute|wait first block of a row|wait further blocks|own"),
+             ("heads, BRISC", hc, 1, "own|wait reads|wait weights of set 0|pass weights on|wait compute"),
+             ("senders, NCRISC", sd, 0, "start|wait lists|make blocks|wait reads|wait credits|send"),
+             ("senders, BRISC", sd, 1, "start|read lists|join|wait place|give")]  # fmt: skip
+    ref = clk(hc, 0)[:, :1, 30]  # the clock is 32 bits: times relative to one core's start, signed
+    rel = lambda v: (v - ref + M32 // 2) % M32 - M32 // 2
+    t0 = np.min([rel(clk(c, r)[:, :, 30]).min(1) for _, c, r, _ in kinds], 0)
+    t1 = np.max([rel(clk(c, r)[:, :, 31]).max(1) for _, c, r, _ in kinds], 0)
+    wall = (t1 - t0) / 1350
+    print(f"RES budget, us; wall time of the program on chips 0..3: {np.round(wall, 1).tolist()}, mean {wall.mean():.1f}")
+    for name, cores, risc, words in kinds:
+        c, words = clk(cores, risc), words.split("|")
+        rows = np.concatenate([(rel(c[:, :, 30]) - t0[:, None])[..., None], c[:, :, : len(words)], (t1[:, None] - rel(c[:, :, 31]))[..., None]], 2) / 1350
+        assert np.abs(rows.sum(2) - wall[:, None]).max() < 0.1, name  # nothing is left over
+        last = rows[:, :, -1].argmin(1)
+        for who, v in (("mean", rows.mean((0, 1))), ("last", rows[np.arange(4), last].mean(0))):
+            print(f"RES budget {name}, {who}: " + ", ".join(f"{k} {x:.1f}" for k, x in zip(["begins later", *words, "ended before"], v)) + f" = {v.sum():.1f}")
+    # the hardware's counters by name, in the order of tt-llk's tables, each bank's window first
+    head = open(os.path.join(os.environ["TT_METAL_HOME"], "tt_metal/tt-llk/tools/include/perf_counters/blackhole.h")).read()
+    c, at, hw = w[:, hc, 5 * 32 :], 0, {}
+    for k in ("fpu", "unpack", "pack", "instrn"):
+        body = head[head.index(f"> {k}_counters = ") :]
+        for name in ["window_" + k] + re.findall(r"PerfCounterType::(\w+),", body[: body.index("}}};")]):
+            hw[name], at = c[:, :, at] / 1350, at + 1
+    assert at == 89
+    own = (clk(hc, 2)[:, :, 31] - clk(hc, 2)[:, :, 30]) % M32 / 1350
+    last = own.argmax(1)
+    pick = lambda v: f"{v.mean():.1f} / {v[np.arange(4), last].mean():.1f}"
+    show = lambda **k: ", ".join(f"{name.replace('_', ' ')} {pick(hw[v])}" for name, v in k.items())
+    print("RES counters, mean / longest core, us:", show(window="window_fpu"), ", the unpack thread's clock", pick(own))
+    f, sf, any_ = hw["FPU_COUNTER"], hw["SFPU_COUNTER"], hw["MATH_COUNTER"]
+    print("RES math unit: FPU alone", pick(any_ - sf), "SFPU alone", pick(any_ - f), "both", pick(f + sf - any_), "neither", pick(hw["window_fpu"] - any_))
+    print("RES further:", show(unpacker_0_busy="UNPACK0_BUSY_THREAD0", unpacker_1_busy="UNPACK1_BUSY_THREAD0", packer_busy="PACKER_BUSY"), "; math thread stalled", show(all="THREAD_STALLS_1", for_source_A="WAITING_FOR_SRCA_VALID", for_source_B="WAITING_FOR_SRCB_VALID", for_free_DEST="WAITING_FOR_NONFULL_SEM_1", for_SFPU_idle="WAITING_FOR_SFPU_IDLE_1", for_math_idle="WAITING_FOR_MATH_IDLE_1"),
+          "; unpack thread stalled", show(all="THREAD_STALLS_0", for_free_source_A="WAITING_FOR_SRCA_CLEAR", for_free_source_B="WAITING_FOR_SRCB_CLEAR", for_unpackers_idle="WAITING_FOR_UNPACK_IDLE_0"), "; pack thread stalled", show(all="THREAD_STALLS_2", for_math="WAITING_FOR_NONZERO_SEM_2", for_packer_idle="WAITING_FOR_PACK_IDLE_2"))  # fmt: skip
+    # on paper: 16 cycles per tile and fidelity phase; words 1001, 1002: blocks and rows the core has worked on
+    n, rows_, us = w[:, hc, 1001], w[:, hc, 1002], lambda cycles: pick(cycles / 1350)
+    print("RES matmuls on paper: q", us(rows_ * 8 * 32 * 48.0), "qv", us(rows_ * 6 * 16 * 64.0), "scores", us(n * 18 * 64.0), "sums", us(n * 17 * 64.0), "values", us(rows_ * 8 * 16 * 64.0), "together", us(rows_ * (8 * 32 * 48 + 14 * 16 * 64.0) + n * 35 * 64), "; blocks", pick(n * 1.0), "most", int(n.max()))
+
+
+def main(layer, T, start, end, text, count=1, half=0):
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
     from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
@@ -68,6 +113,11 @@ def main(layer, T, start, end, text):
     per = defs["PD_PER"]
     OUT, CTL = size, size + per * 8 * 2048
     size = CTL + 4096
+    if half:  # as in the passes of a larger chunk
+        assert half <= defs["PD_HALF"]
+        defs["PD_HALF"] = half
+    if count:
+        defs["P_CNT"], size = size, size + 4096
     pad = lambda v: np.concatenate([v, np.zeros((T - n, v.shape[1]), np.float32)])
     with mesh("FABRIC_1D_RING") as m_:
         xy = {q_: noc(m_, q_) for q_ in D.GRID}
@@ -114,6 +164,10 @@ def main(layer, T, start, end, text):
     oc = [y * 11 + x for y in range(8) for x in range(-(-R // per))]
     one, two = [i for i in hc if i // 11 < 4 and i % 11 < 8], [i for i in hc if not (i // 11 < 4 and i % 11 < 8)]
     md = lambda c, i: round(float(np.median(s_[:, c, i] - t0[:, None])) / 1350, 1)
+    sd = [i for i in range(110) if (i % 11 == 10 and i // 11 < 10) or i in (96, 97)]  # Role::sends
+    cy = lambda cores, k: round(float(np.median(s_[:, cores, k])) / 1350, 1)
+    if count:
+        budget(got[:, :, defs["P_CNT"] // 4 :][:, :, :1024].astype(np.int64), hc, sd)
     print("RES us, chip 0..3 median: set 0 has its weights' portions", [md(one, 18 + k) for k in range(4)], "all passed on", md(one, 16), "; the others their inputs", md(two, 18), "q_b", md(two, 19), "kv_b", md(two, 21))
     print(f"RES us, last core of each chip: weights here {us(hc, 32)}, first query made {us(hc, 33)}, first latents here {us(hc, 34)}, senders done {us(sc, 1)}, heads done {us(hc, 35)}, second program begins {us(oc, 2)}, ends {us(oc, 36)}; L1 {size} bytes")
     print("RES", "FAIL" if fails else "PASS", fails)
@@ -125,4 +179,4 @@ if __name__ == "__main__":
     guard = threading.Timer(110, stalled)
     guard.daemon = True
     guard.start()
-    main(int(a[0]), int(a[1]), int(a[2]), int(a[3]), a[4])
+    main(int(a[0]), int(a[1]), int(a[2]), int(a[3]), a[4], *map(int, a[5:]))
