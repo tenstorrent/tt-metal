@@ -1752,3 +1752,54 @@ generator, actual 0.376 h device shared with the main run ledger.
 * CPU checks passed against all six point rounds at 65950df9335, a
   two-user overlap fixture and 1,000 random overlapping interval sets
   cross-checked against direct nanosecond counting.
+
+### Quick sweep d8af9ab2355 and long SSE bursts
+
+* 17:04:20–17:17:28 UTC, 788.12 s device for the combined job.
+  The 560.142 s sweep had no host sampling in 5,436 decode steps
+  including warmup. Mixed had none in 2,185 steps. All 2,807 async
+  prompt completions paired and no prompt work was repeated. At the
+  128/128 point the adapter took 41.537 ms of 47.985 ms to first
+  token. Engine queue was 0.036 ms, other prefill 2.097, other
+  engine 1.606 and HTTP client 2.710. The 212.477 tok/s point
+  had five positive launch gaps in 630 intervals, 0.00692 ms mean.
+  Across clients, mean first-token wall times in ms partition as
+  follows. vLLM queue is a separate overlapping statistic.
+
+| 16-user input | Prompt only | Decode only | Both | Uncovered | vLLM queue |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 479.97 | 32.20 | 0 | 27.28 | 175.92 |
+| 4096 | 1668.43 | 955.16 | 2984.98 | 190.65 | 5091.43 |
+| 32768 | 6831.17 | 4288.82 | 33977.37 | 1219.52 | 40717.67 |
+| 131072 | 165020.58 | 5758.26 | 46791.43 | 2821.28 | 193954.72 |
+
+* 17:15:02–17:19:23 UTC, estimated 0.10 h host, actual 0.073 h.
+  B1 P32768 and P131072 had 121 and 112 distinct HTTP timestamps
+  for 128 IDs. Between the adapter's final prefill return and the
+  first SSE, 52.714/133.178 ms elapsed and 9/21 decodes finished.
+  Last SSE followed last decode readiness by only 0.791/1.098 ms.
+  First-to-last HTTP intervals 602.7/620.1 ms were shorter than
+  vLLM's 654.1/751.8 ms. Do not use HTTP rate as a proxy for
+  steady device speed at these lengths.
+* CPU replay with the same d8 prompt and completions took
+  27.930/85.244 ms in the native DecodeStream first step.
+  Upstream completion protocol construction and serialization of
+  all prompt IDs in the first SSE added 1.215/4.915 ms. The HTTP
+  client split each pending line after every 8 KiB. Repeatedly
+  scanning a growing partial line cost 1.91/23.42 ms on loopback.
+  At P1048448 a synthetic 5.98 MB first chunk took 1515.37 ms.
+  Preserving chunk boundaries with iter_lines(None) gave
+  0.23/0.79/5.96 ms respectively, plus unchanged mandatory JSON
+  parsing. P128, shorter than 8 KiB, stayed 0.027→0.026 ms.
+  Keep native detokenization to retain compatibility. Its estimated
+  isolated 489 ms at 1M is <0.1% of observed prefill.
+* The client now consumes chunked transfers one chunk at a time,
+  retaining 8 KiB reads on other responses. Check the full input
+  ID echo on the first SSE choice and reject duplicates. Before
+  changing the client, nine host calls to the installed completion
+  stream generator passed, including cold and 29,952-token prefix
+  hits at P30000, a 4,224-token hit at P4225, a high-seed draw
+  and a near-limit one-token result. Intermediate prefill steps do
+  not emit choices in this scheduler. All loopback cases passed,
+  including both transfer types and deliberately missing, altered
+  or repeated prompt IDs. Live checks still required.

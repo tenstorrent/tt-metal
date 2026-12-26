@@ -78,7 +78,11 @@ def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=N
         timeout=(10, 43200 if len(prompt) >= 1000000 else 3600),
     ) as response:
         response.raise_for_status()
-        for line in response.iter_lines(chunk_size=8192):
+        # vLLM places every input ID in its first chunk. Preserve HTTP
+        # chunk boundaries to avoid rescanning a multi-megabyte pending
+        # line for every additional 8 KiB. Unchunked streams stay bounded.
+        chunk = None if response.headers.get("Transfer-Encoding", "").lower() == "chunked" else 8192
+        for line in response.iter_lines(chunk_size=chunk):
             received = time.perf_counter()
             if not line.startswith(b"data: "):
                 continue
@@ -92,6 +96,12 @@ def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=N
                 usage = event["usage"]
             for choice in event["choices"]:
                 part = choice.get("token_ids") or []
+                echoed = choice.get("prompt_token_ids")
+                if not tokens:
+                    if echoed != prompt:
+                        raise ValueError("First SSE choice did not echo the complete prompt IDs")
+                elif echoed is not None:
+                    raise ValueError("Repeated prompt IDs after first SSE choice")
                 if part and not tokens and first is not None:
                     first.set()
                 tokens.extend(part)

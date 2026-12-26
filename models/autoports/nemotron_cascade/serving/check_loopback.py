@@ -89,7 +89,8 @@ class Completion(BaseHTTPRequestHandler):
         self.end_headers()
         for j in range(n):
             token = (prompt[-1] + j + 1) % 131072
-            self.event(json.dumps({"choices": [{"token_ids": [token]}]}).encode())
+            choice = dict(token_ids=[token], prompt_token_ids=prompt if j == 0 else None)
+            self.event(json.dumps({"choices": [choice]}).encode())
             if j == 0:
                 if n in (512, 1024) and len(prompt) == 128:
                     assert self.server.arrivals[payload["cache_salt"]].wait(
@@ -106,7 +107,42 @@ class Completion(BaseHTTPRequestHandler):
             self.server.active -= 1
 
 
+def echo_checks():
+    class Response:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def iter_lines(self, chunk_size):
+            assert chunk_size == (None if self.headers else 8192)
+            for j, p in enumerate(echoes):
+                yield b"data: " + json.dumps(dict(choices=[dict(token_ids=[j], prompt_token_ids=p)])).encode()
+            yield b'data: {"usage":{"prompt_tokens":2,"completion_tokens":2},"choices":[]}'
+            yield b"data: [DONE]"
+
+    response = Response()
+    with patch.object(measure.requests, "post", return_value=response):
+        for response.headers in ({}, {"Transfer-Encoding": "chunked"}):
+            for echoes in ((None, None), ([4, 9], None), ([4, 8], [4, 8])):
+                try:
+                    measure.stream("test", [4, 8], 2)
+                except ValueError as exc:
+                    assert "prompt IDs" in str(exc)
+                else:
+                    raise AssertionError("Missed missing, corrupt or repeated prompt IDs")
+            echoes = ([4, 8], None)
+            assert measure.stream("test", [4, 8], 2)["tokens"] == [0, 1]
+
+
 def check(directory, server):
+    echo_checks()
     (directory / "sampling_counts.bin").write_bytes(bytes(16))
 
     metrics = measure.counters(directory)
