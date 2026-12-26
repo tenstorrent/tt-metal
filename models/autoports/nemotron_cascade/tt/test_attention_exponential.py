@@ -158,13 +158,91 @@ def direct_pack(original, mode):
     return directory
 
 
-def main():
+def compare(mesh, variants, reps):
     import torch
 
     import ttnn
 
     from . import attention_prefill, layer
     from .test_attention_prefill import measure, metadata, sdpa
+
+    failures = []
+    total = 1048576
+    pages = total // 128
+    prior = torch.randn(2, total, 128, dtype=torch.bfloat16)
+    order = torch.randperm(pages)
+    table = torch.zeros(16, pages, dtype=torch.int32)
+    table[0] = order
+    cache = [layer.upload(mesh, z.view(pages, 128, 128)[order.argsort()]) for z in prior]
+    block_table = metadata(mesh, table)
+    for prefix, length, gain in (
+        (32768, 128, 1.0),
+        (32768, 1024, 1.0),
+        (131072, 1024, 1.0),
+        (total - 1024, 1024, 1.0),
+        (4096, 128, 40.0),
+        (4096, 1024, 32000.0),
+        (4096, 1024, 0.0),  # Every online correction factor is exactly one.
+        (8193, 1024, 1.0),
+        (32768, 128, 0.0),
+        (262144, 1024, 1.0),
+    ):
+        pos = torch.full((1, 32), -1, dtype=torch.int32)
+        pos[0, :2] = torch.tensor([11, prefix])
+        meta = metadata(mesh, pos)
+        qkv = torch.randn(length, 1280, dtype=torch.bfloat16)
+        qkv[:, :1024] *= gain
+        uploaded = layer.upload(mesh, qkv)
+        out = layer.upload(mesh, torch.full((length, 1024), float("nan")))
+        prior[:, prefix : prefix + length] = qkv[:, 1024:].view(length, 2, 128).transpose(0, 1)
+        rows = torch.linspace(0, length - 1, 8).round().long()
+        if gain == 1:
+            expected = sdpa(qkv, prior[:, : prefix + length], prefix, rows)
+
+        def step():
+            attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, length)
+
+        reference = None
+        for label, path in variants:
+            print(f"Exp {label} prefix={prefix} length={length} gain={gain}", flush=True)
+            attention_prefill.KERNELS = path
+            measure(mesh, step, reps if gain == 1 else 0)
+            mismatch = False
+            for rank, target in enumerate(ttnn.get_device_tensors(out)):
+                result = ttnn.to_torch(target).view(length, 1024)
+                assert torch.isfinite(result).all()
+                if reference is None:
+                    reference = result.clone()
+                    if gain == 1:
+                        layer.check(result[rows], expected)
+                else:
+                    a = result.view(torch.int16)
+                    b = reference.view(torch.int16)
+                    if not torch.equal(a, b):
+                        mismatch = True
+                        error = (
+                            label,
+                            prefix,
+                            length,
+                            gain,
+                            rank,
+                            int((a != b).sum()),
+                            (result.float() - reference.float()).abs().max().item(),
+                        )
+                        print("BF16 mismatch:", error, flush=True)
+                        failures.append(error)
+            if not mismatch:
+                print("All four ranks exact", flush=True)
+    # Complete the independent timing probes and report every failure.
+    assert not failures, failures
+
+
+def main():
+    import torch
+
+    import ttnn
+
+    from . import attention_prefill
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--reps", type=int, default=2)
@@ -180,7 +258,6 @@ def main():
     variants = [("base", baseline), ("candidate", original)]
     for mode in args.options:
         variants.append((mode, direct_pack(original, mode)))
-    failures = []
     variants.append(("repeat", baseline))
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
@@ -189,74 +266,7 @@ def main():
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
-        total = 1048576
-        pages = total // 128
-        prior = torch.randn(2, total, 128, dtype=torch.bfloat16)
-        order = torch.randperm(pages)
-        table = torch.zeros(16, pages, dtype=torch.int32)
-        table[0] = order
-        cache = [layer.upload(mesh, z.view(pages, 128, 128)[order.argsort()]) for z in prior]
-        block_table = metadata(mesh, table)
-        for prefix, length, gain in (
-            (32768, 128, 1.0),
-            (32768, 1024, 1.0),
-            (131072, 1024, 1.0),
-            (total - 1024, 1024, 1.0),
-            (4096, 128, 40.0),
-            (4096, 1024, 32000.0),
-            (4096, 1024, 0.0),  # Every online correction factor is exactly one.
-            (8193, 1024, 1.0),
-            (32768, 128, 0.0),
-            (262144, 1024, 1.0),
-        ):
-            pos = torch.full((1, 32), -1, dtype=torch.int32)
-            pos[0, :2] = torch.tensor([11, prefix])
-            meta = metadata(mesh, pos)
-            qkv = torch.randn(length, 1280, dtype=torch.bfloat16)
-            qkv[:, :1024] *= gain
-            uploaded = layer.upload(mesh, qkv)
-            out = layer.upload(mesh, torch.full((length, 1024), float("nan")))
-            prior[:, prefix : prefix + length] = qkv[:, 1024:].view(length, 2, 128).transpose(0, 1)
-            rows = torch.linspace(0, length - 1, 8).round().long()
-            if gain == 1:
-                expected = sdpa(qkv, prior[:, : prefix + length], prefix, rows)
-
-            def step():
-                attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, length)
-
-            reference = None
-            for label, path in variants:
-                print(f"Exp {label} prefix={prefix} length={length} gain={gain}", flush=True)
-                attention_prefill.KERNELS = path
-                measure(mesh, step, args.reps if gain == 1 else 0)
-                mismatch = False
-                for rank, target in enumerate(ttnn.get_device_tensors(out)):
-                    result = ttnn.to_torch(target).view(length, 1024)
-                    assert torch.isfinite(result).all()
-                    if reference is None:
-                        reference = result.clone()
-                        if gain == 1:
-                            layer.check(result[rows], expected)
-                    else:
-                        a = result.view(torch.int16)
-                        b = reference.view(torch.int16)
-                        if not torch.equal(a, b):
-                            mismatch = True
-                            error = (
-                                label,
-                                prefix,
-                                length,
-                                gain,
-                                rank,
-                                int((a != b).sum()),
-                                (result.float() - reference.float()).abs().max().item(),
-                            )
-                            print("BF16 mismatch:", error, flush=True)
-                            failures.append(error)
-                if not mismatch:
-                    print("All four ranks exact", flush=True)
-        # Complete the independent timing probes and report every failure.
-        assert not failures, failures
+        compare(mesh, variants, args.reps)
     finally:
         attention_prefill.KERNELS = original
         ttnn.close_mesh_device(mesh)
