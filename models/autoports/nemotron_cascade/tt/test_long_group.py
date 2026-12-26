@@ -42,6 +42,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             retain_down=args.retain,
             down_depth=args.down_depth,
             dense_tiles=args.dense,
+            share_up=args.share_up,
             row_multicast=args.row_multicast,
             pipe_gather=args.gather,
             overlap_gate=args.overlap_gate,
@@ -95,6 +96,7 @@ if __name__ == "__main__":
     p.add_argument("--split", type=int, default=0)
     p.add_argument("--local", type=int, default=0)
     p.add_argument("--overlap-gate", type=int, default=0)
+    p.add_argument("--share-up", type=int, default=0)
     p.add_argument("--row-multicast", type=int, default=0)
     p.add_argument("--gather", type=int, default=0)
     p.add_argument("--dense", type=int, default=0)

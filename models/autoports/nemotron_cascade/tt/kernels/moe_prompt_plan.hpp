@@ -25,4 +25,27 @@ inline void clear(uint32_t p, uint32_t size) {
     noc_async_read_barrier();
 }
 inline uint32_t offset(uint32_t t) { return (t >> 5) * 1024 + ((t >> 4) & 1) * 512 + (t & 15) * 16; }
+#ifdef SHARE_UP
+// Records of one expert are contiguous. Count partners from the start
+// of each run, ignoring any columns still resident at this wave.
+inline uint32_t partner(Words plan, uint32_t begin, uint32_t n, uint32_t j) {
+    auto row = plan + 1 + begin;
+    const auto expert = row[j] >> 24;
+    auto load = [&](uint32_t i) {
+        return i < n && (row[i] >> 24) == expert && (!begin || (plan[begin + i + 1 - 6] >> 24) != expert);
+    };
+#if SHARE_UP == 1
+    return load(j ^ 1) ? j ^ 1 : j;
+#else
+    auto first = j;
+    while (first && load(first - 1)) {
+        --first;
+    }
+    if ((j - first) & 1) {
+        return j - 1;
+    }
+    return load(j + 1) ? j + 1 : j;
+#endif
+}
+#endif
 }  // namespace prompt_moe

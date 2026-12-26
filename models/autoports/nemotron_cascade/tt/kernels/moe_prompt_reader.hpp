@@ -3,6 +3,52 @@
 #pragma once
 #include "moe_prompt_plan.hpp"
 
+#ifdef SHARE_UP
+#include "fabric.hpp"
+// One 84-tile up column fits in CB3. Both sides of the exchange must
+// have retired their old column before either writes to its peer.
+inline void paired_column(uint32_t core, uint32_t peer, uint32_t first, uint32_t wave) {
+    constexpr uint32_t half = 42;
+    constexpr uint32_t bytes = 2048;
+    const auto ready = get_semaphore(3 + (wave & 1));
+    const auto done = get_semaphore(5);
+    cb_reserve_back(3, 84);
+    const auto local = get_write_ptr(3) + (core < peer ? 0 : half * bytes);
+    const auto tile = first + (core < peer ? 0 : half * 15);
+    const InterleavedAddrGen<true> src = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = bytes};
+    noc_semaphore_inc(peer_addr(peer, ready), 1);
+    // Separate ready counters prevent a different next-wave partner
+    // from satisfying this wait. The writer synchronizes the whole
+    // grid after each column is consumed, so two waves cannot overlap.
+    auto* pending = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready);
+#if SHARE_UP == 3
+    constexpr uint32_t chunk = 14;
+#else
+    constexpr uint32_t chunk = 42;
+#endif
+    for (uint32_t k = 0; k < half; k += chunk) {
+        const auto ptr = local + k * bytes;
+        for (uint32_t i = 0; i < chunk; i++) {
+            noc_async_read_page(tile + (k + i) * 15, src, ptr + i * bytes);
+        }
+        noc_async_read_barrier();
+        if (!k) {
+            noc_semaphore_wait(pending, 1);
+            noc_semaphore_set(pending, 0);
+        }
+        noc_async_write(ptr, peer_addr(peer, ptr), chunk * bytes);
+    }
+    noc_async_write_barrier();
+    // A partner cannot signal completion of another exchange until
+    // this core has reserved that column and explicitly signaled ready.
+    noc_semaphore_inc(peer_addr(peer, done), 1);
+    auto* incoming = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done);
+    noc_semaphore_wait(incoming, 1);
+    noc_semaphore_set(incoming, 0);
+    cb_push_back(3, 84);
+}
+#endif
+
 inline void prompt_reader(uint32_t core) {
     using namespace prompt_moe;
 #ifdef BATCH_ROUTER
@@ -54,8 +100,16 @@ inline void prompt_reader(uint32_t core) {
 #endif
         ) {
             const uint32_t first = (list[core / 15] >> 24) * 1260 + core % 15;
-            for (uint32_t k = 0; k < 84; k += 12) {
-                fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+#ifdef SHARE_UP
+            const auto peer = partner(plan, begin, n, core / 15) * 15 + core % 15;
+            if (core != peer) {
+                paired_column(core, peer, first, begin / 6);
+            } else
+#endif
+            {
+                for (uint32_t k = 0; k < 84; k += 12) {
+                    fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+                }
             }
         }
         if (core < 84) {

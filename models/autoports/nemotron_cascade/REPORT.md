@@ -1,4 +1,4 @@
-Current item — generate release tables from logged physical contexts and saved logits | 2026-12-26T06:10:51Z | Next — reduce the long expert projection gap | B1 32768 DRAM 59.93%
+Current item — share identical expert columns across adjacent long-prompt lanes | 2026-12-26T06:13:36Z | Next — check kernel scheduling and shared-slice occupancy | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -965,3 +965,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * On d6654d01b53 the multi-turn HTTP mixed head scored 483/488, mean/p95 KL .0006911/.0037162 vs BF16 control 484/488, .0006706/.0035591. Cold adapter after 12693 scored 481/488, .0007684/.0040192. At the separately cropped 2011, 472/488, .0034866/.0126762. Cached equals cold for each direct adapter replay. The HTTP comparison used exactly the original 12693 IDs and all 488 targets. All tool outputs were conditioning context only.
 
 * Results audit through d6654d01b53. The raw B16 32768 rate rounds to 70.53%, corrected from 70.54% in the table above. Other step medians and ratios reproduced. Original and cached replays agree on every saved score in the three bounded fixtures and the two SWE probes.
+
+* Paired up reads estimate 0.5 h. T1024 E1 has 320 records for at most 130 matrices. Existing six-lane retention covers long identical runs, including 52/64 shared records, leaving up to 138 redundant 2.58 MB reads or 695 µs at peak. Match adjacent equal experts that would both load an up column. Two cores split the 84 DRAM tiles evenly and send their 42-tile halves to each other. At 32 B/cycle and 1350 MHz this costs 1.99 µs per sender in NoC traffic vs 5.04 µs saved on each paired matrix at peak DRAM. Overlap traffic with other reads. On 50 pairs/layer saving a net 1.5 µs per pair would recover 1.73 ms per 1024 tokens. Verify input grouping, exact T128 equivalence, trace repeated use and all-equal expert decisions.

@@ -87,6 +87,7 @@ def run(
     down_depth=30,
     dense_tiles=None,
     row_multicast=0,
+    share_up=0,
     pipe_gather=0,
     overlap_gate=None,
     buffer_wave=True,
@@ -286,10 +287,8 @@ def run(
             # selected expert activations arrive at the same addresses.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
-    sem = [
-        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0)
-        for i in range(3 if line_exchange >= 6 or decode_ring or union_wave == 3 else 2)
-    ]
+    sem_count = 3 if line_exchange >= 6 or decode_ring or union_wave == 3 else 2
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(6 if share_up else sem_count)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
         assert len(args) == 15
@@ -387,6 +386,10 @@ def run(
         if overlap_gate:
             assert long_prompt and batch_router and overlap_gate in (1, 2)
             defines.append(("OVERLAP_GATE", str(overlap_gate)))
+        if share_up:
+            assert long_prompt and dense_tiles == 3 and share_up in (1, 2, 3)
+            assert aux[0].dtype == ttnn.bfloat16
+            defines.append(("SHARE_UP", str(share_up)))
         if row_multicast:
             assert long_prompt and row_multicast in (1, 2)
             defines.append(("ROW_MULTICAST", str(row_multicast)))
@@ -478,7 +481,9 @@ def run(
             kernel_source=str(KERNELS / (name + ".cpp")),
             core_ranges=group,
             defines=defines,
-            compile_time_args=([xy(i, i) for i in range(10)] if name == "writer" else []),
+            compile_time_args=(
+                [xy(i, i) for i in range(10)] if name == "writer" or (share_up and name == "reader") else []
+            ),
             runtime_args=runtime,
             config=config,
         )

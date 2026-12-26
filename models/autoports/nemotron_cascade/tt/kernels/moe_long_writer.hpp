@@ -333,6 +333,16 @@ inline void long_writer(uint32_t core) {
             issued -= (plan[1 + i] >> 24) == (plan[7 + i] >> 24);
         }
 #endif
+#ifdef SHARE_UP
+        for (uint32_t begin = 0; begin < count; begin += 6) {
+            const auto n = count - begin > 6 ? 6 : count - begin;
+            for (uint32_t j = 0; j < n; ++j) {
+                if (!begin || (plan[1 + begin + j] >> 24) != (plan[1 + begin + j - 6] >> 24)) {
+                    issued -= partner(plan, begin, n, j) < j;
+                }
+            }
+        }
+#endif
         words(get_write_ptr(36))[24] = issued;
     }
 #ifdef RETAIN_DOWN
