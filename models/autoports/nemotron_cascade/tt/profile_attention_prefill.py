@@ -131,7 +131,7 @@ def specialize(original, target, cut):
         if cut == "no_max":
             body = omit(
                 body,
-                "        cascade_page_max_step<true>",
+                "        cascade_page_max_step<true, src>",
                 "        if (!initial) {",
                 """
         TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);

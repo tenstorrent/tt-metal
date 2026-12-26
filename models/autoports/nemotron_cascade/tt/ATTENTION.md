@@ -565,3 +565,20 @@ Every tree merge reloads the same two 4 KiB factor tiles five times. At 32 bytes
 The same scheme can cache the left scale only for subsequent pages in a stripe. Removing four 4 KiB factor loads and two handshakes offers at least 512 cycles of transfer headroom per noninitial page before setup. At B16 32,768, 16 private leaves and roughly 43 pages leave around 27 such updates per busiest worker. If bandwidth permits, target ~10–20 µs/layer. Preserve the distinct multiply and add operations and compare every output bit on all four ranks with the current production mixer. Estimated implementation 0.10 h and first device trials 0.06 h.
 
 Planning 17:28:33–17:30:31 UTC, implementation and host verification 17:30:31–17:32:11, 0.061 h total. The ten distinct kernel trees generated with correct slot selections and child-only ownership. Use the current build as control before and after all candidates. The additional studies are `held` (remote and local tree updates), `pages` (within-stripe updates), `tree` (held with the short-transfer and eight-row variants), `whole` (also the within-stripe variant) and `whole_early` (publish maximum and denominator first).
+
+### Immediate row addresses and stationary update results
+
+Study 6aac47bfbe8 in `20261226-192358-6aac47bfbe8`, 19:23:58–19:25:34 UTC (0.027 h device, 2.325 h queued). Run `test_attention_exponential --against 3db8412e5c1 --reps 1 --options immediate direct sum late group add delta early`. All comparisons use identical queries, KV and page permutations. Times in ms, three trace samples each.
+
+| Prefix | T | 3db control | 845e default | Immediate offsets | Grouped bypass | Fused difference | 3db repeated |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8,193 | 1,024 | 2.620 | 2.596 | 2.518 | 2.598 | 2.567 | 2.614 |
+| 32,768 | 128 | 0.993 | 0.963 | 0.938 | 0.965 | 0.957 | 0.990 |
+| 32,768 | 1,024 | 6.352 | 6.135 | 5.956 | 6.079 | 6.021 | 6.323 |
+| 131,072 | 1,024 | 21.366 | 20.769 | 19.743 | 18.899 | 18.649 | 21.381 |
+| 262,144 | 1,024 | 41.347 | 40.120 | 38.157 | 34.661 | 34.112 | 41.303 |
+| 1,047,552 | 1,024 | 160.265 | 155.275 | 147.087 | 124.228 | 122.366 | 160.237 |
+
+All 40 immediate-offset rank comparisons matched the 3db control bitwise, including both extreme query gains, two gain-zero checks and the maximum context. Adopt the immediate addresses, saving 8.188 ms at 1M vs the 4–9 ms estimate. Verification of all stage-cut generators and both archived controls plus static activation 19:25:39–19:26:46 UTC, 0.019 h vs estimated 0.04 h.
+
+The combined *experiment* failed its final bitwise assertion. Both checks for actual +1 passed every output comparison but cost 155.794 and 155.796 ms at 1M. The zero-difference bypasses failed 32/40 rank comparisons each, matching the nonunit constant-term prediction. At 1M the delayed and grouped paths each changed 15,555/1,048,576 BF16 values per rank at maximum absolute difference 0.00003052. Delayed correction took 124.362 ms, the SFPU add-only path 140.454 ms and early PV 122.927 ms. None of these bypasses are enabled by this result. The independent exact-unity study combines immediate offsets with a corrected, per-row reference and now permits jointly measuring the fused difference and early PV. A speedup while changing numbers still needs full-model validation.

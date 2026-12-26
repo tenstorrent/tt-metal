@@ -48,7 +48,7 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        default=["group", "combined"],
+        default=["group", "delta", "combined"],
         choices=["late", "group", "add", "delta", "early", "combined"],
     )
     parser.add_argument("--reps", type=int, default=1)

@@ -19,6 +19,11 @@ def comparison_kernels(original, revision):
     directory = Path.cwd() / "sdpa-baseline"
     shutil.copytree(original, directory)
     names = ["attention_prefill_compute.cpp", "attention_prefill_fused.hpp", "attention_prefill_overlap.hpp"]
+    # The first compatible reference predates the specialized max and
+    # exponential headers. Recover them as well from later ancestors.
+    tree = f"{commit}:models/autoports/nemotron_cascade/tt/kernels"
+    known = subprocess.check_output(["git", "ls-tree", "--name-only", tree], cwd=root, text=True).splitlines()
+    names.extend(name for name in ("attention_max.hpp", "attention_exp.hpp") if name in known)
     for name in names:
         source = f"{commit}:models/autoports/nemotron_cascade/tt/kernels/{name}"
         (directory / name).write_bytes(subprocess.check_output(["git", "show", source], cwd=root))
@@ -47,8 +52,8 @@ def inline_delta(target, data):
             TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LCONST_neg1, p_sfpu::LREG3, p_sfpu::LREG3, 0);
             TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
             TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TT_SFPSTORE(p_sfpu::LREG2, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW);
-            TT_SFPSTORE(p_sfpu::LREG3, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW + 4);
+            TTI_SFPSTORE(p_sfpu::LREG2, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW);
+            TTI_SFPSTORE(p_sfpu::LREG3, mode, ADDR_MOD_7, dst + DEST_TILE_SIZE_RAW + 4);
 """
         + header[after:]
     )
@@ -105,11 +110,10 @@ def direct_pack(original, mode):
     """Time exact accumulation into a fixed numerator bank when scale == 1 on every row."""
     directory = Path.cwd() / f"sdpa-direct-{mode}"
     shutil.copytree(original, directory)
-    if mode in ("immediate", "combined"):
-        shutil.copy(Path(__file__).with_name("test_attention_immediate.hpp"), directory / "attention_max.hpp")
-        if mode == "immediate":
-            return directory
-        mode = "group"
+    if mode == "immediate":
+        # The production kernel now uses the same offsets as this probe.
+        assert "TTI_INCRWC" in (directory / "attention_max.hpp").read_text()
+        return directory
     p = directory / "attention_prefill_compute.cpp"
     body = p.read_text()
     assert body.count("output_page<scores, v, f>(state, next, initial);") == 1
@@ -135,19 +139,19 @@ def direct_pack(original, mode):
         direct_sum=mode != "direct",
         delayed=mode not in ("direct", "sum"),
         add_only=mode == "add",
-        all_pv=mode in ("group", "delta", "early"),
+        all_pv=mode in ("group", "delta", "early", "combined"),
     )
     options = "".join(f"constexpr bool {name} = {int(value)};\n" for name, value in flags.items())
     update = Path(__file__).with_name("test_attention_pack.hpp").read_text()
     overlap = directory / "attention_prefill_overlap.hpp"
     src = overlap.read_text()
-    if mode == "early":
+    if mode in ("early", "combined"):
         src = early_product(src)
         update = update.replace("    cb_wait_front(v, 16);", "    if (!early_pv) { cb_wait_front(v, 16); }")
         begin = update.index("        reconfig_data_format(v, scores);")
         end = update.index("        if (!initial &&", begin)
         update = update[:begin] + "        if (!early_pv || h) {\n" + update[begin:end] + "        }\n" + update[end:]
-    if mode == "delta":
+    if mode in ("delta", "combined"):
         src = inline_delta(directory, src)
     elif flags["delayed"]:
         idx = src.index("            exp_tile_init<false>();")
