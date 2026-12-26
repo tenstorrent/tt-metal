@@ -145,10 +145,10 @@ def sample(mesh, variants, qkv, prior, reps):
     positions = torch.full((1, 32), -1, dtype=torch.int32)
     positions[0, :2] = torch.tensor([11, prefix])
     meta, block = metadata(mesh, positions), metadata(mesh, table)
-    uploaded = layer.upload(mesh, qkv.view(-1, 1280), shards == 4)
+    uploaded = layer.upload(mesh, qkv.reshape(-1, 1280), shards == 4)
     out = layer.upload(mesh, torch.full((shards * length, 1024), float("nan")), shards == 4)
     cache = [
-        layer.upload(mesh, v.view(shards, pages, 128, 128)[:, order.argsort()].view(-1, 128, 128), shards == 4)
+        layer.upload(mesh, v.reshape(shards, pages, 128, 128)[:, order.argsort()].reshape(-1, 128, 128), shards == 4)
         for v in prior
     ]
 
