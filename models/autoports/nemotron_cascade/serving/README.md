@@ -1497,3 +1497,22 @@ generator, actual 0.376 h device shared with the main run ledger.
   summary checks every sweep request's cold prefix and token counts.
   Loopback repeated the complete raw-HTTP suite and verified the
   interval union on disjoint, overlapping and abutting clients.
+
+### Decode TP readback experiment
+
+* 14:25:12–14:31:45 UTC, 0.11 h host, estimate 0.15 h through
+  device. B2, B4, B6 and B8 currently do eight reads per worker
+  from two TP helpers. Mode 1 retains the local BF16 contribution
+  while peers send, leaving six. Modes 2 and 3 fetch the peer face
+  pairs packed and split using loopback DMA or local scalar copies,
+  respectively. This removes 210 remote reads per helper. At B16
+  only mode 1 applies. It removes 42 KiB of helper traffic per layer
+  per link, about 1.0 µs at 32 B/cycle and 1.35 GHz. Earlier B1
+  packing saved 2,009 cycles in the peer read span. Expected upper
+  saving 50–100 µs per 52-layer decode, contingent on overlap.
+* `CASCADE_TP_READBACK_{2,4,6,8,16}` select modes by width. Zero
+  preserves existing scheduling. The SFPI compiler accepted 18/18
+  variants. Host mocks checked all 336 workers per variant and 72
+  descriptors across sites with ordinary and split expert writers.
+  `tt.collective --readback-sweep` checks each rank before capture
+  and after each set of 100 traced pairs, five sets per point.

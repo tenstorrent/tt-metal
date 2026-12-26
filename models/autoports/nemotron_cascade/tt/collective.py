@@ -11,7 +11,9 @@ it must have received a site 1 packet from every peer, which those peers can
 only have sent after consuming site 0. Retain the Collective across traces.
 """
 
+import argparse
 import os
+import statistics
 import time
 from pathlib import Path
 
@@ -82,7 +84,7 @@ class CollectivePool:
 
 
 class Collective:
-    def __init__(self, mesh, batch, pool=None, *, transport=None):
+    def __init__(self, mesh, batch, pool=None, *, transport=None, readback=None):
         if tuple(mesh.shape) != (1, 4) or not (1 <= batch <= 16 or batch == 32):
             raise ValueError("Expected a 1x4 TP mesh with 1..16 or 32 active rows")
         self.pool = pool if pool is not None else CollectivePool(mesh, batch)
@@ -101,6 +103,12 @@ class Collective:
         if transport in (1, 2) and self.chunk * 12 < self.payload:
             raise ValueError("Dual decode senders need a packet header for each chunk")
         self.transport = transport
+        valid_widths = (2, 4, 6, 8, 16)
+        if readback is None:
+            readback = int(os.getenv(f"CASCADE_TP_READBACK_{batch}", "0")) if batch in valid_widths else 0
+        if readback not in (0, 1, 2, 3) or (readback and batch not in valid_widths) or (batch == 16 and readback > 1):
+            raise ValueError("Invalid collective readback mode")
+        self.readback = readback
 
     def _sender(self, program, rank, site, link, slot, sem, corners, direction):
         core = self.pool.helpers[2 * site + link]
@@ -156,6 +164,12 @@ class Collective:
         cbs = [*desc.cbs, _cb(34, 4), _cb(35, 1, fp32_input)]
         for rank in range(4):
             program = ttnn.ProgramDescriptor(kernels=list(desc.kernels), cbs=cbs, semaphores=semaphores)
+            if self.readback:
+                kernels = list(program.kernels)
+                for index in set(writers) if writers else (1,):
+                    kernel = kernels[index]
+                    kernel.defines = [*kernel.defines, ("TP_READBACK", str(self.readback))]
+                program.kernels = kernels
             writer = program.kernels[1].runtime_args
             for i in range(84):
                 owner = program.kernels[writers[i]].runtime_args if writers else writer
@@ -174,9 +188,9 @@ class Collective:
         return mesh_program
 
 
-def probe(mesh, batch, pool):
+def probe(mesh, batch, pool, *, readback=None):
     """Inject known producer tiles, check each chip and time alternating sites under trace."""
-    collective = Collective(mesh, batch, pool)
+    collective = Collective(mesh, batch, pool, readback=readback)
     print(f"B{batch} payload={collective.payload} chunk={collective.chunk}")
     torch.manual_seed(721)
     x = torch.randn(32, 2688, dtype=torch.bfloat16)
@@ -248,16 +262,27 @@ def probe(mesh, batch, pool):
     finally:
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     ttnn.synchronize_device(mesh)
-    start = time.perf_counter()
-    for _ in range(100):
-        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
-    ttnn.synchronize_device(mesh)
-    print(f"B{batch} us per layer including test input/output {(time.perf_counter()-start)*5000:.2f}")
-    check()
-    ttnn.release_trace(mesh, trace)
+    trials = []
+    try:
+        for _ in range(1 if readback is None else 5):
+            start = time.perf_counter()
+            for _ in range(100):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            trials.append((time.perf_counter() - start) * 5000)
+            check()
+    finally:
+        ttnn.release_trace(mesh, trace)
+    print(
+        f"B{batch} readback={collective.readback} us per layer including test input/output {statistics.median(trials):.3f}",
+        [round(x, 3) for x in trials],
+    )
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--readback-sweep", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(
@@ -268,7 +293,12 @@ if __name__ == "__main__":
     )
     try:
         pool = CollectivePool(device)
-        for batch_size in (1, 16, 32):
-            probe(device, batch_size, pool)
+        if args.readback_sweep:
+            for batch_size in (2, 4, 6, 8, 16):
+                for variant in range(2 if batch_size == 16 else 4):
+                    probe(device, batch_size, pool, readback=variant)
+        else:
+            for batch_size in (1, 16, 32):
+                probe(device, batch_size, pool)
     finally:
         ttnn.close_mesh_device(device)

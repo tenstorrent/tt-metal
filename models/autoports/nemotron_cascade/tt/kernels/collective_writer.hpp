@@ -54,6 +54,18 @@ inline void collective_write(uint32_t core) {
         copy_collective_face(src, dst);
         copy_collective_face(src + 512, dst + 512);
     }
+#if TP_READBACK
+    // Keep this rank's contribution while its packet travels. Local
+    // loopback DMA avoids asking each helper for 42 extra columns.
+    const uint32_t dst = get_write_ptr(34) + local * 2048;
+    if constexpr (BATCH_SIZE == 16) {
+        noc_async_read(get_noc_addr(src), dst, bytes);
+    } else {
+        noc_async_read(get_noc_addr(src), dst, face);
+        noc_async_read(get_noc_addr(src + 512), dst + 512, face);
+    }
+    noc_async_read_barrier();
+#endif
     cb_pop_front(6, 1);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link)), 1);
 #ifdef STAGE_TIMES
@@ -62,6 +74,15 @@ inline void collective_write(uint32_t core) {
     const uint32_t out = get_write_ptr(34);
     for (uint32_t rank = 0; rank < 4; ++rank) {
         const uint32_t offset = slots + rank * payload;
+#if TP_READBACK
+        if (rank == local) {
+            continue;
+        }
+#endif
+#if TP_READBACK > 1
+        static_assert(BATCH_SIZE <= 8);
+        noc_async_read(helper(offset), out + 2048 * rank, bytes);
+#else
         if constexpr (BATCH_SIZE == 1) {
             // One NoC request per remote shard. The second packed face first
             // lands in inactive row 1, then moves to row 0 of the second face.
@@ -74,8 +95,28 @@ inline void collective_write(uint32_t core) {
             noc_async_read(helper(offset), out + 2048 * rank, face);
             noc_async_read(helper(offset + face), out + 2048 * rank + 512, face);
         }
+#endif
     }
     noc_async_read_barrier();
+#if TP_READBACK > 1
+    // The packed remote pair fits in one inactive half of the tile.
+    // Move its second face into the correct row before publishing.
+    for (uint32_t rank = 0; rank < 4; ++rank) {
+        if (rank != local) {
+            const uint32_t base = out + 2048 * rank;
+#if TP_READBACK == 2
+            noc_async_read(get_noc_addr(base + face), base + 512, face);
+#else
+            for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
+                copy_collective_face(base + face + row * 32, base + 512 + row * 32);
+            }
+#endif
+        }
+    }
+#if TP_READBACK == 2
+    noc_async_read_barrier();
+#endif
+#endif
     if constexpr (BATCH_SIZE == 1) {
         for (uint32_t rank = 0; rank < 4; ++rank) {
             if (rank != local) {
