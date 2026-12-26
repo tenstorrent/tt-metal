@@ -51,8 +51,12 @@ inline void normalize(uint32_t core) {
         pack_tile(0, 33);
         cb_push_back(33, 1);
         tile_regs_release();
+        cb_pop_front(0, 7);
+    }
+    if (core < 84) {
         cb_wait_front(7, 12);
-        cb_wait_front(1, 7);
+        cb_wait_front(49, 1);
+        cb_wait_front(1, 1);
         tile_regs_acquire();
         reconfig_data_format_srca(7);
         copy_init(7);
@@ -67,34 +71,25 @@ inline void normalize(uint32_t core) {
         add_unary_tile(0, 0x3727c5ac, VectorMode::C);
         rsqrt_tile_init();
         rsqrt_tile(0, VectorMode::C);
+        // Reuse the inverse RMS in DST, preserving the same summation order.
+        reconfig_data_format_srca(49);
+        copy_init(49);
+        copy_tile(49, 0, 1);
+        copy_tile(1, 0, 2);
+        sfpu_bcast_col_init();
+        sfpu_mul_bcast_col(1, 0);
+        mul_binary_tile_init();
+        mul_binary_tile(1, 2, 0);
         tile_regs_commit();
         tile_regs_wait();
-        cb_reserve_back(8, 1);
-        pack_reconfig_data_format(8);
-        pack_tile(0, 8);
-        pack_reconfig_data_format(6);
-        cb_push_back(8, 1);
+        cb_reserve_back(50, 1);
+        pack_reconfig_data_format(50);
+        pack_tile(0, 50);
+        cb_push_back(50, 1);
         tile_regs_release();
-        cb_wait_front(8, 1);
-        for (uint32_t i = 0; i < 7; i++) {
-            tile_regs_acquire();
-            reconfig_data_format_srca(8);
-            copy_init(8);
-            copy_tile(8, 0, 1);
-            reconfig_data_format_srca(0);
-            copy_init(0);
-            copy_tile(0, i, 0);
-            copy_tile(1, i, 2);
-            sfpu_bcast_col_init();
-            sfpu_mul_bcast_col(0, 1);
-            mul_binary_tile_init();
-            mul_binary_tile(0, 2, 0);
-            emit();
-        }
-        cb_pop_front(8, 1);
         cb_pop_front(7, 12);
-        cb_pop_front(0, 7);
-        cb_pop_front(1, 7);
+        cb_pop_front(49, 1);
+        cb_pop_front(1, 1);
     }
 }
 

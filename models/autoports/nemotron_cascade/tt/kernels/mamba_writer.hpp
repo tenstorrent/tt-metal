@@ -25,7 +25,7 @@ inline void mamba_collect(uint32_t core, uint32_t base) {
     const uint32_t dst = get_write_ptr(4);
     if (core < ssm_workers) {
         const uint32_t lane = core % 32;
-        mamba_pull(lane, base + (lane < 12 ? 7 * 2048 : 0), dst + lane * 2048);
+        mamba_pull(lane, base, dst + lane * 2048);
     }
     if (core <= 48) {
         const uint32_t field = 32 + core;

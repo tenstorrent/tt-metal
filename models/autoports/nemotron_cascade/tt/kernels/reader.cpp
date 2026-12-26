@@ -72,7 +72,14 @@ void kernel_main() {
 #else
         fetch(0, get_arg_val<uint32_t>(1), 7 * core, 7);
 #endif
-        fetch(1, get_arg_val<uint32_t>(2), 7 * core, 7);
+    }
+    if (core < 84) {
+#ifdef EMBED
+        embeddings(49, core, 1);
+#else
+        fetch(49, get_arg_val<uint32_t>(1), core, 1);
+#endif
+        fetch(1, get_arg_val<uint32_t>(2), core, 1);
     }
     for (uint32_t col = core; col < WIDTH; col += 100) {
         for (uint32_t k = 0; k < 84; k += 12) {

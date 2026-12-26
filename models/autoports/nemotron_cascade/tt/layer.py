@@ -71,7 +71,7 @@ def run(
         return c.x + c.y * 256
 
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
-    sizes = [7, 7, 84, 24, min(width, 81), 32, 8, 12, 1]
+    sizes = [7, 1, 84, 24, min(width, 81), 32, 8, 12, 1]
     specs = {i: (n, ttnn.bfloat16) for i, n in enumerate(sizes)}
     if ids is not None:
         specs[9] = (2 if batch > 16 else 1, ttnn.bfloat16)
@@ -82,6 +82,7 @@ def run(
         specs[36] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
+    specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     cbs = []
     for i, (n, dtype) in specs.items():
         size = 2048 if dtype == ttnn.bfloat16 else 4096

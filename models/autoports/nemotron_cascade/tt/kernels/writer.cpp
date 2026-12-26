@@ -10,7 +10,7 @@
 #endif
 
 #ifndef POST_ONLY
-// CB6 has eight entries. Cores 0..11 write seven norm tiles first.
+// CB50 and CB6 each start at offset zero for the first activation exchange.
 // All workers observe the producer's payload before any wrap can occur.
 inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
 #if BATCH_SIZE > 16 || defined(PROJECTION_ONLY) || defined(LM_HEAD)
@@ -23,45 +23,25 @@ inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
 #endif
 }
 
-template <uint32_t N>
-inline void collect(uint32_t core, uint32_t active, uint32_t dst, uint32_t base) {
-    cb_reserve_back(dst, active * N);
-#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY) || defined(LM_HEAD)
-    if constexpr (N == 7) {
-        // A full normalized stripe serves the entire grid. Send it once.
-        if (core < active) {
-            cb_wait_front(6, N);
-            exchange(core, get_read_ptr(6), get_write_ptr(dst) + core * N * 2048, N * 2048);
-            noc_async_write_barrier();
-            cb_pop_front(6, N);
-        }
-        barrier(core);
-        cb_push_back(dst, active * N);
-        return;
-    }
-#endif
+template <uint32_t source, uint32_t active, uint32_t target>
+inline void collect(uint32_t core) {
+    cb_reserve_back(target, active);
     if (core < active) {
-        cb_wait_front(6, N);
+        cb_wait_front(source, 1);
     }
     barrier(core);
-    auto dest = get_write_ptr(dst);
-    for (uint32_t i = 0; i < active; i++) {
+    const uint32_t base = get_read_ptr(source);
+    const uint32_t dest = get_write_ptr(target);
+    for (uint32_t i = 0; i < active; ++i) {
         uint32_t peer = (i + core) % active;
-        uint32_t src = base + (N == 1 && peer < 12 ? 7 * 2048 : 0);
-#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY) || defined(LM_HEAD)
-        noc_async_read(peer_addr(peer, src), dest + peer * N * 2048, N * 2048);
-#else
-        for (uint32_t t = 0; t < N; t++) {
-            pull(peer, src + t * 2048, dest + (peer * N + t) * 2048);
-        }
-#endif
+        pull(peer, base, dest + peer * 2048);
     }
     noc_async_read_barrier();
     barrier(core);
     if (core < active) {
-        cb_pop_front(6, N);
+        cb_pop_front(source, 1);
     }
-    cb_push_back(dst, active * N);
+    cb_push_back(target, active);
 }
 
 #ifdef MOE
@@ -71,8 +51,7 @@ inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool sepa
         for (uint32_t i = 0; i < 120; i++) {
             uint32_t col = (i + core) % 120;
             uint32_t peer = col % 100;
-            uint32_t offset =
-                ((peer < 12 ? 7 : 0) + group * (peer < 20 ? 2 : 1) + col / 100 + (separate ? group : 0)) % 8;
+            uint32_t offset = (group * (peer < 20 ? 2 : 1) + col / 100 + (separate ? group : 0)) % 8;
             pull(peer, base + offset * 2048, get_write_ptr(5) + col * 2048);
         }
         noc_async_read_barrier();
@@ -101,7 +80,7 @@ void kernel_main() {
         cb_wait_front(33, 1);
     }
     barrier(core);
-    if (core < 12) {
+    if (core < 84) {
 #if defined(PROJECTION_ONLY) || defined(LM_HEAD) || BATCH_SIZE > 16
         constexpr uint32_t bytes = 4096;
 #else
@@ -111,11 +90,13 @@ void kernel_main() {
             noc_async_read(peer_addr(i, get_read_ptr(33)), get_write_ptr(7) + i * 4096, bytes);
         }
         noc_async_read_barrier();
-        cb_pop_front(33, 1);
+        if (core < 12) {
+            cb_pop_front(33, 1);
+        }
     }
     cb_push_back(7, 12);
     stamp(1);
-    collect<7>(core, 12, 2, base);
+    collect<50, 84, 2>(core);
     stamp(2);
 #ifdef MOE
     expert_exchange(core, base);
@@ -125,7 +106,7 @@ void kernel_main() {
 #ifdef MAMBA
     mamba_collect(core, base);
 #else
-    collect<1>(core, WIDTH, 4, base);
+    collect<6, WIDTH, 4>(core);
 #endif
     stamp(3);
     mixer(core);
