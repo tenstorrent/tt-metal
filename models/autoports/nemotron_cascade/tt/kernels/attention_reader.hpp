@@ -58,11 +58,22 @@ inline void mixer(uint32_t core) {
     cb_push_back(10, 1);
     const uint32_t pages = pages_for(pos);
     const bool live = lane < workers(pages);
+    auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page_base);
     if (live) {
-        noc_async_read(table.get_noc_addr(row), page_base, ((pages + 15) / 16) * 64);
+#ifdef BENCHMARK_FULL_CACHE
+        // The measured step appends beyond the served context limit. Leave
+        // all 8192 shared prefix pages unchanged and add the private current
+        // page only in L1. CB30 holds 17 tiles, so the extra index fits.
+        const uint32_t listed = pages == 8193 ? 8192 : pages;
+        if (pages == 8193) {
+            map[8192] = 8192 + row;
+        }
+#else
+        const uint32_t listed = pages;
+#endif
+        noc_async_read(table.get_noc_addr(row), page_base, ((listed + 15) / 16) * 64);
         noc_async_read_barrier();
     }
-    auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page_base);
     auto* writer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(12));
     writer[0] = pos;
     writer[1] = live ? map[pages - 1] : 0;
