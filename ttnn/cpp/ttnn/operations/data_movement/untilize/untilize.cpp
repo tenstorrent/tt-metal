@@ -47,17 +47,25 @@ MassagedUntilize build_ndiml_untilize(BaseUntilizeType base_untilize) {
 // The existing native implementation, unconditionally. Calls the native prim directly rather than
 // re-entering ttnn::untilize, so a call that has already been routed to native cannot be routed a
 // second time and land on codegen partway through. `runtime_rows` reaches only the multi-core
-// interleaved program: a padded input (unpadding), a sharded input and the single-core / L1 routes
-// keep their own, height-keyed programs, and so does a rank-4 input whose upper dims change.
+// interleaved program: a padded input or a tall input on sub_core_grids (unpadding), a sharded input
+// and the single-core / L1 routes keep their own, height-keyed programs, and so does a rank-4 input
+// whose upper dims change.
 ttnn::Tensor untilize_native(
     const ttnn::Tensor& input_tensor,
     const std::optional<MemoryConfig>& memory_config,
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids,
     bool runtime_rows = false) {
+    // The sub_core_grids untilize factory takes one tile row; untilize_with_unpadding spreads any height over the grid.
+    const uint32_t width = input_tensor.padded_shape()[-1];
+    const bool tall_on_sub_core_grids =
+        sub_core_grids.has_value() && use_multicore && width != 0 &&
+        !memory_config.value_or(input_tensor.memory_config()).is_sharded() &&
+        input_tensor.physical_volume() / width > input_tensor.tensor_spec().tile().get_height();
     // If the input tensor is not sharded, and logical shape != padded shape, then unpad the input tensor.
     // conv op_slicing logic requires the padding information to be present in the input tensor.
-    if (!input_tensor.is_sharded() && input_tensor.logical_shape() != input_tensor.padded_shape()) {
+    if (!input_tensor.is_sharded() &&
+        (input_tensor.logical_shape() != input_tensor.padded_shape() || tall_on_sub_core_grids)) {
         ttnn::Shape output_tensor_end(ttsl::SmallVector<uint32_t>(input_tensor.logical_shape().rank(), 0));
         int logical_rank = input_tensor.logical_shape().rank();
         for (int index = -1; index >= -logical_rank; --index) {
