@@ -1489,7 +1489,9 @@ void DeviceProfiler::resetControlBuffers(
         core_control_buffer_reset[kernel_profiler::DRAM_PROFILER_ADDRESS_NC_0] = buffer_0_address;
         core_control_buffer_reset[kernel_profiler::DRAM_PROFILER_ADDRESS_T0_0] = buffer_0_address;
         core_control_buffer_reset[kernel_profiler::DRAM_PROFILER_ADDRESS_T1_0] = buffer_0_address;
-        core_control_buffer_reset[kernel_profiler::DRAM_PROFILER_ADDRESS_T2_0] = buffer_0_address;
+        if constexpr (kernel_profiler::control_buffer_slot_in_l1(kernel_profiler::DRAM_PROFILER_ADDRESS_T2_0)) {
+            core_control_buffer_reset[kernel_profiler::DRAM_PROFILER_ADDRESS_T2_0] = buffer_0_address;
+        }
         this->active_dram_buffer_per_core_risc_map[virtual_core].clear();
         this->dram_read_cursor_per_core_risc_map.erase(virtual_core);
     }
@@ -2945,12 +2947,17 @@ bool DeviceProfiler::pollDebugDumpResults(
                     continue;
                 }
 
+                const uint8_t control_buffer_dram_addr_index =
+                    risc_type_to_control_buffer_dram_address_offset(risc_type);
+                // TRISC2's debug-dump DRAM address slot has no storage in the L1 control vector (profiler_common.h).
+                if (!kernel_profiler::control_buffer_slot_in_l1(control_buffer_dram_addr_index)) {
+                    continue;
+                }
+
                 const uint8_t active_dram_buffer_index = active_risc_map[risc_type];
 
                 TT_ASSERT(active_dram_buffer_index < 2, "DRAM Buffer Index can only be 0 or 1");
 
-                const uint8_t control_buffer_dram_addr_index =
-                    risc_type_to_control_buffer_dram_address_offset(risc_type);
                 const uint8_t control_buffer_host_index_index =
                     risc_type_to_control_buffer_host_index_offset(risc_type);
                 const DeviceAddr dram_buffer_address = control_buffer[control_buffer_dram_addr_index];
