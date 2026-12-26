@@ -4,7 +4,7 @@
   python tests/test_dec16.py 2 mlp|attn [chain]    0 mlp    1 eng    0 start    42 head    2 layers 4 [passes]
 Per item: (a) 16 users at 16 positions of a golden text; (b) user 0 of (a) again in row 7 between 15 other users; (c) the same user
 alone in row 0, the unused rows full of NaN. The user's results must be the same bit for bit. Then `chain` items for time."""
-import sys, time
+import os, sys, time
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
@@ -219,6 +219,7 @@ def main(l, what, chain, big=None, text="reason"):
             d.put(D.GRID, M.ROPE, np.concatenate([faces(a) for a in rope(t).astype(np.float32)]))
             sp.fill(d, t, act)
             d.put(D.GRID, M.HDR + 4 * M.H_SLOT, sp.slot.astype(np.uint32))
+            tables.append(np.stack([d.table[s] for s in sp.slot]))
         if kind == D.SWA:
             d.put(D.GRID, M.ROPE, np.concatenate([faces(a) for a in rope(t).astype(np.float32)]))
             # every user's ring in a slot of its own; the rest of it, and the rings of unused rows, hold large garbage
@@ -235,6 +236,7 @@ def main(l, what, chain, big=None, text="reason"):
     lat, kr = (g.stage(l, n).numpy() for n in ("latent", "k_rot")) if kind == D.SWA else (None, None)
     sp = Sparse(g, l, toks) if kind == D.DSA else None
     OL = {t: latents_out(g, ck, l, t) for t in toks} if kind == D.SWA else {}
+    tables = []  # sparse items: every user's page table, per run
     with mesh("FABRIC_1D_RING") as m:
         t0 = time.time()
         d = D.Decode16(m, ck, [(kind, l)], bail=30_000_000, big=big, pool_blocks=1 + max(int((t // 256 + 1).sum()) for _, t, _, _ in sets))
@@ -258,6 +260,8 @@ def main(l, what, chain, big=None, text="reason"):
             d.run(chain)
             tm = Read(d)
     _, x, _, s1 = golden(A)
+    if kind == D.DSA and os.environ.get("HY41_DUMP"):  # what the user cores held after the first two runs, for a look on the host
+        np.savez(os.environ["HY41_DUMP"], t=[A, B], mem=np.stack([np.stack([r.raw(c, 0, M.UUN_END // 4) for c in d.r.user], 1) for r in got[:2]]), table=tables)
     compare(d, got[0], g, ck, l, kind, A, x, s1, nxt, st, OL, sp)
     bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))
     ref = bits(got[0], 0)
