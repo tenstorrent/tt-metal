@@ -590,6 +590,8 @@ def _golden_norm_backward(input, output, output_grad, p, *, dim=None, keepdim=Fa
 
     (input,) = golden_prepare_grad_inputs(input)
     forward = torch.linalg.vector_norm(input, ord=p, dim=dim, keepdim=keepdim)
+    if not keepdim and output_grad is not None:
+        output_grad = output_grad.reshape(forward.shape)
     grads = golden_compute_gradients(forward, (input,), output_grad)
     return grads[0]
 
