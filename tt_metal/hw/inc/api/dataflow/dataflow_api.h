@@ -1092,7 +1092,7 @@ FORCE_INLINE void noc_async_write_set_state(
  * | noc                                 | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
  * | posted (template argument)          | Whether the write is posted (i.e. no ack required) | bool      | true or false       | False    |
  * | update_counter (template argument)  | Whether to increment write counters                | bool      | true or false       | False    |
- * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst     | bool      | true or false       | False    |
+ * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool | true or false | False |
  *
  * Set skip_cmdbuf_chk only when write_cmd_buf is known to be ready: on the first call after
  * \a noc_async_write_set_state or \a noc_async_write_set_pcie_state (those wait for write_cmd_buf and then write
