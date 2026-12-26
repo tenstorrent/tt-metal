@@ -208,7 +208,7 @@ SHARED = {}
 
 def rounded_o(ck, st, t, s0, s1):
     """layer 0: rounding o_proj's weights to bfp8, as every program holds them, alone moves its output by 1.1e-2 and the streams by up to 1.7e-2.
-    The reference's o_proj and streams with these weights, so that the limits keep to what the kernels do"""
+    The reference's o_proj and streams with these weights: what the kernels themselves add, beside the check against the reference as it is"""
     w = ck.raw("model.layers.0.self_attn.o_proj.weight").float().numpy().astype(np.float64).T
     x = w.reshape(len(w), -1, 16)
     q = 2.0 ** (np.floor(np.log2(np.abs(x).max(2, keepdims=True))) - 6)
@@ -334,6 +334,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         q18 = np.concatenate([tile(raw16(d.r.k[0], qat(k), 1024)[0]) for k in range(18)], 1)
         e = np.linalg.norm(q18[:, :512] - qv, axis=1) / np.linalg.norm(qv, axis=1)
         print(f"RES   last job: query on the latents by head: worst {e.max():.1e}, median {np.median(e):.1e}")
+        rep("last job: query on the latents", q18[:, :512], qv, 1e-2)
         rep("last job: query on the latents, all heads", q18[:, :512].reshape(1, -1), qv.reshape(1, -1), 1e-2)
         rep("last job: rotary query", q18[:, 512:], qr, 1e-2)
         got = np.zeros((4, 4, 8, 512)), np.zeros((4, 4, 8))  # owner chip, chip of the part, head
@@ -343,11 +344,13 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
                     a = M.LDSA + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
                     got[0][o, c, w * 4 : w * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
                     got[1][o, c, w * 4 : w * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
-        # the exponent (score / 16, up to 19) turns the inputs' rounding to bf16 into an error of a head's sums: against the reference they are only
-        # shown, the kernels' own error is that against fp64 on the inputs they had. o below is against the reference
+        # the exponent (score / 16, up to 19) turns the inputs' rounding to bf16 into an error of a head's sums; the kernels' own error is that
+        # against fp64 on the inputs they had, checked besides
         nd, dd = got[0].sum(1).reshape(32, 512), got[1].sum(1).reshape(1, 32)
         e = np.linalg.norm(nd - num, axis=1) / np.linalg.norm(num, axis=1)
         print(f"RES   last job: sums by head against the reference: worst {e.max():.1e}, median {np.median(e):.1e}")
+        rep("last job: sums", nd, num, 1e-2)
+        rep("last job: divisors", dd, den[None], 1e-2)
         num, den = sp.o(d, t[u : u + 1], own_q=q18)
         rep("last job: sums by head, from the device's query", nd, num, 1e-2)
         rep("last job: divisors, from the device's query", dd, den[None], 1e-2)
@@ -374,10 +377,11 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
             print("RES   divisor", den[:8].round(2).tolist(), "sink", sink[:8].round(2).tolist())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(U, -1), 1e-2)
         rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(U, -1), 1e-2)
-        oref = st("o_proj", t)
+        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
         if l == 0:
-            oref, s1 = rounded_o(ck, st, t, g.resid_in(0).numpy()[t], s1)
-        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), oref, 1e-2)
+            o2, s2 = rounded_o(ck, st, t, g.resid_in(0).numpy()[t], s1)
+            rep("o_proj, reference with bfp8 weights", r.parts(W, M.OOP, 3072).sum((0, 1)), o2, 1e-2)
+            rep("streams after, reference with bfp8 weights", r.v().reshape(4, U, -1), s2.reshape(U, -1), 1e-2)
     if kind == D.MOE:
         rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 2e-2)
         ids = np.stack([r.raw(c, M.TIDS, 16, np.uint16) for c in d.r.user], 1)
