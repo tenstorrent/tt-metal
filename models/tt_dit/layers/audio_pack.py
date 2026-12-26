@@ -142,6 +142,7 @@ class PackedResample(Conv1dViaConv3d):
         self._taps = taps
         self.q_half = probe.shape[-1] // 2
         self.halo_padding_mode = "replicate"
+        self.samples_per_row = k_in
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         taps = state.pop("filter", None)
