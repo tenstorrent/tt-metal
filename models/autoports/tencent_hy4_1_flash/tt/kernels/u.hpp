@@ -41,7 +41,7 @@ constexpr uint32_t PRIV = 0x35800;
 // Engram rows: the host writes them to the hub only (EVR + g EVS: flag line, then the rows of 16 users; the same core and address as
 // the one-user program's root, dec.hpp). The hub sends the rows of the layer at hand to every core at EVB and counts S_EV.
 // END: the L1 buffers of both programs have the same size, so that they lie at the same address.
-constexpr uint32_t EVR = 0x112000, EVS = 49216, HIGH = 0x142400, EVB = HIGH + 0x8000, S_EV = 0x900, END = 0x15A400;
+constexpr uint32_t EVR = 0x112000, EVS = 49216, HIGH = 0x142400, EVB = HIGH + 0x8000, S_EV = 0x900, END = EVR + 4 * EVS + 4 * (2 * 4 * 3072);
 
 // W cores. Items reuse the same space; the io RISC has sent everything before the next item starts
 constexpr uint32_t OOP = PRIV;                                                                               // 96 half tiles fp32 (192 KB)

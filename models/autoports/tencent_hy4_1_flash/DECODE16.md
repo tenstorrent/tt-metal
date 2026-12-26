@@ -11,7 +11,8 @@ own host side `tt/decode16`. Math in rows: an activation tile is [16 users x 32]
 | Mix matrices and norm weights streamed (18 KB x 32 cores per item) | 1.2 us | see below |
 | Matmul at 16 rows | static weights ~24 cycles per bfp8 tile = 26 us per SWA layer; experts HiFi2 | below the read time everywhere |
 
-The read-ahead ring covers what is not reading: 26 slots of 16 KB per core = 26-28 us of the bank's rate. Latencies between
+The read-ahead ring covers what is not reading: 38 slots of 16 KB per core = 39 us of the bank's rate (26 before the host's engram
+rows moved to one core). Latencies between
 stages cost nothing while they fit in it: X -> experts' ids (~20 us) and the boundary (~25 us) are designed for that, not for
 the one-user program's ~17 us.
 
@@ -26,8 +27,14 @@ the one-user program's ~17 us.
 | expert k of a user -> reader k % 4 | expert id -> reader id % 4, ascending ids | a user's sum must not depend on the neighbours. Cost: busiest reader 1.12x, busiest NoC pair 1.045x of the mean |
 
 ## Cores (110)
-32 W (readers + matmuls), 32 owners, 16 user cores, 1 hub (the only multicast sender, query norm, rotary values), 2 lanes,
+32 W (readers + matmuls), 32 owners, 16 user cores, 1 hub (the only multicast sender, query norm, rotary values; the same core as
+the one-user program's root, because the host's engram loop writes to it), 2 lanes,
 16 reserved for the sliding-window K cores, 11 spare (sparse attention).
+
+## Engram rows
+The host writes flag and rows to the hub only (`EVR + g EVS`); its own multicasts have no path reservation and can deadlock with the
+dispatcher's. The hub waits for the feed number (all bits set: the host's loop has ended) and sends the 48 KB of the layer at hand to
+all cores at `EVB`, a different address than its own copy. Each W core lays out its chip's quarter as tiles.
 
 ## State and constants
 Constants: weight images and boundary constants in DRAM; tables, biases, query norms in L1 (reloaded with the program). State
