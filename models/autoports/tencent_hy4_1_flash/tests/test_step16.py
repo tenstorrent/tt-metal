@@ -7,6 +7,7 @@ different times.
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
   python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
+  python tests/test_step16.py 0-41 few ram     two long rows alone on the chips (more than three K cores each): long32k behind 32768 against the reference, twice
   python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
@@ -140,6 +141,78 @@ def speed(layers, ram):
         one.close()
 
 
+def values(x):
+    """[steps, vocabulary]: what the logits are, for the reader"""
+    f = np.isfinite(x)
+    y = np.where(f, x, 0)
+    return f"numbers {f.sum(1).tolist()} of {x.shape[1]}, min {y.min(1).round(2).tolist()}, max {y.max(1).round(2).tolist()}, argmax {x.argmax(1).tolist()}, different values {[len(np.unique(v)) for v in x]}"
+
+
+def few(layers, ram):
+    """two long rows alone on the chips, so each lies on more than three K cores. Row 3 goes on with long32k at 32768 behind its real context and
+    is scored against the reference; row 10 is the same text at 24000. Twice over the same positions, the image loaded before step 0 and
+    then before step 40 as well: so the sparse layers' numbers differ, and the logits must not"""
+    ck, tab, g = Checkpoint(), tables(ram), Golden("long32k")
+    pos, rrows = scored(g, 1 << 20)
+    n0, n1, warm, blocks, greedy = 32768, 24000, 704, 130, [GREEDY] * 16
+    n = min(480, len(g.tokens) - n0)  # with the window's 511 positions inside the ring of 1024
+    h = np.r_[120002, 120002, g.tokens]
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=blocks + 8, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        own, t0 = 1 + np.arange(blocks), time.time()
+        one.d.write_table(7, 0, own)
+        other = own.copy()
+        first = (n1 - warm) // 256  # from here on blocks of its own
+        other[first : first + 6] = 1 + blocks + np.arange(6)
+        one.d.write_table(12, 0, other)
+        for s, r in ((7, range(n0)), (12, range(first * 256, n1))):
+            for i in r:
+                one.force(h[i : i + 3], i, s)
+                one.step()
+                if i == r[0] and one.d.stuck_report():
+                    return check("one user's first step", False)
+                if i == 0:
+                    one.capture()
+                if i % 4096 == 4095:
+                    print(f"RES position {i + 1} of the long text, {time.time() - t0:.1f} s", flush=True)
+        ttnn.synchronize_device(m)
+        if one.d.stuck_report():
+            return check("one user's steps", False)
+        p, slot, got = np.full(16, -1), [0] * 16, []
+        slot[3], slot[10] = 7, 12
+        for turn in range(2):
+            six.d.arena.now, x = None, []
+            for k in range(n):
+                if turn and k == 40:
+                    six.d.arena.now = None
+                p[3], p[10] = n0 + k, n1 + k
+                six.force([h[v : v + 3] if v >= 0 else [PAD_ID] * 3 for v in p], p.tolist(), slot, greedy)
+                six.step()
+                x.append(six.read_logits()[[3, 10]].copy())
+                if k == 0 and stuck(six.d, f"turn {turn}, step 0"):
+                    return
+                if k == turn == 0:
+                    six.capture()
+            got.append(np.stack(x))
+            if stuck(six.d, f"turn {turn}"):
+                return
+        for r, a in ((0, n0), (1, n1)):
+            for k in (0, 84, 85, 86, 170, n - 1):
+                print(f"RES row {(3, 10)[r]} position {a + k}: {values(got[0][k : k + 1, r])}; the text goes on with {int(g.tokens[a + k + 1]) if a + k + 1 < len(g.tokens) else None}", flush=True)
+            good = np.isfinite(got[0][:, r]).all() and (np.abs(got[0][:, r]).max(1) > 0).all()
+            check(f"row {(3, 10)[r]}: {n} steps from {a}: logits are numbers and not all zero", good)
+            d = (got[0][:, r] != got[1][:, r]).any(1)
+            check(f"row {(3, 10)[r]}: the same logits with the image loaded at other steps", not d.any(), f"{n - d.sum()} of {n} steps equal; not: {np.flatnonzero(d)[:20].tolist()}")
+            w = (pos >= a) & (pos < a + n)
+            if w.any():
+                kl, top1 = metrics.compare(np.asarray(g.logits()[rrows[w]]), got[0][pos[w] - a, r])
+                print(f"RES row {(3, 10)[r]} against the reference: {metrics.summary(kl, top1)}", flush=True)
+                if r == 0:
+                    check("row 3, long32k behind 32768 with one companion: KL mean at most 0.030, top-1 at least 93 (beside 15 others it was 0.0183, 95.56)", kl.mean() <= 0.030 and top1.mean() >= 0.93)
+        one.close()
+
+
 def repeat(layers, ram, rounds):
     """tests/test_repeat.py for 16 users: does the same step always give the same bits? A message that comes before its data shows between rounds, not
     between rows of one step. A round rewrites the state it reads later with the same values. Ranges: nothing to select (control), then two
@@ -147,7 +220,7 @@ def repeat(layers, ram, rounds):
     ck, tab = Checkpoint(), tables(ram)
     ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
     ranges, blocks, greedy, slot = [(1000, 1200, max(2, rounds // 4)), (2060, 2260, rounds), (3700, 3900, rounds)], 17, [GREEDY] * 16, np.random.default_rng(5).permutation(16).tolist()
-    hist = [np.r_[120002, 120002, ids[8000 * u : 8000 * u + ranges[-1][1] + 1]] for u in range(16)]
+    hist = [np.r_[120002, 120002, ids[8000 * u : 8000 * u + blocks * 256 + 1]] for u in range(16)]
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
         six = SixteenUsers(one, bail=300_000_000)
@@ -187,9 +260,13 @@ def repeat(layers, ram, rounds):
                 return
         # Two long rows alone on the chips, so each lies on more than three K cores, each pair on a fresh image: the numbers of the sparse layers
         # start again there, and the 1024th and the 2048th (steps 86 and 171) look like counts of a histogram. Ten steps, 18 times. The context
-        # is the row's own blocks over and over, but the block it writes stands there once. Round 0 only settles what the steps read of each other
-        rng, bad, seen = np.random.default_rng(11), 0, 0
-        for pair in range(12):
+        # is the row's own blocks over and over, but the block it writes, its last one, stands there once. Round 0 only settles what the steps
+        # read of each other. Pair -1 comes before that last block has been written: its values are only printed, they can be anything
+        rng, bad, seen, odd = np.random.default_rng(11), 0, 0, []
+        for pair in range(-1, 12):
+            if pair == 0:
+                for k in range(at, blocks * 256):
+                    step(k)
             rows, where = rng.permutation(16)[:2], [4 * int(rng.integers(6000, 7500)), 4 * int(rng.integers(8800, 10300))]
             where = [w - max(0, w % 256 - 244) for w in where]
             pos = np.full(16, -1)
@@ -208,17 +285,20 @@ def repeat(layers, ram, rounds):
                     six.step()
                     x.append(six.read_logits()[rows].copy())
                 x = np.stack(x)
-                if q > 1:
+                if q > 1 and pair >= 0:
                     d = (x != first).any(2)
                     bad, seen = bad + int(d.sum()), seen + d.size
                     if d.any():
                         print(f"RES   rows {rows.tolist()} at {where}, steps {10 * q + 1}-{10 * q + 10} after a load: differ in (step, row) {[(10 * q + 1 + int(i), int(rows[k])) for i, k in np.argwhere(d)]}", flush=True)
                 elif q == 1:
                     first = x
-                    bad += int(not np.isfinite(x).all() or (np.abs(x).max(2) == 0).any())
+                    odd += [(pair, int(rows[k])) for k in range(2) if pair >= 0 and not (np.isfinite(x[:, k]).all() and (np.abs(x[:, k]).max(1) > 0).all())]
+                    for k in range(2):
+                        print(f"RES   pair {pair} row {rows[k]} at {where[k]}: {values(x[:, k])}", flush=True)
             print(f"RES step: pair {pair} of 12, rows {rows.tolist()} at {where}", flush=True)
             if stuck(six.d, f"rows at {where}"):
                 return check("two long rows after a load of the image: no wait gave up", False)
+        check("the long rows' logits are numbers and not all zero", not odd, f"not so (pair, row): {odd}")
         check("12 pairs of long rows, each through sparse layers 1024 and 2048 after a load of the image: every logit bit for bit", bad == 0, f"{seen - bad} of {seen} rows equal")
         one.close()
 
@@ -437,6 +517,8 @@ if __name__ == "__main__":
     layers = list(range(a, b + 1))
     if sys.argv[2] == "speed":
         speed(layers, "ram" in sys.argv)
+    elif sys.argv[2] == "few":
+        few(layers, "ram" in sys.argv)
     elif sys.argv[2] == "repeat":
         repeat(layers, "ram" in sys.argv, int(sys.argv[3]))
     elif sys.argv[2] == "texts":
