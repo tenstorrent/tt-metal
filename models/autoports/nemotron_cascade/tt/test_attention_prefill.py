@@ -190,7 +190,13 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, nargs="*", default=[5, 12, 19, 26, 33, 42])
     parser.add_argument("--sweep-lengths", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=5)
-    parser.add_argument("--study", nargs="+", type=int, choices=(0, 1, 3, 7, 11, 2, 6, 10, 4, 8), default=[0])
+    parser.add_argument(
+        "--study",
+        nargs="+",
+        type=int,
+        choices=(0, 1, 3, 7, 11, 2, 6, 10, 4, 8, 16, 17, 18, 19, 20, 22, 23, 24, 26, 27),
+        default=[0],
+    )
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(316)

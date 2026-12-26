@@ -2,6 +2,58 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#if (GQA_SUM_PROBE & 16)
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// A head has four score tiles and a single max column. Broadcast
+// each four-row maximum once and scale all four tiles while resident,
+// preserving separate FP32 subtract and multiply for exact agreement.
+template <uint32_t scale>
+inline void cascade_center_scale(uint32_t, uint32_t, uint32_t) {
+    constexpr auto mode = InstrModLoadStore::DEFAULT;
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, scale >> 16);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, scale & 0xffff);
+    for (uint32_t band = 0; band < 8; ++band) {
+        const uint32_t off = (band >> 2) * FACE2_BASE + (band & 3) * ROW_BAND_STRIDE;
+        TT_SFPLOAD(LREG_BCAST, mode, ADDR_MOD_7, off + 4 * DEST_TILE_SIZE_RAW);
+        TTI_REPLAY(REPLAY_SLOT_BROADCAST, REPLAY_LEN_BROADCAST, 0, 0);
+        _broadcast_stage3_with_data_prefetch_(off, off + 2, off + 16, off + 18);
+        TTI_SFPMOV(0, LREG_BCAST, LREG_TMP, 1);
+#pragma GCC unroll 4
+        for (uint32_t tile = 0; tile < 4; ++tile) {
+            const uint32_t a = off + tile * DEST_TILE_SIZE_RAW;
+            if (tile != 0) {
+                TT_SFPLOAD(LREG_DATA0, mode, ADDR_MOD_7, a);
+                TT_SFPLOAD(LREG_DATA1, mode, ADDR_MOD_7, a + 2);
+                TT_SFPLOAD(LREG_DATA2, mode, ADDR_MOD_7, a + 16);
+                TT_SFPLOAD(LREG_DATA3, mode, ADDR_MOD_7, a + 18);
+            }
+            TTI_SFPADD(LREG_DATA0, p_sfpu::LCONST_1, LREG_TMP, LREG_DATA0, 0);
+            TTI_SFPADD(LREG_DATA1, p_sfpu::LCONST_1, LREG_TMP, LREG_DATA1, 0);
+            TTI_SFPADD(LREG_DATA2, p_sfpu::LCONST_1, LREG_TMP, LREG_DATA2, 0);
+            TTI_SFPADD(LREG_DATA3, p_sfpu::LCONST_1, LREG_TMP, LREG_DATA3, 0);
+            TTI_SFPMUL(LREG_DATA0, p_sfpu::LREG7, p_sfpu::LCONST_0, LREG_DATA0, 0);
+            TTI_SFPMUL(LREG_DATA1, p_sfpu::LREG7, p_sfpu::LCONST_0, LREG_DATA1, 0);
+            TTI_SFPMUL(LREG_DATA2, p_sfpu::LREG7, p_sfpu::LCONST_0, LREG_DATA2, 0);
+            TTI_SFPMUL(LREG_DATA3, p_sfpu::LREG7, p_sfpu::LCONST_0, LREG_DATA3, 0);
+            TT_SFPSTORE(LREG_DATA0, mode, ADDR_MOD_7, a);
+            TT_SFPSTORE(LREG_DATA1, mode, ADDR_MOD_7, a + 2);
+            TT_SFPSTORE(LREG_DATA2, mode, ADDR_MOD_7, a + 16);
+            TT_SFPSTORE(LREG_DATA3, mode, ADDR_MOD_7, a + 18);
+        }
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
+namespace ckernel {
+template <uint32_t scale>
+inline void cascade_center_scale() {
+    MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, cascade_center_scale, (scale), 0, 4, 0, VectorMode::None)));
+}
+}  // namespace ckernel
+#endif
+
 namespace cascade_prefill {
 // A complete page has no future keys. Retain its 32 x 128 QK
 // product in FP32 DEST through the maximum and exponential. Only
@@ -50,6 +102,9 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
             binary_max_tile(4, 5, 4, VectorMode::C);
         }
         sfpu_bcast_col_init();
+#if (GQA_SUM_PROBE & 16)
+        ckernel::cascade_center_scale<scale>();
+#else
         for (uint32_t j = 0; j < 4; ++j) {
             sfpu_sub_bcast_col(j, 4);
         }
@@ -57,6 +112,7 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
         for (uint32_t j = 0; j < 4; ++j) {
             mul_unary_tile(j, scale);
         }
+#endif
         exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
         for (uint32_t j = 0; j < 4; ++j) {
             exp_tile<false, false, InputClamping::ClampToNegative, 32>(j, VectorMode::None);
