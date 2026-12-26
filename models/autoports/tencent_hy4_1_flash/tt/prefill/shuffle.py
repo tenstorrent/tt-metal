@@ -96,9 +96,14 @@ def to_all(R, K, src, dst):
     return out
 
 
+SIGNAL = 1 << 24
+
+
 def tables(runs, xy, lanes=LANES):
-    """uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, arrivals of this core, -; then 4 words per run"""
-    lane = [y * COLS + x for x, y in lanes]
+    """uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, signals this core gets, -; then 4 words per run.
+    Only a lane's last packet to a core counts there (SIGNAL): the router behind the link then waits until all it wrote before has
+    arrived, and lets nothing through meanwhile. With every packet counted that wait was most of a shuffle's time."""
+    lane, index = [y * COLS + x for x, y in lanes], {x | y << 8: i for i, (x, y) in enumerate(xy)}
     lists = [[[[], [], 0] for _ in range(110)] for _ in range(4)]
     for c in range(4):
         n = 0
@@ -115,8 +120,18 @@ def tables(runs, xy, lanes=LANES):
                 if route:
                     lists[c][lane[n % 2 + 2 * d]][0].append(w + [size | route << 16, 0])
             n += 1
-            for q in ((c + hop) % 4,) if hop != ALL else [p for p in range(4) if p != c]:
-                lists[q][to][2] += 1
+        for d in range(2):
+            for i in range(2):
+                seen = set()
+                for w in reversed(lists[c][lane[i + 2 * d]][0]):
+                    route = w[2] >> 16
+                    first, count = route >> 4, route & 15
+                    at = {((c + (h if d == 0 else -h)) % 4, w[0] >> 16) for h in range(first, first + count)}
+                    if at - seen:
+                        w[2] |= SIGNAL
+                        for q, xy2 in at:
+                            lists[q][index[xy2]][2] += 1
+                    seen |= at
     words = max(4 + 4 * (len(a) + len(b)) for ch in lists for a, b, _ in ch)
     pages = -(-words * 4 // PAGE)
     t = np.zeros((4, 110, pages * PAGE // 4), np.uint32)

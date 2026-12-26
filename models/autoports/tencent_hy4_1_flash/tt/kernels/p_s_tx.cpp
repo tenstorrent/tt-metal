@@ -24,7 +24,7 @@ void kernel_main() {
         wait_ge(C + S_HEAD, i + 1);
         const uint32_t len = w[2] & 0xffff, src = ring + i % S_SLOTS * S_PKT, x = w[0] >> 16 & 0xff, y = w[0] >> 24, dst = B + (w[1] >> 16) * 64;
         const uint32_t route = w[2] >> 16 & 0xff;
-        f.send(src, len, x, y, dst, C + S_ARR, route & 0xf, route >> 4);
+        f.send(src, len, x, y, dst, C + S_ARR, route & 0xf, route >> 4, w[2] >> 24 & 1);
         mark[i % S_SLOTS] = noc_nonposted_writes_num_issued[noc_index];
         while (gone <= i && (int32_t)(NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT) - mark[gone % S_SLOTS]) >= 0) ++gone;
         W32(C + S_TAIL)[0] = gone;
