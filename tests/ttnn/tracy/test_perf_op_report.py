@@ -2,7 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import os
+import re
 
 import pytest
 import pandas as pd
@@ -13,7 +15,7 @@ from tracy.process_model_log import (
     get_latest_ops_log_filename,
     get_profiler_folder,
 )
-from tt_py_test_utils_common.utility_functions import skip_for_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, skip_for_blackhole
 from tracy.compare_ops_logs import compare_ops_logs
 from tracy.common import (
     generate_logs_folder,
@@ -23,6 +25,15 @@ from tracy.common import (
 )
 from tracy import process_ops_logs
 import numpy
+import importlib.util
+from pathlib import Path
+
+# The calls the profiled generic_op workload makes (pytest's importlib mode does not put this directory on sys.path)
+_workload_spec = importlib.util.spec_from_file_location(
+    "generic_op_declared_performance_workload", Path(__file__).with_name("generic_op_declared_performance_workload.py")
+)
+generic_op_workload = importlib.util.module_from_spec(_workload_spec)
+_workload_spec.loader.exec_module(generic_op_workload)
 
 
 @pytest.fixture(scope="class")
@@ -141,6 +152,78 @@ class TestSingleOp:
             "PM REQ O BW": "[292.5714416503906]",
         }
         verify_columns(received_columns, expected_columns, verify_equal)
+
+
+generic_op_declared_test = {
+    "name": "GenericOpDeclaredPerformance",
+    "command": "pytest tests/ttnn/tracy/generic_op_declared_performance_workload.py::test_generic_op_declared_performance",
+}
+
+
+def _declared_attribute(attributes, name):
+    """The value of a declared_* attribute in an ATTRIBUTES cell: an int, a fidelity name, or None for nullopt."""
+    match = re.search(rf"{name}\W+([A-Za-z0-9_:]+)", attributes)
+    assert match, f"{name} not in ATTRIBUTES: {attributes}"
+    value = match.group(1)
+    if "nullopt" in value or value.lower() == "none":
+        return None
+    return int(value) if value.isdigit() else value.split("::")[-1]
+
+
+@pytest.mark.parametrize(
+    "run_test", [pytest.param(generic_op_declared_test, id=generic_op_declared_test["name"])], indirect=True
+)
+class TestGenericOpDeclaredPerformance:
+    """generic_op calls of one program with declared work (generic_op_declared_performance_workload.py), profiled
+    with the op-info cache on: each row must report its own call's declaration and shapes."""
+
+    @pytest.fixture(scope="class")
+    def rows(self, run_test_do_post_proc):
+        res, _request = run_test_do_post_proc
+        rows = res[res["OP CODE"].astype(str).str.contains("GenericOp")].reset_index(drop=True)
+        assert len(rows) == len(generic_op_workload.CALLS), rows["OP CODE"].tolist()
+        return rows
+
+    def test_declared_attributes(self, rows):
+        for index, (_shape, performance) in enumerate(generic_op_workload.CALLS):
+            attributes = str(rows["ATTRIBUTES"][index])
+            for field in ("dram_bytes_read", "dram_bytes_written", "flops"):
+                expected = None if performance is None else performance.get(field)
+                assert _declared_attribute(attributes, f"declared_{field}") == expected, (index, attributes)
+            fidelity = None if performance is None else performance.get("math_fidelity")
+            assert _declared_attribute(attributes, "declared_math_fidelity") == fidelity, (index, attributes)
+
+    def test_input_shapes(self, rows):
+        # Calls 0 and 2 run the same program and declaration on tensors of other shapes
+        assert rows["INPUT_0_Y_PAD[LOGICAL]"][0] == "64[64]"
+        assert rows["INPUT_0_Z_PAD[LOGICAL]"][0] == "1[1]"
+        assert rows["INPUT_0_Y_PAD[LOGICAL]"][2] == "32[32]"
+        assert rows["INPUT_0_Z_PAD[LOGICAL]"][2] == "2[2]"
+
+    def test_performance_models(self, rows):
+        peak_dram_gb_per_s = 512.0 if is_blackhole() else 6 * 2 * 21.5
+        for index, (_shape, performance) in enumerate(generic_op_workload.CALLS):
+            ideal = int(rows["PM IDEAL [ns]"][index])
+            compute = int(rows["PM COMPUTE [ns]"][index])
+            bandwidth = int(rows["PM BANDWIDTH [ns]"][index])
+            if not performance:
+                assert (ideal, compute, bandwidth) == (1, 1, 1), index
+                continue
+            dram_bytes = performance.get("dram_bytes_read", 0) + performance.get("dram_bytes_written", 0)
+            assert bandwidth == max(1, math.ceil(dram_bytes / peak_dram_gb_per_s)), index
+            assert ideal == max(1, compute, bandwidth), index
+            for column in ("PM REQ I BW", "PM REQ O BW"):
+                for value in str(rows[column][index]).strip("[]").split(";"):
+                    assert math.isfinite(float(value)), (index, column, rows[column][index])
+            assert math.isfinite(float(rows["PM FPU UTIL (%)"][index])), index
+
+        compute = [int(value) for value in rows["PM COMPUTE [ns]"]]
+        # 4x the FLOPs, both at the compute kernel's HiFi4
+        assert compute[1] == pytest.approx(4 * compute[0], rel=0.01)
+        assert compute[2] == compute[0]
+        # The same FLOPs as call 1 declared at LoFi
+        assert compute[3] == pytest.approx(compute[1] / 4, rel=0.01)
+        assert compute[4] == 0
 
 
 matmul_test_tensor_io = {

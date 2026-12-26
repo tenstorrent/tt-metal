@@ -31,6 +31,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/mesh_program_descriptor.hpp>
+#include <tt-metalium/experimental/program_performance_descriptor.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "ttnn/tensor/tensor_utils.hpp"
 
@@ -1117,6 +1118,43 @@ void py_module_types(nb::module_& mod) {
         .def_rw("core_type", &tt::tt_metal::SemaphoreDescriptor::core_type, "Type of core for the semaphore")
         .def_rw("core_ranges", &tt::tt_metal::SemaphoreDescriptor::core_ranges, "Core ranges for the semaphore")
         .def_rw("initial_value", &tt::tt_metal::SemaphoreDescriptor::initial_value, "Initial value for the semaphore");
+
+    nb::class_<tt::tt_metal::experimental::ProgramPerformanceDescriptor>(mod, "ProgramPerformanceDescriptor", R"pbdoc(
+        Experimental. Work one program declares for performance reporting, on one device it runs on.
+
+        Pass it to ttnn.generic_op as ``performance``. Execution ignores it. The op profiler reports it (ATTRIBUTES
+        and PM columns of the ops report), so tools can compute DRAM and FLOPs utilization for programs it cannot
+        model. For a program made by merge_program_descriptors, declare the merged program's work.
+    )pbdoc")
+        .def(
+            "__init__",
+            [](tt::tt_metal::experimental::ProgramPerformanceDescriptor* t,
+               std::optional<uint64_t> dram_bytes_read,
+               std::optional<uint64_t> dram_bytes_written,
+               std::optional<uint64_t> flops,
+               std::optional<tt::tt_metal::MathFidelity> math_fidelity) {
+                new (t) tt::tt_metal::experimental::ProgramPerformanceDescriptor{
+                    .dram_bytes_read = dram_bytes_read,
+                    .dram_bytes_written = dram_bytes_written,
+                    .flops = flops,
+                    .math_fidelity = math_fidelity};
+            },
+            nb::arg("dram_bytes_read") = nb::none(),
+            nb::arg("dram_bytes_written") = nb::none(),
+            nb::arg("flops") = nb::none(),
+            nb::arg("math_fidelity") = nb::none(),
+            R"pbdoc(
+                Args:
+                    dram_bytes_read: Bytes the program reads from DRAM on one device; None: not declared
+                    dram_bytes_written: Bytes the program writes to DRAM on one device; None: not declared
+                    flops: Floating-point operations on the matrix engine (not the SFPU) on one device; None: not
+                        declared
+                    math_fidelity: Fidelity the FLOPs run at; None uses the first compute kernel's fidelity
+            )pbdoc")
+        .def_rw("dram_bytes_read", &tt::tt_metal::experimental::ProgramPerformanceDescriptor::dram_bytes_read)
+        .def_rw("dram_bytes_written", &tt::tt_metal::experimental::ProgramPerformanceDescriptor::dram_bytes_written)
+        .def_rw("flops", &tt::tt_metal::experimental::ProgramPerformanceDescriptor::flops)
+        .def_rw("math_fidelity", &tt::tt_metal::experimental::ProgramPerformanceDescriptor::math_fidelity);
 
     nb::class_<tt::tt_metal::ProgramDescriptor>(mod, "ProgramDescriptor", R"pbdoc(
         Descriptor for a complete program.
