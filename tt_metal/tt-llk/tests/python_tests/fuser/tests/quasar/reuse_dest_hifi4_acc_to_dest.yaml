@@ -1,0 +1,16 @@
+# Datacopy puts a in Dest, then two HiFi4 Elwmul reuse Dest with acc_to_dest: Dest becomes a + a * b (DEST_TO_SRCA), then d + b * d (DEST_TO_SRCB).
+# Float16 keeps mantissa bits in every fidelity phase, so each four-face tile takes the whole-tile phase-major accumulate schedule.
+supported_archs: [quasar]
+
+operands:
+  - {name: a, dims: [64, 64], format: Float16}
+  - {name: b, dims: [64, 64], format: Float16}
+  - {name: out, dims: [64, 64], format: Float16}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a, math_fidelity: LoFi, block_size: [64, 64]}
+      - {type: Fpu, operation: Elwmul, unpacker: UnpackerA, in0: b, reuse_dest: DEST_TO_SRCA, math_fidelity: HiFi4, acc_to_dest: true, block_size: [64, 64]}
+      - {type: Fpu, operation: Elwmul, unpacker: UnpackerA, in0: b, reuse_dest: DEST_TO_SRCB, math_fidelity: HiFi4, acc_to_dest: true, block_size: [64, 64]}
+    pack:
+      - {output: out, packer: Packer, block_size: [64, 64]}

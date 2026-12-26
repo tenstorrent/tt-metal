@@ -24,7 +24,7 @@ using namespace ckernel::math;
  * @param num_dvalids_outer_loop: Number of times required to reset datavalids for the unpacker & counters for math srca/srcb. If unpacker is unpacking 1 32x32
  * tile, with 1 dvalid -> set this value to 1. If unpacker is unpacking 4 faces (16x16 each), with 4 dvalids -> set this value to 4
  */
-template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN>
+template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN, std::uint32_t MOP_BANK = 0u>
 inline void _llk_math_eltwise_unary_datacopy_mop_config_(const std::uint32_t num_rows_inner_loop, const std::uint32_t num_dvalids_outer_loop)
 {
     // Divide number of rows by how many rows are output per fpu instruction.
@@ -52,7 +52,10 @@ inline void _llk_math_eltwise_unary_datacopy_mop_config_(const std::uint32_t num
         }
     };
 
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, datacopy_func(ADDR_MOD_0));
+    constexpr std::uint8_t AM_STEP = (MOP_BANK == 1u) ? ADDR_MOD_4 : ADDR_MOD_0;
+    constexpr std::uint8_t AM_END  = (MOP_BANK == 1u) ? ADDR_MOD_5 : ADDR_MOD_1;
+
+    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, datacopy_func(AM_STEP));
 
     constexpr std::uint32_t CLR_SRC_VLD = IS_32b_DEST_EN                        ? p_cleardvalid::CLR_SRCAB_VLD
                                           : DATA_COPY_TYPE == DataCopyType::A2D ? p_cleardvalid::CLR_SRCA_VLD
@@ -62,7 +65,8 @@ inline void _llk_math_eltwise_unary_datacopy_mop_config_(const std::uint32_t num
     temp.set_end_op(
         TT_OP_CLEARDVALID(CLR_SRC_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/));
 
-    temp.set_last_inner_loop_instr(datacopy_func(ADDR_MOD_1));
+    temp.set_last_inner_loop_instr(datacopy_func(AM_END));
+    temp.set_last_outer_loop_instr(datacopy_func(AM_END));
 
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
@@ -72,7 +76,7 @@ inline void _llk_math_eltwise_unary_datacopy_mop_config_(const std::uint32_t num
  *
  * @tparam DATA_COPY_TYPE: Which src register to datacopy from, values = <A2D/B2D>
  */
-template <DataCopyType DATA_COPY_TYPE>
+template <DataCopyType DATA_COPY_TYPE, std::uint32_t MOP_BANK = 0u>
 inline void _llk_math_eltwise_unary_datacopy_addrmod_()
 {
     constexpr std::uint8_t use_srca      = (DATA_COPY_TYPE == DataCopyType::A2D);
@@ -80,6 +84,8 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
     constexpr std::uint8_t num_rows_srca = use_srca ? ELTWISE_MATH_ROWS : 0;
     constexpr std::uint8_t num_rows_srcb = use_srcb ? ELTWISE_MATH_ROWS : 0;
     constexpr std::uint8_t num_rows_dest = ELTWISE_MATH_ROWS;
+    constexpr std::uint8_t AM_STEP       = (MOP_BANK == 1u) ? ADDR_MOD_4 : ADDR_MOD_0;
+    constexpr std::uint8_t AM_END        = (MOP_BANK == 1u) ? ADDR_MOD_5 : ADDR_MOD_1;
 
     // Increment rows for src register that is used, inc dest rows
     addr_mod_t {
@@ -87,7 +93,7 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
         .srcb = {.incr = num_rows_srcb},
         .dest = {.incr = num_rows_dest},
     }
-        .set(ADDR_MOD_0);
+        .set(AM_STEP);
 
     // Reset src counter that has been used, inc dest
     addr_mod_t {
@@ -95,7 +101,7 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
         .srcb = {.clr = use_srcb},
         .dest = {.incr = ELTWISE_MATH_ROWS},
     }
-        .set(ADDR_MOD_1);
+        .set(AM_END);
 }
 
 /**
@@ -111,12 +117,60 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
  * pack thread, pair with @ref _llk_pack_init_ (T2).
  * @note @ref _llk_math_eltwise_unary_datacopy_ runs the configured op with matching template args.
  */
-template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN>
+namespace llk_math_datacopy_detail
+{
+inline std::uint32_t replay_num_tiles = 1u;
+inline std::uint32_t replay_len       = 0u;
+} // namespace llk_math_datacopy_detail
+
+template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN, std::uint32_t MOP_BANK = 0u>
 inline void _llk_math_eltwise_unary_datacopy_init_(const TensorShape& tensor_shape, const std::uint32_t num_tiles = 1)
 {
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_unary_datacopy_init_", tensor_shape);
-    _llk_math_eltwise_unary_datacopy_addrmod_<DATA_COPY_TYPE>();
-    _llk_math_eltwise_unary_datacopy_mop_config_<DATA_COPY_TYPE, IS_32b_DEST_EN>(padded_tile_rows(tensor_shape), num_tiles);
+    _llk_math_eltwise_unary_datacopy_addrmod_<DATA_COPY_TYPE, MOP_BANK>();
+    if constexpr (MOP_BANK == 1u)
+    {
+        ckernel::trisc::_set_dest_section_base_<TRISC_ID>(ckernel::trisc::_get_dest_buffer_base_());
+        const std::uint32_t groups         = padded_tile_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
+        const std::uint32_t mov_rows_instn = FPU_MOV_ROWS;
+        const auto datacopy_op = [mov_rows_instn](const std::uint8_t am, const std::uint8_t clr) -> std::uint32_t
+        {
+            if constexpr (IS_32b_DEST_EN)
+            {
+                return TT_OP_ELWADD(clr, 0, p_elwise::SRCB_NO_BCAST, am, 0);
+            }
+            else if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
+            {
+                return TT_OP_MOVA2D(0 /*dest_32b_lo*/, 0 /*src*/, am, mov_rows_instn, 0 /*dst*/);
+            }
+            else
+            {
+                return TT_OP_MOVB2D(0 /*dest_32b_lo*/, 0 /*src*/, am, mov_rows_instn, 0 /*bcast_datum0*/, 0 /*dst*/);
+            }
+        };
+        constexpr std::uint8_t CLR_END =
+            IS_32b_DEST_EN ? p_elwise::CLR_SRCAB_VLD : (DATA_COPY_TYPE == DataCopyType::A2D ? p_setrwc::CLR_A : p_setrwc::CLR_B);
+        const std::uint32_t step_op = datacopy_op(ADDR_MOD_4, 0);
+        const std::uint32_t end_op  = IS_32b_DEST_EN ? datacopy_op(ADDR_MOD_5, CLR_END) : datacopy_op(ADDR_MOD_5, 0);
+        const std::uint32_t len     = IS_32b_DEST_EN ? groups : (groups + 1u);
+        load_replay_buf(0, len, false, 0, 0, [&] {
+            for (std::uint32_t g = 0; g + 1u < groups; ++g)
+            {
+                TT_INSN(step_op);
+            }
+            TT_INSN(end_op);
+            if constexpr (!IS_32b_DEST_EN)
+            {
+                TT_INSN(TT_OP_SETRWC(CLR_END, 0, 0, 0));
+            }
+        });
+        llk_math_datacopy_detail::replay_num_tiles = num_tiles;
+        llk_math_datacopy_detail::replay_len       = len;
+    }
+    else
+    {
+        _llk_math_eltwise_unary_datacopy_mop_config_<DATA_COPY_TYPE, IS_32b_DEST_EN, 0u>(padded_tile_rows(tensor_shape), num_tiles);
+    }
 
     _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
@@ -126,18 +180,33 @@ inline void _llk_math_eltwise_unary_datacopy_init_(const TensorShape& tensor_sha
 
 /**
  * @brief Perform an eltwise unary datacopy operation.
- * @param tile_idx: Tile index into the destination register. If dest reg in 16-bit mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in
- * full mode. If dest reg in 32-bit mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
- * @note Call @ref _llk_math_eltwise_unary_datacopy_init_ with matching template args before this function.
- * @note Per-tile Dest stride was recorded by the init (_set_tile_shape_idx_gpr_).
+ * @tparam MOP_BANK: MOP bank programmed by init (0 = default bank0; 1 = bank1 using in-order SETRWC(SET_D)).
+ * @param tile_idx: Tile index into the destination register.
  */
+template <std::uint32_t MOP_BANK = 0u>
 inline void _llk_math_eltwise_unary_datacopy_(const std::uint32_t tile_idx)
 {
-    // For face_r_dim => 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse with tiles and tiles are placed every 8 rows.
-    _set_dst_write_addr_by_rows_(tile_idx);
-    // Run MOP
-    ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+    if constexpr (MOP_BANK == 1u)
+    {
+        if (tile_idx == 0u)
+        {
+            TTI_SETRWC(0, 0, 0, p_setrwc::SET_D);
+        }
+        const std::uint32_t n   = llk_math_datacopy_detail::replay_num_tiles;
+        const std::uint32_t len = llk_math_datacopy_detail::replay_len;
+        for (std::uint32_t t = 0; t < n; ++t)
+        {
+            TT_REPLAY(0, len, 0, 0, 0, 0);
+        }
+    }
+    else
+    {
+        // For face_r_dim => 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse with tiles and tiles are placed every 8 rows.
+        _set_dst_write_addr_by_rows_(tile_idx);
+        // Run MOP
+        ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
 
-    // Reset all counters
-    _reset_counters_<p_setrwc::SET_ABD_F>();
+        // Reset all counters
+        _reset_counters_<p_setrwc::SET_ABD_F>();
+    }
 }

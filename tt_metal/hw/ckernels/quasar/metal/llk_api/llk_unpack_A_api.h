@@ -47,7 +47,8 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    EltwiseBinaryType reuse_op = EltwiseBinaryType::UNSET>
 inline void llk_unpack_A_init_route(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
@@ -66,14 +67,17 @@ inline void llk_unpack_A_init_route(
         static_assert(acc_to_dest == false, "acc_to_dest is not supported with dest reuse on Quasar");
         static_assert(BType == BroadcastType::NONE, "On Quasar, only BroadcastType::NONE is supported for dest reuse");
 
-        // For Quasar, the unp_sel field is ignored if binary_reuse_dest != EltwiseBinaryReuseDestType::NONE
-        // CB_UNP in the reuse-dest MOP is UNP_B for DEST_TO_SRCA, UNP_A otherwise — unpack_a_bfd_id
-        // picks Unp1/Unp0 accordingly.
+        // The SrcB retag of ELWADD with DEST_TO_SRCB on a 16-bit Dest takes the output format of unpacker 1. If it is
+        // packed (an MxFp4 matmul without llk_unpack_AB_matmul_uninit), the unpack init uses the output format of
+        // unpacker 0 for the retag and restores it. For Quasar, the unp_sel field is ignored if binary_reuse_dest !=
+        // EltwiseBinaryReuseDestType::NONE. CB_UNP in the reuse-dest MOP is UNP_B for DEST_TO_SRCA, UNP_A otherwise —
+        // unpack_a_bfd_id picks Unp1/Unp0 accordingly.
         _llk_unpack_unary_operand_init_<
             p_unpacr::UNP_A,
             false /* TRANSPOSE_EN */,
-            false /* IS_32b_DEST_EN */,
-            binary_reuse_dest>(bfd_id, tensor_shape, 1);
+            DST_ACCUM_MODE /* IS_32b_DEST_EN */,
+            binary_reuse_dest,
+            reuse_op>(bfd_id, tensor_shape, 1);
     } else {
         if constexpr (BType == BroadcastType::NONE) {
             LLK_ASSERT(
@@ -137,6 +141,9 @@ inline void llk_unpack_A_init_route(
  * @tparam binary_reuse_dest: Dest reuse mode; when not NONE, selects the dest-reuse sub-path
  * @tparam unpack_to_dest: When true, the unary / unary-broadcast primitive routes an operand that fits the DEST width
  * through UNP_DEST
+ * @tparam reuse_op: With `binary_reuse_dest != NONE`, the binary op that follows. With DEST_TO_SRCB and a 16-bit Dest
+ * only `ELWADD` zeroes SrcB for the move-free add, so pass it for the add; any other op keeps the move. Required with
+ * DEST_TO_SRCB (a static_assert fires without it).
  * @param transpose_of_faces: Non-zero enables transpose of 16x16 faces (unary/broadcast NONE path only)
  * @param within_face_16x16_transpose: Unused on Quasar. Kept for API compatibility with other architectures.
  * @param operand: The input operand logical dataflow buffer / CB id
@@ -145,19 +152,20 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    EltwiseBinaryType reuse_op = EltwiseBinaryType::UNSET>
 inline void llk_unpack_A_init(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
     const std::uint32_t operand) {
     if constexpr (unpack_to_dest) {
         if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
-            llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true>(
+            llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true, reuse_op>(
                 transpose_of_faces, within_face_16x16_transpose, operand);
             return;
         }
     }
-    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false>(
+    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false, reuse_op>(
         transpose_of_faces, within_face_16x16_transpose, operand);
 }
 

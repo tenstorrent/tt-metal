@@ -323,6 +323,42 @@ class RUN_TWICE(TemplateParameter):
 
 
 @dataclass
+class REUSE_DEST_AFTER_PACKED_SRCB(TemplateParameter):
+    """``#define REUSE_DEST_AFTER_PACKED_SRCB``: the Quasar reuse-Dest kernel writes SrcB packed before its own work.
+
+    Two MxFp4 tiles go through Unpacker1 with the MxFp4_2x_B output format, one per SrcB bank, so both banks keep that packed format. The Dest-reuse
+    Elwadd with DEST_TO_SRCB on a 16-bit Dest that follows adds a SrcB the unpack zeroed, which has to read as zero whatever the bank held before.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REUSE_DEST_AFTER_PACKED_SRCB"
+
+
+@dataclass
+class REUSE_DEST_AFTER_MXFP4_MATMUL(TemplateParameter):
+    """``#define REUSE_DEST_AFTER_MXFP4_MATMUL``: the Quasar reuse-Dest kernel runs a real 2x MxFp4 matmul before its own work.
+
+    The matmul is one output tile with two K steps (A tiles 0 and 1 times B tiles 0 and 1). Its unpack writes SrcB as MxFp4_2x_B into both banks and its result
+    is packed to L1, where the test proper overwrites it. The Dest-reuse Elwadd with DEST_TO_SRCB on a 16-bit Dest that follows adds a SrcB the unpack zeroed,
+    which has to read as zero whatever the matmul left in the banks.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REUSE_DEST_AFTER_MXFP4_MATMUL"
+
+
+@dataclass
+class REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY(TemplateParameter):
+    """``#define REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY``: with REUSE_DEST_AFTER_MXFP4_MATMUL, only SrcA (unpacker 0) is reconfigured after the matmul.
+
+    Unpacker 1 keeps the MxFp4_2x_B output format of the matmul, so the retag of the reuse-Dest Elwadd runs with a packed output format.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY"
+
+
+@dataclass
 class REINIT_LOFI_BETWEEN_RUNS(TemplateParameter):
     """``#define REINIT_LOFI_BETWEEN_RUNS``: the plain eltwise binary kernel runs every tile three times: a HiFi multiply, a LoFi init and a LoFi multiply, the HiFi init again and a HiFi multiply.
 
