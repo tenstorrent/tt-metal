@@ -5,6 +5,7 @@
   python tests/test_spec.py 0-41 long32k far=32512 ram [stages]     pass times at this position, and KL there
   python tests/test_spec.py 0-41 own_quantum,mixed4k groups ram     from 2048 on: groups that the pass and the one-user program choose, and their logits' error
   python tests/test_spec.py 0-41 mixed4k parts ram                  every item of the one-user step and of passes of 1, 2 and 4 rows, us, at 80 and 2520
+                                                                   [starts=20]: behind it so many starts as in a server, both programs' first runs and traces
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
   python tests/test_spec.py 0-41 own ram      the served model's own four texts to their end, 4 and 5 rows a pass as served, against the serving bounds. The KL by
                                               position goes to <work>/spec/own_pass.npz; tests/spec_pair.py pairs it with the one-user program's (no boards)
@@ -91,6 +92,8 @@ def main(layers, texts, a):
 
             try:
                 parts(one, v, texts[0])
+                for x in [int(x[7:]) for x in a if x.startswith("starts=")]:
+                    starts(one, v, texts[0], x)
             except Exception as e:
                 print("RES WRONG", repr(e)[:300], flush=True)
                 dump(one.d.l1.buffer_address())
@@ -451,6 +454,38 @@ def parts(one, v, name):
             other = [it[i][0] for i in range(len(took)) if it[i][0] not in (SWA, DSA, MOE, DENSE, ENG)]
             print(f"RES at {pos}, {'one-user step' if rows == 0 else f'pass, {rows} rows'}: {ms:.3f} ms; items {took.sum() / 1e3:.3f} ms, outside them {ms - took.sum() / 1e3:.3f}; "
                   + ", ".join(f"{k} {len(x)} x {np.mean(x):.1f} us (median {np.median(x):.1f}) = {np.sum(x) / 1e3:.3f} ms" for k, x in kinds.items() if x) + (f", other kinds {other}" if other else ""), flush=True)
+
+
+def starts(one, v, name, times):
+    """the start of a server again and again: traces and cached programs dropped, L1 loaded anew, 80 one-user steps and then 10 passes, the first run of each program
+    without a trace, the others with the one captured behind it. The logits at the end have to be the same every time"""
+    m, tok, first = v.m, np.r_[120002, 120002, np.asarray(Golden(name).tokens)].astype(int), None
+    for i in range(times):
+        ttnn.synchronize_device(m)
+        v.close()
+        ttnn.release_trace(m, one.trace)
+        one.trace = None
+        m.clear_program_cache()
+        v.d.arena.now = None
+        got = []
+        for p in range(80):
+            one.force(tok[p : p + 3], p, 1)
+            one.step()
+            if one.trace is None:
+                ttnn.synchronize_device(m)
+                one.capture()
+        ttnn.synchronize_device(m)
+        got.append(one.d.read_logits().copy())
+        for p in range(0, 80, 8):
+            v.block(tok[p : p + 10], p, 0)
+            v.step()
+            if v.trace is None:
+                ttnn.synchronize_device(m)
+                v.capture()
+        ttnn.synchronize_device(m)
+        got.append(v.read_logits().copy())
+        first = first or got
+        check(f"start {i + 1} of {times}: went through, logits as at the first", all(np.array_equal(x, y) for x, y in zip(got, first)))
 
 
 def groups(one, v, name, slot):
