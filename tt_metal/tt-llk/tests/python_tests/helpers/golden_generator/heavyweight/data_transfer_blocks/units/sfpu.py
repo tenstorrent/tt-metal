@@ -1,0 +1,547 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+"""The Quasar Vector Unit (SFPU), one instruction at a time.
+
+Like `units/fpu.py`, it works on values: Dst and the LRegs hold numbers, every
+instruction is torch arithmetic, and the hardware's precision rules apply
+where a value is rounded or stored. See `README.md`, "units/sfpu.py".
+
+Values are float64, which holds every fp32 and every 32-bit integer exactly,
+so one tensor serves the float and the integer instructions alike.
+"""
+
+import struct
+from enum import IntEnum, IntFlag
+from typing import Optional
+
+import torch
+from helpers.format_config import DataFormat
+from helpers.llk_params import format_dict
+
+from ..storage import truncate_mantissa
+
+LANES = 32
+_LANE = torch.arange(LANES)
+_INT32_MAX = 2**31 - 1
+_MIN_NORMAL = 2.0**-126
+_BF16_MANTISSA_BITS = 7
+
+
+class Mod0(IntEnum):
+    """The Dst data format of an SFPLOAD or SFPSTORE, MOD0_FMT_* in the ISA."""
+
+    SRCB = 0
+    FP16 = 1
+    BF16 = 2
+    FP32 = 3
+    INT32 = 4
+    INT8 = 5
+    UINT16 = 6
+    HI16 = 7
+    INT16 = 8
+    LO16 = 9
+    INT32_ALL = 10
+    UINT8 = 11
+    INT32_SM = 12
+    INT8_COMP = 13
+    LO16_ONLY = 14
+    HI16_ONLY = 15
+
+
+class CastMod1(IntEnum):
+    """The conversion an SFPCAST does."""
+
+    SM32_TO_FP32_RNE = 0
+    SM32_TO_FP32_STOCH = 1
+    SM32_TO_INT32 = 2
+    INT32_TO_SM32 = 3
+    FP32_TO_SM32_RNE = 4
+    FP32_TO_SM32_STOCH = 5
+
+
+class StochRndMod1(IntEnum):
+    """The narrowing an SFPSTOCHRND does, across its three flavours."""
+
+    FP32_TO_FP16A = 0
+    FP32_TO_FP16B = 1
+    FP32_TO_UINT8 = 2
+    FP32_TO_INT8 = 3
+    INT32_TO_UINT8 = 4
+    INT32_TO_INT8 = 5
+    FP32_TO_UINT16 = 6
+    FP32_TO_INT16 = 7
+
+
+class RoundingMode(IntEnum):
+    """SFPSTOCHRND's rounding. Stochastic needs the PRNG, which is not modelled."""
+
+    NEAREST = 0
+    STOCH = 1
+    ZERO = 2
+
+
+class NonlinearMod1(IntEnum):
+    """The function an SFPNONLINEAR approximates."""
+
+    RECIP = 0
+    NEG_RECIP = 1
+    RELU = 2
+    SQRT = 3
+    EXP = 4
+    TANH = 5
+
+
+class AbsMod1(IntEnum):
+    """Whether SFPABS reads its lanes as an integer or as fp32."""
+
+    INT = 0
+    FLOAT = 1
+
+
+class GtMod1(IntFlag):
+    """What an SFPGT writes with its comparison."""
+
+    SET_CC = 1
+    MUTATE_STACK = 2
+    MUTATE_OR = 4
+    SET_VD = 8
+
+
+class MovMod1(IntFlag):
+    """SFPMOV's modifiers."""
+
+    NEGATE = 1
+    ALL_LANES_ENABLED = 2
+    FROM_SPECIAL = 8
+
+
+class EnccMod1(IntFlag):
+    """SFPENCC's modifiers."""
+
+    EC = 1
+    EI = 2
+    RI = 8
+
+
+class ConfigMod1(IntFlag):
+    """SFPCONFIG's modifiers. A bitwise XOR is BITWISE_OR | BITWISE_AND."""
+
+    IMM16_IS_VALUE = 1
+    BITWISE_OR = 2
+    BITWISE_AND = 4
+    IMM16_IS_LANE_MASK = 8
+
+
+#: The Dest format each load and store mode reads or writes. SRCB takes the
+#: format Dest holds.
+_MODE_FORMAT = {
+    Mod0.FP32: DataFormat.Float32,
+    Mod0.BF16: DataFormat.Float16_b,
+    Mod0.INT32: DataFormat.Int32,
+    Mod0.INT16: DataFormat.Int16,
+    Mod0.UINT16: DataFormat.UInt16,
+    Mod0.INT8: DataFormat.Int8,
+    Mod0.UINT8: DataFormat.UInt8,
+}
+_32_BIT_FORMATS = frozenset({DataFormat.Float32, DataFormat.Int32})
+
+
+def _fp32(bits: int) -> float:
+    """The fp32 value of a 32-bit pattern."""
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+#: LReg[11] to LReg[14] after reset, which are also the SFPCONFIG defaults.
+_CONFIG_DEFAULTS = {
+    11: -1.0,
+    12: 2.0**-9,
+    13: _fp32(0xBF2CC4C7),
+    14: _fp32(0xBEB08FF9),
+}
+
+
+def flush_to_zero(values: torch.Tensor) -> torch.Tensor:
+    """A value below the fp32 normal range becomes a zero of its sign."""
+    return torch.where(values.abs() < _MIN_NORMAL, values * 0.0, values)
+
+
+def _to_fp32(values: torch.Tensor) -> torch.Tensor:
+    """Round to the nearest fp32, ties to even, kept as float64."""
+    return values.to(torch.float32).to(torch.float64)
+
+
+def _to_bf16(values: torch.Tensor, nearest: bool) -> torch.Tensor:
+    """Narrow to Float16_b precision, to nearest even or toward zero."""
+    if nearest:
+        return values.to(torch.float32).to(torch.bfloat16).to(torch.float64)
+    return truncate_mantissa(values, _BF16_MANTISSA_BITS).to(torch.float64)
+
+
+def _to_int(
+    values: torch.Tensor,
+    max_magnitude: int,
+    *,
+    keeps_sign: bool,
+    nearest: bool,
+    nan_magnitude: int = 0,
+) -> torch.Tensor:
+    """A float as a bounded integer: the magnitude rounded and saturated, with
+    the sign kept or dropped."""
+    magnitude = values.abs()
+    magnitude = torch.round(magnitude) if nearest else torch.floor(magnitude)
+    magnitude = torch.where(values.isnan(), float(nan_magnitude), magnitude)
+    magnitude = magnitude.clamp(max=max_magnitude)
+    if keeps_sign:
+        return torch.where(values < 0, -magnitude, magnitude)
+    return magnitude
+
+
+#: The magnitude bits a narrow signed store keeps, and the bits an unsigned
+#: store keeps.
+_STORE_BITS = {
+    DataFormat.Int16: 15,
+    DataFormat.Int8: 7,
+    DataFormat.UInt16: 16,
+    DataFormat.UInt8: 8,
+}
+
+
+def _store_rule(values: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
+    """What a Dest holding `dest_format` keeps of LReg values stored into it.
+
+    A float below the normal range is zero, and Float16_b keeps the top 16 bits
+    of the fp32, which truncates. Int32 keeps the value. A narrower signed
+    integer keeps the sign and the low bits of the magnitude, and an unsigned
+    one keeps the low bits.
+    """
+    if dest_format == DataFormat.Float32:
+        return flush_to_zero(values)
+    if dest_format == DataFormat.Float16_b:
+        return _to_bf16(flush_to_zero(values), nearest=False)
+    if dest_format == DataFormat.Int32:
+        return values
+    width = _STORE_BITS[dest_format]
+    if dest_format in (DataFormat.Int16, DataFormat.Int8):
+        return torch.sign(values) * torch.remainder(values.abs(), 2**width)
+    return torch.remainder(values, 2**width)
+
+
+class Dst:
+    """Dest as the Vector Unit reaches it: rows of 16 values, all in one
+    format, from row 0 of bank 0.
+
+    The golden's other units keep a Dest tile as a tensor, so `write_values`
+    and `read_values` translate at the boundary, laying a tile out as the
+    unpacker or the FPU leaves it and reading it back as the packer does.
+    """
+
+    ROWS = 1024
+    COLUMNS = 16
+
+    def __init__(self) -> None:
+        self.values = torch.zeros((self.ROWS, self.COLUMNS), dtype=torch.float64)
+        self.format: Optional[DataFormat] = None
+
+    @classmethod
+    def _rows(cls, count: int) -> torch.Tensor:
+        if count % cls.COLUMNS:
+            raise ValueError(
+                f"{count} datums is not a whole number of {cls.COLUMNS}-wide "
+                f"Dst rows"
+            )
+        return torch.arange(count // cls.COLUMNS)
+
+    def write_values(self, values: torch.Tensor, dest_format: DataFormat) -> None:
+        """Lay a tile of Dest values holding `dest_format` from row 0."""
+        flat = values.reshape(-1)
+        rows = self._rows(flat.numel())
+        self.values[rows] = flat.to(torch.float64).reshape(-1, self.COLUMNS)
+        self.format = dest_format
+
+    def read_values(self, dest_format: DataFormat, count: int) -> torch.Tensor:
+        """The first `count` datums from row 0, as Dest values of `dest_format`,
+        which has to be the format the last store left."""
+        if dest_format != self.format:
+            raise ValueError(f"Dest holds {self.format}, not {dest_format}")
+        flat = self.values[self._rows(count)].reshape(-1)
+        if dest_format == DataFormat.Float16_b:
+            # Exact, as every Float16_b store truncates to 16 bits.
+            return flat.to(torch.bfloat16)
+        return flat.to(format_dict[dest_format])
+
+
+class VectorUnit:
+    """The Vector Unit's state, with its instructions as methods.
+
+    The state is LReg[17][32] and the per-lane flags. LaneConfig is modelled
+    only in its reset state, and the flag stack, the PRNG and LoadMacroConfig
+    not at all, so an instruction that would need them raises.
+
+    Every tensor has a leading dimension of `passes`: pass p is the unit as
+    the kernel's loop finds it on its p-th trip, with its own Dst address. That
+    is exact only for a loop body that carries nothing from one trip to the
+    next and whose trips touch disjoint Dst rows, which the op that builds the
+    unit has to ensure.
+
+    Instruction arguments follow the ``TT_SFP*`` macros of the ISA, in order.
+    """
+
+    def __init__(self, dst: Dst, passes: int) -> None:
+        self.dst = dst
+        self.passes = passes
+        shape = (passes, LANES)
+        self.lreg = torch.zeros((17,) + shape, dtype=torch.float64)
+        self.lreg[8] = _to_fp32(torch.tensor(0.8373, dtype=torch.float64))
+        self.lreg[10] = 1.0
+        for vd, value in _CONFIG_DEFAULTS.items():
+            self.lreg[vd] = value
+        self.lreg[15] = (_LANE * 2).to(torch.float64)
+        self.lane_flags = torch.zeros(shape, dtype=torch.bool)
+        self.use_lane_flags = torch.zeros(shape, dtype=torch.bool)
+
+    def lane_enabled(self) -> torch.Tensor:
+        """IsLaneEnabled, for every pass and lane."""
+        return ~self.use_lane_flags | self.lane_flags
+
+    def _write(self, vd: int, value: torch.Tensor, lanes: torch.Tensor) -> None:
+        """LReg[VD] = `value` in `lanes`. LReg[8] to LReg[11] are read-only."""
+        if vd >= 12:
+            raise ValueError(
+                f"a write to LReg[{vd}] goes to LoadMacroConfig, which is not modelled"
+            )
+        if vd < 8:
+            self.lreg[vd] = torch.where(lanes, value, self.lreg[vd])
+
+    # ------------------------------------------------------------------
+    # Dst access
+    # ------------------------------------------------------------------
+
+    def _cells(self, mode: Mod0, addr: torch.Tensor, name: str):
+        """The format of `mode`, and the Dst row and column each lane of each
+        pass reaches at `addr`: four rows of 8 lanes, on the even or the odd
+        columns as bit 1 of the address says."""
+        mode = Mod0(mode)
+        if mode == Mod0.SRCB:
+            dest_format = self.dst.format
+        elif mode in _MODE_FORMAT:
+            dest_format = _MODE_FORMAT[mode]
+        else:
+            raise ValueError(f"{name} in mode {mode.name} is not modelled")
+        if addr.numel() != self.passes:
+            raise ValueError(
+                f"{name} needs one address per pass, {self.passes}, got "
+                f"{addr.numel()}"
+            )
+        if dest_format in _32_BIT_FORMATS and bool((addr >= 512).any()):
+            raise ValueError(f"{name} past Dst32b row 511 is undefined")
+        addr = addr.reshape(-1, 1)
+        rows = (addr & ~3) + _LANE // 8
+        columns = (_LANE & 7) * 2 + ((addr >> 1) & 1)
+        return dest_format, rows, columns
+
+    def sfpload(self, vd: int, mod0: Mod0, addr: torch.Tensor) -> None:
+        """SFPLOAD from Dst, each pass at its own address.
+
+        `addr` is the whole 10-bit address, the immediate plus the RWC and the
+        base offsets, which the op works out. The mode has to read the format
+        Dest holds, as reading one format as another is not modelled.
+        """
+        dest_format, rows, columns = self._cells(mod0, addr, "SFPLOAD")
+        if dest_format != self.dst.format:
+            raise ValueError(
+                f"SFPLOAD of {dest_format} from a Dest holding {self.dst.format} "
+                f"is not modelled"
+            )
+        self._write(vd, self.dst.values[rows, columns], self.lane_enabled())
+
+    def sfpstore(self, vd: int, mod0: Mod0, addr: torch.Tensor) -> None:
+        """SFPSTORE to Dst, each pass at its own address. Dest then holds the
+        format of the mode."""
+        dest_format, rows, columns = self._cells(mod0, addr, "SFPSTORE")
+        if dest_format is None:
+            raise ValueError("SFPSTORE in mode SRCB of a Dest holding no format")
+        lanes = self.lane_enabled()
+        value = _store_rule(self.lreg[vd], dest_format)
+        self.dst.values[rows[lanes], columns[lanes]] = value[lanes]
+        self.dst.format = dest_format
+
+    # ------------------------------------------------------------------
+    # Immediates and configuration
+    # ------------------------------------------------------------------
+
+    def sfploadi(self, vd: int, value: float) -> None:
+        """SFPLOADI, or the pair of them that builds a 32-bit constant:
+        LReg[VD] = `value`, an int or an fp32."""
+        self._write(vd, torch.full_like(self.lreg[0], value), self.lane_enabled())
+
+    def sfpconfig(self, imm16: int, vd: int, mod1: ConfigMod1) -> None:
+        """SFPCONFIG of LReg[11] to LReg[14], or the reset of LaneConfig.
+
+        Lane i takes lane ``i & 7`` of LReg[0] and the flags of lane ``i & 7``,
+        so every group of 8 lanes is written alike.
+        """
+        mod1 = ConfigMod1(mod1)
+        if vd == 15:
+            if imm16 != 0 or mod1 != ConfigMod1.IMM16_IS_VALUE:
+                raise ValueError(
+                    "SFPCONFIG of LaneConfig other than its reset to 0 is not modelled"
+                )
+            return
+        if not 11 <= vd <= 14 or mod1 not in (0, ConfigMod1.IMM16_IS_VALUE):
+            raise ValueError(f"SFPCONFIG of VD={vd} with mod1={mod1!r} is not modelled")
+        source = _LANE & 7
+        lanes = ~(self.use_lane_flags[:, source] & ~self.lane_flags[:, source])
+        if mod1 & ConfigMod1.IMM16_IS_VALUE:
+            value = torch.full_like(self.lreg[vd], _CONFIG_DEFAULTS[vd])
+        else:
+            value = self.lreg[0][:, source]
+        self.lreg[vd] = torch.where(lanes, value, self.lreg[vd])
+
+    def sfpencc(self, imm12: int, mod1: EnccMod1) -> None:
+        """SFPENCC, in Quasar's two-operand form: set or flip whether lanes
+        follow their flags, then set every lane's flag."""
+        mod1 = int(mod1)
+        if (mod1 & 4) or (mod1 & 3) == 3 or imm12 > 3:
+            raise ValueError(f"SFPENCC({imm12}, {mod1}) is not modelled")
+        if mod1 & EnccMod1.EI:
+            self.use_lane_flags = torch.full_like(self.use_lane_flags, bool(imm12 & 1))
+        elif mod1 & EnccMod1.EC:
+            self.use_lane_flags = ~self.use_lane_flags
+        flag = bool(imm12 & 2) if mod1 & EnccMod1.RI else True
+        self.lane_flags = torch.full_like(self.lane_flags, flag)
+
+    # ------------------------------------------------------------------
+    # Moves and comparisons
+    # ------------------------------------------------------------------
+
+    def sfpmov(self, vc: int, vd: int, mod1: MovMod1) -> None:
+        """SFPMOV from another LReg, optionally negated or into every lane."""
+        mod1 = int(mod1)
+        if mod1 & 4 or mod1 & MovMod1.FROM_SPECIAL:
+            raise ValueError(f"SFPMOV with mod1={mod1} is not modelled")
+        value = self.lreg[vc]
+        if mod1 & MovMod1.NEGATE:
+            value = -value
+        lanes = self.lane_enabled()
+        if mod1 == MovMod1.ALL_LANES_ENABLED:
+            lanes = torch.ones_like(lanes)
+        self._write(vd, value, lanes)
+
+    def sfpabs(self, vc: int, vd: int, mod1: AbsMod1) -> None:
+        """SFPABS. The integer form saturates -2**31 to 2**31 - 1."""
+        value = self.lreg[vc].abs()
+        if AbsMod1(mod1) == AbsMod1.INT:
+            value = value.clamp(max=_INT32_MAX)
+        self._write(vd, value, self.lane_enabled())
+
+    def sfpgt(self, vc: int, vd: int, mod1: GtMod1) -> None:
+        """SFPGT: whether LReg[VC] is smaller than LReg[VD]. A NaN is
+        unordered, and -0 equals +0."""
+        mod1 = int(mod1)
+        if mod1 & GtMod1.MUTATE_STACK:
+            raise ValueError("SFPGT on the flag stack is not modelled")
+        smaller = self.lreg[vc] < self.lreg[vd]
+        lanes = self.lane_enabled()
+        if mod1 & GtMod1.SET_VD:
+            self._write(vd, torch.where(smaller, -1.0, 0.0), lanes)
+        if mod1 & GtMod1.SET_CC:
+            self.lane_flags = torch.where(lanes, smaller, self.lane_flags)
+
+    # ------------------------------------------------------------------
+    # Arithmetic
+    # ------------------------------------------------------------------
+
+    def sfpnonlinear(self, vc: int, vd: int, mod1: NonlinearMod1) -> None:
+        """SFPNONLINEAR. Only the ReLU is modelled, which a NaN passes."""
+        mode = NonlinearMod1(mod1)
+        if mode != NonlinearMod1.RELU:
+            raise ValueError(f"SFPNONLINEAR {mode.name} is not modelled")
+        x = self.lreg[vc]
+        self._write(vd, torch.where(x < 0, 0.0, x), self.lane_enabled())
+
+    def sfpcast(self, vc: int, vd: int, mod1: CastMod1) -> None:
+        """SFPCAST between integers and fp32.
+
+        The two integer forms are the same value, so converting between them
+        only saturates -2**31. fp32 to an integer rounds to nearest even and
+        saturates, and a NaN becomes the largest magnitude.
+        """
+        mode = CastMod1(mod1)
+        if mode in (CastMod1.SM32_TO_FP32_STOCH, CastMod1.FP32_TO_SM32_STOCH):
+            raise ValueError("a stochastic SFPCAST needs the PRNG, not modelled")
+        c = self.lreg[vc]
+        if mode == CastMod1.SM32_TO_FP32_RNE:
+            d = _to_fp32(c)
+        elif mode == CastMod1.SM32_TO_INT32:
+            d = c
+        elif mode == CastMod1.INT32_TO_SM32:
+            d = c.clamp(min=-_INT32_MAX)
+        else:
+            d = _to_int(
+                c, _INT32_MAX, keeps_sign=True, nearest=True, nan_magnitude=_INT32_MAX
+            )
+        self._write(vd, d, self.lane_enabled())
+
+    def sfpstochrnd(
+        self,
+        rounding_mode: RoundingMode,
+        imm5: int,
+        vb: int,
+        vc: int,
+        vd: int,
+        mod1: StochRndMod1,
+        *,
+        use_imm5: bool = False,
+    ) -> None:
+        """SFP_STOCH_RND, all three flavours, with deterministic rounding.
+
+        fp32 to Float16_b precision flushes a result below the normal range to
+        zero. fp32 to an integer rounds and saturates the magnitude, keeps the
+        sign for a signed format, and takes a NaN to zero. An integer narrows to
+        8 bits the same way after a right shift, by LReg[VB] or, with
+        `use_imm5` (bit 3 of the instruction's Mod1 field), by `imm5`.
+        """
+        rounding = RoundingMode(rounding_mode)
+        if rounding not in (RoundingMode.NEAREST, RoundingMode.ZERO):
+            raise ValueError("a stochastic SFPSTOCHRND needs the PRNG, not modelled")
+        mode = StochRndMod1(mod1)
+        nearest = rounding == RoundingMode.NEAREST
+        c = self.lreg[vc]
+        if mode == StochRndMod1.FP32_TO_FP16A:
+            raise ValueError("SFPSTOCHRND to FP16A is not modelled")
+        if mode == StochRndMod1.FP32_TO_FP16B:
+            value = flush_to_zero(_to_bf16(c, nearest))
+        else:
+            if mode in (StochRndMod1.INT32_TO_UINT8, StochRndMod1.INT32_TO_INT8):
+                shift = torch.full_like(c, imm5 & 31) if use_imm5 else self.lreg[vb]
+                c = c / torch.exp2(shift.remainder(32))
+            max_magnitude, keeps_sign = _NARROW_INT[mode]
+            value = _to_int(c, max_magnitude, keeps_sign=keeps_sign, nearest=nearest)
+        self._write(vd, value, self.lane_enabled())
+
+
+#: The largest magnitude of each SFPSTOCHRND integer narrowing, and whether it
+#: keeps the sign.
+_NARROW_INT = {
+    StochRndMod1.FP32_TO_INT8: (127, True),
+    StochRndMod1.FP32_TO_UINT8: (255, False),
+    StochRndMod1.FP32_TO_INT16: (32767, True),
+    StochRndMod1.FP32_TO_UINT16: (65535, False),
+    StochRndMod1.INT32_TO_INT8: (127, True),
+    StochRndMod1.INT32_TO_UINT8: (255, False),
+}
+
+
+class Sfpu:
+    """The architecture's Vector Unit: a fresh Dst and unit per op run."""
+
+    @staticmethod
+    def dst() -> Dst:
+        """A Dst of zeros, holding no format yet."""
+        return Dst()
+
+    @staticmethod
+    def vector_unit(dst: Dst, passes: int) -> VectorUnit:
+        """A unit in its reset state, run as `passes` trips of a loop."""
+        return VectorUnit(dst, passes)

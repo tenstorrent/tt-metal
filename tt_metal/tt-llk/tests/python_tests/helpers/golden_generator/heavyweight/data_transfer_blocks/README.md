@@ -35,11 +35,12 @@ overrides a transfer. See [Where an architecture plugs in](#where-an-architectur
 | `units/fidelity.py` | The multiplier's fidelity decomposition: phase tables, the mantissa split, the pre-carry denormal flush. Applied by `Fpu` and touched by no other unit. |
 | `units/pack.py` | `Pack`: Dest into L1, the pack legality table and the edge-mask polarity. |
 | `units/pack_effects.py` | ReLU, edge masking, and what stochastic rounding costs us. Applied by `Pack` and touched by no other unit. |
+| `units/sfpu.py` | `Sfpu`: Dst as the Vector Unit reaches it, its LRegs and lane flags, and the SFPU instructions the ported ops use, on values. Quasar only. |
 | `units/warn.py` | `UnmodelledHardwareWarning` and `caller_stacklevel`. Imports nothing from this package, so the three units that raise the warning need not import one another. |
 
-There is no `units/sfpu.py`. Nothing here models the SFPU, so the class would be
-empty and every architecture would have to supply a no-op. It arrives with the
-first real SFPU block.
+`units/sfpu.py` is the one optional unit. Only Quasar's SFPU is modelled, so
+`ArchGolden.sfpu` defaults to None and an `sfpu_*` call raises on Wormhole and
+Blackhole. See [`units/sfpu.py`](#unitssfpupy).
 
 **Each module has a chapter below.** The code is the reference for *what*
 happens: read it first. A docstring is a summary line and, where a reader
@@ -55,6 +56,7 @@ file.
 [`units/unpack.py`](#unitsunpackpy) ·
 [`units/pack.py`](#unitspackpy) ·
 [`units/pack_effects.py`](#unitspack_effectspy) ·
+[`units/sfpu.py`](#unitssfpupy) ·
 [`l1_codec.py`](#l1_codecpy) ·
 [`arch.py`](#where-an-architecture-plugs-in)
 
@@ -472,9 +474,7 @@ An empty table means **unmodelled at that level of detail**, and a weaker check
 applies instead. It is not a claim that every pair is legal. Wormhole and
 Blackhole leave the unpacker's tables empty today.
 
-There is no `Sfpu` unit. Nothing in this golden models the SFPU, so the class
-would be empty and every architecture would have to supply a no-op. It is added
-with the first real SFPU block.
+`Sfpu()` takes no data. It hands out a fresh `Dst` and `VectorUnit` for each op run. It is optional, and only `QuasarArch` supplies one.
 
 ### Adding an architecture
 
@@ -952,6 +952,66 @@ randomises, which is what `dest_to_l1` puts in its warning.
 4. **Check the other architectures still construct.** The units are shared and
    only the data they are built with differs, so a change to a unit can break
    Wormhole or Blackhole without touching a Quasar test.
+
+## `units/sfpu.py`
+
+The Vector Unit, modelled register by register and instruction by
+instruction, on values like `units/fpu.py`. Dst and the LRegs hold numbers,
+each instruction is torch arithmetic, and the hardware's precision rules apply
+where a value is rounded or stored. It is not a bit-level transcription of the
+ISA (`tt-isa-documentation`, `TensixCoprocessor/SFP*.md`), which is where the
+rules come from. Values are float64, which holds every fp32 and every 32-bit
+integer exactly, so one tensor serves the float and the integer instructions.
+
+| State | Shape | Notes |
+|---|---|---|
+| `Dst.values`, `Dst.format` | `[1024, 16]`, one `DataFormat` | Bank 0 only, every row in the format the last write or store left |
+| `VectorUnit.lreg` | `[17, passes, 32]` | LReg[0..7] start at zero, LReg[8..15] hold their constants and reset values |
+| `lane_flags`, `use_lane_flags` | `[passes, 32]` | `lane_enabled()` is IsLaneEnabled. LaneConfig is modelled only in its reset state |
+
+Get them from the blocks: `dst = blocks.sfpu_dst()`, then
+`vu = blocks.sfpu_vector_unit(dst, passes)`. Instruction arguments follow the
+`TT_SFP*` macros in order, with the modifiers as enums (`Mod0`, `CastMod1`,
+`StochRndMod1`, `GtMod1` and so on). `sfploadi` takes the value the kernel
+loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
+
+| Instruction | Modelled |
+|---|---|
+| `sfpload`, `sfpstore` | Modes SRCB, BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. SRCB takes the format Dest holds, and a load has to read that format. A store leaves Dest in its own format, and keeps what that format keeps (below) |
+| `sfploadi`, `sfpconfig` | A constant into an LReg. SFPCONFIG of LReg[11..14], and the reset of LaneConfig |
+| `sfpencc`, `sfpgt`, `sfpmov`, `sfpabs` | Lane predication without the flag stack. SFPMOV without the special sources |
+| `sfpcast` | Every deterministic mode |
+| `sfpstochrnd` | All three flavours, to nearest even or toward zero, except to FP16A |
+| `sfpnonlinear` | ReLU only |
+
+The precision rules:
+
+| Where | Rule |
+|---|---|
+| Store to Float32 | A value below the normal range becomes a zero of its sign |
+| Store to Float16_b | The same, then the top 16 bits of the fp32 are kept, which truncates |
+| Store to Int16, Int8 | The sign and the low 15 or 7 bits of the magnitude, so it wraps rather than saturates |
+| Store to UInt16, UInt8 | The low 16 or 8 bits |
+| fp32 to an integer, SFPCAST or SFPSTOCHRND | Round to nearest even, saturate the magnitude, Int8 at [-127, 127] as the register is sign-magnitude. An unsigned result takes the magnitude |
+| SFPSTOCHRND to FP16B | Round to nearest even, and a result below the normal range is zero |
+
+Anything else raises: stochastic rounding (it needs the PRNG), the flag stack,
+LoadMacro, LaneConfig other than its reset, and the other load and store modes.
+
+**Passes.** A kernel's SFPU loop runs its body once per pass, each 2 rows
+further into Dest. Every tensor carries a leading `passes` dimension, and each
+load and store takes one address per pass, so the passes of a tile run side by
+side rather than one after another. That is exact only for a body that carries
+nothing from one pass to the next and whose passes touch disjoint rows, and
+the op that builds the unit is responsible for that.
+
+**The boundary.** The other units keep a Dest tile as a tensor.
+`Dst.write_values` lays one out from row 0 and records its format, and
+`read_values` reads it back in the format the last store left, refusing any
+other.
+
+`test_heavyweight_data_transfer_blocks.py` pins each rule: ties, saturation,
+wrapping stores, flushed zeros, NaN and the predicated move.
 
 ## What this package does not model
 

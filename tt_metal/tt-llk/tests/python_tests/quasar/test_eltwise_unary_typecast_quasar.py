@@ -12,12 +12,15 @@ from helpers.llk_params import (
     MathOperation,
     PerfRunType,
     UnpackerEngine,
-    format_dict,
 )
 from helpers.param_config import parametrize, resolve_quasar_sfpu_variant, runtime
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -41,6 +44,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     _skip_ttsim_int32_to_int8,
     run_eltwise_unary_sfpu_quasar,
     typecast_formats,
+    typecast_golden,
 )
 
 
@@ -100,12 +104,6 @@ _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.Int32, DataFormat.Int8),
     InputOutputFormat(DataFormat.Int32, DataFormat.UInt8),
 ]
-
-# The 8-bit outputs saturate: Int8 is sign-magnitude, so [-127, 127], and UInt8 clamps negatives to 0.
-_EIGHT_BIT_OUTPUT_RANGE = {
-    DataFormat.Int8: (-127, 127),
-    DataFormat.UInt8: (0, 255),
-}
 
 # Planted last, after the shared helper's leading Float16_b RNE ties: -1 is 0xFFFFFFFF in two's complement
 # and -(2**31 - 1) read as sign-magnitude. An Int32 source also gets INT32_MIN, which sign-magnitude cannot hold.
@@ -195,6 +193,7 @@ def _run_typecast_tiles(
 def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimensions):
     """Int32 typecast pairs with two's-complement Int32 staging and negative values."""
     _skip_ttsim_int32_to_int8(MathOperation.Typecast, formats)
+    skip_if_direct_golden_unsupported("the heavyweight typecast golden")
     dest_acc = DestAccumulation.Yes  # a 32-bit endpoint needs a 32-bit Dest
     variant = resolve_quasar_sfpu_variant(MathOperation.Typecast, formats, dest_acc)
     assert variant is not None, f"no Quasar SFPU variant for Typecast {formats}"
@@ -207,15 +206,9 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
         input_dimensions_B=input_dimensions,
     )
     src_A = _prepare_int32_typecast_input(src_A, src_B, formats)
-    # Integer-valued stimuli apart from the -0.3 seed, which truncation and RNE both take to 0, so the
-    # torch cast is the exact conversion (RNE narrows to bf16).
-    golden_values = src_A.to(torch.float32)
-    if formats.output_format in _EIGHT_BIT_OUTPUT_RANGE:
-        # The planted seeds include negatives and INT32_MIN, which the 8-bit outputs saturate.
-        golden_values = golden_values.clamp(
-            *_EIGHT_BIT_OUTPUT_RANGE[formats.output_format]
-        )
-    golden_tensor = golden_values.to(format_dict[formats.output_format])
+    golden_tensor = None
+    if should_compute_direct_golden():
+        golden_tensor = typecast_golden(variant, src_A)
 
     res_from_L1 = _run_typecast_tiles(
         variant, dest_sync, src_A, src_B, tile_cnt_A, twos_complement=True
