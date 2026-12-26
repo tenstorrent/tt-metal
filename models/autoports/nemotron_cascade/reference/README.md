@@ -129,3 +129,57 @@ residuals gave 471/479 matches, KL .015198 mean and .019542 p95 on
 the agent sample. Cold and aligned restored logits were identical,
 including unscored tool outputs, for both the agent and 32K samples.
 The 32K replay gave 353/358 matches, .002312 mean and .000826 p95.
+
+## BFP8_B sensitivity
+
+The expert control rounds the residual stream once at each block
+boundary to BF16, as in the previous residual-only control. It
+otherwise uses the CPU FP32 blocks with selected weights converted
+to BFP8_B values. Both shared and routed experts count. The router
+stays at source precision. The separate head-only mode uses the
+unmodified FP32 block outputs. These are CPU probes. The shipping
+precision still needs validation on the served path.
+
+```bash
+g++ -std=c++20 -march=native -O3 -fopenmp -I. -Itt_metal/api "$R"/bfp.cpp "$R"/verify_bfp.cpp -o "$D"/verify_bfp
+"$D"/verify_bfp
+nice -n 16 python "$R"/bfp.py "$W" "$D"/short.pt "$D"/agent.pt
+nice -n 16 python "$R"/bfp.py "$W" "$D"/short.pt "$D"/agent.pt --head-only
+```
+
+Following `tt_metal/impl/data_format/blockfloat_common.cpp`, every
+16 output channels share the maximum exponent along a row of the
+transposed matrix. All 464-channel expert slices and 32768-token
+vocabulary shards align with these groups. Integer alignment precedes
+17-bit nearest-even rounding and saturation to seven magnitude bits.
+The checkout's CPU row encoder matched the dequantized test values bit
+for bit for 4,257,792 inputs in 266,112 groups. With FP32 hidden states
+and only the LM head rounded, short KL was .000232 mean, .000710 p95,
+127/128 matches. Agent KL was .00002079 mean, .00012378 p95, all
+479 matches. The table below uses BF16 residuals throughout.
+
+| Sample | Expert matrices in BFP8_B | Head | Mean KL | p95 KL | Top-1 | Largest bucket p95 |
+|---|---|---|---:|---:|---:|---:|
+| short | baseline | BF16 | 0.004757 | 0.009296 | 127/128 | 0.009296 |
+| short | baseline | BFP8_B | 0.004991 | 0.009682 | 126/128 | 0.009682 |
+| short | up | BF16 | 0.005471 | 0.008980 | 127/128 | 0.008980 |
+| short | up | BFP8_B | 0.005642 | 0.009452 | 126/128 | 0.009452 |
+| short | both | BF16 | 0.002811 | 0.011944 | 123/128 | 0.011944 |
+| short | both | BFP8_B | 0.003048 | 0.011816 | 123/128 | 0.011816 |
+| short | down | BF16 | 0.006629 | 0.013440 | 125/128 | 0.013440 |
+| short | down | BFP8_B | 0.006838 | 0.015597 | 124/128 | 0.015597 |
+| agent | baseline | BF16 | 0.008979 | 0.010257 | 475/479 | 0.104346 |
+| agent | baseline | BFP8_B | 0.008952 | 0.008973 | 476/479 | 0.100645 |
+| agent | up | BF16 | 0.009756 | 0.010068 | 476/479 | 0.039770 |
+| agent | up | BFP8_B | 0.009773 | 0.010600 | 476/479 | 0.040769 |
+| agent | both | BF16 | 0.006023 | 0.016915 | 475/479 | 0.036342 |
+| agent | both | BFP8_B | 0.006031 | 0.016711 | 475/479 | 0.037449 |
+| agent | down | BF16 | 0.005145 | 0.014114 | 476/479 | 0.052362 |
+| agent | down | BFP8_B | 0.005105 | 0.012521 | 476/479 | 0.052645 |
+
+Estimate 0.2 agent-hour, actual 0.13 h from 03:20:40 to 03:28:18 UTC
+with CPU probe source at 5910def7ec2. The short probe with both
+expert matrices converted lost four top-1 matches versus the BF16
+residual control. Converting only the up projection preserved the
+short match count and changed the agent count by one. The two texts
+support a device measurement but cannot establish a shipping default.
