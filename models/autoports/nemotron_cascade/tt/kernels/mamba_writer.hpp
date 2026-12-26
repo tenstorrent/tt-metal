@@ -15,7 +15,6 @@ inline void mamba_pull(uint32_t peer, uint32_t src, uint32_t dst) {
 
 // The mixer consumes one XBC tile per convolution worker, one gate
 // tile per recurrent worker, and the final dt tile on worker 48.
-// The first twelve producers wrote seven normalization tiles to CB6.
 inline void mamba_collect(uint32_t core, uint32_t base) {
     cb_reserve_back(4, 81);
     if (core < 81) {

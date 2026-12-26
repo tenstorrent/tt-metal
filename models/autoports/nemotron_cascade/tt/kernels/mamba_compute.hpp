@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "mamba_lanes.hpp"
+#include "fixed_row_sum.hpp"
 #include "api/compute/bcast.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
@@ -206,7 +207,7 @@ inline void group_norm(uint32_t core) {
         copy_tile(21, base + i, 1);
         MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_add_square, (bands), 0, vectors));
     }
-    reduce_row();
+    fixed_row_sum<live_rows>();
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0x3b000000, VectorMode::C);  // 1/512
     add_unary_tile(0, 0x3727c5ac, VectorMode::C);  // 1e-5

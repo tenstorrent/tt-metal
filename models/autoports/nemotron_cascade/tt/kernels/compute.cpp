@@ -9,6 +9,7 @@
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
+#include "fixed_row_sum.hpp"
 
 #ifdef MAMBA
 #include "mamba_compute.hpp"
@@ -40,8 +41,11 @@ inline void normalize(uint32_t core) {
                 add_binary_tile(0, 1, 0);
             }
         }
-        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+#ifdef PROJECTION_ONLY
+        fixed_row_sum<32>();
+#else
+        fixed_row_sum<BATCH_SIZE>();
+#endif
         // A BF16 reciprocal amplified the QK error in attention layer 19.
         // Keep the partial sums and scale in FP32 until gamma is applied.
         tile_regs_commit();
