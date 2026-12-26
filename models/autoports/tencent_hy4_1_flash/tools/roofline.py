@@ -40,7 +40,7 @@ def layer(i, b, ctx, experts, built=False):
     if i == 0:
         r["mlp"] = 3 * H * 13824 * B8 / CHIPS
     else:
-        r["moe_static"] = (H * NE + 2 * H * INT + 3 * H * INT) * B8 / CHIPS
+        r["moe_static"] = (H * NE * BF16 + 5 * H * INT * B8) / CHIPS  # the router is bf16
         r["experts"] = experts * 3 * INT * INT * B4 / CHIPS
     if i in ENGRAM:
         r["engram"] = 5 * INT * H * B8 / CHIPS  # table rows come from host memory

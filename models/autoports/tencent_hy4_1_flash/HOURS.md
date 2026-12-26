@@ -15,3 +15,5 @@
 | Whole sliding-window layers chained (3 layers, values checked) | 0.5 | 0.4 | near the DRAM floor, 124 us | 134 us per layer; a lane counting bug (deadlock from step 2 with engram) found and fixed |
 | W cores' matmuls at three fidelity phases | 0.1 | 0.05 | 6-8 us per layer | 134 -> 130 us, same error; two phases: 126 us, to be judged on the whole model |
 | Later: decode program that stays resident between steps (gate by a host word) | 1 | | 73 us of dispatch per step, ~1.2 % | bound measured (test_step stamps), not built |
+| Later: q_a and kv_a split over the chips instead of replicated | 1.5 | | up to 7.6 us per layer of DRAM (0.32 ms per step, 6 %) for one more exchange (~3 us) in front of the scores; pays only while DRAM, not latency, bounds the layer | not built |
+| Drafter (DFly2.1) bound for one user, on the CPU reference (subagent) | 1.5 | | maybe 2x tokens/s for one user | running |
