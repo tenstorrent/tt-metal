@@ -293,7 +293,8 @@ adds about 2.4. Same bits as one-row steps at all positions tried, up to 1M (tes
 | plain, 8 rows | 15.4 | 17.1 | 22.7 | 79.9 |
 | with one draft | 10.9 | 12.0 | 16.3 | 52.8 |
 
-More than 8 users decode plainly: 16 rows is the widest program.
+Off again since 2026-12-26T16:00Z: the drafter's SDPA cores have room for the blocks of 4 groups (MAXG), and nothing checked it; 8 requests of 2048 tokens or more put up to 8 on one core. Texts stay
+right as long as only drafts are hit, so no text test shows it. More than 8 users decode plainly: 16 rows is the widest program.
 
 Long contexts, 2026-12-26 05:10Z. The 16 rows of a verify each read their request's KV blocks: 16 times the same bytes. Since 4bd35e30766 the
 rows of a group share the reads in units of 4 in full-attention layers from 64 blocks (8192 tokens) on: a unit has one core order, each block is read

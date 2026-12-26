@@ -47,7 +47,7 @@ Class: the test asks more than the API promises on this text. It still counts as
 21.9 / 21.6 / 21.6 ms per step, so 4.28 / 5.02 / 6.73 ms per token and user against 14.2 / ~15 / ~15 of plain decoding.
 
 **5 to 8 users (8c24fca0156, after b8):** 8 groups of 2 rows with one draft each. Expected 85 tokens/s per user against 65 plain, from the acceptance; measured on the same prompts 1.82 tokens per cycle of 19.8 ms, 10.9 ms per token: 92 tokens/s per user. Bit-equal
-to plain decoding (DESIGN.md). Estimated 1 h, took 0.4 h.
+to plain decoding (DESIGN.md). Estimated 1 h, took 0.4 h. Switched off again the same hour, before any build served it: with 8 long requests the drafter puts more KV blocks on a core than it has room for (found by reading the code).
 
 ## Long evals
 | eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
