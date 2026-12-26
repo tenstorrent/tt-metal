@@ -1,0 +1,24 @@
+# Elwadd/Elwsub with reuse_dest DEST_TO_SRCB and acc_to_dest on 16x16 tiles with a 32-bit Dst:
+# in0 op Dst, with no accumulation into Dst.
+
+supported_archs: ["wormhole", "blackhole"]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [16, 16], tile_dims: [16, 16], format: Float16_b}
+  - {name: c, dims: [16, 16], tile_dims: [16, 16], format: Float16_b}
+  - {name: sub_out, dims: [16, 16], tile_dims: [16, 16], format: Float16_b}
+  - {name: add_out, dims: [16, 16], tile_dims: [16, 16], format: Float16_b}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a}
+      - {type: Fpu, operation: Elwsub, unpacker: UnpackerA, in0: c, reuse_dest: DEST_TO_SRCB, acc_to_dest: true}
+    pack:
+      - {output: sub_out, packer: Packer}
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a}
+      - {type: Fpu, operation: Elwadd, unpacker: UnpackerA, in0: c, reuse_dest: DEST_TO_SRCB, acc_to_dest: true}
+    pack:
+      - {output: add_out, packer: Packer}
