@@ -8,6 +8,7 @@
   python own_texts.py prompt  NAME --total 131072 --reply 640         # a long prompt of repository files, <work>/own/NAME_prompt.json
   python own_texts.py ask     NAME --port 8000                        # sends it to the server; the end is then the model's
   python own_texts.py calib   LOG ITEM[:MAX_TOKENS] ... --out DIR     # calibration set for gptq.py; the own_* goldens go along, held out
+  python own_texts.py pair    DIR ID=NAME                             # one calib_prompts.py reply twice: ids as served, and tokenised again
 
 Writes <work>/own/NAME.json: ids, mask (1 = written by the model), source. A mask covers what the model generated: from after the
 template's <think> to its closing token, never the template, the user, or tool output. An assistant turn that no logged reply matches is
@@ -195,6 +196,27 @@ def calib(tok, log, by, items, out):
     json.dump({"sequences": seqs}, open(f"{out}/sources.json", "w"), indent=1)
 
 
+def pair(tok, d, named):
+    """The same reply as two token files: the ids the server returned, and the ids of its text tokenised again. The fp32
+    excess (sampled.py) of the two differs by what re-tokenising costs, the share of the 0.032 nats that is not the formats."""
+    for n in named:
+        item, _, name = n.partition("=")
+        z = json.load(open(f"{d}/replies/{item}/source.json"))
+        ids = np.load(f"{d}/replies/{item}/tokens.npy")
+        assert len(ids) == z["T"] and z["reply"] == len(ids) - z["prompt"]
+        p, o = ids[: z["prompt"]].tolist(), ids[z["prompt"] :].tolist()
+        text = tok.dec(o)
+        again = tok.enc(text)
+        if z["finish_reason"] == "length":
+            again = again[: len(o)]  # cut off by the cap: no closing token to find
+        note = f"{z['kind']}, thinking {'on' if z['think'] else 'off'}, {z['finish_reason']}"
+        write(tok, f"{name}_served", f"{d}/replies/{item}", item, np.array(p + o), np.array([0] * len(p) + [1] * len(o)),
+              f"ids as served; {note}")  # fmt: skip
+        write(tok, f"{name}_retok", f"{d}/replies/{item}", item, np.array(p + again),
+              np.array([0] * len(p) + [1] * len(again)),
+              f"reply tokenised again: {len(again)} tokens, served {len(o)}, text {'equal' if tok.dec(again) == text else 'DIFFERENT'}; {note}")  # fmt: skip
+
+
 def write(tok, name, log, item, ids, mask, note):
     assert mask.any() and len(ids) == len(mask)
     os.makedirs(OUT, exist_ok=True)
@@ -208,7 +230,7 @@ def write(tok, name, log, item, ids, mask, note):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["list", "reply", "session", "prompt", "ask", "calib"])
+    ap.add_argument("what", choices=["list", "reply", "session", "prompt", "ask", "calib", "pair"])
     ap.add_argument("log", help="the proxy's log; for prompt and ask: NAME")
     ap.add_argument("named", nargs="*")
     ap.add_argument("--total", type=int, default=33152)
@@ -220,6 +242,8 @@ def main():
         return long_prompt(Tok(), a.log, a.total, a.reply)
     if a.what == "ask":
         return ask(Tok(), a.log, a.port)
+    if a.what == "pair":
+        return pair(Tok(), a.log, a.named)
     by = {}
     prompts = proxy.prompt_ids(a.log) if hasattr(proxy, "prompt_ids") else {}
     for r in proxy.read_log(a.log):
