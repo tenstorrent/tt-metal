@@ -16,11 +16,26 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
     const auto scratch = get_write_ptr(2);
     auto histograms = words(scratch);
     constexpr uint32_t workers = blocks / 2;
+#ifdef PARTIAL_PAGE
+    uint32_t valid = 0, live = 0;
+#else
+    constexpr uint32_t valid = blocks * 32, live = 64;
+#endif
     if (core < workers) {
+#ifdef PARTIAL_PAGE
+        // The final page can end inside either histogram worker. Both
+        // participate in every rendezvous, including an empty second worker.
+        const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
+        noc_async_read_page(0, meta, get_write_ptr(22));
+        noc_async_read_barrier();
+        valid = words(get_write_ptr(22))[2];
+        const auto available = valid > core * 64 ? valid - core * 64 : 0;
+        live = available < 64 ? available : 64;
+#endif
         const auto local = scratch + core * 512;
         clear(local, 512);
         auto bins = words(local);
-        for (uint32_t t = 0; t < 64; ++t) {
+        for (uint32_t t = 0; t < live; ++t) {
             auto row = decisions + 16 * t;
             for (uint32_t j = 0; j < 6; ++j) {
                 bins[row[j]]++;
@@ -62,14 +77,15 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
             words(get_write_ptr(36))[22] = touched;
 #endif
             for (uint32_t e = 128; e < 130; e++) {
-                for (uint32_t i = 0; i < blocks * 32; i += 32) {
-                    plan[++count] = (e << 24) | (32 << 16) | (base + i);
+                for (uint32_t i = 0; i < valid; i += 32) {
+                    const uint32_t n = valid - i < 32 ? valid - i : 32;
+                    plan[++count] = (e << 24) | (n << 16) | (base + i);
                 }
             }
             plan[0] = count;
         }
         const auto root = peer_addr(0, addr);
-        for (uint32_t t = 0; t < 64; t++) {
+        for (uint32_t t = 0; t < live; t++) {
             auto row = decisions + 16 * t;
             const uint32_t token = core * 64 + t;
             plan[base + token] = (token_field(token) << 16) | 0x3f80;
@@ -81,9 +97,9 @@ inline void parallel_bucket(uint32_t core, uint32_t addr) {
                 }
             }
         }
-        if (core) {
+        if (core && live) {
             const uint32_t offset = (base + core * 64) * 4;
-            noc_async_write(addr + offset, root + offset, 256);
+            noc_async_write(addr + offset, root + offset, live * 4);
         }
     }
     barrier(core);
@@ -323,6 +339,10 @@ inline void long_writer(uint32_t core) {
     cb_push_back(18, 1);
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[20] = count;
+#if LONG_PROMPT == 4
+    // T128 instrumentation uses word 21 for the raw slice count.
+    words(get_write_ptr(36))[21] = count;
+#endif
     if (!core) {
         uint32_t issued = count;
 #if DENSE_TILES & 2

@@ -87,6 +87,7 @@ def run(
     lookahead=False,
     local_moves=None,
     parallel_bucket=None,
+    independent_rows=False,
     retain_down=None,
     down_depth=30,
     dense_tiles=None,
@@ -204,7 +205,10 @@ def run(
         specs[51] = (30, ttnn.bfloat16)
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
-    long_prompt = prompt_groups and x.shape[-2] > 128
+    if independent_rows:
+        assert prompt_groups and x.shape[-2] == 128 and route_pipeline and not partial_layout
+        assert parallel_bucket is not False and batch_router is not False
+    long_prompt = prompt_groups and (x.shape[-2] > 128 or independent_rows)
     if overlap_gate is None:
         # Balance two half-row selections with the next group's inverse
         # and scale only on the measured eight-group prompt path.

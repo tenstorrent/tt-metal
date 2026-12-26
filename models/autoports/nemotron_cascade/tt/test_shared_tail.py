@@ -14,7 +14,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=False, finish=False):
+def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=False, finish=False, separate=False):
     hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
     weights = Weights()
     out = upload(mesh, torch.zeros(4, 128, 2688), True)
@@ -35,7 +35,12 @@ def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=Fal
                 output=out,
                 metadata=meta,
                 prompt_groups=True,
-                shared_tail=3 if carry or packets or grouped or finish else mask,
+                shared_tail=(0 if mask else 3) if separate else 3 if carry or packets or grouped or finish else mask,
+                independent_rows=bool(separate and mask),
+                local_relay=2 if separate and mask >= 2 else 0,
+                row_offsets=3 if separate and mask else 0,
+                share_up=3 if separate and mask else 0,
+                reader_gather=3 if separate and mask == 3 else 0,
                 ring_finish=mask if finish else 0,
                 grouped_shared=mask if grouped else 0,
                 relay_packet=mask + 3 if runs and mask else mask if packets else 0,
@@ -61,7 +66,12 @@ def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=Fal
                         expected = actual
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                     stats = ttnn.to_torch(ttnn.get_device_tensors(timings)[0]).long()[0]
-                    if carry:
+                    if separate and mask:
+                        assert stats[22] == active_experts
+                        assert stats[23] == active_experts + 2
+                        assert stats[23] <= stats[24] <= stats[21]
+                        assert stats[21] >= active_experts + 2 * ((n + 31) // 32)
+                    elif carry:
                         if mask == 0:
                             target = stats[21] - 2 * ((n - 1) // 32)
                         for which, flag in ((23, 1), (24, 2)):
@@ -70,8 +80,10 @@ def test(mesh, carry=False, repeat=False, packets=False, runs=False, grouped=Fal
                             else:
                                 assert stats[which] == target
                     else:
+                        if separate:
+                            active_experts = stats[22].item()
                         assert int(stats[21] - stats[23]) == (
-                            2 * ((n - 1) // 32) if packets or grouped or finish or mask & 1 else 0
+                            2 * ((n - 1) // 32) if packets or grouped or finish or separate or mask & 1 else 0
                         )
                     if n == 128:
                         step(mask)
@@ -115,10 +127,13 @@ if __name__ == "__main__":
     parser.add_argument("--carry", action="store_true")
     parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--packets", action="store_true")
+    parser.add_argument("--separate", action="store_true")
     parser.add_argument("--finish", action="store_true")
     parser.add_argument("--runs", action="store_true")
     parser.add_argument("--grouped", action="store_true")
     args = parser.parse_args()
+    if args.separate and (args.finish or args.grouped or args.carry or args.packets or args.runs):
+        parser.error("Compare independent row lists separately")
     if args.finish and (args.grouped or args.carry or args.packets or args.runs):
         parser.error("Compare ring completion separately")
     if args.grouped and (args.carry or args.runs or args.packets):
@@ -135,6 +150,6 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        test(dev, args.carry, args.repeat, args.packets, args.runs, args.grouped, args.finish)
+        test(dev, args.carry, args.repeat, args.packets, args.runs, args.grouped, args.finish, args.separate)
     finally:
         ttnn.close_mesh_device(dev)
