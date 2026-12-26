@@ -352,7 +352,7 @@ def run(
     if split is None:
         # Split both the DRAM load and column multicast across the NoCs.
         mixed_prompt = prompt_groups and not long_prompt and line_exchange == 4
-        split = int((mode == "LM_HEAD" or mixed_prompt) and read_noc0)
+        split = int((mode == "LM_HEAD" or mixed_prompt or union_wave) and read_noc0)
     if split:
         # Each core still has a dedicated read NoC. Keep the paired BRISC
         # on the opposite NoC so the read and write counters stay private.

@@ -1,4 +1,4 @@
-Current item — in-kernel attribution across decode contexts | 2026-12-26T04:23:31Z | Next — joined measurements and served timing | B1 32768 DRAM 57.92%
+Current item — batched expert network split and joined replay | 2026-12-26T04:24:14Z | Next — served timing and head precision | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -373,3 +373,7 @@ An additional per-bucket p95 ceiling of .085 applies, based on the worst control
 
 * b603d6351a9 overlapping expert transfers. E1/8 T128 unicast 2.129/2.050 ms, split unicast 1.887/1.807 ms, column multicast 2.101/1.970, split column multicast 1.746/1.625. Outputs exact. Best E1 gain vs corresponding dense 1.771 was 25 µs per layer, or 0.57 ms across 23. Check L1 space before adoption.
 * Decode attribution estimate 0.2 h. Capture writer clocks at each boundary on every active worker per layer of the instrumented trace. Use differences of last-worker times per chip, then average the four chips and sum each family. Compare logits to the uninstrumented calls which supply the end-to-end numbers. The intervals show when work completes, including stalls. Weight reads overlap those intervals.
+
+* fbe70b8f78e 84 workers at 2048 B on NoC0/1. Direct writes 24.12/35.04 µs, row unicast then column multicast 24.14/24.33, adjacent column ring 9.89/10.54, reverse 27.36/27.82, adjacent row ring 10.15/10.70. In T128 E1/E8 with a single read network, 2.034/1.879 ms or 2.023/1.863 with overlap. Every bit matched the smaller programs. Single-network relay loses to dual-network multicast at E1 (1.771). Probe whole-column splits before choosing.
+* b796f1e7f6a batched expert split. B16 E1 1063→905 µs and E22 828→709 µs, five valid rows 595→512 and 512→441, all zero 274→247 and 277→248, full T32 1476→1228 and 1227→1027. Exact on all ranks before and after repeated traces. Enable the 4:3 split on batched experts. The observed 14–15% B16 improvement implies ~3 ms over 23 layers.
+* First archive hits exposed a Shape slice error in weight_cache.py:115 on b796f1e7f6a. The cached tensor type and shape check raised TypeError before inference. No score or timing from affected loads. Convert to a Python tuple before checking dimensions. Repeat the long prompt layer studies, joined context and server trials after the fix.
