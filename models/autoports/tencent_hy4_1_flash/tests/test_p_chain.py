@@ -29,7 +29,6 @@ def main(first, last, T, text):
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
     from models.autoports.tencent_hy4_1_flash.tt.prefill.device import Stage, dram
-    from models.autoports.tencent_hy4_1_flash.tt.prefill.dsa import Dsa
     from models.autoports.tencent_hy4_1_flash.tt.prefill.swa import Swa
     from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
@@ -44,8 +43,10 @@ def main(first, last, T, text):
         att = {}
         if swa:
             rings = dram(m, np.zeros((4, len(swa) * 32 * 40960), np.uint8), 40960)
-            att["swa"] = Swa(m, ck, T, st.l1, 0x1000, swa, (rings, 1), page)
+            att["swa"] = Swa(m, ck, T, st.l1, 0x1000, swa, (rings, 1, swa), page)
         if dsa:
+            from models.autoports.tencent_hy4_1_flash.tt.prefill.dsa import Dsa
+
             att["dsa"] = Dsa(m, ck, T, st.l1, 0x1000, dsa, None, page)
         c = C.Chain(m, C.Fixed(m, ck, W, ls), W, T, st.l1, SIZE, att, page)
         f = c.start.f
@@ -75,8 +76,10 @@ def main(first, last, T, text):
 
         st.fill(mem)
         c.run(each)
-        t0 = time.perf_counter()
+        used = lambda: ttnn.get_memory_view(m, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank * 8
+        t0, was = time.perf_counter(), used()
         c.trace()
+        size = used() - was
         t1, us = time.perf_counter(), []
         for _ in range(4):
             mem[:, :, : 0x1000 // 4] = st.read()[:, :, : 0x1000 // 4]
@@ -87,7 +90,7 @@ def main(first, last, T, text):
             ttnn.synchronize_device(m)
             us.append((time.perf_counter() - t) * 1e3)
         e = rel(residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R), g.resid_in(last + 1)[:T].numpy())
-        print(f"RES SUMMARY layers {first}-{last} {text} T {T}: residual at the end {e.mean():.3e} mean, {np.median(e):.3e} median; as a trace {min(us):.2f} ms (all {[round(u, 2) for u in us]}), {len(c.progs)} programs, capture {t1 - t0:.1f} s", flush=True)
+        print(f"RES SUMMARY layers {first}-{last} {text} T {T}: residual at the end {e.mean():.3e} mean, {np.median(e):.3e} median; as a trace {min(us):.2f} ms (all {[round(u, 2) for u in us]}), {len(c.progs)} programs, capture {t1 - t0:.1f} s, trace {size} bytes per chip", flush=True)
         if not np.isfinite(e).all() or e.mean() > 0.1:
             bad.append("end")
     print("RES", "FAIL" if bad else "PASS", bad)

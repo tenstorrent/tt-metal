@@ -11,8 +11,7 @@ import numpy as np, ttnn
 from . import frame as F
 from .chain import Chain, Fixed
 from .device import dram
-from . import dsa as sparse
-from .swa import Swa
+from . import dsa as sparse, swa as sliding
 
 BLOCK = 256
 
@@ -26,12 +25,14 @@ class Prefill:
         fixed = Fixed(mesh, ck, weights, layers, stop=41)
         self.page = dram(mesh, np.zeros((4, F.PAGE), np.uint8), F.PAGE)
         swa, dsa = [l for l in layers if l not in F.L.DSA], [l for l in layers if l in F.L.DSA]
-        dfix = sparse.Fixed(mesh, ck, dsa) if dsa else None  # weights, shared by all sizes
+        # weights, shared by all sizes
+        wfix = sliding.Fixed(mesh, ck, swa) if swa else None
+        dfix = sparse.Fixed(mesh, ck, dsa) if dsa else None
         self.chains = {}
         for T in self.sizes:
             att = {}
             if swa:
-                att["swa"] = Swa(mesh, ck, T, arena.l1, F.IMG, swa, (decode.ring, decode.rings), self.page)
+                att["swa"] = sliding.Swa(mesh, ck, T, arena.l1, F.IMG, swa, (decode.ring, decode.rings, decode.swa), self.page, fixed=wfix)
             if dsa:
                 att["dsa"] = sparse.Dsa(mesh, ck, T, arena.l1, F.IMG, dsa, decode, self.page, fixed=dfix)
             self.chains[T] = Chain(mesh, fixed, weights, T, arena.l1, arena.size, att, self.page)
