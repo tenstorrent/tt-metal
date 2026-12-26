@@ -453,3 +453,32 @@ def test_full_prefill_chain_pcc(mesh_device, vv_config, lm_state):
         assert False, "Full-prefill chain ISL sweep failures:\n" + "\n".join(failures)
 
     print("PASS")
+
+
+@pytest.mark.parametrize("silent_frames", [4, 16], ids=["same_tile", "next_tile"])
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [1], indirect=True)
+def test_voice_prompt_ending_in_silence(mesh_device, silent_frames):
+    """A voice clip that ends in digital silence keeps one conditioning row per voice frame."""
+    voice_frames = 24
+    num_speech = voice_frames + silent_frames
+    processor = _load_processor()
+    inputs = _build_random_prefill_inputs(MIN_TEXT_TOKENS + num_speech, processor.tokenizer, seed=RANDOM_SEED)
+    inputs["speech_tensors"][:, voice_frames * SPEECH_TOK_COMPRESS_RATIO :] = 0.0
+
+    ref_model = _load_ref_model()
+    ref_embeds = reference_speech_embeds(ref_model, inputs)
+    tt_model = TTVibeVoiceModel.from_checkpoint(mesh_device, MODEL_PATH)
+    tt_model.set_speech_scale_bias(
+        ref_model.model.speech_scaling_factor.item(),
+        ref_model.model.speech_bias_factor.item(),
+    )
+    generator = _make_prefill_generator(tt_model, processor)
+    speech_dev = generator._process_speech_prefill(inputs["speech_tensors"], inputs["speech_masks"])
+    tt_embeds = ttnn.to_torch(speech_dev).to(torch.float32).squeeze(0).squeeze(0)
+
+    assert tt_embeds.shape == ref_embeds.shape
+    passed, pcc = comp_pcc(ref_embeds, tt_embeds, pcc=PCC_THRESHOLD)
+    assert passed, f"speech embed PCC {pcc} < {PCC_THRESHOLD}"
+    passed, pcc = comp_pcc(ref_embeds[voice_frames:], tt_embeds[voice_frames:], pcc=PCC_THRESHOLD)
+    assert passed, f"silent frames PCC {pcc} < {PCC_THRESHOLD}"

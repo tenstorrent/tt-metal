@@ -390,17 +390,6 @@ class TTVibeVoiceGenerator:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    @staticmethod
-    def _trim_trailing_zeros(wav_1d: torch.Tensor) -> torch.Tensor:
-        """Drop processor padding so padded voice rows are not fully encoded on device."""
-        if wav_1d.numel() == 0:
-            return wav_1d
-        nz = wav_1d != 0
-        if not nz.any():
-            return wav_1d[:0]
-        last = int(nz.nonzero(as_tuple=True)[0][-1].item()) + 1
-        return wav_1d[:last]
-
     def _latents_from_encode_output(self, lat_tt: ttnn.Tensor) -> torch.Tensor:
         """Device encode output → [T_enc, vae_dim] float32 on host."""
         out = ttnn.to_torch(lat_tt).to(torch.float32).squeeze(0).squeeze(0)
@@ -580,22 +569,25 @@ class TTVibeVoiceGenerator:
         # the decode path allocates its own.
         self.acoustic_tok._encoder_tt.reset_cache()
 
-    def _encode_acoustic_latents(self, wav_1d: torch.Tensor) -> torch.Tensor:
+    def _encode_acoustic_latents(self, wav_1d: torch.Tensor, n_frames: int) -> torch.Tensor:
         """Encode audio → [T_enc, vae_dim] float32 on host (with fix-std sampling).
 
         Long voice prompts are encoded in streaming chunks (one latent frame per chunk)
         so conv L1 circular buffers stay within device limits.
+
+        ``n_frames`` is the voice length from the processor's mask. Trailing zeros cannot give it:
+        a recording may itself end in digital silence, which the prompt counts as voice frames.
         """
-        wav = self._trim_trailing_zeros(wav_1d)
-        total_samples = wav.numel()
         chunk = self.acoustic_encode_chunk_samples
+        wav = wav_1d[: n_frames * chunk]
+        total_samples = wav.numel()
 
         if total_samples == 0:
             return torch.zeros(0, 0)
 
         # One bf16 cast for the whole row instead of one per chunk.  The cast is elementwise, so
         # slicing it and zero-padding it below are bit-identical to casting each chunk (0.0 is
-        # exact in bf16); the trim above still runs on the fp32 samples.
+        # exact in bf16).
         wav = wav.to(torch.bfloat16)
 
         if total_samples <= chunk:
@@ -735,7 +727,9 @@ class TTVibeVoiceGenerator:
         latents_per_row = []
         try:
             for i in range(speech_tensors.shape[0]):
-                latents_per_row.append(self._encode_acoustic_latents(speech_tensors[i]))
+                latents_per_row.append(
+                    self._encode_acoustic_latents(speech_tensors[i], int(speech_masks[i].sum().item()))
+                )
         finally:
             # Everything after this — the connector, the LM prefill, the fused-frame captures —
             # allocates eagerly, so the encode capture must not still be live.
