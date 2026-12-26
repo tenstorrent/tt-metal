@@ -183,7 +183,7 @@ void kernel_main() {
             d::mark(SYNC, 7);
         }
     }
-    noc_async_full_barrier();
+    noc_async_write_barrier();  // not the reads: this NoC's are sdpa_b.cpp's
     st[0] = n;
     st[16] = gathers + 3 * LAYERS + HEAD;
 }

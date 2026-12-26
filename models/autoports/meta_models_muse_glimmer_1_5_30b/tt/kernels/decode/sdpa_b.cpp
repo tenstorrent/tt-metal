@@ -14,9 +14,11 @@ void kernel_main() {
     cb_push_back(d::PT, 1);
     d::await_inputs();
     ws::Stream s;
-    s.init(d::KRING, 4, P & 3);
+    uint32_t other = 0;  // every KVN1-th block comes over NoC1 (sdpa_n.cpp only writes there)
+    s.init(d::KRING, KVWIN, P & 3);
     for (uint32_t b = 0; b < 8; ++b) {
         s.noc[b] = get_noc_addr_from_bank_id<true>(b, 0);
+        s.noc1[b] = get_noc_addr_from_bank_id<true>(b, 0, 1);
     }
     // helper of a stream core: groups g0 .. g0 + n - 1 of gate and of up, read once the streams have nothing left to read (the
     // attention's activations are out: every weight of the layer before has been used)
@@ -27,7 +29,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
     const uint32_t gathers = st[0];
     if (n) {
-        w.tid0 = 5;
+        w.tid0 = 9;
         w.init(d::HRING, 4, vc);
         for (uint32_t e = 0; e < ne; ++e) {
             w.noc[e] = get_noc_addr_from_bank_id<true>(get_arg_val<uint32_t>(h + e), 0);
@@ -48,7 +50,8 @@ void kernel_main() {
                 *get_cb_tiles_received_ptr(d::KRING) += d::KVB / 64;
                 continue;
 #endif
-                s.block(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB, d::KVB);
+                other = other + 1 == KVN1 ? 0 : other + 1;
+                s.block(KVBANK(p), get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB, d::KVB, KVN1 && other == 0);
             }
         }
         if (n) {
@@ -67,5 +70,5 @@ void kernel_main() {
         }
     }
     st[0] = gathers + 3 * LAYERS + HEAD;
-    s.finish();
+    s.finish(true);
 }

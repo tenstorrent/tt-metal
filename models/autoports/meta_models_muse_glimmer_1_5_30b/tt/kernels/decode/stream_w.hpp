@@ -20,8 +20,10 @@ struct Stream {
     uint32_t n_issued = 0, n_done = 0;
     uint32_t units[16];  // per transaction id: units to push when it lands
     uint32_t pend_skip = 0;
-    uint64_t noc[8];  // DRAM endpoints (1, the 4 banks of streams 24 / 25, or all 8 for KV blocks)
-    uint32_t vc, cur_len = 0, cur_ep = 0xFF;
+    uint64_t noc[8];   // DRAM endpoints (1, the 4 banks of streams 24 / 25, or all 8 for KV blocks)
+    uint64_t noc1[8];  // the same on the other NoC, whose read command buffer the core's other RISC must leave alone
+    uint32_t vc, cur_len[2] = {0, 0}, cur_ep[2] = {0xFF, 0xFF};
+    uint32_t on[16];  // per transaction id: the NoC of the read
     uint32_t idle = 0;  // STALL: cycles with nothing in flight, waiting for ring space
 
     void init(uint32_t cb_, uint32_t window_, uint32_t vc_) {
@@ -35,7 +37,7 @@ struct Stream {
     }
     FORCE_INLINE bool retire() {
         const uint32_t t = tid0 + (n_done % window);
-        if (n_done == n_issued || !ncrisc_noc_read_with_transaction_id_flushed(noc_index, t)) {
+        if (n_done == n_issued || !ncrisc_noc_read_with_transaction_id_flushed(on[t], t)) {
             return false;
         }
         *get_cb_tiles_received_ptr(cb) += units[t];  // the CB's own write pointer is not used (pos is)
@@ -48,7 +50,7 @@ struct Stream {
         return used + need <= size / UNIT;
     }
     // one packet: endpoint e, bank address src, len bytes (a multiple of 64)
-    void chunk(uint32_t e, uint32_t src, uint32_t len) {
+    void chunk(uint32_t e, uint32_t src, uint32_t len, uint32_t other = 0) {
         const uint32_t n = len / UNIT + pend_skip;
         while (n_issued - n_done == window || !room(n)) {
             retire();
@@ -62,13 +64,16 @@ struct Stream {
 #endif
         }
         const uint32_t t = tid0 + (n_issued % window);
-        if (e != cur_ep || len != cur_len) {
-            noc_async_read_one_packet_set_state<true>(noc[e], len, vc);
-            cur_ep = e;
-            cur_len = len;
+        const uint64_t from = other ? noc1[e] : noc[e];
+        const uint32_t x = noc_index ^ other;
+        if (e != cur_ep[other] || len != cur_len[other]) {
+            noc_async_read_one_packet_set_state<true>(from, len, vc, x);
+            cur_ep[other] = e;
+            cur_len[other] = len;
         }
-        noc_async_read_set_trid(t);
-        noc_async_read_one_packet_with_state_with_trid<false, false>(noc[e], src, base + pos, t);
+        noc_async_read_set_trid(t, x);
+        noc_async_read_one_packet_with_state_with_trid<false, false>(from, src, base + pos, t, x);
+        on[t] = x;
         units[t] = n;
         issued += n;
         pend_skip = 0;
@@ -115,11 +120,11 @@ struct Stream {
         }
     }
     // one KV block (the ring holds a whole number of them)
-    void block(uint32_t bank, uint32_t src, uint32_t bytes) {
+    void block(uint32_t bank, uint32_t src, uint32_t bytes, uint32_t other) {
         contiguous(bytes);
         for (uint32_t left = bytes; left;) {
             const uint32_t len = left < BURST ? left : BURST;
-            chunk(bank, src, len);
+            chunk(bank, src, len, other);
             src += len;
             left -= len;
         }
@@ -129,10 +134,14 @@ struct Stream {
         while (n_done != n_issued) {
             retire();
         }
-        cur_ep = 0xFF;
+        cur_ep[0] = cur_ep[1] = 0xFF;
     }
-    void finish() {
+    void finish(bool both = false) {
         drain();
+        if (both) {
+            noc_async_read_set_trid(0, noc_index ^ 1);
+            noc_async_read_one_packet_set_state<true>(noc1[0], 64, 1, noc_index ^ 1);
+        }
         noc_async_read_set_trid(0);
         noc_async_read_one_packet_set_state<true>(noc[0], 64, 1);  // firmware's VC
     }
