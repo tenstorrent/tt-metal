@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <array>
 #include <map>
+#include <optional>
 #include <memory>
 #include <ostream>
 #include <random>
@@ -59,6 +60,12 @@ namespace unit_tests::compute::matmul {
 // Repeated num_blocks times
 // If K > 1 -> dest accumulation within each block
 // If num_blocks > 1 -> partials accumulation (either l1 accumulation or spill and reload)
+struct MatmulTolerance {
+    float rtol = 0.0f;
+    float atol = 0.0f;
+    double min_pcc = 0.0;
+};
+
 struct BlockedMatmulConfig {
     std::uint32_t M = 1;           // per-block rows (tiles)
     std::uint32_t K = 1;           // per-block inner dim (tiles)
@@ -73,6 +80,8 @@ struct BlockedMatmulConfig {
     tt::DataFormat in1_fmt = tt::DataFormat::Float16_b;
     tt::DataFormat out_fmt = tt::DataFormat::Float16_b;
     bool fp32_dest_acc_en = false;
+    // Per-element tolerance and PCC floor. Unset keeps the multi-block defaults chosen from out_fmt.
+    std::optional<MatmulTolerance> tolerance;
 };
 
 void create_CBs_for_fused_matmul(
@@ -219,7 +228,7 @@ void create_CBs_for_fused_matmul(
 
 // U(-1, +1) packed inputs (per in_fmt) and float views after quantization.
 // Trivial / constant stimulus is avoided so structural K-stride bugs are not
-// masked. M=K=N=1 is the single-tile case; larger (M, K, N) for single_block_matmul.
+// masked.
 struct MatmulStimulus {
     std::vector<std::uint32_t> packed_input0;
     std::vector<std::uint32_t> packed_input1;
@@ -308,10 +317,6 @@ MatmulStimulus make_matmul_stimulus(
     return out;
 }
 
-MatmulStimulus make_matmul_stimulus(tt::DataFormat in_fmt, std::uint32_t M, std::uint32_t K, std::uint32_t N) {
-    return make_matmul_stimulus(in_fmt, in_fmt, M, K, N);
-}
-
 // Host reference matmul over face-major tiles: output layout is M×N tiles × TILE_HW
 // elements per tile.
 std::vector<float> make_matmul_golden(
@@ -359,309 +364,6 @@ inline void dump_matmul_debug(
     tt::test_utils::print_vector_fixed_numel_per_row(dest_floats, tt::constants::TILE_WIDTH);
 }
 
-// Single-tile matmul. Inputs and output formats are programmable; default
-// (Float16_b in, Float16_b out, fp32_dest_acc_en=false) preserves the legacy
-// BF16 test semantics. Pass Fp8_e4m3 for the FP8 enablement variants on
-// Blackhole (see PR #40287/#41142 for the LLK family fix-up).  in0_fmt and
-// in1_fmt may differ for mixed-family verification (e.g. Float16_b A x Fp8 B).
-bool single_tile_matmul(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    tt::DataFormat in0_fmt = tt::DataFormat::Float16_b,
-    tt::DataFormat in1_fmt = tt::DataFormat::Float16_b,
-    tt::DataFormat out_fmt = tt::DataFormat::Float16_b,
-    bool fp32_dest_acc_en = false) {
-    bool pass = true;
-    CoreCoord core(0, 0);
-    const std::uint32_t in0_cb_index = 0;
-    const std::uint32_t in1_cb_index = 1;
-    const std::uint32_t out_cb_index = 16;
-    const std::uint32_t in0_tile_size = tt::tile_size(in0_fmt);
-    const std::uint32_t in1_tile_size = tt::tile_size(in1_fmt);
-    const std::uint32_t out_tile_size = tt::tile_size(out_fmt);
-
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Application Setup
-    ////////////////////////////////////////////////////////////////////////////
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    auto input0_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in0_tile_size},
-        {.page_size = in0_tile_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto input1_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in1_tile_size},
-        {.page_size = in1_tile_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto output_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = out_tile_size},
-        {.page_size = out_tile_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in0_tile_size, {{in0_cb_index, in0_fmt}})
-            .set_page_size(in0_cb_index, in0_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in1_tile_size, {{in1_cb_index, in1_fmt}})
-            .set_page_size(in1_cb_index, in1_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(out_tile_size, {{out_cb_index, out_fmt}})
-            .set_page_size(out_cb_index, out_tile_size));
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/reader_binary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = {in0_cb_index, in1_cb_index}});
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = {out_cb_index}});
-
-    tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/single_tile_compute.cpp",
-        core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = fp32_dest_acc_en, .compile_args = {in0_cb_index, in1_cb_index, out_cb_index}});
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Stimulus & Golden Generation
-    ////////////////////////////////////////////////////////////////////////////
-    const MatmulStimulus stimulus = make_matmul_stimulus(in0_fmt, in1_fmt, /*M=*/1, /*K=*/1, /*N=*/1);
-    const std::vector<float> golden_floats =
-        make_matmul_golden(stimulus.in0_floats, stimulus.in1_floats, /*M=*/1, /*K=*/1, /*N=*/1);
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Compile and Execute Application
-    ////////////////////////////////////////////////////////////////////////////
-    distributed::EnqueueWriteMeshBuffer(cq, input0_dram_buffer, stimulus.packed_input0, /*blocking=*/true);
-    distributed::EnqueueWriteMeshBuffer(cq, input1_dram_buffer, stimulus.packed_input1, /*blocking=*/true);
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {(std::uint32_t)input0_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)input1_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)1});
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {(std::uint32_t)output_dram_buffer->address(), (std::uint32_t)0, (std::uint32_t)1});
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Comparison Checking
-    ////////////////////////////////////////////////////////////////////////////
-    std::vector<std::uint32_t> dest_buffer_data;
-    distributed::EnqueueReadMeshBuffer(cq, dest_buffer_data, output_dram_buffer, /*blocking=*/true);
-    std::vector<float> dest_floats;
-    if (out_fmt == tt::DataFormat::Fp8_e4m3) {
-        dest_floats = fp8_to_floats(dest_buffer_data);
-    } else if (out_fmt == tt::DataFormat::Float16_b) {
-        dest_floats = bf16_to_floats(dest_buffer_data);
-    } else {
-        TT_FATAL(false, "single_tile_matmul: unsupported out_fmt {}", static_cast<int>(out_fmt));
-    }
-
-    // Tolerances under random U(-1, +1) stimulus: FP8 output tracks ~1/8
-    // quantization error; BF16 output (with default fp32_dest_acc=false uses
-    // BF16 dest accumulation, so per-element error grows with the K=32 inner
-    // dim) needs a few-percent slack.
-    float rtol = 0.05f;
-    float atol = 0.2f;
-    if (out_fmt == tt::DataFormat::Fp8_e4m3) {
-        rtol = 0.125f;
-        atol = 0.125f;
-    }
-    pass &= tt::test_utils::is_close_vectors<float>(
-        dest_floats, golden_floats, [&](float a, float b) { return tt::test_utils::is_close(a, b, rtol, atol); });
-    if (not pass) {
-        dump_matmul_debug(stimulus.in0_floats, stimulus.in1_floats, golden_floats, dest_floats);
-    }
-    return pass;
-}
-// Single-block matmul: blocking that still fits within Dst (no spill/reload).
-// Inputs and output formats are programmable; defaults preserve the legacy
-// BF16 test semantics.
-bool single_block_matmul(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    std::uint32_t M,
-    std::uint32_t K,
-    std::uint32_t N,
-    tt::DataFormat in_fmt = tt::DataFormat::Float16_b,
-    tt::DataFormat out_fmt = tt::DataFormat::Float16_b,
-    bool fp32_dest_acc_en = false) {
-    bool pass = true;
-    CoreCoord core(0, 0);
-    const std::uint32_t in0_cb_index = 0;
-    const std::uint32_t in1_cb_index = 1;
-    const std::uint32_t out_cb_index = 16;
-    const size_t in_tile_size = tt::tile_size(in_fmt);
-    const size_t out_tile_size = tt::tile_size(out_fmt);
-    const size_t in0_byte_size = M * K * in_tile_size;
-    const size_t in1_byte_size = K * N * in_tile_size;
-    const size_t out_byte_size = M * N * out_tile_size;
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Application Setup
-    ////////////////////////////////////////////////////////////////////////////
-    auto& cq = mesh_device->mesh_command_queue(0);
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-    auto input0_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in0_byte_size},
-        {.page_size = in0_byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto input1_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = in1_byte_size},
-        {.page_size = in1_byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-    auto output_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = out_byte_size},
-        {.page_size = out_byte_size, .buffer_type = tt::tt_metal::BufferType::DRAM},
-        mesh_device.get());
-
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in0_byte_size, {{in0_cb_index, in_fmt}})
-            .set_page_size(in0_cb_index, in_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(in1_byte_size, {{in1_cb_index, in_fmt}})
-            .set_page_size(in1_cb_index, in_tile_size));
-    tt_metal::CreateCircularBuffer(
-        program_,
-        core,
-        tt_metal::CircularBufferConfig(out_byte_size, {{out_cb_index, out_fmt}})
-            .set_page_size(out_cb_index, out_tile_size));
-
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/reader_binary_blocked.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = {in0_cb_index, in1_cb_index}});
-
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = {out_cb_index}});
-
-    tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unit_tests/matmul/multi_tile_compute.cpp",
-        core,
-        tt_metal::ComputeConfig{
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .compile_args = {in0_cb_index, in1_cb_index, out_cb_index, M * K, K * N, M * N, M, N, K}});
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Stimulus & Golden Generation
-    ////////////////////////////////////////////////////////////////////////////
-    const MatmulStimulus stimulus = make_matmul_stimulus(in_fmt, M, K, N);
-    const std::vector<float> golden_floats = make_matmul_golden(stimulus.in0_floats, stimulus.in1_floats, M, K, N);
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Compile and Execute Application
-    ////////////////////////////////////////////////////////////////////////////
-    distributed::EnqueueWriteMeshBuffer(cq, input0_dram_buffer, stimulus.packed_input0, /*blocking=*/true);
-    distributed::EnqueueWriteMeshBuffer(cq, input1_dram_buffer, stimulus.packed_input1, /*blocking=*/true);
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {(std::uint32_t)input0_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)input1_dram_buffer->address(),
-         (std::uint32_t)0,
-         (std::uint32_t)1,              // num_blocks
-         (std::uint32_t)M * K,          // in0_block_tile_cnt
-         (std::uint32_t)K * N,          // in1_block_tile_cnt
-         (std::uint32_t)in0_byte_size,  // in0_block_size_bytes
-         (std::uint32_t)in1_byte_size});
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {(std::uint32_t)output_dram_buffer->address(), (std::uint32_t)0, (std::uint32_t)M * N});
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Comparison Checking
-    ////////////////////////////////////////////////////////////////////////////
-    std::vector<std::uint32_t> dest_buffer_data;
-    distributed::EnqueueReadMeshBuffer(cq, dest_buffer_data, output_dram_buffer, /*blocking=*/true);
-    std::vector<float> dest_floats;
-    // Tolerances under random U(-1, +1) stimulus. FP8 output: ~1/8
-    // quantization plus deeper accumulation rounding for K>1. BF16 output
-    // (default fp32_dest_acc=false uses BF16 dest accumulation, so per-element
-    // error grows with K * TILE_WIDTH inner-dim length) needs a few-percent
-    // slack. PCC backstop catches structural mis-permutations that pointwise
-    // tolerances would let slip.
-    float rtol = 0.05f;
-    float atol = (K > 1) ? 0.4f : 0.2f;
-    double min_pcc = 0.99;
-    if (out_fmt == tt::DataFormat::Fp8_e4m3) {
-        dest_floats = fp8_to_floats(dest_buffer_data);
-        rtol = 0.125f;
-        atol = (K > 1) ? 0.25f : 0.125f;
-        min_pcc = (K > 1) ? 0.98 : 0.99;
-    } else if (out_fmt == tt::DataFormat::Float16_b) {
-        dest_floats = bf16_to_floats(dest_buffer_data);
-    } else {
-        TT_FATAL(false, "single_block_matmul: unsupported out_fmt {}", static_cast<int>(out_fmt));
-    }
-
-    pass &= tt::test_utils::is_close_vectors<float>(
-        dest_floats, golden_floats, [&](float a, float b) { return tt::test_utils::is_close(a, b, rtol, atol); });
-    pass &= check_pcc(dest_floats, golden_floats, min_pcc);
-    if (not pass) {
-        dump_matmul_debug(stimulus.in0_floats, stimulus.in1_floats, golden_floats, dest_floats);
-    }
-    return pass;
-}
 // blocked matmul has blocking on output, spill/reloads or does l1 accumulation using intermediate
 bool blocked_matmul(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const BlockedMatmulConfig& cfg) {
     const std::uint32_t M = cfg.M;
@@ -975,7 +677,13 @@ bool blocked_matmul(const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     // For BF16 output: per-element close (tight tolerances are realistic).
     // For FP8 output: per-element checks are not meaningful — FP8 quantization compounds
     // across blocks. PCC is the structural-correctness backstop.
-    if (out_fmt == tt::DataFormat::Fp8_e4m3) {
+    if (cfg.tolerance.has_value()) {
+        const MatmulTolerance& tol = *cfg.tolerance;
+        pass &= tt::test_utils::is_close_vectors<float>(dest_floats, golden_floats, [&](float a, float b) {
+            return tt::test_utils::is_close(a, b, tol.rtol, tol.atol);
+        });
+        pass &= check_pcc(dest_floats, golden_floats, tol.min_pcc);
+    } else if (out_fmt == tt::DataFormat::Fp8_e4m3) {
         pass &= check_pcc(dest_floats, golden_floats, /*min_pcc=*/0.95);
     } else {
         const float rtol = 0.05f;
@@ -985,6 +693,55 @@ bool blocked_matmul(const std::shared_ptr<distributed::MeshDevice>& mesh_device,
         pass &= check_pcc(dest_floats, golden_floats, /*min_pcc=*/0.99);
     }
     return pass;
+}
+
+// Tolerance of a single-block matmul under U(-1, +1) stimulus. FP8 output tracks its ~1/8 quantization, plus
+// deeper accumulation rounding for K > 1. BF16 output with a BF16 Dest accumulates in BF16, so the error grows with
+// the K * TILE_WIDTH inner dimension. PCC catches the mis-permutations a pointwise check lets slip.
+MatmulTolerance single_block_tolerance(tt::DataFormat out_fmt, std::uint32_t K) {
+    if (out_fmt == tt::DataFormat::Fp8_e4m3) {
+        return {.rtol = 0.125f, .atol = (K > 1) ? 0.25f : 0.125f, .min_pcc = (K > 1) ? 0.98 : 0.99};
+    }
+    return {.rtol = 0.05f, .atol = (K > 1) ? 0.4f : 0.2f, .min_pcc = 0.99};
+}
+
+// Single-block matmul: one block that fits in Dest, so no spill/reload. Defaults keep the BF16 semantics.
+bool single_block_matmul(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    std::uint32_t M,
+    std::uint32_t K,
+    std::uint32_t N,
+    tt::DataFormat in_fmt = tt::DataFormat::Float16_b,
+    tt::DataFormat out_fmt = tt::DataFormat::Float16_b,
+    bool fp32_dest_acc_en = false) {
+    return blocked_matmul(
+        mesh_device,
+        BlockedMatmulConfig{
+            .M = M,
+            .K = K,
+            .N = N,
+            .in0_fmt = in_fmt,
+            .in1_fmt = in_fmt,
+            .out_fmt = out_fmt,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .tolerance = single_block_tolerance(out_fmt, K)});
+}
+
+// Single-tile matmul. in0_fmt and in1_fmt may differ, e.g. Float16_b A x Fp8 B.
+bool single_tile_matmul(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    tt::DataFormat in0_fmt = tt::DataFormat::Float16_b,
+    tt::DataFormat in1_fmt = tt::DataFormat::Float16_b,
+    tt::DataFormat out_fmt = tt::DataFormat::Float16_b,
+    bool fp32_dest_acc_en = false) {
+    return blocked_matmul(
+        mesh_device,
+        BlockedMatmulConfig{
+            .in0_fmt = in0_fmt,
+            .in1_fmt = in1_fmt,
+            .out_fmt = out_fmt,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .tolerance = single_block_tolerance(out_fmt, 1)});
 }
 
 // Resident-block matmul: out[rt x ct] = in0[rt x kt] * in1[kt x ct] in one dest acquire, through
@@ -1338,33 +1095,21 @@ void run_tiny_matmul(
 }  // namespace unit_tests::compute::matmul
 
 TEST_F(LLKMeshDeviceFixture, TensixTestSingleCoreSingleTileComputeMatmul) {
-    if (arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "single_tile_matmul test is not supported on Quasar";
-    }
     for (auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::matmul::single_tile_matmul(device));
     }
 }
 TEST_F(LLKMeshDeviceFixture, TensixTestSingleCoreSingleBlockSingleTileComputeMatmul) {
-    if (arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "single_block_matmul test is not supported on Quasar";
-    }
     for (auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::matmul::single_block_matmul(device, 1, 1, 1));
     }
 }
 TEST_F(LLKMeshDeviceFixture, TensixTestSingleCoreSingleBlockSingleTileAccumulationComputeMatmul) {
-    if (arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "single_block_matmul test is not supported on Quasar";
-    }
     for (auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::matmul::single_block_matmul(device, 1, 2, 1));
     }
 }
 TEST_F(LLKMeshDeviceFixture, TensixTestSingleCoreSingleBlockSingleTileNoAccumulationComputeMatmul) {
-    if (arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "single_block_matmul test is not supported on Quasar";
-    }
     for (auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::matmul::single_block_matmul(device, 2, 1, 2));
     }
