@@ -9,11 +9,12 @@ as a difference; then the forced run, which overwrites it; then prefill again: t
 stress=N: then N chunks of mixed sizes, texts, starts and lengths with decode steps between some, for hangs that come once in many
 chunks. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang. The
 first case's prompt must give the same logits before and behind them."""
-import json, os, subprocess, sys, time
+import os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tests import p_dump
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
@@ -64,9 +65,7 @@ def stress(m, u, p, text, n, sizes, rounds):
     beat = os.environ.get("P_BEAT") or f"/tmp/p_beat_{os.getpid()}"
     say = lambda line: open(beat, "w").write(line)
     say("start")
-    what = json.dumps(dict(xdefs=c.mlp.xdefs, readers=c.mlp.readers, workers=c.mlp.workers))
-    here = os.path.dirname(os.path.abspath(__file__))
-    dump = subprocess.Popen([sys.executable, "-u", here + "/p_dump.py", beat, "40", hex(u.d.arena.l1.buffer_address()), beat + ".npz", what])
+    dump = p_dump.start(c, u.d.arena.l1, beat)
 
     def first():
         ids = texts[names.index(text)]

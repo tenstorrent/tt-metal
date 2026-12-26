@@ -145,6 +145,12 @@ def main(first, last, T, text, used_tokens=None):
             elif name == "boundary" and seen[l] == last - 1:
                 report("residual behind the attention", l, residual(x(), f, R), gold("resid_mid"))
 
+        if os.environ.get("P_LOSE_TASK"):  # a stop on purpose, to try tests/p_dump.py: the job has to be ended by its watchdog
+            from models.autoports.tencent_hy4_1_flash.tests import p_dump
+
+            beat = os.environ["P_BEAT"]
+            open(beat, "w").write(f"start, ticket {os.environ['P_LOSE_TASK']} will be lost")
+            p_dump.start(c, st.l1, beat, 20)
         st.fill(mem)
         c.run(each, lambda l, name: print(f"layer {l} {name}", flush=True))  # the last line of a run that hangs
         used = lambda: ttnn.get_memory_view(m, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank * 8

@@ -106,7 +106,10 @@ void kernel_main() {
             fetch_add(at(B, WK, B + C_TICKET), B + C_RET);
             noc_async_atomic_barrier();
             fetch_add_end();
-            const uint32_t t = fetched(B + C_RET, late);
+            uint32_t t = fetched(B + C_RET, late);
+#ifdef P_LOSE_TASK  // tests only: what a stale answer would do
+            if (t == P_LOSE_TASK && taken) t = tick[(taken - 1) % HDRS];
+#endif
             if (t >= ntask) {
                 fin = true;
                 volatile uint32_t* h = hdr(B, taken);
