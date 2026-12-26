@@ -1,4 +1,4 @@
-Status: current: 16-user program, prefill at 512 and 2048 tokens, repeat of the 32K run | started at: 2026-12-26T03:41:00Z | next: GPQA-10 and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: server with 16 users and prefill at 128 tokens (determinism with 16 requests, 100 prompts in a row, GPQA-10); an unexplained prefill hang seen once in the 128+512 test | started at: 2026-12-26T04:38:00Z | next: soak of prefill at 128 and 512, then two short SWE-bench Pro tasks; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -90,3 +90,10 @@ real routes of four texts (layers 1, 2, 5, 11), 140-154 in the last layer of the
 | 1048576 | 117.5 | 136 | 8.5 | 22.5-25.5 | 0.19-0.22 |
 
 At 1M the first sparse version selects for one user after the other; 16 users at 1M do not fit in the KV pool anyway (1.5M tokens).
+
+## Open defect: prefill hang (first seen 2026-12-26, about 04:15Z)
+
+The whole-model test with chunks of 128 and 512 tokens stopped once in a trace run after capture: all eight readers number 0 of the
+experts stage waited for requests. Cause not known. A first guess (a task number read before the atomic's answer was in L1) is not
+supported: 0 late answers in 30492 task draws and 491520 rows; the check against it (2daf31a9dd6) stays as a safeguard. No hang seen
+at 128 tokens alone, which is served by default. Under test: 600 mixed chunks with and without the safeguard, 100 served prompts.
