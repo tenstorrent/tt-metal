@@ -233,9 +233,11 @@ prompts, compared with the first pass. One wrong token or a wait that gives up f
 | 0c4763cf7d0 | on, 2.77 tokens a round of 13.2 ms | 30 min | 50,476 | 54,480 | 1,399, 116 of them whole with 1,515 steps between their calls | 0 | 37 |
 
 Prefill's paths that no test had judged one by one (125cdc9e685, 1226_215557_p_paths; the kernels read for them, list in PREFILL.md): prompts of 6 to 135 tokens, last chunks with 6 to 64 real tokens, chunks of 128
-and 512 behind 32,768, starts at 256, 6,400, 7,168 and 7,936 as behind a cached prefix, one repeated token. Prefilled against forced decode KL 0.0000 to 0.0035, against fp32 as close as decode (0.0006 to 0.031 on
+and 512 behind 32,768, starts at 256, 6,400, 7,168 and 7,936 as behind a cached prefix. Prefilled against forced decode KL 0.0000 to 0.0035, against fp32 as close as decode (0.0006 to 0.031 on
 code, 0.0031 to 0.0070 on own_swe32k), repeats bit for bit equal where a prompt ran more than once (the five own_swe32k prompts ran once). The job ended with rc 1, not complete: its last case, own_131k at 130,304 (later portions of scores, wrap of the score ring, against
-fp32), found no reference logits on disk, so that path is not judged yet; it is repeated when the reference is there. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
+fp32), found no reference logits on disk, so that path is not judged yet; it is repeated when the reference is there. Paired over the 3,508 positions of the own_swe32k cases, prefilled minus forced decode is -0.00007 (95% -0.00040 to +0.00027). Also open until then: a chunk
+of 512 that needs a second portion of scores (from 39,936). One token repeated 120 and 2,100 times ran without a stop and with equal repeats, but its next token is certain whatever is attended to, so equal scores at the cut
+are not judged by it. No kernel counts its paths yet: that a case takes its path is concluded from its lengths. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
 
 ## Changes outside the model folder
 
