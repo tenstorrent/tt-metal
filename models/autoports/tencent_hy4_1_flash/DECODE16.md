@@ -135,6 +135,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form, 16 different texts: 21.75 ms at 32K, 23.36 at 4K, 33.07 at 1M (first version 29.63, 30.46, 117.5) |
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
+| Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the
