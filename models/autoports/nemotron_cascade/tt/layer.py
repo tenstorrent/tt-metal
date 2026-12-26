@@ -70,6 +70,7 @@ def run(
     union_wave=None,
     trim_union=None,
     union_gate=None,
+    omit_padding=False,
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
@@ -327,6 +328,9 @@ def run(
         defines.append(("PAIR_READ", str(pair_read)))
     if early_collect:
         defines.append(("EARLY_COLLECT", "1"))
+    if omit_padding:
+        assert batch == 16 and route_union and metadata is not None
+        defines.append(("OMIT_PADDING", "1"))
     if union_gate:
         assert route_union and batch == 16 and union_gate in (1, 2, 3)
         if union_gate & 1:

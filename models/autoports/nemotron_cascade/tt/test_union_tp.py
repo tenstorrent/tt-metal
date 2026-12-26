@@ -15,7 +15,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, batch=16):
+def test(mesh, batch=16, padding=False):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
@@ -40,10 +40,17 @@ def test(mesh, batch=16):
     ]
     if batch == 1:
         cases = list(range(5))
+    if padding:
+        assert batch == 16
+        cases = [False, True]
+        order = torch.randperm(16, generator=torch.Generator().manual_seed(4102))
+        metadata = ttnn.to_device(host_tensor(mesh, torch.zeros(1, 32, dtype=torch.int32)), mesh)
     traces = []
 
     def step(cfg, profile=False):
-        if batch == 16:
+        if padding:
+            tuning = dict(omit_padding=cfg, metadata=metadata)
+        elif batch == 16:
             split, ring, gate, active = cfg
             tuning = dict(split=split, decode_ring=ring, union_gate=gate, active_math=active)
         else:
@@ -71,9 +78,20 @@ def test(mesh, batch=16):
         return torch.stack(actual)
 
     def set_inputs(valid):
+        if padding:
+            meta = torch.full((16, 2), -1, dtype=torch.int32)
+            meta[order[:valid], 0] = torch.arange(valid, dtype=torch.int32)
+            meta[order[:valid], 1] = 32
+            ttnn.copy_host_to_device_tensor(host_tensor(mesh, meta.reshape(1, -1)), metadata)
         for i, layer in zip(ids, layers, strict=True):
             x = torch.zeros(32, 2688)
-            x[:valid] = data[i, ::4][:valid]
+            if padding:
+                # Identical but nonzero inputs model duplicate padded requests.
+                # Rows may be interspersed with active ones.
+                x[:16] = data[i, 126]
+                x[order[:valid]] = data[i, ::4][:valid]
+            else:
+                x[:valid] = data[i, ::4][:valid]
             host = ttnn.from_torch(
                 x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
             )
@@ -102,7 +120,10 @@ def test(mesh, batch=16):
             finally:
                 ttnn.end_trace_capture(mesh, trace, cq_id=0)
             traces.append(trace)
-        for valid in (16, 5, 0) if batch == 16 else (1, 0):
+        sizes = (16, 5, 0) if batch == 16 else (1, 0)
+        if padding:
+            sizes = (16, 15, 8, 5, 2, 1, 0)
+        for valid in sizes:
             set_inputs(valid)
             step(cases[0])
             ref = read()
@@ -113,7 +134,11 @@ def test(mesh, batch=16):
                     ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
                     samples.append((time.perf_counter() - start) * 1e3)
                 current = read()
-                torch.testing.assert_close(current, ref, rtol=0, atol=0)
+                if padding:
+                    assert current.isfinite().all()
+                    torch.testing.assert_close(current[:, order[:valid]], ref[:, order[:valid]], rtol=0, atol=0)
+                else:
+                    torch.testing.assert_close(current, ref, rtol=0, atol=0)
                 print(f"TP B{batch}", valid, cfg, "24 layers ms", round(statistics.median(samples), 4), flush=True)
     finally:
         for trace in traces:
@@ -125,6 +150,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch", type=int, choices=(1, 16), default=16)
+    parser.add_argument("--padding", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -135,6 +161,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev, args.batch)
+        test(dev, args.batch, args.padding)
     finally:
         ttnn.close_mesh_device(dev)

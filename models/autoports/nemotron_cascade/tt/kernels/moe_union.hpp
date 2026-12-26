@@ -5,6 +5,16 @@
 // One router per row. Exchange disjoint dense 130-way gate vectors and
 // membership bitsets. The root issues groups of six or eight unique expert slices.
 inline void expert_exchange(uint32_t core, uint32_t base) {
+#ifdef OMIT_PADDING
+    // The selector scratch occupies the first 896 B. The final 128-byte
+    // metadata record is stable until the sampler at the end of the step.
+    const uint32_t meta = get_write_ptr(9) + 1024;
+    if (core == 0) {
+        const InterleavedAddrGen<true> record = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
+        noc_async_read_page(0, record, meta);
+        // The following bias barrier completes both reads.
+    }
+#endif
 #ifdef SPLIT_GATE
     if (core < BATCH_SIZE * 4) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
@@ -71,7 +81,19 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         uint32_t count = 0;
         for (uint32_t word = 0; word < 5; word++) {
             uint32_t mask = 0;
+#ifdef OMIT_PADDING
+            // Shared slices 128 and 129 are unconditional. Even an
+            // all-padding capture needs a well-formed final wave.
+            if (word == 4) {
+                mask = 3;
+            }
+#endif
             for (uint32_t row = 0; row < BATCH_SIZE; row++) {
+#ifdef OMIT_PADDING
+                if (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[2 * row + 1] == 0xffffffffu) {
+                    continue;
+                }
+#endif
                 mask |= reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gates + 320 * row + 288)[word];
             }
             while (mask) {
