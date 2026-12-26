@@ -57,6 +57,33 @@ repos:
       # Override on the same line:  with pytest.raises(...):  # allow-pytest.raises: <why>
 - repo: local
   hooks:
+    # Device code compiles the same for the simulator as for silicon (#64596). The excluded files still have a reference
+    # and aren't checked, so don't add more there. A file leaves the list when its last reference goes; the list goes
+    # once it is empty.
+    - id: no-ttsim-compile-switch
+      name: "No simulator-specific code paths: don't add TT_METAL_TTSIM (#64596)"
+      language: pygrep
+      entry: 'TT_METAL_TTSIM'
+      exclude: |
+        (?x)^(
+          \.pre-commit-config\.yaml|
+          releases/.*|
+          tt_metal/hw/firmware/src/tt-2xx/dm\.cc|
+          tt_metal/hw/inc/api/dataflow/noc\.h|
+          tt_metal/hw/inc/internal/tensor/generated_noc_addr\.h|
+          tt_metal/hw/inc/internal/tensor/transfer_noc_addr\.h|
+          tt_metal/llrt/hal/tt-2xx/quasar/qa_hal\.cpp|
+          tt_metal/tt-llk/tests/helpers/include/barrier\.h|
+          tt_metal/tt-llk/tests/helpers/include/boot\.h|
+          tt_metal/tt-llk/tests/helpers/include/counters\.h|
+          tt_metal/tt-llk/tests/helpers/src/brisc\.cpp|
+          tt_metal/tt-llk/tests/helpers/src/trisc\.cpp|
+          tt_metal/tt-llk/tests/python_tests/helpers/test_config\.py|
+          tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal_lib/pack_common\.h|
+          ttnn/cpp/ttnn/operations/experimental/quasar/transpose/device/kernels/dataflow/writer_unary_transpose_wh_sharded_rm\.cpp
+        )$
+- repo: local
+  hooks:
     # models/tt_transformers moved to models/ttt_compat. Its import path is aliased
     # (models/tt_transformers/__init__.py), but nothing else is: a file path into the old
     # folder fails at run time, or in pytest with exit code 4.
