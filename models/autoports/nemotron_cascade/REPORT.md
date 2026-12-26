@@ -1,4 +1,4 @@
-Current item — reconstruct served sweep floors and per-user rates | 2026-12-26T16:33:14Z | Next — recurrent placement and prompt transfer results | B1 32768 DRAM 61.34%
+Current item — recurrent placement and prompt transfer results | 2026-12-26T16:36:35Z | Next — verify physical floors on 65950df9335 | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -1308,3 +1308,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 20261226-162417-65950df9335 exact HTTP teacher diagnostic, 427.070 s. Complete 83-turn comparison, 246.240 s across 19449 positions including 19366 forced host decode steps. Zero differences vs db4ecd5fea7 in all 131072 columns of every logit row. Of those, 63963136 through the full Pro turn matched the adapter, top 481/488, mean/p95 KL .000768415/.00401925 against fp32. Original BF16 vocabulary paired replay started at 16:31:24. Interim 198-question trial queued with 65950df9335 and harness d3996274d7d after the real-prefix comparisons.
 * Served evidence estimate .22 h. Combine the five warm point observations, the schedule for 1 and 16 clients and both mixed waves. At near-limit lengths input plus requested output exceeds the configured maximum. Record the rejection condition at the requested length, the legal 1048448+128 alternative and the single-user 1048575+1 endpoint. Validate both aggregate rates and live row counts from the actual logs. Use the per-layer tile sizes emitted with the physical sweep for both mixed precision choices.
+
+* serving.grid verified both past point and mixed runs. The same five-point aggregation reproduces 189.888 and 212.911 tokens/s with zero host steps among 635 each. On db4ecd5fea7 matching route replay, 90.4261 experts/layer, 22.674 ms weight floor plus 3.124 ms decode vs 54.401 ms observed. On 65950df9335, 43.776–45.121 ms individual TTFT. Synchronized and staggered arrivals respectively waited 19.119 and 9.281 s for a slot then 4.922 and 6.713 s. Minimum existing user rates from slot release to new first token were 15.090 and 14.002 tokens/s. No host samples in 1156 and 1029 steps.

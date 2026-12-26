@@ -17,7 +17,7 @@ MIXED_TILE = (2048 + 15 * 1088) // 16
 KV_PER_SLOT_TOKEN = decode(1, 1, [TOP] * MOE)["KV"]
 
 
-def records(folder):
+def records(folder, storage=None):
     timings = read(folder / "step_timing.bin")
     seen = set()
     for step, context, *unions in UNION.iter_unpack((folder / "expert_unions.bin").read_bytes()):
@@ -28,7 +28,7 @@ def records(folder):
         batch = sample["active"]
         assert 1 <= batch <= sample["batch"] and 0 <= context <= batch * 1048576 and not sample["host"]
         assert all(TOP <= n <= TOP * batch for n in unions)
-        parts = decode(batch, 0, unions, head_tile=MIXED_TILE)
+        parts = decode(batch, 0, unions, **(storage or {"head_tile": MIXED_TILE}))
         parts["KV"] = KV_PER_SLOT_TOKEN * context
         sample.update(bytes=sum(parts.values()), kv=context, experts=sum(unions))
     if seen != {i for i, s in timings.items() if not s["host"]}:
@@ -55,8 +55,8 @@ def describe(measurements):
     )
 
 
-def report(path):
-    timings = records(path.parent)
+def report(path, storage=None):
+    timings = records(path.parent, storage)
     phases = [json.loads(x) for x in path.with_name("validation.jsonl").read_text().splitlines()]
     start, end = [p for p in phases if p["test"] == path.stem]
     assert start["status"] is None and end["status"] == 0
