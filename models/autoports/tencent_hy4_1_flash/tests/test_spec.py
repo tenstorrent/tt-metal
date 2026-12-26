@@ -3,6 +3,7 @@
   python tests/test_spec.py 0-4 [text] [long|model] [one] [twice] [time] [stages] [pool] [ram]     these layers between embedding and LM head
   python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N] [at=p,q]     several texts; layers: the N worst positions, or these, layer by layer
   python tests/test_spec.py 0-41 long32k far=32512 ram [stages]     pass times at this position, and KL there
+  python tests/test_spec.py 0-41 own_quantum,mixed4k groups ram     from 2048 on: groups that the pass and the one-user program choose, and their logits' error
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
   python tests/test_spec.py 0-41 own ram      the served model's own four texts to their end, 4 and 5 rows a pass as served, against the serving bounds. The KL by
                                               position goes to <work>/spec/own_pass.npz; tests/spec_pair.py pairs it with the one-user program's (no boards)
@@ -57,7 +58,7 @@ def main(layers, texts, a):
     ck = Checkpoint()
     tab = E.Tables() if "ram" in a else E.Tables(ram=False, populate=False, keep_warm=0)
     span = (2040, 2150) if "long" in a else (2440, 2520) if "model" in a else (0, 80)
-    blocks, rng = 17 if "own" in a else 12, np.random.default_rng(0)
+    blocks, rng = 17 if {"own", "groups"} & set(a) else 12, np.random.default_rng(0)
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         t0 = time.time()
         far = [int(x[4:]) for x in a if x.startswith("far=")]
@@ -80,6 +81,11 @@ def main(layers, texts, a):
             return
         if "own" in a:
             own_texts(v)
+            one.close()
+            return
+        if "groups" in a:
+            for i, name in enumerate(texts):
+                groups(one, v, name, i)
             one.close()
             return
         for text in texts:
@@ -375,6 +381,78 @@ def own_texts(v):
     d, e = 100 * (b.mean() - a.mean()), 196 * np.sqrt(a.var() / len(a) + b.var() / len(b))
     print(f"RES own_* together, KL below 2048 {kl[pos < 2048].mean():.4f}, from 2048 on {kl[pos >= 2048].mean():.4f}")
     check("own_* together: top-1 from 2048 on at most 1 point worse than below", d >= -1, f"{100 * a.mean():.2f} of {len(a)}, {100 * b.mean():.2f} of {len(b)}; difference {d:+.2f} points, 95% interval {d - e:+.2f} to {d + e:+.2f}")
+
+
+def groups(one, v, name, slot):
+    """both programs over a text (the pass: 4 and 5 rows); from 2048 on the KL and the relative error of the logits (their mean removed) at every position with a
+    reference, and at every 20th the groups chosen in layer 41, against each other and the reference's: fp32 where its stages are kept, else ref/spec_own.py's
+    state, which has the devices' weight formats"""
+    g, m, d = Golden(name), v.m, one.d
+    tok, n = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int), len(g.tokens)
+    at = {int(p): i for i, p in enumerate(np.asarray(g.logit_positions())) if p >= 2048}
+    look, table = list(range(2050, n, 20)), lambda s: {int(b): k for k, b in enumerate(d.table[s, : (n - 1) // 256 + 1])}
+    try:
+        sel, src = g.stage(41, "index_selected").numpy(), "fp32"
+    except FileNotFoundError:
+        sel, src = torch.load(WORK / "spec" / "own" / f"{name}.pt", weights_only=False, mmap=True)["sel"][-1].numpy(), "fp32 with the devices' weight formats"
+    want = {p: set(sel[p][sel[p] >= 0].tolist()) - {p // 4} for p in look}
+    ids = lambda x, inv, c: {(inv.get(int(y) >> 4, -9999) * 16 + (int(y) & 15)) * 4 + c for y in x}
+    got, out, p, k = ({}, {}), ({}, {}), 0, 0
+
+    def judge(w, q, x):
+        r = np.asarray(g.logits()[[at[q]]])[0].astype(np.float64)
+        e, y = x.astype(np.float64) - r, r - r.mean()
+        out[w][q] = float(np.asarray(metrics.compare(r[None].astype(np.float32), x[None])[0])[0]), float(np.linalg.norm(e - e.mean()) / np.linalg.norm(y))
+
+    while p < n:
+        q = min((4, 5)[k % 2], n - p)
+        v.block(tok[p : p + q + 2], p, slot)
+        v.step()
+        ttnn.synchronize_device(m)
+        if v.trace is None:
+            v.capture()
+        if any(p + i in at for i in range(q)):
+            x = v.read_logits()
+            for i in range(q):
+                if p + i in at:
+                    judge(0, p + i, x[i])
+        if any(p + i in want for i in range(q)):
+            mem = [ttnn.to_torch(x).numpy().reshape(8, 8, -1) for x in ttnn.get_device_tensors(v.d.lists)]  # [row, bank = the drafter's layer, words]
+            for i in range(q):
+                if p + i in want:
+                    got[0][p + i] = set().union(*(ids(x[i, 4, 4 : 4 + x[i, 4, 0]], table(slot), c) for c, x in enumerate(mem))) - {(p + i) // 4}
+        p, k = p + q, k + 1
+    print(f"{name}: pass done", flush=True)
+    for p in range(n):
+        if p % 256 == 0:
+            print(f"{name}: one user at {p}", flush=True)  # the job's watchdog wants a sign of life
+        one.force(tok[p : p + 3], p, slot + 2)
+        one.step()
+        if one.trace is None:
+            ttnn.synchronize_device(m)
+            one.capture()
+        if p in at:
+            ttnn.synchronize_device(m)
+            judge(1, p, one.d.read_logits())
+        if p in want:
+            ttnn.synchronize_device(m)
+            res = set()
+            for c, x in enumerate(ttnn.get_device_tensors(d.l1)):
+                x = ttnn.to_torch(x).numpy().reshape(110, -1)[d.ix[d.r.d[0]]]
+                res |= ids(x[(S.DBLK + S.LST) // 4 :][: int(x[(S.DBLK + S.HDR2) // 4])], table(slot + 2), c)
+            got[1][p] = res - {p // 4}
+    miss = np.array([[len(want[p] - got[0][p]), len(want[p] - got[1][p]), len(got[0][p] - got[1][p]), len(got[0][p]), len(got[1][p])] for p in look])
+    check(f"{name}: 511 groups before the own one, both programs", (miss[:, 3:] == 511).all(), str(sorted(set(miss[:, 3].tolist() + miss[:, 4].tolist()))[:6]))
+    diff = miss[:, 0] - miss[:, 1]
+    print(f"RES {name}, layer 41, {len(look)} positions, reference {src}: groups of the reference missed, mean: pass {miss[:, 0].mean():.2f}, one user {miss[:, 1].mean():.2f}, difference {diff.mean():+.2f} +- {1.96 * diff.std() / len(diff) ** 0.5:.2f}; "
+          f"pass and one user differ in {miss[:, 2].mean():.2f} (most {miss[:, 2].max()})", flush=True)
+    pos = np.array(sorted(at))
+    a, b = (np.array([out[w][int(p)] for p in pos]) for w in (0, 1))
+    for i, what in ((0, "KL to fp32"), (1, "relative error of the logits")):
+        e = a[:, i] - b[:, i]
+        runs = [x.mean() for x in np.array_split(e, max(2, len(e) // 32))]
+        print(f"RES {name}, 2048 on, {len(pos)} positions, {what}: pass {a[:, i].mean():.5f}, one user {b[:, i].mean():.5f}, difference {e.mean():+.5f} +- {1.96 * np.std(runs, ddof=1) / len(runs) ** 0.5:.5f}, median {np.median(e):+.6f}, pass worse at {100 * (e > 0).mean():.1f} %", flush=True)
+    np.savez(WORK / "spec" / f"groups_{name}.npz", pos=pos, out_pass=a, out_one=b, look=np.array(look), miss=miss)
 
 
 def score_text(one, v, g, name, n):
