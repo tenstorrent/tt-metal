@@ -3,7 +3,8 @@
 // For size: the five kernels of a W core share 69 KB, and this one mostly waits. Saves 2 KB
 #pragma GCC optimize("Os")
 #include "u_dm.hpp"
-#if HAS_DSA
+#include "u_dsa.hpp"
+#if HAS_DSA == 1
 #include "d_dm.h"
 #endif
 using namespace d16;
@@ -13,7 +14,7 @@ void kernel_main() {
     U_WHO(DM1);
     const uint32_t w = get_arg_val<uint32_t>(0), r = w & 3, bank = w >> 2;
     const uint32_t hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t &eng = cnt[0], &swa = cnt[1], &jobs = cnt[2];
+    uint32_t &eng = cnt[0], &swa = cnt[1], &jobs = cnt[2], &ko = cnt[3];
     (void)jobs;
     const uint32_t users = 1 + OWN + 4 + U;
     auto kcore = [&](uint32_t u) { return get_arg_val<uint32_t>(1 + OWN + 4 + u); };
@@ -131,7 +132,63 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(get_arg_val<uint32_t>(users + u), B + S_QS), 1);
             }
-#if HAS_DSA
+#if HAS_DSA == 2
+            if (kind == DSA) {  // u_dsa.hpp: every user's core gets its row of all results, and brings the user's o
+                auto ucore = [&](uint32_t u) { return get_arg_val<uint32_t>(users + u); };
+                take(H);
+                to_owners(LATD, 1, DKV);  // the token's latent, rotary part, key, head weights
+                take(H);
+                {  // index query: 64 values of this bank, the readers' parts below each other
+                    Tx tx;
+                    tx.begin(64);
+                    for (uint32_t i = 0; i < U; ++i) {
+                        const uint32_t u = (i + w) % U, core = Tx::core(ucore(u));
+                        for (uint32_t f = 0; f < 4; ++f) tx.send(core, B + DIQ + f * 1024 + u * 64, B + UIQ + bank * 1024 + r * 256 + f * 64);
+                    }
+                    tx.end();
+                    noc_async_writes_flushed();
+                    for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(ucore(u), B + S_UIQ), 1);
+                }
+                take(H);  // the head's query: its plain part goes to the bank
+                if (r < 3)
+                    write_and_count(4, [&](uint32_t q) { noc_async_write(B + AO, peer(q, QP + r * 2 * H16), 2 * H16); }, [&](uint32_t q) { return peer(q, S_PAIR); });
+                noc_async_writes_flushed();
+                take(H);  // query on the latents
+                stamp(B, DM1, it, 0);
+                {
+                    Tx tx;
+                    tx.begin(32);
+                    auto to = [&](uint32_t j) { return B + UQST + (chip * 3 + j / 12) * QPK + j % 12 * 256 + bank * 32; };
+                    uint32_t d[8], e[4];
+                    for (uint32_t i = 0; i < 8; ++i) d[i] = to(8 * r + i);
+                    for (uint32_t f = 0; f < 4; ++f) e[f] = to(32 + f);
+                    for (uint32_t i = 0; i < U; ++i) {
+                        const uint32_t u = (i + w) % U, core = Tx::core(ucore(u));
+                        for (uint32_t j = 0; j < 8; ++j) tx.send(core, B + OQV + j * 512 + u * 32, d[j]);
+                        if (r == 3) for (uint32_t f = 0; f < 4; ++f) tx.send(core, B + OQR + f * 512 + u * 32, e[f]);
+                    }
+                    tx.end();
+                    noc_async_writes_flushed();
+                    for (uint32_t u = 0; u < U; ++u) noc_semaphore_inc(at(ucore(u), B + S_UQV), 1);
+                }
+                stamp(B, DM1, it, 1);
+                ++swa;
+                if (!r) {  // o comes to the head's first core, which shares it
+                    wait_for(B + S_KO, ko += 2 * U);
+                    for (uint32_t q = 1; q < 4; ++q) {
+                        noc_async_write(B + OL, peer(q, OL), 16 * H16);
+                        count_up(peer(q, S_OL));
+                    }
+                    *L(B + S_OL) = swa;
+                }
+                stream_owners(OWN, 3, OOP);
+                stamp(B, DM1, it, 3);
+                noc_async_writes_flushed();
+                wait_for(B + S_X, it + 2);
+                stamp(B, DM1, it, 4);
+                continue;
+            }
+#elif HAS_DSA
             if (kind == DSA) {  // the sparse layers' kernels take one user at a time, each value where the one-user program puts it
                 using namespace dsa;
                 const uint32_t K0 = dsa::arg(A_B), LB = dsa::arg(A_L);
@@ -209,7 +266,7 @@ void kernel_main() {
             stamp(B, DM1, it, 1);
             ++swa;
             if (!(w & 1)) {  // o comes to the head's first core, which shares it
-                wait_for(B + S_KO, U * swa);
+                wait_for(B + S_KO, ko += U);
                 noc_async_write(B + OL, peer(r + 1, OL), 16 * H16);
                 count_up(peer(r + 1, S_OL));
                 *L(B + S_OL) = swa;

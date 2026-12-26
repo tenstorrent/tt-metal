@@ -1,6 +1,10 @@
 // K core, data movement B (NoC 1): announces the query to the unpacker, sends o of heads 8-15. Args: user
 #include "u_k_dm.hpp"
-#if HAS_DSA
+#if HAS_DSA == 2
+#include "u_give_up.hpp"
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_b.hpp"
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_kb.hpp"
+#elif HAS_DSA
 #include "d_b.hpp"
 #endif
 #ifndef K_SPARSE_ONLY
@@ -12,7 +16,7 @@ void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0);
     stuck_at = B + STUCK + 16 * DM0;
     uint32_t wcore[K_HEADS];
-#if HAS_DSA
+#if HAS_DSA == 1
     dsa::start();
 #endif
     for (uint32_t h = 0; h < K_HEADS; ++h) wcore[h] = Tx::core(get_common_arg_val<uint32_t>(KA_W + h));
@@ -33,7 +37,11 @@ void kernel_main() {
         stamp(B, DM0, y.item, 3);
         noc_async_write_barrier();
     }, [&]([[maybe_unused]] const KJob& j) {
-#if HAS_DSA
+#if HAS_DSA == 2
+        vs::item(U_SEL_JOB(j.seq, j.layer));
+        vs::keys(U_SEL_JOB(j.seq, j.layer));
+        noc_async_write_barrier();
+#elif HAS_DSA
         dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, 0});
         // Done means that nothing of this job can arrive any more: the window layers use the same space. A short text needs no selection, so
         // nobody has waited for the index query and the head weights
@@ -46,7 +54,7 @@ void kernel_main() {
         }
 #endif
     });
-#if HAS_DSA
+#if HAS_DSA == 1
     dsa::finish();
 #endif
     noc_async_full_barrier();

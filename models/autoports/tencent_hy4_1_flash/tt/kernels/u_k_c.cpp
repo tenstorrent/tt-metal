@@ -2,7 +2,11 @@
 // o = P . L over the window, divided by exp(the head's sink logit) + the sum of all exponentials. L1 holds bf16; DEST and the SFPU fp32.
 // Positions before the start of the text are zeros in the window: they add exp(0) = 1 each, which the divisor takes off.
 #include <cstdint>
-#if HAS_DSA
+#if HAS_DSA == 2
+#include "u_give_up.hpp"
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_kc.hpp"
+#define now k_now
+#elif HAS_DSA
 #include "d_c.hpp"
 #define now k_now
 #endif
@@ -149,7 +153,7 @@ void kernel_main() {
 #else
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_IN0, CB_IN1, CB_OUT);
 #endif
-#if HAS_DSA
+#if HAS_DSA == 1
     dsa::start();
 #endif
     k_layers(B, d16::TR, me, [] { ckernel::invalidate_data_cache(); }, [](uint32_t a, uint32_t v) { wait_until(a, v, [&] { return (int32_t)(*W(a) - v) >= 0; }); }, [&](const KLayer& y) {
@@ -229,7 +233,10 @@ void kernel_main() {
         }
 #endif
     }, [&]([[maybe_unused]] const KJob& j) {
-#if HAS_DSA
+#if HAS_DSA == 2
+        vs::item(j.seq);
+        vs::keys(U_SEL_JOB(j.seq, j.layer));
+#elif HAS_DSA
 #ifdef TRISC_UNPACK
         wait_until(B + d16::S_X, j.item + 1, [&] { return (int32_t)(*W(B + d16::S_X) - (j.item + 1)) >= 0; });  // the tables come after the header, before the item's input
         for (uint32_t t = 0; t < 2; ++t)  // cos, sin of the user's position, 64 values each, from the step's tables
@@ -246,7 +253,7 @@ void kernel_main() {
         dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, B + d16::KROPE});
 #endif
     });
-#if HAS_DSA
+#if HAS_DSA == 1
     dsa::finish();
 #endif
 }

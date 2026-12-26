@@ -1,6 +1,7 @@
 // owner of 96 hidden values, data movement (NoC 1). Args: owner index, its lane, 16 user cores
 #include "u_dm.hpp"
 #include "bnd.hpp"
+#include "u_dsa.hpp"
 using namespace d16;
 using bnd::H_K; using bnd::H_P; using bnd::H_STATS;
 void kernel_main() {
@@ -91,7 +92,7 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 wait_for(B + S_IN2, in2 += 9);
             } else {
-                if (kind == SWA && me < LATS) {  // 32 values of the token's latent: to every user's core
+                if ((kind == SWA && me < LATS) || (HAS_DSA == 2 && kind == DSA && me < LATD)) {  // 32 values of the token's latent: to every user's core
                     wait_for(B + S_IN, in += WS);
                     give(H_P);
                     take(H_STATS);

@@ -411,6 +411,9 @@ void kernel_main() {
                 STAMP_P(1);
                 mm<96, 2, 2>(X, OG);  // while the K cores attend
                 STAMP_P(3);
+#if HAS_DSA == 2
+                wait_sem(S_OL, ++swa);  // from the user cores
+#else
                 pack_reconfig_data_format<true>(B32);
                 for (uint32_t u = 0; u < U; ++u) {
                     invalidate_l1_cache();
@@ -436,6 +439,7 @@ void kernel_main() {
                 }
                 cb_wait_front(HE, 1);  // all of them are in place
                 cb_pop_front(HE, 1);
+#endif
                 STAMP_U(4);
                 mm<16, 2, 2>(OL, OV);
             } else

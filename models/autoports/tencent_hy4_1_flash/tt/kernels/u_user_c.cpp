@@ -1,6 +1,9 @@
 // user core, compute: sums the owners' parts of one user's scalars, the mixing weights of a boundary, the routing weights
 #include "u_math.hpp"
 #include "att_sfpu.hpp"
+#if HAS_DSA == 2
+#include "u_att_c.hpp"
+#endif
 using namespace d16;
 using bnd::C_O32; using bnd::H_K; using bnd::H_P; using bnd::H_STATS;
 uint32_t B;
@@ -29,6 +32,10 @@ void kernel_main() {
     invalidate_l1_cache();
     volatile uint32_t* state = reinterpret_cast<volatile uint32_t*>(B + STATE + 32 * TR);
     const uint32_t item0 = state[7];
+#if HAS_DSA == 2
+    uint32_t sparse = state[0];
+    const uint32_t me = get_arg_val<uint32_t>(0);
+#endif
     compute_kernel_hw_startup(bnd::C_DST, C_O32);
     begin_sfpu();
     for (uint32_t item = item0; item < item0 + items; ++item) {
@@ -70,6 +77,40 @@ void kernel_main() {
             BSFPU(u_qscale);
             BSFPU(u_qrms);
             out(5, B + UQK);
+#if HAS_DSA == 2
+            ++sparse;
+            invalidate_l1_cache();
+            const uint32_t pos = reinterpret_cast<volatile uint32_t*>(B + HDR)[H_POS + me];
+            if ((int32_t)pos >= 0) {
+                const AttendC a{B, item, sparse};
+                next(H_P);  // the token's row (as in a window layer) and its head weights
+                tile_regs_acquire();
+                load(B + UROT, 0);
+                load(B + LNW + tab[T_SUB] * 2048, 1);
+                load(B + ULAT, 3);
+                BSFPU(lat_norm);
+                BSFPU(rope_split_lat);
+                BSFPU(a_weights);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_data_format<true>(A_IN1);
+                wr_at(A_IN1, B + UTOK);
+                pack_tile<true>(2, A_IN1, 0);
+                pack_reconfig_data_format<true>(C_O32);
+                wr_at(C_O32, B + UHW);
+                pack_tile<true>(4, C_O32, 0);
+                tile_regs_release();
+                PACK((ckernel::tensix_sync()));
+                a.tell(H_STATS);
+                next(H_P);
+                a.index();
+                PACK((ckernel::tensix_sync()));
+                a.tell(H_STATS);
+                if (vs::batches_of(pos, 0)) vs::sums(sparse);
+                a.attend();
+                a.divide();
+            }
+#endif
         } else if (kind == ENG) {
             sum_owners();
             BSFPU(u_eng_place);
@@ -85,5 +126,8 @@ void kernel_main() {
         BSFPU(root_message);
         out(2, B + UO);
     }
+#if HAS_DSA == 2
+    PACK((state[0] = sparse));
+#endif
     PACK((state[7] = item0 + items));
 }

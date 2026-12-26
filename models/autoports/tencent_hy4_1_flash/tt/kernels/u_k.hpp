@@ -26,8 +26,12 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
         }
         if (kind == d16::SWA) f(KLayer{++seq, it, (swa++ * rings + h[d16::H_SLOT + user]) * 32, tab(i)[d16::T_SUB], (int32_t)h[d16::H_POS + user], jobs});
         if (kind == d16::DSA) {
+#if HAS_DSA == 2
+            g(KJob{++jobs, it, 0, 0, dsa, 0});  // one for all users
+#else
             for (uint32_t u = 0; u < d16::U; ++u)
                 if ((int32_t)h[d16::H_POS + u] >= 0) g(KJob{++jobs, it, u, h[d16::H_SLOT + u], dsa, (int32_t)h[d16::H_POS + u]});
+#endif
             ++dsa;
         }
         if (++i == ntab) i = swa = dsa = 0;

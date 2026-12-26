@@ -1,6 +1,12 @@
 // user core, data movement (NoC 1): one user's routing (the 16 best of 512 scores) and scalars of every boundary. Args: user, its K core
+#if HAS_DSA == 2
+#pragma GCC optimize("Os")  // the core's kernels must fit the kernel buffer (70,704 B)
+#endif
 #include "u_best.hpp"
 #include "bnd.hpp"
+#if HAS_DSA == 2
+#include "u_att_in.hpp"
+#endif
 using namespace d16;
 using bnd::H_K; using bnd::H_P; using bnd::H_STATS; using bnd::word_of;
 using bnd::PL_AA; using bnd::PL_BASE; using bnd::PL_FD;  using bnd::PL_M; using bnd::PL_OO; using bnd::PL_POST; using bnd::PL_SA; using bnd::PL_SCALE;
@@ -20,12 +26,20 @@ void kernel_main() {
     U_ARGS;
     U_WHO(DM0);
     const uint32_t me = get_arg_val<uint32_t>(0), hub = get_common_arg_val<uint32_t>(A_HUB);
-    uint32_t &moe = cnt[0], &g = cnt[1], &kv = cnt[2], &qs = cnt[3];
+    uint32_t &moe = cnt[0], &g = cnt[1], &kv = cnt[2], &qs = cnt[3], &sparse = cnt[4];
+    (void)sparse;
     volatile tt_l1_ptr uint32_t *t = L(B + UT), *o = L(B + UO), *gs = L(B + GS);
     auto send_k = [&](uint32_t from) {  // 512 B of the owners' message
         noc_async_write(B + from, at(hub, B + K + 512 * me), 512);
         count_up(at(hub, B + S_KM));
     };
+#if HAS_DSA == 2
+    auto sub_of = [&](uint32_t it) {  // number of a sparse layer among them
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < it % ntab; ++i) n += entry(B, i, ntab)[T_KIND] == DSA;
+        return n;
+    };
+#endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
@@ -56,6 +70,46 @@ void kernel_main() {
             take(H_STATS);
             noc_async_write(B + UQK, at(hub, B + QF + 64 * me), 64);
             count_up(at(hub, B + S_QF));
+#if HAS_DSA == 2
+            ++sparse;
+            kv += LATD;
+            auto wcore = [](uint32_t h) { return get_arg_val<uint32_t>(4 + h); };
+            const uint32_t lanes[2] = {get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3)};
+            const uint32_t pos = L(B + HDR + 4 * H_POS)[me];
+            if ((int32_t)pos < 0) {  // only the counts, and only after this layer's query, else they could complete those of the layer before
+                wait_for(B + S_UQV, WS * sparse);
+                for (uint32_t h = 0; h < 8; ++h) noc_semaphore_inc(at(wcore(h), B + S_KO), 2);
+            } else {
+                for (uint32_t j = 0; j < 2; ++j)  // cos, sin of the position
+                    for (uint32_t f = 0; f < 4; ++f) noc_async_write_one_packet(B + ROPE + (2 + j) * T32 + f * 1024 + 64 * me, get_noc_addr(B + UROT + 256 * j + 64 * f), 64);
+                noc_async_write_barrier();
+                const Attend a{B, me, chip, it, sparse, get_common_arg_val<uint32_t>(V_ARG0 + vs::A_END) + sub_of(it) * get_common_arg_val<uint32_t>(V_ARG0 + vs::A_END + 1), 0, pos};
+                const AttendIn in{a, lanes};
+                wait_for(B + S_KV, kv);
+                stamp(B, DM0, it, 5);
+                give(H_P);
+                take(H_STATS);
+                in.token(U_SEL_JOB(sparse, sub_of(it)));
+                wait_for(B + S_UIQ, WS * sparse);
+                give(H_P);
+                take(H_STATS);
+                in.index();
+                stamp(B, DM0, it, 6);
+                wait_for(B + S_UQV, WS * sparse);
+                stamp(B, DM0, it, 7);
+                in.query();
+                stamp(B, DM0, it, 8);
+                give(QRD);
+                a.run(RD_A, FR_A);
+                stamp(B, DM0, it, 9);
+                a.parts(lanes, FR_A);
+                stamp(B, DM0, it, 10);
+                a.gather(L(B + USINK + sub_of(it) * 64), RD_A);
+                stamp(B, DM0, it, 11);
+                a.rows(wcore, FR_A);
+                stamp(B, DM0, it, 12);
+            }
+#endif
         } else if (kind == MOE) {
             wait_for(B + S_SC, ++moe);
             stamp(B, DM0, it, 0);

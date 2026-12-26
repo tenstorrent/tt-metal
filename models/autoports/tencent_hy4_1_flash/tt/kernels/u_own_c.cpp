@@ -1,5 +1,6 @@
 // owner of 96 hidden values for 16 users, compute: sums the W cores' partial results, and its part of every layer boundary
 #include "u_math.hpp"
+#include "u_dsa.hpp"
 using namespace d16;
 constexpr uint32_t F32T = bnd::C_DST, H32C = 1, H16C = 2, F16C = 12, O32 = bnd::C_O32, OH16 = 5, OF16 = 6, IA = 13, IB = 7, H_STATS = bnd::H_STATS, H_K = bnd::H_K, H_P = bnd::H_P,
                    H_X = bnd::H_X;
@@ -235,7 +236,7 @@ void kernel_main() {
                     }
                 }
             }
-            if (kind == SWA && me < LATS) {
+            if ((kind == SWA && me < LATS) || (HAS_DSA == 2 && kind == DSA && me < LATD)) {
                 next(H_P);
                 begin_sfpu();
                 tile_regs_acquire();
