@@ -967,8 +967,7 @@ def test_checkpoints_rotation_and_find_resume_guards(tmp_path, monkeypatch, expe
 
     ckpts = make_ckpts(_sft_cfg, fake_provider)
     ckpts.built = SimpleNamespace(model=object(), base=object(), hf_spec=object(), hf_source_dir=None)
-    ckpts.losses.train_loss = float("nan")  # non-finite loss must serialize as null, not NaN
-    trainer = SimpleNamespace(step=2, epoch=0)
+    trainer = SimpleNamespace(step=2, epoch=0, metrics={"train_loss": float("nan")})
 
     saved_path = ckpts.save(trainer)
     assert saved_path == str(tmp_path / "ckpt-step-2")
@@ -981,7 +980,7 @@ def test_checkpoints_rotation_and_find_resume_guards(tmp_path, monkeypatch, expe
     assert exported["revision"] == "rev-123"
     assert exported["use_rslora"] is True and exported["lora_dropout"] == pytest.approx(0.1)
     written = json.loads((tmp_path / "ckpt-step-2" / TRAINER_STATE).read_text())
-    assert written["train_loss"] is None
+    assert written["train_loss"] is None and written["metrics"]["train_loss"] is None
 
     # find_resume: uses real DCP index/header files on disk; skips uncommitted state/ (missing trainer_state.json)
     # and incomplete state/ (missing index.json).
@@ -1678,6 +1677,31 @@ def test_import_ttml_stays_decoupled_from_jobs():
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+@pytest.mark.parametrize(
+    "keys, validation, why",
+    [
+        ({"eval_every": 0, "eval_on_end": False}, True, "it never validates"),
+        (
+            {"eval_every": 3, "eval_on_end": False},
+            True,
+            "none of the steps it saves in its 4 steps is one it validates",
+        ),
+        ({}, False, "the data has no validation examples"),
+    ],
+    ids=["never_validated", "validated_between_saves", "no_validation_data"],
+)
+def test_keep_best_by_val_loss_needs_a_saved_step_it_validates(hf_dir, tmp_path, keys, validation, why, expect_error):
+    config = _config(hf_dir, tmp_path, **keys)  # 4 steps, saving every 2 and the last
+    _sft(config)["checkpoint"]["keep_best"] = 1
+    _refused_before_a_device_opens(
+        config,
+        ValueError,
+        rf"keep_best ranks checkpoints by val_loss, but no checkpoint this run saves is validated \({why}",
+        expect_error,
+        dataset=None if validation else InMemoryProvider(_examples(8, seed=0)),
+    )
+
+
 # ── Device-free: plug-ins ──
 
 
@@ -1994,6 +2018,41 @@ def test_a_run_resumes_only_a_state_its_config_matches(hf_dir, tmp_path, expect_
         assert job.trainer.optimizer.get_initial_group_lrs() == pytest.approx([1e-4])
     finally:
         job.cleanup()
+
+
+@pytest.mark.requires_device
+def test_checkpoints_record_the_trainer_metrics_and_keep_the_best(hf_dir, tmp_path):
+    scores = {1: 9.0, 2: 1.0, 3: 2.0, 4: 3.0}
+
+    class Score(JobCallback):
+        def on_step_end(self, trainer, step, loss, lr):
+            trainer.metrics["score"] = scores[step]
+
+    record = Record()
+    config = _config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
+    _sft(config)["checkpoint"].update(resume_state=True, keep_last=1, keep_best=1, best_metric="score", best_mode="max")
+    _run(TrainingJob([Score(), record], dataset=_provider()), config)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-1", "ckpt-step-4"], "the best and the newest"
+    evals = dict(record.of("eval"))
+    first = json.loads((tmp_path / "ckpt-step-1" / "trainer_state.json").read_text())
+    assert first["val_loss"] is None, "step 1 wasn't validated"
+    assert first["metrics"]["score"] == 9.0 and first["metrics"]["val_step"] == 0
+    last = json.loads((tmp_path / "ckpt-step-4" / "trainer_state.json").read_text())
+    assert last["val_loss"] == pytest.approx(evals[4]) and last["metrics"]["val_step"] == 4
+    assert last["metrics"]["train_loss"] == last["train_loss"]
+    assert dcp.read_header(str(tmp_path / "ckpt-step-4" / "state"))["metrics"] == last["metrics"]
+
+
+@pytest.mark.requires_device
+def test_keep_best_by_a_metric_the_trainer_does_not_record_is_warned_about_once(hf_dir, tmp_path, caplog):
+    config = _config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
+    _sft(config)["checkpoint"].update(keep_best=1, best_metric="scroe")
+    with caplog.at_level(logging.WARNING, logger="ttml.jobs.checkpoint"):
+        _run(TrainingJob(dataset=_provider()), config)
+    warned = [r.getMessage() for r in caplog.records if "best_metric 'scroe' is not a metric" in r.getMessage()]
+    assert len(warned) == 1, warned
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-4"], "nothing ranks: only the newest stays"
 
 
 @pytest.mark.requires_device

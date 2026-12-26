@@ -127,6 +127,9 @@ last step trained on, as the train dataloader counts it (`InMemoryDataloader.epo
 the data position); a step whose micro-batches run past the end of an epoch is in the next one. `epoch` is `None` for
 a dataloader that counts no epochs.
 
+`trainer.metrics` holds the latest values: `train_loss` (each step), `val_loss` and the `val_step` it was measured at
+(each validation). A callback can add its own; checkpoints record them (see [Checkpoints](#checkpoints)).
+
 ---
 
 ## Optimizer
@@ -395,21 +398,33 @@ generator, on any mesh. `io.save(trainer, directory)` and `io.load(trainer, dire
 a directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`).
 
 ```python
-import os
-import ttml.distributed_checkpointing as dcp
 from ttml.trainers import DcpCheckpointing
 
-io = DcpCheckpointing(header={"model": model_name}, trainable_only=True)  # LoRA: adapters only
+io = DcpCheckpointing(header={"model": model_name}, trainable_only=True, keep_last=2, keep_best=1)
 trainer = SFTTrainer(
     ...,
-    config=SFTConfig(save_interval=100, checkpoint_dir="runs/a"),
-    checkpoint_saver=lambda tr, _p: io.save(tr, os.path.join(tr.config.checkpoint_dir, dcp.step_dir_name(tr.step))),
+    eval_dataloader=val_loader,
+    config=SFTConfig(eval_interval=100, save_interval=100, checkpoint_dir="runs/a"),
+    checkpoint_saver=io.saver,
     checkpoint_loader=io.load,
 )
-if (latest := dcp.find_latest("runs/a")) is not None:
+if (latest := io.latest("runs/a")) is not None:
     trainer.load_checkpoint(latest)
 trainer.train()
 ```
+
+Use `io.save(trainer, directory)` / `io.load(trainer, directory)` when writing DCP state into a custom directory layout
+without automatic step-directory naming or rotation.
+
+Each header records the step, the tt-metal build and the trainer's `metrics` (`dcp.read_header(path)["metrics"]`).
+`keep_last=N` keeps the newest N checkpoints. `keep_best=N` also keeps the N with the best `best_metric` (`val_loss`
+by default, or a metric a callback sets; `best_mode="max"` when higher is better), each measured at its own step: a
+checkpoint saved between validations doesn't rank on the previous validation's loss. A callback computing a custom
+metric less often than every step should also set `trainer.metrics[f"{name}_step"] = step` so stale values don't rank
+intervening saves (an unstamped custom metric is treated as measured at every save). The newest is always kept. A
+`best_metric` the trainer doesn't record by the first save (`train_loss`, `val_loss`, or one a callback has set), or
+`val_loss` when no saved step is validated, is logged as a warning: no checkpoint would rank by it, so only the newest
+(and `keep_last`'s) would stay.
 
 To run fine-tuning from one config, with HuggingFace models, PEFT adapters, plug-ins and a command line, see
 [Fine-tuning](TRAINING.md).

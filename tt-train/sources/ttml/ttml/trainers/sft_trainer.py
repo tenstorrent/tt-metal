@@ -233,6 +233,9 @@ class SFTTrainer:
         self.eval_dataloader = eval_dataloader
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
+        # The latest values a checkpoint can record: train_loss (each step), val_loss and val_step (each validation).
+        # Callbacks may add their own.
+        self.metrics: dict[str, Any] = {}
 
         self._optimizer = self._build_optimizer(optimizer, precision)
         self._warn_about_fp32_frozen_parameters()
@@ -354,6 +357,7 @@ class SFTTrainer:
             profiler_marker(None, "optimizer_step_done")
 
             step_loss = float(np.mean(micro_losses))
+            self.metrics["train_loss"] = step_loss
             if cfg.log_interval > 0 and self.step % cfg.log_interval == 0:
                 bar.set_postfix({"loss": f"{step_loss:.4f}", "lr": f"{lr:.2e}"}, refresh=False)
             for cb in list(self._callbacks):
@@ -447,7 +451,8 @@ class SFTTrainer:
         return ttml.ops.unary.mean(loss)
 
     def _eval(self) -> float:
-        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the mean batch loss."""
+        """Run one pass over the eval dataloader, record it in ``metrics`` (``val_loss``, ``val_step``), fire
+        ``on_eval_end(step, loss)`` and return the mean batch loss."""
         self.model.eval()
         losses = []
         with no_grad():
@@ -457,6 +462,7 @@ class SFTTrainer:
                 ttml.autograd.AutoContext.get_instance().reset_graph()
         self.model.train()
         val_loss = float(np.mean(losses))
+        self.metrics.update(val_loss=val_loss, val_step=self.step)
         for cb in list(self._callbacks):
             cb.on_eval_end(self, self.step, val_loss)
         return val_loss
