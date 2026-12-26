@@ -137,6 +137,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
+| Selection: bound of every list by reading; count of groups in the whole program | not estimated | 0.1 so far, boards not included | none: a check | by reading no list can overflow; tests queued |
 | Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
@@ -592,6 +593,33 @@ rows alone on the chips, `test_step16 few` (1226_120919): long32k behind 32768 K
 loaded at another step. `list` passed on the old kernels too, so the direction "a word of a list taken for a histogram's tag" is by reading only.
 A row that reads a block nobody wrote gives infinities, and they stay in its window ring and in what it writes: a test that jumps to a position
 must write everything first (1226_115157 failed for that reason, not because of the program).
+
+### How full can each list get, with and without equal scores (by reading, 2026-12-26 23:05Z; kernels of d5da20123ad)
+The cut: rounds of histograms narrow the bucket that holds the 511th best score until at most CAP = 128 scores lie in it. If it is one single score and still more than 128 have it, the rounds go on over
+the groups' numbers (first 4096 numbers a bucket, then 16, so at most 16 candidates). A group's number is its place in the context, not in the pool, so a block that stands in the page table 255 times has 255
+different ones. What lies above the cut is at most 511 over all chips, because it is taken from the summed histogram.
+
+| Buffer | Filled per | Room | Fullest case | Bound by |
+|---|---|---|---|---|
+| LO, a K core's list for a user | core and user, one after the other | 511 certain + 128 candidates + header | all 511 on one core | the cut; assert in v_map.h |
+| LOK, its candidates | core | 128 | all candidates on one core | the cut: a bucket is final with at most 128 |
+| SEL, places for lists on the user core | user, 15 places | 511 + 128 + header each | one user on 24 K cores | cores beyond 15 get their cut when a place is free |
+| LST, the user's list on a chip | chip | 512 | all 511 on one chip and the own group | the cut; assert |
+| AX, candidates of a chip; v[] | chip; user | 128; 128 | all on one chip | the cut; both loops also stop at 128 |
+| HIN, histograms | user | 24 of 1 KB | one user on 24 cores | number of cores; assert |
+| counts of 16 bits | bucket | 65,535 | every score of 1M tokens in one bucket: 96 cores x 680 = 65,280 | from 16,384 groups a chip on a core's counts are cut at 680 (more than 511 is all that is asked) |
+| pick, notes in local memory | core, its users one after the other | 640 + 64 | many equal scores: all of them are above the threshold | checked before every batch: thrown away if fewer than 64 places are left, then all scores are read again |
+| SHORT, notes as entries | core | 640 + 3 x 16 | 640 notes, 16 users | the notes |
+| NTMP | batch | 64 | a whole batch from the cut on | a batch has 64 groups |
+| SCORES, SEG, PT | core and pass | 96 batches; 16 users; 3 KB | 2304 batches on a chip in a pass; 16 users with unaligned table parts: 2784 B | passes |
+
+So no list grows with the number of equal scores, per core or per chip. Equal scores do take paths that ordinary text does not: rounds over group numbers, notes thrown away, all scores read again. The item test
+`test_v_sel ties` (40 different keys) compares every list with the exact choice, but had last run at 03:16Z, before these paths were rewritten (04:02-05:38Z); it is queued again at 32K and 256K.
+The whole program: `test_step16 ties` (169e49bc445), rows whose context is 15 blocks 170 or 273 times beside ordinary rows: 511 groups and the own one in every list of all 12 sparse layers, counted by the user
+cores (HY41_COUNT=1; without it all 32 binaries of the 16-user program are byte for byte those of d5da20123ad), and the ordinary rows' logits bit for bit as without them. Queued, no result yet.
+
+Seen on the way, speed only: the claims by which the two RISCs of a user core share the reading of the latents carry 27 bits of the item's number and stop matching at item 2^21, 174,763 steps after a load of the image
+(about an hour of 16 users without a prefill in between). From there on each of them reads every part; the result stays the same. Not measured, not changed.
 
 Do companions matter? No. A user's list has the order of its batches wherever the split between K cores falls, and the cuts come from summed histograms. In the
 soak's log 91 of 91 comparisons between different sets of rows are equal, for slots past 2048 restarted with their own state and without item 1024 k in between.
