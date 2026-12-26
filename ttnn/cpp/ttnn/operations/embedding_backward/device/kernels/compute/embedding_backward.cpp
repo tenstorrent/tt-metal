@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/compute/eltwise_unary/eltwise_unary.h"
+#ifdef FP32_ACCUMULATE
+#include "api/compute/reconfig_data_format.h"
+#endif
 #include "api/compute/reshuffle.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -21,7 +24,9 @@ void kernel_main() {
     DataflowBuffer dfb_out(dfb::out);
 
     compute_kernel_hw_startup(dfb::grad, dfb::out);
+#ifndef FP32_ACCUMULATE
     copy_init(dfb::grad);
+#endif
 
     for (uint32_t i = 0; i < input_height; ++i) {
         dfb_grad.wait_front(max_tiles_per_core);
@@ -48,8 +53,17 @@ void kernel_main() {
                 tile_regs_acquire();
                 tile_regs_wait();
 
+#ifdef FP32_ACCUMULATE
+                // The gradient and partial sum may use different formats and unpack modes.
+                reconfig_data_format_srca(dfb::grad);
+                copy_init(dfb::grad);
+#endif
                 copy_tile(dfb::grad, hidden_dim, 0);
 
+#ifdef FP32_ACCUMULATE
+                reconfig_data_format_srca(dfb::out_intermed);
+                copy_init(dfb::out_intermed);
+#endif
                 copy_tile(dfb::out_intermed, hidden_dim, 1);
 
                 reshuffle_rows_tile_init();

@@ -29,12 +29,6 @@ FORCE_INLINE uint32_t get_index(uint32_t input_l1_addr, uint32_t idx) {
     }
 }
 
-// TODO: Helper for printing mask (can remove this)
-FORCE_INLINE uint32_t get_mask(uint32_t input_l1_addr, uint32_t idx) {
-    auto input_l1_ptr = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(input_l1_addr);
-    return input_l1_ptr[idx];
-}
-
 FORCE_INLINE uint32_t process_index_chunk(uint32_t index_l1_addr, uint32_t chunk_indexes[INPUT_SIZE]) {
     uint32_t chunk_count = 0;
 
@@ -74,20 +68,10 @@ FORCE_INLINE void generate_mask(uint32_t index_l1_addr, uint32_t chunk_id, uint3
     }
 }
 
-FORCE_INLINE void generate_zeros_dfb(uint32_t input_l1_addr) {
-    constexpr bool is_output_bfloat16 = get_arg(args::is_output_bfloat16) == 1;
+FORCE_INLINE void generate_zeros_dfb(uint32_t input_l1_addr, uint32_t tile_size_bytes) {
     auto input_l1_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(input_l1_addr);
-
-    if constexpr (is_output_bfloat16) {
-        // 512 * 4 = 2048 bytes = single tile of bfloat16
-        for (uint32_t i = 0; i < 512; ++i) {
-            input_l1_ptr[i] = 0;
-        }
-    } else {
-        // 272 * 4 = 1088 bytes = single tile of bfloat8_b
-        for (uint32_t i = 0; i < 272; ++i) {
-            input_l1_ptr[i] = 0;
-        }
+    for (uint32_t i = 0; i < tile_size_bytes / sizeof(uint32_t); ++i) {
+        input_l1_ptr[i] = 0;
     }
 }
 
@@ -122,11 +106,9 @@ void kernel_main() {
 
     uint32_t chunk_indexes[INPUT_SIZE];
 
-    // ZERO out output this core is responsible for
+    // Initialize this core's output tiles from one zero tile.
     uint32_t out_read_ptr = dfb_out_intermed.get_read_ptr();
-    // Fill one tile with zeros
-    generate_zeros_dfb(out_read_ptr);
-    // Fill all of output (for this core) to zeros
+    generate_zeros_dfb(out_read_ptr, out_page_size);
     uint32_t out_tile_idx = hidden_offset;
     for (uint32_t i = 0; i < num_embeddings; ++i) {
         for (uint32_t hidden_dim = 0; hidden_dim < tiles_per_core; hidden_dim++) {
@@ -139,6 +121,21 @@ void kernel_main() {
 
     uint32_t chunk_count_l1_addr = dfb_chunk_count_scratch.get_read_ptr();
     auto chunk_count_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chunk_count_l1_addr);
+
+    auto issue_partial_output_read = [&](uint32_t chunk_idx) {
+        uint32_t out_write_ptr = dfb_out_intermed.get_write_ptr();
+        const uint32_t first_tile = chunk_idx * tiles_per_hidden + hidden_offset;
+        for (uint32_t hidden_dim = 0; hidden_dim < tiles_per_core; hidden_dim++) {
+            noc.async_read(
+                out_s, CoreLocalMem<uint32_t>(out_write_ptr), out_page_size, {.page_id = first_tile + hidden_dim}, {});
+            out_write_ptr += out_page_size;
+        }
+    };
+    auto push_mask = [&](uint32_t chunk_idx) {
+        dfb_mask.reserve_back(1);
+        generate_mask(index_l1_addr, chunk_idx, dfb_mask.get_write_ptr());
+        dfb_mask.push_back(1);
+    };
 
     uint32_t grad_tile_idx = hidden_offset;
     for (uint32_t b = 0; b < batch_size; ++b) {
@@ -175,38 +172,22 @@ void kernel_main() {
             dfb_grad.push_back(max_tiles_per_core);
             grad_tile_idx += tiles_per_hidden;
 
-            for (uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
-                uint32_t chunk_idx = chunk_indexes[chunk];
-
-                dfb_mask.reserve_back(1);
-                uint32_t mask_l1_addr = dfb_mask.get_write_ptr();
-                generate_mask(index_l1_addr, chunk_idx, mask_l1_addr);
-
-// TODO: Remove debug prints
-#if 0
-                for (uint32_t i = 0; i < INPUT_SIZE; ++i) {
-                    uint32_t idx = get_index(index_l1_addr, i);
-                    uint32_t msk = get_mask(mask_l1_addr, i);
-                    DPRINT("{}: {} -> {}\n", chunk, idx, msk);
-                }
-#endif
-                dfb_mask.push_back(1);
-
+            // Chunks in this index tile hit distinct output rows, so prefetch the next partial sum.
+            if (chunk_count > 0) {
                 dfb_out_intermed.reserve_back(max_tiles_per_core);
-                uint32_t out_write_ptr = dfb_out_intermed.get_write_ptr();
-                out_tile_idx = chunk_idx * tiles_per_hidden + hidden_offset;
-                for (uint32_t hidden_dim = 0; hidden_dim < tiles_per_core; hidden_dim++) {
-                    noc.async_read(
-                        out_s,
-                        CoreLocalMem<uint32_t>(out_write_ptr),
-                        out_page_size,
-                        {.page_id = out_tile_idx + hidden_dim},
-                        {});
-                    out_write_ptr += out_page_size;
-                }
+                issue_partial_output_read(chunk_indexes[0]);
                 noc.async_read_barrier();
+                push_mask(chunk_indexes[0]);
                 dfb_out_intermed.push_back(max_tiles_per_core);
+            }
+            for (uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
+                const bool has_next = chunk + 1 < chunk_count;
+                if (has_next) {
+                    dfb_out_intermed.reserve_back(max_tiles_per_core);
+                    issue_partial_output_read(chunk_indexes[chunk + 1]);
+                }
 
+                out_tile_idx = chunk_indexes[chunk] * tiles_per_hidden + hidden_offset;
                 dfb_id_out0.wait_front(max_tiles_per_core);
                 uint32_t out0_read_ptr = dfb_id_out0.get_read_ptr();
                 for (uint32_t hidden_dim = 0; hidden_dim < tiles_per_core; hidden_dim++) {
@@ -217,6 +198,12 @@ void kernel_main() {
                         {},
                         {.page_id = out_tile_idx + hidden_dim});
                     out0_read_ptr += out_page_size;
+                }
+                if (has_next) {
+                    // Hand the next chunk to compute while this one's write is still in flight.
+                    noc.async_read_barrier();
+                    push_mask(chunk_indexes[chunk + 1]);
+                    dfb_out_intermed.push_back(max_tiles_per_core);
                 }
                 noc.async_write_barrier();
                 dfb_id_out0.pop_front(max_tiles_per_core);
