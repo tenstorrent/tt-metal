@@ -249,13 +249,19 @@ device:
 limits:
   general:
     max_sequence_length: 1024       # largest transformer_config.max_sequence_length verified at bring-up
-  # model:
-  #   lora: {max_rank: 16, target_modules: [q_proj, k_proj, v_proj, o_proj]}
+  model:
+    lora:
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
   # optimizer: {}
   # loss: {}
 components:
   model:
+    provider: hf
     runner_type: memory_efficient
+  optimizer:
+    type: AdamW
+  loss:
+    type: cross_entropy
 ```
 
 ```bash
@@ -264,7 +270,8 @@ python -m ttml.jobs --list-presets
 python -m ttml.jobs --preset llama-3.1-8b-instruct/sft-p150-lora-1k job.yaml
 ```
 
-A preset has four top-level blocks — decoupled from `train.py`'s `training_config` / `transformer_config` layout:
+A preset has four top-level blocks — decoupled from `train.py`'s `training_config` / `transformer_config` layout,
+hardcoding all backend implementation choices not exposed in a training service's job request:
 
 - `preset`: `name` (reflecting model, strategy, device, method, and limits), `model` (a registered trainable model id),
   optional `strategy` (default `sft`), and `method` (`lora` or `full`).
@@ -272,13 +279,15 @@ A preset has four top-level blocks — decoupled from `train.py`'s `training_con
   `enable_fsdp`, `enable_tp`, ...).
 - `limits`: bring-up bounds checked against the job, partitioned by scope:
   - `general`: `max_sequence_length` (multiple of 32);
-  - `model`: optional `lora` bounds (`max_rank`, `target_modules` allowlist; LoRA presets only);
+  - `model`: optional `lora` bounds (`max_rank`, `target_modules` allowlist of layers where LoRA attaches and extracts
+    cleanly; LoRA presets only);
   - `optimizer`, `loss`: optional extensible limit sections.
-- `components`: optional pinned component implementations and configuration (each registered independently in `ttml`,
+- `components`: pinned component implementations and backend configuration (each registered independently in `ttml`,
   built-in or external):
   - `model`: `provider`, `model_type`, `runner_type`, `embedding_placement`, `reduce_dtype`, `options`;
-  - `optimizer`: `type`, `master_dtype`, `options` (merged at key level so the job still sets hyperparameters like `lr`);
-  - `loss`: `type`, `options`.
+  - `optimizer`: `type`, `master_dtype`, `options` (merged at key level so a job only passes hyperparameters like `lr`
+    and `weight_decay`);
+  - `loss`: `type`, `options` (defaults to built-in `cross_entropy` when omitted by a preset).
 
 `ttml.jobs.apply_preset(name, job)` translates the preset onto a job config with no device, before anything is
 downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset's trainable model doesn't

@@ -371,6 +371,18 @@ class Preset:
         return self.loss_component.get("options") or MappingProxyType({})
 
     @property
+    def allowed_lora_targets(self) -> Optional[tuple[str, ...]]:
+        """The LoRA target projection allowlist from ``limits.model.lora.target_modules``, or None."""
+        lora = self.limits.model.lora if self.limits.model is not None else None
+        return tuple(lora.target_modules) if lora is not None and lora.target_modules is not None else None
+
+    @property
+    def max_lora_rank(self) -> Optional[int]:
+        """The max LoRA rank from ``limits.model.lora.max_rank``, or None."""
+        lora = self.limits.model.lora if self.limits.model is not None else None
+        return lora.max_rank if lora is not None else None
+
+    @property
     def precision(self) -> Mapping[str, Any]:
         """Derived ``training_config.precision`` mapping from ``model.reduce_dtype`` and ``optimizer.master_dtype``."""
         prec: dict[str, Any] = {}
@@ -857,12 +869,18 @@ def _apply_optimizer_component(preset: Preset, config: dict[str, Any]) -> None:
         )
 
 
+_DEFAULT_SFT_LOSS = MappingProxyType({"type": "cross_entropy"})
+
+
 def _apply_loss_component(preset: Preset, config: dict[str, Any], *, strategy_key: str) -> None:
     pinned_loss = {k: preset.loss_component[k] for k in _LOSS_KEYS if k in preset.loss_component}
-    if not pinned_loss:
-        return
     training = _ensure_mapping(config, "training_config", "training_config")
     strat_block = _ensure_mapping(training, strategy_key, f"training_config.{strategy_key}")
+    if not pinned_loss:
+        # Presets that do not define a custom loss default to built-in cross_entropy when the job leaves loss unset.
+        if strat_block.get("loss") is None:
+            strat_block["loss"] = _thaw(_DEFAULT_SFT_LOSS)
+        return
     _merge_pinned_mapping(
         preset.name,
         strat_block,
@@ -972,9 +990,8 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
         else:
             raise ValueError(f"device_config must be a mapping, got {raw_device!r}")
 
-    # 2. Apply strategy-scoped components.
-    if preset.components:
-        rules.apply_components(preset, config)
+    # 2. Apply strategy-scoped components (and strategy defaults such as cross_entropy loss).
+    rules.apply_components(preset, config)
 
     # 3. Validate coverage, method, and bring-up limits.
     training = config.get("training_config") or {}
