@@ -524,3 +524,54 @@ The BF16 residual case with `--embed` measured 102.752 → 98.042,
 Both probes preserved every output and all rank comparisons. Only
 the paired pool enables overlapping rows. Estimate 0.2 h, active
 0.08 h plus 80 s device execution with JIT after the shared queue.
+
+## Batched decode relays and in-register recurrence
+
+The previous B16 marker intervals at c6156cac860 included 7404
+cycles for history and convolution, 4123 for dt and first vectors
+and 13210 for the final normalized output pull. Move 96 local
+32-byte history reads per worker onto the reader. Broadcast the
+two 1024-byte dt and decay faces once from worker 48. The original
+96 independent reads per face used at least 6144 source cycles.
+Use a column scatter and nine neighbor hops for the final 32 tiles
+instead of 84 reads from every source. Together with the earlier
+SFPU change, expected recovery was 9–15k cycles or 0.15–0.25 ms
+over the 23 layers. Implemented at 30b9fae7b2e, estimate 0.15 h,
+active 0.04 h.
+
+At 8e0f2d06698 a second version keeps four carried state matrices
+and dx, B, C and the running output in all eight FP32 destination
+tiles. This avoids writing and rereading four FP32 tiles per user
+(32 KiB of L1 traffic per half-head). It retains the separate FP32
+product and addition rounding points. Estimate 0.25 h, active 0.04 h,
+target 1–2k cycles per user. B16 recurrent arithmetic for six users
+at a worker improved from 45975 to 35685 cycles. The full layer
+without other changes improved only 0.097 µs, since the workers
+still wait for outstanding transfers. Measure the combined schedule.
+
+| Batch | Probe | Changes beyond writer K | Writer K | Median µs before TP |
+|---:|---:|---|---:|---:|
+| 1 | 24 | baseline | 36 | 63.067 |
+| 1 | 25 | fused products | 36 | 62.066 |
+| 1 | 120 | history, dt | 36 | 63.824 |
+| 1 | 280 | full Dst | 36 | 62.977 |
+| 16 | 8 | baseline | 12 | 128.019 |
+| 16 | 9 | fused products | 12 | 129.452 |
+| 16 | 40 | reader history | 12 | 127.024 |
+| 16 | 72 | dt broadcast | 12 | 131.534 |
+| 16 | 136 | output relay | 12 | 120.813 |
+| 16 | 232 | history, dt, relay | 12 | 124.458 |
+| 16 | 233 | history, dt, relay, fused products | 12 | 123.211 |
+| 16 | 264 | full Dst | 12 | 127.922 |
+| 16 | 488 | history, dt, relay, full Dst | 12 | 120.241 |
+| 16 | 496 | history, dt, relay, full Dst | 24 | 118.575 |
+
+All 14 configurations at 8e0f2d06698 reproduced every rank's active
+output, final convolution history and final FP32 state bit for bit.
+B1 used 128 steps and B16 used 392 active staggered rows over 32
+steps, also checked against solo outputs. Both retain the per-position
+FP32 reference assertions and cold reset check. Execution including
+JIT was 135.04 s (0.038 h) after 0.47 h in the job queue. Select
+25 at B1 and 496 at B16, with expected gains of 0.023 and 0.217 ms
+over 23 layers. Intermediate physical batches keep the original
+12-tile writer burst. The B16 relay needs the existing decode ring.

@@ -134,9 +134,12 @@ def run(
         # One gate and one X/B/C or dt tile per worker. Use the space for
         # the complete input projection column while RMS is in flight.
         specs[4] = (2, ttnn.bfloat16)
-        # Fetch the end of the input column on the writer's idle NoC.
-        # B16 uses a shorter burst to leave room for the larger exchange.
-        late_k = (36 if batch == 1 else 12) if mamba_probe is None else ((mamba_probe >> 3) & 3) * 12
+        # The two K bits select 12-tile bursts on the writer. Use fused
+        # state products at B1. At B16 expand histories on the reader,
+        # broadcast dt, relay the outputs and hold the state in full Dst.
+        if mamba_probe is None:
+            mamba_probe = {1: (3 << 3) | 1, 16: (2 << 3) | 32 | 64 | 128 | 256}.get(batch, 1 << 3)
+        late_k = ((mamba_probe >> 3) & 3) * 12
         if late_k:
             specs[53] = (late_k, ttnn.bfloat16)
         specs[3] = (84 - late_k, ttnn.bfloat16)
