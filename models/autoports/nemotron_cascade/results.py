@@ -3,6 +3,7 @@
 """Build report tables from physical context measurements and saved adapter logits."""
 
 import argparse
+import json
 import math
 import statistics
 from pathlib import Path
@@ -66,7 +67,15 @@ def measurements(log, *, complete):
     regular = {e["length"]: e for e in events if "length" in e and "seconds" in e}
     whole = {e["whole_length"]: e for e in events if "whole_length" in e}
     assert regular[128]["seconds"] == statistics.median(regular[128]["samples"][1:])
-    traced = {(e["length"], e["context"], e["batch"]): e for e in events if "timeline_us" in e}
+    # The initial T128 fixture may be followed by five distinct client
+    # replay prompts at the same position. Keep its own first marker.
+    traced = {}
+    for event in events:
+        if "timeline_us" in event:
+            key = event["length"], event["context"], event["batch"]
+            if key in traced and key != (128, 0, 1):
+                raise ValueError(f"Unexpected duplicate timing at {key}")
+            traced.setdefault(key, event)
     rows = []
     for length in SPEC["prefill_lengths"]:
         if not complete and length not in regular:
@@ -132,6 +141,42 @@ def measurements(log, *, complete):
         table([family.title(), "Stage", "Measured µs", "Floor µs", "Gap µs"], rows)
 
 
+def layers(log):
+    """Check the 52 isolated layer tests in both directions of execution."""
+    with log.open() as stream:
+        records = [json.loads(s) for s in stream if s.startswith('{"mode":')]
+    assert len(records) == 104
+    rows = []
+    for mode in ("prompt", "decode"):
+        group = [r for r in records if r["mode"] == mode]
+        assert sorted(r["layer"] for r in group) == list(range(52))
+        for kind, count in (("MAMBA", 23), ("MOE", 23), ("ATTENTION", 6)):
+            subset = [r for r in group if r["kind"] == kind]
+            assert len(subset) == count
+            row = [mode, kind, count]
+            for signal in ("residual", "branch"):
+                pcc = min(r[signal]["pcc"] for r in subset)
+                worst = max(subset, key=lambda r: r[signal]["rel"])
+                err = worst[signal]["rel"]
+                assert all(r[signal]["pcc"] > 0.999 and r[signal]["rel"] < 0.03 for r in subset)
+                row.extend([f"{pcc:.7f}", f"{err:.7f}"])
+            rows.append([*row, worst["layer"], f'{worst["branch"]["gain"]:.7f}'])
+    table(
+        [
+            "Pass",
+            "Family",
+            "Layers",
+            "Residual PCC min",
+            "Residual rel. L2 max",
+            "Branch PCC min",
+            "Branch rel. L2 max",
+            "Worst branch layer",
+            "Branch gain there",
+        ],
+        rows,
+    )
+
+
 def accuracy(root, saved, fixtures):
     import torch
 
@@ -174,6 +219,7 @@ def accuracy(root, saved, fixtures):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("layers").add_argument("log", type=Path)
     speed = sub.add_parser("speed")
     speed.add_argument("log", type=Path)
     speed.add_argument("--trial", action="store_true", help="Label incomplete development sweeps")
@@ -182,7 +228,9 @@ if __name__ == "__main__":
     scores.add_argument("saved", type=Path)
     scores.add_argument("--fixtures", nargs="+", default=["short", "agent", "long", "max", "swe-turn", "swe-full"])
     args = parser.parse_args()
-    if args.action == "speed":
+    if args.action == "layers":
+        layers(args.log)
+    elif args.action == "speed":
         if args.trial:
             print("Development sweep")
         measurements(args.log, complete=not args.trial)
