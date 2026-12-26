@@ -19,7 +19,7 @@ for hangs that come once in many chunks, the steps for one user or for 16 (15 us
 first case's prompt and for prompts of 2048, 2049 and 2460 tokens, the last also with its second chunk from token 256 on: the slot's state becomes garbage (two kinds, in turns), then a
 16-user step and directly behind it the prompt and one decode step. Its logits and its whole state in DRAM must be those from before
 the chunks bit for bit, and so must the tokens of the 16-user step and all state that is not the slot's. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang."""
-import os, sys, time
+import os, sys, time, zlib
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -221,7 +221,7 @@ def timing(m, u, p, n, sizes):
     _, b = run(True)
     same = np.array_equal(a, b)
     print(f"RES SUMMARY prompt of {n} tokens: {s:.3f} s, {(n - 1) / s:.0f} tokens/s, {len(chunks)} chunks; one by one {sum(d) / 1e3:.3f} s, ms at token: "
-          + ", ".join(f"{chunks[q][0]}: {d[q]:.1f}" for q in show) + f"; repeat {'equal' if same else 'DIFFERENT'}", flush=True)
+          + ", ".join(f"{chunks[q][0]}: {d[q]:.1f}" for q in show) + f"; repeat {'equal' if same else 'DIFFERENT'}, logits {zlib.crc32(np.ascontiguousarray(a).tobytes()):08x}", flush=True)
     if wanted:
         print("RES groups per chip that 32 neighbours want, mean (fullest row of each pass), by the chunk's first token: " + "; ".join(f"{k}: {v}" for k, v in wanted.items()), flush=True)
     return [] if same and np.isfinite(a).all() else ["repeat"]
