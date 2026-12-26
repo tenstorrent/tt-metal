@@ -32,7 +32,7 @@ class Chain:
     """one chunk size. attention: {"swa": a, "dsa": a}, a.names: segments of the first matmul, a.control(plan): its control block,
     a.home: where it leaves gate x values (offset in the block), a.end: end of its place, a.programs(layer) -> [(name, program, tensors)]"""
 
-    def __init__(self, m, fixed, W, T, l1, size, attention):
+    def __init__(self, m, fixed, W, T, l1, size, attention, page):
         """l1: the shared block, `size` bytes per core. fixed.stop: the layer whose attention only leaves state behind"""
         self.m, self.W, self.T, self.att, self.layers, self.stop = m, W, T, attention, fixed.layers, fixed.stop
         self.consts, self.down, self.bias, self.econ = fixed.consts, fixed.down, fixed.bias, fixed.econ
@@ -80,7 +80,7 @@ class Chain:
         self.oimg = {k: f.image(o.m.image) for k, o in self.O.items()}
         el = fixed.eng
         self.vec = {l: dram(m, np.zeros((4, -(-T * 384 * 2 // F.PAGE) + -(-T // 512), F.PAGE), np.uint8), F.PAGE) for l in el}
-        self.page = dram(m, np.zeros((4, F.PAGE), np.uint8), F.PAGE)  # start, end, slot
+        self.page = page  # DRAM, one page: start, end, slot, ring; the attentions read it
         self.progs, self.tid = self._list(kind, el), None
         print(f"prefill chain T {T}: {len(self.progs)} programs for {len(self.layers)} layers described in {time.time() - t0:.1f} s", flush=True)
 
@@ -90,11 +90,13 @@ class Chain:
 
     def _list(self, kind, el):
         W, ls = self.W, self.layers
-        out = [(0, *p) for p in self.start.programs()] if ls[0] == 0 else []
-        out += [(ls[0], *p) for p in self.start_edge.programs(self.consts, F.START, self._into(kind(ls[0])))] if ls[0] == 0 else []
+        # a chain that does not begin at layer 0 (tests) finds the residual in L1, and zeros in the parts and post weights
+        first = ls[0]
+        out = [(first, *p) for p in self.start.programs()] if first == 0 else []
+        out += [(first, *p) for p in self.start_edge.programs(self.consts, 2 * first - 1 if first else F.START, self._into(kind(first)))]
         for l, nxt in zip(ls, [*ls[1:], None]):
             k, o = kind(l), []
-            o += self.A[k].programs(W.buf[l]) + self.att[k].programs(l)
+            o += self.A[k].programs(W.buf[l]) + (self.att[k].programs(l) if l != self.stop else self.att[k].programs(l, state_only=True))
             if l != self.stop:
                 o += self.O[k].programs(W.buf[l])
                 s = self.mlp if l else self.dense
@@ -129,14 +131,14 @@ class Chain:
         ids[:n] = tokens[2:]
         self.start.tokens(ids)
         page = np.zeros((4, F.PAGE // 4), np.uint32)
-        page[:, :3] = start, end, slot
+        page[:, :4] = start, end, slot, slot  # the last: the ring's index within a layer
         self.put(self.page, page)
         if self.vec:
             rows = tables.tiles(np.r_[tokens[:2], ids].astype(np.int32))
             for l, t in self.vec.items():
                 self.put(t, F.engram_input(self.start.f, rows[L.ENGRAM.index(l)], ids))
-        for a in self.att.values():
-            a.inputs(start)
+        for k in self.A:
+            self.att[k].inputs(start)
 
     def run(self, each=None):
         """untraced; each(layer, name): called behind every program"""

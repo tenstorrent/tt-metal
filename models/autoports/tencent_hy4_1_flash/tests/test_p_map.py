@@ -67,7 +67,7 @@ class Stub:
         self.home, self.end = F.IMG + d["P_HOME"], F.IMG + end
         self.control = lambda P: np.zeros((110, 1024), np.uint32)
 
-    def programs(self, layer):
+    def programs(self, layer, state_only=False):
         return [("attention", None, [])]
 
 
@@ -81,7 +81,7 @@ for T in [int(a) for a in sys.argv[1:]] or [128, 512]:
         fixed = C.Fixed(MagicMock(), Checkpoint(), W, stop=41)
         print(f"RES   shared by all chunk sizes: {sum(USED.values()) / 1e6:.0f} MB")
         USED.clear()
-        c = C.Chain(MagicMock(), fixed, W, T, MagicMock(), 0x15A000, dict(swa=a, dsa=a))
+        c = C.Chain(MagicMock(), fixed, W, T, MagicMock(), 0x15A000, dict(swa=a, dsa=a), MagicMock())
         n = [sum(1 for l, *_ in c.progs if l == k) for k in (0, 1, 2)]
         print(f"RES T {T} chain: fits; {len(c.progs)} programs, layers 0, 1, 2 have {n}")
         print(f"RES   DRAM per chip {sum(USED.values()) / 1e6:.0f} MB:", ", ".join(f"{k} {v / 1e6:.1f}" for k, v in sorted(USED.items(), key=lambda a: -a[1])[:9]))
