@@ -68,13 +68,27 @@ Class: the test asks more than the API promises on this text. It still counts as
 | 32768-33508 | 741 | 0.0025 | 0.0123 | 98.11% |
 | all | 2080 | 0.0015 | 0.0066 | 98.65% |
 
-## Decode: ms per step (DRAM utilization), traced, without the sampler (2026-12-26, commit cba59811d33)
+## Decode: ms per step (DRAM utilization), traced, without the sampler (2026-12-26, attention in 8-row tiles as in builds b5 to b7)
+Floor: bytes each chip must read per step / 512 GB/s: weights 7.088 GB = 13.84 ms, plus 34816 B per user, layer and 128 tokens of context (39 of 52 layers: 2048 tokens at most).
+
 | rows | 4096 | 32768 | 131072 | 1048512 |
 |---|---|---|---|---|
-| 1 | 14.15 (0.983) | **14.35 (0.984)** | 15.07 (0.982) | 23.16 (0.912) |
-| 4 | 14.98 (0.944) | 15.93 (0.937) | 19.36 (0.911) | 51.30 (0.838) |
-| 8 | 15.60 (0.925) | 17.46 (0.917) | 23.98 (0.895) | 88.82 (0.812) |
-| 16 | 18.89 (0.795) | 22.53 (0.807) | 35.18 (0.826) | 166.96 (0.781) |
+| 1 | 14.13 (0.985) | 14.32 (0.986) | 15.01 (0.985) | 21.74 (0.972) |
+| 4 (before the 8-row tiles) | 14.98 (0.943) | 15.93 (0.937) | 19.36 (0.911) | 51.3 (0.838) |
+| 8 (before the 8-row tiles) | 15.60 (0.924) | 17.46 (0.916) | 23.98 (0.893) | 88.8 (0.812) |
+| 16 | 16.59 (0.903) | 20.10 (0.903) | 31.26 (0.928) | 151.0 (0.863) |
+| floor, 1 / 16 rows | 13.91 / 15.0 | 14.11 / 18.1 | 14.79 / 29.0 | 21.13 / 130.4 |
+
+The gap at 16 rows by part, worked out from these times and a probe of the reads, not measured part by part (DESIGN.md):
+
+| ms | 131K | 1M |
+|---|---|---|
+| floor: weights + KV | 29.0 | 130.4 |
+| the rest of the step that no read hides (the gap at 4K) | 1.6 | 1.6 |
+| KV read slower than 512 GB/s | 0.6 | 18.7 |
+| step | 31.3 | 150.7 |
+
+At 1M the KV comes at 441 GB/s where the probe reads 502; cause unknown. 1 row: 0.2 to 0.6 ms above its floor at every context.
 
 The timing rows share KV blocks where the pool is smaller than rows x context; the bytes read per step are those of separate requests.
 The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
