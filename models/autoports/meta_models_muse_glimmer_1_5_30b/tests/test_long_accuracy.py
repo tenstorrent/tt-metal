@@ -29,7 +29,7 @@ if __name__ == "__main__":
             n = -(-(b + 2) // 128); table[i, :n], free = free[:n], free[n:]; t0 = time.time()
             for s in range(0, a + 1, CH):
                 e = min(a + 1, s + CH)
-                out = g.prefill([PrefillRow(ids[:e], s, e, table[i, : -(-e // 128)], e == a + 1, None, 0, i)], True)
+                out = g.prefill([PrefillRow(ids[:e], s, e, table[i, : -(-e // 128)], e == a + 1, None, 0, i)], False)
             lp.append(a); lx.append(torch.from_numpy(out[0]).half())
             print(f"OUT prefill {a + 1} tokens {time.time() - t0:.2f} s", flush=True)
         first = True
