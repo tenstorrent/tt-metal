@@ -1,4 +1,4 @@
-**Status:** current item: build b5 (8-row attention tiles, 8-row speculation lane): device checks, 32K accuracy | started: 2026-12-26T08:07Z | next: serve build b5 with all short checks | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
+**Status:** current item: serve build b5 (5c29791abac) with all short checks | started: 2026-12-26T09:16Z | next: prefill short exp, then accuracy at 131K and the long evals | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -82,6 +82,20 @@ Expected cycle 22-23 ms (verify of 16 rows 19.5 measured, drafter 2.65 from its 
 "models/autoports/...hpp" took them from the working tree, so until 2af886df0f5 a job could mix a commit's kernels with later headers. Fixed in
 tools/snapshot.sh. Every number of the final tables is measured again on the final build from a sealed snapshot.
 
+## Decisions of build b5
+- **8-row attention tiles on** (sdpa8): 16 users 18.89 / 22.50 / 35.06 / 175.3 -> 16.59 / 20.10 / 31.26 / 151.0 ms per step at 4K / 32K / 131K / 1M; 1 user
+  unchanged up to 131K, 23.2 -> 21.7 at 1M. Accuracy at 32K (one text, 2080 positions): KL mean 0.00135 -> 0.00145, p95 0.00551 -> 0.00597, top-1
+  99.09 -> 99.09 %. The paired interval of the KL mean excludes 0, but three changes that only reorder sums move it by +0.00007 to +0.00019, so
+  this test cannot resolve less than about 0.0002, and a loss of that size cannot be ruled out. Short texts (5443 positions): 0.00258 -> 0.00240,
+  p95 0.00552 -> 0.00573, top-1 98.92 -> 98.97 %. The 32K bounds in DESIGN.md are the worst values of those three reorderings; they were written
+  after the measurement and are wider than the old code's own numbers.
+- **Second speculation lane of 8 rows on:** a cycle takes 17.8 / 17.9 / 20.0 / 36.0 ms at 4K / 32K / 131K / 1M against 20.1 / 20.6 / 25.0 / 56.0 with 16
+  rows; the speculator takes the lane that promised more tokens per ms by the last cycles. Texts equal plain decoding in 15 of 15 runs with random changes.
+- **First token with speculation:** 128 tokens take 24 ms on the device with and without it. vLLM submits the first decode step before it sends the
+  first token, and the adapter waited there for a whole cycle (about 22 ms); now it waits where the answer is read. This needs plugin commit 3022e08 (a model
+  may mark a pending answer `host_answered`; no effect for other models). A request that arrives right after another one was cut off by
+  `max_tokens` still waits up to 18 ms for that one's last cycle.
+
 ## Incidents
 - 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
   reset the boards as it does after an unclean exit; that `tt-smi -r` hung past its 300 s limit and device 3 dropped off PCIe. One more
@@ -101,3 +115,4 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
 - current item: serve build b4 with speculation, all short checks | started: 2026-12-26T05:43Z
 - current item: wrong text in build b4 (speculation, 4 users far into their contexts) | started: 2026-12-26T06:03Z
 - current item: build b5: 8-row attention tiles, 8-row speculation lane | started: 2026-12-26T08:07Z
+- current item: serve build b5, all short checks | started: 2026-12-26T09:16Z
