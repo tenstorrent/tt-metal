@@ -147,12 +147,13 @@ def preprocess_inputs(
     return input_ids, token_type_ids, position_ids, extended_attention_mask, attention_mask
 
 
-def ttnn_mean_pooling(ttnn_token_embeddings, ttnn_attention_mask, device=None):
+def ttnn_mean_pooling(ttnn_token_embeddings, ttnn_attention_mask, device=None, *, preserve_inputs=False):
     ttnn_token_embeddings = ttnn.sharded_to_interleaved(ttnn_token_embeddings, ttnn.L1_MEMORY_CONFIG)
     if ttnn_attention_mask.is_sharded():
         ttnn_attention_mask_interleaved = ttnn.sharded_to_interleaved(ttnn_attention_mask, ttnn.L1_MEMORY_CONFIG)
         ttnn_attention_mask_interleaved = ttnn.to_layout(ttnn_attention_mask_interleaved, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(ttnn_attention_mask)
+        if not preserve_inputs:
+            ttnn.deallocate(ttnn_attention_mask)
     else:
         ttnn_attention_mask_interleaved = ttnn_attention_mask
     ttnn_token_embeddings = ttnn.squeeze(ttnn_token_embeddings, dim=1)

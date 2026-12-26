@@ -30,10 +30,16 @@ class TtnnSentenceBertModel:
         position_ids: ttnn.Tensor,
         apply_post_process=True,
         device=None,
+        *,
+        preserve_inputs=False,
     ):
-        embedding_output = self.embeddings(input_ids, token_type_ids, position_ids, device=device)
-        sequence_output = self.encoder(embedding_output, extended_attention_mask, device=device)
+        embedding_output = self.embeddings(
+            input_ids, token_type_ids, position_ids, device=device, preserve_inputs=preserve_inputs
+        )
+        sequence_output = self.encoder(
+            embedding_output, extended_attention_mask, device=device, preserve_inputs=preserve_inputs
+        )
         ttnn.deallocate(embedding_output)
         if apply_post_process:
-            sequence_output = ttnn_mean_pooling(sequence_output, attention_mask)
+            sequence_output = ttnn_mean_pooling(sequence_output, attention_mask, preserve_inputs=preserve_inputs)
         return (sequence_output,)
