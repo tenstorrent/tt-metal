@@ -49,34 +49,15 @@ parameters = {
 
 
 def invalidate_vector(test_vector) -> Tuple[bool, Optional[str]]:
-    if test_vector["input_spec"]["num_kv_heads"] is not None:
-        if (
-            test_vector["input_spec"]["hidden_size"]
-            % (test_vector["input_spec"]["num_heads"] + test_vector["input_spec"]["num_kv_heads"] * 2)
-            != 0
-        ):
-            return True, "Hidden size must be divisible by the total number of heads"
-        if (
-            test_vector["input_spec"]["hidden_size"]
-            // (test_vector["input_spec"]["num_heads"] + test_vector["input_spec"]["num_kv_heads"] * 2)
-        ) % 32 != 0:
-            return True, "Head size must be a multiple of 32"
-        if test_vector["input_spec"]["hidden_size"] != 4672:
-            return True, "When using num_kv_heads, hidden_size must be 4672"
-        if not (test_vector["input_spec"]["num_kv_heads"] == 1 and test_vector["input_spec"]["num_kv_heads"] == 71):
-            return True, "When using num_kv_heads, num_kv_heads must be 1, and num_heads must be 71"
-        if test_vector["input_spec"]["transpose_key"] is True:
-            return True, "Can't transpose key when using separate kv heads"
-    else:
-        if test_vector["input_spec"]["hidden_size"] % (test_vector["input_spec"]["num_heads"] * 3) != 0:
-            return True, "Hidden size must be divisible by the total number of heads"
-        if (test_vector["input_spec"]["hidden_size"] // (test_vector["input_spec"]["num_heads"] * 3)) % 32 != 0:
-            return True, "Head size must be a multiple of 32"
-
+    spec = test_vector["input_spec"]
+    num_kv_heads = spec["num_heads"] if spec["num_kv_heads"] is None else spec["num_kv_heads"]
+    total_heads = spec["num_heads"] + 2 * num_kv_heads
+    if spec["hidden_size"] % total_heads != 0:
+        return True, "Hidden size must be divisible by the total number of heads"
+    if (spec["hidden_size"] // total_heads) % 32 != 0:
+        return True, "Head size must be a multiple of 32"
     if test_vector["input_layout"] == ttnn.ROW_MAJOR_LAYOUT:
-        return True, "Inputs to eltwise binary must be tilized"
-    if test_vector["input_layout"] == ttnn.ROW_MAJOR_LAYOUT and test_vector["input_a_dtype"] == ttnn.bfloat8_b:
-        return True, "bfloat8_b is only supported on tiled layout"
+        return True, "QKV input must be tilized"
     return False, None
 
 
