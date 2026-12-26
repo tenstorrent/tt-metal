@@ -106,7 +106,7 @@ class Stream:
         self.pos, self.tokens, self.params = pos, [token], params
         self.drafts: list = []  # the device's drafts after the last token
         self.mean = {2: 1.9, 4: 2.9, 8: 3.9, 16: 4.5}  # tokens a cycle of so many rows commits, lately
-        self.blocks = None
+        self.blocks, self.last = None, None  # last: the position of the last token the request may have, once the host has said so
 
     @property
     def end(self) -> int:
@@ -117,6 +117,10 @@ class Stream:
 
     def after(self, pos: int) -> list:
         return self.tokens[pos - self.pos + 1 :]
+
+    def ended(self) -> bool:
+        """nothing after `end` can be wanted: the text ends there or before"""
+        return (self.last is not None and self.end >= self.last) or not EOS.isdisjoint(self.after(self.pos))
 
     def forget(self, pos: int):
         """the host has committed up to pos"""
@@ -198,7 +202,6 @@ class Speculator:
     def _resolve(self, go_on: bool):
         """take the running cycle's record; with go_on start the next one at once"""
         handle, streams, size = self.flight
-        ended = []
         rec = self.gen.read_finish(handle)
         self.flight = None
         for g, s in enumerate(streams):
@@ -206,12 +209,11 @@ class Speculator:
             assert 1 <= n <= size and rec[32 + r] == s.end + n and rec[48 + r] == rec[r + n - 1], (n, s.end, rec.tolist())
             self.cover.fill(s.blocks, s.end, s.end + n)
             s.tokens += [int(t) for t in rec[r : r + n]]
-            ended.append(not EOS.isdisjoint(s.tokens[-n:]))
             s.drafts = [int(t) for t in rec[48 + r + 1 : 48 + r + size]]
             self.widths.saw(s, n, size)
             self.stats.add(spec_tokens=n, spec_users=1, **({} if self.rows == 16 else {"spec_narrow": 1}))
         # where every reply has ended, another cycle would only stand before the next request's prefill
-        if go_on and not all(ended) and self.resident and streams == self.streams and self._room():
+        if go_on and not all(s.ended() for s in streams) and self.resident and streams == self.streams and self._room():
             self._cycle()
 
     # ---------------------------------------------------------------- the plugin's steps
@@ -238,7 +240,7 @@ class Speculator:
                     self.rows = max(self.widths.lanes)
             for i, s in enumerate(new):
                 s.forget(int(positions[i]))
-            if (self.flight is None or self.flight[1] != new) and not all(EOS & set(s.after(s.pos)) for s in new):
+            if (self.flight is None or self.flight[1] != new) and not all(s.ended() for s in new):
                 if self._room():
                     self._cycle()
                 elif not all(self._agree(s.after(s.pos), d) < len(s.tokens) - 1 for s, d in zip(new, drafts)):
@@ -268,12 +270,14 @@ class Speculator:
         self.stats.add(spec_steps=1)
         return out
 
-    def offer(self, pos: int, token: int, k: int) -> list:
+    def offer(self, pos: int, token: int, k: int, last=None) -> list:
         """drafts after the token the host has just committed at pos"""
         with self.lock:
             s = next((s for s in self.streams if s.holds(pos, token)), None)
             if s is None:
                 return []
+            if last is not None and last >= 0:
+                s.last = last
             known = s.after(pos)
             if (self.flight is not None and s in self.flight[1]) or (s.drafts and self._room()):
                 return (known + s.drafts)[:k]

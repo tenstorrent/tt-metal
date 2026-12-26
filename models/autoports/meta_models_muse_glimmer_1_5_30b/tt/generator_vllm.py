@@ -142,6 +142,7 @@ class MuseGlimmerForCausalLM:
         supports_spec_decode=True,
         spec_requirements=["device_propose"],
         spec_ids_are_sampled=True,
+        spec_last_positions=True,
         supports_async_spec_decode=True,
     )
     SPEC_K = ((1, 15), (2, 7), (4, 3))  # drafts by users: 16 rows in all; above 4 users the plain lanes are faster
@@ -428,7 +429,7 @@ class MuseGlimmerForCausalLM:
             out[:, j] = x[:, 0]
         return VerifyOutput(mode, **{"argmax_ids" if ids else "logits": out})
 
-    def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
+    def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None, last_positions=None):
         from vllm_tt_plugin.spec_decode import DraftOutput
 
         rows = len(committed_tokens)
@@ -438,7 +439,7 @@ class MuseGlimmerForCausalLM:
             for r in range(rows):
                 c = int(count[r]) - 1
                 if c >= 0 and pos[r, c] >= 0:
-                    d = self.spec.offer(int(pos[r, c]), int(tok[r, c]), num_drafts)
+                    d = self.spec.offer(int(pos[r, c]), int(tok[r, c]), num_drafts, None if last_positions is None else int(last_positions[r]))
                     ids[r, : len(d)], n[r] = torch.tensor(d, dtype=torch.int32), len(d)
         return DraftOutput(ids, n)
 
