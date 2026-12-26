@@ -72,7 +72,7 @@ class Prompt:
         meta[0, 6] = int(partial)
         m._copy(meta, m.meta)
 
-    def wide_forward(self, head, observe):
+    def wide_forward(self, head, observe, *, packed=None):
         m = self.model
         tail_meta = m.meta if self.tail_min is not None else None
         mesh = m.mesh
@@ -100,7 +100,9 @@ class Prompt:
             else:
                 z = self.projections[layer["width"] * 32]
                 prompt_projection.project(mesh, x, layer, z, **embed)
-                if layer["mode"] == "MAMBA":
+                if packed is not None:
+                    packed.mix(z, self.mixed, layer)
+                elif layer["mode"] == "MAMBA":
                     mamba_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, self.length)
                 else:
                     attention_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, m.table, self.length)
@@ -109,7 +111,19 @@ class Prompt:
             if observe is not None:
                 observe(i, x)
         if head:
-            run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits, metadata=tail_meta)
+            run(
+                mesh,
+                32,
+                "LM_HEAD",
+                1024,
+                x,
+                m.norm,
+                m.head,
+                None,
+                m.logits,
+                metadata=tail_meta,
+                packed_head_clients=0 if packed is None else packed.clients,
+            )
 
     def forward(self, head, observe=None):
         if self.length >= 128:

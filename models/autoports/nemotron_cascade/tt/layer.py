@@ -121,6 +121,7 @@ def run(
     full_cache=False,
     routes=None,
     mamba_probe=None,
+    packed_head_clients=0,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -462,6 +463,11 @@ def run(
     if metadata is not None and (prompt_groups or mode == "LM_HEAD"):
         assert x.shape[-2] == 128
         defines.append(("PARTIAL_PAGE", "1"))
+    if packed_head_clients:
+        assert mode == "LM_HEAD" and packed_head_clients in (2, 4, 8)
+        assert batch == 32 and metadata is None and not compact_io
+        assert x.dtype == ttnn.float32 and x.shape[-2] == 128 * packed_head_clients
+        defines.append(("PACKED_HEAD", str(packed_head_clients)))
     if mode == "LM_HEAD" and x.shape[-2] > 32:
         defines.append(("HEAD_OFFSET", str((x.shape[-2] // 32 - 1) * 84)))
     if shared_io:

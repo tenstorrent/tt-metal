@@ -142,12 +142,17 @@ void kernel_main() {
 #endif
         cb_reserve_back(4, tiles);
         const uint32_t page = 32 + core;
+#ifdef SCAN_ROW_OFFSET
+        const uint32_t offset = get_arg_val<uint32_t>(4) + b * 81;
+#else
+        const uint32_t offset = b * 81;
+#endif
         const uint32_t src = get_write_ptr(4) + xbc * 2048;
         if (need_history || core == 48) {
-            noc_async_read_page(b * 81 + page, in, src);
+            noc_async_read_page(offset + page, in, src);
         }
         if (worker < 32) {
-            noc_async_read_page(b * 81 + core, in, get_write_ptr(4) + gate * 2048);
+            noc_async_read_page(offset + core, in, get_write_ptr(4) + gate * 2048);
         }
         noc_async_read_barrier();
         if (need_history) {

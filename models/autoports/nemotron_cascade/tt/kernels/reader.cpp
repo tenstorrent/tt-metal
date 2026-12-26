@@ -84,7 +84,9 @@ inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
 #endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-#if defined(HEAD_OFFSET) && defined(PARTIAL_PAGE)
+#if defined(PACKED_HEAD)
+    // Each client supplies its own row 127 to the common LM head.
+#elif defined(HEAD_OFFSET) && defined(PARTIAL_PAGE)
     // CB8 is unused scratch in the head. The input starts on a page
     // boundary but its final valid row may precede the fourth tile.
     uint32_t offset = 0;
@@ -113,7 +115,32 @@ void kernel_main() {
     }
 #endif
 #ifndef POST_ONLY
-#if defined(COMPACT_IO) && defined(FP32_INPUT)
+#if defined(PACKED_HEAD)
+    // Read the two FP32 faces of each final hidden row directly into
+    // the matching head lane, retaining the ordinary RMS reduction order.
+    static_assert(PACKED_HEAD <= 8 && input_tile_bytes == 4096 && BATCH_SIZE == 32);
+    if (core < 84) {
+        const InterleavedAddrGen<true> x = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 4096};
+        const auto gather = [&](uint32_t cb, uint32_t col, uint32_t n) {
+            cb_reserve_back(cb, n);
+            for (uint32_t k = 0; k < n; ++k) {
+                for (uint32_t client = 0; client < PACKED_HEAD; ++client) {
+                    const auto src = x.get_noc_addr((client * 4 + 3) * 84 + col + k) + 2048 + 15 * 64;
+                    const auto dst = get_write_ptr(cb) + k * 4096 + client * 64;
+                    noc_async_read(src, dst, 64);
+                    noc_async_read(src + 1024, dst + 1024, 64);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb, n);
+        };
+        if (core < 12) {
+            gather(0, 7 * core, 7);
+        }
+        gather(49, core, 1);
+        fetch(1, get_arg_val<uint32_t>(2), core, 1);
+    }
+#elif defined(COMPACT_IO) && defined(FP32_INPUT)
     // All of these reads are independent. FP32 tiles have a 1024-byte
     // face stride, whereas the gamma tile is BF16 with half that stride.
     if (core < 84) {

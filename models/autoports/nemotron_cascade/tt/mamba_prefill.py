@@ -37,6 +37,7 @@ def run(
     defer_write=None,
     push_bc=None,
     pair_carry=None,
+    packed_start=None,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -104,11 +105,21 @@ def run(
         desc = ttnn.CBFormatDescriptor(buffer_index=cb, data_format=fmt, page_size=size)
         cbs.append(ttnn.CBDescriptor(total_size=count * size, core_ranges=cores, format_descriptors=[desc]))
     flags = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+    # Each independent segment has its own metadata and cache state.
+    # Output blocks are 32 tiles, a whole number of eight-bank stripes.
+    # Projected blocks are 81 tiles, so the reader must offset page IDs.
+    first_tile = 0
+    if packed_start is not None:
+        if packed_start < 0 or packed_start % 128 or length != 128:
+            raise ValueError("Expected an aligned 128-token segment")
+        if packed_start + length > min(projected.shape[-2], output.shape[-2]):
+            raise ValueError("Packed scan outside its allocation")
+        first_tile = packed_start // 32
     args = [
         length // 32,
         projected.buffer_address(),
-        output.buffer_address(),
-        0,
+        output.buffer_address() + first_tile * (32 // 8) * 2048,
+        first_tile * 81,
         0,
         xy(0, 0),
         xy(9, 9),
@@ -149,6 +160,7 @@ def run(
                 core_ranges=cores,
                 defines=[("BATCH_SIZE", "1")]
                 + ([("MAMBA", "1")] if name == "writer" else [])
+                + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
                 + ([("SPLIT_SCAN_NORM", "1")] if split_norm else [])
                 + ([("LOOKAHEAD_CONV", "1")] if lookahead else [])

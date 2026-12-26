@@ -9,7 +9,7 @@ import ttnn
 KERNELS = Path(__file__).parent / "kernels"
 
 
-def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True):
+def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True, packed_start=None):
     """Use the first position of metadata and row zero of page_table.
 
     Per-rank BF16 tile shapes are [T,1280], [T,1024] and two
@@ -42,6 +42,15 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
 
     tensors = [projected, output, *aux, metadata, page_table]
     args = [t.buffer_address() for t in tensors]
+    if packed_start is not None:
+        if packed_start < 0 or packed_start % 128 or length != 128:
+            raise ValueError("Expected an aligned 128-token segment")
+        if packed_start + length > min(projected.shape[-2], output.shape[-2]):
+            raise ValueError("Packed attention outside its allocation")
+        # Per-bank base adjustment. Both 40 and 32 tile columns
+        # occupy complete stripes of eight Blackhole DRAM banks.
+        args[0] += packed_start // 32 * (40 // 8) * 2048
+        args[1] += packed_start // 32 * (32 // 8) * 2048
     args[5:5] = [xy(0), xy(width - 1, 9)]
 
     def add_group(begin, end, n, region):
