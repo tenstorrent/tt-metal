@@ -83,6 +83,7 @@ def run(
     parallel_bucket=None,
     retain_down=None,
     dense_tiles=0,
+    pipe_gather=0,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -348,6 +349,9 @@ def run(
         defines.append(("GROUP_PROMPT", "1"))
         if batch_router:
             defines.append(("BATCH_ROUTER", "1"))
+        if pipe_gather:
+            assert long_prompt and (local_moves & 2) and retain_down == 2 and pipe_gather in (1, 2, 3)
+            defines.append(("PIPE_GATHER", str(pipe_gather)))
         if dense_tiles:
             assert long_prompt and dense_tiles in (1, 2, 3) and buffer_wave and not ablation
             defines.append(("DENSE_TILES", str(dense_tiles)))

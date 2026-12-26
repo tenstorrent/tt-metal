@@ -151,7 +151,7 @@ inline bool contiguous_tile(Words entries, uint32_t n) {
     return !(first & 31) && ((entries[31] >> 16) == first + 31);
 }
 #endif
-template <uint32_t bytes, bool scatter>
+template <uint32_t bytes, bool scatter, bool defer = false>
 inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
 #ifdef ABLATE_EXPERT
     if (get_arg_val<uint32_t>(19) & 8) {
@@ -164,7 +164,9 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
     if (contiguous_tile(entries, n)) {
         const uint32_t delta = offset(entries[0] >> 16) * bytes;
         noc_async_read(get_noc_addr(src + (scatter ? 0 : delta)), dst + (scatter ? delta : 0), bytes * 1024);
-        noc_async_read_barrier();
+        if constexpr (!defer) {
+            noc_async_read_barrier();
+        }
         return;
     }
 #endif
@@ -183,7 +185,9 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
         noc_async_read(get_noc_addr(from + 256 * bytes), to + 256 * bytes, 16 * bytes);
 #endif
     }
-    noc_async_read_barrier();
+    if constexpr (!defer) {
+        noc_async_read_barrier();
+    }
 }
 
 inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
@@ -204,6 +208,24 @@ inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
     noc_async_writes_flushed();
 #endif
 }
+#ifdef PIPE_GATHER
+// CB22 contains six independent staging tiles. The preceding input
+// barrier drains every remote read of these slots before they are reused.
+inline void pack_next(Words plan, Words list, uint32_t n) {
+    for (uint32_t j = 0; j < n; ++j) {
+#if DENSE_TILES & 1
+        if (contiguous_tile(plan + (list[j] & 65535), (list[j] >> 16) & 255)) {
+            continue;
+        }
+#endif
+        move_rows<2, false, (PIPE_GATHER >= 2)>(plan, list[j], get_read_ptr(50), get_write_ptr(22) + 2048 * j);
+    }
+#if PIPE_GATHER >= 2
+    noc_async_read_barrier();
+#endif
+}
+#endif
+
 }  // namespace prompt_moe
 
 inline void long_writer(uint32_t core) {
@@ -278,10 +300,29 @@ inline void long_writer(uint32_t core) {
     words(get_write_ptr(36))[23] = count;
 #endif
 #endif
+#ifdef STAGE_TIMES
+    auto span = words(get_write_ptr(36));
+    for (uint32_t i = 25; i < 30; i++) {
+        span[i] = 0;
+    }
+    auto previous = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    auto segment = [&](uint32_t i) {
+        auto now = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        span[i] += now - previous;
+        previous = now;
+    };
+#else
+    auto segment = [](uint32_t) {};
+#endif
     for (uint32_t begin = 0; begin < count; begin += 6) {
         uint32_t n = count - begin > 6 ? 6 : count - begin;
         auto list = plan + 1 + begin;
         if (core < 84) {
+#ifdef PIPE_GATHER
+            if (!begin) {
+                pack_next(plan, list, n);
+            }
+#endif
             for (uint32_t j = 0; j < n; j++) {
 #if LOCAL_MOVES & 2
                 // Every peer gets its own packed tile. The phase barrier
@@ -300,7 +341,9 @@ inline void long_writer(uint32_t core) {
                     continue;
                 }
 #endif
+#ifndef PIPE_GATHER
                 move_rows<2, false>(plan, list[slice], get_read_ptr(50), staging);
+#endif
                 assign_tile(core, slice, staging);
             }
         }
@@ -320,12 +363,29 @@ inline void long_writer(uint32_t core) {
                 gate[offset(r)] = static_cast<uint16_t>(entries[r]);
             }
             cb_push_back(13, 1);
+        }
+        segment(25);
+#ifdef PIPE_GATHER
+        if (core < 84) {
+#if PIPE_GATHER >= 3
+            cb_reserve_back(19, 1);
+            move_rows<4, false>(plan, list[0], get_write_ptr(16), get_write_ptr(19));
+            cb_push_back(19, 1);
+#endif
+            if (begin + 6 < count) {
+                const uint32_t remaining = count - begin - 6;
+                pack_next(plan, list + 6, remaining < 6 ? remaining : 6);
+            }
+        }
+#endif
+        if (core < n * 15) {
             cb_wait_front(21, 1);
         }
         barrier(core);
         if (!begin) {
             stamp(8);
         }
+        segment(26);
 #ifdef LINE_EXCHANGE
         share_tiles(core, n * 15, get_read_ptr(21), get_write_ptr(5));
 #else
@@ -337,6 +397,7 @@ inline void long_writer(uint32_t core) {
         if (!begin) {
             stamp(9);
         }
+        segment(27);
         if (core < n * 15) {
             cb_pop_front(21, 1);
         }
@@ -347,7 +408,11 @@ inline void long_writer(uint32_t core) {
 #if RETAIN_DOWN == 2
                 // Two slices of a single expert have disjoint token lists.
                 // Prefetch the second prefix while computing the first.
+#if PIPE_GATHER >= 3
+                if (j && (list[j] >> 24) != (list[j - 1] >> 24)) {
+#else
                 if (!j || (list[j] >> 24) != (list[j - 1] >> 24)) {
+#endif
 #endif
                     cb_reserve_back(19, 1);
                     move_rows<4, false>(plan, list[j], get_write_ptr(16), get_write_ptr(19));
@@ -368,7 +433,9 @@ inline void long_writer(uint32_t core) {
                 }
             }
         }
+        segment(28);
         barrier(core);
+        segment(29);
         if (!begin) {
             stamp(3);
         }

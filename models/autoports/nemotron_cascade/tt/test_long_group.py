@@ -41,6 +41,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             parallel_bucket=args.parallel,
             retain_down=args.retain,
             dense_tiles=args.dense,
+            pipe_gather=args.gather,
             partial_layout=args.partial,
             line_exchange=args.lines,
             split=args.split,
@@ -51,6 +52,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
     print("test long expert", index, dtype, repeated, flush=True)
     step(timing)
     ts = torch.stack([ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(timing)])
+    print("all waves", [ts[:, :84, k].median().item() for k in range(25, 30)], flush=True)
     for stages in [[0, 1, 2, 3, 4, 5], [2, 7, 8, 9, 10, 3]]:
         cycles = [((ts[:, :84, k] - ts[:, :84, j]) % 2**32).median().item() for j, k in zip(stages, stages[1:])]
         print("tiles", ts[0, 0, 20].item(), "stages", stages, "cycles", cycles, flush=True)
@@ -89,6 +91,7 @@ if __name__ == "__main__":
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--split", type=int, default=0)
     p.add_argument("--local", type=int, default=0)
+    p.add_argument("--gather", type=int, default=0)
     p.add_argument("--dense", type=int, default=0)
     p.add_argument("--retain", type=int, default=0)
     p.add_argument("--parallel", action="store_true")
