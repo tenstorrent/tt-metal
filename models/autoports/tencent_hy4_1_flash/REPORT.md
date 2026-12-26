@@ -144,8 +144,11 @@ Known limit until then, and the check stays as it is and FAILS: a greedy reply c
 
 At 128 and 512 tokens (not 2048) one program cleared the experts' inbox flags in memory from which the same program still read router keys
 and scores. At 128 tokens experts 192-207 could drop out of the choice for tokens 0-7 and 32-39 of a chunk; at 512 a chosen expert could get
-weight 0 in 6 of 16 tile rows. It gives no stop and no error, and repeated runs can agree bit for bit. Measured on the build before the fix (layer 2, mixed4k, one run per size): 2 of 128
-tokens with wrong experts and weights, 21 of 512 with wrong weights, the same on every chip, no error. With the fix 0 of 512 tokens in 12 cases at 128.
+weight 0 in 6 of 16 tile rows. It gives no stop and no error, and repeated runs can agree bit for bit. Measured on the build before the fix, layers 2, 5
+and 11, four texts, one run each: at 128 tokens 2 to 11 of 128 tokens per layer got wrong experts, in all 12 cases, only tokens 0-7 and 32-39;
+at 512 the experts were right but some weights wrong in all 12 cases (error up to 0.66 against 5e-4; the worst token's MLP output off by 0.62,
+0.18 with the fix; one case counted: 21 of 512 tokens). No error was shown. With the fix (cac6276886c) every token's experts are right in all 24
+cases. The build under qualification is 73fad0f51f3: the same, plus all four chips finish loading before the first exchange of a chunk.
 
 Results with prefill on before the fix, to be repeated: KL 0.0039 of prefilled against forced prompts, the chains at 128 and 512 tokens, first
 token 97.6 ms and 157.3 tokens/s (times, hardly affected), the determinism probe of build f50a6c64a34, the hung session of 04:41Z.
@@ -156,4 +159,4 @@ Audit of all prefill programs (tests/p_l1.py, host only, f12dc4f98d2): overlaps 
 buffers, for all 42 layers at 128, 512 and 2048 tokens: no finding in the present tree; on old commits it finds the fault above. Which addresses
 a kernel touches and which waits order them was modelled by reading, so an access missed there is not found.
 Open from the audit: a chip can receive a neighbour's first message of a chunk before its own memory for the chunk is loaded, if the host starts
-the chips far apart. Not seen; would mostly be a hang. A handshake for prefill, and for decode if it needs one, is being designed.
+the chips far apart. Not seen; would mostly be a hang. In prefill the host now waits for all chips (73fad0f51f3); a handshake for prefill, and for decode if it needs one, is being designed.
