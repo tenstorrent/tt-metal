@@ -70,7 +70,7 @@ def run(
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
-    batch_router=False,
+    batch_router=None,
     partial_layout=0,
     whole_experts=None,
     line_exchange=None,
@@ -140,6 +140,8 @@ def run(
     long_prompt = prompt_groups and x.shape[-2] == 1024
     if decode_ring is None:
         decode_ring = batch == 16 and mode in ("MAMBA", "ATTENTION") and not split
+    if batch_router is None:
+        batch_router = prompt_groups and route_pipeline and not partial_layout
     if parallel_bucket is None:
         parallel_bucket = long_prompt and route_pipeline
     if local_moves is None:
