@@ -8,7 +8,7 @@ import pytest
 import ttnn
 import torch.nn as nn
 from tests.ttnn.utils_for_testing import check_with_pcc
-from tt_py_test_utils_common.utility_functions import skip_for_blackhole, skip_with_watcher
+from tt_py_test_utils_common.utility_functions import skip_for_blackhole
 
 from tests.ttnn.unit_tests.operations.conv.test_conv3d import (
     setup_conv3d_test,
@@ -999,7 +999,6 @@ def test_conv3d_auto_blocking_large_c_in(device, input_shape, out_channels, kern
     assert pcc_passed, pcc_message
 
 
-@skip_with_watcher("Skipping test with watcher enabled due to failure, see github issue #37184")
 def test_conv3d_program_cache_batch_size(device):
     """Regression for issue #44565: B=1 then B=2 on the same device used to produce garbage output for B=2."""
     grid_size = device.compute_with_storage_grid_size()
@@ -1519,7 +1518,6 @@ def test_conv3d_zero_divisor_args_raise(device, expect_error, stride, groups, me
     ],
     ids=["qwen_exact_with_blocking"],
 )
-@skip_with_watcher("Skipping test with watcher enabled due to failure, see github issue #29024")
 def test_conv3d_qwen_shapes(
     device,
     input_shape,
@@ -1608,7 +1606,6 @@ CACHE_SHAPES = [
 
 @pytest.mark.use_module_device
 @pytest.mark.parametrize("input_shape, out_channels, kernel_size, stride, groups, padding, padding_mode", CACHE_SHAPES)
-@skip_with_watcher("Skipping test with watcher enabled due to failure, see github issue #37184")
 def test_conv3d_cache_address_large(
     device, input_shape, out_channels, kernel_size, stride, groups, padding, padding_mode
 ):
@@ -1617,6 +1614,5 @@ def test_conv3d_cache_address_large(
 
 @pytest.mark.use_module_device
 @pytest.mark.parametrize("input_shape, out_channels, kernel_size, stride, groups, padding, padding_mode", CACHE_SHAPES)
-@skip_with_watcher("Skipping test with watcher enabled due to failure, see github issue #37184")
 def test_conv3d_cache_hash_large(device, input_shape, out_channels, kernel_size, stride, groups, padding, padding_mode):
     run_conv3d_cache_hash(device, input_shape, out_channels, kernel_size, stride, groups, padding, padding_mode)
