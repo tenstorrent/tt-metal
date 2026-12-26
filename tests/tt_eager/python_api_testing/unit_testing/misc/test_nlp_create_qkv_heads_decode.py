@@ -576,3 +576,132 @@ def test_create_min_width_shard_subcoregrid_more_than_32_q_heads(
         overlap_coregrid=overlap_coregrid,
         sub_core_grids=sub_core_grids,
     )
+
+
+@pytest.mark.parametrize("offset_dtype", (ttnn.bfloat16, ttnn.float32))
+def test_create_heads_with_slice_rejects_float_batch_offset(device, offset_dtype, expect_error):
+    batch, n_local_heads, n_local_kv_heads, head_dim, slice_size = 32, 8, 1, 128, 8
+    batch_offset_tt = ttnn.from_torch(
+        torch.tensor([8], dtype=torch.float32), dtype=offset_dtype, device=device, layout=ttnn.TILE_LAYOUT
+    )
+    with expect_error(RuntimeError, "batch_offset must be an integer tensor"):
+        run_test_create_min_width_shard(
+            device=device,
+            batch=batch,
+            n_local_heads=n_local_heads,
+            n_local_kv_heads=n_local_kv_heads,
+            head_dim=head_dim,
+            overlap_coregrid=True,
+            batch_offset=batch_offset_tt,
+            slice_size=slice_size,
+        )
+
+
+@pytest.mark.parametrize("offset_dtype", (ttnn.int32, ttnn.uint32, ttnn.uint16))
+def test_create_heads_with_slice_integer_batch_offset(device, offset_dtype):
+    torch.manual_seed(0)
+    n_local_heads, n_local_kv_heads, head_dim, batch, offset, slice_size = 8, 1, 128, 32, 8, 8
+    total_heads = n_local_heads + 2 * n_local_kv_heads
+    grid_size = device.compute_with_storage_grid_size()
+
+    in_memcfg = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(total_heads, grid_size, True),
+            [32, head_dim],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    out_memcfg = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(batch, grid_size, True),
+            [32, head_dim],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+    proj_output = torch.rand(1, 1, batch, total_heads * head_dim)
+    proj_output_tt = ttnn.from_torch(
+        proj_output, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=in_memcfg
+    )
+    batch_offset_tt = ttnn.from_torch(
+        torch.tensor([offset], dtype=torch.int32), dtype=offset_dtype, device=device, layout=ttnn.TILE_LAYOUT
+    )
+
+    q, _, _ = ttnn.experimental.nlp_create_qkv_heads_decode(
+        proj_output_tt,
+        num_heads=n_local_heads,
+        num_kv_heads=n_local_kv_heads,
+        memory_config=out_memcfg,
+        batch_offset=batch_offset_tt,
+        slice_size=slice_size,
+    )
+    q_torch = ttnn.to_torch(q).float()[:, :slice_size, :n_local_heads, :]
+    ref = proj_output[0, 0].reshape(batch, -1, head_dim).float()
+    assert torch.allclose(q_torch, ref[offset : offset + slice_size, :n_local_heads].unsqueeze(0), atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "num_shard_cores, shard_tiles, covers_width",
+    (
+        (5, 2, True),  # 5 x 2 tiles == 10 tiles
+        (1, 12, True),  # a single shard wider than the 10 tile input
+        (4, 3, False),  # 4 x 3 tiles == 12 tiles, last shard is partial
+        (3, 4, False),  # 3 x 4 tiles == 12 tiles, last shard is partial
+        (6, 2, False),  # 5 shards cover 10 tiles, the sixth shard is empty
+    ),
+)
+def test_create_heads_width_shard_must_cover_fused_width(
+    device, expect_error, num_shard_cores, shard_tiles, covers_width
+):
+    torch.manual_seed(0)
+    n_local_heads, n_local_kv_heads, head_dim, batch = 6, 2, 32, 8
+    fused_width = (n_local_heads + 2 * n_local_kv_heads) * head_dim
+    grid_size = device.compute_with_storage_grid_size()
+
+    in_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_shard_cores - 1, 0))})
+    in_memcfg = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(in_grid, [32, shard_tiles * 32], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    out_memcfg = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size.x - 1, grid_size.y - 1))}),
+            [32, head_dim],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+    proj_output = torch.rand(1, 1, batch, fused_width)
+    proj_output_tt = ttnn.from_torch(
+        proj_output, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=in_memcfg
+    )
+
+    def run():
+        return ttnn.experimental.nlp_create_qkv_heads_decode(
+            proj_output_tt,
+            num_heads=n_local_heads,
+            num_kv_heads=n_local_kv_heads,
+            overlap_qk_coregrid=True,
+            memory_config=out_memcfg,
+        )
+
+    if not covers_width:
+        with expect_error(RuntimeError, "covered exactly by its shards"):
+            run()
+        return
+
+    q, k, v = run()
+    q_torch = ttnn.to_torch(q).float()[:, :batch, :n_local_heads, :]
+    k_torch = ttnn.to_torch(k).float()[:, :batch, :n_local_kv_heads, :]
+    v_torch = ttnn.to_torch(v).float()[:, :batch, :n_local_kv_heads, :]
+    ref = proj_output[0, 0].reshape(batch, -1, head_dim).float()
+    assert torch.allclose(q_torch, ref[:, :n_local_heads].unsqueeze(0), atol=1e-2)
+    assert torch.allclose(k_torch, ref[:, n_local_heads : n_local_heads + n_local_kv_heads].unsqueeze(0), atol=1e-2)
+    assert torch.allclose(v_torch, ref[:, n_local_heads + n_local_kv_heads :].unsqueeze(0), atol=1e-2)
