@@ -71,5 +71,6 @@ ttnn::operations::moreh::moreh_mean::MorehMeanOperation::tensor_return_value_t m
     const std::optional<uint32_t>& divisor,
     const std::optional<Tensor>& output,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config);
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool empty_reduction = false);
 }
