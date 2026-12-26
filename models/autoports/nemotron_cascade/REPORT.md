@@ -1,4 +1,4 @@
-Current item — GPQA-10 and short SWE-bench Pro on 65950df9335 | 2026-12-26T15:58:52Z | Next — inspect replies and measure prompt and sampler probes | B1 32768 DRAM 61.34%
+Current item — measure expert transfers and prompt packing | 2026-12-26T16:16:57Z | Next — verify live routing counters and precision after the last attention | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -10,7 +10,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | DRAM, B1 at 32768 | ≥50% | 61.34% real prefix, 5.4114 ms | Met in trial, final check pending | db4ecd5fea7 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 212.91 tokens/s | Met in trial, final check pending | 65950df9335 |
 | Served first token, same point | ≤56 ms | 44.436 ms | Met in trial, final check pending | 65950df9335 |
-| GPQA Diamond | ≥159/198 | 198 prompts verified, scoring pending | Missed | — |
+| GPQA Diamond | ≥159/198 | 9/10 smoke only, 198 pending | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
@@ -1289,3 +1289,9 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * Warm cache test 4225 tokens took 21.281 ms vs cold 608.769 ms to first token, 16 concurrent repetitions and all eight independent seeded extensions passed, host 0/216. Mixed waves with 16 active users at the instant of submission, originally equal / staggered durations. Original per-user decode 52.218/42.667 tokens/s, aggregate 812.444/643.276, lowest 51.740/41.660. Incoming cold 32768 TTFT 24.041/15.994 s includes admission wait 19.119/9.281 s measured up to first finish. During admission only a few tokens remained for original clients in the equal test. Across all who were still active the minimum was 15.09/14.00 tokens/s respectively while the prefill was pending. No preemptions, host decode 0/2185. The 17th user waits for an active slot under the 16-user shipping limit.
 * 22/22 API tests passed in 365.68 s. No failures to classify. Thinking disabled on each API test request only. Host decode 8890/13955. Chat, cache, point, mixed and probe combined used 0/40766 host steps including warmup. Default thinking on the server. The staggered trial matched all 26720 greedy IDs against prior build, solo and independent generator, plus the two 192-ID extensions. The full event check recorded 46 host and 186 device prompt draws, 127 intermediate events, 144578 tokens computed, none recomputed and 150400 restored.
 * The first GPQA-10 and short Pro trial began at 15:58:22. Same build and ordinary shipping launch, harness f501db147e7. Estimate .25 h + .15 h. Launch all ten GPQA prompts concurrently. Keep the frozen shuffled options, default thinking, one reply each and 65536-token completion cap. Follow with the two Pro tasks in the same server.
+
+### Short evals on 65950df9335 and transfer probes
+
+* Snapshot 20261226-155822, 981.208 s or .273 h with server startup vs .4 estimated. gates.validate_suite independently verified both audited counts and task sets. Details in [the harness audit](evals/README.md). API and speed point used the same candidate, thinking disabled only on API parameter requests.
+* GPQA-10, 9/10 with 95% Wilson interval 59.58–98.21%. All natural stops with valid answer lines, one wrong option. No score flags or preemptions. First token .565157 s, 95.516 tokens/s/user, 330.766 active total, 330.277 wall. 172795 generated IDs, 1959 fresh inputs. 0/63136 decode steps on host over 523.181 s. The gate remains unmeasured at 198 questions. No decision on an optimization from short scores. Extrapolating 17279.5 tokens per answer to 198, expect 3.42M generated. At 14 slots and 450–670 active tokens/s, budget 1.5–2.4 h including startup and tail. Use the exact same grader, sampling, prompt hashes and 65536 cap, with all 198 questions in fixed seeded order.
+* Short Pro 2/2 raw and audited, 95% Wilson 34.24–100%. Both verified independently in fresh containers. OpenLibrary 59/59, Vuls 60/60. No external fix retrieval. The former changed its own expected data while debugging then restored it. Its submitted patch changed the parser only. First token .265815 s, 195.545 tokens/s/user and 195.408 active total, 102.966 wall, 27932 generated IDs. 2393088/2482067 prompt IDs cached. Host decode 0/27932. No preemptions over 271.274 s.
