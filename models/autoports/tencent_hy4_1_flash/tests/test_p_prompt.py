@@ -1,7 +1,9 @@
 """A prompt read by prefill and continued by decode, against the same tokens forced through decode one by one, and against the goldens.
 
-  python tests/test_p_prompt.py text prompt more [sizes]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
+  python tests/test_p_prompt.py text:prompt:more,... [sizes]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
 
+Only the assistant's tokens are scored, as in test_model.py: in other text (mixed4k 128-189) both ways are 0.6 nats from fp32.
+Passes if the prefilled run is within 0.05 nats of the forced one and not more than 0.01 further from the golden than that one is.
 Prefill comes first, when the state holds what the captures left (pad tokens), so a part of the state that it does not write shows
 as a difference; then the forced run, which overwrites it; then prefill again: the logits must be the first ones bit for bit."""
 import sys, time
@@ -20,9 +22,8 @@ from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 SIZE = 0x15A400  # what the 2048-token chain needs
 
 
-def main(text, n, more, sizes):
-    ck, tab, g, bad = Checkpoint(), E.Tables(), Golden(text), []
-    ids = np.r_[[120002, 120002], np.asarray(g.tokens[: n + more])].astype(np.int32)  # ids[i + 2]: position i
+def main(cases, sizes):
+    ck, tab, bad = Checkpoint(), E.Tables(), []
     with mesh("FABRIC_1D_RING", trace=100_000_000) as m:
         t0 = time.time()
         W = Weights(m, ck)
@@ -38,68 +39,75 @@ def main(text, n, more, sizes):
         u.capture()
         t0, was = time.time(), used()
         p.capture()
-        print(f"RES prefill captured in {time.time() - t0:.1f} s, traces {used() - was} bytes per chip", flush=True)
-
-        def prefilled():
-            """-> logits of positions n - 1 .. n + more - 1, ms to the state, ms to the first token"""
-            ttnn.synchronize_device(m)
-            t0, at = time.perf_counter(), 0
-            while at < n - 1:
-                k = min(sizes[-1], n - 1 - at)
-                p.chunk(0, ids[at : at + k + 2], at, k)
-                at += k
-            ttnn.synchronize_device(m)
-            t1 = time.perf_counter()
-            return tail(), (t1 - t0) * 1e3
-
-        def tail():
-            out = []
-            for i in range(n - 1, n + more):
-                u.force(ids[i : i + 3], i)
-                u.step()
-                out.append(u.d.read_logits())
-            return np.stack(out)
-
-        def show(name, ref, got):
-            kl, top1 = metrics.compare(ref, got)
-            print(f"RES {name}: KL mean {kl.mean():.4f}, first {kl[0]:.4f}, max {kl.max():.4f}, same top token {np.mean(top1):.3f}, n {len(kl)}", flush=True)
-            return kl.mean()
-
-        a, ms = prefilled()
-        if u.d.stuck_report():
-            sys.exit("RES FAIL stuck")
-        for i in range(n - 1):
-            u.force(ids[i : i + 3], i)
-            u.step()
-        b = tail()
-        times = [ms]
-        for _ in range(3):
-            c, ms = prefilled()
-            times.append(ms)
-            if not np.array_equal(a, c):
-                bad.append("repeat")
-        kl = show("prefilled against forced", b, a)
-        at = np.asarray(g.logit_positions())
-        rows = np.flatnonzero((at >= n - 1) & (at < n + more))
-        if len(rows):
-            ref = np.asarray(g.logits()[rows])
-            show("prefilled against the golden", ref, a[at[rows] - n + 1])
-            show("forced against the golden", ref, b[at[rows] - n + 1])
-        t0 = time.perf_counter()
-        ttnn.synchronize_device(m)
-        p.chunk(0, ids[: min(n - 1, sizes[-1]) + 2], 0, min(n - 1, sizes[-1])) if n - 1 <= sizes[-1] else None
-        u.force(ids[n - 1 : n + 2], n - 1)
-        f = u.step()
-        tok = u.token(f)
-        first = (time.perf_counter() - t0) * 1e3
-        print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}", flush=True)
-        if not np.isfinite(a).all() or kl > 0.05:
-            bad.append("logits")
+        dram = ttnn.get_memory_view(m, ttnn.BufferType.DRAM)
+        print(f"RES prefill captured in {time.time() - t0:.1f} s, traces {used() - was} bytes per chip; DRAM free {dram.total_bytes_free_per_bank * 8 / 1e6:.0f} MB per chip", flush=True)
+        for text, n, more in cases:
+            bad += [(text, n, w) for w in one(m, u, p, Golden(text), text, n, more, sizes)]
         u.close()
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
 
+def one(m, u, p, g, text, n, more, sizes):
+    ids, bad = np.r_[[120002, 120002], np.asarray(g.tokens[: n + more])].astype(np.int32), []  # ids[i + 2]: position i
+
+    def fill():
+        at = 0
+        while at < n - 1:
+            k = min(sizes[-1], n - 1 - at)
+            p.chunk(0, ids[at : at + k + 2], at, k)
+            at += k
+
+    def tail():
+        """-> logits of positions n - 1 .. n + more - 1"""
+        out = []
+        for i in range(n - 1, n + more):
+            u.force(ids[i : i + 3], i)
+            u.step()
+            out.append(u.d.read_logits())
+        return np.stack(out)
+
+    def prefilled():
+        ttnn.synchronize_device(m)
+        t0 = time.perf_counter()
+        fill()
+        ttnn.synchronize_device(m)
+        times.append((time.perf_counter() - t0) * 1e3)
+        return tail()
+
+    times = []
+    a = prefilled()
+    if u.d.stuck_report():
+        sys.exit("RES FAIL stuck")
+    for i in range(n - 1):
+        u.force(ids[i : i + 3], i)
+        u.step()
+    b = tail()
+    for _ in range(3):
+        if not np.array_equal(a, prefilled()):
+            bad.append("repeat")
+    at = np.arange(n - 1, n + more)
+    mine = metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[at]
+    where = {int(q): i for i, q in enumerate(g.logit_positions())}
+    ref = np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
+    kl = {}
+    for name, x, y in (("prefilled against forced", b[mine], a[mine]), ("prefilled against the golden", ref, a[mine]), ("forced against the golden", ref, b[mine])):
+        k, top1 = metrics.compare(x, y)
+        kl[name[:9] + name[-6:]] = k.mean()
+        print(f"RES {text} {n} {name}: KL mean {k.mean():.4f}, first {k[0]:.4f}, max {k.max():.4f}, same top token {np.mean(top1):.3f}, n {len(k)}", flush=True)
+    ttnn.synchronize_device(m)
+    t0 = time.perf_counter()
+    fill()
+    u.force(ids[n - 1 : n + 2], n - 1)
+    tok = u.token(u.step())
+    first = (time.perf_counter() - t0) * 1e3
+    print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}", flush=True)
+    vf, vg, fg = kl.values()
+    if not (np.isfinite(a).all() and vf <= 0.05 and vg <= fg + 0.01):
+        bad.append("logits")
+    return bad
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
-    main(a[0], int(a[1]), int(a[2]), tuple(int(x) for x in a[3].split(",")) if len(a) > 3 else (128, 512))
+    main([(t, int(n), int(k)) for t, n, k in (c.split(":") for c in a[0].split(","))], tuple(int(x) for x in a[1].split(",")) if len(a) > 1 else (128, 512))
