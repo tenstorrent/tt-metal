@@ -1433,9 +1433,8 @@ for workloads with frequent cross-TRISC synchronisation — i.e. exactly the C=4
 cycle-neutral at C=1, so it is a C>1 risk); plus `..._TENSIX_MATH_ISSUE_GAP`, `..._TENSIX_SFPU_ISSUE_GAP`,
 `..._TENSIX_FRONTEND_FIFO_THRESHOLD`, `..._CQ_WAIT_CLOCKS`, `..._PARALLEL_CHIP_CLOCK`,
 **`..._PARALLEL_CLOCK_THREADS` (default derives from `hardware_concurrency()`, i.e. host-CPU-dependent)**,
-`TTSIM_QSR_SUBTILE_AUTOPOST_FIX` (default ON; inert now, live at the broadcast phases) and
-`TT_METAL_SIMULATOR_DIRECT_TENSOR_WRITES`. **Dump `env | grep -E 'TT_METAL_SIMULATOR|TTSIM'` into every
-per-run record** rather than maintaining a list by hand, and re-verify determinism at C>1.
+and `TTSIM_QSR_SUBTILE_AUTOPOST_FIX` (default ON; inert now, live at the broadcast phases). **Dump
+`env | grep -E 'TT_METAL_SIMULATOR|TTSIM'` into every per-run record** rather than maintaining a list by hand, and re-verify determinism at C>1.
 
 ### 7.1 Per-run record
 

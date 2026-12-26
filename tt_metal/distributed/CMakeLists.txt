@@ -111,10 +111,6 @@ if(USE_MPI)
     target_compile_definitions(distributed PRIVATE OPEN_MPI="1")
 endif()
 
-if(TT_UMD_BUILD_SIMULATION)
-    target_compile_definitions(distributed PRIVATE TT_UMD_BUILD_SIMULATION)
-endif()
-
 if(TT_METAL_USE_EMULE)
     # The slow-dispatch mesh command queue routes per-device dispatch through the emule
     # register/run split — gated on this define.
