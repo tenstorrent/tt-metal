@@ -31,6 +31,7 @@ inline uint32_t kth(uint32_t* a, uint32_t n, uint32_t k) {
 }
 struct User {
     uint32_t B, seq, me, chip, lane, cores, cmds = 0, sent = 0;
+    bool two;  // both data-movement RISCs of its K cores send: histograms and lists of the even and of the odd batches
     uint32_t xy[K];
     volatile tt_l1_ptr uint32_t* st;
     inline void put(uint32_t src, uint64_t dst, uint32_t len) const { noc_async_write_one_packet(src, dst, len); }
@@ -59,14 +60,16 @@ struct User {
     }
     void cut_to(uint32_t r) const { put(B + UCUT, at(xy[r], arg(A_VB) + CUT + me * 32), 32); }
     // rounds of histograms until the cut is known to CAP candidates: their number and how many of them are wanted
-    void cut(uint32_t& cand, uint32_t& need) {
+    // Returns whether the first histogram was enough
+    bool cut(uint32_t& cand, uint32_t& need) {
         uint32_t lo = YLO, hi = 0xFFFFFFFF, sh = YSH, tie = 0, v = 0;
         need = PRIOR;
         for (uint32_t round = 0; ; ++round) {
-            for (uint32_t r = 0; r < cores; ++r) wait_eq(B + HIN + r * 1024 + 1020, tag(seq, round));
+            const uint32_t faces = two && !round ? cores * 2 : cores;
+            for (uint32_t r = 0; r < faces; ++r) wait_eq(B + HIN + r * 1024 + 1020, tag(seq, round));
             if (!round) st[2] = clock();
             const uint32_t in = B + HX + (round & 1) * 4096, own = in + chip * 1024;
-            sum(cores, B + HIN, own);
+            sum(faces, B + HIN, own);
             W(own)[255] = tag(seq, round);
             (void)W(own)[255];
             to_chips(own, 1024, false);
@@ -121,7 +124,7 @@ struct User {
             // lists come to SELN places: more cores than that wait for theirs
             for (uint32_t r = 0; r < cores && !(fin && r >= SELN); ++r) cut_to(r);
             if (!round) st[4] = clock();
-            if (fin) break;
+            if (fin) return !round;
             noc_async_writes_flushed();
         }
     }
@@ -170,6 +173,7 @@ void item(const Job& J) {
         const uint32_t p = core_begin(nb, c), q = core_begin(nb, c + 1);
         if (p < q && p < a && q > z) u.xy[u.cores++] = arg(A_KXY + c);
     }
+    u.two = shared(nb, u.cores);
     // the query with the weight tile: value h in row h, the even columns
     volatile tt_l1_ptr uint32_t* w = W(B + UQ + WQ);
     wait_eq(B + V_IN, J.seq);
@@ -182,26 +186,32 @@ void item(const Job& J) {
     (void)W(B + UQ + QTAG)[0];
     for (uint32_t r = 0; r < u.cores; ++r) noc_async_write_one_packet(B + UQ, at(u.xy[r], arg(A_VB) + Q + me * QS), QTAG + 4);
     uint32_t cand, need;
-    u.cut(cand, need);
-    // the cores' lists in their order
-    auto src = [&](uint32_t r) { return W(B + SEL + r % SELN * SELS); };
-    volatile tt_l1_ptr uint32_t* x = W(B + AX + chip * AXS);
-    uint32_t mineG[CAP], k = 0;
-    for (uint32_t r = 0; r < u.cores; ++r) {
-        volatile tt_l1_ptr uint32_t* s = src(r) + SELS / 4 - 4;  // header, behind the list
-        wait_eq((uint32_t)(s + 3), tag(J.seq, r));
-        const uint32_t ns = s[0], na = s[1];
-        s -= s[2] / 4;
-        for (uint32_t i = 0; i + 4 <= ns; i += 4) {
-            const uint32_t p = s[i], q = s[i + 1], y = s[i + 2], v = s[i + 3];
-            l[n + i] = p & GID, l[n + i + 1] = q & GID, l[n + i + 2] = y & GID, l[n + i + 3] = v & GID;
+    const bool two = u.cut(cand, need) && u.two;
+    // the lists: groups of the even batches core by core, then those of the odd ones, which wait in t if they come in the same packets
+    volatile tt_l1_ptr uint32_t *x = W(B + AX + chip * AXS), *t = W(B + HX + 4096);
+    uint32_t mineG[CAP], k = 0, nt = 0;
+    auto copy = [](volatile tt_l1_ptr uint32_t* d, volatile tt_l1_ptr uint32_t* s, uint32_t n) __attribute__((noinline)) {
+        for (; n >= 8; n -= 8, s += 8, d += 8) {
+            const uint32_t a = s[0], b = s[1], c = s[2], e = s[3], f = s[4], g = s[5], h = s[6], i = s[7];
+            d[0] = a & GID, d[1] = b & GID, d[2] = c & GID, d[3] = e & GID, d[4] = f & GID, d[5] = g & GID, d[6] = h & GID, d[7] = i & GID;
         }
-        for (uint32_t i = ns & ~3u; i < ns; ++i) l[n + i] = s[i] & GID;
-        n += ns;
-        s += ns;
-        for (uint32_t i = 0; i < na && k < CAP; ++i) x[1 + k] = s[2 * i], mineG[k++] = s[2 * i + 1] & GID;
-        if (r + SELN < u.cores) u.cut_to(r + SELN);
+        for (; n; --n) *d++ = *s++ & GID;
+    };
+    for (uint32_t i = 0, np = two ? u.cores * 2 : u.cores; i < np; ++i) {
+        const uint32_t p = !two ? i : i < u.cores ? i * 2 : (i - u.cores) * 2 + 1;  // number of the packet
+        volatile tt_l1_ptr uint32_t* s = W(B + SEL + (p % SELN + 1) * SELS - 16);  // its header, behind the list
+        wait_eq((uint32_t)(s + 3), tag(J.seq, p));
+        const uint32_t n0 = s[0] & 0xFFFF, n1 = s[0] >> 16, na = s[1];
+        s -= s[2] / 4;
+        copy(l + n, s, n0);
+        n += n0, s += n0;
+        if (two) copy(l + n, s, n1), n += n1; else copy(t + nt, s, n1), nt += n1;
+        s += n1;
+        for (uint32_t j = 0; j < na && k < CAP; ++j) x[1 + k] = s[2 * j], mineG[k++] = s[2 * j + 1] & GID;
+        if (!two && i + SELN < u.cores) u.cut_to(i + SELN);
     }
+    copy(l + n, t, nt);
+    n += nt;
     noc_async_writes_flushed();
     h1[0] = n;
     (void)h1[0];
@@ -212,16 +222,23 @@ void item(const Job& J) {
     x[AXS / 4 - 1] = J.seq;
     (void)x[AXS / 4 - 1];
     u.to_chips((uint32_t)x, AXS, true);
-    uint32_t v[CAP], t = 0;
+    uint32_t v[CAP], nv = 0;
     for (uint32_t c = 0; c < 4; ++c) {
         volatile tt_l1_ptr uint32_t* y = W(B + AX + c * AXS);
         wait_eq((uint32_t)(y + AXS / 4 - 1), J.seq);
-        for (uint32_t j = 0, m = y[0]; j < m && t < CAP; ++j) v[t++] = y[1 + j];
+        for (uint32_t j = 0, m = y[0]; j < m && nv < CAP; ++j) v[nv++] = y[1 + j];
     }
     st[6] = clock();
-    if (cand) {
-        const uint32_t th = kth(v, t, need);
-        for (uint32_t i = 0; i < k; ++i) if (x[1 + i] >= th) l[n++] = mineG[i];
+    if (cand) {  // in the order of their values
+        const uint32_t th = kth(v, nv, need), n0 = n;
+        uint32_t w[CAP];
+        for (uint32_t i = 0; i < k; ++i) {
+            const uint32_t y = x[1 + i];
+            if (y < th) continue;
+            uint32_t j = n++ - n0;
+            for (; j && w[j - 1] < y; --j) w[j] = w[j - 1], l[n0 + j] = l[n0 + j - 1];
+            w[j] = y, l[n0 + j] = mineG[i];
+        }
     }
     if (part) l[n++] = ownG;
     header(part);
