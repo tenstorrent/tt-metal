@@ -34,3 +34,11 @@ sampling are available.
   physical state copies saves at most the transfer of 23 × 16 × 64 × 128 × 4 bytes per user per chip
   for fp32 SSM state, or 23.6 microseconds at peak for one read and write. The decision is necessary
   for slot ownership independently of the time saved. No speedup claimed.
+* 01:46:26, initial adapter and scheduler smoke complete, actual 0.070 agent-hours. Commit
+  05da1b3d4e9, 43.0 s including startup and teardown. Plugin 2162f95499e706c55487e6d76afaea5e5d2263cd
+  applied the class override in both processes and opened a 1×4 mesh with FABRIC_1D. The engine
+  planned 1,050,624 KV tokens. All 115 generated IDs across ten simultaneous requests matched the
+  stand-in recurrence, including a 4,200-token prompt crossing the 4,096 chunk boundary.
+  15/15 decode steps sampled on host. The engine clamped the card's max_logprobs of 32 to 20,
+  so the launcher explicitly sets 20. This was an HTTP scheduling check using host computation.
+* 01:46:29, measurement and corruption probes, estimate 0.15 agent-hours.

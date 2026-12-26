@@ -22,6 +22,6 @@ exec "$root/python_env/bin/python" -m vllm.entrypoints.openai.api_server \
     --no-enable-prefix-caching --no-async-scheduling --trust-remote-code \
     --default-chat-template-kwargs '{"enable_thinking":true,"truncate_history_thinking":false}' \
     --reasoning-parser nano_v3 --reasoning-parser-plugin "$ckpt/scripts/nano_v3_reasoning_parser.py" \
-    --enable-auto-tool-choice --tool-call-parser qwen3_coder --max-logprobs 32 \
+    --enable-auto-tool-choice --tool-call-parser qwen3_coder --max-logprobs 20 --enable-prompt-tokens-details \
     --generation-config vllm --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":-1}' \
     --additional-config '{"tt":{"fabric_config":"FABRIC_1D","trace_mode":"none","dispatch_core_axis":"col"}}'

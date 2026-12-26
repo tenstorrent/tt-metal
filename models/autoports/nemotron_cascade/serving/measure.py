@@ -1,0 +1,229 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Cold prompts and per-token client timestamps against the local vLLM server."""
+
+import argparse
+import json
+import random
+import re
+import statistics
+import struct
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import requests
+
+API = "http://127.0.0.1:8394/v1"
+SERVED = "nemotron-cascade-3"
+SPEC = json.loads((Path(__file__).resolve().parents[1] / "run_spec.json").read_text())
+
+
+def counters(directory):
+    before = (directory / "sampling_counts.bin").read_bytes()
+    host, total = struct.unpack("<QQ", before) if before else (0, 0)
+    response = requests.get(API[:-3] + "/metrics", timeout=30)
+    response.raise_for_status()
+    preemptions = re.findall(r"^vllm:num_preemptions_total(?:\{.*?\})? ([0-9.e+]+)", response.text, re.M)
+    if not preemptions:
+        raise ValueError("Server does not expose preemption counter")
+    return dict(host=host, steps=total, preemptions=sum(map(float, preemptions)))
+
+
+def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=None):
+    payload = dict(
+        model=model,
+        prompt=prompt,
+        max_tokens=count,
+        ignore_eos=True,
+        return_token_ids=True,
+        stream=True,
+        add_special_tokens=False,
+        stream_options={"include_usage": True},
+    )
+    if greedy:
+        payload["temperature"] = 0
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    if barrier is not None:
+        barrier.wait(timeout=60)
+    if delay:
+        time.sleep(delay)
+    tokens, times = [], []
+    usage = None
+    done = False
+    start = time.perf_counter()
+    with requests.post(
+        API + "/completions", data=body, headers={"Content-Type": "application/json"}, stream=True, timeout=(10, 3600)
+    ) as response:
+        response.raise_for_status()
+        for line in response.iter_lines(chunk_size=8192):
+            received = time.perf_counter()
+            if not line.startswith(b"data: "):
+                continue
+            if line == b"data: [DONE]":
+                done = True
+                break
+            event = json.loads(line[6:])
+            if "error" in event:
+                raise RuntimeError(event["error"])
+            if event.get("usage"):
+                usage = event["usage"]
+            for choice in event["choices"]:
+                part = choice.get("token_ids") or []
+                if part and not tokens and first is not None:
+                    first.set()
+                tokens.extend(part)
+                times.extend([received] * len(part))
+    if (
+        not done
+        or not usage
+        or (usage["prompt_tokens"], usage["completion_tokens"], len(tokens)) != (len(prompt), count, count)
+    ):
+        raise ValueError(f"Incomplete SSE or incorrect token count: {usage}, received={len(tokens)}, done={done}")
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    return dict(prompt=len(prompt), requested=count, cached=cached, start=start, times=times, tokens=tokens)
+
+
+def summarize(rows):
+    ttfts = [(r["times"][0] - r["start"]) * 1e3 for r in rows]
+    durations = [r["times"][-1] - r["times"][0] for r in rows]
+    intervals = [len(r["times"]) - 1 for r in rows]
+    per_user = [n / d for n, d in zip(intervals, durations) if d > 0]
+    span = max(r["times"][-1] for r in rows) - min(r["times"][0] for r in rows)
+    wall = max(r["times"][-1] for r in rows) - min(r["start"] for r in rows)
+    return dict(
+        ttft_ms=statistics.mean(ttfts),
+        ttft_each_ms=ttfts,
+        wall_s=wall,
+        tps_per_user=sum(intervals) / sum(durations) if sum(durations) else None,
+        tps_each=per_user,
+        tps_total=sum(intervals) / span if span else None,
+        tps_with_prefill=sum(len(r["tokens"]) for r in rows) / wall,
+    )
+
+
+def prompt(length, seed):
+    # Distinct initial blocks prevent prefix cache hits. Exclude control token IDs.
+    return random.Random(seed).choices(range(1000, 31000), k=length)
+
+
+def submit(model, cases, greedy=False, stagger=False, mixed=False):
+    gate = threading.Barrier(len(cases))
+    events = [threading.Event() for _ in cases]
+    with ThreadPoolExecutor(max_workers=len(cases) + 1) as pool:
+        jobs = [
+            pool.submit(
+                stream, model, p, n, greedy=greedy, first=event, barrier=gate, delay=i * 0.045 if stagger else 0
+            )
+            for i, ((p, n), event) in enumerate(zip(cases, events, strict=True))
+        ]
+        if mixed:
+            deadline = time.monotonic() + 300
+            for event, job in zip(events, jobs, strict=True):
+                while not event.wait(0.2):
+                    if job.done():
+                        job.result()
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Not all mixed load clients received their first token")
+            if any(job.done() for job in jobs):
+                raise RuntimeError("Mixed load clients ended before the new prompt")
+            jobs.append(pool.submit(stream, model, prompt(32768, 91117), 128))
+        return [j.result() for j in jobs]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["sweep", "point", "mixed", "probe", "standin"])
+    parser.add_argument("directory", type=Path, help="job directory containing sampling_counts.bin")
+    parser.add_argument("out", type=Path, help="new JSONL results file")
+    parser.add_argument("--baseline", type=Path)
+    args = parser.parse_args()
+    model = "cascade-standin" if args.mode == "standin" else SERVED
+    response = requests.get(API + "/models", timeout=10)
+    response.raise_for_status()
+    info = response.json()["data"][0]
+    if info["id"] != model:
+        raise ValueError(f"Unexpected server {info['id']}")
+    limit = info["max_model_len"]
+    seed = time.time_ns()
+    with args.out.open("x") as out:
+
+        def record(name, cases, **opts):
+            before = counters(args.directory)
+            rows = submit(model, cases, **opts)
+            after = counters(args.directory)
+            delta = {k: after[k] - before[k] for k in before}
+            result = dict(name=name, model=model, seed=seed, **delta, **summarize(rows[: len(cases)]))
+            if opts.get("mixed"):
+                result["arrival"] = summarize(rows[-1:])
+                result["active_on_arrival"] = sum(
+                    r["times"][0] <= rows[-1]["start"] < r["times"][-1] for r in rows[:-1]
+                )
+            print(json.dumps(result), flush=True)
+            print(json.dumps(dict(**result, rows=rows)), file=out, flush=True)
+            return rows
+
+        if args.mode in ("point", "sweep", "standin"):
+            record("warmup", [(prompt(128, seed), 128)])
+            points = [record("128x128", [(prompt(128, seed + i + 1), 128)])[0] for i in range(5)]
+            stats = summarize(points)
+            print("128x128 mean TTFT ms", stats["ttft_ms"], "tokens/s/user", stats["tps_per_user"], flush=True)
+            if args.mode == "standin":
+                record(
+                    "concurrent",
+                    [(prompt(129 + i, seed + 10 + i), 20 + i) for i in range(10)],
+                    greedy=True,
+                    stagger=True,
+                )
+                return
+            if args.mode == "point":
+                return
+            for batch in SPEC["batch_sizes"]:
+                lengths = set(SPEC["prefill_lengths"])
+                if batch == 1:
+                    lengths.update([2048, 8192])
+                for length in sorted(lengths):
+                    if batch == 1 and length == 128:
+                        continue
+                    if length + 128 > limit:
+                        print(
+                            json.dumps(
+                                dict(name=f"B{batch}-P{length}", error="prompt + 128 exceeds context", limit=limit)
+                            ),
+                            file=out,
+                            flush=True,
+                        )
+                        continue
+                    record(
+                        f"B{batch}-P{length}",
+                        [(prompt(length, seed + batch * 10000000 + length + i), 128) for i in range(batch)],
+                    )
+        elif args.mode == "mixed":
+            record("mixed", [(prompt(128, seed + i), 1024) for i in range(16)], mixed=True)
+        elif args.mode == "probe":
+            cases = [
+                (prompt(30000 if i == 0 else 128 + 39 * i, 55663 + i), 10400 if i in (0, 3) else 320 + 80 * i)
+                for i in range(10)
+            ]
+            concurrent = record("staggered", cases, greedy=True, stagger=True)
+            if args.baseline:
+                expected = json.loads(args.baseline.read_text().splitlines()[0])
+                compare(concurrent, expected["rows"])
+            solo = [record(f"solo{i}", [case], greedy=True)[0] for i, case in enumerate(cases)]
+            compare(concurrent, solo)
+            extended = cases[0][0] + concurrent[0]["tokens"][:128]
+            continuation = record("continued", [(extended, 192)], greedy=True)[0]
+            if continuation["tokens"] != concurrent[0]["tokens"][128:320]:
+                raise AssertionError("Session extension differs from continuous decode")
+
+
+def compare(a, b):
+    for i, (left, right) in enumerate(zip(a, b, strict=True)):
+        for j, (x, y) in enumerate(zip(left["tokens"], right["tokens"], strict=True)):
+            if x != y:
+                raise AssertionError(f"Request {i}, first mismatch at token {j}: {x} vs {y}")
+
+
+if __name__ == "__main__":
+    main()
