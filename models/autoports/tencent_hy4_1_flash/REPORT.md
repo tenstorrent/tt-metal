@@ -73,6 +73,8 @@ against a cold prefill, no differing token. Longer prompts still go mostly throu
 rows bit for bit equal. Against fp32, KL mean / top-1: reason 0.0107 / 96.2, code 0.0097 / 98.1, agentic 0.0134 / 97.2, mixed4k
 0.0389 / 93.0: as the one-user program. Free run 26.4 ms per step, with rows that are copies of four texts (fewer distinct experts
 than 16 different users read): not yet a figure for the table of batch 16.
+Correction 08:45Z: the rows past position 2048 (mixed4k 2048-3209) do not count: version 1 runs the list code whose race was fixed in
+88d229b476c. To be measured again. Below 2048 nothing is selected; the times stay valid (the race changed list entries, not the work).
 Not covered by this run: 16 long texts at once (past position 2048 only the four copies of mixed4k were left, 123 scored positions)
 and sampling with temperature.
 
