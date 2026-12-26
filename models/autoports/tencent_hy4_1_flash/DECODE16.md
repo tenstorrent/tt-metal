@@ -69,7 +69,7 @@ A user's arithmetic is that of a job alone, so rows and neighbours cannot matter
 Time: head about 20 us, 16 jobs of about 28 us (one-user block at position 4095: input to columns sent), tail about 62 us (window layer:
 o to next input): **about 530 us per item**, 6.4 ms per step for 12.
 
-**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; off by default, on with `sparse=2` or `HY41_SPARSE=2`). Selection is the block
+**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; the default; the first version with `sparse=1` or `HY41_SPARSE=1`). Selection is the block
 `v_*` (below). Behind it user core u attends for user u: the list is made there, and in a sparse item the core has 900 KB of L1 to spare. What goes round
 between the chips, every packet with the item's number as its last word, so nobody counts and no lane RISC has to hand things out:
 
@@ -138,33 +138,93 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Experts dealt by rank in the union, exact sums, reads start before the weights | 0.7 | 0.6 | 37 us per MoE item (1.5 ms per step): spread of the readers' ends 53-105 us, head 6 us | spread 1.5 us, head 30 -> 23.7 us, 1.96 us per expert (DRAM 1.944) |
 | Window attention: query norm as a factor of the scores' exponent, results streamed to the owners, four units scored at once | 0.5 | 0.6 | about 29 us per item | 120 -> 98-102 us alone; layers 2-4 chained 528 -> 492 us per layer at 156 experts (DRAM 316 of it) |
 | Sparse attention, first version: jobs on the one-user kernels, W and lane edges, class SixteenUsers, test of whole steps | 2.5 | 1.5 | 530 us per item | whole step passes on 42 layers: 4105 steps, 12559 of 12559 compared rows bit for bit equal in other rows and slots; KL as with one user (3931465b735). 24.0 ms per step to 600 tokens, 26.4 ms to 4096, but with only 4 different texts |
-| Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form: queued |
+| Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form, 16 different texts: 21.75 ms at 32K, 23.36 at 4K, 33.07 at 1M (first version 29.63, 30.46, 117.5) |
+| Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | none in two places (table below); third queued |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the
 first of the next: the banks have only 92 us of static weights to read in it. Now: MoE tail 45, attention 95 without the K cores'
 stage, MoE head 28. Everything above 92 us costs 1:1, about 0.04 ms per step for each us.
 
-Reading popular experts before the ids are known: popularity taken from three texts, 16 users of the fourth: 0.45-0.6 of the N most
-popular are needed, for any N from 32 to 128 (layers 1, 2, 5, 11; the union of the step before: 0.45-0.57). It could fill what
-is left of the gap at half efficiency, needs ring space, and keeps batch invariance if the order of an expert's sum is a fixed
-permutation. Not built: shorter latencies gain twice as much per us.
-
 ## Whole step, 42 layers, 16 different texts
-`tests/test_step16.py 0-41 speed ram` at 3931465b735 (first sparse version): 16 parts of one long text, 3840 tokens each, then 100 free-running
-steps per context, one run. Contexts above 4K repeat a user's own blocks in its page table: all keys are read and scored, the text is not a real long one.
+`tests/test_step16.py 0-41 speed ram`: 16 parts of one long text, 3840 tokens each, then 100 free-running steps per context. Contexts above 4K
+repeat a user's own blocks in its page table: all keys are read and scored, the text is not a real long one. Second sparse version at ec9c1931a0c
+(log 1226_065558_step16), first at 3931465b735.
 
 | Tokens per user | 4K | 32K | 128K | 1M |
 |---|---|---|---|---|
-| ms per step | 30.46 | 29.63 | 32.88 | 117.5 |
-| tokens/s, 16 users | 525 | 540 | 487 | 136 |
-| roofline.py's floor, 204 experts per layer | 20.5 | 20.7 | 21.3 | 26.8 |
-| distinct experts, last layer, last step | 152 | 140 | 145 | 154 |
+| ms per step, first sparse version | 30.46 | 29.63 | 32.88 | 117.5 |
+| **ms per step, second** | **23.36** | **21.75** | **22.53** | **33.07** |
+| tokens/s, 16 users | 685 | 736 | 710 | 484 |
+| distinct experts per layer in the last step, mean of 41 layers | 159.3 | 132.8 | 126.6 | 130.3 |
+| floor with these experts (roofline.py's bytes, layer by layer) | 16.96 | 15.02 | 15.11 | 20.91 |
+| floor / measured | 0.73 | 0.69 | 0.67 | 0.63 |
 
-- 24.0 ms (600 tokens) and 26.4 ms (4096) of the accuracy runs are too good: their rows are copies of 4 texts, so fewer experts are read.
-- Real routes: 4 rows of each of the 4 golden texts need 194 / 187 / 181 / 189 distinct experts in layers 1 / 2 / 5 / 11, not the 204 of uniform
-  routing. If all layers are like that, the floor is about 1.2 ms lower than in the table.
-- 1M: the first version selects for one user after the other. The second is estimated to save 4.5 ms per step at 4K (12 items, 530 -> 155 us).
+Experts are counted in one step, the times are means of 100. 32K is faster than 4K because its text needs fewer experts. Copies of a text in several rows
+need fewer experts still: the accuracy runs' times are not speeds.
+
+**Accuracy and repeatability of the second version**, 42 layers, 16 different texts, no wait gave up. One user in brackets; its figures behind position
+2048 come from before 88d229b476c.
+
+| Text | Positions | KL mean | Top-1 |
+|---|---|---|---|
+| own_chem / own_quantum / own_phys / own_bio (the served model's replies) | 4046 / 3908 / 2023 / 1211 | 0.0144 / 0.0178 / 0.0123 / 0.0301 | 95.55 / 95.39 / 96.89 / 95.13 |
+| the four together; bounds 0.020 and 95.0 | 11188 | 0.0169 (0.0168) | 95.69 (95.6) |
+| the four below position 2048 / from 2048 on | 6764 / 4424 | | 95.86 / 95.43: -0.43 points, 95% interval -1.20 to +0.35 |
+| long32k at 32768-33150, the first 32768 by the one-user step | 383 | 0.0183 (0.019) | 95.56 (95.6) |
+| mixed4k | 186 | 0.0352 | 94.09 |
+
+Log 1226_084527_step16 (`texts long ram`, 8dac547f319). The same steps again and again (`repeat 16 ram`, ab2c16bd21f, log 1226_084254_step16): every
+logit of every row equal to the first round, 12800 of 12800 rows at positions 1000-1199, 51200 of 51200 at 2060-2259 and at 3700-3899.
+
+## The gap to the floor, part by part (32K, ms per step; items timed on the hub, output sent to output sent)
+| Items | Measured | Floor | Gap | us per item |
+|---|---|---|---|---|
+| experts, 41 | 13.83 | 11.15 | 2.68 | 1.92 per distinct expert + 83 |
+| sparse attention, 12 | 2.69 | 0.88 | 1.82 | 224 |
+| window attention, 30 | 4.19 | 2.69 | 1.51 | 140 (118 before a sparse layer, 151 before a window layer) |
+| engram, 4 | 0.34 | 0.05 | 0.29 | 85 |
+| dense, 1 | 0.08 | 0.07 | 0.02 | 84 |
+| start, head, between steps | 0.62 | 0.19 | 0.43 | |
+
+**The experts' fixed part.** The router and shared weights are read ahead (13 us of the banks' time); the rest is latency. In the head the banks
+refill the static rings (38 bursts per reader, about 39 us), so they are not idle there; they are behind the last expert:
+
+| Stage, us (layers 2-4 chained, last item, log 1226_023239_dec16) | Takes | Ends at |
+|---|---|---|
+| router and shared input products | 3.5 | 3.5 |
+| latents and scores summed on the chip, then over the chips | 9.1 | 12.6 |
+| multicast of both; 16 best of 512 on two RISCs per user | 8.3 | 20.9 |
+| union, multicast of the set, readers' lists, first burst | 3.5 | 24.4 |
+| *experts: 1.94 each* | | |
+| last sums to the owners, over the chips, back to all W cores | 12 | |
+| up projection, sums on the chip and over the chips | 13 | |
+| connection products, 14 scalars per user, next input, multicast | 20 | 45 behind the last expert |
+
+What can overlap: nothing in the tail with the same layer's experts (it needs the last of them), and the head needs the tail before. Bounds per layer and step:
+- experts read before their ids are known, before the static rings are refilled: see below, limited by ring space
+  (8 experts today = 15.5 us = 0.64 ms per step at best) and by the matmuls (9.1k of the reads' 10.6k cycles per expert: 14 % of the experts' time);
+- every us off the latency chain: 0.041 ms per step. Halving the 16-best stage: 0.17 ms. Halving both exchanges of the tail: about 0.3 ms.
+
+Guessing, on real routes (16 users = 4 places in each of the 4 golden texts, 260 steps, the ranking learned while running: s = s - s / 16 + users that chose it):
+
+| Needed among the first | 8 | 16 | 24 |
+|---|---|---|---|
+| layers 1 / 2 / 5 / 11 | 0.77 / 0.92 / 0.96 / 0.84 | 0.70 / 0.85 / 0.90 / 0.81 | 0.67 / 0.79 / 0.87 / 0.78 |
+
+Eight guesses are 7 experts: expected 13.6 us per layer, 0.56 ms per step. Built, off (HY41_GUESS=8, commit 1120bb6bed0). Its first run on the
+boards did not get through the 3840 forced steps (log 1226_074220_step16, watchdog); the cause is not known yet, so there is no measured gain.
+
+When the K cores read the next layer's window (9.4 MB per chip, 18.4 us of the banks' time), layers 0-9, the same step forced 96 times, 32K tokens:
+
+| Window read | ms per step | experts' item, us | window item before a window layer, us | log |
+|---|---|---|---|---|
+| behind the window item before (as built) | 5.561 | 360.0 | 142.8 | 1226_073823_step16 |
+| when the experts' item starts | 5.633 | 377.5 | 123.2 | 1226_073827_step16 |
+| 35 us later | 6.117 | 433.1 | 122.5 | 1226_073831_step16 |
+
+The window item gains 20 us either way, the experts lose 18 or 73: reads by others while the readers are busy cost their own time and up to four times
+that. Left to try: behind the last expert.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous

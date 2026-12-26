@@ -288,15 +288,170 @@ Changes by gain per hour (branch prefill-fast; bounds from the table, not result
 Expected from merging prefill-fast, written before it was measured in the chain (512 tokens; from one layer's times above; the
 measured column comes from the chain of layers 0-5 on both builds, tests/test_p_time.py chain):
 
-| Stage | Now, ms of 42 layers | Expected, ms | Why this much | Measured |
+| Stage | Now, ms of 42 layers | First expectation, ms | Why this much | After one layer's profile of the branch (p_flay5, layer 2) | Measured in the chain |
+|---|---|---|---|---|---|
+| Choice of 16 experts | 10.9 | 1 | 110 cores with three threads each instead of 32 cores with one | 2.6 (267 -> 63 us a layer) | |
+| o_proj | 12.0 | 4 | reads from all banks at once instead of one | 12: no gain (293 -> 304 us) | |
+| Matmul 1 | 5.0 | 2.5 | the same change; half of the gap assumed | 5: no gain | |
+| Shuffles between the layers and shuffle 2 | 12.1 + 2.5 | 8 + 1.5 | half of the gap to the links assumed | 13.5 (359 -> 332 us) | |
+| Shuffle 1 | 4.8 | 3 | the same | 3.0 (119 -> 74 us) | |
+| Boundaries | 3.2 | 1.5 | constants come during the shuffle before; half assumed | 3.2: no gain at 512 | |
+| Together | 50.5 | 21.5 | 138.9 ms would become 110 | 39.3: about 128 ms | |
+
+The first expectation was wrong for o_proj. I took its time for DRAM time because each step's weights lie in one bank; with all weights
+asked for at once, and then with the first reads spread over all banks, it still takes about 300 us at 128, 512 and 2048 tokens. The
+cause is not known yet (P4's probe p_fmm1).
+
+### Where the time of a 2048 chunk goes (profile of layers 0-5, ee330d86fab, mixed4k from position 0, one run)
+
+Scaled to 42 layers: 327.2 ms. Floors from tools/prefill_floor.py; the start, the engram layers and layer 0's MLP have none yet.
+
+| Part | Measured, ms | Floor, ms | Gap, ms |
+|---|---|---|---|
+| Attention (sliding 16.3; sparse with choice, lists, parts 44.5) | 60.8 | 8.1 | 52.8 |
+| Choice of 16 experts (glue 2) | 42.5 | 0.0 (sorting not counted) | 42.4 |
+| Experts | 73.2 | 39.8 | 33.4 |
+| Shuffles out and in | 53.2 | 17.0 | 36.2 |
+| Shuffles 1 and 2 | 26.5 | 6.6 | 19.8 |
+| Boundaries | 9.6 | 1.6 | 8.0 |
+| Engram, all of it (4 layers) | 10.0 | none | - |
+| Attention matmul | 16.3 | 9.9 | 6.4 |
+| Parking the residual and back | 6.8 | none | - |
+| o_proj, matmuls 1 to 3 | 22.3 | 14.1 | 8.3 |
+
+The job itself ended with FAIL: the test judged a sparse layer's output behind each of its four passes, though it is whole only behind the
+last one (there it was right: 1.4e-2 in layer 1). Test corrected in 524a8c04cc9. The same profile at 512 did not run: chip 3's ethernet
+core did not come up (07:38), to be repeated.
+
+What holds the matmuls back (P4, p_fmm1, 128 tokens, layer 2, one run each): attention matmul 330 us, without DRAM reads 322, without
+sending the weights 154, without both 155 (FPU floor 22). Matmul 1: 126, 128, 107, 104 (floor 5). So DRAM is not the limit, but the
+multicasts along the rows and the handshake of every step. o_proj and matmuls 2 and 3 are not measured this way.
+
+### Same bits every time? Fill and decode asked apart (tests/test_p_repeat.py, p_fillrep, ee330d86fab, 26.12. 08:27-08:33)
+
+p_big2048 had failed on "repeats differ" for a prompt of 2460 tokens. That test compared logits behind fill plus 52 decode steps, so it
+could not say which of the two differs; my first report suspected the 512 chunk at 2048 without proof. Asked apart, 42 layers:
+
+| Prompt, tokens per chunk | Prefill's state, 6 fills, garbage first | Decode, 8 times 52 steps from one state |
+|---|---|---|
+| mixed4k 2460, 512 | equal | 2 of 7 differ from the first |
+| mixed4k 2460, 2048 (+ 411 in a 512 chunk) | equal | 6 of 7 differ, all to the same second outcome |
+| mixed4k 3150, 2048 | equal | equal |
+| mixed4k 2049, 512 | equal | all 8 different |
+| code 1500, 512 | equal | equal |
+
+So the fault was in one-user decode past 2048 tokens (sparse layers' list of chosen groups; found by a3ba5884bfddab64e, fixed by the
+main session in 88d229b476c, its test still to run). Garbage of two kinds is written over latents, keys, open groups and rings before
+every fill, so a read that comes before its write would show. What this does not cover: L1 and the DRAM between the attention's steps
+(P5's p_p_dsafresh), other texts, chunks between other users' steps (the soak below).
+
+The soak (test_p_prompt.py stress=N) now does the same between its chunks: prompts of 2048, 2049 and 2460 tokens besides the first case's,
+garbage first, logits and the slot's whole state compared, and all state that is not the slot's; one chunk in five starts at 2048.
+
+### Qualification of 128, 512 and 2048 for serving (8c3ef958bc6, 26.12. 08:41-09:05)
+
+| Job | What | Result |
+|---|---|---|
+| q_tail | state of 3 fills; 21 decode tails of 52 steps from one state; 2049 and 2460 tokens | all bits equal |
+| q_ch128, q_ch512, q_ch2048 | layers 0-5 chained, mixed4k | residual 4.06e-2, 4.08e-2, 3.85e-2; 13.06, 19.91, 51.73 ms; equal on used memory; ticket sums right |
+| q_mlp | layers 2, 5, 11, four texts, three sizes: choice and weights | 0 tokens wrong in 36 cases |
+| q_bad | a wrong sum on purpose | error at the host after 30.2 s |
+| q_soak | 600 chunks (195, 205, 200) with steps of 1 and 16 users between them, 348 s | no hang; 32 checks equal |
+
+mixed4k and agentic have their first 337 tokens in common: at 128 tokens the four texts are three.
+
+Whole model, sizes 128, 512, 2048, each prompt in the largest chunks that fit (what the backend does at this commit):
+
+| Prompt | Prefill, ms | With the first token, ms | KL to forced decode | KL to fp32: prefilled / forced |
 |---|---|---|---|---|
-| Choice of 16 experts | 10.9 | 1 | 110 cores with three threads each instead of 32 cores with one | |
-| o_proj | 12.0 | 4 | reads from all banks at once instead of one: 244 of 293 us were its reads | |
-| Matmul 1 | 5.0 | 2.5 | the same change; half of the gap assumed | |
-| Shuffles between the layers | 12.1 | 8 | half of the gap to the links assumed | |
-| Shuffles inside the MLP | 7.3 | 4.5 | the same | |
-| Boundaries | 3.2 | 1.5 | constants come during the shuffle before; half assumed | |
-| Together | 50.5 | 21.5 | 138.9 ms would become about 110 | |
+| code 129 | 87.2 | 94.8 | 0.0041 | 0.0343 / 0.0323 |
+| reason 300 | 136.6 | 146.2 | 0.0014 | 0.0092 / 0.0111 |
+| code 641 | 345.6 (224.1 as 512 + 128) | 355.8 | 0.0006 | 0.0062 / 0.0056 |
+| agentic 1500 | 348.6 (417.7 with 512) | 360.5 | 0.0024 | 0.0142 / 0.0119 |
+| mixed4k 2460 | 494.6 | 505.9 | 0.0039 | 0.0075 / 0.0087 |
+| mixed4k 3150 | 708.7 | 716.9 | 0.0033 | 0.0843 / 0.0826 |
+
+long32k 8193 (ee330d86fab): 1514.8 ms for four 2048 chunks, repeats equal, no golden there; 7019: 1483.9 ms, KL to forced decode 0.0057,
+to fp32 0.0161 / 0.0229.
+
+A chunk costs what its size costs, however full it is, so the largest that fits is not always the fastest: 513 to 1,024 tokens are faster
+in 512 chunks. Prefill.take() (5b417e6fe10) splits by the measured times; with most=512 for when other users decode, because a 2048 chunk
+holds them up for about 350 ms. The backend does not use it yet.
+
+Not covered: in this soak every prompt met the same kind of garbage each time (corrected in 5b417e6fe10, not run); q_tail covers both kinds
+for 2049 and 2460 tokens, not for 129 and 2048. DRAM: 795 MB and 20.6 MB of traces per chip, 116 above the 700 aimed at, accepted by the
+main session if the pool of 1.5M tokens still fits; free memory with that pool is not measured yet.
+
+### Order of work by gap at 2048 tokens (written before the merge of prefill-fast)
+
+| Part, 2048 tokens at position 0 | Now, ms | Floor, ms | Gap, ms | prefill-fast takes off (expected), ms | Gap then, ms |
+|---|---|---|---|---|---|
+| Sparse attention, all of it (11 layers: choice of groups, lists, attention, parts) | 44.5 | 5.1 | 39.4 | - | 39.4 |
+| Choice of 16 experts (glue 2) | 42.5 | 0.2 | 42.3 | 38.0 | 4.3 |
+| Shuffles out and in | 53.2 | 17.0 | 36.2 | 9.2 | 27.0 |
+| Experts | 73.2 | 39.8 | 33.4 | - | 33.4 |
+| Shuffles 1 and 2 | 26.5 | 6.6 | 19.9 | 15.3 | 4.6 |
+| Sliding attention (30 layers) | 16.3 | 6.6 | 9.7 | - | 9.7 |
+| o_proj, matmuls 1 to 3 | 22.3 | 14.1 | 8.2 | - | 8.2 |
+| Boundaries | 9.6 | 1.6 | 8.0 | 2.1 | 5.9 |
+| Attention matmul | 16.3 | 9.9 | 6.4 | - | 6.4 |
+| Sum of these lines | 304.4 | 100.9 | 203.5 | 64.6 | 138.9 |
+
+Now: the profile above (ee330d86fab). Not in the lines: engram 10.0, parking 6.8, conversions and layer 0's MLP, about 6 (no floors).
+Expected from the branch: p_flay5's times of layer 2 against this profile, times 41 layers. Its whole layer gained more, 1.84 ms or
+75 ms for 41 layers, so 252 to 262 ms are expected for the chunk.
+Floors: tools/prefill_floor.py; for the choice of experts two instructions per key on 330 threads (5 us a layer). The sparse attention's
+floor is P5's, with the links: 0.46 ms a layer at position 0 and 0.79 from 2048 on (8.7 ms for 11 layers), DRAM not counted; the 1.5 and
+3.0 ms that stood here first were the FPU alone. Alone it takes 6.7 to 6.9 ms a layer at 2048-4095.
+
+### Long prompts: what a chunk is expected to cost behind token 2048 (written before p_lengths has run)
+
+One layer alone, chunk of 2048, sum of the four passes, us: position 0: 4,110; position 2048: 6,700 to 6,960 (12 runs). So the second
+chunk costs about 30 ms more than the first (11 layers with attention; layer 41 only writes its state). Measured in the whole model: 8,193 tokens in 1,514.8 ms, 379 a chunk.
+
+What grows with the position p, ms per chunk (4 passes, 11 layers):
+
+| | 32K | 131K | 1M | From |
+|---|---|---|---|---|
+| Scoring all earlier groups, FPU as the kernel does it (4 phases, 6 cores a tile row) | 1.4 | 5.7 | 45.5 | floor of this scheme |
+| Reading the pooled keys, once per tile row | 0.3 | 1.5 | 12.2 | floor of this scheme |
+| Looking at every score once, 2 cycles | 0.4 | 1.7 | 12.9 | floor of this scheme |
+| Attention over the chosen groups, 0.62 us per group of the busiest set of rows + 300 us a pass | 46 to 144 | the same | the same | see below |
+
+The last line decides, and its size is not known: 32 neighbouring tokens choose together 197 groups per chip near 4K (mixed4k, layers 1 and
+5; 141 near 2K), and every one of them is read and multicast. The goldens have no stage files at 32K. Per chunk: 46 ms at 200 groups per
+chip, 79 at 400, 144 at 800.
+
+| Tokens | Chunks | FPU floor, s | Expected today, s | Expected utilization | Measured, s |
+|---|---|---|---|---|---|
+| 4,096 | 2 | 0.099 | 0.71 | 14 % | |
+| 8,192 | 4 | 0.204 | - | - | 1.515 (8,193 tokens), 13 % |
+| 32,768 | 16 | 0.837 | 6.1 to 7.5 | 11 to 14 % | |
+| 131,072 | 64 | 3.42 | 25 to 31 | 11 to 14 % | |
+| 1,048,576 | 512 | 31.9 | 210 to 270 | 12 to 15 % | |
+
+### Short chunks: the matmuls, not the attention, are the largest gap at 128 tokens
+
+| 128 tokens, 41 layers with experts | Measured, us a layer | ms of 41 layers | Floor, ms |
+|---|---|---|---|
+| Attention matmul | 330 | 13.5 | 1.2 (its weights from DRAM) |
+| o_proj | 296 | 12.1 | 1.1 (the same) |
+| Matmul 1 | 131 | 5.4 | 0.3 (the same) |
+| Matmuls 2 and 3 | 87 | 3.6 | 0.2 (the same) |
+| The matmuls together | 844 | 34.6 | 2.8 |
+| Experts | 938 | 38.5 | 31.5 (DRAM) |
+
+Layer 2, one run each (p_fmm1 for the attention matmul, p_flay5 on prefill-fast for the others), taken as the time of every layer; the
+chunk is 87.1 ms. So the matmuls are about 40 % of the time to the first token of a short prompt, and about 32 ms of it is above their floor. At 512
+tokens o_proj and matmuls 1 to 3 are 21.8 ms of 138.9; the attention matmul is not measured there. At 2048 they matter least (gap 14.6 ms).
+P4 found what they wait for: the handshake of every step, and in the attention matmul the multicasts along the rows too.
+
+P4's plan (branch, not built; estimates): what costs is the number of multicasts in a row, about 0.5 us each (matmul 1: 240 in 126 us;
+attention: 464 in 330 us), not their bytes. Weights in batches of several steps, one count at the end of each batch, no asking for room
+where the buffer is free from the start, only the columns that have tokens. Expected at 128 tokens, us a layer: attention matmul 330 ->
+120, o_proj 296 -> 100, matmul 1 131 -> 40, matmuls 2 and 3 87 -> 35: 844 -> about 300, 23 ms of the chunk's 87. The floor above is that
+of the weights; with tokens in only 4 of 11 columns the FPU of the busiest cores needs 129 us a layer, 5.4 ms for 42 layers, so that
+is the floor of this split. The model's test: p_fmm2, one core per row asking for room should take about 80 us off both matmuls.
 
 ## The chain (tt/prefill/chain.py, prefill.py)
 

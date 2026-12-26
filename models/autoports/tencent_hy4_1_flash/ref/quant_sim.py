@@ -57,6 +57,7 @@ VARIANTS = {
     "B": ALL8 | {"experts_gu": "bfp4"},
     "C": ALL8,
     "D": ALL8 | EXP4 | {"attn_gate": "bfp4", "o_proj": "bfp4"},
+    "E": EXP4,  # only the routed experts bfp4, all else fp32: their share of A
     "G": ALL8 | EXP4,  # as A, the experts' bfp4 codes from gptq.py instead of plain rounding
     "nofp8": {},  # fp32 weights without the engram fp8 round trip (config.json: engram_fp8_embedding false)
     "hashlen": {},  # fp32 weights, hash multipliers drawn from the lookup table's length instead of its range

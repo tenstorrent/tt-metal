@@ -1,5 +1,11 @@
 // Prefill sliding-window attention, NCRISC (NoC 0): everything that arrives. See p_k.hpp.
+//
+// Multicasts, and why no two are under way in one router (the rule: p_mc.hpp): a head's weights go along a grid row from its
+// first group, a group's rows along a grid column (groups 11 and 12: a grid row) from its first head, all to higher coordinates, so that
+// none wraps round the grid through other groups' cores. Trees that share a router share a receiver there, and that core is ready for the
+// second train only when the first one's count, its last packet, has reached it. A sender waits for all acknowledgements before it goes on.
 #include "p_k.hpp"
+#include "p_mc.hpp"
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(A_B);
     W32(B + STAMP_A)[0] = get_timestamp_32b();
@@ -32,8 +38,8 @@ void kernel_main() {
     uint32_t nw = 0, ng = 0, wr = 0, gr = 0, kv = 0;
     const uint32_t gi = me.gi(), g0 = me.g - gi;
     const uint32_t wlead = core_of(g0, me.j), box = umin(g0 + G, 11);  // the head's leader and the end of its cores in grid row j
-    const bool lead_w = gi == 0, lead_g = me.j == 7;
-    const uint32_t glead = core_of(me.g, 7);
+    const bool lead_w = gi == 0, lead_g = me.j == 0;
+    const uint32_t glead = core_of(me.g, 0);
     // the head's weights: its first core reads and multicasts, the two groups below the grid's row j read for themselves. Returns when
     // all of the head's cores were ready and the tiles are here.
     auto weights = [&](uint32_t first, uint32_t n, uint32_t dst) {
@@ -60,12 +66,14 @@ void kernel_main() {
             noc_async_read_barrier();
             const uint32_t m = umin(4, n - i);
             for (uint32_t k = i + 4; k < umin(i + 8, n); ++k) noc_async_read(page(W, WPAGE, first + k), dst + k * WPAGE, WPAGE);
-            noc_async_write_multicast(dst + i * WPAGE, mc | (dst + i * WPAGE), m * WPAGE, dests);
+            noc_async_write_barrier();  // the four pages before
+            multicast(dst + i * WPAGE, mc | (dst + i * WPAGE), m * WPAGE, dests, false);  // closed: reads follow
         }
+        noc_async_write_barrier();
         noc_async_write_multicast(B + F_SRC, mc | (B + F_W), 4, dests);
-        noc_async_writes_flushed();
+        noc_async_write_barrier();
     };
-    // `len` bytes that the group's last core has read to `dst` (the same address on all 8), once all are ready for it
+    // `len` bytes that the group's first core has read to `dst` (the same address on all 8), once all are ready for it
     auto spread = [&](uint32_t dst, uint32_t len) {
         ++ng;
         if (!lead_g) {
@@ -76,12 +84,13 @@ void kernel_main() {
         noc_async_read_barrier();
         gr += 7;
         wait_ge(B + C_GR, gr);
-        const uint32_t a = xy(core_of(me.g, 0)), b = xy(core_of(me.g, 6));
+        const uint32_t a = xy(core_of(me.g, 1)), b = xy(core_of(me.g, 7));
         const uint64_t mc = get_noc_multicast_addr(a & 0xffff, a >> 16, b & 0xffff, b >> 16, 0);
-        noc_async_write_multicast(dst, mc | dst, len, 7);
         W32(B + F_SRC)[0] = ng;
+        (void)W32(B + F_SRC)[0];
+        multicast(dst, mc | dst, len, 7, true);
         noc_async_write_multicast(B + F_SRC, mc | (B + F_G), 4, 7);
-        noc_async_writes_flushed();
+        noc_async_write_barrier();
     };
     for (uint32_t p = 0; p < PASSES; ++p) {
         const bool last2 = PASSES == 2 && p == 1;

@@ -4,6 +4,7 @@
 #if HAS_DSA == 2
 #include "u_dsa.hpp"
 #endif
+#include "u_guess.hpp"
 #include "bnd.hpp"
 #include "engram_loop.hpp"
 using namespace d16;
@@ -138,12 +139,46 @@ void kernel_main() {
 #if HAS_DSA == 2
                 L(B + ULOG)[it % ntab] = n;  // for the tests: distinct experts of every layer in the last step
 #endif
+#if U_GUESS
+                {
+                    uint32_t j = it + 1;
+                    while (entry(B, j, ntab)[T_KIND] != MOE) ++j;
+                    volatile tt_l1_ptr uint32_t *to = L(B + guess_at(moe)), *best = L(B + GBEST + entry(B, j, ntab)[T_SUB] * 32);
+                    for (uint32_t i = 0; i < GPLACE / 4; ++i) to[i] = best[i];
+                    (void)to[GPLACE / 4 - 1];
+                }
+                bcast(UNI, UNI_BYTES + 2 * GPLACE, S_ID, moe);
+#else
                 bcast(UNI, UNI_BYTES, S_ID, moe);
+#endif
                 stamp(B, DM0, it, 1);
                 wait_for(B + S_WTS, U * moe);
                 if (n) bcast(TW, 64 * n, S_TW, moe, TWH); else bcast(TW, 64, S_TW, moe, TWH);
                 stamp(B, DM0, it, 5);
                 for (uint32_t i = 0; i < 16 * n; ++i) L(B + TWH)[i] = 0;
+#if U_GUESS
+                {  // the experts take 200 us and more: time to count
+                    const uint32_t sub = entry(B, it, ntab)[T_SUB];
+                    volatile tt_l1_ptr uint16_t *s = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + GSCORE + sub * 1024),
+                                                *g = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + guess_at(moe - 1)), *to = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + GBEST + sub * 32);
+                    uint32_t hits = 0;
+                    for (uint32_t k = 0; k < GN; ++k) hits += g[k] && (uni[(g[k] - 1u) >> 5] >> ((g[k] - 1u) & 31) & 1);
+                    L(B + GHITS)[it % ntab] = hits;
+                    for (uint32_t i = 0; i < 512; ++i) { const uint32_t v = s[i]; s[i] = v - (v >> 4); }
+                    for (uint32_t u = 0; u < U; ++u)
+                        for (uint32_t j = 0; j < 16; ++j)
+                            for (uint32_t v = b[16 * u + j]; v; v &= v - 1) { const uint32_t i = 32 * j + __builtin_ctz(v); s[i] = s[i] + 128; }
+                    uint32_t best[GN], m = 0;  // score << 16 | id + 1, falling
+                    for (uint32_t i = 0; i < 512; ++i) {
+                        const uint32_t v = s[i];
+                        if (v == 0 || (m == GN && v <= best[GN - 1] >> 16)) continue;
+                        uint32_t k = m < GN ? m++ : GN - 1;
+                        for (; k && best[k - 1] >> 16 < v; --k) best[k] = best[k - 1];
+                        best[k] = v << 16 | (i + 1);
+                    }
+                    for (uint32_t k = 0; k < GN; ++k) to[k] = k < m ? best[k] & 0xFFFF : 0;
+                }
+#endif
             }
             wait_for(B + S_MSG, 6 * moe);
             bcast(MS, 12 * H16, S_MS, moe);

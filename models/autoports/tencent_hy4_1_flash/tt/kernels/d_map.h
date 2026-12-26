@@ -51,6 +51,9 @@ constexpr uint32_t qv_at(uint32_t t) { return QV + (t < 8 ? t : t == 16 ? 8 : t 
 // lanes. Exchanges: 0 index query, 1 qv, 2 histogram (lane 0), 3 candidates in the cut's bucket (lane 1), 4 sums to the owner chips
 constexpr uint32_t L_OWN = 0, L_FAB = 0x50, LX0 = 0x400, STG0 = 0xC00, LX1 = 0x1400, X1 = 4608, STG1 = 0x5C00, LX2 = 0xA400, LX3 = 0xA800, LX4O = 0xB000,
                    LX4I = 0xF400, X4 = 4352, L_FLAG = 0x13800, L_SAVE = 0x13820, L_STAMPS = 0x13840, L_SIZE = 0x18000;
+// a histogram of the next round may arrive while the lane still sends the last one's: two buffers in turn, as at the hubs (HXIN)
+constexpr uint32_t lx2(uint32_t gen) { return LX2 + gen * 0x800; }
+static_assert(LX2 + 0x400 <= LX3 && LX3 + 16 + CAP * 4 <= LX2 + 0x800 && LX2 + 0x800 + 0x400 <= LX4O);
 constexpr uint32_t N0 = 4, N1 = 24, N4 = 2 * COLS;  // arrivals from this chip before an exchange is sent
 constexpr uint32_t l_fab(uint32_t x, uint32_t c) { return L_FAB + (x * 4 + c) * 16; }
 // W cores: per chip the sum over its tokens (512 bf16) and the divisor's part (16 equal fp32), and their count

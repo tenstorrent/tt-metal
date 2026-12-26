@@ -9,6 +9,7 @@ Code here, data in `/home/ttuser/bringup-hy41-opus56/work/goldens/<text>/` (`HY_
 | `texts.py` | the fixed texts: tokens, roles, masks |
 | `make_goldens.py` | `short` (resid, stages, logits), `long` (32768 + 384, resumable), `ids` (token files, see below) |
 | `own_texts.py` | token files for `make_goldens.py ids` from the eval proxy's log: one-turn replies, agent conversations, the 131072 text |
+| `sampler.cpp`, `sampler_check.py` | the device sampler's arithmetic on the host, its draws against softmax(logits / T) |
 | `sampled.py` | were the served tokens drawn from the fp32 distribution at the serving temperature |
 | `goldens.py` | loader: `Golden("reason").stage(1, "top_ids")` |
 | `metrics.py` | KL(ref \|\| test) mean/p95, top-1, per position bucket |
@@ -67,9 +68,22 @@ From GPQA-10, run `gpqa10_a` (server build 2daf31a9dd6, thinking on, temperature
 | all before / from position 2048 | 6764 / 4424 | 0.0178 / 0.0155 | 0.075 / 0.060 | 95.73 / 95.48 |
 
   The hand-written texts give 0.0106 / 0.057 / 97.02, so they understated the cost of the formats. 1% of the positions hold 24% of the sum.
-- `sampled.py`: the served tokens are 0.032 +- 0.008 nats more surprising under fp32 at 0.9 than tokens drawn from it (z +4.0); they look like
-  temperature 0.94. The formats explain part: variant A predicts them 0.014 nats better than fp32 (at temperature 1). The rest is about 2
-  standard errors and may come from tokenising again. Not a proven fault of the sampler; repeat it on replies with served ids.
+- The boards agree with the simulation: KL mean 0.0168, top-1 95.6 (one-user program, 0e1ebf65a21), so the weight formats are the device's error.
+
+### Are the served tokens drawn at the temperature asked for? (`sampled.py`, `sampler_check.py`, `tests/test_sampler.py`)
+Under fp32 at 0.9 the served tokens are 0.0322 +- 0.0080 nats more surprising than tokens drawn from it:
+
+| Part | Nats per token | Basis |
+|---|---|---|
+| device error (weight formats) | +0.0152 | the one-user program's logits; most of these tokens came from 16-user steps |
+| sampler | -0.0003 +- 0.0005 | its fp32 operations on the host, 2.9 million draws from the logits of `own_*` |
+| tokenising again, rest, chance | +0.0170 +- 0.0080 | remainder; needs a reply with served ids to be split |
+
+- The noise is a hash of request seed, position and vocabulary index, a 31-bit uniform and two fp32 logarithms. Over all 2^31 uniforms its mean and
+  variance equal those of Gumbel noise to 7 digits; the largest error, 0.29, is at the lowest value, which cannot win.
+- On the boards: 148480 sampled draws of the one-user and the 16-user program, from real and from nearly flat logits, at 0.6, 0.9 and 1.2: every token is the one
+  the host computes, chi-square within 1.6 standard deviations, excess +0.003 +- 0.003. Draws made 3% too warm fail the test. Not covered: how a
+  request's temperature reaches the program.
 
 `own_texts.py session LOG NAME=ITEM --total 33152` makes the 32K text from an agent's conversation; turns that no logged reply matches stay
 unmasked. `own_texts.py prompt own_131k` has written `<work>/own/own_131k_prompt.json` (130432 tokens of repository files and a question);
@@ -136,7 +150,7 @@ unmasked. `own_texts.py prompt own_131k` has written `<work>/own/own_131k_prompt
   (5.2 M query-key pairs/s measured on 131072 keys; 72% to 100% of the 103 G pairs, 72% is the share at 32K). On all 8 cores, idle: 4 to 5 h.
   Peak RSS about 31 GB: 8.0 / 9.9 / 13.7 GB at 1.6K / 12K / 33K tokens lie on a line. Disk: 3 GB, and 6.4 GB for the state while it runs.
 
-## GPTQ rounding of the experts (`gptq.py`, `gptq.cpp`, `calib_texts.py`): gate missed, not in use
+## GPTQ rounding of the experts (`gptq.py`, `gptq.cpp`, `calib_prompts.py`): second try, in progress
 Gate: relative error of `moe_sum` on the golden stages at most 0.6x of plain bfp4. Error at the assistant's (hand-written) tokens:
 
 | Layer | Plain bfp4 | GPTQ | Ratio | Ratio per text, all tokens: reason / code / agentic / mixed4k |
@@ -152,10 +166,67 @@ changed after it on held-out calibration sequences of layer 2, so layer 2 is not
 - No useful gain: coordinate descent after the sweep, scaling hidden units or inputs to fit the exponents, reordering outputs, fitting down to
   the rounded gate_up, statistics of tokens routed to other experts.
 
-Another try, calibrated on the served model's replies and judged by the KL of the whole model, needs:
-- Replies as token files, about 50-80K tokens, none of them from the texts used for the KL. They go to `<work>/calib/NN/` with a
-  `sources.json` as `calib_texts.py` writes it (importer to be written), after moving the present `<work>/calib` away.
-- `gptq.py calib` 1-1.5 h for 75K tokens (extrapolated), `gptq.py run` about 1.2 h (1.0 h of sweeps: 0.17 s per expert measured on 32 experts of
-  layer 5 at 8 threads beside the server, times 41 x 512), `quant_sim.py --variants A,G` about 0.5 h (estimate). Together about 3 h at 8 threads.
-- Disk: about 83 GB of codes, about 14 GB of calibration data; then about 91 GB for new layer images. `run` and variant G have never been run,
-  and `tt/weights/image.py` cannot read the codes yet.
+### Second try: what it is worth (bound of 2026-12-26, before any weights were built)
+Where the KL of 0.0169 comes from, simulated on own_phys + own_bio (3234 of the model's own tokens), `quant_sim.py`:
+
+| Weights | KL mean | top-1 |
+|---|---|---|
+| A: as on the boards (dense bfp8, experts bfp4) | 0.0186 | 95.9 % |
+| E: only the experts bfp4, everything else fp32 | 0.0183 | 96.2 % |
+| C: everything bfp8 | 0.0019 | 98.9 % |
+
+So the bfp4 experts carry nearly the whole error and bfp8 plus the router about 0.002: better bfp4 values are the only thing worth fitting.
+
+Energy of the experts' output error against plain bfp4 (`gptq.py bound`, every 8th expert, the model's own tokens of held-out sequences;
+KL goes about with this energy):
+
+| Layer | calibrated on 34K tokens of served replies | on 77K tokens of other text (`<work>/calib`) | both |
+|---|---|---|---|
+| 2 | 0.370 | 0.475 | 0.365 |
+| 5 | 0.487 | 0.672 | 0.480 |
+| 11 | 0.374 | - | - |
+| 20 | 0.746 | - | - |
+| 30 | 0.556 | - | - |
+| 41 | 0.436 | - | - |
+
+Per text, calibrated on the replies: 0.32 to 0.60, except own_bio on layer 5 (0.713) and all four on layer 20 (0.70 to 0.79). Text of the same
+kind as the test text is worth more than twice as much other text (layers 2 and 5). Mean ratio of the six layers 0.50, so the expected KL is
+0.0169 - 0.015 x 0.50 = **about 0.0095** (the first estimate, 0.008, rested on layers 2, 5 and 11 only). It counts every layer the same, which
+is not measured. The gain stays above the 0.003 that would have stopped the work. Calibration and test text come from the same eval here;
+the shipped weights will not have that advantage.
+
+### Calibration text: generated, never an eval's text (`calib_prompts.py`)
+No text of an eval we report may be fitted on, GPQA replies included, so the calibration text is generated: 82 prompts written here (34
+science and maths questions with long reasoning, 12 code, 10 agent sessions over this repository's files at the base commit, 12 general
+knowledge over the MMLU categories, 10 in German, Chinese, Spanish and French, 4 with thinking off), answered by the served build itself at the
+card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the four), 16 at a time.
+- `calib_prompts.py check` searches every eval text on this machine and every golden text for a shared 8-word run: 18485 files, 6.06 M runs,
+  none shared by a prompt. It covers the frozen data under `<work>/evals`, not the user's whole dataset cache, and says little about the
+  three Chinese prompts (no spaces between words). Tool output and replies exist only after the run and are not checked yet.
+- `serve` asks `/v1/completions` on the rendered prompt's ids, so the ids are the served ones with no second tokenisation, and it probes the
+  server with one 8-token request first. It is resumable per prompt (`<dir>/replies/<id>/`); `finish` numbers them for `gptq.py calib` and
+  appends the own_* goldens flagged `held_out`, so `calib_data` never fits on them while `bound` can still measure on them.
+- An agent session has up to 14 turns: the model's tool calls run in a container without network or mounts (`Box`), which holds the repository's
+  files at the base commit without those that `long32k` and own_131k contain. Only generated tokens are marked as the model's own.
+- 10861 prompt tokens; about 150K generated is a guess, about 5 minutes of a 16-user server at 600 tokens/s.
+- The fp32 pass of `gptq.py calib` costs about 2.0 ms per token and layer (91 s per layer for 45.8K tokens, held-out ones included, 6 threads
+  on 3 cores): about 2 h for 80K tokens plus the 12K of own_*, about 4 h for every reply. `finish --tokens 80000` takes one reply of each kind
+  in turn up to that size and leaves the rest spare. Doubling the older set gained 2%; whether that holds for this text is not measured.
+- Tested end to end against a stand-in server (82 prompts, tool calls, resume, renumbering); never yet against the real build.
+- `own_texts.py pair DIR ID=NAME` writes one generated reply twice, as the ids served and as its text tokenised again: the difference of
+  their fp32 excess (`sampled.py`) is the share of the 0.032 nats that re-tokenising costs, the last part of that split still open.
+- `gptq.py table` compares the table `tt/weights/image.py` decodes the codes with against `gptq.cpp` on 4096 random inputs (524288 values,
+  0 differ). The first version failed on 0.7% of them: the exponent bytes 1, 2 and 255, which the packer never writes, decode differently
+  there. Only 0 and 3 to 254 are compared now, and the table says so.
+
+### What is left to do
+- Answer the prompts on a served build, then `gptq.py calib` (1-1.5 h for 75K tokens), `run` (about 1.2 h), `quant_sim.py --variants A,G` on
+  own_* and on the hand-written texts (about 0.5 h). Gate: the KL mean over the four own_* texts must fall and no text may get worse.
+- Then the layer images: `HY41_EXPERTS=<recipe>` makes `tt/weights/image.py` take the experts' values from `<work>/gptq/<recipe>` instead of
+  rounding the checkpoint (same format, same size, no cost at run time) and gives the image cache a directory of its own, so the present
+  `<work>/weights/8fff61eb29_bfp8_bfp4` stays untouched. `tests/test_image.py` then compares every sampled tile against the recipe's values
+  exactly, not within the rounding error. Off by default; it becomes the default only after own_*, long32k and the hand-written texts have been
+  measured on the boards with it.
+- Disk: about 83 GB of codes, 12 GB of calibration data, about 91 GB for the new images.
+- The run on the GPQA replies (`<work>/calib_own`, layers 1-41) is a test of the pipeline and measures the ratio at high layers only. Its codes
+  must never be shipped: own_* and the replies both come from GPQA Diamond, which is reported in full.

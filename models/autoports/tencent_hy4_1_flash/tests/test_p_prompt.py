@@ -1,23 +1,28 @@
 """A prompt read by prefill and continued by decode, against the same tokens forced through decode one by one, and against the goldens.
 
-  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
+  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N] [noforce] [served]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
 
 text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with.
+
+served: the memory of the server: 16 users, a pool of 6144 blocks (1.5M tokens).
+noforce: without the forced run, for long prompts: repeats are judged, the KL against the golden is only shown.
 
 Only the assistant's tokens are scored, as in test_model.py: in other text (mixed4k 128-189) both ways are 0.6 nats from fp32.
 Passes if the prefilled run is within 0.05 nats of the forced one and not more than 0.01 further from the golden than that one is.
 Prefill comes first, when the state holds what the captures left (pad tokens), so a part of the state that it does not write shows
 as a difference; then the forced run, which overwrites it; then prefill again: the logits must be the first ones bit for bit.
-stress=N: then N chunks of mixed sizes, texts, starts and lengths with decode steps between some, for hangs that come once in many
-chunks, the steps for one user or for 16 (15 users in slots 1 .. 15). After every 50 chunks a 16-user step, and directly behind it the
-first case's prompt: its logits must be those from before the chunks bit for bit, and so must the tokens of the 16-user step, whose
-users' state no chunk may touch. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang."""
+stress=N: then N chunks of mixed sizes, texts, starts and lengths (one in five starts at token 2048) with decode steps between some,
+for hangs that come once in many chunks, the steps for one user or for 16 (15 users in slots 1 .. 15). After every 50 chunks (or a sixth of them), for the
+first case's prompt and for prompts of 2048, 2049 and 2460 tokens: the slot's state becomes garbage (two kinds, in turns), then a
+16-user step and directly behind it the prompt and one decode step. Its logits and its whole state in DRAM must be those from before
+the chunks bit for bit, and so must the tokens of the 16-user step and all state that is not the slot's. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang."""
 import os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tests import p_dump
+from models.autoports.tencent_hy4_1_flash.tests.test_p_repeat import JUNK, State
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY
@@ -38,11 +43,12 @@ def main(cases, sizes):
         t0 = time.time()
         W = Weights(m, ck)
         arena = Arena(m, max(M.PM_TOP + 4 * M.PM_GEN, SIZE))
-        blocks = max(256, max(n + k for _, n, k in cases) // 256 + 18)
-        u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=blocks, arena=arena, slots=16 if n else 1)
-        six = SixteenUsers(u, bail=300_000_000) if n else None
+        blocks, many = max(48 if n else 256, max(n + k for _, n, k in cases) // 256 + 18), n or "served" in sys.argv  # stress reads the whole state often
+        blocks = max(blocks, 6144) if "served" in sys.argv else blocks
+        u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=blocks, arena=arena, slots=16 if many else 1)
+        six = SixteenUsers(u, bail=300_000_000) if many else None
         u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks - 15)[: u.d.table.shape[1]])
-        for s in range(1, 16 if n else 0):
+        for s in range(1, 16 if many else 0):
             u.d.write_table(s, 0, [u.d.pool_blocks - s])
         taken = lambda: ttnn.get_memory_view(m, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 8
         was = taken()
@@ -83,14 +89,14 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     say("start")
     dump = p_dump.start(c, u.d.arena.l1, beat)
 
-    def first():
+    def first(text, n):
         ids = texts[names.index(text)]
         for at in range(0, n - 1, sizes[-1]):
             k = min(sizes[-1], n - 1 - at)
             p.chunk(0, ids[at : at + k + 2], at, k)
         u.force(ids[n - 1 : n + 2], n - 1)
         u.step()
-        return u.d.read_logits()
+        return u.d.read_logits().copy()
 
     def users(q):
         """a step of 15 users at position q, each in its text from another place on"""
@@ -104,20 +110,47 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     users(P)
     t16 = np.asarray(six.tokens(six.one.feed)).copy()
     l16 = six.read_logits()[1:].copy()
-    a, t0, count, wrong = first(), time.time(), dict.fromkeys(sizes, 0), []
+    st, prompts = State(m, u.d), list(dict.fromkeys([(text, n), ("mixed4k", 2048), ("mixed4k", 2049), ("mixed4k", 2460)]))
+    mine, turn, ref, others = st.pages(0), 0, {}, None
+    t0, count, wrong = time.time(), dict.fromkeys(sizes, 0), []
 
     def check(i):
-        feed = users(P)
-        same = np.array_equal(a, first())  # its first chunk is submitted while the 16-user step runs
-        same16 = np.array_equal(t16, np.asarray(six.tokens(feed)))
-        print(f"RES stress, behind {i} chunks: the prompt directly behind a 16-user step: logits {'equal' if same else 'DIFFERENT'}; tokens of that step {'equal' if same16 else 'DIFFERENT'}", flush=True)
-        wrong.extend(["prompt"] * (not same) + ["16 users"] * (not same16))
+        nonlocal turn, others
+        turn += 1
+        for j, (text, n) in enumerate(prompts):  # every prompt meets the other garbage in the next check
+            kind = (turn + j) % 2
+            say(f"check behind {i} chunks: {text} {n}")
+            whole = st.read()
+            for x, at, v in zip(whole, mine, JUNK[kind]):
+                x[:, at] = v
+            st.write(whole)
+            feed = users(P)
+            a = first(text, n)  # its first chunk is submitted while the 16-user step runs
+            same16 = np.array_equal(t16, np.asarray(six.tokens(feed)))
+            whole = st.read()
+            part = [x[:, at].copy() for x, at in zip(whole, mine)]
+            for x, at in zip(whole, mine):
+                x[:, at] = 0
+            if others is None:
+                others = whole
+            rest = all(np.array_equal(x, y) for x, y in zip(whole, others))
+            a0, part0, kind0 = ref.setdefault((text, n), (a, part, kind))
+            same = np.array_equal(a, a0)
+            real, behind, lines = st.compare(part0, kind0, part, kind, n, mine)
+            w = [f"{text} {n}: {x}" for x, bad in (("logits", not same), ("state", real), ("tokens of 16 users", not same16), ("state of others", not rest), ("not finite", not np.isfinite(a).all())) if bad]
+            wrong.extend(w)
+            print(f"RES stress, behind {i} chunks, {text} {n}, garbage {kind} first, directly behind a 16-user step: {'DIFFERENT ' + str(w) if w else 'all equal'}; {real} words of its state differ, {behind} behind its end", flush=True)
+            for line in lines[:6]:
+                print("RES    ", line, flush=True)
 
     check(0)
+    check(0)  # with the other garbage
+    every = max(50, rounds // 6)  # a check reads the state of all slots eight times
     for i in range(rounds):
-        T, w = int(rng.choice(sizes)), int(rng.integers(4))
+        T, w, edge = int(rng.choice(sizes)), int(rng.integers(4)), rng.random() < 0.2
+        w = 0 if edge or T == 2048 else w  # the other texts are shorter
         ids = texts[w]
-        at = int(rng.integers((len(ids) - 6 - T) // 256 + 1)) * 256
+        at = 2048 if edge and T < 2048 else int(rng.integers((len(ids) - 6 - T) // 256 + 1)) * 256
         k = T if rng.random() < 0.5 else int(rng.integers(max(sizes[sizes.index(T) - 1] if sizes.index(T) else 0, 0) + 1, T + 1))
         steps = int(rng.integers(1, 5)) if rng.random() < 0.3 else 0
         many = rng.random() < 0.5
@@ -133,7 +166,7 @@ def stress(m, u, six, p, text, n, sizes, rounds):
         if rng.random() < 0.5:  # the others follow each other without the host waiting, as chunks of a long prompt do
             ttnn.synchronize_device(m)
             say(line)
-        if i % 50 == 49:
+        if i % every == every - 1:
             print(f"stress: {i + 1} chunks, {time.time() - t0:.0f} s; {line}", flush=True)
             check(i + 1)
             say(line)
@@ -144,35 +177,49 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     return [("stress", n, w) for w in wrong + ["logits of 16 users"] * (not same16)]
 
 
+def groups(p, T):
+    """behind a chunk: how many different groups of a chip 32 neighbouring tokens want together, in the last layer with attention ->
+    text. The fullest tile row of each pass of 512 tokens sets the attention's time (PREFILL.md)"""
+    sel = [ttnn.to_torch(x).numpy().reshape(T, -1).astype(np.uint32, copy=False) for x in ttnn.get_device_tensors(p.chains[T].att["dsa"].t["sel"])]
+    n = np.array([[len(np.unique(np.concatenate([np.ascontiguousarray(q[1:]).view(np.uint16)[: q[0]] for q in c[r : r + 32]]))) for r in range(0, T, 32)] for c in sel])
+    return f"{n.mean():.0f} ({n.reshape(4, -1, min(16, T // 32)).max((0, 2)).tolist()})"
+
+
 def timing(m, u, p, n, sizes):
     """a prompt of n tokens twice: as fast as it goes, then chunk by chunk"""
     text = np.asarray(Golden("long32k").tokens)
     ids = np.r_[[120002, 120002], np.tile(text, -(-n // len(text)))[: n + 1]].astype(np.int32)
     chunks = [(at, min(sizes[-1], n - 1 - at)) for at in range(0, n - 1, sizes[-1])]
+    show = sorted({min(int(q), len(chunks) - 1) for q in [0, 1, *2.0 ** np.arange(1, 10), len(chunks) - 2] if q >= 0})
+    d, wanted = [], {}
 
     def run(each):
         ttnn.synchronize_device(m)
-        t = [time.perf_counter()]
+        t0 = time.perf_counter()
         for i, (at, k) in enumerate(chunks):
+            t1 = time.perf_counter()
             p.chunk(0, ids[at : at + k + 2], at, k)
             if each or i % 16 == 15:  # not more than 16 in the queue
                 ttnn.synchronize_device(m)
             if each:
-                t.append(time.perf_counter())
+                d.append((time.perf_counter() - t1) * 1e3)
+                if i in show and i and k == sizes[-1]:
+                    wanted[at] = groups(p, k)
             if i % 64 == 63:
                 print(f"{at + k} of {n} tokens", flush=True)
         ttnn.synchronize_device(m)
-        t.append(time.perf_counter())
+        t1 = time.perf_counter()
         u.force(ids[n - 1 : n + 2], n - 1)
         u.step()
-        return np.array(t), u.d.read_logits()
+        return t1 - t0, u.d.read_logits().copy()
 
-    t, a = run(False)
-    s, b = run(True)
-    d, same = np.diff(s)[: len(chunks)] * 1e3, np.array_equal(a, b)
-    show = sorted({min(int(q), len(d) - 1) for q in [0, 1, *2.0 ** np.arange(1, 10), len(d) - 2] if q >= 0})
-    print(f"RES SUMMARY prompt of {n} tokens: {t[-1] - t[0]:.3f} s, {(n - 1) / (t[-1] - t[0]):.0f} tokens/s, {len(chunks)} chunks; one by one {d.sum() / 1e3:.3f} s, ms at token: "
+    s, a = run(False)
+    _, b = run(True)
+    same = np.array_equal(a, b)
+    print(f"RES SUMMARY prompt of {n} tokens: {s:.3f} s, {(n - 1) / s:.0f} tokens/s, {len(chunks)} chunks; one by one {sum(d) / 1e3:.3f} s, ms at token: "
           + ", ".join(f"{chunks[q][0]}: {d[q]:.1f}" for q in show) + f"; repeat {'equal' if same else 'DIFFERENT'}", flush=True)
+    if wanted:
+        print("RES groups per chip that 32 neighbours want, mean (fullest row of each pass), by the chunk's first token: " + "; ".join(f"{k}: {v}" for k, v in wanted.items()), flush=True)
     return [] if same and np.isfinite(a).all() else ["repeat"]
 
 
@@ -215,20 +262,24 @@ def one(m, u, p, g, text, n, more, sizes):
                 bad.append("repeat")
         print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}); repeats {'differ' if bad else 'equal'}; no golden here", flush=True)
         return bad + ["not finite"] * (not np.isfinite(a).all())
-    for i in range(n - 1):
+    forced = "noforce" not in sys.argv
+    for i in range(n - 1 if forced else 0):
         u.force(ids[i : i + 3], i)
         u.step()
         if i % 4000 == 3999:
             ttnn.synchronize_device(m)
             print(f"forced decode: {i + 1} of {n - 1} tokens", flush=True)
-    b = tail()
+    b = tail() if forced else None
     for _ in range(3):
         if not np.array_equal(a, prefilled()):
             bad.append("repeat")
     where = {int(q): i for i, q in enumerate(g.logit_positions())}
     ref = np.asarray(g.logits()[[where[int(q)] for q in at[mine]]])
     kl = {}
-    for name, x, y in (("prefilled against forced", b[mine], a[mine]), ("prefilled against the golden", ref, a[mine]), ("forced against the golden", ref, b[mine])):
+    pairs = [("prefilled against the golden", ref, a[mine])]
+    if forced:
+        pairs = [("prefilled against forced", b[mine], a[mine]), *pairs, ("forced against the golden", ref, b[mine])]
+    for name, x, y in pairs:
         k, top1 = metrics.compare(x, y)
         kl[name[:9] + name[-6:]] = k.mean()
         print(f"RES {text} {n} {name}: KL mean {k.mean():.4f}, first {k[0]:.4f}, max {k.max():.4f}, same top token {np.mean(top1):.3f}, n {len(k)}", flush=True)
@@ -239,6 +290,8 @@ def one(m, u, p, g, text, n, more, sizes):
     tok = u.token(u.step())
     first = (time.perf_counter() - t0) * 1e3
     print(f"RES SUMMARY {text} prompt {n}: prefill {min(times):.1f} ms (all {[round(t, 1) for t in times]}), with the first token {first:.1f} ms (token {tok}, by the logits {int(a[0].argmax())}); repeats {'differ' if bad else 'equal'}", flush=True)
+    if not forced:
+        return bad + ["not finite"] * (not np.isfinite(a).all())  # the distance to the golden is only shown: no forced run to judge it by
     vf, vg, fg = kl.values()
     if not (np.isfinite(a).all() and vf <= 0.05 and vg <= fg + 0.01):
         bad.append("logits")

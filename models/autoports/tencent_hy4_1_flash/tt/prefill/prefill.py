@@ -14,6 +14,7 @@ from .device import dram
 from . import dsa as sparse, swa as sliding
 
 BLOCK = 256
+MS = {128: 87, 512: 138, 2048: 350}  # a chunk's time in the whole model (PREFILL.md, ee330d86fab and 8c3ef958bc6)
 
 
 class Prefill:
@@ -58,6 +59,21 @@ class Prefill:
         the first shuffle counts on the other chips, where the count would be lost, or fall into what decode is still using"""
         if self.arena.load("prefill"):
             ttnn.synchronize_device(self.m)
+
+    def take(self, left):
+        """how many of a prompt's `left` tokens the next chunk should take, so that all of them take the least time (not simply as many
+        as fit: 641 tokens are 346 ms in one 2048 chunk, 224 as 512 + 128). The same while others decode: a call's chunks run back to
+        back, so small ones would only make the pause longer (4 x 138 ms); the server's decode steps between calls bound it"""
+        sizes = self.sizes
+        cost = lambda n: next(MS[T] for T in sizes if n <= T)  # a chunk costs what its size costs, however full it is
+
+        def best(n):  # -> (ms, first chunk) of the last n tokens; chunks before the last one are whole and end on a block's edge
+            whole = [(MS[T] + best(n - T)[0], T) for T in sizes if T < n and T % BLOCK == 0]
+            ways = whole + ([(cost(n), n)] if n <= sizes[-1] else [])
+            return min(ways, key=lambda w: (w[0], -w[1])) if ways else (0, sizes[-1])  # 128 alone: decode goes on to the next edge
+
+        far = 2 * sizes[-1]  # a long prompt's chunks are the largest until its end is near
+        return sizes[-1] if left > far and sizes[-1] % BLOCK == 0 else best(left)[1]
 
     def chunk(self, slot, tokens, start, n):
         assert start % BLOCK == 0 and 0 < n <= self.sizes[-1] and len(tokens) == n + 2

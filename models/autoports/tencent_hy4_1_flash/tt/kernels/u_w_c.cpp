@@ -1,6 +1,7 @@
 // W core, compute, 16 users: all products with weights, in place in the two rings, and the elementwise steps between them
 // (dec_w_c.cpp with 16 rows in every tile).
 #include "u_math.hpp"
+#include "u_guess.hpp"
 #include "att_sfpu.hpp"
 #include "x_llk.h"
 using namespace d16;
@@ -203,7 +204,22 @@ void experts(uint32_t x, uint32_t out, uint32_t reader, uint32_t big) {
     const uint32_t ring = B + d16::RINGS + SLOTS_S * BURST + APRON;
     PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init)));
     wait_all(S_ID, round_ + 1);
+#if U_GUESS  // first the guesses that lie in the ring already, then the rest of the set. rk: an expert's place in the set, where its weights are; NO: nobody's
+    constexpr uint32_t NO = 0xFFFF;
+    const volatile uint32_t* uni = L(B + d16::UNI);
+    const volatile uint16_t* g = reinterpret_cast<const volatile uint16_t*>(B + guess_at(round_));
+    static uint16_t rk[4 + 64];
+    uint32_t all = 0, n = 0;  // read; needed
+    for (uint32_t k = reader; k < GN; k += 4) {
+        if (g[k] == 0) continue;
+        const uint32_t id = g[k] - 1u, v = uni[id >> 5], low = 1u << (id & 31);
+        n += (v & low) != 0;
+        rk[all++] = v & low ? uni[16 + (id >> 5)] + bits_of(v & (low - 1)) : NO;
+    }
+    rest_of(uni, g, reader, [&](uint32_t, uint32_t, uint32_t rank) { rk[all++] = rank; ++n; });
+#else
     const uint32_t n = (L(B + d16::UNI)[32] + 3 - reader) / 4;
+#endif
     if (n == 0) {
         sfpu_begin(DH32);
         pack_reconfig_data_format<true>(OUT);
@@ -216,7 +232,21 @@ void experts(uint32_t x, uint32_t out, uint32_t reader, uint32_t big) {
         tile_regs_release();
         for (uint32_t j = 0; j < 6; ++j) ready();
     }
+#if U_GUESS
+    for (uint32_t i = 0, e = 0; i < all; ++i) {
+        const uint32_t rank = rk[i];
+        if (rank == NO) {
+            cb_wait_front(SE, BURSTS);
+            cb_pop_front(SE, BURSTS);
+            slot += BURSTS;
+            if (slot >= SLOTS_E) slot -= SLOTS_E;
+            continue;
+        }
+#else
     for (uint32_t e = 0; e < n; ++e) {
+        const uint32_t rank = 4 * e + reader;
+        (void)rank;
+#endif
         uint32_t have = 0, freed = 0;
         const uint32_t base = ring + slot * BURST;
         auto need = [&](uint32_t end) {
@@ -246,7 +276,7 @@ void experts(uint32_t x, uint32_t out, uint32_t reader, uint32_t big) {
 #ifdef TRISC_PACK
         sfpu_here();
         if (e == 0) wait_all(S_TW, round_ + 1);  // the weights come after the numbers
-        sfpu::x_activation<16>(L(B + d16::TW) + 16 * (4 * e + reader));
+        sfpu::x_activation<16>(L(B + d16::TW) + 16 * rank);
         TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
 #endif
         pack_reconfig_l1_acc(0);
@@ -277,6 +307,9 @@ void experts(uint32_t x, uint32_t out, uint32_t reader, uint32_t big) {
         cb_pop_front(SE, BURSTS - freed);
         slot += BURSTS;
         if (slot >= SLOTS_E) slot -= SLOTS_E;
+#if U_GUESS
+        ++e;
+#endif
     }
     pack_reconfig_l1_acc(0);
     ++round_;

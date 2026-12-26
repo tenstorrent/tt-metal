@@ -11,6 +11,7 @@ void kernel_main() {
     stamp(0);
     uint32_t bars = 0;
     // the master opens barrier `bars` when all 110 cores have counted
+    // (keeps the rule of p_mc.hpp: the only multicast on NoC 1 here, and a core counts for a barrier only when the one before has reached it)
     auto gather = [&]() {
         ++bars;
         if (master) {

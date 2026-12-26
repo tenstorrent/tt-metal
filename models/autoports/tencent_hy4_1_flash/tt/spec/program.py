@@ -2,6 +2,7 @@
 program (tt/decode16, commit 46646cb) with tiles of 8 rows: core roles, L1 image, constants in DRAM, program descriptors; map: tt/kernels/s.hpp.
 It works on the one-user program's state: rings, pool, page tables, weights, the host's engram loop and the feed numbers.
 Nothing has to be undone after a rejection: all state is addressed by position, and the next pass writes the rejected positions again."""
+import os
 import re
 
 import numpy as np
@@ -30,6 +31,21 @@ def _offsets():
 
 
 M = _offsets()
+
+
+def _batch_offsets():
+    """the constants of s_d_map.h (the sparse layers' batches of rows), on top of those of d_map.h"""
+    src, env = re.sub(r"static_assert.*|#define.*", "", re.sub(r"//.*", "", open(KD + "s_d_map.h").read())), {k: v for k, v in vars(S).items() if not k.startswith("__")} | {"SV_NU": 72}
+    for body in re.findall(r"constexpr uint32_t ([^;{]*);", src):
+        for part in re.split(r",(?![^()]*\))", body):
+            k, v = part.split("=", 1)
+            env[k.strip()] = eval(v.replace("/", "//"), {}, env)
+    env["fb"] = lambda i: env["FRONT"] + i * env["FS"]
+    env["hub_of"] = lambda i: env["HUB"] - i if i < 3 else 18
+    return type("SB", (), {k: staticmethod(v) if callable(v) else v for k, v in env.items()})
+
+
+SB = _batch_offsets()
 
 
 def faces(x):
@@ -66,6 +82,7 @@ class Program:
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in s.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
+        self.defs += [("SV_NU", os.environ["HY41_SPEC_UNITS"])] if "HY41_SPEC_UNITS" in os.environ else []  # tests of a batch in parts
         self.defs += [("HAS_DSA", str(int(any(k == DSA for k, _ in items))))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
@@ -79,8 +96,9 @@ class Program:
         self.host_page = 0  # TokenLoop.host_addr(0): where chip 0 publishes the sampled tokens
         kw = dict(dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m)
         rep, z = ttnn.ReplicateTensorToMesh(m), lambda *s: torch.zeros(s, dtype=torch.int32)
-        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs([self.r.hub]), [1, M.MB_WORDS], ttnn.ShardOrientation.ROW_MAJOR))
-        self.mbox = ttnn.from_torch(z(1, M.MB_WORDS), memory_config=mc, mesh_mapper=rep, **kw)
+        # one page in DRAM, read by the hub: no L1 beside the arena (the 16-user program's circular buffers need all but 320 B), and no image
+        # that is loaded after the host has written can overwrite it
+        self.mbox = ttnn.from_torch(z(1, 1, 1, M.MB_WORDS), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.reloads = 0
         self.logits = ttnn.from_torch(z(1, 1, 32, 30 * M.H32 // 4), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
@@ -88,6 +106,7 @@ class Program:
         assert share.swa == self.swa and share.dsa == self.dsa
         self.ring, self.rings, self.pool, self.pool_stride = share.ring, share.rings, share.pool, share.pool_stride
         assert M.W_END <= M.END and M.KEND <= M.EVB and M.DBLK == S.DBLK and M.LCNT + 1024 <= M.LDSA and M.KL + 12 * M.KUNIT <= S.DBLK + S.LATW and M.KROPE == S.DBLK + S.ITD and M.KL2 >= S.DBLK + S.STAMPS + 0x600 and M.UW + 256 <= M.EVR and M.TWH + 16384 <= M.EVR
+        assert M.LDSA + SB.NB * S.L_SIZE <= M.EVR and SB.KRINGS + S.RINGP * S.KEYPAGE <= SB.SCO and SB.LINA + SB.NLA * S.TS <= S.PT and SB.C_KD < SB.FRONT and SB.PGF + 16 <= M.KL - M.DBLK
         co = self._constants()  # [chips, items x owners, words]: the boundaries' constants, a page per item and owner
         self.consts = ttnn.from_torch(torch.from_numpy(co.view(np.int32))[:, None], memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0), **kw)
         self._table()
@@ -110,7 +129,7 @@ class Program:
         put(M.MB_NOISE, ((T > 0) & (pos >= 0)).astype(np.float32).view(np.uint32))
         put(M.MB_SEED0, (sd & np.uint64(0xFFFFFFFF)).astype(np.uint32))
         put(M.MB_SEED1, (sd >> np.uint64(32)).astype(np.uint32))
-        h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
+        h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[None, None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
         ttnn.copy_host_to_device_tensor(h, self.mbox)
 
     def read_logits(self):
@@ -212,7 +231,7 @@ class Program:
         After a switch of programs the next step must be a reload()."""
         assert self.arena.size >= self.size
         self.l1 = self.arena.l1
-        used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + S.L_SIZE, M.KL, M.TWH + 16384)
+        used = max((int(np.flatnonzero(self.mem.any((0, 1)))[-1]) + 1) * 4, M.ECO, M.LCNT + 1024, M.LDSA + SB.NB * S.L_SIZE, M.KL, M.TWH + 16384)
         if self.mem.shape[2] < self.arena.size // 4:  # its last page is a whole one
             self.mem = np.concatenate([self.mem, np.zeros((4, 110, self.arena.size // 4 - self.mem.shape[2]), np.uint32)], 2)
         self.arena.put("verify", self.mem, used, [a for a in [M.EVR + g * M.EVS for g in range(4)] if a >= used])
@@ -286,11 +305,11 @@ class Program:
         at = [("DSA_ARG0", str(len(common)))]
         ks, K = [], ttnn.KernelDescriptor
 
-        def add(src, cores, args, config, ct=(), common=common, defs=()):
+        def add(src, cores, args, config, ct=(), common=common, defs=(), opt=None):
             ra = ttnn.RuntimeArgs()
             for x, y in cores:
                 ra[x][y] = args((x, y))
-            ks.append(K(kernel_source=KD + src, source_type=K.SourceType.FILE_PATH, core_ranges=crs(cores), compile_time_args=list(ct), defines=self.defs + list(defs), runtime_args=ra, common_runtime_args=common, config=config))
+            ks.append(K(kernel_source=KD + src, source_type=K.SourceType.FILE_PATH, core_ranges=crs(cores), compile_time_args=list(ct), defines=self.defs + list(defs), runtime_args=ra, common_runtime_args=common, config=config, **({"opt_level": opt} if opt else {})))
 
         def dm(noc, risc):
             return ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[N.NOC_0, N.NOC_1][noc])
@@ -324,11 +343,16 @@ class Program:
         add("s_hub_dm.cpp", [r.hub], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("s_hub_c.cpp", [r.hub], lambda c: [], cc([0]))
         at = [("DSA_ARG0", str(len(kw)))]
+        # window and sparse kernels of a K core must fit the kernel buffer together (68.8 KB of text): the compute kernel for size. O2 (tests): that one
+        # at O2, the data movement for size
+        level = ttnn._ttnn.operations.experimental.fabric_mux.KernelBuildOptLevel
+        alt = os.environ.get("HY41_SPEC_OPT") == "O2"
+        opt = {"s_k_c.cpp": level.O2 if alt else level.Os} | ({"s_k_a.cpp": level.Os, "s_k_b.cpp": level.Os} if alt else {})
         for src, cfg in (("s_k_a.cpp", dm(0, 1)), ("s_k_b.cpp", dm(1, 0)), ("s_k_c.cpp", cc([5] + ([S.C_F32, S.C_INT] if self.dsa else []), False, ttnn.MathFidelity.HiFi3))):
             if self.swa or self.dsa:
-                add(src, r.k, lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at)
+                add(src, r.k, lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at, opt=opt.get(src))
             if self.dsa:
-                add(src, r.d[U:], lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at + [("K_SPARSE_ONLY", "1")])
+                add(src, r.d[U:], lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at + [("K_SPARSE_ONLY", "1")], opt=opt.get(src))
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
         for h, c in enumerate(r.lanes):

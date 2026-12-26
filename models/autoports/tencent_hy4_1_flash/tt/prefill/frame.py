@@ -230,7 +230,7 @@ class Frame:
         a, common = mm.per * mm.kb * 2048, [self.B() + mm.base, weights.buffer_address()]
         cbs = [self.cb(0, mm.cbs, 2 * a, B16, a), self.cb(1, mm.cbs + 2 * a, 2 * mm.in1, ttnn.uint32, mm.in1), self.cb(2, None, 0, B8), self.cb(3, None, 0, B16), self.cb(4, None, 0, B16), self.cb(5, None, 0, F32)]
         xy, P, rows = self.xy, mm.P, mm.rows
-        ks = [kernel("p_m_w.cpp", FULL, dm(1, 0), {(x, y): [len(P[y][0]), *xy[0, y], xy[10, y][0]] for x, y in GRID}, common, d),
+        ks = [kernel("p_m_w.cpp", FULL, dm(1, 0), {(x, y): [len(P[y][0]), xy[0, y][1], x, *(xy[q, y][0] for q in range(11))] for x, y in GRID}, common, d),
               kernel("p_m_h.cpp", FULL, dm(0, 1), {(x, y): [y, rows[x], xy[x, 0][0], xy[x, 9][1], xy[x, 0][1]] for x, y in GRID}, common, d),
               kernel("p_m_c.cpp", FULL, compute(fid), {(x, y): [len(P[y][0]), rows[x]] for x, y in GRID}, common, d)]  # fmt: skip
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)

@@ -1,4 +1,4 @@
-Status: current: server session with prefill at 128 + 512 (build ee330d86fab) | started at: 2026-12-26T07:06:30Z | next: 16-user speed sweep and mixed load, second sparse version, 2048-token chunks | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: qualification of build 8c3ef958bc6 (decode fixed past 2048; prefill 128, 512, 2048) | started at: 2026-12-26T08:39:00Z | next: server session, 16-user speed sweep, long soak | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -73,6 +73,8 @@ against a cold prefill, no differing token. Longer prompts still go mostly throu
 rows bit for bit equal. Against fp32, KL mean / top-1: reason 0.0107 / 96.2, code 0.0097 / 98.1, agentic 0.0134 / 97.2, mixed4k
 0.0389 / 93.0: as the one-user program. Free run 26.4 ms per step, with rows that are copies of four texts (fewer distinct experts
 than 16 different users read): not yet a figure for the table of batch 16.
+Correction 08:45Z: the rows past position 2048 (mixed4k 2048-3209) do not count: version 1 runs the list code whose race was fixed in
+88d229b476c. To be measured again. Below 2048 nothing is selected; the times stay valid (the race changed list entries, not the work).
 Not covered by this run: 16 long texts at once (past position 2048 only the four copies of mixed4k were left, 123 scored positions)
 and sampling with temperature.
 
@@ -195,7 +197,9 @@ Bounds from here on, over the four texts together: KL mean at most 0.020, top-1 
 1 point of top-1. They hold for every program (one user, 16 users, prefill) and every change of precision.
 
 Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives. Of this the weight formats explain 0.015 (device
-logits), the sampler's arithmetic nothing (-0.0003 +- 0.0005, host copy, 2.9 million draws; the same test on the boards is queued). Unassigned:
+logits), the sampler nothing: -0.0003 +- 0.0005 with its arithmetic on the host (2.9 million draws), +0.003 +- 0.003 on the boards (tests/test_sampler.py,
+148,480 draws, both decode programs, temperatures 0.6 to 1.2: every draw is the token the host computes; draws made 3 % too warm on purpose are
+rejected). By reading, a request's temperature reaches both programs unchanged. Unassigned:
 0.017 +- 0.008 (2.1 standard errors): retokenised ids, the 16-user program that served most of these tokens, or chance. To be repeated on replies
 logged with their ids.
 
@@ -224,8 +228,80 @@ purpose ends in an exception after 31.9 s. Memory per chip 684 MB with traces.
 Not shown by this: the same soak was not run on the old counter, so its rate of hangs is unknown; 76 s is short against hours of serving; the 16
 users sat at position 50, long contexts in all slots are the next soak.
 
+## Prefill at 128, 512 and 2048 tokens, qualified (2026-12-26 09:05Z, jobs p_q_* on 8c3ef958bc6)
+
+| Check | Result |
+|---|---|
+| Decode from one restored state, 21 times 52 steps, prompts of 2049 and 2460 tokens | logits and all state equal (before 88d229b476c: 8 of 8 different at 2049) |
+| Six-layer chains at 128 / 512 / 2048 | 13.1 / 19.9 / 51.7 ms; residual error 4.06e-2 / 4.08e-2 / 3.85e-2; repeats bit-equal; no wrong expert sum |
+| Choice of experts and their weights, 36 cases (layers 2, 5, 11, four texts, three sizes) | 0 wrong; at 128 two of the texts are the same |
+| A sum falsified on purpose | exception after 30.2 s |
+| Soak: 600 chunks (195 / 205 / 200 of the sizes) in 348 s, 1- and 16-user steps between | no stop; 32 checks of logits, the slot's state, the 16 users' tokens and all other state equal |
+| KL of prefilled against forced decode, six prompts | 0.0006 to 0.0041; against fp32 at most 0.0023 above forced decode |
+
+Memory per chip 816 MB with traces. Splitting: the chunks of a prompt are chosen by measured time (87 / 138 / 350 ms), so 641 tokens are 512 + 128
+and not one chunk of 2048 (346 ms against 224); 1025 to 2048 tokens are one chunk (350 ms against 414 to 552 before).
+Known gap: in the soak each prompt met the same kind of garbage every time; 2049 and 2460 are covered with both kinds by the first check, 129 and 2048
+not yet (corrected test queued).
+
 ## Second 16-user sparse version, 42 layers to 4096 positions (6cf56eb5ccf, log 1226_062535_step16)
 
 PASS, 12559 of 12559 rows bit for bit. KL mean / top-1: reason 0.0106 / 96.4, code 0.0095 / 98.2, agentic 0.0136 / 96.9, mixed4k 0.0352 / 94.1
 (version 1: 0.0107 / 96.2, 0.0097 / 98.1, 0.0134 / 97.2, 0.0389 / 93.0). Not the default yet: times with 16 different texts, more text beyond
 position 2048 and 32K come first.
+
+## Speculative decoding, step 1: verify pass (07:20Z, a9ac30ca213, off, not served)
+
+One pass over 42 layers for several rows of one user: 4 rows 11.0 ms at position 80 and 12.3 ms at 2520 (one-user step 6.5 ms), 8 rows 14.4 / 17.1 ms.
+At temperature 0.9 with 3 drafts that would be about 1.41x at 11 ms, 1.27x at 12.3 ms, 1.21x at 13 ms (stop). Rows equal one row per pass bit for bit.
+KL on model-written tokens as the one-user program's (0.0091 / 0.0184 / 0.0074 against 0.0091 / 0.0177 / 0.0080).
+Open defect: at positions 2040-2150 of one text (tokens not written by the model) the pass differed from the one-user program by KL 0.41 mean, 20 at
+one position; cause unknown, no further step before it is explained. Open check: positions 0-79 KL 0.0212 against a limit of 0.02 FAILS; the
+agent had narrowed that check to model-written tokens; the original is put back beside the new one.
+
+### Its speed with 16 different texts (ec9c1931a0c, log 1226_065558_step16, PASS)
+
+| Context | Version 1 ms | Version 2 ms | tokens/s, 16 users | Experts per layer, mean (min-max) | Floor ms | DRAM utilization |
+|---|---|---|---|---|---|---|
+| 4K | 30.5 | 23.36 | 685 | 159.3 (124-189) | 16.96 | 0.73 |
+| 32K | 29.6 | 21.75 | 736 | 132.8 (98-175) | 15.02 | 0.69 |
+| 128K | 32.9 | 22.53 | 710 | 126.6 (95-170) | 15.11 | 0.67 |
+| 1M | 117.5 | 33.07 | 484 | 130.3 (98-169) | 20.91 | 0.63 |
+
+Experts are counted in the last of 100 steps, ms are the mean of the 100. 32K is faster than 4K because its text happens to need fewer experts.
+Above 4K each user's own 3840 tokens are repeated through the page table: all keys are read and scored, but it is not real long text.
+Gap at 32K, 6.7 ms, first split: fixed part of the experts 2.7, sparse attention 1.8, window attention 1.5, head and start 0.4, engram 0.3.
+
+## Defect: decode past position 2048 did not repeat bit for bit (07:38Z to 08:39Z, fixed in 88d229b476c)
+
+Seen as prefill of 2460 tokens that gave other logits in 2 of 3 repeats. Prefill is not at fault: its whole state in DRAM is equal in 30 of 30 fills
+(2460, 3150, 2049, 1500 tokens, garbage written first). The one-user decode program was: from position 2048 on, all 20 of 20 rounds of the same 500
+steps differed (tests/test_repeat.py, 42 layers), logits by up to 20, up to 12 % of the top tokens; positions 1000-1499 were equal.
+Cause (found by the agent that wrote these kernels, by reading): the hub core multicasts the list of chosen token groups to all cores, itself included,
+rounded up to 16 bytes. If its own copy lands after it has added the token's own group, up to 3 old words overwrite that entry, and the new token
+attends to another group instead of the tokens just before it. Needs: no candidates left at the cut, a list length not a multiple of 4, a token that is
+not the first of its group. Direct proof (tests/test_choice.py): scores, histograms, cut and chosen groups right, only that entry wrong.
+Fix: the hub waits for its own copy. Also fixed on the way: 10 counts sent behind their data without a flush (c465b7f06c0; real, not the cause), and a
+send buffer for the histogram that a second round could overwrite (now two).
+After the fix: 0 of 30,000 positions differ (20 rounds at 1000-1499, 2060-2559, 3000-3499).
+Affected: everything measured with decode past position 2048 before 88d229b476c, one user and 16 users version 1: GPQA-10 of 05:22Z, the pair probe, the
+determinism check, accuracy past 2048 (own_* there: KL 0.0155, close to the simulation, but to be measured again). Version 2 of the 16 users sends its
+list another way. Why it was missed: rows and programs were compared within a step, repeats only up to 1500 tokens.
+Standing checks from here on: repeats of the same steps past 2048 (test_repeat.py), the soak with prompts of 2048, 2049 and 2460 tokens and the state.
+2048-token chunks, first numbers of the whole model: 8193 tokens 1514.8 ms, 7019 tokens 1483.9 ms, 3150 tokens 716.6 ms, 1500 tokens 352.1 ms (417.7
+with 512); 816 MB per chip with traces.
+
+## Risk: overlapping multicasts (found by reading 2026-12-26 09:20Z, no hang traced to it, open)
+
+Blackhole's NoC can lose a flit and hang if a multicast with path reservation (tt-metal's default) is refused two or more hops from its sender because
+another multicast holds the virtual channel there (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md; tt-metal's cq_dispatch.cpp:762 works around it).
+Our prefill matmuls do overlap ('I have room', 11 cores of a row at once); in decode there are candidates. 1,200 soaked chunks ran without a hang. A
+hang would end in the 30 s timeout and a reset, not in wrong output. Decision: test sessions run; the release build keeps the rule everywhere (one
+multicast at a time on the same routers, acknowledged before the next). Audit of all kernels and a probe for the rate are under way.
+
+## Better rounding of the bfp4 experts: bound (08:00Z, host simulation)
+
+Of the KL of 0.0169 the bfp4 experts cause nearly all: on own_phys + own_bio 0.0186 as on the boards, 0.0183 with only the experts in bfp4, 0.0019 with
+everything in bfp8. Calibrated rounding (same format and size, no cost in speed) leaves 0.37 to 0.49 of the experts' output error on layers 2, 5
+and 11, 0.71 in the worst case (own_bio, layer 5), so an expected KL of about 0.008. Estimate calibrated on GPQA-10 replies; weights that ship are
+calibrated only on text we generate ourselves from prompts of no benchmark, since GPQA Diamond, SWE-bench Pro and Terminal-Bench are reported.

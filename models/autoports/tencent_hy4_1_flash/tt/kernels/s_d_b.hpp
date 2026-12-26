@@ -1,11 +1,11 @@
-// K core of the DSA layers, data movement B (NoC 1): passes the sums on, histogram and choice of the 511 best groups (with
-// the HUB core), its half of the units
+// K core of the sparse layers, data movement B (NoC 1), a batch of rows (s_d_map.h): passes the sums on, new keys, histograms and choice of the
+// 511 best groups of every row (with the row's hub core), its half of the units
 #pragma once
 #include "s_d_dm.h"
 namespace dsa {
 
 static uint32_t B, me, chip, seq;
-static uint32_t cuts = 0, hists = 0, rounds = 0, cmds = 0, ambs = 0, axs = 0, sels = 0;  // counters that go on over the items
+static uint32_t cuts[NB], hists = 0, rounds = 0, cmds = 0, ambs = 0, axs = 0, sels = 0;  // counters that go on over the items; the last six: of a hub's row
 struct Win { uint32_t lo, hi, sh, fin, n, need, tie, v; };
 
 // the scores of this core: batches of 4 blocks, word w of a batch: block 2 (w & 1) + (w >> 5), key (w & 14) + (w >> 4 & 1)
@@ -15,10 +15,11 @@ struct Mine {
         return ((me + ((i << 2) + ((w & 1) << 1) + (w >> 5)) * K) << 4) + (w & 14) + (w >> 4 & 1);
     }
 };
-inline volatile tt_l1_ptr uint32_t* batch(uint32_t i) { return W(B + SCORES + i * 256); }
+inline volatile tt_l1_ptr uint32_t* batch(uint32_t row, uint32_t i) { return W(B + SCO + row * SCO1 + i * 256); }
+inline volatile tt_l1_ptr uint32_t* hown(uint32_t row) { return W(B + fb(row) + FHOWN); }
 
-inline void hist_first(uint32_t i, const Mine& m) {
-    volatile tt_l1_ptr uint32_t *p = batch(i), *h = W(B + HOWN);
+inline void hist_first(uint32_t row, uint32_t i, const Mine& m) {
+    volatile tt_l1_ptr uint32_t *p = batch(row, i), *h = hown(row);
     const bool last = i + 1 == m.batches;
     for (uint32_t w = 0; w < 64; ++w) {
         if (last && m.local(i, w) >= m.n) continue;
@@ -36,11 +37,11 @@ D_ONCE inline bool value(const Win& c, uint32_t y, uint32_t g, uint32_t& x) {
     }
     return x >= c.lo;
 }
-D_ONCE inline void hist_again(const Win& c, const Mine& m) {
-    volatile tt_l1_ptr uint32_t* h = W(B + HOWN);
+D_ONCE inline void hist_again(uint32_t row, const Win& c, const Mine& m) {
+    volatile tt_l1_ptr uint32_t* h = hown(row);
     for (uint32_t i = 0; i < 256; ++i) h[i] = 0;
     for (uint32_t i = 0; i < m.batches; ++i) {
-        volatile tt_l1_ptr uint32_t* p = batch(i);
+        volatile tt_l1_ptr uint32_t* p = batch(row, i);
         for (uint32_t w = 0; w < 64; ++w) {
             const uint32_t g = m.local(i, w);
             uint32_t x;
@@ -48,10 +49,47 @@ D_ONCE inline void hist_again(const Win& c, const Mine& m) {
         }
     }
 }
-D_ONCE inline void send_hist() {
-    noc_async_write(B + HOWN, kat(HUB, B + HIN + me * 1024), 1024);
-    noc_semaphore_inc(kat(HUB, B + C_HIST), 1);
+D_ONCE inline void send_hist(uint32_t row) {
+    const uint32_t hub = hub_of(row);
+    noc_async_write((uint32_t)hown(row), kat(hub, B + YIN + me * 1024), 1024);
     noc_async_writes_flushed();
+    noc_semaphore_inc(kat(hub, B + C_HIST), 1);
+}
+// the rows whose cut is not final yet, and their groups: looked at while a hub waits for anything, since the other hubs wait for this core too
+static uint32_t open_rows;
+static Mine mine_of[NB];
+static uint32_t pos_of[NB];
+void lists(uint32_t row, const Win& c);
+D_ONCE void look() {
+    invalidate_l1_cache();
+    for (uint32_t i = 0; i < NB; ++i) {
+        if (!(open_rows >> i & 1) || !reached(B + C_CUT + 4 * i, cuts[i] + 1)) continue;
+        ++cuts[i];
+        volatile tt_l1_ptr uint32_t* cp = W(B + fb(i) + FCUT);
+        const Win c{cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7]};
+        if (c.fin) {
+            lists(i, c);
+            open_rows &= ~(1u << i);
+        } else {
+            hist_again(i, c, mine_of[i]);
+            send_hist(i);
+        }
+    }
+}
+D_ONCE void look_until(uint32_t a, uint32_t v) {
+    const uint32_t t0 = get_timestamp_32b();
+    for (;;) {
+        invalidate_l1_cache();
+        if (reached(a, v) || gave_up(t0, a, v)) return;
+        look();
+    }
+}
+D_ONCE void look_until_closed(uint32_t rows) {  // the lists of these rows are sent
+    const uint32_t t0 = get_timestamp_32b();
+    while (open_rows & rows) {
+        look();
+        if (gave_up(t0, B + C_CUT, open_rows)) return;
+    }
 }
 inline void command(uint32_t type, uint32_t gen) {
     W(B + CMD)[1] = type;
@@ -59,29 +97,28 @@ inline void command(uint32_t type, uint32_t gen) {
     (void)W(B + CMD)[2];
     W(B + CMD)[0] = ++cmds;
 }
-// HUB: one histogram of all chips -> the next window. Returns when the cut is known to CAP candidates
-void hub_cut(const Mine& m, uint32_t stamp) {
+// hub of the row: one histogram of all chips -> the next window. Returns when the cut is known to CAP candidates
+void hub_cut(uint32_t row) {
     Win c{Y_LO, 0xFFFFFFFF, Y_SH, 0, 0, PRIOR, 0, 0};
-    volatile tt_l1_ptr uint32_t* st = W(stamp);
+    uint32_t said = cuts[row];
     for (bool first = true;; first = false) {
-        wait_for(B + C_HIST, hists += K);
-        if (first) st[4] = get_timestamp_32b();
+        look_until(B + C_HIST, hists += K);
         command(1, 0);
         take(SB);
-        const uint32_t gen = rounds & 1, l0 = arg(A_LXY), LB = arg(A_L);
-        noc_async_write(B + HSUM, at(l0, LB + LX2), 1024);
+        const uint32_t gen = rounds & 1, l0 = arg(A_LXY), LB = arg(A_L) + row * L_SIZE;
+        noc_async_write(B + YSUM, at(l0, LB + lx2(gen)), 1024);
+        noc_async_writes_flushed();
         noc_semaphore_inc(at(l0, LB + L_OWN + 32), 1);
-        noc_async_write(B + HSUM, get_noc_addr(B + HXIN + (gen * 4 + chip) * 1024), 1024);
+        noc_async_write(B + YSUM, get_noc_addr(B + YXIN + (gen * 4 + chip) * 1024), 1024);
         ++rounds;
         for (uint32_t i = 0; i < 4; ++i) {
-            if (i != chip) wait_for(B + C_HX + 16 * i, rounds);
+            if (i != chip) look_until(B + C_HX + 16 * i, rounds);
         }
         noc_async_write_barrier();
-        if (first) st[5] = get_timestamp_32b();
         command(2, gen);
         take(SB);
         invalidate_l1_cache();
-        volatile tt_l1_ptr uint32_t* h = W(B + HTOT);
+        volatile tt_l1_ptr uint32_t* h = W(B + YTOT);
         uint32_t b = 256, above = 0, x = 0;
         while (b) {
             x = h[--b];
@@ -110,17 +147,13 @@ void hub_cut(const Mine& m, uint32_t stamp) {
         } else {
             c.sh = open ? 23 : c.sh > 8 ? c.sh - 8 : 0;
         }
-        volatile tt_l1_ptr uint32_t* o = W(B + SELOUT);  // free until the lists are made
+        volatile tt_l1_ptr uint32_t* o = W(B + fb(row) + FSO);  // free until the row's lists are made
         o[0] = c.lo; o[1] = c.hi; o[2] = c.sh; o[3] = c.fin; o[4] = c.n; o[5] = c.need; o[6] = c.tie; o[7] = c.v;
         (void)o[7];
-        to_k(B + SELOUT, B + CUT, 32, B + C_CUT, cuts + 1, B + FLAG_B, true);
+        to_k(B + fb(row) + FSO, B + fb(row) + FCUT, 32, B + C_CUT + 4 * row, ++said, B + FLAG_B + 4 * row, true);
         if (c.fin) break;
-        wait_for(B + C_CUT, ++cuts);  // the other cores' way: this core's scores again
-        hist_again(c, m);
-        send_hist();
     }
     command(3, 0);
-    st[6] = get_timestamp_32b();
 }
 // the k-th largest of n distinct values
 inline uint32_t kth(uint32_t* a, uint32_t n, uint32_t k) {
@@ -149,76 +182,104 @@ inline uint32_t kth(uint32_t* a, uint32_t n, uint32_t k) {
     }
     return a[lo];
 }
-void header(uint32_t m, uint32_t own) {
-    volatile tt_l1_ptr uint32_t* h = W(B + HDR2);
+void header(uint32_t row, uint32_t m, uint32_t own) {
+    volatile tt_l1_ptr uint32_t* h = W(B + fb(row) + FHDR);
     h[0] = m;
     h[1] = own ? own + 4 * (m - 1) : 4 * m;
     (void)h[1];
 }
-// HUB: joins the cores' lists; then the candidates of all chips, and the second list with the exact rest and the own group
-void hub_lists(uint32_t pos, uint32_t ownG, uint32_t stamp) {
-    volatile tt_l1_ptr uint32_t *l = W(B + LST), *cut = W(B + CUT), *st = W(stamp);
+// the row's lists on this core: certainly chosen (group in the pool), candidates (order value, group in the pool)
+void lists(uint32_t row, const Win& c) {
+    volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + PT);
+    volatile tt_l1_ptr uint32_t *so = W(B + fb(row) + FSO), *ao = W(B + fb(row) + FAO);
+    const Mine& m = mine_of[row];
+    const uint32_t hub = hub_of(row);
+    uint32_t ns = 0, na = 0;
+    for (uint32_t i = 0; i < m.batches; ++i) {
+        volatile tt_l1_ptr uint32_t* p = batch(row, i);
+        for (uint32_t w = 0; w < 64; ++w) {
+            const uint32_t y = p[w];
+            if (y < c.lo && !c.tie) continue;
+            const uint32_t g = m.local(i, w);
+            uint32_t x;
+            if (g >= m.n || !value(c, y, g * 4 + chip, x)) continue;
+            const uint32_t G = pt[g >> 4] * 16 + (g & 15);
+            if (x >= c.hi) {
+                so[4 + ns++] = G;
+            } else {
+                ao[4 + 2 * na] = c.tie ? x : (x - c.lo) << 18 | (0x3FFFF - (g * 4 + chip));
+                ao[5 + 2 * na++] = G;
+            }
+        }
+    }
+    so[0] = ns;
+    ao[0] = na;
+    (void)ao[0];
+    noc_async_write((uint32_t)so, kat(hub, B + YSEL + me * SELS), 16 + ns * 4);
+    if (c.n) noc_async_write((uint32_t)ao, kat(hub, B + YAMB + me * AMBS), 16 + na * 8);
+    noc_async_writes_flushed();
+    noc_semaphore_inc(kat(hub, B + C_SEL), 1);
+    if (c.n) noc_semaphore_inc(kat(hub, B + C_AMB), 1);
+}
+// hub of the row: joins the cores' lists; then the exact rest among the candidates of all chips, and the own group
+void hub_lists(uint32_t row, uint32_t ownG) {
+    volatile tt_l1_ptr uint32_t *l = W(B + fb(row) + FLST), *cut = W(B + fb(row) + FCUT);
     const uint32_t cand = cut[4], need = cut[5], gen = axs & 1;
-    wait_for(B + C_SEL, sels += K);
+    look_until(B + C_SEL, sels += K);
     uint32_t n = 0;
     for (uint32_t c = 0; c < K; ++c) {
-        volatile tt_l1_ptr uint32_t* s = W(B + SELIN + c * SELS);
+        volatile tt_l1_ptr uint32_t* s = W(B + YSEL + c * SELS);
         const uint32_t k = s[0];
         for (uint32_t i = 0; i < k; ++i) l[n++] = s[4 + i];
     }
-    W(B + HDR1)[0] = n;
-    (void)W(B + HDR1)[0];
-    to_k(B + HDR1, B + HDR1, 16 + ((n * 4 + 15) & ~15u), B + C_L1, seq, B + FLAG_B, true);
-    st[7] = get_timestamp_32b();
-    const uint32_t from = n;
     if (cand) {
-        wait_for(B + C_AMB, ambs += K);
-        volatile tt_l1_ptr uint32_t* x = W(B + AXIN + (gen * 4 + chip) * AXS);
+        look_until(B + C_AMB, ambs += K);
+        volatile tt_l1_ptr uint32_t* x = W(B + YAX + (gen * 4 + chip) * AXS);
         uint32_t k = 0;
         for (uint32_t c = 0; c < K; ++c) {
-            volatile tt_l1_ptr uint32_t* s = W(B + AMBIN + c * AMBS);
+            volatile tt_l1_ptr uint32_t* s = W(B + YAMB + c * AMBS);
             for (uint32_t i = 0, e = s[0]; i < e; ++i) x[4 + k++] = s[4 + 2 * i];
         }
         x[0] = k;
         (void)x[0];
-        const uint32_t l1 = arg(A_LXY + 1), LB = arg(A_L);
-        noc_async_write(B + AXIN + (gen * 4 + chip) * AXS, at(l1, LB + LX3), 16 + CAP * 4);
+        const uint32_t l1 = arg(A_LXY + 1), LB = arg(A_L) + row * L_SIZE;
+        noc_async_write(B + YAX + (gen * 4 + chip) * AXS, at(l1, LB + LX3), 16 + CAP * 4);
+        noc_async_writes_flushed();
         noc_semaphore_inc(at(l1, LB + L_OWN + 48), 1);
         uint32_t a[CAP], t = 0;
         ++axs;
         for (uint32_t i = 0; i < 4; ++i) {
-            if (i != chip) wait_for(B + C_AX + 16 * i, axs);
-            volatile tt_l1_ptr uint32_t* y = W(B + AXIN + (gen * 4 + i) * AXS);
+            if (i != chip) look_until(B + C_AX + 16 * i, axs);
+            volatile tt_l1_ptr uint32_t* y = W(B + YAX + (gen * 4 + i) * AXS);
             for (uint32_t j = 0, e = y[0]; j < e && t < CAP; ++j) a[t++] = y[4 + j];
         }
         const uint32_t th = kth(a, t, need);
         for (uint32_t c = 0; c < K; ++c) {
-            volatile tt_l1_ptr uint32_t* s = W(B + AMBIN + c * AMBS);
+            volatile tt_l1_ptr uint32_t* s = W(B + YAMB + c * AMBS);
             for (uint32_t i = 0, e = s[0]; i < e; ++i) {
                 if (s[4 + 2 * i] >= th) l[n++] = s[5 + 2 * i];
             }
         }
     }
-    const bool mine = (pos >> 2 & 3) == chip;
-    if (mine) l[n++] = ownG;
-    header(n, mine ? (pos & 3) + 1 : 0);
-    noc_async_writes_flushed();
-    // the two parts are far apart: header first, then the rest of the list with the flag
-    to_k(B + HDR2, B + HDR2, 16, B + FLAG_A, 0, B + FLAG_B, true);
-    const uint32_t a0 = (from * 4) & ~15u;
-    to_k(B + LST + a0, B + LST + a0, (n * 4 - a0 + 15) & ~15u, B + C_L2, seq, B + FLAG_B, true);
-    st[8] = get_timestamp_32b();
+    if (ownG != ~0u) l[n++] = ownG;
+    header(row, n, ownG != ~0u ? (pos_of[row] & 3) + 1 : 0);
+    const uint32_t h = B + fb(row) + FHDR;
+    to_k(h, h, 16 + ((n * 4 + 15) & ~15u), B + C_L2 + 4 * row, seq, B + FLAG_B + 4 * row, true);
 }
 
 inline void start() {
     me = get_arg_val<uint32_t>(0), B = arg(A_B), chip = arg(A_CHIP);
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* s = W(B + SAVE);
-    cuts = s[0], hists = s[1], rounds = s[2], cmds = s[3], ambs = s[4], axs = s[5], sels = s[6];
+    for (uint32_t i = 0; i < NB; ++i) cuts[i] = s[i];
+    hists = s[4], rounds = s[5], cmds = s[6], ambs = s[7], axs = s[8], sels = s[9];
+    Units::parts() = s[12];
 }
 inline void finish() {
     volatile tt_l1_ptr uint32_t* s = W(B + SAVE);
-    s[0] = cuts, s[1] = hists, s[2] = rounds, s[3] = cmds, s[4] = ambs, s[5] = axs, s[6] = sels;
+    for (uint32_t i = 0; i < NB; ++i) s[i] = cuts[i];
+    s[4] = hists, s[5] = rounds, s[6] = cmds, s[7] = ambs, s[8] = axs, s[9] = sels;
+    s[12] = Units::parts();
 }
 // 128 fp32 values at src -> key k of a bfp8 page read to `page`, and its bytes to DRAM. Rounded to nearest; never a negative
 // zero, which the unpacker reads as a huge number
@@ -251,152 +312,131 @@ void write_key(uint32_t src, uint32_t k, uint64_t dram, uint32_t page) {
     }
 }
 // core KC of the layer, on the group's chip: keeps the new token's key; with the group's last token the pooled key, appended
-void keys(const Job& J, uint32_t p) {  // p: the pool block
-    const uint32_t r = J.pos & 3, own = J.pos >> 2;
+void keys(const Batch& J, uint32_t i, uint32_t p) {  // p: the pool block
+    const uint32_t r = J.pos[i] & 3, own = J.pos[i] >> 2, tko = B + TKO + i * 1024;
     take(SB);
     invalidate_l1_cache();
     const uint32_t pg = J.sub * 16 + J.slot;
     const uint64_t part = get_noc_addr_from_bank_id<true>(pg & 7, arg(A_PART) + (pg >> 3) * PARTPAGE);
-    noc_async_write_one_packet(B + TKOUT, part + r * 256, 256);
+    noc_async_write_one_packet(tko, part + r * 256, 256);
     if (r != 3) return;
+    noc_async_write_barrier();  // the group's tokens before it may be of this batch
     noc_async_read(part, B + TKP, 768);
     noc_async_read_barrier();
     invalidate_l1_cache();
-    for (uint32_t i = 0; i < 4; ++i) {  // token i in row 4 i of four [16 x 32] tiles
-        volatile tt_l1_ptr uint32_t* s = W(i == 3 ? B + TKOUT : B + TKP + i * 256);
-        for (uint32_t p = 0; p < 8; ++p) {
-            volatile tt_l1_ptr uint32_t* d = W(B + TKS + p * 512 + i * 128);
-            for (uint32_t w = 0; w < 8; ++w) d[w] = s[p * 8 + w];
+    for (uint32_t t = 0; t < 4; ++t) {  // token t in row 4 t of four [16 x 32] tiles
+        volatile tt_l1_ptr uint32_t* s = W(t == 3 ? tko : B + TKP + t * 256);
+        for (uint32_t q = 0; q < 8; ++q) {
+            volatile tt_l1_ptr uint32_t* d = W(B + TKS + q * 512 + t * 128);
+            for (uint32_t w = 0; w < 8; ++w) d[w] = s[q * 8 + w];
         }
     }
     (void)*W(B + TKS + 4092);
     *W(B + C_TKS) = J.seq;
     take(SB);
     write_key(B + KEYO, own >> 2 & 15, get_noc_addr_from_bank_id<true>(p & 7, arg(A_KEY) + J.sub * arg(A_KEYS) + (p >> 3) * KEYPAGE), B + KG);
+    const uint32_t late = late_block(J, chip);
+    if (late == ~0u) return;
+    noc_async_write_barrier();
+    *W(B + KDF) = J.seq;
+    (void)*W(B + KDF);
+    noc_async_write_one_packet(B + KDF, kat(late % K, B + C_KD), 4);
 }
-void item(const Job& J) {
+void item(const Batch& J) {
     seq = J.seq;
-    const uint32_t LB = arg(A_L);
-    volatile tt_l1_ptr uint32_t* h = W(B + HOWN);
-    volatile tt_l1_ptr uint32_t* st = W(B + STAMPS + (seq - 1 & 7) * 192 + 64);
-    const uint32_t pos = J.pos, own = pos >> 2, lat = arg(A_LAT) + J.sub * arg(A_LATS);
-    const bool mine = (own & 3) == chip, sel = own > PRIOR;
+    const uint32_t LA = arg(A_L), lat = arg(A_LAT) + J.sub * arg(A_LATS);
     volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + PT);
     wait_for(B + C_PT, seq);
-    const uint32_t ownG = pt[pos >> 8] * 16 + (own >> 2 & 15);
-    Mine m{0, groups_of(own, chip)};
-    const uint32_t nb = (m.n + 15) >> 4;
-    if (sel) {
-        m.batches = ((nb > me ? (nb - me + K - 1) / K : 0) + 3) >> 2;
-        for (uint32_t i = 0; i < 256; ++i) h[i] = 0;
-    } else {  // everything is attended to
-        volatile tt_l1_ptr uint32_t* l = W(B + LST);
-        uint32_t k = 0;
-        for (; k < m.n; ++k) l[k] = pt[k >> 4] * 16 + (k & 15);
-        W(B + HDR1)[0] = k;
-        if (mine) l[k++] = ownG;
-        header(k, mine ? (pos & 3) + 1 : 0);
-        *W(B + C_L1) = seq;
-        *W(B + C_L2) = seq;
+    invalidate_l1_cache();
+    uint32_t own[NB];
+    open_rows = 0;
+    for (uint32_t i = 0; i < J.n; ++i) {
+        const uint32_t pos = J.pos[i], n = groups_of(pos >> 2, chip), nb = (n + 15) >> 4;
+        own[i] = own_group(J, i, chip, pt);
+        pos_of[i] = pos;
+        mine_of[i].n = n;
+        mine_of[i].batches = 0;
+        if ((pos >> 2) > PRIOR) {
+            mine_of[i].batches = ((nb > me ? (nb - me + K - 1) / K : 0) + 3) >> 2;
+            volatile tt_l1_ptr uint32_t* h = hown(i);
+            for (uint32_t k = 0; k < 256; ++k) h[k] = 0;
+            open_rows |= 1u << i;
+        } else {  // everything is attended to
+            volatile tt_l1_ptr uint32_t* l = W(B + fb(i) + FLST);
+            uint32_t k = 0;
+            for (; k < n; ++k) l[k] = pt[k >> 4] * 16 + (k & 15);
+            if (own[i] != ~0u) l[k++] = own[i];
+            header(i, k, own[i] != ~0u ? (pos & 3) + 1 : 0);
+            *W(B + C_L2 + 4 * i) = seq;
+        }
     }
-    st[0] = get_timestamp_32b();
     // sums of the W cores' parts
-    if (me < 20) {
-        take(SB);
-        if (me < 8) {
-            const uint32_t lane = arg(A_LXY + (me & 1));
-            for (uint32_t i = 0; i < 4; ++i) noc_async_write_one_packet(B + SUMOUT + i * 32, at(lane, LB + LX0 + chip * 512 + i * 128 + (me >> 1) * 32), 32);
-            noc_semaphore_inc(at(lane, LB + L_OWN), 1);
-        } else if (me < 17) {
-            noc_async_write_one_packet(B + SUMOUT, kat(HOME, B + HOMEIN + (me - 8) * 256), 256);
-            noc_semaphore_inc(kat(HOME, B + C_HOME), 1);
-        } else if (me < WCORE) {  // the token key, two halves
-            if (mine) {
-                noc_async_write_one_packet(B + SUMOUT, kat(J.sub, B + TKIN + (me - 17) * 256), 256);
-                noc_semaphore_inc(kat(J.sub, B + C_TK), 1);
+    for (uint32_t i = 0; i < J.n; ++i) {
+        const uint32_t out = B + fb(i) + FOUT, LB = LA + i * L_SIZE;
+        if (me < 20) {
+            take(SB);
+            if (me < 8) {
+                const uint32_t lane = arg(A_LXY + (me & 1));
+                for (uint32_t k = 0; k < 4; ++k) noc_async_write_one_packet(out + k * 32, at(lane, LB + LX0 + chip * 512 + k * 128 + (me >> 1) * 32), 32);
+                noc_async_writes_flushed();
+                noc_semaphore_inc(at(lane, LB + L_OWN), 1);
+            } else if (me < 17) {
+                noc_async_write_one_packet(out, kat(HOME, B + ZIN + i * 4096 + (me - 8) * 256), 256);
+                noc_async_writes_flushed();
+                noc_semaphore_inc(kat(HOME, B + C_HOME), 1);
+            } else if (me < WCORE) {  // the token key, two halves
+                if (own[i] != ~0u) {
+                    noc_async_write_one_packet(out, kat(J.sub, B + TKI + i * 4096 + (me - 17) * 256), 256);
+                    noc_async_writes_flushed();
+                    noc_semaphore_inc(kat(J.sub, B + C_TK), 1);
+                }
+            } else {  // head weights: value h in row h, for the 8 lanes of the even columns
+                invalidate_l1_cache();
+                volatile tt_l1_ptr uint32_t *w = W(out), *o = W(out + 1024);
+                for (uint32_t r = 0; r < 16; ++r) {
+                    const uint32_t x = w[r];
+                    for (uint32_t c = 0; c < 16; c += 2) o[r * 16 + c] = x;
+                }
+                (void)o[254];
+                to_k(out + 1024, B + fb(i) + FWT, 1024, B + C_W + 4 * i, seq, B + FLAG_B + 4 * i, true);
             }
-        } else if (me == WCORE) {  // head weights: value h in row h, for the 8 lanes of the even columns
-            invalidate_l1_cache();
-            volatile tt_l1_ptr uint32_t *w = W(B + SUMOUT), *o = W(B + SUMOUT + 1024);
-            for (uint32_t r = 0; r < 16; ++r) {
-                const uint32_t x = w[r];
-                for (uint32_t c = 0; c < 16; c += 2) o[r * 16 + c] = x;
+        } else if (me == HOME) {
+            take(SB);
+            const uint32_t row = B + ZOUT + i * 2048;
+            to_k(row, B + fb(i) + FROW, 1152, B + C_ROW + 4 * i, seq, B + FLAG_B + 4 * i, true);
+            if (own[i] != ~0u) {
+                const uint64_t a = get_noc_addr_from_bank_id<true>(own[i] & 7, lat + (own[i] >> 3) * GROUP + (J.pos[i] & 3) * 32);
+                for (uint32_t k = 0; k < PIECES; ++k) noc_async_write_one_packet(row + k * 32, a + k * 128, 32);
             }
-            (void)o[254];
-            to_k(B + SUMOUT + 1024, B + WTILE, 1024, B + C_W, seq, B + FLAG_B, true);
-        }
-    } else if (me == HOME) {
-        take(SB);
-        to_k(B + ROWOUT, B + ROW, 1152, B + C_ROW, seq, B + FLAG_B, true);
-        if (mine) {
-            const uint64_t a = get_noc_addr_from_bank_id<true>(ownG & 7, lat + (ownG >> 3) * GROUP + (pos & 3) * 32);
-            for (uint32_t i = 0; i < PIECES; ++i) noc_async_write_one_packet(B + ROWOUT + i * 32, a + i * 128, 32);
         }
     }
-    st[1] = get_timestamp_32b();
-    if (sel) {
-        for (uint32_t i = 0; i < m.batches; ++i) {
-            take(SB);
-            invalidate_l1_cache();
-            hist_first(i, m);
-        }
-        st[2] = get_timestamp_32b();  // scored
-        send_hist();
-        if (me == HUB) {
-            hub_cut(m, (uint32_t)st);
-            ++cuts;
-        }
-        volatile tt_l1_ptr uint32_t* cp = W(B + CUT);
-        Win c;
-        for (;;) {
-            if (me != HUB) ++cuts;
-            wait_for(B + C_CUT, cuts);
-            invalidate_l1_cache();
-            c = Win{cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7]};
-            if (c.fin) break;
-            hist_again(c, m);
-            send_hist();
-        }
-        // lists: certainly chosen (group in the pool), candidates (order value, group in the pool)
-        volatile tt_l1_ptr uint32_t *so = W(B + SELOUT), *ao = W(B + AMBOUT);
-        uint32_t ns = 0, na = 0;
-        for (uint32_t i = 0; i < m.batches; ++i) {
-            volatile tt_l1_ptr uint32_t* p = batch(i);
-            for (uint32_t w = 0; w < 64; ++w) {
-                const uint32_t y = p[w];
-                if (y < c.lo && !c.tie) continue;
-                const uint32_t g = m.local(i, w);
-                uint32_t x;
-                if (g >= m.n || !value(c, y, g * 4 + chip, x)) continue;
-                const uint32_t G = pt[g >> 4] * 16 + (g & 15);
-                if (x >= c.hi) {
-                    so[4 + ns++] = G;
-                } else {
-                    ao[4 + 2 * na] = c.tie ? x : (x - c.lo) << 18 | (0x3FFFF - (g * 4 + chip));
-                    ao[5 + 2 * na++] = G;
+    if (me == J.sub)
+        for (uint32_t i = 0; i < J.n; ++i)
+            if (own[i] != ~0u) keys(J, i, own[i] >> 4);
+    if (open_rows) {
+        const uint32_t sel = open_rows;
+        for (uint32_t b0 = 0; b0 < mine_of[J.n - 1].batches; b0 += RINGP / 4) {  // in the compute kernel's order
+            for (uint32_t i = 0; i < J.n; ++i) {
+                for (uint32_t b = b0; b < b0 + RINGP / 4 && b < mine_of[i].batches; ++b) {
+                    take(SB);
+                    invalidate_l1_cache();
+                    hist_first(i, b, mine_of[i]);
                 }
             }
         }
-        so[0] = ns;
-        ao[0] = na;
-        (void)ao[0];
-        noc_async_write(B + SELOUT, kat(HUB, B + SELIN + me * SELS), 16 + ns * 4);
-        noc_semaphore_inc(kat(HUB, B + C_SEL), 1);
-        if (c.n) {
-            noc_async_write(B + AMBOUT, kat(HUB, B + AMBIN + me * AMBS), 16 + na * 8);
-            noc_semaphore_inc(kat(HUB, B + C_AMB), 1);
+        for (uint32_t i = 0; i < J.n; ++i)
+            if (sel >> i & 1) send_hist(i);
+        for (uint32_t i = 0; i < J.n; ++i) {
+            if (!(sel >> i & 1) || me != hub_of(i)) continue;
+            hub_cut(i);
+            look_until_closed(1u << i);  // the cut has come back to this core
+            hub_lists(i, own[i]);
         }
-        noc_async_writes_flushed();
-        st[3] = get_timestamp_32b();  // lists sent
-        if (me == HUB) hub_lists(pos, ownG, (uint32_t)st);
+        look_until_closed(~0u);
     }
-    Units u{B, me, 1, DONE_B, lat, seq};
-    u.run(pos, mine, DONE_A);
-    st[9] = get_timestamp_32b();
-    if (me < COLS) send_columns(B, me, 1);
-    st[10] = get_timestamp_32b();
-    if (mine && me == J.sub) keys(J, ownG >> 4);
-    take(SB);  // the compute threads are done with this item
+    Units u{B, me, 1, DONE_B, lat, J};
+    u.run(own);
+    take(SB);  // the compute threads are done with this batch
     noc_async_write_barrier();
 }
 }  // namespace dsa

@@ -177,7 +177,7 @@ A step is either prefill or decode, never both. Knobs, with their exact names:
 | `--max-num-batched-tokens` | C | tokens per prefill step |
 | `tt.prefill_chunk_alignment` (default 128) | C | partial chunks end on the grid; must not exceed the step budget |
 | `tt.prefill_rows_per_step` (default 0, no cap) | 1 | one new prompt at a time gets the whole budget |
-| `tt.decode_interleave_enabled` (true), `tt.decode_interleave_prefill_steps` (2), `tt.decode_interleave_decode_steps` (1) | true, 1, tune | N decode steps after every chunk |
+| `tt.decode_interleave_enabled` (true), `tt.decode_interleave_prefill_steps` (2), `tt.decode_interleave_decode_steps` (1) | true, 1, 3 | N decode steps after every chunk |
 | env `TT_PREFILL_WAIT_FOR_GRID=1` | on | no off-grid slivers from leftover budget |
 | env `TT_DECODE_SLOT_ORDER=1` | on | rows return in slot order after a prefill, so remaps are mostly identity |
 

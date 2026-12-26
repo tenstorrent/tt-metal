@@ -143,7 +143,7 @@ class DeviceBackend(Backend):
         t, at, last, chunks = np.asarray(tokens), start, end if want == "none" else end - 1, 0
         while at < end:
             if self.pre and at < last and at % self.plan_.kv_block == 0:  # the only places where a chunk may start
-                n = min(self.pre.sizes[-1], last - at)
+                n = self.pre.take(last - at)
                 self.pre.chunk(slot, t[at - start : at - start + n + 2], at, n)
                 chunks += 1
                 self._count("prefill_tokens", n)

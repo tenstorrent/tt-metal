@@ -6,11 +6,14 @@ the kernels, below and in p_l1_att.py). Checked:
      through chunks of changing size, with anything left in L1 by decode in front of an arena load
   c  multicasts and clears are written on every core of their rectangle, so b sees what they hit
   d  circular buffers with an address: their whole range counts as written by their producer
+  e  no two multicasts of a program share a router on one NoC without an order in time (the rule: p_mc.hpp). An order is a turn that the
+     model names (token, acknowledgements), or `receipt`: every shared router's core takes part in both, and joins the second only when it
+     has all of the first. A kernel whose number of multicast calls is not the modelled one is a finding too: then look at its model
   python -m ...tests.p_l1 [all] [sizes ...]       all: 42 layers instead of 10 that have every kind of neighbours
 An access: kind R, W, Z (clears), A (adds, keeps what is there); label; ranges (chip, core, offset, bytes); phases (first, last): accesses
 of a program are ordered if one's last phase lies before the other's first; sync: accesses with the same name are ordered by a protocol
 (circular buffer, flag per slot, counter); own: by the kernel's own core and one RISC, in the order of its code."""
-import collections, sys
+import collections, itertools, os, re, sys
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -129,11 +132,59 @@ def common_ranges(x, y):
     return np.maximum(x.a[m], y.a[k]), np.minimum(x.b[m], y.b[k])
 
 
+def tree(noc, at, rect):
+    """the routers a multicast passes. NoC 0: right to the rectangle's first column, down it to the last row, right along each row; NoC 1:
+    left, up, left. Column 11 and row 10 stand for what lies between the last worker and the first when it goes round the edge"""
+    (x, y), (x0, y0, x1, y1), d = at, rect, 1 if noc == 0 else -1
+    if noc:
+        x0, y0, x1, y1 = x1, y1, x0, y0
+
+    def go(a, b, n):
+        out = [a]
+        while out[-1] != b:
+            out.append((out[-1] + d) % n)
+        return out
+
+    rows = go(y0, y1, 11)
+    way = {(i, y) for i in go(x, x0, 12)} | {(x0, j) for j in go(y, y0, 11) + rows}
+    return way | {(i, j) for j in rows for i in go(x0, x1, 12)}
+
+
+CASTS = {"p_m_w.cpp": 4, "p_m_h.cpp": 2, "p_k_a.cpp": 4, "p_k_b.cpp": 1, "p_d3_s.cpp": 1, "p_x_work.cpp": 2}  # calls in the text, as modelled
+
+
+def crossings(name, book):
+    """check e"""
+    out, met = [], collections.OrderedDict()
+    for s in sorted(book.srcs):
+        text = re.sub(r"//.*", "", open(os.path.join(os.path.dirname(__file__), "..", "tt", "kernels", s)).read())
+        n = len(re.findall(r"\b(?:noc_async_write_multicast\w*|noc_semaphore_set_multicast\w*|multicast)\s*\(", text))
+        if n != CASTS.get(s, 0):
+            out.append(f"{name}: {s} has {n} multicast calls, the model knows {CASTS.get(s, 0)}")
+        elif n and not any(c[0] == s for c in book.casts):
+            out.append(f"{name}: the multicasts of {s} are not in the model")
+    for a, b in itertools.combinations(book.casts, 2):
+        if a[1] == b[1] and a[4] != b[4]:
+            both = a[6] & b[6]
+            if both and not (a[5] and b[5] and both <= a[7] & b[7]):
+                met.setdefault((a[0], b[0], a[1]), []).append((GRID[a[2]], GRID[b[2]], sorted(both)[0]))
+    for (s, t, noc), l in met.items():
+        out.append(f"{name}: multicasts of {s} and {t} meet on NoC {noc} without an order: {len(l)} pairs of senders, first {l[0][0]} and {l[0][1]} at router {l[0][2]}")
+    return out
+
+
 class Book:
     """the accesses of one program"""
 
     def __init__(self, size, base, buf):
         self.n, self.base, self.buf, self.list, self.r = size // UNIT, base, buf, [], collections.OrderedDict()
+        self.casts, self.srcs = [], set()
+
+    def cast(self, src, noc, core, rect, turn, receipt=False):
+        """a kernel's multicasts from a core to cores (x0, y0) - (x1, y1), all in one order with the others of the same `turn`"""
+        x0, y0, x1, y1 = rect
+        part = {(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)} | {GRID[core]}
+        self.casts.append((src, noc, core, rect, turn, receipt, tree(noc, GRID[core], rect), part))
 
     def add(self, kind, label, core, off, size, src, p=0, sync=None, own=False, fresh=True, chips=ALL4):
         """core: index in GRID; off: from the block's start; label: a name, for a read a tuple of names that are fine"""
@@ -410,6 +461,9 @@ def matmul(b, P, name, mm):
     B0, im = w.common[0] - b.base, mm.image.reshape(110, -1)
     st = num(w, "M_STAGE") if "M_STAGE" in w.d else None
     kb, steps, rows_, cols = mm.kb, mm.steps, mm.per, num(c, "M_COLS")
+    for i, (x, y) in enumerate(GRID):  # tokens, passed on behind the acknowledgements
+        b.cast("p_m_w.cpp", 0, i, (0, y, 10, y), ("row", y))
+        b.cast("p_m_h.cpp", 1, i, (x, 0, x, 9), ("column", x))
     cb0 = [x for x in P.cbs if x.i == 0][0]
     cb1 = [x for x in P.cbs if x.i == 1][0]
     for x, y in GRID:
@@ -417,9 +471,9 @@ def matmul(b, P, name, mm):
         nc, n = len(mm.P[y][0]), int(im[i, 0x800:0x804].view(np.uint32)[0])
         for at, size in ((0x200, 32 * nc), (0x700, 40), (0x800, 16 + 16 * n)):
             b.add("R", ("image", "zero"), i, B0 + at, size, "p_m_*", 0)
-        b.add("A", "counters m", i, B0, 0x40, "p_m_*", 0, sync="mm", fresh=True) if 0 else None
-        b.add("R", ("zero",), i, B0, 0x40, "p_m_*", 0, sync="mm")
-        b.add("W", "counters m", i, B0, 0x40, "p_m_*", 0, sync="mm")
+        b.add("A", "counters m", i, B0, 0x60, "p_m_*", 0, sync="mm", fresh=True) if 0 else None
+        b.add("R", ("zero",), i, B0, 0x60, "p_m_*", 0, sync="mm")
+        b.add("W", "counters m", i, B0, 0x60, "p_m_*", 0, sync="mm")
         b.add("W", "stamps", i, B0 + 0x100, 0x14, "p_m_*", 0, sync="stamps")
         b.add("W", "cb0", i, cb0.off, cb0.size, "p_m_h.cpp", 0, sync="cb0")
         b.add("R", ("cb0",), i, cb0.off, 2 * r * kb * 2048 if r == rows_ else 0, "p_m_c.cpp", 0, sync="cb0", fresh=False)
@@ -660,6 +714,7 @@ def model(name, p, size, base, buf, M):
     """the Book of a program; p: Program, or one per chip"""
     b = Book(size, base, buf)
     ps = p if isinstance(p, list) else None
+    b.srcs = {k.src for q in ps or [p] for k in q.kernels}
     P = KL(p.kernels, p.cbs) if ps is None else KL(ps[0].kernels, ps[0].cbs)
     srcs = {k.src for k in P}
     if "p_s_rd.cpp" not in srcs:  # a glue program with side work
@@ -695,6 +750,7 @@ def model(name, p, size, base, buf, M):
             park(b, gi(c), num(P[0], "PK_AT"), num(P[0], "PK_BYTES"), "PARK" in P[0].d, "p_park.cpp")
     elif "p_x_work.cpp" in srcs:
         experts(b, P, name, M)
+        b.cast("p_x_work.cpp", 0, 0, (0, 0, 10, 9), "tasks")  # the only sender, acknowledged; the whole grid is more than it uses
     elif "p_t_dm.cpp" in srcs:
         start(b, P, name)
     elif "p_e_load.cpp" in srcs:
@@ -778,11 +834,11 @@ def main():
                 if key not in books:
                     books[key] = model(name, p, size, base, BUFS, c.mlp)
                     names[name] += 1
-                    for t in conflicts(name, books[key]):
+                    for t in conflicts(name, books[key]) + crossings(name, books[key]):
                         found.setdefault(t, f"layer {l}, {n}")
                 books[T, n, l, name, id(p)] = books[key]
         print(f"RES T {T}: {len(c.progs)} programs, {sum(names.values())} different: {dict(names)}; {time.time() - t0:.0f} s")
-        print(f"RES T {T} check a: {len(found)} findings")
+        print(f"RES T {T} checks a, e: {len(found)} findings")
         for t, w in found.items():
             print("RES   ", w, "|", t)
         bad += len(found)

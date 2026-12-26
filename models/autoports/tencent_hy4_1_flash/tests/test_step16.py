@@ -5,15 +5,16 @@ different times.
   python tests/test_step16.py 1-3 40           these layers between embedding and LM head: does a step end; copies agree bit for bit
   python tests/test_step16.py 0-5 12           from layer 0: also both programs' logits against the reference's residual behind the last layer
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
-  python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on four of them, three the served model's own replies
+  python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
+  python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
-import json, sys, time
+import json, sys, time, zlib
 from pathlib import Path
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
-from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.goldens import ROOT, Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, HyRef, Seq, rms
 from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
@@ -90,32 +91,96 @@ def speed(layers, ram):
             ms = (time.perf_counter() - t0) * 10
             mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
             run = np.stack([six.tokens(f - i) for i in range(20)])
+            print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
+            if stuck(six.d, f"context {ctx}"):
+                return
+            # one step again and again: same tokens, positions, routes. For comparing builds: the text cannot move this figure
+            for rep in (24, 96):
+                ttnn.synchronize_device(m)
+                t0 = time.perf_counter()
+                for _ in range(rep):
+                    six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
+                    six.step()
+                ttnn.synchronize_device(m)
+                ms = (time.perf_counter() - t0) / rep * 1e3
+            mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
             if six.d.sparse == 2:
                 n = [int(mem[D16.ULOG // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]
                 t = [mem[(D16.ULOG + 512) // 4 + i] for i in range(len(six.d.items))]
                 d = [(int(b) - int(a)) % 2**32 / 1350 for a, b in zip(t, t[1:])]  # item i + 1, from its input to the next one's
                 by = {}
-                for (k, l), v in zip(six.d.items[1:], d):
+                for (k, l), v in zip(six.d.items[1:-1], d):  # the head sends no input on
                     by.setdefault(("window", "sparse", "experts", "dense", "start", "engram", "head")[k], []).append((l, round(v, 1)))
                 for k, v in by.items():
                     print(f"RES   us per item, {k}: mean {np.mean([x for _, x in v]):.1f} x {len(v)} = {sum(x for _, x in v) / 1e3:.2f} ms: {v}")
                 i = [j for j, (k, _) in enumerate(six.d.items) if k == MOE]
                 a, b = np.polyfit([n[i.index(j)] for j in i], [d[j - 1] for j in i], 1)
                 print(f"RES   experts' items: {a:.3f} us per distinct expert + {b:.1f} us")
-                print(f"RES   distinct experts in the last step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
-            print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
-            if stuck(six.d, f"context {ctx}"):
+                if g := [int(mem[D16.GHITS // 4 + i]) for i, (k, _) in enumerate(six.d.items) if k == MOE]:
+                    print(f"RES   guessed experts that were needed, per layer: mean {np.mean(g):.2f}: {g}")
+                print(f"RES   distinct experts of this step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
+            x = six.read_logits()
+            print(f"RES context {ctx}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
+            if stuck(six.d, f"context {ctx}, same step"):
+                return
+        one.close()
+
+
+def repeat(layers, ram, rounds):
+    """tests/test_repeat.py for 16 users: does the same step always give the same bits? A message that comes before its data shows between rounds, not
+    between rows of one step. A round rewrites the state it reads later with the same values. Ranges: nothing to select (control), then two
+    behind position 2048; each shorter than the 512 positions that a window layer's ring holds besides its window"""
+    ck, tab = Checkpoint(), E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
+    ranges, blocks, greedy, slot = [(1000, 1200, max(2, rounds // 4)), (2060, 2260, rounds), (3700, 3900, rounds)], 17, [GREEDY] * 16, np.random.default_rng(5).permutation(16).tolist()
+    hist = [np.r_[120002, 120002, ids[8000 * u : 8000 * u + ranges[-1][1] + 1]] for u in range(16)]
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        for u in range(16):
+            one.d.write_table(slot[u], 0, 1 + u * blocks + np.arange(blocks))
+
+        def step(k):
+            six.force([h[k : k + 3] for h in hist], [k] * 16, slot, greedy)
+            six.step()
+
+        step(0)
+        if stuck(six.d, "step 0"):
+            return
+        six.capture()
+        at = 1
+        for a, b, n in ranges:
+            for k in range(at, a):
+                step(k)
+            first, bad, t0 = np.zeros((b - a, 16, 120832), np.float32), 0, time.time()
+            for q in range(n + 1):
+                diff = np.zeros((b - a, 16), bool)
+                for k in range(a, b):
+                    step(k)
+                    x = six.read_logits()
+                    if q == 0:
+                        first[k - a] = x
+                    else:
+                        diff[k - a] = (x != first[k - a]).any(1)
+                if diff.any():
+                    k, u = np.argwhere(diff)[0]
+                    print(f"RES   round {q}: {diff.sum()} of {diff.size} rows differ, {diff.any(1).sum()} steps, the first at position {a + k} row {u}; rows {np.flatnonzero(diff.any(0)).tolist()}", flush=True)
+                bad += int(diff.sum())
+                print(f"RES step: positions {a}-{b - 1}, round {q} of {n}, {time.time() - t0:.0f} s", flush=True)
+            check(f"positions {a}-{b - 1}, {n} rounds against the first: every logit of 16 different texts bit for bit", bad == 0 and np.isfinite(first).all() and (np.abs(first).max(2) > 0).all(), f"{n * (b - a) * 16 - bad} of {n * (b - a) * 16} rows")
+            at = b
+            if stuck(six.d, f"positions {a}-{b - 1}"):
                 return
         one.close()
 
 
 def texts(layers, ram, long):
-    """no two rows alike. Rows 0-3 are scored, 4-15 read windows of a 130K-token prompt made of code"""
-    names = ("own_chem", "own_quantum", "own_phys", "mixed4k")
+    """no two rows alike. Rows 0-4 are scored, 5-15 read windows of a 130K-token prompt made of code"""
+    names = ("own_chem", "own_quantum", "own_phys", "own_bio", "mixed4k")
     ck, g = Checkpoint(), [Golden(t) for t in names]
     tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
-    ids = np.array(json.load(open(Path(__file__).resolve().parents[5] / "work/own/own_131k_prompt.json"))["ids"])
-    toks = [x.tokens for x in g] + [ids[8000 * u : 8000 * u + 4237] for u in range(12)]
+    ids = np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
+    toks = [x.tokens for x in g] + [ids[8000 * u : 8000 * u + 4237] for u in range(16 - len(names))]
     hist = [np.r_[120002, 120002, t] for t in toks]
     size, blocks, greedy, slot = np.array([len(t) for t in toks]), 18, [GREEDY] * 16, np.random.default_rng(3).permutation(16).tolist()
     at = [scored(x, 1 << 20) for x in g]
@@ -135,7 +200,7 @@ def texts(layers, ram, long):
         if one.d.stuck_report():
             return check("one user's first step", False)
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
-        got, t0 = [{} for _ in range(4)], time.time()
+        got, t0 = [{} for _ in names], time.time()
         for k in range(int(size.max())):
             p = np.where(k < size, k, -1)
             six.force([hist[u][k : k + 3] if p[u] >= 0 else [PAD_ID] * 3 for u in range(16)], p.tolist(), slot, greedy)
@@ -147,7 +212,7 @@ def texts(layers, ram, long):
                 six.capture()
             if any(k in x for x in keep):
                 x = six.read_logits()
-                for u in range(4):
+                for u in range(len(names)):
                     if k in keep[u]:
                         got[u][k] = x[u]
             if k % 1024 == 1023:
@@ -163,9 +228,15 @@ def texts(layers, ram, long):
             for b, s in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192, 16384, 32768]):
                 if s.get("n", 1):
                     print("RES", name, b, s, flush=True)
+            return kl, top1, pos
 
-        for u in range(4):
-            score(names[u], g[u], *at[u], got[u])
+        res = {names[u]: score(names[u], g[u], *at[u], got[u]) for u in range(len(names))}
+        # the bounds hold for the served model's own replies together; the other texts are reported beside them
+        kl, top1, pos = (np.concatenate(x) for x in zip(*[v for n, v in res.items() if n.startswith("own_")]))
+        check("own_* together: KL mean at most 0.020, top-1 at least 95.0", kl.mean() <= 0.020 and top1.mean() >= 0.95, str(metrics.summary(kl, top1)))
+        a, b = top1[pos < 2048].astype(float), top1[pos >= 2048].astype(float)
+        d, e = 100 * (b.mean() - a.mean()), 196 * np.sqrt(a.var() / len(a) + b.var() / len(b))
+        print(f"RES own_* together, top-1: below 2048 {int(a.sum())} of {len(a)} = {100 * a.mean():.2f}, from 2048 on {int(b.sum())} of {len(b)} = {100 * b.mean():.2f}; difference {d:+.2f} points, 95% interval {d - e:+.2f} to {d + e:+.2f}", flush=True)
         if long:
             n0, t0 = 32768, time.time()
             one.d.write_table(slot[0], 0, 1 + 16 * blocks + np.arange(lblocks))
@@ -317,6 +388,8 @@ if __name__ == "__main__":
     layers = list(range(a, b + 1))
     if sys.argv[2] == "speed":
         speed(layers, "ram" in sys.argv)
+    elif sys.argv[2] == "repeat":
+        repeat(layers, "ram" in sys.argv, int(sys.argv[3]))
     elif sys.argv[2] == "texts":
         texts(layers, "ram" in sys.argv, "long" in sys.argv)
     else:

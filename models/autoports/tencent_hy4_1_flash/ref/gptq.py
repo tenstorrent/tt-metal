@@ -5,6 +5,7 @@
   python calib_texts.py                 calibration text
   python gptq.py calib [--threads 6]    fp32 reference over it; keeps each layer's expert inputs, routing and weights
   python gptq.py gate 2 5 11            relative error of moe_sum on the golden stages, plain bfp4 against GPTQ
+  python gptq.py table                  the image's decoding table against gptq.cpp, on random codes
   python gptq.py run [layers]           writes <work>/gptq/<recipe>/layer_LL.codes (about 2 GB each)
 
 Per expert e, with the tokens t routed to it and their routing weights w_t (tokens outside the assistant's turns count `other`):
@@ -16,6 +17,7 @@ Codes: [512, inputs, outputs / 16, 9] uint8 for gate_up, then for down: exponent
 """
 import argparse
 import ctypes
+import sys
 import hashlib
 import json
 import os
@@ -31,8 +33,8 @@ from safetensors.torch import save_file
 import hy_ref
 
 WORK = "/home/ttuser/bringup-hy41-opus56/work"
-CALIB, OUT = f"{WORK}/calib", f"{WORK}/gptq"
-RECIPE = "gptq1"
+CALIB, OUT = os.environ.get("HY_CALIB", f"{WORK}/calib"), f"{WORK}/gptq"
+RECIPE = os.environ.get("HY_RECIPE", "gptq1")  # the codes' directory under <work>/gptq; HY_CALIB says what they were fitted on
 NE, INT = 512, 1536
 GU, DN = (NE, INT, 2 * INT // 16, 9), (NE, INT, INT // 16, 9)
 OPT = dict(mix=0.5, gu_damp=0.03, own=0.7, dn_damp=0.03, other=0.3)
@@ -131,17 +133,30 @@ class Layer:
         return cg, sweep(self.dn[e], Ha, o["dn_damp"])
 
 
-def calib_roles():
-    src = json.load(open(f"{CALIB}/sources.json"))["sequences"]
-    return torch.cat([torch.from_numpy(np.load(f"{CALIB}/{s['seq']:02d}/roles.npy")) for s in src])
+def sequences(d=None):
+    return json.load(open(f"{d or CALIB}/sources.json"))["sequences"]
 
 
-def calib_data(l):
-    with safe_open(f"{CALIB}/layer_{l:02d}.safetensors", "pt") as f:
-        return [f.get_tensor(n) for n in ("moe_in", "top_ids", "top_w")]
+def calib_all(l, d=None):
+    """moe_in, top_ids, top_w, roles of a layer, and the sequence number of each token"""
+    d, src = d or CALIB, sequences(d)
+    with safe_open(f"{d}/layer_{l:02d}.safetensors", "pt") as f:
+        x = [f.get_tensor(n) for n in ("moe_in", "top_ids", "top_w")]
+    roles = torch.cat([torch.from_numpy(np.load(f"{d}/{s['seq']:02d}/roles.npy")) for s in src])
+    return *x, roles, torch.cat([torch.full((s["T"],), s["seq"]) for s in src])
 
 
-def calib(every=4):
+def calib_data(l, dirs=None):
+    """The calibration's tokens (never a held-out sequence) of one or more sets: moe_in, top_ids, top_w, roles"""
+    out = []
+    for d in dirs or [CALIB]:
+        *x, seq = calib_all(l, d)
+        keep = ~torch.isin(seq, torch.tensor([s["seq"] for s in sequences(d) if s.get("held_out")], dtype=torch.long))
+        out.append([v[keep] for v in x])
+    return [torch.cat(v) for v in zip(*out)]
+
+
+def calib(layers=None, every=4):
     """Resumes from <calib>/state.safetensors."""
     t0 = time.time()
     src = json.load(open(f"{CALIB}/sources.json"))["sequences"]
@@ -172,7 +187,9 @@ def calib(every=4):
             save_file({"x": torch.cat([s.x for s in ss]), "next": torch.tensor(l + 1)}, state + ".tmp")
             os.replace(state + ".tmp", state)
 
-    fin = ref.run(seqs, on_layer_done=done, start=start)
+    fin = ref.run(seqs, layers, on_layer_done=done, start=start)
+    if layers:
+        return
     nll = []
     for s, h in zip(seqs, fin):
         nll.append(float(-ref.logits(h[:-1]).log_softmax(-1).gather(1, s.ids[1:, None]).mean()))
@@ -205,9 +222,8 @@ def gate(layers):
             m = ((out - ref)[model].norm() / ref[model].norm()).item()
             print(f"layer {l} {tag:60s} " + " ".join(f"{t} {v:.4f}" for t, v in zip(TEXTS, e)) + f" | assistant tokens {m:.4f}", flush=True)
 
-        cx, ci, cw = calib_data(l)
-        ci = ci.long()
-        L = Layer(ck, l, cx, ci, cw, calib_roles() == 2)
+        cx, ci, cw, cr = calib_data(l)
+        L = Layer(ck, l, cx, ci.long(), cw, cr == 2)
         show("plain", apply(lambda e: decode(sweep(L.gu[e], modes=1)), lambda e: decode(sweep(L.dn[e], modes=1)), x, ids, w))
         t0, q = time.time(), {}
 
@@ -221,6 +237,57 @@ def gate(layers):
         ck.unmap()
 
 
+def bound(layers, sets, step):
+    """Error energy of every step-th expert's output on the held-out sequences of the first set, the model's own tokens, over that of plain
+    bfp4: about the factor on the experts' part of the KL. One line per choice of calibration sets."""
+    ck = hy_ref.Checkpoint()
+    for l in layers:
+        x, ids, w, roles, seq = calib_all(l, sets[0])
+        held = [s for s in sequences(sets[0]) if s.get("held_out")]
+        test = torch.isin(seq, torch.tensor([s["seq"] for s in held])) & (roles == 2)
+        x, ids, w, seq = x[test], ids[test].long(), w[test], seq[test]
+        at, t0 = by_expert(ids), time.time()
+        choices = {"+".join(os.path.basename(d) for d in c): c for c in [[d] for d in sets] + ([sets] if len(sets) > 1 else [])}
+        L = {}
+        for k, c in choices.items():
+            cx, ci, cw, cr = calib_data(l, c)
+            L[k] = Layer(ck, l, cx, ci.long(), cw, cr == 2)
+        err = {k: torch.zeros(len(held)) for k in ["plain", *L]}
+        for e in range(3, NE, step):
+            if len(at[e]) == 0:
+                continue
+            t, ww = at[e] // 16, w.flatten()[at[e]][:, None]
+            one = next(iter(L.values()))
+            out = lambda gu, dn: F.linear(hidden(gu, x[t]), dn.float()) * ww
+            ref = out(one.gu[e], one.dn[e])
+            for k in err:
+                q = [sweep(one.gu[e], modes=1), sweep(one.dn[e], modes=1)] if k == "plain" else L[k].codes(e)
+                d = (out(decode(q[0]), decode(q[1])) - ref).pow(2).sum(1)
+                err[k] += torch.stack([d[seq[t] == s["seq"]].sum() for s in held])
+        for k in L:
+            v = err[k] / err["plain"]
+            print(f"layer {l:2d} calibrated on {k:20s} tokens {len(L[k].x):6d}: energy ratio {float(err[k].sum() / err['plain'].sum()):.3f} | "
+                  + " ".join(f"{s['source']} {float(a):.3f}" for s, a in zip(held, v)) + f"  {time.time() - t0:.0f} s", flush=True)  # fmt: skip
+        ck.unmap()
+
+
+def table(n=4096):
+    """tt/weights/image.py decodes the codes with a table instead of gptq.cpp; the two must agree bit for bit."""
+    from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
+
+    rng = np.random.default_rng(0)
+    c = rng.integers(0, 256, (n, 8, 9), dtype=np.uint8)
+    c[..., 0] = rng.integers(3, 255, (n, 8))  # the exponent bytes quant() can write, besides 0
+    c[rng.random((n, 8)) < 0.05, 0] = 0  # blocks of zeros
+    mine = decode(torch.from_numpy(c)).view(torch.int16).numpy().astype(np.uint16)  # [out, in]
+    t, theirs = I.code_table(), np.empty((8 * 16, n), np.uint16)
+    for k in range(16):
+        theirs[k::16] = t[(c[..., 0].astype(np.int32) << 4) | (c[..., 1 + k // 2] >> 4 * (k & 1) & 15)].T
+    bad = int((mine != theirs).sum())
+    print(f"{'PASS' if not bad else 'FAIL'}: {mine.size} values of {n} inputs decoded, {bad} differ")
+    return 1 if bad else 0
+
+
 def codes_path(l, recipe=RECIPE):
     return f"{OUT}/{recipe}/layer_{l:02d}.codes"
 
@@ -228,13 +295,13 @@ def codes_path(l, recipe=RECIPE):
 def run(layers):
     ck = hy_ref.Checkpoint()
     os.makedirs(f"{OUT}/{RECIPE}", exist_ok=True)
-    json.dump(dict(OPT, recipe=RECIPE), open(f"{OUT}/{RECIPE}/recipe.json", "w"))
+    json.dump(dict(OPT, recipe=RECIPE, calibration=CALIB), open(f"{OUT}/{RECIPE}/recipe.json", "w"))
     for l in layers:
         p, t0 = codes_path(l), time.time()
         if os.path.exists(p):
             continue
-        x, ids, w = calib_data(l)
-        L = Layer(ck, l, x, ids.long(), w, calib_roles() == 2)
+        x, ids, w, roles = calib_data(l)
+        L = Layer(ck, l, x, ids.long(), w, roles == 2)
         n = int(np.prod(GU))
         out = np.memmap(p + ".tmp", np.uint8, "w+", shape=(n + int(np.prod(DN)),))
         a, b = out[:n].reshape(GU), out[n:].reshape(DN)
@@ -267,16 +334,22 @@ class Codes:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["calib", "gate", "run"])
+    ap.add_argument("what", choices=["calib", "gate", "bound", "run", "table"])
     ap.add_argument("layers", type=int, nargs="*")
     ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--sets", default=CALIB, help="bound: calibration folders, comma separated; the first has the held-out sequences")
+    ap.add_argument("--step", type=int, default=8, help="bound: every n-th expert")
     a = ap.parse_args()
     THREADS = a.threads
     torch.set_num_threads(a.threads)
     with torch.no_grad():
+        if a.what == "table":
+            sys.exit(table())
         if a.what == "calib":
-            calib()
+            calib(a.layers[0] if a.layers else None)
         elif a.what == "gate":
             gate(a.layers or [2, 5, 11])
+        elif a.what == "bound":
+            bound(a.layers or [2, 5, 11], a.sets.split(","), a.step)
         else:
             run(a.layers or range(1, 42))

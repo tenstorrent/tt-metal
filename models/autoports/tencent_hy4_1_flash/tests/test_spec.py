@@ -1,13 +1,14 @@
 """The verify pass (tt/spec): consecutive positions of one user as rows of one pass, against the same tokens one by one.
 
-  python tests/test_spec.py 0-4 [text] [long|model] [one] [time] [stages] [pool] [ram]     these layers between embedding and LM head
+  python tests/test_spec.py 0-4 [text] [long|model] [one] [twice] [time] [stages] [pool] [ram]     these layers between embedding and LM head
+  python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N] [at=p,q]     several texts; layers: the N worst positions, or these, layer by layer
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
 
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
 one-user program. 1 and 2 must equal 0 bit for bit; the one-user program computes in another order, so there the distributions are
 compared. long: the same around position 2048 and later, where the sparse layers choose; model: the same where that text has tokens of the model. time: ms per pass by rows. stages: where the time of an item goes."""
 import sys, time
-import numpy as np, ttnn
+import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
@@ -15,9 +16,9 @@ from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
-from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M, S
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
-from models.autoports.tencent_hy4_1_flash.tt.spec.program import DENSE, DSA, ENG, MOE, SWA, Verify
+from models.autoports.tencent_hy4_1_flash.tt.spec.program import DENSE, DSA, ENG, MOE, SB, SWA, Verify
 from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
@@ -47,9 +48,8 @@ def close(name, a, b):
     check(name, np.isfinite(a).all() and np.mean(kl) < 0.02 and np.mean(top1) >= 0.9)  # the logits of a few layers are so flat that KL alone sees nothing
 
 
-def main(layers, text, a):
-    ck, g = Checkpoint(), Golden(text)
-    tok = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int)  # tok[p + 2]: the token of position p
+def main(layers, texts, a):
+    ck = Checkpoint()
     tab = E.Tables() if "ram" in a else E.Tables(ram=False, populate=False, keep_warm=0)
     span = (2040, 2150) if "long" in a else (2440, 2520) if "model" in a else (0, 80)
     blocks, rng = 12, np.random.default_rng(0)
@@ -61,107 +61,202 @@ def main(layers, text, a):
             one.d.write_table(s, 0, 1 + rng.permutation(blocks) + s * blocks)
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
 
-        def go(p, n, slot, toks=None):
-            v.block(tok[p : p + n + 2] if toks is None else toks, p, slot)
-            return v.step()
-
-        def rows(n):
-            ttnn.synchronize_device(m)
-            return v.read_logits()[:n].copy()
-
         if "score" in a:
             for name in ("reason", "code"):
                 score_text(one, v, Golden(name), name, 600)
             one.close()
             return
-        # the way to the first position: 8 rows per pass, 5 in slot 1
-        for s in (0, 1, 2):
-            for p in range(0, span[0], 5 if s == 1 else 8):
-                go(p, min(5 if s == 1 else 8, span[0] - p), s)
-                if p == 0 and s == 0:
-                    if stuck(v, "first pass"):
-                        return
+        for text in texts:
+            if not one_text(one, v, text, layers, span, a):
+                break
+        one.close()
+
+
+def one_text(one, v, text, layers, span, a):
+    """-> False if a wait gave up"""
+    g, m, rng = Golden(text), v.m, np.random.default_rng(1)
+    tok = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int)  # tok[p + 2]: the token of position p
+    print(f"RES == {text}, positions {span[0]} to {span[1] - 1}", flush=True)
+
+    def go(p, n, slot, toks=None):
+        v.block(tok[p : p + n + 2] if toks is None else toks, p, slot)
+        return v.step()
+
+    def rows(n):
+        ttnn.synchronize_device(m)
+        return v.read_logits()[:n].copy()
+
+    # the way to the first position: 8 rows per pass, 5 in slot 1
+    for s in (0, 1, 2):
+        for p in range(0, span[0], 5 if s == 1 else 8):
+            go(p, min(5 if s == 1 else 8, span[0] - p), s)
+            if p == 0 and s == 0:
+                if stuck(v, "first pass"):
+                    return False
+                if v.trace is None:
                     v.capture()
-        if "pool" in a:
-            pool_diff(v, span[0], (0, 1, 2))
-        n = span[1] - span[0]
-        ref = []
-        for i in range(n):
-            go(span[0] + i, 1, 0)
-            if i == 0 and stuck(v, "one row"):
-                return
-            if v.trace is None:
-                v.capture()
-            ref.append(rows(1)[0])
-        ref = np.stack(ref)
-        for s, name in ((1, "passes of several rows"), (2, "passes with wrong tokens at their end")):
-            i = k = 0
-            same, worst, seen = np.zeros(n, bool), np.zeros(n), []
-            while i < n:
-                r = min(SIZES[k % len(SIZES)], n - i)
-                p, t = span[0] + i, tok[span[0] + i :][: r + 2].copy()
-                good = r if s == 1 else 1 + k % r
-                t[2 + good :] = rng.integers(1000, 100000, r - good)
-                go(p, r, s, t)
-                x = rows(good)
-                d = np.abs(x - ref[i : i + good]).max(1)
-                same[i : i + good], worst[i : i + good] = d == 0, d / np.abs(ref[i : i + good]).max(1)
-                seen += [(i + j, r, j) for j in range(good) if d[j]]
-                i, k = i + good, k + 1
-            check(f"{name}: logits bit for bit those of one row per pass", same.all(), f"{same.sum()} of {n}" + ("" if same.all() else f"; largest difference {worst.max():.1e}, (position - first, rows, row) {seen[:12]}"))
-        if stuck(v, "passes"):
-            return
-        if "one" in a or len(layers) == 42:
+    if "pool" in a:
+        pool_diff(v, span[0], (0, 1, 2))
+    n = span[1] - span[0]
+    ref = []
+    for i in range(n):
+        go(span[0] + i, 1, 0)
+        if i == 0 and stuck(v, "one row"):
+            return False
+        if v.trace is None:
+            v.capture()
+        ref.append(rows(1)[0])
+    ref = np.stack(ref)
+    for s, name in ((1, "passes of several rows"), (2, "passes with wrong tokens at their end")):
+        i = k = 0
+        same, worst, seen = np.zeros(n, bool), np.zeros(n), []
+        while i < n:
+            r = min(SIZES[k % len(SIZES)], n - i)
+            p, t = span[0] + i, tok[span[0] + i :][: r + 2].copy()
+            good = r if s == 1 else 1 + k % r
+            t[2 + good :] = rng.integers(1000, 100000, r - good)
+            go(p, r, s, t)
+            x = rows(good)
+            d = np.abs(x - ref[i : i + good]).max(1)
+            same[i : i + good], worst[i : i + good] = d == 0, d / np.abs(ref[i : i + good]).max(1)
+            seen += [(i + j, r, j) for j in range(good) if d[j]]
+            i, k = i + good, k + 1
+        check(f"{name}: logits bit for bit those of one row per pass", same.all(), f"{same.sum()} of {n}" + ("" if same.all() else f"; largest difference {worst.max():.1e}, (position - first, rows, row) {seen[:12]}"))
+    if stuck(v, "passes"):
+        return False
+    if "one" in a or len(layers) == 42:
+        runs = []
+        for slot in (3, 2) if "twice" in a else (3,):  # twice: the whole text again, in the slot of the passes with wrong tokens
             got = []
             for p in range(span[1]):
-                one.force(tok[p : p + 3], p, 3)
+                one.force(tok[p : p + 3], p, slot)
                 one.step()
-                if p == 0:
+                if one.trace is None:
                     ttnn.synchronize_device(m)
                     one.capture()
                 if p >= span[0]:
                     ttnn.synchronize_device(m)
                     got.append(one.d.read_logits())
-            if len(layers) < 42:
-                close("against the one-user program", ref, np.stack(got))
-            kl = np.asarray(metrics.compare(np.stack(got), ref)[0])
-            if kl.max() > 0.02:
-                mine = set(scored(g, span[1])[0].tolist()) if len(layers) == 42 else set()
-                print("RES   positions with more than 0.02 (position, KL, is it a token of the model):", [(span[0] + int(i), round(float(kl[i]), 3), span[0] + int(i) in mine) for i in np.flatnonzero(kl > 0.02)])
-            if len(layers) == 42:
-                pos, at = scored(g, span[1])
-                q = pos >= span[0]
-                if q.any():
-                    gold = np.asarray(g.logits()[at[q]])
-                    for name, x in (("verify pass", ref), ("one-user program", np.stack(got))):
-                        kl, top1 = metrics.compare(gold, x[pos[q] - span[0]])
-                        print(f"RES {name} against the reference: {q.sum()} positions, KL mean {np.mean(kl):.4f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top1):.1f} %")
-                    at = pos[q] - span[0]
-                    close(f"against the one-user program, {q.sum()} tokens of the model", ref[at], np.stack(got)[at])
-        if "time" in a:
-            end = span[1]
-            for r in (1, 2, 4, 8):
-                v.block(tok[end : end + r + 2], end, 0)
+            runs.append(np.stack(got))
+        got = runs[0]
+        if len(runs) == 2:
+            same = (runs[0] == runs[1]).all(1)
+            check("one-user program, the text twice: the same logits bit for bit", same.all(), f"{same.sum()} of {n}")
+            print(f"RES   not the same at positions {(span[0] + np.flatnonzero(~same)).tolist()}, KL there by position {[(int(span[0] + i), round(float(k), 3)) for i, k in enumerate(metrics.compare(runs[0], runs[1])[0]) if k > 1e-2]}", flush=True)
+        close("against the one-user program", ref, got)
+        kl = np.asarray(metrics.compare(got, ref)[0])
+        if len(layers) == 42:
+            against_reference(g, span, ref, got, kl)
+        for w in [int(x[7:]) for x in a if x.startswith("layers=")]:
+            by_layer(one, v, g, tok, span, sorted(np.argsort(-kl)[:w].tolist()), ref, got)
+        for w in [x[3:].split(",") for x in a if x.startswith("at=")]:
+            by_layer(one, v, g, tok, span, sorted(int(p) - span[0] for p in w), ref, got)
+    if "time" in a:
+        end = span[1]
+        for r in (1, 2, 4, 8):
+            v.block(tok[end : end + r + 2], end, 0)
+            v.step()
+            ttnn.synchronize_device(m)
+            t0 = time.perf_counter()
+            for _ in range(40):  # every row goes on by its own token: the passes of a text written by the model
                 v.step()
+            ttnn.synchronize_device(m)
+            t1 = time.perf_counter()
+            w = int(v.d.read()[0, v.d.ix[v.d.r.hub], SM.UNI // 4 + 32])
+            t2 = time.perf_counter()
+            k = 24
+            for i in range(k):
+                go(end + (i * r) % 64, r, 0)
+            ttnn.synchronize_device(m)
+            print(f"RES {r:2d} rows from position {end}: {(t1 - t0) / 40 * 1e3:.3f} ms per pass going on by itself, {(time.perf_counter() - t2) / k * 1e3:.3f} forced; experts of the last layer {w}", flush=True)
+        if stuck(v, "times"):
+            return False
+    if "stages" in a:
+        for r in (4, 8):
+            stages(v, tok, span[1], r, (SWA, MOE, DSA) if r == 4 else (SWA, DSA))
+    return True
+
+
+def against_reference(g, span, ref, got, kl):
+    """both programs on every position of the span that has reference logits, and on the tokens of the model among them"""
+    at = {int(p): i for i, p in enumerate(np.asarray(g.logit_positions()))}
+    pos = np.array([p for p in range(*span) if p in at], int)
+    if not len(pos):
+        return
+    gold, mine = np.asarray(g.logits()[[at[int(p)] for p in pos]]), np.isin(pos, scored(g, span[1])[0])
+    far = [metrics.compare(gold, x[pos - span[0]]) for x in (ref, got)]
+    for what, q in (("all positions", np.ones(len(pos), bool)), ("tokens of the model", mine)):
+        if q.any():
+            for name, (k, top1) in zip(("verify pass", "one-user program"), far):
+                print(f"RES {name} against fp32, {what}: {q.sum()} positions, KL mean {k[q].mean():.4f} median {np.median(k[q]):.4f} max {k[q].max():.3f}, top-1 {100 * top1[q].mean():.1f} %", flush=True)
+            d = far[0][0][q] - far[1][0][q]
+            print(f"RES   the pass is further from fp32 at {(d > 0).sum()} of {q.sum()} positions, mean difference {d.mean():.4f}, its standard error {d.std() / np.sqrt(len(d)):.4f}")
+    p = torch.as_tensor(gold).double().softmax(-1)
+    ent = -(p * p.clamp_min(1e-300).log()).sum(-1)
+    print("RES   worst positions (position, KL between the programs, pass to fp32, one-user to fp32, entropy of fp32):", [(int(pos[i]), *(round(float(x), 3) for x in (kl[pos[i] - span[0]], far[0][0][i], far[1][0][i], ent[i]))) for i in np.argsort(-kl[pos - span[0]])[:16]], flush=True)
+    if mine.any():
+        q = pos[mine] - span[0]
+        close(f"against the one-user program, {mine.sum()} tokens of the model", ref[q], got[q])
+
+
+def by_layer(one, v, g, tok, span, at, ref, got):
+    """the streams after every layer at these positions of the span, one row per pass and the one-user program, against each other and fp32"""
+    m, d, items = v.m, (v.d, one.d), v.d.items
+    assert [tuple(x) for x in one.d.items] == [tuple(x) for x in items]
+    ends = [(x[1], k + 1) for k, x in enumerate(items) if x[0] in (MOE, DENSE)]
+    out = {}
+    for w, slot in ((0, 0), (1, 3)):
+        for i in range(max(at) + 1):
+            p, t = span[0] + i, tok[span[0] + i :][:3]
+            force = (lambda: v.block(t, p, slot)) if w == 0 else (lambda: one.force(t, p, slot))
+            for l, n in ends if i in at else ():
+                force()
+                d[w].run(n)
                 ttnn.synchronize_device(m)
-                t0 = time.perf_counter()
-                for _ in range(40):  # every row goes on by its own token: the passes of a text written by the model
-                    v.step()
+                sparse = (DSA, l) in [tuple(x) for x in items]
+                mem = [ttnn.to_torch(x).numpy().reshape(110, -1) for x in ttnn.get_device_tensors(d[w].l1)[: 4 if sparse else 1]]
+                s = np.zeros((4, 3072), np.float32)
+                for o, c in enumerate(d[w].r.own):
+                    for j in range(3 if w == 0 else 2):
+                        x = mem[0][d[w].ix[c], ((SM if w == 0 else M).V + j * 4096) // 4 :][:1024].astype(np.int32).view(np.float32).reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
+                        # the pass: 8 rows of 4 streams, 96 values a core; one user: 4 streams, 64 values
+                        s[:, (96 if w == 0 else 64) * o + 32 * j :][:, :32] = x[:4]
+                ids = set()
+                if sparse:
+                    b, inv = (SM.DBLK + SB.fb(0) + SB.FHDR if w == 0 else S.DBLK + S.HDR2), {int(b): k for k, b in enumerate(one.d.table[slot, : p // 256 + 1])}
+                    for c, x in enumerate(mem):
+                        x = x[d[w].ix[d[w].r.d[0]]]
+                        lst = b + 16 if w == 0 else S.DBLK + S.LST
+                        ids |= {(inv.get(int(y) >> 4, -9999) * 16 + (int(y) & 15)) * 4 + c for y in x[lst // 4 :][: int(x[b // 4])]}
+                out[w, i, l] = s, ids
+                print(f"layers: {('pass', 'one user')[w]}, position {p}, up to layer {l}", flush=True)  # every end is a program of its own to build
+            force()
+            (v if w == 0 else one).step()
+            if i in at:
                 ttnn.synchronize_device(m)
-                t1 = time.perf_counter()
-                w = int(v.d.read()[0, v.d.ix[v.d.r.hub], SM.UNI // 4 + 32])
-                t2 = time.perf_counter()
-                k = 24
-                for i in range(k):
-                    go(end + (i * r) % 64, r, 0)
-                ttnn.synchronize_device(m)
-                print(f"RES {r:2d} rows from position {end}: {(t1 - t0) / 40 * 1e3:.3f} ms per pass going on by itself, {(time.perf_counter() - t2) / k * 1e3:.3f} forced; experts of the last layer {w}", flush=True)
-            if stuck(v, "times"):
-                return
-        if "stages" in a:
-            for r in (4, 8):
-                stages(v, tok, span[1], r, (SWA, MOE, DSA) if r == 4 else (SWA, DSA))
-        one.close()
+                x = v.read_logits()[0] if w == 0 else one.d.read_logits()
+                check(f"position {p} again, {'pass' if w == 0 else 'one-user program'}: the same logits", (x == (ref, got)[w][i]).all())
+    err = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
+    for i in at:
+        p, line = span[0] + i, []
+        for l, _ in ends:
+            (a, ia), (b, ib) = out[0, i, l], out[1, i, l]
+            try:
+                f = g.resid_in(l + 1)[p].numpy() if len(g.tokens) > 0 else None
+            except Exception:
+                f = None  # texts whose residuals are kept for their end only
+            t = f"{l}: {err(a, b):.3f}" + ("" if f is None else f" {err(a, f):.3f} {err(b, f):.3f}")
+            if ia or ib:
+                t += f" [groups {len(ia)}/{len(ib)}, {len(ia - ib)} differ"
+                try:
+                    r = g.stage(l, "index_selected")[p].numpy()
+                    r = set(r[r >= 0].tolist()) | {p // 4}
+                    t += f", missing of fp32's {len(r - ia)}/{len(r - ib)}"
+                except Exception:
+                    pass
+                t += "]"
+            line.append(t)
+        print(f"RES position {p}, after layer: pass-one, pass-fp32, one-fp32 (relative error of the streams) | " + " | ".join(line), flush=True)
 
 
 def pool_diff(v, n, slots):
@@ -252,7 +347,8 @@ def stages(v, tok, pos, r, kinds):
 
 if __name__ == "__main__":
     lo, hi = (int(x) for x in sys.argv[1].split("-"))
-    text = next((x for x in sys.argv[2:] if x in ("reason", "code", "agentic", "mixed4k", "long32k")), "mixed4k" if {"long", "model"} & set(sys.argv) else "reason")
-    main(list(range(lo, hi + 1)), text, sys.argv[2:])
+    known = ("reason", "code", "agentic", "mixed4k", "long32k", "own_bio", "own_chem", "own_phys", "own_quantum")
+    texts = next((x.split(",") for x in sys.argv[2:] if set(x.split(",")) <= set(known)), ["mixed4k" if {"long", "model"} & set(sys.argv) else "reason"])
+    main(list(range(lo, hi + 1)), texts, sys.argv[2:])
     print("RES", "PASS" if ok else "FAIL")
     sys.exit(not ok)

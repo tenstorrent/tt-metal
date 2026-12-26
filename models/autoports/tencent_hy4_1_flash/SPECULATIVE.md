@@ -1,7 +1,7 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
 Status: a bound and a design. Acceptance, routes and drafter wiring are measured on the CPU; the device times are computed
-from measured rates of the existing programs. The verify pass is being built (see its section).
+from measured rates of the existing programs. The verify pass is built and correct (see its section): 11.0 ms with 4 rows below 2048 tokens, 12.3 ms past them. No drafter yet.
 
 **Result.** The drafter works with our reference. For one user the expected speed is about **300 tokens/s greedy and 290 at temperature 0.9,
 against 171 without it (1.7-1.8x)**, if the pass over 2-8 rows stays within 25 us per layer of its DRAM time plus today's one-user overhead; with
@@ -178,7 +178,7 @@ State after a rejection. Everything is addressed by position, so nothing is copi
 - **Sampler**: no state, position and seed only.
 - After a prefill the first step is an ordinary decode, which leaves the drafter's inputs; prefill does not change.
 
-## The verify pass (step 1): design
+## The verify pass (step 1)
 **Rows of a pass are rows of the 16-row program** (`tt/decode16`), all in one slot, at ascending positions; unused rows have position -1. `tt/spec/program.py`,
 kernels `s_*`. Shared with the one-user program: rings, pool, page tables, weights, engram loop, the one feed counter. Own L1 image.
 
@@ -187,7 +187,7 @@ What the rows must see of each other, and why the rest needs nothing:
 | | |
 |---|---|
 | Sliding window | K core c reads the slot's ring ahead, which lacks the tokens of this pass. User core u therefore sends its token to the K cores of rows u and later; core c puts rows 0..c into its window. Every core writes only its own row to the ring |
-| Sparse attention, one job per row in row order | A job starts when all writes of the one before have reached DRAM. So row i finds the latents of the rows before it in its own group, and a group that a row completes is pooled before the next row scores. Nothing to change |
+| Sparse attention, one job per row in row order | Row i needs the latents of the rows before it in its own group, and the pooled key of a group that the row before completed. Both are read only after all K cores have reported the job before as done (`job_before` in `s_d_dm.h`); everything else is still read ahead |
 | Engram rows, boundary, experts, sampler | rows are independent; engram rows come from each row's own last 3 tokens, noise from (seed, position) |
 | After a rejection | nothing to undo: positions are written again by the next pass. A stale ring row lies above the window of every accepted position |
 
@@ -210,6 +210,52 @@ DRAM alone: 7.1 ms for 4 rows, 9.2 for 8.
 (the confidence head adds about a tenth). Go on at 11 ms or less for 4 rows (the gain that 10 ms had against 5.86). Stop at 13 ms or more. Between: only with
 named latencies whose removal gets below 11.
 
+### Measured (26 December, all 42 layers, commit f842995215e; times from layers' stamps and 24-40 passes)
+Own kernels with tiles of 8 rows; the sparse attention still runs one job per row. One user's ordinary step is 6.5 ms.
+
+| Rows | ms per pass at position 80, each row going on by itself / with given tokens | at position 2520 (the sparse layers select) |
+|---|---|---|
+| 1 | 7.77 / 7.89 | 7.82 / 7.96 |
+| 2 | 8.97 / 9.01 | 9.33 / 9.48 |
+| 4 | **11.03 / 10.81** | **12.28 / 12.37** |
+| 8 | 14.43 / 14.55 | 17.09 / 17.23 |
+
+(The first column is from the build before `job_before` was added.)
+
+| Item, 4 rows (8 rows), us | below 2048 tokens | past 2048 |
+|---|---|---|
+| window | 81 (84) | the same |
+| sparse | 127 (212) | 228 (398) |
+| MoE | 123-162, by experts; 54 of it besides them | the same |
+
+**Correct:** a row's logits are bit for bit those of one row per pass, for passes of 1 to 8 rows in changing order and for passes that end in wrong tokens and are
+written again (80 positions from 0 and 80 from 2440 on all layers, 110 around 2048 on layers 0-5). Latents and pooled keys of slots filled with 5 and with 8 rows per
+pass are the same bits. Against the fp32 reference it is as good as the one-user program (KL mean, verify / one-user): reason 0.0091 / 0.0091 (414 tokens),
+code 0.0184 / 0.0177 (512), mixed4k from 2440 0.0074 / 0.0080 (59). It is not bit-equal to the one-user program: the greedy token is the same in 922 of 926 cases
+of the first two texts. So a reply that mixes 1-row steps and passes can leave the text of the one-user program at near-ties. **Accepted for now as a known limit**, of the same class as one user against the
+16-user program: other order of sums, same distance to fp32. A loop that uses passes only (1 row costs 7.8 ms) does not have it.
+
+**Stop rule:** below 2048 tokens the pass is at the limit of 11 ms, past them 1.3 ms above it, in the zone that asks for named latencies:
+
+| What | Saves per pass of 4 rows, estimated |
+|---|---|
+| Sparse rows in one job (a row takes 14 us more below 2048 tokens, 33 past them, 12 layers) | 0.5 ms below, about 1.2 past 2048 |
+| Window attention: a row's work on two or more K cores (o arrives 19 us after the gate is done, 30 layers) | 0.3-0.5 ms |
+| Boundary: 24-26 us from the item's output to the next input, 84 items: scalars and messages | each 5 us saved is 0.4 ms |
+
+With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
+
+### Sparse rows in one job: expected gain, written before building it
+Bound: extra rows that cost nothing save 3 x 14 x 12 = 0.5 ms below 2048 tokens and 3 x 33 x 12 = 1.2 ms past them, so 10.5 and **11.1 ms at best**: this step alone
+cannot bring the pass to 11 ms past 2048 tokens. A row's own work stays: the W cores send its inputs (about 3.5 us), 16-17 units are read, multiplied and passed
+on (4-5 us), its histogram, cut and lists (6-8 us on one core, side by side if each row has a hub core of its own). So 5 us per extra row below 2048 and 9-10
+past them are expected: **0.3 ms and 0.85 ms saved, about 10.7 and 11.4 ms**.
+
+How: up to 4 rows form a batch (8 rows are two batches). Every stage runs over the rows of the batch before the next stage starts. Each row keeps its own list in its
+own order, so its sums have the same bits as alone. The rows' units are numbered one after the other over the 24 cores; if a batch's units do not fit, it is split.
+Rows of the batch that an earlier row's token or finished group concerns get the token's row from L1; the key of a group finished inside the batch is written before
+its block is scored.
+
 ## Hours (agent time, estimated; past items took a quarter to a half of their estimates)
 | Item | h |
 |---|---|
@@ -224,7 +270,7 @@ named latencies whose removal gets below 11.
 ## Recommendation
 **Build it, but after the 42-layer one-user and 16-user programs are complete and served**, and in this order, each step with a stop rule:
 
-1. Verify pass with 8 rows (5 h). Measure it with true tokens as drafts. Go on if the pass with 4 rows is below about 10 ms (expected 9.1 without the drafter's part);
+1. Verify pass with 8 rows (5 h). Measure it with true tokens as drafts. **Done.** Go on if the pass with 4 rows is at 11 ms or less (restated above; measured 11.0, past 2048 tokens 12.3);
    at 13 ms or more the gain at temperature 0.9 is under 1.3x and the rest is not worth it.
 2. Drafter items and chain against `ref/dfly.py` (3 h), then the loop on the device with the confidence head (1.5 h).
 3. Serving with ids and logits modes, off by default until the API tests and the same-text check pass (2 h).

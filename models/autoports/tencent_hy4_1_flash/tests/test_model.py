@@ -17,7 +17,7 @@ from models.autoports.tencent_hy4_1_flash.tt.decode.program import HEAD, M
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
-WORK = Path(__file__).resolve().parents[5] / "work"
+WORK = Path("/home/ttuser/bringup-hy41-opus56/work")  # absolute: a frozen copy runs from work/snap/cur
 
 
 def scored(g, n):

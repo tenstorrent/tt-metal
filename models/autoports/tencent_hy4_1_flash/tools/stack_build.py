@@ -2,7 +2,7 @@
 
   python tools/stack_build.py [-c COMMIT] [-o FOLDER] [-j JOBS] [-m MARGIN] [-b BAIL] [PROGRAM ...]
 
-PROGRAM: one (one user), sixteen, sixteen2 (HY41_SPARSE=2), verify, prefill, load (L1 image, ring copies); default all.
+PROGRAM: one (one user), sixteen (HY41_SPARSE=1), sixteen2 (the default), verify, prefill, load (L1 image, ring copies); default all.
 -b: the decode programs and the verify pass as the tests build them, with waits that give up (e.g. 300000000); the server has none.
 The programs' own code hands out sources, defines, compile-time arguments, RISCs and NoCs, against a stand-in for ttnn (tests/p_l1.py's
 for prefill, 128, 512 and 2048 tokens, all layers). Compile and link options are those of tt-metal's build for this host, with LTO.

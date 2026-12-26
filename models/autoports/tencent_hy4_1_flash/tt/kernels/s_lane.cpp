@@ -4,7 +4,7 @@
 #include "fab_ring.hpp"
 #include "s_dm.hpp"
 #if HAS_DSA
-#include "d_lane.hpp"
+#include "s_d_lane.hpp"
 #endif
 using namespace sv;
 void kernel_main() {
@@ -49,8 +49,11 @@ void kernel_main() {
         }
     };
 #if HAS_DSA
-    dsa::LaneSend sparse{me, chip, dsa::arg(dsa::A_L), dsa::arg(dsa::A_B)};
-    sparse.init();
+    dsa::LaneSend sparse[dsa::NB];
+    for (uint32_t i = 0; i < dsa::NB; ++i) {
+        sparse[i].me = me, sparse[i].chip = chip, sparse[i].L = dsa::arg(dsa::A_L) + i * dsa::L_SIZE, sparse[i].B = dsa::arg(dsa::A_B), sparse[i].row = i;
+        sparse[i].init();
+    }
 #endif
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
@@ -96,16 +99,21 @@ void kernel_main() {
             stamp(B, DM0, it, 1);
         }
 #if HAS_DSA
-        if (kind == DSA) wait_for(B + S_X, it + 1);  // the header is this step's
-        if (kind == DSA)
-            for (uint32_t u = 0; u < U; ++u) if ((int32_t)L(B + HDR + 4 * H_POS)[u] >= 0) sparse.item(r, l);
+        if (kind == DSA) {
+            wait_for(B + S_X, it + 1);  // the header is this step's
+            for (uint32_t u = 0; u < U; u += dsa::NB) {  // a batch of rows
+                for (uint32_t i = 0; i < dsa::NB; ++i) if ((int32_t)L(B + HDR + 4 * H_POS)[u + i] >= 0) sparse[i].begin();
+                while (sparse[0].on || sparse[1].on || sparse[2].on || sparse[3].on)
+                    for (dsa::LaneSend& s : sparse) if (s.on) s.look(r, l);
+            }
+        }
 #endif
         phase(0, 16, [&](uint32_t s) { all(B + LS3 + ((it & 1) * 16 + s) * PST, 3 * H16 + TAIL, xy[s], B + P + ((it & 1) * 4 + chip) * PST); });
         stamp(B, DM0, it, 2);
     }
     noc_async_writes_flushed();
 #if HAS_DSA
-    sparse.save();
+    for (dsa::LaneSend& s : sparse) s.save();
 #endif
     r.close();
     l.close();

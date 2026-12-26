@@ -5,9 +5,10 @@
 #include "s.hpp"
 constexpr uint32_t K_HEADS = 16, K_UNITS = 16, K_CT = 4, K_LT = 2048;
 enum KArg : uint32_t { KA_RING = 11, KA_RINGS, KA_W };  // after the common arguments: ring buffer, slots per layer, the first W core of each head
-struct KLayer { uint32_t seq, item, first, sub; int32_t pos; uint32_t jobs; };  // seq: layers so far, from 1; first: first page of the user's ring
-struct KJob { uint32_t seq, item, user, slot, layer; int32_t pos; };  // a user of a sparse layer. seq: jobs so far, from 1; layer: number among the sparse ones
-// f(layer) for every sliding-window item, g(job) for every active user of every sparse one. State of the RISC `who`: word 0 layers, 1 jobs, 7 items
+struct KLayer { uint32_t seq, item, first, sub; int32_t pos; uint32_t jobs; };  // seq: layers so far, from 1; first: first page of the user's ring; jobs: batches so far
+struct KJob { uint32_t seq, item, before, first, n, slot, layer; const volatile uint32_t* pos; };  // up to 4 rows of a sparse layer, a batch (s_d_map.h); layer: number among the sparse ones
+// The rows in use are the first ones, all in one slot.
+// f(layer) for every sliding-window item, g(job) for every batch of every sparse one. State of the RISC `who`: word 0 layers, 1 batches, 2 rows of them, 7 items
 template <class Inv, class Wait, class F, class G>
 inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wait wait, F f, G g) {
     auto w = [](uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); };
@@ -16,7 +17,7 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
     volatile uint32_t *state = w(B + sv::STATE + 32 * who), *h = w(B + sv::HDR);
     auto tab = [&](uint32_t i) { return w(B + sv::TABLE + i * 32); };
     const uint32_t item0 = state[7];
-    uint32_t seq = state[0], jobs = state[1], i = item0 % ntab, swa = 0, dsa = 0;
+    uint32_t seq = state[0], jobs = state[1], rows = state[2], i = item0 % ntab, swa = 0, dsa = 0;
     for (uint32_t j = 0; j < i; ++j) swa += tab(j)[sv::T_KIND] == sv::SWA, dsa += tab(j)[sv::T_KIND] == sv::DSA;
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = tab(i)[sv::T_KIND];
@@ -26,8 +27,13 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
         }
         if (kind == sv::SWA) f(KLayer{++seq, it, (swa++ * rings + h[sv::H_SLOT + user]) * 32, tab(i)[sv::T_SUB], (int32_t)h[sv::H_POS + user], jobs});
         if (kind == sv::DSA) {
-            for (uint32_t u = 0; u < sv::U; ++u)
-                if ((int32_t)h[sv::H_POS + u] >= 0) g(KJob{++jobs, it, u, h[sv::H_SLOT + u], dsa, (int32_t)h[sv::H_POS + u]});
+            uint32_t n = 0;
+            while (n < sv::U && (int32_t)h[sv::H_POS + n] >= 0) ++n;
+            for (uint32_t u = 0; u < n; u += 4) {
+                const uint32_t k = n - u < 4 ? n - u : 4;
+                g(KJob{++jobs, it, rows, u, k, h[sv::H_SLOT], dsa, h + sv::H_POS + u});
+                rows += k;
+            }
             ++dsa;
         }
         if (++i == ntab) i = swa = dsa = 0;
@@ -35,6 +41,7 @@ inline void k_layers(uint32_t B, uint32_t who, uint32_t user, Inv invalidate, Wa
 #if !defined(TRISC_UNPACK) && !defined(TRISC_MATH)
     state[0] = seq;
     state[1] = jobs;
+    state[2] = rows;
     state[7] = item0 + items;
 #endif
 }

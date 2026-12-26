@@ -414,11 +414,13 @@ void kernel_main() {
                 mm<96, 2, 2>(X, OG);  // while the K cores attend
                 STAMP_P(3);
                 pack_reconfig_data_format<true>(B32);
-                for (uint32_t u = 0; u < U; ++u) {
-                    invalidate_l1_cache();
-                    if ((int32_t)L(B + HDR)[H_POS + u] < 0) continue;
-                    wait_sem(S_DO, 4 * ++jobs);
-                    if (jobs == 1 || u == 0) STAMP_U(6);
+                invalidate_l1_cache();
+                for (uint32_t u = 0; u < U && (int32_t)L(B + HDR)[H_POS + u] >= 0; ++u) {
+                    if (u % 4 == 0) {  // the rows of a batch come together, in any order
+                        for (uint32_t i = u; i < u + 4 && (int32_t)L(B + HDR)[H_POS + i] >= 0; ++i) jobs += 4;
+                        wait_sem(S_DO, jobs);
+                        if (u == 0) STAMP_U(6);
+                    }
                     // the four chips' sums / (exp(sink) + the four divisors)
                     const uint32_t a = B + OSUM + u * OSUM1;
                     tile_regs_acquire();
