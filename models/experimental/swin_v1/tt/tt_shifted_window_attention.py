@@ -1,0 +1,281 @@
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+import ttnn
+import torch.nn as nn
+
+from models.common.tensor_utils import align_shape_to_tile
+from models.experimental.swin_v1.tt.common import fits_in_l1, largest_divisor_at_most, matmul_compute_config
+
+
+def roll(tensor, shifts, dims, memory_config=ttnn.L1_MEMORY_CONFIG):
+    if isinstance(shifts, int):
+        shifts = (shifts,)
+    if isinstance(dims, int):
+        dims = (dims,)
+
+    assert len(shifts) == len(dims), "shifts and dims must have the same length"
+    result = tensor
+    shape = result.shape
+
+    num_dims = len(shape)
+    if num_dims == 1:
+        shift = shifts[0] % shape[0]
+        if shift == 0:
+            return result
+        left_part = ttnn.slice(
+            result,
+            slice_start=[shape[0] - shift],
+            slice_end=[shape[0]],
+            slice_step=[1],
+            memory_config=memory_config,
+        )
+        right_part = ttnn.slice(
+            result, slice_start=[0], slice_end=[shape[0] - shift], slice_step=[1], memory_config=memory_config
+        )
+        result = ttnn.concat([left_part, right_part], 0)
+        return result
+
+    for shift, dim in zip(shifts, dims):
+        shift %= shape[dim]
+        if shift == 0:
+            continue
+        start_left, end_left = [0] * (num_dims), list(shape)
+        start_right, end_right = [0] * (num_dims), list(shape)
+        start_left[dim] = shape[dim] - shift
+        start_right[dim] = 0
+        end_right[dim] = shape[dim] - shift
+
+        left_part = ttnn.slice(
+            result,
+            slice_start=start_left,
+            slice_end=end_left,
+            slice_step=[1] * (num_dims),
+            memory_config=memory_config,
+        )
+        right_part = ttnn.slice(
+            result,
+            slice_start=start_right,
+            slice_end=end_right,
+            slice_step=[1] * (num_dims),
+            memory_config=memory_config,
+        )
+        result = ttnn.concat([left_part, right_part], dim, memory_config=memory_config)
+    return result
+
+
+# The qkv and proj inputs are height-sharded as if the window count were rounded up to a multiple of this, so
+# their tile rows split evenly over many cores (stage 1 at 512x512: 361 -> 384 windows, stage 2: 100 -> 128).
+WINDOW_PADDING = 32
+
+
+class TtShiftedWindowAttention(nn.Module):
+    def __init__(
+        self,
+        parameters,
+        device,
+        dim,
+        window_size,
+        shift_size,
+        num_heads,
+        qkv_bias: bool = True,
+        proj_bias: bool = True,
+        attn_mask=None,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    ):
+        super().__init__()
+        if len(window_size) != 2 or len(shift_size) != 2:
+            raise ValueError("window_size and shift_size must be of length 2")
+        self.parameters = parameters
+        self.device = device
+        self.dim = dim
+        self.window_size = window_size
+        self.shift_size = shift_size
+        self.num_heads = num_heads
+        self.attn_mask = attn_mask
+        self.core_grid = self.device.compute_with_storage_grid_size()
+        self.memory_config = memory_config
+
+    def _height_sharded_config(self, padded_windows, channels):
+        """Height-shard ``padded_windows`` windows over as many cores as divide its tile rows evenly.
+
+        Each shard must hold whole tiles, so the core count is the largest divisor of the tile-row
+        count that fits the device grid: 64 for both stages on an 8x8 grid, 96 and 64 on Blackhole's
+        11x10, fewer on a reduced grid. None when a core's shard does not fit in its L1.
+        """
+        shape = align_shape_to_tile([1, padded_windows, self.window_size[0] * self.window_size[1], channels])
+        tile_rows = shape[1] * shape[2] // ttnn.TILE_SIZE
+        num_cores = largest_divisor_at_most(tile_rows, self.core_grid.x * self.core_grid.y)
+        shard_bytes = tile_rows // num_cores * shape[3] // ttnn.TILE_SIZE * ttnn.tile_size(ttnn.bfloat16)
+        if not fits_in_l1(self.device, shard_bytes):
+            return None
+        cores = ttnn.num_cores_to_corerangeset(num_cores, self.core_grid, row_wise=True)
+        return ttnn.create_sharded_memory_config_(
+            shape=shape,
+            core_grid=cores,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=False,
+        )
+
+    def _windows_sharded_config(self, windows, channels):
+        """Height-sharded config for the qkv or proj input ``windows``, or None to leave it interleaved."""
+        padded_windows = -(-windows.shape[0] // WINDOW_PADDING) * WINDOW_PADDING
+        return self._height_sharded_config(padded_windows, channels)
+
+    def forward(self, input_tensor):
+        relative_position_bias = self.parameters[
+            "relative_position_bias"
+        ]  # relative position bias is taken from torch since it won't differ from input
+
+        B, H, W, C = input_tensor.shape
+        pad_r = (self.window_size[1] - W % self.window_size[1]) % self.window_size[1]
+        pad_b = (self.window_size[0] - H % self.window_size[0]) % self.window_size[0]
+        pad_values = (B, H + pad_b, W + pad_r, C)
+        input_tensor = ttnn.pad(input_tensor, pad_values, [0, 0, 0, 0], 0)
+        _, pad_H, pad_W, _ = input_tensor.shape
+
+        self.shift_size = self.shift_size.copy()
+        # If window size is larger than feature size, there is no need to shift window
+        if self.window_size[0] >= pad_H:
+            self.shift_size[0] = 0
+        if self.window_size[1] >= pad_W:
+            self.shift_size[1] = 0
+
+        # cyclic shift
+        if sum(self.shift_size) > 0:
+            input_tensor = roll(input_tensor, (-self.shift_size[0], -self.shift_size[1]), [1, 2], self.memory_config)
+
+        # partition windows
+        num_windows = (pad_H // self.window_size[0]) * (pad_W // self.window_size[1])
+
+        input_tensor = ttnn.reshape(
+            input_tensor,
+            (
+                (
+                    B,
+                    pad_H // self.window_size[0],
+                    self.window_size[0],
+                    pad_W // self.window_size[1],
+                    self.window_size[1],
+                    C,
+                )
+            ),
+            memory_config=self.memory_config,
+        )
+        input_tensor = ttnn.permute(input_tensor, (0, 1, 3, 2, 4, 5), memory_config=self.memory_config)
+
+        input_tensor = ttnn.reshape(
+            input_tensor,
+            (B * num_windows, self.window_size[0] * self.window_size[1], C),
+            memory_config=self.memory_config,
+        )
+
+        qkv_weight = self.parameters.qkv.weight
+        qkv_bias = self.parameters.qkv.bias
+
+        input_tensor = ttnn.to_layout(input_tensor, ttnn.TILE_LAYOUT, memory_config=self.memory_config)
+        sharded_config = self._windows_sharded_config(input_tensor, C)
+        if sharded_config is not None:
+            input_tensor = ttnn.unsqueeze(input_tensor, dim=0)
+            input_tensor = ttnn.interleaved_to_sharded(input_tensor, sharded_config)
+        qkv = ttnn.linear(
+            input_tensor,
+            qkv_weight,
+            bias=qkv_bias,
+            compute_kernel_config=matmul_compute_config(),
+            memory_config=self.memory_config,
+        )
+        # Shapes from the window counts, not from squeezes: with one window (a 7x7 map) the window axis has size 1
+        # and a squeeze would drop it too.
+        windows = B * num_windows
+        channel = self.window_size[0] * self.window_size[1]
+        head_dim = C // self.num_heads
+        qkv = ttnn.to_layout(qkv, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=self.memory_config)
+        qkv = ttnn.reshape(qkv, (windows, channel, 3, self.num_heads, head_dim))
+
+        qkv = ttnn.permute(qkv, (2, 0, 3, 1, 4), memory_config=self.memory_config)
+        ttnn.deallocate(input_tensor)
+        q = ttnn.reshape(qkv[0], (windows, self.num_heads, channel, head_dim))
+        k = ttnn.reshape(qkv[1], (windows, self.num_heads, channel, head_dim))
+        v = ttnn.reshape(qkv[2], (windows, self.num_heads, channel, head_dim))
+        q = q * (C // self.num_heads) ** -0.5
+        k = ttnn.permute(k, (0, 1, 3, 2), memory_config=self.memory_config)
+        q = ttnn.to_layout(q, ttnn.TILE_LAYOUT, memory_config=self.memory_config)
+        k = ttnn.to_layout(k, ttnn.TILE_LAYOUT, memory_config=self.memory_config)
+        attn = ttnn.matmul(
+            q,
+            k,
+            compute_kernel_config=matmul_compute_config(),
+            memory_config=self.memory_config,
+        )
+        ttnn.deallocate(qkv)
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
+        # add relative position bias
+        attn = ttnn.add(attn, relative_position_bias, memory_config=self.memory_config)
+
+        if sum(self.shift_size) > 0:
+            attn = attn + self.attn_mask
+            attn = ttnn.to_layout(attn, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=self.memory_config)
+            attn = ttnn.reshape(attn, (-1, self.num_heads, channel, channel))
+            attn = ttnn.to_layout(attn, layout=ttnn.TILE_LAYOUT, memory_config=self.memory_config)
+
+        attn = ttnn.softmax(attn, dim=-1, memory_config=self.memory_config)
+
+        v = ttnn.to_layout(v, ttnn.TILE_LAYOUT, memory_config=self.memory_config)
+        input_tensor = ttnn.matmul(
+            attn,
+            v,
+            compute_kernel_config=matmul_compute_config(),
+            memory_config=self.memory_config,
+        )
+        ttnn.deallocate(v)
+        ttnn.deallocate(attn)
+        input_tensor = ttnn.permute(input_tensor, (0, 2, 1, 3), memory_config=self.memory_config)
+
+        input_tensor = ttnn.to_layout(input_tensor, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=self.memory_config)
+
+        input_tensor = ttnn.reshape(input_tensor, (windows, channel, C))
+
+        proj_weight = self.parameters.proj.weight
+        proj_bias = self.parameters.proj.bias
+
+        input_tensor = ttnn.to_layout(input_tensor, ttnn.TILE_LAYOUT, memory_config=self.memory_config)
+        sharded_config = self._windows_sharded_config(input_tensor, C)
+        if sharded_config is not None:
+            input_tensor = ttnn.unsqueeze(input_tensor, dim=0)
+            input_tensor = ttnn.interleaved_to_sharded(input_tensor, sharded_config)
+        output_tensor = ttnn.linear(
+            input_tensor,
+            proj_weight,
+            bias=proj_bias,
+            compute_kernel_config=matmul_compute_config(),
+            memory_config=self.memory_config,
+        )
+        output_tensor = ttnn.squeeze(output_tensor, dim=0)
+        # reverse windows
+        output_tensor = ttnn.reshape(
+            output_tensor,
+            (
+                B,
+                pad_H // self.window_size[0],
+                pad_W // self.window_size[1],
+                self.window_size[0],
+                self.window_size[1],
+                C,
+            ),
+        )
+        output_tensor = ttnn.permute(output_tensor, (0, 1, 3, 2, 4, 5), memory_config=self.memory_config)
+
+        output_tensor = ttnn.reshape(output_tensor, (B, pad_H, pad_W, C))
+
+        # reverse cyclic shift
+        if sum(self.shift_size) > 0:
+            output_tensor = roll(output_tensor, self.shift_size, [1, 2], self.memory_config)
+
+        # unpad features
+        output_tensor = output_tensor[:, :H, :W, :]
+
+        return output_tensor
