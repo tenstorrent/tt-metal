@@ -23,7 +23,15 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
     // All four outgoing rows fit exactly in the sender. The local CB6
     // read pointer is four-tile aligned even when it also carries output.
     if (pair == 0) {
-        for (uint32_t r = 0; r < 4; ++r) {
+#ifdef TP_PRIME
+#if !defined(PIPE_POST) || !defined(EARLY_ROWS) || !defined(WORKER_PAIRS) || TP_LEAD
+#error "Primed rows require a pipelined post, paired workers and full admission."
+#endif
+        const uint32_t first = group ? 1 : 0;
+#else
+        constexpr uint32_t first = 0;
+#endif
+        for (uint32_t r = first; r < 4; ++r) {
 #ifdef POST_GRANULE
             // Preserve the address of row zero through all four sends.
             // Incremental waits cover exactly the prefix now available.
@@ -125,6 +133,20 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
         if (pair == 0) {
 #ifdef WORKER_PAIRS
             noc_semaphore_inc(helper(sender, get_semaphore(r == 0 ? 4 : 3)), arrival);
+#ifdef TP_PRIME
+        } else if (r == 0 && group + 1 < GROUPS) {
+            // Every peer's row two ACKs its receipt of row zero.
+            // Row zero's permit is clear, and both source and remote
+            // row-zero slots are safe to reuse. PIPE_POST publishes
+            // the next four tiles together. CB6 has two four-tile
+            // groups and the current read pointer is at row three.
+            cb_wait_front(6, 4);
+            const uint32_t here = get_read_ptr(6);
+            const uint32_t next = group & 1 ? here - 7 * 2048 : here + 2048;
+            noc_async_write(next, helper(sender, slots), 2048);
+            noc_async_write_barrier();
+            noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
+#endif
         } else if (r == 1) {
             auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link));
             noc_semaphore_wait(done, 1);

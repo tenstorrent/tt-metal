@@ -69,8 +69,8 @@ def _ring(
         sender_flags.extend([("TP_ORDER", str(order)), ("TP_CYCLES", str(cycles))])
     writer_flags = [("TP_LEAD", str(lead))] if lead else []
     store = int(os.getenv("CASCADE_TP_STORE", "0"))
-    if store not in range(4):
-        raise ValueError("Unknown prompt TP store mode")
+    if store not in range(8) or store & 4 and lead:
+        raise ValueError("Use TP_STORE=0..7 with TP_LEAD=0 if priming rows")
     if store:
         if not worker_gates or sender_schedule != 2:
             raise ValueError("Store overlap requires worker pairs with early sends")
@@ -80,6 +80,8 @@ def _ring(
             writer_flags.append(("TP_DEFER_STORE", "1"))
         if store & 2 and expert_writers is not None:
             writer_flags.append(("POST_GRANULE", "1"))
+        if store & 4 and groups > 1 and "PIPE_POST" in dict(kernels[1].defines):
+            writer_flags.append(("TP_PRIME", "1"))
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     helpers = list(pool.helpers)
     if worker_gates:

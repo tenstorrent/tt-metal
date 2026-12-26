@@ -2421,3 +2421,27 @@ guard and passed 24 SFPI compiles. Controls are
 `CASCADE_TP_ORDER=0`, `CASCADE_TP_HELPERS=8,9` and
 `CASCADE_TP_CYCLES=0`. Timer values 1 and 2 only affect
 standalone post calls explicitly supplied with a timer tensor.
+
+### Publish the following group's first row, 23:02 UTC
+
+Estimate 0.13 agent-hours. `CASCADE_TP_STORE` bit 2 only affects
+pipelined multi-group mixer and attention posts. The projected
+partials for group g+1 are ready when g drains its third row.
+Receipt of that row from every peer proves that every peer
+consumed g's first row, including its own packet and the local
+sender's packet. The writer can reuse the first row's storage,
+deposit g+1 row zero and signal the sender while waiting for g
+row three. Require the ordinary full packet gate so the previous
+permit counter is always clear. Keep the outgoing fence and
+all four receive ACKs. Overlap the current group's final sum
+and write (1.5 µs) and a 2048 B × 42 deposit (1.99 µs at
+43.2 GB/s), estimated 2–4 µs saved per group or 0.4–0.8 ms
+over 7 transitions × 29 posts in T1024. No effect on T128.
+
+Checked pointer wrap for all seven transitions. A causal graph
+of 10,880 events per link covered all four ranks, 42 sources per
+link and eight groups, including the row-three receive and the
+local sender fence through the writer's program order. All 37,632
+source and inbox reuse checks passed. Twelve Blackhole SFPI
+compiles passed with and without embedded input and store overlap
+for T256, 512 and 1024.
