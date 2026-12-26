@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "ckernel.h"
 #include "router_init.hpp"
 #include "router_receiver.hpp"
 #include "router_sender.hpp"
@@ -37,8 +38,11 @@ constexpr bool is_receive_relay_channel() {
     return runs_receive_relay && RX == ReceiverChannel<kReceiveRelayKey>::rx;
 }
 
+// DRAINED marks the handoff between discarding arrivals and preparing the receiver for the next session.
 FORCE_INLINE void drain() {
-    while (!sync_requested(EriscSyncPhase::DRAINED)) {
+    bool requested;
+    do {
+        requested = sync_requested(EriscSyncPhase::DRAINED);
         for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
             if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
                 constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
@@ -49,7 +53,7 @@ FORCE_INLINE void drain() {
                 }
             }
         });
-    }
+    } while (!requested);
 }
 
 __attribute__((noinline, cold)) void reset_link() {
@@ -79,24 +83,32 @@ __attribute__((noinline)) void restart_worker_channels(
     });
 }
 
-FORCE_INLINE void run_routing_now_and_then(uint32_t& polls) {
-    if (polls++ == POLLS_PER_ROUTING_RUN) {
+// The teardown master yields to routing after limit polls and restarts its local count.
+FORCE_INLINE void run_routing_now_and_then(uint32_t& polls, uint32_t limit = POLLS_PER_ROUTING_RUN) {
+    if (polls++ == limit) {
         polls = 0;
         fabric_run_routing();
     }
 }
 
-FORCE_INLINE bool drain() {
+// Publishes DRAIN and waits for a numbered CONNECT, acknowledging other requests without leaving DRAIN.
+// Returns zero at termination.
+FORCE_INLINE uint32_t drain() {
+    auto* c = inter_domain_control();
     set_inter_domain_state(InterDomainState::DRAIN);
     uint32_t polls = 0;
     while (!terminating()) {
-        if (inter_domain_command() == InterDomainCommand::CONNECT) {
-            set_inter_domain_state(InterDomainState::CONNECT);
-            return true;
+        const uint32_t request = inter_domain_request();
+        if (inter_domain_request_pending(request, c->command_ack)) {
+            if (inter_domain_command_of(request) == InterDomainCommand::CONNECT) {
+                set_inter_domain_state(InterDomainState::CONNECT);
+                return request;
+            }
+            c->command_ack = request;
         }
         run_routing_now_and_then(polls);
     }
-    return false;
+    return 0;
 }
 
 // The most remote slots a sender channel waits to have free before it sends (SenderChannel::remote_free_slots_to_send):
@@ -113,17 +125,63 @@ constexpr uint32_t most_slots_to_send = [] {
     return most;
 }();
 
-__attribute__((noinline, cold)) bool connect() {
-    using namespace erisc::datamover::handshake;
+// The peer's TX queue and the corresponding local RX queue share an index.
+FORCE_INLINE bool rx_queue_committed(uint32_t txq) {
+#ifdef ARCH_BLACKHOLE
+    const bool committed = eth_rxq_reg_read(txq, ETH_RXQ_OUTSTANDING_WR_CNT) == 0;
+    router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
+    return committed;
+#else
+    static_assert(!is_inter_domain_router, "the connect reads ETH_RXQ_OUTSTANDING_WR_CNT, defined for Blackhole only");
+    return true;
+#endif
+}
+
+// Completion takes precedence over concurrent cancellation.
+template <typename Done, typename Aborted>
+FORCE_INLINE bool wait_until(Done done, Aborted aborted) {
+    uint32_t polls = 0;
+    while (!done()) {
+        if (aborted()) {
+            return false;
+        }
+        run_routing_now_and_then(polls);
+    }
+    return true;
+}
+
+// Send once and wait for this queue's matching ID and committed writes. A peer can send before the local
+// CONNECT, so leave the received word intact. Replacing the request or terminating cancels either wait.
+template <typename Transport>
+FORCE_INLINE bool exchange_connection_id(
+    uint32_t request,
+    uint32_t connection_id,
+    volatile tt_l1_ptr uint32_t* destination,
+    volatile tt_l1_ptr uint32_t* received) {
+    const auto aborted = [request] { return terminating() || inter_domain_request() != request; };
+    if (aborted() || !Transport::send_with_context_switch(
+                         reinterpret_cast<uint32_t>(&inter_domain_control()->marker[0]),
+                         reinterpret_cast<uint32_t>(destination),
+                         PACKET_WORD_SIZE_BYTES,
+                         aborted)) {
+        return false;
+    }
+    const auto committed = [] { return rx_queue_committed(Transport::txq_id); };
+    return wait_until([=] { return inter_domain_connection_id_landed(received, connection_id, committed); }, aborted);
+}
+
+// The receiver keeps draining until the sender queue handshake completes. Returns false if the connection ID or
+// peer layout is invalid, the request is replaced, or the router terminates.
+__attribute__((noinline, cold)) bool meet_peer(uint32_t request, uint32_t connection_id) {
     auto* c = inter_domain_control();
-    c->peer_marker = 0;
     c->oversized_drops = 0;
     // every VC sends into the peer's VC2 receiver channel, wherever its layout put it. Its slots may be smaller than
     // this router's (a packet too large for one goes as pieces, as many slots as it takes) or larger.
     const uint32_t first = c->peer_vc2_receiver_addr;
     const uint32_t slots = c->peer_vc2_receiver_slots;
     const uint32_t slot_size = c->peer_max_packet_size_bytes;
-    bool connected = c->peer_domain_id != c->local_domain_id && slot_size > split_send::header_size &&
+    bool connected = connection_id != 0 && c->peer_domain_id != c->local_domain_id &&
+                     slot_size > split_send::header_size &&
                      PeerReceiverChannelProgress::encodable(first, slots, slot_size);
     if (connected) {
         const uint32_t most_pieces = split_send::set_peer(slot_size);
@@ -132,38 +190,36 @@ __attribute__((noinline, cold)) bool connect() {
     if (connected) {
         PeerReceiverChannelProgress::set_peer(first, slots, slot_size);
         const auto& rt = l1_routing_table();
-        const auto aborted = [] { return terminating() || inter_domain_command() == InterDomainCommand::ABORT; };
-        if (c->local_domain_id < c->peer_domain_id) {
-            fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                rt.my_mesh_id,
-                rt.my_device_id,
-                termination_signal(),
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-                aborted);
-        } else {
-            fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                rt.my_mesh_id,
-                rt.my_device_id,
-                termination_signal(),
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-                aborted);
+        ckernel::store_blocking(&c->marker[0], 0u);
+        ckernel::store_blocking(&c->marker[1], connection_id);
+        ckernel::store_blocking(&c->marker[2], static_cast<uint32_t>(rt.my_mesh_id));
+        ckernel::store_blocking(&c->marker[3], static_cast<uint32_t>(rt.my_device_id));
+        const bool peer_ready = exchange_connection_id<SenderLinkTransport>(
+            request, connection_id, &c->peer_marker, &c->peer_connection_id);
+        if (peer_ready) {
+            telemetry_block()->static_info.neighbor_mesh_id = c->peer_mesh_id;
+            telemetry_block()->static_info.neighbor_device_id = c->peer_device_id;
         }
-        auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
-        connected = info->local_value == MAGIC_HANDSHAKE_VALUE;
-        if (connected) {
-            telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
-            telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
-        }
+        return peer_ready;
     }
+    return false;
+}
+
+// Completes the credit exchange for a nonzero ID after the sender handshake, or records a failed CONNECT for
+// zero. Acknowledges the request on either outcome. The hosts coordinate the two local outcomes.
+__attribute__((noinline, cold)) bool connect(uint32_t request, uint32_t connection_id) {
+    auto* c = inter_domain_control();
+    const bool connected = connection_id != 0 && exchange_connection_id<ReceiverLinkTransport>(
+                                                     request, connection_id, &c->peer_flag_reserved, &c->peer_flag);
     if (connected) {
+        zero_credit_counters(to_sender_remote_ack_counters_base_address);
+        zero_credit_counters(to_sender_remote_completion_counters_base_address);
         c->connects++;
     } else {
         c->connect_failures++;
     }
     set_inter_domain_state(connected ? InterDomainState::SERVICE_TRAFFIC : InterDomainState::DRAIN);
-    c->command = InterDomainCommand::NONE;
+    ckernel::store_blocking(&c->command_ack, request);
     return connected;
 }
 
@@ -175,23 +231,34 @@ FORCE_INLINE bool start_disconnect() {
     return true;
 }
 
-__attribute__((noinline, cold)) void exchange_markers() {
+FORCE_INLINE bool forced(uint32_t request) {
+    return inter_domain_command_of(request) == InterDomainCommand::FORCE_DISCONNECT &&
+           inter_domain_request_pending(request, inter_domain_control()->command_ack);
+}
+
+// A graceful disconnect sends a marker and waits for the peer's. A pending FORCE_DISCONNECT or termination
+// interrupts both waits. Only the teardown master acknowledges the resulting request.
+// connection_id is the active session's nonzero marker payload.
+__attribute__((noinline, cold)) void exchange_markers(uint32_t connection_id) {
     auto* c = inter_domain_control();
-    if (inter_domain_command() == InterDomainCommand::DISCONNECT) {
-        c->marker[0] = c->connects;
-        SenderLinkTransport::send_with_context_switch(
+    uint32_t request = inter_domain_request();
+    if (inter_domain_command_of(request) == InterDomainCommand::DISCONNECT) {
+        const auto given_up = [&request] {
+            request = inter_domain_request();
+            return terminating() || forced(request);
+        };
+        ckernel::store_blocking(&c->marker[0], connection_id);
+        const bool sent = SenderLinkTransport::send_with_context_switch(
             reinterpret_cast<uint32_t>(&c->marker[0]),
             reinterpret_cast<uint32_t>(&c->peer_marker),
-            PACKET_WORD_SIZE_BYTES);
+            PACKET_WORD_SIZE_BYTES,
+            given_up);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
-        uint32_t polls = 0;
-        while (c->peer_marker == 0 && inter_domain_command() != InterDomainCommand::FORCE_DISCONNECT &&
-               !terminating()) {
-            run_routing_now_and_then(polls);
+        if (sent) {
+            wait_until([c, connection_id] { return c->peer_marker == connection_id; }, given_up);
         }
     }
-    c->peer_marker = 0;
-    c->command = InterDomainCommand::NONE;
+    c->command_ack = request;
 }
 
 // A forwarding channel's slots not yet credited back to its upstream router, credited; its counts restarted. One copy
@@ -234,8 +301,17 @@ template <typename Loop>
 FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
     for (;;) {
         bool on = false;
+        uint32_t request = 0;
+        uint32_t connection_id = 0;
         if constexpr (is_teardown_master) {
-            on = sender::drain();
+            request = sender::drain();
+            on = request != 0;
+            if (on) {
+                connection_id = inter_domain_control()->connection_id;
+                if (!sender::meet_peer(request, connection_id)) {
+                    connection_id = 0;
+                }
+            }
         } else {
             receiver::drain();
         }
@@ -243,7 +319,7 @@ FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
             break;
         }
         if constexpr (is_teardown_master) {
-            on = sender::connect();
+            on = sender::connect(request, connection_id);
         }
         if (!finish_step<EriscSyncPhase::PEER_CONNECTED>(on, InterDomainState::SERVICE_TRAFFIC)) {
             continue;
@@ -257,7 +333,7 @@ FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
         }
         init_context_switch_state();
         if constexpr (is_teardown_master) {
-            sender::exchange_markers();
+            sender::exchange_markers(connection_id);
         }
         sync_erisc(EriscSyncPhase::MARKERS_EXCHANGED);
         if constexpr (is_receiver_role) {
