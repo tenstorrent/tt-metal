@@ -1,4 +1,4 @@
-Current item — retain shared projections across the four 128-token prompt waves | 2026-12-26T12:15:46Z | Next — integrate measured grouped TP policy | B1 32768 DRAM 61.05%
+Current item — connect fused expert reduction to prompt execution and profiling | 2026-12-26T12:18:00Z | Next — check combined tensor-parallel prompts and decoded suffixes | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 430.89 s | Met in trial, final check pending | d6654d01b53 |
-| DRAM, B1 at 32768 | ≥50% | 59.93% real prefix, 5.539 ms | Met in trial, final check pending | d6654d01b53 |
+| DRAM, B1 at 32768 | ≥50% | 61.05% real prefix, 5.4375 ms | Met in trial, final check pending | 713e9e17892 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
 | Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
@@ -1059,3 +1059,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 07a31716c5a expert TP job, 10 s. The split-NoC descriptor reused the activation variable as a grid index. AttributeError at the new TP shape lookup before the first fused call. Rename the loop index and verify fused reduction both with the original inbox and with worker pairs. Combine with the column trial on the same inputs to isolate the two effects. Estimate 0.25 h.
 
 * Shared prompt tail estimate 0.55 h. Four final waves use exactly experts 128 and 129 for disjoint sets of 32 consecutive rows. Read both up and down once, hold the same CB fronts through all four projections and align a would-be wrap with a 15-tile skip. Six fewer matrix pairs at 1260 tiles per side, 2048 B per tile, save 30.966 MB per layer or 1.391 ms on a 128-token prefill at 512 GB/s. Also test one local packet per contiguous tile vs 64 face fragments. Compare against original outputs across TP ranks, including the partial-page path.
+
+* 64938068204 shared columns, offline JIT syntax checks passed on both data engines and all compute kernels with and without TP on worker mailboxes. Device comparisons cover 1, 32, 33, 64, 65, 96, 97 and 128 rows at three layers, including the plan read counts. Syntax checks do not validate firmware or placement.
+* Integration estimate 0.35 h. Record one program for expert plus TP on fused lengths, two on control lengths. Keep output traffic and all routing counters in the profile. Exercise all grouped lengths, partial tails, cached state, per-rank output agreement, ordinary and instrumented captures, prefix equals cold and adapter equivalence before using gains.

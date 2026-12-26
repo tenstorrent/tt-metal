@@ -19,6 +19,7 @@ from .model import host_tensor
 class Timeline:
     def __init__(self, m, mhz, *, detail=False):
         self.mesh = m.mesh
+        self.fused_lengths = set()
         self.mhz = mhz
         self.kinds = [layer["mode"] for layer in m.layers]
         self.records = ttnn.to_device(host_tensor(self.mesh, torch.zeros((192, 32), dtype=torch.int32)), self.mesh)
@@ -100,6 +101,8 @@ class Timeline:
     def warmup(self, model, suffixes=False):
         extra = model.prompt.intermediate if suffixes else ()
         for p in (model.prompt.bulk, model.prompt.wide, *extra):
+            if p.fused_tp:
+                self.fused_lengths.add(p.length)
             self.with_expert_counts(p.warmup)
         self.index = 0
         self.tick()
@@ -109,7 +112,10 @@ class Timeline:
         for i, kind in enumerate(self.kinds):
             stages = ["decode"]
             if prompt:
-                stages = ["expert", "reduce"] if kind == "MOE" else ["input", "mixer", "output"]
+                if kind == "MOE":
+                    stages = ["expert_tp"] if prompt in self.fused_lengths else ["expert", "reduce"]
+                else:
+                    stages = ["input", "mixer", "output"]
             for stage in stages:
                 yield i, kind + "." + stage
         yield len(self.kinds), "vocabulary"
@@ -140,7 +146,7 @@ class Timeline:
     def report(self, batch, context, length=0, *, collect=False):
         if not length and self.decode_clocks:
             self.decode_report(batch, context)
-        events = list(self.programs(bool(length)))
+        events = list(self.programs(length))
         end = len(events)
         clocks = torch.stack([ttnn.to_torch(t)[: end + 17, 0].long() for t in ttnn.get_device_tensors(self.records)])
         intervals = clocks.diff(dim=-1) % 2**32

@@ -31,8 +31,16 @@ class Prompt:
         self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
 
         if length >= 128:
+            # These choices must be fixed before any model traces are built.
+            # Only the FP32 residual path has an in-program TP epilogue.
+            fused = {int(n) for n in os.getenv("CASCADE_EXPERT_TP", "").split(",") if n}
+            if not fused.issubset({128, 256, 512, 1024}):
+                raise ValueError("Unknown grouped length in CASCADE_EXPERT_TP")
+            self.fused_tp = length in fused and model.residual_dtype == ttnn.float32
+            self.share_up = int(os.getenv("CASCADE_SHARE_UP", "0")) if length == 1024 else 0
+            self.shared_tail = int(os.getenv("CASCADE_SHARED_TAIL", "0")) if length == 128 else 0
             self.buffers = [upload(mesh, torch.zeros(length, 2688), dtype=model.residual_dtype) for _ in range(2)]
-            self.partials = upload(mesh, torch.zeros(4, length, 2688), True)
+            self.partials = None if self.fused_tp else upload(mesh, torch.zeros(4, length, 2688), True)
         self.bulk = Prompt(model, 1024) if length == 32 and model.bulk else None
         self.wide = Prompt(model, 128) if length == 32 and model.grouped else None
         self.intermediate = ()
@@ -76,12 +84,16 @@ class Prompt:
                     mesh,
                     32,
                     x=x,
-                    output=self.partials,
+                    output=y if self.fused_tp else self.partials,
                     prompt_groups=True,
+                    prompt_tp=self.collective if self.fused_tp else None,
+                    share_up=self.share_up,
+                    shared_tail=self.shared_tail,
                     metadata=tail_meta,
                     **{k: v for k, v in layer.items() if k != "routes"},
                 )
-                prompt_projection.post(mesh, x, self.partials, None, y, self.collective)
+                if not self.fused_tp:
+                    prompt_projection.post(mesh, x, self.partials, None, y, self.collective)
             else:
                 z = self.projections[layer["width"] * 32]
                 prompt_projection.project(mesh, x, layer, z, **embed)

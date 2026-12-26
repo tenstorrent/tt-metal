@@ -84,7 +84,7 @@ def prepare(m, batches, append_guard, timeline=None, suffixes=False):
             p.trace(True)
             if timeline and (p.length in (128, 1024) or (suffixes and p.length in (256, 512))):
                 print("capture marked prompt", p.length, flush=True)
-                m.traces["timed", p.length] = timeline.capture(lambda group=p: group.forward(True), True)
+                m.traces["timed", p.length] = timeline.capture(lambda group=p: group.forward(True), p.length)
     return routes
 
 

@@ -122,6 +122,8 @@ def stages(mark, decode_data, mhz):
     length = mark["length"]
     if length:
         work = prompt_parts(length, mark["context"])
+        if "MOE.expert_tp" in mark["timeline_us"]:
+            work["MOE.expert_tp"] = work.pop("MOE.expert") + work.pop("MOE.reduce")
         factor = 64 / (110 * mhz)
     else:
         work = decode_parts(decode_data)
