@@ -298,6 +298,9 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   therefore reports seven known differences (eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal: a request beside 15 others gave the same tokens and probabilities 4 of 4 times in all 14 cases
   (`serve/checks/repeat_busy.py`, 0c4763cf7d0). `pair.py` prints `batch_repeats: false` in 10 of 13 cases and must not be read as that: its second run starts at a cached prefix, in other chunks.
 - One running request with `logprobs` has the whole batch sampled on the host: 16 users then get 150-190 tok/s together instead of 580-660.
+- Sparse attention ranks scores as score + 96. A score below -96 or not a number would rank as the highest and a wrong group would be chosen; nothing checks for it. Seen so far: -9.7 to 13.6 (prefill).
+- Equal scores and long lists in prefill's choice of groups: the kernels' own functions on the host, 1,876 cases with 512 to 262,143 groups, up to one score for all: always 511 groups, the lower number first, nothing
+  written outside. The extreme inputs have not run on the boards yet.
 - Drafter: 3 drafts and at most two users in turns; 4 drafts have run only in `tests/test_dfly.py` (30 streams with 2 to 4 drafts, all tokens those of single rows), not in the soak or a server, and are refused at the start. The pass's batch tags wrap after about 230 h of
   uninterrupted rounds without a change of programs; the comparisons are written for it, no test has run that long.
 - Blackhole's path-reservation fault for overlapping multicasts: avoided in prefill; in decode two lanes still overlap, argued harmless (tt/kernels/multicasts.md).
