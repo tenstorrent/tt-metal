@@ -152,10 +152,11 @@ def _resolve_provider_defaults(
     """Resolve ``(provider, options, model_type, runner_type, embedding_placement)`` from explicit args and presets."""
     from .presets import _thaw
 
-    transformer = (selected_preset.config.get("transformer_config") or {}) if selected_preset is not None else {}
-    resolved_type = model_type if model_type is not None else transformer.get("model_type")
-    runner_type = transformer.get("runner_type")
-    embedding_placement = transformer.get("embedding_placement")
+    resolved_type = (
+        model_type if model_type is not None else (selected_preset.model_type if selected_preset is not None else None)
+    )
+    runner_type = selected_preset.runner_type if selected_preset is not None else None
+    embedding_placement = selected_preset.embedding_placement if selected_preset is not None else None
 
     if model_provider is not None:
         resolved_provider = model_provider
@@ -199,9 +200,9 @@ def verify_model(
     logits_tolerance: float = 3e-2,
 ) -> list[Check]:
     """Verify the model in the HF checkpoint *hf_dir*, as its plug-ins (*plugins*, loaded first) build it with
-    *model_provider* (by default the preset's ``sft_config.model.provider`` or ``hf``) and implementation *model_type*
+    *model_provider* (by default the preset's ``components.model.provider`` or ``hf``) and implementation *model_type*
     (by default the checkpoint's). *model_name* is the name its presets cover (by default *hf_dir*, which a preset
-    covers by its ``hf_config``). *preset*, when given, selects the preset whose ``device_config`` and model settings
+    covers by its ``hf_config``). *preset*, when given, selects the preset whose ``device`` and ``components`` settings
     the device and reuse checks run on (for multi-chip models). Returns every check; ``ok`` is False for a failed one,
     None for one that didn't apply. ``on_device`` adds the checks that build the model on its mesh; ``check_reuse``
     adds a back-to-back ``TrainingJob`` lifecycle check with ``release_metal_env()`` between jobs."""
@@ -250,8 +251,8 @@ def verify_model(
         covering, selected_preset, model_provider, model_options, model_type
     )
     raw_device_config = (
-        _thaw(selected_preset.config.get("device_config") or {})
-        if selected_preset is not None
+        _thaw(selected_preset.device)
+        if selected_preset is not None and selected_preset.device
         else {"mesh_shape": [1, 1]}
     )
 
@@ -311,17 +312,15 @@ def verify_model(
     _run(checks, "the layout reads every tensor", every_tensor_read)
 
     def tensor_parallel() -> str:
-        tp_presets = [p for p in covering if p.config.get("device_config", {}).get("enable_tp")]
+        tp_presets = [p for p in covering if p.device.get("enable_tp")]
         if not tp_presets:
             raise _NotApplicable("no preset of the model uses tensor parallel")
         sizes = set()
         for p in tp_presets:
-            tp_device = read_device({"training_config": {}, "device_config": _thaw(p.config["device_config"])})
+            tp_device = read_device({"training_config": {}, "device_config": _thaw(p.device)})
             tp_mesh = plan_mesh(tp_device)
-            p_tf = p.config.get("transformer_config") or {}
             p_provider = p.model_provider or provider_name
-            preset_model = ((p.config.get("training_config") or {}).get("sft_config") or {}).get("model") or {}
-            if "options" in preset_model:
+            if "options" in p.model:
                 p_options = _thaw(p.model_options)
             elif p.model_provider is None or p.model_provider == provider_name:
                 p_options = _thaw(provider_options)
@@ -332,10 +331,10 @@ def verify_model(
                 name=hf_dir,
                 max_sequence_length=max_sequence_length,
                 options=p_options,
-                model_type=p_tf.get("model_type", model_type),
-                runner_type=p_tf.get("runner_type"),
+                model_type=p.model_type if p.model_type is not None else model_type,
+                runner_type=p.runner_type,
                 lora=None,
-                embedding_placement=p_tf.get("embedding_placement"),
+                embedding_placement=p.embedding_placement,
             )
             check_model_options(p_settings)
             build_model_provider(p_settings, tp_mesh)
@@ -352,12 +351,11 @@ def verify_model(
 
         for p in covering:
             sft: dict[str, Any] = {"data": {"provider": "sst2"}}
-            preset_model = ((p.config.get("training_config") or {}).get("sft_config") or {}).get("model") or {}
             model_block: dict[str, Any] = {}
             if p.model_provider is None and provider_name != "hf":
                 model_block["provider"] = provider_name
             if (
-                "options" not in preset_model
+                "options" not in p.model
                 and provider_options
                 and (p.model_provider is None or p.model_provider == provider_name)
             ):
@@ -366,7 +364,7 @@ def verify_model(
                 sft["model"] = model_block
             if p.method == "lora":
                 sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets) or ["q_proj"]}
-            optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in p.optimizer}
+            optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in p.optimizer_config}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.
             for source in dict.fromkeys([model_name, source_dir] if p.hf_config else [model_name]):
                 job = {
@@ -741,9 +739,9 @@ def _reuse_checks(
         if base_settings.embedding_placement is not None:
             transformer["embedding_placement"] = base_settings.embedding_placement
         optimizer: dict[str, Any] = {"type": "AdamW", "lr": 1e-4}
-        if selected_preset is not None and selected_preset.optimizer:
-            optimizer = {k: v for k, v in {"lr": 1e-4}.items() if k not in selected_preset.optimizer}
-            optimizer.update(_thaw(selected_preset.optimizer))
+        if selected_preset is not None and selected_preset.optimizer_config:
+            optimizer = {k: v for k, v in {"lr": 1e-4}.items() if k not in selected_preset.optimizer_config}
+            optimizer.update(_thaw(selected_preset.optimizer_config))
         training_cfg: dict[str, Any] = {
             "model_source": hf_dir,
             "seed": 0,
@@ -754,10 +752,8 @@ def _reuse_checks(
             "optimizer": optimizer,
             "sft_config": sft,
         }
-        if selected_preset is not None:
-            preset_precision = (selected_preset.config.get("training_config") or {}).get("precision")
-            if preset_precision is not None:
-                training_cfg["precision"] = _thaw(preset_precision)
+        if selected_preset is not None and selected_preset.precision:
+            training_cfg["precision"] = _thaw(selected_preset.precision)
         config = {
             "training_config": training_cfg,
             "transformer_config": transformer,
