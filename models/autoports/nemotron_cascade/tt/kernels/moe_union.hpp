@@ -30,6 +30,27 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         noc_async_read_barrier();
     }
 #endif
+#ifdef UNION_SHARED
+    cb_reserve_back(59, 30);
+    auto publish_shared = [&]() {
+        if (core >= shared_worker && core < shared_worker + 30) {
+            cb_wait_front(6, 1);
+            const auto src = get_read_ptr(6);
+            const auto dst = get_write_ptr(59) + 2048 * (core - shared_worker);
+            for (uint32_t i = 0; i < 84; i++) {
+                const auto peer = (i + core) % 84;
+#if BATCH_SIZE == 16
+                noc_async_write(src, peer_addr(peer, dst), 1024);
+#else
+                noc_async_write(src, peer_addr(peer, dst), BATCH_SIZE * 32);
+                noc_async_write(src + 512, peer_addr(peer, dst + 512), BATCH_SIZE * 32);
+#endif
+            }
+            noc_async_write_barrier();
+            cb_pop_front(6, 1);
+        }
+    };
+#endif
     if (core < 4) {
         cb_wait_front(10, 1);
         exchange(core, get_read_ptr(10), get_write_ptr(12) + 4096 * core, 4096);
@@ -44,6 +65,9 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
     if (core < BATCH_SIZE * 4) {
         gate_candidates(core % 4, core / 4);
     }
+#if UNION_SHARED == 1
+    publish_shared();
+#endif
     barrier(core);
     const uint32_t scores = scratch + 512;
 #else
@@ -68,6 +92,9 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         exchange(core, scratch + 64, gates + 320 * core, 320);
 #endif
     }
+#if UNION_SHARED == 2 || (UNION_SHARED == 1 && !defined(SPLIT_GATE))
+    publish_shared();
+#endif
     barrier(core);
     cb_reserve_back(14, 1);
     const uint32_t schedule = get_write_ptr(14);
@@ -79,7 +106,12 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
 #endif
         auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         uint32_t count = 0;
-        for (uint32_t word = 0; word < 5; word++) {
+#ifdef UNION_SHARED
+        constexpr uint32_t words = 4;
+#else
+        constexpr uint32_t words = 5;
+#endif
+        for (uint32_t word = 0; word < words; word++) {
             uint32_t mask = 0;
 #ifdef OMIT_PADDING
             // Shared slices 128 and 129 are unconditional. Even an
@@ -103,6 +135,12 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             }
         }
         out[0] = (count + union_slices - 1) / union_slices;
+#ifdef UNION_SHARED
+        // Even an empty capture runs one (shared-only) final wave.
+        if (count == 0) {
+            out[0] = 1;
+        }
+#endif
 #ifdef TRIM_UNION
         // Record the number of real slices in the last group separately.
         // The expert list occupies at most entries 1..130.
@@ -114,7 +152,13 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
 #endif
         exchange(core, scratch, schedule, 576);
     }
+#if UNION_SHARED == 3
+    publish_shared();
+#endif
     barrier(core);
+#ifdef UNION_SHARED
+    cb_push_back(59, 30);
+#endif
     stamp(4);
     const auto* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(schedule);
     cb_push_back(14, 1);

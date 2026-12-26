@@ -70,6 +70,7 @@ def run(
     union_wave=None,
     trim_union=None,
     union_gate=None,
+    union_shared=0,
     omit_padding=False,
     read_noc0=True,
     prompt_groups=False,
@@ -142,6 +143,11 @@ def run(
         specs[5] = (90, ttnn.bfloat16)
         specs[3] = (84, ttnn.bfloat16)
         specs[15] = (90, ttnn.bfloat16)
+    if union_shared:
+        assert union_shared in (1, 2, 3) and union_wave == 2 and trim_union and batch in (2, 4, 6, 8, 16)
+        assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
+        specs[51] = (30, ttnn.bfloat16)
+        specs[59] = (30, ttnn.bfloat16)
     if mode == "MAMBA":
         # One gate and one X/B/C or dt tile per worker. Use the space for
         # the complete input projection column while RMS is in flight.
@@ -386,6 +392,8 @@ def run(
     if omit_padding:
         assert batch in (2, 4, 6, 8, 16) and route_union and metadata is not None
         defines.append(("OMIT_PADDING", "1"))
+    if union_shared:
+        defines.append(("UNION_SHARED", str(union_shared)))
     if union_gate:
         assert route_union and batch in (2, 4, 6, 8, 16) and union_gate in (1, 2, 3)
         if union_gate & 1:

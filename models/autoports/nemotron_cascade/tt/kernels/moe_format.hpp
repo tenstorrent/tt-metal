@@ -21,3 +21,9 @@ constexpr uint32_t union_slices = 6;
 constexpr uint32_t union_slices = 8;
 #endif
 constexpr uint32_t union_width = union_slices * 15;
+
+#ifdef UNION_SHARED
+// Thirty workers outside both the four gate projections and the
+// (at most) 64 local selectors can start the shared branches early.
+constexpr uint32_t shared_worker = 64;
+#endif

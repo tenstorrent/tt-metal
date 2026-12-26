@@ -5,6 +5,20 @@
 
 inline void experts(uint32_t core) {
 #ifdef ROUTE_UNION
+#ifdef UNION_SHARED
+    if (core >= shared_worker && core < shared_worker + 30) {
+        const auto col = core - shared_worker;
+        const auto first = (128 + col / 15) * 1260 + col % 15;
+        for (uint32_t k = 0; k < 84; k += 12) {
+            fetch(3, get_arg_val<uint32_t>(16), first + 15 * k, 12, 15);
+        }
+    }
+    if (core < 84) {
+        for (uint32_t e = 128; e < 130; ++e) {
+            fetch(51, get_arg_val<uint32_t>(17), e * 1260 + core, 15, 84);
+        }
+    }
+#endif
     cb_wait_front(14, 1);
     const auto* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(14));
     for (uint32_t group = 0; group < plan[0]; group++) {

@@ -94,6 +94,16 @@ inline void expert_math(uint32_t core) {
     if (core >= 96) {
 #else
     constexpr uint32_t up_width = union_width;
+#ifdef UNION_SHARED
+    if (core >= shared_worker && core < shared_worker + 30) {
+        product<2, 3, 84, 4>();
+        relu_tile_init();
+        relu_tile(0);
+        mul_binary_tile_init();
+        row_mul(0, 0, 0);
+        emit();
+    }
+#endif
     if (core < 4) {
 #endif
         router_score();
@@ -141,6 +151,19 @@ inline void expert_math(uint32_t core) {
 #endif
 #ifdef TRIM_UNION
             product<5, 15, union_width, 5>(row > 0, false, width);
+#ifdef UNION_SHARED
+            if (row + 1 == groups) {
+                // Keep the very same accumulator. Slots 128,129 come
+                // after every routed slice even when a wave is full.
+                cb_wait_front(59, 30);
+                cb_wait_front(51, 30);
+                for (uint32_t j = 0; j < 30; ++j) {
+                    matmul_tiles(59, 51, j, j, 0);
+                }
+                cb_pop_front(59, 30);
+                cb_pop_front(51, 30);
+            }
+#endif
 #else
             product<5, 15, union_width, 5>(row > 0);
 #endif

@@ -15,7 +15,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, batch=16, padding=False, transport=False, depth=False):
+def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=False):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
@@ -40,10 +40,14 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False):
     ]
     if batch == 1:
         cases = [48, 60, 72, 84] if depth else list(range(5))
+    if shared:
+        assert batch > 1
+        cases = [0, 1, 2, 3]
     if padding:
-        assert batch == 16
-        cases = [False, True]
-        order = torch.randperm(16, generator=torch.Generator().manual_seed(4102))
+        assert batch == 16 or shared
+        if not shared:
+            cases = [False, True]
+        order = torch.randperm(batch, generator=torch.Generator().manual_seed(4102))
         metadata = ttnn.to_device(host_tensor(mesh, torch.zeros(1, 32, dtype=torch.int32)), mesh)
     variants = {}
     if transport:
@@ -54,7 +58,9 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False):
     traces = []
 
     def step(cfg, profile=False):
-        if transport:
+        if shared:
+            tuning = dict(union_shared=cfg, omit_padding=True, metadata=metadata)
+        elif transport:
             tuning = {}
         elif padding:
             tuning = dict(omit_padding=cfg, metadata=metadata)
@@ -69,7 +75,7 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False):
             run(
                 mesh,
                 batch,
-                route_union=batch == 16,
+                route_union=batch > 1,
                 collective=variants[cfg] if transport else collective,
                 site=j % 2,
                 **tuning,
@@ -96,7 +102,7 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False):
             if padding:
                 # Identical but nonzero inputs model duplicate padded requests.
                 # Rows may be interspersed with active ones.
-                x[:16] = data[i, 126]
+                x[:batch] = data[i, 126]
                 x[order[:valid]] = data[i, ::4][:valid]
             else:
                 x[:valid] = data[i, ::4][:valid]
@@ -138,7 +144,7 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False):
             traces.append(trace)
         sizes = (16, 5, 0) if batch == 16 else (1, 0)
         if padding:
-            sizes = (16, 15, 8, 5, 2, 1, 0)
+            sizes = range(batch, -1, -1) if shared else (16, 15, 8, 5, 2, 1, 0)
         for valid in sizes:
             set_inputs(valid)
             step(cases[0])
@@ -165,11 +171,18 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--batch", type=int, choices=(1, 16), default=16)
+    parser.add_argument("--batch", type=int, choices=(1, 2, 4, 6, 8, 16), default=16)
     parser.add_argument("--padding", action="store_true")
     parser.add_argument("--transport", action="store_true")
     parser.add_argument("--depth", action="store_true")
+    parser.add_argument("--shared", action="store_true")
     args = parser.parse_args()
+    if args.shared:
+        if args.transport or args.batch == 1 or args.depth:
+            parser.error("Shared-slice study needs batched decode and default transport")
+        args.padding = True
+    elif args.batch not in (1, 16):
+        parser.error("Intermediate batch sizes require --shared")
     if args.depth and (args.batch != 1 or args.padding or args.transport):
         parser.error("The shared depth probe needs --batch 1 and no other options")
     torch.set_num_threads(4)
@@ -181,6 +194,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev, args.batch, args.padding, args.transport, args.depth)
+        test(dev, args.batch, args.padding, args.transport, args.depth, args.shared)
     finally:
         ttnn.close_mesh_device(dev)
