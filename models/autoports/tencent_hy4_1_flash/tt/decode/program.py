@@ -328,6 +328,7 @@ class Decode:
         add("dec_root_dm.cpp", [r.root], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("dec_root_c.cpp", [r.root], lambda c: [], cc([0]))
         add("dec_topk_dm.cpp", [r.topk], lambda c: [], dm(1, 0))
+        add("dec_topk_half.cpp", [r.topk], lambda c: [], dm(0, 1))
         add("dec_topk_c.cpp", [r.topk], lambda c: [], cc([0]))
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))

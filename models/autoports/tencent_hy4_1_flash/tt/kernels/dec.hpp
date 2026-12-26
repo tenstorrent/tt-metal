@@ -27,7 +27,7 @@ constexpr uint32_t S_Q = 32, S_PAIR = 48, S_OL = 64, S_GU = 80, S_MX = 96, S_ID 
 constexpr uint32_t S_K = 16, S_IN = 144, S_IN2 = 160, S_P = 176, S_EI = 416, S_NX = 432, S_ITEM = 448;                     // owner
 constexpr uint32_t S_O = 192, S_FAB = 208;                                                                               // lane (FAB: 4 chips)
 constexpr uint32_t S_G = 272, S_XG = 288, S_QIN = 304, S_LX = 320, S_IDS = 336, S_MSG = 352, S_BW = 384, S_BEST = 464;     // root
-constexpr uint32_t S_SC = 368;                                                                                           // topk
+constexpr uint32_t S_SC = 368, S_HALF = 384;                                                                                         // topk
 constexpr uint32_t S_SRC = 480, S_H = 496;
 // DEC_BAIL (tests): a wait longer than this many cycles notes (counter address, wanted, had) once per RISC and goes on
 constexpr uint32_t STUCK = 0x200;      // [who] x 16 B
@@ -63,7 +63,7 @@ constexpr uint32_t C_F = 0, C_N = 8192, CONST_BYTES = 8704;                    /
 constexpr uint32_t GI = 0x6000, FI = 0x9000, O = 0xF000, GS = 0x10000, FS = 0x11000, T = 0x12000, QIN = 0x16000, LX = 0x17000, IDSRC = 0x17C00, MSG = 0x17D00, HCB = 0x18000,
                    BW = 0x1A000, BEST = 0x1A400, BESTS = 0x1A440, TOK = 0x1A480, LINE = 0x1A4C0, RT = 0x1A800, HIST = 0x1B000, QWS = 0x20000;   // HIST: the last 1024 tokens by feed number. HCB: per item, base[8] and scale[2] of the next mix
 // topk core
-constexpr uint32_t SCORES = 0x6000, TB = 0x7000, TO = 0x8000, TIDS = 0x9000, TBIAS = 0xA000;       // TBIAS: 2048 per MoE layer
+constexpr uint32_t SCORES = 0x6000, TB = 0x7000, TO = 0x8000, TIDS = 0x9000, THALF = 0x9800, TBIAS = 0xA000;       // TBIAS: 2048 per MoE layer
 // lanes
 constexpr uint32_t LS = 0x6000, PKT = 3072, PART = 128;
 }  // namespace dec
