@@ -11,7 +11,7 @@
 // KV ring halves this core has finished with -> the broadcaster
 Popped* kvpop;
 inline void kv_ack() {
-    while (kvpop->get() / 32 >= (kv_half + 1) * KV_HALF) {
+    while (!(DBG & 1024) && kvpop->get() / 32 >= (kv_half + 1) * KV_HALF) {
         inc_xy(bcast, get_semaphore(SEM_KACK0 + (kv_half & 1)));
         kv_half++;
     }
@@ -93,7 +93,7 @@ void attention(uint32_t l, uint32_t h, bool glob) {
             inc_xy(xy[att[role + 2]], get_semaphore(SEM_MRDY));
         }
         for (uint32_t b = 0; b < n; ++b) {
-            while (*sem_ptr(SEM_KVN) < kx + 1) {
+            while (!(DBG & 1024) && *sem_ptr(SEM_KVN) < kx + 1) {  // DBG 1024: nobody sends blocks
                 kv_ack();
                 invalidate_l1_cache();
             }

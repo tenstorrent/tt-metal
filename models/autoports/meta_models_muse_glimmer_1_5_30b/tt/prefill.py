@@ -330,7 +330,7 @@ class Prefill:
         assert self.layers == list(range(l0, l0 + nl))
         ctrl = self.rm(torch.zeros(1, 1, plan.NH, plan.ctrl_bytes // 4, dtype=torch.int32), ttnn.uint32)
         lst = self.rm(torch.zeros(1, 1, 1, self.list_words(plan), dtype=torch.int32), ttnn.uint32)
-        d = {"PF_R": R, "NH": plan.NH, "NL": nl, "PF_L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
+        d = {"PF_R": R, "NH": plan.NH, "NL": nl, "PF_L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half, "KV_CHAIN": int(os.environ.get("PF_CHAIN", 1)),
              "KV_SLOTS": 2 * plan.kv_half, "CTRL_BYTES": plan.ctrl_bytes, "LIST_BYTES": self.list_words(plan) * 4, "PROF": int(prof),
              "PF_CTX": 0, "TAPS": int(self.draft is not None), "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
