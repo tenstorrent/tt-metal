@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// SDPA core i of KV head x, compute: per q head e = exp(q @ k^T) * mask over its blocks, e @ v and the row sums of the same rounded e.
+// SDPA core i of KV head x, compute: per q head e = exp(q @ k^T), 0 where masked, over its blocks, e @ v and the row sums of the same rounded e.
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/mask.hpp"
 void kernel_main() {
     const uint32_t x = get_arg_val<uint32_t>(0), i = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::KV, d::A16);
@@ -30,9 +31,9 @@ void kernel_main() {
                 for (uint32_t t = 0; t < 4; ++t) {
                     copy_tile(d::A16, d::S_MASK + 4 * b + t, 4 + t);
                 }
-                c::mul(0, 4, 0);
-                for (uint32_t t = 1; t < 4; ++t) {
-                    mul_binary_tile(t, 4 + t, t, c::TOP);
+                apply_mask_init();
+                for (uint32_t t = 0; t < 4; ++t) {
+                    apply_mask(t, 4);
                 }
                 c::begin_pack();
                 c::put(d::A16, d::S_E + 4 * b, 4);
