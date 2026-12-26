@@ -10,7 +10,9 @@ import torch
 
 
 @torch.inference_mode()
-def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compact=False, counted=False):
+def exercise(
+    mesh, index, length, benchmark, prefix=False, read_noc0=True, compact=False, counted=False, broadcast=False
+):
     from transformers import DynamicCache
 
     import ttnn
@@ -45,7 +47,18 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compa
     metadata = ttnn.from_torch(meta, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
     def run(timer=None):
-        mamba_prefill.run(mesh, inp, out, aux, metadata, capacity, read_noc0=read_noc0, compact=compact, timing=timer)
+        mamba_prefill.run(
+            mesh,
+            inp,
+            out,
+            aux,
+            metadata,
+            capacity,
+            read_noc0=read_noc0,
+            compact=compact,
+            broadcast_prefix=broadcast,
+            timing=timer,
+        )
 
     def download(t):
         return torch.stack([ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(t)])
@@ -96,7 +109,9 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compa
             tags = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             start = upload(mesh, projected[:, begin:end], True)
             result = upload(mesh, torch.zeros(4, n, 1024), True)
-            mamba_prefill.run(mesh, start, result, saved, tags, n, read_noc0=read_noc0, compact=compact)
+            mamba_prefill.run(
+                mesh, start, result, saved, tags, n, read_noc0=read_noc0, compact=compact, broadcast_prefix=broadcast
+            )
             return download(result).float().reshape(4, n, 1024).transpose(0, 1).reshape(n, 4096)
 
         first = part(0, split, save=3)
@@ -139,7 +154,17 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=True, compa
             labels = torch.zeros(1, 32, dtype=torch.int32)
             labels[0, : len(fields)] = torch.tensor(fields)
             tags = ttnn.from_torch(labels, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-            mamba_prefill.run(mesh, source, target, saved, tags, physical, read_noc0=read_noc0, compact=compact)
+            mamba_prefill.run(
+                mesh,
+                source,
+                target,
+                saved,
+                tags,
+                physical,
+                read_noc0=read_noc0,
+                compact=compact,
+                broadcast_prefix=broadcast,
+            )
             return download(target).reshape(4, physical, 1024)
 
         for n in (1, 2, 31, 32, 33, 63, 64, 65, 66, 79, 95, 96, 97, 127, 128):
@@ -202,6 +227,7 @@ def main():
     p.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compare-noc", action="store_true")
     p.add_argument("--compare-compact", action="store_true")
+    p.add_argument("--compare-broadcast", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(3)
     dev = ttnn.open_mesh_device(
@@ -218,6 +244,11 @@ def main():
                 if args.compare_compact:
                     print("SSD compact", flush=True)
                     second = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, True, args.counted)
+                    for a, b in zip(first, second, strict=True):
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
+                if args.compare_broadcast:
+                    print("SSD compact with prefix broadcast", flush=True)
+                    second = exercise(dev, i, n, args.benchmark, args.prefix, args.read_noc0, True, args.counted, True)
                     for a, b in zip(first, second, strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
                 if args.compare_noc:

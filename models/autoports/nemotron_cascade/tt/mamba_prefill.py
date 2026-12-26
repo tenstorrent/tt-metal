@@ -5,7 +5,19 @@
 from pathlib import Path
 
 
-def run(mesh, projected, output, aux, metadata, length, *, read_noc0=True, compact=False, timing=None):
+def run(
+    mesh,
+    projected,
+    output,
+    aux,
+    metadata,
+    length,
+    *,
+    read_noc0=True,
+    compact=False,
+    timing=None,
+    broadcast_prefix=False,
+):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
     In the final block tail in 1..31 masks the remaining rows from the
@@ -95,6 +107,7 @@ def run(mesh, projected, output, aux, metadata, length, *, read_noc0=True, compa
                 defines=[("BATCH_SIZE", "1")]
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("COMPACT_SCAN", "1")] if compact else [])
+                + ([("PREFIX_BROADCAST", "1")] if broadcast_prefix else [])
                 + ([("COUNTED_SCAN", "1")] if length == 128 else [])
                 + ([("STAGE_TIMES", "1")] if timing is not None else []),
                 compile_time_args=[xy(i, i) for i in range(10)] if name == "writer" else [],

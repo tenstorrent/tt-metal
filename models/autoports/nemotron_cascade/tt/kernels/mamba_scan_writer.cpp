@@ -26,15 +26,26 @@ void kernel_main() {
             cb_wait_front(14, 1);
         } else if (core == 48) {
             cb_wait_front(16, 2);
+#ifdef PREFIX_BROADCAST
+            // Every half-head consumes the same pair of dt/prefix tiles.
+            exchange(core, get_read_ptr(16), get_write_ptr(17), 8192);
+#endif
         }
         barrier(core);
         stamp(2);
         if (core < 32) {
             // The delayed pops at the next barrier keep remote producers
             // from overwriting these single-tile buffers on the next chunk.
+#ifndef PREFIX_BROADCAST
             noc_async_read(peer_addr(48, get_read_ptr(16)), get_write_ptr(17), 8192);
+#endif
             noc_async_read(peer_addr(core, get_read_ptr(14)), get_write_ptr(15) + core * 2048, 2048);
-            for (uint32_t i = 0; i < 8; ++i) {
+            for (uint32_t lane = 0; lane < 8; ++lane) {
+#ifdef PREFIX_BROADCAST
+                const uint32_t i = (lane + core) % 8;
+#else
+                const uint32_t i = lane;
+#endif
                 const uint32_t peer = 32 + (i / 4) * 8 + (core / 16) * 4 + i % 4;
                 noc_async_read(peer_addr(peer, get_read_ptr(14)), get_write_ptr(15) + peer * 2048, 2048);
             }
@@ -78,7 +89,12 @@ void kernel_main() {
             cb_pop_front(16, 2);
         }
         if (core < 32) {
-            for (uint32_t peer = core & 16; peer < (core & 16) + 16; ++peer) {
+            for (uint32_t lane = 0; lane < 16; ++lane) {
+#ifdef PREFIX_BROADCAST
+                const uint32_t peer = (core & 16) + ((core + lane) % 16);
+#else
+                const uint32_t peer = (core & 16) + lane;
+#endif
                 noc_async_read(peer_addr(peer, get_read_ptr(20)), get_write_ptr(21) + peer * 2048, 2048);
             }
             noc_async_read_barrier();
@@ -97,7 +113,7 @@ void kernel_main() {
 #endif
             // CB27 is pushed after scan finishes updating this block's
             // FP32 carry. The next block cannot consume it until the
-            // writer has crossed the two following barriers.
+            // writer has crossed the next block's first barrier.
             const auto* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(24));
             const int32_t save = meta[4];
             if (save > 0 && meta[5] == static_cast<int32_t>((b + 1) * 32) && b + 1 < blocks) {
@@ -110,7 +126,12 @@ void kernel_main() {
             noc_async_write_barrier();
             cb_pop_front(27, 1);
         }
+#ifndef PREFIX_BROADCAST
         barrier(core);
+#endif
+        // The following block cannot overwrite CB20 before every worker
+        // finishes reading this block. Its scan waits for CB15 after the
+        // next grid barrier. No subsequent scan runs in the final block.
         if (core < 32) {
             cb_pop_front(20, 1);
             stamp(7);
