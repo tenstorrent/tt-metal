@@ -422,7 +422,10 @@ words, 1,876 cases, 512 to 262,143 groups before the token, among them one score
 | exchange, lists read, masks | fixed | their size | reading |
 
 One limit rests on the data: scores are compared by the bits of score + 96, so a score under -96 or one that is not a number would rank highest: 511 groups, but wrong ones. Seen so far: -9.7
-to 13.6. It stays as it is; the check that logits are finite would show the second case, nothing would show the first.
+to 13.6 (goldens, and their keys moved to long positions with noise; host arithmetic). It stays as it is; the check that logits are finite would show the second case, nothing would
+show the first. **This is an observation, not a proof: weights and norms alone do not exclude it.** The bound from them lies at -665 (layer 1) to -3020 (layer 25), and inputs chosen freely
+on the norms' spheres reach -152 to -725, below -96 in all 12 sparse layers (`tools/p_score_bound.py`; no text has to be able to give such inputs). So the stage test prints the lowest and
+highest score and fails at -96 (in work, from the job after 05:00Z on). The host cases of the table: `tests/test_p_ties.py`, with planted faults.
 
 No kernel counts its paths today, so "taken" is concluded from the prompts that have run. From now on every new path has a counter, and a test fails if it stays at 0.
 "p_paths" = tests/test_p_prompt.py on 125cdc9e685 (tt/prefill and p_* as in the evals' candidate), main moved it to the front, a condition for the evals; its limits, set before: short prompts and the repeated token as always
