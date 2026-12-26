@@ -14,6 +14,9 @@
                            ckernel::math::reset_counters(ckernel::p_setrwc::SET_D), TTI_STALLWAIT(ckernel::p_stall::STALL_PACK, ckernel::p_stall::WAIT_SFPU)))
 constexpr auto M2 = MathFidelity::HiFi2, M4 = MathFidelity::HiFi4;
 #define ONCE __attribute__((noipa))  // one copy of the code
+#ifndef ROUND_V
+#define ROUND_V 1  // V to the nearest bf16 on the SFPU; 0 leaves it to the packer
+#endif
 uint32_t B;
 inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 inline void stamp(uint32_t i) { PACK((ckernel::tensix_sync(), W32(B + STAMP_C)[i] = now())); }
