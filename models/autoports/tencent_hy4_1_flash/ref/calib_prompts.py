@@ -3,15 +3,15 @@
 """Calibration prompts for gptq.py: the served model answers them and its own tokens become the calibration text.
 
 No text of any eval we report may be fitted on, so none of these prompts comes from a benchmark, and none is a
-paraphrase of one: they are written here (the agent conversations are built from this repository's own files at the
-base commit). `check` searches every eval text on this machine for a shared 8-word run.
+paraphrase of one: they are written here. The agent prompts are sessions of several turns over this repository's files at
+the base commit: the model calls the tools and its commands run in a container without network (`Box`). `check` searches every eval text on this machine for a shared 8-word run.
 
   python calib_prompts.py check                                  # overlap, prompt tokens, generated-token estimate
   python calib_prompts.py serve --port 8000 --out <dir>          # answers, 16 at a time, ids as served
   python calib_prompts.py finish --out <dir> [--tokens 80000]    # sources.json (held-out own_* goldens appended)
 
 `serve` writes <dir>/replies/<id>/ per prompt and `finish` links them to <dir>/NN/ as `gptq.py calib` reads them (roles: 0 template, 1 user,
-2 assistant, 3 tool output) and is resumable: a prompt whose directory is already there is left alone. The reply is
+2 what the model generated, 3 tool output) and is resumable: a prompt whose directory is already there is left alone. The reply is
 asked for with /v1/completions on the rendered prompt's ids, so the ids are the served ones without a second
 tokenisation, and thinking is on at the card's setting (reasoning_effort high) except in the few prompts marked
 `think=False`. Sampling is the card's: temperature 0.9, top_p 1.0.
@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -292,76 +293,110 @@ SHORT = [  # thinking off in the request; short answers
 ]
 
 
-def agent_sessions():
-    """Agent conversations over this repository's files: a read or a shell command, its real output, then the model
-    continues. Content comes from the base commit, so nothing here is eval text."""
+AGENT_SYSTEM = ("You are a software engineering agent working in the repository at /workspace/tt-metal. Use the tools to look at the code "
+                "before you answer, keep changes small and run what can be run. There is no network, no compiler and no device.")  # fmt: skip
+AGENT = [  # each is a session of several turns: the model calls the tools, `Box` runs them, until it answers
+    "A colleague says that converting a tensor to bfloat8_b rounds every value towards zero. Check in tt_metal/impl/data_format whether that "
+    "is true and answer with the lines that decide it.",
+    "How many circular buffers can one kernel use, and where is that limit defined? I want the constant, not a guess, and I want to know "
+    "whether I may rely on it in new code. Start in tt_metal/api.",
+    "I want to log every ttnn operation a model calls, with its name and its shapes, without touching the model code. Does "
+    "ttnn/ttnn/decorators.py have a hook for that? Write a short example script under /workspace/tt-metal/examples_log that uses it.",
+    "In tt_metal/impl/dispatch/kernels/cq_dispatch.cpp some writes go through an uncached alias of the same L1 address and some do not. Find "
+    "the place where the go signal is written and explain the rule.",
+    "Write a new host-only test in the style of tests/didt/test_matmul_window.py for a 1D matmul that multicasts in0, with a window that "
+    "starts in the middle of the output, and say what the expected sizes are and why. ttnn cannot be imported here, so check the sizes by hand.",
+    ".github/scripts/utils/merge_kernel_tidy_plists.py drops duplicate diagnostics. Write a unittest file next to it that builds two small "
+    "plists with one shared and one distinct finding, run it, and tell me about any behaviour that surprised you.",
+    "Look at tests/perf/compare.py and tests/perf/golden.py. I need a case whose golden value is zero to be handled sensibly. Find out what "
+    "happens now, show it with a small script, and fix it if it is wrong.",
+    "Add an option `--json` to .github/scripts/deprecation_reaper.py that prints the overdue items as JSON in a dry run. Keep the normal "
+    "output unchanged and show me that the script still parses its arguments.",
+    "Which Python files under tools/triage define a class that inherits from another class in the same directory? Give me the list with the "
+    "line numbers, found with a script and not by eye.",
+    "tests/perf/runner.py seems to swallow some failures. Read it, tell me which errors would never reach the caller, and propose the smallest "
+    "change for the worst one. Do not apply it.",
+]  # fmt: skip
+BOX_PATHS = ("tt_metal/impl/data_format", "tt_metal/api", "tt_metal/impl/dispatch", "ttnn/ttnn", "tests/didt", "tt_py_test_utils_common",
+             "tech_reports/FlashAttention", ".github/scripts", "tests/perf", "tools/triage")  # fmt: skip
+BOX_IMAGE = "sweb.base.py.x86_64:latest"  # on this machine already; only its Python, git and shell are used, no task's files
+TURNS, SESSION = 14, 12000  # an agent session ends after this many replies or tokens
 
-    def sh(cmd):
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, errors="replace", cwd=texts.REPO)
-        return (r.stdout or r.stderr).strip()
 
-    def head(path, a, b):
-        s = texts.repo_file(path)
-        if s is None:
-            return None
-        lines = s.split("\n")[a - 1 : b]
-        return "\n".join(f"{a + i}\t{x}" for i, x in enumerate(lines))
+class Box:
+    """A container of its own for one session: no network, no mount, no capabilities, the repository's files at the base commit copied in,
+    without those the golden and test texts were made of. The model's commands run only in here."""
 
-    system = ("You are a software engineering agent working in the repository at /workspace/tt-metal. Use the tools "
-              "to look at the code before you answer, keep changes small and say what you would run to check them.")
-    specs = [
-        ("tt_metal/impl/data_format/bfp_simd.hpp", 14, 90,
-         "A colleague says that converting a tensor to bfloat8_b rounds every value towards zero. Check in the "
-         "repository whether that is true and answer with the lines that decide it.",
-         "grep -rnE \"round|ties\" tt_metal/impl/data_format/bfp_simd.hpp | head -20"),
-        ("tt_metal/api/tt-metalium/workload/legacy/circular_buffer_constants.h", 5, 36,
-         "How many circular buffers can one kernel use, and where is that limit defined? I want the constant, not a "
-         "guess, and I want to know whether I may rely on it in new code.",
-         "grep -rln \"NUM_CIRCULAR_BUFFERS\" tt_metal/api | head -10"),
-        ("ttnn/ttnn/decorators.py", 305, 385,
-         "I want to log every ttnn operation a model calls, with its name and its shapes, without touching the model "
-         "code. Does ttnn have a hook for that, and what does the command queue context manager do to it?",
-         "grep -rnE \"def (register_pre_operation_hook|register_post_operation_hook|command_queue)\" ttnn/ttnn/decorators.py"),
-        ("tt_metal/api/tt-metalium/data_formats/bfloat16.hpp", 5, 70,
-         "Does the host-side bfloat16 class in this repository round to nearest even, and what happens to a value "
-         "exactly halfway? Show me the code, not the documentation.",
-         "grep -rnE \"truncate|tie|from_float\" tt_metal/api/tt-metalium/data_formats/bfloat16.hpp | head -15"),
-        ("ttnn/ttnn/operations/normalization.py", 6, 80,
-         "Where does ttnn decide the core grid and the block sizes for a sharded layer norm, and what does it assume "
-         "about the shard layout? Start from the Python side.",
-         "grep -rn \"def \" ttnn/ttnn/operations/normalization.py | head -20"),
-        ("tech_reports/FlashAttention/FlashDecode.md", 100, 120,
-         "Explain how flash decode splits the KV cache across cores in this repository's own description, and what "
-         "the reduction at the end costs.",
-         "ls tech_reports/FlashAttention"),
-        ("tt_metal/impl/dispatch/kernels/cq_dispatch.cpp", 1150, 1215,
-         "In the dispatcher, some writes go through an uncached alias of the same L1 address and some do not. Find "
-         "the place where the go signal is written and explain the rule.",
-         "grep -rn \"uncached\" tt_metal/impl/dispatch/kernels/cq_dispatch.cpp | head -15"),
-        ("tests/didt/test_matmul_window.py", 5, 60,
-         "Write a new host-only test in the style of this file for a 1D matmul that multicasts in0, with a window "
-         "that starts in the middle of the output, and say what the expected sizes are and why.",
-         "ls tests/didt | head -20"),
-    ]
+    def __init__(self, name):
+        self.name = f"hy41-calib-{os.getpid()}-{name}"
+        run = ["docker", "run", "-d", "--rm", "--name", self.name, "--network", "none", "--memory", "2g", "--cpus", "1", "--cpuset-cpus",
+               "5-7,13-15", "--pids-limit", "256", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "1000:1000",
+               "--tmpfs", "/workspace:mode=1777,size=200m", "--entrypoint", "sleep", "--pull", "never", BOX_IMAGE, "3000"]  # fmt: skip
+        subprocess.run(run, check=True, capture_output=True, timeout=120)
+        try:
+            tar = subprocess.run(["git", "-C", texts.REPO, "archive", "--prefix=tt-metal/", texts.BASE, *BOX_PATHS], check=True, capture_output=True).stdout
+            subprocess.run(["docker", "exec", "-i", self.name, "tar", "x", "-C", "/workspace"], input=tar, check=True, capture_output=True, timeout=120)
+            used = [x[0] for x in texts.LONG_FILES]
+            long = f"{os.path.dirname(texts.GOLD)}/own/own_131k_prompt.json"
+            used += json.load(open(long))["files"] if os.path.exists(long) else []
+            self.sh("rm -f " + " ".join(f"'{p}'" for p in used))
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+
+    def sh(self, cmd, stdin=None):
+        r = subprocess.run(["docker", "exec", "-i", "-w", "/workspace/tt-metal", self.name, "timeout", "30", "bash", "-c", cmd],
+                           input=(stdin or "").encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)  # fmt: skip
+        return r.returncode, r.stdout.decode(errors="replace")
+
+    def run(self, name, a):
+        try:
+            if name == "bash":
+                rc, out = self.sh(a["command"])
+                out = out if len(out) < 5000 else out[:2500] + "\n[...]\n" + out[-2300:]
+                return out + (f"\n[exit code {rc}]" if rc else "") or "[no output]"
+            path = a["path"]
+            rc, text = self.sh('cat -- "$(cat)"', path)
+            if rc:
+                return f"Error: cannot read {path}"
+            if name == "read_file":
+                lines, lo = text.splitlines(), max(1, int(a.get("start") or 1))
+                hi = min(int(a.get("end") or lo + 119), lo + 159, len(lines))
+                return "\n".join(f"{i}\t{lines[i - 1]}" for i in range(lo, hi + 1)) + f"\n[{len(lines)} lines in the file]"
+            if name == "edit_file":
+                n = text.count(a["old"]) if a["old"] else 0
+                if n != 1:
+                    return f"Error: the old text occurs {n} times, it must occur once"
+                rc, out = self.sh('IFS= read -r p; cat > "$p"', path + "\n" + text.replace(a["old"], a["new"]))
+                return f"Edited {path}" if rc == 0 else f"Error: {out}"
+            return f"Error: there is no tool {name}"
+        except (KeyError, ValueError, TypeError) as e:
+            return f"Error: bad arguments ({type(e).__name__}: {e})"
+        except subprocess.TimeoutExpired:
+            return "Error: timed out"
+
+
+Q = ":opensource"
+
+
+def calls_of(text):
+    """The tool calls of a reply in the template's format: [(name, arguments)]"""
     out = []
-    for i, (path, a, b, ask, cmd) in enumerate(specs, 1):
-        body, shown = head(path, a, b), sh(cmd)
-        if body is None or not shown:
-            print("agent prompt skipped, not in the base commit:", path)
-            continue
-        n = 2 * i
-        msgs = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": ask},
-            {"role": "assistant", "reasoning_content": f"Let me look for it in the repository first.", "content": "",
-             "tool_calls": [call("bash", n - 1, command=cmd)]},
-            tool(n - 1, shown[:1500]),
-            {"role": "assistant", "reasoning_content": "Now I will read the file itself.", "content": "",
-             "tool_calls": [call("read_file", n, path=f"/workspace/tt-metal/{path}", start=a, end=b)]},
-            tool(n, body),
-        ]
-        out.append(dict(kind="agent", think=True, cap=1600, messages=msgs, tools=texts.TOOLS))
+    for c in re.findall(f"<tool_call{Q}>(.*?)</tool_call{Q}>", text.split(f"</think{Q}>")[-1], re.S):
+        args = re.findall(f"<arg_key{Q}>(.*?)</arg_key{Q}>\\s*<arg_value{Q}>(.*?)</arg_value{Q}>", c, re.S)
+        out.append((c.split(f"<arg_key{Q}>")[0].strip(), dict(args)))
     return out
+
+
+def tool_turn(tok, calls, results):
+    """The template's text between the end of an assistant turn with these calls and the model's next token."""
+    m = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "", "tool_calls": [call(n, i, **a) for i, (n, a) in enumerate(calls)]},
+         *(tool(i, r) for i, r in enumerate(results))]  # fmt: skip
+    s = tok.t.apply_chat_template(m, tools=texts.TOOLS, chat_template=tok.template, tokenize=False, add_generation_prompt=True)
+    return tok.t.encode(s[s.index(f"<｜hy_start{Q}｜>tool<｜hy_middle{Q}｜>") :], add_special_tokens=False)
 
 
 def prompts():
@@ -370,7 +405,7 @@ def prompts():
     p += [u(t, 3000, "biology") for t in BIOLOGY]
     p += [u(t, 3000, "maths") for t in MATHS]
     p += [u(t, 2400, "code") for t in CODE]
-    p += agent_sessions()
+    p += [dict(u(t, 2000, "agent", system=AGENT_SYSTEM), tools=texts.TOOLS) for t in AGENT]
     p += [u(t, 1800, f"general/{k}") for k, t in GENERAL]
     p += [u(t, 1800, f"lang/{k}") for k, t in LANG]
     p += [u(t, 400, "short", think=False) for t in SHORT]
@@ -455,28 +490,41 @@ def serve(out, port, concurrency, temperature, top_p, tokens=0):
         c = post(port, dict(model=MODEL, prompt=probe, max_tokens=1, temperature=0.0, return_token_ids=True), 600)
         assert c.get("token_ids"), "the server did not return token ids (needs vLLM's return_token_ids)"
         assert c.get("prompt_token_ids") in (None, probe), "the server used other prompt ids than the ones sent"
-    lock_tokens = [0]
+    total, lock = [0], threading.Lock()
+    tok.end = tok.t.convert_tokens_to_ids(f"<｜hy_end{Q}｜>")
 
     def one(p):
-        ids = render(tok, p)
-        c = post(port, dict(model=MODEL, prompt=ids.tolist(), max_tokens=p["cap"], temperature=temperature,
-                            top_p=top_p, return_token_ids=True), 3600)  # fmt: skip
-        o = c["token_ids"]
-        assert c.get("prompt_token_ids") in (None, ids.tolist()), f"{p['id']}: the server used other prompt ids"
-        assert o, f"{p['id']}: empty reply"
-        whole = np.concatenate([ids, np.array(o, dtype=np.int64)])
-        roles = np.concatenate([tok.roles(ids), np.full(len(o), 2, np.int8)])
+        ids = render(tok, p).tolist()
+        seq, roles, n, turns = list(ids), np.where(tok.roles(np.array(ids)) == 1, 1, 0).tolist(), 0, 0
+        box = Box(p["id"]) if p["tools"] else None
+        try:
+            while True:
+                c = post(port, dict(model=MODEL, prompt=seq, max_tokens=p["cap"], temperature=temperature, top_p=top_p, return_token_ids=True), 3600)  # fmt: skip
+                o = c["token_ids"]
+                assert c.get("prompt_token_ids") in (None, seq), "the server used other prompt ids"
+                assert o, "empty reply"
+                seq, roles, n, turns = seq + o, roles + [2] * len(o), n + len(o), turns + 1
+                calls = calls_of(tok.t.decode(o, skip_special_tokens=False)) if box and c["finish_reason"] != "length" else []
+                if not calls or turns >= TURNS or len(seq) >= SESSION:
+                    break
+                end = [] if o[-1] == tok.end else [tok.end]  # the closing token, where the server leaves it out
+                more = end + tool_turn(tok, calls, [box.run(*x) for x in calls])
+                seq, roles = seq + more, roles + [0] * len(end) + [3] * (len(more) - len(end))
+        finally:
+            if box:
+                box.close()
         d = f"{out}/replies/{p['id']}.tmp"
         os.makedirs(d, exist_ok=True)
-        np.save(f"{d}/tokens.npy", whole)
-        np.save(f"{d}/roles.npy", roles)
-        json.dump(dict(id=p["id"], kind=p["kind"], think=p["think"], T=len(whole), prompt=len(ids), reply=len(o),
+        np.save(f"{d}/tokens.npy", np.array(seq, dtype=np.int64))
+        np.save(f"{d}/roles.npy", np.array(roles, dtype=np.int8))
+        json.dump(dict(id=p["id"], kind=p["kind"], think=p["think"], T=len(seq), prompt=len(ids), reply=n, turns=turns,
                        finish_reason=c["finish_reason"], temperature=temperature, top_p=top_p),
                   open(f"{d}/source.json", "w"), indent=1)  # fmt: skip
         os.replace(d, f"{out}/replies/{p['id']}")
-        lock_tokens[0] += len(o)
-        print(f"{time.strftime('%H:%M:%S')} {p['id']:22s} prompt {len(ids):6d} reply {len(o):5d} "
-              f"({c['finish_reason']}); {lock_tokens[0]} generated in {time.time() - t0:.0f} s", flush=True)  # fmt: skip
+        with lock:
+            total[0] += n
+            print(f"{time.strftime('%H:%M:%S')} {p['id']:22s} prompt {len(ids):6d} generated {n:5d} in {turns} turns, {len(seq)} tokens "
+                  f"({c['finish_reason']}); {total[0]} generated in {time.time() - t0:.0f} s", flush=True)  # fmt: skip
 
     bad = []
     with ThreadPoolExecutor(concurrency) as ex:
@@ -487,8 +535,8 @@ def serve(out, port, concurrency, temperature, top_p, tokens=0):
                 bad.append((p["id"], f"{type(e).__name__}: {e}"))
     for i, e in bad:
         print("FAILED", i, e, flush=True)
-    print(f"{len(todo) - len(bad)} answered, {lock_tokens[0]} tokens in {time.time() - t0:.0f} s", flush=True)
-    return finish(out, tokens) if not bad else 1
+    print(f"{len(todo) - len(bad)} answered, {total[0]} tokens in {time.time() - t0:.0f} s", flush=True)
+    return finish(out, tokens) or bool(bad)  # what was answered is usable; a second call asks for the rest
 
 
 def link(out, k, src):
@@ -504,7 +552,7 @@ def link(out, k, src):
 
 def budget(have, tokens):
     """Which replies go into the calibration folder: one of each kind in turn until `tokens` is reached, the rest spare.
-    The fp32 pass of `gptq.py calib` costs about 2.6 ms per token and layer, so the whole set is the price of this."""
+    The fp32 pass of `gptq.py calib` costs about 2.0 ms per token and layer, so the whole set is the price of this."""
     if not tokens:
         return have, []
     left, take, n = {}, [], 0
@@ -534,7 +582,7 @@ def finish(out, tokens=0):
         link(out, k, f"{out}/replies/{d}")
         seqs.append(dict(seq=k, kind="generated", T=s["T"], held_out=False,
                          source=f"calib_prompts.py {s['id']} ({s['kind']}, thinking {'on' if s['think'] else 'off'}): "
-                                f"prompt {s['prompt']} tokens, reply {s['reply']} as served, {s['finish_reason']}, "
+                                f"prompt {s['prompt']} tokens, {s['reply']} generated in {s['turns']} turns, ids as served, {s['finish_reason']}, "
                                 f"temperature {s['temperature']} top_p {s['top_p']}"))  # fmt: skip
         k += 1
     for t in sorted(os.listdir(ROOT)):
@@ -573,7 +621,7 @@ if __name__ == "__main__":
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--words", type=int, default=8, help="check: the length of a forbidden word run")
     ap.add_argument("--tokens", type=int, default=0, help="finish: stop at about this many calibration tokens, one kind "
-                    "after the other (0: every reply; the fp32 pass costs about 2.6 ms per token and layer)")  # fmt: skip
+                    "after the other (0: every reply; the fp32 pass costs about 2.0 ms per token and layer)")  # fmt: skip
     a = ap.parse_args()
     if a.what == "check":
         sys.exit(check(a.words))

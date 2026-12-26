@@ -171,7 +171,7 @@ Where the KL of 0.0169 comes from, simulated on own_phys + own_bio (3234 of the 
 
 | Weights | KL mean | top-1 |
 |---|---|---|
-| A: as on the boards (dense bfp8, experts bfp4) | 0.0186 | 95.8 % |
+| A: as on the boards (dense bfp8, experts bfp4) | 0.0186 | 95.9 % |
 | E: only the experts bfp4, everything else fp32 | 0.0183 | 96.2 % |
 | C: everything bfp8 | 0.0019 | 98.9 % |
 
@@ -192,20 +192,23 @@ stopped the work. Layers above 11 are not in the table yet, and calibration and 
 weights will not.
 
 ### Calibration text: generated, never an eval's text (`calib_prompts.py`)
-No text of an eval we report may be fitted on, GPQA replies included, so the calibration text is generated: 80 prompts written here (34
-science and maths questions with long reasoning, 12 code, 8 agent conversations over this repository's files at the base commit, 12 general
+No text of an eval we report may be fitted on, GPQA replies included, so the calibration text is generated: 82 prompts written here (34
+science and maths questions with long reasoning, 12 code, 10 agent sessions over this repository's files at the base commit, 12 general
 knowledge over the MMLU categories, 10 in German, Chinese, Spanish and French, 4 with thinking off), answered by the served build itself at the
 card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the four), 16 at a time.
 - `calib_prompts.py check` searches every eval text on this machine and every golden text for a shared 8-word run: 18485 files, 6.06 M runs,
-  none shared. Three agent prompts and one doc range had to be changed for that: they read files that `long32k` also contains.
+  none shared by a prompt. It covers the frozen data under `<work>/evals`, not the user's whole dataset cache, and says little about the
+  three Chinese prompts (no spaces between words). Tool output and replies exist only after the run and are not checked yet.
 - `serve` asks `/v1/completions` on the rendered prompt's ids, so the ids are the served ones with no second tokenisation, and it probes the
   server with one 8-token request first. It is resumable per prompt (`<dir>/replies/<id>/`); `finish` numbers them for `gptq.py calib` and
   appends the own_* goldens flagged `held_out`, so `calib_data` never fits on them while `bound` can still measure on them.
-- 18046 prompt tokens, at most 184800 generated, about 150K expected: about 5 minutes of a 16-user server at 600 tokens/s.
-- The fp32 pass of `gptq.py calib` costs about 2.6 ms per token and layer (95 s per layer for 34K tokens, 6 threads on 3 cores), so 168K
-  tokens would be about 7 h and 80K about 3.5 h. `finish --tokens 80000` therefore takes one reply of each kind in turn until the budget is
-  reached and leaves the rest spare; the gain saturates with data (doubling it was worth 2%), the kind of text is what matters.
-- Tested end to end against a stand-in server (80 prompts, resume, a deleted sequence restored); never yet against the real build.
+- An agent session has up to 14 turns: the model's tool calls run in a container without network or mounts (`Box`), which holds the repository's
+  files at the base commit without those that `long32k` and own_131k contain. Only generated tokens are marked as the model's own.
+- 10861 prompt tokens; about 150K generated is a guess, about 5 minutes of a 16-user server at 600 tokens/s.
+- The fp32 pass of `gptq.py calib` costs about 2.0 ms per token and layer (91 s per layer for 45.8K tokens, held-out ones included, 6 threads
+  on 3 cores): about 2 h for 80K tokens plus the 12K of own_*, about 4 h for every reply. `finish --tokens 80000` takes one reply of each kind
+  in turn up to that size and leaves the rest spare. Doubling the older set gained 2%; whether that holds for this text is not measured.
+- Tested end to end against a stand-in server (82 prompts, tool calls, resume, renumbering); never yet against the real build.
 - `own_texts.py pair DIR ID=NAME` writes one generated reply twice, as the ids served and as its text tokenised again: the difference of
   their fp32 excess (`sampled.py`) is the share of the 0.032 nats that re-tokenising costs, the last part of that split still open.
 - `gptq.py table` compares the table `tt/weights/image.py` decodes the codes with against `gptq.cpp` on 4096 random inputs (524288 values,
