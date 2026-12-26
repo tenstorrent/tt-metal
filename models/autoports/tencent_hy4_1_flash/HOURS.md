@@ -8,3 +8,6 @@
 | Layer boundary, 1 user (reduce over 32 cores x 4 chips, norm, streams, next mix and norm, broadcast) | 1.0 | 0.25 | ~9 us | 17.9 us, correct (errors <= 2e-3, replicas identical). Excess: lane hand-out 1.2, sums sent 2.6, root sums 1.6, root scalars 2.5 (RISC copies), root send 1.4 |
 | MoE half-layer as part of the resident program (router, top-16, experts, shared expert, two reduces, boundary), one user, 4 chips | 1.5 | 0.35 | DRAM time of the item (about 60 us) | passes, 74.4 us per chained item, unoptimised; critical path: top-k 9.2, boundary 17, latent+router 7 |
 | Embedding, engram layer, dense MLP, LM head and device sampler as items of the resident program | 1.5 | 0.25 | - | all pass against goldens; KL of the head 3e-8; engram item 58 us, dense 69 us (unoptimised) |
+| Boundary: chips' packets as lane multicasts, product sums at half size, owners' message built in the SFPU | 0.5 | 0.15 | 8-10 us per item | attention item 94.5 -> 82 us, MoE item 71.5 -> 68.5 us; chips' exchange 7.7 -> 1.3 us, root's part 6 -> 3.5 us |
+| Engram rows to the root by plain writes instead of host multicasts | 0.1 | 0.1 | removes a NoC deadlock | see test_step eng |
+| Ring snapshots, serving backend on the one-user program | 0.5 | 0.1 | prefix reuse | copies exact (test_snapshots.py) |

@@ -1,4 +1,4 @@
-Status: current: one-user decode step, all item kinds in one resident program (MoE, dense, engram, embedding, head+sampler pass; attention K cores being integrated) | started at: 2026-12-26T00:19:00Z | next: whole layers chained, then all 42 layers and the vLLM backend | decode DRAM utilization (b1, 32K): not measured yet
+Status: current: whole sliding-window layers chained (attention item 82 us, MoE 68 us, embedding, head, sampler pass); engram rows through the root | started at: 2026-12-26T00:58:00Z | next: DSA item in the program, then all 42 layers and the vLLM backend | decode DRAM utilization (b1, 32K): not measured yet
 
 # Hy4.1-flash on QB2: report (in progress)
 
