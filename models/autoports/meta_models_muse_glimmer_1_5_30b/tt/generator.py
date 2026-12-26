@@ -227,7 +227,7 @@ class Generator:
         self.spec, context = None, None
         if os.environ.get("MUSE_SPECULATE") == "1":
             drafter = None
-            if os.environ.get("MUSE_DRAFTER", "0") == "1":  # without: cycles of one token (tests)
+            if os.environ.get("MUSE_DRAFTER", "1") == "1":  # 0: cycles of one token (tests)
                 c = cache_dir()
                 dw = DR.load_weights(mesh, self.ck.get("norm.weight").float(), c)
                 cache = [[KV.allocate(mesh, -(-num_blocks // L.BANKS) * L.BANKS) for _ in range(2)] for _ in range(DR.LAYERS)]

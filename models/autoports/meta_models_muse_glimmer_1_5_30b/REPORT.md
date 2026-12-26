@@ -58,6 +58,10 @@ tokens (tokens per cycle = accepted + 1, 95% interval over the questions): 2.78 
 Expected cycle 22-23 ms (verify of 16 rows 19.5 measured, drafter 2.65 from its design), so about 5.5 ms per token at 1 user against 14.2, 6.4 at
 2 users against 15, 8 at 4. Build: yes. The text of a request does not change: a draft is kept only if it is the token the plain sampler draws.
 
+**Snapshots were not sealed** (found 2026-12-26 04:52Z). Device jobs run from a snapshot of a commit, but kernels that include their headers as
+"models/autoports/...hpp" took them from the working tree, so until 2af886df0f5 a job could mix a commit's kernels with later headers. Fixed in
+tools/snapshot.sh. Every number of the final tables is measured again on the final build from a sealed snapshot.
+
 ## Work items (the status lines so far, for bringup/run_cost.py)
 - current item: design and platform probe, reference, vLLM stand-in and eval harness in parallel | started: 2026-12-25T22:50Z
 - current item: fused decode program, weight streams and FFN half | started: 2026-12-25T22:57Z
