@@ -33,15 +33,15 @@ def main(layer, T, text, repeats):
     gr, n = S.groups(R)
     with mesh("FABRIC_1D_RING", trace=40_000_000) as m:
         wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
-        down = F.dram(m, F.shared_down(layer), 16384)
+        down = F.dram(m, F.shared_down(layer) if layer else F.dense_down(), 16384)
         hc = Hc(ck)
         two = np.stack([F.boundary_constants(*hc.after(layer, a)) for a in (True, False)])
         consts = F.dram(m, np.repeat(two[None], 4, 0), 16384)
         f = F.Frame(m, T)
         f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
-        M = F.Mlp(f, layer, off)
+        M = F.Mlp(f, layer, off) if layer else F.Dense(f, off, 1)
         O = F.Oproj(f, layer, off, 21)
-        bias = F.dram(m, M.bias_image(layer, w), 16384)
+        images = M.images(F.dram(m, M.bias_image(layer, w), 16384)) if layer else M.images()
         e1 = F.Edge(f, O.out_at, O.end, M.m1.home, 23)
         e2 = F.Edge(f, M.out_at, M.end, F.IMG + F.MIMG, 11)
         mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
@@ -60,8 +60,21 @@ def main(layer, T, text, repeats):
                 b = by[r // (R // 4), core]
                 b[f.res : f.res + 4 * n * 4096] = np.ascontiguousarray(s4[:, r, j * n : j * n + n]).reshape(-1).view(np.uint8)
                 b[f.pp + 4096 : f.pp + 8192] = planes(post[r * 32 : r * 32 + 32].T).view(np.uint8)
+        def look():
+            """the residual [T, 4, 3072] and the next normed input as each chip has it, in tiles"""
+            x = f.st.read().view(np.uint8).reshape(4, 110, -1)
+            s1, h1 = np.zeros((4, R, 96, 1024), np.float32), np.zeros((4, R, 96, 1024), np.float32)
+            at1 = S.mm_home(R, 6, F.IMG + F.MIMG)
+            for r in range(R):
+                for j, core in enumerate(gr[r % (R // 4)]):
+                    s1[:, r, j * n : j * n + n] = np.ascontiguousarray(x[r // (R // 4), core, f.res : f.res + 4 * n * 4096]).view(np.float32).reshape(4, n, 1024)
+                for k in range(96):
+                    i, o = at1(r, k)
+                    h1[:, r, k] = wide(x[:, i, o : o + 2048])
+            return np.stack([untile(a) for a in s1], 1), h1
+
         t0 = time.perf_counter()
-        progs = [*O.programs(wt), *e1.programs(consts, 0, M.images(bias)), *M.programs(wt, down, off["expert_base"]), *e2.programs(consts, 1)]
+        progs = [*O.programs(wt), *e1.programs(consts, 0, images), *(M.programs(wt, down, off["expert_base"]) if layer else M.programs(wt, down)), *e2.programs(consts, 1)]
         print(f"RES {len(progs)} programs described in {(time.perf_counter() - t0) * 1e3:.0f} ms", flush=True)
         for rep in range(repeats):
             if rep:  # the counters only ever count up
@@ -75,16 +88,7 @@ def main(layer, T, text, repeats):
                     ttnn.synchronize_device(m)
             ttnn.synchronize_device(m)
             print(f"RES run {rep}: {(time.perf_counter() - t0) * 1e3:.2f} ms on the host's clock", flush=True)
-            x = f.st.read().view(np.uint8).reshape(4, 110, -1)
-            s1, h1 = np.zeros((4, R, 96, 1024), np.float32), np.zeros((4, R, 96, 1024), np.float32)
-            at1 = S.mm_home(R, 6, F.IMG + F.MIMG)
-            for r in range(R):
-                for j, core in enumerate(gr[r % (R // 4)]):
-                    s1[:, r, j * n : j * n + n] = np.ascontiguousarray(x[r // (R // 4), core, f.res : f.res + 4 * n * 4096]).view(np.float32).reshape(4, n, 1024)
-                for k in range(96):
-                    i, o = at1(r, k)
-                    h1[:, r, k] = wide(x[:, i, o : o + 2048])
-            got = np.stack([untile(a) for a in s1], 1)
+            got, h1 = look()
             e, same = rel(got, want), bool((h1 == h1[:1]).all())
             line = f"RES SUMMARY layer {layer} {text} T {T}, attention from the golden: residual {e.mean():.3e} mean, {e.max():.3e} max; the layer's update alone {np.linalg.norm(got - want) / np.linalg.norm(want - s0):.3e}; chips' next inputs equal {same}"
             if layer + 1 in (1, 2, 5, 11):
@@ -92,6 +96,23 @@ def main(layer, T, text, repeats):
             print(line, flush=True)
             if not (np.isfinite(e).all() and e.mean() < 0.05 and same):
                 bad.append(rep)
+        if layer == 0:  # the start of the model: token ids to streams and the first normed input
+            fs = F.Frame(m, T, l1=f.st.l1)
+            c0 = F.dram(m, np.repeat(F.boundary_constants(np.zeros(3072, np.float32), *hc.start(0, True))[None], 4, 0), 16384)
+            emb = ck.raw("model.embed_tokens.weight")
+            import torch
+            et = ttnn.from_torch(torch.from_numpy(emb.view(torch.int16).numpy().reshape(1, 1, -1, 3072).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
+            es = F.Edge(fs, None, F.IMG + 2 * F.MIMG + 65536, F.IMG + F.MIMG, 2)
+            st0 = F.Start(fs, es, et, 1)
+            st0.tokens(np.asarray(g.tokens[:T]).astype(np.int32))
+            for name, p, io in [*st0.programs(), *es.programs(c0, 0)]:
+                ttnn.generic_op(io, p)
+                ttnn.synchronize_device(m)
+            got, h1 = look()
+            e, n0 = rel(got, s0), rel(untile(h1[0]), st("attn_in"))
+            print(f"RES SUMMARY start, {text} T {T}: streams {e.max():.3e} max; first attention input {n0.mean():.3e} mean, {n0.max():.3e} max; chips equal {(h1 == h1[:1]).all()}", flush=True)
+            if not (e.max() < 1e-6 and n0.max() < 1e-2):
+                bad.append("start")
         # the same as a trace: no host between the programs. Its results are not looked at, only its time
         keep = f.st.read()[:, :, : F.IMG // 4]
         tid = ttnn.begin_trace_capture(m, cq_id=0)
