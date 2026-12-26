@@ -111,8 +111,9 @@ struct LaneTake {
                             const uint32_t w = arg(A_WXY + (me * 4 + h) * 4 + p);
                             noc_async_write_one_packet(a + h * 1024, at(w, WB + W_NUM + c * 1024), 1024);
                             noc_async_write_one_packet(a + 4096 + h * 64, at(w, WB + W_DEN + c * 64), 64);
-                            noc_semaphore_inc(at(w, WO), 1);
                         }
+                        noc_async_writes_flushed();  // a count may overtake its data
+                        for (uint32_t p = 0; p < 4; ++p) noc_semaphore_inc(at(arg(A_WXY + (me * 4 + h) * 4 + p), WO), 1);
                     }
                 }
             }

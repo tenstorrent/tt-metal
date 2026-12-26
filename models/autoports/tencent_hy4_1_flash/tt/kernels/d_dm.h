@@ -27,6 +27,11 @@ __attribute__((noinline)) inline void wait_for(uint32_t a, uint32_t v) {
     do { invalidate_l1_cache(); } while (!reached(a, v) && !gave_up(t0, a, v));
 }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
+// A count may overtake the data written just before it (they leave from different command buffers): first let the data leave
+inline void count_behind(uint64_t a) {
+    noc_async_writes_flushed();
+    noc_semaphore_inc(a, 1);
+}
 inline uint32_t groups_of(uint32_t own, uint32_t chip) { return (own + 3 - chip) >> 2; }  // groups < own with g % 4 == chip
 // to the same address on all K cores: data, then `flag` = v (from `fsrc`, a word of this RISC). self: this core is in box 1
 // one copy of the longer helpers: sliding-window and sparse kernels together must fit the kernel buffer
@@ -124,6 +129,7 @@ inline void send_columns(uint32_t B, uint32_t me, uint32_t half) {
             noc_async_write_one_packet(B + OOUT + row * 1024 + (h & 15) * 64, at(lane, dst + 4096 + (h & 3) * 64), 64);
         }
     }
+    noc_async_writes_flushed();  // a count may overtake its data
     for (uint32_t l = 0; l < 2; ++l) noc_semaphore_inc(at(arg(A_LXY + l), LB + L_OWN + 64), 1);
 }
 }  // namespace dsa

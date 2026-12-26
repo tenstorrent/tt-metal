@@ -50,8 +50,7 @@ D_ONCE inline void hist_again(const Win& c, const Mine& m) {
 }
 D_ONCE inline void send_hist() {
     noc_async_write(B + HOWN, kat(HUB, B + HIN + me * 1024), 1024);
-    noc_semaphore_inc(kat(HUB, B + C_HIST), 1);
-    noc_async_writes_flushed();
+    count_behind(kat(HUB, B + C_HIST));
 }
 inline void command(uint32_t type, uint32_t gen) {
     W(B + CMD)[1] = type;
@@ -70,7 +69,7 @@ void hub_cut(const Mine& m, uint32_t stamp) {
         take(SB);
         const uint32_t gen = rounds & 1, l0 = arg(A_LXY), LB = arg(A_L);
         noc_async_write(B + HSUM, at(l0, LB + LX2), 1024);
-        noc_semaphore_inc(at(l0, LB + L_OWN + 32), 1);
+        count_behind(at(l0, LB + L_OWN + 32));
         noc_async_write(B + HSUM, get_noc_addr(B + HXIN + (gen * 4 + chip) * 1024), 1024);
         ++rounds;
         for (uint32_t i = 0; i < 4; ++i) {
@@ -183,7 +182,7 @@ void hub_lists(uint32_t pos, uint32_t ownG, uint32_t stamp) {
         (void)x[0];
         const uint32_t l1 = arg(A_LXY + 1), LB = arg(A_L);
         noc_async_write(B + AXIN + (gen * 4 + chip) * AXS, at(l1, LB + LX3), 16 + CAP * 4);
-        noc_semaphore_inc(at(l1, LB + L_OWN + 48), 1);
+        count_behind(at(l1, LB + L_OWN + 48));
         uint32_t a[CAP], t = 0;
         ++axs;
         for (uint32_t i = 0; i < 4; ++i) {
@@ -306,14 +305,14 @@ void item(const Job& J) {
         if (me < 8) {
             const uint32_t lane = arg(A_LXY + (me & 1));
             for (uint32_t i = 0; i < 4; ++i) noc_async_write_one_packet(B + SUMOUT + i * 32, at(lane, LB + LX0 + chip * 512 + i * 128 + (me >> 1) * 32), 32);
-            noc_semaphore_inc(at(lane, LB + L_OWN), 1);
+            count_behind(at(lane, LB + L_OWN));
         } else if (me < 17) {
             noc_async_write_one_packet(B + SUMOUT, kat(HOME, B + HOMEIN + (me - 8) * 256), 256);
-            noc_semaphore_inc(kat(HOME, B + C_HOME), 1);
+            count_behind(kat(HOME, B + C_HOME));
         } else if (me < WCORE) {  // the token key, two halves
             if (mine) {
                 noc_async_write_one_packet(B + SUMOUT, kat(J.sub, B + TKIN + (me - 17) * 256), 256);
-                noc_semaphore_inc(kat(J.sub, B + C_TK), 1);
+                count_behind(kat(J.sub, B + C_TK));
             }
         } else if (me == WCORE) {  // head weights: value h in row h, for the 8 lanes of the even columns
             invalidate_l1_cache();
@@ -381,10 +380,10 @@ void item(const Job& J) {
         ao[0] = na;
         (void)ao[0];
         noc_async_write(B + SELOUT, kat(HUB, B + SELIN + me * SELS), 16 + ns * 4);
-        noc_semaphore_inc(kat(HUB, B + C_SEL), 1);
+        count_behind(kat(HUB, B + C_SEL));
         if (c.n) {
             noc_async_write(B + AMBOUT, kat(HUB, B + AMBIN + me * AMBS), 16 + na * 8);
-            noc_semaphore_inc(kat(HUB, B + C_AMB), 1);
+            count_behind(kat(HUB, B + C_AMB));
         }
         noc_async_writes_flushed();
         st[3] = get_timestamp_32b();  // lists sent
