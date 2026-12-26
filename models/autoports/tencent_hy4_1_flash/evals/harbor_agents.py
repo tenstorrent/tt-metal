@@ -11,7 +11,22 @@ DIFF = (
 )
 
 
+# Newer LiteLLM has a native extension that segfaults on the first call in Alpine (musl) task images; pinned for all
+# images so that every task runs the same client.
+LITELLM_VERSION = "1.100.0"
+
+
 class PatchMiniSweAgent(MiniSweAgent):
+    async def install(self, environment):
+        await super().install(environment)
+        await self.exec_as_agent(
+            environment,
+            command=(
+                'export PATH="$HOME/.local/bin:$PATH" && uv tool install --force --python 3.12 '
+                f"mini-swe-agent=={self._version} --with 'litellm[mcp]=={LITELLM_VERSION}' --with orjson --with fastapi"
+            ),
+        )
+
     async def run(self, instruction, environment, context):
         await self.exec_as_agent(environment, command="mkdir -p /logs/agent && cd /app && git rev-parse HEAD > /logs/agent/base_commit")
         try:

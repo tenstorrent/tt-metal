@@ -41,8 +41,9 @@ def gold_solutions():
                 b = base64.b64encode((patch.rstrip("\n") + "\n").encode()).decode()
                 script = f"cd /app && echo {b} | base64 -d > /tmp/gold.diff && git apply -v /tmp/gold.diff"
             else:
-                b = base64.b64encode((d / "solution" / "solve.sh").read_bytes()).decode()
-                script = f"echo {b} | base64 -d > /tmp/solve.sh && bash /tmp/solve.sh"
+                # short lines: a terminal in canonical mode cuts a line at 4096 characters
+                b = base64.encodebytes((d / "solution" / "solve.sh").read_bytes()).decode()
+                script = f"base64 -d > /tmp/solve.sh <<'B64'\n{b}B64\nbash /tmp/solve.sh; echo GOLD_$((1+1))_DONE"
             out.append((text[:400], kind, script))
     return out
 
@@ -61,8 +62,12 @@ def reply_for(body, cfg, gold):
         content = "Running the next command."
         calls = [{"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function", "function": {"name": name, "arguments": json.dumps({"command": command})}}]
     elif '"commands"' in user or "keystrokes" in user:  # Terminus 2
-        done = step > 0
-        commands = [] if done else [{"keystrokes": (script or "ls -la") + "\n", "duration_sec": 180 if script else 1}]
+        seen = "".join(text(m) for m in messages if m.get("role") == "user")  # the marker shows once
+        done = step > 0 and (not script or "GOLD_2_DONE" in seen or step > 60)
+        if step == 0:
+            commands = [{"keystrokes": (script or "ls -la") + "\n", "duration_sec": 60 if script else 1}]
+        else:  # wait for the reference solution to finish
+            commands = [] if done else [{"keystrokes": "", "duration_sec": 60}]
         content = json.dumps({"analysis": "mock", "plan": "mock", "commands": commands, "task_complete": done})
     else:
         content = "The options were considered in turn.\nAnswer: A"

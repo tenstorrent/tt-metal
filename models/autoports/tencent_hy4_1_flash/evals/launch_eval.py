@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -71,7 +72,7 @@ def start_proxy(args, run_dir, cfg):
         [sys.executable, str(C.EVALS / "proxy.py"), "--upstream", args.upstream, "--host", DOCKER_HOST_IP,
          "--port", str(port), "--log", str(run_dir / "proxy.jsonl.gz"), "--temperature", str(cfg["temperature"]),
          "--top-p", str(cfg["top_p"]), "--max-tokens", str(cfg["max_tokens"]), "--timeout", str(REQUEST_TIMEOUT_SEC)],
-        stdout=log, stderr=log,
+        stdout=log, stderr=log, start_new_session=True,  # stopped by us, after Harbor
     )
     url = f"http://{DOCKER_HOST_IP}:{port}/v1"
     for _ in range(100):
@@ -122,6 +123,7 @@ def pinned(args, lists, model):
         dataset=C.HARBOR_DATASETS[kind],
         tasks=[t["id"] for t in tasks],
         task_hashes={t["id"]: t["task_hash"] for t in tasks},
+        litellm_in_task_containers="1.100.0" if kind == "swe" else None,
         harbor=subprocess.run([str(C.HARBOR), "--version"], capture_output=True, text=True).stdout.strip(),
         agent="oracle" if name.startswith("oracle") else f"mini-swe-agent {MINI_SWE_AGENT_VERSION}" if kind == "swe" else "terminus-2",
         agent_timeout_multiplier=args.timeout_multiplier,
@@ -131,6 +133,7 @@ def pinned(args, lists, model):
         network="open (the tasks' allow_internet = true); fetched fixes audited by scan.py",
     )
     if kind == "swe":
+        cfg["compact_at"] = round(1 - args.max_tokens / args.context - 0.05, 3)
         cfg["grader"] = "scaleapi/SWE-bench_Pro-os swe_bench_pro_eval.py --use_local_docker, fresh container"
         cfg["grader_commit"] = subprocess.run(["git", "-C", str(C.PRO_OS), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     return cfg
@@ -150,7 +153,12 @@ def agent_config(cfg, kind, url):
             "kwargs": {
                 "version": MINI_SWE_AGENT_VERSION,
                 "max_tokens": cfg["max_tokens"],
-                "config": {"agent": {"step_limit": cfg["step_limit"], "cost_limit": 0}, "model": {"model_kwargs": model_kwargs, "cost_tracking": "ignore_errors"}},
+                "config": {
+                    # mini-swe-agent replaces old turns by a model-written summary before prompt + output cap
+                    # would pass the context window (the server refuses such a request).
+                    "agent": {"step_limit": cfg["step_limit"], "cost_limit": 0, "context": {"context_class": "compact", "threshold": cfg["compact_at"]}},
+                    "model": {"model_kwargs": model_kwargs, "cost_tracking": "ignore_errors", "context_window": cfg["context"]},
+                },
             },
         }
     return {
@@ -161,6 +169,7 @@ def agent_config(cfg, kind, url):
             "api_base": url,
             "temperature": cfg["temperature"],
             "model_info": {"max_input_tokens": cfg["context"], "max_output_tokens": cfg["max_tokens"], "input_cost_per_token": 0, "output_cost_per_token": 0},
+            "proactive_summarization_threshold": cfg["max_tokens"] + 2000,  # free tokens left when it summarizes
             "llm_call_kwargs": {"max_tokens": cfg["max_tokens"], "top_p": cfg["top_p"], "timeout": REQUEST_TIMEOUT_SEC},
         },
     }
@@ -231,7 +240,7 @@ def graded(run_dir, cfg, kind):
     return out, infra
 
 
-def official_grade(run_dir, patches, out_name, workers):
+def official_grade(run_dir, patches, out_name):
     """Grade patches with the official SWE-bench Pro evaluator. patches: [(task, prefix, patch text)]."""
     out = run_dir / out_name
     out.mkdir(parents=True, exist_ok=True)
@@ -239,7 +248,7 @@ def official_grade(run_dir, patches, out_name, workers):
     subprocess.run(
         [sys.executable, "swe_bench_pro_eval.py", "--raw_sample_path", str(C.DATA / "swe_pro_v1.jsonl"),
          "--patch_path", str(out / "patches.json"), "--output_dir", str(out), "--dockerhub_username", "jefzda",
-         "--scripts_dir", "run_scripts", "--use_local_docker", "--num_workers", str(min(workers, 4))],
+         "--scripts_dir", "run_scripts", "--use_local_docker", "--num_workers", "1"],  # one at a time: some tests are timing-sensitive
         cwd=C.PRO_OS, check=True,
     )
     return json.loads((out / "eval_results.json").read_text())
@@ -267,10 +276,16 @@ def run_harbor(args, run_dir, cfg, url):
         }
         C.write_json(run_dir / f"job{n}.json", job)
         env = dict(os.environ, PYTHONPATH=str(C.EVALS), OPENAI_API_KEY="EMPTY", PYTHONDONTWRITEBYTECODE="1")
-        subprocess.run([str(C.HARBOR), "run", "-c", str(run_dir / f"job{n}.json"), "-y"], env=env, check=False)
+        job_proc = subprocess.Popen([str(C.HARBOR), "run", "-c", str(run_dir / f"job{n}.json"), "-y"], env=env)
+        try:
+            job_proc.wait()
+        finally:  # stopped from outside: let Harbor cancel its trials and remove its containers
+            if job_proc.poll() is None:
+                job_proc.send_signal(signal.SIGINT)
+                job_proc.wait(timeout=180)
 
 
-def summarize_harbor(run_dir, cfg, workers):
+def summarize_harbor(run_dir, cfg):
     kind = "tb" if cfg["dataset"] == C.HARBOR_DATASETS["tb"] else "swe"
     lists = C.load_json(C.TASKLISTS)
     meta = {t["id"]: t for part in (lists[kind]["main"], lists[kind].get("short", [])) for t in part}
@@ -286,7 +301,7 @@ def summarize_harbor(run_dir, cfg, workers):
             for t, trial in done.items():
                 f = trial["dir"] / "agent" / "model.patch"
                 patches.append((t, trial["trial"], f.read_text(errors="replace") if f.exists() else ""))
-        official = official_grade(run_dir, patches, "official", workers)
+        official = official_grade(run_dir, patches, "official")
     audit = {}
     if not oracle and done:
         import scan
@@ -327,13 +342,13 @@ def summarize_harbor(run_dir, cfg, workers):
     return summary
 
 
-def summarize(run_dir, workers=4):
+def summarize(run_dir):
     cfg = C.load_json(run_dir / "config.json")
     if "items" in cfg:
         lists = {("mmlu_pro" if cfg["eval"] == "mmlu-pro" else cfg["eval"]): cfg["items"]}
         summary = qa.summarize(cfg["eval"], lists, run_dir)
     else:
-        summary = summarize_harbor(run_dir, cfg, workers)
+        summary = summarize_harbor(run_dir, cfg)
     log = list(proxy.read_log(run_dir / "proxy.jsonl.gz"))
     usage = [(r.get("reply") or {}).get("usage") or {} for r in log]
     summary["requests"] = len(log)
@@ -367,6 +382,7 @@ def main():
     p.add_argument("--limit", type=int, help="run at most N of the missing items (smoke test)")
     p.add_argument("--server-config", help="file with the server's command line and settings, copied into the run")
     args = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that the proxy and Harbor are stopped too
     run_dir = C.RESULTS / args.run_name
     if args.eval == "summary":
         summarize(run_dir)
@@ -407,7 +423,7 @@ def main():
             proc.wait(timeout=30)
         with open(run_dir / "invocations.jsonl", "a") as f:
             f.write(json.dumps({"end": now(), "wall_sec": round(time.time() - t0)}) + "\n")
-    summarize(run_dir, args.concurrency)
+    summarize(run_dir)
 
 
 if __name__ == "__main__":

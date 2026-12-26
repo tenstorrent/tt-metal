@@ -133,18 +133,20 @@ def commands_in(obj):
 
 
 def trial_commands(trial_dir):
-    seen = None
-    for name in ("mini-swe-agent.trajectory.json", "trajectory.json"):
+    """The agent's commands in order, from Harbor's ATIF trajectory (each action once: its tool calls), else from
+    mini-swe-agent's own file, which is all there is if the trial was cut before the conversion."""
+    for name in ("trajectory.json", "mini-swe-agent.trajectory.json"):
         f = trial_dir / "agent" / name
-        if f.exists():
-            try:
-                data = json.loads(f.read_text(errors="replace"))
-            except ValueError:
-                continue
-            found = list(commands_in(data))
-            if seen is None or len(found) > len(seen):
-                seen = found
-    return seen
+        if not f.exists():
+            continue
+        try:
+            data = json.loads(f.read_text(errors="replace"))
+        except ValueError:
+            continue
+        if name == "trajectory.json":
+            return list(commands_in([s.get("tool_calls") or [] for s in data.get("steps", [])]))
+        return list(commands_in([m.get("tool_calls") or [] for m in data.get("messages", [])]))
+    return None
 
 
 def audit_commands(commands, repo=None):

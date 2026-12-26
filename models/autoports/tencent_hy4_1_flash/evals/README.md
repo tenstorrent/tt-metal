@@ -37,7 +37,7 @@ would turn thinking off (counted as `pin_violations`).
 | | GPQA Diamond | MMLU-Pro | SWE-bench Pro V1 | Terminal-Bench 2.1 |
 |---|---|---|---|---|
 | tasks | GPQA-10; all 198 | 500, about 36 per category | 10 + 2 short | 10 |
-| harness | `qa.py` | `qa.py` | Harbor 0.31.0, mini-swe-agent 3.1.0, graded by scaleapi's evaluator | Harbor 0.31.0, Terminus 2 |
+| harness | `qa.py` | `qa.py` | Harbor 0.31.0, mini-swe-agent 3.1.0 (LiteLLM 1.100.0), graded by scaleapi's evaluator | Harbor 0.31.0, Terminus 2 |
 | max output per request | 65536 | 65536 | 32768 | 32768 |
 | concurrency (default) | 10; 16 | 16 | 4 containers | 4 containers |
 | time limit | 6 h idle per request | same | 3 x 3000 s per task | 3 x the task's own (600 to 3600 s here) |
@@ -76,6 +76,33 @@ would turn thinking off (counted as `pin_violations`).
 
 Reference check (no model): `$V launch_eval.py oracle-swe --run-name X` (Harbor's oracle agent and the official
 evaluator on the reference patch) and `oracle-tb`.
+
+Reference check on this host (2026-12-25/26, no model), nothing dropped:
+
+| check | result |
+|---|---|
+| SWE-bench Pro, reference patch: Harbor oracle and official evaluator | 12/12 pass in both |
+| SWE-bench Pro, empty patch: official evaluator | 0/12 pass |
+| Terminal-Bench 2.1, Harbor oracle | 10/10 reward 1 |
+| Terminal-Bench 2.1, no-op agent | 10/10 reward 0 |
+| Mock playing the reference patch through mini-swe-agent, capture, official grade | 10/10 ran; 9 passed, 1 flaky test (below); 2/2 short |
+
+## Known limits
+
+- element-web's task has a timing-sensitive test (`useUserDirectory`): with the reference patch it passed the
+  official evaluator 4 times and failed once, at a host load of about 30. The evaluator therefore grades one patch
+  at a time; Harbor's verdict (jest with `--maxWorkers=1`) is kept beside it and a disagreement is printed. Read such
+  a case before reporting it; the official verdict is the score.
+- Time limits are wall time, so a loaded host or a busy server takes from the agent's budget.
+- `scan.py`'s audit reads the commands the agent ran, not network traffic: a script the agent wrote that downloads
+  from a forge is only seen if the download appears in a command.
+- The proxy sends `reasoning_content` in history as the agents produce it. Check on the real server that vLLM passes
+  it into the chat template (the prompt token count grows by the reasoning).
+- mini-swe-agent 3.1.0 replaces old turns with a model-written summary at 70% of `--context` (default 131072, cap
+  32768); Terminus 2 summarizes when less than 34768 tokens are free.
+- LiteLLM in the SWE task containers is pinned to 1.100.0: the current release segfaults on Alpine images.
+- The mock cannot play Terminal-Bench's `make-mips-interpreter` solution (too large to type into a terminal); the
+  oracle covers that task.
 
 ## Published scores
 
