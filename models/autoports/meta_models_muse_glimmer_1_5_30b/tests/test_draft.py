@@ -121,30 +121,31 @@ class Rig:
 
 def attention(rig, dr, g, ctx, hidden):
     """every step of layer 0's attention half, from what the launch leaves in L1"""
-    G, n = len(rig.where), rig.n; w = lambda name: g["layer0." + name].float(); flat = lambda t: t.reshape(16, -1)
+    G, n, R = len(rig.where), rig.n, rig.nr; w = lambda name: g["layer0." + name].float(); flat = lambda t: t.reshape(R, -1)
     rms = lambda t: t / (t.square().mean(-1, keepdim=True) + 1e-5).sqrt()  # noqa: E731
     print(f"OUT   norm: {err(rms(hidden(dr.tiles(rig.st, 499, 8, False))), rms(flat(w('attn_norm'))))}")
-    d = dr.tiles(rig.st, 508, 2, False)[0].reshape(26, 16, 2, 2, 16).permute(1, 3, 2, 0, 4).reshape(16, 2, 2, 416); ref = w("attn_delta").reshape(16, 2, 2, 416)  # [row, side, tap, group]
-    print("OUT   conv kernels [side][tap]:", [[err(d[:, s, t][r], ref[:, s, t][r]) for t, r in ((0, slice(None)), (1, [r for r in range(16) if r % n]))] for s in range(2)])
+    d = dr.tiles(rig.st, 508, 2, False)[0].reshape(26, R, 2, 2, 16).permute(1, 3, 2, 0, 4).reshape(R, 2, 2, 416); ref = w("attn_delta").reshape(R, 2, 2, 416)  # [row, side, tap, group]
+    print("OUT   conv kernels [side][tap]:", [[err(d[:, s, t][r], ref[:, s, t][r]) for t, r in ((0, slice(None)), (1, [r for r in range(R) if r % n]))] for s in range(2)])
     print(f"OUT   conv 0 out: {err(dr.tiles(rig.st[3:4], 0, 208, False)[0, 0], flat(w('attn_conv_in')))}")
-    q, k, v = (w(x).reshape(16, -1, 128) for x in "qkv")  # [row, head, 128]
-    dq = dr.tiles([dr.sd[0]], 364, 32, False)[:, 0].reshape(4, 16, 8, 128).transpose(0, 1).reshape(16, 32, 128); print(f"OUT   q: {err(dq, q / 128**0.5)}, heads {[round(float((dq[:, h] * 128**0.5 - q[:, h]).norm() / q[:, h].norm()), 3) for h in range(32)]}")
+    q, k, v = (w(x).reshape(R, -1, 128) for x in "qkv")  # [row, head, 128]
+    dq = dr.tiles([dr.sd[0]], 364, 32, False)[:, 0].reshape(4, R, 8, 128).transpose(0, 1).reshape(R, 32, 128); print(f"OUT   q: {err(dq, q / 128**0.5)}, heads {[round(float((dq[:, h] * 128**0.5 - q[:, h]).norm() / q[:, h].norm()), 3) for h in range(32)]}")
     P = DR.PREP
-    dk, dv = (dr.tiles(P, u, 8, False).reshape(4, 8, 16, 8, 32) for u in (248, 240))
-    for name, x, ref in (("k", dk, k), ("v", dv, v)):  # 32-row tiles read as pairs of 16-row ones: the first of a pair counts
-        print(f"OUT   block {name}: {err(x[..., ::2, :].reshape(4, 8, 16, 128).permute(2, 0, 1, 3).reshape(16, 32, 128), ref.repeat_interleave(4, 1))}")
-    slots, res = dr.tiles(P, 24, 125, False).reshape(4, 8, 16, 25, 5, 32), []
+    dk, dv = (dr.peek(P, u, 8192).to(torch.int64).to(torch.int32).contiguous().view(torch.bfloat16).float().reshape(4, 8, 4, 2, 2, 16, 16)[:, :, :, 0, :, :R].permute(0, 1, 4, 2, 3, 5).reshape(4, 8, R, 128)
+              for u in (240 + 128 // R, 240))  # the upper faces of 4 tiles of 32 rows
+    for name, x, ref in (("k", dk, k), ("v", dv, v)):
+        print(f"OUT   block {name}: {err(x.permute(2, 0, 1, 3).reshape(R, 32, 128), ref.repeat_interleave(4, 1))}")
+    slots, res = dr.tiles(P, 24, 125, False).reshape(4, 8, R, 25, 5, 32), []
     for c in range(4):
         for h in range(8):
             x = 2 * c + h // 4; Q = q[:, 8 * c + h] / 128**0.5
             for i in range(25):
-                num, den, some = torch.zeros(16, 128), torch.zeros(16), False
+                num, den, some = torch.zeros(R, 128), torch.zeros(R), False
                 for u, (s, acc, _) in enumerate(rig.where):
                     rows = slice(u * n, u * n + n)
                     if i == 24:
                         K, V, m, some = k[rows, x], v[rows, x], torch.ones(n, n), True
                     else:
-                        lo = max(rig.starts[u * n], s - 2047, 0); b = [j for j in range(lo // 128, (s - 1) // 128 + 1) if s > lo and (j + u * n * 24 // 16) % 24 == i]
+                        lo = max(rig.starts[u * n], s - 2047, 0); b = [j for j in range(lo // 128, (s - 1) // 128 + 1) if s > lo and (j + u * n * 24 // R) % 24 == i]
                         if not b: continue
                         t = torch.arange(b[0] * 128, min(b[0] * 128 + 128, s)); K, V = ctx["k0"][x][t].float(), ctx["v0"][x][t].float(); some = True
                         m = ((t[None] >= lo) & (t[None] >= (s + torch.arange(n))[:, None] - 2047)).float()
@@ -154,7 +155,7 @@ def attention(rig, dr, g, ctx, hidden):
                     res.append((c, h, i, float(((y[live, :4].flatten(1) - num[live]).norm(dim=-1) / num[live].norm(dim=-1)).max()), float(((y[live, 4, 0] - den[live]) / den[live]).abs().max())))
     for i in sorted({r[2] for r in res}):
         print(f"OUT   part {i}: worst sum {max(r[3] for r in res if r[2] == i):.3f}, weight {max(r[4] for r in res if r[2] == i):.3f}")
-    a = dr.tiles(rig.st[:1], 208, 32, False)[:, 0].permute(1, 0, 2); print(f"OUT   attention: {err(a.reshape(16, 32, 128), w('attn_out').reshape(16, 32, 128))}")
+    a = dr.tiles(rig.st[:1], 208, 32, False)[:, 0].permute(1, 0, 2); print(f"OUT   attention: {err(a.reshape(R, 32, 128), w('attn_out').reshape(R, 32, 128))}")
     print(f"OUT   o: {err(hidden(dr.tiles(rig.st, 482, 8)), flat(w('attn_o')))}", flush=True)
 
 
@@ -183,7 +184,7 @@ def check(rig, dr, cfg, g, ctx):
         l = dr.layers - 1; y = dr.tiles(rig.st, 464, 8); x = hidden(y); want = g[f"layer{l}." + ("resid_mid" if dr.halves == 1 else "output")].reshape(R, -1).float()
         print(f"OUT   residual after layer {l}{' attention' if dr.halves == 1 else ''}: {err(x, want)}, chips equal {same(y)}, rows {[round(float(v), 3) for v in (x - want).norm(dim=-1) / want.norm(dim=-1)]}", flush=True)
         resid = max(resid, float(((x - want).norm(dim=-1) / want.norm(dim=-1)).mean().nan_to_num(float("inf"))))
-        if dr.halves == 1 and l == 0 and R == 16:
+        if dr.halves == 1 and l == 0:
             attention(rig, dr, g, ctx, hidden)
     if cfg.endswith("H"):
         n, rec = rig.n, ttnn.to_torch(ttnn.get_device_tensors(dr.record)[0]).reshape(-1)[48 : 48 + R].tolist(); G = len(rig.where)
