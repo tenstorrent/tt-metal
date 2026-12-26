@@ -98,7 +98,7 @@ class DeviceBackend(Backend):
         self.u = OneUser(self.m, self.weights, self.tables, self.layers, slots=self.plan_.slots, pool_blocks=num_blocks, arena=self.arena)
         self.snaps = Snapshots(self.u.d, self.plan_.snapshots)
         self.sixteen = self.pre = None
-        if os.environ.get("HY41_SIXTEEN", "0") == "1":
+        if os.environ.get("HY41_SIXTEEN", "1") == "1":
             from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 
             self.sixteen = SixteenUsers(self.u)

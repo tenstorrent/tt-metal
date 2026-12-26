@@ -1,4 +1,4 @@
-Status: current: probabilities of the 16-user program against the one-user program on the server; proof of the prefill fix | started at: 2026-12-26T05:22:00Z | next: prefill at 128 and 512 on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: soak of the fixed prefill (128 and 512 tokens) | started at: 2026-12-26T05:46:00Z | next: prefill on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -105,11 +105,12 @@ work/logs/1226_045105_serve_hang.triage and _l1.npz. Two earlier explanations (a
 No other kernel of the port uses a returned value except p_x_out, whose counters sit on cores that issue no atomics.
 
 Probe (task counter on a core that draws / on one that does not, 37.4 million draws each): 383 wrong answers / 0; the row counters of
-p_x_out, which sit on reader cores: 0 of 99.8 million in each case.
+p_x_out, which sit on reader cores: 0 of 99.8 million in each case. Longer run (05:33Z): 1103 wrong of 112 million with the old place, 0 of 112 million with
+the new one, 0 of 300 million row numbers in each case.
 
 Fix (e2eadc23fea, not yet run in the chain): the task counter sits on reader 0, which issues no atomics in the stage; the stage checks the
 sum of the tickets and of their squares and does not end if they differ. The server turns a stopped chip into an error after 30 s without
-progress (TT_METAL_OPERATION_TIMEOUT_SECONDS; not yet tried on a real stop). To pass before prefill is on again: 1e8 draws, the chain at 128
+progress (TT_METAL_OPERATION_TIMEOUT_SECONDS; not yet tried on a real stop). Passed: 1e8 draws. To pass before prefill is on again: the chain at 128
 and 512 tokens, 600 mixed chunks, a run with a wrong sum on purpose.
 
 Wrong tokens before the fix were possible but unlikely: the lost and the doubled task must have the same reader and the same number of
