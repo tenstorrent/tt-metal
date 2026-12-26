@@ -79,35 +79,37 @@ inline void mixer(uint32_t core) {
     writer[1] = live ? map[pages - 1] : 0;
     cb_push_back(12, 1);
 
-    for (uint32_t page = lane; page < pages; page += group) {
-        const bool tail = page == pages - 1;
-        const uint32_t n = tail ? (pos % 128 + 1) : 128;
-        if (tail) {
-            if (n < 128) {
-                mask_tail(n);
+    for (uint32_t leaf = lane * span(pages); leaf < stop(pages, lane); ++leaf) {
+        for (uint32_t page = leaf; page < pages; page += 96) {
+            const bool tail = page == pages - 1;
+            const uint32_t n = tail ? (pos % 128 + 1) : 128;
+            if (tail) {
+                if (n < 128) {
+                    mask_tail(n);
+                }
+                // Writer commits the current K,V before publishing Q. Compute
+                // retains Q until this last cache block has been consumed.
+                cb_wait_front(11, 4);
             }
-            // Writer commits the current K,V before publishing Q. Compute
-            // retains Q until this last cache block has been consumed.
-            cb_wait_front(11, 4);
-        }
-        cb_reserve_back(13, 16);
-        cb_reserve_back(14, 16);
-        const uint32_t base = map[page] * 16;
-        for (uint32_t i = 0; i < 16; ++i) {
-            const uint32_t tr = i / 4, tc = i % 4;
-            const auto k_dst = get_write_ptr(13) + (tc * 4 + tr) * 2048;
-            const auto v_dst = get_write_ptr(14) + i * 2048;
-            if (n >= (tr + 1) * 32) {
-                noc_async_read_page(base + i, keys, k_dst);
-                noc_async_read_page(base + i, values, v_dst);
-            } else {
-                const uint32_t rows = n > tr * 32 ? n - tr * 32 : 0;
-                read_tail(keys, base + i, k_dst, rows);
-                read_tail(values, base + i, v_dst, rows);
+            cb_reserve_back(13, 16);
+            cb_reserve_back(14, 16);
+            const uint32_t base = map[page] * 16;
+            for (uint32_t i = 0; i < 16; ++i) {
+                const uint32_t tr = i / 4, tc = i % 4;
+                const auto k_dst = get_write_ptr(13) + (tc * 4 + tr) * 2048;
+                const auto v_dst = get_write_ptr(14) + i * 2048;
+                if (n >= (tr + 1) * 32) {
+                    noc_async_read_page(base + i, keys, k_dst);
+                    noc_async_read_page(base + i, values, v_dst);
+                } else {
+                    const uint32_t rows = n > tr * 32 ? n - tr * 32 : 0;
+                    read_tail(keys, base + i, k_dst, rows);
+                    read_tail(values, base + i, v_dst, rows);
+                }
             }
+            noc_async_read_barrier();
+            cb_push_back(13, 16);
+            cb_push_back(14, 16);
         }
-        noc_async_read_barrier();
-        cb_push_back(13, 16);
-        cb_push_back(14, 16);
     }
 }

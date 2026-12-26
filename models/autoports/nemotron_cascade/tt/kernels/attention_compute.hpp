@@ -11,7 +11,7 @@
 namespace cascade_attention {
 constexpr uint32_t scale = 0x3db504f3;  // 1/sqrt(128) as float32.
 constexpr uint32_t q = 11, k = 13, v = 14, mask = 15, scores = 16;
-constexpr uint32_t child_m = 23, child_l = 24, child_o = 25, f = 26, child_f = 27;
+constexpr uint32_t f = 26, child_f = 27;
 
 // Alternate the producer and consumer banks instead of copying all six
 // FP32 tiles back to a fixed address after every cache page and merge.
@@ -41,7 +41,8 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
     }
 }
 
-inline void merge_child(uint32_t m, uint32_t new_m) {
+__attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, uint32_t child_m = 23) {
+    const uint32_t child_l = child_m + 1, child_o = child_m + 2;
     const uint32_t l = m + 1, o = m + 2, new_l = new_m + 1, new_o = new_m + 2;
     reconfig_data_format_srca(m);
     pack_reconfig_data_format(new_m);
@@ -54,6 +55,13 @@ inline void merge_child(uint32_t m, uint32_t new_m) {
     online_mul_add_fp32<1, 4, true, true>(child_o, child_f, new_o);
     cb_pop_front(m, 1);
     cb_pop_front(child_m, 1);
+}
+__attribute__((noinline, noclone)) void stack_push(uint32_t state, uint32_t saved) {
+    reconfig_data_format_srca(state);
+    pack_reconfig_data_format(saved);
+    move_block<true>(state, saved, 1);
+    move_block<true>(state + 1, saved + 1, 1);
+    move_block<true>(state + 2, saved + 2, 4);
 }
 }  // namespace cascade_attention
 
@@ -68,9 +76,24 @@ inline void mixer(uint32_t core) {
         cb_wait_front(q, 4);
         matmul_init(q, k);
         uint32_t state = 20;
-        for (uint32_t page = lane; page < pages; page += group) {
-            page_step(page == lane, page == pages - 1 && pos % 128 != 127, state, 37 - state);
-            state = 37 - state;
+        const auto width = span(pages);
+        const auto end = stop(pages, lane);
+        for (uint32_t leaf = lane * width; leaf < end; ++leaf) {
+            state = 20;
+            for (uint32_t page = leaf; page < pages; page += 96) {
+                page_step(page == leaf, page == pages - 1 && pos % 128 != 127, state, 37 - state);
+                state = 37 - state;
+            }
+            for (uint32_t stride = 1, level = 0; stride < width; stride *= 2, ++level) {
+                const uint32_t saved = 37 + level * 3;
+                if (leaf & stride) {
+                    merge_child(saved, 37 - state, state);
+                    state = 37 - state;
+                } else if (leaf + 1 < end) {
+                    stack_push(state, saved);
+                    break;
+                }
+            }
         }
         cb_pop_front(q, 4);
         for (uint32_t stride = 1; stride < n; stride *= 2) {

@@ -17,6 +17,10 @@ def cbs():
     # 16: scores, 17..19: accumulated max/sum/output, 20..22: new state,
     # 23..25: child state, 26/27: the two online correction factors.
     fp = {16: 4, 17: 1, 18: 1, 19: 4, 20: 1, 21: 1, 22: 4, 23: 1, 24: 1, 25: 4, 26: 1, 27: 1}
+    # A worker owns at most 16 virtual leaves, retaining one left
+    # partial per level while evaluating the matching right subtree.
+    for base in (37, 40, 43, 46):
+        fp.update({base: 1, base + 1: 1, base + 2: 4})
     return {i: (n, ttnn.bfloat16) for i, n in bf.items()} | {i: (n, ttnn.float32) for i, n in fp.items()}
 
 
@@ -24,7 +28,7 @@ def unpack_modes():
     # The FPU consumes exp(scores) for P @ V. Score math uses explicit FP32
     # loads, as in sdpa_decode. All online-state operands must keep 32 bits.
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for cb in range(17, 28):
+    for cb in (*range(17, 28), *range(37, 49)):
         modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
     return modes
 

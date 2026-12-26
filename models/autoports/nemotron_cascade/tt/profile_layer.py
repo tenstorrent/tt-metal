@@ -109,8 +109,12 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0):
         print(f"writer {prev}..{k} median cycles {d.median().item():.0f} max {d.max().item():.0f}")
         prev = k
     if kind == "*":
-        depth = (min(context // 128 + 1, 64 if batch == 1 else 100 // batch) - 1).bit_length()
-        root = [3, 10, *range(11, 11 + 2 * depth), 23, 24, 4]
+        leaves = min(96, context // 128 + 1)
+        depth = (leaves - 1).bit_length()
+        while leaves > 100 // batch:
+            leaves = (leaves + 1) // 2
+            depth -= 1
+        root = [3, 10, *range(11, 11 + 2 * depth), 25, 26, 4]
         dt = (ts[:, 0, root[1:]] - ts[:, 0, root[:-1]]) % 2**32
         print("GQA root cycles", root, dt.median(dim=0).values.tolist())
 

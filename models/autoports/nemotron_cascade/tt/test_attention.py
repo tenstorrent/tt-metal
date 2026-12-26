@@ -113,6 +113,10 @@ def synthetic(mesh, batch, position):
     for rank in result:
         layer.check(rank[:, :1024], torch.stack(gold))
         assert not rank[:, 1024:].count_nonzero()
+    if batch > 1:
+        solo = project(mesh, weights, x[:1], positions[:1], table, kv)
+        torch.testing.assert_close(result[:, :1], solo, rtol=0, atol=0)
+        print("First row exactly matches B1", flush=True)
     for buf, offset in zip(kv, (1024, 1152), strict=True):
         host = ttnn.to_torch(ttnn.get_device_tensors(buf)[0])
         for i, p in enumerate(positions):

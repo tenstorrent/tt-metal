@@ -27,7 +27,11 @@ inline void append(uint32_t src, uint32_t addr, uint32_t row, uint32_t pos, uint
 // reduction tree. Each alternates state banks once. Both banks are
 // exactly one state, so the reader pointers always return to their base.
 inline uint32_t published_state(uint32_t pages, uint32_t child) {
-    uint32_t steps = 1 + (pages - 1 - child) / group;
+    const uint32_t last = stop(pages, child) - 1;
+    uint32_t steps = 1 + (pages - 1 - last) / 96;
+    for (uint32_t stride = 1; stride < span(pages); stride *= 2) {
+        steps += (last & stride) != 0;
+    }
     for (uint32_t stride = 1; !(child & stride) && child + stride < workers(pages); stride *= 2) {
         ++steps;
     }
@@ -58,7 +62,7 @@ inline void mixer(uint32_t core) {
     cb_pop_front(12, 1);
     const uint32_t pages = pages_for(pos), n = workers(pages);
     const uint32_t ready = get_write_ptr(31);
-    for (uint32_t i = 0; i < 6; ++i) {
+    for (uint32_t i = 0; i < 7; ++i) {
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready + i * 32), 0);
     }
     const auto dst = get_write_ptr(5);
@@ -79,7 +83,7 @@ inline void mixer(uint32_t core) {
                 }
             }
         }
-        if (lane == (pages - 1) % group) {
+        if (lane == ((pages - 1) % 96) / span(pages)) {
             append(packed + 32 * 2048, get_arg_val<uint32_t>(16), row, pos, last_page);
             append(packed + 36 * 2048, get_arg_val<uint32_t>(17), row, pos, last_page);
             noc_async_write_barrier();
@@ -111,7 +115,7 @@ inline void mixer(uint32_t core) {
         }
         if (lane == 0) {
             cb_wait_front(28, 4);
-            stamp(23);
+            stamp(25);
             const uint32_t src = get_read_ptr(28);
             for (uint32_t h = 0; h < 8; ++h) {
                 for (uint32_t t = 0; t < 4; ++t) {
@@ -125,7 +129,7 @@ inline void mixer(uint32_t core) {
                 }
             }
             noc_async_write_barrier();
-            stamp(24);
+            stamp(26);
             cb_pop_front(28, 4);
         }
     }
