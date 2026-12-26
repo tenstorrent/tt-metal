@@ -69,13 +69,14 @@ def exercise(mesh, args):
     order = torch.cat([torch.arange(128).roll(i * 19) for i in range(length // 128)])
 
     def sweep(fn, tensor, reference, label):
-        if not args.sweep:
+        if not args.sweep and not args.relay_sweep:
             return
         saved = args.read_noc0, args.multicast, args.striped, args.unicast
         try:
             for args.read_noc0 in (False, True):
-                for mode in ("direct", "grid", "striped", "unicast"):
-                    args.multicast = mode == "grid"
+                choices = ("relay", "relay_unicast") if args.relay_sweep else ("direct", "grid", "striped", "unicast")
+                for mode in choices:
+                    args.multicast = mode if args.relay_sweep else mode == "grid"
                     args.striped = mode == "striped"
                     args.unicast = mode == "unicast"
                     name = f"{label} reader={int(not args.read_noc0)} mode={mode}"
@@ -210,6 +211,7 @@ if __name__ == "__main__":
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)
     parser.add_argument("--sweep", action="store_true")
+    parser.add_argument("--relay-sweep", action="store_true")
     parser.add_argument("--paired", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(3)

@@ -126,7 +126,13 @@ inline void gather(uint32_t core) {
         barrier(core);
         if (core >= base && core < base + depth) {
             const uint32_t lane = (base % (2 * depth)) + core - base;
-#ifdef STRIPED
+#ifdef DIRECT_COLUMN
+            constexpr uint32_t height = (WIDTH + 9) / 10;
+            for (uint32_t i = 0; i < height; ++i) {
+                const uint32_t target = ((core / 10 + i) % height) * 10 + core % 10;
+                noc_async_write(get_read_ptr(cb), peer_addr(target, buffer + lane * 8192), 8192);
+            }
+#elif defined(STRIPED)
             // Stage each sender on its column. All ten disjoint rows can
             // then gather these disjoint slices concurrently.
             noc_async_write_multicast_loopback_src(
@@ -135,7 +141,29 @@ inline void gather(uint32_t core) {
             exchange(core, get_read_ptr(cb), buffer + lane * 8192, 8192);
 #endif
         }
-#ifdef STRIPED
+#ifdef RELAY
+        // Relay consecutive 128-token feature slices one hop at a time
+        // along independent rows. Keep the original K order in CB2.
+        barrier(core);
+        if (core / 10 <= (WIDTH - 1) / 10) {
+            const uint32_t column = core % 10;
+            const uint32_t right = (core / 10) * 10 + (column + (noc_index == 1 ? 9 : 1)) % 10;
+            auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
+            const uint64_t signal = peer_addr(right, get_semaphore(4));
+            uint32_t start = (column + 100 - base) % 10;
+            for (uint32_t hop = 0; hop < 9; ++hop) {
+                for (uint32_t i = start; i < depth; i += 10) {
+                    const uint32_t addr = buffer + (base % (2 * depth) + i) * 8192;
+                    noc_async_write(addr, peer_addr(right, addr), 8192);
+                }
+                noc_async_write_barrier();
+                noc_semaphore_inc(signal, 1);
+                noc_semaphore_wait_min(ready, hop + 1);
+                start = (start + (noc_index == 1 ? 1 : 9)) % 10;
+            }
+            noc_semaphore_set(ready, 0);
+        }
+#elif defined(STRIPED)
         barrier(core);
         for (uint32_t i = (core + 100 - base) % 10; i < depth; i += 10) {
             const uint32_t addr = buffer + (base % (2 * depth) + i) * 8192;

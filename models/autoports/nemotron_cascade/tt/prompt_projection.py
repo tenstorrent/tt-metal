@@ -29,7 +29,7 @@ def _ring(collective, kernels, cbs, groups):
     mesh = collective.mesh
     pairs = pool.prompt_pairs
     all_cores = _workers().merge(_grid(10, 0, 10, 9 if pairs else 3))
-    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 6, 7, 8)]
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 4, 6, 7, 8)]
     base = pool.buf.buffer_address()
     gate = ttnn.get_global_semaphore_address(pool.sem)
     coords = [c.x + (c.y << 8) for c in pool.targets]
@@ -148,7 +148,11 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
         flags.append(("MULTICAST_INPUT", "1"))
         if multicast == "unicast":
             flags.append(("UNICAST_INPUT", "1"))
-        if multicast == "striped":
+        if multicast in ("relay", "relay_unicast"):
+            flags.append(("RELAY", "1"))
+            if multicast == "relay_unicast":
+                flags.append(("DIRECT_COLUMN", "1"))
+        if multicast in ("striped", "relay"):
             flags.append(("STRIPED", "1"))
     args = [x, weight, extra, timing, output, xy(0), xy(9)] + [0] * 6 + [ids, 0, 0] + (embeddings or [])
     if post and collective.pool.prompt_pairs:
@@ -192,7 +196,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
     if post:
         desc = _ring(collective, kernels, cbs, groups)
     else:
-        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in range(2)]
+        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in (0, 1, 4)]
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
     ttnn.generic_op([a for a in args if isinstance(a, ttnn.Tensor) and a is not output] + [output], desc)
     return output
