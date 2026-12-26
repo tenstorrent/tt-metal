@@ -28,7 +28,7 @@ namespace experimental {
 // BroadcastType::NONE only (broadcast lives in bcast.h); dest-reuse (accumulation) variants are further down.
 // Quasar: each init programs the Unp0 (A) / Unp1 (B) buffer descriptors at the operands' bases, so both operands are
 // needed at init; re-init when another op ran in between (Quasar rule). No uninit. Tile i of an operand is L1 tile
-// entry_idx + i * stride_tiles of its buffer. Operands: Float16_b, Float32 and MxFp8R / MxFp8P / MxInt8 (Float32
+// entry_idx + i * stride_tiles of its buffer. Operands: Float16_b, Float32 and the MX formats except MxFp4 (Float32
 // unpacks to Tf32 at a 32-bit Dest, Float16_b at a 16-bit Dest), the same tile shape.
 
 namespace detail {

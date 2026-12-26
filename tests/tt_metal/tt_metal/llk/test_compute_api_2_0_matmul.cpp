@@ -10,7 +10,8 @@
 // regions in S6, UNPACK -> FPU -> PACK in S11) while the matmul operands stay Float16_b. S12 is S1 with each in1 tile
 // transposed (matmul_init transpose = 1, SDPA Q x K^T); S13 is a kt = 2 block with in1 transposed. Formats: in1
 // (weights) in MxFp8P / MxFp8R / MxInt8 / Float32 against Float16_b in0 (activations) on S1, MxFp8P / Float32 in1 on
-// the S10 block, and MxFp8P / Float32 in0 against Float16_b in1 on S1, at 16- and 32-bit Dest. The readers stream each
+// the S10 block, and MxFp8P / Float32 in0 against Float16_b in1 on S1, at 16- and 32-bit Dest; in1 in MxFp6R /
+// MxFp6P / MxInt4 / MxInt2 on S1 at a 16-bit Dest. The readers stream each
 // section's operand tiles in consumption order. Checked per element against a host reference; outputs start as a
 // sentinel. Test names: <S>_<sync>_<dest>[_<in1 format>][_in0<in0 format>].
 // Quasar2_0 runs every case. Blackhole2_0 runs the SyncHalf cases and S2 at SyncFull, minus what Blackhole does not
@@ -69,6 +70,9 @@ std::vector<MatmulCase> matmul_cases() {
             cases.push_back({10, false, fp32, false, f});                            // MX / Float32 in1, block
             cases.push_back({1, false, fp32, false, tt::DataFormat::Float16_b, f});  // non-Float16_b in0
         }
+    }
+    for (auto f : {tt::DataFormat::MxFp6R, tt::DataFormat::MxFp6P, tt::DataFormat::MxInt4, tt::DataFormat::MxInt2}) {
+        cases.push_back({1, false, false, false, f});  // the narrower MX weights
     }
     return cases;
 }

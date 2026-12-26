@@ -11,8 +11,8 @@
 //
 // Register formats are the L1 format (no Quasar format-derivation table exists on device yet), so 2.0 operands are
 // Float16_b, plus Float32 where it never enters SrcA/SrcB: unpack-to-dest copy and pack, at a 32-bit Dest. With a
-// 32-bit Dest the packer reads Float32. FPU operands and the pack also take the 8-bit MX formats (Src and Dest hold
-// Float16_b for them). Float16 is not supported: with one 16-bit float format, a 16-bit Dest always
+// 32-bit Dest the packer reads Float32. FPU operands also take MX formats and the pack the 8-bit MX formats (Src and
+// Dest hold Float16_b for them). Float16 is not supported: with one 16-bit float format, a 16-bit Dest always
 // holds the output format the packer reads.
 
 #include <cstdint>
@@ -91,11 +91,13 @@ constexpr bool llk_tile_supported() {
 }
 
 // Kernel input formats (hw_startup): Float16_b, or Float32 at a 32-bit Dest.
-// FPU operand (SrcA/SrcB) L1 formats: Float16_b, Float32, and the 8-bit MX formats (Quasar has no Bfp8_b).
+// FPU operand (SrcA/SrcB) L1 formats: Float16_b, Float32, and the MX formats MxFp8R / MxFp8P / MxInt8 / MxFp6R /
+// MxFp6P / MxInt4 / MxInt2 (Quasar has no Bfp8_b). MxFp4 is not in the set: it needs its doubled Src format.
 template <DataFormat F, bool is_fp32_dest_acc_en>
 constexpr bool llk_fpu_operand_format() {
     return F == DataFormat::Float16_b || F == DataFormat::Float32 || F == DataFormat::MxFp8R ||
-           F == DataFormat::MxFp8P || F == DataFormat::MxInt8;
+           F == DataFormat::MxFp8P || F == DataFormat::MxInt8 || F == DataFormat::MxFp6R || F == DataFormat::MxFp6P ||
+           F == DataFormat::MxInt4 || F == DataFormat::MxInt2;
 }
 
 // Kernel input formats (hw_startup): any FPU operand format. Which op takes which is checked by that op.

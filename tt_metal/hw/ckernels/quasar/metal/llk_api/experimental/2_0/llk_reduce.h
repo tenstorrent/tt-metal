@@ -17,7 +17,7 @@
 
 /**
  * @brief Init for the reduce unpack: Unp0 (data) / Unp1 (scaler) descriptors at the bases, Src formats, MOP.
- * Data and scaler: any FPU operand format (llk_fpu_operand_format: Float16_b, Float32, 8-bit MX), each its own.
+ * Data and scaler: any FPU operand format (llk_fpu_operand_format: Float16_b, Float32, MX), each its own.
  */
 template <
     ckernel::experimental::LLKMemDescriptor DATA_DESC,

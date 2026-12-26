@@ -22,7 +22,7 @@ namespace experimental {
 // (experimental::pack_tile); the packer edge mask is programmed here by reduce_init.
 // Quasar: reduce_init programs the data (Unp0) / scaler (Unp1) / output (Pack0) buffer descriptors at the operands'
 // bases, their formats and MOPs, and the one-tile pack to out; call it before every reduce (re-init after any other
-// op). The next pack init clears the reduce edge mask. Data and scaler: Float16_b, Float32 or an 8-bit MX format,
+// op). The next pack init clears the reduce edge mask. Data and scaler: Float16_b, Float32 or an MX format (not MxFp4),
 // each its own (unpacked to Float16_b, a Float32 at a 32-bit Dest to Tf32); output as pack_init. No MIN.
 
 // clang-format off

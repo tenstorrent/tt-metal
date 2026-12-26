@@ -69,6 +69,7 @@ std::vector<BinaryCase> binary_cases() {
         }
     }
     cases.push_back({1, 0, false, true, tt::DataFormat::Float32, true});
+    cases.push_back({1, 0, false, false, tt::DataFormat::MxInt4});  // a narrower MX format through the binary init
     for (std::uint32_t op = 0; op < 3; ++op) {
         cases.push_back({.s = 2, .op = op, .full_sync = false, .fp32 = false, .tile = true});
     }

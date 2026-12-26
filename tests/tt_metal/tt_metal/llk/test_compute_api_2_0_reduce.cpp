@@ -7,8 +7,9 @@
 // reduced column (ROW), row (COL) or element (SCALAR) of each output tile, zero elsewhere (the packer edge mask). Test
 // names: <dim>_<pool>_<tile|block><tiles per output>, e.g. row_max_tile2. Quasar only: _fp32: 32-bit Dest and Float32
 // output; _no_uninit: the kernel skips reduce_uninit, then copies and packs one more data tile, which must come out
-// whole (the pack init clears the reduce edge mask); _mxint8 / _mxfp8p / _mxfp8r / _f32in: the data's L1 format (scaler
-// Float16_b for MX data, Float32 for Float32 data); _mxout: the output is packed in the data's MX format.
+// whole (the pack init clears the reduce edge mask); _mxint8 / _mxfp8p / _mxfp8r / _mxint2 / _f32in: the data's L1
+// format (scaler Float16_b for MX data, Float32 for Float32 data); _mxout: the output is packed in the data's MX
+// format.
 
 #include <algorithm>
 #include <cmath>
@@ -108,6 +109,7 @@ std::vector<ReduceCase> quasar_reduce_cases() {
     cases.push_back({COL, MAX, false, 2, 2, false, false, MXINT8, /*mx_out=*/true});
     cases.push_back({COL, SUM, false, 1, 2, /*fp32=*/true, false, MXFP8P, /*mx_out=*/true});
     cases.push_back({ROW, SUM, false, 1, 2, false, false, MXFP8R});
+    cases.push_back({COL, MAX, false, 1, 2, false, false, tt::DataFormat::MxInt2});
     cases.push_back({COL, AVG, false, 2, 2, false, false, F32});
     cases.push_back({ROW, SUM, false, 1, 2, /*fp32=*/true, false, F32});
     return cases;

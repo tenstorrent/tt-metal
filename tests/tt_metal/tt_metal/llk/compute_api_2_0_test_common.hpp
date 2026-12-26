@@ -113,6 +113,10 @@ inline std::string fmt_suffix(tt::DataFormat f) {
         case tt::DataFormat::MxFp8P: return "_mxfp8p";
         case tt::DataFormat::MxFp8R: return "_mxfp8r";
         case tt::DataFormat::MxInt8: return "_mxint8";
+        case tt::DataFormat::MxFp6R: return "_mxfp6r";
+        case tt::DataFormat::MxFp6P: return "_mxfp6p";
+        case tt::DataFormat::MxInt4: return "_mxint4";
+        case tt::DataFormat::MxInt2: return "_mxint2";
         case tt::DataFormat::Float32: return "_f32in";
         default: return "";
     }

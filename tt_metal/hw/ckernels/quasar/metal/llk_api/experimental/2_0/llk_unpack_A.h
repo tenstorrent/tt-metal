@@ -40,8 +40,8 @@ __attribute__((noinline)) void llk_unpack_A_init(
     if constexpr (BType != BroadcastType::NONE) {
         static_assert(
             ckernel::experimental::llk_fpu_operand_format<DESC.format, is_fp32_dest_acc_en>(),
-            "unary broadcast (Quasar 2.0): unsupported operand format (Float16_b / Float32 / MxFp8R / MxFp8P / "
-            "MxInt8).");
+            "unary broadcast (Quasar 2.0): unsupported operand format; see llk_fpu_operand_format in "
+            "experimental/2_0/llk_formats.h.");
         static_assert(
             DESC.shape.face_r_dim == ckernel::MAX_FACE_R_DIM &&
                 DESC.shape.num_faces_r_dim == ckernel::MAX_NUM_FACES_R_DIM &&

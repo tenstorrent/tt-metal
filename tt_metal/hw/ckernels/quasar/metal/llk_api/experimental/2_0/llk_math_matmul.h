@@ -30,7 +30,8 @@ inline void llk_math_matmul_init(
     static_assert(
         ckernel::experimental::llk_fpu_operand_format<IN0_DESC.format, DST_ACCUM_MODE>() &&
             ckernel::experimental::llk_fpu_operand_format<IN1_DESC.format, DST_ACCUM_MODE>(),
-        "matmul_block_init (Quasar): unsupported operand format (Float16_b / Float32 / MxFp8R / MxFp8P / MxInt8).");
+        "matmul_block_init (Quasar): unsupported operand format; see llk_fpu_operand_format in "
+        "experimental/2_0/llk_formats.h.");
     namespace qd = ckernel::experimental::llk_detail;
     constexpr DataFormat srca = qd::src_format(IN1_DESC.format, DST_ACCUM_MODE);
     constexpr DataFormat srcb = qd::src_format(IN0_DESC.format, DST_ACCUM_MODE);
