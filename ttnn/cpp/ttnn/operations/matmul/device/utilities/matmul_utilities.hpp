@@ -74,7 +74,14 @@ uint32_t estimate_interm_tile_size(
     const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     tt::tt_metal::DataType output_dtype);
 
+// Per-core L1 bytes free for a program's circular buffers right now. It moves with every L1 allocation, so a config
+// sized against it is not a function of the op's inputs alone.
 uint32_t get_max_l1_space(const ttnn::Tensor& input_tensor_a);
+
+// Per-core L1 bytes a program's circular buffers have on this device when no L1 tensor is allocated: what
+// get_max_l1_space returns on an empty L1. It depends only on the device (its arch's L1 size and reserved base, and
+// the L1_SMALL size it was opened with), never on what is allocated; the auto config sizes its blocking against it.
+uint32_t get_fixed_l1_budget(const ttnn::Tensor& input_tensor_a);
 
 bool is_input_batched(const ttnn::Shape& shape);
 

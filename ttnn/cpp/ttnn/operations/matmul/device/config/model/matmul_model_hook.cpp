@@ -328,8 +328,9 @@ std::optional<Call> describe(
     return call;
 }
 
-// Live per-core L1 for this op's circular buffers: `max_l1_space` (free L1 above the lowest L1 buffer, the default
-// selection's get_max_l1_space), less this op's interleaved L1 output and the headroom
+// Live per-core L1 for this op's circular buffers: `max_l1_space` (free L1 above the lowest L1 buffer,
+// utilities::get_max_l1_space), less this op's interleaved L1 output and the headroom. The default selection sizes its
+// blocking against the fixed budget (utilities::get_fixed_l1_budget) instead; the model's budget is still the live one.
 std::uint32_t l1_cb_budget(const Tensor& a, const MatmulDesc& p, bool out_in_l1, std::uint32_t max_l1_space) {
     std::uint64_t budget = max_l1_space;
     if (out_in_l1) {
@@ -380,8 +381,8 @@ std::uint32_t k_blocks(const MatmulDesc& p, std::uint32_t in0_block_w) {
 // differ slightly from the default's. One case is bounded: without packer L1 or fp32 accumulation the factories keep
 // partial sums in the output format between K blocks, so with a block-float output every K block after the first
 // re-quantizes them, and a pick uses at most the default config's K blocks (0, no pick, when the default has no K
-// blocking to compare with). The default config depends on live L1 (get_max_l1_space), so a cached pick is checked
-// again when that changes.
+// blocking to compare with). The default config depends on live L1 when its fixed-budget blocking does not fit the
+// free L1 and is shrunk (get_program_config), so a cached pick is checked again when live L1 changes.
 std::optional<std::uint32_t> max_k_blocks(const MatmulDesc& p, const MatmulProgramConfig& defaults) {
     if (p.packer_l1_acc || p.fp32_dest_acc || (p.out != DataType::kBfloat8B && p.out != DataType::kBfloat4B)) {
         return std::nullopt;

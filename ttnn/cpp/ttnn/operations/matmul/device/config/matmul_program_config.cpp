@@ -4,10 +4,14 @@
 
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
+#include "ttnn/core.hpp"
+#include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
 #include <algorithm>
 #include <ranges>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt_stl/reflection.hpp>
 
 namespace ttnn::operations::matmul {
 
@@ -52,8 +56,8 @@ inline uint32_t get_per_core_factor(
     const uint32_t bias_single_tile_size,
     uint32_t in0_block_w,
     const std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const tt::tt_metal::DataType output_dtype) {
-    uint32_t max_l1_space = utilities::get_max_l1_space(input_tensor_a);
+    const tt::tt_metal::DataType output_dtype,
+    L1Budget& l1_budget) {
     for (uint32_t per_core_factor = 16; per_core_factor > 1; per_core_factor /= 2) {
         uint32_t size = utilities::get_estimated_size_of_cbs(
             per_core_factor,
@@ -65,7 +69,7 @@ inline uint32_t get_per_core_factor(
             transpose_b,
             utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
             bias_single_tile_size);
-        if (size < max_l1_space) {
+        if (l1_budget.fits(size)) {
             return per_core_factor;
         }
     }
@@ -82,8 +86,8 @@ std::vector<uint32_t> get_multi_dim_per_core_factor(
     uint32_t per_core_N,
     uint32_t in0_block_w,
     uint32_t interm_cb_size,
-    const bool adjust_in0_block_w) {
-    uint32_t max_l1_space = utilities::get_max_l1_space(input_tensor_a);
+    const bool adjust_in0_block_w,
+    L1Budget& l1_budget) {
     uint32_t size = utilities::get_estimated_size_of_cbs(
         per_core_M,
         per_core_N,
@@ -94,7 +98,7 @@ std::vector<uint32_t> get_multi_dim_per_core_factor(
         transpose_b,
         interm_cb_size,
         bias_single_tile_size);
-    if (size < max_l1_space) {
+    if (l1_budget.fits(size)) {
         return {per_core_M, per_core_N, in0_block_w};
     }
 
@@ -143,16 +147,16 @@ std::vector<uint32_t> get_multi_dim_per_core_factor(
     // visits larger output blocks first for maximizing L1 utilization.
     uint32_t min_per_core_factor_k = adjust_in0_block_w ? 1 : in0_block_w;
     auto fits_in_l1 = [&](uint32_t per_core_factor_m, uint32_t per_core_factor_n, uint32_t per_core_factor_k) {
-        return utilities::get_estimated_size_of_cbs(
-                   per_core_factor_m,
-                   per_core_factor_n,
-                   per_core_factor_k,
-                   input_tensor_a,
-                   input_tensor_b,
-                   transpose_a,
-                   transpose_b,
-                   interm_cb_size,
-                   bias_single_tile_size) < max_l1_space;
+        return l1_budget.fits(utilities::get_estimated_size_of_cbs(
+            per_core_factor_m,
+            per_core_factor_n,
+            per_core_factor_k,
+            input_tensor_a,
+            input_tensor_b,
+            transpose_a,
+            transpose_b,
+            interm_cb_size,
+            bias_single_tile_size));
     };
 
     if (adjust_in0_block_w) {
@@ -212,8 +216,8 @@ bool can_cbs_fit_in_l1(
     uint32_t per_core_N,
     uint32_t in0_block_w,
     const std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const tt::tt_metal::DataType output_dtype) {
-    uint32_t max_l1_space = utilities::get_max_l1_space(input_tensor_a);
+    const tt::tt_metal::DataType output_dtype,
+    L1Budget& l1_budget) {
     uint32_t size = utilities::get_estimated_size_of_cbs(
         per_core_M,
         per_core_N,
@@ -224,7 +228,7 @@ bool can_cbs_fit_in_l1(
         transpose_b,
         utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
         bias_single_tile_size);
-    return size < max_l1_space;
+    return l1_budget.fits(size);
 }
 
 /*********************************    FACTORIES    *****************************************************/
@@ -240,7 +244,8 @@ MatmulProgramConfig create_matmul_1d_systolic_array_program_config(
     const bool fp32_dest_acc_en,
     const TensorMemoryLayout input_layout_a,
     const std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const tt::tt_metal::DataType output_dtype) {
+    const tt::tt_metal::DataType output_dtype,
+    L1Budget& l1_budget) {
     using namespace tt;
     const auto& a_padded_shape = utilities::get_matmul_tensor_padded_shape(input_tensor_a, transpose_a);
     const auto& b_padded_shape = utilities::get_matmul_tensor_padded_shape(input_tensor_b, transpose_b);
@@ -297,7 +302,8 @@ MatmulProgramConfig create_matmul_1d_systolic_array_program_config(
         n_tiles_per_core,
         k_tiles_per_core,
         utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
-        /*adjust_in0_block_w=*/false);
+        /*adjust_in0_block_w=*/false,
+        l1_budget);
     uint32_t out_block_h = mutlti_dim_per_core_factor[0];
     uint32_t out_block_w = mutlti_dim_per_core_factor[1];
 
@@ -333,6 +339,7 @@ MatmulMultiCoreReuseMultiCast1DProgramConfig get_mcast_1d_config(
     const std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     const tt::tt_metal::DataType output_dtype,
     const bool /*all_dram_interleaved*/,
+    L1Budget& l1_budget,
     const std::optional<tt::tt_metal::ShardSpec>& user_shard_spec = std::nullopt) {
     using namespace tt;
     auto* device = input_tensor_a.device();
@@ -399,7 +406,8 @@ MatmulMultiCoreReuseMultiCast1DProgramConfig get_mcast_1d_config(
         per_core_N,
         in0_block_w,
         utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
-        /*adjust_in0_block_w=*/false);
+        /*adjust_in0_block_w=*/false,
+        l1_budget);
     uint32_t out_block_h = mutlti_dim_per_core_factor[0];
     uint32_t out_block_w = mutlti_dim_per_core_factor[1];
 
@@ -437,6 +445,7 @@ MatmulProgramConfig create_matmul_program_config(
     const std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     const MemoryConfig& mem_config,
     const tt::tt_metal::DataType output_dtype,
+    L1Budget& l1_budget,
     const bool split_by_batch = false) {
     using namespace tt;
     const auto a_shape = utilities::get_matmul_tensor_logical_shape(input_tensor_a, transpose_a);
@@ -495,7 +504,8 @@ MatmulProgramConfig create_matmul_program_config(
                     compute_kernel_config,
                     core_coord,
                     mem_config,
-                    output_dtype);
+                    output_dtype,
+                    l1_budget);
                 if (const auto* mcast_config =
                         std::get_if<MatmulMultiCoreReuseMultiCastProgramConfig>(&simple_config)) {
                     k_tiles_per_core = mcast_config->in0_block_w;
@@ -517,7 +527,8 @@ MatmulProgramConfig create_matmul_program_config(
                     n_tiles_per_core,
                     k_tiles_per_core,
                     compute_kernel_config,
-                    output_dtype)) {
+                    output_dtype,
+                    l1_budget)) {
                 return create_simple_matmul_program_config(
                     input_tensor_a,
                     input_tensor_b,
@@ -527,7 +538,8 @@ MatmulProgramConfig create_matmul_program_config(
                     compute_kernel_config,
                     core_coord,
                     mem_config,
-                    output_dtype);
+                    output_dtype,
+                    l1_budget);
             }
         } else if (a_is_sharded) {
             TT_FATAL(
@@ -580,7 +592,8 @@ MatmulProgramConfig create_matmul_program_config(
                 fp32_dest_acc_en,
                 a_layout,
                 compute_kernel_config,
-                output_dtype);
+                output_dtype,
+                l1_budget);
         }
     }
     if (!a_is_sharded) {
@@ -603,7 +616,8 @@ MatmulProgramConfig create_matmul_program_config(
                 fp32_dest_acc_en,
                 a_layout,
                 compute_kernel_config,
-                output_dtype);
+                output_dtype,
+                l1_budget);
         }
         uint32_t k = a_padded_shape[-1] / ttnn::TILE_SIZE;
         uint32_t n = b_padded_shape[-1] / ttnn::TILE_SIZE;
@@ -625,7 +639,8 @@ MatmulProgramConfig create_matmul_program_config(
         n_tiles_per_core,
         k_tiles_per_core,
         utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
-        /*adjust_in0_block_w=*/false);
+        /*adjust_in0_block_w=*/false,
+        l1_budget);
     uint32_t out_block_h = mutlti_dim_per_core_factor[0];
     uint32_t out_block_w = mutlti_dim_per_core_factor[1];
 
@@ -665,7 +680,8 @@ MatmulProgramConfig get_matmul_program_config(
     const bool matmul,
     const std::optional<const CoreCoord> user_core_coord,
     const std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const tt::tt_metal::DataType output_dtype) {
+    const tt::tt_metal::DataType output_dtype,
+    L1Budget& l1_budget) {
     using namespace tt;
     TT_FATAL(input_tensor_a.is_sharded(), "Input tensor A must be sharded");
     bool fp32_dest_acc_en = get_fp32_dest_acc_en(compute_kernel_config);
@@ -744,7 +760,8 @@ MatmulProgramConfig get_matmul_program_config(
                 per_core_N,
                 in0_block_w,
                 utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
-                /*adjust_in0_block_w=*/false);
+                /*adjust_in0_block_w=*/false,
+                l1_budget);
             uint32_t out_block_h = mutlti_dim_per_core_factor[0];
             uint32_t out_block_w = mutlti_dim_per_core_factor[1];
             // Sharded output requires out_block_h == 1 unless out_block_w == per_core_N.
@@ -828,7 +845,8 @@ MatmulProgramConfig get_matmul_program_config(
                 per_core_N,
                 in0_block_w,
                 utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
-                /*adjust_in0_block_w=*/false);
+                /*adjust_in0_block_w=*/false,
+                l1_budget);
             uint32_t out_block_h = mutlti_dim_per_core_factor[0];
             uint32_t out_block_w = mutlti_dim_per_core_factor[1];
 
@@ -933,7 +951,8 @@ MatmulProgramConfig get_matmul_program_config(
         fused_activation,
         compute_kernel_config,
         output_mem_config,
-        output_dtype);
+        output_dtype,
+        l1_budget);
 }
 
 // Tile equality ignores the transpose flags, so check them separately.
@@ -1003,7 +1022,8 @@ inline MatmulProgramConfig generate_matmul_program_config(
     const std::optional<unary::UnaryWithParam>& user_fused_activation,
     const bool user_run_batched,
     const bool untilize_out,
-    const tt::tt_metal::DataType output_dtype) {
+    const tt::tt_metal::DataType output_dtype,
+    L1Budget& l1_budget) {
     // For sharded A, derive config from the tensor's shard_spec (not user core_grid).
     if (input_tensor_a.is_sharded()) {
         bool bmm = user_run_batched;
@@ -1018,7 +1038,8 @@ inline MatmulProgramConfig generate_matmul_program_config(
             !bmm,
             user_core_coord,
             compute_kernel_config,
-            output_dtype);
+            output_dtype,
+            l1_budget);
     }
     const bool has_user_grid = user_core_coord.has_value();
     if (has_user_grid) {
@@ -1032,7 +1053,8 @@ inline MatmulProgramConfig generate_matmul_program_config(
             user_fused_activation,
             compute_kernel_config,
             mem_config,
-            output_dtype);
+            output_dtype,
+            l1_budget);
     }
     tt::tt_metal::distributed::MeshDevice* device = input_tensor_a.device();
     auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
@@ -1057,6 +1079,7 @@ inline MatmulProgramConfig generate_matmul_program_config(
             compute_kernel_config,
             mem_config,
             output_dtype,
+            l1_budget,
             /*split_by_batch=*/true);
     }
     return create_simple_matmul_program_config(
@@ -1068,7 +1091,24 @@ inline MatmulProgramConfig generate_matmul_program_config(
         compute_kernel_config,
         compute_with_storage_grid_size,
         mem_config,
-        output_dtype);
+        output_dtype,
+        l1_budget);
+}
+
+// Two auto-generated configs are the same program when they hash alike: the config is part of the program cache key.
+bool same_program_config(const MatmulProgramConfig& a, const MatmulProgramConfig& b) {
+    return ttsl::hash::hash_objects_with_default_seed(a) == ttsl::hash::hash_objects_with_default_seed(b);
+}
+
+// A trace replays the programs that were dispatched while it was captured, so an op whose program depends on the
+// allocator's state cannot be captured safely (#46533).
+bool is_trace_capture_active(const Tensor& input_tensor_a) {
+    // A NO_DISPATCH graph capture enqueues nothing, so it is never part of a trace, and it must not look up the
+    // selected command queue: the device may not have it (device_operation.hpp guards its own lookups the same way).
+    if (ttnn::device_operation::detail::graph_capture_blocks_dispatch()) {
+        return false;
+    }
+    return ttnn::current_mesh_command_queue(*input_tensor_a.device()).trace_id().has_value();
 }
 
 /***************************************************************************************/
@@ -1125,19 +1165,53 @@ MatmulProgramConfig get_program_config(
     if (attributes.program_config.has_value()) {
         return attributes.program_config.value();
     }
-    auto config = generate_matmul_program_config(
-        input_tensor_a,
-        input_tensor_b,
-        transpose_a,
-        transpose_b,
-        bias_single_tile_size,
-        attributes.output_mem_config,
-        attributes.compute_kernel_config,
-        attributes.user_core_coord,
-        attributes.user_fused_activation,
-        attributes.user_run_batched,
-        attributes.untilize_out,
-        attributes.output_dtype.value_or(input_tensor_a.dtype()));
+    const auto generate = [&](L1Budget& l1_budget) {
+        return generate_matmul_program_config(
+            input_tensor_a,
+            input_tensor_b,
+            transpose_a,
+            transpose_b,
+            bias_single_tile_size,
+            attributes.output_mem_config,
+            attributes.compute_kernel_config,
+            attributes.user_core_coord,
+            attributes.user_fused_activation,
+            attributes.user_run_batched,
+            attributes.untilize_out,
+            attributes.output_dtype.value_or(input_tensor_a.dtype()),
+            l1_budget);
+    };
+    // The blocking is sized against a fixed L1 budget (the device's program L1 with nothing allocated), not against
+    // the L1 that happens to be free, so the config, and with it the program cache key, depends only on the inputs,
+    // the attributes and the device (#48275).
+    L1Budget fixed_l1_budget(utilities::get_fixed_l1_budget(input_tensor_a));
+    auto config = generate(fixed_l1_budget);
+    // The free L1 is never more than the fixed budget, so the selection decides differently against it only if a size
+    // it found to fit the fixed budget does not fit the free L1. Only then does the blocking shrink to the free L1,
+    // as it always did before. The config then depends on the allocator's state, which a trace capture cannot rely
+    // on.
+    const uint32_t free_l1 = utilities::get_max_l1_space(input_tensor_a);
+    if (fixed_l1_budget.largest_fit() >= free_l1) {
+        L1Budget free_l1_budget(free_l1);
+        auto shrunk_config = generate(free_l1_budget);
+        if (not same_program_config(config, shrunk_config)) {
+            TT_FATAL(
+                not is_trace_capture_active(input_tensor_a),
+                "ttnn.matmul / ttnn.linear without a program config is not trace-safe here: the blocking it picks for "
+                "an empty L1 is sized for {} B of L1 per core and only {} B are free, so it is shrunk to the free L1 "
+                "and the program depends on what else is allocated. Pass a MatmulProgramConfig (program_config=...) "
+                "to use this matmul inside trace capture, or free L1 before the call.",
+                fixed_l1_budget.largest_fit(),
+                free_l1);
+            log_debug(
+                tt::LogOp,
+                "Auto generated program config {} is sized for {} B of L1 per core and {} B are free; shrinking it",
+                config,
+                fixed_l1_budget.largest_fit(),
+                free_l1);
+            config = std::move(shrunk_config);
+        }
+    }
     log_debug(tt::LogOp, "Auto generated program config: {}", config);
 
     // Sanity checks for matmul program configs
@@ -1208,7 +1282,8 @@ MatmulProgramConfig create_simple_matmul_program_config(
     const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const CoreCoord& compute_with_storage_grid_size,
     const tt::tt_metal::MemoryConfig& mem_config,
-    const tt::tt_metal::DataType output_dtype) {
+    const tt::tt_metal::DataType output_dtype,
+    L1Budget& l1_budget) {
     using namespace tt::tt_metal;
     const auto& a_shape_padded = utilities::get_matmul_tensor_padded_shape(input_tensor_a, transpose_a);
     const auto& b_shape_padded = utilities::get_matmul_tensor_padded_shape(input_tensor_b, transpose_b);
@@ -1261,7 +1336,8 @@ MatmulProgramConfig create_simple_matmul_program_config(
         bias_single_tile_size,
         in0_block_w,
         compute_kernel_config,
-        output_dtype);
+        output_dtype,
+        l1_budget);
     per_core_N = per_core_M;
     // get_per_core_factor() always returns >= 1, and Mt/Nt are now floored to >= 1 above, so
     // std::min keeps per_core_M/N in [1, Mt]/[1, Nt] without a separate lower-bound clamp.
@@ -1367,6 +1443,7 @@ MatmulProgramConfig create_simple_matmul_program_config(
                 compute_kernel_config,
                 output_dtype,
                 all_dram_interleaved,
+                l1_budget,
                 user_shard_spec);
         }
         if (single_col_blocks_prefer_1d or use_mcast_1d_in1_config) {
@@ -1393,6 +1470,7 @@ MatmulProgramConfig create_simple_matmul_program_config(
                 compute_kernel_config,
                 output_dtype,
                 all_dram_interleaved,
+                l1_budget,
                 user_shard_spec);
         }
         if ((core_range.y > 0 and num_blocks_x <= num_cores_x and num_blocks_y <= num_cores_y) or use_mcast_2d_config) {
@@ -1436,7 +1514,8 @@ MatmulProgramConfig create_simple_matmul_program_config(
                     per_core_N,
                     in0_block_w,
                     utilities::estimate_interm_tile_size(compute_kernel_config, output_dtype),
-                    /*adjust_in0_block_w=*/true);
+                    /*adjust_in0_block_w=*/true,
+                    l1_budget);
                 out_block_h = mutlti_dim_per_core_factor[0];
                 out_block_w = mutlti_dim_per_core_factor[1];
                 in0_block_w = mutlti_dim_per_core_factor[2];
