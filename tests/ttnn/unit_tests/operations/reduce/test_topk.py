@@ -1646,3 +1646,26 @@ def test_topk_bfloat8_b_rejects_preallocated_values_of_other_dtype(device, expec
     with expect_error(RuntimeError, "Preallocated output tensor dtype must match input tensor dtype"):
         ttnn.topk(input_tensor, 8, dim=-1, output_tensor=(values, indices))
     assert torch.equal(ttnn.to_torch(indices).to(torch.int32), torch.full((1, 1, 32, 8), 7, dtype=torch.int32))
+
+
+def test_topk_golden_tie_mask_memory():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class CheckComparisonSize(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if func == torch.ops.aten.eq.Tensor:
+                # A broadcast comparison of every selected value with every candidate is quadratic for large k.
+                assert result.numel() <= data.numel()
+            return result
+
+    # Both 9s are selected, but only one of the two 2s fits at the cutoff.
+    data = torch.tensor([2.0, 9.0, 1.0, 3.0, 9.0, 5.0, 4.0, 2.0, 7.0, 6.0, 8.0]).reshape(-1, 1)
+    labels = torch.arange(100, 111).reshape_as(data)
+    golden = ttnn.get_golden_function(ttnn.topk)
+    with CheckComparisonSize():
+        values, indices = golden(data, k=9, dim=0, indices_tensor=labels)
+
+    torch.testing.assert_close(values.flatten(), torch.tensor([9.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0]))
+    torch.testing.assert_close(data.gather(0, indices - 100), values)
+    assert torch.equal(indices._ttnn_comparison_config.mask, (values != 9) & (values != 2))
