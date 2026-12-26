@@ -1,4 +1,4 @@
-Current item — aligned prefix snapshots | 2026-12-26T02:25:08Z | Next — norm and expert pipeline | B1 32768 DRAM unmeasured
+Current item — parallel normalization | 2026-12-26T02:26:09Z | Next — expert pipeline | B1 32768 DRAM 28.54% synthetic
 
 
 
@@ -55,3 +55,20 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * 1825ec5a843 TP sampler B16 nucleus 2.431 ms vs 9.327 ms (6.896 ms gain vs estimated 6.7), greedy 0.337 vs 0.788. Sparse and empty buckets also matched. B1 nucleus 0.650 and greedy 0.083 ms. 42/42 task containers preflighted. Tau3 fixture completed three local domains. No task grades inferred.
 
 * Prefix reuse estimate 0.5 h for model integration. Save only aligned prompt boundaries to keep SSD and attention grouping fixed. Mamba snapshot per rank 23 × (524288 + 9216) = 12270592 bytes, 1.46 GiB for 128 entries, 24 µs per snapshot at peak. Saves at least one prompt page of computation per hit. Keep the default zero until serving can coordinate eviction with KV block ownership and cold-vs-reused outputs have passed.
+
+### First full decoder sweep
+
+06091bead75. Traced through LM head, no sampler. The timing fixture physically replicates a populated KV block 8192 times, sharing this prefix at B16. Each user has a private append page. Mamba state evolves on repeated steps at the same position. Three observations with two replays each, median step and mean floor based on the 23 device-recorded expert unions at the end of each sample. Preliminary sizing only. The fixture includes route logging overhead and compiled some program variants after trace capture. Repeat after warming all variants.
+
+| B | KV tokens | Experts per layer | Floor ms | Step ms | DRAM |
+|---|---:|---:|---:|---:|---:|
+| 1 | 4096 | 6 | 3.299 | 11.683 | 28.23% |
+| 1 | 32768 | 6 | 3.471 | 12.159 | 28.54% |
+| 1 | 131072 | 6 | 4.060 | 13.790 | 29.45% |
+| 1 | 1048576 | 6 | 9.565 | 28.191 | 33.93% |
+| 16 | 4096 | 40.70 | 12.071 | 51.921 | 23.25% |
+| 16 | 32768 | 40.49 | 14.776 | 58.328 | 25.33% |
+| 16 | 131072 | 40.88 | 24.304 | 81.884 | 29.68% |
+| 16 | 1048576 | 40.83 | 112.371 | 301.720 | 37.24% |
+
+* Parallel normalization estimate 0.4 h. 261d172ecd6 median B1 writer 0→2 takes 46–50k cycles. Keep FP32 squared partials on 12 workers. Send those to all 84 workers to apply gamma in parallel instead of 7 serial iterations, keep the inverse RMS in destination registers and exchange normalized columns directly. Saving 15k cycles per layer would recover 0.58 ms. Extra read of each input tile costs ~0.34 µs at peak.
