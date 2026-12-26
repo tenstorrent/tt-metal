@@ -69,6 +69,7 @@ def run(
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
+    batch_router=False,
     partial_layout=0,
     whole_experts=None,
     line_exchange=None,
@@ -193,6 +194,12 @@ def run(
     if fp32_input:
         specs[0] = (7, ttnn.float32)
         specs[49] = (1, ttnn.float32)
+    if batch_router:
+        assert prompt_groups and route_pipeline and not partial_layout
+        specs.pop(4, None)
+        specs[49] = (4, specs[49][1])
+        specs[57] = (4, ttnn.float32)
+        specs[3] = (84, ttnn.bfloat16)
     if fp32_output:
         specs[52] = (1, ttnn.float32)
     # Every QKV producer has retired its normalized input before the
@@ -293,6 +300,8 @@ def run(
             defines.append(("SPLIT_GATE", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if batch_router:
+            defines.append(("BATCH_ROUTER", "1"))
         if parallel_bucket:
             assert long_prompt and route_pipeline
             defines.append(("PARALLEL_BUCKET", "1"))

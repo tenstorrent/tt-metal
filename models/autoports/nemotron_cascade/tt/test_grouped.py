@@ -31,6 +31,7 @@ def test(mesh, weights, data, index, buffer):
             output=output,
             timing=clock,
             prompt_groups=True,
+            batch_router=options.batched,
             route_pipeline=options.pipeline,
             local_moves=options.local,
             partial_layout=options.partial,
@@ -143,6 +144,7 @@ if __name__ == "__main__":
     p.add_argument("--partial", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--sparse", type=int, choices=[0, 1, 2, 3], default=0)
     p.add_argument("--local", type=int, default=0)
+    p.add_argument("--batched", action="store_true")
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--noc0", action=argparse.BooleanOptionalAction, default=True)

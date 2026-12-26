@@ -5,6 +5,21 @@
 
 inline void prompt_reader(uint32_t core) {
     using namespace prompt_moe;
+#ifdef BATCH_ROUTER
+    // All four gate matmuls per row tile have a dedicated worker.
+    // Keep gate weights resident until the last group of 128 rows.
+    if (core >= 84) {
+        fetch(3, get_arg_val<uint32_t>(3), (core - 84) % 4, 84, 4);
+    } else {
+        fetch(1, get_arg_val<uint32_t>(2), core, 1);
+        for (uint32_t first = 0; first < blocks; first += 4) {
+            if (core < 48) {
+                fetch<input_tile_bytes>(0, get_arg_val<uint32_t>(1), first * 84 + core * 7, 7);
+            }
+            fetch<input_tile_bytes>(49, get_arg_val<uint32_t>(1), first * 84 + core, 4, 84);
+        }
+    }
+#else
 #ifdef PIPELINE_ROUTER
     const auto partial = core - 84;
     const auto router = core - 96;
@@ -26,6 +41,7 @@ inline void prompt_reader(uint32_t core) {
             }
         }
     }
+#endif
     cb_wait_front(14, 18);
     auto plan = words(get_read_ptr(14));
 #ifdef LONG_PROMPT

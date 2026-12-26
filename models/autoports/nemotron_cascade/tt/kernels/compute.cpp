@@ -45,7 +45,9 @@ inline void row_add(uint32_t lhs, uint32_t rhs, uint32_t out) {
 }
 
 inline void normalize(uint32_t core) {
-#ifdef PIPELINE_ROUTER
+#ifdef BATCH_ROUTER
+    if (core < 48) {
+#elif defined(PIPELINE_ROUTER)
     if (core >= 84 && core < 96) {
 #else
     if (core < 12) {
@@ -82,10 +84,15 @@ inline void normalize(uint32_t core) {
         tile_regs_release();
         cb_pop_front(0, 7);
     }
+#ifdef BATCH_ROUTER
+    if (core >= 48 && core < 52) {
+        cb_wait_front(7, 12);
+#else
     if (core < 84) {
         cb_wait_front(7, 12);
         cb_wait_front(49, 1);
         cb_wait_front(1, 1);
+#endif
         tile_regs_acquire();
         reconfig_data_format_srca(7);
         copy_init(7);
@@ -100,29 +107,59 @@ inline void normalize(uint32_t core) {
         add_unary_tile(0, 0x3727c5ac, VectorMode::C);
         rsqrt_tile_init();
         rsqrt_tile(0, VectorMode::C);
-        // Reuse the inverse RMS in DST, preserving the same summation order.
-        reconfig_data_format_srca(49);
-        copy_init(49);
-        copy_tile(49, 0, 1);
-#ifdef FP32_INPUT
-        reconfig_data_format_srca(1);
-        copy_init(1);
-#endif
-        copy_tile(1, 0, 2);
-        sfpu_bcast_col_init();
-        sfpu_mul_bcast_col(1, 0, active_rows);
-        mul_binary_tile_init();
-        row_mul(1, 2, 0);
+#ifdef BATCH_ROUTER
         tile_regs_commit();
         tile_regs_wait();
-        cb_reserve_back(50, 1);
-        pack_reconfig_data_format(50);
-        pack_tile(0, 50);
-        cb_push_back(50, 1);
+        cb_reserve_back(8, 1);
+        pack_reconfig_data_format(8);
+        pack_tile(0, 8);
+        cb_push_back(8, 1);
         tile_regs_release();
+        cb_pop_front(7, 12);
+    }
+    if (core < 84) {
+        cb_wait_front(57, 4);
+        cb_wait_front(49, 4);
+        cb_wait_front(1, 1);
+        for (uint32_t i = 0; i < 4; i++) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(57);
+            copy_init(57);
+            copy_tile(57, i, 0);
+#endif
+            // Reuse the inverse RMS in DST, preserving the same summation order.
+            reconfig_data_format_srca(49);
+            copy_init(49);
+#ifdef BATCH_ROUTER
+            copy_tile(49, i, 1);
+#else
+        copy_tile(49, 0, 1);
+#endif
+#ifdef FP32_INPUT
+            reconfig_data_format_srca(1);
+            copy_init(1);
+#endif
+            copy_tile(1, 0, 2);
+            sfpu_bcast_col_init();
+            sfpu_mul_bcast_col(1, 0, active_rows);
+            mul_binary_tile_init();
+            row_mul(1, 2, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(50, 1);
+            pack_reconfig_data_format(50);
+            pack_tile(0, 50);
+            cb_push_back(50, 1);
+            tile_regs_release();
+#ifdef BATCH_ROUTER
+        }
+        cb_pop_front(57, 4);
+        cb_pop_front(49, 4);
+#else
         cb_pop_front(7, 12);
         cb_pop_front(49, 1);
         cb_pop_front(1, 1);
+#endif
     }
 }
 

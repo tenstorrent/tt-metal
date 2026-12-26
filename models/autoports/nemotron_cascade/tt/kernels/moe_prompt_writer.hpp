@@ -319,8 +319,95 @@ inline void route_pipeline(uint32_t core) {
     }
 }
 #endif
+#ifdef BATCH_ROUTER
+inline void batch_router(uint32_t core) {
+    if (core < 64) {
+        const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
+        for (uint32_t i = 0; i < 4; i++) {
+            noc_async_read_page(i, bias, get_write_ptr(11) + i * 4096);
+        }
+        noc_async_read_barrier();
+    }
+    for (uint32_t first = 0; first < blocks; first += 4) {
+        if (core < 48) {
+            cb_wait_front(33, 1);
+            noc_async_write(get_read_ptr(33), peer_addr(48 + core / 12, get_write_ptr(7) + 4096 * (core % 12)), 4096);
+        }
+        barrier(core);
+        if (core < 48) {
+            cb_pop_front(33, 1);
+        }
+        if (core >= 48 && core < 52) {
+            cb_reserve_back(7, 12);
+            cb_push_back(7, 12);
+            cb_wait_front(8, 1);
+            exchange(core, get_read_ptr(8), get_write_ptr(57) + 4096 * (core - 48), 4096);
+        }
+        barrier(core);
+        if (core >= 48 && core < 52) {
+            cb_pop_front(8, 1);
+        }
+        if (core < 84) {
+            cb_reserve_back(57, 4);
+            cb_push_back(57, 4);
+            cb_wait_front(50, first + 4);
+            for (uint32_t i = 0; i < 16; i++) {
+                const uint32_t slot = (core + i) % 16;
+                noc_async_write(
+                    get_read_ptr(50) + (first + slot / 4) * 2048,
+                    peer_addr(84 + slot, get_write_ptr(2) + 2048 * core),
+                    2048);
+            }
+        }
+        barrier(core);
+        if (core >= 84) {
+            cb_reserve_back(2, 90);
+            cb_push_back(2, 90);
+            cb_wait_front(10, 1);
+        }
+        barrier(core);
+        if (core < 64) {
+            for (uint32_t h = 0; h < 2; h++) {
+                const auto r = core % 32;
+                const auto block = h * 2 + core / 32;
+                const auto b = first + block;
+                const auto offset = (r / 16) * 2048 + (r % 16) * 64;
+                for (uint32_t i = 0; i < 4; i++) {
+                    for (uint32_t face = 0; face < 2; face++) {
+                        const auto pos = offset + 1024 * face;
+                        noc_async_read(
+                            peer_addr(84 + block * 4 + i, get_read_ptr(10) + pos),
+                            get_write_ptr(12) + 4096 * i + pos,
+                            64);
+                    }
+                }
+                noc_async_read_barrier();
+                const auto dest = get_write_ptr(9) + 64 * h;
+                select_experts(r, get_write_ptr(12), get_write_ptr(11), dest, b * 32);
+#ifdef LONG_PROMPT
+                constexpr uint32_t choices_cb = 16;
+#else
+                constexpr uint32_t choices_cb = 17;
+#endif
+#ifdef PARALLEL_BUCKET
+                noc_async_write(dest, peer_addr(b / 2, get_write_ptr(choices_cb) + (b % 2 * 32 + r) * 64), 64);
+#else
+                noc_async_write(dest, peer_addr(0, get_write_ptr(choices_cb) + (b * 32 + r) * 64), 64);
+#endif
+            }
+        }
+        barrier(core);
+        if (core >= 84) {
+            cb_pop_front(10, 1);
+        }
+    }
+}
+#endif
 inline void norm_router(uint32_t core) {
-#ifdef PIPELINE_ROUTER
+#ifdef BATCH_ROUTER
+    batch_router(core);
+    return;
+#elif defined(PIPELINE_ROUTER)
     route_pipeline(core);
     return;
 #endif

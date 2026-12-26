@@ -7,6 +7,11 @@ inline void prompt_compute(uint32_t core) {
 #else
     constexpr uint32_t blocks = 4;
 #endif
+#ifdef BATCH_ROUTER
+    for (uint32_t b = 0; b < blocks; b += 4) {
+        normalize(core);
+        if (core >= 84) {
+#else
     for (uint32_t b = 0; b < blocks; b++) {
         normalize(core);
 #ifdef PIPELINE_ROUTER
@@ -14,12 +19,20 @@ inline void prompt_compute(uint32_t core) {
 #else
         if (core < 4) {
 #endif
+#endif
             cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
             router_score();
             cb_pop_front(2, 90);
         }
     }
+#ifdef BATCH_ROUTER
+    if (core >= 84) {
+        cb_pop_front(3, 84);
+    } else {
+        cb_pop_front(1, 1);
+    }
+#endif
     cb_wait_front(18, 1);
 #ifdef LONG_PROMPT
     const uint32_t count = read_tile_value(18, 0, 0);

@@ -35,6 +35,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             x=inp,
             output=out,
             prompt_groups=True,
+            batch_router=args.batched,
             route_pipeline=args.pipeline,
             local_moves=args.local,
             parallel_bucket=args.parallel,
@@ -87,6 +88,7 @@ if __name__ == "__main__":
     p.add_argument("--split", type=int, default=0)
     p.add_argument("--local", type=int, default=0)
     p.add_argument("--parallel", action="store_true")
+    p.add_argument("--batched", action="store_true")
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--layers", type=int, nargs="+", default=[1])
     p.add_argument("--fp32", action="store_true")

@@ -47,7 +47,16 @@ inline void product(bool continuing = false, bool routed = false) {
 }
 
 inline void router_score() {
+#ifdef BATCH_ROUTER
+    tile_regs_acquire();
+    matmul_init(2, 3);
+    cb_wait_front(3, 84);
+    for (uint32_t k = 0; k < 84; k++) {
+        matmul_tiles(2, 3, k, k, 0);
+    }
+#else
     product<2, 3, 84, 4>();
+#endif
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0xbf800000, active_rows);
     exp_tile_init();
