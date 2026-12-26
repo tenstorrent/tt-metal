@@ -1,6 +1,8 @@
 """The drafter on the devices (tt/spec, second program) against its reference (ref/dfly.py).
 
   python tests/test_dfly.py run [text] [ram]      writes <work>/spec/dfly_<text>.npz: at every anchor the token, the drafts and the logits of the four rows
+  python tests/test_dfly.py speed [text] [ram]    below and past 2048: ms of a round and of its pass, drafts at 0.9 against the noise computed on the host, streams of 400 tokens
+                                                  with 2, 3 and 4 drafts, greedy and at 0.9 with four seeds: the same tokens as by single rows, tokens a round, tokens/s
   python tests/test_dfly.py check [text]          host only: the same anchors through ref/dfly.py, fp32 and with bfp8 weights, from the target's state in <work>/spec/own
 
 The target's state is the devices' own in the first and that of the host's model with the devices' weight formats in the second (ref/spec_own.py state), so the
@@ -30,7 +32,7 @@ def dump(base):
             print("RES   dump rc", subprocess.run(c, cwd=d, stdout=f, stderr=subprocess.STDOUT, env=env).returncode, to, flush=True)
 
 
-def run(text, a):
+def run(text, a, what=None):
     os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "20")  # a program that hangs: an exception in the host, then dump()
     import ttnn
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -53,7 +55,7 @@ def run(text, a):
         print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
         base = v.d.l1.buffer_address()
         try:
-            rounds(ttnn, m, one, v, tok, text)
+            (what or rounds)(ttnn, m, one, v, tok, text)
         except Exception as e:
             print("RES WRONG", repr(e)[:300], flush=True)
             dump(base)
@@ -110,13 +112,24 @@ def rounds(ttnn, m, one, v, tok, text):
             print(f"RES anchor {p}, {n} rows: accepted row {h[SM.H_ACC]} (host {acc}), rows at {pos}, tokens {h[SM.H_TOKEN : SM.H_TOKEN + 5]}: {'ok' if good else 'WRONG'}", flush=True)
     np.savez(f"{W}/dfly_{text}.npz", p=[o[0] for o in out], anchor=[o[1] for o in out], drafts=np.stack([o[2] for o in out]), logits=np.stack([o[3] for o in out]))
     gave_up("end")
-    # time: pass and drafter in turn, going on by themselves
+    times(ttnn, m, v, tok, at)
+    gave_up("rounds")
+    streams(ttnn, m, v, tok, at)
+    gave_up("loop")
+
+
+def times(ttnn, m, v, tok, at):
+    """ms of a round (pass and drafter in one trace, as served) and of its pass alone, going on by themselves"""
+    from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
+
     ttnn.synchronize_device(m)
     # a round as served is one trace; the pass alone: the same number of rows, each going on by its own token, no drafter
     v.block(tok[at : at + 3], at, 0, drafts=4)
     v.round()
     ttnn.synchronize_device(m)
-    v.capture_round()
+    if not getattr(v, "captured", False):
+        v.capture_round()
+        v.captured = True
     for again in range(2):  # the second time the host's engram pages are in memory in any case
         for k in (4, 3, 2, 1):
             ms = []
@@ -133,16 +146,18 @@ def rounds(ttnn, m, one, v, tok, text):
                 if what == "round":
                     h = v.header()
             print(f"RES {k} drafts, {k + 1} rows, from {at}, time {again + 1}: round {ms[0]:.3f} ms, pass alone {ms[1]:.3f} ms, now at position {h[SM.H_POS]}", flush=True)
-    gave_up("rounds")
-    # the loop: a greedy text by single rows, and the same through tt/spec/loop.py
+
+
+def streams(ttnn, m, v, tok, at, n=160, seeds=(1234567,), ks=(4, 2)):
+    """texts by single rows, and the same through tt/spec/loop.py"""
     from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
     from models.autoports.tencent_hy4_1_flash.tt.spec.loop import Stream
 
-    for sampling in (Sampling(0.0, 0), Sampling(0.9, 1234567)):
-        n, last = 160, [int(x) for x in tok[at : at + 3]]
+    for sampling in (Sampling(0.0, 0), *(Sampling(0.9, x) for x in seeds)):
+        last = [int(x) for x in tok[at : at + 3]]
         v.block(last, at, 0, sampling)
         want = [v.tokens(v.step())[0] for _ in range(n)]
-        for k in (4, 2):
+        for k in ks:
             s, got = Stream(v, 4, 14, drafts=k), []
             s.pages(0, 0, 1 + np.arange(12))
             s.start(last, at, 0, sampling)
@@ -157,8 +172,42 @@ def rounds(ttnn, m, one, v, tok, text):
             ttnn.synchronize_device(m)
             same = next((i for i in range(n) if got[i] != want[i]), n)
             s.stop()
-            print(f"RES {sampling.temperature}, {k} drafts: {'ok' if same == n else f'WRONG from token {same}'}: {n} tokens as by single rows; {s.counts()['spec_tokens_read'] / s.counts()['spec_rounds_read']:.2f} tokens a round, {1e3 / ms:.0f} tokens/s", flush=True)
-    gave_up("loop")
+            print(f"RES from {at}, {sampling.temperature} seed {sampling.seed}, {k} drafts: {'ok' if same == n else f'WRONG from token {same}'}: {n} tokens as by single rows; {s.counts()['spec_tokens_read'] / s.counts()['spec_rounds_read']:.2f} tokens a round, {1e3 / ms:.0f} tokens/s", flush=True)
+
+
+def speed(ttnn, m, one, v, tok, text):
+    from models.autoports.tencent_hy4_1_flash.tests.test_dec import gumbel
+    from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
+    from models.autoports.tencent_hy4_1_flash.tt.decode.sampling import seeds
+    from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
+
+    at = 0
+    for start in (700, 2300):
+        while at < start:
+            n = min(8, start - at)
+            v.block(tok[at : at + n + 2], at, 0)
+            v.step()
+            at += n
+            if v.trace is None:
+                ttnn.synchronize_device(m)
+                v.capture()
+        same, changed = np.zeros(4, int), np.zeros(4, int)
+        for i in range(16):  # positions start .. start + 63, written again behind this
+            p, seed = start + 4 * i, 77_000_001 + i
+            v.block(tok[p : p + 6], p, 0, Sampling(0.9, seed), drafts=4)
+            v.step()
+            v.draft()
+            ttnn.synchronize_device(m)
+            h, lg = v.header(), v.read_logits()[:4].astype(np.float64)
+            for k in range(4):
+                best = int((lg[k] / 0.9 + gumbel(lg.shape[1], *seeds(seed, int(h[SM.H_POS + k]) + 1))).argmax())
+                same[k] += best == h[SM.H_TOKEN + 1 + k]
+                changed[k] += best != lg[k].argmax()
+        print(f"RES from {start}, 0.9: drafts equal to the host's choice with the target's noise at their position: {same.tolist()} of 16 {'ok' if (same == 16).all() else 'WRONG'}; the noise changed {changed.tolist()}", flush=True)
+        times(ttnn, m, v, tok, start)
+        streams(ttnn, m, v, tok, start, 400, (1234567, 7, 88_888, 31_415_926), (4, 3, 2))
+        k = v.d.stuck(v.d.read())
+        print(f"RES from {start}: {f'WRONG, waits gave up {k[:8]}' if k else 'no wait gave up'}", flush=True)
 
 
 def check(text, file):
@@ -210,4 +259,4 @@ def check(text, file):
 
 if __name__ == "__main__":
     text = next((x for x in sys.argv[2:] if x != "ram" and "=" not in x), "own_chem")
-    check(text, next((x[5:] for x in sys.argv if x.startswith("file=")), text)) if sys.argv[1] == "check" else run(text, sys.argv[2:])
+    check(text, next((x[5:] for x in sys.argv if x.startswith("file=")), text)) if sys.argv[1] == "check" else run(text, sys.argv[2:], speed if sys.argv[1] == "speed" else None)
