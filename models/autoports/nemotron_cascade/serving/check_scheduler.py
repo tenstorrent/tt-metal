@@ -172,7 +172,7 @@ if __name__ == "__main__":
             interrupted,
         )
 
-    for interleave in (0, 12, 4):
+    for interleave in (0, 12, 4, 3):
         print("Policy", f"1 prefill, {interleave} decode" if interleave else "plugin default")
         for mode in ("full", "stagger", "cancel"):
             s = scheduler(interleave)
@@ -216,3 +216,4 @@ if __name__ == "__main__":
     if "--sweep" in sys.argv:
         for length, batch, limit in ((131072, 16, 128), (1048448, 16, 128), (1048575, 1, 1)):
             sweep(scheduler(4), length, batch, limit)
+            sweep(scheduler(3), length, batch, limit)

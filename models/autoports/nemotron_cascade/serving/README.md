@@ -559,3 +559,11 @@ retained even when later checks succeed.
   Enable the device prefill path and 3:1 scheduling for validation.
   vllm_tt_plugin/model_runner.py already runs final prompt draws
   synchronously under --async-scheduling. No separate first-step mode.
+* 04:47:11–04:48:20, CPU scheduler and validation counters, estimate
+  0.03 h, actual 0.019 h. The 3:1 policy passed equal lengths,
+  staggered finishes and cancellation with 93 interleaved decodes while
+  15 users continued. No preemptions or dropped requests at P131072
+  (peak two active) and P1048448 (peak one) for 16 simultaneous inputs.
+  The one-user P1048575+1 path scheduled 1,024 chunks. Added
+  validation.jsonl rows before and after each check. A synthetic
+  failure preserved exit status 1, host 3/9 and the elapsed interval.

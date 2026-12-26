@@ -40,7 +40,11 @@ for test_name in "$@"; do
         cmd=(bash "$here/api.sh" "$PWD/api")
     fi
     date -u
-    "${cmd[@]}" 2>&1 | tee "$test_name.log" || status=1
+    "$python" "$here/phase.py" "$test_name"
+    test_status=0
+    "${cmd[@]}" 2>&1 | tee "$test_name.log" || test_status=$?
+    if (( test_status != 0 )); then status=1; fi
+    "$python" "$here/phase.py" "$test_name" "$test_status"
     date -u
 done
 if [[ ${CASCADE_COMPARE_GENERATOR:-0} == 1 && -f probe.jsonl ]]; then
