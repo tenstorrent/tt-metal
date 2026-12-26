@@ -50,11 +50,12 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_endpoint_(sfpi::vFloat x) {
     return e * (0.5f * xy) + xy;
 }
 
+// The fp32 asin/acos bodies' endpoint sqrt reads its seed/refinement constants from
+// vConstIntPrgm0/1/2, which sqrt_init programs; it also resets the counters. The
+// dest-acc template parameter is unused, kept for the signature.
 template <bool is_fp32_dest_acc_en>
 void asin_acos_init() {
-    if constexpr (is_fp32_dest_acc_en) {
-        sqrt_init<false>();
-    }
+    sqrt_init<false>();
 }
 
 static const float PI = 3.1415927410125732f;
@@ -331,42 +332,6 @@ inline void calculate_cosine() {
     }
 }
 
-template <bool APPROXIMATION_MODE>
-sfpi_inline sfpi::vFloat sfpu_atan_bf16(sfpi::vFloat val) {
-    sfpi::vFloat t0 = sfpi::abs(val);
-    sfpi::vFloat result = 0.0f;
-
-    // If input is NaN then output must be NaN as well
-    v_if(sfpi::is_nan(val)) { result = std::numeric_limits<float>::quiet_NaN(); }
-    v_else {
-        sfpi::vFloat absval_minus_1 = t0 - 1.0f;
-
-        v_if(absval_minus_1 >= 0.0f) { t0 = sfpu_reciprocal<false>(t0); }
-        v_endif;
-
-        sfpi::vFloat t1 = t0 * t0;
-
-        // Low-degree minimax polynomial (Sollya) for reduced-precision destination path.
-        // > fpminimax(atan(x), [|1,3,5,7|], [|single...|], [2^(-40); 1], relative);
-        t1 = PolynomialEvaluator::eval(
-            t1,
-            0.999787867069244384765625f,
-            -0.325808584690093994140625f,
-            0.1555790007114410400390625f,
-            -4.4326744973659515380859375e-2f);
-
-        t1 = t1 * t0;
-
-        v_if(absval_minus_1 >= 0.0f) { t1 = PI_2 - t1; }
-        v_endif;
-
-        result = sfpi::copysgn(t1, val);
-    }
-    v_endif;
-
-    return result;
-}
-
 sfpi_inline sfpi::vFloat sfpu_atan_fp32(sfpi::vFloat x) {
     sfpi::vFloat r;
     sfpi::vFloat p;
@@ -427,10 +392,14 @@ inline void calculate_atan() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        if constexpr (is_fp32_dest_acc_en) {
-            result = sfpu_atan_fp32(in);
-        } else {
-            result = sfpu_atan_bf16<APPROXIMATION_MODE>(in);
+        // Both dest modes run sfpu_atan_fp32; a 16-bit Dest rounds its result once.
+        result = sfpu_atan_fp32(in);
+        if constexpr (!is_fp32_dest_acc_en) {
+            // sfpu_atan_fp32's copysgn hands a NaN the input's sign, and a 16-bit Dest stores
+            // -NaN as -inf. Clear it so a NaN stays +inf: |atan| is at most pi/2, so the only
+            // non-finite result is a NaN.
+            v_if(!sfpi::is_finite(result)) { result = sfpi::setsgn(result, 0 /*sgn*/); }
+            v_endif;
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
@@ -439,60 +408,8 @@ inline void calculate_atan() {
     }
 }
 
-template <bool APPROXIMATION_MODE>
-sfpi_inline sfpi::vFloat sfpu_asin_poly_bf16(sfpi::vFloat val) {
-    sfpi::lreg_pressure _;
-
-    // asin(z) = z*P(z^2) for |z| <= 5/8.
-    sfpi::vFloat z2 = val * val;
-    // Single-precision fit to asin(sqrt(u))/sqrt(u). Regenerate with:
-    // > fpminimax(asin(sqrt(x))/sqrt(x), [|0,1,2,3|], [|single...|], [2^(-40); (5/8)^2], relative);
-    sfpi::vFloat ratio = PolynomialEvaluator::eval(
-        z2,
-        0.999978601932525634765625f,
-        0.16771225631237030029296875f,
-        0.06381262838840484619140625f,
-        0.083148844540119171142578125f);
-    return val * ratio;
-}
-
-template <bool APPROXIMATION_MODE>
-sfpi_inline sfpi::vFloat sfpu_asin_range_reduced_bf16(sfpi::vFloat val) {
-    sfpi::lreg_pressure _;
-
-    // Range reduction near the endpoints:
-    // asin(x) = sign(x) * [pi/2 - 2*asin(sqrt((1-|x|)/2))].
-    sfpi::vFloat abs_v = sfpi::abs(val);
-    sfpi::vFloat endpoint = abs_v - 0.625f;
-    sfpi::vFloat z = sfpu_sqrt_custom<APPROXIMATION_MODE>((1.0f - abs_v) * 0.5f);
-
-    v_if(endpoint < 0.0f) { z = abs_v; }
-    v_endif;
-
-    sfpi::vFloat asin_abs = sfpu_asin_poly_bf16<APPROXIMATION_MODE>(z);
-
-    v_if(endpoint >= 0.0f) { asin_abs = PI_2 - 2.0f * asin_abs; }
-    v_endif;
-
-    return sfpi::copysgn(asin_abs, val);
-}
-
-template <bool APPROXIMATION_MODE>
-sfpi_inline sfpi::vFloat sfpu_asin_bf16(sfpi::vFloat val) {
-    sfpi::vFloat result = std::numeric_limits<float>::quiet_NaN();
-    v_if(sfpi::abs(val) <= 1.0f) { result = sfpu_asin_range_reduced_bf16<APPROXIMATION_MODE>(val); }
-    v_endif;
-    return result;
-}
-
-template <bool APPROXIMATION_MODE>
-sfpi_inline sfpi::vFloat sfpu_acos_bf16(sfpi::vFloat val) {
-    sfpi::vFloat result = std::numeric_limits<float>::quiet_NaN();
-    v_if(sfpi::abs(val) <= 1.0f) { result = PI_2 - sfpu_asin_range_reduced_bf16<APPROXIMATION_MODE>(val); }
-    v_endif;
-    return result;
-}
-
+// narrow_dest: the result is rounded to a 16-bit Dest, which stores a -NaN as -inf.
+template <bool narrow_dest>
 sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::lreg_pressure _;
 
@@ -531,9 +448,16 @@ sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
 
     r = sfpi::copysgn(r, x);
 
-    // Domain error for |x| > 1.
-    v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    // Domain error for |x| > 1 (half_d < 0). For a 16-bit Dest a NaN input (half_d > 0.5f in the
+    // float total order) also takes +NaN, stored as +inf: the copysgn above would hand a -NaN
+    // input's sign to its result, stored as -inf.
+    if constexpr (narrow_dest) {
+        v_if(half_d < 0.0f || half_d > 0.5f) { r = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+    } else {
+        v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+    }
 
     return r;
 }
@@ -599,10 +523,9 @@ inline void calculate_asin() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        if constexpr (is_fp32_dest_acc_en) {
-            result = sfpu_asin_fp32(in);
-        } else {
-            result = sfpu_asin_bf16<APPROXIMATION_MODE>(in);
+        // Both dest modes run sfpu_asin_fp32; a 16-bit Dest rounds its result once.
+        result = sfpu_asin_fp32<!is_fp32_dest_acc_en>(in);
+        if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
@@ -611,19 +534,16 @@ inline void calculate_asin() {
     }
 }
 
-// fp32-dest asin/acos route through the endpoint sqrt (_sfpu_sqrt_endpoint_), which reads the sqrt
-// seed/refinement constants from vConstIntPrgm0/1/2. Prime them via asin_acos_init (a no-op for bf16
-// dest, which uses the self-contained sfpu_sqrt_custom). Templated on the dest-acc flag so the bare
-// init path picks the right variant; the counter reset preserves the previous bare-init behavior.
+// The fp32 asin/acos bodies' endpoint sqrt (_sfpu_sqrt_endpoint_) reads the sqrt seed/refinement
+// constants from vConstIntPrgm0/1/2; asin_acos_init primes them and resets the counters. The
+// dest-acc template parameter is unused, kept for the bare init path's signature.
 template <bool is_fp32_dest_acc_en>
 inline void asin_init() {
-    math::reset_counters(p_setrwc::SET_ABD_F);
     asin_acos_init<is_fp32_dest_acc_en>();
 }
 
 template <bool is_fp32_dest_acc_en>
 inline void acos_init() {
-    math::reset_counters(p_setrwc::SET_ABD_F);
     asin_acos_init<is_fp32_dest_acc_en>();
 }
 
@@ -647,10 +567,10 @@ inline void calculate_acos() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        if constexpr (is_fp32_dest_acc_en) {
-            result = sfpu_acos_fp32(in);
-        } else {
-            result = sfpu_acos_bf16<APPROXIMATION_MODE>(in);
+        // The fp32 Dest and the 16-bit Dest fallback (calculate_acos_bf16 above covers a 16-bit
+        // Dest tile when bf16_dest_acos()) run sfpu_acos_fp32; a 16-bit Dest rounds its result once.
+        result = sfpu_acos_fp32(in);
+        if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
@@ -876,16 +796,13 @@ void sinh_init() {
     }
 }
 
+// Both dest modes run sfpu_atan_fp32, which reads its two lowest polynomial coefficients
+// from vConstFloatPrgm1/2. The dest-acc template parameter is unused, kept for the signature.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void atan_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    if constexpr (is_fp32_dest_acc_en) {
-        sfpi::vConstFloatPrgm1 = 0x1.999384p-3f;
-        sfpi::vConstFloatPrgm2 = -0x1.555552p-2f;
-    } else {
-        // sfpu_atan_bf16 uses sfpu_reciprocal<false>.
-        sfpu_reciprocal_init<false>();
-    }
+    sfpi::vConstFloatPrgm1 = 0x1.999384p-3f;
+    sfpi::vConstFloatPrgm2 = -0x1.555552p-2f;
 }
 
 template <bool APPROXIMATION_MODE>
