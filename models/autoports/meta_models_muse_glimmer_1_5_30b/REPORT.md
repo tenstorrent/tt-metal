@@ -1,4 +1,4 @@
-**Status:** item: serve build b3 (ring prefill, HiFi3 attention: 128 tokens to the first token 25 ms, 32K in 4.6 s) · started 2026-12-26 03:46Z · next: decision on the drafter, mixed load, 131K accuracy, gated evals · decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
+**Status:** current item: serve build b3 with the ring prefill | started: 2026-12-26T03:46Z | next: decision on the drafter, mixed load, 131K accuracy, gated evals | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -46,3 +46,13 @@ The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
 
 Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positions: KL mean 0.0022, p95 0.0055, top-1 98.93%; positions 0-511
 0.0021 / 0.0053 / 98.90%, 512-2047 0.0026 / 0.0065 / 99.06%.
+
+## Work items (the status lines so far, for bringup/run_cost.py)
+- current item: design and platform probe, reference, vLLM stand-in and eval harness in parallel | started: 2026-12-25T22:50Z
+- current item: fused decode program, weight streams and FFN half | started: 2026-12-25T22:57Z
+- current item: attention half of the fused decode layer, whole step | started: 2026-12-25T23:31Z
+- current item: decode fidelity and ring size, generator for the server | started: 2026-12-26T00:27Z
+- current item: first served build, then decode at 16 users | started: 2026-12-26T00:36Z
+- current item: second served build b2, helpers and lanes | started: 2026-12-26T02:15Z
+- current item: speculation verify step, ring prefill acceptance, harness fault | started: 2026-12-26T02:41Z
+- current item: serve build b3 with the ring prefill | started: 2026-12-26T03:46Z
