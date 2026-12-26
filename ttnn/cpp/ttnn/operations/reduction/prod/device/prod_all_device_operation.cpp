@@ -33,14 +33,13 @@ void ProdAllDeviceOperation::validate_on_program_cache_miss(
 ProdAllDeviceOperation::spec_return_value_t ProdAllDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
-    const auto output_dtype =
-        (input.dtype() == tt::tt_metal::DataType::FLOAT32 || tt::tt_metal::is_block_float(input.dtype()))
-            ? tt::tt_metal::DataType::FLOAT32
-            : input.dtype();
+    // The per-element partial products stay in float32 until the host folds the tile.
     return tt::tt_metal::TensorSpec(
         ttnn::Shape({1, 1, 1, input.tensor_spec().tile().get_tile_hw()}),
         tt::tt_metal::TensorLayout(
-            output_dtype, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE), args.output_mem_config));
+            tt::tt_metal::DataType::FLOAT32,
+            tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
+            args.output_mem_config));
 }
 
 ProdAllDeviceOperation::tensor_return_value_t ProdAllDeviceOperation::create_output_tensors(

@@ -72,14 +72,13 @@ ProgramArtifacts ProdAllDeviceOperation::ProdAllProgramFactory::create_program_a
 
     m2::ComputeHardwareConfig compute_hw{
         .fpu_math_fidelity = math_fidelity,
-        .sfpu_precision_mode = Precision::Approximate,  // legacy math_approx_mode = true
+        .sfpu_precision_mode = Precision::Precise,
         .enable_32_bit_dest = fp32_dest_acc_en,
         .double_buffer_dest = true,  // legacy dst_full_sync_en = false -> !false
     };
-    // Compute consumes INPUT_DFB; with enable_32_bit_dest an explicit unpack mode is required for a
-    // Float32-formatted consumed DFB. Legacy set no unpack_to_dest_mode (default -> UnpackToSrc).
+    // Float32 input is unpacked straight to DEST; through SrcA it would lose 13 mantissa bits.
     if (in_cb_data_format == DataFormat::Float32) {
-        compute_hw.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToSrc});
+        compute_hw.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToDest});
     }
 
     // ------------------------------------------------------------------

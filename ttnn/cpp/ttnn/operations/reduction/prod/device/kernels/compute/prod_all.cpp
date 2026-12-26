@@ -5,10 +5,11 @@
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "prod_copy_tile.hpp"
 
 void kernel_main() {
     // dfb::in = input DFB (c_0), dfb::out = final output DFB (c_3).
@@ -20,25 +21,24 @@ void kernel_main() {
 
     compute_kernel_hw_startup(dfb::in, dfb::in, dfb::out);
     pack_reconfig_data_format(dfb::out);
+    copy_init(dfb::in);
+    mul_binary_tile_init();
 
     final_output_dfb_obj.reserve_back(one_tile);
 
-    // The running product lives in DEST for the whole reduction.
+    // The running product stays in fp32 DEST for the whole reduction and is multiplied on the SFPU,
+    // so no partial product passes through the 19-bit FPU source registers.
     tile_regs_acquire();
 
-    // Seed DEST with the first input tile.
     input_dfb_obj.wait_front(one_tile);
-    copy_init(dfb::in);
-    copy_tile(dfb::in, 0, 0);
+    PROD_COPY_TILE(dfb::in, 0);
     input_dfb_obj.pop_front(one_tile);
 
-    // Fold each remaining tile in: DEST = DEST * next_tile.
-    // DEST_TO_SRCA loads the running product from DEST into SRCA.
-    mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::in);
     for (std::uint32_t t = 1; t < num_tiles; t++) {
         input_dfb_obj.wait_front(one_tile);
-        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::in, 0, 0);
+        PROD_COPY_TILE(dfb::in, 1);
         input_dfb_obj.pop_front(one_tile);
+        mul_binary_tile(0, 1, 0);
     }
 
     tile_regs_commit();

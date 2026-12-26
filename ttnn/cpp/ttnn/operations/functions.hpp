@@ -299,15 +299,14 @@ Tensor prod_result_computation_WH_B0(
     const MemoryConfig& output_mem_config = MemoryConfig{}) {
     auto output_buffer = std::vector<T>(tt::constants::TILE_HW);
     auto input_cpu_tensor = input_tensor.cpu();
-    ttsl::Span<const T> input_buffer = tt::tt_metal::host_buffer::get_as<T>(input_cpu_tensor);
+    ttsl::Span<const float> input_buffer = tt::tt_metal::host_buffer::get_as<float>(input_cpu_tensor);
     const ttnn::Shape input_tensor_strides = input_tensor.strides();
-    T result = static_cast<T>(1.0f);
-
-    // Calculate the product of all elements in the last tile
+    // Multiply in double; only the conversion to T rounds (through float for bfloat16).
+    double result = 1.0;
     for (int i = 0; i < tt::constants::TILE_HW; ++i) {
-        result = result * static_cast<T>(input_buffer[i]);
+        result *= input_buffer[i];
     }
-    output_buffer[0] = result;
+    output_buffer[0] = static_cast<T>(result);
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
                       tt::tt_metal::TensorSpec(

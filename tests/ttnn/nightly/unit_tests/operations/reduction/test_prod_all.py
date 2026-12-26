@@ -15,14 +15,8 @@ from tests.ttnn.nightly.unit_tests.operations.reduction.utility_functions import
 pytestmark = pytest.mark.use_module_device
 
 
-# Dyadic factors (k / 2**n): each needs at most two stored mantissa bits, so every *operand*
-# survives the FPU source registers bit-for-bit, where those registers keep only 10 stored
-# mantissa bits and truncate the rest (see test_prod_all_fp32_truncation_accuracy below).
-# The running product is not exact - products of dyadic values are dyadic but their significands
-# grow, e.g. 1.5**15 = 3**15 / 2**15 needs 24 bits - so a few float32 ulps still accumulate in the
-# host-side reduction; measured worst case over these shapes is 3.9e-7, hence the 1e-5 tolerance.
-# The point is that no error comes from the input datapath, which keeps test_prod a check on
-# *what* prod computes rather than on how accurately it computes it.
+# Dyadic factors (k / 2**n) are exact in every input dtype, which keeps test_prod a check on *what*
+# prod computes; test_prod_all_accuracy below checks how accurately it does so on ordinary data.
 _DYADIC_FACTORS = (1.5, 0.75, 1.25, 0.625, 2.0, 0.5)
 
 
@@ -103,12 +97,8 @@ def test_prod(shapes, npu_dtype, device):
     assert torch.isfinite(torch_output).all(), "golden overflowed; the stimulus no longer bounds the product"
     assert torch.isfinite(tt_output_cpu).all(), f"device produced a non-finite result: {tt_output_cpu}"
 
-    # float32 reproduces the exact product to within a few ulps because the stimulus is
-    # source-register exact. bfloat16 cannot: the intra-tile reduction is a serial host-side
-    # loop over all 1024 elements of the final tile carried out in the tensor dtype
-    # (prod_op_all.cpp -> prod_result_computation_WH_B0), so a bf16 run accumulates 1024
-    # round-to-nearest steps. Measured worst case over these shapes is 7.9e-2 relative.
-    tolerance = 1e-05 if npu_dtype == ttnn.float32 else 2e-01
+    # bfloat16 rounds the product once, so it can differ from the rounded golden by one bf16 ulp.
+    tolerance = 1e-05 if npu_dtype == ttnn.float32 else 1e-02
     assert_numeric_metrics(
         torch_output,
         tt_output_cpu,
@@ -119,82 +109,52 @@ def test_prod(shapes, npu_dtype, device):
     )
 
 
-# --------------------------------------------------------------------------------------------
-# Accuracy characterisation.
-#
-# Every operand reaching the FPU is first truncated to the source register's 11-bit significand
-# (10 stored mantissa bits plus the leading one). ttnn.prod multiplies *every* element of the
-# input together, so each element whose mantissa does not fit contributes about half an ulp of
-# that format, and the loss is one-sided (truncation, not round-to-nearest) so the errors
-# accumulate coherently and the result is systematically low.
-#
-# The bounds below record measured Blackhole behaviour so that it is visible and regressions are
-# caught. They are deliberately not a statement that this accuracy is good enough; if the fold is
-# ever moved off the source-register path these bounds should be tightened, not relaxed.
-# --------------------------------------------------------------------------------------------
+# Accuracy against the exact (float64) product of the stored inputs, on ordinary non-dyadic data.
+# float32 meets the numerics spec's 1e-5 relative bound; bfloat16 is one round-to-nearest of the result (< 2^-8).
+ACCURACY_REL_BOUND = {ttnn.float32: 1e-05, ttnn.bfloat16: 4e-03}
 
 
-def _prod_relative_error(torch_input, device, npu_dtype=ttnn.float32):
+def _prod_relative_error(torch_input, device, npu_dtype):
     """Run ttnn.prod and return (relative error vs a float64 golden, golden, device result)."""
-    golden = torch.prod(torch_input.to(torch.float64))
+    cpu_dtype = torch.float32 if npu_dtype == ttnn.float32 else torch.bfloat16
+    golden = torch.prod(torch_input.to(cpu_dtype).to(torch.float64))
     tt_input = ttnn.from_torch(torch_input, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     tt_output = ttnn.to_torch(ttnn.prod(tt_input)).flatten()[0].to(torch.float64)
     assert torch.isfinite(tt_output), f"device produced a non-finite result: {tt_output}"
     return ((tt_output - golden) / golden).item(), golden.item(), tt_output.item()
 
 
-# One full-mantissa factor per tile, everything else exactly 1.0, so the error isolates the
-# per-tile contribution. Measured on Blackhole: 4.8e-4 / 2.0e-3 / 1.6e-2.
-TRUNCATION_REL_ERROR_BOUND_BY_TILES = {1: 1e-03, 4: 4e-03, 16: 3e-02}
-
-
-@pytest.mark.parametrize("num_tiles", tuple(TRUNCATION_REL_ERROR_BOUND_BY_TILES))
-def test_prod_all_fp32_truncation_accuracy(num_tiles, device):
+@pytest.mark.parametrize("npu_dtype", (ttnn.float32, ttnn.bfloat16), ids=["float32", "bfloat16"])
+@pytest.mark.parametrize(
+    "shape, low, high",
+    (
+        ([1, 1, 32, 32], 0.99, 1.01),
+        ([1, 4, 32, 32], 0.99, 1.01),
+        ([1, 16, 32, 32], 0.99, 1.01),
+        ([1, 1, 8, 8], 0.5, 2.0),
+    ),
+    ids=["1tile", "4tiles", "16tiles", "64values_wide_range"],
+)
+def test_prod_all_accuracy(shape, low, high, npu_dtype, device):
     torch.manual_seed(0)
-    torch_input = torch.ones([1, num_tiles, 32, 32], dtype=torch.float32)
-    for tile in range(num_tiles):
-        torch_input[0, tile, 0, 0] = float(torch.empty(1).uniform_(0.7, 1.4).item())
+    torch_input = torch.empty(shape).uniform_(low, high)
 
-    rel_error, golden, got = _prod_relative_error(torch_input, device)
-    logger.info(f"{num_tiles} tiles: golden={golden} got={got} rel_error={rel_error}")
+    rel_error, golden, got = _prod_relative_error(torch_input, device, npu_dtype)
+    logger.info(f"{shape} {npu_dtype}: golden={golden} got={got} rel_error={rel_error}")
 
-    bound = TRUNCATION_REL_ERROR_BOUND_BY_TILES[num_tiles]
-    assert abs(rel_error) <= bound, f"{num_tiles} tiles: relative error {rel_error} exceeds documented bound {bound}"
+    bound = ACCURACY_REL_BOUND[npu_dtype]
+    assert abs(rel_error) <= bound, f"relative error {rel_error} exceeds {bound}"
 
 
-# The error tracks the number of elements that do not fit the source-register mantissa, not the
-# number of tiles: these all live in a *single* tile, where the cross-tile fold never runs at all.
-# Measured on Blackhole: 4.9e-4 / 2.3e-2 / 3.1e-1.
-TRUNCATION_REL_ERROR_BOUND_BY_ELEMENTS = {1: 1e-03, 64: 5e-02, 1024: 5e-01}
+def test_prod_all_float32_long_reduction(device):
+    # 262144 fp32 roundings alone exceed the 1e-5 spec here: torch.prod in float32 is also above 1e-5 on this input.
+    torch.manual_seed(0)
+    torch_input = torch.empty([1, 1, 512, 512]).uniform_(0.998, 1.002)
 
+    rel_error, golden, got = _prod_relative_error(torch_input, device, ttnn.float32)
+    logger.info(f"golden={golden} got={got} rel_error={rel_error}")
 
-@pytest.mark.parametrize("num_non_unit", tuple(TRUNCATION_REL_ERROR_BOUND_BY_ELEMENTS))
-def test_prod_all_fp32_truncation_scales_with_element_count(num_non_unit, device):
-    torch.manual_seed(1)
-    torch_input = torch.ones([1, 1, 32, 32], dtype=torch.float32)
-    torch_input.view(-1)[:num_non_unit] = torch.empty(num_non_unit).uniform_(0.95, 1.05)
-
-    rel_error, golden, got = _prod_relative_error(torch_input, device)
-    logger.info(f"{num_non_unit} non-unit elements: golden={golden} got={got} rel_error={rel_error}")
-
-    bound = TRUNCATION_REL_ERROR_BOUND_BY_ELEMENTS[num_non_unit]
-    assert abs(rel_error) <= bound, f"{num_non_unit} elements: relative error {rel_error} exceeds bound {bound}"
-
-
-def test_prod_all_fp32_exact_for_representable_input(device):
-    """Values that fit the source-register mantissa are reduced essentially exactly.
-
-    This is the control for the two tests above: same element count and same magnitudes, but
-    every factor is dyadic, so nothing is truncated on the way into SrcA and the accumulated
-    error drops by six orders of magnitude. It pins the cause to mantissa width rather than to
-    the number of multiplies.
-    """
-    torch_input = _exact_product_input([1, 1, 32, 32], torch.float32, seed=3)
-
-    rel_error, golden, got = _prod_relative_error(torch_input, device)
-    logger.info(f"dyadic input: golden={golden} got={got} rel_error={rel_error}")
-
-    assert abs(rel_error) <= 1e-05, f"exactly representable input should be near-exact, got {rel_error}"
+    assert abs(rel_error) <= 2e-05, f"relative error {rel_error} exceeds 2e-05"
 
 
 BLOCK_FLOAT_DTYPES = (ttnn.bfloat8_b, ttnn.bfloat4_b)

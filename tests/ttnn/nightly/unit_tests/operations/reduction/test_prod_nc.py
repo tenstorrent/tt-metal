@@ -113,3 +113,49 @@ def test_prod_dims_block_float(dim, npu_dtype, device):
     ref = torch.prod(torch_input, dim=dim)
     ref = ttnn.to_torch(ttnn.from_torch(ref, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device))
     assert torch.allclose(out, ref, atol=1e-2), f"dim={dim} {npu_dtype}: expected {ref}, got {out}"
+
+
+# Bounds as in test_prod_all.py: float32 meets the numerics spec's 1e-5 relative bound; bfloat16 is
+# one round-to-nearest of the result (< 2^-8).
+DIM_ACCURACY_REL_BOUND = {ttnn.float32: 1e-05, ttnn.bfloat16: 4e-03}
+
+
+@pytest.mark.parametrize("npu_dtype", (ttnn.float32, ttnn.bfloat16), ids=["float32", "bfloat16"])
+@pytest.mark.parametrize("num_factors", (64, 1024))
+@pytest.mark.parametrize("dim", (0, 1, 2, 3))
+def test_prod_dim_accuracy(dim, num_factors, npu_dtype, device):
+    torch.manual_seed(0)
+    shape = [2, 2, TILE_HEIGHT, TILE_WIDTH]
+    shape[dim] = num_factors
+    torch_input = torch.empty(shape).uniform_(0.9, 1.1)
+
+    cpu_dtype = torch.float32 if npu_dtype == ttnn.float32 else torch.bfloat16
+    golden = torch.prod(torch_input.to(cpu_dtype).to(torch.float64), dim=dim)
+    tt_input = ttnn.from_torch(torch_input, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.to_torch(ttnn.prod(tt_input, dim=dim)).to(torch.float64)
+
+    rel_error = ((out - golden) / golden).abs().max().item()
+    logger.info(f"dim={dim} num_factors={num_factors} {npu_dtype}: max relative error {rel_error}")
+    bound = DIM_ACCURACY_REL_BOUND[npu_dtype]
+    assert rel_error <= bound, f"max relative error {rel_error} exceeds {bound}"
+
+
+@pytest.mark.parametrize("npu_dtype", (ttnn.float32, ttnn.bfloat16), ids=["float32", "bfloat16"])
+@pytest.mark.parametrize("dim", (None, 0, -1), ids=["all", "dim0", "dim-1"])
+def test_prod_exact(dim, npu_dtype, device):
+    # Factors of 0, ±0.5, ±1 and ±2 multiply exactly, so any mismatch is a wrong product rather than rounding.
+    torch.manual_seed(0)
+    shape = [8, 1, TILE_HEIGHT, TILE_WIDTH] if dim == 0 else [1, 1, TILE_HEIGHT, 2 * TILE_WIDTH]
+    torch_input = torch.ones(shape)
+    flat = torch_input.view(-1)
+    num_set = 16 if dim is None else flat.numel() // 2
+    factors = torch.tensor([0.5, 2.0, -0.5, -2.0, -1.0])
+    flat[torch.randperm(flat.numel())[:num_set]] = factors[torch.randint(0, len(factors), (num_set,))]
+    if dim is not None:
+        flat[torch.randperm(flat.numel())[:4]] = 0.0
+    golden = torch.prod(torch_input) if dim is None else torch.prod(torch_input, dim=dim)
+
+    tt_input = ttnn.from_torch(torch_input, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.prod(tt_input) if dim is None else ttnn.prod(tt_input, dim=dim)
+    torch_output = ttnn.to_torch(out).to(torch.float32).reshape(golden.shape)
+    assert torch.equal(torch_output, golden), f"{(torch_output != golden).sum().item()} products differ"
