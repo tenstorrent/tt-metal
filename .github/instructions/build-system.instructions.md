@@ -60,9 +60,11 @@ New executable or library targets under `tt_metal/` or `tests/` should reuse the
 
 ```cmake
 if(TARGET TT::CommonPCH)
-    target_precompile_headers(my_target REUSE_FROM TT::CommonPCH)
+    tt_reuse_precompile_headers(my_target TT::CommonPCH)
 endif()
 ```
+
+Use the `tt_reuse_precompile_headers` wrapper (`cmake/helper_functions.cmake`) rather than raw `target_precompile_headers(... REUSE_FROM ...)`: it is a no-op when `CMAKE_DISABLE_PRECOMPILE_HEADERS` is set (e.g. `build_metal.sh --disable-pch`), so `--disable-pch` builds do not emit spurious CMake warnings.
 
 Flag targets that compile heavy headers (fmt, nlohmann/json, spdlog, STL containers) without PCH reuse — each instance adds seconds to clean builds.
 
