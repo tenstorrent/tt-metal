@@ -20,15 +20,16 @@ class Device:
 
     def __init__(self, rng, good, slow, seed, rules=True):
         self.rng, self.good, self.slow, self.seed = rng, good, slow, seed
+        self.toks = {}
         self.h, self.keys, self.feed, self.todo, self.lines, self.limit = {-1: 7}, {}, 0, [], {}, 0
-        self.rows, self.wrong, self.blocks = None, [], 0
+        self.rows, self.wrong, self.blocks, self.width = None, [], 0, 1 << 40  # width: tokens that the page table has columns for
 
     def write(self, pos, tok):
         """a row of a pass at pos -> its result, the token for pos + 1"""
         if pos >= L.BLOCK * self.blocks:
             self.wrong.append(f"written at {pos} with {self.blocks} blocks")
         self.h[pos] = mix(self.h.get(pos - 1, 0), tok)
-        self.keys[pos // 4 % 4, pos % 4] = (pos, tok)
+        self.keys[pos // 4 % 4, pos % 4], self.toks[pos] = (pos, tok), tok
         return mix(self.h[pos], self.seed, pos + 1) % VOCAB
 
     def ordinary(self, pos, tok):
@@ -45,6 +46,12 @@ class Device:
 
     def raise_limit(self, limit):
         self.todo.append(("limit", limit))
+
+    def single(self, last3, pos, slot, sampling):
+        self.drain()
+        if list(last3) != [self.toks.get(pos - 2), self.toks.get(pos - 1), last3[2]]:
+            self.wrong.append(f"single row at {pos} with another history")
+        return self.write(pos, last3[2])
 
     def round(self):
         self.feed += 1
@@ -80,6 +87,8 @@ class Device:
             while acc + 1 < len(rows) and rows[acc + 1][1] == res[acc]:
                 acc += 1
             p, a = rows[acc][0] + 1, res[acc]
+            if p + 3 >= self.width:
+                self.wrong.append(f"the drafter's rows {p} to {p + 3} look past the page table, {self.width}")
             prev2, prev = (rows[acc - 1][1] if acc else self.prev), rows[acc][1]
             d, h, t = [], self.h[p - 1], a
             for i in range(self.k):  # the drafter: the text as it will be, with mistakes
@@ -107,13 +116,17 @@ def text(first, n, seed):
     return t
 
 
-def run(i, break_rule=None):
+def run(i, break_rule=None, full=None, guard=True):
+    """full: the text ends where the page table ends, as at max_model_len = 1,048,576: the last step reads the token before the last"""
     rng = random.Random(i)
     seed, start = rng.randrange(1 << 40), rng.randrange(3, 300)
     n = start + rng.randrange(300, 1200)
     want = text([rng.randrange(VOCAB) for _ in range(start)], n + 40, seed)
     d = Device(rng, rng.choice([0.0, 0.5, 0.75, 1.0]), rng.choice([0.0, 0.5, 1.0]), seed)
-    s = L.Stream(d, 1, 8, drafts=rng.choice([1, 2, 4, 4]))
+    k, full = rng.choice([1, 2, 4, 4]), i % 3 == 0 if full is None else full
+    if full:
+        d.width = n + 1
+    s = L.Stream(d, 1, 8, drafts=k, end=n - 3 if full and guard else L.END)
     bad = []
     grow = lambda pos: pos // L.BLOCK + 1  # the plugin allocates when it schedules the step that writes there
     for q in range(start - 1):
@@ -235,6 +248,11 @@ def main(runs):
 
         seen[name] = sum(bool(run(i, broken)[0]) for i in range(60))
         print(f"RES {'ok   ' if seen[name] else 'WRONG'} without the rule about {name}: {seen[name]} of 60 runs with mistakes", flush=True)
+    b = [run(i, full=True)[0] for i in range(100)]
+    print(f"RES {'ok   ' if not any(b) else 'WRONG'} texts that end with the page table: {sum(map(bool, b))} of 100 with mistakes {[x[:2] for x in b if x][:2]}", flush=True)
+    bad += sum(map(bool, b))
+    seen["end"] = sum(bool(run(i, full=True, guard=False)[0]) for i in range(60))
+    print(f"RES {'ok   ' if seen['end'] else 'WRONG'} without the rule about the table's end: {seen['end']} of 60 runs with mistakes", flush=True)
     bad += threads(8)
     raise SystemExit(bool(bad or not all(seen.values())))
 

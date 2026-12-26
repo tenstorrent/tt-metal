@@ -536,6 +536,10 @@ class Verify:
     def raise_limit(self, limit):
         self.d.raise_limit(limit)
 
+    def single(self, last3, pos, slot, sampling):
+        self.block(last3, pos, slot, sampling)
+        return int(self.tokens(self.step())[0])
+
     def line(self, feed, timeout_s=10.0):
         if timeout_s == 0 and self.one.loop.served < feed:
             return None

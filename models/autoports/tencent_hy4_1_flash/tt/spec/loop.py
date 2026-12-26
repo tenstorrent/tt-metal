@@ -9,6 +9,7 @@ The device behind it (`dev`): tt/spec/program.py Verify, or the stand-in of test
   block(last3, pos, slot, sampling, drafts=, limit=)   the next round starts from the host's token at pos
   round() -> feed                                      submits one round
   raise_limit(limit)                                   rows below this position may be written from the next submitted round on
+  single(last3, pos, slot, sampling) -> token          one row of the pass without the drafter, waited for
   line(feed, timeout_s) -> 16 ids                      the published line; timeout_s 0: None if it is not there yet"""
 import threading
 import time
@@ -18,17 +19,22 @@ import numpy as np
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY
 
 DRAFTS, NONE, BLOCK, AHEAD = 4, 0x1FFFF, 256, 2
+# The drafter lays out 4 rows from the new anchor on, however many drafts are asked for, and its kernels look up the pages of all of them (s_d_a.hpp). The page
+# table has 4096 columns; one more read would land on weights in L1. So rounds have no row from here on, and the last tokens of a full context are single rows
+END = 4096 * BLOCK - 4
 
 
 class Run:
     """from one start() to its stop()"""
 
-    def __init__(self, dev, k, last3, pos, slot, sampling, blocks, log):
+    def __init__(self, dev, k, last3, pos, slot, sampling, blocks, log, end=END):
         self.log = log  # called with (feed, anchor known then, rounds under way before it) for every round
         self.dev, self.k, self.slot, self.lock = dev, k, slot, threading.Lock()
         self.v = self.anchor = pos  # v: the position that the plugin's next step consumes
-        self.limit = BLOCK * blocks
-        self.tok, self.drafted, self.way, self.first = {}, [], [], True  # first: the round behind block() has one row
+        self.end, self.sampling = end, sampling
+        self.limit = min(BLOCK * blocks, end)
+        self.tok = {pos - 2 + i: int(t) for i, t in enumerate(last3)}  # the last two before the anchor stay: single() needs them
+        self.drafted, self.way, self.first = [], [], True  # first: the round behind block() has one row
         self.rounds = self.given = 0  # for the statistics: rounds read, tokens they brought
         self.last, self.timed, self.took, self.longest = None, 0, 0.0, 0.0  # the line before was here at `last`; rounds timed, their s, the longest
         dev.block([int(t) for t in last3], pos, slot, sampling, drafts=k, limit=self.limit)
@@ -42,9 +48,18 @@ class Run:
             pass
         self.submit()
         while self.v > self.anchor + len(self.way):  # each round brings one token at least: what is handed out will come
+            if not self.way and self.anchor >= self.end:
+                self.single()
+                continue
             self.read(10.0)
             self.submit()
         return self.v
+
+    def single(self):
+        a = self.anchor
+        t = self.dev.single([self.tok[a - 2], self.tok[a - 1], self.tok[a]], a, self.slot, self.sampling)
+        with self.lock:
+            self.tok[a + 1], self.anchor = t, a + 1
 
     def token(self, n, timeout_s):
         """the thread that reads results; may be another one"""
@@ -52,7 +67,7 @@ class Run:
             if not self.read(timeout_s) and n > self.anchor:
                 raise RuntimeError(f"token {n} was never asked for: v {self.v}, anchor {self.anchor}")
         with self.lock:
-            for q in [q for q in self.tok if q < n]:
+            for q in [q for q in self.tok if q < n - 2]:
                 del self.tok[q]
             return self.tok[n]
 
@@ -64,7 +79,7 @@ class Run:
                 pages = top < self.limit  # the device drops drafts beyond, but a round needs its anchor
                 keys = top + self.k <= 4 * (self.v // 4) + 15  # raw keys of the group that an ordinary step at v would go on in
                 if not (pages and keys):
-                    if not self.way and self.v > self.anchor:
+                    if not self.way and self.v > self.anchor and self.anchor < self.end:
                         raise RuntimeError(f"no round may run: v {self.v}, anchor {self.anchor}, limit {self.limit}")
                     return
                 feed = self.dev.round()
@@ -104,9 +119,9 @@ class Run:
 class Stream:
     """what a backend calls (tt/backend.py; tests/spec_backend.py for the stand-in)"""
 
-    def __init__(self, dev, slots, columns, drafts=DRAFTS, log=lambda *a: None):
+    def __init__(self, dev, slots, columns, drafts=DRAFTS, log=lambda *a: None, end=END):
         """columns: width of a slot's page table"""
-        self.dev, self.k, self.run, self.log = dev, drafts, None, log
+        self.dev, self.k, self.run, self.log, self.end = dev, drafts, None, log, end
         self.table = np.zeros((slots, columns), np.int32)
         self.stats = dict.fromkeys(("spec_starts", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread", "spec_rounds_timed", "spec_rounds_s"), 0)
         self.longest = 0.0
@@ -117,7 +132,7 @@ class Stream:
         self.table[slot, first_col : first_col + len(blocks)] = blocks
         r = self.run
         if r and r.slot == slot:
-            limit = BLOCK * self.columns(slot)
+            limit = min(BLOCK * self.columns(slot), self.end)
             if limit != r.limit:
                 r.limit = limit
                 self.dev.raise_limit(limit)
@@ -140,7 +155,7 @@ class Stream:
         """last3[2] is consumed at pos"""
         self.stop()
         self.stats["spec_starts"] += 1
-        self.run = Run(self.dev, self.k, last3, pos, slot, sampling, self.columns(slot), self.log)
+        self.run = Run(self.dev, self.k, last3, pos, slot, sampling, self.columns(slot), self.log, self.end)
 
     def step(self):
         """one token more is wanted: -> its ticket"""

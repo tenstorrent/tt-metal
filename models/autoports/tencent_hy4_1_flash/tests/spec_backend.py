@@ -33,6 +33,10 @@ class SpecFake(FakeBackend):
     def raise_limit(self, limit):
         self.limit = limit
 
+    def single(self, last3, pos, slot, sampling):
+        check(self.next[slot] == pos, f"slot {slot}: a single row at {pos}, slot holds {self.next[slot]}")
+        return self._sample(self._write(slot, pos, np.array([last3[2]], np.int32)), sampling)
+
     def round(self):
         slot, rows = self.slot, [r for r in self.rows if r[0] < self.limit]
         check(rows, f"slot {slot}: a round without rows at {self.rows[0][0]}, limit {self.limit}")
