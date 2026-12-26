@@ -73,7 +73,8 @@ def timing(mesh, m, rows_list, blocks, ctxs, kw):
                 dec.run(); ttnn.synchronize_device(mesh)
                 tid = ttnn.begin_trace_capture(mesh, cq_id=0); dec.run(); ttnn.end_trace_capture(mesh, tid, cq_id=0)
             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
-            n = 30; t0 = time.time()
+            bins = lambda: dec.marks()[0, :24, 0, 8:26].double().mean(0) / 1350  # noqa: E731
+            n = 30; was = bins(); t0 = time.time()
             for _ in range(n):
                 ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
             ttnn.synchronize_device(mesh); ms = (time.time() - t0) / n * 1e3
@@ -82,6 +83,9 @@ def timing(mesh, m, rows_list, blocks, ctxs, kw):
             kb = rows * 34816 * (g * -(-ctx // 128) + s * min(17, -(-ctx // 128)))
             fl = (wb + kb) / 512e9 * 1e3
             print(f"TIME rows {rows} ctx {ctx}: {ms:.3f} ms/step, floor {fl:.3f} ms (weights {wb/1e9:.3f} GB, kv {kb/1e9:.3f} GB), DRAM util {fl/ms:.3f}", flush=True)
+            if os.environ.get("MUSE_STALL"):  # by the group being read; the consumer is a ring behind
+                b = (bins() - was) / n; k = len(m["weights"])
+                print("TIME DRAM idle us per layer: A " + " ".join(f"{v/k:.1f}" for v in b[:4]) + " | M " + " ".join(f"{v/k:.1f}" for v in b[4:17]) + f" | sum {b[:17].sum()/k:.1f}, head {b[17]:.1f}", flush=True)
         ttnn.release_trace(mesh, tid)
         free(dec)
 

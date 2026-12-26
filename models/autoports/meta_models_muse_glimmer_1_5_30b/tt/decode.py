@@ -208,6 +208,8 @@ class Decode:
             defs += [("PT_W", str(self.pt_w)), ("PT_PAGE", str(self.valid * self.pt_w * 4))]
         if self.dump is not None:
             defs.append(("DUMP", "1"))
+        if os.environ.get("MUSE_STALL"):  # tests: DRAM idle time of the stream cores (stream_b.cpp)
+            defs.append(("STALL", "1"))
         rb, rn, rc, hb, hn, hc, cn, pn, pc, sb, sn, sc = (ttnn.RuntimeArgs() for _ in range(12))
         for s, c in enumerate(st):
             bk = [b for b, _ in banks_of(s)]

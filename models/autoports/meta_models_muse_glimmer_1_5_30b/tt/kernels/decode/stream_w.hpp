@@ -21,6 +21,7 @@ struct Stream {
     uint32_t pend_skip = 0;
     uint64_t noc[8];  // DRAM endpoints (1, the 4 banks of streams 24 / 25, or all 8 for KV blocks)
     uint32_t vc, cur_len = 0, cur_ep = 0xFF;
+    uint32_t idle = 0;  // STALL: cycles with nothing in flight, waiting for ring space
 
     void init(uint32_t cb_, uint32_t window_, uint32_t vc_) {
         cb = cb_;
@@ -50,6 +51,14 @@ struct Stream {
         const uint32_t n = len / UNIT + pend_skip;
         while (n_issued - n_done == window || !room(n)) {
             retire();
+#if defined(STALL)
+            if (n_issued == n_done) {
+                const uint32_t t0 = static_cast<uint32_t>(get_timestamp());
+                while (!room(n)) {
+                }
+                idle += static_cast<uint32_t>(get_timestamp()) - t0;
+            }
+#endif
         }
         const uint32_t t = 1 + (n_issued % window);
         if (e != cur_ep || len != cur_len) {
