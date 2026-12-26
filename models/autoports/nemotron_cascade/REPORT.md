@@ -1,4 +1,4 @@
-Current item — fit the shared expert probe beside resident L1 buffers | 2026-12-26T13:10:09Z | Next — review db4ecd5fea7 server | B1 32768 DRAM 61.05%
+Current item — validate serving, prefix reuse, API parameters and mixed arrivals | 2026-12-26T13:11:14Z | Next — compare Pro trajectories against exact cold logits | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1146,3 +1146,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 0824990a2a4 started 13:08:59 UTC. Compare 24 TP programs (23 layers, plus first on the opposite mailbox) with 0–16 active rows in shuffled positions. The control schedule groups both shared projections with routed choices. New variants compute them during gate selection on workers 64–93, with different publication points. The early down inputs occupy a separate buffer until the routed sum is complete. The overlap requires 120 KiB additional L1.
 
 * 0824990a2a4, 18.00 s then automatic reset on TT_THROW. Baseline ran. First new program rejected before execution. Static CB end 1238016 was 34048 bytes above the resident TP allocation at 1203968. Reduce the down read window 90→60 and the up result FIFO 8→2, saving 73728 bytes. Include the sampler’s 16384-byte shard and counters in the next probe, leaving >22 KiB of margin. Estimate .1 h plus queue time.
+
+* Automatic recovery of all four devices completed, first subsequent job started 13:11:00 UTC. a1d54f58267 queued with the smaller windows. db4ecd5fea7 server uses the same mixed head, full context and thinking default as d6654. Tests include all 22 request-only thinking overrides in the API suite. GPQA-10 and Diamond remain blocked by the original HTTP 401. Short Pro follows the server validation. Test the same prefix history with mixed and BF16 vocabulary projections on a frozen teacher sequence after Pro.
