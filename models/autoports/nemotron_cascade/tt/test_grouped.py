@@ -39,6 +39,7 @@ def test(mesh, weights, data, index, buffer):
             sparse_exchange=options.sparse,
             lookahead=options.lookahead,
             whole_experts=options.whole,
+            schedule_workers=options.schedule_workers,
             buffer_wave=buffer,
             routes=routes if clock is not None else None,
             read_noc0=options.noc0,
@@ -138,6 +139,7 @@ def test(mesh, weights, data, index, buffer):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
+    p.add_argument("--schedule-workers", type=int, default=1)
     p.add_argument("--whole", action="store_true")
     p.add_argument("--lookahead", action="store_true")
     p.add_argument("--lines", type=int, choices=[0, 3, 4, 5, 6, 7, 8], default=0)

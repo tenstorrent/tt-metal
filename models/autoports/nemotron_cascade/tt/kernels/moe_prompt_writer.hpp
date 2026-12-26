@@ -86,7 +86,9 @@ inline uint32_t assign_whole(Words plan, Words counts, Words seen, Words entries
 #endif
 // Turn 128 top-six decisions into ascending expert lists. Within one
 // wave a token occupies exactly one row, even if it uses multiple experts.
-inline void schedule(uint32_t addr) {
+template <uint32_t workers = 1>
+inline void schedule(uint32_t addr, uint32_t index = 0) {
+    constexpr uint32_t per_worker = 128 / workers;
 #ifdef PARTIAL_PAGE
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
     noc_async_read_page(0, meta, get_write_ptr(22));
@@ -112,7 +114,13 @@ inline void schedule(uint32_t addr) {
     for (uint32_t t = 0; t < valid; ++t) {
         auto row = decisions + t * 16;
         for (uint32_t j = 0; j < choices; ++j) {
-            uint32_t expert = row[j], n = counts[expert];
+            uint32_t expert = row[j];
+            if constexpr (workers > 1) {
+                if (expert / per_worker != index) {
+                    continue;
+                }
+            }
+            uint32_t n = counts[expert];
             entries[expert * 128 + n] = (t << 16) | row[8 + j];
             counts[expert] = n + 1;
         }
@@ -173,7 +181,7 @@ inline void schedule(uint32_t addr) {
     }
     // Four pairs of shared contributions. Every row consumes both, in
     // order, after all routed experts. No change in the accumulation.
-    for (uint32_t b = 0; b * 32 < valid; b++) {
+    for (uint32_t b = 0; b * 32 < valid && index + 1 == workers; b++) {
         w[0] = 2;
         w[1] = valid - b * 32 < 32 ? valid - b * 32 : 32;
         w[2] = 128;
@@ -189,9 +197,70 @@ inline void schedule(uint32_t addr) {
     // In the greedy fallback every full wave finishes six slices or covers 32
     // distinct assignments. At most 32 spills plus ceil(162/6) waves.
     plan[0] = group;
-    exchange(0, addr, addr, (header + stride * group) * 4);
+    if constexpr (workers == 1) {
+        exchange(0, addr, addr, (header + stride * group) * 4);
+        noc_async_write_barrier();
+    }
+#ifdef STAGE_TIMES
+    else {
+        plan[1] = touched;
+    }
+#endif
+}
+
+#ifdef SCHEDULE_WORKERS
+// Assign disjoint expert ranges in parallel. Append the parts in expert
+// order. Only the last part owns the two shared columns. The input
+// decision array remains live for the bounded serial overflow path.
+inline void partition_schedule(uint32_t core, uint32_t addr) {
+    constexpr uint32_t n = SCHEDULE_WORKERS;
+    if (core < n) {
+        if (core) {
+            auto decisions = get_write_ptr(17);
+            noc_async_read(peer_addr(0, decisions), decisions, 128 * 64);
+            noc_async_read_barrier();
+        }
+        schedule<n>(addr, core);
+    }
+    barrier(core);
+    if (core) {
+        return;
+    }
+    // CB18 is scratch until the final plan is replicated.
+    auto tmp = get_write_ptr(18);
+    for (uint32_t i = 1; i < n; i++) {
+        noc_async_read(peer_addr(i, addr), tmp + i * 32, 32);
+    }
+    noc_async_read_barrier();
+    const auto plan = words(addr);
+    uint32_t g = plan[0];
+#ifdef STAGE_TIMES
+    uint32_t touched = plan[1];
+#endif
+    for (uint32_t i = 1; i < n; i++) {
+        auto part = words(tmp + i * 32);
+        if (g + part[0] > 67) {
+            noc_async_read_barrier();
+            schedule(addr);
+            return;
+        }
+        if (part[0]) {
+            noc_async_read(peer_addr(i, addr + header * 4), addr + (header + g * stride) * 4, part[0] * stride * 4);
+            g += part[0];
+        }
+#ifdef STAGE_TIMES
+        touched += part[1];
+#endif
+    }
+    noc_async_read_barrier();
+    plan[0] = g;
+#ifdef STAGE_TIMES
+    words(get_write_ptr(36))[22] = touched;
+#endif
+    exchange(0, addr, addr, (header + stride * g) * 4);
     noc_async_write_barrier();
 }
+#endif
 
 inline void pull_columns(uint32_t core, uint32_t base, uint32_t width, uint32_t dest) {
     for (uint32_t i = 0; i < width; ++i) {
@@ -511,9 +580,13 @@ inline void prompt_writer(uint32_t core) {
     stamp(1);
     cb_reserve_back(14, 18);
     const auto addr = get_write_ptr(14);
+#ifdef SCHEDULE_WORKERS
+    partition_schedule(core, addr);
+#else
     if (core == 0) {
         schedule(addr);
     }
+#endif
 #if SPARSE_EXCHANGE & 1
     // All inactive lanes start at zero. Subsequent waves can only
     // inherit finite activations, which are discarded by zero gates.
