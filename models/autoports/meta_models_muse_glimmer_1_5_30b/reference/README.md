@@ -66,7 +66,20 @@ the last 512 positions only.
 ## Teacher-forcing sets
 
 `work/ref/short/`: 14 texts (reasoning, code, agentic with a real read-only tool loop), positions 0..2K, about 5.3K scored.
-`work/ref/long_N/`: one agentic text; prefill `ids[:N]`, then feed `ids[N:]` one token at a time.
+`work/ref/mid/`: chain_a, chain_b, chain_agent (2.8K-3.6K tokens, eval-like) and golden_long (stress text, not a bound).
+`work/ref/long32k/` (`agent_32768`), `work/ref/long128k/` (`agent_131072`, when finished): an agentic session that reads source
+files, exactly N tokens (`prefix` in texts.json), then a user question and the model's own answer. Prefill `ids[:N]`, then
+feed `ids[N:]` one token at a time. Scored: question and answer (positions N..), and inside the prefix a user question plus
+model-written answer near 8K and 16K (131072 also near 32K, 64K, 100K); those answers come from the short set, they were not
+generated in this context. Tool output and the scripted tool calls are not scored. `kv_XX.safetensors`: fp32 `k`, `v` after
+the prefix, `k0` = position of the first entry (sliding layers keep the last 2047). `answer.txt`: the decoded end.
+
+| context | scored | fp32 NLL of the text | prefix time, 6 cores | peak RSS |
+|---|---|---|---|---|
+| 32768 | 703 at 8.9K, 636 at 17.1K, 741 at 32.8K | 0.75, 0.89, 0.53 | 44 min (12.4 tok/s) | 67 GB, mapped weight files included |
+
+Estimate from that: 131072 about 3.5 h, 262144 about 8 h, 524288 about 20 h, 1048576 about 50-70 h (attention becomes
+quadratic work), plus about 25 min each to generate and score the answer.
 
 `texts.json`: [{name, kind, ids, kinds}]; `kinds` per token: 0 system, 1 user, 2 written by the model, 3 tool output (never
 scored). `<name>.safetensors`: `pos` [P] (row r is the distribution after `ids[:pos[r]+1]`), `logprobs` [P, 202048] fp16,
