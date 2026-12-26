@@ -427,6 +427,11 @@ class Vis:
     def encode(self, pv, grids):
         return torch.zeros(int(pv.shape[0]) // 4, 2048, dtype=torch.bfloat16)
 
+    def runs(self, ids, image_grids, video_grids):
+        from models.demos.blackhole.qwen4_35b_a3b import vision
+
+        return vision.media_runs(ids, image_grids, video_grids, image_token_id=PAD, video_token_id=PAD + 1)
+
     def build(self, ids, grids, feats, context=None):
         lanes = [i for i, t in enumerate(ids) if t == PAD]
         return SimpleNamespace(shift=4, delta=-4, lanes=lanes, features=feats, context=context)

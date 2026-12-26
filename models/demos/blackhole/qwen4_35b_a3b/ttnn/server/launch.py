@@ -33,7 +33,10 @@ ADAPTER = (
 VLM_ADAPTER = "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.vlm:Qwen4MTPForConditionalGeneration"  # the image entry (qwen4_vlm_b4): same adapter + SupportsMultiModal + the Qwen3-VL processor
 VISION_ROOT = "/home/ttuser/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920"  # HF snapshot dir: config + the shards that hold model.visual.* (both towers)
 VISION_DEVICE_SDPA_CHUNK = "128"  # V3 (device tower) q / k chunk of its windowed SDPA, exported by the default (device) image entry (audit F1; 64 is the fallback)
-MM_LIMITS = {"image": 1, "video": 0}  # D-326: one image per prompt, no video
+MM_LIMITS = {
+    "image": 16,
+    "video": 4,
+}  # the API-level caps; the real bounds are the context (vision.build refuses an over-context prompt) and the tower ladder (16384 patches per item)
 MM_PROCESSOR_KWARGS = {
     "size": {"longest_edge": 1048576, "shortest_edge": 65536}
 }  # S4: <= 1024 merged image tokens (the supported form of max_pixels 1,048,576).  The host tower costs 0.7 s at 140 tokens, 1.9 s at 300 (both served, vision window V0), 13.0 s at 1,024 (offline, 2 threads) and runs synchronously on the engine thread (every lane waits); the S3 value 4,194,304 (4096 tokens, ~110 s [E]) is withdrawn.  Larger images are silently downscaled by the processor.

@@ -50,6 +50,8 @@ class FakeModel:
 
 
 class FakeDriver:
+    pages = None  # entry.prefill_batch's paged-pool reserve reads driver.pages (None = the default whole-slot plan)
+
     def __init__(self, model, fail_at=None):
         self.model, self.fail_at, self.rids, self.calls = model, fail_at, {}, []
 
@@ -57,7 +59,7 @@ class FakeDriver:
     def slots(self):
         return SimpleNamespace(bound=dict(self.rids))
 
-    def prefill_forward(self, tokens, rid, *, user):
+    def prefill_forward(self, tokens, rid, *, user, reserve_rows=None, on_chunk=None):
         if user == self.fail_at:
             raise RuntimeError("boom")
         self.rids[user] = rid
@@ -284,7 +286,7 @@ class WinModel(FakeModel):
 
 
 class WinDriver(FakeDriver):
-    def prefill_forward(self, tokens, rid, *, user):
+    def prefill_forward(self, tokens, rid, *, user, reserve_rows=None, on_chunk=None):
         self.model.origin = "sp4"
         return super().prefill_forward(tokens, rid, user=user)
 
@@ -321,7 +323,7 @@ def test_ttft_sweep_dup_runs_a_random_control_then_lane_u_gets_prompt_u_mod_k():
     m, seen = WinModel(), []
     drv = WinDriver(m)
     orig = drv.prefill_forward
-    drv.prefill_forward = lambda tokens, rid, *, user: (
+    drv.prefill_forward = lambda tokens, rid, *, user, reserve_rows=None, on_chunk=None: (
         seen.append((user, tuple(tokens))),
         orig(tokens, rid, user=user),
     )[1]

@@ -19,7 +19,8 @@ import fake_mtp as fk  # noqa: E402
 fk.ensure_spec_decode()
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import adapter as ad  # noqa: E402
 
-PAD = 5  # the toy image-pad id (vocab 997)
+PAD = 990  # the toy image-pad id (vocab 997; outside the text ids 1..900 so no accidental pad runs)
+VPAD = 991  # the toy video-pad id
 S = 4  # 8 pads on a 2 x 4 merged grid advance the positions by max(h, w) = 4: delta -(8 - 4)
 
 
@@ -58,7 +59,7 @@ class VisDriver(fk.FakeDriver):
 
 
 class Vis:
-    """The ``vision`` object of the adapter: encode(pixel_values, grid_thw) -> features, build(ids, grids, features, context=) -> VisionPrompt-like."""
+    """The ``vision`` object of the adapter: encode(pixel_values, grid_thw) -> features, build(ids, grids, features, context=) -> VisionPrompt-like, runs(ids, image_grids, video_grids) -> MediaPlan-like."""
 
     def __init__(self, shift=S, fail_encode=False, fail_build=False, offset_error=0):
         self.shift, self.fail_encode, self.fail_build, self.offset_error = shift, fail_encode, fail_build, offset_error
@@ -70,10 +71,15 @@ class Vis:
         self.encoded.append((tuple(pv.shape), grids.tolist()))
         return torch.zeros(int(pv.shape[0]) // 4, 2048, dtype=torch.bfloat16)
 
+    def runs(self, ids, image_grids, video_grids):
+        from models.demos.blackhole.qwen4_35b_a3b import vision
+
+        return vision.media_runs(ids, image_grids, video_grids, image_token_id=PAD, video_token_id=VPAD)
+
     def build(self, ids, grids, feats, context=None):
         if self.fail_build:
             raise ValueError("an image ends inside the last index block")
-        lanes = [i for i, t in enumerate(ids) if t == PAD]
+        lanes = [i for i, t in enumerate(ids) if t in (PAD, VPAD)]
         vp = SimpleNamespace(shift=self.shift, delta=-self.shift, lanes=lanes, features=feats, context=context)
         self.built.append((list(ids), grids, vp))
         return vp
@@ -133,7 +139,7 @@ def test_image_prefill_returns_the_delta_and_calls_the_driver_with_the_vision_pr
     assert deltas.dtype == torch.int64 and deltas.tolist() == [-S]
     ((user, vp),) = drv.vlog
     assert vp is vis.built[0][2] and user == a.lanes.lane[r.slot] and vp.context == 8192
-    assert vis.encoded[0][0] == (4 * 8, 1536) and vis.built[0][1] == [[1, 4, 8]]
+    assert vis.encoded[0][0] == (4 * 8, 1536) and vis.built[0][1] == [(1, 4, 8)]
     t, d2 = prefill_with(sim, [3, 4, 5, 6, 7], 5)  # a text row of the same engine: exactly the old driver call, delta 0
     assert d2.tolist() == [0] and drv.vlog[-1][1] is None
 
@@ -256,28 +262,64 @@ def test_media_the_entry_cannot_serve_is_a_4xx_before_any_lane_is_touched(vision
     assert drv.vlog == [] and not drv.bound and not a._S_lane.any() and not a._tags
 
 
-def test_two_images_in_one_row_and_a_placeholder_mismatch(expect_error):
+def test_two_images_in_one_row_and_a_placeholder_mismatch():
+    """Two images in one row are served: the plan maps both runs to their items' features in prompt order."""
     a, model, drv = make(4, Vis())
     sim = fk.PluginSim(a)
-    p = img_prompt()
-    two = media(p, n_items=2)
-    for k, kw in (  # each of the two lists alone is enough to refuse
-        ("both", two),
-        ("pixels", {**media(p), "pixel_values": two["pixel_values"]}),
-        ("grids", {**media(p), "image_grid_thw": two["image_grid_thw"]}),
-    ):
-        with expect_error(ad.Qwen4RequestError, None):
-            prefill_with(sim, p, 10, **kw)
-    bad = media(p)
+    p = img_prompt(start=6, pads=8)  # run 1: 8 pads
+    p = p[:20] + [PAD] * 6 + p[20:]  # run 2: 6 pads, later in the same prompt
+    pads = [i for i, t in enumerate(p) if t == PAD]
+    kw = dict(
+        pixel_values=[[torch.zeros(4 * 8, 1536, dtype=torch.bfloat16), torch.zeros(4 * 6, 1536, dtype=torch.bfloat16)]],
+        image_grid_thw=[[torch.tensor([1, 4, 8]), torch.tensor([1, 4, 6])]],
+        mm_placeholder_offsets=[[pads[0], pads[8]]],
+        mm_placeholder_lengths=[[8, 6]],
+        mm_identifiers=[["h0", "h1"]],
+    )
+    r, deltas = prefill_with(sim, p, 10, **kw)
+    assert deltas.tolist() == [-S]
+    drv.vlog.clear()  # the success case above leaves its bind; the mismatch below must stop before any bind
+    one = img_prompt()  # the placeholder mismatch is checked on a single-image prompt
+    bad = media(one)
     bad["mm_placeholder_offsets"] = [
         [0]
     ]  # the processor and the encoder disagree: engine-state error (500), not a client fault
     try:
-        prefill_with(sim, p, 10, **bad)
+        prefill_with(sim, one, 10, **bad)
     except ValueError as e:
         assert not isinstance(e, ad.Qwen4RequestError) and drv.vlog == []
     else:
         raise AssertionError("a placeholder mismatch must raise")
+
+
+VS_TOK, VE_TOK, VPAD = 980, 981, 991  # the toy vision_start / vision_end / video-pad ids (outside the text ids)
+
+
+def test_a_video_request_is_served_with_its_frames_in_prompt_order():
+    """A video item: per-frame pad runs, one tower call per item, features placed in prompt order."""
+    a, model, drv = make(4, Vis())
+    sim = fk.PluginSim(a)
+    t, h, w = 3, 4, 4  # 3 frames of 4 merged tokens each
+    k = h * w // 4
+    p = [1 + (i * 7) % 900 for i in range(6)]
+    for f in range(t):  # the processor's per-frame placeholder: timestamp text, vision_start, pads, vision_end
+        p += [900 + f, VS_TOK] + [VPAD] * k + [VE_TOK]
+    p += [1 + (i * 11) % 900 for i in range(8)]
+    kw = dict(
+        pixel_values=[None],
+        image_grid_thw=[None],
+        pixel_values_videos=[[torch.zeros(t * h * w, 1536, dtype=torch.bfloat16)]],
+        video_grid_thw=[[torch.tensor([t, h, w])]],
+        mm_placeholder_offsets=[[6]],
+        mm_placeholder_lengths=[[len(p) - 6 - 8]],
+        mm_identifiers=[["v0"]],
+    )
+    r, deltas = prefill_with(sim, p, 10, **kw)
+    assert deltas.tolist() == [-S]
+    ((user, vp),) = drv.vlog
+    assert vp.lanes == [i for i, tok in enumerate(p) if tok == VPAD]
+    # one tower call for the video item, its grid is the video grid
+    assert len(a.vision.encoded) == 1 and a.vision.encoded[0][1] == [t, h, w]
 
 
 def test_a_bad_image_row_stops_the_whole_batch_before_the_text_row_is_prefilled(expect_error):

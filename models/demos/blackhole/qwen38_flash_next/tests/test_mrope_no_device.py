@@ -17,7 +17,6 @@ from models.demos.blackhole.qwen38_flash_next.mrope import (
     MROPE_SECTION,
     ROPE_DIM,
     ROPE_THETA,
-    VIDEO_TOKEN_ID,
     VISION_END_TOKEN_ID,
     VISION_START_TOKEN_ID,
     Qwen38ImageGrid,
@@ -119,9 +118,7 @@ def test_two_images_accumulate_the_delta():
 
 def test_refusals(expect_error):
     image = Qwen38ImageGrid(1, 4, 4)
-    with expect_error(ValueError, match="video"):
-        mrope_positions(TEXT + [VIDEO_TOKEN_ID])
-    with expect_error(ValueError, match="image pad runs"):
+    with expect_error(ValueError, match="vision pad runs"):
         mrope_positions(mrope_prompt(image), [])
     with expect_error(ValueError, match="merged tokens"):
         mrope_positions(mrope_prompt(image), [Qwen38ImageGrid(1, 4, 6)])

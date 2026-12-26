@@ -74,6 +74,37 @@ def vp_of(**kw):
     return ids, vision.build(ids, grids, feats)
 
 
+VS, VE, VID = 248_053, 248_054, vision.VIDEO_TOKEN_ID
+
+
+def vreq(head=5, video=(3, 8, 4), tail=20, seed=0):
+    """Token ids with a video's per-frame pads expanded (the processor's placeholder: a timestamp text, then
+    every frame wrapped in its own vision_start / pads / vision_end), the video grid and random bf16 rows."""
+    g = torch.Generator().manual_seed(seed)
+    t, h, w = video
+    k = h * w // 4  # pads per frame
+    ids = list(range(100, 100 + head))
+    for f in range(t):
+        ids += [900 + f, 950 + f]  # the frame's timestamp text
+        ids += [VS] + [VID] * k + [VE]
+    ids += list(range(300, 300 + tail))
+    feats = torch.randn(t * k, vision.HID, generator=g).to(BF)
+    return ids, (t, h, w), feats
+
+
+def mreq(head=5, image=(1, 8, 8), video=(2, 4, 6), tail=20, seed=0):
+    """A mixed prompt: one image run, then a video's per-frame runs, then text."""
+    g = torch.Generator().manual_seed(seed)
+    t, h, w = video
+    ik, k = image[1] * image[2] // 4, h * w // 4
+    ids = list(range(100, 100 + head)) + [IMG] * ik + [901, 902]
+    for f in range(t):
+        ids += [900 + f, 950 + f, VS] + [VID] * k + [VE]
+    ids += list(range(300, 300 + tail))
+    feats = torch.randn(ik + t * k, vision.HID, generator=g).to(BF)
+    return ids, image, video, feats
+
+
 # ---- positions, shift --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 def hf_rope_index(ids, grids):
     m = pytest.importorskip("transformers.models.qwen3_vl.modeling_qwen3_vl")
@@ -83,6 +114,19 @@ def hf_rope_index(ids, grids):
     fake.get_vision_position_ids = lambda *a, **k: m.Qwen3VLModel.get_vision_position_ids(fake, *a, **k)
     t = torch.tensor([ids])
     pid, delta = m.Qwen3VLModel.get_rope_index(fake, t, (t == IMG).int(), torch.tensor(grids))
+    return pid[:, 0], int(delta)
+
+
+def hf_rope_index_mixed(ids, image_grids, video_grids):
+    """``get_rope_index`` with both modalities: image pads are type 1, video pads type 2."""
+    m = pytest.importorskip("transformers.models.qwen3_vl.modeling_qwen3_vl")
+    fake = types.SimpleNamespace(
+        config=types.SimpleNamespace(vision_config=types.SimpleNamespace(spatial_merge_size=2))
+    )
+    fake.get_vision_position_ids = lambda *a, **k: m.Qwen3VLModel.get_vision_position_ids(fake, *a, **k)
+    t = torch.tensor([ids])
+    types_ids = (t == IMG).int() + 2 * (t == VID).int()
+    pid, delta = m.Qwen3VLModel.get_rope_index(fake, t, types_ids, torch.tensor(image_grids), torch.tensor(video_grids))
     return pid[:, 0], int(delta)
 
 
@@ -112,8 +156,6 @@ def test_text_only_prompt_has_no_shift():
 
 def test_build_refuses(expect_error):
     ids, grids, feats = req()
-    with expect_error(ValueError, match="video"):
-        vision.build(ids[:-1] + [vision.VIDEO_TOKEN_ID], grids, feats)
     for bad in (feats.float(), feats[:-1], feats[:, :-1]):
         with expect_error(ValueError, match="bf16 features"):
             vision.build(ids, grids, bad)
@@ -123,6 +165,45 @@ def test_build_refuses(expect_error):
         vision.build(ids, grids, feats, context=10)
     with expect_error(ValueError):  # the grid does not match the pad run
         vision.build(ids, [[1, 8, 4]], feats)
+
+
+@pytest.mark.parametrize("video", [(1, 8, 4), (3, 8, 4), (2, 6, 10), (4, 4, 4)])
+def test_video_positions_equal_transformers_get_rope_index(video):
+    """A video's per-frame runs get the same positions as HF's get_rope_index with the video grid split per frame."""
+    ids, (t, h, w), feats = vreq(video=video)
+    vp = vision.build(ids, [(1, h, w)] * t, feats)
+    pid, delta = hf_rope_index_mixed(ids, [], [list(video)])
+    assert torch.equal(pid, torch.from_numpy(vp.axes))
+    assert delta == vp.delta == -vp.shift
+    assert vp.lanes.tolist() == [i for i, tok in enumerate(ids) if tok == VID] and vp.n == len(ids)
+
+
+def test_mixed_image_and_video_positions_equal_transformers_get_rope_index():
+    ids, image, video, feats = mreq()
+    t, h, w = video
+    plan = vision.media_runs(ids, [list(image)], [list(video)])
+    vp = vision.build(ids, plan.run_grids, feats[plan.rows], context=8192)
+    pid, delta = hf_rope_index_mixed(ids, [list(image)], [list(video)])
+    assert torch.equal(pid, torch.from_numpy(vp.axes))
+    assert delta == vp.delta
+    # the plan: the image run is item 0, the video's frames are item 1's rows
+    assert plan.item_of_run == [0] + [1] * video[0]
+    assert plan.rows[: image[1] * image[2] // 4] == list(range(image[1] * image[2] // 4))
+    assert plan.rows[image[1] * image[2] // 4 :] == list(
+        range(image[1] * image[2] // 4, image[1] * image[2] // 4 + video[0] * video[1] * video[2] // 4)
+    )
+
+
+def test_media_runs_maps_items_to_runs_and_refuses_a_mismatch():
+    ids, image, video, feats = mreq()
+    plan = vision.media_runs(ids, [list(image)], [list(video)])
+    assert plan.run_grids == [tuple(image)] + [(1, video[1], video[2])] * video[0]
+    assert len(plan.rows) == sum(stop - start for start, stop in plan.spans)
+    # a video grid whose frames do not cover its runs is a client error
+    with pytest.raises(ValueError, match="feature rows"):
+        vision.media_runs(ids, [list(image)], [[video[0] + 1, video[1], video[2]]])
+    with pytest.raises(ValueError, match="image item left"):
+        vision.media_runs(ids, [], [list(video)])
 
 
 # ---- rope rows -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -412,11 +493,13 @@ def test_driver_refuses_a_vision_prompt_of_another_length_without_binding_a_lane
 
 
 class VisDriver(FakeDriver):
+    pages = None  # entry.prefill_batch's paged-pool reserve reads driver.pages (None = the default whole-slot plan)
+
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.events, self.visions = [], {}
 
-    def prefill_forward(self, tokens, rid, *, user, vision=None):
+    def prefill_forward(self, tokens, rid, *, user, vision=None, reserve_rows=None, on_chunk=None):
         self.visions[user] = vision
         self.events.append(("prefill", user))
         return super().prefill_forward(tokens, rid, user=user)

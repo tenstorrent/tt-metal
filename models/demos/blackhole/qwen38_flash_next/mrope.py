@@ -194,6 +194,35 @@ def image_groups(token_ids: Sequence[int], *, image_token_id: int = IMAGE_TOKEN_
     return groups
 
 
+def vision_pad_groups(
+    token_ids: Sequence[int],
+    *,
+    image_token_id: int = IMAGE_TOKEN_ID,
+    video_token_id: int = VIDEO_TOKEN_ID,
+) -> list[tuple[int, int, bool]]:
+    """The ``(start, stop, is_video)`` spans of consecutive vision pads, in prompt order.
+
+    An image is one run of pads; a video is one run per frame (the processor wraps every frame in its own
+    ``vision_start / pads / vision_end`` with a timestamp text before it), so the runs of a video are its
+    frames in order.  A run never mixes the two pad ids: items are separated by at least the wrappers.
+    """
+
+    groups: list[tuple[int, int, bool]] = []
+    start, is_video = None, False
+    for index, token in enumerate(token_ids):
+        if token == image_token_id or token == video_token_id:
+            if start is None:
+                start, is_video = index, token == video_token_id
+            elif is_video != (token == video_token_id):
+                raise ValueError(f"vision pad run at {start} mixes image and video pads")
+        elif start is not None:
+            groups.append((start, index, is_video))
+            start = None
+    if start is not None:
+        groups.append((start, len(token_ids), is_video))
+    return groups
+
+
 def mrope_positions(
     token_ids: Sequence[int],
     image_grids: Sequence[Qwen38ImageGrid] = (),
@@ -203,24 +232,24 @@ def mrope_positions(
 ) -> Qwen38MRoPEPositions:
     """``get_rope_index`` for one unpadded sequence: the (t, h, w) positions of every token and the rope delta.
 
-    ``token_ids`` carries the expanded pads (``merged_tokens`` copies of ``image_token_id`` per image, see
-    :func:`expand_image_pads`); ``image_grids`` are the images in prompt order.  Video pads are refused.
+    ``token_ids`` carries the expanded pads; ``image_grids`` are the pad RUNS' grids in prompt order: an
+    image's grid is its own ``(1, h, w)``; a video's frames each contribute ``(1, h, w)`` (HF splits a video
+    grid ``(t, h, w)`` into ``t`` per-frame grids — ``get_rope_index`` repeat-interleaves the video grid by
+    its ``t`` and zeroes it — because the prompt separates the frames with timestamps and wrappers).
     """
 
     ids = [int(token) for token in token_ids]
-    if any(token == video_token_id for token in ids):
-        raise ValueError("video tokens are not supported")
-    groups = image_groups(ids, image_token_id=image_token_id)
+    groups = vision_pad_groups(ids, image_token_id=image_token_id, video_token_id=video_token_id)
     grids = list(image_grids)
     if len(groups) != len(grids):
-        raise ValueError(f"{len(groups)} image pad runs in the prompt vs {len(grids)} image grids")
+        raise ValueError(f"{len(groups)} vision pad runs in the prompt vs {len(grids)} grids")
     axes = torch.empty((3, len(ids)), dtype=torch.int64)
     position = 0
     cursor = 0
-    for (start, stop), grid in zip(groups, grids):
+    for (start, stop, _), grid in zip(groups, grids):
         if stop - start != grid.merged_tokens:
             raise ValueError(
-                f"image pad run of {stop - start} tokens at {start} vs {grid.merged_tokens} merged tokens of grid "
+                f"vision pad run of {stop - start} tokens at {start} vs {grid.merged_tokens} merged tokens of grid "
                 f"{grid.as_tuple()}"
             )
         if start > cursor:

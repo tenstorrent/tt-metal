@@ -95,11 +95,9 @@ ROUND_LOG = (
     os.environ.get("QWEN4_SERVER_ROUND_LOG") == "1"
 )  # D-339, window only: one INFO line per decode round (live lanes, lanes whose draft was accepted) for the S2 canary attribution
 MEDIA_REFUSED = (
-    "pixel_values_videos",
-    "video_grid_thw",
     "input_features",
     "input_features_mask",
-)  # processor fields of the kinds this server refuses (video, audio): any non-None entry is a 4xx
+)  # processor fields of the kinds this server refuses (audio): any non-None entry is a 4xx
 TRACE_WARMUP_ROUNDS = 6  # the stage traces and the commit trace capture during the first rounds (round 0 eager)
 
 
@@ -454,7 +452,9 @@ class Qwen4MTPForCausalLM:
             from models.demos.blackhole.qwen4_35b_a3b.vision_device import DeviceVisionEncoder
 
             return SimpleNamespace(
-                encode=DeviceVisionEncoder.load(mesh, os.environ["QWEN4_VISION_ROOT"]).encode, build=vision.build
+                encode=DeviceVisionEncoder.load(mesh, os.environ["QWEN4_VISION_ROOT"]).encode,
+                build=vision.build,
+                runs=vision.media_runs,
             )
         from models.demos.blackhole.qwen4_35b_a3b.vision_encoder import VisionEncoder
 
@@ -467,7 +467,7 @@ class Qwen4MTPForCausalLM:
             os.environ["QWEN4_VISION_ROOT"],
             time.perf_counter() - t0,
         )
-        return SimpleNamespace(encode=enc.encode, build=vision.build)
+        return SimpleNamespace(encode=enc.encode, build=vision.build, runs=vision.media_runs)
 
     @classmethod
     def _build(cls, hf_config, mesh, B, context):
@@ -910,46 +910,77 @@ class Qwen4MTPForCausalLM:
         return (ids, deltas) if self.mrope else ids
 
     def _media(self, kwargs, N):
-        """Rows that carry an image -> (pixel_values, image_grid_thw, placeholder offsets, lengths); video / audio / a second image / a stripped payload / a text-only entry are 4xx."""
+        """Rows that carry a media item -> (items, placeholder offsets, lengths); audio / a stripped payload / a text-only entry are 4xx.
+
+        ``items`` = the request's items in ITEM order: ``(kind, pixels, grid)`` with ``kind`` ``"image"`` or
+        ``"video"``; images first, then videos (the prompt order is recovered from the pad runs).
+        """
         for name in MEDIA_REFUSED:
             if any(v is not None for v in (kwargs.get(name) or ())):
-                raise Qwen4RequestError(f"{name}: only images are served")
+                raise Qwen4RequestError(f"{name}: only images and videos are served")
         pv, grid = kwargs.get("pixel_values"), kwargs.get("image_grid_thw")
+        vpv, vgrid = kwargs.get("pixel_values_videos"), kwargs.get("video_grid_thw")
         offs, lens = kwargs.get("mm_placeholder_offsets"), kwargs.get("mm_placeholder_lengths")
         rows = {}
         for i in range(N):
-            if pv is None or pv[i] is None:
-                continue
-            if self.vision is None:
-                raise Qwen4RequestError("images are not enabled on this entry")
-            if len(pv[i]) != 1 or grid is None or grid[i] is None or len(grid[i]) != 1 or any(p is None for p in pv[i]):
-                raise Qwen4RequestError(
-                    "one image with its pixels per request (prefix cache is off, one image per prompt)"
-                )
-            rows[i] = (pv[i], grid[i], None if offs is None else offs[i], None if lens is None else lens[i])
+            items = []
+            for pixels, grids, kind in ((pv, grid, "image"), (vpv, vgrid, "video")):
+                if pixels is None or pixels[i] is None:
+                    continue
+                if self.vision is None:
+                    raise Qwen4RequestError(f"{kind}s are not enabled on this entry")
+                if grids is None or grids[i] is None or len(pixels[i]) != len(grids[i]):
+                    raise Qwen4RequestError(f"one {kind} with its pixels and grid per item")
+                for p, g in zip(pixels[i], grids[i]):
+                    if p is None or g is None:
+                        raise Qwen4RequestError(f"one {kind} with its pixels and grid per item")
+                    items.append((kind, p, g))
+            if items:
+                rows[i] = (items, None if offs is None else offs[i], None if lens is None else lens[i])
         return rows
 
-    def _vision_prompt(self, ids, pv, grid, offs, lens):
-        grids = torch.stack(
-            [torch.as_tensor(g).reshape(-1) for g in grid]
-        )  # each item's grid arrives as a 1-D [3] tensor
+    def _vision_prompt(self, ids, items, offs, lens):
+        """Encode every item (one tower call per item: each stays inside the device ladder) and build the
+        ``VisionPrompt``: the pad runs' grids and the feature rows follow the PROMPT order, not the item
+        order, so a mixed prompt's positions and features line up with its pads."""
         try:
-            vp = self.vision.build(
-                ids,
-                grids.tolist(),
-                self.vision.encode(torch.cat([torch.as_tensor(p) for p in pv]), grids),
-                context=self.context,
+            feats = torch.cat(
+                [self.vision.encode(torch.as_tensor(p), torch.as_tensor(g).reshape(-1)) for _, p, g in items]
             )
+        except ValueError as e:  # the tower refuses the item (shape / size): the client's
+            raise Qwen4RequestError(str(e)) from e
+        plan = self.vision.runs(
+            ids,
+            [g for kind, _, g in items if kind == "image"],
+            [g for kind, _, g in items if kind == "video"],
+        )  # a run / item mismatch here is an engine error (the processor and the adapter disagree)
+        try:
+            vp = self.vision.build(ids, plan.run_grids, feats[plan.rows], context=self.context)
         except ValueError as e:  # a prompt the engine cannot place (aspect / index block / features): the client's
             raise Qwen4RequestError(str(e)) from e
-        if (
-            offs is not None
-            and lens is not None
-            and (int(vp.lanes[0]) != int(offs[0]) or len(vp.lanes) != sum(int(n) for n in lens))
-        ):
-            raise ValueError(
-                f"image pads at {int(vp.lanes[0])} x {len(vp.lanes)} != the plugin's placeholders {list(offs)} x {list(lens)}"
-            )  # processor / encoder disagree: engine error
+        if offs is not None and lens is not None:
+            # the plugin's per-item placeholder ranges, in PROMPT order: every item's pads lie inside its
+            # range (an image's range IS its pads; a video's range starts at its leading timestamp text)
+            pads = {}
+            for item, (start, stop) in zip(plan.item_of_run, plan.spans):
+                pads.setdefault(item, []).extend(range(start, stop))
+            order = sorted(pads, key=lambda item: pads[item][0])
+            if len(order) != len(items) or len(offs) < len(order):
+                raise ValueError(
+                    f"{len(order)} media items in the prompt vs {len(items)} items / {len(offs)} placeholder ranges"
+                )
+            for k, item in enumerate(order):
+                o, l = int(offs[k]), int(lens[k])
+                span = pads[item]
+                if items[item][0] == "image":
+                    if span != list(range(o, o + l)):
+                        raise ValueError(
+                            f"image pads {span} != the plugin's placeholder [{o}, {o + l})"
+                        )  # processor / encoder disagree: engine error
+                elif not (o <= span[0] and span[-1] < o + l):
+                    raise ValueError(
+                        f"video pads [{span[0]}, {span[-1]}] outside the plugin's placeholder [{o}, {o + l})"
+                    )
         return vp
 
     def _shifts(self, live_lane, deltas):

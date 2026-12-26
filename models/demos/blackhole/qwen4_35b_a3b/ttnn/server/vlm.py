@@ -28,7 +28,7 @@ def _vllm_api():
 
     class TT_Qwen4ProcessingInfo(Qwen3VLProcessingInfo):
         """Upstream's own ``Qwen4ExpProcessingInfo`` pattern (vllm/models/qwen4_exp/nvidia/model.py:954) for the checkpoint's classes: hf config = the checkpoint's ``Qwen4MoeConfig`` (transformers 5.26.0 has it),
-        processor = the checkpoint's remote ``Qwen4VLProcessor`` (the Qwen3VL override pins ``Qwen3VLProcessor``), one image and no video per prompt (D-326: video is a 400).
+        processor = the checkpoint's remote ``Qwen4VLProcessor`` (the Qwen3VL override pins ``Qwen3VLProcessor``), images and videos per prompt up to the API caps (the context check is the real bound).
         """
 
         def get_hf_config(self):
@@ -38,7 +38,7 @@ def _vllm_api():
             return self.ctx.get_hf_processor(**kwargs)
 
         def get_supported_mm_limits(self) -> Mapping[str, int | None]:
-            return {"image": 1, "video": 0}
+            return {"image": 16, "video": 4}  # launch.MM_LIMITS: the context check (vision.build) is the real bound
 
     return SimpleNamespace(
         SupportsMultiModal=SupportsMultiModal,
@@ -83,7 +83,9 @@ def declare_multimodal_class(base, api=None):
         def get_placeholder_str(cls, modality: str, i: int) -> str | None:
             if modality.startswith("image"):
                 return "<|vision_start|><|image_pad|><|vision_end|>"
-            raise ValueError("Only the image modality is supported")
+            if modality.startswith("video"):
+                return "<|vision_start|><|video_pad|><|vision_end|>"
+            raise ValueError("Only the image and video modalities are supported")
 
         def embed_multimodal(self, **kwargs):  # protocol shim: the adapter encodes the items inside prefill_forward
             raise NotImplementedError("TT models encode multimodal items inside prefill_forward")
