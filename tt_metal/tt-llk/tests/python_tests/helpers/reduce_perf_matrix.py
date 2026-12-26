@@ -4,8 +4,9 @@
 """Reduce perf sweep shared by WH/BH (perf_reduce.py) and Quasar (perf_reduce_quasar.py).
 
 Both sweeps take their formats, reduce dims, pool types and fidelities from here, so
-compare_test_and_perf.py --cross-arch lines the reports up axis by axis. Rows pair
-where both architectures accept the config; the rest stay one-sided:
+compare_test_and_perf.py --cross-arch lines the reports up axis by axis. Every perf
+tile size, 2x32 included, runs on both. Rows pair where both architectures accept the
+config; the rest stay one-sided:
 
 - Blackhole only: the Bfp8_b formats.
 - Quasar only: MxFp4, and the reduce-to-one block-length rows (tile_cnt > 1).
@@ -34,8 +35,8 @@ WHBH_EXTENSION_FORMATS = SHARED_EXTENSION_FORMATS + [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
 ]
 # The WH/BH functional test already runs these tiles, and Quasar sweeps them too, so
-# the perf rows pair.
-WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16), (16, 16), (1, 32)]
+# the perf rows pair. (2, 32) is the tile production Quasar models run.
+WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16), (16, 16), (1, 32), (2, 32)]
 EXTENSION_POOL_TYPES = [ReducePool.Average]
 
 PERF_POOL_TYPES = CORE_POOL_TYPES + EXTENSION_POOL_TYPES

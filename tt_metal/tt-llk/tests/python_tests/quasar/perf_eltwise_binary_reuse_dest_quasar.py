@@ -29,11 +29,11 @@ from quasar.test_eltwise_binary_reuse_dest_quasar import (
 
 
 def _perf_tile_dimensions(formats, math_fidelity, dest_sync):
-    """One tile size per MOP class that the functional sweep runs for this config.
+    """The PERF_TILE_SIZES shapes (two tiny ones at LoFi) the functional sweep runs for this config.
 
-    select_perf_tile_sizes() only matches the (1, 32) representative of the tiny-tile class.
+    select_perf_tile_sizes() only matches the (1, 32) and (2, 32) tiny-tile representatives.
     HiFi4 sweeps the class with (4, 32) alone, so the class is timed with the functional
-    sweep's own tiny shape (rows below a face, full width) when the representative is absent.
+    sweep's own tiny shape (rows below a face, full width) when both are absent.
     """
     functional = reuse_dest_tile_dimensions(formats, math_fidelity, dest_sync)
     selected = select_perf_tile_sizes(functional)
