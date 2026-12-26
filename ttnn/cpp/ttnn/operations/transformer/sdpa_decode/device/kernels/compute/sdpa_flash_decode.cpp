@@ -302,6 +302,9 @@ void kernel_main() {
     // - VectorMode::R is equivalent to 16x32 tiles
     // NOTE: Using VectorMode::RC for 16x32 tiles will be correct accuracy, just slower due to unnecessary math
     constexpr VectorMode vector_mode = use_half_tile ? VectorMode::R : VectorMode::RC;
+    // An SFPU op on a REDUCE_ROW result reads only the faces the reduce wrote: faces 0 and 2 of a 32x32 tile, face 0
+    // of a 16x32 one. The other rows hold an earlier tile's data on silicon.
+    constexpr VectorMode stats_vector_mode = use_half_tile ? VectorMode::None : VectorMode::C;
 
     // We set up Ping Pong intermediate buffers between loops
     uint32_t cb_cur_max = cb_max_1;
@@ -484,7 +487,13 @@ void kernel_main() {
                  * else:
                  *  cur_max = max(qk, dim=-1)
                  */
-                reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, vector_mode>(
+                reduce_c<
+                    PoolType::MAX,
+                    ReduceDim::REDUCE_ROW,
+                    cb_qk_im,
+                    cb_identity_scale_in,
+                    Sq_chunk_t,
+                    stats_vector_mode>(
                     cb_cur_max, cb_prev_max, Sk_chunk_t_dynamic, k_chunk > k_chunk_start);
                 /* QK -= cb_cur_max */
                 /* QK = exp(QK)*/
@@ -503,7 +512,13 @@ void kernel_main() {
                 pack_reconfig_data_format(cb_cur_sum);
 
                 /* reduce_c performs CUR_SUM = sum(QK, dim = -1) */
-                reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, vector_mode>(
+                reduce_c<
+                    PoolType::SUM,
+                    ReduceDim::REDUCE_ROW,
+                    cb_qk_im,
+                    cb_identity_scale_in,
+                    Sq_chunk_t,
+                    stats_vector_mode>(
                     cb_cur_sum, cb_cur_sum, Sk_chunk_t_dynamic, false);
 
                 /* OUT_IM = QK @ V_CHUNK */
