@@ -21,73 +21,75 @@ mean AICLK of the four chips (range over the chips) while 32768-token prompts ru
 Through tt/generator.py, 128 tokens to the first token: 37.2-38.8 ms before, 24.6-24.8 now. The ring runs at a 19 % lower clock
 than multicast at the same mean board power (about 130 W), so the power limit probably holds it back (not proven).
 
-## All lengths, and the gap by part (`tests/test_prefill_long.py`, `test_prefill_serve.py`; prefill code of 79feb21b193)
+## All lengths, and the gap by part (`tests/test_prefill_long.py`, `test_prefill_serve.py`, 05ccfcd0c44 with `PF_SCT=2`)
 
-Traced, no head, cold prompt. FPU floor: attention's matmuls at HiFi3, feed-forward at HiFi2, 110 cores.
+Prefill alone (no decode lanes, no head), traced, cold prompt, at the served L1 limit (24 / 15 / 8 weight slots), short exp, score sections of 2
+tiles = the defaults. FPU floor: attention's matmuls at HiFi3, feed-forward at HiFi2, 110 cores at 1350 MHz.
 
-| tokens | seconds | clock, MHz | FPU floor at 1350 MHz, s | FPU utilization at 1350 MHz | at the measured clock |
+| tokens | seconds | clock, MHz | FPU floor, s | FPU utilization at 1350 MHz | at the measured clock |
 |---|---|---|---|---|---|
-| 128 | 0.0230 | not sampled | 0.0058 (DRAM floor 0.0132) | 25 % | |
-| 4096 | 0.505 | not sampled | 0.193 | 38 % | |
-| 32768 | 4.58 | 1043 | 1.68 | 37 % | 48 % |
-| 131072 | 24.1-24.3 | 1120-1127 | 8.42 | 35 % | 42 % |
-| 1048576 | 619 (estimate) | 1310 | 193.7 | 31 % | 32 % |
+| 128 | 0.0238 (median of 5, fastest 0.0226) | not sampled | 0.0058; DRAM floor 0.0132 | 24 % | |
+| 4096 | 0.497 | not sampled | 0.193 | 39 % | |
+| 32768 | 4.38 | 1014 | 1.68 | 38 % | 51 % |
+| 131072 | 22.3-22.4 | 1030-1037 | 8.42 | 38 % | 49 % |
+| 1048576 | 440 (estimate) | 1254 | 193.7 | 44 % | 47 % |
 
-1048576 is an estimate: the time of 512-token chunks at 17 starts, integrated. The same estimate for 131072 gives 24.4 s, 1 %
-above the full run.
+1048576 is integrated from 512-token chunks at 17 starts; the same method gives 22.4 s at 131072. In the build served before the ring of 6
+blocks, short exp and half sections (79feb21b193): 0.0230 / 0.505 / 4.58 / 24.1-24.3 / 619 s.
 
-Seconds by part = stage stamps of a 4-layer program (3 sliding layers, 1 global) at six starts, times 13, interpolated over the
-starts, cycles / 1350 MHz. Floor = the part's own tile matmuls on 110 cores.
+Parts, time / own floor, seconds at 1350 MHz: stage stamps of a 4-layer program (3 sliding layers, 1 global), one run, times 13, interpolated over
+six starts. Floor = the part's tile matmuls on 110 cores, "-" where a part has none and should be hidden completely.
 
-| part | 4096: time / floor | 32768 | 131072 | 1048576 |
+| part | 4096 | 32768 | 131072 | 1048576 |
 |---|---|---|---|---|
-| global attention | 0.011 / 0.002 | 0.52 / 0.14 | 7.99 / 2.26 | 502.8 / 144.4 |
-| sliding attention | 0.014 / 0.005 | 0.20 / 0.05 | 1.08 / 0.21 | 9.3 / 1.7 |
-| q, k, v, gate columns | 0.038 / 0.032 | 0.31 / 0.26 | 1.23 / 1.03 | 9.9 / 8.2 |
-| scatter to the attention cores | 0.010 / - | 0.11 / - | 0.57 / - | 5.5 / - |
-| o | 0.028 / 0.014 | 0.23 / 0.11 | 0.92 / 0.46 | 7.3 / 3.7 |
-| gate, up | 0.107 / 0.093 | 0.86 / 0.74 | 3.43 / 2.98 | 27.5 / 23.8 |
-| down | 0.086 / 0.047 | 0.69 / 0.37 | 2.75 / 1.49 | 21.9 / 11.9 |
-| norms, waits for the all-reduce | 0.037 / - | 0.29 / - | 1.18 / - | 9.3 / - |
-| sum at 1350 MHz | 0.33 | 3.19 | 19.2 | 594 |
-| sum at the measured clock | 0.43 (at 1043) | 4.13 | 23.1 | 612 |
-| measured | 0.505 | 4.58 | 24.1 | 619 |
+| global attention | 0.010 / 0.002 | 0.33 / 0.14 | 4.87 / 2.26 | 305 / 144 |
+| sliding attention | 0.020 / 0.005 | 0.19 / 0.05 | 0.86 / 0.21 | 6.8 / 1.7 |
+| q, k, v, gate columns | 0.040 / 0.032 | 0.32 / 0.26 | 1.26 / 1.03 | 10.0 / 8.2 |
+| scatter to the attention cores | 0.034 / - | 0.22 / - | 0.58 / - | 5.4 / - |
+| o | 0.026 / 0.014 | 0.22 / 0.11 | 0.93 / 0.46 | 7.5 / 3.7 |
+| gate, up | 0.111 / 0.093 | 0.88 / 0.74 | 3.49 / 2.98 | 28.3 / 23.8 |
+| down | 0.089 / 0.047 | 0.71 / 0.37 | 2.84 / 1.49 | 23.4 / 11.9 |
+| norms, waits for the all-reduce | 0.056 / - | 0.38 / - | 1.31 / - | 10.6 / - |
+| sum at 1350 MHz | 0.385 | 3.26 | 16.1 | 397 |
+| sum at the measured clock | 0.51 (at 1014) | 4.34 | 21.0 | 427 |
+| measured | 0.497 | 4.38 | 22.3 | 440 |
 
-Not explained by the parts: 15, 10, 4 and 1 % of the measured time.
+128 tokens (bucket 1x1, start 0; ms at 1350 MHz). Here the DRAM binds, not the FPU; the weight ring fills during the waits, so a part can
+take less than its own DRAM time and only the sum has a floor.
 
-These parts are of 79feb21b193. Since then only the global attention has changed. Its row with the measured stage times put in (derived
-from the table above, not a new total; seconds at 1350 MHz):
+| part | time | FPU | DRAM |
+|---|---|---|---|
+| norms, waits for the all-reduce | 6.0 | - | - |
+| gate, up | 6.0 | 2.9 | 7.2 |
+| down | 4.6 | 1.5 | 3.6 |
+| q, k, v, gate columns | 1.2 | 1.0 | 1.7 |
+| o | 0.9 | 0.45 | 0.7 |
+| attention (sliding 0.4, global 0.1), scatter 0.2 | 0.8 | 0.0 | 0.0 |
+| sum | 19.6 | 5.8 | 13.2 |
+| measured | 23.8 | | |
 
-| global attention | 4096 | 32768 | 131072 | 1048576 |
-|---|---|---|---|---|
-| 79feb21b193 | 0.011 | 0.52 | 7.99 | 502.8 |
-| now: ring of 6 blocks + overlap | 0.010 | 0.42 | 6.34 | 399.3 |
-| with the short exp (`PF_EXP=1`) | 0.009 | 0.35 | 5.14 | 322.2 |
-| sum of all parts, now | 0.33 | 3.10 | 17.5 | 490 |
-| sum of all parts, short exp | 0.33 | 3.02 | 16.3 | 413 |
+The 4 ms between the sum and the measured time: start of the program, clock below 1350, not split.
 
-128 tokens: 23.6 ms in total (median of 5, 595defa5c5b) against 13.2 (DRAM); its parts are not measured yet.
+One run per stage table: the scatter and the waits at start 0 came out at 4.4 and 6.9 ms per 512 tokens, 1.2 and 4.6 in the older run with one more weight slot,
+and the layers of the full program take more cycles than those of the 4-layer one (`gaps`: 965-1165 us per layer at start 0 against about 850, falling
+from the first layer to the last). Not explained. No time is lost between chunks as far as `gaps` shows: the last chunk's own cycles, 80 M, exceed
+wall time times the sampled clock, 64 M, so either that chunk or the sampled clock is not typical.
 
 ### What each remaining idea can gain at most
 
-Seconds at 1350 MHz, counted from the short exp: the part's time minus its floor on the cores that do it (104 for the matmuls with
-weights, 96 for the attention). Upper bounds, not forecasts; they overlap with the clock's line and none is built.
+Seconds at 1350 MHz: the part's time minus its floor on the cores that do it (104 for the matmuls with weights, 96 for the attention). Upper
+bounds, not forecasts. At short starts the power limit cuts them further (see Clock).
 
 | idea | 4096 | 32768 | 131072 | 1048576 |
 |---|---|---|---|---|
-| global attention at its FPU floor: 2988 -> 1600 cycles per block and row (two matmul inits, packs, exp not hidden) | 0.007 | 0.19 | 2.6 | 157 |
-| sliding attention at its floor (same code; the short exp's gain in it is not measured) | 0.008 | 0.14 | 0.84 | 7.4 |
-| down at its floor (two attempts failed, see Attempts) | 0.036 | 0.29 | 1.18 | 9.3 |
-| norms and all-reduce waits hidden completely | 0.037 | 0.29 | 1.18 | 9.3 |
-| o at its floor | 0.013 | 0.11 | 0.43 | 3.4 |
-| scatter hidden completely | 0.010 | 0.11 | 0.57 | 5.5 |
-| gate, up at the floor | 0.009 | 0.07 | 0.28 | 2.3 |
-| q, k, v, gate columns at the floor | 0.004 | 0.03 | 0.14 | 1.2 |
-| time the parts do not explain, 7-9 ms per 512-token chunk up to 32768 (`test_prefill_long.py gaps` will show whether it lies between chunks) | 0.075 | 0.45 | 1.0 | not resolved |
-| clock at 1350 MHz instead of the measured one (power limit: only less energy per chunk helps, see Clock) | 0.10 | 0.89 | 5.0 | 28 |
-
-The 32768 goal of 2.5 s: with every matmul at its floor on 104 cores and everything else hidden it is 1.78 s at 1350 MHz and 2.3 s at
-the 1043 MHz measured, so it needs nearly all of the lines above, or a higher clock.
+| global attention at its FPU floor | 0.007 | 0.17 | 2.3 | 140 |
+| sliding attention at its floor | 0.014 | 0.13 | 0.62 | 4.9 |
+| norms and all-reduce waits hidden completely | 0.056 | 0.38 | 1.3 | 10.6 |
+| down at its floor | 0.039 | 0.32 | 1.3 | 10.8 |
+| scatter hidden completely | 0.034 | 0.22 | 0.58 | 5.4 |
+| o at its floor | 0.011 | 0.10 | 0.45 | 3.6 |
+| gate, up at the floor | 0.013 | 0.09 | 0.33 | 3.1 |
+| q, k, v, gate columns at the floor | 0.006 | 0.04 | 0.17 | 1.2 |
 
 One chunk behind a cached prefix (agent turns), traced, median of 9 from an idle device, ms; floor = max(FPU at 1350 MHz, DRAM):
 
@@ -241,6 +243,7 @@ Measured (05ccfcd0c44), cycles per block and row at 1048064, and ms per 256 toke
 | 1 | 2873 | 2866 | 11.62 | 1.471 |
 
 2 tiles: 175 cycles gained where 192 were expected, 6 %. The checksums at 4796 and 33468 tokens and `test_prefill_suffix.py` are bit-equal.
+The default since then (`PF_SCT=4`: as before): the 14 texts are bit-equal too and test_generator passes (14 of 14).
 
 Totals with the short exp and 4 tiles, served L1 limit (095cfb22727): 131072 tokens in 22.34 and 22.46 s at 1045 MHz (24.1-24.3 before), FPU
 utilization 37.6 % at 1350 MHz, 48.5 % at the measured clock.
