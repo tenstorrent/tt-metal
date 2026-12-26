@@ -2540,3 +2540,21 @@ against the best measured two-threshold control.
   Descriptor tests passed 672 rank and worker assignments.
   A graph of the two phases checked 20,160 buffer and signal
   reuse dependencies. Thirty-six SFPI compiles passed.
+
+### Routing fixture correction, 23:23 UTC
+
+* 578de16505f, 23:22:13–23:22:27 UTC, 0.004 h device.
+  T128 direct and M exact. The independent FP32 check on
+  attention failed at PCC 0.90877. The routing sweep reused
+  `order` for the packet layout. After M that was scalar zero,
+  replacing the full token permutation. The next residual had
+  just 2,688 elements for a 128 × 2,688 projection. This was
+  isolated to the routing fixture and occurred before changing
+  any attention schedule. Keep all reference checks and add a
+  shape assertion before upload. Running the old and corrected
+  indexing statements on the real reference reproduced the
+  scalar selection in all eight cases and confirmed all rows
+  in the fix. The T1024 profile also now avoids the two unwritten
+  gather stamps on the pipelined path. Estimated 0.04 h to
+  correct and confirm. Add three placements near the early
+  result at helper rows 4 and 9 to the unchanged checks.

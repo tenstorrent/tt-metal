@@ -77,7 +77,7 @@ def exercise(mesh, args):
     if length < 128 or length % 128:
         raise ValueError("Use multiples of 128")
     # Vary group order to catch stale payloads and wrong DRAM offsets.
-    order = torch.cat([torch.arange(128).roll(i * 19) for i in range(length // 128)])
+    positions = torch.cat([torch.arange(128).roll(i * 19) for i in range(length // 128)])
 
     def sweep(fn, tensor, reference, label):
         if not args.sweep and not args.relay_sweep:
@@ -163,11 +163,12 @@ def exercise(mesh, args):
             ttnn.synchronize_device(mesh)
     for idx, kind in [(0, "M"), (5, "*")]:
         layer = load_layer(mesh, weights, idx, kind, 1)
-        x_host = gold["hidden"][idx, order] if args.fp32 else gold["hidden"][idx, order].bfloat16()
+        x_host = gold["hidden"][idx, positions] if args.fp32 else gold["hidden"][idx, positions].bfloat16()
+        assert x_host.shape == (length, 2688), (idx, x_host.shape, length)
         x = hidden(x_host)
         embed = {}
         if idx == 0 and embeddings:
-            ids = ttnn.to_device(host_tensor(mesh, gold["tokens"][order].reshape(-1, 32).int()), mesh)
+            ids = ttnn.to_device(host_tensor(mesh, gold["tokens"][positions].reshape(-1, 32).int()), mesh)
             embed = dict(ids=ids, embeddings=embeddings)
             x = embeddings[0]
         width = layer["width"]
@@ -267,7 +268,14 @@ def exercise(mesh, args):
                 benchmark(mesh, last, f"{case} {kind}", length)
             else:
                 last()
-            stages = ([0] if direct else [0, 4, 5]) + ([6, 8, 10] if args.paired else [6, 7, 8, 9, 10]) + [11, 12]
+            # A pipelined gather runs on the reader. It does not write
+            # the writer's timestamps for stages 4 or 5.
+            pipelined = args.fp32 and length > 128 and os.getenv("CASCADE_POST_PIPELINE", "1") == "1"
+            stages = (
+                ([0] if direct or pipelined else [0, 4, 5])
+                + ([6, 8, 10] if args.paired else [6, 7, 8, 9, 10])
+                + [11, 12]
+            )
             if args.profile:
                 profile(last, stages, 84)
             compare_probe(last, residual, got, f"{case} {kind}", stages, 84)
@@ -326,26 +334,29 @@ def exercise(mesh, args):
             if args.routing_sweep:
                 assert args.fp32 and args.paired and pool.worker_gates
                 assert os.getenv("CASCADE_TP_LEAD", "0") == "0" and os.getenv("CASCADE_TP_ORDER", "0") == "0"
-                for order, slots in (
+                for packet_order, slots in (
                     (1, "8,9"),
                     (2, "8,9"),
                     (3, "8,9"),
                     (0, "2,6"),
                     (0, "0,5"),
                     (0, "4,9"),
+                    (0, "3,8"),
+                    (0, "4,8"),
+                    (0, "5,9"),
                     (0, "9,8"),
                     (0, "0,1"),
                     (0, "8,9"),
                 ):
-                    name = f"{case} {kind} order={order} slots={slots}"
-                    with patch.dict(os.environ, CASCADE_TP_ORDER=str(order), CASCADE_TP_HELPERS=slots):
+                    name = f"{case} {kind} order={packet_order} slots={slots}"
+                    with patch.dict(os.environ, CASCADE_TP_ORDER=str(packet_order), CASCADE_TP_HELPERS=slots):
                         last()
                         torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
                         if args.benchmark:
                             benchmark(mesh, last, name, length)
                         if args.profile:
                             sender_profile(last, name, 1)
-                            if not order and slots == "8,9":
+                            if not packet_order and slots == "8,9":
                                 sender_profile(last, name, 2)
                         torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
             if args.admission_sweep:
