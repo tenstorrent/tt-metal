@@ -165,7 +165,7 @@ void hub_cut(uint32_t row) {
         volatile tt_l1_ptr uint32_t* o = W(B + fb(row) + FSO);  // free until the row's lists are made
         o[0] = c.lo; o[1] = c.hi; o[2] = c.sh; o[3] = c.fin; o[4] = c.n; o[5] = c.need; o[6] = c.tie; o[7] = c.v;
         (void)o[7];
-        to_k(B + fb(row) + FSO, B + fb(row) + FCUT, 32, B + C_CUT + 4 * row, ++said, B + FLAG_B + 4 * row, true);
+        to_each(B + fb(row) + FSO, B + fb(row) + FCUT, 32, B + C_CUT + 4 * row, ++said, B + FLAG_B + 4 * row);
         if (c.fin) break;
     }
     command(3, 0);
@@ -280,7 +280,7 @@ void hub_lists(uint32_t row, uint32_t ownG) {
     if (ownG != ~0u) l[n++] = ownG;
     header(row, n, ownG != ~0u ? (pos_of[row] & 3) + 1 : 0);
     const uint32_t h = B + fb(row) + FHDR;
-    to_k(h, h, 16 + ((n * 4 + 15) & ~15u), B + C_L2 + 4 * row, seq, B + FLAG_B + 4 * row, true);
+    to_each(h, h, 16 + ((n * 4 + 15) & ~15u), B + C_L2 + 4 * row, seq, B + FLAG_B + 4 * row);
 }
 
 inline void start() {
@@ -439,12 +439,12 @@ void item(const Batch& J) {
                     for (uint32_t c = 0; c < 16; c += 2) o[r * 16 + c] = x;
                 }
                 (void)o[254];
-                to_k(out + 1024, B + fb(i) + FWT, 1024, B + C_W + 4 * i, seq, B + FLAG_B + 4 * i, true);
+                to_each(out + 1024, B + fb(i) + FWT, 1024, B + C_W + 4 * i, seq, B + FLAG_B + 4 * i);
             }
         } else if (me == HOME) {
             take(SB);
             const uint32_t row = B + ZOUT + i * 2048;
-            to_k(row, B + fb(i) + FROW, 1152, B + C_ROW + 4 * i, seq, B + FLAG_B + 4 * i, true);
+            to_each(row, B + fb(i) + FROW, 1152, B + C_ROW + 4 * i, seq, B + FLAG_B + 4 * i);
             if (HAS_INDEX && own[i] != ~0u) {
                 const uint64_t a = get_noc_addr_from_bank_id<true>(own[i] & 7, lat + (own[i] >> 3) * GROUP + (J.pos[i] & 3) * 32);
                 for (uint32_t k = 0; k < PIECES; ++k) noc_async_write_one_packet(row + k * 32, a + k * 128, 32);

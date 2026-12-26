@@ -52,11 +52,11 @@ Only the hub multicasts (u_hub_dm.cpp, NoC 1), so no two senders meet.
 | HDR, ROPE | 1 | time only: DRAM reads between them |
 | MX, UNI | 41 | time only: the choice of the experts, several us |
 
-## Verify pass
+## Verify pass and drafter
 
-s_hub_dm.cpp as u_hub_dm.cpp, linked too. **Open, before it is served:** s_d_b.hpp's four hubs, WCORE and HOME multicast to K1 and K2 for
-several rows on NoC 1 with nothing that orders them; most pairs cross two or more hops out. Needs one token round the senders or one
-casting core. The lanes (s_d_lane.hpp) are as for one user.
+s_hub_dm.cpp as u_hub_dm.cpp, linked too; the drafter's further ones (an embedding, then 128 values, per draft) each wait for answers of all 32 W cores to the one before.
+The lanes (s_d_lane.hpp) are as for one user. In the sparse layers the K cores (four hubs, WCORE, HOME; several rows, in no order) do not multicast: `to_each` writes to the
+24 cores one by one, at most 2 KB and a flag, under 1 us (NoC writes without path reservation, to one core each, are what the fault does not touch).
 
 ## Why nothing gets into an open train
 

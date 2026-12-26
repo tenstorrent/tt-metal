@@ -34,7 +34,7 @@ def rep(name, a, b, lim):
     a = a.reshape(-1, *b.shape)
     e = np.linalg.norm(a - b, axis=2) / np.linalg.norm(b, axis=1)
     good = bool(np.isfinite(a).all() and (e < lim).all())
-    check(name, good, f"worst user per chip {' '.join(f'{v:.1e}' for v in e.max(1))}, median {np.median(e):.1e}, limit {lim:.0e}")
+    check(name, good, f"worst user per chip {' '.join(f'{v:.1e}' for v in e.max(1))}, median {np.median(e):.1e}, limit {lim:.1e}")
 
 
 def rfaces(x):
@@ -195,6 +195,43 @@ class Sparse:
         return np.stack(out)
 
 
+def format_limits(ck, g, l, n):
+    """What the formats alone do to a sparse layer's query on the latents and its sums, worst head: the reference's own numbers from the layer's input on, rounded to
+    nearest as the devices hold them (input, queries, latents, keys bf16; q_a, q_b, kv_b bfp8), fp64 otherwise, against the same without rounding. The exponential
+    makes of a query's 1e-2 up to 7e-2 of a head's sums, so 1e-2, taken over from other stages, was below what these formats can give. A head's rounding errors are
+    random, so the limit is the largest over the 21 positions n - 40, n - 36, .. n + 40. -> (query, sums) at n, (query, sums) limits"""
+    from models.autoports.tencent_hy4_1_flash.ref import hy_ref
+
+    f16 = lambda x: (bf16(x).astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    same = lambda x: x
+    w = lambda k: ck.raw(f"model.layers.{l}.self_attn." + k).float().numpy().astype(np.float64)
+    c, st, err = hy_ref.load_cfg(), lambda k: g.stage(l, k).numpy(), lambda a, b: (np.linalg.norm(a - b, axis=1) / np.linalg.norm(b, axis=1)).max()
+
+    def bfp8(x):
+        y = x.reshape(len(x), -1, 16)
+        q = 2.0 ** (np.floor(np.log2(np.abs(y).max(2, keepdims=True) + 1e-300)) - 6)
+        return (np.clip(np.rint(y / q), -127, 127) * q).reshape(x.shape)
+
+    qw, X, Lt, Kr, sel = w("q_a_layernorm.weight"), st("attn_in"), st("latent"), st("k_rot"), st("index_selected")
+    ws = [w(k) for k in ("q_a_proj.weight", "q_b_proj.weight")] + [w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192].reshape(-1, 512)]
+    w8 = [bfp8(x) for x in ws]
+
+    def head(n, t, f, ws):
+        y = ws[0] @ f(X[n].astype(np.float64))
+        q = f(ws[1] @ f(y * qw / np.sqrt((y * y).mean() + c.eps))).reshape(32, -1)
+        r = hy_ref.apply_rope(torch.from_numpy(q[:, 192:]).float()[:, None], *hy_ref.rope_tables(torch.tensor([n]), c.rope, c.theta_dsa))[:, 0].numpy()
+        v, lat = f(np.einsum("hk,hkl->hl", q[:, :192], ws[2].reshape(32, 192, 512))), f(Lt[t].astype(np.float64))
+        return v, np.exp((v @ lat.T + f(r.astype(np.float64)) @ f(Kr[t].astype(np.float64)).T) / 16) @ lat
+
+    out = {}
+    for m in sorted({n, *(x for x in range(n - 40, n + 41, 4) if 0 < x < len(X))}):
+        gr = np.r_[np.arange(m // 4) if m // 4 <= 511 else sel[m][sel[m] >= 0], m // 4]
+        t = (gr[:, None] * 4 + np.arange(4)).reshape(-1)
+        a, b = head(m, t[t <= m], f16, w8), head(m, t[t <= m], same, ws)
+        out[m] = err(a[0], b[0]), err(a[1], b[1])
+    return out[n], tuple(np.max(list(out.values()), 0))
+
+
 def make(m, items, pool_blocks=2):
     """the pass on the state of a one-user program that runs the same items"""
     share = one.Decode(m, SHARED["ck"], items, weights=SHARED["w"], rings=16, arena=SHARED["arena"], pool_blocks=pool_blocks)
@@ -347,7 +384,9 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         q18 = np.concatenate([tile(raw16(d.r.k[0], qat(k), 1024)[0]) for k in range(18)], 1)
         e = np.linalg.norm(q18[:, :512] - qv, axis=1) / np.linalg.norm(qv, axis=1)
         print(f"RES   last job: query on the latents by head: worst {e.max():.1e}, median {np.median(e):.1e}")
-        rep("last job: query on the latents", q18[:, :512], qv, 1e-2)
+        here, (qlim, slim) = format_limits(ck, g, l, int(t[u]))
+        print(f"RES   by the formats alone, worst head: query on the latents {here[0]:.1e} (positions around: up to {qlim:.1e}), sums {here[1]:.1e} (up to {slim:.1e})")
+        rep("last job: query on the latents", q18[:, :512], qv, qlim)
         rep("last job: query on the latents, all heads", q18[:, :512].reshape(1, -1), qv.reshape(1, -1), 1e-2)
         rep("last job: rotary query", q18[:, 512:], qr, 1e-2)
         got = np.zeros((4, 4, 8, 512)), np.zeros((4, 4, 8))  # owner chip, chip of the part, head
@@ -362,7 +401,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         nd, dd = got[0].sum(1).reshape(32, 512), got[1].sum(1).reshape(1, 32)
         e = np.linalg.norm(nd - num, axis=1) / np.linalg.norm(num, axis=1)
         print(f"RES   last job: sums by head against the reference: worst {e.max():.1e}, median {np.median(e):.1e}")
-        rep("last job: sums", nd, num, 1e-2)
+        rep("last job: sums", nd, num, slim)
         rep("last job: divisors", dd, den[None], 1e-2)
         num, den = sp.o(d, t[u : u + 1], own_q=q18)
         rep("last job: sums by head, from the device's query", nd, num, 1e-2)

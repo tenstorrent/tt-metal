@@ -28,23 +28,31 @@ __attribute__((noinline)) inline void wait_for(uint32_t a, uint32_t v) {
 }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
 inline uint32_t groups_of(uint32_t own, uint32_t chip) { return (own + 3 - chip) >> 2; }  // groups < own with g % 4 == chip
-// to the same address on all K cores: data, then `flag` = v (from `fsrc`, a word of this RISC). self: this core is in box 1
+// to the same address on all K cores: data, then `flag` = v (from `fsrc`, a word of this RISC). For the lanes
 // one copy of the longer helpers: sliding-window and sparse kernels together must fit the kernel buffer
 #define D_ONCE __attribute__((noinline, noclone))
-D_ONCE inline void to_k(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32_t v, uint32_t fsrc, bool self) {
+D_ONCE inline void to_k(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32_t v, uint32_t fsrc) {
     noc_async_writes_flushed();
     *W(fsrc) = v;
     (void)*W(fsrc);
     for (uint32_t b = 0; b < 2; ++b) {
         const uint32_t x = arg(A_BOX + b), x0 = x & 0xFF, y0 = x >> 8 & 0xFF, x1 = x >> 16 & 0xFF, y1 = x >> 24, n = b ? 8 : 16;
         const uint64_t box = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0) : get_noc_multicast_addr(x1, y1, x0, y0, 0);
-        if (b && self) {
-            if (len) noc_async_write_multicast_loopback_src(src, box | dst, len, n, true);
-            noc_async_write_multicast_loopback_src(fsrc, box | flag, 4, n, false);
-        } else {
-            for (uint32_t o = 0; o < len; o += 16384) noc_async_write_multicast(src + o, box | (dst + o), len - o < 16384 ? len - o : 16384, n, true);
-            noc_async_write_multicast(fsrc, box | flag, 4, n, false);
-        }
+        for (uint32_t o = 0; o < len; o += 16384) noc_async_write_multicast(src + o, box | (dst + o), len - o < 16384 ? len - o : 16384, n, true);
+        noc_async_write_multicast(fsrc, box | flag, 4, n, false);
+    }
+    noc_async_writes_flushed();
+}
+// The same from a K core, one write per core: several K cores send at the same time and their paths cross, which multicasts with path reservation must not
+// (multicasts.md). At most 2 KB and a flag to 24 cores: under 1 us
+D_ONCE inline void to_each(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32_t v, uint32_t fsrc) {
+    noc_async_writes_flushed();
+    *W(fsrc) = v;
+    (void)*W(fsrc);
+    for (uint32_t t = 0; t < K; ++t) {
+        const uint64_t to = kat(t, 0);
+        if (len && !(src == dst && t == get_arg_val<uint32_t>(0))) noc_async_write_one_packet(src, to + dst, len);
+        noc_async_write_one_packet(fsrc, to + flag, 4);
     }
     noc_async_writes_flushed();
 }
@@ -156,7 +164,7 @@ struct Units {
                 if (half && me == HUB) {
                     uint32_t& all = parts();
                     wait_for(B + C_PN, all += 2 * K);
-                    to_k(B, B, 0, B + C_PG, tag + 1, B + PGF, true);
+                    to_each(B, B, 0, B + C_PG, tag + 1, B + PGF);
                 }
             }
         }

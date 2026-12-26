@@ -93,7 +93,7 @@ struct LaneTake {
                     for (uint32_t f = 0; f < 4; ++f) local(L + LX0 + c * 512 + f * 128, L + STG0 + f * 512 + c * 128, 128);
                     if (!t0) {
                         noc_async_write_barrier();
-                        to_k(L + STG0, B + fb(row) + FQI + me * 2048, 2048, B + C_QI + 16 * me + 4 * row, batch, L + L_FLAG + 4 * row, false);
+                        to_k(L + STG0, B + fb(row) + FQI + me * 2048, 2048, B + C_QI + 16 * me + 4 * row, batch, L + L_FLAG + 4 * row);
                     }
                 }
                 if ((t1 & bit) && here(1, c, N1)) {
@@ -103,7 +103,7 @@ struct LaneTake {
                     }
                     if (!t1) {
                         noc_async_write_barrier();
-                        to_k(L + STG1, B + fb(row) + FQV + me * 9 * 2048, 9 * 2048, B + C_QV + 16 * me + 4 * row, batch, L + L_FLAG + 4 * row, false);
+                        to_k(L + STG1, B + fb(row) + FQV + me * 9 * 2048, 9 * 2048, B + C_QV + 16 * me + 4 * row, batch, L + L_FLAG + 4 * row);
                     }
                 }
                 if ((t4 & bit) && here(4, c, N4)) {

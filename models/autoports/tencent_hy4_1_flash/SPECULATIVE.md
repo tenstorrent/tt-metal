@@ -369,9 +369,20 @@ With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
 
 ### Before it is served
 
-- **Multicasts of the sparse layers** (`s_d_b.hpp`, NoC 1): four hubs, WCORE and HOME send to the K cores for several rows with nothing that
-  orders them, and most of their trees cross two or more hops out, which the path-reservation fault needs. The probe lost none in 5.4e8
-  expected overlaps of these senders, but the rule is broken. Fix: one token round the senders, or one casting core. See `tt/kernels/multicasts.md`.
+- **Multicasts of the sparse layers.** Four hubs, WCORE and HOME sent to the K cores for several rows with nothing that orders them, which the path-reservation fault needs
+  (`tt/kernels/multicasts.md`; the probe lost none in 5.4e8 overlaps). They now write to each core by itself (`to_each`). To be measured: bits as before, time of the pass.
+- **Limits of the item test** (`tests/test_spec_item.py`). "Last job: query on the latents" and "sums" had 1e-2, taken over from other stages. Rounding the reference's own numbers as the
+  devices hold them, and nothing else, gives more than that (`format_limits`: from the layer's input on, bf16 values, bfp8 weights, rounded to nearest, worst of 32 heads):
+
+  | Layer, position | query on the latents: there / limit | sums: there / limit | devices: sums |
+  |---|---|---|---|
+  | 5 at 1030 | 0.97e-2 / 1.2e-2 | 2.7e-2 / 2.8e-2 | 2.1e-2 |
+  | 5 at 2047 | 0.93e-2 / 1.2e-2 | 2.1e-2 / 3.0e-2 | 2.2e-2 |
+  | 0 at 1030 | 0.74e-2 / 1.3e-2 | 1.6e-2 / 7.3e-2 | 1.4e-2 |
+
+  The exponential (scores up to 13) turns the query's error into a head's. Limit: the largest over 21 positions around, since a head's rounding is random. The devices' sums lie at what the formats
+  give. What the kernels add is checked apart, from the devices' own query, still with 1e-2. Layer 0's `o_proj` and streams: bfp8 weights alone move them by 1.1e-2 and 1.7e-2 (`rounded_o`); against the
+  reference with these weights they are at 4.5e-3 and 7.8e-3. These two checks stay as they are and fail.
 
 ### Sparse rows in one job: expected gain, written before building it
 Bound: extra rows that cost nothing save 3 x 14 x 12 = 0.5 ms below 2048 tokens and 3 x 33 x 12 = 1.2 ms past them, so 10.5 and **11.1 ms at best**: this step alone
