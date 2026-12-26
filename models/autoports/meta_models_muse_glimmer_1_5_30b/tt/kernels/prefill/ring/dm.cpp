@@ -15,10 +15,11 @@ uint32_t att[24];     // stream of the attention core 3 * head + share
 uint32_t fab[2], bcast, rup, rdn, dn_home, client;
 uint32_t norms = 0, qn = 0, mrg = 0, kx = 0, kv_half = 0;
 uint32_t ts_i = 0;
+bool ts_on = true;  // more than 4 layers: only the start of every layer is stamped
 
 inline void ts(uint32_t id) {
 #if PROF
-    if (ts_i < 120) {
+    if (ts_i < 120 && ts_on) {
         vu32* p = reinterpret_cast<vu32*>(sync + 1024 + 8 * ts_i++);
         p[0] = id;
         p[1] = static_cast<uint32_t>(get_timestamp());
@@ -337,7 +338,9 @@ void kernel_main() {
             close(h);
             norm();
             if (h == NH - 1) norm_weights(l, 0);  // the previous ones are used up: norm() waited for the sums of the new x
+            ts_on = NL <= 4 || h == 0;
             ts(2);
+            ts_on = NL <= 4;
             tok_wait(CB_TC);  // xn
             ring(true, 8 * R);
             ts(3);
@@ -373,6 +376,7 @@ void kernel_main() {
     }
     for (uint32_t h = 0; h < NH; ++h) close(h);
     tok_wait(CB_TC);  // x is final
+    ts_on = true;
     ts(12);
 #if OUT_TENSOR
     const InterleavedAddrGen<true> go = {.bank_base_address = get_common_arg_val<uint32_t>(NL + 5), .page_size = T32};
