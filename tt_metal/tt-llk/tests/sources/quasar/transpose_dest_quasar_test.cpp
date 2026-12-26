@@ -70,6 +70,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, formats.unpack_A_src);
             _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
         }
+        else if constexpr (ckernel::math::ELTWISE_MATH_ROWS == 8)
+        {
+            // On the 8-row arch, transpose_dest uses ADDR_MOD_2 only and no MOP/replay, so datacopy and transpose_dest
+            // coexist without per-section re-init.
+            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, formats.unpack_A_src);
+            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(
+                bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
+        }
         PROFILER_SYNC();
     }
     {
@@ -86,13 +94,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // DEST blocks because math consumes SrcA then SrcB per block.
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    if constexpr (!unpack_to_dest)
+                    if constexpr (!unpack_to_dest && ckernel::math::ELTWISE_MATH_ROWS == 8)
                     {
-                        // FP32 datacopy uses ELWADD, so SrcA and SrcB must become
-                        // valid together before the separate transpose SrcB batch.
-                        _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/>(tiles_in_block);
+                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        {
+                            _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/>(1);
+                            _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(1);
+                        }
                     }
-                    _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(tiles_in_block);
+                    else
+                    {
+                        if constexpr (!unpack_to_dest)
+                        {
+                            // FP32 datacopy uses ELWADD, so SrcA and SrcB must become
+                            // valid together before the separate transpose SrcB batch.
+                            _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/>(tiles_in_block);
+                        }
+                        _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(tiles_in_block);
+                    }
                 }
             }
         }
@@ -123,6 +142,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                         }
                     }
+                    else if constexpr (ckernel::math::ELTWISE_MATH_ROWS == 8)
+                    {
+                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        {
+                            _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(block * tiles_in_block + i /*l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                            _llk_unpack_set_srcB_dummy_valid_();
+                        }
+                    }
                     else
                     {
                         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, formats.unpack_A_src);
@@ -134,7 +161,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
 
-                    if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES && PERF_RUN_TYPE != PerfRunType::L1_TO_L1))
+                    if constexpr (!((unpack_to_dest && MATH_TRANSPOSE_FACES && PERF_RUN_TYPE != PerfRunType::L1_TO_L1) ||
+                                    (!unpack_to_dest && ckernel::math::ELTWISE_MATH_ROWS == 8)))
                     {
                         // After datacopy consumes SrcA and clears its dvalid, provide
                         // dummy SrcA+SrcB dvalid so transpose dest can use srcA/B.
@@ -179,35 +207,56 @@ inline void run_datacopy_transpose_loop(
             {
                 _llk_math_wait_for_dest_available_();
             }
-            if constexpr (!unpack_to_dest)
+            if constexpr (!unpack_to_dest && transpose_dest_8row_from_risc_mode())
             {
-                // Datacopy and transpose both use bank0's instruction buffer, so
-                // each operation must program its MOP immediately before execution.
-                _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
-                _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
-
+                // On the 8-row arch, datacopy (ADDR_MOD_0/1 + bank0 MOP) and transpose_dest (ADDR_MOD_2, no MOP)
+                // coexist across tiles, so interleave them per tile without re-initing.
                 for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                 {
+                    if constexpr (is_fp32_dest_acc_en)
+                    {
+                        _configure_alu_cfg_<AluCfgType::DEFAULT, true>(math_format, math_format);
+                    }
                     _llk_math_eltwise_unary_datacopy_(dst_index + i);
+                    if constexpr (is_fp32_dest_acc_en)
+                    {
+                        _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, true>(math_format, math_format);
+                    }
+                    _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
                 }
             }
-            else if constexpr (sync_dest)
+            else
             {
-                _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
-            }
+                if constexpr (!unpack_to_dest)
+                {
+                    // Datacopy and transpose both use bank0's instruction buffer on the 4-row arch, so
+                    // each operation must program its MOP immediately before execution.
+                    _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+                    _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
 
-            // transpose_tile (32-bit, faces on) inits once in INIT; topk_large_indices and copy + transpose_dest
-            // re-init per section.
-            if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES))
-            {
-                // Int32/Float32 transpose dest requires non-default SrcA/SrcB format settings
-                _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
-                _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
-            }
-            for (std::uint32_t i = 0; i < tiles_in_block; ++i)
-            {
-                _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
+                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    {
+                        _llk_math_eltwise_unary_datacopy_(dst_index + i);
+                    }
+                }
+                else if constexpr (sync_dest)
+                {
+                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                }
+
+                // transpose_tile (32-bit, faces on) inits once in INIT; topk_large_indices and 4-row copy + transpose_dest
+                // re-init per section.
+                if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES))
+                {
+                    // Int32/Float32 transpose dest requires non-default SrcA/SrcB format settings
+                    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
+                    _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+                }
+                for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                {
+                    _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
+                }
             }
 
             if constexpr (sync_dest)
@@ -257,6 +306,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
             }
         }
+        else if constexpr (transpose_dest_8row_from_risc_mode())
+        {
+            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
+            _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+        }
         PROFILER_SYNC();
     }
     {
@@ -273,13 +327,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // cannot produce until the preceding SrcB block is consumed.
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    if constexpr (!unpack_to_dest)
+                    if constexpr (!unpack_to_dest && transpose_dest_8row_from_risc_mode())
                     {
-                        // Match real 32-bit unpack: datacopy consumes and clears
-                        // paired SrcA/SrcB before transpose consumes dummy SrcB.
-                        _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(tiles_in_block);
+                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        {
+                            _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(1);
+                            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(1);
+                        }
                     }
-                    _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tiles_in_block);
+                    else
+                    {
+                        if constexpr (!unpack_to_dest)
+                        {
+                            // Match real 32-bit unpack: datacopy consumes and clears
+                            // paired SrcA/SrcB before transpose consumes dummy SrcB.
+                            _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(tiles_in_block);
+                        }
+                        _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tiles_in_block);
+                    }
                 }
             }
         }

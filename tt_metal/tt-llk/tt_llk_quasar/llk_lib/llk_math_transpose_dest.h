@@ -18,18 +18,27 @@ constexpr bool transpose_dest_8row_from_risc_mode()
     return ELTWISE_MATH_ROWS == 8;
 }
 
+// Zero-increment address-mod slot for transpose moves: ADDR_MOD_2 on the 8-row arch so transpose_dest
+// leaves datacopy's ADDR_MOD_0 and ADDR_MOD_1 intact; ADDR_MOD_1 on the 4-row arch (whose 32-bit modes
+// use ADDR_MOD_2 for dest - MAX_FACE_R_DIM).
+constexpr std::uint8_t transpose_dest_zero_addrmod()
+{
+    return transpose_dest_8row_from_risc_mode() ? ADDR_MOD_2 : ADDR_MOD_1;
+}
+
 /**
  * @brief Sets up addr mods for transpose dest operations; writes only the addr mods the transpose selected by the template arguments reads.
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
- * @note ADDR_MOD_1 is always written. ADDR_MOD_0 and ADDR_MOD_2 are written for 32-bit Dest on the 4-row arch only.
- *       The other addr mods keep the values other ops wrote.
+ * @note On the 8-row arch only ADDR_MOD_2 is written (all increments zero), leaving ADDR_MOD_0 and ADDR_MOD_1
+ *       untouched for ops such as datacopy. On the 4-row arch ADDR_MOD_1 is always written, and ADDR_MOD_0 and
+ *       ADDR_MOD_2 are written for 32-bit Dest.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_addrmod_()
 {
-    // All 8-row modes and 4-row 16-bit modes read ADDR_MOD_1 only; 4-row 32-bit modes also read ADDR_MOD_0 (dest + MAX_FACE_R_DIM) and ADDR_MOD_2.
+    // All 8-row modes read ADDR_MOD_2 only; 4-row 16-bit modes read ADDR_MOD_1; 4-row 32-bit modes read ADDR_MOD_0, ADDR_MOD_1 and ADDR_MOD_2.
     if constexpr (EN_32BIT_DEST && !transpose_dest_8row_from_risc_mode())
     {
         addr_mod_t {
@@ -45,7 +54,7 @@ inline void _llk_math_transpose_dest_addrmod_()
         .srcb = {.incr = 0},
         .dest = {.incr = 0},
     }
-        .set(ADDR_MOD_1);
+        .set(transpose_dest_zero_addrmod());
 
     // ADDR_MOD_2 (dest - MAX_FACE_R_DIM) is the lo16 final addr mod of the 4-row 32-bit faces-No mop and is read by the 4-row issue-from-RISC swap.
     if constexpr (EN_32BIT_DEST && ELTWISE_MATH_ROWS == 4)
@@ -64,12 +73,13 @@ inline void _llk_math_transpose_dest_addrmod_()
 // low_final_addr_mod applies only to the final lo16 MOV in 32-bit mode.
 template <bool EN_32BIT_DEST>
 inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_read_(
-    const std::uint32_t srcb_row_base, const std::uint32_t dest_row_base, const std::uint8_t low_final_addr_mod = ADDR_MOD_1)
+    const std::uint32_t srcb_row_base, const std::uint32_t dest_row_base, const std::uint8_t low_final_addr_mod = transpose_dest_zero_addrmod())
 {
+    constexpr std::uint8_t zero_am = transpose_dest_zero_addrmod();
 #pragma GCC unroll 4
     for (const auto row : ckernel::math::fpu_row_offsets<ckernel::FACE_R_DIM>())
     {
-        TTI_MOVD2B(p_mov::DEST_NORM, srcb_row_base + row, ADDR_MOD_1, ckernel::math::FPU_MOV_ROWS, p_movd2b::TRANSPOSE_ON, dest_row_base + row);
+        TTI_MOVD2B(p_mov::DEST_NORM, srcb_row_base + row, zero_am, ckernel::math::FPU_MOV_ROWS, p_movd2b::TRANSPOSE_ON, dest_row_base + row);
     }
 
     if constexpr (EN_32BIT_DEST)
@@ -77,7 +87,7 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_re
 #pragma GCC unroll 4
         for (const auto row : ckernel::math::fpu_row_offsets<ckernel::FACE_R_DIM>())
         {
-            const std::uint8_t addr_mod = (row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? low_final_addr_mod : ADDR_MOD_1;
+            const std::uint8_t addr_mod = (row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? low_final_addr_mod : zero_am;
             TTI_MOVD2B(
                 p_mov::DEST_32B_LOW,
                 srcb_row_base + ckernel::FACE_R_DIM + row,
@@ -92,12 +102,13 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_re
 // final_addr_mod applies only after both planes have been written in 32-bit mode.
 template <bool EN_32BIT_DEST>
 inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_write_(
-    const std::uint32_t srcb_row_base, const std::uint32_t dest_row_base, const std::uint8_t final_addr_mod = ADDR_MOD_1)
+    const std::uint32_t srcb_row_base, const std::uint32_t dest_row_base, const std::uint8_t final_addr_mod = transpose_dest_zero_addrmod())
 {
+    constexpr std::uint8_t zero_am = transpose_dest_zero_addrmod();
 #pragma GCC unroll 4
     for (const auto row : ckernel::math::fpu_row_offsets<ckernel::FACE_R_DIM>())
     {
-        const std::uint8_t addr_mod = (!EN_32BIT_DEST && row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? final_addr_mod : ADDR_MOD_1;
+        const std::uint8_t addr_mod = (!EN_32BIT_DEST && row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? final_addr_mod : zero_am;
         TTI_MOVB2D(p_mov::DEST_NORM, srcb_row_base + row, addr_mod, ckernel::math::FPU_MOV_ROWS, p_movb2d::BCAST_OFF, dest_row_base + row);
     }
 
@@ -106,7 +117,7 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_wr
 #pragma GCC unroll 4
         for (const auto row : ckernel::math::fpu_row_offsets<ckernel::FACE_R_DIM>())
         {
-            const std::uint8_t addr_mod = (row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? final_addr_mod : ADDR_MOD_1;
+            const std::uint8_t addr_mod = (row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? final_addr_mod : zero_am;
             TTI_MOVB2D(
                 p_mov::DEST_32B_LOW,
                 srcb_row_base + ckernel::FACE_R_DIM + row,
@@ -118,8 +129,8 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_wr
     }
 }
 
-// The 16-bit transpose: read the four faces into SrcB, then write them back, F1 and F2 swapped when TRANSPOSE_OF_FACES. Every move reads ADDR_MOD_1, so no
-// counter moves.
+// The 16-bit transpose: read the four faces into SrcB, then write them back, F1 and F2 swapped when TRANSPOSE_OF_FACES. Every move reads
+// transpose_dest_zero_addrmod() (ADDR_MOD_2 on 8-row, ADDR_MOD_1 on 4-row), so no counter moves.
 template <bool TRANSPOSE_OF_FACES>
 inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_moves_()
 {
@@ -231,8 +242,9 @@ inline void _llk_math_transpose_dest_mop_config_()
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @note @ref _llk_math_transpose_dest_ runs the configured transpose with matching template args.
- * @note On the 8-row arch this writes only ADDR_MOD_1 and resets counters: it records nothing and programs no MOP, and
- *       @ref _llk_math_transpose_dest_ with the same template args issues the moves from the RISC.
+ * @note On the 8-row arch this writes only ADDR_MOD_2 and resets counters: it records nothing and programs no MOP,
+ *       leaving datacopy's ADDR_MOD_0/1 and bank-0 MOP intact; @ref _llk_math_transpose_dest_ with the same template
+ *       args issues the moves from the RISC.
  * @note On the 4-row arch, the bank0 MOP is programmed here in the 16-bit modes and the 32-bit faces-No mode; the
  *       32-bit faces-Yes mode records only the F1/F2 swap in the replay buffer.
  */
@@ -292,7 +304,7 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     }
     else if constexpr (transpose_dest_8row_from_risc_mode() && EN_32BIT_DEST && !TRANSPOSE_OF_FACES)
     {
-        // F0/F1, then F2/F3: each pair reads both faces into SrcB before writing them back, at fixed Dest rows through ADDR_MOD_1, so no counter moves.
+        // F0/F1, then F2/F3: each pair reads both faces into SrcB before writing them back, at fixed Dest rows through ADDR_MOD_2, so no counter moves.
         _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
@@ -307,7 +319,7 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     else if constexpr (transpose_dest_8row_from_risc_mode() && EN_32BIT_DEST && TRANSPOSE_OF_FACES)
     {
         // Pair A {F0, F3} identity write-back, then Pair B {F1, F2} swapped: each pair reads both faces into SrcB before writing them back, at fixed Dest
-        // rows through ADDR_MOD_1, so no counter moves.
+        // rows through ADDR_MOD_2, so no counter moves.
         _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
