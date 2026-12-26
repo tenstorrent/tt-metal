@@ -357,9 +357,32 @@ def pool_diff(v, n, slots):
             check(f"layer {l}, slot {s} against slot {slots[0]}: latents and pooled keys the same", not len(x) and not len(y), f"positions {len(x)} {x[:12].tolist()}, groups {len(y)} {y[:24].tolist()}, by first position mod 20 {np.bincount(y * 4 % 20, minlength=20).tolist()}")
 
 
+def with_one_user(name, pos, x):
+    """the pass's logits x against the one-user step's own (tests/test_model.py): position, KL (one-user step || pass), top-1 differs, share of 8 draws at 0.9 that differ; the 256
+    best logits of both and their logsumexp go to <work>/spec/pair_<name>.npz"""
+    import torch
+    from models.autoports.tencent_hy4_1_flash.tests.test_spec_part import Host
+
+    f = WORK / "own" / f"device_{name}.npz"
+    z, host, out = np.load(f), Host(), []
+    assert (z["pos"] == pos).all()
+    one, best, ids, lse = z["logits"], np.zeros((2, len(pos), 256, 2), np.float32), np.zeros((2, len(pos), 256), np.int32), np.zeros((2, len(pos)))
+    for i, p in enumerate(pos):
+        a, b = one[i].astype(np.float32), x[i].astype(np.float32)
+        ta, tb = (torch.from_numpy(y).double().log_softmax(-1) for y in (a, b))
+        more = 9_000_000 + np.arange(8)
+        out.append((p, float((ta.exp() * (ta - tb)).sum()), a.argmax() != b.argmax(), (host.draw(a, more, int(p))[0] != host.draw(b, more, int(p))[0]).mean()))
+        for w, (y, o) in enumerate(((a, b), (b, a))):
+            k = np.argpartition(y, -256)[-256:]
+            ids[w, i], best[w, i], lse[w, i] = k, np.stack([y[k], o[k]], 1), float(torch.logsumexp(torch.from_numpy(y).double(), 0))
+    out = np.array(out, np.float64)
+    np.savez(WORK / "spec" / f"pair_{name}.npz", pair=out, best=best, ids=ids, lse=lse)
+    return out
+
+
 def own_texts(v):
     """as test_step16 texts: the same positions and bounds, which hold for the four texts together"""
-    got = {}
+    got, pair = {}, {}
     for slot, name in enumerate(("own_chem", "own_quantum", "own_phys", "own_bio")):
         g = Golden(name)
         tok, n = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int), len(g.tokens)
@@ -388,10 +411,16 @@ def own_texts(v):
         check(f"{name}: logits finite, not all zero", np.isfinite(x).all() and (np.abs(x).max(1) > 0).all())
         kl, top1 = (np.asarray(y) for y in metrics.compare(np.asarray(g.logits()[rows]), x))
         got[name] = pos, kl, top1
+        pair[name] = with_one_user(name, pos, x)
         for b, y in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192]):
             if y.get("n", 1):
                 print("RES", name, b, y, flush=True)
         np.savez(WORK / "spec" / "own_pass.npz", **{f"{t}_{w}": y for t, z in got.items() for w, y in zip(("pos", "kl", "top1"), z)})
+    a = np.concatenate(list(pair.values()))
+    for what, q in (("below 2048", a[:, 0] < 2048), ("from 2048 on", a[:, 0] >= 2048), ("all", a[:, 0] >= 0)):
+        k, d, e = a[q, 1], a[q, 2], a[q, 3]
+        ci = lambda y: f"{100 * y.mean():.2f} % (+- {196 * np.std([z.mean() for z in np.array_split(y, len(y) // 32)], ddof=1) / np.sqrt(len(y) // 32):.2f})"
+        print(f"RES own_*, one-user step || pass, {what}: {q.sum()} positions, KL mean {k.mean():.5f}, median {np.median(k):.5f}, 95% {np.percentile(k, 95):.5f}; top-1 differs {ci(d)}; tokens at 0.9 with the same noise differ {ci(e)}", flush=True)
     pos, kl, top1 = (np.concatenate(y) for y in zip(*got.values()))
     check("own_* together: KL mean at most 0.020, top-1 at least 95.0", kl.mean() <= 0.020 and top1.mean() >= 0.95, str(metrics.summary(kl, top1)))
     a, b = top1[pos < 2048].astype(float), top1[pos >= 2048].astype(float)
