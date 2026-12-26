@@ -97,9 +97,9 @@ void kernel_main() {
                            landed >= (seq + nb) * (d::KVB / 64)) {
                     // the tail block, the last of this core's, has landed (the ring may be shorter than the user's blocks)
                     const uint32_t blk = ring + (seq + nb - 1) % slots * d::KVB;
-                    const uint32_t p = at(pt)[d::entry(global, q, r.hi)];
-                    const uint64_t dram = get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB);
                     const uint32_t block = last ? r.hi : r.hi - 1;
+                    const uint32_t p = at(pt)[d::entry(global, q, block)];  // not r.hi's: the block before a multiple of 64 has another entry
+                    const uint64_t dram = get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB);
                     // the last row with a token in the block writes the tiles back, whole: another row's core may hold them too
                     const bool store = unit ? d::position(q) / d::BLOCK <= block && (d::last_of_group(z) || d::position(e) / d::BLOCK != block) : (last && !d::idle(q) && (d::last_of_group(q) || d::position(q + 1) / d::BLOCK != block));
                     for (uint32_t g = d::leader(q); g < e; ++g) {
