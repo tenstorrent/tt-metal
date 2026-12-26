@@ -111,16 +111,14 @@ def run(i, break_rule=None):
     want = text([rng.randrange(VOCAB) for _ in range(start)], n + 40, seed)
     d = Device(rng, rng.choice([0.0, 0.5, 0.75, 1.0]), rng.choice([0.0, 0.5, 1.0]), seed)
     s = L.Stream(d, drafts=rng.choice([1, 2, 4, 4]))
-    if break_rule:
-        break_rule(s)
     bad = []
     grow = lambda pos: pos // L.BLOCK + 1  # the plugin allocates when it schedules the step that writes there
     for q in range(start - 1):
         d.blocks = grow(q)
         d.write(q, want[q])
-    pos, open_ = start - 1, []  # pos: consumed by the next step
+    pos, open_, late = start - 1, [], []  # pos: consumed by the next step
     while pos < n:
-        if not s.on:
+        if s.run is None:
             for _ in range(rng.randrange(0, 6)):  # ordinary steps: another user was there, or the host sampled
                 d.blocks = grow(pos)
                 t = d.ordinary(pos, want[pos])
@@ -129,22 +127,31 @@ def run(i, break_rule=None):
                     bad.append(f"ordinary token {pos}")
             d.blocks = grow(pos)
             s.start([want[pos - 2], want[pos - 1], want[pos]], pos, 0, Sampling(0.9, 1), blocks=d.blocks)
+            if break_rule:
+                break_rule(s.run)
         stay = rng.choice([1, 2, 5, 30, 400])
         for _ in range(min(stay, n - pos)):
             if grow(pos) > d.blocks:
                 d.blocks = grow(pos)
-                s.blocks(d.blocks)
+                s.blocks(0, d.blocks)
             open_.append(s.step())
             pos += 1
             if len(open_) > rng.choice([0, 1, 1]):  # async: the token of the step before is read after this one is submitted
                 q = open_.pop(0)
-                if s.token(q) != want[q]:
-                    bad.append(f"token {q}")
+                if s.token(q) != want[q[1]]:
+                    bad.append(f"token {q[1]}")
+        if rng.random() < 0.5:  # a request that ends: its last step is read when the next one may be running
+            s.stop()
+            late, open_ = late + open_, []
         while open_:
             q = open_.pop(0)
-            if s.token(q) != want[q]:
-                bad.append(f"token {q}")
+            if s.token(q) != want[q[1]]:
+                bad.append(f"token {q[1]}")
         s.stop()
+        while late and rng.random() < 0.7:
+            q = late.pop(0)
+            if s.token(q) != want[q[1]]:
+                bad.append(f"late token {q[1]}")
     d.drain()
     return bad + d.wrong, pos - start, s
 
@@ -164,14 +171,14 @@ def main(runs):
     for name in ("keys", "pages"):
 
         def broken(s, name=name):
-            def submit(needed=False):
-                while s.on and len(s.way) < L.AHEAD:
-                    top = s._span()
-                    if not ((name == "pages" or top - s.k < s.limit) and (name == "keys" or top <= 4 * (s.v // 4) + 15)):
+            def submit(most=L.AHEAD):
+                while len(s.way) < most:
+                    top = s.anchor + (s.k + 1) * len(s.way)
+                    if not ((name == "pages" or top < s.limit) and (name == "keys" or top + s.k <= 4 * (s.v // 4) + 15)):
                         return
                     s.way.append(s.dev.round())
 
-            s._submit = submit
+            s.submit = submit
 
         seen[name] = sum(bool(run(i, broken)[0]) for i in range(60))
         print(f"RES {'ok   ' if seen[name] else 'WRONG'} without the rule about {name}: {seen[name]} of 60 runs with mistakes", flush=True)
