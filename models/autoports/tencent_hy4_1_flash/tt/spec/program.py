@@ -361,11 +361,14 @@ class Program:
                 p.kernels[0].runtime_args[c[0]][c[1]].extend(ttnn.setup_fabric_connection(m, nid(chip), nid(chip + d), h, p, ttnn.CoreCoord(*c)))
         return p
 
-    def run(self, n=None):
-        d = ttnn.MeshProgramDescriptor()
+    def run(self, n=None, defs=()):
+        """n: only the first items. defs: other kernels from the same sources, over the same L1 image"""
+        d, own = ttnn.MeshProgramDescriptor(), self.defs
+        self.defs = own + list(defs)
         for c in range(4):
             k = ttnn.MeshCoordinate(0, c)
-            d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n or len(self.items))
+            d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, len(self.items) if n is None else n)
+        self.defs = own
         ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.consts, self.ring, *self.pool, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
 
 
