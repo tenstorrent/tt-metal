@@ -8,7 +8,8 @@
 template <bool prompt = false>
 inline void mixer(uint32_t core) {
     if (core == 48) {
-        const InterleavedAddrGen<true> dt = {.bank_base_address = get_arg_val<uint32_t>(17), .page_size = 4096};
+        const InterleavedAddrGen<true> dt = {
+            .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 1), .page_size = 4096};
         cb_reserve_back(25, 2);
         noc_async_read_page(0, dt, get_write_ptr(25));
         noc_async_read_page(1, dt, get_write_ptr(25) + 4096);
@@ -18,10 +19,13 @@ inline void mixer(uint32_t core) {
     if (core >= 48 && core >= ssm_workers) {
         return;
     }
-    const InterleavedAddrGen<true> weights = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 64};
+    const InterleavedAddrGen<true> weights = {
+        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 0), .page_size = 64};
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
-    const InterleavedAddrGen<true> history = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 192};
-    const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
+    const InterleavedAddrGen<true> history = {
+        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = 192};
+    const InterleavedAddrGen<true> state = {
+        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 3), .page_size = 4096};
     cb_reserve_back(24, 2);
     const uint32_t buf = get_write_ptr(24);
     auto* slots = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buf);
@@ -44,8 +48,8 @@ inline void mixer(uint32_t core) {
     }
     noc_async_read_barrier();
     cb_push_back(13, 7);
-    uint32_t active[BATCH_SIZE];
-    for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
+    uint32_t active[mamba_users];
+    for (uint32_t j = 0; j < mamba_users; ++j) {
         active[j] = (slots[2 * j] >= 0 && slots[2 * j + 1] > 0) ? slots[2 * j] + 1 : 0;
         if constexpr (prompt) {
             // Slot zero always wins at an absolute position of zero.
@@ -65,7 +69,7 @@ inline void mixer(uint32_t core) {
     // activation tiles. CB24 remains read-only until the program ends.
     if (core < 48) {
         cb_reserve_back(12, 3);
-        for (uint32_t j = 0; j < BATCH_SIZE; ++j) {
+        for (uint32_t j = 0; j < mamba_users; ++j) {
             for (uint32_t t = 0; t < 3; ++t) {
                 const uint32_t src = buf + 128 + j * 192 + t * 64;
                 const uint32_t dst = get_write_ptr(12) + t * 2048 + j * 32;
@@ -78,7 +82,7 @@ inline void mixer(uint32_t core) {
     }
 #endif
     if (core < ssm_workers) {
-        for (uint32_t j = core / 32; j < BATCH_SIZE; j += ssm_slices) {
+        for (uint32_t j = core / 32; j < mamba_users; j += ssm_slices) {
             cb_reserve_back(10, 4);
             for (uint32_t t = 0; t < 4; ++t) {
                 noc_async_read_page((active[j] * 32 + core % 32) * 4 + t, state, get_write_ptr(10) + t * 4096);

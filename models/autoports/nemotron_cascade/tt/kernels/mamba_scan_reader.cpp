@@ -2,12 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 #include "mamba_reader.hpp"
+#ifdef MAMBA_FUSED_POST
+#include "prompt_read.hpp"
+
+inline void prefetch_post(uint32_t core, uint32_t group) {
+    if (!group) {
+        column(3, get_arg_val<uint32_t>(2), core, 84, 32);
+    }
+    input(35, core, group);
+}
+#endif
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef MAMBA_FUSED_POST
+    uint32_t blocks = 4 * GROUPS;
+    constexpr uint32_t projected = 3;
+#else
     uint32_t blocks = get_arg_val<uint32_t>(1);
-    const InterleavedAddrGen<true> in = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 2048};
-    const InterleavedAddrGen<true> hist = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 192};
+    constexpr uint32_t projected = 2;
+#endif
+    const InterleavedAddrGen<true> in = {.bank_base_address = get_arg_val<uint32_t>(projected), .page_size = 2048};
+    const InterleavedAddrGen<true> hist = {.bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = 192};
     const uint32_t buf = get_write_ptr(24);
     mixer<true>(core);  // Existing decoder state, immutable constants and three history rows.
     const auto* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
@@ -21,19 +37,24 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(24, 2);
     }
+#endif
     if (core > 48) {
+#ifdef MAMBA_FUSED_POST
+        if (core < 84) {
+            for (uint32_t g = 0; g < GROUPS; ++g) {
+                prefetch_post(core, g);
+            }
+        }
+#endif
         return;
     }
+#ifdef COUNTED_SCAN
     if (meta[6] == 1 && meta[2] >= 1 && meta[2] <= 128) {
         blocks = (meta[2] + 31) / 32;
     }
     cb_reserve_back(9, 1);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9)) = blocks;
     cb_push_back(9, 1);
-#else
-    if (core > 48) {
-        return;
-    }
 #endif
     uint32_t history = 0, slot = 0, tail = 32;
     int32_t save = -1, rows = -1;
@@ -129,6 +150,13 @@ void kernel_main() {
             cb_push_back(12, 3);
         }
         cb_push_back(4, tiles);
+#ifdef MAMBA_FUSED_POST
+        // Allow two blocks of scan work to start before fetching the down
+        // weights and the four residual rows. CB4 holds two projected blocks.
+        if (b % 4 == 1 || blocks == 1) {
+            prefetch_post(core, b / 4);
+        }
+#endif
     }
     if (core < 48) {
         noc_async_write_page(slot * 48 + core, hist, history);

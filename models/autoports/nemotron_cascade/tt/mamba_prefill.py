@@ -5,6 +5,17 @@
 from pathlib import Path
 
 
+def scan_buffers(length, compact):
+    fp = {10: 4, 11: 4, 16: 2, 17: 2, 18: 3, 25: 2, 29: 4, 30: 4, 31: 1}
+    bf = {4: 81, 12: 3, 13: 7, 14: 1, 15: 48, 19: 1, 20: 1, 21: 32, 22: 1, 23: 1, 24: 2, 26: 4, 27: 1, 28: 4, 33: 1}
+    if compact:
+        # Two input columns per worker, double buffered with their lags.
+        bf.update({4: 4, 12: 6})
+    if length == 128:
+        bf[9] = 1
+    return fp, bf
+
+
 def run(
     mesh,
     projected,
@@ -45,13 +56,7 @@ def run(
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         return c.x + c.y * 256
 
-    fp = {10: 4, 11: 4, 16: 2, 17: 2, 18: 3, 25: 2, 29: 4, 30: 4, 31: 1}
-    bf = {4: 81, 12: 3, 13: 7, 14: 1, 15: 48, 19: 1, 20: 1, 21: 32, 22: 1, 23: 1, 24: 2, 26: 4, 27: 1, 28: 4, 33: 1}
-    if compact:
-        # Two input columns per worker, double buffered with their lags.
-        bf.update({4: 4, 12: 6})
-    if length == 128:
-        bf[9] = 1
+    fp, bf = scan_buffers(length, compact)
     if timing is not None:
         bf[36] = 1
     cbs = []

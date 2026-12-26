@@ -1,11 +1,20 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
+#ifdef MAMBA_FUSED_POST
+#include "prompt_write.hpp"
+#endif
 #include "fabric.hpp"
 #include "profile.hpp"
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef MAMBA_FUSED_POST
+    uint32_t blocks = GROUPS * 4;
+    constexpr uint32_t carry_arg = 34;
+#else
     uint32_t blocks = get_arg_val<uint32_t>(1);
+    constexpr uint32_t carry_arg = 19;
+#endif
 #ifdef COUNTED_SCAN
     cb_wait_front(24, 2);
     const auto* control = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(24));
@@ -13,8 +22,10 @@ void kernel_main() {
         blocks = (control[2] + 31) / 32;
     }
 #endif
+#ifndef MAMBA_FUSED_POST
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
-    const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 4096};
+#endif
+    const InterleavedAddrGen<true> state = {.bank_base_address = get_arg_val<uint32_t>(carry_arg), .page_size = 4096};
     bool saved = false;
     stamp(0);
     for (uint32_t b = 0; b < blocks; ++b) {
@@ -102,12 +113,22 @@ void kernel_main() {
             stamp(5);
             cb_wait_front(27, 1);
             stamp(6);
-            noc_async_write_page(b * 32 + core, out, get_read_ptr(27));
+#ifdef MAMBA_FUSED_POST
+            if (b % 4 == 0) {
+                cb_reserve_back(49, 4);
+            }
+            const auto publish = [&](uint32_t row) {
+                noc_async_write(get_read_ptr(27), get_noc_addr(get_write_ptr(49) + 2048 * (row % 4)), 2048);
+            };
+#else
+            const auto publish = [&](uint32_t row) { noc_async_write_page(row * 32 + core, out, get_read_ptr(27)); };
+#endif
+            publish(b);
 #ifdef COUNTED_SCAN
             // Avoid stale padded operands downstream when skipping full blocks.
             if (b + 1 == blocks) {
                 for (uint32_t extra = blocks; extra < 4; ++extra) {
-                    noc_async_write_page(extra * 32 + core, out, get_read_ptr(27));
+                    publish(extra);
                 }
             }
 #endif
@@ -136,6 +157,14 @@ void kernel_main() {
             cb_pop_front(20, 1);
             stamp(7);
         }
+#ifdef MAMBA_FUSED_POST
+        if (b % 4 == 3 || b + 1 == blocks) {
+            if (core < 32) {
+                cb_push_back(49, 4);
+            }
+            write_prompt_group(core, b / 4);
+        }
+#endif
     }
     if (core < 32) {
         cb_wait_front(11, 4);
@@ -152,7 +181,9 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(11, 4);
         stamp(8);
+#ifndef MAMBA_FUSED_POST
         flush_stamps(core);
+#endif
     }
 #ifdef COUNTED_SCAN
     cb_pop_front(24, 2);

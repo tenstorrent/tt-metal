@@ -7,6 +7,7 @@ from pathlib import Path
 import ttnn
 
 from .collective import _grid
+from .mamba_prefill import scan_buffers
 
 KERNELS = Path(__file__).parent / "kernels"
 
@@ -113,6 +114,7 @@ def _run(
     *,
     broadcast_rms=False,
     overlap_rows=False,
+    scan=None,
 ):
     post = collective is not None
     # NoC1 relays adjacent slices while NoC0 reads projection weights.
@@ -164,7 +166,7 @@ def _run(
             flags.append(("PARTIAL_ONLY", "1"))
     if ids is not None:
         flags.append(("EMBED", "1"))
-        cbs.append(_cb(10, 2))
+        cbs.append(_cb(51 if scan is not None else 10, 2))
 
     def xy(i):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i))
@@ -187,6 +189,20 @@ def _run(
     if post and collective.pool.prompt_pairs:
         flags.append(("PAIRED", "1"))
         args.extend([0] * (30 - len(args)))
+    source = "prompt"
+    if scan is not None:
+        metadata, aux = scan
+        if len(aux) != 4 or extra.shape[-2] != rows or extra.shape[-1] != 2592:
+            raise ValueError("Expected a projected Mamba input and four auxiliary tensors")
+        source = "mamba_scan"
+        flags.extend([("MAMBA_FUSED_POST", "1"), ("COMPACT_SCAN", "1"), ("PREFIX_BROADCAST", "1")])
+        if rows == 128:
+            flags.append(("COUNTED_SCAN", "1"))
+        fp, bf = scan_buffers(rows, True)
+        cbs.extend(_cb(i, n, i in fp) for i, n in (bf | fp).items())
+        args[7] = metadata
+        args.extend([0] * (30 - len(args)))
+        args.extend(aux)
     address = [a.buffer_address() if isinstance(a, ttnn.Tensor) else a or 0 for a in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):
@@ -201,6 +217,9 @@ def _run(
     if fp_input:
         for i in (35,) if post else (0, 49):
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if scan is not None:
+        for i in fp:
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute.unpack_to_dest_mode = modes
     cfg = {
         "reader": ttnn.DataMovementConfigDescriptor(
@@ -213,7 +232,7 @@ def _run(
     }
     kernels = [
         ttnn.KernelDescriptor(
-            kernel_source=str(KERNELS / f"prompt_{name}.cpp"),
+            kernel_source=str(KERNELS / f"{source}_{name}.cpp"),
             core_ranges=_workers(),
             defines=flags,
             compile_time_args=[xy(i) for i in range(10)] if name == "writer" else [],
@@ -294,4 +313,24 @@ def post(
         multicast,
         read_noc0,
         overlap_rows=overlap_rows,
+    )
+
+
+def mamba_post(mesh, x, projected, layer, metadata, output, collective, ids=None, embeddings=None):
+    """Combine SSD, output projection, TP sum and residual in one grouped prompt program."""
+    return _run(
+        mesh,
+        x,
+        layer["down"],
+        projected,
+        output,
+        84,
+        collective,
+        ids,
+        embeddings,
+        None,
+        None,
+        True,
+        overlap_rows=collective.pool.prompt_pairs,
+        scan=(metadata, layer["aux"]),
     )

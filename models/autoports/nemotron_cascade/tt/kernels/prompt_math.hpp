@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/matmul.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#include "api/compute/tile_move_copy.h"
+#ifdef POST
+#include "collective_compute.hpp"
+#else
+#include "fixed_row_sum.hpp"
+#endif
+
+template <uint32_t cb, uint32_t n = 1>
+inline void emit() {
+    tile_regs_commit();
+    tile_regs_wait();
+    cb_reserve_back(cb, n);
+    pack_reconfig_data_format(cb);
+    for (uint32_t i = 0; i < n; ++i) {
+        pack_tile(i, cb);
+    }
+    cb_push_back(cb, n);
+    tile_regs_release();
+}
+
+template <uint32_t ktiles>
+inline void project_columns(uint32_t core) {
+#ifdef PARTIAL_ONLY
+    cb_wait_front(2, 4);
+    tile_regs_acquire();
+    reconfig_data_format_srca(2);
+    copy_init(2);
+    for (uint32_t i = 0; i < 4; ++i) {
+        copy_tile(2, i, i);
+    }
+    emit<6, 4>();
+    cb_pop_front(2, 4);
+#else
+    cb_wait_front(3, ktiles);
+    reconfig_data_format<SrcOrder::Reverse>(2, 3);
+    matmul_init(2, 3);
+    tile_regs_acquire();
+#ifdef UNICAST_INPUT
+    for (uint32_t r = 0; r < 4; ++r) {
+        cb_wait_front(2, ktiles);
+        for (uint32_t k = 0; k < ktiles; ++k) {
+            matmul_tiles(2, 3, k, k, r);
+        }
+        cb_pop_front(2, ktiles);
+    }
+#else
+    constexpr uint32_t depth = ktiles == 84 ? 21 : 32;
+    // K-major activations. Four output tiles accumulate concurrently,
+    // sharing the weights read from DRAM by this output-column worker.
+    for (uint32_t k0 = 0; k0 < ktiles; k0 += depth) {
+        cb_wait_front(2, depth * 4);
+        for (uint32_t k = 0; k < depth; ++k) {
+            for (uint32_t r = 0; r < 4; ++r) {
+                matmul_tiles(2, 3, k * 4 + r, k0 + k, r);
+            }
+        }
+        cb_pop_front(2, depth * 4);
+    }
+#endif
+    emit<6, 4>();
+#endif
+#ifdef POST
+    for (uint32_t row = 0; row < 4; ++row) {
+        collective_sum(core);
+    }
+#endif
+}

@@ -5,6 +5,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/transpose.h"
 #include "mamba_compute.hpp"
+#ifdef MAMBA_FUSED_POST
+#include "prompt_math.hpp"
+#endif
 
 namespace cascade_ssm {
 __attribute__((noinline, noclone)) void matrix(
@@ -194,12 +197,22 @@ void kernel_main() {
 
     compute_kernel_hw_startup(4, 13, 14);
     if (core > 48) {
+#ifdef MAMBA_FUSED_POST
+        if (core < 84) {
+            for (uint32_t group = 0; group < GROUPS; ++group) {
+                project_columns<32>(core);
+            }
+            cb_pop_front(3, 32);
+        }
+#endif
         return;
     }
 #ifdef COUNTED_SCAN
     cb_wait_front(9, 1);
     const uint32_t blocks = read_tile_value(9, 0, 0);
     cb_pop_front(9, 1);
+#elif defined(MAMBA_FUSED_POST)
+    constexpr uint32_t blocks = GROUPS * 4;
 #else
     const uint32_t blocks = get_arg_val<uint32_t>(1);
 #endif
@@ -231,7 +244,15 @@ void kernel_main() {
             cb_pop_front(21, 32);
         }
         cb_pop_front(4, input_tiles);
+#ifdef MAMBA_FUSED_POST
+        if (b % 4 == 3 || b + 1 == blocks) {
+            project_columns<32>(core);
+        }
+#endif
     }
+#ifdef MAMBA_FUSED_POST
+    cb_pop_front(3, 32);
+#endif
     if (core < 32) {
         cb_pop_front(19, 1);
     }
