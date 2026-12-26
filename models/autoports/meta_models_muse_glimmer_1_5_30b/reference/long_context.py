@@ -13,6 +13,7 @@ python long_context.py N    (32768, 131072, ...) runs what is missing of
 
 import argparse
 import json
+import os
 import resource
 import time
 from pathlib import Path
@@ -120,6 +121,16 @@ def build(n, tok):
                 add(enc("<|start|>user<|message|>Thanks. Please go on reading the files.<|eot|>"), USER)
 
 
+def checkpoint(x, f, old):
+    """Hidden states after a layer, written aside and renamed, then the older ones removed."""
+    tmp = Path(str(f) + ".tmp")
+    torch.save(x, tmp)
+    tmp.rename(f)
+    for c in old:
+        c.unlink()
+    return [f]
+
+
 @torch.no_grad()
 def run_prefix(ids, pos, W, d):
     ck = sorted(d.glob("hidden_*.pt"))
@@ -133,11 +144,8 @@ def run_prefix(ids, pos, W, d):
             str(d / f"kv_{i:02d}.safetensors"),
         )
         print(f"layer {i}: {time.time() - t:.0f} s", flush=True)
-        if i % 4 == 3 and i + 1 < ref.CFG.n_layers:
-            torch.save(x, d / f"hidden_{i + 1:02d}.pt")
-            for c in ck:
-                c.unlink()
-            ck = [d / f"hidden_{i + 1:02d}.pt"]
+        if i + 1 < ref.CFG.n_layers:
+            ck = checkpoint(x, d / f"hidden_{i + 1:02d}.pt", ck)
     save_file(score_rows(x, sorted(pos), W), str(d / "prefix_rows.safetensors"))
     for c in ck:
         c.unlink()
@@ -200,6 +208,7 @@ def main():
     torch.set_num_threads(ref.THREADS)
     d = WORK / f"long{a.n // 1024}k"
     d.mkdir(parents=True, exist_ok=True)
+    (d / "PID").write_text(f"{os.getpid()}\n")  # to pause: kill -STOP / -CONT
     tok = AutoTokenizer.from_pretrained(ref.snapshot_dir())
     W = ref.Weights()
     if not (d / "prefix.json").exists():

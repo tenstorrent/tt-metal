@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The plugin's side of the adapter in a few lines, for tests with the stand-in and on the boards: requests join, leave, propose and
 verify by the runner's rules."""
+import os
 import random
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ import torch
 
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import sampling_ref as ref
 
-BLOCK, USERS, CONTEXT = 128, 16, 4096
+BLOCK, USERS, CONTEXT = 128, 16, int(os.environ.get("SIM_CONTEXT", 4096))
 K, CAP = 15, lambda n: 15 if n == 1 else 7 if n == 2 else 3 if n <= 4 else 0
 
 
