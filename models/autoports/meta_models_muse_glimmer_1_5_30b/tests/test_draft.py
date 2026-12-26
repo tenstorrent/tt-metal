@@ -161,6 +161,13 @@ def check(rig, dr, cfg, g, ctx):
             for j in range(n - 1):
                 pi = [(a, b) for a in range(16) for b in range(16) if (I[i, j - 1, a] == W[i, j - 1, b] if j else a == b == 0)]; ci = [(a, b) for a in range(16) for b in range(16) if I[i, j, a] == W[i, j, b]]
                 d += [float(sc[i, j, a, x] - ws[i, j, b, y]) for a, b in pi for x, y in ci]
+        if os.environ.get("DRAFT_HEAD"):  # every logit and the selector's operands
+            ck, dw = L.Checkpoint(), DR.checkpoint(); h = g["hidden"].reshape(-1, 6656).float(); live = [r for r in range(16) if r % n]; z = h @ ck.get("lm_head.weight").float().T
+            x = dr.tiles(rig.st, 208, 64); y = torch.zeros(16, 4, L.VOCAB_CHIP)
+            for i in range(26): f, m = 32 * L.head_first_col(i), 32 * L.head_cols(i); y[:, :, f : f + m] = x[:, i, :, :m].transpose(0, 1)
+            y = y.reshape(16, -1)[live, : L.VOCAB]; print(f"OUT   logits: {err(y, z)}, scale {float((y * z).sum() / (z * z).sum()):.4f}")
+            G = [dr.tiles([dr.owners[r]], 16, 8)[0, 0, 0] for r in live]; print(f"OUT   projection: {err(torch.stack(G), h @ dw['candidate_selector.hidden_projection'].T)}")
+            U = torch.stack([dr.tiles([dr.owners[r]], 80, 1)[0, 0, 0, 16:] for r in live]); want = torch.stack([y[i, ids[0][i]] for i in range(len(live))]); print(f"OUT   unary against the logits: {float((U - want).abs().max()):.4f}; true top 16 of the device's logits found {sum(len(set(a.tolist()) & set(b.tolist())) for a, b in zip(ids[0], y.topk(16).indices)) / U.numel():.3f}", flush=True)
         d = torch.tensor(d); print(f"OUT   scores: rms difference {d.square().mean().sqrt():.4f}, largest {d.abs().max():.3f}, spread of the scores {ws.std():.2f}", flush=True)
 
 
