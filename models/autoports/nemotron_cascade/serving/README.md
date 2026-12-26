@@ -599,7 +599,7 @@ sequence. Tool outputs remain in prompts and receive no scores.
 python -m models.autoports.nemotron_cascade.serving.replay prepare --recorded-ids "$REPLIES" "$PLAN"
 CASCADE_REPLAY_PLAN="$PLAN" CASCADE_BFP8_HEAD=0 python models/autoports/nemotron_cascade/job.py --rev "$REV" --timeout 3000 --idle 300 -- bash @/serving/validate.sh replay
 CASCADE_REPLAY_PLAN="$PLAN" CASCADE_BFP8_HEAD=mixed python models/autoports/nemotron_cascade/job.py --rev "$REV" --timeout 3000 --idle 300 -- bash @/serving/validate.sh replay
-python -m models.autoports.nemotron_cascade.serving.replay compare "$CONTROL" "$TRIAL" "$OUT"
+python -m models.autoports.nemotron_cascade.serving.replay compare --equal-columns 2048 "$CONTROL" "$TRIAL" "$OUT"
 ```
 
 The two job directories provide CONTROL and TRIAL. The output has a
@@ -791,3 +791,42 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   lists and expiration even if an exact hit occurred at 299 s. Live
   performance still requires server measurements. For an ordinary
   uncached control use `CASCADE_CACHE_CHAT_TOKENS=0` before the runner.
+
+### Recorded SWE2 teacher results
+
+* 05:26:40–05:55:08 on d6654d01b53. Estimated 0.27 h excluding
+  the queue, actual 0.227 h excluding the queue, 0.474 h including
+  the 0.248 h wait. The control lived at
+  `/tmp/nemotron-cascade-qb2/20261226-054132-d6654d01b53` and
+  the mixed trial at `/tmp/nemotron-cascade-qb2/20261226-054804-d6654d01b53`.
+  The raw prompts came from both SWE2 tasks in
+  `20261226-052110-d6654d01b53/swe2/replies.jsonl` under the same
+  root. Both servers returned the exact requested 19,449 IDs. Each
+  privately recorded the full BF16 distributions before forcing,
+  restored 81 snapshots covering 2,132,096 prompt tokens, and sampled
+  19,366/19,366 decode steps on host for this logprobs diagnostic.
+  Both workers shut down cleanly. The control used 274.503 s for
+  replay and 392.065 s total, the mixed head 272.403 and 385.067 s.
+
+| SWE2 | Top-1 overlap | KL mean | KL p95 | KL maximum |
+|---|---:|---:|---:|---:|
+| Task 0 | 13,979 / 14,004 | 0.000126521 | 0.000825412 | 0.00784451 |
+| Task 1 | 5,441 / 5,445 | 0.000082574 | 0.000159324 | 0.02439377 |
+| Both | 19,420 / 19,449 | 0.000114217 | 0.000623181 | 0.02439377 |
+
+* KL uses full-vocabulary double precision with BF16 as the control
+  and mixed as the trial. All 83 first tokens agreed. 13 of the 29
+  disagreements tied in the control. The largest control logit gap
+  was 0.25. The largest KL, task 1 turn 13 offset 113, preserved
+  top-1. All 159,326,208 logits in the first 2,048 columns of each
+  rank remained bitwise identical.
+* 05:55:31–05:56:34. Reproducible column check and margin diagnostics,
+  estimate 0.03 h, actual 0.018 h. CPU corruption tests rejected a
+  modified retained column and the complete pair reproduced all KL
+  statistics. Use `replay compare --equal-columns 2048` for the
+  BF16/mixed comparison and `--equal-columns 32768` to assert all
+  logits unchanged for mathematically identical serving builds.
+* TP variants above queued as one 5cc78879f88 job at 05:55:42.
+  All host descriptor and layout checks passed for the sweep,
+  including 22 program descriptors across four ranks with the
+  reserved fused Mamba metadata.

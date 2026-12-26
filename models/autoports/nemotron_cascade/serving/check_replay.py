@@ -61,6 +61,8 @@ def check(root):
                 teacher.check_input(torch.tensor([[4]]), position)
                 assert teacher.force(logits).argmax().item() == 19
     table = root / "scores.jsonl"
+    reject(lambda: compare(control, trial, table, equal_columns=2048))
+    compare(control, control, root / "exact.jsonl", equal_columns=32768)
     compare(control, trial, table)
     rows = [json.loads(line) for line in table.read_text().splitlines()]
     assert len(rows) == 8
@@ -68,6 +70,7 @@ def check(root):
         assert row["control"] == 3
         if i in (2, 3):
             assert row["trial"] == 10 and row["kl"] > 0
+            assert row["control_margin"] == 2
         else:
             assert row["trial"] == 3 and row["kl"] == 0
     print("Teacher forcing, corruption checks, exact logits, top-1 and KL passed")

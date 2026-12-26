@@ -161,7 +161,7 @@ def replay():
     assert count == total
 
 
-def compare(control, trial, out):
+def compare(control, trial, out, *, equal_columns=0):
     import torch
 
     torch.set_num_threads(4)
@@ -174,6 +174,14 @@ def compare(control, trial, out):
         path = folder / "teacher-logits.bf16"
         assert path.stat().st_size == total * VOCAB * 2
         arrays.append(torch.from_file(str(path), size=total * VOCAB, dtype=torch.bfloat16).view(total, VOCAB))
+    if equal_columns:
+        if not 1 <= equal_columns <= VOCAB // 4:
+            raise ValueError("Invalid count of retained BF16 columns")
+        # Interpret raw bits so a sign change on a zero is also detected.
+        left, right = [a.view(torch.int16).view(total, 4, -1)[:, :, :equal_columns] for a in arrays]
+        if not torch.equal(left, right):
+            raise ValueError(f"Retained BF16 logits differ within the first {equal_columns} columns per rank")
+        print(json.dumps(dict(equal_columns_per_rank=equal_columns, exact_logits=left.numel())))
     index = 0
     summaries = {}
     with out.open("x") as f:
@@ -190,8 +198,10 @@ def compare(control, trial, out):
                 ids, other_ids = a.argmax(-1), b.argmax(-1)
                 for j, (x, y, k) in enumerate(zip(ids.tolist(), other_ids.tolist(), kl.tolist(), strict=True)):
                     result = dict(task=task, turn=case["turn"], token=offset + j, control=x, trial=y, kl=k)
-                    print(json.dumps(result), file=f)
-                    values.append((x == y, k))
+                    margin = float(a[j, x] - a[j, y]) if x != y else 0.0
+                    assert margin >= 0
+                    print(json.dumps(dict(result, control_margin=margin)), file=f)
+                    values.append((x == y, k, margin))
                 index += size
     assert index == total
     for task, values in [*summaries.items(), ("total", sum(summaries.values(), []))]:
@@ -203,6 +213,9 @@ def compare(control, trial, out):
                     task=task,
                     tokens=len(values),
                     top1=scores[:, 0].mean().item(),
+                    different=int((scores[:, 0] == 0).sum().item()),
+                    tied_differences=int(((scores[:, 0] == 0) & (scores[:, 2] == 0)).sum().item()),
+                    largest_control_margin=scores[:, 2].max().item(),
                     mean=kl.mean().item(),
                     p95=kl.quantile(0.95).item(),
                     maximum=kl.max().item(),
@@ -220,6 +233,12 @@ def main():
     freeze.add_argument("--recorded-ids", action="store_true")
     commands.add_parser("replay")
     score = commands.add_parser("compare")
+    score.add_argument(
+        "--equal-columns",
+        type=int,
+        default=0,
+        help="Check first N columns of every rank, 2048 for BF16 vs mixed and 32768 for unchanged math",
+    )
     for name in ("control", "trial", "out"):
         score.add_argument(name, type=Path)
     args = parser.parse_args()
@@ -228,7 +247,7 @@ def main():
     elif args.command == "replay":
         replay()
     else:
-        compare(args.control, args.trial, args.out)
+        compare(args.control, args.trial, args.out, equal_columns=args.equal_columns)
 
 
 if __name__ == "__main__":
