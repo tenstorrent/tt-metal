@@ -276,6 +276,49 @@ own order, so its sums have the same bits as alone. The rows' units are numbered
 Rows of the batch that an earlier row's token or finished group concerns get the token's row from L1; the key of a group finished inside the batch is written before
 its block is scored.
 
+### Sparse rows in one job: measured (commit b82f47fe6f0, all 42 layers)
+| Rows | ms per pass at position 80, going on by itself / with given tokens | at position 2520 | before, at 80; at 2520 |
+|---|---|---|---|
+| 1 | 7.80 / 7.88 | 7.97 / 8.05 | 7.77; 7.82 |
+| 2 | 8.83 / 8.85 | 9.31 / 9.43 | 8.97; 9.33 |
+| 4 | **10.55 / 10.57** | **11.88 / 12.00** | 11.03; 12.28 |
+| 8 | 13.66 / 13.86 | 16.10 / 16.29 | 14.43; 17.09 |
+
+4 rows gained 0.48 ms below 2048 tokens (0.3 expected) and only **0.40 ms past them (0.85 expected)**. A sparse item of 4 rows takes 111 us instead of 127, and 177 instead of
+228. The other 0.5 ms between the two positions is the text: the last layer's experts take 146 us at 2520 and 122 at 80, for 43 and 44 experts.
+
+Rows are bit for bit those of one row per pass in every run (0-79, 2440-2519, own_chem and own_quantum 2040-2149). KL mean to fp32, verify / one-user (88d229b476c or later):
+
+| Text, positions | verify pass | one-user program |
+|---|---|---|
+| own_chem 2040-2149, 110 tokens of the model | 0.0148 | 0.0152 |
+| own_quantum 2040-2149, 110 tokens of the model | 0.0245 | 0.0210 (difference 0.0036, standard error 0.0030) |
+| mixed4k 2440-2519, 59 tokens of the model | 0.0074 | 0.0077 |
+| reason 0-79, all positions | 0.0735 | 0.0777 (difference -0.0042, standard error 0.0123) |
+
+**One check fails and stays:** reason 0-79 against the one-user program, KL 0.0212 with a limit of 0.02. Both programs are equally far from fp32 there, see the last line.
+
+Not run yet: a batch whose units do not fit (`HY41_SPEC_UNITS=40`; happens when 4 rows choose more than about 144 groups each on one chip), all four programs in one process
+(`tests/test_spec_switch.py`). The host's mailbox is now a page in DRAM that the hub reads at the start of a pass; its cost was not measured on its own (1 row: 7.80 ms, 7.77 before).
+
+**What would bring 2520 below 11.5 ms:**
+
+| Step | Bound | Expected |
+|---|---|---|
+| Window attention, a row on two K cores (with 4 rows, four of the eight are idle). The latents' o arrives 19.6 us after the gate is done; the K core takes 26 us from the query to o | 19.6 us x 30 layers = 0.59 ms | about 11 us a layer, 0.33 ms, at both positions |
+| Past 2048: histograms and lists of rows 2 and 3 on the K core's other RISC, idle there. Guess: these loops are not stamped yet | 16 us per extra row x 3 x 12 = 0.58 ms | 0.25 ms, to be stamped first |
+| Both | | **about 11.3 ms at 2520, 10.2 at 80** |
+
+Tokens/s with the drafter at these times (acceptance as measured above, confidence head, drafter 0.72 ms + 0.035 per draft, 0.3 ms of host per pass assumed; 154 today):
+
+| | greedy | 0.9, same noise |
+|---|---|---|
+| below 2048, measured pass times | 254 | 246 |
+| past 2048, measured pass times | 228 | 221 |
+| past 2048 with both steps | 235 | 228 |
+
+The acceptance is from six short texts below 2048 tokens; past them it is an assumption.
+
 ## Hours (agent time, estimated; past items took a quarter to a half of their estimates)
 | Item | h |
 |---|---|
