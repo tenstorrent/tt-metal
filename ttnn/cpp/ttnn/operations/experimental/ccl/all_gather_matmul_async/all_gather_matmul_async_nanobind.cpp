@@ -52,9 +52,11 @@ void bind_all_gather_matmul_async(nb::module_& mod) {
 
         Example:
 
-            >>> tensor = ttnn.from_torch(torch.tensor((1, 2), dtype=torch.bfloat16), device=device)
-            >>> weight_tensor = ttnn.from_torch(torch.tensor((2, 1), dtype=torch.bfloat16), device=device)
-            >>> all_gathered_mm_in, mm_out = ttnn.all_gather_matmul_async(tensor, weight_tensor, dim=0, (0, 0))
+            Given an 8-device mesh, a tiled activation of global shape [1, 1, 32, 256]
+            sharded evenly across its last dimension, and a replicated tiled weight of
+            shape [1, 1, 256, 32], gather along dimension 3 before multiplying.
+
+            >>> all_gathered_mm_in, mm_out = ttnn.experimental.all_gather_matmul_async(tensor, weight_tensor, persistent_output_buffer, dim=3, multi_device_global_semaphore=ccl_semaphore, all_gather_core_grid_offset=ttnn.CoreCoord(0, 0))
 
         )doc",
         &ttnn::experimental::all_gather_matmul_async,
