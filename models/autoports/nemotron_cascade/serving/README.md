@@ -606,3 +606,18 @@ The two job directories provide CONTROL and TRIAL. The output has a
 row per reply token containing both top-1 IDs and KL(control ∥ trial).
 The CLI reports agreement, mean, p95 and worst KL for each trajectory
 and the combined sample. Preserve the accepted output for future pairs.
+* 05:00:37, queued d6654d01b53 validation, estimate 0.45 h. Board
+  start 05:01:21. Default mixed head, BF16 experts, FP32 residuals and
+  bulk prompts. API, probe and independent generator follow the point
+  and mixed load. Profilers enabled including CQ0 prompt observations.
+* 05:04:48–05:06:50, SWE host and suffix accounting, estimate 0.06 h,
+  actual 0.034 h. 4a44cfa2e4e recorded 1,554,849 prompt and 1,480,192
+  cached tokens over 71 turns. New suffixes p25/median/p75/max were
+  410/633/1,379/5,402. Existing dispatch counts for T1024/128/32 are
+  41/273/15. T1024/512/256/128/32 predicts 41/27/35/95/15. At
+  210/116/69/45/21 ms per chunk this saves 2.463 s on that workload.
+  Warm CPU runs on the same messages spent 3.64–3.90 s in tokenization,
+  54–59 ms in template rendering and 43–46 ms clipping prefix hits.
+  Request encoding, JSON parsing, tensorization and prefix comparisons
+  together were below 175 ms. The server now captures the optional
+  512/256 variants with and without final projection after bulk capture.

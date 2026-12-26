@@ -105,7 +105,7 @@ class DeviceGenerator(Generator):
         prompt.warmup()
         # Every decode and prefill kernel is now compiled and its backing
         # storage allocated. Capture both chunk endings before live traffic.
-        for variant in (prompt, prompt.wide, getattr(prompt, "bulk", None)):
+        for variant in (prompt, prompt.wide, getattr(prompt, "bulk", None), *getattr(prompt, "intermediate", ())):
             if variant is not None:
                 print(f"Cascade capturing prompt length {variant.length}", flush=True)
                 for head in (False, True):

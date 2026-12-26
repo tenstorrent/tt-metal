@@ -112,7 +112,33 @@ def check(model, seed, trace_prompt):
             ),
             flush=True,
         )
-    lengths = (1, 16, 17, 32, 65, 80, 81, 95, 96, 97, 111, 112, 113, 127, 129, 145, 256, 1024, 1153)
+    lengths = (
+        1,
+        16,
+        17,
+        32,
+        65,
+        80,
+        81,
+        95,
+        96,
+        97,
+        111,
+        112,
+        113,
+        127,
+        129,
+        145,
+        256,
+        273,
+        511,
+        512,
+        529,
+        768,
+        897,
+        1024,
+        1153,
+    )
     for length in lengths:
         tokens = golden[:length]
         logits = model.prefill(tokens, 0, 0, table)

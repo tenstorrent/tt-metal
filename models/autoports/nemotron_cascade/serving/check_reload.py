@@ -38,7 +38,7 @@ class MockModel:
 
 
 def check_warmup():
-    for use_bulk in (False, True):
+    for use_bulk, intermediate in ((False, ()), (True, ()), (True, (512, 256))):
         calls = []
 
         def prompt(length):
@@ -47,6 +47,8 @@ def check_warmup():
         primary = prompt(32)
         primary.wide = prompt(128)
         primary.bulk = prompt(1024) if use_bulk else None
+        if intermediate:
+            primary.intermediate = tuple(prompt(length) for length in intermediate)
         primary.warmup = lambda: calls.append("warm prompts")
         model = SimpleNamespace(
             prompt=primary,
@@ -56,6 +58,7 @@ def check_warmup():
         DeviceGenerator(model, 16, 1048576).prepare_traces((1, 16), True)
         assert calls[:3] == [("warm decode", 1, True), ("warm decode", 16, True), "warm prompts"]
         expected = [32, 128, 1024] if use_bulk else [32, 128]
+        expected.extend(intermediate)
         assert calls[3:] == [(n, head) for n in expected for head in (False, True)]
 
 
