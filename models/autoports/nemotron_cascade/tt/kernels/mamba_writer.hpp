@@ -114,5 +114,22 @@ inline void mixer(uint32_t core) {
     if (core < 32) {
         cb_pop_front(27, 1);
     }
+    if (core == 0) {
+        const InterleavedAddrGen<true> dump = {.bank_base_address = get_arg_val<uint32_t>(20), .page_size = 2048};
+        const InterleavedAddrGen<true> dt = {.bank_base_address = get_arg_val<uint32_t>(21), .page_size = 4096};
+        for (uint32_t i = 0; i < 81; ++i) {
+            noc_async_write_page(i, dump, projected + i * 2048);
+            if (i < 48) {
+                noc_async_write_page(81 + i, dump, conv + i * 2048);
+            }
+            if (i < 32) {
+                noc_async_write_page(129 + i, dump, get_write_ptr(21) + i * 2048);
+                noc_async_write_page(161 + i, dump, get_write_ptr(5) + i * 2048);
+            }
+        }
+        noc_async_write_page(0, dt, get_write_ptr(17));
+        noc_async_write_page(1, dt, get_write_ptr(17) + 4096);
+        noc_async_write_barrier();
+    }
     cb_push_back(5, 32);
 }
