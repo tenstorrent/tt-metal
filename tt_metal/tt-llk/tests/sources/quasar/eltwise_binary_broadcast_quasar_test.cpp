@@ -28,20 +28,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT                 = params.TILE_CNT;
-    const std::uint32_t NUM_BLOCKS               = params.NUM_BLOCKS;
-    const std::uint32_t INPUT_NUM_TILES_IN_BLOCK = params.INPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_A                      = params.buffer_A;
     const Operand& buffer_B                      = params.buffer_B;
 #endif
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
-    const std::uint32_t tiles_in_block      = INPUT_NUM_TILES_IN_BLOCK;
 
     {
         START_PERF_MEASURE("INIT")
-        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
-        {
-            set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
-        }
+        set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
 
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
@@ -68,14 +62,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t block = 0; block < NUM_BLOCKS; block++)
+                for (std::uint32_t l1_tile_idx = 0; l1_tile_idx < TILE_CNT; l1_tile_idx++)
                 {
                     // The *_tiles_bcast calls unpack one tile per call.
-                    for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
-                    {
-                        const std::uint32_t l1_tile_idx = block * tiles_in_block + tile;
-                        _llk_unpack_binary_broadcast_operands_(l1_tile_idx /*start_l1_tile_idx_0*/, l1_tile_idx /*start_l1_tile_idx_1*/, tensor_shape);
-                    }
+                    _llk_unpack_binary_broadcast_operands_(l1_tile_idx /*start_l1_tile_idx_0*/, l1_tile_idx /*start_l1_tile_idx_1*/, tensor_shape);
                 }
             }
         }
@@ -106,23 +96,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
     {
-        _llk_math_pack_sync_init_<dest_sync>();
+        set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && ACC_TO_DEST && dest_sync == DstSync::SyncFull)
+        {
+            TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_0, 0);
+        }
     }
     {
         START_PERF_MEASURE("INIT")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
-        {
-            // Math isolate requires FPU destination ownership.
-            set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
-        }
 
         DataFormat math_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
         _llk_math_eltwise_binary_broadcast_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape, ACC_TO_DEST);
+            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape, ACC_TO_DEST, (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && !ACC_TO_DEST));
         PROFILER_SYNC();
     }
     {
@@ -142,24 +131,43 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // acc_to_dest folds num_tiles_per_accum input tiles into one dest tile.
             // Blocks that overflow dest switch banks between sections.
             const std::uint32_t num_tiles_per_accum = INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
+            std::uint32_t math_clear_bank_id        = 0u;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t block = 0; block < NUM_BLOCKS; block++)
                 {
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && ACC_TO_DEST && dest_sync == DstSync::SyncHalf)
                     {
-                        _llk_math_wait_for_dest_available_();
+                        TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_0, math_clear_bank_id);
+                        math_clear_bank_id ^= 1u;
                     }
-                    for (std::uint32_t dest_idx = 0; dest_idx < OUTPUT_NUM_TILES_IN_BLOCK; ++dest_idx)
+                    if constexpr (!ACC_TO_DEST)
                     {
-                        for (std::uint32_t tile = 0; tile < num_tiles_per_accum; ++tile)
+                        for (std::uint32_t dest_idx = 0; dest_idx < OUTPUT_NUM_TILES_IN_BLOCK; ++dest_idx)
                         {
-                            _llk_math_eltwise_binary_broadcast_(dest_idx);
+                            if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                            {
+                                _llk_math_eltwise_binary_broadcast_<true>(dest_idx);
+                            }
+                            else
+                            {
+                                _llk_math_eltwise_binary_broadcast_<false>(0);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (std::uint32_t dest_idx = 0; dest_idx < OUTPUT_NUM_TILES_IN_BLOCK; ++dest_idx)
+                        {
+                            for (std::uint32_t tile = 0; tile < num_tiles_per_accum; ++tile)
+                            {
+                                _llk_math_eltwise_binary_broadcast_<false>(PERF_RUN_TYPE == PerfRunType::L1_TO_L1 ? dest_idx : 0u);
+                            }
                         }
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                     }
                 }
             }
@@ -189,10 +197,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
+    constexpr bool inline_pack_clr_dvalid = (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) && (dest_sync == DstSync::SyncHalf);
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+        ckernel::pack::clear_dest_bank_id = 0;
     }
     {
         START_PERF_MEASURE("INIT")
@@ -206,7 +216,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, tensor_shape, OUTPUT_NUM_TILES_IN_BLOCK);
+        _llk_pack_init_(bfd_pack, tensor_shape, OUTPUT_NUM_TILES_IN_BLOCK, inline_pack_clr_dvalid);
         PROFILER_SYNC();
     }
     {
@@ -232,9 +242,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < NUM_BLOCKS; block++)
                 {
-                    _llk_packer_wait_for_math_done_();
                     _llk_pack_(0 /*start_math_dest_tile_idx*/, block * OUTPUT_NUM_TILES_IN_BLOCK /*start_l1_tile_idx*/, tensor_shape);
-                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    if constexpr (!inline_pack_clr_dvalid)
+                    {
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
