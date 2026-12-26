@@ -56,43 +56,6 @@ inline void wait_sem(uint32_t s, uint32_t v) {
     }
 #endif
 }
-inline void wait_feed(uint32_t s, uint32_t v) {  // the host sets all bits to release everyone, also a core that waits already
-#ifdef TRISC_UNPACK
-#ifdef U_BAIL
-    const uint32_t t0 = now();
-#endif
-    for (;;) {
-        invalidate_l1_cache();
-        const uint32_t f = *L(B + s);
-        if (f == 0xffffffff || (int32_t)(f - v) >= 0) return;
-#ifdef U_BAIL
-        if (now() - t0 > U_BAIL) { wait_sem(s, v); return; }
-#endif
-    }
-#endif
-}
-// OL comes as 16 packets of 64 B, one from each K core, without a count: the last word of each tells that it is there
-inline void clear_o() {
-    for (uint32_t d = 0; d < 16; ++d) L(B + d16::OL + d * 64 + 60)[0] = kmap::EMPTY;
-}
-inline void wait_o() {
-#ifdef TRISC_UNPACK
-    const uint32_t t0 = now();
-    for (uint32_t d = 0; d < 16;) {
-        invalidate_l1_cache();
-        const uint32_t a = B + d16::OL + d * 64 + 60;
-        if (*L(a) != kmap::EMPTY) { ++d; continue; }
-#ifdef U_BAIL
-        if (now() - t0 > U_BAIL) {
-            volatile uint32_t* k = L(B + d16::STUCK + 16 * d16::TR);
-            if (k[0] == 0) { k[1] = 0; k[2] = *L(a); k[0] = a; }
-            return;
-        }
-#endif
-    }
-    (void)t0;
-#endif
-}
 uint32_t item;
 #define STAMP_U(k) UNPACK((*L(B + d16::stamp_at(d16::TR, item, k)) = now()))
 #define STAMP_P(k) PACK((ckernel::tensix_sync(), *L(B + d16::stamp_at(d16::TR, item, k)) = now()))
@@ -362,6 +325,7 @@ void kernel_main() {
             to_bf16(OQB, AO, part ? 2 : 4);
             ready();
             if (part) {
+                sfpu_begin(D32);
                 tile_regs_acquire();
                 rd(D32, B + OQB + 2 * H32);
                 copy_tile(D32, 0, 0);
@@ -423,12 +387,13 @@ void kernel_main() {
             ready();
         } else if (kind == HEAD) {
             mm<96, 30, 3>(X, OHD);
-            sfpu_begin(DH32);
+            sfpu_begin(D32);
             pack_reconfig_data_format<true>(D32);
             readback();
             tile_regs_acquire();
             rd(D32, B + PARM);
             copy_tile(D32, 0, 2);
+            sfpu_begin(DH32);
             BSFPU(u_best_zero);
             for (uint32_t j = 0; j < 15; ++j) {
                 for (uint32_t i = 0; i < 2; ++i) { rd(DH32, B + OHD + (2 * j + i) * H32); copy_tile(DH32, 0, i); }

@@ -38,7 +38,12 @@ class Read:
         self.d, self.mem = d, d.read()
         k = d.stuck(self.mem)
         if k:
-            check("waits", False, f"{len(k)} gave up; first 12: {k[:12]}")
+            by = {}
+            for ch, role, who, sem, want, had in k:
+                by.setdefault((role.rstrip("0123456789"), who, sem), []).append((ch, role, want, had))
+            check("waits", False, f"{len(k)} gave up")
+            for key, v in sorted(by.items(), key=lambda i: -len(i[1])):
+                print(f"RES STUCK {' '.join(key)}: {len(v)} cores, (chip, core, wanted, had) {v[:4]}")
 
     def raw(self, core, off, n, dt=np.uint32):
         return self.mem[:, self.d.ix[core]].copy().view(dt)[:, off // np.dtype(dt).itemsize :][:, :n]

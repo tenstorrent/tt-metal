@@ -254,13 +254,15 @@ inline void u_face_acc() {
 
 // ---- hub: normed attention query. Tiles 0-5: x, rows = users of a face; tile 7 planes 0-7: sum of squares per row group and column
 inline void u_sq_zero() { u_zero(224, std::make_integer_sequence<int, 8>{}); }
+template <int p>
+sfpi_inline vFloat u_sq_add(vFloat s) {
+    vFloat a = dst_reg[p];
+    return a * a + s;
+}
 template <int g, int... t>
 sfpi_inline void u_sq_group(std::integer_sequence<int, t...>) {
     vFloat s = dst_reg[224 + 2 * g];
-    ([&] {
-        vFloat a = dst_reg[32 * (t / 8) + t % 8 / 2 * 8 + 2 * g + t % 2];
-        s = a * a + s;
-    }(), ...);
+    ((s = u_sq_add<32 * (t / 8) + t % 8 / 2 * 8 + 2 * g + t % 2>(s)), ...);
     dst_reg[224 + 2 * g] = s;
 }
 template <int n>
@@ -312,23 +314,24 @@ sfpi_inline void u_glu_plane() {
 }
 inline void u_glu4() { u_glu_plane<0>(); u_glu_plane<1>(); u_glu_plane<2>(); u_glu_plane<3>(); u_glu_plane<4>(); u_glu_plane<5>(); u_glu_plane<6>(); u_glu_plane<7>(); }
 // layer 0: half tile t = [gate | up] -> silu(gate) up in face 0
-template <int p>
-sfpi_inline void u_glu1() {
-    vFloat y = sigmoid32(vFloat(dst_reg[p]));
-    dst_reg[p] = y * dst_reg[p] * dst_reg[8 + p];
+inline void u_glu_tiles() {
+    for (int t = 0; t < 4; ++t)
+        for (int p = 0; p < 32; ++p) {
+            if (p < 8) {
+                vFloat y = sigmoid32(vFloat(dst_reg[0]));
+                dst_reg[0] = y * dst_reg[0] * dst_reg[8];
+            }
+            dst_reg++;
+        }
 }
-template <int t, int... p>
-sfpi_inline void u_glu_t(std::integer_sequence<int, p...>) { (u_glu1<32 * t + p>(), ...); }
-inline void u_glu_tiles() { u_glu_t<0>(std::make_integer_sequence<int, 8>{}); u_glu_t<1>(std::make_integer_sequence<int, 8>{}); u_glu_t<2>(std::make_integer_sequence<int, 8>{}); u_glu_t<3>(std::make_integer_sequence<int, 8>{}); }
 // gate: tiles 0, 1 = 128 logits per user (4 half tiles), 2, 3 = head values -> tiles 2, 3
-template <int... p>
-sfpi_inline void u_gate_(std::integer_sequence<int, p...>) {
-    ([&] {
-        vFloat y = sigmoid32(vFloat(dst_reg[p]));
-        dst_reg[64 + p] = y * dst_reg[64 + p];
-    }(), ...);
+inline void u_gate() {
+    for (int p = 0; p < 64; ++p) {
+        vFloat y = sigmoid32(vFloat(dst_reg[0]));
+        dst_reg[64] = y * dst_reg[64];
+        dst_reg++;
+    }
 }
-inline void u_gate() { u_gate_(std::make_integer_sequence<int, 64>{}); }
 // rotary query: tile 0 = 64 values per user, 1 cos, 2 sin; pairs are neighbours
 template <int p>
 sfpi_inline void u_rot_pair() {
@@ -348,44 +351,37 @@ inline void u_best_zero() {
         dst_reg[97 + 2 * g] = 0.0f;
     }
 }
-template <int p, bool noise>
-sfpi_inline void u_best_plane(uint32_t first, uint32_t t0, uint32_t valid) {  // t0: vocabulary entry of tile 0's first column, on this core
-    constexpr int g = p % 8 / 2;
-    const uint32_t col = t0 + p / 32 * 32 + p % 16 / 8 * 16 + p % 2;
-    vInt i = (vConstTileId & 14) + vInt((int)col);
-    vFloat v = dst_reg[p];
-    v = v * dst_reg[64 + 2 * g];
-    if constexpr (noise) {
-        dst_reg[104] = v;
-        vUInt h = as<vUInt>(i) + vUInt(first);
-        h = h + as<vUInt>(vFloat(dst_reg[64 + 16 + 2 * g]));
-        h = hash32(h);
-        h = hash32(h ^ as<vUInt>(vFloat(dst_reg[64 + 24 + 2 * g])));
-        vFloat r = sfpi::convert<vFloat>(as<vInt>(h >> 1), RoundMode::Nearest) * 4.656612873e-10f + 2.3283064e-10f;
-        dst_reg[105] = r;
-        vFloat w = sfpi::max(1.0f - r, 5.9604645e-8f);
-        vFloat e = -log32(w);
-        r = dst_reg[105];
-        v_if(r < 0.015625f) { e = (((r * 0.25f + 0.33333334f) * r + 0.5f) * r + 1.0f) * r; }
-        v_endif;
-        e = log32(e);
-        v = dst_reg[104];
-        v = v - e * dst_reg[64 + 8 + 2 * g];
-        i = (vConstTileId & 14) + vInt((int)col);
-    }
-    v_if(i < (int)valid && v > dst_reg[96 + 2 * g]) {
-        dst_reg[96 + 2 * g] = v;
-        dst_reg[97 + 2 * g] = sfpi::convert<vFloat>(i, RoundMode::Nearest);
-    }
-    v_endif;
-}
-template <bool noise, int... p>
-sfpi_inline void u_best_(uint32_t first, uint32_t t0, uint32_t valid, std::integer_sequence<int, p...>) {
-    (u_best_plane<p % 16 + p / 16 * 32, noise>(first, t0, valid), ...);
-}
+// t0: vocabulary entry of half tile 0's first column, on this core
 inline void u_best(uint32_t first, uint32_t t0, uint32_t valid, uint32_t noise) {
-    if (noise) u_best_<true>(first, t0, valid, std::make_integer_sequence<int, 32>{});
-    else u_best_<false>(first, t0, valid, std::make_integer_sequence<int, 32>{});
+    for (uint32_t n = 0; n < 32; ++n) {
+        const uint32_t p = n % 16 + n / 16 * 32, g = n % 8 / 2, col = t0 + n / 8 * 16 + n % 2;
+        vInt i = (vConstTileId & 14) + vInt((int)col);
+        vFloat v = dst_reg[p];
+        v = v * dst_reg[64 + 2 * g];
+        if (noise) {  // see sample_best (bnd.hpp)
+            dst_reg[104] = v;
+            vUInt h = as<vUInt>(i) + vUInt(first);
+            h = h + as<vUInt>(vFloat(dst_reg[80 + 2 * g]));
+            h = hash32(h);
+            h = hash32(h ^ as<vUInt>(vFloat(dst_reg[88 + 2 * g])));
+            vFloat r = sfpi::convert<vFloat>(as<vInt>(h >> 1), RoundMode::Nearest) * 4.656612873e-10f + 2.3283064e-10f;
+            dst_reg[105] = r;
+            vFloat w = sfpi::max(1.0f - r, 5.9604645e-8f);
+            vFloat e = -log32(w);
+            r = dst_reg[105];
+            v_if(r < 0.015625f) { e = (((r * 0.25f + 0.33333334f) * r + 0.5f) * r + 1.0f) * r; }
+            v_endif;
+            e = log32(e);
+            v = dst_reg[104];
+            v = v - e * dst_reg[72 + 2 * g];
+            i = (vConstTileId & 14) + vInt((int)col);
+        }
+        v_if(i < (int)valid && v > dst_reg[96 + 2 * g]) {
+            dst_reg[96 + 2 * g] = v;
+            dst_reg[97 + 2 * g] = sfpi::convert<vFloat>(i, RoundMode::Nearest);
+        }
+        v_endif;
+    }
 }
 }  // namespace ckernel::sfpu
 #endif
