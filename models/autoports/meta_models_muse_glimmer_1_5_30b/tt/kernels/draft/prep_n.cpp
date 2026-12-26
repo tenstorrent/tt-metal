@@ -13,8 +13,9 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     d::await_inputs(n);
-    for (uint32_t i = 0; i < 4 * 2048 / 4; ++i) {  // rows of the block's v tiles that no token has
+    for (uint32_t i = 0; i < 4 * 2048 / 4; ++i) {  // lower halves of the block's k, v tiles
         d::at(d::addr(d::P_V32))[i] = 0;
+        d::at(d::addr(d::P_K32))[i] = 0;
     }
     for (uint32_t i = 0; i < d::TB16 / 4; ++i) {
         d::at(d::addr(d::P_Z))[i] = 0;

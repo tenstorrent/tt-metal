@@ -229,12 +229,15 @@ class Generator:
             drafter = None
             if os.environ.get("MUSE_DRAFTER", "1") == "1":  # 0: cycles of one token (tests)
                 c = cache_dir()
-                dw = DR.load_weights(mesh, self.ck.get("norm.weight").float(), c)
+                dw = DR.load_weights(mesh, self.ck.get("norm.weight").float(), c, dtypes=("bfp8", "bfp4"))
+                # drafts may be less exact than the target: a bfp4 copy of the head, LoFi (DRAFT.md: 4 % more tokens per second)
+                head = L.upload(mesh, lambda: L.head_tensor(self.ck), "bfp4", f"{c}/head")
                 cache = [[KV.allocate(mesh, -(-num_blocks // L.BANKS) * L.BANKS) for _ in range(2)] for _ in range(DR.LAYERS)]
                 context = draft_weights(mesh, f"{c}/draft_ctx") | {"cache": cache}
                 drafter = lambda lane: DR.Drafter(mesh, dw, taps=lane.dec.taps, pos=lane.dec.pos, state=lane.dec.state, table=lane.dec.table,  # noqa: E731
                                                 table_width=lane.dec.pt_w, kv=cache, record=lane.accept.record, tokens=lane.sampler.tokens,
-                                                embed_rows=self.w["embed"][0], head=self.w["head"])  # fmt: skip
+                                                embed_rows=self.w["embed"][0], head=head,
+                                                dtypes=("bfp8", "bfp4", "bfp4"), fidelity="LoFi")  # fmt: skip
             self.spec = SpecLane(mesh, self.lanes[self.max_batch].sampler, drafter, **kw)
         self.head = Lane(mesh, 1, self.lanes[self.max_batch].sampler, weights=[], post_w=None, head=self.w["head"], x_from=self.last)
         self.pf = Prefill(mesh, self.ck, self.w["weights"], self.kv, embed=self.w["embed"][0], last=self.last, max_pos=self.max_seq_len, draft=context)

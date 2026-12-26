@@ -16,6 +16,7 @@ def marks(dr, chip=0):
     st = torch.stack([at(c) for c in dr.st]); t0 = int(st[:, 1, 0].min()); us = lambda x: (((x - t0) & 0xFFFFFFFF).double() / (GHZ * 1000))
     say = lambda name, x: print(f"OUT     {name:<28} first {float(us(x).min()):8.1f}  last {float(us(x).max()):8.1f} us", flush=True)
     B, A, l = "B" in dr.stages, "A" in dr.stages, dr.layers
+    say("K, V of layer 0 read", torch.stack([at(c)[0, 0] for c in dr.sd if at(c)[0, 0]])); say("K, V of layer 4 read", torch.stack([at(c)[0, 4] for c in dr.sd if at(c)[0, 4]]))
     if A:
         for i, n in ((1, "taps on the strips"), (2, "fc reduced"), (3, "context handed over")): say(n, st[:, 1, i])
         say("K, V blocks complete", torch.stack([at(c)[1, 0] for c in dr.sd if at(c)[1, 0]]))

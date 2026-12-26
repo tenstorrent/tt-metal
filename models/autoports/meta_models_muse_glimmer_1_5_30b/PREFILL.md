@@ -111,6 +111,25 @@ instructions x 128 vectors + packs). DEST has two banks, so an E can hide one ma
 | faster broadcast (chains) | nothing more, same reason |
 | exp free, everything on the FPU | 6.5 (1600 cycles) |
 
+Built (512ad1b335b), same unit, ms:
+
+| start | before | ring of 6 + overlap (default) | + cubic exp (`PF_EXP=1`, not accepted yet) |
+|---|---|---|---|
+| 131072 | 2.37 | 1.89 | 1.53 |
+| 1048064 | 18.86 | 14.97 | 12.09 |
+
+The cubic version takes 2989 cycles per block and row where the bound said 2700. Four rows per core (512 tokens in one piece, one
+KV pass) gave 12.3 to 12.8 with a ring of 4 and has L1 for only 4 weight slots: dropped. Chains of blocks: no gain, dropped.
+
+Ring and overlap do not change a bit: the 14 texts' hidden states equal those of the accepted build, and so do the checksums of
+full prefills of 4796, 33468 and 131772 tokens (last hidden state; K, V of the last 700 tokens in 8 layers).
+`tests/test_prefill_suffix.py`: a suffix behind a cached prefix of 4096, 32768 or 131072 tokens gives the bits of the full
+prefill, in chunks of 512, 256 and 128, from starts that are no multiple of 512, in other blocks, and with another request between
+or in the same call. Passes in the accepted build, in the new one, and with the cubic exp.
+
+Cubic exp on the 14 texts (KL mean / p95 / top-1 %): 0.00272 / 0.00637 / 98.90, against 0.00260 / 0.00629 / 98.65 with the exact
+exp. The long text decides (limits: the accepted 0.00135 and 99.09); not run yet.
+
 ## Design
 
 One program per chip loops over all layers for a chunk. Buckets (R tile rows per core, half-chunks NH): 1x1, 2x1, 2x2 = 128,
