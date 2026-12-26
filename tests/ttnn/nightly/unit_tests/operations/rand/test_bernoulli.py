@@ -246,3 +246,12 @@ def test_bernoulli_does_not_depend_on_work_split(device):
     out_small = ttnn.to_torch(ttnn.bernoulli(small, seed, dtype=ttnn.float32))
     out_large = ttnn.to_torch(ttnn.bernoulli(large, seed, dtype=ttnn.float32))
     assert torch.equal(out_small, out_large[: 7 * 32])
+
+
+@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.uint32])
+def test_bernoulli_rejects_non_float_dtype(device, dtype, expect_error):
+    input_tensor = ttnn.from_torch(
+        torch.full((32, 32), 0.5), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "Output dtype must be"):
+        ttnn.bernoulli(input_tensor, dtype=dtype)
