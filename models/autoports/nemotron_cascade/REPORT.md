@@ -1,4 +1,4 @@
-Current item — overlap shared experts with top-six selection at B2–16 | 2026-12-26T12:59:17Z | Next — check integrated adapter and server | B1 32768 DRAM 61.05%
+Current item — measure narrow inverse RMS and batched square sums | 2026-12-26T13:03:28Z | Next — verify pinned db4ecd5fea7 under vLLM | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1124,3 +1124,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 33c22b0785f initial joint prompt probe, 161.03 s including cold JIT. One-pass 4096 prefill 631.94 ms (FPU 41.90 ms, 6.63%). B1/16 after 4096 5.0465/20.9983 ms, 62.37/73.76%. All restored suffixes exact. Initial T128 samples 79.82/78.05/73.38/74.00/73.43/48.71 ms, instrumented sum 41.16 ms. Recheck after settling. This snapshot predates relay, shared tails, new SSD and intermediate buckets. db4ecd5fea7 pinned for joint fp32 and server validation.
 * Union prefetch estimate 0.45 h. B16 E sum 16.248 ms vs 13.498 ms compulsory read time. Both shared experts are known before routing. Move both up and down reads before the schedule is ready, and overlap their activation transport with selection. The two 15-tile slices per layer cost 23 × 2 × 1260 × 4096 / 512 GB/s = 463.68 µs. Expect ~0.32 ms saving with a residual cost for the final shared matmuls. Keep FP32 accumulation in ascending order. Test with 1–16 live requests, including holes and empty capture.
+
+* db4ecd5fea7 replay of the five d6654 adapter fixtures. Exact across 508559360 logits including cached cases. In particular all 488 SWE-full cold targets see unchanged logits with 12693 input tokens. The HTTP response must now agree with this cold result.
+* RMS dispatch estimate 0.35 h. 33c22b0785f B1 after 4096 norm and gather measured 804.57/95.11/457.21/14.65 µs for Mamba/attention/experts/head including overlapped reads. The 12 inverse inputs use just the first column. At B1 a 1-vector visit suffices instead of 4 per intermediate add and 16 for rsqrt. Copying three terms per SFPU call eliminates 7 of the 11 add dispatches on this path, plus 10 of 13 on the first seven squares. At 50 cycles per dispatch this is 667 ns per layer across 53 layers, plus 15 fewer reciprocal vectors at ~30 cycles each. Target a net 30 µs per step allowing for weight overlap. Require unchanged recurrent logits and all layer checks.
