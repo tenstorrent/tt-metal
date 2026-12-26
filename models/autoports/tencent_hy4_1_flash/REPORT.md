@@ -318,6 +318,12 @@ TTFT by prompt length: 128 0.082 s, 512 0.121, 2048 0.302, 4096 0.615, 8192 1.27
 the host's CPUs at the same time, effect not separated). 22 API tests: 22 passed. Determinism: rc 1, the seven known differences between a request alone and beside
 others (two programs), token by token those of the last session. Pair test: every figure as in the last session.
 
+SWE-bench Pro short (swe-short-2, 13:12-13:43Z): 2 of 2 solved (ansible, teleport), 113 requests, 0 errors, 4.24M prompt tokens of which the adapter took 4.12M from
+its snapshots (figure of the whole session), 49,515 tokens written, 1,798 s of wall time beside the calibration load (14 more requests) and, until 13:26Z, the check
+that forced host sampling. Too few tasks for a statement on the gate. Calibration text: 87 sequences, 624,805 tokens, 525,940 the model's own, none from an eval.
+Steps sampled on the host in the session up to 13:43Z: 19,959 of 88,378 = 22.6%, 18,025 of them by 13:25Z from the checks that ask for log probabilities (API tests,
+pair, repeat); from 13:26Z on almost none.
+
 Known limit, seen in this session: one running request with `logprobs` has the whole batch sampled on the host. 16 running requests then get 150-190 tok/s in total
 (93 ms per step) instead of 580-660. The repeat check beside 15 others did that to the SWE tasks and the calibration text from about 13:13 to 13:26Z; I stopped it
 without a result and it runs alone in the next session, on both ways (token chosen by the device, and with log probabilities).
