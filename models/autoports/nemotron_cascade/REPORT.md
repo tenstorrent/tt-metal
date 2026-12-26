@@ -1,4 +1,4 @@
-Current item — monitor SWE-bench Pro, Terminal-Bench and Tau3 through completion | 2026-12-26T07:07:30Z | Next — run accumulated precision, timing and prefix diagnostics | B1 32768 DRAM 59.93%
+Current item — audit the 30-task Pro trial and monitor Terminal-Bench | 2026-12-26T10:00:58Z | Next — Tau3 simulation and queued device jobs | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -11,7 +11,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
 | Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
-| SWE-bench Pro V1 | ≥13/30 | No score yet | Missed | — |
+| SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | No score yet | Missed | — |
 
 Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. The server allocated 1050624 KV positions and admitted 16 requests together. The d6654d01b53 trial passed accuracy at 32768 and sustained at least 10.70 tokens/s for existing users during overlapping prompt admission. The maximum-context fp32 run is in progress.
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 07:00:14 UTC
+### Accounting through 2026-12-26 10:02:19 UTC
 
-$515.4408 API-equivalent · 984,201,370 tokens
+$534.1983 API-equivalent · 1,027,043,820 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -152,8 +152,10 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | fuse grouped expert residual and TP into the expert program | 3616895 | 3593003 | 0 | 10689 | 3627584 | 2.0559 | 0.0408 |
 | monitor first long trial and queued kernel comparisons | 19478600 | 19372364 | 0 | 30625 | 19509225 | 9.8238 | 0.1854 |
 | model snapshot eviction under six concurrent SWE users | 14772991 | 14623895 | 0 | 30046 | 14803037 | 8.2442 | 0.4845 |
-| replay concurrent admissions through the shipping snapshot policy | 980545 | 977791 | 0 | 1240 | 981785 | 0.4627 | 0.0183 |
-| Total (elapsed) | 982449381 | 975557078 | 0 | 1751989 | 984201370 | 515.4408 | 5.3384 |
+| replay concurrent admissions through the shipping snapshot policy | 2592958 | 2586532 | 0 | 2310 | 2595268 | 1.1784 | 0.1397 |
+| monitor SWE-bench Pro, Terminal-Bench and Tau3 through completion | 37895910 | 37812620 | 0 | 17681 | 37913591 | 16.4986 | 2.8923 |
+| audit the 30-task Pro trial and monitor Terminal-Bench | 3311893 | 3301482 | 0 | 3483 | 3315376 | 1.5432 | 0.0211 |
+| Total (elapsed) | 1025269597 | 1018279921 | 0 | 1774223 | 1027043820 | 534.1983 | 8.3732 |
 
 <!-- cost end -->
 
@@ -1009,3 +1011,8 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * 07:00:06 UTC, 666 completed Pro requests, 40622602 input IDs. All lengths and all 666 actual LRU cache counts reproduced, 39446912 hit IDs. Candidate 13a6138670b recovered both task-1 misses of 54016 and 77440 IDs in the CPU replay, reducing submitted tokens from 1175690 to 1044234 (11.18%). Its 39578368 hit IDs equal the simulated unlimited case. Restored prefix plus new suffix reproduced every input ID. Arrival order in an intermediate log excludes requests yet to finish. The test models just snapshot admissions and lifetime with all matching KV assumed present.
 
 * Active Pro tasks reached 103k and 114k output tokens as of 07:07 UTC. At ~187 output tokens/s and projected 75k–100k outputs per task, estimate 3.4–4.5 h for SWE30 alone. Six concurrent Pro agents continue unchanged. Reserve another complete pass for the final model. The 1048576 CPU golden reached layer 11 at 06:22 UTC and is computing the second full attention layer.
+
+* SWE-bench Pro V1, server d6654d01b53 and evaluator bf5e5444f77. Six tasks in flight. Raw 16/30 and audited 16/30 (53.333%, Wilson 95% interval 36.142–69.768%), −6.067 percentage points vs card 59.4%. Meets 13/30 on this trial only. Small/medium/large splits 4/5, 11/18 and 1/7. No fetched fixes credited. Verifier wall included, 13852.155 s (3.848 h), 2580 completions, 2115645 generated tokens, 152.730 tokens/s wall total, 31.711 active per user, 1015.47 ms mean TTFT. 0/446910 host decode steps. No preemptions or caps. 216993920 of 221083703 input IDs reused. See evals/README.md for audit and setup. The trial predates the prompt-only cache publication fix. Re-run on final build regardless of meeting this threshold. Terminal began 10:00:10 UTC with four users.
+* Layer 12 of the maximum fp32 reference completed near 09:59:33 UTC. The second attention pass took 13027.89 s (~3.62 h). The projected remaining four attention passes at that rate account for 14.48 h plus the remaining 35 recurrent and expert layers.
+
+* Snapshot audit over all 2580 requests took 321 s on one CPU, overlapping verification and Terminal. All 221083703 prompt IDs accounted for by length, and every LRU hit count reproduced. Four missed prefixes were 54016, 77440, 104576 and 111872 tokens. Replay with 13a6138670b and 128 slots achieved the unlimited simulation's 217341824 total hits (3741879 fresh tokens, 8.51% fewer than measured). Every restored sequence was checked against the corresponding input. This simulation does not include device time or KV evictions.
