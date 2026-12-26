@@ -25,6 +25,7 @@ Measured on build b7 (91acb4cd8a9), the current ship candidate; measured again o
 | b6 | cdaa2eaae23 | **22/22** | not run yet | not run yet | **113.1 tok/s**, first token 38.9 ms (28.7 to 45.4) | 16-row speculation lane only; determinism probe passed, 14 of 14, with 4.7 tokens per cycle and request; mixed load: 15 users 21.6 tok/s each with one 32K arrival, 12 users 8.7 with four at once, worst 5 s 5.6 |
 | b7 | 91acb4cd8a9 | **22/22** | 9/10 [59.6, 98.2]; one flag read: a Russian phrase the model quotes on purpose | 2/2 [34.2, 100], audited; no request flagged | **123.2 tok/s, first token 30.2 ms** (28.5 to 31.3) | both speculation lanes; determinism probe passed; cold first token 0.26 / 1.08 / 4.63 s at 2K / 8K / 32K; mixed load as b6 (worst 5 s 5.6 tok/s); SWE tasks in 11 min |
 | b8 | d8c63fe5ca2 | **22/22** | 8/10 [49.0, 94.3]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **135 ± 10 tok/s, first token 26.5 ms** (25.7 to 27.6), 40 requests; on natural text 158 ± 12 tok/s, 26.8 ms | prefill: 2-tile score sections, shorter exp, KV chains (all bit-equal); logit_bias and min_p served beside speculation, checked live (serve/host_params.py); determinism probe passed, 14 of 14; cold first token 0.26 / 1.05 / 4.45 s at 2K / 8K / 32K; mixed load: 15 users 22.0 tok/s each with one 32K arrival (first token 4.95 s), 12 users 8.95 with four at once (5.0 to 19.9 s), worst 5 s 5.6 |
+| b9 | 85c7ccb2847 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **140 ± 9 tok/s, first token 27.5 ms** (26.0 to 29.9), 40 requests; on natural text 156 ± 12, 27.3 ms | KV blocks spread over the DRAM banks; a request's length limit matched by row; determinism probe passed, 14 of 14; logit_bias and min_p checked live; cold first token 0.26 / 1.06 / 4.51 s at 2K / 8K / 32K; mixed load as b8 (21.7 and 8.8 tok/s, worst 5 s 5.6); **16 users at 32K on the used server 47.0 tok/s each, 36.5 before** |
 
 The 128/128 rates of b2 to b7 are means of 5 requests. With speculation (b4 on) one request runs at 77 to 587 tok/s, depending on how predictable its reply is, so 5 requests cannot tell 113 from 135: b7 and b8 have the same decode
 code. From b8 on: 40 requests, ± the standard error. The first token does not have this problem.
@@ -95,6 +96,9 @@ Steps sampled on the host: 0 of 9747.
 | 32768 | 4 | 126.2 | 529 | 12.58 | 20.60 |
 | 32768 | 8 | 44.4 | 355 | 23.17 | 41.54 |
 | 32768 | 16 | 36.5 | 584 | 44.31 | 83.91 |
+
+Build b9 at the end of its other checks, on the same server (API tests, GPQA-10, SWE tasks), 1 / 16 users: 151 / 59.2 tokens/s per user at 128 tokens, 187 / 56.9 at 4096, 181 / **47.0** at 32768; first token as above.
+The other values are level with b8: at 1 user the standard error is about 8 %.
 
 At 32768 tokens with 8 and 16 users this server was slower than its decode program: 22.5 and 27.4 ms per step, against 17.35 and 21.1 on a fresh server. Most of that was one DRAM bank holding all blocks
 of a prompt (next section); fixed after b8.
