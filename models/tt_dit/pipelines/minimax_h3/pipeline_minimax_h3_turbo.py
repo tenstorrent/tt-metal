@@ -28,7 +28,6 @@ in float32, so they are fused in float32 and never rounded to bfloat16.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,7 +38,13 @@ from safetensors import safe_open
 
 import ttnn
 
-from ...experimental.lora.h3_adapter_loader import h3_host_deltas, iter_h3_dense_edits, iter_h3_host_deltas
+from ...experimental.lora.h3_adapter_loader import (
+    file_digest,
+    h3_host_deltas,
+    iter_h3_dense_edits,
+    iter_h3_host_deltas,
+    round_bf16_stochastic,
+)
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
 from .hyperflow_minimax_h3 import MARKER_KEY, MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
@@ -56,20 +61,6 @@ LIGHTX2V_SHIFTS = {"t2va": (6.0, 3.0), "ref2va": (VIDEO_SHIFT, AUDIO_SHIFT)}
 #: A HyperFlow file's float32 targets: the base time embedder and the endpoint copy it adds.
 HYPERFLOW_HOST_PREFIXES = ("time_embedder.", "endpoint_time_embedder.")
 _TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
-
-
-def _round_bf16_stochastic(tensor: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
-    bits = tensor.float().contiguous().view(torch.int32)
-    noise = torch.randint(0, 1 << 16, bits.shape, dtype=torch.int32, generator=generator)
-    return ((bits + noise) & ~0xFFFF).view(torch.float32).to(torch.bfloat16)
-
-
-def _file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while chunk := handle.read(1 << 24):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
@@ -98,7 +89,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         kwargs["video_shift"], kwargs["audio_shift"] = settings.video_shift, settings.audio_shift
         self.lora_path: Path = settings.lora_path
         self.lora_strength = float(lora_strength)
-        self._lora_digest = _file_digest(self.lora_path)
+        self._lora_digest = file_digest(self.lora_path)
         # Stay None when the transformer loads from the weight cache, which skips `_read_safetensors`.
         self.merged_targets: int | None = None
         self.merged_dense: int | None = None
@@ -111,6 +102,15 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         )
         # Before the weights load: a wrong adapter must fail in seconds, not after warmup.
         self._check_adapter()
+        side = kwargs.get("lora_side_path")
+        if (
+            self.hyperflow is not None
+            and side is not None
+            and next(iter_h3_host_deltas(str(side), HYPERFLOW_HOST_PREFIXES), None)
+        ):
+            raise ValueError(
+                f"{side}: HyperFlow rebuilds the time embedders, which would drop this side adapter's deltas"
+            )
         super().__init__(**kwargs)
 
     @classmethod
@@ -215,7 +215,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         if weight.shape != delta.shape:
             raise ValueError(f"turbo adapter target {key}: delta {tuple(delta.shape)} != {tuple(weight.shape)}")
         if weight.dtype == torch.bfloat16:
-            state[key] = _round_bf16_stochastic(weight.float() + delta, generator)
+            state[key] = round_bf16_stochastic(weight.float() + delta, generator)
         else:
             state[key] = weight + delta.to(weight.dtype)
 

@@ -21,8 +21,111 @@
 
 namespace ttnn::prim {
 
-ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_artifacts(
-    const ConcatParams& operation_attributes, const ConcatInputs& tensor_args, Tensor& tensor_return_value) {
+namespace {
+
+std::vector<tt::tt_metal::TensorParamName> concat_input_param_names(uint32_t num_input_tensors) {
+    std::vector<tt::tt_metal::TensorParamName> names;
+    names.reserve(num_input_tensors);
+    for (uint32_t i = 0; i < num_input_tensors; ++i) {
+        names.emplace_back(tt::tt_metal::TensorParamName{"input_" + std::to_string(i)});
+    }
+    return names;
+}
+
+// Reader and writer args for `cores`, which take the output pages in order: the first `g1_num_cores` take
+// `pages_g1` each, the rest up to `num_cores` take `pages_g2`, and any core past those takes none.
+tt::tt_metal::ProgramRunArgs concat_run_args(
+    const ConcatInputs& tensor_args,
+    const tt::tt_metal::MeshTensor& output,
+    const std::vector<tt::tt_metal::CoreCoord>& cores,
+    uint32_t g1_num_cores,
+    uint32_t num_cores,
+    uint32_t pages_g1,
+    uint32_t pages_g2,
+    const std::vector<uint32_t>& num_pages_per_block,
+    uint32_t num_output_pages_per_block) {
+    using namespace tt::tt_metal;
+    using tt::tt_metal::experimental::AdvancedKernelRunArgs;
+
+    const bool rm_layout = output.layout() == Layout::ROW_MAJOR;
+    const uint32_t num_input_tensors = tensor_args.input_tensors.size();
+    const auto INPUTS = concat_input_param_names(num_input_tensors);
+    std::vector<uint32_t> page_id_per_tensor(num_input_tensors);
+
+    KernelRunArgs reader_run_args{.kernel = KernelSpecName{"reader"}};
+    KernelRunArgs writer_run_args{.kernel = KernelSpecName{"writer"}};
+
+    for (uint32_t i = 0, num_pages_written = 0; i < cores.size(); ++i) {
+        const CoreCoord& core = cores[i];
+        const uint32_t num_pages_per_core = i < g1_num_cores ? pages_g1 : (i < num_cores ? pages_g2 : 0);
+        const uint32_t block_id = num_pages_written / num_output_pages_per_block;
+        uint32_t id_within_block = num_pages_written % num_output_pages_per_block;
+        uint32_t curr_tensor = 0;
+        uint32_t curr_tensor_id = 0;
+        for (uint32_t j = 0; j < num_input_tensors; j++) {
+            page_id_per_tensor[j] = block_id * num_pages_per_block[j];
+            if (id_within_block == 0) {
+                continue;
+            }
+            if (id_within_block >= num_pages_per_block[j]) {
+                page_id_per_tensor[j] += num_pages_per_block[j];
+                id_within_block -= num_pages_per_block[j];
+                curr_tensor = j + 1;
+            } else {
+                page_id_per_tensor[j] += id_within_block;
+                curr_tensor = j;
+                curr_tensor_id = id_within_block;
+                id_within_block = 0;
+            }
+        }
+
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{rm_layout ? "num_pages" : "num_tiles", num_pages_per_core},
+             {"start_tensor", curr_tensor},
+             {"start_tensor_id", curr_tensor_id}});
+
+        AdvancedKernelRunArgs::Varargs reader_varargs;
+        reader_varargs.reserve(2 * num_input_tensors);
+        reader_varargs.insert(reader_varargs.end(), num_pages_per_block.cbegin(), num_pages_per_block.cend());
+        reader_varargs.insert(reader_varargs.end(), page_id_per_tensor.cbegin(), page_id_per_tensor.cend());
+        reader_run_args.advanced_options.runtime_varargs.emplace(core, std::move(reader_varargs));
+
+        if (rm_layout) {
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {{"stick_size", static_cast<uint32_t>(output.mesh_buffer().page_size())},
+                 {"num_sticks", num_pages_per_core},
+                 {"start_id", num_pages_written}});
+        } else {
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {{"num_pages", num_pages_per_core}, {"start_id", num_pages_written}});
+        }
+        num_pages_written += num_pages_per_core;
+    }
+
+    ProgramRunArgs run_args;
+    // push_back rather than brace-init: an initializer_list would copy the per-node arg tables.
+    run_args.kernel_run_args.reserve(2);
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    for (uint32_t i = 0; i < num_input_tensors; ++i) {
+        run_args.tensor_args.emplace(INPUTS[i], tensor_args.input_tensors[i].mesh_tensor());
+    }
+    run_args.tensor_args.emplace(TensorParamName{"output"}, output);
+    return run_args;
+}
+
+// `runtime_rows`: the program owns the whole grid and its tensor parameters take any row count.
+ttnn::device_operation::ProgramArtifacts build_concat_artifacts(
+    const ConcatParams& operation_attributes,
+    const ConcatInputs& tensor_args,
+    Tensor& tensor_return_value,
+    bool runtime_rows) {
     using namespace tt::constants;
     using namespace tt::tt_metal;
     using tt::tt_metal::experimental::AdvancedKernelRunArgs;
@@ -49,11 +152,7 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     const TensorParamName OUTPUT{"output"};
     // One TensorParameter per input. The count is an op attribute (up to 47 inputs), so these are
     // built rather than declared.
-    std::vector<TensorParamName> INPUTS;
-    INPUTS.reserve(num_input_tensors);
-    for (uint32_t i = 0; i < num_input_tensors; ++i) {
-        INPUTS.emplace_back(TensorParamName{"input_" + std::to_string(i)});
-    }
+    const auto INPUTS = concat_input_param_names(num_input_tensors);
 
     const auto& device = output.device();
 
@@ -135,6 +234,9 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
         core_group_2 = core_group_2_result;
         num_tiles_per_core_group_1 = num_tiles_per_core_group_1_result;
         num_tiles_per_core_group_2 = num_tiles_per_core_group_2_result;
+        if (runtime_rows) {
+            all_cores = CoreRangeSet(CoreRange({0, 0}, {num_cores_x - 1, num_cores_y - 1}));
+        }
     }
 
     // Depth=2 is a prefetch optimization; fall back to depth=1 when it would overflow L1.
@@ -165,7 +267,6 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     const uint32_t num_dims = output.padded_shape().rank();
 
     std::vector<uint32_t> num_pages_per_block(num_input_tensors);
-    std::vector<uint32_t> page_id_per_tensor(num_input_tensors);
     std::vector<uint32_t> page_size_per_tensor(num_input_tensors);
 
     uint32_t num_accum_pages = 1;
@@ -322,17 +423,20 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     kernels.push_back(std::move(reader_spec));
     kernels.push_back(std::move(writer_spec));
 
+    const TensorSpecRelaxations relaxations{.dynamic_tensor_shape = runtime_rows};
     Group<TensorParameter> tensor_parameters;
     tensor_parameters.reserve(num_input_tensors + 1);
     for (uint32_t i = 0; i < num_input_tensors; ++i) {
         tensor_parameters.push_back(TensorParameter{
             .unique_id = INPUTS[i],
             .spec = inputs[i].get().tensor_spec(),
+            .relaxations = relaxations,
         });
     }
     tensor_parameters.push_back(TensorParameter{
         .unique_id = OUTPUT,
         .spec = output.tensor_spec(),
+        .relaxations = relaxations,
     });
 
     ProgramSpec spec{
@@ -352,82 +456,86 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
 
     // --- Per-core runtime args ---
 
-    const auto cores = (sub_core_grids.has_value() && !output.is_sharded())
-                           ? cores_list
-                           : grid_to_cores(num_cores, num_cores_x, num_cores_y, rm_orientation);
-    const uint32_t g1_num_cores = core_group_1.num_cores();
-
-    KernelRunArgs reader_run_args{.kernel = READER};
-    KernelRunArgs writer_run_args{.kernel = WRITER};
-
-    for (uint32_t i = 0, num_pages_written = 0; i < cores.size(); ++i) {
-        const CoreCoord& core = cores[i];
-        const uint32_t num_pages_per_core =
-            (i < g1_num_cores) ? num_tiles_per_core_group_1 : num_tiles_per_core_group_2;
-        const uint32_t block_id = num_pages_written / num_output_pages_per_block;
-        uint32_t id_within_block = num_pages_written % num_output_pages_per_block;
-        uint32_t curr_tensor = 0;
-        uint32_t curr_tensor_id = 0;
-        for (uint32_t j = 0; j < num_input_tensors; j++) {
-            page_id_per_tensor[j] = block_id * num_pages_per_block[j];
-            if (id_within_block == 0) {
-                continue;
-            }
-            if (id_within_block >= num_pages_per_block[j]) {
-                page_id_per_tensor[j] += num_pages_per_block[j];
-                id_within_block -= num_pages_per_block[j];
-                curr_tensor = j + 1;
-            } else {
-                page_id_per_tensor[j] += id_within_block;
-                curr_tensor = j;
-                curr_tensor_id = id_within_block;
-                id_within_block = 0;
-            }
-        }
-
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            core,
-            {{rm_layout ? "num_pages" : "num_tiles", num_pages_per_core},
-             {"start_tensor", curr_tensor},
-             {"start_tensor_id", curr_tensor_id}});
-
-        AdvancedKernelRunArgs::Varargs reader_varargs;
-        reader_varargs.reserve(2 * num_input_tensors);
-        reader_varargs.insert(reader_varargs.end(), num_pages_per_block.cbegin(), num_pages_per_block.cend());
-        reader_varargs.insert(reader_varargs.end(), page_id_per_tensor.cbegin(), page_id_per_tensor.cend());
-        reader_run_args.advanced_options.runtime_varargs.emplace(core, std::move(reader_varargs));
-
-        if (rm_layout) {
-            AddRuntimeArgsForNode(
-                writer_run_args.runtime_arg_values,
-                core,
-                {{"stick_size", static_cast<uint32_t>(output.mesh_buffer().page_size())},
-                 {"num_sticks", num_pages_per_core},
-                 {"start_id", num_pages_written}});
-        } else {
-            AddRuntimeArgsForNode(
-                writer_run_args.runtime_arg_values,
-                core,
-                {{"num_pages", num_pages_per_core}, {"start_id", num_pages_written}});
-        }
-        num_pages_written += num_pages_per_core;
+    std::vector<CoreCoord> cores;
+    if (sub_core_grids.has_value() && !output.is_sharded()) {
+        cores = cores_list;
+    } else {
+        const uint32_t num_program_cores = runtime_rows ? num_cores_x * num_cores_y : num_cores;
+        cores = grid_to_cores(num_program_cores, num_cores_x, num_cores_y, rm_orientation);
     }
-
-    ProgramRunArgs run_args;
-    // push_back rather than brace-init: an initializer_list would copy the per-node arg tables.
-    run_args.kernel_run_args.reserve(2);
-    run_args.kernel_run_args.push_back(std::move(reader_run_args));
-    run_args.kernel_run_args.push_back(std::move(writer_run_args));
-    for (uint32_t i = 0; i < num_input_tensors; ++i) {
-        run_args.tensor_args.emplace(INPUTS[i], inputs[i].get());
-    }
-    run_args.tensor_args.emplace(OUTPUT, output);
+    ProgramRunArgs run_args = concat_run_args(
+        tensor_args,
+        output,
+        cores,
+        core_group_1.num_cores(),
+        num_cores,
+        num_tiles_per_core_group_1,
+        num_tiles_per_core_group_2,
+        num_pages_per_block,
+        num_output_pages_per_block);
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
         .run_params = std::move(run_args),
     };
+}
+
+}  // namespace
+
+ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_artifacts(
+    const ConcatParams& operation_attributes, const ConcatInputs& tensor_args, Tensor& tensor_return_value) {
+    return build_concat_artifacts(operation_attributes, tensor_args, tensor_return_value, /*runtime_rows=*/false);
+}
+
+ttnn::device_operation::ProgramArtifacts ConcatRuntimeRowsProgramFactory::create_program_artifacts(
+    const ConcatParams& operation_attributes, const ConcatInputs& tensor_args, Tensor& tensor_return_value) {
+    return build_concat_artifacts(operation_attributes, tensor_args, tensor_return_value, /*runtime_rows=*/true);
+}
+
+tt::tt_metal::ProgramRunArgs ConcatRuntimeRowsProgramFactory::override_runtime_arguments(
+    const ConcatParams& /*operation_attributes*/,
+    const ConcatInputs& tensor_args,
+    Tensor& tensor_return_value,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    const auto& output = tensor_return_value.mesh_tensor();
+    const tt::tt_metal::CoreCoord grid = output.device().compute_with_storage_grid_size();
+    const auto [num_cores, all_cores, core_group_1, core_group_2, pages_g1, pages_g2] =
+        tt::tt_metal::split_work_to_cores(grid, output.physical_volume() / tt::constants::TILE_HW, /*row_wise=*/false);
+    // A tiled width concat: each input's block is its width in tiles.
+    std::vector<uint32_t> num_pages_per_block;
+    num_pages_per_block.reserve(tensor_args.input_tensors.size());
+    for (const auto& input : tensor_args.input_tensors) {
+        num_pages_per_block.push_back(input.padded_shape()[-1] / tt::constants::TILE_WIDTH);
+    }
+    return concat_run_args(
+        tensor_args,
+        output,
+        tt::tt_metal::grid_to_cores(grid.x * grid.y, grid.x, grid.y, /*row_wise=*/false),
+        core_group_1.num_cores(),
+        num_cores,
+        pages_g1,
+        pages_g2,
+        num_pages_per_block,
+        output.padded_shape()[-1] / tt::constants::TILE_WIDTH);
+}
+
+bool concat_runtime_rows_supported(
+    const std::vector<Tensor>& input_tensors,
+    uint32_t dim,
+    unsigned int groups,
+    const tt::tt_metal::MemoryConfig& output_mem_config,
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
+    if (groups != 1 || sub_core_grids.has_value() || output_mem_config.is_sharded() || input_tensors.size() < 2) {
+        return false;
+    }
+    const auto& first = input_tensors.front();
+    if (!is_width_concat(first.logical_shape().rank(), dim)) {
+        return false;
+    }
+    return std::all_of(input_tensors.cbegin(), input_tensors.cend(), [&first](const Tensor& t) {
+        return t.layout() == tt::tt_metal::Layout::TILE && !t.is_sharded() && t.dtype() == first.dtype() &&
+               t.logical_shape()[-1] == t.padded_shape()[-1] && t.padded_shape()[-1] % tt::constants::TILE_WIDTH == 0;
+    });
 }
 
 }  // namespace ttnn::prim
