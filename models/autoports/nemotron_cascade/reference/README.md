@@ -571,3 +571,69 @@ and 0.6 h respectively. Actual wall times with two low-priority
 threads were 568.79, 817.45 and 2070.41 s (0.960 h total). Active
 preparation and analysis took 0.05 h. No settings changed for
 these checks.
+
+### GPQA Diamond paired diagnostics
+
+The first 198-question run at 65950df9335 had one capped exact
+loop (task 95). Among unflagged, naturally stopped wrong answers,
+task 31 was the longest that matched both usage counts under
+retokenization. Use the same captured examples for both the CPU
+and device probes. These two diagnostics do not change any
+acceptance threshold or task list.
+
+The API returned decoded text, without raw IDs. Re-render the
+recorded single-turn request using the local tokenizer, and encode
+the returned reasoning followed, for a natural stop, by the thinking
+delimiter and the returned answer. Omit the terminal stop. Check
+that the prompt and response decode to their original text, and
+that joint encoding equals concatenated encoding. The ID lengths,
+prompt checks and SHA-256 of reconstructed int64 IDs identify the
+fixtures. A successful text roundtrip cannot prove which tokenization
+the sampler produced. In particular, 95 is one ID shorter than usage.
+No inferred token was inserted to make the counts equal.
+
+| Task | Prompt reconstructed / API | Completion reconstructed / API | Reconstructed ID digest |
+|---|---:|---:|---|
+| 95 | 300 / 300 | 65535 / 65536 | `76402bebfc2caeb406aab0f32d37f4797ef965e583a47c931991077998f86c46` |
+| 31 | 206 / 206 | 54082 + omitted stop / 54083 | `1734aeedaf639e0cdea121e0edc8752d212f2f6950fc2996647c7bb08587d835` |
+
+Start at checkout root in python_env with the checkpoint path
+`W` set as above. Source commit for CPU reconstruction
+`3fcd0c531f7`. The tasks ran sequentially from 19:01:35 through
+21:21:16 UTC, at lower priority than the ongoing 1M trajectory.
+Estimated 1.5 h and 0.8 h. Actual 4,704.43 and 3,658.51 s CPU
+wall time, plus 0.05 h active setup and analysis.
+
+```sh
+R=models/autoports/nemotron_cascade/reference
+G=/tmp/nemotron-cascade-qb2/20261226-172756-65950df9335/gpqa198
+Q=/tmp/cascade-reference/diamond
+export TOKENIZERS_PARALLELISM=false OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+for task in 95 31; do
+  nice -n19 python "$R/gpqa_diagnostic.py" "$W" "$G" "$Q" --task "$task" --threads 2
+done
+```
+
+Every target is scored by the immediately preceding input position.
+The two windows for task 31 overlap by 49 tokens. The table reports
+FP32 model preference for each observed token conditioned on the
+reconstructed history. Probabilities use FP64 logit normalization.
+
+| Task, window | First target, zero based | Top matches | Mean P(observed) | Minimum | Maximum P(EOS) |
+|---|---:|---:|---:|---:|---:|
+| 95 before loop | 16400 | 62/64 | 0.945728 | 0.116205 | 3.294e-6 |
+| 95 loop entry | 16464 | 16/16 | 0.973734 | 0.837887 | 9.398e-7 |
+| 95 next | 16480 | 48/48 | 0.975175 | 0.881792 | 1.007e-6 |
+| 95 ending | 65707 | 128/128 | 0.999986 | 0.999982 | 4.531e-8 |
+| 31 through closing delimiter | 54081 | 102/128 | 0.682698 | 0.012363 | 7.087e-7 |
+| 31 through selected option | 54160 | 112/128 | 0.828551 | 0.012363 | 7.087e-7 |
+
+In task 95 a four-ID period repeats from generated index 16164 for
+49371 retokenized IDs. FP32 predicts every checked repeated token as
+its top choice. In task 31 FP32 assigns 0.99991591 to the observed
+closing delimiter, and predicts the observed wrong option D with
+probability 0.999999309. The frozen correct option C receives
+3.702e-7. Across all windows no observed token had higher-ranked
+mass of at least 0.95. This evidence concerns the reconstructed
+prefixes only. It cannot establish the path an independently
+sampled FP32 model would have taken earlier in either response.
