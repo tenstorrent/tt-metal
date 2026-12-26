@@ -326,7 +326,7 @@ void attend(bool glob) {
                 if (b % 3 == role % 3 && !(DBG & 512)) {  // DBG, ablation: 32 no exp, 64 no scores, 128 no value sums, 256 no row sums, 512 blocks only received
                     uint32_t live = 0, masked = 0;
                     // a block that no row masks: the value sums of a row start while the exp of later rows still runs
-                    bool by_row = ROW_TOKENS;
+                    bool by_row = true;
                     auto mask = [&](uint32_t i, uint32_t t) -> uint32_t {
                         const int32_t e = static_cast<int32_t>(4 * b + t) - static_cast<int32_t>(w.pos[i]);
                         return e > 0 ? M_Z : e == 0 ? M_LT : (!glob && e == -64) ? M_UT : (!glob && e < -64) ? M_Z : 0;
