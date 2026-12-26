@@ -74,13 +74,14 @@ def embed_tensors(mesh, ck, rows=None):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
-                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False, groups=False):  # fmt: skip
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=None, window=4, dump=False, help=None, keep_x=False, groups=False, taps=False):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
         embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
         replicated row-major fp32 DRAM tensor [.., 6656]; head: the LM head tensor or None; tokens: (core,
         address) in L1 where the sampler leaves the 16 token ids, None: this class's own `tok`"""
         self.groups = groups  # rows may be consecutive tokens of one request (set_pos)
+        self.taps = None  # [5 taps][8 tiles] bf16 per stream core: the residual after layers 1, 13, 25, 37, 49, for the drafter
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
         self.fidelity, self.dtypes, self.window = fidelity, dtypes, window
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
@@ -117,7 +118,9 @@ class Decode:
             w[:, 0, 0] = (1 + post_w).reshape(-1, 32)
         dram = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         self.w = ttnn.from_torch(w.reshape(1, 1, -1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile, **dram)
-        self.io = [self.w, self.sums] + ([self.x] if self.x is not None else [])
+        if taps:
+            self.taps = l1_sharded(mesh, self.st, torch.zeros(1, 26, 5 * rows, 256), ttnn.bfloat16, self.tile)
+        self.io = [self.w, self.sums] + ([self.taps] if taps else []) + ([self.x] if self.x is not None else [])
         if self.halves & 1:
             self.pt_w = -(-max_blocks // SDPA // 16) * 16  # table entries per user and SDPA core
             self.table = ttnn.from_torch(torch.zeros(1, 1, SDPA, valid * self.pt_w, dtype=torch.int32), dtype=ttnn.uint32,
@@ -236,6 +239,8 @@ class Decode:
         assert max(end.values()) <= self.room, (max(end.values()), self.room)
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
+        if self.taps is not None:
+            out.append(ttnn.cb_descriptor_from_sharded_tensor(43, self.taps))
         return out + [s] + ([ttnn.cb_descriptor_from_sharded_tensor(5, self.x)] if self.x is not None else []), off
 
     def _program(self, chip: int):
@@ -259,7 +264,7 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
-                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("MAXB", str(self.maxb)),
+                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("GROUPS", str(int(self.groups))), ("TAPS", str(int(self.taps is not None))), ("MAXB", str(self.maxb)),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54, GH=60).items()]  # fmt: skip

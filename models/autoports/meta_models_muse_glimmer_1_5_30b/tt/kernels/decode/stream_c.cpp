@@ -174,7 +174,7 @@ void reduce_chips() {
     }
 }
 // X += Y * (1 + w) / rms(Y); the new X is also multicast as the next half layer's input, with its sum of squares
-void residual(bool emit) {
+void residual(bool emit, int32_t tap = -1) {
     cb_wait_front(d::INV, 1);
     cb_wait_front(d::W, d::HC);
     cb_wait_front(d::Y, d::HC);
@@ -209,6 +209,9 @@ void residual(bool emit) {
             pack_tile(i, d::X);
         }
         cb_push_back(d::X, 4);
+        if (TAPS && tap >= 0) {
+            pack_at(d::TAP, d::HC * tap + 4 * b, 4);
+        }
         if (emit) {
             pack_at(d::ACT_H, d::HC * me + 4 * b, 4);
             pack_sum(b);
@@ -382,7 +385,7 @@ void kernel_main() {
             ffn<d::WM, UM>();
             reduce_chips();
             mark(4);
-            residual(HEAD || l + 1 < LAYERS);
+            residual(HEAD || l + 1 < LAYERS, d::tap_of(l));
             mark(5);
         }
     }

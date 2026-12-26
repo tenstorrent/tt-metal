@@ -49,6 +49,9 @@ constexpr uint32_t EACC = 48, R_OUT = 49, MASK = 50, T_Q = 51, T_R1 = 52, R1_OUT
 constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members][5] x fp32
 constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block (and its mask pushed)
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
+constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)
+// which of the drafter's inputs the residual after layer l is, -1: none
+inline int32_t tap_of(uint32_t l) { return !TAPS ? -1 : l == 1 ? 0 : l == 13 ? 1 : l == 25 ? 2 : l == 37 ? 3 : l == 49 ? 4 : -1; }
 // The gate and up matmuls are summed in three fixed parts of the K range (tiles of 4 K x 6 columns to a group): OWN groups on
 // the stream core, HA and HB on its two helpers, SDPA cores that read those weights while the DRAM waits for the attention
 // (HELP; without it the stream core computes the three parts itself, so that every batch size gives the same bits).
