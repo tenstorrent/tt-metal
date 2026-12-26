@@ -8,6 +8,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
@@ -98,9 +99,20 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
                     }
                     attn::mm_math(0, 4);
                 }
+#if EXPV == 0  // tests: LLK's exp
+                attn::sfpi_init();
+                for (uint32_t i = 0; i < 4; ++i) {
+                    attn::fold(i);
+                }
+                exp_tile_init<false>();
+                for (uint32_t i = 0; i < 4; ++i) {
+                    exp_tile<false, false, InputClamping::ClampToNegative, 4>(i, VectorMode::R);
+                }
+#else
                 for (uint32_t i = 0; i < 4 && !(ABL & 1); ++i) {
                     attn::exp_halves(i);
                 }
+#endif
                 const bool first = from && b == 0, last = to < d::BLOCK && b == k - 1;
                 if (first || last) {
                     attn::sfpi_init();
