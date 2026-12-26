@@ -1,0 +1,291 @@
+"""Items of the 16-user decode program against the fp32 goldens, all 4 chips.
+
+  python tests/test_dec16.py 2 mlp|attn [chain]    0 mlp    1 eng    0 start    42 head
+Per item: (a) 16 users at 16 positions of a golden text; (b) user 0 of (a) again in row 7 between 15 other users; (c) the same user
+alone in row 0, the unused rows full of NaN. The user's results must be the same bit for bit. Then `chain` items for time."""
+import sys, time
+import numpy as np, ttnn
+from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tests.test_dec import gumbel, hc_ref, latents_out
+from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
+from models.autoports.tencent_hy4_1_flash.tt.decode16 import program as D
+from models.autoports.tencent_hy4_1_flash.tt.decode16.program import M, U, faces, unfaces
+
+ok = True
+
+
+def check(name, good, text=""):
+    global ok
+    ok &= bool(good)
+    print(f"RES {name}: {'ok' if good else 'BAD'} {text}")
+
+
+def rep(name, a, b, lim):
+    """[..., 16 users, n] against [16, n]: the largest relative error of a user, per chip if there is a chip axis"""
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    a = a.reshape(-1, *b.shape)
+    e = np.linalg.norm(a - b, axis=2) / np.linalg.norm(b, axis=1)
+    good = bool(np.isfinite(a).all() and (e < lim).all())
+    check(name, good, f"worst user per chip {' '.join(f'{v:.1e}' for v in e.max(1))}, median {np.median(e):.1e}, limit {lim:.0e}")
+
+
+class Read:
+    """views of the L1 image read back"""
+
+    def __init__(self, d):
+        self.d, self.mem = d, d.read()
+        k = d.stuck(self.mem)
+        if k:
+            check("waits", False, f"{len(k)} gave up; first 12: {k[:12]}")
+
+    def raw(self, core, off, n, dt=np.uint32):
+        return self.mem[:, self.d.ix[core]].copy().view(dt)[:, off // np.dtype(dt).itemsize :][:, :n]
+
+    def f32(self, core, off, cols):
+        return unfaces(self.raw(core, off, 16 * cols, np.float32), cols)
+
+    def b16(self, core, off, cols):
+        return unfaces((self.raw(core, off, 16 * cols, np.uint16).astype(np.uint32) << 16).view(np.float32), cols)
+
+    def parts(self, cores, off, cols):
+        return np.stack([self.f32(c, off, cols) for c in cores], 1).astype(np.float64)  # [chip, core, user, cols]
+
+    def x(self):
+        return self.b16(self.d.r.W[0], M.X, 3072)
+
+    def v(self):
+        """[chip, user, stream, 3072]"""
+        out = np.zeros((4, 16, 4, 3072), np.float32)
+        for o, c in enumerate(self.d.r.own):
+            for j in range(3):
+                t = self.raw(c, M.V + 2 * j * 4096, 2048, np.float32).reshape(4, 2, 2, 2, 16, 16).transpose(0, 1, 2, 4, 3, 5).reshape(4, 16, 4, 32)
+                out[..., 96 * o + 32 * j :][..., :32] = t
+        return out
+
+
+def put_state(d, s, x, post, pos):
+    """streams [16, 4, 3072], layer input [16, 3072], the weights with which the item's output is added back [16, 4]"""
+    r = d.r
+    for o, c in enumerate(r.own):
+        for j in range(3):
+            t = np.ascontiguousarray(s[..., 96 * o + 32 * j :][..., :32], np.float32).reshape(2, 32, 32)
+            t = np.concatenate([faces(a) for a in t])
+            d.put([c], M.V + 2 * j * 4096, t)
+            d.put([c], M.VR + 2 * j * 4096, t.view(np.uint32) + np.uint32(0x1000))
+    d.put(D.GRID, M.X, faces(D.bf16(x)))
+    for u, c in enumerate(r.user):
+        for i in range(4):
+            d.put([c], M.UT + 4 * one.word_of(96 + i), post[u, i : i + 1].astype(np.float32))
+    d.put(D.GRID, M.HDR + 4 * M.H_POS, np.asarray(pos, np.int32))
+
+
+def rope(pos):
+    """[4, 16, 64]: cos, sin at 1e4, at 1e7"""
+    return np.stack([np.stack([f(p * th ** (-np.arange(0, 64, 2) / 64)).repeat(2) for p in pos]) for th in (1e4, 1e7) for f in (np.cos, np.sin)])
+
+
+def main(l, what, chain):
+    g, ck = Golden("reason"), Checkpoint()
+    kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE, "eng": D.ENG, "start": D.START}[what]
+    toks = np.random.default_rng(16).permutation(len(g.tokens) - 600)[:31] + 600
+    A, B = toks[:16], np.r_[toks[16:23], toks[0], toks[23:31]]
+    sets = [("16 users", A, 0, np.ones(16, bool)), ("row 7 of 16", B, 7, np.ones(16, bool)), ("alone", A, 0, np.arange(16) == 0)]
+    st = lambda n, t: g.stage(l, n).numpy()[t]
+    resid, hc = g.resid_in(l).numpy(), D.Hc(ck)
+    nxt = hc.start(l + 1, True) if what == "mlp" else hc.start(l, what != "attn")
+
+    def golden(t):
+        if what == "mlp":
+            return st("resid_mid", t), st("ffn_in", t), st("ffn_hc_post_w", t), g.resid_in(l + 1).numpy()[t]
+        s = resid[t]
+        if what == "eng":
+            return s, st("attn_in", t), st("attn_hc_post_w", t), s + st("engram_add", t)
+        if what == "attn":
+            s = s + st("engram_add", t) if l in D.L.ENGRAM else s
+            return s, st("attn_in", t), st("attn_hc_post_w", t), st("resid_mid", t)
+        return s, st("attn_in", t), st("attn_hc_post_w", t), s
+
+    def setup(d, t, act):
+        s, x, post, _ = [np.array(a) for a in golden(t)]
+        for a in (s, x):
+            a[~act] = np.nan
+        put_state(d, s, x, post, np.where(act, t, -1))
+        d.put(D.GRID, M.S_X, np.array([int(kind != D.START)], np.uint32))
+        if kind == D.START:
+            d.reload(g.tokens[t], np.where(act, t, -1), 5)
+        if kind == D.ENG:
+            v = D.bf16(st("engram_vec", t))
+            v[~act] = 0x7FC0
+            d.put([d.r.hub], M.EVR, np.array([1000], np.uint32))
+            d.put([d.r.hub], M.EVR + 64, v)
+        if kind == D.SWA:
+            d.put(d.r.W, M.S_OL, np.array([1 << 20], np.uint32))
+            d.put(D.GRID, M.ROPE, np.concatenate([faces(a) for a in rope(t).astype(np.float32)]))
+            o = np.stack([OL[i][0] for i in t]).astype(np.float32)
+            o[~act] = np.nan
+            for c in range(4):
+                for w, core in enumerate(d.r.W):
+                    d.put([core], M.OL, faces(D.bf16(o[:, 16 * c + w // 2])), c)
+
+    OL = {t: latents_out(g, ck, l, t) for t in toks} if kind == D.SWA else {}
+    with mesh("FABRIC_1D_RING") as m:
+        t0 = time.time()
+        d = D.Decode16(m, ck, [(kind, l)], bail=30_000_000)
+        print(f"RES set up in {time.time() - t0:.1f} s")
+        got = []
+        for name, t, row, act in sets:
+            setup(d, t, act)
+            d.upload()
+            d.run(1)
+            got.append(Read(d))
+            print(f"RES ran {name} at {time.time() - t0:.1f} s")
+            if not ok:
+                break
+        if ok:
+            setup(d, A, np.ones(16, bool))
+            d.upload()
+            d.run(chain)
+            tm = Read(d)
+    _, x, _, s1 = golden(A)
+    compare(d, got[0], g, ck, l, kind, A, x, s1, nxt, st, OL)
+    bits = lambda r, row: (r.v()[:, row].view(np.uint32), r.x()[:, row].view(np.uint32))
+    ref = bits(got[0], 0)
+    for (name, _, row, _), r in list(zip(sets, got))[1:]:
+        b = bits(r, row)
+        check(f"same user, {name}: streams and next input bit for bit", all((p == q).all() for p, q in zip(ref, b)), f"{sum(int((p != q).sum()) for p, q in zip(ref, b))} values differ")
+    if len(got) == 3 and ok:
+        times(d, tm, chain, kind)
+    print("RES", "PASS" if ok else "FAIL")
+    sys.exit(not ok)
+
+
+def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL):
+    W = d.r.W
+    if kind == D.MOE:
+        rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 2e-2)
+        ids = r.raw(W[0], M.IDS, 256, np.uint16).reshape(4, 16, 16)
+        w = r.raw(W[0], M.IDS + 512, 256, np.float32).reshape(4, 16, 16)
+        want, ww = st("top_ids", t), st("top_w", t)
+        same = [set(ids[0, u].tolist()) == set(want[u].tolist()) for u in range(16)]
+        check("ids the same on all chips", (ids == ids[:1]).all() and (w == w[:1]).all())
+        check("experts chosen as the reference", sum(same) >= 15, f"{sum(same)} of 16 users; {len(np.unique(ids[0]))} distinct experts")
+        dense = lambda i, v: np.stack([np.bincount(a, b, 512) for a, b in zip(i.astype(np.int64), v)])
+        rep("routing weights", np.stack([dense(ids[0], w[0])[same]]), dense(want, ww)[same], 5e-3)
+        ex = r.parts(W, M.OEX, 1536).sum((0, 1))
+        rep("moe_sum (bfp4 experts)", ex, st("moe_sum", t), 0.25)
+        ms = np.concatenate([r.b16(W[0], M.MS, 384)[c] for c in range(4)], 1)
+        rep("moe_sum as used", ms, ex, 5e-3)
+        sd = r.parts(W, M.OSD, 768).reshape(4, 8, 4, 16, 768).sum((0, 1)).transpose(1, 0, 2).reshape(16, 3072)
+        rep("shared expert", sd, st("shared_out", t), 3e-2)
+        up = r.parts(W, M.OPO, 96).sum(0).transpose(1, 0, 2).reshape(16, 3072)
+        rep("moe_up", up, st("moe_up", t), 0.25)
+    if kind == D.SWA:
+        ao = np.stack([r.b16(c, M.AO, 128) for c in W], 1)  # [chip, core, user, 128]
+        rep("gated heads", ao.transpose(2, 0, 1, 3).reshape(16, -1), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
+        qv = np.stack([r.f32(c, M.OQV, 256) for c in W], 1).transpose(2, 0, 1, 3).reshape(16, -1)
+        rep("q . K^T", qv, np.stack([OL[i][1] for i in t]).reshape(16, -1), 1e-2)
+        kva = r.parts(W, M.OKV, 576).sum(1)
+        rep("kv_a, rope part", kva[..., 512:], st("k_rot_pre", t), 1e-2)
+        qr = np.stack([r.f32(c, M.OQR, 64) for c in W[1::2]], 1).transpose(2, 0, 1, 3).reshape(16, -1)
+        rep("q rope", qr, st("q", t)[:, :, 192:].reshape(16, -1), 1e-2)
+        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
+    if kind == D.DENSE:
+        rep("mlp out", r.parts(W, M.OOP, 3072).sum((0, 1)), st("mlp_out" if "mlp_out" in g.stage_names(0) else "ffn_out", t), 2e-2)
+    if kind == D.ENG:
+        e = r.parts(W, M.OEG, 480).sum(0).transpose(1, 0, 2).reshape(16, 5, 3072)  # without the biases
+        w = lambda n: ck.raw(f"model.layers.{l}.engram_layer." + n).float().numpy().astype(np.float64)
+        for i, n in enumerate([f"key_projs.{i}" for i in range(4)] + ["value_proj"]):
+            rep(n, e[:, i], st("engram_vec", t).astype(np.float64) @ w(n + ".weight").T, 2e-2)
+    if kind == D.START:
+        got = np.stack([r.raw(W[0], M.ROPE + 4096 * k, 1024, np.float32).reshape(4, 4, 16, 16).transpose(0, 2, 1, 3).reshape(4, 16, 64) for k in range(4)], 1)
+        check("rotary values", abs(got - rope(t)).max() < 2e-6, f"max error {abs(got - rope(t)).max():.1e}")
+    lim = 0.05 if kind == D.MOE else 1e-2
+    rep("streams after", r.v().reshape(4, 16, -1), s1.reshape(16, -1), lim)
+    xs = r.mem[:, :, M.X // 4 : (M.X + 96 * 1024) // 4]
+    check("next input identical on all cores and chips", (xs == xs[:1, :1]).all())
+    rep("next input", r.x(), np.stack([hc_ref(s, nxt)[1] for s in s1]), 2 * lim)
+
+
+def times(d, r, chain, kind):
+    tm, c = r.mem, d.r
+    S = lambda cs, who, it, k: tm[:, [d.ix[x] for x in cs], (M.STAMPS + who * 256 + (it % 4) * 64) // 4 + k].astype(np.int64)
+    it = chain - 1
+    if kind != D.START and chain > 1:
+        z = S(c.W, 2, it, 0).min(1)
+        n = min(3, chain - 1)
+        z1 = S(c.W, 2, it - n, 0).min(1)
+        print(f"RES time per item (chained, last {n}): {np.round((z - z1) / 1350 / n, 2)} us")
+        if kind == D.MOE:
+            u = len(np.unique(r.raw(c.W[0], M.IDS, 256, np.uint16)[0]))
+            print(f"RES last item: {u} distinct experts; DRAM at 512 GB/s: {u * 1.944 + 13:.0f} us")
+    else:
+        z = S([c.hub], 0, it, 6).min(1)
+    rows = {
+        D.MOE: [("W: gate|up of shared sent", c.W, 2, 1), ("hub: latents, scores here", [c.hub], 0, 8), ("hub: sent", [c.hub], 0, 0), ("user: scores here", c.user, 0, 0), ("user: chosen", c.user, 0, 1), ("user: weights sent", c.user, 0, 2),
+                ("hub: ids sent", [c.hub], 0, 1), ("reader: ids here", c.W, 0, 0), ("reader: table ready", c.W, 0, 2), ("W: shared expert done", c.W, 2, 2), ("W: first expert starts", c.W, 2, 3),
+                ("W: experts done", c.W, 2, 4), ("owner: experts' sums here", c.own[:24], 0, 1), ("hub: sum sent", [c.hub], 0, 2), ("W: up done", c.W, 2, 6)],
+        D.SWA: [("hub: q sent", [c.hub], 0, 0), ("W: scores' input done", c.W, 2, 1), ("W: gate done", c.W, 2, 3), ("W: latents here", c.W, 2, 4), ("W: o_proj done", c.W, 2, 5)],
+    }.get(kind, [])
+    rows += [("owner: sums here", c.own, 0, 3), ("owner: chip sum sent", c.own, 0, 4), ("owner: chips' sums here", c.own, 0, 5), ("owner: products done", c.own, 0, 6), ("user: all arrived", c.user, 0, 3),
+             ("user: scalars sent", c.user, 0, 4), ("hub: scalars here", [c.hub], 0, 3), ("owner: scalars here", c.own, 0, 7), ("owner: input sent", c.own, 0, 8), ("hub: input here", [c.hub], 0, 4), ("hub: input sent", [c.hub], 0, 7)]
+    print("RES us after the item's input reached the first W core, last core of each chip (chip 0: first, median, last)")
+    for n, cs, who, k in rows:
+        v = (S(cs, who, it, k) - z[:, None]) / 1350
+        print(f"RES   {n:28s} {np.round(v.max(1), 2)}   ({v[0].min():.2f}, {np.median(v[0]):.2f}, {v[0].max():.2f})")
+
+
+def head():
+    """logits of golden final hidden states, greedy and sampled tokens, batch invariance of both"""
+    g, ck = Golden("reason"), Checkpoint()
+    toks = np.random.default_rng(16).permutation(len(g.tokens))[:16]
+    x, want = g.final_hidden().numpy()[toks], g.logits()[toks]
+    T = np.where(np.arange(16) % 4 == 0, 0, 0.6 + 0.05 * np.arange(16))
+    sd = [(0x1234567 * (i + 1) << 20) + i for i in range(16)]
+    order = np.r_[7, np.delete(np.arange(16), 7)]  # second run: other rows; third: user of row 7 alone in row 0
+    with mesh("FABRIC_1D_RING") as m:
+        d = D.Decode16(m, ck, [(D.HEAD, 42)], bail=30_000_000)
+        out = []
+        for perm, act in ((np.arange(16), np.ones(16, bool)), (order, np.ones(16, bool)), (order, np.arange(16) == 0)):
+            y = np.array(x[perm])
+            y[~act] = np.nan
+            d.put(D.GRID, M.X, faces(D.bf16(y)))
+            d.put(D.GRID, M.S_X, np.array([1], np.uint32))
+            d.put(D.GRID, M.HDR + 4 * M.H_POS, np.where(act, 100, -1).astype(np.int32))
+            d.put(D.GRID, M.HDR + 4 * M.H_NOISE, np.array([1], np.uint32))
+            p = np.zeros((4, 16), np.uint32)
+            t = T[perm]
+            p[0], p[1] = np.where(t > 0, 1 / np.where(t > 0, t, 1), 1).astype(np.float32).view(np.uint32), (t > 0).astype(np.float32).view(np.uint32)
+            for i, u in enumerate(perm):
+                p[2, i], p[3, i] = sd[u] & 0xFFFFFFFF, sd[u] >> 32
+            d.put(D.GRID, M.PARM, np.repeat(p[:, :, None], 16, 2))
+            d.upload()
+            d.run(1)
+            r = Read(d)
+            tk = r.raw(d.r.hub, M.TOK, 16)
+            check("tokens the same on all chips", (tk == tk[:1]).all())
+            out.append((tk[0].astype(np.int64), d.read_logits()))
+    lg = out[0][1]
+    rep("logits", lg, want, 1e-2)
+    good, tot = 0, []
+    for u in range(16):
+        z = lg[u].astype(np.float64)
+        if T[u] > 0:
+            z = z * np.float32(1 / T[u]) + gumbel(len(z), sd[u] & 0xFFFFFFFF, sd[u] >> 32)
+        o = np.argsort(-z)[:2]
+        hit = out[0][0][u] == o[0] or (out[0][0][u] == o[1] and z[o[0]] - z[o[1]] < 1e-4)
+        good += hit
+        tot.append((int(out[0][0][u]), int(o[0]), round(z[o[0]] - z[o[1]], 3)))
+    check("tokens as the host computes them", good == 16, f"{good} of 16: (device, host, margin) {tot}")
+    check("other rows: the same tokens and logits", (out[1][0] == out[0][0][order]).all() and (out[1][1].view(np.uint32) == lg[order].view(np.uint32)).all())
+    check("alone: the same token and logits", out[2][0][0] == out[0][0][7] and (out[2][1][0].view(np.uint32) == lg[7].view(np.uint32)).all())
+    print("RES", "PASS" if ok else "FAIL")
+    sys.exit(not ok)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[1] == "head":
+        head()
+    main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 6)

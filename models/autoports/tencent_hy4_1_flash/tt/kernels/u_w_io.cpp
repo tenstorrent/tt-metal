@@ -1,0 +1,110 @@
+// W core, the other data-movement RISC (on the NoC its reader does not use): sends every result of the compute kernel to
+// where it is summed or used, in the order the compute kernel produces them. Args: core index, 32 owners, 4 cores of the bank
+#include "u_dm.hpp"
+using namespace d16;
+constexpr uint32_t H = 16, HE = 7;
+void kernel_main() {
+    U_ARGS;
+    U_WHO(DM1);
+    const uint32_t w = get_arg_val<uint32_t>(0), r = w & 3, bank = w >> 2;
+    const uint32_t hub = get_common_arg_val<uint32_t>(A_HUB);
+    uint32_t& eng = cnt[0];
+    auto owner = [&](uint32_t o, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + o), B + addr); };
+    auto peer = [&](uint32_t q, uint32_t addr) { return at(get_arg_val<uint32_t>(1 + OWN + q), B + addr); };
+    // `per` half tiles (fp32) to each of n owners: this core's partial sums
+    auto to_owners = [&](uint32_t n, uint32_t per, uint32_t src) {
+        auto o = [&](uint32_t i) { return (i + w) % n; };  // start at different owners
+        write_and_count(
+            n, [&](uint32_t i) { for (uint32_t j = 0; j < per; ++j) noc_async_write(B + src + (per * o(i) + j) * H32, owner(o(i), IN + (j * WS + w) * H32), H32); },
+            [&](uint32_t i) { return owner(o(i), S_IN); });
+    };
+    for (uint32_t it = item0; it < item0 + items; ++it) {
+        const uint32_t kind = entry(B, it, ntab)[T_KIND];
+        if (kind == START) continue;
+        if (kind == ENG) {
+            wait_for(B + S_EV, ++eng);
+            // this chip's 384 values of every user, as 12 tiles: 32 B at a time
+            noc_async_write_one_packet_set_state(get_noc_addr(B + TEV), 32);
+            for (uint32_t u = 0; u < U; ++u)
+                for (uint32_t k = 0; k < 24; ++k) noc_async_write_one_packet_with_state(B + EVB + 3072 * u + 768 * chip + 32 * k, B + TEV + k * 512 + u * 32);
+            noc_async_write_barrier();
+            give(HE);
+            take(H);
+            write_and_count(
+                15,
+                [&](uint32_t j) {  // tile t of 5 matrices x 96 hidden tiles
+                    const uint32_t n = 15 * w + j, m = n / 96, h = n % 96;
+                    noc_async_write(B + OEG + H32 * j, owner(h / 3, EI + (3 * m + h % 3) * H32), H32);
+                },
+                [&](uint32_t j) { return owner((15 * w + j) % 96 / 3, S_EI); });
+        } else if (kind == HEAD) {
+            take(H);
+            stamp(B, DM1, it, 0);
+            invalidate_l1_cache();
+            // per user (row) eight candidates: value in the even columns, index in the odd ones
+            auto key = [](int32_t v) { return v ^ (int32_t)((uint32_t)(v >> 31) >> 1); };
+            volatile tt_l1_ptr uint32_t *b = L(B + OBEST), *o = L(B + BESTW);
+            for (uint32_t u = 0; u < U; ++u, b += 16) {
+                uint32_t best = 0;
+                for (uint32_t i = 2; i < 16; i += 2)
+                    if (key(b[i]) > key(b[best])) best = i;
+                o[2 * u] = b[best];
+                o[2 * u + 1] = chip * 30208 + w * 960 + (uint32_t) reinterpret_cast<volatile tt_l1_ptr float*>(b)[best + 1];
+            }
+            (void)o[31];
+            noc_async_write(B + BESTW, at(hub, B + BW + 128 * w), 128);
+            count_up(at(hub, B + S_BW));
+            // the host reads the logits only when it samples itself. 30 half tiles
+            noc_async_write(B + OHD, get_noc_addr_from_bank_id<true>(w & 7, get_common_arg_val<uint32_t>(A_LOGITS) + (w >> 3) * 30 * H32), 30 * H32);
+            noc_async_writes_flushed();
+            continue;
+        } else if (kind == MOE) {
+            take(H);
+            to_owners(LATO, 1, OPR);  // latent in (12 owners) and router logits (4)
+            stamp(B, DM1, it, 0);
+            take(H);
+            write_and_count(  // shared expert: gate and up are split over the bank's readers
+                4, [&](uint32_t q) { noc_async_write(B + OGU, peer(q, GUIN + 3 * H32 * r), 3 * H32); }, [&](uint32_t q) { return peer(q, S_GU); });
+            take(H);
+            write_and_count(
+                8, [&](uint32_t j) { for (uint32_t i = 0; i < 3; ++i) noc_async_write(B + OSD + (3 * j + i) * H32, owner(8 * r + j, IN2 + (10 * i + bank) * H32), H32); },
+                [&](uint32_t j) { return owner(8 * r + j, S_IN2); });
+            stamp(B, DM1, it, 1);
+            take(H);
+            stamp(B, DM1, it, 2);
+            to_owners(EXO, 2, OEX);
+            take(H);
+            for (uint32_t i = 0; i < 3; ++i) noc_async_write(B + OPO + i * H32, owner(w, IN2 + (10 * i + 8) * H32), H32);
+            count_up(owner(w, S_IN2));
+            stamp(B, DM1, it, 3);
+        } else if (kind == DENSE) {
+            take(H);
+            to_owners(OWN, 3, OOP);
+        } else {
+            take(H);
+            noc_async_write(B + OQA, at(hub, B + QIN + H32 * w), H32);
+            count_up(at(hub, B + S_QIN));
+            take(H);  // kv_a: the K cores' business
+            take(H);
+            {
+                const uint32_t part = w & 1;  // the head's plain query: 4 tiles from part 0, 2 from part 1
+                write_and_count(
+                    2, [&](uint32_t q) { noc_async_write(B + AO, peer((r & 2) + q, QP + 4 * H16 * part), part ? 2 * H16 : 4 * H16); },
+                    [&](uint32_t q) { return peer((r & 2) + q, S_PAIR); });
+                noc_async_writes_flushed();
+            }
+            if (w & 1) take(H);  // rotary part
+            take(H);             // query on the latents
+            stamp(B, DM1, it, 1);
+            take(H);
+            stamp(B, DM1, it, 2);
+            to_owners(OWN, 3, OOP);
+            stamp(B, DM1, it, 3);
+        }
+        noc_async_writes_flushed();
+        wait_for(B + S_X, it + 2);
+        stamp(B, DM1, it, 4);
+    }
+    noc_async_full_barrier();
+    cnt.save(items);
+}

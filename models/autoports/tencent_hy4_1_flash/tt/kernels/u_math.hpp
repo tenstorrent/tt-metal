@@ -1,0 +1,391 @@
+// SFPU math of the 16-user decode program. dst_reg[p]: 4 rows x 8 columns, rows 4 (p % 8 / 2).. of face p / 8 % 4 of tile p / 32,
+// even or odd columns. In a [16 users x 32] half tile a plane holds four users, one per row; a transposition of four registers
+// therefore turns "one register, four users" into "four registers, one user each" and back.
+#pragma once
+#include "bnd_compute.hpp"
+#include "u.hpp"
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+template <int... p>
+sfpi_inline void u_zero(int at, std::integer_sequence<int, p...>) { ((dst_reg[at + p] = 0.0f), ...); }
+sfpi_inline vFloat u_round(vFloat x) { return as<vFloat>(as<vInt>(x) + 0x1000); }  // see bnd.hpp: the matmul unpackers truncate
+
+// tiles 0..n-1 hold two half tiles each: add them, in order, to the half tile 7
+inline void u_acc_zero() { u_zero(224, std::make_integer_sequence<int, 16>{}); }
+template <int p, int... t>
+sfpi_inline void u_acc_plane(std::integer_sequence<int, t...>) {
+    vFloat s = dst_reg[224 + p];
+    ((s = s + dst_reg[32 * t + p], s = s + dst_reg[32 * t + 16 + p]), ...);
+    dst_reg[224 + p] = s;
+}
+template <int n, int... p>
+sfpi_inline void u_acc_(std::integer_sequence<int, p...>) { (u_acc_plane<p>(std::make_integer_sequence<int, n>{}), ...); }
+template <int n>
+inline void u_acc() { u_acc_<n>(std::make_integer_sequence<int, 16>{}); }
+
+// the four chips' parts, one full tile each (two hidden tiles) -> tile 0
+template <int... p>
+sfpi_inline void u_sum4_(std::integer_sequence<int, p...>) {
+    ((dst_reg[p] = ((vFloat(dst_reg[p]) + vFloat(dst_reg[32 + p])) + vFloat(dst_reg[64 + p])) + vFloat(dst_reg[96 + p])), ...);
+}
+inline void u_sum4() { u_sum4_(std::make_integer_sequence<int, 32>{}); }
+
+// routing scores: tile 7 logits, tile 0 = N (rows 8-11 the biases) -> tile 7 sigmoid + bias
+template <int p>
+sfpi_inline void u_score() {
+    vFloat a = sigmoid32(vFloat(dst_reg[224 + p]));
+    dst_reg[224 + p] = a + dst_reg[p / 8 * 8 + 4 + p % 2];
+}
+template <int... p>
+sfpi_inline void u_scores_(std::integer_sequence<int, p...>) { (u_score<p>(), ...); }
+inline void u_scores() { u_scores_(std::make_integer_sequence<int, 16>{}); }
+
+// ---- boundary, step a. Half tiles 0-3 = the chips' output, 4 = N -> 0 = a (o times the output norm's weight), and in tiles 5, 6
+// (users 0-7, 8-15) for each user a row a and a row o, rounded, rows 2 and 3 zero: the matmul operand
+template <int f, int g>
+sfpi_inline void u_a_part() {
+    constexpr int p = 8 * f + 2 * g, w = 160 + 32 * (g / 2) + (2 * (g % 2) + f) * 8;
+    vFloat a = dst_reg[p], e = dst_reg[p + 1];
+    a = a + dst_reg[32 + p]; e = e + dst_reg[33 + p];
+    a = a + dst_reg[64 + p]; e = e + dst_reg[65 + p];
+    a = a + dst_reg[96 + p]; e = e + dst_reg[97 + p];
+    dst_reg[32 + p] = u_round(a); dst_reg[33 + p] = u_round(e);
+    a = a * dst_reg[128 + 8 * f]; e = e * dst_reg[129 + 8 * f];
+    dst_reg[p] = a; dst_reg[p + 1] = e;
+    dst_reg[64 + p] = u_round(a); dst_reg[65 + p] = u_round(e);
+    {
+        vFloat r0 = dst_reg[64 + p], r1 = dst_reg[32 + p], r2 = 0.0f, r3 = 0.0f, r4 = dst_reg[65 + p], r5 = dst_reg[33 + p], r6 = 0.0f, r7 = 0.0f;
+        subvec_transp(r0, r1, r2, r3, r4, r5, r6, r7);
+        dst_reg[w] = r0; dst_reg[w + 2] = r1; dst_reg[w + 4] = r2; dst_reg[w + 6] = r3;
+        dst_reg[w + 1] = r4; dst_reg[w + 3] = r5; dst_reg[w + 5] = r6; dst_reg[w + 7] = r7;
+    }
+}
+inline void u_a() {
+    u_a_part<0, 0>(); u_a_part<0, 1>(); u_a_part<0, 2>(); u_a_part<0, 3>();
+    u_a_part<1, 0>(); u_a_part<1, 1>(); u_a_part<1, 2>(); u_a_part<1, 3>();
+}
+
+// products of 8 users: tiles 0 V.V^T, 1 V.W^T, 2 W.W^T, 3 V.F^T, 4 W.F^T (V: rows 4 u + stream i, W: rows 4 u: a, + 1: o; F: 4 c + i)
+// -> tiles 5, 6: a face per user. rows 0-3 s_i.s_j at columns 4 (u % 4) + j; rows 4-7 s_i.a at column 4 (u % 4); rows 8-11 and
+// 12-15 (columns 0-15 and 16-31 of F): row 0 s_i.F_(4c+i) at column 4c + i, row 1 a.F; rows 10, 11 also a.a and o.o at columns 4 (u % 4), + 1
+template <int par>
+sfpi_inline void u_own_stream(vFloat& a) {  // keep column 4c + i in row i only
+    v_if((((vConstTileId & 14) + par) & 3) != (vConstTileId >> 4)) { a = 0.0f; }
+    v_endif;
+}
+template <int out, int vf, int wf, int ww>
+sfpi_inline void u_merge() {
+    {
+        vFloat a = dst_reg[vf];
+        u_own_stream<0>(a);
+        dst_reg[out] = a;
+        a = dst_reg[vf + 1];
+        u_own_stream<1>(a);
+        dst_reg[out + 1] = a;
+    }
+    {
+        vFloat r0 = dst_reg[out], r1 = dst_reg[wf], r2 = 0.0f, r3 = 0.0f, r4 = dst_reg[out + 1], r5 = dst_reg[wf + 1], r6 = 0.0f, r7 = 0.0f;
+        if constexpr (ww >= 0) { r2 = dst_reg[ww]; r3 = dst_reg[ww]; r6 = dst_reg[ww + 1]; r7 = dst_reg[ww + 1]; }
+        subvec_transp(r0, r1, r2, r3, r4, r5, r6, r7);
+        r0 = r0 + r2; r0 = r0 + r3;  // rows 1-3 of these are zero
+        r4 = r4 + r6; r4 = r4 + r7;
+        dst_reg[out] = r0; dst_reg[out + 1] = r4;
+        dst_reg[224] = r1; dst_reg[225] = r5;
+    }
+    vFloat a = dst_reg[out], b = dst_reg[224];
+    v_if((vConstTileId >> 4) == 0) { a = a + b; }
+    v_elseif((vConstTileId >> 4) == 3) { a = b; }
+    v_endif;
+    dst_reg[out] = a;
+    a = dst_reg[out + 1]; b = dst_reg[225];
+    v_if((vConstTileId >> 4) == 0) { a = a + b; }
+    v_elseif((vConstTileId >> 4) == 3) { a = b; }
+    v_endif;
+    dst_reg[out + 1] = a;
+}
+template <int us>
+sfpi_inline void u_user_stats() {
+    constexpr int q = 2 * (us % 4), d = us / 4 * 24 + q, f = us / 4 * 16 + q, out = 160 + 8 * us;
+    dst_reg[out] = vFloat(dst_reg[d]); dst_reg[out + 1] = vFloat(dst_reg[d + 1]);
+    dst_reg[out + 2] = vFloat(dst_reg[32 + d]); dst_reg[out + 3] = vFloat(dst_reg[33 + d]);
+    u_merge<out + 4, 96 + f, 128 + f, 64 + d>();
+    u_merge<out + 6, 96 + f + 8, 128 + f + 8, -1>();
+}
+template <int... us>
+sfpi_inline void u_stats_(std::integer_sequence<int, us...>) { (u_user_stats<us>(), ...); }
+inline void u_stats() { u_stats_(std::make_integer_sequence<int, 8>{}); }
+
+// ---- step b. Tiles 0, 1 = V (users 0-7, 8-15), 2, 3 = K, half tiles 4 = a, 5 = N -> 0, 1 = V + u a, 2, 3 = the same rounded,
+// half tile 6 = the next input. Tile 7: scratch.
+template <int par, int f, int g, int j>
+sfpi_inline void u_b_one() {
+    constexpr int us = 4 * (g % 2) + j, v = 32 * (g / 2) + (2 * (g % 2) + f) * 8 + 2 * j + par, k = 64 + 32 * (g / 2) + us / 2 * 8 + us % 2 * 4 + par;
+    vFloat a = vFloat(dst_reg[224 + 2 * j + par]) * dst_reg[k] + dst_reg[v];
+    dst_reg[v] = a;
+    dst_reg[232 + 2 * j + par] = a * dst_reg[k + 2];
+}
+template <int par, int f, int g>
+sfpi_inline void u_b_part() { u_b_one<par, f, g, 0>(); u_b_one<par, f, g, 1>(); u_b_one<par, f, g, 2>(); u_b_one<par, f, g, 3>(); }
+template <int f, int g>
+sfpi_inline void u_b_group() {
+    constexpr int p = 8 * f + 2 * g;
+    {
+        vFloat r0 = dst_reg[128 + p], r4 = dst_reg[129 + p], r1 = r0, r2 = r0, r3 = r0, r5 = r4, r6 = r4, r7 = r4;
+        subvec_transp(r0, r1, r2, r3, r4, r5, r6, r7);
+        dst_reg[224] = r0; dst_reg[226] = r1; dst_reg[228] = r2; dst_reg[230] = r3;
+        dst_reg[225] = r4; dst_reg[227] = r5; dst_reg[229] = r6; dst_reg[231] = r7;
+    }
+    u_b_part<0, f, g>();
+    u_b_part<1, f, g>();
+    vFloat r0 = dst_reg[232], r1 = dst_reg[234], r2 = dst_reg[236], r3 = dst_reg[238], r4 = dst_reg[233], r5 = dst_reg[235], r6 = dst_reg[237], r7 = dst_reg[239];
+    subvec_transp(r0, r1, r2, r3, r4, r5, r6, r7);
+    r0 = (r0 + r1) + (r2 + r3);
+    r4 = (r4 + r5) + (r6 + r7);
+    dst_reg[192 + p] = r0 * dst_reg[160 + 8 * f + 2];
+    dst_reg[193 + p] = r4 * dst_reg[161 + 8 * f + 2];
+}
+template <int... p>
+sfpi_inline void u_round_v_(std::integer_sequence<int, p...>) { ((dst_reg[64 + p] = u_round(dst_reg[p])), ...); }
+inline void u_round_v() { u_round_v_(std::make_integer_sequence<int, 64>{}); }
+inline void u_b() {
+    u_b_group<0, 0>(); u_b_group<0, 1>(); u_b_group<0, 2>(); u_b_group<0, 3>();
+    u_b_group<1, 0>(); u_b_group<1, 1>(); u_b_group<1, 2>(); u_b_group<1, 3>();
+    u_round_v();
+}
+// half tile 4: one row per user -> tiles 0, 1: that row in the user's four rows (V of START), rounded copies in 2, 3
+template <int from, int to, int f, int g>
+sfpi_inline void u_spread() {
+    constexpr int p = from + 8 * f + 2 * g, v = to + 32 * (g / 2) + (2 * (g % 2) + f) * 8;
+    vFloat r0 = dst_reg[p], r4 = dst_reg[p + 1], r1 = r0, r2 = r0, r3 = r0, r5 = r4, r6 = r4, r7 = r4;
+    subvec_transp(r0, r1, r2, r3, r4, r5, r6, r7);
+    dst_reg[v] = r0; dst_reg[v + 2] = r1; dst_reg[v + 4] = r2; dst_reg[v + 6] = r3;
+    dst_reg[v + 1] = r4; dst_reg[v + 3] = r5; dst_reg[v + 5] = r6; dst_reg[v + 7] = r7;
+}
+template <int from, int to>
+sfpi_inline void u_spread_all() {
+    u_spread<from, to, 0, 0>(); u_spread<from, to, 0, 1>(); u_spread<from, to, 0, 2>(); u_spread<from, to, 0, 3>();
+    u_spread<from, to, 1, 0>(); u_spread<from, to, 1, 1>(); u_spread<from, to, 1, 2>(); u_spread<from, to, 1, 3>();
+}
+inline void u_start() {
+    u_spread_all<128, 0>();
+    u_round_v();
+    u_zero(128, std::make_integer_sequence<int, 32>{});  // no output before the first layer: a = 0, W = 0
+}
+
+// ---- engram layers. This chip's part of the projections (half tile 0) plus a quarter of the biases (half tile 1, group g) -> 0
+template <int g, int... p>
+sfpi_inline void u_bias_(std::integer_sequence<int, p...>) { ((dst_reg[p] = vFloat(dst_reg[p]) + dst_reg[32 + p / 8 * 8 + 2 * g + p % 2]), ...); }
+template <int g>
+inline void u_bias() { u_bias_<g>(std::make_integer_sequence<int, 16>{}); }
+// half tiles 0-3 = the chips' parts of one projection -> their sum in half tile 0
+template <int... p>
+sfpi_inline void u_sum4h_(std::integer_sequence<int, p...>) {
+    ((dst_reg[p] = ((vFloat(dst_reg[p]) + vFloat(dst_reg[32 + p])) + vFloat(dst_reg[64 + p])) + vFloat(dst_reg[96 + p])), ...);
+}
+inline void u_sum4h() { u_sum4h_(std::make_integer_sequence<int, 16>{}); }
+// half tiles 0-3 = key projections of the four streams (rows = users) -> tiles 4, 5 in the layout of V (row = stream)
+template <int f, int g>
+sfpi_inline void u_keys_part() {
+    constexpr int p = 8 * f + 2 * g, v = 128 + 32 * (g / 2) + (2 * (g % 2) + f) * 8;
+    vFloat r0 = dst_reg[p], r1 = dst_reg[32 + p], r2 = dst_reg[64 + p], r3 = dst_reg[96 + p], r4 = dst_reg[p + 1], r5 = dst_reg[33 + p], r6 = dst_reg[65 + p], r7 = dst_reg[97 + p];
+    subvec_transp(r0, r1, r2, r3, r4, r5, r6, r7);
+    dst_reg[v] = r0; dst_reg[v + 2] = r1; dst_reg[v + 4] = r2; dst_reg[v + 6] = r3;
+    dst_reg[v + 1] = r4; dst_reg[v + 3] = r5; dst_reg[v + 5] = r6; dst_reg[v + 7] = r7;
+}
+inline void u_keys() {
+    u_keys_part<0, 0>(); u_keys_part<0, 1>(); u_keys_part<0, 2>(); u_keys_part<0, 3>();
+    u_keys_part<1, 0>(); u_keys_part<1, 1>(); u_keys_part<1, 2>(); u_keys_part<1, 3>();
+}
+inline void u_spread_value() { u_spread_all<0, 32>(); }  // half tile 0 -> tiles 1, 2
+// partial sums of users 8 h.., tiles 0 = V, 1 = keys, 2 = value, half tile 3 = constants (rows 0-3 nn); tile 7: a face per user,
+// planes 0 key^2, 1 key nn s, 2 value^2, 3 s^2, a row per stream
+template <int us, int c>
+sfpi_inline void u_dots_one() {
+    constexpr int f = c / 2, par = c % 2, p = (us / 4 * 2 + f) * 8 + us % 4 * 2 + par, o = 224 + us % 4 * 8, n = 96 + 8 * f + par;
+    vFloat k = dst_reg[32 + p], s = dst_reg[p];
+    dst_reg[o] = k * k + dst_reg[o];
+    dst_reg[o + 3] = s * s + dst_reg[o + 3];
+    k = k * dst_reg[n];
+    dst_reg[o + 1] = k * s + dst_reg[o + 1];
+    s = dst_reg[64 + p];
+    dst_reg[o + 2] = s * s + dst_reg[o + 2];
+}
+template <int first, int us>
+sfpi_inline void u_dots_user() { u_dots_one<first + us, 0>(); u_dots_one<first + us, 1>(); u_dots_one<first + us, 2>(); u_dots_one<first + us, 3>(); }
+template <int first>
+inline void u_dots() { u_dots_user<first, 0>(); u_dots_user<first, 1>(); u_dots_user<first, 2>(); u_dots_user<first, 3>(); }
+inline void u_tile7_zero() { u_zero(224, std::make_integer_sequence<int, 32>{}); }
+// tiles 0 = V, 1 = value (users 8 h..), 2 = K of these users (rows 0-3 gate c, 4-7 c), half tile 3 = constants (4-7 scale gamma, 8-11 gamma)
+// s_i += (gate_i c gamma + c scale_i gamma) value; tile 1 = the same rounded
+template <int us, int c>
+sfpi_inline void u_eng_one() {
+    constexpr int f = c / 2, par = c % 2, p = (us / 4 * 2 + f) * 8 + us % 4 * 2 + par, k = 64 + us / 2 * 8 + us % 2 * 4 + par, n = 96 + 8 * f + par;
+    vFloat a = vFloat(dst_reg[k]) * dst_reg[n + 4];
+    a = vFloat(dst_reg[k + 2]) * dst_reg[n + 2] + a;
+    a = a * dst_reg[32 + p] + dst_reg[p];
+    dst_reg[p] = a;
+    dst_reg[32 + p] = u_round(a);
+}
+template <int... us>
+sfpi_inline void u_eng_(std::integer_sequence<int, us...>) { ((u_eng_one<us, 0>(), u_eng_one<us, 1>(), u_eng_one<us, 2>(), u_eng_one<us, 3>()), ...); }
+inline void u_eng_add() { u_eng_(std::make_integer_sequence<int, 8>{}); }
+// user core: tile 7 = the summed face -> tiles 0 and 3 as eng_root wants them
+inline void u_eng_place() {
+    vFloat a = dst_reg[224]; dst_reg[0] = a;
+    a = dst_reg[225]; dst_reg[1] = a;
+    a = dst_reg[226]; dst_reg[96] = a;
+    a = dst_reg[227]; dst_reg[97] = a;
+}
+
+// ---- user core: tiles 0-6 = faces of 7 x 4 owners, summed in order into the first face of tile 7
+inline void u_face_zero() { u_zero(224, std::make_integer_sequence<int, 8>{}); }
+template <int p, int... t>
+sfpi_inline void u_face_plane(std::integer_sequence<int, t...>) {
+    vFloat s = dst_reg[224 + p];
+    ((s = s + dst_reg[8 * t + p]), ...);
+    dst_reg[224 + p] = s;
+}
+template <int faces>
+inline void u_face_acc() {
+    using S = std::make_integer_sequence<int, faces>;
+    u_face_plane<0>(S{}); u_face_plane<1>(S{}); u_face_plane<2>(S{}); u_face_plane<3>(S{});
+    u_face_plane<4>(S{}); u_face_plane<5>(S{}); u_face_plane<6>(S{}); u_face_plane<7>(S{});
+}
+
+// ---- hub: normed attention query. Tiles 0-5: x, rows = users of a face; tile 7 planes 0-7: sum of squares per row group and column
+inline void u_sq_zero() { u_zero(224, std::make_integer_sequence<int, 8>{}); }
+template <int g, int... t>
+sfpi_inline void u_sq_group(std::integer_sequence<int, t...>) {
+    vFloat s = dst_reg[224 + 2 * g];
+    ([&] {
+        vFloat a = dst_reg[32 * (t / 8) + t % 8 / 2 * 8 + 2 * g + t % 2];
+        s = a * a + s;
+    }(), ...);
+    dst_reg[224 + 2 * g] = s;
+}
+template <int n>
+inline void u_sq() {
+    using S = std::make_integer_sequence<int, 8 * n>;
+    u_sq_group<0>(S{}); u_sq_group<1>(S{}); u_sq_group<2>(S{}); u_sq_group<3>(S{});
+}
+template <int g>
+sfpi_inline void u_sq_end() {
+    vFloat s = colsum(dst_reg[224 + 2 * g]);
+    s = rsqrt(s * (1.0f / 1024.0f) + RMS_EPS);
+    dst_reg[224 + 2 * g] = s;
+}
+inline void u_sq_finish() { u_sq_end<0>(); u_sq_end<1>(); u_sq_end<2>(); u_sq_end<3>(); }
+// tile 0: two hidden tiles of x, 1: scale (planes 2 g), 2: the norm's weights, 4 x 16 per 16 columns, group n = columns 16 n..
+template <int from, int p>
+sfpi_inline void u_q_plane() {  // from: first weight group of this tile
+    constexpr int f = p / 8, g = p % 8 / 2;
+    dst_reg[p] = vFloat(dst_reg[p]) * dst_reg[32 + 2 * g] * dst_reg[64 + 2 * (from + f) + p % 2];
+}
+template <int from, int... p>
+sfpi_inline void u_q_(std::integer_sequence<int, p...>) { (u_q_plane<from, p>(), ...); }
+template <int from>
+inline void u_q() { u_q_<from>(std::make_integer_sequence<int, 32>{}); }
+
+// rotary values: tiles 0-3 = [theta][cos, sin] of the high part, 4-7 of the low part (full tiles, 64 values per user)
+template <int p>
+sfpi_inline void u_rope_plane() {
+    vFloat ch = dst_reg[p], sh = dst_reg[p + 32], cl = dst_reg[128 + p], sl = dst_reg[160 + p];
+    dst_reg[p] = ch * cl - sh * sl;
+    dst_reg[p + 32] = sh * cl + ch * sl;
+}
+template <int... p>
+sfpi_inline void u_rope_(std::integer_sequence<int, p...>) { ((u_rope_plane<p>(), u_rope_plane<64 + p>()), ...); }
+inline void u_rope() { u_rope_(std::make_integer_sequence<int, 32>{}); }
+
+// ---- W cores
+inline void u_zero4() { for (int p = 0; p < 128; ++p) dst_reg[p] = 0.0f; }
+// shared expert: half tiles 0-3 = the four readers' parts of [gate | up] -> face 0 of tile 0: silu(gate) up
+template <int p>
+sfpi_inline void u_glu_plane() {
+    vFloat a = dst_reg[p];
+    a = a + dst_reg[32 + p]; a = a + dst_reg[64 + p]; a = a + dst_reg[96 + p];
+    vFloat b = dst_reg[8 + p];
+    b = b + dst_reg[40 + p]; b = b + dst_reg[72 + p]; b = b + dst_reg[104 + p];
+    dst_reg[p] = a; dst_reg[8 + p] = b;
+    vFloat y = sigmoid32(a);
+    dst_reg[p] = y * dst_reg[p] * dst_reg[8 + p];
+}
+inline void u_glu4() { u_glu_plane<0>(); u_glu_plane<1>(); u_glu_plane<2>(); u_glu_plane<3>(); u_glu_plane<4>(); u_glu_plane<5>(); u_glu_plane<6>(); u_glu_plane<7>(); }
+// layer 0: half tile t = [gate | up] -> silu(gate) up in face 0
+template <int p>
+sfpi_inline void u_glu1() {
+    vFloat y = sigmoid32(vFloat(dst_reg[p]));
+    dst_reg[p] = y * dst_reg[p] * dst_reg[8 + p];
+}
+template <int t, int... p>
+sfpi_inline void u_glu_t(std::integer_sequence<int, p...>) { (u_glu1<32 * t + p>(), ...); }
+inline void u_glu_tiles() { u_glu_t<0>(std::make_integer_sequence<int, 8>{}); u_glu_t<1>(std::make_integer_sequence<int, 8>{}); u_glu_t<2>(std::make_integer_sequence<int, 8>{}); u_glu_t<3>(std::make_integer_sequence<int, 8>{}); }
+// gate: tiles 0, 1 = 128 logits per user (4 half tiles), 2, 3 = head values -> tiles 2, 3
+template <int... p>
+sfpi_inline void u_gate_(std::integer_sequence<int, p...>) {
+    ([&] {
+        vFloat y = sigmoid32(vFloat(dst_reg[p]));
+        dst_reg[64 + p] = y * dst_reg[64 + p];
+    }(), ...);
+}
+inline void u_gate() { u_gate_(std::make_integer_sequence<int, 64>{}); }
+// rotary query: tile 0 = 64 values per user, 1 cos, 2 sin; pairs are neighbours
+template <int p>
+sfpi_inline void u_rot_pair() {
+    vFloat x = dst_reg[p], y = dst_reg[p + 1];
+    dst_reg[p] = x * dst_reg[32 + p] - y * dst_reg[64 + p];
+    dst_reg[p + 1] = y * dst_reg[33 + p] + x * dst_reg[65 + p];
+}
+template <int... g>
+sfpi_inline void u_rot_(std::integer_sequence<int, g...>) { (u_rot_pair<2 * g>(), ...); }
+inline void u_rot() { u_rot_(std::make_integer_sequence<int, 16>{}); }
+
+// sampler (sample_best in bnd.hpp): half tiles 0-1 = logits of 32 vocabulary entries each, tile 2 = PARM, tile 3 planes 2 g: best value
+// so far of four users per column, + 1: its index on this core
+inline void u_best_zero() {
+    for (int g = 0; g < 4; ++g) {
+        dst_reg[96 + 2 * g] = -3.0e38f;
+        dst_reg[97 + 2 * g] = 0.0f;
+    }
+}
+template <int p, bool noise>
+sfpi_inline void u_best_plane(uint32_t first, uint32_t t0, uint32_t valid) {  // t0: vocabulary entry of tile 0's first column, on this core
+    constexpr int g = p % 8 / 2;
+    const uint32_t col = t0 + p / 32 * 32 + p % 16 / 8 * 16 + p % 2;
+    vInt i = (vConstTileId & 14) + vInt((int)col);
+    vFloat v = dst_reg[p];
+    v = v * dst_reg[64 + 2 * g];
+    if constexpr (noise) {
+        dst_reg[104] = v;
+        vUInt h = as<vUInt>(i) + vUInt(first);
+        h = h + as<vUInt>(vFloat(dst_reg[64 + 16 + 2 * g]));
+        h = hash32(h);
+        h = hash32(h ^ as<vUInt>(vFloat(dst_reg[64 + 24 + 2 * g])));
+        vFloat r = sfpi::convert<vFloat>(as<vInt>(h >> 1), RoundMode::Nearest) * 4.656612873e-10f + 2.3283064e-10f;
+        dst_reg[105] = r;
+        vFloat w = sfpi::max(1.0f - r, 5.9604645e-8f);
+        vFloat e = -log32(w);
+        r = dst_reg[105];
+        v_if(r < 0.015625f) { e = (((r * 0.25f + 0.33333334f) * r + 0.5f) * r + 1.0f) * r; }
+        v_endif;
+        e = log32(e);
+        v = dst_reg[104];
+        v = v - e * dst_reg[64 + 8 + 2 * g];
+        i = (vConstTileId & 14) + vInt((int)col);
+    }
+    v_if(i < (int)valid && v > dst_reg[96 + 2 * g]) {
+        dst_reg[96 + 2 * g] = v;
+        dst_reg[97 + 2 * g] = sfpi::convert<vFloat>(i, RoundMode::Nearest);
+    }
+    v_endif;
+}
+template <bool noise, int... p>
+sfpi_inline void u_best_(uint32_t first, uint32_t t0, uint32_t valid, std::integer_sequence<int, p...>) {
+    (u_best_plane<p % 16 + p / 16 * 32, noise>(first, t0, valid), ...);
+}
+inline void u_best(uint32_t first, uint32_t t0, uint32_t valid, uint32_t noise) {
+    if (noise) u_best_<true>(first, t0, valid, std::make_integer_sequence<int, 32>{});
+    else u_best_<false>(first, t0, valid, std::make_integer_sequence<int, 32>{});
+}
+}  // namespace ckernel::sfpu
+#endif
