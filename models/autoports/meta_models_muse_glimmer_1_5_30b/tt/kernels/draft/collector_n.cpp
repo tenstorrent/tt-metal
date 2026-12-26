@@ -57,14 +57,16 @@ uint64_t box(uint32_t a) {
 void kernel_main() {
     rect[0] = box(0), rect[1] = box(4), all = box(8);
     const uint32_t wx = get_arg_val<uint32_t>(12), wy = get_arg_val<uint32_t>(13), record = get_arg_val<uint32_t>(14), first = get_arg_val<uint32_t>(15);
+    const uint32_t state = get_arg_val<uint32_t>(16);
     const uint32_t n = d::launch(), in = SYNC + d::INPUTS;
     d::mark(0);
-    // next positions and tokens: words 32-63 of the record; the verified rows' positions and the leaders: the verify's inputs, on every core
+    // next positions and tokens: words 32-63 of the record; the verified rows' positions: the verify's inputs, on
+    // every core; the leaders: its state, here (valid before the first verify too)
     noc_async_read(get_noc_addr(wx, wy, record + 128), in + 64, 128);
     invalidate_l1_cache();
     for (uint32_t r = 0; r < 16; ++r) {
         d::at(in)[r] = d::at(POSV)[r];
-        d::at(in + 192)[r] = d::at(POSV + 128)[r];
+        d::at(in + 192)[r] = d::at(state + 64)[r];
         d::at(in + 256)[r] = d::at(first)[r];
     }
     noc_async_read_barrier();

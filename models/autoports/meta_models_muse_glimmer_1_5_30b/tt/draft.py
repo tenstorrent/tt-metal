@@ -72,6 +72,7 @@ def load_weights(mesh, target_norm, cache=None, dtypes=("bfp8", "bfp8")) -> dict
     def make(name):
         if not w:
             w.update(checkpoint(), target_norm=target_norm)
+        print(f"drafter weights: {name}", flush=True)  # once, then from the cache
         return torch.stack([L.pack_streams(phases(w, name, c), LENS[name[0]]) for c in range(L.CHIPS)])[:, None]
 
     names = ["C"] + [t + str(l) for l in range(LAYERS) for t in "AM"] + ["T"]
@@ -102,13 +103,13 @@ def load_weights(mesh, target_norm, cache=None, dtypes=("bfp8", "bfp8")) -> dict
 
 
 class Draft:
-    def __init__(self, mesh, w: dict, *, taps, pos, table, table_width: int, kv: list, record, tokens, embed_rows, head=None, rows=16, stages="AB",
+    def __init__(self, mesh, w: dict, *, taps, pos, state, table, table_width: int, kv: list, record, tokens, embed_rows, head=None, rows=16, stages="AB", starts=None,
                  layers=LAYERS, halves=3, fidelity="HiFi2", dtypes=("bfp8", "bfp8", "bfp8"), window=4, ring_kb=None):  # fmt: skip
-        """taps, pos, table: Decode's; table_width: its pt_w; kv: per layer the tensors of this chip's KV heads 2 c and 2 c + 1 in the target's
+        """taps, pos, state, table: Decode's; table_width: its pt_w; kv: per layer the tensors of this chip's KV heads 2 c and 2 c + 1 in the target's
         block format; record: tt/spec.py's, on WALK; tokens: the sampler's, on WALK; embed_rows: the target's raw table; head: its head
         tensor or None (then the residual is the result)"""
         self.mesh, self.w, self.rows, self.stages, self.layers, self.halves = mesh, w, rows, stages, layers, halves
-        self.taps, self.pos, self.table, self.table_width, self.kv = taps, pos, table, table_width, kv
+        self.taps, self.pos, self.state, self.table, self.table_width, self.kv = taps, pos, state, table, table_width, kv
         self.record, self.tokens, self.embed_rows, self.head = record, tokens, embed_rows, head if "B" in stages else None
         self.fidelity, self.dtypes, self.window, self.ring_kb = fidelity, dtypes, window, ring_kb
         p = place()
@@ -119,7 +120,7 @@ class Draft:
         self.cores = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]
         self.tile = ttnn.Tile((rows, 32))
         self.sync = D.l1_sharded(mesh, self.cores, torch.zeros(1, len(self.cores), 1, 1216, dtype=torch.int32), ttnn.uint32)
-        self.starts = D.l1_sharded(mesh, [D.HUBS[1]], torch.zeros(1, 1, 1, 16, dtype=torch.int32), ttnn.uint32)
+        self.starts = starts or D.l1_sharded(mesh, [D.HUBS[1]], torch.zeros(1, 1, 1, 16, dtype=torch.int32), ttnn.uint32)
         s = torch.zeros(2 * rows, 32, dtype=torch.int32)
         s[:, : L.STREAMS] = -1
         self.sums = D.l1_sharded(mesh, [D.HUBS[0]], s.reshape(2, rows, 2, 16).permute(0, 2, 1, 3).reshape(1, 1, 1, -1), ttnn.uint32)
@@ -153,6 +154,7 @@ class Draft:
         for r, cores in roles.items():
             cb(UNITS[r] * t16 + (32768 if r == "stream" else 0), cores, *arena)
         cb(98304, self.owners, fd(2, ttnn.bfloat16, 2048, t32r), fd(7, ttnn.bfloat16, 1024, to), fd(13, ttnn.float32, 2048, to), fd(0, ttnn.bfloat16, 1024, to))
+        cb(2048, [WALK], arena[0])
         tok = lambda cores: [cb(64, cores, fd(i, ttnn.uint8, 16)) for i in (8, 9, 10, 11, 12)]  # noqa: E731
         for cores in (*roles.values(), self.owners):
             tok(cores)
@@ -210,9 +212,14 @@ class Draft:
             args("stream_c", c, [s])
         for h, c in enumerate(D.HUBS):
             args("hub_b", c, [*((2, 1) if h == 0 else (1, 2)), *xy([c]), h == 0, *xy(self.st[13 * h : 13 * h + 13]), *xy(self.owners[:R])])
+        for r, c in enumerate(self.owners[:R]):
+            st = [q for s, k in enumerate(self.st) for q in (*xy([k]), valid[s])]
+            args("owner_n", c, [r, *xy([D.HUBS[0]]), *xy([WALK]), *xy([self.owners[(r + 1) % R]]), addr(self.w["predecessor"]), addr(self.w["successor"])] + st)
+            args("owner_c", c, [r])
+        args("walk_n", WALK, [addr(self.record), addr(self.tokens)])
         args("root_n", D.HUBS[0], [nsum, addr(self.sums)] + strips)
         args("root_c", D.HUBS[0], [nsum])
-        args("collector_n", D.HUBS[1], strips + full + xy([WALK]) + [addr(self.record), addr(self.starts)])
+        args("collector_n", D.HUBS[1], strips + full + xy([WALK]) + [addr(self.record), addr(self.starts), addr(self.state)])
         args("rope_n", ROPE, [*(addr(t) for t in self.rope), *strips, 30, *box(PREP[0], PREP[-1]), *[0] * 4, 8])
         args("rope_c", ROPE, [0])
         for h, c in enumerate(PREP):
@@ -224,8 +231,9 @@ class Draft:
             args("sdpa_n", c, [x, i % NS] + kv + xy(PREP[4 * x : 4 * x + 4]))
             args("sdpa_c", c, [x, i % NS])
         where = dict(stream_b=self.st, stream_n=self.st, stream_c=self.st, hub_b=D.HUBS, root_n=[D.HUBS[0]], root_c=[D.HUBS[0]], collector_n=[D.HUBS[1]],
-                     rope_n=[ROPE], rope_c=[ROPE], sdpa_b=self.sd, sdpa_n=self.sd, prep_n=PREP, prep_c=PREP, sdpa_c=self.sd)  # fmt: skip
-        names = [n for n in where if B or n not in ("prep_n", "prep_c", "sdpa_c")]
+                     rope_n=[ROPE], rope_c=[ROPE], sdpa_b=self.sd, sdpa_n=self.sd, prep_n=PREP, prep_c=PREP, sdpa_c=self.sd,
+                     owner_n=self.owners[:R], owner_c=self.owners[:R], walk_n=[WALK])  # fmt: skip
+        names = [n for n in where if (B or n not in ("prep_n", "prep_c", "sdpa_c")) and (head or n not in ("owner_n", "owner_c", "walk_n"))]
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for i in F32_CBS:
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -258,7 +266,7 @@ class Draft:
             for chip in range(L.CHIPS):
                 m = ttnn.MeshCoordinate(0, chip)
                 self.mpd[ttnn.MeshCoordinateRange(m, m)] = self._program(chip)
-        io = [self.taps, self.pos, self.table, self.embed_rows, self.record, self.sync, self.starts, self.sums, *self.rope, self.gains]
+        io = [self.taps, self.pos, self.state, self.table, self.embed_rows, self.record, self.sync, self.starts, self.sums, *self.rope, self.gains]
         ttnn.generic_op(io + [t for p in self.kv for t in p] + [t for t in self.w.values() if isinstance(t, ttnn.Tensor)] + [self.tokens], self.mpd)
 
     # ---------------------------------------------------------------- tests
@@ -274,7 +282,7 @@ class Draft:
                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(cores):
-            rt[c[0]][c[1]] = [base[0] + unit * self.rows * 64, out.buffer_address(), i, nbytes]
+            rt[c[0]][c[1]] = [base[0] + int(unit * self.rows * 64), out.buffer_address(), i, nbytes]
         k = ttnn.KernelDescriptor(kernel_source=KD + "peek.cpp", source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=D.crs(cores),
                                   compile_time_args=[], runtime_args=rt, config=ttnn.WriterConfigDescriptor())  # fmt: skip
         ttnn.generic_op([self.sync, out], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]))
@@ -286,3 +294,21 @@ class Draft:
         w = self.peek(cores, unit, n * R * (128 if fp32 else 64)).to(torch.int64).to(torch.int32).contiguous()
         x = w.view(torch.float32 if fp32 else torch.bfloat16).float()
         return x.reshape(4, len(cores), n, 2, R, 16).permute(0, 1, 4, 2, 3, 5).reshape(4, len(cores), R, 32 * n)
+
+
+class Drafter:
+    """what tt/generator.py's SpecLane drives: stages A + B after a verify, stage B alone before the first one. The two programs share weights
+    and `starts` and have their own counters."""
+
+    def __init__(self, mesh, w: dict, **kw):
+        self.full = Draft(mesh, w, stages="AB", **kw)
+        self.block = Draft(mesh, w, stages="B", starts=self.full.starts, **kw)
+
+    def run(self):
+        self.full.run()
+
+    def run_block(self):
+        self.block.run()
+
+    def set_starts(self, starts):
+        self.full.set_starts([int(x) for x in starts])

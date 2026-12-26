@@ -24,8 +24,9 @@ constexpr uint32_t RING = 18, WA = 19, WM = 20, WH = 25;
 // ---- arena, in units of TB16 (byte offset = value * TB16)
 constexpr uint32_t ACT_H = 0, ACT_F = 208;        // strips and the collector: hidden 208 (taps 260), gated FFN 156 / attention output 32 / logits
 constexpr uint32_t Q = 364, INV = 396, LAND = 400, HUBIN = 400;  // every core: queries [8 heads][4]; 2 x fp32 1 / rms; [2][4 chips][8]; hubs [2][13][8]
-constexpr uint32_t X = 464, Y = 480, HN = 498, DK = 508, G = 510, S = 534, SQ = 546, M1 = 548, MX = 550, ROPE = 560, KG = 568, B = 576;
-// X 8 fp32 | Y pad, 8 fp32 | HN pad, 8 bf16 (+ 1) | DK 2 bf16 | G 12 fp32 | S 12 bf16 | SQ, M1 1 fp32 | MX 2 fp32 | ROPE 4 fp32 | KG 4 fp32
+constexpr uint32_t X = 464, Y = 480, HN = 498, DK = 508, G = 510, S = 534, SQ = 546, M1 = 548, MX = 550, KG = 568, B = 576;
+constexpr uint32_t ROPE = 320;                    // strips: the context's cos x 2, sin x 2, fp32, in ACT_F before its first use (other cores of the strips get it too)
+// X 8 fp32 | Y pad, 8 fp32 | HN pad, 8 bf16 (+ 1) | DK 2 bf16 | G 12 fp32 | S 12 bf16 | SQ, M1 1 fp32 | MX 2 fp32 | KG 4 fp32
 constexpr uint32_t B_BYTES = 2 * 8 * 2048;        // B: [2][8] 32 x 32 bf16 tiles
 constexpr uint32_t YT = Y / 2 + 1, HT0 = HN + 1;  // first Y tile (fp32 index), first HN tile (bf16 index)
 constexpr uint32_t B0 = B * TB16 / 2048;       // first B tile

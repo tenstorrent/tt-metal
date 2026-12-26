@@ -34,7 +34,7 @@ class Rig:
         self.all = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]
         self.taps = D.l1_sharded(mesh, st, torch.zeros(1, 26, 80, 256), ttnn.bfloat16, ttnn.Tile((16, 32)))
         z = lambda cores, n: D.l1_sharded(mesh, cores, torch.zeros(1, len(cores), 1, n, dtype=torch.int32), ttnn.uint32)
-        self.pos, self.record, self.tokens = z(self.all, 48), z([DR.WALK], 128), z([DR.WALK], 16)
+        self.pos, self.state, self.record, self.tokens = z(self.all, 48), z([D.HUBS[1]], 32), z([DR.WALK], 128), z([DR.WALK], 16)
         self.table = ttnn.from_torch(torch.zeros(1, 1, 64, 16 * PT, dtype=torch.int32), dtype=ttnn.uint32, **rep)
         self.kv = [[self.kv_tensor() for _ in range(2)] for _ in range(5)]
         self.st = st
@@ -48,7 +48,7 @@ class Rig:
 
     def draft(self, cfg, **kw):
         stages = "".join(c for c in cfg if c in "AB"); rest = cfg[len(stages):]
-        return DR.Draft(self.mesh, self.w, taps=self.taps, pos=self.pos, table=self.table, table_width=PT, kv=self.kv, record=self.record, tokens=self.tokens,
+        return DR.Draft(self.mesh, self.w, taps=self.taps, pos=self.pos, state=self.state, table=self.table, table_width=PT, kv=self.kv, record=self.record, tokens=self.tokens,
                         embed_rows=self.rows, head=self.head if rest.endswith("H") else None, stages=stages, layers=int(rest[0]) if rest else 5,
                         halves=1 if rest.endswith("h") else 3, **kw)
 
@@ -75,7 +75,8 @@ class Rig:
         t = torch.stack([t[u].roll(4 * u, -1) for u in range(16)]).permute(2, 0, 1).reshape(1, 1, 64, -1).contiguous()
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), self.table)
         i32 = lambda x: torch.tensor(x, dtype=torch.int32)
-        D.l1_sharded(self.mesh, self.all, torch.cat([i32(pos), torch.zeros(16, dtype=torch.int32), i32(lead)]).expand(1, len(self.all), 1, 48), ttnn.uint32, into=self.pos)
+        D.l1_sharded(self.mesh, self.all, torch.cat([i32(pos), torch.zeros(16, dtype=torch.int32), torch.full((16,), 77, dtype=torch.int32)]).expand(1, len(self.all), 1, 48), ttnn.uint32, into=self.pos)
+        D.l1_sharded(self.mesh, [D.HUBS[1]], torch.cat([i32(npos), i32(lead)]).reshape(1, 1, 1, 32), ttnn.uint32, into=self.state)
         rec = torch.zeros(1, 1, 1, 128, dtype=torch.int32); rec[..., 32:48] = i32(npos); rec[..., 48:64] = i32(tok)
         D.l1_sharded(self.mesh, [DR.WALK], rec, ttnn.uint32, into=self.record)
         T = torch.stack(taps).reshape(16, 5, 26, 256).permute(2, 1, 0, 3).reshape(1, 26, 80, 256)
@@ -89,6 +90,44 @@ class Rig:
         for s, acc, blocks in self.where:
             p = torch.arange(s - acc, s); q = torch.tensor(blocks)[p // 128] * 128 + p % 128; out.append((k[:, q], v[:, q]))
         return out
+
+
+def attention(rig, dr, g, ctx, hidden):
+    """every step of layer 0's attention half, from what the launch leaves in L1"""
+    G, n = len(rig.where), rig.n; w = lambda name: g["layer0." + name].float(); flat = lambda t: t.reshape(16, -1)
+    print(f"OUT   norm: {err(hidden(dr.tiles(rig.st, 499, 8, False)), flat(w('attn_norm')))}")
+    d = dr.tiles(rig.st, 508, 2, False)[0].reshape(26, 16, 2, 2, 16).permute(1, 3, 2, 0, 4).reshape(16, 2, 2, 416); ref = w("attn_delta").reshape(16, 2, 2, 416)  # [row, side, tap, group]
+    print("OUT   conv kernels [side][tap]:", [[err(d[:, s, t][r], ref[:, s, t][r]) for t, r in ((0, slice(None)), (1, [r for r in range(16) if r % n]))] for s in range(2)])
+    print(f"OUT   conv 0 out: {err(dr.tiles(rig.st[3:4], 0, 208, False)[0, 0], flat(w('attn_conv_in')))}")
+    q, k, v = (w(x).reshape(16, -1, 128) for x in "qkv")  # [row, head, 128]
+    dq = dr.tiles([dr.sd[0]], 364, 32, False)[:, 0].reshape(4, 16, 8, 128).transpose(0, 1).reshape(16, 32, 128); print(f"OUT   q: {err(dq, q / 128**0.5)}, heads {[round(float((dq[:, h] * 128**0.5 - q[:, h]).norm() / q[:, h].norm()), 3) for h in range(32)]}")
+    P = DR.PREP
+    dk, dv = (dr.tiles(P, u, 8, False).reshape(4, 8, 16, 8, 32) for u in (248, 240))
+    for name, x, ref in (("k", dk, k), ("v", dv, v)):  # 32-row tiles read as pairs of 16-row ones: the first of a pair counts
+        print(f"OUT   block {name}: {err(x[..., ::2, :].reshape(4, 8, 16, 128).permute(2, 0, 1, 3).reshape(16, 32, 128), ref.repeat_interleave(4, 1))}")
+    slots, res = dr.tiles(P, 24, 125, False).reshape(4, 8, 16, 25, 5, 32), []
+    for c in range(4):
+        for h in range(8):
+            x = 2 * c + h // 4; Q = q[:, 8 * c + h] / 128**0.5
+            for i in range(25):
+                num, den, some = torch.zeros(16, 128), torch.zeros(16), False
+                for u, (s, acc, _) in enumerate(rig.where):
+                    rows = slice(u * n, u * n + n)
+                    if i == 24:
+                        K, V, m, some = k[rows, x], v[rows, x], torch.ones(n, n), True
+                    else:
+                        lo = max(rig.starts[u * n], s - 2047, 0); b = [j for j in range(lo // 128, (s - 1) // 128 + 1) if s > lo and (j + u * n * 24 // 16) % 24 == i]
+                        if not b: continue
+                        t = torch.arange(b[0] * 128, min(b[0] * 128 + 128, s)); K, V = ctx["k0"][x][t].float(), ctx["v0"][x][t].float(); some = True
+                        m = ((t[None] >= lo) & (t[None] >= (s + torch.arange(n))[:, None] - 2047)).float()
+                    e = (Q[rows] @ K.T).exp() * m; num[rows] = e @ V; den[rows] = e.sum(-1)
+                if some:
+                    y = slots[c, h, :, i]; live = den > 0
+                    res.append((c, h, i, float(((y[live, :4].flatten(1) - num[live]).norm(dim=-1) / num[live].norm(dim=-1)).max()), float(((y[live, 4, 0] - den[live]) / den[live]).abs().max())))
+    for i in sorted({r[2] for r in res}):
+        print(f"OUT   part {i}: worst sum {max(r[3] for r in res if r[2] == i):.3f}, weight {max(r[4] for r in res if r[2] == i):.3f}")
+    a = dr.tiles(rig.st[:1], 208, 32, False)[:, 0].permute(1, 0, 2); print(f"OUT   attention: {err(a.reshape(16, 32, 128), w('attn_out').reshape(16, 32, 128))}")
+    print(f"OUT   o: {err(hidden(dr.tiles(rig.st, 482, 8)), flat(w('attn_o')))}", flush=True)
 
 
 def check(rig, dr, cfg, g, ctx):
@@ -110,11 +149,19 @@ def check(rig, dr, cfg, g, ctx):
         l = dr.layers - 1; y = dr.tiles(rig.st, 464, 8); x = hidden(y); want = g[f"layer{l}." + ("resid_mid" if dr.halves == 1 else "output")].reshape(16, -1).float()
         print(f"OUT   residual after layer {l}{' attention' if dr.halves == 1 else ''}: {err(x, want)}, chips equal {same(y)}, rows {[round(float(v), 3) for v in (x - want).norm(dim=-1) / want.norm(dim=-1)]}", flush=True)
         if dr.halves == 1 and l == 0:
-            o = hidden(dr.tiles(rig.st, 482, 8)); print(f"OUT   o: {err(o, g['layer0.attn_o'].reshape(16, -1))}")
-            for name, unit, core in (("q", 364, None),):
-                q = dr.tiles([dr.sd[0]], 364, 32, False)  # [4 chips, 1, 16, 1024]: heads 8 c ..
-                want = g["layer0.q"].reshape(16, 4, 1024) / 128**0.5; print(f"OUT   q: {err(q[:, 0].permute(1, 0, 2), want)}")
-            a = dr.tiles(rig.st[:1], 208, 32, False)[:, 0].permute(1, 0, 2); print(f"OUT   attention: {err(a, g['layer0.attn_out'].reshape(16, 4, 1024))}")
+            attention(rig, dr, g, ctx, hidden)
+    if cfg.endswith("H"):
+        n, rec = rig.n, ttnn.to_torch(ttnn.get_device_tensors(dr.record)[0]).reshape(-1)[48:64].tolist(); G = len(rig.where)
+        got = torch.tensor(rec).reshape(G, n)[:, 1:]; want = g["draft"].reshape(G, n - 1); act = g["actual"].reshape(G, n - 1); acc = lambda d: [int((d[i] == act[i]).long().cumprod(0).sum()) for i in range(G)]
+        print(f"OUT   drafts equal fp32's {int((got == want).sum())} of {want.numel()}, accepted {acc(got)} against {acc(want)}\nOUT     {got.tolist()}\nOUT     {want.tolist()}")
+        own = [dr.owners[r] for r in range(16) if r % n]; ids = dr.peek(own, 33536 / 1024, 64); w = g["cand_ids"].reshape(-1, 16).long(); same = all(torch.equal(ids[0], ids[c]) for c in range(1, 4))
+        print(f"OUT   candidates of fp32 found {sum(len(set(a.tolist()) & set(b.tolist())) for a, b in zip(ids[0], w)) / w.numel():.3f}, first {float((ids[0][:, 0] == w[:, 0]).float().mean()):.3f}, chips equal {same}")
+        sc = dr.peek(own, 83968 / 1024, 2048)[0].to(torch.int32).contiguous().view(torch.float32)[:, 256:].reshape(G, n - 1, 16, 16); ws = g["scores_unscaled"].reshape(G, n - 1, 16, 16); I = ids[0].reshape(G, n - 1, 16); W = w.reshape(G, n - 1, 16); d = []
+        for i in range(G):
+            for j in range(n - 1):
+                pi = [(a, b) for a in range(16) for b in range(16) if (I[i, j - 1, a] == W[i, j - 1, b] if j else a == b == 0)]; ci = [(a, b) for a in range(16) for b in range(16) if I[i, j, a] == W[i, j, b]]
+                d += [float(sc[i, j, a, x] - ws[i, j, b, y]) for a, b in pi for x, y in ci]
+        d = torch.tensor(d); print(f"OUT   scores: rms difference {d.square().mean().sqrt():.4f}, largest {d.abs().max():.3f}, spread of the scores {ws.std():.2f}", flush=True)
 
 
 if __name__ == "__main__":
