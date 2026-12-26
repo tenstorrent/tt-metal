@@ -40,6 +40,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             local_moves=args.local,
             parallel_bucket=args.parallel,
             retain_down=args.retain,
+            down_depth=args.down_depth,
             dense_tiles=args.dense,
             pipe_gather=args.gather,
             overlap_gate=args.overlap_gate,
@@ -96,6 +97,7 @@ if __name__ == "__main__":
     p.add_argument("--gather", type=int, default=0)
     p.add_argument("--dense", type=int, default=0)
     p.add_argument("--retain", type=int, default=0)
+    p.add_argument("--down-depth", type=int, default=30)
     p.add_argument("--parallel", action="store_true")
     p.add_argument("--batched", action="store_true")
     p.add_argument("--pipeline", action="store_true")

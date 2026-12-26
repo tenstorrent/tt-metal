@@ -84,6 +84,7 @@ def run(
     local_moves=None,
     parallel_bucket=None,
     retain_down=None,
+    down_depth=30,
     dense_tiles=None,
     pipe_gather=0,
     overlap_gate=0,
@@ -194,7 +195,8 @@ def run(
         fp = {16: 4, 19: 1, 20: 1}
         if long_prompt:
             blocks = x.shape[-2] // 32
-            bf.update({6: 2, 15: 30, 17: 1, 50: blocks})
+            assert down_depth in (30, 45, 60, 75, 90)
+            bf.update({6: 2, 15: down_depth, 17: 1, 50: blocks})
             if local_moves & 2:
                 bf[22] = 6
             fp[16] = blocks
