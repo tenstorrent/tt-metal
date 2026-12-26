@@ -1525,11 +1525,33 @@ void ControlPlane::order_ethernet_channels() {
                 }
             }
             const auto& soc_desc = this->cluster_.get().get_soc_desc(phys_chip_id);
-            // Both ends must pick the same side to sort by its own channels, so the tiebreak is the
-            // address, which every rank and descriptor agrees on.
-            if (neighbor_asic_id.has_value() &&
-                physical_system_descriptor_->get_physical_node_id(src_asic_id) >
-                    physical_system_descriptor_->get_physical_node_id(neighbor_asic_id.value())) {
+            // Both ends must pick the same side to sort by its own channels. Inside a mesh, the end with the
+            // even coordinate along the link's axis leads. Otherwise the tiebreak is the address. Both are
+            // agreed on by every rank and descriptor.
+            std::optional<bool> src_leads;
+            if (neighbor_asic_id.has_value()) {
+                const auto neighbor_node = this->find_fabric_node_id_from_descriptor_asic_id(*neighbor_asic_id);
+                if (neighbor_node.has_value() && neighbor_node->mesh_id == fabric_node_id.mesh_id) {
+                    const auto src_coord =
+                        this->mesh_graph_->chip_to_coordinate(fabric_node_id.mesh_id, fabric_node_id.chip_id);
+                    const auto neighbor_coord =
+                        this->mesh_graph_->chip_to_coordinate(neighbor_node->mesh_id, neighbor_node->chip_id);
+                    for (size_t dim = 0; dim < src_coord.dims(); dim++) {
+                        if (src_coord[dim] != neighbor_coord[dim]) {
+                            const bool src_even = src_coord[dim] % 2 == 0;
+                            if (src_even != (neighbor_coord[dim] % 2 == 0)) {
+                                src_leads = src_even;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (!src_leads.has_value()) {
+                    src_leads = physical_system_descriptor_->get_physical_node_id(src_asic_id) >
+                                physical_system_descriptor_->get_physical_node_id(neighbor_asic_id.value());
+                }
+            }
+            if (src_leads.value_or(false)) {
                 std::sort(eth_chans.begin(), eth_chans.end(), [&soc_desc](const auto& a, const auto& b) {
                     auto translated_coords_a = soc_desc.get_eth_core_for_channel(a, CoordSystem::TRANSLATED);
                     auto translated_coords_b = soc_desc.get_eth_core_for_channel(b, CoordSystem::TRANSLATED);
