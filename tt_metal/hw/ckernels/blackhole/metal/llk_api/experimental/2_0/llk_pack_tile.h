@@ -99,7 +99,13 @@ inline void llk_pack(std::uint32_t tile_index, std::uint32_t base_ptr) {  // Des
 // the packer formats are correct regardless of the prior op (the CB-id path calls reconfig for the same
 // reason). tile_size is the one-tile L1 size derived from the descriptor via tile_stride_words (the id-free
 // stand-in for fifo_page_size): geometry-exact for linear formats, exp section included for block floats.
-template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+// is_tile_dim_reconfig_en (the legacy pack_reconfig_data_format<true>): also reprogram the pack MOP and the packer
+// strides for DESC's tile shape, as the legacy llk_pack_init<PackMode::Default, false, true /*skip_addrmod_config*/>
+// does. Address modifiers and the packer ReLU stay as they are.
+template <
+    ckernel::experimental::LLKMemDescriptor DESC,
+    bool is_fp32_dest_acc_en = false,
+    bool is_tile_dim_reconfig_en = false>
 inline void llk_pack_reconfig_data_format() {
     SAN_HOOK(unsupported());
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(DESC.format, is_fp32_dest_acc_en);
@@ -112,6 +118,15 @@ inline void llk_pack_reconfig_data_format() {
         DESC.shape.total_col_dim(),
         DESC.shape.total_num_faces(),
         false /* partial_face */);
+    if constexpr (is_tile_dim_reconfig_en) {
+        llk_pack_init_impl<PackMode::Default, false /* zero_output */, true /* skip_addrmod_config */>(
+            RegFmt,
+            DESC.shape.face_r_dim,
+            DESC.shape.total_col_dim(),
+            DESC.shape.total_num_faces(),
+            1 /* num_tiles */,
+            false /* is_input_8bit_format */);
+    }
 }
 
 // Tilize pack uninit: back to the default (non-tilize) pack config for OUT_DESC.

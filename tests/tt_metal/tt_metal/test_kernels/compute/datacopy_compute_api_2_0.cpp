@@ -20,7 +20,8 @@
 // 40 = one run through the tile forms (copy_src_to_dest_tile / copy_direct_to_dest_tile and pack_tile per tile).
 // Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 42 = one run that
 // transposes each tile (tiles_per_section 1): transpose_init / transpose_tile, or for a Float32 input at a 32-bit Dest
-// the copy to Dest followed by the legacy Dest-only transpose_dest.
+// the copy to Dest followed by the legacy Dest-only transpose_dest. 43 = one run with the packer first set up for a
+// 16-row output tile; pack_reconfig_data_format<DST_ACCUM_MODE, true>(out0) brings it back to out0's shape.
 // LTA (host define): in0 / out0 are resident L1 tensors read through LocalTensorAccessor, with no DFBs and no DM
 // kernels; one run of num_tiles / tiles_per_section full sections (mode is ignored).
 // 30 (host define MID) = compute -> compute: per section, in0 -> copy -> pack -> the self-loop DFB mid, then
@@ -52,7 +53,7 @@ namespace ex = ckernel::experimental;
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t MODE = get_arg(args::mode);
 #ifdef ARCH_QUASAR
-static_assert(MODE != 41 && MODE != 42, "modes 41 and 42 are Blackhole-only: their bodies are empty on Quasar");
+static_assert(MODE < 41 || MODE > 43, "modes 41 to 43 are Blackhole-only: their bodies are empty on Quasar");
 #endif
 
 // N tiles of `in` into Dest[0 .. N): the block copy, or what MODE 40 - 42 put in its place.
@@ -264,6 +265,18 @@ void kernel_main() {
         copy_sections<num_tiles / 2, In0, Out0>(in0, out0);  // its pack_init turns the ReLU off again
     } else if constexpr (MODE == 21) {
         copy_sections<num_tiles, In0, Out0, ex::Relu::None, /*L1_ACC=*/true>(in0, out0);
+    } else if constexpr (MODE == 43) {
+#ifndef ARCH_QUASAR
+        // Without the tile-dimension part the pack MOP stays at two faces and half of every output tile is not packed.
+        using Half = ex::LLKOperand<Out0::descriptor.format, ckernel::TensorShape{16, 16, 1, 2}>;
+        constexpr std::uint32_t B = block<num_tiles>();
+        copy_init(in0.template front<In0>());
+        ex::pack_init(Half{out0.template back<Out0>().l1_address});
+        ex::pack_reconfig_data_format<DST_ACCUM_MODE, true /*is_tile_dim_reconfig_en*/>(out0.template back<Out0>());
+        for (std::uint32_t i = 0; i < num_tiles / B; ++i) {
+            copy_section<B, In0, Out0>(in0, out0);
+        }
+#endif
     } else {
         copy_sections<num_tiles, In0, Out0>(in0, out0);
     }

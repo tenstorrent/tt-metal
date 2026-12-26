@@ -59,7 +59,8 @@ struct CopyCase {
     bool fp32;
     bool fp32_in = false;  // Float32 L1 in and out (fp32 Dest only)
     bool lta = false;      // operands via LocalTensorAccessor instead of DFBs
-    // kernel mode of a one-run variant: 20 = ReLU, 21 = L1 accumulation, 40 = tile forms, 41 = reconfig, 42 = transpose
+    // kernel mode of a one-run variant: 20 = ReLU, 21 = L1 accumulation, 40 = tile forms, 41 = reconfig, 42 =
+    // transpose, 43 = pack tile-dimension reconfig
     std::uint32_t variant = 0;
     bool loop = false;     // through a compute self-loop DFB (kernel mode 30)
     bool scratch = false;  // source: a compute Scratchpad (no in DFB)
@@ -133,6 +134,8 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
         name += "_reconfig";
     } else if (c.variant == 42) {
         name += "_transpose";
+    } else if (c.variant == 43) {
+        name += "_packdim";
     } else if (c.loop) {
         name += "_loop";
     } else if (c.scratch) {
@@ -204,6 +207,7 @@ std::vector<CopyCase> bh_copy_cases() {
         cases.push_back({.s = 2, .full_sync = false, .fp32 = true, .variant = 40, .in_fmt = in, .out_fmt = out});
     }
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 41});
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .variant = 43});
     cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = 42});
     cases.push_back({.s = 1, .full_sync = false, .fp32 = true, .fp32_in = true, .variant = 42});
     return cases;
