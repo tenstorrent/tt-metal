@@ -7,6 +7,8 @@ Loads real prediction_head weights, runs reference PyTorch forward and TT forwar
 asserts numeric metrics (PCC / allclose / Frobenius).
 """
 
+import math
+
 import pytest
 import torch
 import ttnn
@@ -139,3 +141,28 @@ def test_diffusion_head_pcc(mesh_device, loaded_weights, vv_config):
         atol=0.12,
         frobenius_threshold=0.10,
     )
+
+
+class _FrequencyTableOnly:
+    """Weight cache that builds the frequency table and skips the checkpoint weights."""
+
+    def as_tensor(self, name, build, **kwargs):
+        return ttnn.from_torch(build(), **kwargs) if name == "freq_table" else None
+
+
+@pytest.mark.parametrize("mesh_device", [1], indirect=True)
+def test_timestep_embedding_at_large_timesteps(mesh_device):
+    weights = preprocess_diffusion_head_weights({}, mesh_device, num_layers=0, weight_cache=_FrequencyTableOnly())
+    head = TTDiffusionHead(weights)
+    freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float64) / 128)
+
+    # Each of these values is exact in bfloat16, so all the error comes from the embedding.
+    for timestep in (1000, 900, 752, 600, 500, 400, 250, 99):
+        t_tt = ttnn.from_torch(
+            torch.full((2, 1, 1, 1), timestep, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=mesh_device
+        )
+        actual = ttnn.to_torch(head._timestep_embedding(t_tt)).to(torch.float64)
+        phase = timestep * freqs
+        expected = torch.cat((phase.cos(), phase.sin())).expand_as(actual)
+        error = torch.linalg.vector_norm(actual - expected) / torch.linalg.vector_norm(expected)
+        assert error < 0.01, f"timestep {timestep}: relative error {error:.4f}"
