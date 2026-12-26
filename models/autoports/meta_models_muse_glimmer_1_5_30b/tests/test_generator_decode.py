@@ -16,6 +16,7 @@ if __name__ == "__main__":
     mesh = open_mesh(); ok = True
 
     class NoPrefill:
+        traces = {}
         def __init__(self, *a, **k): pass
         def warmup(self, trace): pass
         def release(self): pass
@@ -52,6 +53,9 @@ if __name__ == "__main__":
                                            np.array([(1 << 40) + i for i in rows], np.uint64))
             a, ms = generate(16, list(range(16)), sm(range(16)))
             print(f"OUT {name} 16 rows {ms:.2f} ms/step; row 0: {tk.decode(a[0])!r}", flush=True)
+            for n in (8, 4):
+                b, ms = generate(n, list(range(n)), sm(range(n))); same = np.array_equal(b, a[:n]); ok &= same
+                print(f"OUT {name} {n} rows {ms:.2f} ms/step, equal {same}", flush=True)
             for i in (0, 5, 15):
                 b, ms = generate(1, [i], sm([i])); same = np.array_equal(b[0], a[i]); ok &= same
                 print(f"OUT {name} row {i} alone {ms:.2f} ms/step, equal {same}", "" if same else (b[0][:12], a[i][:12]), flush=True)
@@ -60,6 +64,13 @@ if __name__ == "__main__":
         o = g.decode(DecodeStep(1, (np.array([prompts[0][-1]]), np.array([len(prompts[0]) - 1])), tab, [(0, 0, 1)], None, False))
         x = g.read_finish(o); b, _ = generate(1, [0], SamplingRows(np.zeros(1, np.float32), np.ones(1, np.int32), np.ones(1, np.float32), np.zeros(1, np.uint64)))
         ok &= int(x[0].argmax()) == int(b[0][0]); print("OUT host logits argmax", int(x[0].argmax()), "device", int(b[0][0]), flush=True)
+        # one step's logits, bit for bit, at every batch size (the KV before it is the same)
+        ref = None
+        for n in (1, 4, 8, 16):
+            pos, tok = np.full(n, -1), np.zeros(n, np.int64); pos[0], tok[0] = len(prompts[0]) + 3, 1234
+            y = g.read_finish(g.decode(DecodeStep(n, (tok, pos), tab, [(0, 0, 1)], None, False)))[0]
+            ref = y if ref is None else ref; same = np.array_equal(y, ref); ok &= same
+            print(f"OUT logits at batch {n} equal those at batch 1: {same}, max difference {np.abs(y - ref).max():.2e}", flush=True)
         g.close()
     finally:
         close_mesh(mesh)
