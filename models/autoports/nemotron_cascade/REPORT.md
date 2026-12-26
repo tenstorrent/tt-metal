@@ -1,4 +1,4 @@
-Current item — validate serving, prefix reuse, API parameters and mixed arrivals | 2026-12-26T13:11:14Z | Next — compare Pro trajectories against exact cold logits | B1 32768 DRAM 61.05%
+Current item — isolate single-user expert transfer and routing stalls | 2026-12-26T13:13:01Z | Next — inspect db4ecd5fea7 served results | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1148,3 +1148,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 0824990a2a4, 18.00 s then automatic reset on TT_THROW. Baseline ran. First new program rejected before execution. Static CB end 1238016 was 34048 bytes above the resident TP allocation at 1203968. Reduce the down read window 90→60 and the up result FIFO 8→2, saving 73728 bytes. Include the sampler’s 16384-byte shard and counters in the next probe, leaving >22 KiB of margin. Estimate .1 h plus queue time.
 
 * Automatic recovery of all four devices completed, first subsequent job started 13:11:00 UTC. a1d54f58267 queued with the smaller windows. db4ecd5fea7 server uses the same mixed head, full context and thinking default as d6654. Tests include all 22 request-only thinking overrides in the API suite. GPQA-10 and Diamond remain blocked by the original HTTP 401. Short Pro follows the server validation. Test the same prefix history with mixed and BF16 vocabulary projections on a frozen teacher sequence after Pro.
+
+* Decode expert ablations, estimate 0.3 h. At 33c22b0785f B1 C4096, E time 2621.45 µs including norm and gather 457.21, selection 286.21, expert projections 1707.44, TP residual 135.85. The known expert pair and gate read floor is 494.61 µs, and the six routed experts 1391.04 µs. Even perfect overlap within the first or second interval could recover up to 248.81 or 316.40 µs. Seek a repeatable ≥3 µs/layer reduction before optimizing an individual interval. Run the same 24 TP layers on golden inputs, preserve CB protocol and paired fabric operations, compare full controls before and after. Any cut output is discarded.
