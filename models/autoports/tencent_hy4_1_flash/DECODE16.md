@@ -246,6 +246,45 @@ that. Behind the last
 expert it costs the experts' item 8 of the 20 us, so 0.02 ms are left at 32K (0.035 at 4K, none at 128K, 0.10 at 1M, one run each).
 Not the default: it would take the same bank time as the guesses, and they are worth more.
 
+### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
+Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
+21.4 ms, to be replaced by the run of 0c4763cf7d0. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
+
+| Part | Measured, ms | Floor, ms | Gap, ms | Where the gap is |
+|---|---|---|---|---|
+| experts, 41 | 13.73 | 11.21 | 2.52 | 62 us per item: head 25, tail about 40 behind the last expert; the experts themselves run at the banks' rate (1.94 us each) |
+| sparse attention, 12 | 2.63 | 0.88 | 1.75 | 146 us per item: query round the chips to 40, list of groups, 58 for the attention on the user cores, 50 of tail |
+| window attention, 30 | 3.95 | 2.69 | 1.26 | 42 us per item: tail 32 behind o_proj; 7.7 of bytes read four times (q_a, kv_a); 116 us before a sparse layer, about 140 before a window layer |
+| start, head, between steps | 0.55 | 0.19 | 0.35 | not split up |
+| engram, 4 | 0.34 | 0.05 | 0.29 | an item's tail for 12 us of weights |
+| dense, 1 | 0.08 | 0.07 | 0.01 | |
+| sum | 21.28 | 15.07 | 6.2 | |
+
+The tail is in 84 items: 1 us of it is 0.084 ms per step. Now, us, behind o_proj's last product (one window item alone, cc512c24067, 1226_161524, slowest chip):
+
+| last parts at the owners | chip's sum | chips' exchange | products of the connections | scalars over the user cores and the hub | next input | multicast | all |
+|---|---|---|---|---|---|---|---|
+| 7.3 | 1.6 | 2.8 | 6.1 | 5.5 | 5.8 | 3.0 | 32 |
+
+Ranked. "Bound" is what the step can lose at most by it, "expected" what I would plan with. The bounds do not add up: they share the same tail and the same banks.
+
+| | What | Bound, ms | Expected, ms | Hours | Bits | Main risk |
+|---|---|---|---|---|---|---|
+| 1 | 16 guessed experts per layer (built for 8, off). 13 of 16 are needed on real routes = 25 us x 41 = 1.04; rings 22,32 cost 0.16 (measured without guesses). 8 guesses: 0.56, no change of rings | 1.5 (from there on the matmuls are the limit: 1.67 us an expert) | 0.9 | 1-1.5 | equal by construction (sums are exact), to be shown | two runs with it stopped, causes only likely; needs its own soak |
+| 2 | next input and products of the connections on the owners (11.9 us x 84) | 0.5 if halved | 0.2 | 1 to count cycles, then 3 | equal only if the order of operations stays | whether half is possible is not known; count first |
+| 3 | o_proj's outputs from another start on each core, so that not all 32 send to the same 4 owners at once. SUM=2 halved the same data and gave 0.11 | 0.21 (5 us x 42) | 0.15 | 2-3 | equal | the reader has to start inside a segment that is not cut at bursts |
+| 4 | selection: counting on both data-movement RISCs (written once, e4a7f346506). List after 45 us at 32K, paper 15.7 | 0.35 | 0.07 (39 measured in place of 45) | 1 | equal (whole numbers) | 4 KB of code; at 128K it was 6 us slower |
+| 5 | scalars: shorter way over user cores and hub (5.5 us x 84) | 0.2 | 0.1 | 2 | equal | |
+| 6 | sparse attention on two cores per user | 0.24 (20 us x 12) | 0.18 | 5 | **change** (another order of sums): all accuracy runs again | only 3 cores are free; K cores would have to help |
+| 7 | experts' exact sums, 5.6 us, several chains at a time | 0.11 | 0.1 | 2 | equal (exact) | |
+| 8 | 16 best of 512 on more RISCs, 5.8 us | 0.12 | 0.09 | 1.5 | equal | kernel config buffer of the user cores: 784 B left |
+| 9 | start, head, between steps: measure first | 0.35 | ? | 0.5 to measure | - | |
+| 10 | router's exact sums on 8 owners in place of 4 | 0.07 | 0.04 | 0.5-1 | equal | |
+
+Not worth it: summing q_a and kv_a over the chips in place of reading them whole (0.32 ms of bytes, but one more exchange in the chain of 42 items); bf16 parts (measured 0.11, dropped); the K cores' window read at
+another time (0.02); other rings by themselves.
+Order proposed: 1 alone first (8 guesses, hits, bits, soak; then 16), it is as much as all others together. Then 3 and 10, then count cycles for 2. With 1, 3 and 10: about 20.3 ms, utilization 0.70 -> 0.74.
+
 **The latency chain: where its time goes, and what is built for it** (times: log 1226_023239_dec16; HY41_SUM=1 is the default since cc512c24067, measured below).
 The exchanges between the chips are not what is slow in the tail, the owners' sums are. An owner adds 32 half tiles per half tile of result (10 for the
 up projection) in fp32 on the SFPU: 4 KB to DEST, then a chain of dependent additions, about 105 cycles per half tile, one after the other.
