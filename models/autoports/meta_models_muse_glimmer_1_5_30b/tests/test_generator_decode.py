@@ -40,7 +40,7 @@ if __name__ == "__main__":
                     if q >= 0:
                         pos[r], tok[r] = q, prompts[i][q]
                 o = g.decode(DecodeStep(batch, (tok, pos), tab, [(0, 0, 1)] if s == 0 else [], sampling if s == 0 else None, True))
-            hs = [o]; t0 = time.time()
+            hs = [o]; g.read_finish(o); t0 = time.time()
             for _ in range(NEW - 1):
                 hs.append(g.decode(DecodeStep(batch, None, tab, [], None, True)))
             toks = np.stack([g.read_finish(h) for h in hs]); ms = (time.time() - t0) / (NEW - 1) * 1e3
