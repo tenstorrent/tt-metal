@@ -64,7 +64,8 @@ FPU utilization = FPU floor / measured. With routed experts a chunk also has to 
 | 2048 | 231.7 (256 as a prompt) | about 101 | 0.44 | 49.1 | 0.21 |
 
 Counted up from profiles of six layers (6ccbcdf5d03; PREFILL.md has every part with its floor). Largest gaps at 2048: experts and sparse attention, together half of
-the gap. The table by prompt length (128, 4096, 32768, 131072, 1048576) without the server is queued (p_n1_lengths). Through the server; the second build on a host whose CPUs were busy with the fp32 reference (load 28-35):
+the gap. Without the server: 32,768 tokens 5.03 s (text) and 5.18 s (random tokens); 1,047,808 tokens about 283 s (+-3), FPU utilization 0.11. Plan for the sparse attention and the
+boundary, the largest gaps at long prompts: PREFILL.md. Through the server; the second build on a host whose CPUs were busy with the fp32 reference (load 28-35):
 
 | Prompt | 128 | 512 | 2048 | 4096 | 8192 | 32768 | 131072 | 1048576 |
 |---|---|---|---|---|---|---|---|---|
