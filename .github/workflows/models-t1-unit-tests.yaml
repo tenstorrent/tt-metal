@@ -37,6 +37,7 @@ on:
           - flux.2-dev
           - ltx-2.3
           - minimax-h3
+          - openvdn
           - z-image-turbo
           - resnet50
           - tt-transformers-common

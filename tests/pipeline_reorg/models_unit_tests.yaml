@@ -1987,6 +1987,38 @@
   team: models
   budget_type: unit
 
+- name: TT-DiT OpenVDN component unit tests
+  cmd: |
+    export NO_PROMPT=1
+    export TT_MESH_ID=0
+    export TT_MESH_HOST_RANK=0
+    export TT_MESH_GRAPH_DESC_PATH="${TT_METAL_HOME}/models/tt_dit/tests/models/ltx/scaleout_configs/single_galaxy/mesh_graph_descriptor.textproto"
+    # The torch reference is OpenVDN's released code (top-level package `src`), which extends MiniMax-H3's, only in this
+    # diffusers commit (models/tt_dit/models/MiniMaxH3.md), and imports triton. Its pyproject asks Python 3.12 (the
+    # modules run on 3.10), so it is unpacked from the pinned commit rather than pip-installed.
+    REF="${PIPELINE_DIR:?CI staging directory required}/.openvdn_ref"
+    UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --no-deps --target "$REF" triton==3.7.1 \
+      "diffusers @ git+https://github.com/huggingface/diffusers@abc5e9bf71fd38f53cd471bc3acaa84bc5ecbfdc" || exit 1
+    OPENVDN_SHA=e262cb5770b3dc992d4f44f251cd17bbfe0c4d8b
+    rm -rf "$REF/src" && curl -fsSL "https://github.com/OpenVDN/vdn-minimax-h3/archive/$OPENVDN_SHA.tar.gz" |
+      tar -xz -C "$REF" --strip-components=1 "vdn-minimax-h3-$OPENVDN_SHA/src" || exit 1
+    export PYTHONPATH="$REF${PYTHONPATH:+:$PYTHONPATH}"
+    # Stop at the first failed command: the devices are not reset between commands (#57706).
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest --timeout 900 "$@" || exit $?; }
+    # Random weights, no checkpoint: the weight-cache key (host only), the custom kernels and the linear branch on one
+    # chip, then the hybrid attention, the block and the traced one-block transformer on the 4x8.
+    run models/tt_dit/tests/models/openvdn/test_pipeline_openvdn.py::test_checkpoint_weights_id \
+      models/tt_dit/tests/models/openvdn/test_ops_openvdn.py models/tt_dit/tests/models/openvdn/test_modules_openvdn.py
+    run models/tt_dit/tests/models/openvdn/test_mesh_openvdn.py
+  model: openvdn
+  skus:
+    bh_sc1:
+      timeout: 20
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
+  team: models
+  budget_type: unit
+
 # ----------------------------------------------------------------------------
 # WAN 2.2 single-galaxy multihost tests (bh_sc1 / exabox-multihost-ci-sc1)
 # ----------------------------------------------------------------------------

@@ -3060,6 +3060,17 @@ targets:
             accuracy: {}
             owner_id: U0ATR08RCQ0 # James Lee
             team: models
+  openvdn:
+    # Unit tests only so far (they gate their own accuracy); no perf or accuracy payload yet.
+    aliases: ["openvdn"]
+    skus:
+      bh_sc1:
+        entries:
+          - status: TODO
+            perf: {}
+            accuracy: {}
+            owner_id: U0ATR08RCQ0 # James Lee
+            team: models
 
   # Report-only placeholders, issue #58596. These e2e legs now emit a benchmark
   # payload (report_vision_fps / report_generation_rate / report_e2e_metrics), but
