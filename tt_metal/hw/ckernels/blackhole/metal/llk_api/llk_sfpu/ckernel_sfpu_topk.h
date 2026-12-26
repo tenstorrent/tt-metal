@@ -426,49 +426,66 @@ inline void _topk_finalize_hi16_index_tile_(std::uint32_t dst_tile_index) {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 }
 
+// DEST row holding run position `pos`. Rows are contiguous within a face (FACE_R_DIM of them)
+// and the next face starts 32 rows on, so a flat position splits into an in-face row and a face
+// stride. The merge's run-to-run re-base maps its run origin through here too.
+inline std::uint32_t topk_dest_row_of_pos(std::uint32_t pos) {
+    constexpr std::uint32_t rows_per_face_pair = 32;  // two 16-row faces of the tile pair
+    return (pos & (FACE_R_DIM - 1)) + (pos / FACE_R_DIM) * rows_per_face_pair;
+}
+
+// Loads one 8-datum group: two value registers `dist` DEST rows apart, plus the paired index
+// registers when the indices live in their own tiles. Addresses are Imm10 + RWC.Dst, so the
+// caller positions the group by walking RWC.Dst.
 template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false>
-inline void bitonic_topk_load8(std::uint32_t offset, std::uint32_t dist) {
+inline void bitonic_topk_load8(std::uint32_t dist) {
     constexpr std::uint32_t dst_indices_offset = 128;  // 2 tile x 64 rows per tile
     constexpr InstrModLoadStore instr_mod_index =
         is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
     constexpr InstrModLoadStore instr_mod_value =
         (TOPK_UINT16_IN_FP32_DEST || FUSED || RANK_STAMPED) ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT;
 
-    std::uint32_t face_offset = offset >> 4;
-    std::uint32_t ld_offset = (offset & 0xF) + face_offset * 32;
-
     // Load 16 consecutive numbers
-    TT_SFPLOAD(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, ld_offset);
-    TT_SFPLOAD(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, ld_offset + dist);
+    TTI_SFPLOAD(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, 0);
+    TT_SFPLOAD(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, dist);
 
     if constexpr (!FUSED) {
         // Load 16 consecutive indices
-        TT_SFPLOAD(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset);
-        TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset + dist);
+        TTI_SFPLOAD(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset);
+        TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + dist);
     }
 }
 
-template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false>
-inline void bitonic_topk_store8(std::uint32_t offset, std::uint32_t dist) {
+// Stores the group bitonic_topk_load8 loaded, to the same rows. alt_addr_mod puts the last
+// store on ADDR_MOD_6 so its dest increment walks RWC.Dst onto the next group, saving the
+// separate INCRWC; the caller owns ADDR_MOD_6's increment and must restore the dest += 2
+// invariant on the way out.
+template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false, bool alt_addr_mod = false>
+inline void bitonic_topk_store8(std::uint32_t dist) {
     constexpr std::uint32_t dst_indices_offset = 128;  // 2 tile x 64 rows per tile
     constexpr InstrModLoadStore instr_mod_index =
         is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
     constexpr InstrModLoadStore instr_mod_value =
         (TOPK_UINT16_IN_FP32_DEST || FUSED || RANK_STAMPED) ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT;
 
-    std::uint32_t face_offset = offset >> 4;
-    std::uint32_t ld_offset = (offset & 0xF) + face_offset * 32;
+    // The walk rides the last store of the group: LREG1 when fused, LREG5 otherwise.
+    constexpr std::uint32_t last_value_mod = (FUSED && alt_addr_mod) ? ADDR_MOD_6 : ADDR_MOD_7;
+    constexpr std::uint32_t last_index_mod = alt_addr_mod ? ADDR_MOD_6 : ADDR_MOD_7;
 
-    // Load 16 consecutive numbers
-    TT_SFPSTORE(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, ld_offset);
-    TT_SFPSTORE(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, ld_offset + dist);
+    // Store 16 consecutive numbers
+    TTI_SFPSTORE(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, 0);
+    TT_SFPSTORE(p_sfpu::LREG1, instr_mod_value, last_value_mod, dist);
 
     if constexpr (!FUSED) {
-        // Load 16 consecutive indices
-        TT_SFPSTORE(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset + 0);
-        TT_SFPSTORE(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset + dist);
+        // Store 16 consecutive indices
+        TTI_SFPSTORE(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset);
+        TT_SFPSTORE(p_sfpu::LREG5, instr_mod_index, last_index_mod, dst_indices_offset + dist);
     }
 }
+
+// Instructions issued by bitonic_topk_load8 / bitonic_topk_store8 each.
+template <bool FUSED>
+constexpr int bitonic_topk_ldst8_count = FUSED ? 2 : 4;
 
 template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false>
 inline void bitonic_topk_load16(std::uint32_t dist0, std::uint32_t dist1) {
@@ -600,6 +617,9 @@ TT_ALWAYS_INLINE void topk_cmp_swap_stable_directional() {
     // Restore values after the XOR scratch operation.
     TTI_SFPXOR(0, VC, VD, 0);
 }
+
+// Instructions issued by topk_cmp_swap_stable_directional.
+constexpr int topk_cmp_swap_stable_count = 6;
 
 // Runtime-polarity wrapper for stable compare sites shared by ascending and descending sorts.
 template <std::uint32_t VC, std::uint32_t VD, std::uint32_t MODE, TopkTieOrder TIE_ORDER = TopkTieOrder::Unset>
@@ -1352,6 +1372,85 @@ inline void _bitonic_topk_phases_steps(
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
+// Instructions bitonic_topk_merge_head issues for the left run's rank stamp, RANK_STAMPED only:
+// SFPAND, SFPOR, SFPSETCC, SFPXOR, SFPENCC. Keep in sync with the body below -- the recorded
+// window length is counted from these constants, and the static_assert on merge_body only bounds
+// it from above, so a miscount silently records or replays the wrong number of instructions.
+constexpr int topk_merge_left_stamp_count = 5;
+
+// Instructions bitonic_topk_merge_tail issues for the compare-exchange: SFPIADD + SFPSWAP when
+// rank-stamped, the stable comparator otherwise, else a bare SFPSWAP. Keep in sync with the body
+// below and with topk_cmp_swap_stable_count.
+template <bool STABLE_SORT, bool RANK_STAMPED>
+constexpr int topk_merge_cmp_count = RANK_STAMPED ? 2 : (STABLE_SORT ? topk_cmp_swap_stable_count : 1);
+
+// The Dst walk onto the next group rides the last store of bitonic_topk_store8 through
+// ADDR_MOD_6, so it costs no instruction of its own.
+constexpr int topk_merge_walk_count = 0;
+
+// Head of the recorded merge group body: load8, plus the left run's rank stamp when rank-stamped.
+// Issues bitonic_topk_ldst8_count<FUSED> instructions, + topk_merge_left_stamp_count when
+// RANK_STAMPED.
+template <bool is_fp32_dest_acc_en, bool top_min, bool FUSED, bool RANK_STAMPED>
+TT_ALWAYS_INLINE void bitonic_topk_merge_head(std::uint32_t ld_dist) {
+    bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_dist);
+    if constexpr (RANK_STAMPED) {
+        // largest = !top_min: complement the lanes whose sign matches the kept extreme,
+        // exactly as the fused-key conditioning does. The true indices are live in LREG4/5
+        // from the load above: from here to the swap, ALU-only writes to LREG0..3 (TEN-2932).
+        constexpr int stamp_cc = top_min ? sfpi::SFPSETCC_MOD1_LREG_LT0 : sfpi::SFPSETCC_MOD1_LREG_GTE0;
+        // Left run: global direction, lower rank range.
+        TTI_SFPAND(0, p_sfpu::LREG14, p_sfpu::LREG0, 0);
+        TTI_SFPOR(0, p_sfpu::LREG2, p_sfpu::LREG0, 0);
+        TTI_SFPSETCC(0, p_sfpu::LREG0, 0, stamp_cc);
+        TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG0, 0);
+        TOPK_SFPENCC_ALL_LANES_ON();
+    }
+}
+
+// Tail of the recorded merge group body: [rank advance,] compare-exchange, and store8, whose
+// last store walks Dst onto the next group through ADDR_MOD_6. Issues
+// topk_merge_cmp_count<STABLE_SORT, RANK_STAMPED> (2 rank-stamped / 6 stable / 1 otherwise) +
+// bitonic_topk_ldst8_count<FUSED> instructions.
+template <
+    bool is_fp32_dest_acc_en,
+    bool top_min,
+    bool STABLE_SORT,
+    bool FUSED,
+    bool RANK_STAMPED,
+    TopkTieOrder TIE_ORDER>
+TT_ALWAYS_INLINE void bitonic_topk_merge_tail(std::uint32_t ld_dist) {
+    if constexpr (RANK_STAMPED) {
+        // Advance to the next 4 run positions.
+        TTI_SFPIADD(4, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+    }
+    if constexpr (STABLE_SORT) {
+        // top_min selects the value operand order (which run receives the minima), exactly as
+        // in the unstable arm below. The tie-break polarity comes from TIE_ORDER -- the GLOBAL
+        // sort order. Anchoring the tie routing to the operand order (the index minimum rides
+        // with the value minimum or maximum per the global mode) makes every merge a comparator
+        // on ONE fixed total order [value, then index], so callers may issue merges with
+        // per-block alternating directions (ttnn.sort's bitonic merge network, which always
+        // binds top_min=false and routes the outputs afterwards) or in the global direction (the
+        // ttnn topk kernels, which bind top_min = !largest; the LLK/quasar test kernels, which
+        // bind TOPK_SORT_DIRECTION). For every global-direction caller this compiles to the
+        // pre-existing selection, since they program the runtime mode from the same flag they
+        // derive top_min from.
+        if constexpr (top_min) {
+            topk_cmp_swap_stable_min_to_vd<p_sfpu::LREG1, p_sfpu::LREG0, p_sfpswap::ALL_ROWS_MAX, TIE_ORDER>();
+        } else {
+            topk_cmp_swap_stable_min_to_vd<p_sfpu::LREG0, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX, TIE_ORDER>();
+        }
+    } else {
+        TTI_SFPSWAP(
+            0,
+            top_min ? p_sfpu::LREG1 : p_sfpu::LREG0,
+            top_min ? p_sfpu::LREG0 : p_sfpu::LREG1,
+            p_sfpswap::ALL_ROWS_MAX);
+    }
+    bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED, true /*alt_addr_mod*/>(ld_dist);
+}
+
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -1389,6 +1488,29 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
         _sfpu_load_config32_(p_sfpu::LREG13, rank_span >> 16, rank_span & 0xFFFF);  // right-run complement (2K-1)
     }
 
+    // One recorded group body (load8 / [rank stamp] / compare-exchange / store8 / INCRWC Dst += 4)
+    // serves every group: SFPLOAD/SFPSTORE address Imm10 + RWC.Dst, so walking RWC.Dst by the
+    // group stride reaches each group's rows. The rank-stamped body does not fit the SFPU replay
+    // slots, so it replays two windows around an inline right-run stamp.
+    // Window lengths must match the instructions recorded below.
+    // The group body's last store walks Dst onto the next group (+4 rows) through ADDR_MOD_6,
+    // instead of a separate INCRWC inside the replayed window. Restored to the dest += 2
+    // invariant on the way out, as phases_steps and rebuild do.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
+
+    constexpr int merge_ldst = bitonic_topk_ldst8_count<FUSED>;
+    constexpr int merge_left_stamp = RANK_STAMPED ? topk_merge_left_stamp_count : 0;
+    constexpr int merge_cmp = topk_merge_cmp_count<STABLE_SORT, RANK_STAMPED>;
+    constexpr int merge_head = merge_ldst + merge_left_stamp;  // slots [0, merge_head)
+    constexpr int merge_body = merge_head + merge_cmp + merge_ldst + topk_merge_walk_count;
+    static_assert(
+        merge_body <= static_cast<int>(ckernel::math::replay_buf_offset),
+        "merge replay windows must stay in the SFPU half of the replay buffer");
+    // The tail window: for RANK_STAMPED it is recorded separately after the inline right-run
+    // stamp; otherwise it is the trailing part of the single window opened at slot 0.
+    constexpr int merge_tail = merge_body - merge_head;
+    bool record_body = true;
+
     std::uint32_t dst_addr_offset = 0;
     for (int face = 0; face < 2; face++) {
         for (int col = 0; col < 2; col++) {
@@ -1401,38 +1523,50 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
                                                                 // there's always at least 2*K datums
             std::uint32_t dist = (k_max << m_iter) > 32 ? 32 : (k_max << m_iter);  // min(32, k*2^k)
             std::uint32_t ld_dist = (dist < 16) ? dist : 2 * dist;  // Accounts for face offsets within a tile
+            // Recorded twice: at the end of the single non-rank-stamped window, and as its own
+            // window after the inline right-run stamp.
+            const auto emit_tail = [ld_dist] {
+                bitonic_topk_merge_tail<is_fp32_dest_acc_en, top_min, STABLE_SORT, FUSED, RANK_STAMPED, TIE_ORDER>(
+                    ld_dist);
+            };
             std::uint32_t datums_compared = 0;
             std::uint32_t dst_offset = 0;
             std::uint32_t dst_cr = 0;
 
             while (datums_compared < total_datums_to_compare) {
                 for (std::uint32_t ii = 0; ii < inner_d; ii++) {
-                    bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(dst_offset, ld_dist);
                     if constexpr (RANK_STAMPED) {
-                        // Re-key both runs' value lo16 with fresh sign-conditioned local
-                        // ranks so this merge AND the rebuild that follows it compare
-                        // distinct keys whose tie order is the true index order. The
-                        // true indices are live in LREG4/5 from the load above: from
-                        // here to the swap, ALU-only writes to LREG0..3 (TEN-2932).
                         if (ii == 0) {
-                            // Fresh per-pair rank iota: rank = 4*ii + (j>>3) (each load
-                            // covers 4 consecutive run positions per lane group;
-                            // LTILEID = 2*j). Left-run base is 0 for every in-tree
-                            // caller -- one merge call per tile pair.
+                            // Fresh per-pair rank iota: rank = 4*ii + (j>>3) (each load covers 4
+                            // consecutive run positions per lane group; LTILEID = 2*j). Left-run
+                            // base is 0 for every in-tree caller -- one merge call per tile pair.
+                            // Issued outside the window; load8 leaves LREG2 intact.
                             TTI_SFPMOV(0, p_sfpu::LTILEID, p_sfpu::LREG2, 0);
                             TTI_SFPSHFT((-4) & 0xFFF, 0, p_sfpu::LREG2, 1);
                         }
-                        // largest = !top_min: complement the lanes whose sign matches the
-                        // kept extreme, exactly as the fused-key conditioning does.
+                    }
+                    // Head window: load8 (+ the left run's stamp when rank-stamped). For every
+                    // other mode the same window carries the whole body, so it runs to merge_body.
+                    constexpr int head_win = RANK_STAMPED ? merge_head : merge_body;
+                    if (record_body) {
+                        // Blackhole records only through load_replay_buf: it brackets the window
+                        // with instruction gathering disabled (raw TT_REPLAY would drop slots).
+                        // It is gnu::flatten, so emit_tail and everything it calls are inlined
+                        // into the window rather than left as a call.
+                        load_replay_buf<Exec>(0 /*start_idx*/, head_win /*len*/, [ld_dist, &emit_tail] {
+                            bitonic_topk_merge_head<is_fp32_dest_acc_en, top_min, FUSED, RANK_STAMPED>(ld_dist);
+                            if constexpr (!RANK_STAMPED) {
+                                emit_tail();
+                            }
+                        });
+                    } else {
+                        TTI_REPLAY(0 /*start_idx*/, head_win /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+                    }
+                    if constexpr (RANK_STAMPED) {
+                        // Right run: mirror direction, upper range -- rank' = (2K-1) - rank, a
+                        // single XOR because 2K is a power of two and rank < 2K. Issued inline:
+                        // the whole stamped body exceeds the SFPU half of the replay buffer.
                         constexpr int stamp_cc = top_min ? sfpi::SFPSETCC_MOD1_LREG_LT0 : sfpi::SFPSETCC_MOD1_LREG_GTE0;
-                        // Left run: global direction, lower rank range.
-                        TTI_SFPAND(0, p_sfpu::LREG14, p_sfpu::LREG0, 0);
-                        TTI_SFPOR(0, p_sfpu::LREG2, p_sfpu::LREG0, 0);
-                        TTI_SFPSETCC(0, p_sfpu::LREG0, 0, stamp_cc);
-                        TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG0, 0);
-                        TOPK_SFPENCC_ALL_LANES_ON();
-                        // Right run: mirror direction, upper range -- rank' = (2K-1) - rank,
-                        // a single XOR because 2K is a power of two and rank < 2K.
                         TTI_SFPMOV(0, p_sfpu::LREG2, p_sfpu::LREG3, 0);
                         TTI_SFPXOR(0, p_sfpu::LREG13, p_sfpu::LREG3, 0);
                         TTI_SFPAND(0, p_sfpu::LREG14, p_sfpu::LREG1, 0);
@@ -1440,52 +1574,34 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
                         TTI_SFPSETCC(0, p_sfpu::LREG1, 0, stamp_cc);
                         TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);
                         TOPK_SFPENCC_ALL_LANES_ON();
-                        // Advance to the next 4 run positions.
-                        TTI_SFPIADD(
-                            4, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
-                    }
-                    if constexpr (STABLE_SORT) {
-                        // top_min selects the value operand order (which run receives the
-                        // minima), exactly as in the unstable arm below. The tie-break polarity
-                        // comes from TIE_ORDER -- the GLOBAL sort
-                        // order. Anchoring the tie routing to
-                        // the operand order (the index minimum rides with the value minimum or
-                        // maximum per the global mode) makes every merge a comparator on ONE
-                        // fixed total order [value, then index], so callers may issue merges
-                        // with per-block alternating directions (ttnn.sort's bitonic merge
-                        // network, which always binds top_min=false and routes the outputs
-                        // afterwards) or in the global direction (the ttnn topk kernels, which
-                        // bind top_min = !largest; the LLK/quasar test kernels, which bind
-                        // TOPK_SORT_DIRECTION). For every global-direction caller this compiles
-                        // to the pre-existing selection, since they program the runtime mode
-                        // from the same flag they derive top_min from.
-                        if constexpr (top_min) {
-                            topk_cmp_swap_stable_min_to_vd<
-                                p_sfpu::LREG1,
-                                p_sfpu::LREG0,
-                                p_sfpswap::ALL_ROWS_MAX,
-                                TIE_ORDER>();
+                        if (record_body) {
+                            load_replay_buf<Exec>(merge_head /*start_idx*/, merge_tail /*len*/, emit_tail);
                         } else {
-                            topk_cmp_swap_stable_min_to_vd<
-                                p_sfpu::LREG0,
-                                p_sfpu::LREG1,
-                                p_sfpswap::ALL_ROWS_MAX,
-                                TIE_ORDER>();
+                            TTI_REPLAY(
+                                merge_head /*start_idx*/,
+                                merge_tail /*len*/,
+                                0 /*execute_while_loading*/,
+                                0 /*load_mode*/);
                         }
-                    } else {
-                        TTI_SFPSWAP(
-                            0,
-                            top_min ? p_sfpu::LREG1 : p_sfpu::LREG0,
-                            top_min ? p_sfpu::LREG0 : p_sfpu::LREG1,
-                            p_sfpswap::ALL_ROWS_MAX);
                     }
-                    bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(dst_offset, ld_dist);
+                    record_body = false;
                     datums_compared += 8;
                     if (ii == (inner_d - 1)) {
                         dst_cr += 2 * dist;
                         dst_offset = dst_cr;
+                        if (datums_compared < total_datums_to_compare) {
+                            // Run-to-run jump: re-base the Dst pointer at the next run's first row.
+                            set_dst_write_addr(dst_addr_offset + topk_dest_row_of_pos(dst_offset));
+                            TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                        }
                     } else {
                         dst_offset += 4;
+                        if ((dst_offset % FACE_R_DIM) == 0) {
+                            // Face skip inside a run: +16 rows beyond the body's +4. rwc_d is a
+                            // 4-bit field, so the 16-row step takes two INCRWCs of 8.
+                            TTI_INCRWC(0 /*rwc_cr*/, 8 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/);
+                            TTI_INCRWC(0 /*rwc_cr*/, 8 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/);
+                        }
                     }
                 }
             }
@@ -1495,6 +1611,9 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
         dst_addr_offset = 16;
         set_dst_write_addr(dst_addr_offset);
     }
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+    topk_replay_init = 0;  // slots 0..merge_body-1 hold the merge body: the next local sort / rebuild re-records
 }
 
 template <
@@ -1560,16 +1679,16 @@ inline void _bitonic_topk_rebuild(
                         while (datums_compared < total_datums_to_compare) {
                             // Groups of 8 datums being sorted at the same time
                             if constexpr (STABLE_SORT) {
-                                bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                 bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>();
-                                bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                 bitonic_topk_inc_x8_dest(64, false);
                             } else {
                                 if (init_rebuild) {
                                     load_replay_buf<Exec>(0, rebuild_win_ld8, [ld_offset] {
-                                        bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                        bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                         bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>();
-                                        bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                        bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                         bitonic_topk_inc_x8_dest(64, false);
                                     });
                                     init_rebuild = false;
