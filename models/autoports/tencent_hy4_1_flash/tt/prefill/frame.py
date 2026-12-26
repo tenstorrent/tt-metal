@@ -219,7 +219,8 @@ class Frame:
         return dram(self.m, x, PAGE), slot << 16
 
     def gather(self, name, mm, t):
-        """room for a matmul's weights at step t (p_m_w.cpp, M_STAGE); behind all other regions of that step"""
+        """room for a matmul's weights at step t (p_m_w.cpp, M_STAGE); behind all other regions of that step.
+        Not at 2048 tokens: slower there than step by step (o_proj 333 us instead of 306, matmul 1 106 instead of 93; at 128: 116 instead of 170, 42 of 45)"""
         assert mm.most <= 15, mm.most  # one transaction id each
         mm.stage = self.fit(name, mm.share, t, t)
 
@@ -378,7 +379,8 @@ class Oproj:
         self.tables = Tables(f, self.m, layer0, offs, lambda l, o: plan(l, ["o_proj"], 8, o))
         self.out = out + o
         self.end = f.region("out o bf16", self.out, o // 2, t + 1, t + 2)
-        f.gather("weights o", self.m, t)
+        if R < 64:
+            f.gather("weights o", self.m, t)
         self.glue = f.glue({i: [(0, self.m.rows[x] * self.m.cols, out, 4096, self.out, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m.rows[x]})
         self.out_at = S.mm_out(R, P, self.m.cols, "o_proj", self.out)
 
@@ -629,7 +631,8 @@ class Mlp:
         self.scratch = self.g1 - 2 * PAGE - 16 * 4096
         self.bias = -(-(cb1 + c) // 4096) * 4096  # one page: the biases of the core's router columns, loaded before matmul 1
         f.region("glue 1", self.g1, g1, 2, 3); f.region("bias", self.bias, PAGE, 0, 2); f.region("scratch 1", self.scratch, 2 * PAGE + 16 * 4096, 3, 3)  # fmt: skip
-        f.gather("weights 1", self.m1, 1)
+        if self.f.R < 64:
+            f.gather("weights 1", self.m1, 1)
         where, runs1 = {}, {}
         for i, (x, y) in enumerate(GRID):
             if not self.m1.rows[x]:
