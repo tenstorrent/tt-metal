@@ -218,7 +218,10 @@ tt::tt_fabric::Topology get_axis_topology(
             mesh_axis,
             mesh_view.shape());
         if (fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
-            mesh_axis_can_wrap = is_axis_straight(mesh_device, mesh_axis);
+            mesh_axis_can_wrap = true;
+        } else if (!is_axis_straight(mesh_device, mesh_axis)) {
+            mesh_axis_can_wrap =
+                fabric_config == (mesh_axis == 1 ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y);
         } else {
             // Fabric dims are fixed by the fabric definition: TORUS_X rings dim 1, TORUS_Y dim 0. Mesh axes come from
             // the opened mesh shape, which can be transposed or resized, so a mesh axis may lie along either fabric dim
@@ -240,8 +243,7 @@ tt::tt_fabric::Topology get_axis_topology(
             }
             const auto torus_config_for_mesh_axis =
                 fabric_dim == 1u ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
-            mesh_axis_can_wrap = fabric_dim.has_value() && fabric_config == torus_config_for_mesh_axis &&
-                                 is_axis_straight(mesh_device, mesh_axis);
+            mesh_axis_can_wrap = fabric_dim.has_value() && fabric_config == torus_config_for_mesh_axis;
         }
     }
 
