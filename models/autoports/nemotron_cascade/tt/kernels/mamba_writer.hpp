@@ -8,8 +8,18 @@ inline void mamba_pull(uint32_t peer, uint32_t src, uint32_t dst) {
         noc_async_read(peer_addr(peer, src), dst, 1024);
     } else {
         constexpr uint32_t size = 32 * BATCH_SIZE;
+#if MAMBA_PROBE & 2048
+        noc_async_read_one_packet_set_state(peer_addr(peer, src), size);
+        noc_async_read_one_packet_with_state(src, dst);
+        noc_async_read_one_packet_with_state(src + 512, dst + 512);
+#elif MAMBA_PROBE & 1024
+        const uint64_t addr = peer_addr(peer, src);
+        noc_async_read_one_packet(addr, dst, size);
+        noc_async_read_one_packet(addr + 512, dst + 512, size);
+#else
         noc_async_read(peer_addr(peer, src), dst, size);
         noc_async_read(peer_addr(peer, src + 512), dst + 512, size);
+#endif
     }
 }
 
@@ -154,6 +164,9 @@ inline void mixer(uint32_t core) {
     }
     cb_push_back(17, 2);
     const uint32_t conv = get_read_ptr(14);
+#ifdef MAMBA_DEFER_STATE
+    uint32_t save = 0;
+#endif
     cb_reserve_back(21, 32);
     if (core < ssm_workers) {
         const uint32_t buf = get_read_ptr(24);
@@ -187,9 +200,13 @@ inline void mixer(uint32_t core) {
                 stamp(12);
             }
             if (slots[2 * j] >= 0 && slots[2 * j + 1] >= 0) {
+#ifdef MAMBA_DEFER_STATE
+                save = slots[2 * j] + 1;
+#else
                 for (uint32_t t = 0; t < 4; ++t) {
                     noc_async_write_page(((slots[2 * j] + 1) * 32 + lane) * 4 + t, state, get_read_ptr(11) + 4096 * t);
                 }
+#endif
             }
             cb_wait_front(20, 1);
             mamba_transpose<false>(get_read_ptr(20), local + j * 32);
@@ -203,8 +220,10 @@ inline void mixer(uint32_t core) {
                 noc_async_write(y, peer_addr(lane, y), 32);
                 noc_async_write(y + 512, peer_addr(lane, y + 512), 32);
             }
+#ifndef MAMBA_DEFER_STATE
             noc_async_write_barrier();
             cb_pop_front(11, 4);
+#endif
         }
     }
     if (core < 48 || core < ssm_workers) {
@@ -218,6 +237,16 @@ inline void mixer(uint32_t core) {
     stamp(16);
     barrier(core);
     stamp(17);
+#ifdef MAMBA_DEFER_STATE
+    // Only one B1 carry per worker. Hold the source through the next
+    // grid barrier, letting its DRAM write run alongside the activation
+    // reads and grouped RMS. Slot zero remains reserved and immutable.
+    if (save) {
+        for (uint32_t t = 0; t < 4; ++t) {
+            noc_async_write_page((save * 32 + lane) * 4 + t, state, get_read_ptr(11) + 4096 * t);
+        }
+    }
+#endif
     if (!publish && core < 32) {
         for (uint32_t k = 0; k < 16; ++k) {
             const uint32_t i = (core & 16) + ((core + k) & 15);
@@ -252,6 +281,9 @@ inline void mixer(uint32_t core) {
     }
 #endif
     if (core < 32) {
+#ifdef MAMBA_DEFER_STATE
+        cb_pop_front(11, 4);
+#endif
         cb_pop_front(27, 1);
     }
     cb_push_back(5, 32);

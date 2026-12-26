@@ -34,3 +34,10 @@ constexpr uint32_t scan_norm_offset = 49;
 #else
 constexpr uint32_t scan_norm_offset = 0;
 #endif
+
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 512) && BATCH_SIZE == 1
+#define MAMBA_DEFER_STATE 1
+#endif
+#if defined(MAMBA_PROBE) && (MAMBA_PROBE & 4096)
+#define SCAN_NORM_GROUP 1
+#endif

@@ -244,6 +244,11 @@ def main():
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--all-layers", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument(
+        "--overlap-sweep",
+        action="store_true",
+        help="Compare deferred B1 carry, both two-face read methods and grouped RMS with a saved solo run.",
+    )
     parser.add_argument("--stagger", action="store_true")
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8, 16), default=1)
@@ -281,6 +286,17 @@ def main():
         or args.probe != [None]
     ):
         parser.error("Bucket sweep requires a solo layer-0 dump and 8..128 steps, without other probes")
+    if args.overlap_sweep:
+        if (
+            args.probe != [None]
+            or args.batch != 1
+            or args.bucket_sweep
+            or args.also_stagger
+            or not args.against
+            or args.dump
+        ):
+            parser.error("Overlap sweep requires --batch 1 --against <solo> with no other probes or dump")
+        args.probe = [25 | extra for extra in (0, 512, 1024, 2048, 4096, 5120, 4608, 5632, 6656)]
     torch.set_num_threads(2)
     dev = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
