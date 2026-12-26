@@ -113,11 +113,7 @@ inline bool straddles(Range r, uint32_t u, uint32_t C) {
 // for their sums, and the reads already hide behind the compute; with fewer blocks the rows' own orders spread the work better.)
 // Idle rows, at the end of a group, stay alone. The rows u .. unit_end(l, u) - 1 are served together.
 constexpr uint32_t UNIT = 4;
-#if defined(T_NO_SHARE)
-inline bool shares(uint32_t, uint32_t) { return false; }
-#else
 inline bool shares(uint32_t l, uint32_t u) { return GROUPS && !idle(u) && is_global(l) && position(leader(u)) / BLOCK >= SDPA; }
-#endif
 inline uint32_t logical(uint32_t P, uint32_t l, uint32_t u) { return (P - 4 * (shares(l, u) ? u - (u - leader(u)) % UNIT : u)) & (SDPA - 1); }
 inline uint32_t unit_end(uint32_t l, uint32_t u) {
     uint32_t e = u + 1;

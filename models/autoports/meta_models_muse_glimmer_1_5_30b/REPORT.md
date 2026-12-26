@@ -9,6 +9,7 @@ Work in progress; the gates table goes here.
 | b1 | 629671f6e64 | 22/22 | see its scan | not run | - | the pass of `presence_penalty` on `repeat_trap` hung on one near-tie, see below |
 | b2 | 1827db0b410 | **21/22** | 8/10 [49.0, 94.3] | 2/2 raw, not valid (harness fault) | 70.2 tok/s, first token 45 ms | |
 | b3 | 79feb21b193 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited; no request flagged | 70.3 tok/s, first token 31 ms | ring prefill, attention at HiFi3; determinism probe passed; wrong with several users beyond ~60 blocks per core, see Defects |
+| b4 | a4aa43b23a0 | not run | not run | not run | 100.1 tok/s, first token 48 ms | speculation on by default; **determinism probe failed** (2 of 9 batched requests differ from solo), stopped after the mixed load; not kept |
 
 b3, 1 user, nothing cached: first token at 2048 / 8192 / 32768 tokens in 256 ms / 1.06 s / 4.69 s. Mixed load, 32768-token prompts arriving:
 one at a time beside 15 users: 20.5 tokens/s per running user, worst 5 s 5.6, longest gap 0.70 s, first token of the arrivals 5.3 s; four at
@@ -33,6 +34,13 @@ Class: the test asks more than the API promises on this text. It still counts as
   (tests/test_deep.py, 752b095d255) 16 users at 4K and 32K were right; at 131K all 16 rows were wrong and changed from run to run, and with 4 users
   4 of 16 rows at 300K and all at 700K. None of the earlier checks held several users that deep; the gated evals would have. After the fix the lanes of
   1, 4 and 16 rows give the same bits in all seven cases, up to 1M tokens. The test is part of the check set for every build.
+- **Wrong text with speculation and 4 users far into their contexts, build b4** (found by the served probe 2026-12-26 05:57Z; b4 was not kept). The attention
+  multiplied exp(score) by a 0/1 mask, and inf * 0 is NaN. Shown: on the same 8 seeds (tests/spec_kv_diff.py) 7 of 24 trials went wrong with the
+  multiplied mask and 0 of 16 with zeros written instead; the stored K, V before the first wrong row were right. Inferred from the code, not observed
+  directly: the infinite score comes from a masked row that one core reads while the core of the group's last row is writing it back. Earlier
+  checks missed it: test_speculator stays below 4096 tokens and test_verify runs every case once. tests/test_spec_deep.py is now in the check set.
+- Reads were counted as landed without waiting for the read command buffer, against the rule in tt-metal's dataflow_api.h (decode streams, prefill weights,
+  KV reads, fabric). No failure was traced to it (2 of 8 trials above still failed with only this fixed); corrected in ecc99491f32.
 - A request group whose last rows are idle did not store its new K, V in block 0 (positions below 128). Not reachable from the server; fixed in 34d0fe80ae8.
 
 ## Faults found in the setup
@@ -85,3 +93,4 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
 - current item: serve build b3 with the ring prefill | started: 2026-12-26T03:46Z
 - current item: DFlash-2 speculation, drafter program and served path | started: 2026-12-26T03:58Z
 - current item: serve build b4 with speculation, all short checks | started: 2026-12-26T05:43Z
+- current item: wrong text in build b4 (speculation, 4 users far into their contexts) | started: 2026-12-26T06:03Z

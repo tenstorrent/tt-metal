@@ -84,7 +84,8 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
                     exp_tile<false>(i, TOP);
                 }
                 if ((mask_first && b == 0) || (mask_last && b == k - 1)) {
-#if defined(T_DROP)  // write the zeros: exp may be inf where a masked token's K is stale or half written, and inf * 0 is NaN
+                    // Zeros are written, not multiplied in: while the core of a group's last row writes the tail block back, another row's
+                    // core may read a new row half written; that row is masked here, but its exp can be inf, and inf * 0 is NaN.
                     cb_wait_front(d::MASK, 4);
                     drop_columns_init();
                     const bool low = mask_first && b == 0, high = mask_last && b == k - 1;
@@ -97,15 +98,6 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
                             drop_columns(i, keep1 > 32 * i ? keep1 - 32 * i : 0, 32);
                         }
                     }
-#else
-                    cb_wait_front(d::MASK, 4);
-                    copy_from(d::MASK);
-                    for (uint32_t i = 0; i < 4; ++i) {
-                        copy_tile(d::MASK, i, 4);
-                        sfpu_mul_bcast_row_init();
-                        sfpu_mul_bcast_row(i, 4);
-                    }
-#endif
                     cb_pop_front(d::MASK, 4);
                 }
                 tile_regs_commit();

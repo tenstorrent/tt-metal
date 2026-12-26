@@ -39,11 +39,7 @@ struct Stream {
     // (noc_async_read_barrier_with_trid in dataflow_api.h does the same).
     FORCE_INLINE bool retire() {
         const uint32_t t = tid0 + (n_done % window);
-#if defined(T_OLD_POLL)  // tests: what builds up to b4 did
-        if (n_done == n_issued || !ncrisc_noc_read_with_transaction_id_flushed(on[t], t)) {
-#else
         if (n_done == n_issued || !noc_cmd_buf_ready(on[t], read_cmd_buf) || !ncrisc_noc_read_with_transaction_id_flushed(on[t], t)) {
-#endif
             return false;
         }
         *get_cb_tiles_received_ptr(cb) += units[t];  // the CB's own write pointer is not used (pos is)
