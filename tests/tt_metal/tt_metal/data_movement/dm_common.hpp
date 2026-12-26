@@ -10,6 +10,7 @@
 // #include "device_fixture.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tuple>
+#include "impl/metal2_host_api/helpers.hpp"
 
 namespace tt::tt_metal::unit_tests::dm {
 
@@ -44,6 +45,14 @@ CoreCoord fit_grid_size(distributed::MeshDevice& mesh_device, CoreCoord start, C
 
 // `start`, moved toward the origin where needed so a grid of `size` starting there fits in the device's worker grid
 CoreCoord fit_grid_start(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size);
+
+// DM0 and DM1 are reserved on Quasar, so user DM kernels run on DM2..DM7
+constexpr uint32_t kFirstUserDm = QUASAR_RESERVED_DM_CORES_PER_NODE;
+constexpr uint32_t kNumUserDms = QUASAR_USER_DM_CORES_PER_NODE;
+
+// Fails the current test unless the marker word at `marker_addr` on `core` reads `dm` (0xFFFFFFFF: never ran)
+void expect_kernel_ran_on_dm(
+    distributed::MeshDevice& mesh_device, const CoreCoord& core, uint32_t marker_addr, uint32_t dm);
 
 }  // namespace tt::tt_metal::unit_tests::dm
 

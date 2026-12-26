@@ -94,6 +94,13 @@ inline __attribute__((always_inline)) void write_cached_fast_flush(
 }  // namespace
 
 void kernel_main() {
+    // Only the thread the host picked runs, and it records which DM it is. Both are runtime args, so one build
+    // serves every target.
+    if (get_my_thread_id() != get_arg(args::target_thread_id)) {
+        return;
+    }
+    *reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + get_arg(args::marker_addr)) =
+        internal_::get_hw_thread_idx();
     std::uint32_t base_addr = get_arg(args::base_addr);
     std::uint32_t size_bytes = get_arg(args::size_bytes);
     std::uint32_t mode = get_arg(args::write_path);  // 0=unc 1B, 1=unc 8B, 2=cached range, 3=cached fast
