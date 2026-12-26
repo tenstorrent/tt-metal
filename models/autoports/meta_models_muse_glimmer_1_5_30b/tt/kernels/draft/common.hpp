@@ -14,11 +14,11 @@ constexpr uint32_t R = ROWS, STREAMS = 26, HC = 8, HT = 208, FC = 6, FT = 156, T
 constexpr uint32_t TB16 = R * 64, TB32 = R * 128, NAR_B = STAGE_B * (2 * LAYERS - (HALVES == 1)), NAR = STAGE_A + NAR_B;  // all-reduces per launch
 // ---- CBs
 constexpr uint32_t A16 = 0, F32 = 1, T16 = 2;     // the arena as R x 32 bf16 / fp32 and 32 x 32 bf16 tiles
-constexpr uint32_t KV = 4;                        // SDPA cores: K, V blocks, bfp8, [5 layers][4 blocks][32 tiles]
+constexpr uint32_t KV = 4;                        // SDPA cores: 20 K, V blocks of 32 bfp8 tiles (slot())
 constexpr uint32_t P8 = 5;                        // stream cores: 4 bfp8 16 x 32 tiles, context k or v
 constexpr uint32_t E4 = 6;                        // stream cores: 16 bfp4 tiles: channel group -> its 16 channels, for side 0 and side 1
 constexpr uint32_t O16 = 7, O32 = 13;             // owners: the arena as 16 x 32 bf16 / fp32 tiles
-constexpr uint32_t T_ACT = 8, T_EV = 9, T_OUT = 10, T_IN = 11, T_KV = 12;  // tokens: activations landed; events to / from compute; pack -> unpack
+constexpr uint32_t T_ACT = 8, T_EV = 9, T_OUT = 10, T_IN = 11, T_KV = 12, T_FREE = 14;  // tokens: activations landed; events to / from compute; pack -> unpack; blocks of a layer landed, done with
 constexpr uint32_t SUM = 15, INV_OUT = 17;        // root
 constexpr uint32_t RING = 18, WA = 19, WM = 20, WH = 25;
 // ---- arena, in units of TB16 (byte offset = value * TB16)
@@ -37,8 +37,11 @@ constexpr uint32_t P_Q = 0, P_K = 4, P_ROPE = 8, P_E = 16, P_GM = 17, P_Z = 18, 
 constexpr uint32_t P_V32 = 240, P_K32 = P_V32 + 4 * 2048 / TB16;  // 4 x 32 x 32 bf16 tiles each
 constexpr uint32_t NS = 24;                       // SDPA cores per KV head
 // SDPA core (may lie in the strips: the first 400 units are not its own)
-constexpr uint32_t S_CTX = 400, S_MASK = 424, S_E = 440, S_OUT = 456;  // [5 layers][k, v][4 bfp8 tiles] | [4][4] | [4][4] | [4 heads][5]
-constexpr uint32_t KVB = 34816, BLOCK = 128, WINDOW = 2048, MAXG = 4, P8B = ROWS * 34, SDPA_T = 64;
+constexpr uint32_t S_CTX = 400, S_MASK = 424, S_E = 448, S_OUT = 472;  // [5 layers][k, v][4 bfp8 tiles] | [MAXB][4] | [MAXB][4] | [4 heads][5]
+constexpr uint32_t KVB = 34816, BLOCK = 128, WINDOW = 2048, P8B = ROWS * 34, SDPA_T = 64;
+constexpr uint32_t SPAN = (WINDOW - 1 + BLOCK - 2) / BLOCK + 1;      // most blocks a group's context touches
+constexpr uint32_t KV_SLOTS = 20, GROUPS = 8, MAXB = 6, DEEP = 3;  // with more than 4 groups: groups, blocks of a layer on a core, layers held at once
+static_assert(SPAN <= NS && (GROUPS * SPAN + NS - 1) / NS <= MAXB && DEEP * MAXB <= KV_SLOTS && 5 * 4 <= KV_SLOTS);
 // rope core
 constexpr uint32_t R_TAB = 0, R_OUT = 32, R_TMP = 48;  // [2 sets][8] fp32: cos A x 2, sin A x 2, cos B x 2, sin B x 2 | [2][4] fp32 | rows
 // row owner (bytes): [8 blocks][26 streams][16] row maxima | its row of the selector projection, 8 fp32 tiles | the four chips' lists |
@@ -72,6 +75,7 @@ constexpr uint32_t F_PEER = 180;  // hub 0: + chip
 constexpr uint32_t F_NEXT = 184;  // walk core: + row
 constexpr uint32_t F_QALL = 212;  // every core: queries of all heads landed
 constexpr uint32_t F_TMP = 200;   // + RISC slot: sources of flags
+constexpr uint32_t F_PAGE = 213;  // SDPA: + block (MAXB): its page in the cache, from BRISC to NCRISC
 constexpr uint32_t INPUTS = 3584; // byte offset: verified positions, next positions, tokens, leaders, starts: 16 words each
 constexpr uint32_t MARKS = 3904;  // byte offset: 3 x 64 words, in test builds (MARKED) only
 
@@ -96,12 +100,6 @@ inline uint32_t launch() {
 }
 // a counter's value before launch n: `b` per launch from stage B, `a` more from stage A
 inline uint32_t counted(uint32_t n, uint32_t b, uint32_t a) { return (n - 1) * b + with_a * a; }
-inline void await_inputs(uint32_t n) {
-    while (static_cast<int32_t>(*raw(F_POS) - n) < 0) {
-        asm volatile("fence");
-    }
-    asm volatile("fence");
-}
 inline int32_t input(uint32_t k, uint32_t r) { return reinterpret_cast<volatile int32_t*>(SYNC + INPUTS)[16 * k + r]; }
 inline int32_t vpos(uint32_t r) { return input(0, r); }
 inline int32_t npos(uint32_t r) { return input(1, r); }
@@ -109,13 +107,28 @@ inline uint32_t token_of(uint32_t r) { return input(2, r); }
 inline uint32_t leader(uint32_t r) { return input(3, r); }
 inline uint32_t starts(uint32_t r) { return input(4, r); }
 inline bool is_leader(uint32_t r) { return leader(r) == r; }
+inline bool crowded = false;  // more than 4 groups, idle ones included, led by rows q * R / GROUPS
+inline void look() {
+    uint32_t n = 0;
+    for (uint32_t r = 0; r < R; ++r) {
+        n += is_leader(r);
+    }
+    crowded = n > 4;
+}
+inline void await_inputs(uint32_t n) {
+    while (static_cast<int32_t>(*raw(F_POS) - n) < 0) {
+        asm volatile("fence");
+    }
+    asm volatile("fence");
+    look();
+}
 // context of the group led by row g: positions [from, to), blocks lo .. lo + n - 1
 struct Ctx {
     uint32_t from, to, lo, n;
 };
 inline Ctx context(uint32_t g) {
     const int32_t a = npos(g);
-    if (!is_leader(g) || a <= 0) {
+    if (!is_leader(g) || a <= 0 || (crowded && g * GROUPS % R)) {
         return {0, 0, 0, 0};
     }
     uint32_t from = a > static_cast<int32_t>(WINDOW) - 1 ? a - (WINDOW - 1) : 0;
@@ -125,15 +138,18 @@ inline Ctx context(uint32_t g) {
     }
     return {from, static_cast<uint32_t>(a), from / BLOCK, (a - 1) / BLOCK - from / BLOCK + 1};
 }
-// block j of group g is on SDPA core (j + rot(g)) % NS of each KV head
-inline uint32_t rot(uint32_t g) { return g * NS / R; }
-inline uint32_t sdpa_of(uint32_t g, uint32_t j) { return (j + rot(g)) % NS; }
+// Block j of group g is on SDPA core (j + turn(c, g)) % NS of each KV head: at most one block of a group on a core. More than 4 groups lie
+// end to end, SPAN places each, so that no core gets more than MAXB, wherever the contexts are.
+inline uint32_t turn(const Ctx& c, uint32_t g) { return crowded ? (g * GROUPS / R * SPAN + NS - c.lo % NS) % NS : g * NS / R; }
+inline uint32_t sdpa_of(const Ctx& c, uint32_t g, uint32_t j) { return (j + turn(c, g)) % NS; }
+// where block b of a core's blocks of layer l is in KV: all 5 layers at once, or with more than 4 groups DEEP of them (sdpa_b.cpp)
+inline uint32_t slot(uint32_t l, uint32_t b) { return crowded ? l % DEEP * MAXB + b : 4 * l + b; }
 // the block of group g on core i, or -1
 inline int32_t block_on(const Ctx& c, uint32_t g, uint32_t i) {
     if (!c.n) {
         return -1;
     }
-    const uint32_t o = (i + 2 * NS - rot(g) - c.lo % NS) % NS;
+    const uint32_t o = (i + 2 * NS - turn(c, g) - c.lo % NS) % NS;
     return o < c.n ? static_cast<int32_t>(c.lo + o) : -1;
 }
 inline uint32_t blocks_on(uint32_t i) {

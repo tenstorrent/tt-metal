@@ -201,7 +201,7 @@ class Generator:
     prefill_align = L.BLOCK
     fabric_config = FABRIC
     # speculation: rows of a lane -> (request groups it can hold, ms per cycle at a position of the longest one, measured: DESIGN.md)
-    spec_lanes = {16: ((1, 2, 4), ((4096, 20.1), (32768, 20.6), (131072, 25.0), (1048576, 56.0))),
+    spec_lanes = {16: ((1, 2, 4, 8), ((4096, 20.1), (32768, 20.6), (131072, 25.0), (1048576, 56.0))),
                   8: ((1, 2), ((4096, 17.8), (32768, 17.9), (131072, 20.0), (1048576, 36.0)))}  # fmt: skip
 
     @classmethod

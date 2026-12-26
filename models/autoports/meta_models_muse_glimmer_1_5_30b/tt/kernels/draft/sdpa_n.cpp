@@ -7,7 +7,7 @@
 void kernel_main() {
     const uint32_t x = get_arg_val<uint32_t>(0), i = get_arg_val<uint32_t>(1), n = d::launch();
     d::await_inputs(n);
-    uint32_t nb = 0, group[d::MAXG], block[d::MAXG];
+    uint32_t nb = 0, group[d::MAXB], block[d::MAXB];
     for (uint32_t g = 0; g < ROWS; ++g) {
         const int32_t j = d::is_leader(g) ? d::block_on(d::context(g), g, i) : -1;
         if (j >= 0) {
@@ -41,7 +41,7 @@ void kernel_main() {
     const auto complete = [&](uint32_t l) {  // the verified rows into layer l's blocks, here and in DRAM
         d::take(d::T_KV);
         for (uint32_t b = 0; STAGE_A && b < nb; ++b) {
-            const uint32_t blk = kv + (4 * l + b) * d::KVB, p = *d::word(d::F_TMP + 8 + b);
+            const uint32_t blk = kv + d::slot(l, b) * d::KVB, p = *d::word(d::F_PAGE + b);
             const uint64_t dram = get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(2 + l) + p / 8 * d::KVB);
             bool waited = false;
             uint32_t touched = 0;
@@ -74,6 +74,10 @@ void kernel_main() {
             }
         }
         d::push(d::T_EV);
+        if (!STAGE_B || l >= LAYERS) {
+            noc_async_writes_flushed();
+            d::push(d::T_FREE);
+        }
     };
     complete(0);  // the later layers' while the queries of the layer before them are on their way: layer 0 must not wait for five
     d::mark(0);
@@ -90,6 +94,7 @@ void kernel_main() {
                 noc_async_write(d::addr(d::S_OUT + 5 * o), get_noc_addr(px, py, d::addr(d::P_SLOT + 5 * i)), i5);
                 d::flag(px, py, d::F_R + i, it);
             }
+            d::push(d::T_FREE);  // the compute kernel has read layer l's blocks, and flag() has seen the rows' writes leave
             d::mark(1 + l);
             if (l + 1 < 5) {
                 complete(l + 1);

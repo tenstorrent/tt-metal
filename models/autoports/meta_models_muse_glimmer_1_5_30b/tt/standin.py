@@ -83,7 +83,7 @@ def _fabric():
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = 32
-    spec_lanes = {16: ((1, 2, 4), ((0, 21.5),)), 8: ((1, 2), ((0, 17.4),))}
+    spec_lanes = {16: ((1, 2, 4, 8), ((0, 21.5),)), 8: ((1, 2), ((0, 17.4),))}
     fabric_config = _fabric()
 
     @classmethod

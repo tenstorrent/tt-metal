@@ -31,9 +31,15 @@ head h (4 tiles, 16 rows) go to the prep core of head h.
 k, v of layer s / 4, kind s % 4 (K of head 2c, of 2c + 1, V, V) on streams 0-19. K: RMS norm, gain, RoPE at the verified positions on the
 stream core itself; 1 / rms(c) enters after the matmul. bfp8 rows go to the SDPA cores that hold their blocks (22 KB for the 5 layers).
 **Context K, V.** Block j of group g (KV head x of the chip) is on SDPA core x * 24 + (j + 6 g) % 24. All its blocks of the 5 layers are read
-into L1 at the start of the launch (at most 4 per layer, 680 KB), the core that holds the rows' block puts the new rows in, writes the
+into L1 at the start of the launch (at most 4 per layer, 680 KB; 5 to 8 groups: see below), the core that holds the rows' block puts the new rows in, writes the
 touched tiles back and then serves the 5 layers from L1. Only rows below the group's next anchor are written: rejected rows are never
 read, so storing them buys nothing (interface point 2 allows it).
+With more than 4 groups (8 of 2 rows) the groups lie end to end on the 24 cores, 17 places each (the most blocks a window touches), so no
+core gets more than ceil(8 x 17 / 24) = 6 blocks of a layer wherever the contexts are (tests/test_draft_blocks.py goes over all of them, with
+the kernels' own header). The same 20 places then hold 3 layers of 6; layers 3 and 4 are read when layers 0 and 1 are done with. With up to 4
+groups nothing changed. Until 2026-12-26 the 8 groups had the placement of 4: up to 8 blocks on a core with room for 4, which overwrote its
+neighbours in L1; the boards hung. A group's sum over the cores is rounded by which cores are added in pairs: with more than 4 groups the
+pairs are fixed (prep_c.cpp), so a request's drafts do not depend on the others'; with up to 4 they can, in the last bits.
 **Stage B**, one half layer (attention; feed-forward the same with gate, up, down):
 1. x (bf16, not normalized) to all strips, row sums of squares to the root -> 1 / rms.
 2. Convolution kernels d = x @ KP (2 columns per stream core: exactly its own 16 channel groups x 2 sides x 2 taps), times 1 / rms.

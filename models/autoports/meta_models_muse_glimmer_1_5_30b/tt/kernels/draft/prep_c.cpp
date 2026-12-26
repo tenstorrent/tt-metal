@@ -9,11 +9,16 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::T16, d::A16);
     d::await_inputs(d::launch());
     uint32_t part[d::NS + 1], np = 0;
+    // The rounding of the sum depends on which parts are added in pairs. With more than 4 groups cores 2 k and 2 k + 1 are a pair, zeros
+    // where one has no block, so that a group's sum does not depend on the others; with up to 4 it can, in the last bits.
     for (uint32_t i = 0; i < d::NS; ++i) {
         if (d::blocks_on(i)) {
             part[np++] = d::P_SLOT + 5 * i;
+        } else if (d::crowded && d::blocks_on(i ^ 1)) {
+            part[np++] = d::P_Z;
         }
     }
+    const auto tile = [&](uint32_t i, uint32_t t) { return i < np && part[i] != d::P_Z ? part[i] + t : d::P_Z; };
     part[np++] = d::P_SLOT + 5 * d::NS;  // the block itself
     const uint32_t q = d::Q + 4 * h, v32 = d::P_V32 * d::TB16 / 2048, k32 = d::P_K32 * d::TB16 / 2048;
     c::take(d::T_EV);
@@ -81,7 +86,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < np; i += 2) {
             add_init(d::A16, d::A16, i > 0);
             for (uint32_t t = 0; t < 5; ++t) {
-                add_tiles(d::A16, d::A16, part[i] + t, i + 1 < np ? part[i + 1] + t : d::P_Z, t);
+                add_tiles(d::A16, d::A16, tile(i, t), tile(i + 1, t), t);
             }
         }
         recip_tile_init();

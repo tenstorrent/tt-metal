@@ -139,7 +139,7 @@ void send_context(uint32_t n) {
         if (!d::stored(r)) {
             continue;
         }
-        const uint32_t i = d::sdpa_of(d::leader(r), d::vpos(r) / d::BLOCK);
+        const uint32_t g = d::leader(r), i = d::sdpa_of(d::context(g), g, d::vpos(r) / d::BLOCK);
         if (done >> i & 1) {
             continue;
         }

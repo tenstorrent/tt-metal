@@ -23,7 +23,7 @@ NS = 24  # SDPA cores per KV head
 PREP = [(3, h) for h in range(8)]  # one per q head
 ROPE, WALK = (4, 0), (5, 9)
 F32_CBS = (1, 13, 15, 17)  # unpacked straight to fp32 DEST
-UNITS = dict(stream=576, hub=608, prep=400, sdpa=476, rope=80)  # arena sizes, units of a bf16 tile of R rows (common.hpp)
+UNITS = dict(stream=576, hub=608, prep=400, sdpa=492, rope=80)  # arena sizes, units of a bf16 tile of R rows (common.hpp)
 
 
 def checkpoint() -> dict:
@@ -176,7 +176,7 @@ class Draft:
         tok = lambda cores: [cb(64, cores, fd(i, ttnn.uint8, 16)) for i in (8, 9, 10, 11, 12)]  # noqa: E731
         for cores in (*roles.values(), self.owners):
             tok(cores)
-        cb(20 * D.KVB, self.sd, fd(4, ttnn.bfloat8_b, 1088, t32r))
+        cb(64, self.sd, fd(14, ttnn.uint8, 16)), cb(20 * D.KVB, self.sd, fd(4, ttnn.bfloat8_b, 1088, t32r))
         cb(t32, [D.HUBS[0]], fd(17, ttnn.float32, t32, td))
         cb(4 * 544, self.st, fd(5, ttnn.bfloat8_b, 544, to))
         cb(16 * 576, self.st, fd(6, ttnn.bfloat4_b, 576, t32r))
