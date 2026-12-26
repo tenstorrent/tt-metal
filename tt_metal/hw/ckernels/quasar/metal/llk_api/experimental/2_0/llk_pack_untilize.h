@@ -33,7 +33,8 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
         !narrow_row && !dense && row_num_datums == TILE_C_DIM,
         "pack_untilize (Quasar 2.0): narrow_row / dense / partial rows are not supported.");
     static_assert(
-        ckernel::experimental::llk_pack_format<OUT_DESC.format, is_fp32_dest_acc_en>(),
+        ckernel::experimental::llk_pack_format<OUT_DESC.format, is_fp32_dest_acc_en>() &&
+            !is_mx_format(OUT_DESC.format),
         "pack_untilize (Quasar 2.0): output Float16_b, or Float32 at a 32-bit Dest.");
     constexpr bool strided = _llk_pack_untilize_is_strided_(OUT_DESC.shape);
     static_assert(

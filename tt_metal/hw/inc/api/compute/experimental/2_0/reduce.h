@@ -22,7 +22,8 @@ namespace experimental {
 // (experimental::pack_tile); the packer edge mask is programmed here by reduce_init.
 // Quasar: reduce_init programs the data (Unp0) / scaler (Unp1) / output (Pack0) buffer descriptors at the operands'
 // bases, their formats and MOPs, and the one-tile pack to out; call it before every reduce (re-init after any other
-// op). The next pack init clears the reduce edge mask. Float16_b data and scaler; output as pack_init. No MIN.
+// op). The next pack init clears the reduce edge mask. Data and scaler: Float16_b, Float32 or an 8-bit MX format,
+// each its own (unpacked to Float16_b, a Float32 at a 32-bit Dest to Tf32); output as pack_init. No MIN.
 
 // clang-format off
 /**
@@ -84,11 +85,12 @@ ALWI void reduce_tile(
     SAN_HOOK(unsupported());
     static_assert(is_legal_tile_shape(DS), "reduce_tile: illegal data tile shape.");
     static_assert(is_legal_tile_shape(SS), "reduce_tile: illegal scaler tile shape.");
-    // REDUCE_ROW for any pool other than MAX physically swaps the SrcA/SrcB byte streams in the LLK, but the
-    // src-register formats are programmed once at compute_kernel_hw_startup and not re-derived here -- so the
-    // swap only produces correct results when the data and scaler share one L1 format.
+    // REDUCE_ROW for any pool other than MAX physically swaps the SrcA/SrcB byte streams in the LLK. Blackhole: the
+    // src-register formats are programmed once at compute_kernel_hw_startup and not re-derived here, so the swap only
+    // produces correct results when the data and scaler share one L1 format. Quasar: any pair (reduce_init programs
+    // the swapped formats).
     static_assert(
-        !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || DF == SF,
+        !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || llk_reduce_swap_formats<DF, SF>(),
         "reduce_tile: REDUCE_ROW (non-MAX) swaps SrcA/SrcB, so data and scaler must have the same data format.");
     LLK_CHECK_INIT_BASE(UNPACK, UNP0, data);
     LLK_CHECK_INIT_BASE(UNPACK, UNP1, scaler);

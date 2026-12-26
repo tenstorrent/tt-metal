@@ -11,7 +11,8 @@
 //
 // Register formats are the L1 format (no Quasar format-derivation table exists on device yet), so 2.0 operands are
 // Float16_b, plus Float32 where it never enters SrcA/SrcB: unpack-to-dest copy and pack, at a 32-bit Dest. With a
-// 32-bit Dest the packer reads Float32. Float16 is not supported: with one 16-bit float format, a 16-bit Dest always
+// 32-bit Dest the packer reads Float32. FPU operands and the pack also take the 8-bit MX formats (Src and Dest hold
+// Float16_b for them). Float16 is not supported: with one 16-bit float format, a 16-bit Dest always
 // holds the output format the packer reads.
 
 #include <cstdint>
@@ -103,16 +104,24 @@ constexpr bool llk_input_format() {
     return llk_fpu_operand_format<F, is_fp32_dest_acc_en>();
 }
 
-// Pack output formats: Float16_b, or Float32 at a 32-bit Dest.
+// Pack output formats: Float16_b, the 8-bit MX formats, or Float32 at a 32-bit Dest.
 template <DataFormat F, bool is_fp32_dest_acc_en>
 constexpr bool llk_pack_format() {
-    return F == DataFormat::Float16_b || (is_fp32_dest_acc_en && F == DataFormat::Float32);
+    return F == DataFormat::Float16_b || F == DataFormat::MxFp8R || F == DataFormat::MxFp8P ||
+           F == DataFormat::MxInt8 || (is_fp32_dest_acc_en && F == DataFormat::Float32);
 }
 
 // A block of `ntiles` Dest tiles fits one Dest section.
 template <bool is_fp32_dest_acc_en, std::uint32_t ntiles>
 constexpr bool llk_block_fits_dest() {
     return ntiles <= trisc::get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, trisc::DstTileShape::Tile32x32>();
+}
+
+// Data / scaler L1 formats of a reduce that swaps its Src registers (row SUM / AVG): any pair, the reduce init
+// programs each Src register with the format of the operand that lands in it.
+template <DataFormat DF, DataFormat SF>
+constexpr bool llk_reduce_swap_formats() {
+    return true;
 }
 
 // Matmul in0 / in1 tile-shape pair and output block the LLK supports.
@@ -131,10 +140,14 @@ constexpr DataFormat src_format(const DataFormat f, const bool en_32bit_dest) {
     return is_mx_format(f) ? DataFormat::Float16_b : f;
 }
 
-/** @brief Packer input (Dest) format: Float32 with a 32-bit Dest, else the L1 format. */
+/** @brief Packer input (Dest) format: Float32 with a 32-bit Dest, else the L1 format (Float16_b for an MX output:
+ * the packer converts). */
 template <LLKMemDescriptor D, bool EN_32BIT_DEST>
 constexpr DataFormat pack_src_format() {
-    return EN_32BIT_DEST ? DataFormat::Float32 : D.format;
+    if (EN_32BIT_DEST) {
+        return DataFormat::Float32;
+    }
+    return is_mx_format(D.format) ? DataFormat::Float16_b : D.format;
 }
 }  // namespace llk_detail
 
