@@ -192,14 +192,41 @@ precision. The spread comes from that program with the partial sums added in rev
 | 32K, reversed at leaders / prep cores / both | 2080 | 0.00143 / 0.00154 / 0.00142 | 0.00587 / 0.00615 / 0.00568 | 99.09 / 99.09 / 98.94 |
 
 Rule at 32K: KL mean at most 0.00154, p95 at most 0.00615, top-1 at least 98.94 %; the test cannot resolve less. Beyond that, compare with the
-reference position by position and find the cause. At short positions no such spread was measured: a value worse than the reference needs that
+reference position by position and find the cause. At short positions the spread is known from one sample only (table below): a value worse than the reference needs that
 paired comparison (32-position blocks resampled; the attention in 8-row tiles: p95 +0.0002, interval -0.0005 to +0.0006).
 
-| exp of the attention, products in halves | 32K KL mean | p95 | top-1 % | 16 rows at 4K / 32K / 131K | speculation lane |
+KL mean / p95 / top-1 % by the exp of the attention. "Reversed" is the program before the 8-row tiles with its partial sums added in reversed order
+at the leaders and the prep cores: exact exp, so what it changes is chance. Its short row is one sample: the order at the prep cores changes nothing there.
+
+| | exp cycles, 4 tiles | bf16 results unlike the exact exp's | short, 5443 | 32K, 2080 | 131K, 4075 |
 |---|---|---|---|---|---|
-| cubic, relative error 1e-4 (built) | 0.00145 | 0.00597 | 99.09 | 16.59 / 20.10 / 31.27 | 16.93 / 17.69 / 20.79 |
-| quartic, 1e-5 | 0.00140 | 0.00620 | 99.13 | 16.58 / 20.11 / 31.28 | 16.94 / 17.72 / 20.92 |
-| LLK's exp in fp32 | 0.00125 | 0.00511 | 99.13 | not measured | not measured |
+| before the 8-row tiles (exact exp) | | 0 | 0.00258 / 0.00552 / 98.92 | 0.00135 / 0.00551 / 99.09 | 0.00147 / 0.00589 / 99.07 |
+| the same, reversed | | 0 | 0.00282 / 0.00567 / 98.88 | 0.00142 / 0.00568 / 98.94 | 0.00141 / 0.00591 / 99.04 |
+| 8-row tiles, LLK's exact exp | 1076 | 0 | 0.00288 / 0.00527 / 98.90 | 0.00125 / 0.00511 / 99.13 | 0.00141 / 0.00593 / 99.04 |
+| 8-row tiles, cubic (5c29791abac) | 493 | 0.95 % | 0.00240 / 0.00573 / 98.97 | 0.00145 / 0.00597 / 99.09 | 0.00142 / 0.00601 / 98.99 |
+| 8-row tiles, quartic in 14 instructions (this code) | 493 | 0.02 %, by 1 ulp | 0.00302 / 0.00611 / 98.93 | 0.00142 / 0.00550 / 99.18 | 0.00142 / 0.00588 / 99.02 |
+
+p95 by range at 131K (positions in K; the first two ranges are the same tokens as in the 32K test):
+
+| | 8-12 | 12-24 | 31-49 | 49-82 | 82-123 | 123-160 | above the first row |
+|---|---|---|---|---|---|---|---|
+| before the 8-row tiles | 0.00356 | 0.00416 | 0.00651 | 0.00374 | 0.01003 | 0.00668 | |
+| the same, reversed | 0.00430 | 0.00466 | 0.00702 | 0.00477 | 0.01052 | 0.00629 | 5 of 6 |
+| LLK's exact exp | 0.00361 | 0.00427 | 0.00680 | 0.00411 | 0.01023 | 0.00648 | 5 of 6 |
+| cubic | 0.00388 | 0.00500 | 0.00716 | 0.00456 | 0.01092 | 0.00688 | 6 of 6 |
+| quartic | 0.00434 | 0.00402 | 0.00595 | 0.00458 | 0.01056 | 0.00621 | 3 of 6 |
+
+So "no range above the program before" is a bound that the exact exp misses as well; these texts do not separate the exps. On the short text the quartic
+is the highest of the five in mean and p95; paired with the exact exp: mean +0.00013 (-0.00033 to +0.00078), p95 +0.00084 (+0.00007 to +0.00128),
+and the reversed order against the same exact exp: p95 +0.00040 (+0.00007 to +0.00128). Most of the mean comes from one text (agent_jinja).
+Times of cubic and quartic are equal within 0.02 ms: 1 row 14.13 / 14.32 / 15.01 ms at 4K / 32K / 131K, 16 rows 16.59 / 20.09 / 31.27,
+speculation lane 16.93 / 17.69 / 20.80.
+
+The exp has no clamps. Scores of attended tokens are within 43.8 (|q| and |k| are bounded by the norms); the sequence holds to 87. Tokens a row does not
+attend can hold stale or half-written K, whose score can be anything: beyond 87 the result is garbage, from about 1e30 on inf, also for negative scores.
+It stays in that token's column (each output column of Q @ K^T uses the K of one token; tests/probe/exp8.py: no other lane changes), and
+drop_columns then writes 0, by assignment, not by a product. The prefill's short exp (PF_EXP=1) is no substitute: it has the bits of LLK's exp for
+16-bit DEST, a quadratic with relative error 2e-3, and differs from the exact exp in 20 % of the bf16 results (numpy model).
 
 What separates 16 rows from the DRAM floor, worked out from the times above and the probe's rates, not measured part by part (7594f94443e):
 
