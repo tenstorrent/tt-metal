@@ -175,6 +175,8 @@ def check(rig, dr, cfg, g, ctx):
                     skip = min(max(start - (s - acc), 0), acc)  # rows before the request's start are not stored
                     for j, name in enumerate("kv"):
                         want = torch.stack([ctx[f"{name}{l}"][2 * c + x][s - acc : s] for c in range(4)])[:, skip:]; e[j].append(((kv[j][:, skip:] - want).norm(dim=-1) / want.norm(dim=-1)).flatten())
+            if not sum(x.numel() for x in e[0]):  # every verified row lies before its request's start
+                continue
             print(f"OUT   context layer {l}: k {torch.cat(e[0]).mean():.4f} / {torch.cat(e[0]).max():.4f}, v {torch.cat(e[1]).mean():.4f} / {torch.cat(e[1]).max():.4f}", flush=True)
             resid = max(resid, *(float(torch.cat(x).mean().nan_to_num(float("inf"))) for x in e))
     if "B" in cfg and not cfg.endswith("H"):

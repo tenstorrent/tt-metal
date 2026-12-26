@@ -249,7 +249,13 @@ void context() {
             c::norm_rope(d::KG / 2, d::ROPE / 2);
         }
         c::begin_pack();
-        c::put(d::P8, 0, 4);
+        if constexpr (ROWS == 16) {
+            c::put(d::P8, 0, 4);
+        } else {  // as tiles of 16 rows: the packer gives every face 16 exponents, more than a bfp8 tile of 8 rows has room for
+            pack_init(d::P8);
+            c::put(d::P8, 0, 4);
+            pack_init(d::A16);
+        }
         tile_regs_release();
         c::push(d::T_OUT);
     }

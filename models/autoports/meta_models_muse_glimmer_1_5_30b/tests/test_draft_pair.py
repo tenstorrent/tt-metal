@@ -72,7 +72,7 @@ def main(mesh, dt):
 if __name__ == "__main__":
     mesh = open_mesh(); rc = 1
     try:
-        rc = main(mesh, tuple(sys.argv[1].split(",")) if len(sys.argv) > 1 else ("bfp8", "bfp4", "bfp4", "LoFi"))
+        rc = main(mesh, tuple(sys.argv[1].split(",")) if len(sys.argv) > 1 else ("bfp8",) * 3)  # the weights for which verdict's share of equal drafts is meant
     finally:
         close_mesh(mesh)
     print("OUT done"); sys.exit(rc)

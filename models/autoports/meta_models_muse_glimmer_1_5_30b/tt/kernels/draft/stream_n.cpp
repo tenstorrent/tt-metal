@@ -122,6 +122,18 @@ void send_qkv() {
 void send_context(uint32_t n) {
     d::take(d::T_OUT);
     const uint32_t l = me / 4, kind = me % 4, x = kind & 1, v = kind >> 1, slot = 2 * l + v, src = get_write_ptr(d::P8);
+    if constexpr (ROWS < 16) {  // tiles of 16 rows -> of ROWS rows (exponents, then values), in place: every row moves down
+        invalidate_l1_cache();
+        for (uint32_t t = 0; t < 4; ++t) {
+            const uint32_t a = src + t * 544, b = src + t * d::P8B;
+            for (uint32_t i = 0; i < 2 * ROWS; ++i) {
+                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(b)[i] = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(a)[i / ROWS * 16 + i % ROWS];
+            }
+            for (uint32_t i = 0; i < 8 * ROWS; ++i) {
+                d::at(b + 2 * ROWS)[i] = d::at(a + 32 + i / (4 * ROWS) * 256)[i % (4 * ROWS)];
+            }
+        }
+    }
     uint32_t done = 0;
     for (uint32_t r = 0; r < ROWS; ++r) {
         if (!d::stored(r)) {

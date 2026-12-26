@@ -15,7 +15,7 @@ constexpr uint32_t TB16 = R * 64, TB32 = R * 128, NAR_B = STAGE_B * (2 * LAYERS 
 // ---- CBs
 constexpr uint32_t A16 = 0, F32 = 1, T16 = 2;     // the arena as R x 32 bf16 / fp32 and 32 x 32 bf16 tiles
 constexpr uint32_t KV = 4;                        // SDPA cores: K, V blocks, bfp8, [5 layers][4 blocks][32 tiles]
-constexpr uint32_t P8 = 5;                        // stream cores: 4 bfp8 R x 32 tiles, context k or v
+constexpr uint32_t P8 = 5;                        // stream cores: 4 bfp8 16 x 32 tiles, context k or v
 constexpr uint32_t E4 = 6;                        // stream cores: 16 bfp4 tiles: channel group -> its 16 channels, for side 0 and side 1
 constexpr uint32_t O16 = 7, O32 = 13;             // owners: the arena as 16 x 32 bf16 / fp32 tiles
 constexpr uint32_t T_ACT = 8, T_EV = 9, T_OUT = 10, T_IN = 11, T_KV = 12;  // tokens: activations landed; events to / from compute; pack -> unpack

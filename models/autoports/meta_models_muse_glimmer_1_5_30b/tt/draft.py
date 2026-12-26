@@ -178,7 +178,7 @@ class Draft:
             tok(cores)
         cb(20 * D.KVB, self.sd, fd(4, ttnn.bfloat8_b, 1088, t32r))
         cb(t32, [D.HUBS[0]], fd(17, ttnn.float32, t32, td))
-        cb(4 * 34 * R, self.st, fd(5, ttnn.bfloat8_b, 34 * R, td))
+        cb(4 * 544, self.st, fd(5, ttnn.bfloat8_b, 544, to))
         cb(16 * 576, self.st, fd(6, ttnn.bfloat4_b, 576, t32r))
         a, m, h = (L.TILE_BYTES[t] for t in self.dtypes)
         left = min(self.room - end[self.st[0]], (self.ring_kb or 1 << 20) * 1024)
