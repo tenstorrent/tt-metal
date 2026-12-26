@@ -28,11 +28,11 @@ SKIP_EXIT = 3
 SETTLED = {"success", "skipped", "neutral"}
 SHORT_CIRCUIT_PREFIX = " failed deterministically: "
 SHORT_CIRCUIT_SUFFIX = " -- auto-retry cannot change that; re-run it by hand to measure again"
-# Who auto-retry's re-runs are triggered as. Both auto-retry workflows re-run failed jobs with the
-# built-in github.token, so the triggering actor is the Actions app user. A re-run started by anyone else
-# (by hand, to measure again) is never short-circuited. If auto-retry ever moves to a GitHub App or a PAT,
-# update this to that identity's login; until then marked jobs simply re-run as they did before ci-no-retry.
-AUTO_RETRY_ACTOR = "github-actions[bot]"
+# Who auto-retry's re-runs are triggered as. Both auto-retry workflows re-run failed jobs with a
+# short-lived GitHub App token from tenstorrent/.github/actions/vault-secrets, so the triggering actor is
+# that App's bot user. A re-run started by anyone else (by hand, to measure again) is never
+# short-circuited. Other workflows that use a token of the same App also show this login.
+AUTO_RETRY_ACTOR = "tenstorrent-vault-tokens-prod[bot]"
 
 
 def api(url):

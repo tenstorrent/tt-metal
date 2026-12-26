@@ -320,7 +320,7 @@ jobs:
       # Write token: just before the dispatch; the next step revokes it.
       - name: Get the relay write token (dispatch)
         id: vault-dispatch
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-write
@@ -408,7 +408,7 @@ jobs:
       - name: Get a relay read token (wait 1)
         id: vault-read-1
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -428,7 +428,7 @@ jobs:
       - name: Get a relay read token (wait 2)
         id: vault-read-2
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -448,7 +448,7 @@ jobs:
       - name: Get a relay read token (wait 3)
         id: vault-read-3
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -468,7 +468,7 @@ jobs:
       - name: Get a relay read token (wait 4)
         id: vault-read-4
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -488,7 +488,7 @@ jobs:
       - name: Get a relay read token (wait 5)
         id: vault-read-5
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -508,7 +508,7 @@ jobs:
       - name: Get a relay read token (wait 6)
         id: vault-read-6
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -528,7 +528,7 @@ jobs:
       - name: Get a relay read token (wait 7)
         id: vault-read-7
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -548,7 +548,7 @@ jobs:
       - name: Get a relay read token (wait 8)
         id: vault-read-8
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -568,7 +568,7 @@ jobs:
       - name: Get a relay read token (wait 9)
         id: vault-read-9
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -588,7 +588,7 @@ jobs:
       - name: Get a relay read token (wait 10)
         id: vault-read-10
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -608,7 +608,7 @@ jobs:
       - name: Get a relay read token (wait 11)
         id: vault-read-11
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -628,7 +628,7 @@ jobs:
       - name: Get a relay read token (wait 12)
         id: vault-read-12
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -648,7 +648,7 @@ jobs:
       - name: Get a relay read token (wait 13)
         id: vault-read-13
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -668,7 +668,7 @@ jobs:
       - name: Get a relay read token (wait 14)
         id: vault-read-14
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -688,7 +688,7 @@ jobs:
       - name: Get a relay read token (wait 15)
         id: vault-read-15
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -708,7 +708,7 @@ jobs:
       - name: Get a relay read token (wait 16)
         id: vault-read-16
         if: ${{ env.RELAY_RUN_ID != '' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-read
@@ -755,7 +755,7 @@ jobs:
       - name: Get the relay write token (cancel)
         id: vault-cancel
         if: ${{ (cancelled() || failure()) && env.DISPATCHED == '1' && env.RELAY_DONE != '1' }}
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--blaze-dispatch
           github-token: tenstorrent--tt-metal--relay-actions-write

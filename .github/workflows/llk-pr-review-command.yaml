@@ -14,7 +14,8 @@ run-name: "/llk-review on #${{ github.event.issue.number }}"
 #
 # The human gate is the same as for a manual dispatch: the commenter must have
 # write access to the repository. The dispatched run's actor is
-# github-actions[bot], which llk-pr-review.yaml allows for that reason.
+# tenstorrent-vault-tokens-prod[bot] (the App of the short-lived token below),
+# which llk-pr-review.yaml allows for that reason.
 #
 # The rocket means the review was dispatched, not that it started. A review
 # already running on the PR keeps running and the new one waits; a newer
@@ -38,10 +39,11 @@ jobs:
           || startsWith(github.event.comment.body, '/llk-review ')
           || startsWith(github.event.comment.body, '/llk-review\n')
           || startsWith(github.event.comment.body, '/llk-review\r\n'))"
-    runs-on: ubuntu-slim
+    # The short-lived token step does not work on ubuntu-slim.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: write             # dispatch llk-pr-review.yaml
+      id-token: write            # sign-in for the short-lived token that dispatches llk-pr-review.yaml
       pull-requests: write       # react to and reply on the PR comment
     env:
       GH_TOKEN: ${{ github.token }}
@@ -65,17 +67,18 @@ jobs:
             if ! grep -q "HTTP 404" "$RUNNER_TEMP/err"; then
               cat "$RUNNER_TEMP/err" >&2
               echo "FAILURE_REASON=the workflow could not check your access to this repository" >> "$GITHUB_ENV"
-              echo "::error::Cannot read ${ACTOR}'s access to ${GITHUB_REPOSITORY}"
+              echo "::error::Cannot read the commenter's access to ${GITHUB_REPOSITORY}"
               exit 1
             fi
             level=none
           fi
+          # The log of this public repository shows no login with an access level.
           case "$level" in
             admin|maintain|write)
-              echo "${ACTOR} has ${level} access" ;;
+              echo "The access check passed" ;;
             *)
               echo "FAILURE_REASON=starting an LLK review needs write access to this repository" >> "$GITHUB_ENV"
-              echo "::error::${ACTOR} has ${level} access; /llk-review needs write"
+              echo "::error::/llk-review needs write access to this repository"
               exit 1 ;;
           esac
 
@@ -113,11 +116,22 @@ jobs:
           fi
           echo "effort=$effort" >> "$GITHUB_OUTPUT"
 
-      # Dispatched with GITHUB_TOKEN: workflow_dispatch is one of the events
-      # that token may still start a run with. The review runs from the default
-      # branch, so a PR cannot change the workflow that reviews it.
+      # GitHub no longer lets GITHUB_TOKEN start runs in this repository. The
+      # dispatch gets a short-lived token with actions write on tt-metal (it can
+      # also start, cancel and delete other runs). Only the step "Start the
+      # review" uses it; it is revoked right after. The review runs from the
+      # default branch, so a PR cannot change the workflow that reviews it.
+      - name: Get the llk-review-command-actions token
+        id: llk_review_command_actions_token
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: llk-review-command
+          github-token: llk-review-command-actions
+
       - name: Start the review
         env:
+          GH_TOKEN: ${{ steps.llk_review_command_actions_token.outputs.token }}
           EFFORT: ${{ steps.parse.outputs.effort }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
@@ -125,6 +139,17 @@ jobs:
           gh workflow run llk-pr-review.yaml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
             -f pr_number="$PR_NUMBER" -f effort="$EFFORT"
           echo "Dispatched an LLK review of PR #${PR_NUMBER} at effort ${EFFORT}"
+
+      - name: Revoke the llk-review-command-actions token
+        if: always() && steps.llk_review_command_actions_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.llk_review_command_actions_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed; the token expires on its own."
 
       - name: Confirm the review was dispatched
         continue-on-error: true
