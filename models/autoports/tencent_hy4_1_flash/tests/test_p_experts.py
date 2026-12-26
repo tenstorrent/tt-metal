@@ -1,7 +1,7 @@
 """Prefill, experts stage: T real tokens with their real routes through one layer's experts, on all chips.
 
   python tests/test_p_experts.py ref 2 2048 mixed4k          host: the same math on the dequantised weights, cached under work/
-  python tests/test_p_experts.py run 2 2048 mixed4k [cap] [rounds]      device (through tools/djob.sh)
+  python tests/test_p_experts.py run 2 2048 mixed4k [cap] [slots]      device (through tools/djob.sh)
 Errors per token: against that reference (what the kernels add) and against the golden moe_sum (bfp4 included)."""
 import os, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -58,7 +58,8 @@ def bf16(x):
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def run(layer, T, text, cap, rounds):
+def run(layer, T, text, cap, SLOTS):
+    rounds = 1
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
     from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
@@ -135,6 +136,7 @@ def run(layer, T, text, cap, rounds):
             ttnn.synchronize_device(m)
             out = np.stack([ttnn.to_torch(s).numpy().reshape(NHOME, -1).view(np.uint8) for s in ttnn.get_device_tensors(t)])
             ttnn.deallocate(t)
+            print(f"RES slots {SLOTS}, L1 block {size // 1024} KB")
             fails += report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text)
     print("RES", "FAIL" if fails else "PASS", fails)
     sys.exit(bool(fails))
@@ -189,4 +191,4 @@ if __name__ == "__main__":
         e = np.linalg.norm(s.sum(0) - inputs(layer, T, text)[3], axis=-1) / np.linalg.norm(s.sum(0), axis=-1)
         print(s.shape, f"{time.time() - t0:.0f} s, against moe_sum mean {e.mean():.3f}")
     else:
-        run(layer, T, text, int(a[4]) if len(a) > 4 else 96, int(a[5]) if len(a) > 5 else 1)
+        run(layer, T, text, int(a[4]) if len(a) > 4 else 96, int(a[5]) if len(a) > 5 else SLOTS)
