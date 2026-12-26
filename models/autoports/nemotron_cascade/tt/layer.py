@@ -81,6 +81,10 @@ def run(
     if timing is not None:
         specs[36] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
+    early_shared = mode == "MOE" and batch == 1 and not route_union
+    if early_shared:
+        specs[3] = (48, ttnn.bfloat16)
+        specs[51] = (30, ttnn.bfloat16)
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     cbs = []
@@ -109,6 +113,8 @@ def run(
         defines.append(("STAGE_TIMES", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
+    if early_shared:
+        defines.append(("EARLY_SHARED", "1"))
     if full_cache:
         assert mode == "ATTENTION"
         defines.append(("BENCHMARK_FULL_CACHE", "1"))

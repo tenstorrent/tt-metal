@@ -66,9 +66,16 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         }
         noc_async_read_barrier();
     }
-    if (core < 4) {
+#ifdef EARLY_SHARED
+    constexpr uint32_t up_width = 90;
+    const auto gate_worker = core - 96;
+#else
+    constexpr uint32_t up_width = 120;
+    const auto gate_worker = core;
+#endif
+    if (gate_worker < 4) {
         cb_wait_front(10, 1);
-        noc_async_write(get_read_ptr(10), peer_addr(0, get_write_ptr(12) + 4096 * core), 4096);
+        noc_async_write(get_read_ptr(10), peer_addr(0, get_write_ptr(12) + 4096 * gate_worker), 4096);
         noc_async_write_barrier();
         cb_pop_front(10, 1);
     }
@@ -92,7 +99,13 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         const auto* route = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(14));
         cb_push_back(14, 1);
         cb_reserve_back(5, 120);
-        for (uint32_t col = core; col < 120; col += 100) {
+#ifdef EARLY_SHARED
+        if (core < 30) {
+            cb_wait_front(6, 1);
+            cb_pop_front(6, 1);
+        }
+#endif
+        for (uint32_t col = core; col < up_width; col += 100) {
             cb_reserve_back(13, 1);
             auto* gate = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(13));
             gate[row * 16] = route[8 + col / 15];
@@ -106,17 +119,21 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             cb_push_back(5, 120);
             cb_wait_front(6, 1);
             stamp(6);
+#ifndef EARLY_SHARED
             const uint32_t src = get_read_ptr(6) + row * 32;
             const uint32_t dst = get_write_ptr(16) + row * 32;
             noc_async_read(get_noc_addr(src), dst, 32);
             noc_async_read(get_noc_addr(src + 512), dst + 512, 32);
             noc_async_read_barrier();
             cb_pop_front(6, 1);
+#endif
         }
     }
+#ifndef EARLY_SHARED
     if (core < 84) {
         cb_push_back(16, 1);
     }
+#endif
 }
 
 #endif

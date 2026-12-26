@@ -81,11 +81,31 @@ void kernel_main() {
 #endif
         fetch(1, get_arg_val<uint32_t>(2), core, 1);
     }
+#ifdef EARLY_SHARED
+    // The two shared slices are available before routing. Their down
+    // projection is consumed last to preserve the accumulation order.
+    if (core < 30) {
+        const auto tile = (128 + core / 15) * 1260 + core % 15;
+        for (uint32_t k = 0; k < 84; k += 12) {
+            fetch(3, get_arg_val<uint32_t>(16), tile + 15 * k, 12, 15);
+        }
+    } else if (core >= 96) {
+        for (uint32_t k = 0; k < 84; k += 12) {
+            fetch(3, get_arg_val<uint32_t>(3), k * 4 + core - 96, 12, 4);
+        }
+    }
+    if (core < 84) {
+        for (uint32_t e = 128; e < 130; e++) {
+            fetch(51, get_arg_val<uint32_t>(17), e * 1260 + core, 15, 84);
+        }
+    }
+#else
     for (uint32_t col = core; col < WIDTH; col += 100) {
         for (uint32_t k = 0; k < 84; k += 12) {
             fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 12, WIDTH);
         }
     }
+#endif
 #endif
 #if defined(MOE)
     experts(core);

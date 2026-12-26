@@ -1,4 +1,5 @@
-Current item — parallel normalization | 2026-12-26T02:26:09Z | Next — expert pipeline | B1 32768 DRAM 28.54% synthetic
+Current item — prefetch shared expert | 2026-12-26T02:29:32Z | Next — prompt grouping | B1 32768 DRAM 28.54% synthetic
+
 
 
 
@@ -72,3 +73,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 | 16 | 1048576 | 40.83 | 112.371 | 301.720 | 37.24% |
 
 * Parallel normalization estimate 0.4 h. 261d172ecd6 median B1 writer 0→2 takes 46–50k cycles. Keep FP32 squared partials on 12 workers. Send those to all 84 workers to apply gamma in parallel instead of 7 serial iterations, keep the inverse RMS in destination registers and exchange normalized columns directly. Saving 15k cycles per layer would recover 0.58 ms. Extra read of each input tile costs ~0.34 µs at peak.
+
+* a5f2b6bce90 server started with trace tracking, 39.62 s warmup. Correct 2+2 and native weather tool call with thinking on. First live 128/128 (5 measured trials) **84.81 tokens/s/user and total, 284.19 ms TTFT**, 0/635 decode steps sampled on host, no preemptions. Both speed thresholds missed. The 3.275 ms baseline DRAM floor limits arithmetic alone to ~305 steps/s. Need at least 6.04 ms off the served 11.79 ms step.
+* Shared expert overlap estimate 0.35 h. Schedule both 15-tile shared slices before routing on 30 workers and move the router to four other workers. Prefetch the shared down projection separately and consume it last, preserving the sum order. 10.32 MB or 20.16 µs per layer becomes independent of the routing decision. Potential 0.46 ms gain across 23 layers, plus eliminating the 20-worker second wave and B1 row repack. Test against the new norm baseline.

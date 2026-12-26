@@ -10,18 +10,37 @@ inline void product() {
     matmul_init(A, B);
     tile_regs_acquire();
     for (uint32_t k = 0; k < K; k += block) {
-        cb_wait_front(B, block);
+#ifdef EARLY_SHARED
+        uint32_t weight = K == 120 && k >= 90 ? 51 : B;
+#else
+        constexpr uint32_t weight = B;
+#endif
+        cb_wait_front(weight, block);
         for (uint32_t j = 0; j < block; j++) {
-            matmul_tiles(A, B, k + j, j, 0);
+            matmul_tiles(A, weight, k + j, j, 0);
         }
-        cb_pop_front(B, block);
+        cb_pop_front(weight, block);
     }
 }
 
 inline void expert_math(uint32_t core) {
     cb_wait_front(2, 84);
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
+#ifdef EARLY_SHARED
+    constexpr uint32_t up_width = 90;
+    if (core < 30) {
+        product<2, 3, 84, 4>();
+        relu_tile_init();
+        relu_tile(0);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 0, 0);
+        emit();
+    }
+    if (core >= 96) {
+#else
+    constexpr uint32_t up_width = 120;
     if (core < 4) {
+#endif
         product<2, 3, 84, 4>();
         binop_with_scalar_tile_init();
         mul_unary_tile(0, 0xbf800000);
@@ -48,7 +67,7 @@ inline void expert_math(uint32_t core) {
     constexpr uint32_t groups = BATCH_SIZE;
 #endif
     for (uint32_t row = 0; row < groups; row++) {
-        for (uint32_t col = core; col < 120; col += 100) {
+        for (uint32_t col = core; col < up_width; col += 100) {
             product<2, 3, 84, 4>();
             relu_tile_init();
             relu_tile(0);
@@ -94,7 +113,7 @@ inline void expert_math(uint32_t core) {
             cb_pop_front(5, 120);
         }
     }
-#ifndef ROUTE_UNION
+#if !defined(ROUTE_UNION) && !defined(EARLY_SHARED)
     if (core < 84) {
         cb_wait_front(16, 1);
         tile_regs_acquire();

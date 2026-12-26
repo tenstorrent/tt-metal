@@ -50,8 +50,13 @@ inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool sepa
     if (core < 84) {
         for (uint32_t i = 0; i < 120; i++) {
             uint32_t col = (i + core) % 120;
+#ifdef EARLY_SHARED
+            const uint32_t peer = col < 90 ? col : col - 90;
+            const uint32_t offset = col < 30;
+#else
             uint32_t peer = col % 100;
             uint32_t offset = (group * (peer < 20 ? 2 : 1) + col / 100 + (separate ? group : 0)) % 8;
+#endif
             pull(peer, base + offset * 2048, get_write_ptr(5) + col * 2048);
         }
         noc_async_read_barrier();
