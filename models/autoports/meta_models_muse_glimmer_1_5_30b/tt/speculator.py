@@ -21,6 +21,7 @@ import threading
 import numpy as np
 
 WINDOW = 2048  # the drafter attends to this many positions before the anchor
+EOS = frozenset((200001, 200008))  # generation_config.json: these end a reply
 
 
 class Coverage:
@@ -197,6 +198,7 @@ class Speculator:
     def _resolve(self, go_on: bool):
         """take the running cycle's record; with go_on start the next one at once"""
         handle, streams, size = self.flight
+        ended = []
         rec = self.gen.read_finish(handle)
         self.flight = None
         for g, s in enumerate(streams):
@@ -204,10 +206,12 @@ class Speculator:
             assert 1 <= n <= size and rec[32 + r] == s.end + n and rec[48 + r] == rec[r + n - 1], (n, s.end, rec.tolist())
             self.cover.fill(s.blocks, s.end, s.end + n)
             s.tokens += [int(t) for t in rec[r : r + n]]
+            ended.append(not EOS.isdisjoint(s.tokens[-n:]))
             s.drafts = [int(t) for t in rec[48 + r + 1 : 48 + r + size]]
             self.widths.saw(s, n, size)
             self.stats.add(spec_tokens=n, spec_users=1, **({} if self.rows == 16 else {"spec_narrow": 1}))
-        if go_on and self.resident and streams == self.streams and self._room():
+        # where every reply has ended, another cycle would only stand before the next request's prefill
+        if go_on and not all(ended) and self.resident and streams == self.streams and self._room():
             self._cycle()
 
     # ---------------------------------------------------------------- the plugin's steps
@@ -234,7 +238,7 @@ class Speculator:
                     self.rows = max(self.widths.lanes)
             for i, s in enumerate(new):
                 s.forget(int(positions[i]))
-            if self.flight is None or self.flight[1] != new:
+            if (self.flight is None or self.flight[1] != new) and not all(EOS & set(s.after(s.pos)) for s in new):
                 if self._room():
                     self._cycle()
                 elif not all(self._agree(s.after(s.pos), d) < len(s.tokens) - 1 for s, d in zip(new, drafts)):

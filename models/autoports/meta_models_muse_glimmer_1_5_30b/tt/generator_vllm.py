@@ -345,7 +345,8 @@ class MuseGlimmerForCausalLM:
             if a is not None:
                 self.stats.add(decode_steps=1, decode_tokens=len(a.asked), reloads=1)
                 self.stats.report()
-                return torch.from_numpy(self.spec.answer(a).astype(np.int64))
+                # Waiting for the answer here would hold back what the engine has not sent yet: after a prefill, the first token.
+                return self.process_decode_output_host(_Pending(a)) if read_from_device else _Pending(a, started=True)
         inputs = None
         if reload_inputs:
             pos = np.asarray(start_pos).reshape(-1).astype(np.int64)
@@ -473,3 +474,8 @@ class _Pending:
 
     handle: object
     started: bool = False
+
+    @property
+    def host_answered(self) -> bool:
+        """the plugin's mark of an ordinary decode the speculator answers (SPEC_DECODE_CONTRACT.md 4d)"""
+        return isinstance(self.handle, Answer)

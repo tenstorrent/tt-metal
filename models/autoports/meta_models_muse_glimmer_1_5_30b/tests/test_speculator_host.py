@@ -61,3 +61,36 @@ def test_the_lane_follows_the_acceptance(spec, model, monkeypatch, accept, narro
         assert n["spec_switches"] < 12
         for q in qs:
             assert q["text"] == plain(model, q)
+
+
+def test_the_first_decode_does_not_wait_for_its_answer(spec, model, monkeypatch):  # noqa: F811
+    """vLLM submits it before it sends the first token: it must return while its cycle still runs."""
+    p, seen, forward = Plugin(model, 350), [], model.decode_forward
+    q = p.add(words(90, 3), 5, limit=40)
+
+    def decode_forward(*a, **k):
+        out = forward(*a, **k)
+        seen.append((k.get("spec_mode"), getattr(out, "host_answered", None), model.spec.flight is not None))
+        return out
+
+    monkeypatch.setattr(model, "decode_forward", decode_forward)
+    while p.live:
+        p.step()
+    monkeypatch.undo()
+    assert seen[0] == (None, True, True), seen[0]
+    assert q["text"] == plain(model, q)
+
+
+def test_no_cycle_runs_on_after_the_end_of_a_reply(spec, model, monkeypatch):  # noqa: F811
+    from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import speculator
+
+    for ends, users in ((True, 1), (True, 2), (False, 1)):
+        with monkeypatch.context() as mp:
+            mp.setattr(speculator, "EOS", frozenset(range(202048) if ends else ()))  # every token ends a reply, or none does
+            p = Plugin(model, 350)
+            qs = [p.add(words(90 + i, 3 + i), 5 + i, limit=60) for i in range(users)]
+            while p.live:
+                p.step()
+                assert (model.spec.flight is None) == ends or not p.live
+        for q in qs:  # a client that ignores the end still gets the plain text
+            assert q["text"] == plain(model, q)
