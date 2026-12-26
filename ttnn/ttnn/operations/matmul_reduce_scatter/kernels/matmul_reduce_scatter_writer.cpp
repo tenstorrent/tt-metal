@@ -61,7 +61,8 @@ void kernel_main() {
     const uint32_t n_steps = get_common_arg_val<uint32_t>(mrs::common::N_STEPS);
     uint32_t ci = mrs::common::STEPS + n_steps;
     const uint32_t d_round = get_common_arg_val<uint32_t>(ci++);
-    const uint32_t d_send = get_common_arg_val<uint32_t>(ci++);  // cb_send capacity in pieces
+    const uint32_t d_send = get_common_arg_val<uint32_t>(ci++);  // cb_send capacity in pieces (group-wide)
+    ci++;                                                        // this chip's sends per round (ports only)
     const uint32_t arr_addr[2] = {get_common_arg_val<uint32_t>(ci), get_common_arg_val<uint32_t>(ci + 1)};
     ci += 2;
     const uint32_t mbox_addr = get_common_arg_val<uint32_t>(ci++);

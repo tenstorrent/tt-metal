@@ -5,7 +5,7 @@
 //
 // Port (direction d, link l) serves the matmul cores whose row-major rect index % L == l. Per round, per unit (a slice
 // this chip sends in direction d, in send order) and per served core: wait the core's mailbox word (one increment per
-// unit), NoC-read its cb_send slot (slot = the piece's cb_send FIFO position % d_send) into cb_stage as npk packets,
+// unit), NoC-read its cb_send slot (slot = the piece's cb_send FIFO position % capacity) into cb_stage as npk packets,
 // then ack the core (its consumed_d semaphore) so it can pop the slot. Mailbox words are re-armed to 0 at the end.
 //
 // Raw-API note: a remote pull with per-producer acks; no kernel_lib helper expresses it.
@@ -25,18 +25,20 @@ void kernel_main() {
     const uint32_t n_cores = get_arg_val<uint32_t>(a++);
     const uint32_t n_units = get_arg_val<uint32_t>(a++);
     const uint32_t R = get_arg_val<uint32_t>(a++);
-    const uint32_t d_send = get_arg_val<uint32_t>(a++);  // pieces in cb_send per round (= its capacity)
+    const uint32_t n_send = get_arg_val<uint32_t>(a++);    // this chip's cb_send pieces per round
+    const uint32_t send_cap = get_arg_val<uint32_t>(a++);  // cb_send capacity in pieces (group-wide)
     const uint32_t consumed_addr = get_semaphore(get_arg_val<uint32_t>(a++));
     const uint32_t mbox_addr = get_arg_val<uint32_t>(a++);
-    const uint32_t send_base = get_arg_val<uint32_t>(a++);
+    // cb_send spans the port cores too, with the same address as on the matmul cores (identical CB lists)
+    const uint32_t send_base = get_write_ptr(mrs::cb::SEND);
     const uint32_t units_idx = a;
     const uint32_t cores_idx = units_idx + n_units;
 
     for (uint32_t r = 0; r < R; ++r) {
         for (uint32_t u = 0; u < n_units; ++u) {
             MaybeDeviceZoneScope("pr_unit");
-            const uint32_t fifo = r * d_send + get_arg_val<uint32_t>(units_idx + u);
-            const uint32_t slot = send_base + (fifo % d_send) * piece_bytes;
+            const uint32_t fifo = r * n_send + get_arg_val<uint32_t>(units_idx + u);
+            const uint32_t slot = send_base + (fifo % send_cap) * piece_bytes;
             const uint32_t want = r * n_units + u + 1;
             for (uint32_t j = 0; j < n_cores; ++j) {
                 const uint32_t xy = get_arg_val<uint32_t>(cores_idx + j);

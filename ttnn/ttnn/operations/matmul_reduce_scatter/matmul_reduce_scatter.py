@@ -161,8 +161,8 @@ def matmul_reduce_scatter(
         ring,
         L,
     )
-    plan_entry = _DESC_CACHE.get(("plan",) + pkey)
-    if plan_entry is None:
+    plan = _DESC_CACHE.get(("plan",) + pkey)
+    if plan is None:
         plan = pd.make_plan(
             mesh,
             a_shape,
@@ -174,17 +174,12 @@ def matmul_reduce_scatter(
             w_dtype=weight.dtype,
             o_dtype=output_dtype,
         )
-        offsets = pd.slot_layout(plan, G, ring)
-        plan_entry = (plan, offsets)
-        _DESC_CACHE[("plan",) + pkey] = plan_entry
-    plan, offsets = plan_entry
-    slots = pd.alloc_slots(mesh, plan, offsets[3])
+        _DESC_CACHE[("plan",) + pkey] = plan
     dkey = pkey + (
         str(cfg.math_fidelity),
         int(input_tensor.buffer_address()),
         int(weight.buffer_address()),
         int(out.buffer_address()),
-        int(slots.buffer_address()),
         str(memory_config.buffer_type),
     )
     desc = _DESC_CACHE.get(dkey)
@@ -194,17 +189,15 @@ def matmul_reduce_scatter(
             input_tensor,
             weight,
             out,
-            slots,
             plan,
             cluster_axis=cluster_axis,
             ring=ring,
             L=L,
             fidelity=cfg.math_fidelity,
             out_dtype=output_dtype,
-            slot_offsets=offsets[:3],
         )
-        if len(_DESC_CACHE) > 64:
+        if len(_DESC_CACHE) > 256:
             _DESC_CACHE.clear()
         _DESC_CACHE[dkey] = desc
-    result = ttnn.generic_op([input_tensor, weight, slots, out], desc)
+    result = ttnn.generic_op([input_tensor, weight, out], desc)
     return result

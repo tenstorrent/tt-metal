@@ -427,49 +427,29 @@ def mailbox(mesh):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Slot scratch (cb_send + landing): one fp32 HEIGHT_SHARDED L1 tensor over the matmul rect, allocated per call (the
-# mesh allocator gives it the same address on every chip, which the remote landing writes need). Its contents never
-# cross a call: cb_send slots are packed before they are pulled; landing slots are written by a peer only after both
-# chips passed this call's ready fence.
+# Group-wide CB capacities. Every chip's program declares the SAME CB list (sizes, formats, core ranges), so the
+# allocator places each CB at the same L1 address on every chip of the mesh: a port writes into the neighbour's
+# landing slots, and reads its own matmul cores' cb_send, at the address get_write_ptr() gives it locally (the
+# send / landing CBs also span the port cores for exactly that). No scratch tensor: a cached descriptor then holds
+# no buffer pointer that could dangle.
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def slot_layout(plan, G, ring):
-    """Byte offsets (identical on every chip) of cb_send, landing fwd, landing bwd in the scratch, and total pages."""
-    n_send = a_f = a_b = 0
+def group_caps(G, ring):
+    """Max over the group's chips, per round: (n_partial, n_send, A_f, A_b, sum1)."""
+    caps = [0, 0, 0, 0, 0]
     for p in range(G):
         st = chip_steps(G, p, ring)
-        n_send = max(n_send, len(sends(st, FWD)) + len(sends(st, BWD)))
-        a_f = max(a_f, len(arrivals(st, FWD)))
-        a_b = max(a_b, len(arrivals(st, BWD)))
-    P = plan.P
-    send_pages = n_send * P
-    lf = plan.d_round * a_f * P
-    lb = plan.d_round * a_b * P
-    return 0, send_pages * FP32_TILE, (send_pages + lf) * FP32_TILE, send_pages + lf + lb
-
-
-_SLOTS_CACHE = {}
-
-
-def alloc_slots(mesh, plan, pages):
-    """The slot scratch, persistent per (mesh, rect, pages): a cached program descriptor holds a raw pointer to the
-    buffer backing its scratch CBs, so the buffer must outlive every descriptor that names it (one buffer per size,
-    shared by every call signature of that size)."""
-    key = (id(mesh), plan.gx, plan.gy, pages)
-    if key not in _SLOTS_CACHE:
-        _SLOTS_CACHE[key] = (mesh, _alloc_slots(mesh, plan, pages))
-    return _SLOTS_CACHE[key][1]
-
-
-def _alloc_slots(mesh, plan, pages):
-    mc = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(_rect_crs(plan.gx, plan.gy), (pages * 32, 32), ttnn.ShardOrientation.ROW_MAJOR),
-    )
-    n = plan.gx * plan.gy
-    return ttnn.allocate_tensor_on_device(ttnn.Shape([n * pages * 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, mc)
+        fin = st[-1][2]
+        vals = (
+            sum(1 for _, k, _ in st if k != SEND_RAW),
+            len(sends(st, FWD)) + len(sends(st, BWD)),
+            len(arrivals(st, FWD)),
+            len(arrivals(st, BWD)),
+            int(fin[0] and fin[1]),
+        )
+        caps = [max(x, y) for x, y in zip(caps, vals)]
+    return caps
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -495,15 +475,12 @@ def _defines():
     return [("MRS_ZONES", "1")] if os.environ.get("MRS_ZONES") == "1" else []
 
 
-def create_mesh_program_descriptor(
-    mesh, a, w, out, slots, plan, *, cluster_axis, ring, L, fidelity, out_dtype, slot_offsets
-):
+def create_mesh_program_descriptor(mesh, a, w, out, plan, *, cluster_axis, ring, L, fidelity, out_dtype):
     groups = group_coords(mesh, cluster_axis)
     G = len(groups[0])
     arr_fwd_addr, arr_bwd_addr, credit_addr = global_sems(mesh)
     mbox_addr = mailbox(mesh)
-    slots_addr = int(slots.buffer_address())
-    send_off, land_off = slot_offsets[0], (slot_offsets[1], slot_offsets[2])
+    cap_partial, cap_send, cap_af, cap_ab, cap_sum1 = group_caps(G, ring)
     P = plan.P
     piece_bytes = P * FP32_TILE
     pkt_tiles = max(1, min(P, ttnn.get_tt_fabric_max_payload_size_bytes() // FP32_TILE))
@@ -514,6 +491,9 @@ def create_mesh_program_descriptor(
     port_cell = lambda d, l: (px, d * L + l)
     if 2 * L > mesh.compute_with_storage_grid_size().y:
         raise ValueError(f"matmul_reduce_scatter: {2 * L} port cores do not fit the port column")
+    all_port_cells = [port_cell(d, l) for d in (FWD, BWD) for l in range(L)]
+    all_ports = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in all_port_cells])
+    union = rect.merge(all_ports)
 
     a_ct = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
     w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
@@ -556,17 +536,16 @@ def create_mesh_program_descriptor(
             cb(CB_WGT, plan.Kt * plan.bn if plan.w_res else D_STREAM * plan.kb * plan.bn, w.dtype, plan.w_tile)
             if plan.nkb > 1:
                 cb(CB_SPILL, P, ttnn.float32, FP32_TILE)
-            if n_partial:
-                cb(CB_PARTIAL, n_partial * P, ttnn.float32, FP32_TILE)
-            cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_SEND, slots, send_off, n_send * piece_bytes))
-            for d, (cbi, na) in enumerate(((CB_LAND_FWD, a_f), (CB_LAND_BWD, a_b))):
-                if na:
-                    cbs.append(
-                        ttnn.cb_descriptor_from_sharded_tensor(cbi, slots, land_off[d], plan.d_round * na * piece_bytes)
-                    )
-            if fin[0] and fin[1]:
+            cb(CB_PARTIAL, cap_partial * P, ttnn.float32, FP32_TILE)
+            cb(CB_SEND, cap_send * P, ttnn.float32, FP32_TILE, crs=union)
+            if cap_af:
+                cb(CB_LAND_FWD, plan.d_round * cap_af * P, ttnn.float32, FP32_TILE, crs=union)
+            if cap_ab:
+                cb(CB_LAND_BWD, plan.d_round * cap_ab * P, ttnn.float32, FP32_TILE, crs=union)
+            if cap_sum1:
                 cb(CB_SUM1, P, ttnn.float32, FP32_TILE)
             cb(CB_OUT, 2 * P, out_dtype, plan.o_tile)
+            cb(CB_STAGE, D_STAGE * npk, ttnn.float32, pkt_tiles * FP32_TILE, crs=all_ports)
 
             # ---- common args (matmul rect) ----
             common = [
@@ -644,6 +623,7 @@ def create_mesh_program_descriptor(
             )
             writer_common = common + [
                 plan.d_round,
+                cap_send,
                 n_send,
                 arr_fwd_addr,
                 arr_bwd_addr,
@@ -728,9 +708,9 @@ def create_mesh_program_descriptor(
                             len(units),
                             plan.R,
                             n_send,
+                            cap_send,
                             SEM_CONSUMED[d],
                             mbox_addr,
-                            slots_addr + send_off,
                         ]
                         + units
                         + core_words
@@ -741,7 +721,8 @@ def create_mesh_program_descriptor(
                         plan.R,
                         plan.d_round,
                         recv_a,
-                        slots_addr + land_off[d],
+                        plan.d_round * (cap_af if d == FWD else cap_ab),  # landing CB capacity in pieces
+                        CB_LAND_FWD if d == FWD else CB_LAND_BWD,
                         arr_fwd_addr if d == FWD else arr_bwd_addr,
                         credit_addr,
                         int(bool(peer_sends_here)),  # send the ready to the peer port that writes into this chip
@@ -756,7 +737,6 @@ def create_mesh_program_descriptor(
                     ps_rt[cx][cy] = ps
             if port_cells:
                 pcrs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in port_cells])
-                cb(CB_STAGE, D_STAGE * npk, ttnn.float32, pkt_tiles * FP32_TILE, crs=pcrs)
                 program.semaphores = list(program.semaphores) + [
                     ttnn.SemaphoreDescriptor(id=SEM_CREDIT_IN, core_ranges=pcrs, initial_value=0)
                 ]

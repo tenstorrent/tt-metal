@@ -55,8 +55,9 @@ void kernel_main() {
     const uint32_t n_units = get_arg_val<uint32_t>(a++);
     const uint32_t R = get_arg_val<uint32_t>(a++);
     const uint32_t d_round = get_arg_val<uint32_t>(a++);
-    const uint32_t recv_a = get_arg_val<uint32_t>(a++);
-    const uint32_t land_base = get_arg_val<uint32_t>(a++);
+    const uint32_t recv_a = get_arg_val<uint32_t>(a++);    // the neighbour's arrivals per round in this direction
+    const uint32_t land_cap = get_arg_val<uint32_t>(a++);  // its landing CB capacity in pieces
+    const uint32_t land_cb = get_arg_val<uint32_t>(a++);   // LAND_FWD / LAND_BWD
     const uint32_t arr_sem = get_arg_val<uint32_t>(a++);
     const uint32_t credit_addr = get_arg_val<uint32_t>(a++);
     const bool send_ready = get_arg_val<uint32_t>(a++) != 0;
@@ -70,6 +71,8 @@ void kernel_main() {
     const uint32_t cores_idx = a;
     a += n_cores;
 
+    // the landing CB spans the port cores too: same address here as on every matmul core of every chip
+    const uint32_t land_base = get_write_ptr(land_cb);
     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[NH];
     for (uint32_t h = 0; h < NH; ++h) {
@@ -131,7 +134,7 @@ void kernel_main() {
         }
         for (uint32_t u = 0; u < n_units; ++u) {
             MaybeDeviceZoneScope("ps_unit");
-            const uint32_t slot = land_base + ((r * recv_a + u) % (d_round * recv_a)) * piece_bytes;
+            const uint32_t slot = land_base + ((r * recv_a + u) % land_cap) * piece_bytes;
             for (uint32_t j = 0; j < n_cores; ++j) {
                 const uint32_t cw = get_arg_val<uint32_t>(cores_idx + j);
                 const uint32_t x = cw & 0xFFFF, y = (cw >> 16) & 0x7FFF;
