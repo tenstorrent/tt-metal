@@ -87,3 +87,67 @@ def test_moreh_linear_backward_rejects_mismatched_bias_grad(device, expect_error
     b, db = tt(torch.randn(1, 1, 1, 64)), tt(torch.zeros(1, 1, 1, 64), ttnn.float32)
     with expect_error(RuntimeError, "must match the output_grad dtype"):
         ttnn.moreh_linear_backward(dy, x, w, are_required_outputs=[False, False, True], bias=b, bias_grad=db)
+
+
+def test_moreh_linear_backward_rejects_bias_grad_width_mismatch(device, expect_error):
+    # The bias-grad kernel writes one tile per output_grad width tile, so a narrower bias_grad
+    # would be written past its end instead of being rejected.
+    torch.manual_seed(0)
+    tt = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    output_grad = tt(torch.randn(1, 1, 32, 64))
+    input_tensor = tt(torch.randn(1, 1, 32, 32))
+    weight = tt(torch.randn(1, 1, 64, 32))
+    bias = tt(torch.randn(1, 1, 1, 64))
+    bias_grad = tt(torch.zeros(1, 1, 1, 32))
+
+    with expect_error(RuntimeError, "bias_grad last dimension"):
+        ttnn.moreh_linear_backward(
+            output_grad,
+            input_tensor,
+            weight,
+            are_required_outputs=[False, False, True],
+            bias=bias,
+            bias_grad=bias_grad,
+        )
+
+
+def test_moreh_linear_backward_rejects_bias_grad_width_mismatch_without_bias(device, expect_error):
+    # The bias-grad program never reads bias for sizing, so the width check must also run with bias=None.
+    torch.manual_seed(0)
+    tt = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    output_grad = tt(torch.randn(1, 1, 32, 64))
+    input_tensor = tt(torch.randn(1, 1, 32, 32))
+    weight = tt(torch.randn(1, 1, 64, 32))
+    bias_grad = tt(torch.zeros(1, 1, 1, 32))
+
+    with expect_error(RuntimeError, "bias_grad last dimension"):
+        ttnn.moreh_linear_backward(
+            output_grad,
+            input_tensor,
+            weight,
+            are_required_outputs=[False, False, True],
+            bias=None,
+            bias_grad=bias_grad,
+        )
+
+
+@pytest.mark.parametrize("bias_width", [1, 48, 64], ids=["scalar", "mismatched-vector", "matching-vector"])
+def test_moreh_linear_backward_allocates_bias_grad_from_bias(device, expect_error, bias_width):
+    def to_device(tensor):
+        return ttnn.from_torch(tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output_grad = to_device(torch.ones(1, 1, 32, 64))
+    input_tensor = to_device(torch.zeros(1, 1, 32, 32))
+    weight = to_device(torch.zeros(1, 1, 64, 32))
+    bias = to_device(torch.zeros(1, 1, 1, bias_width))
+    args = (output_grad, input_tensor, weight)
+    kwargs = dict(are_required_outputs=[False, False, True], bias=bias)
+
+    if bias_width == 48:
+        with expect_error(RuntimeError, "bias last dimension"):
+            ttnn.moreh_linear_backward(*args, **kwargs)
+        return
+
+    _, _, bias_grad = ttnn.moreh_linear_backward(*args, **kwargs)
+    expected = torch.full((1, 1, 1, bias_width), 2048 if bias_width == 1 else 32, dtype=torch.bfloat16)
+    torch.testing.assert_close(ttnn.to_torch(bias_grad), expected)
