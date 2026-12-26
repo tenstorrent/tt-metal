@@ -201,7 +201,14 @@ inline void llk_pack_untilize(
     const std::uint32_t face_r_dim = get_output_face_r_dim(output_id);
     const std::uint32_t num_faces = get_output_num_faces(output_id);
 
-    llk_pack_untilize_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, tile_dst_ct_offset, dense, unpack_to_dest>(
+    llk_pack_untilize_impl<
+        block_ct_dim,
+        full_ct_dim,
+        narrow_row,
+        row_num_datums,
+        tile_dst_ct_offset,
+        dense,
+        unpack_to_dest>(
         block_rt_dim,
         get_local_cb_interface(output_id).fifo_wr_ptr - 1,
         pack_src_format[output_id],

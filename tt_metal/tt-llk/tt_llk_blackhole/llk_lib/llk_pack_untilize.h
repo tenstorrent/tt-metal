@@ -25,6 +25,22 @@
 using namespace ckernel;
 using namespace ckernel::packer;
 
+namespace llk_pack_untilize_internal_bh
+{
+// Slices of hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr for byte-level RMWCIB programming on Blackhole.
+// Blackhole L1 addresses (16B units) fit in 24 bits (1.5 MiB = 0x18000 units).
+// Clearing byte 3 (bits 24..31) in _llk_pack_untilize_init_ allows per-block programming via 3 single-cycle RMWCIB writes.
+inline constexpr hal::cfg::Field L1DestAddrLo24 {hal::cfg::RegisterScope::State, 32, 64, 5, 0, 24, 2, 1536};
+inline constexpr hal::cfg::Field L1DestAddrHi8 {hal::cfg::RegisterScope::State, 32, 64, 5, 24, 8, 2, 1536};
+
+static_assert(
+    L1DestAddrLo24.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrLo24 addr32 mismatch");
+static_assert(
+    L1DestAddrHi8.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrHi8 addr32 mismatch");
+static_assert(L1DestAddrLo24.shamt(hal::cfg::Sec::S0) == 0, "L1DestAddrLo24 shamt mismatch");
+static_assert(L1DestAddrHi8.shamt(hal::cfg::Sec::S0) == 24, "L1DestAddrHi8 shamt mismatch");
+} // namespace llk_pack_untilize_internal_bh
+
 /**
  * @brief Configure the ADDR_MOD slots used by the untilize pack MOP.
  *
@@ -103,12 +119,7 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  */
-template <
-    std::uint32_t block_ct_dim,
-    std::uint32_t full_ct_dim = block_ct_dim,
-    bool narrow_row           = false,
-    bool dense                = false,
-    bool unpack_to_dest       = false>
+template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim, bool narrow_row = false, bool dense = false, bool unpack_to_dest = false>
 inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
 {
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
@@ -148,8 +159,11 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
         hal::replay::record<l1_advance>(
             []
             {
-                hal::cfg::
-                    add_scratch<hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr, hal::cfg::Sec::S0, hal::cfg::ScratchSec::Thread, hal::cfg::WrcfgCompletion::Wait>();
+                hal::cfg::add_scratch<
+                    hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr,
+                    hal::cfg::Sec::S0,
+                    hal::cfg::ScratchSec::Thread,
+                    hal::cfg::WrcfgCompletion::Wait>();
             });
 
         transfer.address_modifier        = hal::AddressModifier::AddrMod1;
@@ -203,17 +217,19 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
             hal::replay::record<l1_advance>(
                 []
                 {
-                    hal::cfg::
-                        add_scratch<hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr, hal::cfg::Sec::S0, hal::cfg::ScratchSec::Thread, hal::cfg::WrcfgCompletion::Wait>();
+                    hal::cfg::add_scratch<
+                        hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr,
+                        hal::cfg::Sec::S0,
+                        hal::cfg::ScratchSec::Thread,
+                        hal::cfg::WrcfgCompletion::Wait>();
                 });
 
             transfer.address_modifier        = hal::AddressModifier::AddrMod1;
             transfer.boundary                = hal::pack::TileBoundary::Last;
             const std::uint32_t last_loop_op = packer.transfer(transfer);
 
-            const auto config =
-                hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row), hal::replay::get_operation<l1_advance>())
-                    .patch(hal::mop::last_outer, last_loop_op);
+            const auto config = hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row), hal::replay::get_operation<l1_advance>())
+                                    .patch(hal::mop::last_outer, last_loop_op);
             hal::mop::program(MOP_OUTER_LOOP > 1 ? config.patch(hal::mop::last_inner, last_loop_op) : config);
         }
     }
@@ -369,6 +385,10 @@ inline void _llk_pack_untilize_init_(
         constexpr std::uint32_t x_end = narrow_row ? row_num_datums - 1 : FACE_C_DIM - 1;
         adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = x_end}}.for_clients<adc::Client::Packers>()>();
         adc::set<adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.y = 0}}.for_clients<adc::Client::Packers>()>();
+
+        // Clear byte 3 (bits 24..31) of THCON_SEC0_REG1_L1_Dest_addr once during init so per-block
+        // programming in _llk_pack_untilize_ only writes the low 24 bits via 3 single-cycle RMWCIBs.
+        hal::cfg::write<hal::cfg::Access::TensixCfgUnit, llk_pack_untilize_internal_bh::L1DestAddrHi8, hal::cfg::Sec::S0, 0>();
     }
 }
 
@@ -411,10 +431,9 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     For input widths greater than 8 tiles, input is split into blocks of equal sizes,
     each block the size of block_ct_dim. This function is called for each block.
     */
-    hal_lib::program_packer_destination(address);
-
     if constexpr (unpack_to_dest)
     {
+        hal_lib::program_packer_destination(address);
         const std::uint32_t num_faces_per_rdim_tile = (num_faces > 2) ? 2 : 1;
 
         const std::uint32_t tile_dst_offset = tile_dst_ct_offset + tile_dst_rt_offset;
@@ -447,8 +466,9 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     }
     else
     {
-        [[maybe_unused]] constexpr bool is_contiguous_block  = (block_ct_dim == full_ct_dim) && !narrow_row;
-        [[maybe_unused]] constexpr bool use_ch1_ydst_strided = !is_contiguous_block && !narrow_row && (full_ct_dim <= 64);
+        LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+        LLK_ASSERT((address >> 24) == 0, "L1 address must fit in 24 bits for RMWCIB0..2");
+        hal::cfg::write<hal::cfg::Access::TensixCfgUnit, llk_pack_untilize_internal_bh::L1DestAddrLo24, hal::cfg::Sec::S0>(address);
 
         const std::uint32_t tile_dst_offset = tile_dst_ct_offset + tile_dst_rt_offset;
         set_dst_write_addr(tile_dst_offset);
@@ -463,9 +483,6 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
             adc::set<adc::AddrCounter {.channel0 = {.y = 2 * FACE_R_DIM}}.for_clients<adc::Client::Packers>()>();
             hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         }
-
-        adc::set<adc::AddrCounter {.channel0 = {.y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
-        set_dst_write_addr(tile_dst_offset);
     }
 }
 
@@ -473,7 +490,7 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
  * @brief Restore the packer Z and Y strides after an untilize pack op.
  *
  * Stalls on the pack pipe, reprograms the Z stride to its default (single face) value, and clears
- * channel-1 output strides (when unpack_to_dest = false).
+ * channel-1 output strides and packer ADC counters (when unpack_to_dest = false).
  *
  * @tparam unpack_to_dest: True when unpack unpacks directly into Dest (restores Z stride only).
  * @param pack_src_format: Source (dest register) data format used to size the default Z stride.
@@ -487,6 +504,8 @@ inline void _llk_pack_untilize_uninit_(const std::uint32_t pack_src_format)
     hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::Packer[0].AddrCtrl[hal::cfg::PackerReg::Reg0].Zstride, hal::cfg::Sec::S0>(z_stride);
     if constexpr (!unpack_to_dest)
     {
+        namespace adc = hal::counters::adc;
+        adc::set<adc::AddrCounter {.channel0 = {.y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
         constexpr auto Ch1 = hal::cfg::Packer[0].AddrCtrl[hal::cfg::PackerReg::Reg1];
         hal::cfg::write<hal::cfg::Access::TensixCfgUnit, Ch1.Ystride, hal::cfg::Sec::S0>(0);
         hal::nop::thread();
