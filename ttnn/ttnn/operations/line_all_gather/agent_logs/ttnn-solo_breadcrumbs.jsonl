@@ -1,2 +1,3 @@
 {"event":"stage","stage":"design","phase":"start","ts":"2026-12-26T08:08:10+00:00"}
 {"event":"perf_measurement","case":"focus","fastest_us":148.4,"stock_us":159.4,"sol24_us":143.7,"ts":"2026-12-26T08:28:52+00:00"}
+{"event":"stage","stage":"extend","phase":"start","refinement":1,"ts":"2026-12-26T08:29:51+00:00"}

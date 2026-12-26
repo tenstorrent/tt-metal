@@ -223,11 +223,37 @@ def usable_links(mesh_device, cluster_axis):
     return best or 0
 
 
-def _schedule(p, G):
-    """Linear: (shards sent toward p+1, shards sent toward p-1), own shard first, each (position, part)."""
+def _schedule(p, G, ring):
+    """(shards sent toward p+1, shards sent toward p-1), own shard first, each (position, part).
+
+    Linear: toward p+1 shards p, p-1, ..., 0; toward p-1 shards p, p+1, ..., G-1 (end hops carry G-1 shards).
+    Ring: toward p+1 G/2 shards (p, p-1, ...), toward p-1 the rest. On an even ring the shard opposite each receiver
+    goes half each way (part 1 = first half of the port's bank set forward, part 2 = second half backward), so both
+    directions carry G/2 - 1/2 shards."""
+    if ring and G % 2 == 0:
+        h = G // 2
+        fwd = [((p - i) % G, 1 if i == h - 1 else 0) for i in range(h)]
+        bwd = [((p + i) % G, 2 if i == h - 1 else 0) for i in range(h)]
+        return fwd, bwd
+    if ring:
+        kf = G // 2
+        return [((p - i) % G, 0) for i in range(kf)], [((p + i) % G, 0) for i in range(G - kf)]
     fwd = [(p - i, 0) for i in range(p + 1)] if p < G - 1 else []
     bwd = [(p + i, 0) for i in range(G - p)] if p > 0 else []
     return fwd, bwd
+
+
+# Fabric configs that close a ring along each mesh axis (torus_flag_for_axis: TORUS_Y wraps axis 0, TORUS_X axis 1).
+_WRAPS = {
+    "FABRIC_1D_RING": (0, 1),
+    "FABRIC_2D_TORUS_X": (1,),
+    "FABRIC_2D_TORUS_Y": (0,),
+    "FABRIC_2D_TORUS_XY": (0, 1),
+}
+
+
+def config_wraps(fabric_config, cluster_axis):
+    return cluster_axis in _WRAPS.get(str(fabric_config).split(".")[-1], ())
 
 
 _OPP = {"fwd": "bwd", "bwd": "fwd"}
@@ -236,22 +262,28 @@ _OPP = {"fwd": "bwd", "bwd": "fwd"}
 class Plan:
     """Groups, per-port schedules, links, core placement and global semaphores for every chip."""
 
-    def __init__(self, mesh_device, cluster_axis, num_links):
+    def __init__(self, mesh_device, cluster_axis, num_links, ring=False, routed_wrap=False):
+        """ring: close the group over its wrap hop (a 2-chip ring is a line). routed_wrap (tests only): the wrap hop
+        has no physical link and the fabric routes it through the chips in between, on link planes num_links ..
+        2 * num_links - 1, so no router channel gets two producers."""
         mesh_shape = tuple(mesh_device.shape)
         self.mesh_device = mesh_device
         self.cluster_axis = cluster_axis
         self.num_links = num_links
         groups = build_groups(mesh_shape, cluster_axis)
         self.G = G = len(groups[0])
+        self.ring = ring = ring and G > 2
         node = lambda coord: mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
         chips = {}
         for grp in groups:
             for p, coord in enumerate(grp):
-                fwd, bwd = _schedule(p, G)
+                fwd, bwd = _schedule(p, G, ring)
                 chips[coord] = dict(
                     p=p,
-                    next=grp[p + 1] if p < G - 1 else None,
-                    prev=grp[p - 1] if p > 0 else None,
+                    next=grp[(p + 1) % G] if (ring or p < G - 1) else None,
+                    prev=grp[(p - 1) % G] if (ring or p > 0) else None,
+                    wrap_fwd=ring and p == G - 1,
+                    wrap_bwd=ring and p == 0,
                     fwd=fwd,
                     bwd=bwd,
                 )
@@ -261,12 +293,14 @@ class Plan:
             for d, peer in (("fwd", ch["next"]), ("bwd", ch["prev"])):
                 if peer is None:
                     continue
-                links = ttnn.get_forwarding_link_indices(mesh_device, node(coord), node(peer))
+                links = list(ttnn.get_forwarding_link_indices(mesh_device, node(coord), node(peer)))
+                if routed_wrap and ch[f"wrap_{d}"]:
+                    links = links[num_links:]  # the other link planes: keep one producer per router channel
                 if len(links) < num_links:
                     raise ValueError(
                         f"line_all_gather: {coord} -> {peer} has {len(links)} usable link(s), {num_links} requested"
                     )
-                ch[f"{d}_links"] = list(links[:num_links])
+                ch[f"{d}_links"] = links[:num_links]
                 conns += [(peer, links[l]) for l in range(num_links)]
             connections[coord] = conns
         grid = mesh_device.compute_with_storage_grid_size()

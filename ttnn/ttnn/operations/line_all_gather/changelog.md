@@ -37,3 +37,15 @@
 - **Tests added**: test_line_all_gather.py (acceptance, 40 cells, both axes), test_line_all_gather_precision_baseline.py
   (exact stats + bit-exact vs stock x 3 seeds), test_line_all_gather_zones.py + perf_zones.py (zone breakdown),
   perf_stock_measure.py (stock baseline), perf_table.py.
+
+## Refinement 1 — Ring topology
+
+- **SUPPORTED**: topology += Ring.
+- **Change**: `_schedule(p, G, ring)` (balanced halves on an even ring via the walk's `part`), next/prev wrap, wrap-hop
+  links discovered per hop; validate(): Ring needs a fabric config that wraps cluster_axis (FABRIC_2D_TORUS_X: axis 1,
+  _Y: axis 0, _XY, FABRIC_1D_RING), else ValueError; G = 2 runs as a line. Kernels unchanged (they already carried
+  `part`).
+- **Tests**: test_line_all_gather_ring_debug.py — ring kernels on hardware via a test-only routed wrap (the fabric
+  carries the 3 -> 0 hop through the middle chips on the other link plane), 8/8 exact incl. repeated calls; ValueError
+  on the box's line. Unit dir 56/56; golden slice (regression + 256x1024 cells) 23/23.
+- **Not checkable here**: Ring over a physical wrap link (no wrap on this box; golden Ring cells are pruned).

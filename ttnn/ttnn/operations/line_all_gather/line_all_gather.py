@@ -14,7 +14,7 @@ import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 from ttnn.operations.ccl import Topology
 
-from .line_all_gather_program_descriptor import Plan, build_mesh_descriptor, usable_links
+from .line_all_gather_program_descriptor import Plan, build_mesh_descriptor, config_wraps, usable_links
 
 
 # 1. INPUT_TAGGERS -------------------------------------------------------------------------------------------------
@@ -34,7 +34,7 @@ SUPPORTED = {
     "buffer_type": [ttnn.BufferType.DRAM],
     "dim": [2, 3],
     "cluster_axis": [0, 1],
-    "topology": [Topology.Linear],
+    "topology": [Topology.Linear, Topology.Ring],
     "num_links": [1, 2],
 }
 
@@ -49,6 +49,9 @@ _LINKS_CACHE = {}
 _PLAN_CACHE = {}
 _DESC_CACHE = {}
 _DESC_CACHE_MAX = 512
+# Tests only: run Ring on a line by letting the fabric route the wrap hop through the chips in between (validates the
+# ring schedule's kernels on a box without a wrap link). Never set in production.
+_TEST_ROUTED_WRAP = False
 
 
 def _mesh_key(mesh_device):
@@ -110,9 +113,19 @@ def validate(input_tensor, *, dim, cluster_axis, topology=Topology.Linear, num_l
             raise ExcludedCell(f"line_all_gather: unsupported combination (refinement candidate): {exc}")
     # What the live cluster can satisfy (cached per mesh, fabric config and axis).
     mesh_device = input_tensor.device()
-    if tuple(mesh_device.shape)[cluster_axis] < 2:
+    G = tuple(mesh_device.shape)[cluster_axis]
+    if G < 2:
         raise ValueError(f"line_all_gather: cluster_axis {cluster_axis} has size 1 on mesh {tuple(mesh_device.shape)}")
+    if topology == Topology.Ring and G > 2 and not _TEST_ROUTED_WRAP:
+        fc = _mesh_key(mesh_device)[1]
+        if not config_wraps(fc, cluster_axis):
+            raise ValueError(
+                f"line_all_gather: Ring along cluster_axis {cluster_axis} needs a fabric config that wraps it "
+                f"(FABRIC_2D_TORUS_X wraps axis 1, _Y axis 0, _XY both, FABRIC_1D_RING), got {fc}"
+            )
     avail = _usable_links(mesh_device, cluster_axis)
+    if topology == Topology.Ring and _TEST_ROUTED_WRAP:
+        avail //= 2  # the routed wrap takes the other half of the link planes
     if num_links is None:
         num_links = avail
         if num_links not in SUPPORTED["num_links"]:
@@ -145,10 +158,14 @@ def line_all_gather(
     ndim = _normalize_dim(dim)
     mesh_device = input_tensor.device()
     mkey = _mesh_key(mesh_device)
-    pkey = (*mkey, cluster_axis, str(topology), num_links)
+    pkey = (*mkey, cluster_axis, str(topology), num_links, _TEST_ROUTED_WRAP)
     hit = _PLAN_CACHE.get(pkey)
     if hit is None or hit[0] is not mesh_device:
-        hit = _PLAN_CACHE[pkey] = (mesh_device, Plan(mesh_device, cluster_axis, num_links))
+        ring = topology == Topology.Ring
+        hit = _PLAN_CACHE[pkey] = (
+            mesh_device,
+            Plan(mesh_device, cluster_axis, num_links, ring=ring, routed_wrap=ring and _TEST_ROUTED_WRAP),
+        )
     plan = hit[1]
     shape = list(input_tensor.shape)
     out_shape = list(shape)

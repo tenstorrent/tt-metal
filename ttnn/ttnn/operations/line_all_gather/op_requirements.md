@@ -23,13 +23,20 @@
 - **Transport**: store-and-forward relay along both line directions, DRAM landing, arrival counters every 8 packets
 - **Golden baseline**: 190 / 190 supported cells passing (verify_supported: supported_pass 190, 0 fail; 12 no-axes regression/loose rows all pass)
 
-### [ ] Refinement 1 — Ring topology
+### [x] Refinement 1 — Ring topology
 
 **Goal**: add `ttnn.Topology.Ring` to `SUPPORTED["topology"]` (TARGET). Ring schedule over the wrap link: toward p+1 G/2 shards (p, p-1, ...), toward p-1 the rest, with the shard opposite each receiver split by bank-set half between the two directions on an even ring (`part` 1 / 2 in the chunk walk — the walk and the reader/sender already carry `part`). Every chip needs a sender in both directions; the wrap hop's links come from `get_forwarding_link_indices`. Validation: Ring along an axis whose fabric config does not wrap it (FABRIC_2D_TORUS_X wraps axis 1, _Y axis 0, _XY both, FABRIC_1D_RING) or of size < 3 raises ValueError (caller error). Must work for any G (4 on a Galaxy's axis 1, 8 on its axis 0).
 
 **Implementation skill**: (none applies; transport scheme from `ttnn/ttnn/operations/examples/fabric_all_gather` `_schedule(ring, balance)`, `references/blackhole-ccl-kernels.md` §8)
 
 **Verifier notes**: Ring golden cells are pruned on this box (4 Galaxy chips in a line: no wrap link, the ring mock emits nothing). What this board can check: the ValueError on the box's line, and the ring schedule's kernels on hardware via a test-only routed wrap (under FABRIC_2D the fabric routes the 3 -> 0 "wrap" hop through the middle chips: slow but functionally the same packets, counters and fences) — add that debug test. The rated-hardware Ring check (a torus config on a wrapped axis) is a verification-report item.
+
+**Outcome**: Ring in SUPPORTED. Balanced ring schedule (`_schedule(p, G, ring=True)`; even G splits the opposite shard
+by bank-set half, odd G sends G//2 forward and the rest backward), every chip sends both ways, wrap hop links from
+`get_forwarding_link_indices`; Ring along an axis the fabric config does not wrap raises ValueError (a 2-chip ring
+runs as a line). Verified bit-exact on hardware through the test-only routed wrap
+(test_line_all_gather_ring_debug.py: 8 cells, (1,4) axis 1 and 4x1 axis 0, dims 2/3, bf16/bf8b/fp32, two calls each,
+under --dev) and the ValueError on the box's line. Golden Ring cells stay pruned on this box.
 
 ### [ ] Refinement 2 — dim-3 gathers: full packets across tile rows
 
