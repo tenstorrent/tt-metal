@@ -31,6 +31,21 @@ inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
            (!is_fp32_dest_acc_en && !acc_to_dest && !int8 && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
 }
 
+// A ROW broadcast into an FP32 Dst moves with MOVB2D, which takes the Dst datum width from the SrcA format: only TF32
+// addresses 32-bit datums. The copy therefore reads SrcA as TF32 (ALU_FORMAT_SPEC_REG_SrcA_override) for a float with
+// an 8-bit exponent. UInt16 has its own override in the copy.
+template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest>
+inline bool eltwise_unary_b2d_row_needs_tf32_srca(const std::uint32_t dst_format)
+{
+    if (!is_fp32_dest_acc_en || acc_to_dest || bcast_type != BroadcastType::ROW || dst_format == to_underlying(DataFormat::Invalid)) // Invalid: unset
+    {
+        return false;
+    }
+    const std::uint32_t fmt = masked_data_format(dst_format);
+    return fmt == to_underlying(DataFormat::Float16_b) || fmt == to_underlying(DataFormat::Tf32) || fmt == to_underlying(DataFormat::Float32) ||
+           fmt == to_underlying(DataFormat::Bfp8_b) || fmt == to_underlying(DataFormat::Bfp4_b) || fmt == to_underlying(DataFormat::Bfp2_b);
+}
+
 // WH MOVB2D takes its exponent width from SrcA, so SrcA must hold the broadcast operand's format, not TF32.
 inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
 {
@@ -60,6 +75,8 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
  *       @ref _llk_math_eltwise_unary_datacopy_uninit_ after it to restore modified state.
  * @note On the unpack thread, @ref _llk_unpack_A_ must feed the tile into SrcA/SrcB (or dest for unpack-to-dest),
  *       with the same acc_to_dest.
+ * @note A B2D ROW broadcast into an FP32 Dst (@ref eltwise_unary_b2d_row_needs_tf32_srca) drains MATH, overrides the SrcA
+ *       format to TF32, runs the MOP, drains MATH again, and leaves SrcA_val and the override at 0.
  */
 template <
     DataCopyType type,
@@ -263,6 +280,11 @@ inline void _llk_math_eltwise_unary_datacopy_(
                 LLK_ASSERT(
                     (!movb2d_16b_dst || eltwise_unary_movb2d_srca_format_ok(dst_format)),
                     "MOVB2D broadcast needs SrcA configured with the broadcast operand's exponent width, not TF32");
+                // A 5-bit exponent needs SrcA in its own format, but a 32-bit Dst needs TF32 (#68023).
+                LLK_ASSERT(
+                    !(is_fp32_dest_acc_en && !acc_to_dest && src_b_bcast_type == BroadcastType::ROW && dst_format != to_underlying(DataFormat::Invalid) &&
+                      IS_A_FORMAT(dst_format)),
+                    "ROW broadcast into an FP32 Dst does not support formats with a 5-bit exponent");
             }
             if constexpr (src_b_bcast_type == BroadcastType::COL)
             {
@@ -271,6 +293,18 @@ inline void _llk_math_eltwise_unary_datacopy_(
                 TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, 0);
                 ckernel_template::run();
                 TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, 0);
+            }
+            else if (eltwise_unary_b2d_row_needs_tf32_srca<src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest>(dst_format))
+            {
+                // The FPU reads the override as an instruction enters it: drain MATH before setting it and before
+                // restoring the baseline (_llk_math_hw_configure_: no override, SrcA_val 0).
+                constexpr std::uint32_t srca_fmt_mask = ALU_FORMAT_SPEC_REG_SrcA_val_MASK | ALU_FORMAT_SPEC_REG_SrcA_override_MASK;
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+                cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, srca_fmt_mask>(
+                    (to_underlying(DataFormat::Tf32) << ALU_FORMAT_SPEC_REG_SrcA_val_SHAMT) | (1u << ALU_FORMAT_SPEC_REG_SrcA_override_SHAMT));
+                ckernel_template::run();
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+                cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, srca_fmt_mask>(0);
             }
             else
             {

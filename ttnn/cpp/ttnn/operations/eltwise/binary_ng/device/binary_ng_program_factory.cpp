@@ -1820,11 +1820,6 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
 
     // On Blackhole, MOVB2D into an FP32 Dst corrupts non-32-bit sources, so ROW broadcasts fall back.
     // SCALAR takes ELWADD under an FP32 Dst, which loses NaN and -0.0, so it keeps the reader broadcast too.
-    // Wormhole's ROW broadcast also corrupts results in that mode for bfloat16, bfloat8_b and bfloat4_b
-    // sources, so those fall back too (#68023). is_llk_bcast only takes inputs of one dtype; under fp32
-    // DEST (e.g. a float32 output) those three were measured wrong, and float32, int32, uint32 and
-    // uint16 pairs correct. The LLK cause is not identified yet, so the condition is the measured one:
-    // the source format, not the op.
     if (use_llk_bcast && fp32_dest_acc_en) {
         auto sbt = operation_attributes.subtile_broadcast_type;
         const bool row_bcast = sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
@@ -1833,13 +1828,6 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
             bool falls_back =
                 row_bcast || sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B;
             if (falls_back) {
-                use_llk_bcast = false;
-            }
-        } else if (arch == tt::ARCH::WORMHOLE_B0 && row_bcast) {
-            const auto is_16_bit_float = [](tt::DataFormat df) {
-                return df == tt::DataFormat::Float16_b || df == tt::DataFormat::Bfp8_b || df == tt::DataFormat::Bfp4_b;
-            };
-            if (is_16_bit_float(a_data_format) || is_16_bit_float(b_data_format)) {
                 use_llk_bcast = false;
             }
         }
