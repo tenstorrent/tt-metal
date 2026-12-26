@@ -14,8 +14,13 @@ def test(mesh):
     m = Model(mesh, 16, 1048576)
     try:
         m.allocate_cache(8208, 128)
-        m.warmup(1)
-        m.warmup(16)
+        for batch in (1, 16):
+            m.warmup(batch)
+            # An observer materializes intermediate residuals in DRAM.
+            # Compile that program too while all decode slots are idle,
+            # before recording any prompt or decode trace.
+            m._forward(batch, observe=lambda i, x: None)
+            ttnn.synchronize_device(mesh)
         m.prompt.warmup()
         table = torch.arange(1, 49, dtype=torch.int32).view(16, 3)
         length = 129
@@ -55,7 +60,15 @@ def test(mesh):
                     )
 
             m._forward(b, observe=observe)
-            out = m.read(b)[compare]
+            observed = m.read(b)
+            out = observed[compare]
+            # Restore each live request to its pre-decode state. Check
+            # the unobserved, traced L1 path against the same active rows.
+            for row in active:
+                restored = m.prefill(tokens[:length], 0, slots[row], table[slots[row]])
+                torch.testing.assert_close(restored, golden["prefill"], atol=0, rtol=0)
+            traced = m.decode(values, pos, slots, table[slots])
+            torch.testing.assert_close(traced[active], observed[active], atol=0, rtol=0)
             if "decode" not in golden:
                 golden["decode"] = out[0].clone()
             bad = (out != golden["decode"]).sum(-1)
