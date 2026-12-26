@@ -1,0 +1,197 @@
+{
+ "spec": {
+  "name": "matmul_reduce_scatter: Mistral-5-Flash shared-expert down proj on a 4-chip Galaxy TP line (FABRIC_2D), relay: slice j's fp32 partial sums travel toward chip j and every chip on the way adds its own (stock chain, bit-exact)",
+  "hyperparams": {
+   "M": {
+    "value": 640,
+    "meaning": "rows per chip (chunk 5120 / SP 8)"
+   },
+   "K": {
+    "value": 1792,
+    "meaning": "down-proj input columns per chip (7168 / TP 4)"
+   },
+   "N": {
+    "value": 5632,
+    "meaning": "hidden size (full partial product per chip)"
+   },
+   "G": {
+    "value": 4,
+    "meaning": "chips in the TP group (mesh axis 1, a line)"
+   }
+  },
+  "math": "out_r[m, n] = chain_g sum_k x_g[m, k] * W_g[k, 1408*r + n]  (fp32 partials of all G chips summed by the stock line chain, columns scattered)",
+  "tensors": {
+   "x": {
+    "about": "shared-expert activation, this chip's K slice, bf16",
+    "dir": "in",
+    "axes": [
+     "m",
+     "k"
+    ],
+    "shape": [
+     640,
+     1792
+    ],
+    "dtype": "bf16",
+    "page": {
+     "bytes": 2048,
+     "is": "tile"
+    },
+    "where": "dram",
+    "banks": "interleaved",
+    "chips": {
+     "k": "mesh_x"
+    }
+   },
+   "W": {
+    "about": "down-proj weight, this chip's K rows, bfp8_b",
+    "dir": "in",
+    "axes": [
+     "k",
+     "n"
+    ],
+    "shape": [
+     1792,
+     5632
+    ],
+    "dtype": "bfp8_b",
+    "page": {
+     "bytes": 1088,
+     "is": "tile"
+    },
+    "where": "dram",
+    "banks": "interleaved",
+    "chips": {
+     "k": "mesh_x"
+    }
+   },
+   "out": {
+    "about": "this chip's 1408 columns of the summed product (fp32 partials cross the links, fp32 adds)",
+    "dir": "out",
+    "axes": [
+     "m",
+     "n"
+    ],
+    "shape": [
+     640,
+     1408
+    ],
+    "dtype": "fp32",
+    "page": {
+     "bytes": 4096,
+     "is": "tile"
+    },
+    "where": "dram",
+    "banks": "interleaved",
+    "chips": {
+     "n": "mesh_x"
+    }
+   }
+  },
+  "constraints": {
+   "fidelity": "HiFi4",
+   "fp32_dest_acc": true
+  },
+  "hardware": {
+   "system": "bh_galaxy",
+   "max_payload": 14336,
+   "links": 2,
+   "line_rate_gbs": "$line_rate"
+  },
+  "reference": {
+   "sol_ns": 85000,
+   "source": "feature_spec.py m5f LOOSE_CASE sol_terms_fp32_wire (matmul 84954 ns HiFi4 110 cores; eth 72090 ns at 50 GB/s)"
+  }
+ },
+ "pipeline": {
+  "axes": {
+   "m": 20,
+   "k": 56,
+   "n": 176
+  },
+  "groups": {
+   "workers": {
+    "cores": "$cores"
+   }
+  },
+  "split": {
+   "n": {
+    "over": "workers"
+   }
+  },
+  "unit": {
+   "n": 1
+  },
+  "order": [
+   "n"
+  ],
+  "stages": [
+   {
+    "name": "read_x",
+    "op": "read",
+    "tensor": "x",
+    "on": "workers.reader"
+   },
+   {
+    "name": "read_w",
+    "op": "read",
+    "tensor": "W",
+    "on": "workers.reader"
+   },
+   {
+    "name": "mm",
+    "op": "matmul",
+    "on": "workers.math",
+    "after": [
+     "read_x",
+     "read_w"
+    ],
+    "reduce": "k"
+   },
+   {
+    "name": "send",
+    "op": "send",
+    "tensor": "out",
+    "to": "workers",
+    "on": "workers.eth",
+    "after": "mm"
+   },
+   {
+    "name": "sum",
+    "op": "compute",
+    "fn": "add",
+    "tensor": "out",
+    "on": "workers.math",
+    "after": "send"
+   }
+  ],
+  "fabric": {
+   "axis": 1,
+   "slices": "n",
+   "pattern": "relay",
+   "rounds": "$rounds",
+   "block": "$block",
+   "payload": 14336
+  }
+ },
+ "knobs": {
+  "line_rate": [
+   23
+  ],
+  "cores": [
+   110,
+   96
+  ],
+  "rounds": [
+   "crossing_first",
+   "local_first",
+   "concurrent"
+  ],
+  "block": [
+   44,
+   22,
+   11,
+   4
+  ]
+ }
+}
