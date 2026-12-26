@@ -26,6 +26,8 @@
  *           256 + 32 * dst_index .. 256 + 32 * (dst_index + ct_dim) - 1 of the acquired bank (DenseSplitAcc tiles
  *           8 + dst_index .. 8 + dst_index + ct_dim - 1) and zeroes them before and after use. The caller must not
  *           hold live tiles there during that call; custom_mm_fits_dest does not check it.
+ *           HiFi2 DefaultSplitAcc with in0 faces under 8 rows and ct_dim >= 2 (no opt-in) accumulates phase 1 in rows
+ *           +32..+63 of each 64-row output tile, which must be zero at the start of a call chain like the output rows.
  * throttle: not supported
  *
  * Uses llk_math_custom_mm.h as the low-level implementation.

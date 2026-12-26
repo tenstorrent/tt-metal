@@ -75,6 +75,21 @@ constexpr bool custom_mm_hifi2_dense_phase1_scratch(const CustomMmDestLayout lay
 constexpr std::uint32_t CUSTOM_MM_MVMULS_PER_PHASE = 4;
 constexpr std::uint32_t CUSTOM_MM_HIFI2_NUM_MVMULS = 2 * CUSTOM_MM_MVMULS_PER_PHASE;
 
+// Phase-1 DEST row offset for DefaultSplitAcc HiFi2: each 64-row tile has unused rows +32..+63. Kept for in0 faces
+// under 8 rows with ct_dim >= 2 (8-row in0 faces and ct_dim == 1 regress on the unpack/math handoff and keep shared
+// rows). Evaluated once per init or call, never per tile; the DEST contract is in the @note of _llk_math_custom_mm_.
+constexpr std::uint32_t CUSTOM_MM_HIFI2_DEFAULT_PHASE1_OFFSET = 32;
+
+constexpr bool custom_mm_hifi2_phase1_rows(const CustomMmDestLayout layout, const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
+{
+    return layout == CustomMmDestLayout::DefaultSplitAcc && operandB_face_r_dim != 8 && ct_dim >= 2;
+}
+
+constexpr std::uint32_t custom_mm_hifi2_phase1_offset(const CustomMmDestLayout layout)
+{
+    return layout == CustomMmDestLayout::DenseSplitAcc ? CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET : CUSTOM_MM_HIFI2_DEFAULT_PHASE1_OFFSET;
+}
+
 // Faces in a narrow in1 tile: [32, 16], or [16, 32] with transpose. A full in1 tile has MAX_NUM_FACES.
 constexpr std::uint32_t CUSTOM_MM_NARROW_IN1_NUM_FACES = MAX_NUM_FACES / 2;
 
@@ -110,9 +125,10 @@ constexpr std::uint32_t custom_mm_hifi2_face_finalize_len(const std::uint32_t op
 
 // Math replay length of one output tile (MOVD2Bs doubled for 8-row in0 faces):
 // full: 4 MVMUL + 2 MOVD2B + ZEROSRC + 2 ELWADD = 9 (11); narrow: 2 MVMUL + 1 MOVD2B + ZEROSRC + 1 ELWADD = 5 (6).
-// HiFi2 (full in1 only) records the 4 MVMULs once per fidelity phase: 13 (15). With phase1_rows (see
-// custom_mm_hifi2_dense_phase1_scratch) it records the 8 MVMULs and then the finalize of one output face, which the
-// call replays once per face (custom_mm_hifi2_face_finalize_len): 13 (16).
+// HiFi2 (full in1 only) records the 4 MVMULs once per fidelity phase: 13 (15). With phase1_rows (separate phase-1
+// rows: custom_mm_hifi2_dense_phase1_scratch with the hifi2_dest_scratch opt-in, or custom_mm_hifi2_phase1_rows) it
+// records the 8 MVMULs and then the finalize of one output face, which the call replays once per face
+// (custom_mm_hifi2_face_finalize_len): 13 (16).
 // Keep in sync with the replay recordings in llk_math_custom_mm.h.
 constexpr std::uint32_t custom_mm_replay_buf_len(
     const std::uint32_t operandB_face_r_dim, const std::uint32_t in1_num_faces, const bool hifi2 = false, const bool phase1_rows = false)
