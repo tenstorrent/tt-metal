@@ -84,7 +84,7 @@ weights, 96 for the attention). Upper bounds, not forecasts; they overlap with t
 | gate, up at the floor | 0.009 | 0.07 | 0.28 | 2.3 |
 | q, k, v, gate columns at the floor | 0.004 | 0.03 | 0.14 | 1.2 |
 | time the parts do not explain, 7-9 ms per 512-token chunk up to 32768 (`test_prefill_long.py gaps` will show whether it lies between chunks) | 0.075 | 0.45 | 1.0 | not resolved |
-| clock at 1350 MHz instead of the measured one (power, not in our hands) | 0.10 | 0.89 | 5.0 | 28 |
+| clock at 1350 MHz instead of the measured one (power limit: only less energy per chunk helps, see Clock) | 0.10 | 0.89 | 5.0 | 28 |
 
 The 32768 goal of 2.5 s: with every matmul at its floor on 104 cores and everything else hidden it is 1.78 s at 1350 MHz and 2.3 s at
 the 1043 MHz measured, so it needs nearly all of the lines above, or a higher clock.
@@ -192,8 +192,14 @@ passes with both exps (595defa5c5b), for a full prefill and for a suffix from to
 
 Model of one block with two rows (S scores 768, E exp on the pack thread, V value sums 768, W row sums 64 cycles per row): S, then E
 over S, E over V, V, 2 W, plus a rest. The two exps measured fix its numbers: 12 cycles per vector for the short exp and 17.6 for the
-in-tree one, and a rest of 1240 cycles per block for packs, inits, format changes and waits. Not measured apart yet; the ablation with the
-short exp is queued (`k_abl`: without exp, scores, values, sums, everything).
+in-tree one, and a rest of 1240 cycles per block for packs, inits, format changes and waits. 
+
+Correction (1b64942970f): this table leaves out the transport. Blocks only received, with no compute, already take 2350 cycles per
+row of a core (9.50 ms at 1048064), so no idea below gets under 2350 (253 s at 1048576, 4.04 at 131072) unless the broadcast gets faster
+too. Measured then: chains of up to 4 blocks in a ring of 8 receive in 5.82 ms (1440 cycles). Ablation with the short exp and the
+transport on, cycles per row: everything 2987, without exp 2410, without scores 2507, without value sums 2700, without row sums 2805,
+exp alone 2394, nothing but packs 2380, blocks only received 2350. All but the first are near the transport's floor, so they do not
+split the compute; the same ablation without transport follows (`k_abl2`). Compute alone is 2982: today the compute binds.
 
 | idea, same bits | cycles per row | global attention at 1048576, s | at 131072, s |
 |---|---|---|---|
@@ -386,12 +392,32 @@ GB/s per direction and link, one worker core per direction.
 One worker driving both directions gets ~18 GB/s each. Multicasting whole partials costs 3 units of traffic per link
 against 1.75 for reduce-scatter + all-gather, hence the choice above.
 
-## Clock (measured, `tests/test_prefill_clock.py`, commit 499432b1142, ring version)
+## Clock: the board power limit sets it (measured, `tests/test_prefill_power.py`, 1b64942970f)
 
-512-token chunks back to back, traced: device stamps against the host clock give 0.98-1.16 GHz by chip, the driver's readings
-931-1275 MHz, against 1350 at idle. Power samples 53-198 W with a stated maximum of 125 W, 60-66 C of 90. Probably the power
-limit; the cause is not proven. Decode runs at 1343 MHz and about 90 W (the lead's measurement). FPU floors in this file are at
-1350 MHz; at 1050 MHz they are 1.29x higher.
+512-token chunks at start 0 back to back, traced, 52 layers, short exp, driver readings every 10 ms (hwmon and tt_aiclk, the sources behind
+tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the means of the four chips.
+
+| run | ms per 512 tokens | J per chunk, 4 chips | MHz | W | A | C |
+|---|---|---|---|---|---|---|
+| as built | 61.2 | 29.6 | 963-1022 | 114-125 | 161-174 | 67-72 |
+| 60 ms pause after every chunk | 54.6 while busy | 47.5 with the pauses | 1185-1210 | 99-107 | 128-141 | 65-70 |
+| half the chunk (2x1, 256 tokens) | 71.1 | 33.6 | 1037-1137 | 115-121 | 154-163 | 67-72 |
+| HiFi2 everywhere | 60.3 | 28.6 | 958-1041 | 116-124 | 163-172 | 68-73 |
+| no weight stream | 51.7 | 25.6 | 1020-1235 | 117-128 | 152-179 | 69-74 |
+| no weight products | 40.1 | 15.8 | 1346-1349 | 94-105 | 113-128 | 65-70 |
+| weight stream alone | 30.6 | 11.2 | 1349 | 87-98 | 106-119 | 64-69 |
+
+- Cause: power. The clock is below 1350 in exactly the runs whose power reaches about 125 W, and stays at 1346-1349 in the two below 105 W.
+  Current is at a third of its limit and temperature 17 C or more below. The firmware lowers voltage and clock together (about 715 mV against 830).
+- At the limit a chunk cannot be faster than its energy / 500 W: 29.6 J -> 59 ms, measured 61. So at short starts, where the clock is
+  low, hiding a wait gains only the static power of the time saved, and the clock then drops further. That fits the shorter exp giving nothing at 32768.
+- What the program can change is energy per chunk. The weight products and what goes with them (unpack, DEST, packs) are 13.8 of the
+  29.6 J, static power for 21 ms included; the fidelity hardly matters (HiFi2: -1.0 J); the weight stream is about 4 J, and the
+  program reads every weight twice per 512 tokens, once per half-chunk. Reading once would save at most half of that, about 2 J or 4 ms per
+  chunk (0.26 s at 32768): an estimate, not built.
+- Spreading the same work over time does not help: with pauses the busy part is 11 % faster and the whole takes about twice as long. Fewer
+  active cores in idle phases: not tested; waiting cores poll, and what that costs was not measured.
+- Earlier guess (499432b1142), power limit "not proven": now settled for this load.
 
 ## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
 
