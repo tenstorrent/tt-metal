@@ -44,15 +44,50 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
 __attribute__((noinline, noclone)) void merge_child(uint32_t m, uint32_t new_m, uint32_t child_m = 23) {
     const uint32_t child_l = child_m + 1, child_o = child_m + 2;
     const uint32_t l = m + 1, o = m + 2, new_l = new_m + 1, new_o = new_m + 2;
+    // The denominator and four numerator tiles use the same two
+    // factors. Multiply both halves in one DEST acquisition and pack
+    // once, without materializing a full scaled partial in L1.
     reconfig_data_format_srca(m);
     pack_reconfig_data_format(new_m);
     max_block<VectorMode::C>(m, child_m, new_m, 1);
     sub_exp_block<scale>(m, new_m, f, 1);
     sub_exp_block<scale>(child_m, new_m, child_f, 1);
-    online_mul_add_fp32<1, 1, false, false>(l, f, new_l);
-    online_mul_add_fp32<1, 1, true, false>(child_l, child_f, new_l);
-    online_mul_add_fp32<1, 4, false, true>(o, f, new_o);
-    online_mul_add_fp32<1, 4, true, true>(child_o, child_f, new_o);
+    cb_wait_front(f, 1);
+    cb_wait_front(child_f, 1);
+    cb_wait_front(l, 1);
+    cb_wait_front(child_l, 1);
+    cb_wait_front(o, 4);
+    cb_wait_front(child_o, 4);
+    cb_reserve_back(new_l, 1);
+    cb_reserve_back(new_o, 4);
+    reconfig_data_format_srca(l);
+    copy_init(l);
+    pack_reconfig_data_format(new_l);
+    for (uint32_t j = 0; j < 5; ++j) {
+        tile_regs_acquire();
+        const uint32_t tile = j ? j - 1 : 0;
+        copy_tile(j ? o : l, tile, 0);
+        copy_tile(f, 0, 1);
+        copy_tile(j ? child_o : child_l, tile, 2);
+        copy_tile(child_f, 0, 3);
+        sfpu_bcast_col_init();
+        sfpu_mul_bcast_col(0, 1, VectorMode::R);
+        sfpu_mul_bcast_col(2, 3, VectorMode::R);
+        add_binary_tile_init();
+        add_binary_tile(0, 2, 0, VectorMode::R);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, j ? new_o : new_l);
+        tile_regs_release();
+    }
+    cb_push_back(new_l, 1);
+    cb_push_back(new_o, 4);
+    cb_pop_front(l, 1);
+    cb_pop_front(child_l, 1);
+    cb_pop_front(o, 4);
+    cb_pop_front(child_o, 4);
+    cb_pop_front(f, 1);
+    cb_pop_front(child_f, 1);
     cb_pop_front(m, 1);
     cb_pop_front(child_m, 1);
 }
