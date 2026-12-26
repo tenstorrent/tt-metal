@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "moe_prompt_plan.hpp"
+#ifdef READER_GATHER
+#include "moe_rows.hpp"
+#endif
 
 #ifdef SHARE_UP
 #include "fabric.hpp"
@@ -101,6 +104,11 @@ inline void prompt_reader(uint32_t core) {
     for (uint32_t begin = 0; begin < plan[0]; begin += 6) {
         uint32_t n = plan[0] - begin > 6 ? 6 : plan[0] - begin;
         auto list = plan + 1 + begin;
+#ifdef READER_GATHER
+        if (core < 84 && (READER_GATHER == 1 || (READER_GATHER == 3 && !begin))) {
+            prepare_inputs(plan, begin);
+        }
+#endif
         if (core < n * 15
 #if DENSE_TILES & 2
             && (!begin || (plan[begin + 1 + core / 15 - 6] >> 24) != (list[core / 15] >> 24))
@@ -120,6 +128,15 @@ inline void prompt_reader(uint32_t core) {
             }
         }
         if (core < 84) {
+#if READER_GATHER == 2
+            prepare_inputs(plan, begin);
+#elif READER_GATHER == 3
+            // This wave's staged inputs are consumed before it needs a
+            // down weight. Refill their slot during this up product.
+            if (begin + 6 < plan[0]) {
+                prepare_inputs(plan, begin + 6);
+            }
+#endif
             for (uint32_t i = 0; i < n; i++) {
 #ifdef RETAIN_DOWN
                 const uint32_t pos = begin + i;

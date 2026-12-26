@@ -1,4 +1,4 @@
-Current item — integrate recurrent expert scheduling and run Tau3 | 2026-12-26T14:18:19Z | Next — profile physical context through 1048576 | B1 32768 DRAM 61.05%
+Current item — overlap token packing with expert weights during Tau3 | 2026-12-26T14:21:21Z | Next — verify physical context and GPQA trial | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -10,7 +10,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | DRAM, B1 at 32768 | ≥50% | 61.05% real prefix, 5.4375 ms | Met in trial, final check pending | 713e9e17892 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
 | Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
-| GPQA Diamond | ≥159/198 | No score yet, Hugging Face library access under test | Missed | — |
+| GPQA Diamond | ≥159/198 | 198 prompts verified, scoring pending | Missed | — |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
@@ -1216,3 +1216,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * Planned session restart at 14:14:33 UTC. The previous job exited cleanly at 14:14:32. No job log or device launch in the next snapshot. Slurm allocation, all four firmware versions, host memory, disk and idle nodes rechecked. No reset indicated. The 1048576-token CPU reference resumed from the checkpoint after layer 19, reporting layer 20 and 351 scored rows at 14:17. No duplicate reference. Requeued the network test, Tau3 and sampler. The user confirmed that GPQA access is available through the normal Hugging Face library. Test that path without inspecting credentials, retaining the original seeded selection.
 * 18a07db7675, .01250 h on device. Every one of 16777216 logits identical across all seven recurrent 128-step runs. Median ms 4.83457 baseline. With immediate / deferred shared reads, six complete rows on NoC0 gave 4.55959/4.57421, contiguous cuts at 54 and 60 gave 4.58281/4.56014 and 4.59168/4.56385. Adopt complete rows with immediate shared reads at B1. This avoids an additional semaphore and saved .27498 ms vs .2865 estimated. The marked step's expert total fell 2591.1→2293.3 µs. Verify with all five completed fp32 fixtures, every batch, the served workloads and the fixed comparison prompts. Estimate .42 h validation before short evals.
+
+* f501db147e7 accessed GPQA Diamond using datasets with its ordinary saved-login handling. All ten previously selected record IDs matched. Both 10 and 198 prompt sets frozen before running the first question. Test the latest integrated version 65950df9335 with GPQA-10 and short Pro, then fill in the previously inaccessible GPQA-10 for db4ecd5fea7, d6654d01b53 and 4a44cfa2e4e with the original trial settings. Estimate .25 h per short GPQA including JIT, refine after first smoke.
+* Long expert row packing estimate .4 h. ce940c4b019 E1 T1024 with five-worker ring spent 1609584 cycles preparing and sending the up inputs vs 811620 for the dense 256-record stress. At 320 records the difference after normalizing record counts is 594059 cycles, .440 ms per layer. The previous writer overlap trial was slower. Put the 6144 irregular BF16 rows per worker on the weight reader with its own NoC and fill six staging slots before up weights, after up weights, or one wave early before down weights. At 25% hidden, target 2.53 ms per T1024. Preserve FP32 update and record order. Check two layers against eight T128 pieces on all ranks, including identical routing.

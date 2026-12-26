@@ -1,27 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "moe_prompt_plan.hpp"
+#include "moe_rows.hpp"
 
 namespace prompt_moe {
-// Tokens range from 0 to 1023. Their row offsets in a stack of
-// face-major tiles fit in the original 16-bit slot alongside each gate.
-inline uint32_t token_field(uint32_t token) {
-#ifdef ROW_OFFSETS
-    static_assert(blocks * 1024 * 2 <= 65536);
-    return offset(token) * 2;
-#else
-    return token;
-#endif
-}
-template <uint32_t bytes>
-inline uint32_t row_bytes(uint32_t entry) {
-#ifdef ROW_OFFSETS
-    return (entry >> 16) * (bytes / 2);
-#else
-    return offset(entry >> 16) * bytes;
-#endif
-}
 #ifdef PARALLEL_BUCKET
 // Each histogram worker receives 64 rows in token order. Exchange
 // histograms before assigning disjoint per-expert output ranges. This
@@ -156,72 +138,6 @@ inline void bucket(uint32_t addr) {
     // Every worker needs exactly the same gather and scatter order.
     exchange(0, addr, addr, (512 + 8 * blocks * 32) * 4);
     noc_async_write_barrier();
-}
-
-#if DENSE_TILES & 1
-// The per-expert token list is strictly increasing. Equal aligned
-// endpoints 31 rows apart imply one complete tile in the source order.
-inline bool contiguous_tile(Words entries, uint32_t n) {
-    if (n != 32) {
-        return false;
-    }
-    const uint32_t first = entries[0] >> 16;
-#ifdef ROW_OFFSETS
-    return !(first & 2047) && ((entries[31] >> 16) == first + 2 * offset(31));
-#else
-    return !(first & 31) && ((entries[31] >> 16) == first + 31);
-#endif
-}
-#endif
-template <uint32_t bytes, bool scatter, bool defer = false>
-inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
-#ifdef ABLATE_EXPERT
-    if (get_arg_val<uint32_t>(19) & (8 | (bytes == 2 ? 64 : 128))) {
-        return;
-    }
-#endif
-    const uint32_t n = (record >> 16) & 255;
-    auto entries = plan + (record & 65535);
-#if DENSE_TILES & 1
-    if (contiguous_tile(entries, n)) {
-        const uint32_t delta = row_bytes<bytes>(entries[0]);
-        noc_async_read(get_noc_addr(src + (scatter ? 0 : delta)), dst + (scatter ? delta : 0), bytes * 1024);
-        if constexpr (!defer) {
-            noc_async_read_barrier();
-        }
-        return;
-    }
-#endif
-#if LOCAL_MOVES & 1
-    noc_async_read_one_packet_set_state(get_noc_addr(0), 16 * bytes);
-#endif
-#if ROW_OFFSETS == 3
-#pragma GCC unroll 4
-#endif
-    for (uint32_t r = 0; r < n; r++) {
-        const auto address = row_bytes<bytes>(entries[r]);
-        const auto packed = (r + (r & 16)) * (16 * bytes);
-        const auto from = src + (scatter ? packed : address);
-        const auto to = dst + (scatter ? address : packed);
-#if LOCAL_MOVES & 1
-#if ROW_OFFSETS >= 2
-        noc_async_read_one_packet_with_state<false>(from, to);
-        noc_async_read_one_packet_with_state<false>(from + 256 * bytes, to + 256 * bytes);
-#else
-        noc_async_read_one_packet_with_state(from, to);
-        noc_async_read_one_packet_with_state(from + 256 * bytes, to + 256 * bytes);
-#endif
-#else
-        noc_async_read(get_noc_addr(from), to, 16 * bytes);
-        noc_async_read(get_noc_addr(from + 256 * bytes), to + 256 * bytes, 16 * bytes);
-#endif
-    }
-#if ROW_OFFSETS >= 2
-    noc_async_read_inc_num_issued(n * 2);
-#endif
-    if constexpr (!defer) {
-        noc_async_read_barrier();
-    }
 }
 
 #ifdef ROW_MULTICAST
@@ -453,6 +369,9 @@ inline void long_writer(uint32_t core) {
         uint32_t n = count - begin > 6 ? 6 : count - begin;
         auto list = plan + 1 + begin;
         if (core < 84) {
+#ifdef READER_GATHER
+            cb_wait_front(22, 6);
+#endif
 #ifdef PIPE_GATHER
             if (!begin) {
                 pack_next(plan, list, n);
@@ -463,7 +382,11 @@ inline void long_writer(uint32_t core) {
                 // Every peer gets its own packed tile. The phase barrier
                 // completes the six groups of writes before buffer reuse.
                 const uint32_t slice = (j + core) % n;
+#ifdef READER_GATHER
+                const uint32_t staging = get_read_ptr(22) + slice * 2048;
+#else
                 const uint32_t staging = get_write_ptr(22) + slice * 2048;
+#endif
 #else
                 const uint32_t slice = j;
                 const uint32_t staging = get_write_ptr(22);
@@ -476,13 +399,19 @@ inline void long_writer(uint32_t core) {
                     continue;
                 }
 #endif
-#ifndef PIPE_GATHER
+#if !defined(PIPE_GATHER) && !defined(READER_GATHER)
                 move_rows<2, false>(plan, list[slice], get_read_ptr(50), staging);
 #endif
                 assign_tile(core, slice, staging);
             }
         }
         barrier(core);
+#ifdef READER_GATHER
+        // All writes sourcing this staging window are complete.
+        if (core < 84) {
+            cb_pop_front(22, 6);
+        }
+#endif
 #ifdef LOCAL_RELAY
         if (core < n * 15) {
             relay_input(core);

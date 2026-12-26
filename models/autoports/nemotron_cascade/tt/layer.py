@@ -96,6 +96,7 @@ def run(
     shared_tail=0,
     carry_expert=0,
     pipe_gather=0,
+    reader_gather=0,
     overlap_gate=None,
     buffer_wave=True,
     push_wave=True,
@@ -498,6 +499,10 @@ def run(
         if row_multicast:
             assert long_prompt and row_multicast in (1, 2)
             defines.append(("ROW_MULTICAST", str(row_multicast)))
+        if reader_gather:
+            assert long_prompt and local_moves == 3 and not pipe_gather and reader_gather in (1, 2, 3)
+            assert dense_tiles == 3 and ablation is None and batch_router
+            defines.append(("READER_GATHER", str(reader_gather)))
         if pipe_gather:
             assert long_prompt and (local_moves & 2) and retain_down == 2 and pipe_gather in (1, 2, 3)
             defines.append(("PIPE_GATHER", str(pipe_gather)))
