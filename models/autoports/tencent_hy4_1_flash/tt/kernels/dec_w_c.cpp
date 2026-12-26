@@ -96,7 +96,7 @@ inline void wait_sem(uint32_t s, uint32_t v) {
     while ((int32_t)(*L(B + s) - v) < 0) {
         invalidate_l1_cache();
 #ifdef DEC_BAIL
-        if (now() - t0 > DEC_BAIL) {
+        if (now() - t0 > DEC_BAIL || L(B + dec::STUCK + 16 * dec::TR)[0]) {
             volatile uint32_t* k = L(B + dec::STUCK + 16 * dec::TR);
             if (k[0] == 0) { k[1] = v; k[2] = *L(B + s); k[0] = B + s; }
             return;
@@ -132,7 +132,7 @@ inline void wait_o() {
         const uint32_t a = B + dec::OL + d * 64 + 60;
         if (*L(a) != kmap::EMPTY) { ++d; continue; }
 #ifdef DEC_BAIL
-        if (now() - t0 > DEC_BAIL) {
+        if (now() - t0 > DEC_BAIL || L(B + dec::STUCK + 16 * dec::TR)[0]) {
             volatile uint32_t* k = L(B + dec::STUCK + 16 * dec::TR);
             if (k[0] == 0) { k[1] = 0; k[2] = *L(a); k[0] = a; }
             return;

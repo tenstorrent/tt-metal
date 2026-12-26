@@ -31,6 +31,9 @@ def main(text, n):
         u.force(hist[:3], 0)
         u.step()
         bad = u.d.stuck_report()
+        print(f"RES first step after {time.time() - t0:.1f} s", flush=True)
+        if bad:
+            sys.exit("the first step got stuck")
         u.capture()
         t0, got = time.time(), np.zeros((int(keep.sum()), 120832), np.float32)
         k = int(keep[0])
@@ -42,6 +45,8 @@ def main(text, n):
             if keep[i]:
                 got[k] = u.d.read_logits()
                 k += 1
+            if i % 256 == 0:
+                print(f"RES position {i}, {time.time() - t0:.1f} s", flush=True)
         ttnn.synchronize_device(m)
         print(f"RES forced {n} positions in {time.time() - t0:.1f} s", flush=True)
         steps = 200

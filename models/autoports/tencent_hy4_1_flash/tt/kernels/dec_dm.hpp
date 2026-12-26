@@ -15,7 +15,7 @@ inline void wait_for(uint32_t a, uint32_t v) {
         invalidate_l1_cache();
         if (reached(a, v) || (host && *L(a) == 0xffffffff)) return;
 #ifdef DEC_BAIL
-        if (get_timestamp_32b() - t0 > DEC_BAIL) {
+        if (get_timestamp_32b() - t0 > DEC_BAIL || (stuck_at && L(stuck_at)[0])) {  // stuck once: every later wait gives up at once
             if (stuck_at && L(stuck_at)[0] == 0) { L(stuck_at)[1] = v; L(stuck_at)[2] = *L(a); L(stuck_at)[0] = a; }
             return;
         }

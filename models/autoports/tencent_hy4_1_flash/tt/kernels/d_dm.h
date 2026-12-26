@@ -10,12 +10,12 @@ inline uint64_t kat(uint32_t c, uint32_t a) { return at(arg(A_KXY + c), a); }
 inline bool reached(uint32_t a, uint32_t v) { return (int32_t)(*W(a) - v) >= 0; }
 inline bool gave_up([[maybe_unused]] uint32_t t0, [[maybe_unused]] uint32_t a, [[maybe_unused]] uint32_t v) {
 #ifdef DEC_BAIL
-    if (get_timestamp_32b() - t0 > DEC_BAIL) {
 #ifdef COMPILE_FOR_BRISC
-        volatile tt_l1_ptr uint32_t* k = W(arg(A_B) - DBLK + D_STUCK);
+    volatile tt_l1_ptr uint32_t* k = W(arg(A_B) - DBLK + D_STUCK);
 #else
-        volatile tt_l1_ptr uint32_t* k = W(arg(A_B) - DBLK + D_STUCK + 16);
+    volatile tt_l1_ptr uint32_t* k = W(arg(A_B) - DBLK + D_STUCK + 16);
 #endif
+    if (get_timestamp_32b() - t0 > DEC_BAIL || k[0]) {
         if (k[0] == 0) { k[1] = v; k[2] = *W(a); k[0] = a; }
         return true;
     }

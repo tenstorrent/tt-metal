@@ -166,8 +166,8 @@ inline volatile uint32_t* W(uint32_t a) { return reinterpret_cast<volatile uint3
 inline uint32_t arg(uint32_t i) { return get_common_arg_val<uint32_t>(DSA_ARG0 + i); }
 inline bool gave_up([[maybe_unused]] uint32_t t0, [[maybe_unused]] uint32_t a, [[maybe_unused]] uint32_t v) {
 #ifdef DEC_BAIL
-    if (now() - t0 > DEC_BAIL) {
-        volatile uint32_t* k = W(B - DBLK + D_STUCK + 32);
+    volatile uint32_t* k = W(B - DBLK + D_STUCK + 32);
+    if (now() - t0 > DEC_BAIL || k[0]) {
         if (k[0] == 0) { k[1] = v; k[2] = *W(a); k[0] = a; }
         return true;
     }

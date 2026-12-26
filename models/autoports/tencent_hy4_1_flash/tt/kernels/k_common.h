@@ -53,8 +53,8 @@ struct Patience {
 #ifdef DEC_BAIL
     uint32_t t0 = *word(RISCV_DEBUG_REG_WALL_CLOCK_L);
     inline bool over(uint32_t who, uint32_t a, uint32_t want) {
-        if (*word(RISCV_DEBUG_REG_WALL_CLOCK_L) - t0 <= DEC_BAIL) return false;
         volatile uint32_t* k = word(get_common_arg_val<uint32_t>(A_DEC) + dec::STUCK + 16 * who);
+        if (*word(RISCV_DEBUG_REG_WALL_CLOCK_L) - t0 <= DEC_BAIL && !k[0]) return false;
         if (k[0] == 0) {
             k[1] = want;
             k[2] = *word(a);
