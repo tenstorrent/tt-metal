@@ -4,8 +4,7 @@
 """GLM-5.4 damp gate on device (``tt.glm54.damp_gate.TtDampGate``) against the reference op
 ``damp_gate_reference`` (FP32) on the device's own bf16 inputs, on the 8x4 mesh (SP 8 rows, TP 4 hidden).
 
-Both gate widths (A1a) through the one code path: scalar per token (the synthetic weights' form) and per channel.
-Each case checks beta, x_k and the update x_k - x_{k-1} = beta * (h - x_{k-1}) under their bars (``accuracy.BARS``:
+Checks beta, x_k and the update x_k - x_{k-1} = beta * (h - x_{k-1}) under their bars (``accuracy.BARS``:
 the approved PCC 0.999, NRMSE, and the update's fitted gain, a scale check PCC cannot make), beta's largest absolute
 error, and determinism (``check_determinism``: repeats and replays bit-identical, replay equal to eager). Negative
 controls hold the bars against the faults they exist for: a gate that reads the pass output h instead of the pass
@@ -62,17 +61,13 @@ def _to_host(mesh_device, t):
     ).float()
 
 
-def _beta_to_host(mesh_device, t, width, tp):
-    """beta as [1, 1, SEQ, width]: a width-1 beta is replicated over TP, so check the copies agree and keep one."""
-    host = _to_host(mesh_device, t)
-    if width == 1:
-        copies = host.reshape(1, 1, SEQ, tp, -1)[..., 0]
-        assert torch.equal(copies, copies[..., :1].expand_as(copies)), "TP copies of the scalar beta differ"
-        return copies[..., :1]
-    return host
+def _beta_to_host(mesh_device, t, tp):
+    """beta as [1, 1, SEQ, 1]: it is replicated over TP, so check the copies agree and keep one."""
+    copies = _to_host(mesh_device, t).reshape(1, 1, SEQ, tp, -1)[..., 0]
+    assert torch.equal(copies, copies[..., :1].expand_as(copies)), "TP copies of beta differ"
+    return copies[..., :1]
 
 
-@pytest.mark.parametrize("width", ["scalar", "per_channel"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
@@ -85,12 +80,11 @@ def _beta_to_host(mesh_device, t, width, tp):
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
+def test_glm54_damp_gate_matches_reference(mesh_device, device_params, monkeypatch):
     tp = mesh_device.shape[TP_AXIS]
     config = glm_5_4_hf_config()
     hidden = config.hidden_size
-    gate = synthetic_gates(hidden, 1, seed=GLM54_SYNTHETIC_SEED, per_channel=width == "per_channel")[0]
-    w = gate["proj_weight"].shape[0]
+    gate = synthetic_gates(hidden, 1, seed=GLM54_SYNTHETIC_SEED)[0]
 
     tt_gate = TtDampGate(
         mesh_device,
@@ -100,12 +94,15 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
         num_links=2,
         topology=per_axis_topology(device_params["fabric_config"])[TP_AXIS],
     )
-    assert tt_gate.width == w
     x, h = _inputs(hidden)
     tt_x, tt_h = _to_device(mesh_device, x), _to_device(mesh_device, h)
 
-    beta_dev = _beta_to_host(mesh_device, tt_gate.beta(tt_x), w, tp)
-    out_dev = _to_host(mesh_device, tt_gate(tt_x, tt_h))
+    # The gate does not return beta: take it from its lerp call.
+    betas, lerp = [], ttnn.lerp
+    with monkeypatch.context() as m:
+        m.setattr(ttnn, "lerp", lambda x, h, beta, **kwargs: (betas.append(beta), lerp(x, h, beta, **kwargs))[1])
+        out_dev = _to_host(mesh_device, tt_gate(tt_x, tt_h))
+    beta_dev = _beta_to_host(mesh_device, betas.pop(), tp)
 
     def ref(*, x_prev=x, norm_weight=gate["norm_weight"], proj_bias=gate["proj_bias"]):
         return damp_gate_reference(
@@ -134,7 +131,7 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
     out_ref, beta_ref = ref()
     scores, beta_err, failures = verdict(out_ref, beta_ref)
     logger.info(
-        f"{width} gate (width {w}): {scores}; beta max abs err {beta_err:.2e}; "
+        f"gate: {scores}; beta max abs err {beta_err:.2e}; "
         f"beta range {float(beta_ref.min()):.3f}..{float(beta_ref.max()):.3f}"
     )
     # Negative controls: the same checks against a faulty gate must fail (they say nothing otherwise).
@@ -149,7 +146,7 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
     }
     for name, fault in faults.items():
         f_scores, f_err, f_failures = verdict(*fault)
-        logger.info(f"{width} gate control '{name}': {f_scores}; beta max abs err {f_err:.2e}")
+        logger.info(f"gate control '{name}': {f_scores}; beta max abs err {f_err:.2e}")
         if not f_failures:
             failures.append(f"control '{name}' passes the checks: they cannot see it")
 

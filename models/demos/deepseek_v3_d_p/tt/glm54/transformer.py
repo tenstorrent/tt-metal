@@ -214,10 +214,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
             for k in passes
         }
-        logger.info(
-            f"GLM-5.4 loop: layers {loop_first}..{loop_last} x{count}, this instance runs passes {passes}, "
-            f"gate widths {[g.width for g in gates.values()]}"
-        )
+        logger.info(f"GLM-5.4 loop: layers {loop_first}..{loop_last} x{count}, this instance runs passes {passes}")
         return steps, gates
 
     @property
