@@ -16,10 +16,10 @@ SWA, DSA, MOE, DENSE, START, ENG, HEAD = range(7)
 BURST, APRON = 16384, 8192
 
 
-def _offsets():
+def _offsets(src=None):
     """the uint32 constants of dec.hpp, so there is one map"""
-    src, env = open(KD + "dec.hpp").read(), {}
-    src = open(KD + "k_map.h").read() + src.replace("kmap::", "")
+    env = {}
+    src = src or open(KD + "k_map.h").read() + open(KD + "dec.hpp").read().replace("kmap::", "")
     for body in re.findall(r"constexpr uint32_t ([^;(]*);", src):
         for part in body.split(","):
             k, v = part.split("=")
@@ -31,6 +31,7 @@ def _offsets():
 
 
 M = _offsets()
+S = _offsets(re.sub(r"//.*", "", open(KD + "d_map.h").read()))  # the sparse attention's block on its K cores
 
 
 def tile(rows):
@@ -66,6 +67,16 @@ def hi_lo(x):
     return np.concatenate([h, bf16(x - (h.astype(np.uint32) << 16).view(np.float32))], -1)
 
 
+def key_pages(x):
+    """[blocks, 16, 128] keys -> bfp8 pages [blocks, 2176 bytes]: four [16 x 32] tiles. Never the byte 0x80: the unpacker reads a
+    negative zero as a huge number"""
+    v = x.reshape(-1, 16, 4, 2, 16).transpose(0, 2, 3, 1, 4)  # tile, face, row, 16
+    e = np.floor(np.log2(np.maximum(np.abs(v).max(-1), 1e-30))).astype(np.int32)
+    m = np.clip(np.rint(np.abs(v) * np.exp2(6.0 - e)[..., None]), 0, 127).astype(np.uint8)
+    m |= ((v < 0) & (m > 0)).astype(np.uint8) << 7
+    return np.concatenate([(e + 127).astype(np.uint8).reshape(len(v), 4, 32), m.reshape(len(v), 4, 512)], -1).reshape(len(v), -1)
+
+
 def crs(cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
 
@@ -85,8 +96,11 @@ class Roles:
         near = sorted(free, key=lambda c: abs(c[0] - 5) + abs(c[1] - 4.6))
         self.root, self.topk = near[0], near[1]
         free = [c for c in free if c not in (self.root, self.topk)]
-        self.own = free[:48]
-        self.k, self.lat = free[48:64], free[64]  # K cores (attention over the latents), latent core
+        # K cores: 16 for the attention over the sliding window, these and 8 more for the sparse one, which multicasts to the two boxes
+        self.k = [(x, y) for y in range(6, 10) for x in range(2, 6)]
+        self.d = self.k + [(x, y) for y in (7, 8) for x in range(7, 11)]
+        free = [c for c in free if c not in self.d]
+        self.own, self.lat = free[:48], free[48]  # owners, latent core
 
 
 class Hc:
@@ -133,8 +147,9 @@ def half_layers(layers, start=False, head=False):
 class Decode:
     """items: [(kind, layer)], the table of half-layers this program runs through"""
 
-    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0, weights=None, rings=1, arena=None):
-        """arena: L1 shared with other programs (arena.py), else an allocation of its own"""
+    def __init__(self, m, ck, items, slots=(48, 16), fly=3, bail=0, weights=None, rings=1, arena=None, pool_blocks=64):
+        """arena: L1 shared with other programs (arena.py), else an allocation of its own. pool_blocks: blocks of 256 tokens of the
+        sparse layers' latents and keys"""
         self.arena = arena
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
@@ -156,8 +171,33 @@ class Decode:
         # latents and rotated keys of the sliding-window layers: per layer (in table order) and slot a ring of 1024 positions, 32 pages
         self.swa, self.rings = [l for k, l in items if k == SWA], rings
         self.ring = ttnn.from_torch(torch.zeros((1, 1, max(len(self.swa), 1) * rings * 32, 10240), dtype=torch.int32), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
+        self._pool(pool_blocks, kw)
         self.logits = ttnn.from_torch(torch.zeros((1, 1, 32, 960), dtype=torch.int32), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
+
+    def _pool(self, blocks, kw):
+        """DRAM of the sparse layers, see tt/kernels/d_map.h"""
+        self.dsa = [l for k, l in self.items if k == DSA]
+        self.pool_blocks, self.key_pages, n = blocks, -(-blocks // 8) * 8, max(len(self.dsa), 1)
+        if not self.dsa:
+            blocks, self.key_pages = 1, 8
+        self.pool_stride = blocks * 2 * S.GROUP, self.key_pages // 8 * S.KEYPAGE  # bytes of a layer in each bank
+        new = lambda pages, size: ttnn.empty((1, 1, pages, size // 4), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.m, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.table = np.zeros((16, S.PTPAGE // 2), np.uint16)
+        self.pool = [new(n * blocks * 16, S.GROUP), new(n * self.key_pages, S.KEYPAGE), new(n * 16, S.PARTPAGE), new(16, S.PTPAGE)]
+        self._to_all(self.table, self.pool[3])
+
+    def _to_all(self, a, t):
+        """host array -> an existing replicated tensor, in order with the programs"""
+        a = torch.from_numpy(np.ascontiguousarray(a).view(np.int32)).reshape(t.shape[0], t.shape[1], t.shape[2], t.shape[3])
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(a, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m)), t)
+
+    def write_table(self, slot, first_col, blocks):
+        """page table of a slot: column c = pool block of its tokens 256 c .. 256 c + 255. Seen by the steps submitted after this"""
+        b = np.asarray(blocks)
+        assert b.min(initial=0) >= 0 and b.max(initial=0) < self.pool_blocks
+        self.table[slot, first_col : first_col + len(b)] = b
+        self._to_all(self.table, self.pool[3])
 
     def reload(self, token, pos, feed, slot=0, temperature=0.0, seed=0):
         """the next step consumes `token` at `pos` with the engram rows of `feed`; later steps go on by themselves"""
@@ -201,10 +241,13 @@ class Decode:
             if kind in (SWA, DSA):
                 a = f"model.layers.{l}.self_attn."
                 self.put([r.root], M.QWS + sub * 4096, w(a + "q_a_layernorm.weight"))
-                self.put([r.lat], M.LNW + sub * 2048, w(a + "kv_a_layernorm.weight"))
-                sink = hi_lo(np.exp(w(a + "learnable_sink_param").reshape(4, 16)))
-                for c in range(4):
-                    self.put(r.k, M.KSINK + sub * 64, sink[c], c)
+                sink = np.exp(w(a + "learnable_sink_param"))
+                if kind == SWA:
+                    self.put([r.lat], M.LNW + sub * 2048, w(a + "kv_a_layernorm.weight"))
+                    for c in range(4):
+                        self.put(r.k, M.KSINK + sub * 64, hi_lo(sink.reshape(4, 16))[c], c)
+                else:
+                    self._sparse_constants(w, a, count[kind])
             elif kind == MOE:
                 b = w(f"model.layers.{l}.mlp.gate.e_score_correction_bias").reshape(-1)
                 self.put([r.topk], M.TBIAS + sub * 2048, b)
@@ -245,13 +288,54 @@ class Decode:
                 experts = self.emb.buffer_address() if kind == START else self.weights[l].buffer_address() + self.off[l]["expert_base"]
                 row = np.array(self.rows[i] + [static, -(-x["n"] // BURST) if x else 0, experts, int(i in lasts), 0], np.uint32)
                 self.put([c for c in GRID if (r.W.index(c) % 4 if c in r.noc else 0) == rd], M.TABLE + i * 32, row)
+            if kind == DSA:  # exp(sink) of the head of each W core
+                sink = np.exp(hc.w(f"model.layers.{l}.self_attn.learnable_sink_param")).reshape(4, 8)
+                for c in range(4):
+                    for j, core in enumerate(r.W):
+                        self.put([core], M.TABLE + i * 32 + 4 * M.T_SINK, sink[c, j // 4 : j // 4 + 1], c)
         # receive buffers that announce themselves by their last word start out as "nothing here"
         none = np.array([M.EMPTY], np.uint32)
         for d in range(16):
             self.put(r.W, M.OL + d * 64 + 60, none)
             for h in range(16):
                 self.put([r.k[d]], M.KBLK + M.OFF_Q + d * M.SLOT + 512 + h * 32 + 28, none)
-        assert len(self.items) <= 128 and M.CONSTS + len(self.items) * M.CONST_BYTES <= self.size
+        assert S.DBLK + S.SIZE <= M.EVR and len(self.items) <= 128 and M.CONSTS + len(self.items) * M.CONST_BYTES <= self.size
+
+    def _sparse_constants(self, w, a, n):
+        """layer number n of the sparse layers: norm of the latents on HOME, what pools the keys on core n"""
+        r, c = self.r, a + "compressed_indexer."
+        self.put(r.d, S.DBLK + S.ONES, bf16(np.ones(1024)))
+        self.put([r.d[S.HOME]], S.DBLK + S.LATW + n * 2048, w(a + "kv_a_layernorm.weight"))
+        tiles = lambda x: bf16(x.T.reshape(4, 2, 16, 4, 2, 16).transpose(0, 3, 1, 4, 2, 5))
+        ape = np.zeros((4, 2, 16, 16), np.float32)  # four [16 x 32] tiles, token i in row 4 i
+        ape[:, :, ::4] = w(c + "intra_group_ape").reshape(4, 4, 2, 16).transpose(1, 2, 0, 3)
+        t = 3 * 1e7 ** (-np.arange(0, 64, 2) / 64)
+        for off, x in ((S.KM_V, tiles(w(c + "key_value_projection.weight"))), (S.KM_G, tiles(w(c + "key_gate_projection.weight"))), (S.KN_T, w(c + "token_key_norm.weight")), (S.KN_K, w(c + "key_norm.weight")),
+                       (S.ROPE3, np.concatenate([np.cos(t).repeat(2), np.sin(t).repeat(2)]).astype(np.float32)), (S.APE, ape)):  # fmt: skip
+            self.put([r.d[n]], S.DBLK + off, x)
+
+    def fill_pool(self, layer, slot, latent, k_rot, keys, part):
+        """tests: a slot's tokens 0.. of a sparse layer: fp32 [n, 512], [n, 64], pooled keys [groups, 128], token keys of the
+        unfinished group [0-3, 128]. The slot's table must be written; everything else in the pool is lost"""
+        n, i, P = len(latent), self.dsa.index(layer), self.pool_blocks
+        rows = np.zeros((-(-n // 256) * 256, 576), np.uint16)
+        rows[:n] = np.concatenate([bf16(latent), bf16(k_rot)], 1)
+        nb = len(rows) // 256
+        k = np.zeros((nb * 64, 128), np.float32)
+        k[: len(keys)] = keys
+        if getattr(self, "pool_h", None) is None:
+            self.pool_h = [np.zeros((4, t.shape[2], t.shape[3]), np.uint32) for t in self.pool[:3]]
+        lat, key, tk = self.pool_h
+        t = self.table[slot, :nb].astype(np.int64)
+        rows, k = rows.reshape(nb, 16, 4, 4, 36, 16), k.reshape(nb, 16, 4, 128)  # block, group in block, chip, token, piece
+        for c in range(4):
+            lat[c].reshape(len(self.dsa), P, 16, -1)[i, t] = np.ascontiguousarray(rows[:, :, c].transpose(0, 1, 3, 2, 4)).reshape(nb, 16, -1).view(np.uint32)
+            key[c].reshape(len(self.dsa), self.key_pages, -1)[i, t] = np.ascontiguousarray(key_pages(k[:, :, c])).view(np.uint32)
+        if len(part):
+            tk[:, i * 16 + slot].reshape(4, 4, 64)[:, : len(part)] = np.ascontiguousarray(bf16(part)).view(np.uint32)
+        for a, d in zip(self.pool_h, self.pool):
+            h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0))
+            ttnn.copy_host_to_device_tensor(h, d)
 
     def upload(self):
         if self.arena:
@@ -298,7 +382,7 @@ class Decode:
     def stuck(self, mem):
         """waits that gave up: (chip, core, role, RISC, counter, wanted, had)"""
         names = {v: k for k, v in vars(M).items() if k.startswith("S_")}
-        role = {c: "W" for c in self.r.W} | {c: "own" for c in self.r.own} | {c: "lane" for c in self.r.lanes} | {c: "K" for c in self.r.k} | {self.r.root: "root", self.r.topk: "topk", self.r.lat: "lat"}
+        role = {c: "W" for c in self.r.W} | {c: "own" for c in self.r.own} | {c: "lane" for c in self.r.lanes} | {c: "K" for c in self.r.d} | {self.r.root: "root", self.r.topk: "topk", self.r.lat: "lat"}
         out = []
         for ch in range(4):
             for c in role:
@@ -306,7 +390,7 @@ class Decode:
                     a, want, had = mem[ch, self.ix[c], (M.STUCK + 16 * who) // 4 :][:3]
                     if a:
                         off = int(a) - self.l1.buffer_address()
-                        out.append((ch, c, f"{role[c]}{(self.r.W if c in self.r.W else self.r.own if c in self.r.own else self.r.lanes if c in self.r.lanes else self.r.k if c in self.r.k else [c]).index(c)}", ["DM0", "DM1", "TR"][who], names.get(off, hex(off)), int(want), int(had)))
+                        out.append((ch, c, f"{role[c]}{(self.r.W if c in self.r.W else self.r.own if c in self.r.own else self.r.lanes if c in self.r.lanes else self.r.d if c in self.r.d else [c]).index(c)}", ["DM0", "DM1", "TR"][who], names.get(off, hex(off)), int(want), int(had)))
         return out
 
     def xy(self, c):
@@ -330,6 +414,11 @@ class Decode:
         c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2)]
         c += [cb(V, *a) for a in ((0, f32, (32, 32)), (1, f32, (32, 32)), (2, f32, (16, 32)), (3, f32, (16, 32)), (4, f32, (32, 32)), (5, b16, (1, 32)), (6, b16, (16, 16)),
                                   (12, f32, (16, 16)), (13, b16, (32, 32)))]  # fmt: skip
+        if self.dsa:
+            D = crs(self.r.d)
+            c += [cb(D, *a) for a in ((S.C_F32, f32, (32, 32)), (S.C_Q, b16, (16, 32)), (S.C_KEY, b8, (32, 16)), (S.C_L, b16, (32, 32)), (S.C_INT, ttnn.uint32, (32, 32)), (S.C_S, f32, (4, 16)), (S.C_O32, f32, (32, 32)),
+                                      (S.C_ROW16, b16, (4, 16)), (S.C_INTO, ttnn.uint32, (16, 16)), (S.C_P, b16, (32, 32)), (S.C_B16, b16, (16, 16)), (S.C_H32, f32, (16, 32)), (S.C_F16, f32, (16, 16)))]  # fmt: skip
+            c += [sync(D, S.KR, S.RINGP), sync(D, S.SA, 64), sync(D, S.SB, 64), sync(D, S.SC, 4)]
         KS = crs(self.r.k)
         c += [cb(KS, *a) for a in ((0, b16, (16, 32)), (1, b16, (32, 32)), (2, b16, (16, 32)))] + [sync(KS, i, 8) for i in (3, 4)]
         return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
@@ -339,6 +428,9 @@ class Decode:
         B = self.l1.buffer_address()
         page = self.host_page if chip == 0 else 0
         common = [B, self.mbox.buffer_address(), items, len(self.items), chip, self.xy(r.root), self.xy(r.topk), self.logits.buffer_address(), self.ropet.buffer_address(), page & 0xFFFFFFFF, page >> 32]
+        # the sparse attention's arguments (d_map.h) follow those of the kernels that take part in it
+        box = lambda p, q: self.xy(p) | self.xy(q) << 16
+        sparse = [B + S.DBLK, B + S.LBLK, B + M.OSUM, B + M.S_OL, 0, chip, *[t.buffer_address() for t in self.pool], *self.pool_stride, box(r.d[0], r.d[15]), box(r.d[16], r.d[23])] + [self.xy(c) for c in r.d + r.lanes + r.W]
         ks, K = [], ttnn.KernelDescriptor
 
         def add(src, cores, args, config, ct=(), defs=(), common=common):
@@ -361,13 +453,14 @@ class Decode:
         own = [self.xy(c) for c in r.own]
         kl = [self.xy(c) for c in r.k + [r.lat]]
         a, b = self.xy((0, 0)), self.xy((10, 9))
+        at = ("DSA_ARG0", str(len(common)))
         # lanes first: the fabric connections are appended to kernel 0's arguments
-        add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)], dm(1, 0), defs=[("SEND", "1")])
-        add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)] + [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110], dm(0, 1), defs=[("SEND", "0")])
+        add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)], dm(1, 0), defs=[("SEND", "1"), at], common=common + sparse)
+        add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)] + [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110], dm(0, 1), defs=[("SEND", "0"), at], common=common + sparse)
         for n in (0, 1):  # NoC of the bank reads
             cs = [c for c in r.W if r.noc[c] == n]
             add("dec_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
-            add("dec_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kl, dm(1 - n, n))
+            add("dec_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kl, dm(1 - n, n), defs=[at], common=common + sparse)
         add("dec_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14], getattr(ttnn.MathFidelity, os.environ.get("HY41_W_FID", "HiFi3"))), ct=[*self.slots, APRON])
         add("dec_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])], dm(1, 0))
         add("dec_own_prep.cpp", r.own, lambda c: [], dm(0, 1))
@@ -381,8 +474,15 @@ class Decode:
         add("dec_lat_c.cpp", [r.lat], lambda c: [], cc([0]))
         # K cores: k_common.h has their arguments
         kc = [B + M.KBLK, 0, self.ring.buffer_address(), 0, 0] + [v & 0xFF | v >> 8 << 16 for v in kl[:16] + [self.xy(c) for c in r.W]] + [B, items, len(self.items), self.rings]
-        for src, cfg in (("k_a.cpp", dm(0, 1)), ("k_b.cpp", dm(1, 0)), ("k_compute.cpp", cc([], ttnn.MathFidelity.HiFi3))):
-            add(src, r.k, lambda c: [r.k.index(c)], cfg, ct=[1, 1, 0, 0, 1, 2, 3, 4], defs=[("DEC_K", "1")], common=kc)
+        ct = [1, 1, 0, 0, 1, 2, 3, 4]
+        if self.dsa:  # kd_*.cpp: the same kernels with the sparse layers' in the same loop
+            for src, cfg in (("kd_a.cpp", dm(0, 1)), ("kd_b.cpp", dm(1, 0)), ("kd_c.cpp", cc([S.C_F32, S.C_INT], ttnn.MathFidelity.HiFi3))):
+                defs = [("DEC_K", "1"), ("DSA_ARG0", str(len(kc)))]
+                add(src, r.k, lambda c: [r.d.index(c)], cfg, ct=ct, defs=defs, common=kc + sparse)
+                add(src, r.d[16:], lambda c: [r.d.index(c)], cfg, ct=ct, defs=defs + [("KD_SPARSE_ONLY", "1")], common=kc + sparse)
+        else:
+            for src, cfg in (("k_a.cpp", dm(0, 1)), ("k_b.cpp", dm(1, 0)), ("k_compute.cpp", cc([], ttnn.MathFidelity.HiFi3))):
+                add(src, r.k, lambda c: [r.k.index(c)], cfg, ct=ct, defs=[("DEC_K", "1")], common=kc)
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
         for h, c in enumerate(r.lanes):
@@ -395,4 +495,4 @@ class Decode:
         for c in range(4):
             k = ttnn.MeshCoordinate(0, c)
             d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n or len(self.items))
-        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.ring, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
+        ttnn.generic_op([self.l1, self.mbox, self.logits, self.ropet, self.ring, *self.pool, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)

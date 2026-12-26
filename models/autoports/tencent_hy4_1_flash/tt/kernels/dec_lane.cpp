@@ -4,6 +4,7 @@
 // can be one exchange ahead, and the engram layer sends five at once.
 #include "fab_ring.hpp"
 #include "dec_dm.hpp"
+#include "d_lane.hpp"
 using namespace dec;
 void kernel_main() {
     DEC_ARGS;
@@ -50,6 +51,13 @@ void kernel_main() {
         noc_async_write_multicast_loopback_src(B + FLG_SRC + 16 * me + 4 * c, box | (B + FLG + 16 * me + 4 * c), 4, cores, false);
     };
 #endif
+    // the sparse layers' own exchanges (d_lane.hpp), in front of the item's output
+#if SEND
+    dsa::LaneSend sparse{me, chip, dsa::arg(dsa::A_L), dsa::arg(dsa::A_B)};
+#else
+    dsa::LaneTake sparse{me, chip, dsa::arg(dsa::A_L), dsa::arg(dsa::A_B), dsa::arg(dsa::A_W), dsa::arg(dsa::A_WO)};
+#endif
+    sparse.init();
     for (it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
         if (kind == START) continue;
@@ -96,6 +104,13 @@ void kernel_main() {
             stamp(B, DM1, it, 1);
 #endif
         }
+        if (kind == DSA) {
+#if SEND
+            sparse.item(r, l);
+#else
+            sparse.item(L(dsa::arg(dsa::A_L) + dsa::L_STAMPS + (sparse.seq & 7) * 16));
+#endif
+        }
 #if SEND
         exchange(OWNERS / LANES, 128);
 #else
@@ -112,6 +127,7 @@ void kernel_main() {
     l.close();
     stamp(B, DM0, item0 + items - 1, 10);
 #endif
+    sparse.save();
     noc_async_full_barrier();
     cnt.save(items);
 }

@@ -18,8 +18,8 @@ enum Arg : uint32_t { A_BASE, A_MBOX, A_ITEMS, A_TABLE, A_CHIP, A_ROOT, A_TOPK, 
     (void)B; (void)items; (void)ntab; (void)chip;
 // item i of the run uses table entry i % ntab. Table (every core), 32 B per entry
 constexpr uint32_t TABLE = 0x1000;
-enum Tab : uint32_t { T_KIND, T_CONST, T_SUB, T_STATIC, T_BURSTS, T_EXPERTS, T_FLAGS };  // T_SUB: number among the items of its kind.
-// T_STATIC: this core's DRAM address. T_FLAGS bit 0: the extent ends here
+enum Tab : uint32_t { T_KIND, T_CONST, T_SUB, T_STATIC, T_BURSTS, T_EXPERTS, T_FLAGS, T_SINK };  // T_SUB: number among the items of its kind.
+// T_STATIC: this core's DRAM address. T_FLAGS bit 0: the extent ends here. T_SINK (W cores, sparse layers): exp(sink) of the core's head, fp32
 
 // semaphores (16 B apart), by who waits on them. Every core: X
 constexpr uint32_t S_X = 0;
@@ -51,7 +51,7 @@ constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return ST
 constexpr uint32_t X = 0x2000;
 constexpr uint32_t Q = 0x3800, MX = 0x4000, ID = 0x4C00, MS = 0x4D00, K = 0x5000, COMMON_END = 0x5600;
 // W cores
-constexpr uint32_t QP = 0x5600, OL = 0x5800, GUIN = 0x5C00, AO = 0x6400, OQA = 0x6600, OQB = 0x6800, OKV = 0x6C00, OG = 0x7800, OQV = 0x7C00, OQR = 0x8000, OV = 0x8400,
+constexpr uint32_t QP = 0x5600, OL = 0x5800, GUIN = 0x5C00, AO = 0x6400, OQA = 0x6600, OQB = 0x6800, OIQ = 0x6A00, OKV = 0x6C00, OG = 0x7800, OQV = 0x7C00, OQR = 0x8000, OV = 0x8400,
                    OGU = 0x8800, OPO = 0x8A00, META = 0x8C00, OPR = 0x8E00, OSD = 0x9600, OEX = 0xA200, OOP = 0xBA00, OEG = 0xF800, RINGS = 0x10000;
 // written by the host (tt/engram): per engram layer 64 B (word 0: feed number), then the normalised rows, 1536 bf16 per user
 constexpr uint32_t EVR = 0x112000, EVS = 49216;
@@ -63,6 +63,7 @@ constexpr uint32_t PM_GEN = 2 * 4 * 3072, PM_TOP = EVR + 4 * EVS;
 constexpr uint32_t evw_at(uint32_t g) { return EVR + g * EVS + 28672; }
 constexpr uint32_t pm_at(uint32_t g) { return g < 4 ? EVR + g * EVS + 4096 : PM_TOP + (g - 4) * PM_GEN; }
 constexpr uint32_t OHD = OOP, OBEST = OSD;                                     // LM head: 30 tiles of logits; best per lane
+constexpr uint32_t OSUM = OEX;                                                 // sparse layers: the chips' sums (d_map.h W_NUM, W_DEN), counted by S_OL
 constexpr uint32_t DGI = OSD;                                                  // layer 0: gated activations, 16x16 tiles
 // owners (48 x 64 hidden values)
 constexpr uint32_t PO = 0x5800, XO = 0x5C00, VR = 0x6000, V = 0x8000, IN = 0xA000, IN2 = 0xC000, G = 0xD000, FO = 0xD800, BIAS = 0xE000, P = 0x11000, EI = 0x12000,

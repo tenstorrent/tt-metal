@@ -67,6 +67,21 @@ sfpi_inline void gate_one() {
     vFloat y = sigmoid32(vFloat(dst_reg[p]));
     dst_reg[32 + p] = y * dst_reg[32 + p];
 }
+// sparse layers. tiles 0, 1 = the chips' sums [4 x 512], tile 2 rows 0-3 = their divisors; -> [512] / (sum of divisors + sink)
+template <int... p>
+sfpi_inline void dsa_out_(std::integer_sequence<int, p...>) {
+    ((dst_reg[p] = to16((vFloat(dst_reg[p]) + dst_reg[16 + p] + dst_reg[32 + p] + dst_reg[48 + p]) * dst_reg[80])), ...);
+}
+inline void dsa_out(uint32_t sink) {
+    vFloat a = dst_reg[64], e = 0.0f;
+    rowsum2(a, e);
+    a = a + Converter::as_float(sink);
+    vFloat y = approx_recip(a);
+    y = y * (2.0f - a * y);
+    y = y * (2.0f - a * y);
+    dst_reg[80] = y;
+    dsa_out_(std::make_integer_sequence<int, 16>{});
+}
 inline void gate_mul() { gate_one<0>(); gate_one<1>(); gate_one<2>(); gate_one<3>(); }
 }  // namespace ckernel::sfpu
 #endif
@@ -321,7 +336,7 @@ void kernel_main() {
     const uint32_t item0 = state[7], items = get_common_arg_val<uint32_t>(A_ITEMS), ntab = get_common_arg_val<uint32_t>(A_TABLE);
     const uint32_t w = get_arg_val<uint32_t>(0), part = w & 1, chip = get_common_arg_val<uint32_t>(A_CHIP);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CIN, W8, OUT);
-    uint32_t moe = state[0], att = state[1];
+    uint32_t moe = state[0], att = state[1], pairs = state[2], dsa = state[3];
     round_ = moe;
     for (item = item0; item < item0 + items; ++item) {
         volatile uint32_t* t = L(B + TABLE + item % ntab * 32);
@@ -396,7 +411,7 @@ void kernel_main() {
                 tile_regs_release();
                 ready();
             }
-            wait_sem(S_PAIR, 2 * (att + 1));
+            wait_sem(S_PAIR, pairs += 2);
             mm<6, 8, 4, W8, 1088, CIN>(QP, OQV);
             ready();
             STAMP_P(1);
@@ -422,6 +437,82 @@ void kernel_main() {
             tile_regs_release();
             readback();
             mm<4, 96, 4>(AO, OOP);
+            ready();
+            STAMP_P(5);
+            ++att;
+        } else if (kind == DSA) {  // tt/kernels/d_map.h: the K cores find the 512 groups and attend, 8 heads per chip here
+            const uint32_t r = w & 3;
+            mm<96, 1, 1>(X, OQA);
+            ready();
+            mm<3, 23, 4>(X + 192 * w, OKV);
+            ready();
+            wait_sem(S_Q, att + 1);
+            STAMP_U(2);
+            mm<8, 2, 2>(Q + 512 * r, OIQ);
+            ready();
+            mm<32, 2, 2>(Q, OQB);
+            sfpu_begin(D16);
+            pack_reconfig_data_format<true>(B16);
+            readback();
+            tile_regs_acquire();
+            rd(D16, B + OQB);
+            copy_tile(D16, 0, 0);
+            if (r == 3) {
+                rd(D16, B + ROPE);
+                copy_tile(D16, 0, 1);
+                BSFPU(rope_split_q7);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            wr(B16, B + (r == 3 ? OQR : AO));
+            pack_tile<true>(r == 3 ? 2 : 0, B16, 0);
+            tile_regs_release();
+            ready();
+            wait_sem(S_PAIR, pairs += 3);
+            mm<6, 4, 4, W8, 1088, CIN>(QP, OQV);
+            ready();
+            STAMP_P(1);
+            mm<96, 2, 2>(X, OG);  // while the K cores attend
+            STAMP_P(3);
+            wait_sem(S_OL, 4 * ++dsa);
+            STAMP_U(4);
+            // the four chips' sums / (exp(sink) + the four divisors)
+            pack_reconfig_data_format<true>(B32);
+            tile_regs_acquire();
+            sfpu_begin(D16);
+            rd(D16, B + OSUM + 4096);
+            copy_tile(D16, 0, 2);
+            sfpu_begin(B32);
+            rd(B32, B + OSUM);
+            copy_tile(B32, 0, 0);
+            copy_tile(B32, 1, 1);
+            MATH(({
+                SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, dsa_out, 0, VectorMode::RC_custom, t[T_SINK]);
+            }));
+            tile_regs_commit();
+            tile_regs_wait();
+            wr(B32, B + OL);
+            pack_tile<true>(0, B32, 0);
+            tile_regs_release();
+            readback();
+            mm<16, 2, 2>(OL, OV);
+            sfpu_begin(D16);
+            pack_reconfig_data_format<true>(B16);
+            readback();
+            UNPACK((clear_o()));
+            tile_regs_acquire();
+            rd(D16, B + OG);
+            copy_tile(D16, 0, 0);
+            rd(D16, B + OV);
+            copy_tile(D16, 0, 1);
+            BSFPU(gate_mul);
+            tile_regs_commit();
+            tile_regs_wait();
+            wr(B16, B + AO);
+            pack_tile<true>(1, B16, 0);
+            tile_regs_release();
+            readback();
+            mm<2, 96, 4>(AO, OOP);
             ready();
             STAMP_P(5);
             ++att;
@@ -470,5 +561,5 @@ void kernel_main() {
         }
         if (t[T_FLAGS] & 1) S.align();
     }
-    PACK((state[0] = moe, state[1] = att, state[7] = item0 + items));
+    PACK((state[0] = moe, state[1] = att, state[2] = pairs, state[3] = dsa, state[7] = item0 + items));
 }

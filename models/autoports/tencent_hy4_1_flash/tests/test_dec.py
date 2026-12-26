@@ -3,7 +3,7 @@
   python tests/test_dec.py 2 mlp|attn [token] [chain]    one item from golden inputs, then `chain` items of the same table for time
   python tests/test_dec.py 0 mlp                         layer 0's dense MLP
   python tests/test_dec.py 1 eng ; 0 start ; 42 head     engram layer, embedding, LM head with sampling"""
-import sys, time
+import os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
@@ -223,9 +223,74 @@ def layers(a, b, tok, reps, prefix=False):
     sys.exit(not ok)
 
 
+def sparse_inputs(d, g, l, tok, slot=3):
+    """a sparse layer's pool before token `tok`, blocks at random places; returns the attention over the latents [32, 512], fp64,
+    with the groups the fp32 reference chose, and the row and (last token of a group) key that must be appended"""
+    st = lambda n: g.stage(l, n)
+    lat, kr, key, own = st("latent")[: tok + 1].numpy(), st("k_rot")[: tok + 1].numpy(), st("index_group_keys")[: tok // 4 + 1].numpy(), tok // 4
+    d.write_table(slot, 0, np.random.default_rng(l).permutation(np.arange(1, d.pool_blocks))[: tok // 256 + 1])
+    d.fill_pool(l, slot, lat[:-1], kr[:-1], key[:own], st("index_token_keys")[own * 4 : tok].numpy())
+    sel = st("index_selected")[tok].numpy()
+    groups = np.r_[np.arange(own) if own <= 511 else np.sort(sel[sel >= 0]), own]
+    t = (groups[:, None] * 4 + np.arange(4)).reshape(-1)
+    t = t[t <= tok]
+    w = lambda n: d.hc.w(f"model.layers.{l}.self_attn." + n).astype(np.float64)
+    q = st("q")[tok].numpy().astype(np.float64)
+    qv = np.einsum("hk,hkl->hl", q[:, :192], w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192])
+    p = np.exp((qv @ lat[t].T + q[:, 192:] @ kr[t].T) / 16)
+    return p @ lat[t] / (p.sum(1, keepdims=True) + np.exp(w("learnable_sink_param").reshape(-1, 1))), (lat[-1], kr[-1]), key[own], groups
+
+
+def sparse_check(d, g, l, tok, got, ol, row, key, groups, pool, st, slot=3):
+    global ok
+    r, S = d.r, D.S
+    own, c = tok // 4, tok // 4 % 4
+    f = lambda c, off, n, dt=np.float32: got[:, d.ix[c]].copy().view(dt)[:, off // np.dtype(dt).itemsize :][:, :n]
+    h = lambda c, off, n: (f(c, off, n, np.uint16).astype(np.uint32) << 16).view(np.float32)
+    four = lambda a: np.repeat(np.asarray(a).reshape(1, -1), 4, 0)
+    parts = lambda off, n, fn=h: np.stack([fn(x, off, n) for x in r.W], 1).reshape(4, 8, 4, n)
+    rep("q (normed)", h(r.W[0], M.Q, 1024), st("q_a_norm"), 1e-2)
+    q = st("q")
+    rep("q plain", four(parts(M.QP, 192)[:, :, 0]), q[:, :192], 1e-2)
+    rep("q rope", four(parts(M.OQR, 64)[:, :, 3]), q[:, 192:], 1e-2)
+    # the groups each chip attended to
+    inv, ids = {int(b): i for i, b in enumerate(d.table[slot, : tok // 256 + 1])}, []
+    for i in range(4):
+        n = got[i, d.ix[r.d[0]], (S.DBLK + S.HDR2) // 4]
+        x = got[i, d.ix[r.d[0]], (S.DBLK + S.LST) // 4 :][:n]
+        ids += [(inv.get(int(v) >> 4, -9999) * 16 + (int(v) & 15)) * 4 + i for v in x]
+    swapped = len(set(groups.tolist()) - set(ids))
+    print(f"RES groups attended to: {len(ids)}, of the reference's {len(groups)} missing: {swapped}")
+    ok &= len(ids) == len(groups) and len(set(ids)) == len(ids) and swapped <= 6
+    o = np.stack([h(r.W[4 * b], M.OL, 512) for b in range(8)], 1)
+    i = [i for i in range(512) if i % 32 < 30]  # two of 32 hold marks again
+    rep("attention over the latents", four(o[..., i]), ol[:, i], 1e-2)
+    e = np.linalg.norm(o.reshape(32, 512)[:, i] - ol[:, i], axis=1) / np.linalg.norm(ol[:, i], axis=1)
+    print(f"RES   per head: median {np.median(e):.1e} max {e.max():.1e}")
+    rep("gated heads", four(parts(M.AO, 64)), st("attn_heads") * st("attn_gate"), 1e-2)
+    rep("o_proj", four(np.stack([f(x, M.OOP, 3072) for x in r.W]).astype(np.float64).sum((0, 1))), st("o_proj"), 1e-2)
+    b, j = int(d.table[slot, tok // 256]), own // 4 % 16
+    page = pool[0][c].reshape(d.pool_blocks, 16, -1)[b, j].copy().view(np.uint16).reshape(36, 4, 16)[:, tok % 4].reshape(-1)
+    v = (page.astype(np.uint32) << 16).view(np.float32)
+    rep("latent written", four(v[:512]), row[0], 1e-2)
+    rep("k_rot written", four(v[512:]), row[1], 1e-2)
+    same = [int((pool[0][i] != d.pool_h[0][i]).any(-1).sum()) for i in range(4)] == [int(i == c) for i in range(4)]
+    n = [int((pool[1][i] != d.pool_h[1][i]).any(-1).sum()) for i in range(4)]
+    same &= n == [int(i == c and tok % 4 == 3) for i in range(4)]
+    print("RES only the token's own pages changed:", same)
+    ok &= same
+    if tok % 4 == 3:
+        a = pool[1][c][b].copy().view(np.uint8).reshape(4, 544)
+        m, ex = a[:, 32:].reshape(4, 2, 16, 16)[:, :, j], a[:, :32].reshape(4, 2, 16)[:, :, j]
+        rep("pooled key written", four(np.where(m >> 7, -1.0, 1.0) * (m & 127) * np.exp2(ex.astype(np.float64) - 133)[..., None]), key, 2e-2)
+    else:
+        a = pool[2][c].reshape(16, 4, 64)[slot, tok % 4].copy().view(np.uint16)
+        rep("token key kept", four((a.astype(np.uint32) << 16).view(np.float32)), g.stage(l, "index_token_keys")[tok].numpy(), 2e-2)
+
+
 def main(l, what, tok, chain):
     global ok
-    g, ck = Golden("reason"), Checkpoint()
+    g, ck = Golden(os.environ.get("DEC_TEXT", "reason")), Checkpoint()
     st = lambda n: g.stage(l, n)[tok].numpy()
     hc = D.Hc(ck)
     kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE, "eng": D.ENG, "start": D.START}[what]
@@ -264,6 +329,11 @@ def main(l, what, tok, chain):
             fill()
             inv = 1e4 ** (-np.arange(0, 64, 2) / 64) * tok
             d.put(D.GRID, M.ROPE, np.concatenate([np.cos(inv).repeat(2), np.sin(inv).repeat(2)]).astype(np.float32))
+        if kind == D.DSA:
+            sparse = sparse_inputs(d, g, l, tok)
+            d.put(D.GRID, M.HDR, np.array([tok, 0, 3], np.uint32))
+            a = [tok * t ** (-np.arange(0, 64, 2) / 64) for t in (1e4, 1e7)]
+            d.put(D.GRID, M.ROPE, np.concatenate([f(x).repeat(2) for x in a for f in (np.cos, np.sin)]).astype(np.float32))
         d.upload()
         print(f"RES set up in {time.time() - t0:.1f} s")
         d.run(1)
@@ -271,6 +341,8 @@ def main(l, what, tok, chain):
         stuck(d, got)
         if kind == D.SWA:
             ring = np.stack([ttnn.to_torch(x).numpy().reshape(32, -1).astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(d.ring)])
+        if kind == D.DSA:
+            pool = [np.stack([ttnn.to_torch(x).numpy()[0, 0].astype(np.int64).astype(np.uint32) for x in ttnn.get_device_tensors(t)]) for t in d.pool[:3]]
         d.upload()
         d.run(chain)
         tm = d.read()
@@ -331,6 +403,8 @@ def main(l, what, tok, chain):
         print("RES ring in DRAM = before + the new row, bit for bit:", same)
         rep("gated heads", four(core(M.AO, 128, h)), st("attn_heads") * st("attn_gate"), 1e-2)
         rep("o_proj", four(parts(r.W, M.OOP, 3072).sum((0, 1))), st("o_proj"), 1e-2)
+    if kind == D.DSA:
+        sparse_check(d, g, l, tok, got, *sparse, pool, st)
     if kind == D.ENG:
         e = parts(r.W, M.OEG, 480).reshape(4, 5, 3072).sum(0)  # without the biases
         w = lambda n: ck.raw(f"model.layers.{l}.engram_layer." + n).float().numpy().astype(np.float64)
@@ -371,6 +445,8 @@ def times(d, tm, chain, kind):
         D.SWA: [("root: q sent", [r.root], 0, 0), ("W: q here", r.W, 2, 2), ("lat: kv_a here", [r.lat], 0, 0), ("lat: token row sent", [r.lat], 0, 1), ("K: window read", r.k, 0, 0), ("K: token in window", r.k, 0, 1),
                 ("W: scores' input done", r.W, 2, 1), ("W io: scores' input sent", r.W, 1, 1), ("K: q tile here", r.k, 0, 4), ("K: scores issued", r.k, 0, 11), ("K: o packed", r.k, 0, 8), ("K: o sent", r.k, 0, 3),
                 ("W: gate done", r.W, 2, 3), ("W: latents here", r.W, 2, 4), ("W: o_proj done", r.W, 2, 5)],
+        D.DSA: [("root: q sent", [r.root], 0, 0), ("W: q here", r.W, 2, 2), ("W io: index query sent", r.W, 1, 0), ("W: latent query done", r.W, 2, 1), ("W io: latent query sent", r.W, 1, 1), ("W: gate done", r.W, 2, 3),
+                ("W: sums here", r.W, 2, 4), ("W: o_proj done", r.W, 2, 5)],
     }.get(kind, [])
     rows += [("owner: sums here", r.own, 0, 3), ("owner: chip sum sent", r.own, 0, 4), ("owner: chips' sums here", r.own, 0, 5), ("owner: products done", r.own, 0, 6), ("root: all arrived", [r.root], 0, 3),
              ("root: summed", [r.root], 0, 4), ("root: scalars", [r.root], 0, 5), ("root: scalars sent", [r.root], 0, 6), ("owner: input sent", r.own, 0, 8), ("root: input sent", [r.root], 0, 7)]

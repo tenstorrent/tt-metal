@@ -3,6 +3,7 @@
 // 16 K cores, latent core
 #include "dec_dm.hpp"
 #include "k_map.h"
+#include "d_dm.h"
 using namespace dec;
 constexpr uint32_t H = 16;
 void kernel_main() {
@@ -73,6 +74,42 @@ void kernel_main() {
             take(H);
             noc_async_write(B + OQA, at(root, B + QIN + 128 * w), 128);
             count_up(at(root, B + S_QIN));
+            if (kind == DSA) {  // the K cores of d_map.h: sums on cores 0-19, latent queries by way of the lanes
+                const uint32_t K0 = dsa::arg(dsa::A_B), LB = dsa::arg(dsa::A_L);
+                take(H);  // kv_a, 12 pieces: latent 8, krot, token key 2, head weights
+                auto o = [&](uint32_t i) { return (i + 11 + w) % 12; };
+                write_and_count(
+                    12, [&](uint32_t i) { noc_async_write(B + OKV + 256 * o(i), dsa::kat(8 + o(i), K0 + dsa::SUMIN + w * 256), 256); },
+                    [&](uint32_t i) { return dsa::kat(8 + o(i), K0 + dsa::C_SUM); });
+                take(H);  // index query of this bank's 64 values
+                noc_async_write(B + OIQ, dsa::kat(bank, K0 + dsa::SUMIN + r * 256), 256);
+                count_up(dsa::kat(bank, K0 + dsa::C_SUM));
+                stamp(B, DM1, it, 0);
+                take(H);  // the head's query: its plain part to the bank, the rotary one (reader 3) to both lanes
+                const uint32_t dst = LB + dsa::LX1 + chip * dsa::X1 + bank * 32;
+                if (r < 3) {
+                    write_and_count(
+                        4, [&](uint32_t q) { noc_async_write(B + AO, peer(q, QP + 128 * r), 128); }, [&](uint32_t q) { return peer(q, S_PAIR); });
+                } else {
+                    for (uint32_t l = 0; l < 2; ++l) {
+                        for (uint32_t f = 0; f < 2; ++f) noc_async_write_one_packet(B + OQR + (l * 2 + f) * 32, at(dsa::arg(dsa::A_LXY + l), dst + (16 + f) * 256), 32);
+                        count_up(at(dsa::arg(dsa::A_LXY + l), LB + dsa::L_OWN + 16));
+                    }
+                }
+                take(H);  // query on latents 128 r ..
+                const uint32_t lane = dsa::arg(dsa::A_LXY + (r >> 1));
+                for (uint32_t i = 0; i < 8; ++i) noc_async_write_one_packet(B + OQV + i * 32, at(lane, dst + ((r & 1) * 8 + i) * 256), 32);
+                count_up(at(lane, LB + dsa::L_OWN + 16));
+                stamp(B, DM1, it, 1);
+                take(H);
+                stamp(B, DM1, it, 2);
+                to_owners(OWNERS, OOP);
+                stamp(B, DM1, it, 3);
+                noc_async_writes_flushed();
+                wait_for(B + S_X, it + 2);
+                stamp(B, DM1, it, 4);
+                continue;
+            }
             take(H);  // kv_a: to the latent core
             for (uint32_t g = 0; g < 9; ++g) noc_async_write(B + OKV + 256 * g, at(kcore(kmap::K), B + LIN + 8192 * g + 256 * w), 256);
             noc_async_writes_flushed();
