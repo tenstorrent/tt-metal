@@ -8,7 +8,8 @@
 // Compile-time args: num_tiles, tiles_per_section (every section is one *_block<T, 1>; no tails, so num_tiles must
 // divide evenly), op (0 add, 1 sub, 2 mul; broadcast, tiles_per_section 1: 3 sub COL, 4 mul COL, 5 mul ROW,
 // 6 unary ROW, 7 unary COL, 8 mul SCALAR; 9, Blackhole, tiles_per_section 1: add with Dest reuse, Dest = copy of A,
-// then Dest + B with Dest as SrcA; 10: the same with Dest as SrcB), mode: 0 = one run, 6 = client switch (copy of A for
+// then Dest + B with Dest as SrcA; 10: the same with Dest as SrcB; 11: unary ROW of the second tile of every two A
+// tiles, unary_bcast_tile's in_tile_index), mode: 0 = one run, 6 = client switch (copy of A for
 // 3 sections, binary 5, copy 3), 7 = two DFB sets (A op B -> out0 then B op A -> out1, num_tiles / 2 each), 8,
 // Blackhole = one run with reconfig_data_format_srca(A) and _srcb(B) between the init and the tiles, tile: 1 = the tile
 // forms (add / sub / mul_tiles, any_tiles_bcast and pack_tile per tile) instead of the block forms. The copies of mode
@@ -38,16 +39,19 @@ constexpr std::uint32_t OP = get_arg(args::op);
 constexpr bool TILE = get_arg(args::tile) != 0;
 constexpr std::uint32_t MODE = get_arg(args::mode);
 #ifdef ARCH_QUASAR
-static_assert(OP < 9, "ops 9 and 10 (Dest reuse) are Blackhole-only: their body is empty on Quasar");
+static_assert(OP != 9 && OP != 10, "ops 9 and 10 (Dest reuse) are Blackhole-only: their body is empty on Quasar");
 static_assert(MODE != 8, "mode 8 (format reconfig) is Blackhole-only: its body is empty on Quasar");
 #endif
 // The unary broadcasts do not read in1, so they do not wait on or pop it: a wait needs an unpack before its pop.
-constexpr bool UNARY = OP == 6 || OP == 7;
+constexpr bool UNARY = OP == 6 || OP == 7 || OP == 11;
+constexpr std::uint32_t SRC_TILE =
+    OP == 11 ? 1 : 0;  // unary_bcast_tile's in_tile_index; a section takes SRC_TILE + 1 A tiles
 static_assert(OP < 3 || TPS == 1, "broadcast and Dest-reuse ops run one tile per section");
 constexpr EltwiseBinaryType BIN =
     OP == 0 ? EltwiseBinaryType::ELWADD : (OP == 1 || OP == 3 ? EltwiseBinaryType::ELWSUB : EltwiseBinaryType::ELWMUL);
 constexpr BroadcastType BCAST =
-    OP == 8 ? BroadcastType::SCALAR : (OP == 5 || OP == 6 ? BroadcastType::ROW : BroadcastType::COL);  // OP >= 3
+    OP == 8 ? BroadcastType::SCALAR
+            : (OP == 5 || OP == 6 || OP == 11 ? BroadcastType::ROW : BroadcastType::COL);  // OP >= 3
 
 template <typename A, typename B>
 void binary_init(A a, [[maybe_unused]] B b) {
@@ -70,7 +74,7 @@ void binary_init(A a, [[maybe_unused]] B b) {
 template <typename A, typename B>
 void binary_op(A a, [[maybe_unused]] B b) {
     if constexpr (UNARY) {
-        ex::unary_bcast_tile<BCAST>(a, 0);
+        ex::unary_bcast_tile<BCAST>(a, SRC_TILE, 0);
     } else if constexpr (OP >= 9) {
 #ifndef ARCH_QUASAR
         constexpr auto REUSE =
@@ -117,7 +121,7 @@ void binary_sections(Dfb& a, Dfb& b, Dfb& out) {
 #endif
     ex::pack_init(out.template back<Out>());
     for (std::uint32_t done = 0; done < NumTiles; done += TPS) {
-        a.wait_front(TPS);
+        a.wait_front(TPS + SRC_TILE);
         if constexpr (!UNARY) {
             b.wait_front(TPS);
         }
@@ -135,7 +139,7 @@ void binary_sections(Dfb& a, Dfb& b, Dfb& out) {
         }
         ckernel::tile_regs_release();
         out.push_back(TPS);
-        a.pop_front(TPS);
+        a.pop_front(TPS + SRC_TILE);
         if constexpr (!UNARY) {
             b.pop_front(TPS);
         }

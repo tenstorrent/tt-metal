@@ -212,7 +212,8 @@ INSTANTIATE_TEST_SUITE_P(
 // sub COL, 4 mul COL, 5 mul ROW, 8 mul SCALAR (binary: A op B[r][0] / B[0][c] / B[0][0]); 6 unary ROW, 7 unary COL
 // (A[0][c] / A[r][0]; in1 is bound but gets no tiles; Float16_b is checked bit-exact). Formats: mul COL on MxFp8P,
 // unary ROW on Float32 (both inputs in that format). _tile: mul COL / ROW / SCALAR through any_tiles_bcast and
-// pack_tile. Blackhole2_0 runs every case but the MX one.
+// pack_tile. _in1: unary ROW of the second tile of every two A tiles (unary_bcast_tile's in_tile_index; kernel op 11).
+// Blackhole2_0 runs every case but the MX one.
 constexpr const char* BCAST_NAMES[] = {"sub_col", "mul_col", "mul_row", "unary_row", "unary_col", "mul_scalar"};
 
 struct BcastCase {
@@ -220,6 +221,7 @@ struct BcastCase {
     tt::DataFormat fmt = tt::DataFormat::Float16_b;
     bool fp32 = false;  // 32-bit Dest
     bool tile = false;  // the tile forms
+    std::uint32_t in_tile = 0;  // unary ROW only: the source tile within each section of in_tile + 1 A tiles
 };
 
 void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
@@ -228,9 +230,11 @@ void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
     const std::uint32_t n = 8;
     ProgramIo io;
     io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary_compute_api_2_0.cpp";
-    io.ct_args = {{"num_tiles", n}, {"tiles_per_section", 1}, {"op", op}, {"mode", 0}, {"tile", bc.tile}};
+    const std::uint32_t per = bc.in_tile + 1;  // A tiles per section
+    io.ct_args = {
+        {"num_tiles", n}, {"tiles_per_section", 1}, {"op", bc.in_tile != 0 ? 11 : op}, {"mode", 0}, {"tile", bc.tile}};
     io.fp32_dest = bc.fp32;
-    const Operand oa = random_operand(fmt, n, 3000 + op);
+    const Operand oa = random_operand(fmt, n * per, 3000 + op);
     const Operand ob = random_operand(fmt, n, 4000 + op);
     const bool unary = op == 6 || op == 7;
     io.inputs = {oa.l1, unary ? Tiles{} : ob.l1};  // the unary kernel never reads in1
@@ -245,16 +249,20 @@ void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
         auto at = [&](const std::vector<float>& x, std::uint32_t r, std::uint32_t c) {
             return x[t * TILE_ELEMS + tile_elem(r, c)];
         };
+        // The unary source tile: tile in_tile of section t.
+        auto src = [&](std::uint32_t r, std::uint32_t c) {
+            return a[(t * per + bc.in_tile) * TILE_ELEMS + tile_elem(r, c)];
+        };
         for (std::uint32_t r = 0; r < 32; ++r) {
             for (std::uint32_t c = 0; c < 32; ++c) {
-                const float x = at(a, r, c);
+                const float x = unary ? 0 : at(a, r, c);
                 float v = 0;
                 switch (op) {
                     case 3: v = x - at(b, r, 0); break;
                     case 4: v = x * at(b, r, 0); break;
                     case 5: v = x * at(b, 0, c); break;
-                    case 6: v = at(a, 0, c); break;
-                    case 7: v = at(a, r, 0); break;
+                    case 6: v = src(0, c); break;
+                    case 7: v = src(r, 0); break;
                     default: v = x * at(b, 0, 0); break;
                 }
                 w[t * TILE_ELEMS + tile_elem(r, c)] = v;
@@ -286,6 +294,7 @@ std::vector<BcastCase> bcast_cases() {
     for (std::uint32_t op : {4u, 5u, 8u}) {
         cases.push_back({.op = op, .tile = true});
     }
+    cases.push_back({.op = 6, .in_tile = 1});
     return cases;
 }
 
@@ -301,7 +310,8 @@ std::vector<BcastCase> bh_bcast_cases() {
 
 std::string bcast_case_name(const ::testing::TestParamInfo<BcastCase>& info) {
     return std::string(BCAST_NAMES[info.param.op - 3]) + fmt_suffix(info.param.fmt) + (info.param.fp32 ? "_fp32" : "") +
-           (info.param.tile ? "_tile" : "");
+           (info.param.tile ? "_tile" : "") +
+           (info.param.in_tile != 0 ? "_in" + std::to_string(info.param.in_tile) : "");
 }
 
 class Quasar2_0Bcast : public LLKQuasarMeshDeviceSingleCardFixture, public ::testing::WithParamInterface<BcastCase> {};

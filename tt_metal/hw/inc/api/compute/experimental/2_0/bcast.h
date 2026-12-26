@@ -73,18 +73,20 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
 
 // clang-format off
 /**
- * Id-free unary broadcast through a Src register: unpacks one tile from src (applying the broadcast mode) and
- * datacopies it into DST[dst_tile_index]. DST must be acquired. Pair with unary_bcast_init.
+ * Id-free unary broadcast through a Src register: unpacks tile in_tile_index of src (applying the broadcast mode) and
+ * datacopies it into DST[dst_tile_index]. DST must be acquired. Pair with unary_bcast_init. Same arguments as the
+ * legacy unary_bcast(icb, in_tile_index, dst_tile_index), with the operand in place of the CB id.
  *
  * | Param Type | Name                | Description                                     | Type          | Valid Range                                    | Required |
  * |------------|---------------------|-------------------------------------------------|---------------|------------------------------------------------|----------|
  * | Template   | bcast_type          | Broadcast mode (as at init)                     | BroadcastType | N/A                                            | True     |
  * | Function   | src                 | The source L1 operand (format + shape + address) | LLKOperand   | N/A                                            | True     |
+ * | Function   | in_tile_index       | Tile of src to broadcast, counted from src      | uint32_t      | Must be less than the size of src              | True     |
  * | Function   | dst_tile_index      | Tile index in DST for the result                | uint32_t      | Must be less than the acquired size of DST REG | True     |
  */
 // clang-format on
 template <BroadcastType bcast_type, DataFormat Format, TensorShape Shape>
-ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile_index) {
+ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
     constexpr DataCopyType dcopy = bcast_type == BroadcastType::NONE ? DataCopyType::A2D : DataCopyType::B2D;
     if constexpr (bcast_type == BroadcastType::NONE) {
         LLK_CHECK_INIT_BASE(UNPACK, UNP0, src);
@@ -96,7 +98,7 @@ ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile
             DST_ACCUM_MODE,
             bcast_type,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE>(detail::tile_address(src, 0), dst_tile_index)));
+            EltwiseBinaryReuseDestType::NONE>(detail::tile_address(src, in_tile_index), dst_tile_index)));
     MATH((llk_math_eltwise_unary_datacopy<LLKOperand<Format, Shape>::descriptor, dcopy, DST_ACCUM_MODE, bcast_type>(
         dst_tile_index)));
 }
