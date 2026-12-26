@@ -2,7 +2,7 @@
 
   python -m models.autoports.tencent_hy4_1_flash.tests.test_p_swa layer T start end text [layer T start end text ...]   (tools/djob.sh; one mesh opening)
 Everything the kernels must not use is filled with large garbage: rows from `end` on, the ring outside the 1024 positions before
-`start`. Checks: values x gate per head and token against the same math in fp64 on the dequantised weights and against the golden,
+`start`, and what the stage parks in DRAM. REPS=n in the environment: n runs of every case, all from the same state. Checks: values x gate per head and token against the same math in fp64 on the dequantised weights and against the golden,
 place and count of the output tiles, and the ring in DRAM bit by bit where the kernels must not write."""
 import faulthandler, functools, os, sys, threading, time
 import numpy as np
@@ -120,7 +120,13 @@ def case(m, st, size, fixed, ref, layer, T, start, end, text):
     ring[4, np.arange(first, start) % 1024] = rows[: start - first]
     mem = np.zeros((4, 110, size // 4), np.uint32)
     per = defs["PK_PER"]
-    ringt = D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE)
+    before = np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0)
+    ringt = D.dram(m, before, swa.LPAGE)
+
+    def again(t, a):  # new contents for a DRAM tensor
+        x = torch.from_numpy(np.ascontiguousarray(a).view(np.uint32).view(np.int32).reshape(4, 1, *t.shape[-2:]))
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(x, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0)), t)
+
     page = D.dram(m, np.tile(np.array([start, end, 7, 1] + [0] * 12, np.uint32), (4, 1)), 64)
     fixed[layer] = fixed.get(layer) or swa.Fixed(m, Checkpoint(), [layer])
     stage = swa.Swa(m, Checkpoint(), T, st.l1, 4096, [layer], (ringt, 3, [-1, layer]), page, fixed[layer])
@@ -137,6 +143,11 @@ def case(m, st, size, fixed, ref, layer, T, start, end, text):
     (_, program, tensors), = stage.programs(layer)
     times = []
     for k in range(int(os.environ.get("REPS", "1"))):
+        # what a run changes in DRAM: the ring (from 1024 tokens on also the rows from before the chunk that it reads), and the parked rows,
+        # where the last run's would hide that a kernel reads too early
+        again(ringt, before)
+        for name in swa.parked(R):
+            again(stage.t[name], np.full((4, *stage.t[name].shape[-2:]), 0x4B4B4B4B, np.uint32))
         st.fill(np.pad(mem, ((0, 0), (0, 0), (1024, 0))))
         ttnn.generic_op(tensors, program)
         ttnn.synchronize_device(m)
