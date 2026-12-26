@@ -374,9 +374,24 @@ the same bits on L1 filled with other values.
 | matmul 3 | 60 | 23 | 4 | 84 | 26 | 9 | 81 | 40 | 26 |
 | together | 839 | 370 | 129 | 850 | 424 | 259 | 1061 | 866 | 776 |
 
-So what cost the time was senders in each other's way, not the number of multicasts as such. o_proj keeps the largest gap at 128 and 512:
-each of its steps lies in one DRAM bank (the variant that asks for all weights at once is in prefill-fast). The floors in the tables above
-are averages over all cores; these are the slowest core's, as only 4 of 11 columns have tokens at 128.
+So what cost the time was senders in each other's way, not the number of multicasts as such. The chain of layers 0-5, with the sparse
+attention's senders in turns too (3318ba07be2, measured by the prefill lead), ms: 128: 13.06 -> 10.22, 512: 19.91 -> 17.29, 2048: 51.73 -> 50.43.
+
+All weights asked for at once (prefill-fast, p_fmmfast, another opening, one run each), us: o_proj 170 -> 116 at 128, 191 -> 145 at 512,
+306 -> 333 at 2048; matmul 1 45 -> 42, 50 -> 49, 93 -> 106. At 2048 the first step waits for the reads of all steps (o_proj 33 us instead of
+17, matmul 1 12 instead of 4), and later steps gain nothing, as the FPU is slower than the reads. So it is used below 2048 tokens only (5618ce6dde6).
+
+What is left, with the faster variant at each size: measured, FPU of the slowest core, and the gap over 42 layers if every layer were like
+layer 2 (a bound, not a forecast):
+
+| | 128 | 512 | 2048 |
+|---|---|---|---|
+| five matmuls, us a layer | 313 | 376 | 866 |
+| FPU of the slowest core | 129 | 259 | 776 |
+| gap, ms a chunk | 7.7 | 4.9 | 3.8 |
+
+At 2048 they are at 90 % of the floor. The design with weights in batches of several steps (section on short chunks) is not built: about
+3 to 4 ms at 128 by estimate, for more L1 and another table layout.
 
 Two stops and fails on the way that were faults of the probes: p_fmm2's variant M_FLAG sent 4-byte counts to addresses that differ from
 their source modulo 16, which the NoC does not allow (Alignment.md), and stopped; p_swarule's case at 2048 tokens from position 256
