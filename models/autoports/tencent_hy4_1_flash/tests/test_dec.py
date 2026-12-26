@@ -384,7 +384,7 @@ def main(l, what, tok, chain):
     if kind == D.MOE:
         w0 = r.W[0]
         qm = lambda n, shape: matrix(l, n, shape).astype(np.float64)
-        rep("latent (moe_in)", h(w0, M.MX, 1536), st("moe_in"), 2e-2)
+        rep("latent (moe_in)", h(w0, M.MX, 1536), st("moe_in"), 5e-3)
         rep("  on the bfp8 weights", h(w0, M.MX, 1536), qm("pre", (1536, 3072)) @ x, 4e-3)
         ids = f(w0, M.ID, 16, np.uint16)
         want = dict(zip(st("top_ids").tolist(), st("top_w").tolist()))
@@ -396,7 +396,7 @@ def main(l, what, tok, chain):
         rep("moe_sum (bfp4 experts)", np.repeat(ex[None], 4, 0), st("moe_sum"), 0.2)
         rep("moe_sum as used", np.repeat(h(w0, M.MS, 384).reshape(1, -1), 4, 0), ex, 5e-3)
         sd = parts(r.W, M.OSD, 768).reshape(4, 8, 4, 768).sum((0, 1)).reshape(-1)
-        rep("shared expert", np.repeat(sd[None], 4, 0), st("shared_out"), 3e-2)
+        rep("shared expert", np.repeat(sd[None], 4, 0), st("shared_out"), 1e-2)
         q = {}
         for n, shape in (("shared_gu", (3072, 3072)), ("shared_down", (3072, 1536))):
             q[n] = qm(n, shape) @ (x if n == "shared_gu" else q["y"])

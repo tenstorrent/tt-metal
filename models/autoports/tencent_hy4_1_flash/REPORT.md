@@ -313,6 +313,21 @@ the test itself had made by reading a block nobody had written; corrected). Text
 every digit as on 6ccbcdf5d03. Speed (1226_120931): 23.33 / 21.64 / 22.39 / 32.89 ms per step at 4K / 32K / 128K / 1M, as before. Open: the speed test's checksums
 beyond 4K differ from the old build's; suspected is the test (its rows write blocks that they also read at older places), corrected and queued on both builds.
 
+**Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
+(found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit; the narrower checks added beside them stay. Last measured values
+(relative error against fp32, worst user):
+
+| Check | Limit | Measured | Raised or dropped in | Cause |
+|---|---|---|---|---|
+| decode, latent (moe_in) | 5e-3 | 8.2e-3 one user, 9.5e-3 16 users: FAILS | 9b1ae11c845 (to 2e-2) | bfp8 weights; on the same weights the check at 4e-3 is separate |
+| decode, shared expert | 1e-2 | 8.9e-3, 9.0e-3: passes | 9b1ae11c845 (to 3e-2) | |
+| 16 users, divisors of the sparse attention | 1e-2 | 1.2e-2 to 1.9e-2: FAILS | dcc138826f9 (only shown) | inputs' rounding to bf16 gives up to 1.1e-2; from the device's own query 2.2e-3 |
+| 16 users, last job's sums per head | 1e-2 | 1.6e-2: FAILS | a086dfa15b8 (to 3e-2) | not split up for this program |
+| verify pass (not served), query and sums by head | 1e-2 | sums 1.4e-2 to 2.2e-2: FAILS | 0fe3c802b2e (to 1.3e-2 / 7.3e-2) | formats alone give 1.6e-2 to 2.7e-2 there; being restored |
+| verify pass (not served), mixed4k 2040-2149, KL | 0.02 | to be run again | b82f47fe6f0 (not judged) | output of a tool, not the model's text; being restored |
+
+The bounds that decide what is served, KL and top-1 on own_* against fp32, were not changed by any of this.
+
 **What the 32K accuracy stands on:** long32k's assistant turns are written by hand (ref/texts.py), not by the model. Behind about 4,200 tokens there is no figure
 on the model's own text yet. Coming: 640 own tokens behind 130,432 (own_131k, fp32 reference running) and the logs of the SWE tasks around 32K.
 

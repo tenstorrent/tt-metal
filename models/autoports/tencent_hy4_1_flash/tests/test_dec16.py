@@ -319,9 +319,10 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
                     den[u] += tile(r.raw(users[u], M.UOS + 16 * 4096, 1024, np.float32)[c])[0][:, 0]
             rep("sums over all chips, per head", num.reshape(-1, 512), np.stack([x[2] for x in ref]).reshape(-1, 512), 3e-2)
             # score / 16 is 6 on average and up to 19: rounding the inputs to bf16 alone moves the divisors by up to 1.1e-2 (o, their quotient, by
-            # 3e-3), so against the reference they are only shown. The kernel's own error: against fp64 on the inputs it had
+            # 3e-3), so the first check can fail by the formats alone. The kernel's own error is the second: against fp64 on the inputs it had
             e = np.linalg.norm(den - np.stack([x[3] for x in ref]), axis=1) / np.linalg.norm(np.stack([x[3] for x in ref]), axis=1)
             print(f"RES   divisors against the reference (inputs' rounding included): worst {e.max():.1e}, median {np.median(e):.1e}")
+            rep("divisors", den, np.stack([x[3] for x in ref]), 1e-2)
             mine = [sp.o(d, t[u : u + 1], own_q=q18[u]) for u in range(16)]
             rep("divisors, from the device's query", den, np.stack([x[1] for x in mine]), 1e-2)
             rep("sums, from the device's query", num.reshape(16, -1), np.stack([x[0] for x in mine]).reshape(16, -1), 1e-2)
@@ -348,7 +349,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
                     a = M.LDSA + (S.LX4O + c * S.X4 if c == o else S.LX4I + c * S.X4)
                     got[0][o, c, w * 4 : w * 4 + 4] = raw16(core, a, 2048)[o].reshape(4, 512)
                     got[1][o, c, w * 4 : w * 4 + 4] = r.raw(core, a + 4096, 64, np.float32)[o].reshape(4, 16)[:, 0]
-        rep("last job: sums, per head", got[0].sum(1).reshape(32, 512), num, 3e-2)  # per head, limit of test_dsa.py; over all heads o has 1e-2 below
+        rep("last job: sums, per head", got[0].sum(1).reshape(32, 512), num, 1e-2)
         rep("last job: divisors", got[1].sum(1).reshape(1, 32), den[None], 1e-2)
         print("RES   divisors, heads 0-3, by chip", got[1][0, :, :4].round(2).tolist(), "reference", den[:4].round(2).tolist())
         ol = h(M.OL, 512)
@@ -375,7 +376,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
         rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
     if kind == D.MOE:
-        rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 2e-2)
+        rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 5e-3)
         ids = np.stack([r.raw(c, M.TIDS, 16, np.uint16) for c in d.r.user], 1)
         w = np.stack([r.raw(c, M.TIDS + 32, 16, np.float32) for c in d.r.user], 1)
         want, ww = st("top_ids", t), st("top_w", t)
@@ -393,7 +394,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         ms = np.concatenate([r.b16(W[0], M.MS, 384)[c] for c in range(4)], 1)
         rep("moe_sum as used", ms, ex, 5e-3)
         sd = r.parts(W, M.OSD, 768).reshape(4, 8, 4, 16, 768).sum((0, 1)).transpose(1, 0, 2).reshape(16, 3072)
-        rep("shared expert", sd, st("shared_out", t), 3e-2)
+        rep("shared expert", sd, st("shared_out", t), 1e-2)
         up = r.parts(W, M.OPO, 96).sum(0).transpose(1, 0, 2).reshape(16, 3072)
         rep("moe_up", up, st("moe_up", t), 0.25)
     if kind == D.SWA:
