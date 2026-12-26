@@ -195,11 +195,10 @@ class Sparse:
         return np.stack(out)
 
 
-def format_limits(ck, g, l, n):
+def format_share(ck, g, l, n):
     """What the formats alone do to a sparse layer's query on the latents and its sums, worst head: the reference's own numbers from the layer's input on, rounded to
-    nearest as the devices hold them (input, queries, latents, keys bf16; q_a, q_b, kv_b bfp8), fp64 otherwise, against the same without rounding. The exponential
-    makes of a query's 1e-2 up to 7e-2 of a head's sums, so 1e-2, taken over from other stages, was below what these formats can give. A head's rounding errors are
-    random, so the limit is the largest over the 21 positions n - 40, n - 36, .. n + 40. -> (query, sums) at n, (query, sums) limits"""
+    nearest as the devices hold them (input, queries, latents, keys bf16; q_a, q_b, kv_b bfp8), fp64 otherwise, against the same without rounding. Information beside
+    the checks, not their limit. -> (query, sums) at n; the largest over the positions n - 40, n - 36, .. n + 40"""
     from models.autoports.tencent_hy4_1_flash.ref import hy_ref
 
     f16 = lambda x: (bf16(x).astype(np.uint32) << 16).view(np.float32).astype(np.float64)
@@ -384,9 +383,9 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         q18 = np.concatenate([tile(raw16(d.r.k[0], qat(k), 1024)[0]) for k in range(18)], 1)
         e = np.linalg.norm(q18[:, :512] - qv, axis=1) / np.linalg.norm(qv, axis=1)
         print(f"RES   last job: query on the latents by head: worst {e.max():.1e}, median {np.median(e):.1e}")
-        here, (qlim, slim) = format_limits(ck, g, l, int(t[u]))
-        print(f"RES   by the formats alone, worst head: query on the latents {here[0]:.1e} (positions around: up to {qlim:.1e}), sums {here[1]:.1e} (up to {slim:.1e})")
-        rep("last job: query on the latents", q18[:, :512], qv, qlim)
+        here, around = format_share(ck, g, l, int(t[u]))
+        print(f"RES   by the formats alone, worst head: query on the latents {here[0]:.1e} (positions around: up to {around[0]:.1e}), sums {here[1]:.1e} (up to {around[1]:.1e})")
+        rep("last job: query on the latents", q18[:, :512], qv, 1e-2)
         rep("last job: query on the latents, all heads", q18[:, :512].reshape(1, -1), qv.reshape(1, -1), 1e-2)
         rep("last job: rotary query", q18[:, 512:], qr, 1e-2)
         got = np.zeros((4, 4, 8, 512)), np.zeros((4, 4, 8))  # owner chip, chip of the part, head
@@ -401,7 +400,8 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         nd, dd = got[0].sum(1).reshape(32, 512), got[1].sum(1).reshape(1, 32)
         e = np.linalg.norm(nd - num, axis=1) / np.linalg.norm(num, axis=1)
         print(f"RES   last job: sums by head against the reference: worst {e.max():.1e}, median {np.median(e):.1e}")
-        rep("last job: sums", nd, num, slim)
+        rep("last job: sums", nd, num, 1e-2)
+        rep("last job: sums, within what the formats alone give at this position", nd, num, here[1])
         rep("last job: divisors", dd, den[None], 1e-2)
         num, den = sp.o(d, t[u : u + 1], own_q=q18)
         rep("last job: sums by head, from the device's query", nd, num, 1e-2)
