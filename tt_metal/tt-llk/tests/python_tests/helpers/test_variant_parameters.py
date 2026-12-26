@@ -3346,3 +3346,17 @@ class TILIZEA_REDUCE_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.reduce_reinit_per_block).lower()};"
+
+
+@dataclass
+class MATMUL_KERNEL_BROADCAST(TemplateParameter):
+    """Compile-time kernel_broadcast_<a, b> template arguments for _llk_unpack_AB_matmul_*."""
+
+    kernel_broadcast_a: int = 0
+    kernel_broadcast_b: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t KERNEL_BROADCAST_A = {self.kernel_broadcast_a}u;\n"
+            f"constexpr std::uint32_t KERNEL_BROADCAST_B = {self.kernel_broadcast_b}u;"
+        )

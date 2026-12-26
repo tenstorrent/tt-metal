@@ -173,10 +173,13 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam Dst: Destination synchronization mode (DstSync::SyncHalf or DstSync::SyncFull); gates CFGSHIFTMASK eligibility.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
- * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB).
- * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA).
+ * @param kt_dim: Number of tiles along the contraction (K) dimension.
+ * @param set_kt_dim: True to load kt_dim into p_gpr_unpack::KT_DIM (init path).
+ * @param unpA_partial_face: True when in1 (loaded to SrcA) is unpacked face by face.
+ * @param unpB_partial_face: True when in0 (loaded to SrcB) is unpacked face by face.
  */
 template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, DstSync Dst = DstSync::SyncHalf>
 inline void _llk_unpack_AB_matmul_mop_config_impl_(
@@ -374,6 +377,7 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam Dst: Destination synchronization mode (DstSync::SyncHalf or DstSync::SyncFull); gates CFGSHIFTMASK eligibility.
  * @param transpose: Nonzero to enable within-face (16x16) transpose for SrcA.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
@@ -471,6 +475,7 @@ inline void _llk_unpack_AB_matmul_uninit_()
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam Dst: Destination synchronization mode (DstSync::SyncHalf or DstSync::SyncFull); enables SyncFull 1x1 direct unpack and address strength reduction.
  * @param base_address_a: L1 base address of operand A's tile buffer.
  * @param base_address_b: L1 base address of operand B's tile buffer.
  * @param tile_index_a: Starting tile index into operand A.

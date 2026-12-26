@@ -162,12 +162,18 @@ inline void matmul_row_mop_set_next_tile_addrmod(const std::uint32_t ct_dim, con
 /**
  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
  *
- * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mod (ADDR_MOD_5). ADDR_MOD_6, which the
- * row MOP and the throttled MOP both use, is programmed by @ref _llk_math_matmul_ for the duration of each call.
- * The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
+ * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mod (ADDR_MOD_5). ADDR_MOD_3 is programmed
+ * when ROW_MOP is true (block-base reset on the row's last MVMUL) or when linear-dest mode is active
+ * (!ROW_MOP && THROTTLE_LEVEL == 0 && linear_dst_stride != 0, stepping DEST to the next tile via
+ * @ref matmul_linear_dst_set_next_tile_addrmod). Under linear-dest mode, ADDR_MOD_5 resets dest to dest.cr and
+ * increments fidelity for high fidelity and is unused for LoFi; otherwise ADDR_MOD_5 resets all counters.
+ * ADDR_MOD_6, which the row MOP and the throttled MOP both use, is programmed by @ref _llk_math_matmul_ for
+ * the duration of each call. The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full
+ * 32x32) and transpose.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; does not change the slots programmed here.
+ * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 enables linear-dest ADDR_MOD_3 programming when
+ *         !ROW_MOP and linear_dst_stride != 0.
  * @tparam ROW_MOP: True to program the address mods of the row MOP (@ref matmul_runs_row_mop): ADDR_MOD_5 and 3.
  * @param transpose: True to transpose in1 faces during the multiply.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -175,6 +181,8 @@ inline void matmul_row_mop_set_next_tile_addrmod(const std::uint32_t ct_dim, con
  * @param in1_tile_r_dim: Row dimension of an in1 tile.
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
+ * @param linear_dst_stride: DEST row stride to the next tile for the linear-dest Template 0 MOP; 0 disables
+ *        linear-dest ADDR_MOD_3 programming (e.g. non-MOP callers).
  */
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool ROW_MOP>
 inline void matmul_configure_addrmod(
@@ -382,14 +390,21 @@ inline void matmul_configure_addrmod(
 }
 
 /**
- * @brief Build the matmul MOP: records the per-tile MVMUL sequence into the replay buffer and wraps it in a ckernel_template.
+ * @brief Build the matmul MOP: records the per-tile MVMUL sequence into the replay buffer and programs the MOP.
  *
- * The recorded MVMUL order depends on the in0/in1 face geometry; the inner loop count is the number of fidelity
- * phases. For high fidelity the end op clears the reused source register (SrcA or SrcB).
+ * The recorded MVMUL order depends on the in0/in1 face geometry. Depending on mode, programs:
+ * - ROW_MOP: a Template 1 per-reuse-row MOP whose inner loop runs the fidelity phases and whose outer loop steps DEST.
+ * - Linear-dest mode (!ROW_MOP && THROTTLE_LEVEL == 0 && @ref matmul_use_linear_dst): a Template 0 mask-driven MOP
+ *   stepping DEST via ADDR_MOD_3 (LoFi/HiFi2 use mask bit 1 to release the reused source at reuse-line boundaries;
+ *   HiFi3/HiFi4 use mask bit 1 for each tile's final fidelity phase).
+ * - Default per-tile fallback: a Template 1 per-tile MOP whose inner loop runs the fidelity phases; for high
+ *   fidelity, the end op clears the per-tile source register (SrcA when reuse_a, SrcB otherwise).
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam ROW_MOP: Build the per-reuse-row MOP of @ref matmul_runs_row_mop; the tile's last MVMUL is loop_op1 / the
  *         last-loop ops, not replayed.
+ * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 enables linear-dest Template 0 MOP eligibility.
+ * @tparam Dst: Destination synchronization mode (DstSync::SyncHalf or DstSync::SyncFull); gates linear-dest policy.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -588,7 +603,7 @@ inline void matmul_configure_mop(
             }
             else
             {
-                // HiFi3 (3-phase mask 0x4924u, 5 tiles/call) and HiFi4 (4-phase mask 0x8888u, 4 tiles/call).
+                // HiFi3 (HIFI3_LAST_PHASE_MASK, 5 tiles/call) and HiFi4 (HIFI4_LAST_PHASE_MASK, 4 tiles/call).
                 hal::mop::program(hal::mop::foreach_mask_bit(
                     hal::mop::if_clear(replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>), hal::mop::otherwise(replay_op, tile_release_op)));
                 return;
@@ -744,12 +759,22 @@ inline constexpr bool matmul_throttle_drives_phases()
 
 namespace ckernel::math
 {
+// MOP Template 0 zmask width and per-fidelity last-phase masks for the linear-dest fast path.
+inline constexpr std::uint32_t MOP_T0_MAX_ZMASK_BITS = 16;
+// HiFi3: 3 phases/tile, bit set on every 3rd phase (bits 2, 5, 8, 11, 14) -> up to 5 tiles (15 bits) per MOP run.
+inline constexpr std::uint32_t HIFI3_LAST_PHASE_MASK = 0x4924u;
+// HiFi4: 4 phases/tile, bit set on every 4th phase (bits 3, 7, 11, 15) -> up to 4 tiles (16 bits) per MOP run.
+inline constexpr std::uint32_t HIFI4_LAST_PHASE_MASK = 0x8888u;
+
 // Throttle level of the MOP the last _llk_math_matmul_init_ programmed; 0 when it programmed the unthrottled MOP.
 // Only that init programs the matmul MOP, so an op that reprograms the MOP needs a fresh init before _llk_math_matmul_.
 static std::uint32_t matmul_mop_throttle_level = 0;
-static bool matmul_linear_dst_stride           = false;
-static bool matmul_linear_dst_reuse_a          = true;
-static std::uint32_t matmul_linear_dst_ct_dim  = 1;
+// True when the last _llk_math_matmul_init_ programmed the linear-dest Template 0 MOP and ADDR_MOD_3 DEST stride.
+static bool matmul_linear_dst_stride = false;
+// Reuse direction (ct_dim >= rt_dim) baked into the linear-dest MOP by the last _llk_math_matmul_init_.
+static bool matmul_linear_dst_reuse_a = true;
+// Column count currently reflected in ADDR_MOD_3's DEST stride for !reuse_a linear-dest calls; refreshed if ct_dim changes.
+static std::uint32_t matmul_linear_dst_ct_dim = 1;
 } // namespace ckernel::math
 
 /**
@@ -907,8 +932,11 @@ inline void matmul_configure_mop_throttled(
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; 0 disables throttling, valid throttled range is {1,2,3,4,5}.
  *         Init records the MOP it programmed in @ref ckernel::math::matmul_mop_throttle_level.
- * @tparam ROW_MOP: Build the row MOP of @ref matmul_runs_row_mop (ignored when THROTTLE_LEVEL > 0); also programs
- *         ADDR_MOD_3.
+ * @tparam ROW_MOP: Build the row MOP of @ref matmul_runs_row_mop (ignored when THROTTLE_LEVEL > 0); programs
+ *         ADDR_MOD_3 for block-base reset. When ROW_MOP is false and THROTTLE_LEVEL == 0, ADDR_MOD_3 is also
+ *         programmed when @ref matmul_use_linear_dst enables the linear-dest Template 0 MOP.
+ * @tparam Dst: Destination synchronization mode (DstSync::SyncHalf or DstSync::SyncFull); gates the linear-dest
+ *         Template 0 MOP policy in @ref matmul_use_linear_dst.
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB). in0 faces shorter than 16 rows (1/2/4/8x32 tiles)
  *        use the partial-face MVMUL sequence.
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA).
@@ -1029,7 +1057,9 @@ inline void _llk_math_matmul_uninit_()
  *        k_steps = 1; with the row MOP and a single reuse row the DEST offset is then written once for all steps.
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this
  *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,
- *       ct_dim and rt_dim must also match the init.
+ *       ct_dim and rt_dim must also match the init. When THROTTLE_LEVEL == 0 and ROW_MOP is false and init
+ *       enabled @ref ckernel::math::matmul_linear_dst_stride, runs the linear-dest Template 0 fast path (reuse
+ *       direction ct_dim >= rt_dim must match init, checked under LLK asserts).
  * @note With the row MOP or the throttled MOP, programs ADDR_MOD_6 at entry and restores its dest += 2
  *       invariant before returning, so SFPU ops can follow in the same kernel.
  * @note On the unpack thread, @ref _llk_unpack_AB_matmul_ must feed the operand tiles into SrcA/SrcB.
@@ -1123,7 +1153,7 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                 {
                     hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
                     const std::uint32_t count = t_dim * rut_dim + (t_dim - 1);
-                    if (count <= 16)
+                    if (count <= math::MOP_T0_MAX_ZMASK_BITS)
                     {
                         std::uint32_t mask = 0;
                         if (t_dim > 1)
@@ -1135,7 +1165,7 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                         }
                         for (std::uint32_t k = 0; k < k_steps; k++)
                         {
-                            hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(count, mask);
+                            hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(count /*count*/, mask /*mask*/);
                             if (reuse_a)
                             {
                                 hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::B>>();
@@ -1155,8 +1185,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                                 std::uint32_t rem = rut_dim;
                                 while (rem > 0)
                                 {
-                                    const std::uint32_t chunk = rem > 16 ? 16 : rem;
-                                    hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk, 0);
+                                    const std::uint32_t chunk = rem > math::MOP_T0_MAX_ZMASK_BITS ? math::MOP_T0_MAX_ZMASK_BITS : rem;
+                                    hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk /*count*/, 0 /*mask*/);
                                     rem -= chunk;
                                 }
                                 if (t < t_dim - 1)
@@ -1185,8 +1215,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                             std::uint32_t rem = rut_dim;
                             while (rem > 0)
                             {
-                                const std::uint32_t chunk = rem > 16 ? 16 : rem;
-                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk, 0);
+                                const std::uint32_t chunk = rem > math::MOP_T0_MAX_ZMASK_BITS ? math::MOP_T0_MAX_ZMASK_BITS : rem;
+                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk /*count*/, 0 /*mask*/);
                                 rem -= chunk;
                             }
                             hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>>();
@@ -1197,11 +1227,9 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
             }
             else
             {
-                // HiFi3: 3 phases/tile, mask 0x4924u (up to 5 tiles = 15 bits).
-                // HiFi4: 4 phases/tile, mask 0x8888u (up to 4 tiles = 16 bits).
                 constexpr std::uint32_t phases          = to_underlying(math_fidelity);
-                constexpr std::uint32_t max_chunk_tiles = 16 / phases;
-                constexpr std::uint32_t phase_mask      = (math_fidelity == MathFidelity::HiFi3) ? 0x4924u : 0x8888u;
+                constexpr std::uint32_t max_chunk_tiles = math::MOP_T0_MAX_ZMASK_BITS / phases;
+                constexpr std::uint32_t phase_mask      = (math_fidelity == MathFidelity::HiFi3) ? math::HIFI3_LAST_PHASE_MASK : math::HIFI4_LAST_PHASE_MASK;
 
                 if (contiguous_block)
                 {
@@ -1213,7 +1241,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                             for (std::uint32_t rut = 0; rut < rut_dim; rut += max_chunk_tiles)
                             {
                                 const std::uint32_t chunk_tiles = (rut_dim - rut > max_chunk_tiles) ? max_chunk_tiles : (rut_dim - rut);
-                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(phases * chunk_tiles, phase_mask);
+                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(
+                                    phases * chunk_tiles /*count*/, phase_mask /*mask*/);
                             }
                             if (t < t_dim - 1)
                             {
@@ -1240,7 +1269,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                             for (std::uint32_t rut = 0; rut < rut_dim; rut += max_chunk_tiles)
                             {
                                 const std::uint32_t chunk_tiles = (rut_dim - rut > max_chunk_tiles) ? max_chunk_tiles : (rut_dim - rut);
-                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(phases * chunk_tiles, phase_mask);
+                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(
+                                    phases * chunk_tiles /*count*/, phase_mask /*mask*/);
                             }
                             hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>>();
                         }
@@ -1250,6 +1280,9 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
             }
         }
     }
+
+    LLK_ASSERT(
+        !math::matmul_linear_dst_stride, "matmul: _llk_math_matmul_init_ programmed the linear-dest Template 0 MOP; THROTTLE_LEVEL / ROW_MOP must match init");
 
     for (std::uint32_t k = 0; k < k_steps; k++)
     {

@@ -6,6 +6,7 @@ from typing import List
 
 import pytest
 import torch
+from conftest import blackhole_only
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
@@ -68,6 +69,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_KERNEL_BROADCAST,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -358,9 +360,10 @@ def tiny_tile_high_throttle_params():
     return params
 
 
-# One run per tile (LoFi and HiFi4 at throttle 0) and one run per fidelity phase (HiFi4 at 5).
+# One run per tile (LoFi, HiFi2, and HiFi4 at throttle 0) and one run per fidelity phase (HiFi4 at 5).
 ODD_REUSE_FIDELITY_THROTTLE = (
     (MathFidelity.LoFi, 0),
+    (MathFidelity.HiFi2, 0),
     (MathFidelity.HiFi4, 0),
     (MathFidelity.HiFi4, TINY_TILE_HIGH_THROTTLE),
 )
@@ -706,3 +709,240 @@ def run_math_matmul(
         assert passed_test(
             golden_tensor, res_tensor, formats.output_format
         ), "Assert against golden failed"
+
+
+# ---------------------------------------------------------------------------
+# Blackhole unpack CFGSHIFTMASK / kernel-broadcast targeted functional tests.
+# ---------------------------------------------------------------------------
+
+SYNCFULL_BFP8_NON_REUSE_A_FORMATS = [
+    f
+    for f in input_output_formats([DataFormat.Bfp8_b, DataFormat.Float16_b])
+    if f.input_format == DataFormat.Bfp8_b
+]
+
+
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    formats=SYNCFULL_BFP8_NON_REUSE_A_FORMATS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dims=[(1, 4, 3), (2, 3, 2)],
+)
+def test_matmul_syncfull_bfp8_non_reuse_a(math_fidelity, formats, dest_acc, dims):
+    """SyncFull Bfp8_b with rt_dim > ct_dim (!reuse_a) and kt_dim >= 2.
+
+    Exercises the !reuse_a CFGSHIFTMASK path that steps SrcB by KT_DIM * TILE_SIZE_B.
+    """
+    ct_dim, rt_dim, kt_dim = dims
+    torch_format = format_dict[formats.output_format]
+    input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
+    input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
+
+    spec = StimuliSpec.uniform(low=0.0, high=1.0)
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_A_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_B_dimensions,
+        spec_A=spec,
+        spec_B=spec,
+    )
+    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
+
+    generate_golden = get_golden_generator(MatmulGolden)
+    golden_tensor = generate_golden(
+        src_A,
+        src_B,
+        formats.output_format,
+        math_fidelity,
+        input_A_dimensions=input_A_dimensions,
+        input_B_dimensions=input_B_dimensions,
+        tilize=True,
+        input_A_format=formats.input_format,
+        input_B_format=formats.input_format,
+    )
+
+    configuration = TestConfig(
+        "sources/matmul_test.cpp",
+        formats,
+        templates=[
+            MATH_FIDELITY(math_fidelity),
+            DEST_SYNC(DestSync.Full),
+            THROTTLE_LEVEL(),
+            MATMUL_ROW_MOP(),
+            LOOP_FACTOR(1),
+            UNPACK_TRANS_FACES(Transpose.No),
+            NUM_FACES(),
+            DEST_INDEX(),
+            PARTIAL_FACE(),
+            IN_TILE_DIMS(),
+            NUM_BLOCKS(),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_tile_count(rt_dim, ct_dim, kt_dim)),
+            UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+            NUM_TILES_IN_BLOCK(rt_dim * ct_dim),
+            CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
+        ],
+        variant_stimuli=StimuliConfig(
+            src_A.flatten(),
+            formats.input_format,
+            src_B.flatten(),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=matmul_dims.output_tile_cnt,
+        ),
+        dest_acc=dest_acc,
+    )
+
+    res_from_L1 = configuration.run().result
+    assert len(res_from_L1) == len(golden_tensor)
+    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    assert passed_test(
+        golden_tensor, res_tensor, formats.output_format
+    ), "SyncFull Bfp8_b !reuse_a matmul mismatch against golden"
+
+
+KERNEL_BROADCAST_CASES = [
+    # (kb_a, kb_b, ct_dim, rt_dim, kt_dim, in0_tile, in1_tile)
+    # reuse_a (ct >= rt), broadcast in1: full 32x32 (replay len 2) and partial in1 16x32 (replay len 8)
+    pytest.param(0, 1, 3, 2, 2, (32, 32), (32, 32), id="kb_b1-reuse_a-full"),
+    pytest.param(0, 1, 3, 2, 2, (32, 16), (16, 32), id="kb_b1-reuse_a-partial"),
+    # !reuse_a (rt > ct), broadcast in0: full 32x32 (replay len 2) and partial in0 16x32 (replay len 8)
+    pytest.param(1, 0, 2, 3, 2, (32, 32), (32, 32), id="kb_a1-non_reuse_a-full"),
+    pytest.param(1, 0, 2, 3, 2, (16, 32), (32, 32), id="kb_a1-non_reuse_a-partial"),
+]
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "kb_a,kb_b,ct_dim,rt_dim,kt_dim,in0_tile,in1_tile", KERNEL_BROADCAST_CASES
+)
+@pytest.mark.parametrize("dest_sync", [DestSync.Half, DestSync.Full])
+def test_matmul_unpack_kernel_broadcast(
+    kb_a, kb_b, ct_dim, rt_dim, kt_dim, in0_tile, in1_tile, dest_sync
+):
+    """Exercise kernel_broadcast_<a,b>=1 shortened replay buffers across full/partial faces and both contexts."""
+    formats = input_output_formats([DataFormat.Float16_b])[0]
+    in0_tile_r_dim, in0_tile_c_dim = in0_tile
+    in1_tile_r_dim, in1_tile_c_dim = in1_tile
+    num_faces_in0 = (in0_tile_r_dim // FACE_DIM) * (in0_tile_c_dim // FACE_DIM)
+    num_faces_in1 = (in1_tile_r_dim // FACE_DIM) * (in1_tile_c_dim // FACE_DIM)
+    num_faces = (in0_tile_r_dim // FACE_DIM) * (in1_tile_c_dim // FACE_DIM)
+    partial_face_in0 = in0_tile_r_dim < TILE_DIM
+    partial_face_in1 = in1_tile_r_dim < TILE_DIM
+    partial_face_pack = in0_tile_r_dim < TILE_DIM
+
+    in0_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
+    in1_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
+
+    in0 = generate_face_matmul_data(
+        num_faces=num_faces_in0,
+        stimuli_format=formats.input_format,
+        input_dimensions=in0_dimensions,
+        wide_tile=in0_tile_c_dim > FACE_DIM,
+    )
+    in1 = generate_face_matmul_data(
+        num_faces=num_faces_in1,
+        stimuli_format=formats.input_format,
+        input_dimensions=in1_dimensions,
+        wide_tile=in1_tile_c_dim > FACE_DIM,
+    )
+
+    # Golden uses tile [0, 0] broadcast across every tile slot of the broadcast operand,
+    # while the L1 buffer keeps distinct random decoy tiles in slots >= 1 to catch any stray address bump.
+    in0_golden = in0[:TILE_DIM, :TILE_DIM].repeat(rt_dim, kt_dim) if kb_a == 1 else in0
+    in1_golden = in1[:TILE_DIM, :TILE_DIM].repeat(kt_dim, ct_dim) if kb_b == 1 else in1
+
+    generate_golden = get_golden_generator(MatmulGolden)
+    golden_tensor = generate_golden(
+        in0_golden,
+        in1_golden,
+        formats.output_format,
+        MathFidelity.LoFi,
+        input_A_dimensions=in0_dimensions,
+        input_B_dimensions=in1_dimensions,
+        tilize=True,
+        input_A_format=formats.input_format,
+        input_B_format=formats.input_format,
+    )
+
+    tilized_in0_l1_view = convert_to_l1_view(
+        tilize_block(
+            in0, dimensions=in0_dimensions, stimuli_format=formats.input_format
+        ),
+        in0_dimensions,
+        tile_dimensions=[in0_tile_r_dim, in0_tile_c_dim],
+    )
+    tilized_in1_l1_view = convert_to_l1_view(
+        tilize_block(
+            in1, dimensions=in1_dimensions, stimuli_format=formats.input_format
+        ),
+        in1_dimensions,
+        tile_dimensions=[in1_tile_r_dim, in1_tile_c_dim],
+    )
+
+    configuration = TestConfig(
+        "sources/matmul_unpack_cfgshiftmask_test.cpp",
+        formats,
+        templates=[
+            MATH_FIDELITY(MathFidelity.LoFi),
+            DEST_SYNC(dest_sync),
+            MATMUL_KERNEL_BROADCAST(kb_a, kb_b),
+            NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
+            PARTIAL_FACE(
+                partial_a=partial_face_in0,
+                partial_face_pack=partial_face_pack,
+                partial_b=partial_face_in1,
+                partial_face_math=partial_face_in0,
+            ),
+            IN_TILE_DIMS(
+                in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim
+            ),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_tile_count(rt_dim, ct_dim, kt_dim)),
+            NUM_TILES_IN_BLOCK(rt_dim * ct_dim),
+            CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
+        ],
+        variant_stimuli=StimuliConfig(
+            tilized_in0_l1_view.flatten(),
+            formats.input_format,
+            tilized_in1_l1_view.flatten(),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=rt_dim * kt_dim,
+            tile_count_B=kt_dim * ct_dim,
+            tile_count_res=rt_dim * ct_dim,
+        ),
+        dest_acc=DestAccumulation.No,
+    )
+
+    res_from_L1 = configuration.run().result
+    torch_format = format_dict[formats.output_format]
+    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    golden_tensor = convert_to_l1_view(
+        golden_tensor,
+        (in0_dimensions[0], in1_dimensions[1]),
+        tile_dimensions=[in0_tile_r_dim, in1_tile_c_dim],
+    )
+    assert len(res_from_L1) == len(golden_tensor)
+
+    if num_faces < 4:
+        num_elements_per_tile = in0_tile_r_dim * in1_tile_c_dim
+        tile_cnt = rt_dim * ct_dim
+        for i in range(tile_cnt):
+            start = i * (TILE_DIM * TILE_DIM)
+            assert passed_test(
+                golden_tensor[start : start + num_elements_per_tile],
+                res_tensor[start : start + num_elements_per_tile],
+                formats.output_format,
+            ), f"Kernel broadcast matmul mismatch on tile {i}/{tile_cnt}"
+    else:
+        assert passed_test(
+            golden_tensor, res_tensor, formats.output_format
+        ), "Kernel broadcast matmul mismatch against golden"
