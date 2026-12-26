@@ -32,7 +32,7 @@ void kernel_main() {
             SFPU(times3, 0, VectorMode::RC_custom);
             math_done();
             pack_reconfig_data_format(O16);
-            PACK((get_local_cb_interface(O16).fifo_wr_ptr = (OUT + ((r - r0) * 8 + t) * T16) >> 4));
+            PACK((get_local_cb_interface(O16).fifo_wr_ptr = (B + OUT + ((r - r0) * 8 + t) * T16) >> 4));
             pack_tile<true>(0, O16, 0);
             tile_regs_release();
         }
