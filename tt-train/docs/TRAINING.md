@@ -237,10 +237,11 @@ preset:
   limits:                           # the largest job it was run at
     max_sequence_length: 1024       # transformer_config.max_sequence_length
     max_tokens_per_device: 2048     # training_config.batch_size per data-parallel device, times that length
-device_config:
+device:
   mesh_shape: [1, 1]
-transformer_config:
-  runner_type: memory_efficient
+components:
+  model:
+    runner_type: memory_efficient
 ```
 
 ```bash
@@ -248,12 +249,17 @@ python -m ttml.jobs --list-presets
 python -m ttml.jobs --preset llama-3.1-8b/p150-lora job.yaml
 ```
 
-A preset sets `device_config`, `transformer_config` (`model_type`, `runner_type`, `embedding_placement`),
-`training_config.precision`, and optionally `training_config.optimizer` (merged at key level so a preset can pin a
-custom optimizer `type` and structural flags while the job supplies hyperparameters such as `lr`),
-`training_config.sft_config.model` (`provider` and `options`), and `training_config.sft_config.loss` (`type` and
-`options`), and nothing else. `preset.strategy` defaults to `sft`.
-`ttml.jobs.apply_preset(name, job)` lays a job over it with no device, before anything is
+A preset has three top-level blocks — decoupled from `train.py`'s `training_config` / `transformer_config` layout:
+
+- `preset`: identity, covered models (`models`, optional `hf_config`), `device_type`, `method` (`lora` or `full`),
+  optional `strategy` (default `sft`), and tested `limits`.
+- `device`: mesh and parallelism (`mesh_shape`, `enable_ddp`, `enable_fsdp`, `enable_tp`, ...).
+- `components`: optional pinned component implementations and execution settings:
+  - `model`: `provider`, `model_type`, `runner_type`, `embedding_placement`, `reduce_dtype`, `options`;
+  - `optimizer`: `type`, `master_dtype`, `options` (merged at key level so the job still sets hyperparameters like `lr`);
+  - `loss`: `type`, `options`.
+
+`ttml.jobs.apply_preset(name, job)` translates the preset onto a job config with no device, before anything is
 downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset doesn't cover, whose
 method isn't the preset's, or that is longer or wider than its limits. `find_presets(model, device_type, method)` finds
 the presets for a deployment, which is how a training server picks one.

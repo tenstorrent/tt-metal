@@ -52,13 +52,13 @@ def _job(preset, hf_dir: str) -> dict:
     """An SST-2 job at the preset's limits: every batch is padded to its sequence length, and each data-parallel
     device takes as many sequences as its tokens a device allow."""
     length = preset.limits.max_sequence_length
-    devices = plan_mesh(read_device({"training_config": {}, **preset.config})).dp_size
+    devices = plan_mesh(read_device({"training_config": {}, "device_config": dict(preset.device)})).dp_size
     batch = max(1, preset.limits.max_tokens_per_device // length) * devices
     sft = {"data": {"provider": "sst2", "options": {"max_validation_examples": 2 * batch}}}
     if preset.method == "lora":
         sft["lora"] = {"r": 8, "alpha": 16, "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"]}
     default_optimizer = {"type": "AdamW", "lr": 1.0e-4 if preset.method == "lora" else 1.0e-5}
-    optimizer = {k: v for k, v in default_optimizer.items() if k not in preset.optimizer}
+    optimizer = {k: v for k, v in default_optimizer.items() if k not in preset.optimizer_config}
     return {
         "training_config": {
             "model_source": hf_dir,

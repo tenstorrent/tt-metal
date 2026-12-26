@@ -1,4 +1,4 @@
-# A training preset (ttml.jobs.presets): the mesh, runner and precision, and the limits it was run at.
+# A training preset (ttml.jobs.presets): the device, components, and the limits it was run at.
 # A job lays its data, hyperparameters and run over it: python -m ttml.jobs --preset llama-3.1-8b/p300x2-full job.yaml
 preset:
   name: llama-3.1-8b/p300x2-full
@@ -17,8 +17,9 @@ preset:
   limits:
     max_sequence_length: 1024
     max_tokens_per_device: 1024
-device_config:
+device:
   mesh_shape: [1, 4]
   enable_fsdp: true
-transformer_config:
-  runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass
+components:
+  model:
+    runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass
