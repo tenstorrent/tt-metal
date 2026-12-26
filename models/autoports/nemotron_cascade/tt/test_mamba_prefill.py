@@ -85,8 +85,8 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
     if prefix:
         if length <= 32:
             raise ValueError("Prefix replay requires at least 33 valid tokens")
-        # Live slot zero, one reserved slot and one saved prefix.
-        saved = mamba.prepare(mesh, w, 3)
+        # Live slot zero, one reserved slot and two saved prefixes.
+        saved = mamba.prepare(mesh, w, 4)
         split = 128 if length > 128 else 32
 
         def part(begin, end, restore=-1, save=-1, rows=-1):
@@ -103,27 +103,28 @@ def exercise(mesh, index, length, benchmark, prefix=False, read_noc0=False):
         assert torch.equal(first, actual[:split])
         snapshots = []
         for cache in saved[2:]:
-            slots = download(cache).reshape(4, 4, -1)
+            slots = download(cache).reshape(4, 5, -1)
             assert torch.equal(slots[:, 1], slots[:, 3])
             assert not slots[:, 2].any()
+            assert not slots[:, 4].any()
             snapshots.append(slots[:, 3].clone())
         # Capture at an interior boundary while continuing the scan.
         # A fresh slot makes an accidentally skipped snapshot observable.
-        merged = part(0, capacity, save=2, rows=split)
+        merged = part(0, capacity, save=4, rows=split)
         assert torch.equal(merged[:length], actual)
         for cache, snap in zip(saved[2:], snapshots, strict=True):
-            slots = download(cache).reshape(4, 4, -1)
-            assert torch.equal(slots[:, 2], snap)
+            slots = download(cache).reshape(4, 5, -1)
+            assert torch.equal(slots[:, 4], snap)
         # Overwrite the live slot, then resume from a different DRAM row.
         assert torch.equal(part(0, capacity, restore=3)[:length], actual)
         resumed = part(split, capacity, restore=3)
         assert torch.equal(resumed[: length - split], actual[split:])
         for cache, final, snap in zip(saved[2:], (got_history, got_state), snapshots, strict=True):
-            slots = download(cache).reshape(4, 4, -1)
+            slots = download(cache).reshape(4, 5, -1)
             assert torch.equal(slots[:, 1], final.reshape(4, 2, -1)[:, 1])
             assert torch.equal(slots[:, 3], snap)
-            assert not slots[:, 0].any()
-            assert torch.equal(slots[:, 2], snap)
+            assert not slots[:, 0].any() and not slots[:, 2].any()
+            assert torch.equal(slots[:, 4], snap)
         print(f"Prefix restore at {split} exactly agrees with cold prefill", flush=True)
     if benchmark:
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
