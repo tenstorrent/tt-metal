@@ -20,13 +20,13 @@ constexpr auto M2 = MathFidelity::HiFi2, M4 = MathFidelity::HiFi4;
 uint32_t B;
 inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 inline void stamp(uint32_t i) { PACK((ckernel::tensix_sync(), W32(B + STAMP_C)[i] = now())); }
-// cycles that thread T spent in a wait, all passes, behind the stamps: 10 query inputs, 11 latents, 12 room for gates, 13 for K and V
+// cycles that thread T spent in a wait, all passes, behind the stamps: 10 query inputs, 11 latents, 12 room for gates, 13 for K and V, 14 and 15 the unpack thread's
+// set-up for a matmul and for copies
 [[maybe_unused]] uint32_t since;
 #define WAITED(T, i, ...) { T((since = now())); __VA_ARGS__; T((W32(B + STAMP_C)[i] += now() - since)); }
 inline void rd(uint32_t cb, uint32_t a) { UNPACK((get_local_cb_interface(cb).fifo_rd_ptr = (B + a) >> 4)); }
 ONCE void begin(uint32_t cb) {
-    reconfig_full_operand_srca(cb);
-    copy_init(cb);
+    WAITED(UNPACK, 15, reconfig_full_operand_srca(cb); copy_init(cb));
 }
 inline void load(uint32_t cb, uint32_t a, uint32_t dst) {
     rd(cb, a);
@@ -45,9 +45,11 @@ inline void await(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
 inline void packed() { signal(H_L1); await(H_L1); }  // what was packed so far may be unpacked
 // matmul with the fidelity as an argument; in1's tiles side by side in DEST are `stride` tiles apart in L1
 ONCE void mm_formats(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt, uint32_t stride) {
+    UNPACK((since = now()));
     reconfig_full_operand<SrcOrder::Reverse>(in0, in1);
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, rt, kt)));
     UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(in1, stride)));
+    UNPACK((W32(B + STAMP_C)[14] += now() - since));
 }
 template <MathFidelity F>
 inline void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt, uint32_t stride = 1) {
@@ -332,8 +334,12 @@ void kernel_main() {
         await(H_KR);
         await(H_KV);
         if (p == 0) stamp(6);
-        // a tile of ones: its product with the exponentials is their row sum in every column
+        // A tile of ones: its product with the exponentials is their row sum in every column. The tile loaded first is only there to make the
+        // math and pack threads wait for the unpacker, which waits for the window: a group without rows of K and V has nothing else to
+        // hold them back, and packed the ones where weights were still arriving.
+        begin(F16);
         tile_regs_acquire();
+        load(F16, P_V, 0);
         math_done();
         SFPU(ones);
         pack_reconfig_data_format(O16);

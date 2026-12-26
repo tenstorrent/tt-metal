@@ -115,13 +115,13 @@ def main(layer, T, start, end, text, reps):
             ttnn.generic_op(tensors, program)
             ttnn.synchronize_device(m)
             got = st.read()[:, :, 1024:]
-            sa, sb, sc = (got[:, :, a // 4 :][:, :, :14].astype(np.int64) for a in (0x140, 0x180, 0x1C0))
+            sa, sb, sc = (got[:, :, a // 4 :][:, :, :16].astype(np.int64) for a in (0x140, 0x180, 0x1C0))
             t0 = np.minimum(sa[..., 0], sb[..., 0]).min(1)[:, None, None]
             times.append(((sb[..., 6].max(1) - t0[:, 0, 0]) / 1350).max())
         after = np.stack([ttnn.to_torch(a).numpy().reshape(6 * 32, -1) for a in ttnn.get_device_tensors(ringt)]).astype(np.int64).astype(np.uint32)
         if os.environ.get("DUMP"):  # chip 0's L1 and parked rows, for tests/p_swa_parts.py
             park = {k: ttnn.to_torch(ttnn.get_device_tensors(stage.t[k])[0]).numpy().reshape(stage.t[k].shape[-2], -1) for k in ("qa", "lat", "kr", "gate")}
-            np.savez(f"{WORK}/dump.npz", l1=got[0], defs=np.array(str(defs)), args=np.array([layer, T, start, end]), text=np.array(text), **park)
+            np.savez(f"{WORK}/dump_{layer}_{T}_{start}_{end}_{text}.npz", l1=got[0], defs=np.array(str(defs)), args=np.array([layer, T, start, end]), text=np.array(text), **park)
     ok = []
     # output
     home, out = defs["P_HOME"] // 4, np.zeros((4, T, 16, 256), np.float32)
@@ -163,7 +163,7 @@ def main(layer, T, start, end, text, reps):
         v = us(s, i)[s[..., i] > 0]
         if v.size:  # 110 cores of 4 chips; cores that do not take part have no time
             print(f"RES   {name:26s} first {v.min():7.1f}  median {np.median(v):7.1f}  last {v.max():7.1f}")
-    for name, i in (("query inputs", 10), ("latents", 11), ("room for gates", 12), ("room for K, V", 13)):
+    for name, i in (("query inputs", 10), ("latents", 11), ("room for gates", 12), ("room for K, V", 13), ("unpack: matmuls", 14), ("unpack: copies", 15)):
         v = sc[..., i][sc[..., 7] > 0] / 1350
         print(f"RES   waits for {name:16s} first {v.min():7.1f}  median {np.median(v):7.1f}  last {v.max():7.1f}")
     print(f"RES SUMMARY layer {layer} T {T} start {start} end {end} {text}: {', '.join(f'{v:.1f}' for v in times)} us")
