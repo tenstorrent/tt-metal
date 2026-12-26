@@ -14,6 +14,13 @@ void cast(uint64_t to, uint32_t src, uint32_t dst, uint32_t len, uint32_t f, uin
     noc_async_write_multicast(src, to | dst, len, n, true);
     noc_async_write_multicast(f, to | f, 4, n);
 }
+// the same to both strips. A core that has everything may send its next slice, to the same place here: not before both strips' data has left
+void cast_all(uint32_t src, uint32_t dst, uint32_t len, uint32_t f) {
+    noc_async_write_multicast(src, rect[0] | dst, len, 30);
+    cast(rect[1], src, dst, len, f, 30);
+    noc_async_writes_flushed();
+    noc_async_write_multicast(f, rect[0] | f, 4, 30);
+}
 // `tiles` per slice, to address dst of every strip core; `wide`: the slices the helpers need to every core; `together`: start when every
 // slice is in, because they land where a stream or a helper may still read
 void gather(uint32_t dst, uint32_t tiles, bool wide = false, bool together = false) {
@@ -32,10 +39,11 @@ void gather(uint32_t dst, uint32_t tiles, bool wide = false, bool together = fal
         *d::word(sync, d::F_COL) = n_out;
         if (HELP && wide && s >= d::WIDE) {
             cast(all, buf + s * len, dst + s * len, n * len, f, 109);
-            continue;
-        }
-        for (uint32_t r = 0; r < 2; ++r) {
-            cast(rect[r], buf + s * len, dst + s * len, n * len, f, 30);
+        } else if (s + n == d::STREAMS) {
+            cast_all(buf + s * len, dst + s * len, n * len, f);
+        } else {
+            cast(rect[0], buf + s * len, dst + s * len, n * len, f, 30);
+            cast(rect[1], buf + s * len, dst + s * len, n * len, f, 30);
         }
     }
 }
@@ -48,9 +56,7 @@ void gather_attention() {
     const uint32_t f = sync + 16 * d::F_COLO;
     noc_async_writes_flushed();
     *d::word(sync, d::F_COLO) = n_att;
-    for (uint32_t r = 0; r < 2; ++r) {
-        cast(rect[r], A_COL, A_ACT_O, 32 * d::TB16, f, 30);
-    }
+    cast_all(A_COL, A_ACT_O, 32 * d::TB16, f);
 }
 }  // namespace
 void kernel_main() {

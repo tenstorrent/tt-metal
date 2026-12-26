@@ -340,6 +340,16 @@ Second round for the 32-row cycle, from 2026-12-26 19:55Z. Bounds from the timel
 | c56f955f4ed: one drafter launch of 32 rows in place of two (DRAFT.md) | 1.2 to 1.5 (first bound 2.3, from bfp8 times) | whole cycle, all attempts: 16 x 2 27.60 -> 23.46 ms, 8 x 4 27.65 -> 23.13; about 1.8 to 2.2 of it is this one, by subtraction | 0.3 |
 | outside the layers: 2.35 ms where 0.6 were expected | 1.1 not explained yet | not built: 0.95 ms at 16 and at 32 rows, about 0.7 of it the head's own DRAM time | 0.05 |
 
+Whole cycles as in the table above (tests/test_lanes.py, b54c29d340d):
+
+| ms per cycle, before -> after | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| 32 rows, 16 groups of 2 | 27.9 -> 23.8 | 30.7 -> 27.6 | 43.6 -> 40.2 | 156.8 -> 154.3 |
+| 32 rows, 8 groups of 4 | 27.1 -> 23.3 | 28.4 -> 25.2 | 35.4 -> 32.2 | 97.8 -> 94.5 |
+| 16 rows, 8 groups of 2 | 19.5 -> 19.3 | 21.1 -> 20.8 | 27.5 -> 27.3 | 84.4 -> 84.2 |
+| 16 rows, 1 to 4 groups | 19.2 -> 18.9 | 20.0 -> 19.8 | 23.5 -> 23.3 | 55.0 -> 54.7 |
+| 8 rows | 17.3 -> 17.2 | 17.7 -> 17.3 | 19.6 -> 19.1 | 35.4 -> 34.9 |
+
 The 2.35 ms outside the layers came from taking layer 1's 381 us for all 52. Timeline of 00c3ee43468 at 32 rows: a sliding-window layer 352 us, a full-attention one 377, DRAM idle 107 us per layer (178 before), 0.82 of the floor. 1 / rms
 reaches the strips 17 to 21 us after the sums at the first and third norm (3 at the others), behind the activations' multicasts; the products that need it end later, so nothing waits for it.
 
