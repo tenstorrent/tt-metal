@@ -285,6 +285,22 @@ inline void _llk_packer_set_math_semaphore_()
 }
 
 /**
+ * @brief Releases one SyncHalf dest bank: clears it, signals math it can write again, and switches the packer to the other bank.
+ *
+ * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
+ * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
+ * @tparam BANK1: True if the bank being released is bank 1; a constant, so the clear issues as an immediate.
+ */
+template <std::uint32_t PACK_SEL, bool EN_32BIT_DEST, bool BANK1>
+TT_ALWAYS_INLINE void _llk_pack_dest_semaphore_half_done_()
+{
+    TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, BANK1);
+    _llk_packer_set_math_semaphore_();
+    _update_dest_register_offset_<EN_32BIT_DEST>();
+    _set_packer_dest_registers_<PACK_SEL, DstSync::SyncHalf>();
+}
+
+/**
  * @brief Finishes a dest section: waits for pack, clears the dest section, and signals math it is ready to reuse.
  *
  * Uses the semaphore math <-> pack synchronization scheme (the alternative to @ref _llk_pack_dest_dvalid_section_done_).
@@ -303,21 +319,22 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     // ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod so ADDR_MOD_0 is just a placeholder
     if constexpr (DST == DstSync::SyncFull)
     {
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
+        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, 0 /*where*/);
+        // Tell math that it can write again
+        _llk_packer_set_math_semaphore_();
     }
     else
     {
         static_assert(DST == DstSync::SyncHalf);
-        TT_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, dest_register_offset != 0);
-    }
-
-    // Tell math that it can write again
-    _llk_packer_set_math_semaphore_();
-
-    if constexpr (DST == DstSync::SyncHalf)
-    {
-        _update_dest_register_offset_<EN_32BIT_DEST>();
-        _set_packer_dest_registers_<PACK_SEL, DST>();
+        // One branch per bank, so the clear and the bank switch get constant operands and issue as immediates.
+        if (dest_register_offset != 0)
+        {
+            _llk_pack_dest_semaphore_half_done_<PACK_SEL, EN_32BIT_DEST, true /*BANK1*/>();
+        }
+        else
+        {
+            _llk_pack_dest_semaphore_half_done_<PACK_SEL, EN_32BIT_DEST, false /*BANK1*/>();
+        }
     }
 }
 

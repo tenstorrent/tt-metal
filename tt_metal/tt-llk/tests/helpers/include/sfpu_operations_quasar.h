@@ -2151,9 +2151,10 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // sfpu_bcast_{col,row}_init programs nothing; each bcast call records its own replay.
         _sfpu_binary_bcast_init_<BCAST_TYPE>();
     }
-    else if constexpr (OP == BinaryOp::MUL)
+    else if constexpr (OP == BinaryOp::ADD || OP == BinaryOp::SUB || OP == BinaryOp::RSUB || OP == BinaryOp::MUL)
     {
-        sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::MUL>(); // no-op for MUL; harmless on the int path
+        // The add/sub/rsub/mul_binary_tile_init step; the int path leaves the ADDR_MOD_6 it programs unused.
+        sfpu_binary_init<APPROXIMATION_MODE, OP>();
     }
     else if constexpr (OP == BinaryOp::DIV)
     {
@@ -2335,6 +2336,14 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
     {
         // The Compute API's binary_bitwise_tile_init expression (it programs the kernel's ADDR_MOD_6).
         SFPU_BINARY_INIT_FN_NO_ARGS(bitwise_and, sfpu::binary_bitwise_init);
+    }
+    else if constexpr (OP == BinaryOp::COPY_DEST)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::copy_dest_value_init);
+    }
+    else if constexpr (OP == BinaryOp::RSUB_INT32)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::rsub_int_init);
     }
     // RSHFT / LSHFT / LOGICAL_RSHFT need no init beyond the shared SFPU one.
     else if constexpr (OP == BinaryOp::ERF_BW)
@@ -3447,6 +3456,13 @@ void call_ternary_sfpu_operation_quasar(
     {
         static_assert(unhandled_op<OPERATION>, "call_ternary_sfpu_operation_quasar: unhandled Quasar ternary SFPU operation");
     }
+}
+
+// Ops the binary SFPU test sweeps with a VECTOR_MODE other than RC: max/min and float ADD, SUB, RSUB and MUL (calculate_sfpu_binary walks the faces).
+constexpr bool quasar_binary_op_takes_vector_mode(ckernel::BinaryOp op)
+{
+    return quasar_binary_op_is_max_min(op) || op == ckernel::BinaryOp::ADD || op == ckernel::BinaryOp::SUB || op == ckernel::BinaryOp::RSUB ||
+           op == ckernel::BinaryOp::MUL;
 }
 
 } // namespace test_utils

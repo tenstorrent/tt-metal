@@ -9,41 +9,65 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "llk_math_eltwise_sfpu_common.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
 
+inline void rsub_int_init() {
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
+}
+
 template <bool APPROXIMATION_MODE, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
 inline void calculate_rsub_int(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::None) {
     static_assert(
         is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
 
-    // Reverse subtract in 2's complement: out = in1 - in0 (B - A). `b - a` lowers to the same single
-    // SFPIADD (2's-complement of A) the raw path used, but leaves the loads/store and dst walk to the
-    // compiler. Pick the DataLayout whose load/store format byte matches the original
-    // InstrModLoadStore (UINT16->U16, INT32/2S_COMP->I32; on Blackhole INT32_2S_COMP is raw int32).
-    constexpr sfpi::DataLayout layout =
-        (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
-    using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
+    if constexpr (ITERATIONS * ckernel::math::SFP_ROWS == ckernel::FACE_R_DIM && (ITERATIONS % 2 == 0)) {
+        constexpr std::uint32_t SFPMEM_MODE =
+            (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? p_sfpu::sfpmem::UINT16 : p_sfpu::sfpmem::INT32;
+        constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(trisc::DstTileShape::Tile32x32);
+        constexpr std::uint32_t ROW_PAIR_STEP = ckernel::math::SFP_ROWS;
+        constexpr std::uint32_t IADD_SUB_MOD =
+            sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC;
+        const std::uint32_t off_a = dst_index_in0 * tile_stride;
+        const std::uint32_t off_b = dst_index_in1 * tile_stride;
+        const std::uint32_t off_out = dst_index_out * tile_stride;
 
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-
+        TTI_REPLAY(0, 8, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+        TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_a);
+        TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_b);
+        TT_SFPLOAD(p_sfpu::LREG2, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_a + ROW_PAIR_STEP);
+        TT_SFPLOAD(p_sfpu::LREG3, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_b + ROW_PAIR_STEP);
+        TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, IADD_SUB_MOD);
+        TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, IADD_SUB_MOD);
+        TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_out);
+        TT_SFPSTORE(p_sfpu::LREG2, SFPMEM_MODE, ADDR_MOD_6, 0 /*done*/, off_out + ROW_PAIR_STEP);
+        _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS / 2, 0, 8, 2 * ROW_PAIR_STEP>(vector_mode);
+    } else {
+        constexpr sfpi::DataLayout layout =
+            (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
+        using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
+        constexpr std::uint32_t dst_tile_size_sfpi = 32;
+        auto run_face = [&]() {
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
-        vType b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = b - a;
-        sfpi::dst_reg++;
+            for (int d = 0; d < ITERATIONS; d++) {
+                vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
+                vType b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
+                sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = b - a;
+                sfpi::dst_reg++;
+            }
+        };
+        _llk_math_eltwise_sfpu_apply_vector_mode_(run_face, vector_mode);
     }
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 void calculate_rsub_scalar_int32(std::uint32_t scalar) {
-    // out = scalar - dst. The scalar is materialized into a vInt once before the loop (as the raw
-    // _sfpu_load_imm32_ path also did), and `s - a` lowers to the same single SFPIADD (2's-complement
-    // of dst) per iteration, leaving the load/store and dst walk to the compiler.
     const sfpi::vInt s = static_cast<int>(scalar);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
