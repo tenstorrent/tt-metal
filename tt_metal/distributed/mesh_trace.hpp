@@ -43,6 +43,14 @@ public:
     // Trace data per logical Device in a Mesh.
     std::vector<MeshTraceData> ordered_trace_data;
     uint32_t total_trace_size = 0;
+    // Per sub-device: replay refuses to run while an L1 buffer sits below this address, other than one listed in
+    // static_l1_trace_buffer_ids. Capture sets it to the end of the captured programs' static
+    // circular-buffer/dataflow-buffer region, which replay rewrites.
+    std::unordered_map<SubDeviceId, DeviceAddr> static_l1_replay_limit;
+    // Per sub-device, sorted: Buffer::unique_id() of the L1 buffers alive below static_l1_replay_limit when the
+    // capture ended. The capture allocated them, so replay rewrites them anyway. Matched by id, not address, so a
+    // buffer allocated later in the place of one of them is still refused.
+    std::unordered_map<SubDeviceId, std::vector<size_t>> static_l1_trace_buffer_ids;
 };
 
 // Ties a MeshTraceDescriptor (host side state) to a MeshBuffer (device side state)
