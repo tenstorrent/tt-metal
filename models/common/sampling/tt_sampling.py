@@ -275,6 +275,7 @@ class TTSampling(LightweightModule):
     ):
         super().__init__()
         self.mesh_device = mesh_device
+        self.ttnn_sampler = None
         # Use the fast unstable top-k; _adjust_values_for_tiebreak guarantees the correctness
         # host-side. stable=True (lowest-index tie-break) is only cheap where the
         # multi-core factory can pack [bf16 value | u16 index] fused keys: otherwise a multi-step
@@ -515,7 +516,7 @@ class TTSampling(LightweightModule):
 
         reason = unsupported_mesh_reason(ttnn.get_arch_name(), self.cluster_shape)
         if reason is not None:
-            # Fail loudly: a model that advertises supports_device_full_vocab_sampling without this path would have
+            # Fail loudly: a caller that explicitly requested Gumbel sampling would otherwise have
             # its unbounded rows clamped to max_top_k, i.e. sampled inexactly without any error.
             raise ValueError(f"full_vocab_device_sampling: {reason}; leave it off on this mesh")
         for name in ("forward", "reset_params"):
@@ -999,6 +1000,10 @@ class TTSampling(LightweightModule):
         ``request_seeded``: some row carries an explicit request seed, which the full-vocab path does not follow.
         """
         raw_k = k
+        full_vocab = getattr(self, "ttnn_sampler", None)
+        if full_vocab is not None:
+            # Preserve k before the legacy candidate sampler normalizes it.
+            full_vocab.set_params(k, p, temp)
         k, temp = self._normalize_device_params(k, temp)
         if log_probs_enable_temperature is None:
             enable_temperature = torch.zeros_like(temp, dtype=torch.bool)
@@ -1018,7 +1023,9 @@ class TTSampling(LightweightModule):
         self.log_probs_calculator.set_log_probs_mode(
             enable_log_probs, num_logprobs=num_logprobs, empty_slots=empty_slots
         )
-        self._force_argmax_sampling = self._is_force_argmax_sampling(k, p, temp)
+        if full_vocab is not None and not self.log_probs_calculator.enable_log_probs:
+            return
+        self._force_argmax_sampling = full_vocab is None and self._is_force_argmax_sampling(k, p, temp)
         self._full_vocab_sampling = not self._force_argmax_sampling and self._select_full_vocab(
             raw_k, k, p, temp, request_seeded
         )
@@ -1264,6 +1271,16 @@ class TTSampling(LightweightModule):
             )
             x = self._apply_grammar_bitmask(x)
 
+        full_vocab = getattr(self, "ttnn_sampler", None)
+        if full_vocab is not None:
+            tokens = full_vocab.sample(x, tt_out_tok)
+            scores = None
+            if self.log_probs_calculator.enable_log_probs:
+                raw_logits = self._raw_log_prob_logits(log_prob_logits if log_prob_logits is not None else x)
+                scores = self.log_probs_calculator.calculate_log_probs(
+                    raw_logits, tokens, scale_logprobs=self._scale_logprobs
+                )
+            return tokens, scores
         if self._full_vocab_sampling:
             # Exact draw over the whole vocabulary (padded ids are never read, so no invalid-vocab mask). Greedy
             # rows of the batch take the plain argmax. No log-probs: such batches stay on the top-k path.

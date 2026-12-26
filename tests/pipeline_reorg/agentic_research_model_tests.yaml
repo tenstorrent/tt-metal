@@ -115,7 +115,13 @@
     # plus all inexpensive client and scheduler-input checks. Keep the full suite
     # available for model changes and release validation.
     mark_phase model_tests
+    # The ordinary adapter imports vLLM, which the model unit test image omits.
+    ordinary=models/demos/gemma4/tests/unit/test_trace_rules_host.py
     python -m pytest "$model_dir/tests/test_benchmark.py" "$model_dir/tests/test_serving_inputs.py" \
+        "$model_dir/tests/test_full_vocab.py" \
+        "$ordinary::test_fresh_wave_releases_sampling_traces_with_decode_buffers" \
+        "$ordinary::test_plain_gemma4_sampling_bound" \
+        "$ordinary::test_fractured_gemma4_routes_stochastic_draws_and_penalties_to_host" \
         "$model_dir/tests/test_decoder.py::test_prefill_and_live_decode_trace[1025-2-sliding]" \
         "$model_dir/tests/test_decoder.py::test_prefill_and_live_decode_trace[1025-2-full]" \
         "$model_dir/tests/test_chunked_prefill.py" \

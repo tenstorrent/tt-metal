@@ -1310,8 +1310,12 @@ def test_full_batch_passes_through():
 
 
 # ===== merged from tests/unit/test_prefill_sampling_layout.py: Host-only regression for the prefill lm_head / device-sampler boundary.
-@pytest.fixture
-def prefill_projection(monkeypatch):
+class _ServingGenerator(ChunkedPrefillPageTableGuardMixin, Generator):
+    """The vLLM adapter uses the shared mixin without inheriting the demo generator."""
+
+
+@pytest.fixture(params=[Gemma4Generator, _ServingGenerator], ids=["demo", "serving"])
+def prefill_projection(monkeypatch, request):
     shard, gathered = object(), object()
     hidden = SimpleNamespace(shape=(1, 1, 32, 8), deallocate=lambda force: None)
     model = object.__new__(model_module.Gemma4Model)
@@ -1323,7 +1327,7 @@ def prefill_projection(monkeypatch):
     model.final_logit_softcapping = None
     model.sampling = object()
     model._supports_on_device_sampling = True
-    generator = object.__new__(Gemma4Generator)
+    generator = object.__new__(request.param)
     generator.model = [model]
     generator.data_parallel = 1
     monkeypatch.setattr(model_module, "_get_lm_head_program_config", lambda *a, **kw: None)

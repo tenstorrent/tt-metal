@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """vLLM scheduling and sampling inputs for the TP4 Llama generator."""
 
+import secrets
 from dataclasses import replace
 
 import torch
 
 import ttnn
+from models.common.sampling.vocab_sampler import FullVocabSampler, log_sampler_selection, vllm_sampling_mode
 from models.demos.llama31_8b_qb2.tt.generator import LlamaGenerator
 
 
@@ -17,6 +19,7 @@ class LlamaForCausalLM:
         "supports_prefix_caching": False,
         "supports_async_decode": True,
         "supports_sample_on_device": True,
+        "max_device_top_k": 32,
         "supports_device_penalties": False,
         "fabric_config": {
             "config": ttnn.FabricConfig.FABRIC_1D_RING,
@@ -39,17 +42,32 @@ class LlamaForCausalLM:
         if hf_config.vocab_size != 128256 or hf_config.hidden_size != 4096:
             raise ValueError("Expected the Llama-3.1-8B-Instruct checkpoint")
         torch.set_num_threads(8)
-        return cls(
-            LlamaGenerator(
-                mesh_device,
-                max_batch_size=max_batch_size,
-                owns_kv_cache=False,
-                record_token_history=False,
-                # Single-user prefill retains its low-latency trace. Scheduler
-                # admission groups rarely repeat, so compile those eagerly.
-                trace_prefill_max_batch_size=1,
-            )
+        generator = LlamaGenerator(
+            mesh_device,
+            max_batch_size=max_batch_size,
+            owns_kv_cache=False,
+            record_token_history=False,
+            # Single-user prefill retains its low-latency trace. Scheduler
+            # admission groups rarely repeat, so compile those eagerly.
+            trace_prefill_max_batch_size=1,
         )
+        adapter = cls(generator)
+        mode = vllm_sampling_mode(standalone="all")
+        if mode is not None:
+            model = generator.model
+            if not FullVocabSampler.supports_layout(
+                mesh_device, vocab_size=model.vocab_size, padded_vocab_size=model.padded_vocab_size
+            ):
+                log_sampler_selection(adapter, mode, "bounded", "incompatible TTNN build or sampling layout")
+                return adapter
+            generator.sampler.ttnn_sampler = FullVocabSampler(mesh_device, model.vocab_size, model.padded_vocab_size)
+            generator.sampling_mode = "general"
+            adapter.model_capabilities = cls.model_capabilities.copy()
+            del adapter.model_capabilities["max_device_top_k"]
+            log_sampler_selection(adapter, mode, "FullVocabSampler", "1x4 Blackhole mesh with 32 sampling rows")
+        else:
+            log_sampler_selection(adapter, mode, "host", "no device sampling mode in the active vLLM configuration")
+        return adapter
 
     @classmethod
     def get_max_tokens_all_users(cls, **kwargs):
@@ -71,10 +89,10 @@ class LlamaForCausalLM:
         seed = None
         if reset_state:
             seeds = params.seed if isinstance(params.seed, list) else [params.seed] * self.max_batch_size
-            seed = torch.tensor([s if s is not None else int(torch.randint(0, 2**30, ())) for s in seeds])
+            seed = torch.tensor([s if s is not None else secrets.randbits(63) for s in seeds])
             # Absolute positions preserve each request's random stream through
             # scheduler compaction; steady decode advances the seed on device.
-            # The generator bounds request seeds before it adds these positions.
+            # Full-vocabulary sampling keeps seeds and absolute draw counters separate.
         self.generator.set_sampling(
             top_k=params.top_k,
             top_p=params.top_p,

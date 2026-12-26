@@ -592,6 +592,12 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 raise ValueError(f"slot_remap lane {dp_id} entries must be in [{lane_base}, {lane_base + batch_size})")
             rope_setup.rope_deltas = rope_setup.rope_deltas.index_select(0, indices).clone()
 
+    def warmup_model_decode(self, kv_cache, *args, **kwargs):
+        # The shared generator stages both decode variants before it captures either.
+        if not isinstance(kv_cache, list):
+            kv_cache = [kv_cache]
+        return self._ttt_generator.warmup_model_decode(kv_cache, *args, **kwargs)
+
     def decode_forward(
         self,
         tokens,

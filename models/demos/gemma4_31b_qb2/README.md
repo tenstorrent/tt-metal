@@ -8,7 +8,9 @@ The 60 decoder layers alternate five sliding-attention layers with one full-atte
 
 Projection weights use BF4 and LoFi matmuls. The LM head uses BF8 and HiFi2. Residuals and normalization use BF16; KV storage uses BF8. Scheduler-driven chunked prefill uses the plugin's standard `SlidingWindowSpec` and paged full-attention history. Each sliding layer retains a BF16 K/V tail between scheduler calls, including one extra page for an unaligned continuation. Request completion, preemption and slot moves preserve or release that history through the existing plugin lifecycle. Sliding storage is bounded by the window and in-flight chunk budget.
 
-Greedy decoding and stochastic sampling with `top_k=1..32` are supported. Launch with `--override-generation-config '{"top_k":20}'` so requests that omit top-k use a supported default. Request seeds must be integers in `0..2³¹−1`. Larger/unbounded top-k and wider seeds are outside this serving contract until the independent plugin fixes land. Penalties, logprobs and other host-only parameters use the existing host sampler. Host and device samplers need not produce the same random sequence.
+The vLLM adapter uses the shared device sampler for greedy, bounded and unrestricted draws on supported four-chip layouts. Each decode step selects one sampling trace. Greedy requests and batches with at most 64 candidates per row use the short program. Other batches use the general program. Prefill uses the same sampling programs when the operator selects `all`. The plugin handles penalties, log probabilities and positive `min_p` on the host.
+
+The adapter hashes the request seed and maintains a separate draw counter for the absolute position. The host sampler and the device sampler can produce different random sequences. The standalone generator and vLLM instances without the shared operation keep the 32-candidate limit. The example uses `top_k=20` to match the evaluation settings.
 
 ## Run
 

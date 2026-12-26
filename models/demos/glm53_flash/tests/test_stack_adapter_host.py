@@ -129,7 +129,6 @@ def test_module_imports_without_ttnn():
         "supports_spec_decode",
         "supports_spec_device_mask",
         "supports_device_grammar",
-        "supports_compact_host_logits",
         "supports_selective_host_readback",
     ):
         assert caps[key] is False, key

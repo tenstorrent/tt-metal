@@ -57,14 +57,25 @@ def test_device_grammar_generators_retain_sampling_capabilities(class_name):
     relative_path = "models/ttt_compat/tt/generator_vllm.py"
     source = (REPOSITORY_ROOT / relative_path).read_text(encoding="utf-8")
     tree = ast.parse(source, filename=relative_path)
-    class_node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
-    assignment = next(
-        node
-        for node in class_node.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "model_capabilities" for target in node.targets)
-    )
-    capabilities = ast.literal_eval(assignment.value)
+    # Follow the local text adapter's single inheritance chain. A subclass
+    # declaration replaces the whole dictionary, so stop at the first one.
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    current = classes[class_name]
+    while True:
+        declaration = next(
+            (
+                node
+                for node in current.body
+                if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "model_capabilities" for target in node.targets)
+            ),
+            None,
+        )
+        if declaration is not None:
+            capabilities = ast.literal_eval(declaration.value)
+            break
+        (base,) = current.bases
+        current = classes[base.id]
 
     assert capabilities["supports_sample_on_device"] is True
     assert capabilities["supports_device_grammar"] is True

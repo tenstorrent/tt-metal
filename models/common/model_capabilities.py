@@ -23,8 +23,10 @@ class ModelCapabilitiesMixin:
     ``check_and_update_config``, before any generator instance exists, so a
     capability narrowed on ``self.model_capabilities`` inside ``__init__`` does
     not reach the scheduler configuration. A subclass dict replaces the
-    inherited one rather than merging into it, so an absent key means "not
-    supported" and no reader assumes otherwise.
+    inherited one. TTModelRunner reads supports_sample_on_device,
+    max_device_top_k and supports_device_penalties from the loaded instance.
+    Missing keys have individual defaults. In particular, an absent or None
+    max_device_top_k imposes no stochastic top-k bound.
 
     Keys:
 
@@ -37,20 +39,11 @@ class ModelCapabilitiesMixin:
         engine may overlap scheduling with device execution.
     ``supports_sample_on_device`` (bool)
         The full on-device sampling pipeline is implemented.
-    ``max_device_top_k`` (positive int)
+    ``max_device_top_k`` (nonnegative int)
         Optional exact stochastic ``top_k`` limit for runtimes that expose
         device-sampling admission through this capability dictionary. Callers
         use it to route larger requests to host sampling instead of clamping.
-    ``supports_device_full_vocab_sampling`` (bool)
-        The model builds TTSampling's exact full-vocabulary path
-        (``args.full_vocab_device_sampling``): a batch whose rows are greedy or
-        have no top-k / top-p filter (top_k < 1 or >= vocab size, top_p 1) is
-        sampled exactly on device even though such rows exceed
-        ``max_device_top_k``. Batches with request seeds, logprobs or any
-        filtered sampled row stay with ``max_device_top_k``. Requires
-        ``supports_sample_on_device``. Advertise it only for meshes where
-        ``full_vocab.unsupported_mesh_reason`` returns None (Blackhole 1x1, 1x2
-        and 1x4 today): TTSampling refuses to build the path elsewhere.
+        A zero bound permits only temperature-zero requests on device.
     ``supports_device_grammar`` (bool)
         Decode logits can remain on device until the vLLM TT plugin supplies a
         packed grammar bitmask at sample time. Requires
