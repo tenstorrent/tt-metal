@@ -98,6 +98,9 @@ class DeviceBackend(Backend):
 
     def __init__(self, mesh, model_path, text_config, plan):
         self.m, self.plan_, self.layers = mesh, plan, range(42)
+        self.drafts, self.spec_users = int(os.environ.get("HY41_SPEC", 0)), int(os.environ.get("HY41_SPEC_USERS", 1))
+        if self.drafts not in range(4) or self.spec_users not in (1, 2):  # 4 drafts: a second batch of rows, which only tests/test_dfly.py has run. Users 2: two running users, too, by rounds in turns
+            raise ValueError(f"HY41_SPEC={self.drafts}: 0 to 3; HY41_SPEC_USERS={self.spec_users}: 1 or 2")
         self.ck = Checkpoint(model_path)
         self.weights = Weights(mesh, self.ck)
         self.tables = E.Tables()
@@ -119,16 +122,13 @@ class DeviceBackend(Backend):
 
             self.sixteen = SixteenUsers(self.u, bail=self.bail)
         self.spec = None
-        drafts, users = int(os.environ.get("HY41_SPEC", 0)), int(os.environ.get("HY41_SPEC_USERS", 1))
-        if drafts not in range(4) or users not in (1, 2):  # 4 drafts: a second batch of rows, which only tests/test_dfly.py has run. Users 2: two running users, too, by rounds in turns
-            raise ValueError(f"HY41_SPEC={drafts}: 0 to 3; HY41_SPEC_USERS={users}: 1 or 2")
-        if drafts:  # drafts per round: one running user's tokens come from tt/spec (SPECULATIVE.md)
+        if self.drafts:  # drafts per round: one running user's tokens come from tt/spec (SPECULATIVE.md)
             from models.autoports.tencent_hy4_1_flash.tt.spec.loop import Stream
             from models.autoports.tencent_hy4_1_flash.tt.spec.program import Verify
 
             self.verify = Verify(self.u, bail=self.bail, drafter=True)
             log = lambda feed, anchor, way: self.last_ops.append(("round", feed, "behind anchor", anchor, "with", way, "under way"))
-            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=drafts, log=log, users=users)
+            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=self.drafts, log=log, users=self.spec_users)
         sizes = os.environ.get("HY41_PREFILL", "128,512,2048")  # chunk sizes; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
