@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prefill floors per chip (PREFILL.md): FPU cycles of all tile matmuls over 110 cores, weight and KV bytes over DRAM."""
-CYC = {"LoFi": 16, "HiFi2": 32, "HiFi4": 64}
-MM_ROW = 208 * 72 + 32 * 208 + 2 * 208 * 156 + 156 * 208  # tile matmuls per tile row and layer without attention
+CYC = {"LoFi": 16, "HiFi2": 32, "HiFi3": 48, "HiFi4": 64}
+ATT_ROW = 208 * 72 + 32 * 208  # tile matmuls per tile row and layer: q, k, v, gate columns and o
+MM_ROW = ATT_ROW + 2 * 208 * 156 + 156 * 208  # with the feed-forward; the products with K and V are in attention()
 
 
 def attention(L, start=0):
@@ -12,17 +13,19 @@ def attention(L, start=0):
     return loc + glob
 
 
-def floor(L, fid="HiFi2", start=0, chunk=512, wbytes=1088, cores=110, clk=1.35e9, bw=510e9):
+def floor(L, fid="HiFi2", att_fid=None, start=0, chunk=512, wbytes=1088, cores=110, clk=1.35e9, bw=510e9):
     rows = -(-L // 32)
-    mm, att = rows * MM_ROW * 52, attention(L, start)
-    fpu = lambda n: n * CYC[fid] / cores / clk  # noqa: E731
+    att_fid = att_fid or fid  # fidelity of everything but the feed-forward
+    fpu = lambda n, f: n * CYC[f] / cores / clk  # noqa: E731
     n = -(-L // chunk)
     dram = n * MM_ROW * 52 * wbytes / bw
     kv = sum(34816 * (13 * (start + c * chunk) / 128 + 39 * min((start + c * chunk) / 128, 16)) for c in range(n)) / bw
-    return {"fpu_mm": fpu(mm), "fpu_att": fpu(att), "weights": dram, "kv": kv}
+    return {"fpu_mm": rows * 52 * (fpu(ATT_ROW, att_fid) + fpu(MM_ROW - ATT_ROW, fid)), "fpu_att": fpu(attention(L, start), att_fid), "weights": dram, "kv": kv}
 
 
 if __name__ == "__main__":
-    for L in (128, 4096, 32768, 131072, 1048576):
-        f = floor(L, chunk=min(L, 512))
-        print(f"{L:8d} | " + " | ".join(f"{f[k] * 1e3:10.1f}" for k in f) + f" | {max(f['fpu_mm'] + f['fpu_att'], f['weights'] + f['kv']) * 1e3:10.1f}")
+    for att_fid in ("HiFi2", "HiFi3"):
+        print(f"feed-forward HiFi2, attention {att_fid}: ms, FPU weight matmuls | FPU attention | weight reads | KV reads | floor")
+        for L in (128, 4096, 32768, 131072, 1048576):
+            f = floor(L, att_fid=att_fid, chunk=min(L, 512))
+            print(f"{L:8d} | " + " | ".join(f"{f[k] * 1e3:10.1f}" for k in f) + f" | {max(f['fpu_mm'] + f['fpu_att'], f['weights'] + f['kv']) * 1e3:10.1f}")
