@@ -194,3 +194,24 @@ retained even when later checks succeed.
   inputs on prompt execution and active-row release, complementing the plugin's
   mandatory reload. Padding no longer allocates random streams. The adapter
   should not be called directly by multiple independent submission threads.
+* 02:54:50–03:03:59, collective timing, estimate 0.15 h, actual 0.153 h including
+  queue. Instrumentation 72a522f1adb verified with synthetic wrapped counters,
+  profile 61f136bc244. Last-worker tail in cycles on the last-producing chip at B1
+  for publish / wait / peer reads / add and store was 502/1,678/3,610/1,613 M,
+  532/1,876/3,602/1,601 E and 521/1,949/3,608/1,574 GQA. Eager launch skew
+  made the earliest rank wait up to 31,073 cycles. The final rank waited just
+  1.24–1.44 µs at 1,350 MHz. Peer reads are the largest tail on the critical
+  path at 2.67 µs. Halving their number could save about 62 µs over 52 layers.
+* 03:00:06–03:00:11, the aligned dual-DM retest 3d75c9c7bb3 still failed B1
+  greedy. Rank 0 reported 1,293 vs expected 1,048, with reference BF16 logits
+  7.3125 vs 11.9375. Restored the exact passing 36e17092431 files in c41ab3c0d0c.
+  This attempt occupied 0.49 h elapsed including a 0.19 h wait and overlapping
+  server work. The alignment change alone was insufficient.
+* 03:01:16, estimate 0.35 h plus 0.15 h validation. Try B1 scoring on all four
+  vocabulary shards, activated only by the standalone sampler's --shard-vocab.
+  Keep Q40 weights, rank and ID ordering, tie counts, Philox draw and the exact
+  Oracle tests. At 512 vs 2,048 scores per worker the parallel scan floor from
+  the previous 650 µs and 83 µs greedy is roughly 142 µs plus fixed costs. Six
+  tiny rank exchanges (1,120 bytes per sender before replication, down from
+  65,536) imply a 200–300 µs target, saving 350–450 µs. Test all four owner
+  ranks on a uniform distribution with the nucleus boundary inside a tie.

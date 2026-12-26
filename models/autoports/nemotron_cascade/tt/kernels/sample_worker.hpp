@@ -4,7 +4,11 @@
 #include "sample_math.hpp"
 
 namespace cascade_sample {
+#ifdef SHARD_VOCAB
+constexpr uint32_t N = 512;
+#else
 constexpr uint32_t N = 2048;
+#endif
 struct alignas(32) Packet {
     uint64_t mass;
     uint64_t tied;
@@ -23,6 +27,11 @@ struct alignas(32) Scratch {
     uint32_t tiles[16 * 512];
 };
 static_assert(sizeof(Scratch) <= 128 * 1024);
+static_assert(__builtin_offsetof(Scratch, hist) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, merged) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, params) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, ids) % 32 == 0);
+static_assert(__builtin_offsetof(Scratch, tiles) % 32 == 0);
 
 inline uint32_t x(uint32_t i) { return get_arg_val<uint32_t>(8 + i % 8) & 255; }
 inline uint32_t y(uint32_t i) { return get_arg_val<uint32_t>(8 + i / 8) >> 8; }
@@ -58,6 +67,10 @@ inline void broadcast(uint32_t core, volatile Scratch* s) {
     barrier(core);
 }
 
+#ifdef SHARD_VOCAB
+#include "sample_shard.hpp"
+#endif
+
 inline void relay(uint32_t core, volatile Scratch* s) {
     // Each worker reads 16 full tiles to amortize DRAM page access and
     // extracts only active face rows for its assigned 512 local tokens.
@@ -66,6 +79,7 @@ inline void relay(uint32_t core, volatile Scratch* s) {
         noc_async_read_page(core * 16 + i, logits, addr(&s->tiles[i * 512]));
     }
     noc_async_read_barrier();
+#ifndef SHARD_VOCAB
     const uint32_t helper = get_arg_val<uint32_t>(16 + core / 32);
     for (uint32_t b = 0; b < BATCH_SIZE; ++b) {
         uint32_t offset = get_write_ptr(0) + ((b * 32) + (core % 32)) * 1024;
@@ -78,12 +92,26 @@ inline void relay(uint32_t core, volatile Scratch* s) {
     }
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(helper & 255, helper >> 8, get_semaphore(2)), 1);
+#endif
 }
 
 inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const volatile uint16_t* data) {
+#ifdef SHARD_VOCAB
+    const uint32_t rank = get_arg_val<uint32_t>(18);
+    const uint32_t offset = rank * 32768;
+    uint32_t selected_rank = 0;
+#else
+    constexpr uint32_t offset = 0;
+#endif
     uint32_t best = 0, token = 0;
     for (uint32_t i = 0; i < N; ++i) {
-        uint32_t key = ordered(data[i]);
+#ifdef SHARD_VOCAB
+        // Each 32-column tile contributes just the top row of its upper faces.
+        const auto* raw = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(s->tiles);
+        const uint32_t key = ordered(raw[(i >> 5) * 1024 + ((i >> 4) & 1) * 256 + (i & 15)]);
+#else
+        const uint32_t key = ordered(data[i]);
+#endif
         s->keys[i] = key;
         if (key > best) {
             best = key;
@@ -91,7 +119,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         }
     }
     s->here.key = best;
-    s->here.token = core * N + token;
+    s->here.token = offset + core * N + token;
     send_root(core, s);
     if (!core) {
         uint32_t peak = 0;
@@ -102,6 +130,9 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             }
         }
         s->result.key = peak;
+#ifdef SHARD_VOCAB
+        reduce_max(s);
+#endif
     }
     broadcast(core, s);
     const uint32_t scale = s->params[row][0];
@@ -145,6 +176,9 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         s->here.mass = local;
         send_root(core, s);
         if (!core) {
+#ifdef SHARD_VOCAB
+            reduce_histogram(pass, bins, s);
+#endif
             if (!pass) {
                 uint64_t total = 0;
                 for (uint32_t i = 0; i < 64; ++i) {
@@ -189,28 +223,39 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             }
         }
         ++take;
-        uint64_t total = 0;
-        for (uint32_t i = 0; i < 64; ++i) {
-            uint32_t n = s->peers[i].count;
-            if (n > take) {
-                n = take;
-            }
-            take -= n;
-            s->peers[i].count = n;
-            s->peers[i].mass += n * w;
-            total += s->peers[i].mass;
-        }
         const uint32_t random = draw(s->params[row][2], s->params[row][3], s->meta[2 * row + 1]);
-        uint64_t target = fraction(total, random);
-        for (uint32_t i = 0; i < 64; ++i) {
-            if (target < s->peers[i].mass) {
-                s->result.owner = i;
-                s->result.mass = target;
-                s->result.count = s->peers[i].count;
-                break;
+#ifdef SHARD_VOCAB
+        uint64_t target;
+        selected_rank = rank_draw(s, w, take, random, target);
+        s->result.owner = 64;
+        if (rank == selected_rank) {
+#endif
+            uint64_t total = 0;
+            for (uint32_t i = 0; i < 64; ++i) {
+                uint32_t n = s->peers[i].count;
+                if (n > take) {
+                    n = take;
+                }
+                take -= n;
+                s->peers[i].count = n;
+                s->peers[i].mass += n * w;
+                total += s->peers[i].mass;
             }
-            target -= s->peers[i].mass;
+#ifndef SHARD_VOCAB
+            uint64_t target = fraction(total, random);
+#endif
+            for (uint32_t i = 0; i < 64; ++i) {
+                if (target < s->peers[i].mass) {
+                    s->result.owner = i;
+                    s->result.mass = target;
+                    s->result.count = s->peers[i].count;
+                    break;
+                }
+                target -= s->peers[i].mass;
+            }
+#ifdef SHARD_VOCAB
         }
+#endif
     }
     broadcast(core, s);
     if (core == s->result.owner) {
@@ -225,7 +270,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
                 --take;
             }
             if (draw_mass < s->weight[i]) {
-                s->here.token = core * N + i;
+                s->here.token = offset + core * N + i;
                 noc_async_write(addr(&s->here), peer(0, addr(&s->result)), sizeof(Packet));
                 break;
             }
@@ -234,7 +279,12 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     }
     barrier(core);
     if (!core) {
+#ifdef SHARD_VOCAB
+        const uint32_t base = exchange(5, &s->result, sizeof(Packet));
+        s->ids[row] = reinterpret_cast<volatile tt_l1_ptr Packet*>(base + 512 * selected_rank)->token;
+#else
         s->ids[row] = s->result.token;
+#endif
     }
 }
 }  // namespace cascade_sample
@@ -252,12 +302,18 @@ void kernel_main() {
     noc_async_read_page(0, params, addr(s->params));
     noc_async_read_page(0, lut, addr(s->lut));
     noc_async_read_barrier();
+#ifdef SHARD_VOCAB
+    if (!core) {
+        command_sender(2, s->meta[1] == 0xffffffffu ? 1 : s->params[0][0] ? 3 : 2);
+    }
+#else
     auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(7));
     noc_semaphore_wait(sem, BATCH_SIZE);
     noc_semaphore_set(sem, 0);
     // A rank with no live rows must still wait for every rank to enter
     // this program before its helper can send the ID completion packet.
     barrier(core);
+#endif
     const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {
