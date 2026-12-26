@@ -73,7 +73,12 @@ inline void project_columns(uint32_t core) {
         cb_pop_front(2, ktiles);
     }
 #else
+#ifdef PROMPT_SPAN
+    static_assert(ktiles == 84);
+    constexpr uint32_t depth = PROMPT_SPAN;
+#else
     constexpr uint32_t depth = ktiles == 84 ? 21 : 32;
+#endif
     // K-major activations. Four output tiles accumulate concurrently,
     // sharing the weights read from DRAM by this output-column worker.
     for (uint32_t k0 = 0; k0 < ktiles; k0 += depth) {

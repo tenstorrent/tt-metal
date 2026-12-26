@@ -188,7 +188,17 @@ def _run(
         and scan is None
         and os.getenv("CASCADE_POST_PIPELINE", "1") == "1"
     )
-    cbs = [_cb(2, 128 if post else 168), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
+    span = 21
+    dual = 0
+    if not post and multicast in ("relay", "relay_unicast"):
+        dual = int(os.getenv("CASCADE_PROMPT_DUAL", "0"))
+        if dual not in (0, 1, 2, 3, 6, 7, 11, 15):
+            raise ValueError("Unsupported dual projection schedule")
+    if dual:
+        span = int(os.getenv("CASCADE_PROMPT_SPAN", "21"))
+        if span not in (14, 21, 28):
+            raise ValueError("Expected 14, 21 or 28 K columns per relay round")
+    cbs = [_cb(2, 128 if post else 8 * span), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
     if post:
         depth = 8 if pipeline else 4
         cbs.extend([_cb(34, depth), _cb(35, depth, fp_input)])
@@ -207,14 +217,11 @@ def _run(
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
     if pipeline:
         flags.append(("PIPE_POST", "1"))
-    dual = 0
     if not post:
-        if multicast in ("relay", "relay_unicast"):
-            dual = int(os.getenv("CASCADE_PROMPT_DUAL", "0"))
-            if dual not in (0, 1, 2, 3, 6, 7):
-                raise ValueError("Unsupported dual projection schedule")
-            if dual:
-                flags.append(("PROMPT_DUAL", str(dual)))
+        if dual:
+            flags.append(("PROMPT_DUAL", str(dual)))
+            if span != 21:
+                flags.append(("PROMPT_SPAN", str(span)))
         phase = int(os.getenv("CASCADE_PROMPT_PHASE", "0"))
         if phase not in range(8):
             raise ValueError("Unsupported prompt weight schedule")

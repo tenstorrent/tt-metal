@@ -175,6 +175,7 @@ def exercise(mesh, args):
                 [("NORM", i) for i in args.norm_sweep]
                 + [("DUAL", i) for i in args.dual_relay]
                 + [("PHASE", i) for i in args.phase_sweep]
+                + [("SPAN", i) for i in args.span_sweep]
             ):
                 with patch.dict(os.environ, {f"CASCADE_PROMPT_{setting}": str(schedule)}):
                     name = f"project {kind} {setting}={schedule}"
@@ -311,6 +312,7 @@ if __name__ == "__main__":
     parser.add_argument("--read-noc0", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--dual-relay", type=int, nargs="+", default=[])
     parser.add_argument("--phase-sweep", type=int, nargs="+", default=[])
+    parser.add_argument("--span-sweep", type=int, nargs="+", default=[])
     parser.add_argument("--norm-sweep", type=int, nargs="+", default=[])
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)

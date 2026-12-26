@@ -5,7 +5,12 @@
 // NCRISC takes the second half, using the other NoC and its own
 // neighbor semaphore. BRISC remains the sole CB2 and CB50 owner.
 namespace prompt_relay {
+#ifdef PROMPT_SPAN
+constexpr uint32_t span = PROMPT_SPAN;
+static_assert(84 % span == 0);
+#else
 constexpr uint32_t span = 21;
+#endif
 constexpr uint32_t slice = 8192;
 
 template <bool reader>
@@ -22,10 +27,15 @@ inline void wait() {
 }
 
 template <bool reader, bool split>
-inline void step(uint32_t core, uint32_t first, uint32_t cb2) {
+inline void step(uint32_t core, uint32_t first, uint32_t cb2, uint32_t group) {
     constexpr uint32_t bytes = split ? slice / 2 : slice;
     constexpr uint32_t part = reader ? bytes : 0;
-    const uint32_t base = cb2 + (first % (2 * span)) * slice + part;
+    // Active BRISCs hold the current write pointer at the start of
+    // the group. Forwarding workers and NCRISCs hold the allocation
+    // base. An odd number of stages swaps halves on alternate groups.
+    const uint32_t offset = group * 84 % (2 * span);
+    const uint32_t origin = cb2 - ((!reader && core < WIDTH) ? offset * slice : 0);
+    const uint32_t base = origin + ((offset + first) % (2 * span)) * slice + part;
     if constexpr (!reader) {
         if (core < WIDTH) {
             cb_reserve_back(2, span * 4);
@@ -74,10 +84,15 @@ inline void step(uint32_t core, uint32_t first, uint32_t cb2) {
         auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem));
         const uint64_t doorbell = peer_addr(right, get_semaphore(sem));
         uint32_t start = (col + 100 - first) % 10;
-        for (uint32_t hop = 0; hop < 9; ++hop) {
+        // Once both halves reach the column, the two row directions
+        // can carry whole slices. Four hops one way and five the other
+        // deliver nine distinct sources to each of the ten columns.
+        constexpr bool both = split && (PROMPT_DUAL & 8);
+        constexpr uint32_t hops = both ? (reader ? 4 : 5) : 9;
+        for (uint32_t hop = 0; hop < hops; ++hop) {
             for (uint32_t i = start; i < span; i += 10) {
-                const uint32_t addr = base + i * slice;
-                noc_async_write(addr, peer_addr(right, addr), bytes);
+                const uint32_t addr = base + i * slice - (both ? part : 0);
+                noc_async_write(addr, peer_addr(right, addr), both ? slice : bytes);
             }
             noc_async_write_barrier();
             noc_semaphore_inc(doorbell, 1);
@@ -112,13 +127,12 @@ inline void gather(uint32_t core, uint32_t group, uint32_t cb2) {
         barrier(core);
         stamp(4);
     }
-    // The writer returns to the base after the four waves. Neither
-    // local CB2 pointer on the reader ever advances.
+    // The reader's CB2 pointer stays at the original allocation.
     for (uint32_t first = 0; first < 84; first += span) {
         if (dual && (!(PROMPT_DUAL & 4) || group != 0 || first != 0)) {
-            step<reader, true>(core, first, cb2);
+            step<reader, true>(core, first, cb2, group);
         } else if constexpr (!reader) {
-            step<false, false>(core, first, cb2);
+            step<false, false>(core, first, cb2, group);
         }
     }
     if constexpr (!reader) {

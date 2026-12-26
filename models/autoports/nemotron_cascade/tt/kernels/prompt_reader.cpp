@@ -60,8 +60,13 @@ void kernel_main() {
                     noc_semaphore_set(ready, 0);
 #endif
 #if PROMPT_PHASE & 4
-                    for (uint32_t k = 0; k < 84; k += 21) {
-                        column(3, get_arg_val<uint32_t>(2), core + k * WIDTH, WIDTH, 21);
+#ifdef PROMPT_SPAN
+                    constexpr uint32_t depth = PROMPT_SPAN;
+#else
+                    constexpr uint32_t depth = 21;
+#endif
+                    for (uint32_t k = 0; k < 84; k += depth) {
+                        column(3, get_arg_val<uint32_t>(2), core + k * WIDTH, WIDTH, depth);
                     }
 #else
                     column(3, get_arg_val<uint32_t>(2), core, WIDTH, 84);
