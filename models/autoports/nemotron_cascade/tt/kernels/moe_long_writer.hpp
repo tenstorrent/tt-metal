@@ -253,6 +253,48 @@ inline void row_send(uint32_t core, uint32_t src, uint32_t dst, uint32_t first, 
 }
 #endif
 
+#ifdef LOCAL_RELAY
+// A 15-column shard is three consecutive half-rows. Each original
+// worker transmits once per group. Receivers redistribute contiguous
+// K ranges, without changing the per-tile offsets used by matmul.
+constexpr uint32_t group_width = LOCAL_RELAY == 3 ? 15 : 5;
+constexpr uint32_t group_span = (84 + group_width - 1) / group_width;
+inline void relay_input(uint32_t core) {
+    const auto base = get_write_ptr(2);
+    const auto lane = core % group_width;
+    const auto start = core - lane;
+    auto send = [&](uint32_t index, uint32_t peer) {
+        const auto first = index * group_span;
+        if (first < 84) {
+            const auto n = 84 - first > group_span ? group_span : 84 - first;
+            const auto tile = base + 2048 * first;
+            noc_async_write(tile, peer_addr(start + peer, tile), n * 2048);
+        }
+    };
+#if LOCAL_RELAY == 2
+    // Every worker of the half-row has the same write NoC. Keep the
+    // local ring counter disjoint in time from the down projection.
+    const uint32_t direction = noc_index == 1 ? group_width - 1 : 1;
+    const auto neighbor = (lane + direction) % group_width;
+    auto* pending = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    const auto remote = peer_addr(start + neighbor, get_semaphore(2));
+    uint32_t index = lane;
+    for (uint32_t hop = 1; hop < group_width; hop++) {
+        send(index, neighbor);
+        noc_async_write_barrier();
+        noc_semaphore_inc(remote, 1);
+        noc_semaphore_wait_min(pending, hop);
+        index = (index + group_width - direction) % group_width;
+    }
+    noc_semaphore_set(pending, 0);
+#else
+    for (uint32_t i = 1; i < group_width; i++) {
+        send(lane, (lane + i) % group_width);
+    }
+#endif
+}
+#endif
+
 inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
 #ifdef ABLATE_EXPERT
     if (get_arg_val<uint32_t>(19) & 2) {
@@ -260,7 +302,12 @@ inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
     }
 #endif
     const uint32_t dst = get_write_ptr(2) + 2048 * core;
-#ifdef ROW_MULTICAST
+#ifdef LOCAL_RELAY
+    for (uint32_t j = 0; j < 15; j += group_width) {
+        const auto owner = index * 15 + j + core / group_span;
+        noc_async_write(src, peer_addr(owner, dst), 2048);
+    }
+#elif defined(ROW_MULTICAST)
     const auto first = 15 * index;
     const auto cut = (index & 1) ? 5u : 10u;
 #if ROW_MULTICAST == 2
@@ -436,6 +483,12 @@ inline void long_writer(uint32_t core) {
             }
         }
         barrier(core);
+#ifdef LOCAL_RELAY
+        if (core < n * 15) {
+            relay_input(core);
+        }
+        barrier(core);
+#endif
         if (!begin) {
             stamp(7);
         }

@@ -89,6 +89,7 @@ def run(
     dense_tiles=None,
     row_multicast=0,
     row_offsets=0,
+    local_relay=0,
     share_up=0,
     shared_tail=0,
     pipe_gather=0,
@@ -433,6 +434,10 @@ def run(
             assert long_prompt and dense_tiles == 3 and share_up in (1, 2, 3)
             assert aux[0].dtype == ttnn.bfloat16
             defines.append(("SHARE_UP", str(share_up)))
+        if local_relay:
+            assert long_prompt and local_moves & 2 and local_relay in (1, 2, 3)
+            assert not row_multicast and ablation is None and line_exchange == 8 and split == 4
+            defines.append(("LOCAL_RELAY", str(local_relay)))
         if row_offsets:
             assert long_prompt and local_moves & 1 and row_offsets in (1, 2, 3)
             defines.append(("ROW_OFFSETS", str(row_offsets)))
