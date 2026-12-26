@@ -12,6 +12,13 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
     const uint32_t sender = get_arg_val<uint32_t>(29 + link);
     const uint32_t slots = get_arg_val<uint32_t>(10) + (core % 42) * 2048;
     const uint32_t rank = get_arg_val<uint32_t>(13);
+#if TP_LEAD
+    // A packet belongs to the same pair on every chip and every row.
+    // Encode early contributions in units larger than the 42 senders.
+    const uint32_t arrival = (core % 42) < 2 * TP_LEAD ? 64 : 1;
+#else
+    constexpr uint32_t arrival = 1;
+#endif
 #ifdef OVERLAP_ROWS
     // All four outgoing rows fit exactly in the sender. The local CB6
     // read pointer is four-tile aligned even when it also carries output.
@@ -30,7 +37,7 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
             // remain protected by this barrier and the later read ACKs.
             if (r < 2) {
                 noc_async_write_barrier();
-                noc_semaphore_inc(helper(sender, get_semaphore(r ? 2 : 6)), 1);
+                noc_semaphore_inc(helper(sender, get_semaphore(r ? 2 : 6)), arrival);
             }
 #endif
         }
@@ -103,7 +110,7 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
         // peers reclaim their receive buffers in the following group.
         if (pair == 0) {
 #ifdef WORKER_PAIRS
-            noc_semaphore_inc(helper(sender, get_semaphore(r == 0 ? 4 : 3)), 1);
+            noc_semaphore_inc(helper(sender, get_semaphore(r == 0 ? 4 : 3)), arrival);
         } else if (r == 1) {
             auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link));
             noc_semaphore_wait(done, 1);

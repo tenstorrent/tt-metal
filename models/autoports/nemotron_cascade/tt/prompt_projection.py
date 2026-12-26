@@ -35,6 +35,15 @@ def _ring(
     dual = int(os.getenv("CASCADE_TP_DUAL", "0"))
     if dual not in (0, 1, 2) or (dual and not (pairs and overlap_rows)):
         raise ValueError("Dual-direction transport requires four row slots and paired helpers")
+    lead = int(os.getenv("CASCADE_TP_LEAD", "0"))
+    balance = int(os.getenv("CASCADE_TP_BALANCE", "0"))
+    if lead not in range(21) or balance not in range(4):
+        raise ValueError("Use TP_LEAD=0..20 and TP_BALANCE=0..3")
+    sender_flags = []
+    if lead or balance:
+        if not worker_gates or sender_schedule != 2 or dual:
+            raise ValueError("Packet admission requires worker pairs with early sends and one RISC")
+        sender_flags = [("TP_LEAD", str(lead)), ("TP_BALANCE", str(balance))]
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 4, 6, 7, 8)]
     base = pool.buf.buffer_address()
@@ -53,6 +62,11 @@ def _ring(
         # The expert program partitions BRISC traffic by row. Patch only
         # the runtime arguments of the descriptor that owns each worker.
         writer_ids = expert_writers or [1] * 84
+        if lead:
+            writers = list(program.kernels)
+            for j in set(writer_ids):
+                writers[j].defines = [*writers[j].defines, ("TP_LEAD", str(lead))]
+            program.kernels = writers
         tables = {j: program.kernels[j].runtime_args for j in set(writer_ids)}
         alternate = 31 if expert_writers is not None else 15
         for i in range(84):
@@ -94,6 +108,7 @@ def _ring(
                     core_ranges=_grid(core.x, core.y, core.x, core.y),
                     compile_time_args=[4096 if worker_gates else collective.chunk],
                     defines=[
+                        *sender_flags,
                         ("SENDER", str(int(sender))),
                         ("TP_DUAL", str(int(bool(transport)))),
                         ("TP_STATEFUL", str(int(transport == 2))),

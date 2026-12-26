@@ -47,6 +47,9 @@ def shards(tensor):
 
 def exercise(mesh, args):
     torch.manual_seed(1435)
+    if args.admission_sweep:
+        print("Ring routing planes", ttnn.get_num_links(mesh, cluster_axis=1), flush=True)
+        assert os.getenv("CASCADE_TP_LEAD", "0") == os.getenv("CASCADE_TP_BALANCE", "0") == "0"
     weights = Weights()
     gold = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
     pool = CollectivePool(
@@ -269,6 +272,29 @@ def exercise(mesh, args):
                         if args.profile:
                             profile(last, [s for s in stages if s not in (4, 5)], 84)
                         torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+            if args.admission_sweep:
+                assert args.fp32 and args.paired and pool.worker_gates
+                for lead, balance in (
+                    (0, 1),
+                    (0, 2),
+                    (0, 3),
+                    (4, 0),
+                    (8, 0),
+                    (12, 0),
+                    (16, 0),
+                    (8, 1),
+                    (12, 1),
+                    (0, 0),
+                ):
+                    name = f"{case} {kind} lead={lead} balance={balance}"
+                    with patch.dict(os.environ, CASCADE_TP_LEAD=str(lead), CASCADE_TP_BALANCE=str(balance)):
+                        last()
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+                        if args.benchmark:
+                            benchmark(mesh, last, name, length)
+                        if args.profile:
+                            profile(last, stages, 84)
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
             if args.dual_sweep:
                 for transport in (1, 2):
                     name = f"{case} {kind} dual {transport}"
@@ -304,6 +330,7 @@ if __name__ == "__main__":
     compare.add_argument("--sender-sweep", action="store_true")
     compare.add_argument("--dual-sweep", action="store_true")
     compare.add_argument("--pipeline-sweep", action="store_true")
+    compare.add_argument("--admission-sweep", action="store_true")
     compare.add_argument("--granule-sweep", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--multicast", action="store_true", default=None)

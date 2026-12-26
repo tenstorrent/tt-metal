@@ -2302,3 +2302,39 @@ every continuous test. The largest continuous gain was below
 Use the average of the two control medians. The B16 difference
 would save under 0.11% against the previous 19.95 ms step and
 the smaller batches regressed. Leave the receive layout unchanged.
+
+### Prompt packet admission and route balance
+
+* 22:42:23 UTC. Estimate 0.24 h for the first sweep including
+  comparisons. A chip contributes 128 × 2688 BF16 values, or
+  688,128 bytes. Replicate on the two-link ring for 2,064,384
+  directed hop bytes per chip per 128 rows. Each of four directed
+  link endpoints averages 516,096 bytes. The earlier 71.347 µs
+  T128 and 482.340 µs T1024 direct exchanges give 7.23 and
+  8.56 GB/s per endpoint including both probe transfers. Existing
+  posts measured 87.45 and 519.29 µs. Dual senders alone did
+  little in the earlier schedule.
+* For each row one forwarding direction carries 11 relayed packets
+  and the other carries 10. The busiest endpoint carries 1,024
+  packets per T1024 vs an even 1,008. `CASCADE_TP_BALANCE=1`
+  changes the forwarding direction by row, 2 by source rank and
+  3 by both. The 1.56% reduction alone could save ~1.1 µs per
+  T128 and ~7.5 µs per T1024 if link time dominates.
+* With `CASCADE_TP_LEAD=k` the sender may start after both
+  workers of each first k packets publish. They add 64 to the
+  arrival count. All remaining workers together add at most 40.
+  The sender waits for the entire group before issuing packet
+  k+1. The same fixed pairs release the two earlier receive
+  slots. For each pair, a peer that releases row 2 has consumed
+  row 0. Receiving that row before the following group allows
+  row 0 to be reused. The same holds for rows 3 and 1. Receiving
+  the following group's row 0 proves completion of the preceding
+  group and its last two rows. Keep the outgoing buffer fence.
+  A 4 KiB packet interval averaged over 21 packets per row gives
+  about 0.72 µs at T1024. Hiding one extra packet interval per
+  row would save another 2.9 µs per group. Aim for combined
+  1–4 µs T128 and 8–30 µs T1024. All switches default off.
+* Host checks covered 7,020 threshold cases, 21,504 routes and
+  14,112 reuse dependencies across ranks, row slots, workers and
+  groups. Eighteen Blackhole SFPI builds passed, including the
+  grouped expert writer and both lengths.

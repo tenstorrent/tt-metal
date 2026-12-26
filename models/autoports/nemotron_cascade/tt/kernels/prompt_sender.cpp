@@ -51,6 +51,12 @@ void kernel_main() {
 #if SENDER
 #if WORKER_PAIRS
     static_assert(chunks == 21 && chunk == 4096);
+#if TP_LEAD
+    static_assert(!TP_DUAL && EARLY_ROWS && TP_LEAD < 21);
+#endif
+#if TP_BALANCE
+    const uint32_t rank = (buffer - get_arg_val<uint32_t>(7)) / 4096;
+#endif
     size_t arg = 36;
 #elif PAIRED
     const uint32_t destinations[] = {even, get_arg_val<uint32_t>(8), odd, get_arg_val<uint32_t>(9)};
@@ -109,6 +115,9 @@ void kernel_main() {
 #endif
         // In the four-row schedule, row 1 uses the row 0 signal.
         // Rows 2 and 3 each require the corresponding earlier receive.
+#if TP_LEAD
+        volatile tt_l1_ptr uint32_t* release = nullptr;
+#endif
         if (EARLY_ROWS || !PAIRED || row % 2 == 0 || (OVERLAP_ROWS && row % 4 == 3)) {
             auto* gate = (OVERLAP_ROWS && row % 4 == 2)
                              ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4))
@@ -133,6 +142,12 @@ void kernel_main() {
             const uint32_t round = row / 4;
             const uint32_t occurrences = (!WORKER_PAIRS && gate == local) ? 2 * round + 1 + (row % 4 == 3) : round + 1;
             noc_semaphore_wait_min(gate, 42 * occurrences);
+#elif TP_LEAD
+            // Each of the first TP_LEAD packets requires both of its
+            // workers. The other arrivals total less than 64. The same
+            // prefix handles payload deposits and consumption ACKs.
+            release = gate;
+            noc_semaphore_wait_min(gate, 2 * TP_LEAD * 64);
 #else
             noc_semaphore_wait(gate, 42);
             noc_semaphore_set(gate, 0);
@@ -144,6 +159,12 @@ void kernel_main() {
         conn.setup_stateful_send_cmd_bufs();
 #endif
         for (uint32_t c = 0; c < chunks; ++c) {
+#if TP_LEAD
+            if (c == TP_LEAD) {
+                noc_semaphore_wait(release, 2 * TP_LEAD * 64 + (42 - 2 * TP_LEAD));
+                noc_semaphore_set(release, 0);
+            }
+#endif
             const uint32_t h = c % depth;
             const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
 #if WORKER_PAIRS
@@ -153,7 +174,12 @@ void kernel_main() {
 #else
             const uint64_t dest = safe_get_noc_addr(xy & 255, xy >> 8, buffer + chunk * c, 0);
 #endif
+#if TP_BALANCE
+            const uint32_t phase = ((TP_BALANCE & 1) ? row : 0) ^ ((TP_BALANCE & 2) ? rank : 0);
+            const uint8_t hops = (link ^ c ^ phase) & 1 ? 1 : 2;
+#else
             const uint8_t hops = (link + c) % 2 ? 1 : 2;
+#endif
             // The boundary flush retires all writes using the previous
             // header bank. No further flush is needed within the bank.
             if (c >= depth && (!(GROUP_WRITES || TP_DUAL) || h == 0)) {
