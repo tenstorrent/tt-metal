@@ -9,6 +9,9 @@
 // by row (Ht rows of the group's tiles); tile i of every row accumulates into Dest[i].
 // REDUCE_SCALAR: NC output tiles, each from Ht * Wt tiles accumulated into Dest[0].
 // Each data tile is reduced with the one scaler row; the outputs are packed one tile per `out` entry.
+// With T threads (engines), thread t reduces outputs t, t + T, ...; the reader's thread t sends their tiles. The
+// writer takes one output from every thread per block, so a thread without an output in the last block packs one
+// padding entry.
 // The scaler is a scratchpad only this kernel touches: a [1,32] tile (one row), all the column and scalar reduce read
 // of a scaler. The unpack thread writes it before the first reduce.
 
@@ -21,6 +24,7 @@
 #include "api/compute/experimental/2_0/reduce.h"
 #include "api/compute/experimental/2_0/sfpu.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/scratchpad.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -38,7 +42,7 @@ void kernel_main() {
     constexpr bool is_col = REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL;
     static_assert(
         is_col || REDUCE_DIM == ckernel::ReduceDim::REDUCE_SCALAR, "reduce_metal2: REDUCE_COL or REDUCE_SCALAR");
-    constexpr std::uint32_t outs = is_col ? NC * Wt : NC;           // output tiles
+    constexpr std::uint32_t outs = is_col ? NC * Wt : NC;           // output tiles of the node
     constexpr std::uint32_t tiles_per_out = is_col ? Ht : Ht * Wt;  // data tiles accumulated into one output
     // Outputs that share a Dest section. The reader derives the same group size.
     constexpr std::uint32_t GROUP = is_col ? compute_kernel_lib::DEST_AUTO_LIMIT : 1;
@@ -63,8 +67,10 @@ void kernel_main() {
     ex::sfpu_dest_init<PostMul, Out::descriptor.shape>();
 #endif
 
-    for (std::uint32_t first = 0; first < outs; first += GROUP) {
-        const std::uint32_t n = outs - first < GROUP ? outs - first : GROUP;
+    const std::uint32_t T = get_num_threads();
+    const std::uint32_t my_outs = outs / T + (get_my_thread_id() < outs % T ? 1u : 0u);
+    for (std::uint32_t first = 0; first < my_outs; first += GROUP) {
+        const std::uint32_t n = my_outs - first < GROUP ? my_outs - first : GROUP;
         ckernel::tile_regs_acquire();
         for (std::uint32_t t = 0; t < tiles_per_out; ++t) {
             for (std::uint32_t i = 0; i < n; ++i) {
@@ -87,6 +93,15 @@ void kernel_main() {
             ex::pack_tile(out.template back<Out>(), 0, i);
             out.push_back(1);
         }
+        ckernel::tile_regs_release();
+    }
+    if (my_outs < (outs + T - 1) / T) {  // padding entry: whatever Dest[0] holds, the writer skips it
+        ckernel::tile_regs_acquire();
+        ckernel::tile_regs_commit();
+        ckernel::tile_regs_wait();
+        out.reserve_back(1);
+        ex::pack_tile(out.template back<Out>(), 0, 0);
+        out.push_back(1);
         ckernel::tile_regs_release();
     }
     ex::reduce_uninit();

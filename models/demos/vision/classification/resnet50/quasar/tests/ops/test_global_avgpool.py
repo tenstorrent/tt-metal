@@ -54,6 +54,11 @@ _CASES = [
     (256, "C256"),
     (512, "C512"),
     (2048, "C2048"),  # the true resnet50 layer4 channel count
+    # Engines per node of the reduce (one tile column per engine at a time), on a 32-node grid:
+    (2560, "C2560"),  # 3 and 2 columns per node: two engines, uneven split on half the nodes
+    (3072, "C3072"),  # 3 columns per node: two engines, uneven split
+    (4096, "C4096"),  # 4 columns per node: four engines, one column each
+    (5120, "C5120"),  # 5 columns per node: four engines, uneven split
 ]
 
 

@@ -100,10 +100,14 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
     const KernelSpecName COMPUTE_G1{"compute_g1"};
     const KernelSpecName COMPUTE_G2{"compute_g2"};
 
+    // Engines per node: thread t of the reader and of the compute kernel take columns t, t + T, ... of the node (one
+    // private lane each); the single writer thread takes one output from every engine per block of T.
+    const uint32_t num_threads = num_cols_per_core_group_1 >= 4 ? 4 : num_cols_per_core_group_1 >= 2 ? 2 : 1;
+
     DataflowBufferSpec in_dfb{
         .unique_id = IN,
         .entry_size = src0_single_tile_size,
-        .num_entries = 2,
+        .num_entries = 2 * num_threads,
         .data_format_metadata = src0_cb_data_format};
     // A [1,32] tile: all the column / scalar reduce reads of a scaler (Quasar its first face, Blackhole one of its
     // two faces per data face).
@@ -115,7 +119,7 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
     DataflowBufferSpec out_dfb{
         .unique_id = OUT,
         .entry_size = dst_single_tile_size,
-        .num_entries = 2,
+        .num_entries = 2 * num_threads,
         .data_format_metadata = dst_cb_data_format};
 
     TensorParameter input_param{.unique_id = INPUT, .spec = a.tensor_spec()};
@@ -140,11 +144,12 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
     KernelSpec reader{
         .unique_id = READER,
         .source = kdir / "dataflow/reader_unary_transpose_wh_universal_input_cols_partitioned_metal2.cpp",
+        .num_threads = num_threads,
         .compiler_options = {.defines = reader_defines},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = IN, .accessor_name = "in", .endpoint_type = DFBEndpointType::PRODUCER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
-        .compile_time_args = {{"Ht", Ht}, {"Wt", Wt}, {"HtWt", HtWt}, {"use_welford", 0u}},
+        .compile_time_args = {{"Ht", Ht}, {"Wt", Wt}, {"use_welford", 0u}},
         .runtime_arg_schema = {.runtime_arg_names = {"col_start_tile_id", "curr_col_in_batch", "num_cols"}},
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
@@ -152,8 +157,7 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
     KernelSpec writer{
         .unique_id = WRITER,
         .source = kdir / "dataflow/writer_unary_interleaved_start_id_metal2.cpp",
-        .dfb_bindings = {DFBBinding{
-            .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .dfb_bindings = {BlockedConsumerOf(OUT, "out", num_threads)},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
@@ -163,6 +167,7 @@ ReduceDeviceOperation::ReduceMultiCoreHProgramFactory::create_program_artifacts(
         return KernelSpec{
             .unique_id = id,
             .source = kdir / "compute/reduce_metal2.cpp",
+            .num_threads = num_threads,
             .compiler_options = {.defines = compute_defines},
             .dfb_bindings =
                 {DFBBinding{.dfb_spec_name = IN, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
