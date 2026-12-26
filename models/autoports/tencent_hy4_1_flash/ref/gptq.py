@@ -32,7 +32,7 @@ import hy_ref
 
 WORK = "/home/ttuser/bringup-hy41-opus56/work"
 CALIB, OUT = os.environ.get("HY_CALIB", f"{WORK}/calib"), f"{WORK}/gptq"
-RECIPE = "gptq1"
+RECIPE = os.environ.get("HY_RECIPE", "gptq1")  # the codes' directory under <work>/gptq; HY_CALIB says what they were fitted on
 NE, INT = 512, 1536
 GU, DN = (NE, INT, 2 * INT // 16, 9), (NE, INT, INT // 16, 9)
 OPT = dict(mix=0.5, gu_damp=0.03, own=0.7, dn_damp=0.03, other=0.3)
