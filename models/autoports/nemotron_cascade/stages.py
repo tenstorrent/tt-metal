@@ -54,7 +54,13 @@ def prompt_bytes(data, storage):
     compulsory = sum(values.values()) - values["embedding"]
     if not data["context"]:
         compulsory -= values["M state"]
-    packed = compulsory + units * (sum(data["slices"]) - sum(data["experts"]) - 2 * MOE)
+    # When weights stay resident the down column is issued once for
+    # adjacent 32-row blocks of the same expert. Older traces read both.
+    minimum = sum(data["experts"]) + 2 * MOE
+    up = sum(data["slices"]) - minimum
+    down = sum(data.get("down_slices", data["slices"])) - minimum
+    assert 0 <= down <= up
+    packed = compulsory + (D * HIDDEN // 1024) * (up * storage["up_tile"] + down * storage["down_tile"])
     return compulsory, packed
 
 

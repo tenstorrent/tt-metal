@@ -178,19 +178,29 @@ class Timeline:
         self.report(1, start, size)
         ids = []
         slices = []
+        down_slices = []
         totals = []
         for data in self.expert_clocks:
             ranks = torch.stack([ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(data)])
             # T1024 has one independent tile per record. T128 shares
             # token rows and records the number of slices separately.
             count = 20 if size == 1024 else 21
-            for key in (count, 22):
+            for key in (count, 22, 23) if size == 1024 else (count, 22):
                 assert ranks[:, 0, key].unique().numel() == 1
             ids.append(int(ranks[0, 0, 22]))
             slices.append(int(ranks[0, 0, count]))
+            down_slices.append(int(ranks[0, 0, 23]) if size == 1024 else slices[-1])
             totals.append((ranks[:, :84, 1:6] - ranks[:, :84, :5]) % 2**32)
         assert all(6 <= n <= 128 and w >= n + 2 for n, w in zip(ids, slices))
+        assert all(u + 2 <= d <= n for u, d, n in zip(ids, down_slices, slices, strict=True))
         cyc = torch.stack(totals).flatten(1, 2).median(1).values.sum(0)
-        record = dict(context=start, length=size, experts=ids, slices=slices, stages_us=(cyc / self.mhz).tolist())
+        record = dict(
+            context=start,
+            length=size,
+            experts=ids,
+            slices=slices,
+            down_slices=down_slices,
+            stages_us=(cyc / self.mhz).tolist(),
+        )
         print(json.dumps(record), flush=True)
         return record

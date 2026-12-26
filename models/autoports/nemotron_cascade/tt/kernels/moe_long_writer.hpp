@@ -229,6 +229,14 @@ inline void long_writer(uint32_t core) {
     cb_push_back(18, 1);
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[20] = count;
+#ifdef RETAIN_DOWN
+    if (!core) {
+        // One down column per touched expert and two shared slices.
+        words(get_write_ptr(36))[23] = words(get_write_ptr(36))[22] + 2;
+    }
+#else
+    words(get_write_ptr(36))[23] = count;
+#endif
 #endif
     for (uint32_t begin = 0; begin < count; begin += 6) {
         uint32_t n = count - begin > 6 ? 6 : count - begin;
