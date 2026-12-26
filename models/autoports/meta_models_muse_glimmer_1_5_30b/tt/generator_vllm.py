@@ -289,6 +289,10 @@ class MuseGlimmerForCausalLM:
             rows.append(
                 PrefillRow(tokens[i, :end].astype(np.int32), aligned, end, blocks, bool(mask[i]), params, seed, slot)
             )
+        # The rows run one after another. A row may have a prefix hit on blocks that another row of this call writes (vLLM hashes a block once
+        # it is scheduled) and the plugin puts new requests first: by their starts, the writer always comes before the reader.
+        order = sorted(range(n), key=lambda i: rows[i].start)
+        rows = [rows[i] for i in order]
         t0 = time.monotonic()
         if self.spec is None:
             out = self.gen.prefill(rows, on_device)
@@ -296,8 +300,8 @@ class MuseGlimmerForCausalLM:
             with self.spec.lock:
                 self.spec.disturbed()
                 out = self.gen.prefill(rows, on_device)
-                for r in rows:
-                    self.spec.cover.fill(r.blocks, r.start, r.end)
+                self.spec.prefilled(rows)
+        out = [x for _, x in sorted(zip(order, out), key=lambda x: x[0])]
         self.stats.prefill_s += time.monotonic() - t0
         self.stats.add(
             prefill_calls=1, prefill_rows=n, prefill_tokens=sum(r.end - r.start for r in rows), realigned_tokens=moved,
