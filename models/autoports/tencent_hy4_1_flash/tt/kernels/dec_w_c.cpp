@@ -195,6 +195,32 @@ void mm(uint32_t in, uint32_t out) {
     constexpr uint32_t n = NR * NC * TB, pad = (n + 63) / 64 * 64 - n;
     if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
 }
+#if HAS_SPARSE
+// the same with bfp8 weights for any shape: one copy of the code (the kernel's size is limited)
+__attribute__((noinline)) void mm_any(uint32_t NR, uint32_t NC, uint32_t CT, uint32_t in, uint32_t out, uint32_t cb = OUT) {
+    reconfig_full_operand<SrcOrder::Reverse>(CIN, W8);
+    pack_reconfig_data_format<true>(cb);
+    rd(CIN, B + in);
+    wr(cb, B + out);
+    for (uint32_t c = 0; c < NC; c += CT) {
+        const uint32_t cc = NC - c < CT ? NC - c : CT, step = cc * 1088;
+        if (c == 0 || cc != CT) matmul_block_init(CIN, W8, 0, cc, 1, NR);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < NR; ++k) {
+            S.need(step);
+            rd(W8, S.addr());
+            matmul_block(CIN, W8, k, 0, 0, 0, cc, 1, NR);
+            S.adv(step);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < cc; ++j) pack_tile<true>(j, cb, c + j);
+        tile_regs_release();
+    }
+    const uint32_t pad = -(NR * NC * 1088) & 63;
+    if (pad) { S.need(pad); S.adv(pad); }
+}
+#endif
 // [1 x 16 NR] @ [16 NR x 32 NC], half tiles, inputs as 16x16 tiles with the user in row 0
 template <uint32_t NR, uint32_t NC, uint32_t CT>
 void mm_half(uint32_t in, uint32_t out) {
@@ -440,17 +466,18 @@ void kernel_main() {
             ready();
             STAMP_P(5);
             ++att;
+#if HAS_SPARSE
         } else if (kind == DSA) {  // tt/kernels/d_map.h: the K cores find the 512 groups and attend, 8 heads per chip here
             const uint32_t r = w & 3;
-            mm<96, 1, 1>(X, OQA);
+            mm_any(96, 1, 1, X, OQA);
             ready();
-            mm<3, 23, 4>(X + 192 * w, OKV);
+            mm_any(3, 23, 4, X + 192 * w, OKV);
             ready();
             wait_sem(S_Q, att + 1);
             STAMP_U(2);
-            mm<8, 2, 2>(Q + 512 * r, OIQ);
+            mm_any(8, 2, 2, Q + 512 * r, OIQ);
             ready();
-            mm<32, 2, 2>(Q, OQB);
+            mm_any(32, 2, 2, Q, OQB);
             sfpu_begin(D16);
             pack_reconfig_data_format<true>(B16);
             readback();
@@ -469,10 +496,10 @@ void kernel_main() {
             tile_regs_release();
             ready();
             wait_sem(S_PAIR, pairs += 3);
-            mm<6, 4, 4, W8, 1088, CIN>(QP, OQV);
+            mm_any(6, 4, 4, QP, OQV, CIN);
             ready();
             STAMP_P(1);
-            mm<96, 2, 2>(X, OG);  // while the K cores attend
+            mm_any(96, 2, 2, X, OG);  // while the K cores attend
             STAMP_P(3);
             wait_sem(S_OL, 4 * ++dsa);
             STAMP_U(4);
@@ -495,7 +522,7 @@ void kernel_main() {
             pack_tile<true>(0, B32, 0);
             tile_regs_release();
             readback();
-            mm<16, 2, 2>(OL, OV);
+            mm_any(16, 2, 2, OL, OV);
             sfpu_begin(D16);
             pack_reconfig_data_format<true>(B16);
             readback();
@@ -512,10 +539,11 @@ void kernel_main() {
             pack_tile<true>(1, B16, 0);
             tile_regs_release();
             readback();
-            mm<2, 96, 4>(AO, OOP);
+            mm_any(2, 96, 4, AO, OOP);
             ready();
             STAMP_P(5);
             ++att;
+#endif
         } else if (kind == ENG) {
             wait_feed(evw_at(t[T_SUB]), L(B + HDR)[H_FEED]);
             mm<12, 15, 4>(evw_at(t[T_SUB]) + 64 + 768 * chip, OEG);
