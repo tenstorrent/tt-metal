@@ -45,23 +45,30 @@ def again(lane, rec, launch):
     D.l1_sharded(lane.mesh, [G.SAMPLER_HUB], r, ttnn.uint32, into=lane.accept.record); launch(); return record(lane)[49 : 48 + lane.rows].tolist()
 
 
-def run(g, R, first, blocks, ids, traced):
-    lane = g.spec_by_rows[R]; table = np.zeros((R, 8192), np.int32); table[:, : len(blocks)] = blocks; text, hist, differ = ids + [first], [], 0
-    pos = N + np.arange(R, dtype=np.int32); args = (np.full(R, first, np.int32), pos, np.zeros(R, np.int32), np.zeros(R, np.int32), table, [None] * R)
-    g.spec = lane
-    if not traced:  # start() without its trace
-        lane.trace, kept = {"start": (None, None)}, lane.trace; run_trace, ttnn.execute_trace = ttnn.execute_trace, lambda *a, **k: lane.queue_start()
+def begin(g, R, token, pos, blocks, traced):
+    """the lane's start: loads the state of a cycle and drafts -> the first drafts"""
+    lane = g.spec_by_rows[R]; table = np.zeros((R, 8192), np.int32); table[:, : len(blocks)] = blocks; g.spec = lane
+    args = (np.full(R, token, np.int32), pos + np.arange(R, dtype=np.int32), np.zeros(R, np.int32), np.zeros(R, np.int32), table, [None] * R)
+    if traced:
+        g.spec_start(R, *args)
+    else:  # start() without its trace
+        kept, lane.trace, run_trace, ttnn.execute_trace = lane.trace, {"start": (None, None)}, ttnn.execute_trace, lambda *a, **k: lane.queue_start()
         try: lane.start(*args)
         finally: ttnn.execute_trace, lane.trace = run_trace, kept
-    else:
-        g.spec_start(R, *args)
-    print(f"OUT {R} rows: first drafts {record(lane)[49 : 48 + R].tolist()}", flush=True)
+    return record(lane)[49 : 48 + R].tolist()
+
+
+def run(g, R, first, blocks, ids, traced):
+    lane = g.spec_by_rows[R]; text, hist, differ = ids + [first], [], 0
+    print(f"OUT {R} rows: first drafts {begin(g, R, first, N, blocks, traced)}", flush=True)
     for c in range(CYCLES):
         g.read_finish(g.spec_cycle()) if traced else lane.queue_cycle()
         rec = record(lane); n = int(rec[16]); text += rec[:n].tolist(); hist.append(n); assert rec[32] == len(text) - 1 and rec[48] == text[-1]
         drafts = rec[49 : 48 + R].tolist(); alone = again(lane, rec, lane.drafter.run_block); differ += drafts != alone
         if MORE and c < 3:
             print(f"OUT   cycle {c}: {n} tokens; drafts {drafts}; stage B alone {alone}", flush=True)
+            for r in (24 - R, R):
+                print(f"OUT     the {r}-row lane started there: {begin(g, r, text[-1], len(text) - 1, blocks, traced)}", flush=True)
     return text, hist, differ
 
 
@@ -71,7 +78,7 @@ if __name__ == "__main__":
         g = G.Generator.build(None, mesh, max_batch=16, max_seq_len=1 << 20); nb = (N + 17 * CYCLES + 16) // 128 + 1; g.allocate_kv(-(-5 * nb // 8) * 8 + 8, 128, 8192)
         sets = [list(range(1 + i * nb, 1 + i * nb + nb)) for i in range(5)]; b, mean = sets.pop(), {}  # every run in blocks no other run has filled
         g.warmup_prefill(False); g.warmup_decode(False)
-        for traced in (False, True) if MORE else (True,):
+        for traced in (False,) if MORE else (True,):
             if traced:
                 g.warmup_prefill(True); g.warmup_decode(True)
             for R in (16, 8):
@@ -82,6 +89,7 @@ if __name__ == "__main__":
                 print(f"OUT {R} rows, {'traced' if traced else 'untraced'}: tokens per cycle {hist}, {mean[R]:.2f} counting at most 8; cycles whose drafts differ from stage B's alone: {differ}", flush=True)
                 off = compare(f"{R} rows, context the cycles stored", got, want); ok &= off < 0.1
                 if MORE:
+                    compare("  the whole window", cache(g, a, max(0, N - 2048), N), cache(g, b, max(0, N - 2048), N))
                     compare("  the last cycle's rows", [[x[lo - N :] for x in l] for l in got], [[x[lo - N :] for x in l] for l in want])
                     compare("  the same after a second launch of A + B", twice, [[x[lo - N :] for x in l] for l in want])
                     s = lambda t, c: D.read_sharded(t, c)[0].flatten().tolist(); lane = g.spec_by_rows[R]; dr = lane.drafter.full
