@@ -29,6 +29,8 @@ speed probes preserve the server's native temperature and top-p. Only the determ
 request greedy output. Run `validate.sh` with the desired checks in order. In addition to the
 checks above, `probe` exercises staggered sessions and solo replays, `mixed` submits a new
 32k prompt during 16 generations, and `sweep` visits the configured lengths and user counts.
+`quick-sweep` covers the same lengths up to 131,072 while the full sweep adds the maximum
+context cases. A quick sweep alone cannot satisfy the requested full sweep.
 The runner prints the output directory for each job. A nonzero status from one check is
 retained even when later checks succeed.
 
@@ -567,3 +569,40 @@ retained even when later checks succeed.
   The one-user P1048575+1 path scheduled 1,024 chunks. Added
   validation.jsonl rows before and after each check. A synthetic
   failure preserved exit status 1, host 3/9 and the elapsed interval.
+
+* 04:48:35–04:52:30, paired teacher replay tooling, estimate 0.12 h,
+  implementation and CPU checks 0.065 h. Every turn of both 4a44cfa2e4e
+  short SWE tasks reconstructed from chat history and the original
+  template matched the logged prompt and response lengths, 71 replies
+  and 20,174 generated tokens. Those logs omitted sampled IDs. Use
+  --recorded-ids on new SWE2 reply logs for exact replay. Estimate
+  5–7 min per build for 20,174 host-logit steps and 5.29 GB per output.
+  The CPU test compares exact BF16 vectors using double-precision KL,
+  detects deliberate token and position corruption and recovers both
+  controlled top-1 changes. Added a separate quick sweep for earlier
+  evidence before capacity-length trials.
+
+## Paired diagnostic replay
+
+Run this separately from any normal traffic or benchmark. Only
+`validate.sh replay` selects the teacher adapter. A request cannot
+enable teacher forcing. The server requires a local plan containing the
+exact prompt and reply IDs. The client sends only prompt IDs and ordinary
+generation controls. Each HTTP call requests one logprob to route logits
+through the normal host compatibility path. The adapter verifies the
+request, saves each original vector losslessly before substituting the
+next teacher ID and checks that the subsequent decode receives that ID
+at its absolute position. The HTTP client verifies the full returned
+sequence. Tool outputs remain in prompts and receive no scores.
+
+```sh
+python -m models.autoports.nemotron_cascade.serving.replay prepare --recorded-ids "$REPLIES" "$PLAN"
+CASCADE_REPLAY_PLAN="$PLAN" CASCADE_BFP8_HEAD=0 python models/autoports/nemotron_cascade/job.py --rev "$REV" --timeout 3000 --idle 300 -- bash @/serving/validate.sh replay
+CASCADE_REPLAY_PLAN="$PLAN" CASCADE_BFP8_HEAD=mixed python models/autoports/nemotron_cascade/job.py --rev "$REV" --timeout 3000 --idle 300 -- bash @/serving/validate.sh replay
+python -m models.autoports.nemotron_cascade.serving.replay compare "$CONTROL" "$TRIAL" "$OUT"
+```
+
+The two job directories provide CONTROL and TRIAL. The output has a
+row per reply token containing both top-1 IDs and KL(control ∥ trial).
+The CLI reports agreement, mean, p95 and worst KL for each trajectory
+and the combined sample. Preserve the accepted output for future pairs.

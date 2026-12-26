@@ -175,6 +175,8 @@ def check(directory, server):
         assert lookup["B1-P1535-one-output"]["tps_per_user"] is None
         from .summary import report
 
+        quick = case("quick-sweep", "quick")
+        assert [r["name"] for r in quick] == ["warmup", *(["128x128"] * 5), "B16-P128"]
         data = list(report(directory / "sweep.jsonl", {}, 1350))
         assert data[0]["name"] == "128x128" and data[-1]["host"] == 0
     try:

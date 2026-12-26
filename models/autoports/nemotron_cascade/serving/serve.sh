@@ -28,6 +28,14 @@ elif [[ ${1:-} == --device-sampling || ${1:-} == --prefix ]]; then
         class=tt.generator_vllm:PromptCascadeForCausalLM
         sampling='"sample_on_device_mode":"all",'
     fi
+elif [[ $1 == --teacher-replay ]]; then
+    # The diagnostic has a fixed, local request sequence and must never
+    # process ordinary traffic. An HTTP request cannot enable this mode.
+    [[ -s teacher-plan.jsonl && ! -e teacher-logits.bf16 ]]
+    class=serving.teacher:TeacherCascadeForCausalLM
+    prefix=--enable-prefix-caching
+    scheduling=--async-scheduling
+    sampling='"sample_on_device_mode":"all",'
 elif [[ $1 != --host-sampling ]]; then
     echo "Unknown serving mode" >&2
     exit 2

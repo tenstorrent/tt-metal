@@ -179,7 +179,7 @@ def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None, dr
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["sweep", "point", "mixed", "probe", "standin", "cache"])
+    parser.add_argument("mode", choices=["sweep", "quick-sweep", "point", "mixed", "probe", "standin", "cache"])
     parser.add_argument("directory", type=Path, help="job directory containing sampling_counts.bin")
     parser.add_argument("out", type=Path, help="new JSONL results file")
     parser.add_argument("--baseline", type=Path)
@@ -245,7 +245,7 @@ def main():
             print(json.dumps(dict(**result, rows=rows)), file=out, flush=True)
             return rows
 
-        if args.mode in ("point", "sweep", "standin"):
+        if args.mode in ("point", "sweep", "quick-sweep", "standin"):
             record("warmup", [(prompt(128, seed), 128)])
             points = [record("128x128", [(prompt(128, seed + i + 1), 128)])[0] for i in range(5)]
             stats = summarize(points)
@@ -265,6 +265,8 @@ def main():
                 if batch == 1:
                     lengths.update([2048, 8192])
                 for length in sorted(lengths):
+                    if args.mode == "quick-sweep" and length + 128 > limit:
+                        continue
                     if batch == 1 and length == 128:
                         continue
                     if length + 128 > limit:
