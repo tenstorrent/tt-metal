@@ -1,4 +1,4 @@
-Status: current: up to which position rounds of the drafter equal single rows (test_spec_far) | started at: 2026-12-26T21:06:00Z | next: prefill branch's checks, soak of the evals' build, accuracy at 131072, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: checks of the prefill branch (bit equality, KL of bf8 outputs, times) | started at: 2026-12-26T21:33:00Z | next: soak with the fixed drafter, accuracy at 131072, session 6 with the gated evals | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -282,10 +282,17 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 - **Defect in 0c4763cf7d0 with drafts on (HY41_SPEC), found by reading at 19:51Z, fixed in 24d9962187c, shown on the boards (1226_202538_spec):** a reply that reaches position 1,048,573 makes the drafter read 64 bytes past the slot's page table into L1 where weights lie
   (sparse layer 0's latent norm, pooled-key matrices); from then on other requests' tokens can be wrong as well, until the program is loaded again. Not possible with `--max-model-len` below 1,048,576. No session has come
   near it (longest prompt 131,072). Fix: rounds stop at 1,048,572, the last tokens come from single rows of the pass. On the host's stand-in 60 of 60 runs at the table's end are wrong without it, 0 of 100 with it. On the boards with it the words behind the table and a second user's tokens are unchanged; without it 52 of 96 cores' words and 75 of the second user's 100 tokens change.
-- **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z); cause read from the code, proof running:** with 4 rows the sparse attention works in parts when one chip has more than 72
-  units of the rows' chosen groups; the next part may be read into the memory from which the last one is still being sent. Then a row's tokens depend on what the other rows contain. A page table that repeats a prompt provokes it
-  from 32K on; on real text 0 of 64 positions differ at each of 8,192 to 524,288, and the soaks (up to 38K) had 0 wrong tokens, but no length is safe by design. The one-user and 16-user programs do not contain the code.
-  The served figures of 0c4763cf7d0 with the drafter were taken with this fault in the build; they are repeated on the build with the fix. Until the fix is shown on the boards, HY41_SPEC stays at its default 0.
+- **Defect in the drafter's pass, in every build with HY41_SPEC up to 45c2d316280, found by the same run (21:05Z), fixed in c237ce35c87, shown on the boards:** with 4 rows the sparse attention works in parts when one chip
+  has more than 72 units of the rows' chosen groups; the next part was read into the memory from which the last one was still being sent, so a row's tokens depended on what the other rows contain. Now nobody reads before all
+  cores have finished the part. Same tokens, logits of 4 rows against single rows, positions that differ (`tests/test_spec_far.py`):
+
+  | Text, lengths | Batches in parts | Without the fix | With it |
+  |---|---|---|---|
+  | real, 8K and 32K, parts forced (limit 40) | 3,680 of 3,680 | 37 to 64 of 64 in every case | 0 of 64 in every case |
+  | page table that repeats a prompt, 8K to 1M | 5,674 of 22,080 | wrong from 32K on | 0 of 64 in all 48 cases |
+  | real, 8K to 1,047,808 at 8 lengths, not forced | not counted | 0 of 64, and 200 tokens by rounds as single rows | - |
+
+  The one-user and 16-user programs do not contain the code. The served figures of 0c4763cf7d0 with the drafter were taken with this fault in the build; they are repeated on the build with the fix.
 - **Second fault at the end of a 1M context, in every build so far:** a cached start inside the last 2,048 tokens that is no multiple of 2048, with a long rest behind it, chose a chunk whose size reaches past 1,048,576; an
   assertion then ended the server (no wrong data). Fixed: `Prefill.take` knows the start and leaves such sizes out; `tests/test_p_take.py` (host) sees the fault without it and none with it.
 - Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
