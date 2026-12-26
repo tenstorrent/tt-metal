@@ -14,8 +14,8 @@
 // padding entry.
 // The scaler is a scratchpad only this kernel touches: a [1,32] tile (one row), all the column and scalar reduce read
 // of a scaler. The unpack thread writes it before the first reduce.
-// Float16_b data and scaler: the Quasar 2.0 reduce takes no other format. MX data (which the legacy helper reduced
-// here) and Float32 data stop at kernel build with that message until it does.
+// Data: Float16_b or 8-bit MX, packed in the output's format; the scaler is Float16_b. Float32 data does not build
+// with a 16-bit Dest (a Float32 result cannot be packed from one).
 
 #include <cstdint>
 

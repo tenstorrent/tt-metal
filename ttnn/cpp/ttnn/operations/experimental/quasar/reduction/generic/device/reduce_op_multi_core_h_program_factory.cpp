@@ -23,9 +23,10 @@ namespace ttnn::prim::qsr {
 // Metal 2.0 port of the multi-core H reduce factory — SCOPED to the resnet-reachable path.
 //
 // Only the interleaved, non-negate H-reduce path is on Metal 2.0 (this is what pool_sum / avg_pool2d
-// reaches: Sum over H, INTERLEAVED in/out, no negate). Data is Float16_b: reduce_metal2 is on the 2.0
-// compute API, whose Quasar reduce takes no other format (Int32 is rejected in validate; Float32 and MX
-// fail at kernel build until the 2.0 reduce takes them). The remaining branches of the legacy factory — the
+// reaches: Sum over H, INTERLEAVED in/out, no negate). Data is Float16_b or 8-bit MX (reduce_metal2
+// is on the 2.0 compute API). Int32 is rejected in validate. Float32 is not a working route: the host rejects it
+// with a 32-bit Dest (this factory gives the Float32 buffer no unpack mode), and with a 16-bit Dest the kernel does
+// not build (a Float32 result cannot be packed from one). The remaining branches of the legacy factory — the
 // row-major dense path (rm_path, currently perf-disabled upstream), width-sharding (re-routed to INTERLEAVED
 // upstream), and the negate/MIN path (dual SFPU/FPU with self-loop acc/ineg) — are NOT yet ported and
 // TT_FATAL here. They stay on the legacy ProgramDescriptor path until ported (see METAL2_PORT_REPORT.md).
