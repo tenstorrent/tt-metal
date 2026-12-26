@@ -3,8 +3,7 @@
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_dm.h"
 namespace vs {
 alignas(4) static uint16_t hist[512];  // in the RISC's own memory
-static uint32_t pick[NSHORT + 64];     // noted scores, user after user: 2 x bucket << 16 | batch * 64 + word
-struct Cut { uint32_t lo, hi, sh, fin, tie, again, v; };
+struct Cut { uint32_t lo, hi, sh, fin, tie, v; };
 // one user's batches on this core. Word w of a batch: block 2 (w & 1) + (w >> 5), key (w & 14) + (w >> 4 & 1)
 struct Mine {
     uint32_t u, b0, nb, pt, n, rel, scores, to;  // n: groups of the user on this chip; to: its core
@@ -14,152 +13,161 @@ inline Mine mine(uint32_t B, uint32_t s, uint32_t before) {
     volatile tt_l1_ptr uint32_t* g = W(B + SEG + s * 32);
     return Mine{g[S_U], g[S_B0], g[S_NB], g[S_PT], g[S_N], g[S_REL], B + SCORES + before * 256, arg(A_UXY + g[S_U])};
 }
-// While a user's scores come in, a threshold rises: the lowest bucket with at least WANT scores from there on (a chip's share of the 511
-// best is 128 or so). Only scores from there on are counted and noted; the histogram says from which bucket on it is complete, and if the
-// cut turns out to be lower, all chips count again without a threshold
-constexpr uint32_t WANT = 200;
+// f(score, batch * 64 + word, group in the pool) for a batch's scores from lim on. Reads come in lines of 16 B, so everything here goes in order
+template <class F>
+inline void scan_batch(const Mine& m, uint32_t i, uint32_t lim, F&& f) {
+    volatile tt_l1_ptr uint32_t* y = W(m.scores + i * 256);
+    volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt) + i * 4;
+    const bool all = ((m.b0 + i) << 6) + 64 <= m.n;  // else the user's last batch, not full
+    const uint32_t g[4] = {pt[0] * 16u, pt[1] * 16u, pt[2] * 16u, pt[3] * 16u};
+    for (uint32_t r = 0, w = i * 64; r < 4; ++r) {
+        const uint32_t ga = g[r >> 1] + (r & 1), gb = g[2 + (r >> 1)] + (r & 1);
+        for (uint32_t c = 0; c < 16; c += 4, w += 4, y += 4) {
+            const uint32_t y0 = y[0], y1 = y[1], y2 = y[2], y3 = y[3];
+            if (y0 >= lim && (all || m.local(w) < m.n)) f(y0, w, ga + c);
+            if (y1 >= lim && (all || m.local(w + 1) < m.n)) f(y1, w + 1, gb + c);
+            if (y2 >= lim && (all || m.local(w + 2) < m.n)) f(y2, w + 2, ga + c + 2);
+            if (y3 >= lim && (all || m.local(w + 3) < m.n)) f(y3, w + 3, gb + c + 2);
+        }
+    }
+}
+// While a user's scores come in, from its fifth batch on (LATE), those from a rising threshold on are noted with their groups: the lowest
+// bucket with at least WANT scores from there on (a chip's share of the 511 best is 128 or so). After the cut only the noted ones are looked
+// at, and if it lies lower, or there was no room, all scores
+constexpr uint32_t WANT = 180, LATE = 4;
 struct Short {
-    uint32_t from, n, lim, above, valid;  // pick[from .. from + n - 1]; lim: that bucket; above: scores counted from there on
+    uint32_t from, n, room, lim, above, late, clean;  // notes [n] at from: (score, batch * 64 + word << 19 | group); lim: that bucket; above: scores from there on
+    inline uint32_t low() const { return lim ? YLO + (lim << YSH) : 0; }
     inline void raise() {
         uint32_t b = lim, a = above;
         for (; b < BINS - 1; ++b) {
             const uint32_t h = hist[b];
-            if (a - h < WANT || a < h) break;
+            if (a < WANT + h) break;
             a -= h;
         }
         lim = b, above = a;
     }
     V_ONCE void compact() {
-        uint32_t *o = pick + from, *const e = o + n;
-        for (uint32_t* p = o; p < e; ++p) {
-            const uint32_t x = *p;
-            if (x >= lim << 17) *o++ = x;
+        volatile tt_l1_ptr uint32_t *p = W(from), *o = p, *const e = p + 2 * n;
+        const uint32_t y = low();
+        for (; p < e; p += 4) {  // an odd one more does no harm
+            const uint32_t y0 = p[0], w0 = p[1], y1 = p[2], w1 = p[3];
+            if (y0 >= y) o[0] = y0, o[1] = w0, o += 2;
+            if (y1 >= y && p + 2 < e) o[0] = y1, o[1] = w1, o += 2;
         }
-        n = o - pick - from;
+        n = clean = ((uint32_t)o - from) >> 3;
     }
 };
-template <bool ALL>
+template <bool NOTE>
 V_ONCE void count_batch(const Mine& m, uint32_t i, uint32_t a, Short& q) {  // bucket tile at a
-    volatile tt_l1_ptr uint32_t* p = W(a);
-    volatile tt_l1_ptr uint16_t* l = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(a);
-    const uint32_t base = reinterpret_cast<uint32_t>(hist), lim = q.lim * 2, col = OFFB + (q.lim << 11);
-    uint32_t *o = q.valid ? pick + q.from + q.n : pick + NSHORT, *const o0 = o;
-    uint32_t w = i << 6;
-    auto up = [&](uint32_t x, uint32_t w) {
-        if (x < lim || (!ALL && m.local(w) >= m.n)) return;
-        ++*reinterpret_cast<uint16_t*>(base + x);
-        *o++ = x << 16 | w;
-    };
-    auto column = [&](uint32_t c, uint32_t x) {  // x: the column's maximum << 11 with the first row's bucket
-        if (x < col) return;
-        const uint32_t x1 = l[32 + 2 * c], x2 = l[64 + 2 * c], x3 = l[96 + 2 * c];
-        up(x & 0x7FF, w + c), up(x1, w + c + 16), up(x2, w + c + 32), up(x3, w + c + 48);
-    };
-    for (uint32_t c = 0; c < 16; c += 8) {  // a load's result takes several cycles
-        const uint32_t x0 = p[c], x1 = p[c + 1], x2 = p[c + 2], x3 = p[c + 3], x4 = p[c + 4], x5 = p[c + 5], x6 = p[c + 6], x7 = p[c + 7];
-        column(c, x0), column(c + 1, x1), column(c + 2, x2), column(c + 3, x3), column(c + 4, x4), column(c + 5, x5), column(c + 6, x6), column(c + 7, x7);
+    volatile tt_l1_ptr uint32_t *p = W(a), *y = W(m.scores + i * 256), *o = W(q.from + q.n * 8);
+    volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt) + i * 4;
+    const uint32_t base = reinterpret_cast<uint32_t>(hist) - OFFB, lim = OFFB + q.lim * 2;
+    uint32_t w = i << 25, k = 0, g[4];  // batch * 64 + word << 19
+    if (NOTE) for (uint32_t j = 0; j < 4; ++j) g[j] = pt[j] * 16;
+    for (uint32_t r = 0; r < 4; ++r) {
+        const uint32_t ga = NOTE ? g[r >> 1] + (r & 1) : 0, gb = NOTE ? g[2 + (r >> 1)] + (r & 1) : 0;
+        for (uint32_t c = 0; c < 16; c += 4, p += 4, y += 4, w += 4 << 19) {
+            const uint32_t x0 = p[0], x1 = p[1], x2 = p[2], x3 = p[3];
+            ++*reinterpret_cast<uint16_t*>(base + x0);
+            ++*reinterpret_cast<uint16_t*>(base + x1);
+            ++*reinterpret_cast<uint16_t*>(base + x2);
+            ++*reinterpret_cast<uint16_t*>(base + x3);
+            if (NOTE) {
+                k += (x0 >= lim) + (x1 >= lim) + (x2 >= lim) + (x3 >= lim);
+                if (x0 >= lim) o[0] = y[0], o[1] = w | (ga + c), o += 2;
+                if (x1 >= lim) o[0] = y[1], o[1] = (w + (1 << 19)) | (gb + c), o += 2;
+                if (x2 >= lim) o[0] = y[2], o[1] = (w + (2 << 19)) | (ga + c + 2), o += 2;
+                if (x3 >= lim) o[0] = y[3], o[1] = (w + (3 << 19)) | (gb + c + 2), o += 2;
+            }
+        }
     }
-    const uint32_t k = o - o0;
-    q.above += k;
-    if (q.valid) q.n += k;
+    if (NOTE) q.n = ((uint32_t)o - q.from) >> 3, q.above += k;
 }
 inline void count(const Mine& m, uint32_t i, uint32_t a, Short& q) {
-    if (q.valid && q.from + q.n + 64 > NSHORT) {
-        q.compact();
-        if (q.from + q.n + 64 > NSHORT) q.valid = 0, q.n = 0;  // no room: if this user's list is wanted all its scores are looked at again
+    if (((m.b0 + i) << 6) + 64 > m.n) {  // the user's last batch, not full
+        volatile tt_l1_ptr uint32_t *p = W(a), *o = W(q.from + q.n * 8);
+        const bool note = q.late && i >= LATE;
+        scan_batch(m, i, 0, [&](uint32_t y, uint32_t w, uint32_t G) {
+            const uint32_t x = (p[w & 63] - OFFB) >> 1;
+            ++hist[x];
+            if (note && x >= q.lim) o[0] = y, o[1] = w << 19 | G, o += 2, ++q.above;
+        });
+        if (note) q.n = ((uint32_t)o - q.from) >> 3;
+        return;
     }
-    if (((m.b0 + i) << 6) + 64 <= m.n) count_batch<true>(m, i, a, q); else count_batch<false>(m, i, a, q);
+    if (!q.late || i < LATE) return count_batch<false>(m, i, a, q);
+    if (i == LATE) q.above = LATE * 64, q.raise();
+    if (q.n + 64 > q.room || (q.n > q.clean + 120 && !cb_pages_available_at_front(VSB, 2))) {
+        q.compact();
+        if (q.n + 64 > q.room) {
+            q.late = q.n = 0;
+            return count_batch<false>(m, i, a, q);
+        }
+    }
+    count_batch<true>(m, i, a, q);
     q.raise();
 }
-V_ONCE inline void send_hist(const Mine& m, uint32_t B, uint32_t lim, uint32_t t) {
+V_ONCE inline void send_hist(const Mine& m, uint32_t B, uint32_t t) {
     volatile tt_l1_ptr uint32_t* o = W(B + HS);
     uint32_t* h = reinterpret_cast<uint32_t*>(hist);
     if (m.n >= 16384) {  // counts are added in 16 bits: 96 cores x 680 fit, and more than 511 is all the user core must know
-        for (uint32_t i = lim; i < BINS; ++i) if (hist[i] > 680) hist[i] = 680;
+        for (uint32_t i = 0; i < BINS; ++i) if (hist[i] > 680) hist[i] = 680;
     }
     noc_async_writes_flushed();
     for (uint32_t i = 0; i < 256; i += 8) {
         const uint32_t a = h[i], b = h[i + 1], c = h[i + 2], d = h[i + 3], e = h[i + 4], f = h[i + 5], g = h[i + 6], j = h[i + 7];
         o[i] = a, o[i + 1] = b, o[i + 2] = c, o[i + 3] = d, o[i + 4] = e, o[i + 5] = f, o[i + 6] = g, o[i + 7] = j;
     }
-    o[252] = lim;
     o[255] = t;
     (void)o[255];
     noc_async_write_one_packet(B + HS, at(m.to, arg(A_VU) + HIN + m.rel * 1024), 1024);
     for (uint32_t i = 0; i < 256; i += 8) h[i] = 0, h[i + 1] = 0, h[i + 2] = 0, h[i + 3] = 0, h[i + 4] = 0, h[i + 5] = 0, h[i + 6] = 0, h[i + 7] = 0;
 }
-// the noted scores from the threshold on, with their groups in the pool: (score, batch * 64 + word << 19 | group). Returns their end
-V_ONCE inline uint32_t prepare(const Mine& m, Short& q, uint32_t to) {
-    volatile tt_l1_ptr uint32_t *o = W(to), *y = W(m.scores);
-    volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt);
-    q.compact();
-    const uint32_t *p = pick + q.from, *const e = p + q.n;
-    auto page = [&](uint32_t w) -> uint32_t { return pt[(w >> 6) * 4 + ((w & 1) << 1) + (w >> 5 & 1)]; };
-    auto group = [](uint32_t w, uint32_t g) { return w << 19 | (g * 16 + (w & 14) + (w >> 4 & 1)); };
-    for (; p + 4 <= e; p += 4, o += 8) {
-        const uint32_t a = p[0] & 0xFFFF, b = p[1] & 0xFFFF, c = p[2] & 0xFFFF, d = p[3] & 0xFFFF;
-        const uint32_t ya = y[a], yb = y[b], yc = y[c], yd = y[d], ga = page(a), gb = page(b), gc = page(c), gd = page(d);
-        o[0] = ya, o[1] = group(a, ga), o[2] = yb, o[3] = group(b, gb), o[4] = yc, o[5] = group(c, gc), o[6] = yd, o[7] = group(d, gd);
-    }
-    for (; p < e; ++p, o += 2) {
-        const uint32_t a = *p & 0xFFFF;
-        o[0] = y[a], o[1] = group(a, page(a));
-    }
-    return (uint32_t)o;
-}
-// f(score, batch * 64 + word, group in the pool) for the noted scores a .. e, or if they do not reach down far enough (a == 0) for all from
-// lim on, in the same order
 template <class F>
-inline void each(const Mine& m, uint32_t a, uint32_t e, uint32_t lim, F&& f) {
-    if (a) {
-        for (; a + 32 <= e; a += 32) {
-            volatile tt_l1_ptr uint32_t* p = W(a);
-            const uint32_t y0 = p[0], w0 = p[1], y1 = p[2], w1 = p[3], y2 = p[4], w2 = p[5], y3 = p[6], w3 = p[7];
-            f(y0, w0 >> 19, w0 & 0x7FFFF), f(y1, w1 >> 19, w1 & 0x7FFFF), f(y2, w2 >> 19, w2 & 0x7FFFF), f(y3, w3 >> 19, w3 & 0x7FFFF);
-        }
-        for (; a < e; a += 8) {
-            const uint32_t y = W(a)[0], w = W(a)[1];
-            f(y, w >> 19, w & 0x7FFFF);
-        }
-    } else {
-        volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt);
-        for (uint32_t i = 0; i < m.nb; ++i) {
-            volatile tt_l1_ptr uint32_t* p = W(m.scores + i * 256);
-            for (uint32_t c = 0; c < 16; ++c) {
-                const uint32_t y[4] = {p[c], p[c + 16], p[c + 32], p[c + 48]};
-                for (uint32_t r = 0; r < 4; ++r) {
-                    const uint32_t w = i * 64 + r * 16 + c, g = m.local(w);
-                    if (y[r] >= lim && g < m.n) f(y[r], w, pt[(g >> 4) - m.b0 * 4] * 16 + (g & 15));
-                }
-            }
+inline void scan(const Mine& m, uint32_t end, uint32_t lim, F&& f) {
+    for (uint32_t i = 0; i < end; ++i) scan_batch(m, i, lim, f);
+}
+// the first batches' scores from the threshold on, behind the notes: their number
+V_ONCE inline uint32_t note_first(const Mine& m, const Short& q) {
+    volatile tt_l1_ptr uint32_t *const o0 = W(q.from + q.n * 8), *o = o0;
+    scan(m, LATE, q.low(), [&](uint32_t y, uint32_t w, uint32_t G) { o[0] = y, o[1] = w << 19 | G, o += 2; });
+    return (o - o0) >> 1;
+}
+// f as above for all scores from lim on, in their order: from the notes if they reach down far enough
+template <class F>
+inline void each(const Mine& m, const Short& q, uint32_t first, uint32_t lim, F&& f) {
+    const bool all = !q.late || lim < q.low();
+    if (all || first == ~0u) scan(m, all ? m.nb : LATE, lim, f);
+    if (all) return;
+    for (uint32_t k = first == ~0u; k < 2; ++k) {
+        volatile tt_l1_ptr uint32_t *p = W(k ? q.from : q.from + q.n * 8), *const e = p + 2 * (k ? q.n : first);
+        for (; p < e; p += 4) {
+            const uint32_t y0 = p[0], w0 = p[1], y1 = p[2], w1 = p[3];
+            if (y0 >= lim) f(y0, w0 >> 19, w0 & 0x7FFFF);
+            if (y1 >= lim && p + 2 < e) f(y1, w1 >> 19, w1 & 0x7FFFF);
         }
     }
 }
-V_ONCE inline void count_again(const Mine& m, const Cut& c, uint32_t a, uint32_t e) {
+V_ONCE inline void count_again(const Mine& m, const Cut& c, const Short& q, uint32_t first) {
     const uint32_t chip = arg(A_CHIP);
-    if (c.again) {  // the first histogram, without a threshold
-        each(m, 0, 0, 0, [&](uint32_t y, uint32_t, uint32_t) {
-            const uint32_t b = y < YLO ? 0 : (y - YLO) >> YSH;
-            ++hist[b < BINS ? b : BINS - 1];
-        });
-    } else if (c.tie) {
-        each(m, a, e, c.v, [&](uint32_t y, uint32_t w, uint32_t) {
+    if (c.tie) {  // among equal scores (v) by the group's number, lower first
+        each(m, q, first, c.v, [&](uint32_t y, uint32_t w, uint32_t) {
             const uint32_t x = 0xFFFFF - (m.local(w) * 4 + chip);
             if (y == c.v && x >= c.lo && x < c.hi) ++hist[(x - c.lo) >> c.sh];
         });
     } else {
-        each(m, a, e, c.lo, [&](uint32_t y, uint32_t, uint32_t) { if (y >= c.lo && y < c.hi) ++hist[(y - c.lo) >> c.sh]; });
+        each(m, q, first, c.lo, [&](uint32_t y, uint32_t, uint32_t) { if (y < c.hi) ++hist[(y - c.lo) >> c.sh]; });
     }
 }
 // certainly chosen: groups in the pool; candidates: (order value, group in the pool). One packet, to the end of its place: header last
-V_ONCE inline void lists(const Mine& m, const Cut& c, uint32_t B, uint32_t t, uint32_t a, uint32_t e) {
+V_ONCE inline void lists(const Mine& m, const Cut& c, uint32_t B, uint32_t t, const Short& q, uint32_t first) {
     uint32_t cand[2 * CAP];
     const uint32_t chip = arg(A_CHIP), lim = c.tie ? c.v : c.lo;
     noc_async_writes_flushed();
     volatile tt_l1_ptr uint32_t *const o0 = W(B + LO), *o = o0;
     uint32_t* k = cand;
-    each(m, a, e, lim, [&](uint32_t y, uint32_t w, uint32_t G) {
-        if (y < lim) return;
+    each(m, q, first, lim, [&](uint32_t y, uint32_t w, uint32_t G) {
         if (c.tie) {  // among equal scores the lower group number first
             const uint32_t x = y > lim ? 0xFFFFFFFF : 0xFFFFF - (m.local(w) * 4 + chip);
             if (x >= c.hi) *o++ = G;
@@ -185,13 +193,13 @@ void item(const Job& J) {
     for (uint32_t pass = 0; ; ++pass) {
         wait_eq(B + SEGH + 12, tag(J.seq, pass));
         const uint32_t ns = h[0], last = h[1];
-        uint32_t before[U], round[U], at[U], end[U], n = 0, used = 0;
+        uint32_t before[U], round[U], first[U], n = 0, room = B + SHORT;
         Short q[U];
         for (uint32_t s = 0; s < ns; ++s) {
             const Mine m = mine(B, s, n);
             before[s] = n;
             round[s] = 0;
-            q[s] = Short{used, 0, 0, 0, 1};
+            q[s] = Short{room, 0, (B + SHORT + NSHORT * 8 - room) >> 3, 0, 0, m.nb > LATE + 1, 0};
             for (uint32_t i = 0; i < m.nb; ++i) {
                 cb_wait_front(VSB, 1);
                 invalidate_l1_cache();
@@ -201,17 +209,19 @@ void item(const Job& J) {
             }
             n += m.nb;
             if (s + 1 == ns) st[1] = clock();
-            send_hist(m, B, q[s].lim, tag(J.seq, 0));
-            if (s + 1 < ns) q[s].compact();  // room for the next
-            used += q[s].n;
+            send_hist(m, B, tag(J.seq, 0));
+            room += q[s].n * 8;
         }
         st[2] = clock();
-        for (uint32_t s = 0, a = B + SHORT; s < ns; ++s) {
-            at[s] = a;
-            a = end[s] = prepare(mine(B, s, before[s]), q[s], a);
+        // until the cuts come. The last user's notes can grow into the room behind them, others' first batches are looked at then
+        for (uint32_t s = 0; s < ns; ++s) {
+            first[s] = ~0u;
+            if (!q[s].late) continue;
+            q[s].compact();
+            if (s + 1 == ns ? q[s].n + LATE * 64 <= q[s].room : (q[s].n + LATE * 64) * 8 + q[s].from <= q[s + 1].from) first[s] = note_first(mine(B, s, before[s]), q[s]);
         }
         st[5] = clock();
-        st[6] = (end[ns ? ns - 1 : 0] - B - SHORT) >> 3, st[7] = 0;  // noted scores; looks at all scores of a user: no room for its list + (cut below the threshold << 8) + (first histogram again << 16)
+        st[6] = ns ? q[ns - 1].n : 0, st[7] = 0;  // the last user's notes; looks at all scores of a user: no notes + (cut below the threshold << 8)
         for (uint32_t todo = (1u << ns) - 1, s = 0; todo; s = s + 1 == ns ? 0 : s + 1) {
             if (!(todo >> s & 1)) continue;
             const Mine m = mine(B, s, before[s]);
@@ -219,19 +229,16 @@ void item(const Job& J) {
             [[maybe_unused]] const uint32_t t0 = st[2];
             invalidate_l1_cache();
             if (p[7] != tag(J.seq, round[s] + 1) && !(V_GIVE_UP(t0, B + CUT + m.u * 32 + 28, tag(J.seq, round[s] + 1)))) continue;
-            const Cut c{p[0], p[1], p[2], p[3] & 1, p[3] >> 1 & 1, p[3] >> 2 & 1, p[4]};
+            const Cut c{p[0], p[1], p[2], p[3] & 1, p[3] >> 1, p[4]};
             if (!(todo & (todo - 1))) st[3] = clock();
             ++round[s];
-            const uint32_t low = q[s].lim;
-            const bool enough = q[s].valid && !c.again && (low == 0 || (c.tie ? c.v : c.lo) >= YLO + (low << YSH));
-            const uint32_t a = enough ? at[s] : 0;
-            st[7] += enough ? 0 : c.again ? 0x10000 : q[s].valid ? 0x100 : 1;
+            if (m.nb > LATE + 1) st[7] += !q[s].late ? 1 : (c.tie ? c.v : c.lo) < q[s].low() ? 0x100 : 0;
             if (c.fin) {
-                lists(m, c, B, tag(J.seq, m.rel), a, end[s]);
+                lists(m, c, B, tag(J.seq, m.rel), q[s], first[s]);
                 todo &= ~(1u << s);
             } else {
-                count_again(m, c, a, end[s]);
-                send_hist(m, B, 0, tag(J.seq, round[s]));
+                count_again(m, c, q[s], first[s]);
+                send_hist(m, B, tag(J.seq, round[s]));
             }
         }
         st[4] = clock();
