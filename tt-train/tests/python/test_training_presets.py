@@ -73,7 +73,14 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
         length = preset.limits.max_sequence_length
         mesh = plan_mesh(read_device({"training_config": {}, **preset.config}))
         limit_batch = (preset.limits.max_tokens_per_device // length) * mesh.dp_size
-        job = _job(preset.models[0], lora=preset.method == "lora", length=length, batch_size=limit_batch)
+        optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in preset.optimizer}
+        job = _job(
+            preset.models[0],
+            lora=preset.method == "lora",
+            length=length,
+            batch_size=limit_batch,
+            optimizer=optimizer,
+        )
         settings = read_config(apply_preset(preset, job))
         assert list(settings.device.mesh_shape) == list(preset.config["device_config"]["mesh_shape"]), preset.name
         assert settings.model.runner_type == preset.config["transformer_config"]["runner_type"], preset.name
@@ -244,7 +251,7 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         ),
         (
             lambda p: p["training_config"].update(sft_config={"data": {"provider": "sst2"}}),
-            r"of training_config.sft_config, a preset sets \['model'\] only; \['data'\] are the job's",
+            r"of training_config.sft_config, a preset sets \['model', 'loss'\] only; \['data'\] are the job's",
         ),
         (
             lambda p: p["training_config"].update(sft_config={"model": {"revision": "main"}}),
@@ -253,6 +260,40 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         (
             lambda p: p["training_config"].update(sft_config={"model": {"provider": "  "}}),
             "training_config.sft_config.model.provider must be a non-empty string",
+        ),
+        (
+            lambda p: p["training_config"].update(sft_config={"loss": {"type": "my_loss", "extra": 1}}),
+            r"of training_config.sft_config.loss, a preset sets \['type', 'options'\] only; \['extra'\] are the job's",
+        ),
+        (
+            lambda p: p["training_config"].update(sft_config={"loss": {"type": "  "}}),
+            "training_config.sft_config.loss.type must be a non-empty string",
+        ),
+        (
+            lambda p: p["training_config"].update(sft_config={"loss": {"options": {"a": 1}}}),
+            "training_config.sft_config.loss.type must be a non-empty string",
+        ),
+        (
+            lambda p: p["training_config"].update(
+                sft_config={"loss": {"type": "my_loss", "options": {"a": float("nan")}}}
+            ),
+            "must not contain non-finite float",
+        ),
+        (
+            lambda p: p["training_config"].update(optimizer="AdamW"),
+            "training_config.optimizer must be a mapping",
+        ),
+        (
+            lambda p: p["training_config"].update(optimizer={"lr": 1e-4}),
+            "training_config.optimizer.type must be a non-empty string",
+        ),
+        (
+            lambda p: p["training_config"].update(optimizer={"type": "AdamW", "lr": float("inf")}),
+            "must not contain non-finite float",
+        ),
+        (
+            lambda p: p["preset"].update(strategy="grpo"),
+            "preset.strategy 'grpo': supported preset strategies are",
         ),
     ],
     ids=[
@@ -267,6 +308,14 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         "sft data",
         "model revision",
         "blank provider",
+        "loss extra key",
+        "blank loss type",
+        "missing loss type",
+        "nan loss options",
+        "non-mapping optimizer",
+        "missing optimizer type",
+        "inf optimizer lr",
+        "unknown strategy",
     ],
 )
 def test_a_preset_that_sets_more_or_less_than_a_preset_does_is_refused(registry, change, message, expect_error):
@@ -317,6 +366,72 @@ def test_a_preset_can_pin_model_provider_options_and_embedding_placement(registr
     job_clash_prec = _job(precision={"master_dtype": "bfloat16"})
     with expect_error(ValueError, r"sets training_config \['precision'\]: the job may not"):
         apply_preset(preset, job_clash_prec)
+
+
+def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
+    """A preset can pin training_config.optimizer (key-merged so the job still sets lr) and sft_config.loss
+    (type and optional options), refusing explicit clashes on pinned keys."""
+    preset_dict = yaml.safe_load(yaml.safe_dump(PRESET))
+    preset_dict["preset"]["name"] = "test/custom-opt-loss-lora"
+    preset_dict["training_config"]["optimizer"] = {"type": "MyCustomOpt", "kahan_summation": True}
+    preset_dict["training_config"]["sft_config"] = {
+        "model": {"provider": "my_provider"},
+        "loss": {"type": "my_custom_loss", "options": {"scale": 2.0}},
+    }
+    preset = register_preset(preset_dict)
+    assert preset.strategy == "sft"
+    assert preset.optimizer_type == "MyCustomOpt"
+    assert dict(preset.optimizer) == {"type": "MyCustomOpt", "kahan_summation": True}
+    assert preset.loss_type == "my_custom_loss"
+    assert dict(preset.loss_options) == {"scale": 2.0}
+    assert find_presets("org/model", "p150", "lora", strategy="sft") == [preset]
+    assert find_presets("org/model", "p150", "lora", strategy="other") == []
+
+    with expect_error(TypeError, "does not support item assignment"):
+        preset.optimizer["type"] = "AdamW"  # type: ignore[index]
+    with expect_error(TypeError, "does not support item assignment"):
+        preset.loss_options["scale"] = 1.0  # type: ignore[index]
+
+    # Job omits optimizer.type and loss; both merge cleanly from the preset while preserving job lr.
+    job = _job(optimizer={"lr": 2.5e-4, "weight_decay": 0.01})
+    settings = read_config(apply_preset(preset, job))
+    assert settings.optimizer == {"type": "MyCustomOpt", "kahan_summation": True, "lr": 2.5e-4, "weight_decay": 0.01}
+    assert settings.loss is not None
+    assert settings.loss.type == "my_custom_loss" and settings.loss.options == {"scale": 2.0}
+    assert settings.model.provider == "my_provider"
+
+    # Explicit None / empty options in job are treated as unset, matching sft_config.model.
+    job_unset = _job(optimizer={"type": None, "lr": 1e-4})
+    job_unset["training_config"]["sft_config"]["loss"] = {"type": None, "options": {}}
+    settings_unset = read_config(apply_preset(preset, job_unset))
+    assert settings_unset.optimizer["type"] == "MyCustomOpt"
+    assert settings_unset.loss is not None and settings_unset.loss.options == {"scale": 2.0}
+
+    # Explicit clashes on pinned optimizer or loss keys are refused.
+    with expect_error(ValueError, r"sets training_config.optimizer \['type'\]: the job may not"):
+        apply_preset(preset, _job(optimizer={"type": "AdamW", "lr": 1e-4}))
+    with expect_error(ValueError, r"sets training_config.optimizer \['kahan_summation'\]: the job may not"):
+        apply_preset(preset, _job(optimizer={"lr": 1e-4, "kahan_summation": False}))
+
+    job_clash_loss = _job(optimizer={"lr": 1e-4})
+    job_clash_loss["training_config"]["sft_config"]["loss"] = {"type": "cross_entropy"}
+    with expect_error(ValueError, r"sets training_config.sft_config.loss \['type'\]: the job may not"):
+        apply_preset(preset, job_clash_loss)
+
+    job_clash_loss_opts = _job(optimizer={"lr": 1e-4})
+    job_clash_loss_opts["training_config"]["sft_config"]["loss"] = {"options": {"scale": 1.0}}
+    with expect_error(ValueError, r"sets training_config.sft_config.loss \['options'\]: the job may not"):
+        apply_preset(preset, job_clash_loss_opts)
+
+    # When preset pins loss.type alone (without options), the job may supply loss.options.
+    loss_type_only = yaml.safe_load(yaml.safe_dump(PRESET))
+    loss_type_only["preset"]["name"] = "test/loss-type-only"
+    loss_type_only["training_config"]["sft_config"] = {"loss": {"type": "my_custom_loss"}}
+    p_loss = register_preset(loss_type_only)
+    job_loss_opts = _job()
+    job_loss_opts["training_config"]["sft_config"]["loss"] = {"options": {"margin": 0.5}}
+    s_loss = read_config(apply_preset(p_loss, job_loss_opts))
+    assert s_loss.loss is not None and s_loss.loss.type == "my_custom_loss" and s_loss.loss.options == {"margin": 0.5}
 
 
 def test_a_name_is_registered_once_malformed_yaml_and_atomic_builtin_load(

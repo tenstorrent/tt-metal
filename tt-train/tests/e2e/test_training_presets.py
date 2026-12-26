@@ -57,6 +57,8 @@ def _job(preset, hf_dir: str) -> dict:
     sft = {"data": {"provider": "sst2", "options": {"max_validation_examples": 2 * batch}}}
     if preset.method == "lora":
         sft["lora"] = {"r": 8, "alpha": 16, "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"]}
+    default_optimizer = {"type": "AdamW", "lr": 1.0e-4 if preset.method == "lora" else 1.0e-5}
+    optimizer = {k: v for k, v in default_optimizer.items() if k not in preset.optimizer}
     return {
         "training_config": {
             "model_source": hf_dir,
@@ -65,7 +67,7 @@ def _job(preset, hf_dir: str) -> dict:
             "validation_batch_size": batch,
             "max_steps": STEPS,
             "eval_every": 0,
-            "optimizer": {"type": "AdamW", "lr": 1.0e-4 if preset.method == "lora" else 1.0e-5},
+            "optimizer": optimizer,
             "sft_config": sft,
         },
         "transformer_config": {"max_sequence_length": length},
