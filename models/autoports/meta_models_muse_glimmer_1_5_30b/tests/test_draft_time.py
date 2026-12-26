@@ -1,5 +1,5 @@
-"""Time of the drafter program from a trace, and where it goes. args: configurations (tests/test_draft.py), case [weights: rest,feed-forward,head]
-[NAME=value constructor options of Draft, comma separated]"""
+"""Time of the drafter program from a trace, and where it goes. args: configurations (tests/test_draft.py), case [weights: rest,feed-forward,head,fidelity; several sets
+divided by /] [NAME=value constructor options of Draft, comma separated]"""
 import sys, time
 import torch, ttnn
 from safetensors.torch import load_file
@@ -34,12 +34,13 @@ def marks(dr, chip=0):
 
 
 if __name__ == "__main__":
-    cfgs, case = sys.argv[1].split(","), sys.argv[2]; dt = tuple((sys.argv[3].split(",") * 3)[:3]) if len(sys.argv) > 3 else ("bfp8",) * 3
+    cfgs, case = sys.argv[1].split(","), sys.argv[2]; sets = [tuple(x.split(",")) for x in sys.argv[3].split("/")] if len(sys.argv) > 3 else [("bfp8",) * 3]
     kw = {k: int(v) if v.isdigit() else v for k, v in (x.split("=") for x in (sys.argv[4].split(",") if len(sys.argv) > 4 else []))}
     ck = L.Checkpoint(); mesh = open_mesh()
     try:
-        rig = Rig(mesh, ck, dtypes=dt); g = load_file(f"{REF}tt_goldens/{case}.safetensors"); ctx = load_file(f"{REF}tt_goldens/ctx_agent_requests.safetensors"); feats = load_file(f"{REF}fp32/agent_requests.safetensors")["feats"].float()
-        for c in cfgs:
+        g = load_file(f"{REF}tt_goldens/{case}.safetensors"); ctx = load_file(f"{REF}tt_goldens/ctx_agent_requests.safetensors"); feats = load_file(f"{REF}fp32/agent_requests.safetensors")["feats"].float()
+        for dt, c in ((d, c) for d in sets for c in cfgs):
+            if c == cfgs[0]: rig = Rig(mesh, ck, dtypes=dt)
             dr = rig.draft(c, **kw); rig.load(g, ctx, feats, "A" not in c); dr.set_starts(rig.starts); dr.run(); ttnn.synchronize_device(mesh)
             t = ttnn.begin_trace_capture(mesh, cq_id=0); dr.run(); ttnn.end_trace_capture(mesh, t, cq_id=0)
             for n in (100, 100):

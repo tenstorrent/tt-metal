@@ -24,6 +24,8 @@ class Rig:
     """the drafter's inputs without a target program"""
 
     def __init__(self, mesh, ck, head=True, dtypes=("bfp8",) * 3):
+        """dtypes: of the rest, the feed-forward and the head; a fourth entry: the fidelity of their products"""
+        dtypes, self.fidelity = tuple(dtypes[:3]), (*dtypes, "HiFi2")[3]
         self.mesh = mesh
         cache = os.environ["MUSE_TT_CACHE"]
         self.dtypes = dtypes; self.w = DR.load_weights(mesh, ck.get("norm.weight"), cache, dtypes[:2])
@@ -50,7 +52,7 @@ class Rig:
         stages = "".join(c for c in cfg if c in "AB"); rest = cfg[len(stages):]
         return DR.Draft(self.mesh, self.w, taps=self.taps, pos=self.pos, state=self.state, table=self.table, table_width=PT, kv=self.kv, record=self.record, tokens=self.tokens,
                         embed_rows=self.rows, head=self.head if rest.endswith("H") else None, stages=stages, layers=int(rest[0]) if rest else 5,
-                        halves=1 if rest.endswith("h") else 3, dtypes=self.dtypes, **kw)
+                        halves=1 if rest.endswith("h") else 3, dtypes=self.dtypes, fidelity=self.fidelity, **kw)
 
     def load(self, g, ctx, feats, complete):
         """inputs of a case; complete: the cache also holds the rows the last verify committed (stage B alone)"""

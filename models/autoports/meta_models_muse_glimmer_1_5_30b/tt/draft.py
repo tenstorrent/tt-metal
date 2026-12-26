@@ -242,7 +242,7 @@ class Draft:
 
         def config(n):
             if n.endswith("_c"):
-                cfg = ttnn.ComputeConfigDescriptor(math_fidelity=getattr(ttnn.MathFidelity, self.fidelity), fp32_dest_acc_en=True, dst_full_sync_en=True,
+                cfg = ttnn.ComputeConfigDescriptor(math_fidelity=getattr(ttnn.MathFidelity, self.fidelity if n == "stream_c" else "HiFi2"), fp32_dest_acc_en=True, dst_full_sync_en=True,
                                                    math_approx_mode=False)  # fmt: skip
                 cfg.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
                 return cfg
