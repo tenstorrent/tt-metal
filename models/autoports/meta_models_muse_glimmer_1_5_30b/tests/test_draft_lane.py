@@ -74,7 +74,7 @@ def run(g, R, first, blocks, ids, traced):
                 k = cache(g, blocks, 8960, 9088); n0 = len(text) - 1 - 8960
                 print(f"OUT     largest |k|, |v| per layer before the anchor {[[round(float(x[:n0].norm(dim=-1).max()), 1) for x in l] for l in k]}, from it on {[[round(float(x[n0:].norm(dim=-1).max()), 1) for x in l] for l in k]}", flush=True)
                 try8("again"); fill(g, ids[:300], SPARE); try8("after a prefill elsewhere"); scrub(g, [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])], seed=0); try8("after zeros")
-                fill(g, text + [text[-1]] * 100, blocks); try8("after a prefill of the text and 100 tokens more, here")
+                fill(g, text + [text[-1]] * (len(blocks) * 128 - len(text)), blocks); try8("after a prefill of the text and more tokens, here")
     return text, hist, differ
 
 
