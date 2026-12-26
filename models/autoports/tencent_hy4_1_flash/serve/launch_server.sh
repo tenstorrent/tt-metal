@@ -28,6 +28,16 @@ if [ $MODE = fake ]; then
   PYTHONPATH=$M/serve/host_ttnn:$CK setsid nohup "${CMD[@]}" >"$DIR/server.log" 2>&1 </dev/null &
   WAIT=${HY41_START_TIMEOUT:-300}
 else
+  # The server runs from a frozen copy of a commit (HY41_BUILD, default HEAD): edits in the working tree cannot reach it, not
+  # even while it waits for the boards or compiles kernels.
+  F=${M#$CK/}; BUILD=$(git rev-parse --short=11 "${HY41_BUILD:-HEAD}") || exit 1; SNAPDIR=$WORK/builds/$BUILD
+  if [ ! -e "$SNAPDIR/.complete" ]; then
+    rm -rf "$SNAPDIR"; mkdir -p "$SNAPDIR" && git archive "$BUILD" "$F" models/autoports/__init__.py | tar -x -C "$SNAPDIR" || exit 1
+    sed -i "s#\"$F/tt/kernels/#\"#" "$SNAPDIR/$F"/tt/kernels/*  # includes by full path would come from the working tree
+    mkdir -p "$SNAPDIR/$F/tt/engram/build"; cp "$M/tt/engram/build/libengram.so" "$SNAPDIR/$F/tt/engram/build/"; touch "$SNAPDIR/$F/tt/engram/build/libengram.so" "$SNAPDIR/.complete"
+  fi
+  echo "build $BUILD from $SNAPDIR" | tee "$DIR/build.txt"
+  CMD=(env PYTHONSAFEPATH=1 PYTHONPATH="$SNAPDIR:$CK" "${CMD[@]}")
   # djob.sh logs to work/logs; keep that log's path in server.log's place
   setsid nohup "$M/tools/djob.sh" -t "${HY41_SERVER_HOURS:-60}0000" -w 100000000 -n "serve$PORT" -- "${CMD[@]}" >"$DIR/djob.log" 2>&1 </dev/null &
   WAIT=${HY41_START_TIMEOUT:-3600}
