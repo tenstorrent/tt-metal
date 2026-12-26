@@ -240,3 +240,16 @@ KL on model-written tokens as the one-user program's (0.0091 / 0.0184 / 0.0074 a
 Open defect: at positions 2040-2150 of one text (tokens not written by the model) the pass differed from the one-user program by KL 0.41 mean, 20 at
 one position; cause unknown, no further step before it is explained. Open check: positions 0-79 KL 0.0212 against a limit of 0.02 FAILS; the
 agent had narrowed that check to model-written tokens; the original is put back beside the new one.
+
+### Its speed with 16 different texts (ec9c1931a0c, log 1226_065558_step16, PASS)
+
+| Context | Version 1 ms | Version 2 ms | tokens/s, 16 users | Experts per layer, mean (min-max) | Floor ms | DRAM utilization |
+|---|---|---|---|---|---|---|
+| 4K | 30.5 | 23.36 | 685 | 159.3 (124-189) | 16.96 | 0.73 |
+| 32K | 29.6 | 21.75 | 736 | 132.8 (98-175) | 15.02 | 0.69 |
+| 128K | 32.9 | 22.53 | 710 | 126.6 (95-170) | 15.11 | 0.67 |
+| 1M | 117.5 | 33.07 | 484 | 130.3 (98-169) | 20.91 | 0.63 |
+
+Experts are counted in the last of 100 steps, ms are the mean of the 100. 32K is faster than 4K because its text happens to need fewer experts.
+Above 4K each user's own 3840 tokens are repeated through the page table: all keys are read and scored, but it is not real long text.
+Gap at 32K, 6.7 ms, first split: fixed part of the experts 2.7, sparse attention 1.8, window attention 1.5, head and start 0.4, engram 0.3.
