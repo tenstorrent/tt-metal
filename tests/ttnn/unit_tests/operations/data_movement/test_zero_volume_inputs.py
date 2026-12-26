@@ -51,6 +51,8 @@ def test_permute_row_major_zero_last_dim_kept(device):
     assert list(out.shape) == [1, 16, 2, 0]
 
 
+# On a Blackhole mock this concat divides by zero (SIGFPE), which ends the warm process and loses its queued kernels.
+@pytest.mark.mock_warm(skip=True)
 @pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
 def test_concat_last_dim_zero_height(device, layout):
     xs = [_to_device(device, _ints([1, 1, 0, 16], i), layout) for i in range(2)]
