@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Served speed: time to first token and tokens/s per user, measured at the client's end of the stream.
 
-  python serve/bench.py [--port N] [--only point,cold,sweep,mixed] [--users 1,16] [--out FILE.json]
+  python serve/bench.py [--port N] [--only point,text,cold,sweep,mixed] [--users 1,16] [--out FILE.json]
 
-point  128 in / 128 out, 1 user, after a warm-up request: mean of --repeat requests.
+point  128 in / 128 out, 1 user, after a warm-up request: mean of --points requests. With speculation the rate depends on how
+       predictable a reply is, so it varies from request to request: read tokens_s_each and the standard error.
+text   the same with 128-token pieces of tt-metal's documentation as prompts, instead of random tokens.
 cold   time to first token at 2048, 8192, 32768 (and --long lengths) tokens in, 1 user, nothing cached.
 sweep  --users concurrent requests of each --context tokens in, 128 out: decode rate while all of them decode.
 mixed  16 users: 16 - A decode without a pause while the other A places take one new cold 32768-token prompt after the
@@ -20,8 +22,9 @@ import json
 import random
 import statistics as st
 import time
+from pathlib import Path
 
-from client import RECIPE, Reply, complete, metrics, prompt, session
+from client import MODEL, RECIPE, Reply, complete, metrics, prompt, session
 
 
 def ms(x):
@@ -33,12 +36,29 @@ def spread(xs):
     return dict(mean=round(st.mean(xs), 2), min=round(xs[0], 2), median=round(st.median(xs), 2), max=round(xs[-1], 2))
 
 
-async def point(http, a, rng):
-    await complete(http, a.base, prompt(128, rng), 16, **RECIPE)
-    rs = [await complete(http, a.base, prompt(128, rng), 128, **RECIPE) for _ in range(a.repeat)]
+async def point(http, a, rng, new=prompt):
+    await complete(http, a.base, new(128, rng), 16, **RECIPE)
+    rs = [await complete(http, a.base, new(128, rng), 128, **RECIPE) for _ in range(a.points)]
     assert all(len(r.at) == 128 and not r.cached for r in rs)
     step = st.mean((r.at[-1] - r.at[0]) / 127 for r in rs)
-    return dict(ttft_ms=spread([ms(r.ttft) for r in rs]), tokens_s_user=round(1 / step, 2), ms_per_token=ms(step))
+    each = [(r.at[-1] - r.at[0]) / 127 for r in rs]
+    err = st.stdev(each) / len(each) ** 0.5 / step if len(each) > 1 else float("nan")
+    return dict(ttft_ms=spread([ms(r.ttft) for r in rs]), tokens_s_user=round(1 / step, 2), ms_per_token=round(1e3 * step, 2),
+                standard_error_tokens_s=round(err / step, 2), tokens_s_each=spread([1 / x for x in each]), requests=len(rs))  # fmt: skip
+
+
+async def text(http, a, rng):
+    docs = sorted((Path(__file__).resolve().parents[4] / "tech_reports").rglob("*.md"))
+    ids = []
+    for d in rng.sample(docs, 12):
+        async with http.post(f"{a.base}/tokenize", json=dict(model=MODEL, prompt=d.read_text()[:20000], add_special_tokens=False)) as r:
+            ids += (await r.json())["tokens"]
+
+    def piece(n, rng):
+        k = rng.randrange(len(ids) - n)
+        return ids[k : k + n]
+
+    return await point(http, a, rng, piece)
 
 
 async def cold(http, a, rng):
@@ -150,11 +170,12 @@ if __name__ == "__main__":
     ints = lambda s: [int(x) for x in s.split(",") if x]  # noqa: E731
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--only", type=lambda s: s.split(","), default=["point", "cold", "sweep", "mixed"])
+    p.add_argument("--only", type=lambda s: s.split(","), default=["point", "text", "cold", "sweep", "mixed"])
     p.add_argument("--users", type=ints, default=[1, 16])
     p.add_argument("--context", type=ints, default=[128, 4096, 32768])
     p.add_argument("--long", type=ints, default=[])
     p.add_argument("--repeat", type=int, default=5)
+    p.add_argument("--points", type=int, default=40)
     p.add_argument("--sweep-max", type=int, default=20000)
     p.add_argument("--arrival", type=int, default=32768)
     p.add_argument("--arrivals", type=ints, default=[1, 4])
