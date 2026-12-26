@@ -32,11 +32,21 @@ inline void barrier(uint32_t core) {
     }
 }
 
+#if defined(ATTENTION) || defined(MOE)
 inline uint64_t peer_addr(uint32_t core, uint32_t offset) {
-    uint32_t lo = get_arg_val<uint32_t>(6);
-    // Blackhole NoC0 translated worker columns are 1..7 and 10..16.
-    // A unicast to x=8/9 never returns, even though rectangular multicast
-    // skips those columns. Harvested columns are remapped by UMD.
-    const uint32_t x = (lo & 255) + core % 10;
-    return get_noc_addr(x < 8 ? x : x + 2, (lo >> 8) + core / 10, offset);
+    // NoC0 translated worker columns need not be contiguous. The host
+    // supplies the ten diagonal coordinates of the Cartesian worker grid.
+    constexpr uint32_t xy[] = {
+        get_compile_time_arg_val(0),
+        get_compile_time_arg_val(1),
+        get_compile_time_arg_val(2),
+        get_compile_time_arg_val(3),
+        get_compile_time_arg_val(4),
+        get_compile_time_arg_val(5),
+        get_compile_time_arg_val(6),
+        get_compile_time_arg_val(7),
+        get_compile_time_arg_val(8),
+        get_compile_time_arg_val(9)};
+    return get_noc_addr(xy[core % 10] & 255, xy[core / 10] >> 8, offset);
 }
+#endif

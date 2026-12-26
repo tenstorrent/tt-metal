@@ -140,6 +140,11 @@ def main():
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
+        print(
+            "NoC0 worker diagonal",
+            [mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i)) for i in range(10)],
+            flush=True,
+        )
         for index in args.layers:
             real_layer(mesh, index, args.goldens, args.tokens)
         for position in args.positions:
