@@ -212,6 +212,106 @@ transformer_config: {max_sequence_length: 512}
 
 `ttml.jobs.registered_components()` lists what a config can name once the plug-ins are loaded.
 
+## Trainable models and presets
+
+Each trainable model is registered separately (under `tt-train/configs/training_models/` or via
+`ttml.jobs.register_trainable_model(path_or_mapping)`) so `ttml.jobs` and training servers keep track of every model
+offered as trainable:
+
+```yaml
+# tt-train/configs/training_models/llama_3_1_8b_instruct.yaml
+model:
+  id: meta-llama/Llama-3.1-8B-Instruct
+  hf_config:                        # what the limits depend on in the model's config.json
+    model_type: llama
+    hidden_size: 4096
+    intermediate_size: 14336
+    num_hidden_layers: 32
+    num_attention_heads: 32
+    num_key_value_heads: 8
+    vocab_size: 128256
+    tie_word_embeddings: false
+```
+
+A preset binds one registered trainable model to a strategy, device type, method, tested limits, device mesh, and
+optional component configuration — decoupled from `train.py`'s `training_config` / `transformer_config` layout:
+
+```yaml
+# tt-train/configs/training_presets/llama_3_1_8b_instruct/sft_p150_lora_1k.yaml
+preset:
+  name: llama-3.1-8b-instruct/sft-p150-lora-1k
+  model: meta-llama/Llama-3.1-8B-Instruct
+  strategy: sft
+  method: lora                      # lora: sft_config.lora is set; full: every weight trains
+device:
+  type: p150
+  mesh_shape: [1, 1]
+limits:
+  general:
+    max_sequence_length: 1024       # largest transformer_config.max_sequence_length verified at bring-up
+  model:
+    lora:
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+  # optimizer: {}
+  # loss: {}
+components:
+  model:
+    provider: hf
+    runner_type: memory_efficient
+  optimizer:
+    type: AdamW
+  loss:
+    type: cross_entropy
+```
+
+```bash
+python -m ttml.jobs --list-models
+python -m ttml.jobs --list-presets
+python -m ttml.jobs --preset llama-3.1-8b-instruct/sft-p150-lora-1k job.yaml
+```
+
+A preset has four top-level blocks — decoupled from `train.py`'s `training_config` / `transformer_config` layout,
+hardcoding all backend implementation choices not exposed in a training service's job request:
+
+- `preset`: `name` (reflecting model, strategy, device, method, and limits), `model` (a registered trainable model id),
+  optional `strategy` (default `sft`), and `method` (`lora` or `full`).
+- `device`: hardware `type` (`p150`, `p300`, `p300x2`, ...) plus mesh and parallelism (`mesh_shape`, `enable_ddp`,
+  `enable_fsdp`, `enable_tp`, ...).
+- `limits`: bring-up bounds checked against the job, partitioned by scope:
+  - `general`: `max_sequence_length` (multiple of 32);
+  - `model`: optional `lora` bounds (`max_rank`, `target_modules` allowlist of layers where LoRA attaches and extracts
+    cleanly; LoRA presets only);
+  - `optimizer`, `loss`: optional extensible limit sections.
+- `components`: pinned component implementations and backend configuration (each registered independently in `ttml`,
+  built-in or external):
+  - `model`: `provider`, `model_type`, `runner_type`, `embedding_placement`, `reduce_dtype`, `options`;
+  - `optimizer`: `type`, `master_dtype`, `options` (merged at key level so a job only passes hyperparameters like `lr`
+    and `weight_decay`);
+  - `loss`: `type`, `options` (defaults to built-in `cross_entropy` when omitted by a preset).
+
+`ttml.jobs.apply_preset(name, job)` translates the preset onto a job config with no device, before anything is
+downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset's trainable model doesn't
+cover, whose method isn't the preset's, or that exceeds `limits`.
+`find_presets(model, device_type, method)` finds the presets for a deployment, which is how a training server picks one.
+
+A registered trainable model covers its hub `id`, and a local directory whose `config.json` has every value its optional
+`hf_config` lists: a copy of that model, or a fine-tune of it, such as a `ttml.jobs.export` directory.
+The limits depend on the architecture and its sizes, not on the name. A hub id that isn't registered isn't looked up:
+nothing is downloaded before the job is accepted.
+
+The built-in models live under `tt-train/configs/training_models` and built-in presets under
+`tt-train/configs/training_presets`; a plug-in registers its own with `ttml.jobs.register_trainable_model(...)` and
+`ttml.jobs.register_preset(...)`. `tests/e2e/test_training_presets.py` runs every built-in preset of
+the machine's device types (`TT_TRAINING_DEVICE_TYPE=p150`) at its limits, and checks that the validation loss falls
+and that the model's `hf_config` matches its checkpoint: what a preset's limits claim is what it ran.
+
+| Preset | Mesh | `max_sequence_length` |
+|---|---|---|
+| `llama-3.1-8b-instruct/sft-p150-lora-1k`, `sft-p300-lora-1k`, `sft-p300x2-lora-1k` | one chip | 1024 |
+| `llama-3.1-8b-instruct/sft-p300x2-full-1k` | 4 chips, FSDP | 1024 |
+
+All of them run `memory_efficient` (gradient checkpointing).
+
 ## Bringing up a model
 
 A HuggingFace model of a type ttml doesn't build yet:
@@ -226,6 +326,9 @@ A HuggingFace model of a type ttml doesn't build yet:
 4. Register a model provider via `ttml.jobs.register_model_provider("<name>", ...)` from a plug-in, then fine-tune it:
    `python -m ttml.jobs recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT adapters and HF models
    from the same spec), resume and the training server come with it.
+5. Register the trainable model (`ttml.jobs.register_trainable_model`) and a preset (`ttml.jobs.register_preset`) for
+   each kind of hardware and method it trains on, from the plug-in, with the limits it was run at: a training server
+   deployed on that hardware offers it.
 
 ## The run
 

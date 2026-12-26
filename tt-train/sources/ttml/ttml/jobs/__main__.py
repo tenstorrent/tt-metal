@@ -8,7 +8,8 @@
 
 ``ttml.jobs.config`` describes the layout; the file is read as train.py reads its own (``${VAR}`` expanded, a
 relative path also looked up under ``tt-train/configs``). The config is checked before a device opens; progress goes
-to stdout. ``--plugin`` loads a plug-in
+to stdout. ``--preset <name>`` lays the file, a job, over a registered preset (``ttml.jobs.presets``), ``--list-models``
+lists the registered trainable models, and ``--list-presets`` lists the registered presets. ``--plugin`` loads a plug-in
 (``module`` or ``module:function``) whose components the config names, as ``$TTML_JOBS_PLUGINS`` and installed
 plug-in packages do (see ``ttml.jobs.plugins``).
 """
@@ -20,7 +21,7 @@ import sys
 from collections.abc import Mapping
 from typing import Optional, Sequence
 
-from . import JobCallback, TrainingJob, load_plugins
+from . import JobCallback, TrainingJob, apply_preset, load_plugins, presets, trainable_models
 from .config import _load_yaml_file
 
 
@@ -104,7 +105,12 @@ def load_config(path: str, max_steps: Optional[int] = None, output_dir: Optional
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ttml.jobs", description=__doc__.split("\n\n")[0])
-    parser.add_argument("config", help="YAML file in train.py's layout, with a strategy block (ttml.jobs.config)")
+    parser.add_argument(
+        "config", nargs="?", help="YAML file in train.py's layout, with a strategy block (ttml.jobs.config)"
+    )
+    parser.add_argument("--preset", default=None, help="lay the config, a job, over this registered preset")
+    parser.add_argument("--list-models", action="store_true", help="list the registered trainable models and exit")
+    parser.add_argument("--list-presets", action="store_true", help="list the registered presets and exit")
     parser.add_argument(
         "--max-steps", type=int, default=None, help="override training_config.max_steps (and drop num_epochs)"
     )
@@ -118,7 +124,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     load_plugins(args.plugin)
+    if args.list_models or args.list_presets:
+        if args.list_models:
+            for model in trainable_models():
+                print(f"{model.id} ({model.source})")
+        if args.list_presets:
+            for preset in presets():
+                print(
+                    f"{preset.name}: {preset.strategy}/{preset.method} on {preset.device_type}, {preset.model_id}; "
+                    f"max_sequence_length={preset.limits.max_sequence_length} ({preset.source})"
+                )
+        return 0
+    if args.config is None:
+        parser.error("a config is needed, unless --list-presets or --list-models")
     config = load_config(args.config, args.max_steps, args.output_dir)
+    if args.preset is not None:
+        config = apply_preset(args.preset, config)
     model_name = config["training_config"].get("model_source") or "model"
     job = TrainingJob([Progress(str(model_name))])
     try:

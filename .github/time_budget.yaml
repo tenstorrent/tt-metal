@@ -164,7 +164,7 @@ train:
     bh_galaxy: 20
   perf:
     bh_p100a_civ2_viommu: 70
-    bh_p150b_civ2: 265
+    bh_p150b_civ2: 310
   e2e_tier3:
     bh_sc1_high_power: 330
 

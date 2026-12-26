@@ -26,6 +26,10 @@ module of its own (``job``, ``callbacks``, ``config``, ``device``, ``checkpoint`
 - an optimizer: ``ttml.optimizers.register_optimizer``.
 
 Code outside ttml registers them as a plug-in, which ``load_plugins`` loads (see ``ttml.jobs.plugins``).
+
+A preset (``ttml.jobs.presets``) binds a registered trainable model to how it trains on a kind of hardware with a
+method: the config's mesh, components, and the limits it was run at. ``apply_preset(name, job)`` lays a job over one; a
+plug-in registers its own with ``register_trainable_model`` and ``register_preset``.
 """
 
 from .callbacks import JobCallback
@@ -48,6 +52,18 @@ from .model import (
     register_model_provider,
 )
 from .plugins import PluginError, load_plugins, registered_components
+from .presets import (
+    Preset,
+    TrainableModel,
+    apply_preset,
+    find_presets,
+    get_preset,
+    get_trainable_model,
+    presets,
+    register_preset,
+    register_trainable_model,
+    trainable_models,
+)
 from .strategies import JobStrategy, PreparedRun, register_strategy
 from .strategies.sft import LossContext, LossSettings, SFTSettings, register_loss
 
@@ -66,16 +82,26 @@ __all__ = [
     "ModelSettings",
     "PluginError",
     "PreparedRun",
+    "Preset",
     "RunSettings",
     "SFTSettings",
+    "TrainableModel",
     "TrainingJob",
+    "apply_preset",
     "dataset_provider_names",
     "export_training_checkpoint",
+    "find_presets",
+    "get_preset",
+    "get_trainable_model",
     "load_plugins",
+    "presets",
     "read_config",
     "register_dataset_provider",
     "register_loss",
     "register_model_provider",
+    "register_preset",
     "register_strategy",
+    "register_trainable_model",
     "registered_components",
+    "trainable_models",
 ]
