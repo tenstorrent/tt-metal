@@ -414,8 +414,13 @@ ttnn::Tensor transpose_impl(
             {TransposeOpDim::NW, TransposeOpDim::CW, TransposeOpDim::WH, tod_default_value},  // dim1=3
         };
 
-        output = detail::transpose_(
-            input_typecasted, transpose_dims[normalized_dim1][normalized_dim2], work_memory_config, pad_value);
+        const TransposeOpDim op_dim = transpose_dims[normalized_dim1][normalized_dim2];
+        // The HC kernels count their work from the padded shape and size the output from the logical shape, so rebuild
+        // an input with whole padding tiles first.
+        if (op_dim == TransposeOpDim::HC) {
+            input_typecasted = with_default_tile_padding(input_typecasted);
+        }
+        output = detail::transpose_(input_typecasted, op_dim, work_memory_config, pad_value);
     }
     output = initial_rank < 4u ? ttnn::squeeze_from_4D(output, initial_rank) : output;
     if (mx_via_bf16) {
