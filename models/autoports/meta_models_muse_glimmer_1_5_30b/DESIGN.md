@@ -295,7 +295,7 @@ adds about 2.4. Same bits as one-row steps at all positions tried, up to 1M (tes
 
 Off from 16:00Z on 2026-12-26 until the drafter had room for the blocks of 8 long contexts (DRAFT.md, Context K, V; tests/test_draft_groups.py, because texts stay right when only drafts are wrong).
 
-**32 rows: 16 groups of 2 (9 to 16 users), 8 groups of 4 (5 to 8 users). Bound on paper, 2026-12-26.** From the measured timeline of the 16-row program without speculation at 4K (5e8010d65c4: 16.59 ms, a full-attention layer 294.7 us;
+**32 rows: 16 groups of 2 (9 to 16 users), 8 groups of 4 (5 to 8 users). Bound on paper, 2026-12-26.** From the measured timeline of the 16-row program without speculation at 4K (5e8010d65c4: 16.59 ms, a sliding-window layer 294.7 us;
 8 rows 15.44 ms):
 
 | | 16 rows, measured | 32 rows, expected | why |
@@ -326,7 +326,7 @@ at 4K the margin is thin: the plain times are from before the root's change, whi
 Tests: tests/test_verify.py 32 (every row the bits of a one-row step, to 1M), tests/test_draft_groups.py 40 32:16 32:8 (drafts and residuals of a request as alone), tests/test_spec_deep.py (24 cases of 1 to 16 users,
 all texts the plain ones; 1.80 to 1.91 tokens per cycle with 10 and 16 users, 3.13 to 3.48 with 5 and 8). The lanes of 1 to 16 rows give the same logits and texts as before, 16 plain rows in 15.9 ms instead of 16.5 (the root, below).
 
-Against the bound, at 4K: the verify without sampler takes 22.0 ms (21 expected), a full-attention layer 381 us (395 expected); about 2.2 ms are outside the layers (0.6 assumed). What stood in the way: the helpers read their activations at the wrong
+Against the bound, at 4K: the verify without sampler takes 22.0 ms (21 expected), layer 1, a sliding-window one, 381 us (395 expected); about 2.2 ms are left for the longer reads of the 13 full-attention layers, the head (0.7 by DRAM alone) and the step's start and end (0.6 assumed). What stood in the way: the helpers read their activations at the wrong
 place (NaN in every row), and the norms' root polled and cleared 832 words per norm: looking at the last row only saves 1.4 ms with 32 rows and 0.3 with 16. L1: buffers of different phases share space, two users per prep core,
 the taps go to DRAM, the weight ring is 554 KB instead of 755. About 1.5 hours for the build, between the drafter's fixes; no estimate was written down before.
 Left: one drafter launch for 32 rows in place of two (about 2.3 ms; it needs a layout with twice the activations on the stream cores, 1.2 MB as it stands), and the prep cores computing Q, K, V of both users before the gates

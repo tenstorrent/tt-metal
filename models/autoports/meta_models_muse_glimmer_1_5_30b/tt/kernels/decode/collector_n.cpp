@@ -8,6 +8,12 @@
 namespace {
 uint32_t sync, n_act, n_out, n_att;
 uint64_t rect[2], all;
+// len bytes and then word f to the n cores of a rectangle. Linked: a multicast sets up its path first (~0.3 us), one of more than 16 KB for each
+// packet; so all of them and the word travel on one
+void cast(uint64_t to, uint32_t src, uint32_t dst, uint32_t len, uint32_t f, uint32_t n) {
+    noc_async_write_multicast(src, to | dst, len, n, true);
+    noc_async_write_multicast(f, to | f, 4, n);
+}
 // `tiles` per slice, to address dst of every strip core; `wide`: the slices the helpers need to every core; `together`: start when every
 // slice is in, because they land where a stream or a helper may still read
 void gather(uint32_t dst, uint32_t tiles, bool wide = false, bool together = false) {
@@ -25,13 +31,11 @@ void gather(uint32_t dst, uint32_t tiles, bool wide = false, bool together = fal
         n_out += n;
         *d::word(sync, d::F_COL) = n_out;
         if (HELP && wide && s >= d::WIDE) {
-            noc_async_write_multicast(buf + s * len, all | (dst + s * len), n * len, 109);
-            noc_semaphore_set_multicast(f, all | f, 109);
+            cast(all, buf + s * len, dst + s * len, n * len, f, 109);
             continue;
         }
         for (uint32_t r = 0; r < 2; ++r) {
-            noc_async_write_multicast(buf + s * len, rect[r] | (dst + s * len), n * len, 30);
-            noc_semaphore_set_multicast(f, rect[r] | f, 30);
+            cast(rect[r], buf + s * len, dst + s * len, n * len, f, 30);
         }
     }
 }
@@ -45,11 +49,7 @@ void gather_attention() {
     noc_async_writes_flushed();
     *d::word(sync, d::F_COLO) = n_att;
     for (uint32_t r = 0; r < 2; ++r) {
-        for (uint32_t o = 0; o < 32 * d::TB16; o += 16384) {
-            const uint32_t n = 32 * d::TB16 - o < 16384 ? 32 * d::TB16 - o : 16384;
-            noc_async_write_multicast(A_COL + o, rect[r] | (A_ACT_O + o), n, 30);
-        }
-        noc_semaphore_set_multicast(f, rect[r] | f, 30);
+        cast(rect[r], A_COL, A_ACT_O, 32 * d::TB16, f, 30);
     }
 }
 }  // namespace

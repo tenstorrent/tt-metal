@@ -7,6 +7,11 @@
 namespace {
 uint32_t n_act, n_out, n_att, marks = 1;
 uint64_t rect[2], all;
+// len bytes at a and then word f to the n cores of a rectangle, on one path (kernels/decode/collector_n.cpp)
+void cast(uint64_t to, uint32_t a, uint32_t len, uint32_t f, uint32_t n) {
+    noc_async_write_multicast(a, to | a, len, n, true);
+    noc_async_write_multicast(f, to | f, 4, n);
+}
 // `tiles` per slice, to arena unit `to`. together: start when every slice is in, because the slices land where some stream may still read
 void gather(uint32_t to, uint32_t tiles, bool together) {
     constexpr uint32_t GRP = 2;
@@ -22,21 +27,15 @@ void gather(uint32_t to, uint32_t tiles, bool together) {
         noc_async_writes_flushed();  // the counter's previous value has left
         n_out += GRP;
         *d::word(d::F_COL) = n_out;
-        const bool last = s + GRP == d::STREAMS;
-        for (uint32_t r = 0; r < 2; ++r) {
-            for (uint32_t o = 0; o < GRP * len; o += 16384) {
-                const uint32_t n = GRP * len - o < 16384 ? GRP * len - o : 16384;
-                noc_async_write_multicast(buf + s * len + o, rect[r] | (buf + s * len + o), n, 30);
-            }
-            if (!last) {
-                noc_semaphore_set_multicast(f, rect[r] | f, 30);
-            }
-        }
-        if (last) {  // a stream that has every slice may send its next one, to the same place here: not before both strips' data has left
+        const uint32_t a = buf + s * len;
+        if (s + GRP < d::STREAMS) {
+            cast(rect[0], a, GRP * len, f, 30);
+            cast(rect[1], a, GRP * len, f, 30);
+        } else {  // a stream that has every slice may send its next one, to the same place here: not before both strips' data has left
+            noc_async_write_multicast(a, rect[0] | a, GRP * len, 30);
+            cast(rect[1], a, GRP * len, f, 30);
             noc_async_writes_flushed();
-            for (uint32_t r = 0; r < 2; ++r) {
-                noc_semaphore_set_multicast(f, rect[r] | f, 30);
-            }
+            noc_async_write_multicast(f, rect[0] | f, 4, 30);
         }
     }
     d::mark(marks++);
@@ -50,11 +49,7 @@ void gather_queries() {
     const uint32_t f = SYNC + 16 * d::F_QALL, a = d::addr(d::Q);
     noc_async_writes_flushed();
     *d::word(d::F_QALL) = n_att + 1;
-    for (uint32_t o = 0; o < 32 * d::TB16; o += 16384) {
-        const uint32_t n = 32 * d::TB16 - o < 16384 ? 32 * d::TB16 - o : 16384;
-        noc_async_write_multicast(a + o, all | (a + o), n, 109);
-    }
-    noc_semaphore_set_multicast(f, all | f, 109);
+    cast(all, a, 32 * d::TB16, f, 109);
     d::mark(marks++);
 }
 // the attention output, 4 tiles from each head's prep core
@@ -67,11 +62,7 @@ void gather_attention() {
     noc_async_writes_flushed();
     *d::word(d::F_COLO) = n_att;
     for (uint32_t r = 0; r < 2; ++r) {
-        for (uint32_t o = 0; o < 32 * d::TB16; o += 16384) {
-            const uint32_t n = 32 * d::TB16 - o < 16384 ? 32 * d::TB16 - o : 16384;
-            noc_async_write_multicast(a + o, rect[r] | (a + o), n, 30);
-        }
-        noc_semaphore_set_multicast(f, rect[r] | f, 30);
+        cast(rect[r], a, 32 * d::TB16, f, 30);
     }
     d::mark(marks++);
 }
