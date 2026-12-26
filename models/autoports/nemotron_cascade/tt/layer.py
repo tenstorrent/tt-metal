@@ -96,6 +96,7 @@ def run(
     share_up=0,
     shared_tail=0,
     carry_expert=0,
+    grouped_shared=0,
     pipe_gather=0,
     reader_gather=0,
     relay_packet=0,
@@ -250,6 +251,12 @@ def run(
                 fp[20] = 2
         specs.update({i: (n, ttnn.bfloat16) for i, n in bf.items()})
         specs.update({i: (n, ttnn.float32) for i, n in fp.items()})
+        if grouped_shared:
+            assert not long_prompt and batch_router and shared_tail == 3
+            assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
+            assert not (lookahead or ablation is not None or carry_expert or sparse_exchange)
+            assert line_exchange == 8 and grouped_shared in (1, 2, 3)
+            specs[58] = (4, ttnn.bfloat16)
     reuse_up = full_columns and early_shared
     if dual_expert is None:
         dual_expert = int(reuse_up)
@@ -493,6 +500,8 @@ def run(
         if overlap_gate:
             assert long_prompt and batch_router and overlap_gate in (1, 2)
             defines.append(("OVERLAP_GATE", str(overlap_gate)))
+        if grouped_shared:
+            defines.append(("GROUPED_SHARED", str(grouped_shared)))
         if carry_expert:
             assert not long_prompt and shared_tail & 1 and carry_expert in (1, 2, 3)
             assert line_exchange == 8 and not lookahead and ablation is None

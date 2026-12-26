@@ -1,6 +1,73 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#ifdef GROUPED_SHARED
+// Each shared up column serves all valid blocks. CB58 is immutable after
+// publication and is consumed by the writer on another set of workers.
+inline void shared_projection(uint32_t core, uint32_t count, bool pad) {
+    constexpr uint32_t step = GROUPED_SHARED == 1 ? 1 : 2;
+    if (core < 30) {
+        cb_reserve_back(58, 4);
+        cb_wait_front(3, 84);
+        reconfig_data_format<SrcOrder::Reverse>(2, 3);
+        pack_reconfig_data_format(58);
+        for (uint32_t b = 0; b < count; b++) {
+            cb_wait_front(2, 90);
+            tile_regs_acquire();
+            matmul_init(2, 3);
+            for (uint32_t k = 0; k < 84; k++) {
+                matmul_tiles(2, 3, k, k, 0);
+            }
+            relu_tile_init();
+            relu_tile(0);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, 58);
+            tile_regs_release();
+            cb_pop_front(2, 90);
+        }
+        cb_pop_front(3, 84);
+        cb_push_back(58, 4);
+    }
+    if (core < 84) {
+        if (pad) {
+            cb_wait_front(15, 15);
+            cb_pop_front(15, 15);
+        }
+        cb_wait_front(15, 30);
+        pack_reconfig_data_format(20);
+        for (uint32_t b = 0; b < count; b++) {
+            if (b % step == 0) {
+                cb_wait_front(5, 90);
+            }
+            cb_wait_front(19, 1);
+            tile_regs_acquire();
+            reconfig_data_format_srca(19);
+            copy_init(19);
+            copy_tile(19, 0, 0);
+            cb_pop_front(19, 1);
+            reconfig_data_format<SrcOrder::Reverse>(5, 15);
+            matmul_init(5, 15);
+            for (uint32_t k = 0; k < 30; ++k) {
+                matmul_tiles(5, 15, k * step + b % step, k, 0);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(20, 1);
+            pack_tile(0, 20);
+            cb_push_back(20, 1);
+            tile_regs_release();
+            if ((b + 1) % step == 0 || b + 1 == count) {
+                cb_pop_front(5, 90);
+            }
+        }
+        cb_pop_front(15, 30);
+    }
+}
+#endif
+
 inline void prompt_compute(uint32_t core) {
 #ifdef LONG_PROMPT
     constexpr uint32_t blocks = LONG_PROMPT;
@@ -46,6 +113,12 @@ inline void prompt_compute(uint32_t core) {
 #endif
 #endif
     for (uint32_t g = 0; g < groups; g++) {
+#ifdef GROUPED_SHARED
+        if (g == shared_start) {
+            shared_projection(core, groups - g, pad);
+            break;
+        }
+#endif
 #ifdef LONG_PROMPT
         const uint32_t steps = count - 6 * g > 6 ? 6 : count - 6 * g;
         constexpr uint32_t ktiles = 15;

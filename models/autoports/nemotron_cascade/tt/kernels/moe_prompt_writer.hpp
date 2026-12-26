@@ -639,6 +639,66 @@ inline void distribute_input(uint32_t core, Words wave) {
     share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2));
 #endif
 }
+#ifdef GROUPED_SHARED
+inline void shared_exchange(uint32_t core, Words first, uint32_t count) {
+    constexpr uint32_t step = GROUPED_SHARED == 1 ? 1 : 2;
+    // The four normalized blocks occupy CB50 on workers 0..83. Their
+    // contiguous row order is exactly the order of the shared waves.
+    for (uint32_t b = 0; b < count; b++) {
+        const auto input = get_read_ptr(50) + 2048 * b;
+        if (core < 30) {
+            cb_reserve_back(2, 90);
+        }
+#if GROUPED_SHARED == 3
+        // Retire the previous product before writing into remote CB2.
+        barrier(core);
+        if (core < 84) {
+            push_column(core, input, 30, get_write_ptr(2));
+        }
+        barrier(core);
+#else
+        if (core < 30) {
+            pull_columns(core, input, 84, get_write_ptr(2));
+        }
+#endif
+        if (core < 30) {
+            cb_push_back(2, 90);
+        }
+    }
+    if (core < 30) {
+        cb_wait_front(58, 4);
+    }
+    // This also retires the alias of CB2 on every producer.
+    barrier(core);
+    if (core < 84) {
+        for (uint32_t b = 0; b < count; b++) {
+            auto wave = first + b * stride;
+            if (b % step == 0) {
+                cb_reserve_back(5, 90);
+                const auto from = get_read_ptr(58) + 2048 * b;
+                const auto to = get_write_ptr(5);
+                for (uint32_t i = 0; i < 30; ++i) {
+                    const uint32_t owner = (core + i) % 30;
+                    constexpr auto bytes = 2048 * step;
+                    noc_async_read(peer_addr(owner, from), to + bytes * owner, bytes);
+                }
+                noc_async_read_barrier();
+                cb_push_back(5, 90);
+            }
+            cb_reserve_back(19, 1);
+            rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
+            cb_push_back(19, 1);
+            cb_wait_front(20, 1);
+            rearrange(wave, get_read_ptr(20), get_write_ptr(16), 4, true);
+            cb_pop_front(20, 1);
+        }
+    }
+    barrier(core);
+    if (core < 30) {
+        cb_pop_front(58, 4);
+    }
+}
+#endif
 }  // namespace prompt_moe
 
 inline void prompt_writer(uint32_t core) {
@@ -723,6 +783,12 @@ inline void prompt_writer(uint32_t core) {
     cb_push_back(18, 1);
     for (uint32_t g = 0; g < plan[0]; ++g) {
         auto wave = plan + header + stride * g;
+#ifdef GROUPED_SHARED
+        if (g == list[96]) {
+            shared_exchange(core, wave, plan[0] - g);
+            break;
+        }
+#endif
         const uint32_t width = wave[0] * 15;
 #ifdef CARRY_EXPERT
         const auto column = list[g + 1] >> 8;
