@@ -1,4 +1,4 @@
-**Status:** current item: serve build b4 with speculation, all short checks | started: 2026-12-26T05:43Z | next: 8-row attention tiles, accuracy at 131K, gated evals | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
+**Status:** current item: wrong text in build b4 (speculation, 4 users far into their contexts) | started: 2026-12-26T06:03Z | next: 8-row attention tiles merged, then serve build b5 with all short checks | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
