@@ -16,6 +16,8 @@ struct TransposeParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     float pad_value = 0.0f;
     bool output_mem_config_is_explicit = false;
+    // Part of the cache key so a cached block program is never reused under a tighter L1 budget.
+    bool allow_hc_tiled_blocks = false;
 };
 
 struct TransposeInputs {
