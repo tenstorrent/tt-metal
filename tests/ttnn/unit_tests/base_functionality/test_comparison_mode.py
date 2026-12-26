@@ -177,6 +177,27 @@ def test_data_movement_goldens_cover_unsigned_inplace_fold_and_tied_sort():
     assert torch.equal(comparison_config.mask, torch.tensor([False, False, True, True]))
 
 
+def test_repeat_golden_accepts_binding_arguments():
+    golden = ttnn.get_golden_function(ttnn.repeat)
+    tensor = torch.tensor([[1, 2], [3, 4]])
+    expected = torch.tensor([[1, 2, 1, 2], [3, 4, 3, 4]])
+
+    assert torch.equal(golden(tensor, [2]), expected)
+    assert torch.equal(golden(tensor, repeat_dims=[2]), expected)
+    assert torch.equal(golden(input_tensor=tensor, repeat_dims=[2]), expected)
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [({}, [5, 7]), ({"reduce": None}, [5, 7]), ({"reduce": "add"}, [10, 7]), ({"reduce": "multiply"}, [30, 7])],
+)
+def test_scatter_golden_honors_reduction(kwargs, expected):
+    golden = ttnn.get_golden_function(ttnn.scatter)
+    result = golden(torch.tensor([2, 7]), 0, torch.tensor([0, 0]), torch.tensor([3, 5]), **kwargs)
+
+    assert torch.equal(result, torch.tensor(expected))
+
+
 def test_addmm_golden_ignores_invalid_addend_shape_when_beta_is_zero():
     invalid_addend = torch.zeros(8, 8)
     mat1 = torch.arange(16, dtype=torch.float32).reshape(4, 4)
