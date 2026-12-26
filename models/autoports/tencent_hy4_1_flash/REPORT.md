@@ -359,6 +359,10 @@ of single rows:
 | 2300 | 0.9 | 4 seeds | 196 (190-209) | 206 (196-223) | 205 (195-219) |
 | 2300 | greedy | 1 | 195 | 205 | 203 |
 
+Changes between all five programs (one user, 16 users, prefill, pass, drafter): 40 of 40 without a differing logit (1226_145306). A stop of the boards in a test of
+single stages (14:39Z and again 14:59Z, dump dfly_1226_150003) came from the test: it cut the one-user program inside a layer, whose readers then wait for an item that
+is not there; complete programs end with a layer. Before it goes into the server: 20 repeated starts, then soak and session.
+
 One text only; the acceptance here (2.62 and 2.70 tokens a round with 3 drafts) is that of the four texts (2.67 and 2.65). Planned setting: 3 drafts.
 
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
