@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
+from accounting import counters
 from prepare import HERE, TASKS
 from relay import relay
 from trials import jobs, trial
@@ -125,6 +126,8 @@ def run(args):
                 "CASCADE_WEIGHT_CACHE",
                 "CASCADE_DIAG_B16",
                 "CASCADE_PROFILE_PREFILL",
+                "CASCADE_PROFILE_PREFILL_EVENTS",
+                "CASCADE_PROFILE_DECODE",
             )
             if k in os.environ
         },
@@ -153,6 +156,8 @@ def run(args):
         ):
             raise RuntimeError("Reply logging or streaming is incomplete")
         before = snapshot(args, "before")
+        initial = counters(args.counts.parent)
+        begin = time.perf_counter_ns()
         start = time.monotonic()
 
         def attempt(item):
@@ -179,10 +184,22 @@ def run(args):
         with ThreadPoolExecutor(max_workers=args.users) as executor:
             results = list(executor.map(attempt, enumerate(tasks)))
         elapsed = time.monotonic() - start
+        end = time.perf_counter_ns()
+        final = counters(args.counts.parent)
+        if initial.keys() != final.keys():
+            raise RuntimeError("Counters changed during evaluation")
+        delta = {k: final[k] - initial[k] for k in final}
         after = snapshot(args, "after")
     (args.out / "summary.json").write_text(
         json.dumps(
-            dict(seconds=elapsed, host_steps=after[0] - before[0], steps=after[1] - before[1], results=results),
+            dict(
+                seconds=elapsed,
+                period_ns=[begin, end],
+                prefill_counters=delta,
+                host_steps=after[0] - before[0],
+                steps=after[1] - before[1],
+                results=results,
+            ),
             indent=2,
         )
     )

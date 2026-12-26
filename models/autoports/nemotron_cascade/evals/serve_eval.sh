@@ -28,6 +28,9 @@ with socket.socket() as sock:
     sock.bind(("127.0.0.1", 8394))
 PY
 printf 'server %s\nharness %s\nstarted %s\n' "$server_rev" "$harness" "$(date -u +%FT%TZ)" > evaluator.txt
+# The recorder writes buffered event records without new device fences.
+export CASCADE_PROFILE_DECODE=1 CASCADE_PROFILE_PREFILL=1
+suites=("$@")
 bash "$model/serving/serve.sh" --prefix &
 server=$!
 cleanup() {
@@ -40,6 +43,13 @@ cleanup() {
     wait "$server" || shutdown=$?
     printf 'server_exit %d\nfinished %s\n' "$shutdown" "$(date -u +%FT%TZ)" >> evaluator.txt
     if (( shutdown != 0 && shutdown != 130 && rc == 0 )); then rc=$shutdown; fi
+    # Parse only after the event stream has flushed. One trace can cover
+    # multiple suites, each delimited by its own monotonic timestamps.
+    for suite in "${suites[@]}"; do
+        if [[ -s "$suite/score.json" ]]; then
+            "$python" "$here/accounting.py" "$suite" > "$suite/accounting.json" || rc=1
+        fi
+    done
     exit "$rc"
 }
 trap cleanup EXIT
