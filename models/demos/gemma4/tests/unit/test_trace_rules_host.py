@@ -751,6 +751,59 @@ def test_single_user_call_widths_trim_and_pieces():
         assert all(r == w for w, r in pieces[:-1]), "only the last piece is padded"
         assert all(w % 128 == 0 and w <= 4096 or w % 4096 == 0 for w, _ in pieces), "chunk walks or bucket widths"
         assert all(gemma4_padded_prefill_len(w) == w or w % 4096 == 0 for w, _ in pieces), "no new program width"
+    # min_piece_align (HMA 2x block unification / pair-sharded global layers with 256-token logical blocks):
+    # 192 rows after 1280 cached splits 128+64 at align=128 (without 256 bucket), but at align=256 piece 2 would
+    # start at 1408 (% 256 != 0).
+    assert plan_prefill_pieces(192, 1024, 4096, 1280, buckets=(), min_piece_align=128) == [(128, 128), (128, 64)]
+    assert plan_prefill_pieces(192, 1024, 4096, 1280, buckets=(), min_piece_align=256) is None
+    assert plan_prefill_pieces(3000, 4096, 4096, big, min_piece_align=256) == [(2048, 2048), (1024, 952)]
+    for rows in range(1, 10000, 97):
+        width = gemma4_padded_prefill_len(rows)
+        pieces = plan_prefill_pieces(rows, width, 4096, big, min_piece_align=256)
+        if pieces is None:
+            continue
+        assert sum(r for _, r in pieces) == rows
+        assert all(r % 256 == 0 for _, r in pieces[:-1]), "every non-final piece keeps later offsets 256-aligned"
+
+
+def test_resume_alignment_and_mixin_prefill_block_sizes_with_pair_shard(monkeypatch):
+    """ChunkedPrefillPageTableGuardMixin._prefill_page_table_block_sizes includes the KV_PAIR factor on both
+    Gemma4Generator and Gemma4ForCausalLM, and resume_alignment computes LCM(SDPA_CHUNK_ALIGN, *sizes)."""
+    from types import SimpleNamespace
+
+    from models.demos.gemma4.tt.generator import ChunkedPrefillPageTableGuardMixin, resume_alignment
+
+    assert resume_alignment([]) == 128
+    assert resume_alignment([64, 128]) == 128
+    assert resume_alignment([128, 256]) == 256
+
+    class _Dummy(ChunkedPrefillPageTableGuardMixin):
+        pass
+
+    dummy = _Dummy()
+    # Two layers at TP=4: layer 0 sliding (128-token pages), layer 1 global pair-sharded (128-token device pages -> 256 logical).
+    mc = SimpleNamespace(tp=4)
+    attn0 = SimpleNamespace(mesh_config=mc, config=SimpleNamespace(head_dim=256, num_key_value_heads=4))
+    attn1 = SimpleNamespace(mesh_config=mc, config=SimpleNamespace(head_dim=512, num_key_value_heads=2))
+    dummy.model = [
+        SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=attn0), SimpleNamespace(self_attn=attn1)],
+            _kv_pair_shard_layers={1},
+        )
+    ]
+    k0 = SimpleNamespace(shape=(8, 1, 128, 256))
+    k1 = SimpleNamespace(shape=(8, 1, 128, 512))
+    kv_cache = [[k0, k0], [k1, k1]]
+
+    monkeypatch.setenv("GEMMA4_KV_PAIR_SHARD", "1")
+    sizes = dummy._prefill_page_table_block_sizes(kv_cache)
+    assert sizes == [128, 256]
+    assert resume_alignment(sizes) == 256
+
+    monkeypatch.setenv("GEMMA4_KV_PAIR_SHARD", "0")
+    sizes_no_pair = dummy._prefill_page_table_block_sizes(kv_cache)
+    assert sizes_no_pair == [128, 128]
+    assert resume_alignment(sizes_no_pair) == 128
 
 
 def test_ladder_and_continuation_tails_cover_the_knobs_lengths(monkeypatch):
