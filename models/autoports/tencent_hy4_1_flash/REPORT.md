@@ -126,5 +126,15 @@ rows for every adder, 4.6e-4 of the pairs at 128 tokens, so about one silent err
 | GPQA-10 (run gpqa10_a), about 7.5 min | 10/10, 95 % Wilson interval 72-100; 92,658 tokens, no request error, 0 % of the decode steps sampled on the host |
 | Scan of the replies | three Chinese words in English reasoning, each with the right meaning: the model's own mixing of languages, not corrupted output |
 
-Open defect: requests alone run in the one-user program, together in the 16-user program. Whether the four differences are only rounding
-(random token prompts have nearly flat distributions) or a fault is being measured (serve/checks/pair.py: probabilities, not tokens).
+Requests alone run in the one-user program, together in the 16-user program. serve/checks/pair.py (05:39Z, build 98a63377b1b) compares
+their probabilities on 13 prompts, 64 tokens each or up to the first difference:
+
+- The same request twice in a full batch: equal in all 13 cases, tokens and 20 best log probabilities.
+- KL between the two programs 0.000-0.049 mean per case, the size of each program's own distance to fp32.
+- 5 cases take another token at some point. In 4 the two best tokens were 0.07-0.19 nats apart, about as much as the programs differ there.
+- In one (mixed4k cut at 2500, token 20) the leading token was ahead by 1.84 and moved by 2.01, KL 1.0. Such single positions exist in the
+  host's simulation of the number formats alone too (KL above 0.5 at 0.05-0.5 % of the positions of code and reason, up to 3.5); here it was
+  1 of about 640. That fits rounding that tips the choice of an expert or group, but is not shown for this position: fp32 on the same
+  context is still to be made.
+
+Known limit until then, and the check stays as it is and FAILS: a greedy reply can differ with whether other requests run at the same time.

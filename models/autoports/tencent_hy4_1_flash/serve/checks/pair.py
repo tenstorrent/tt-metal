@@ -71,6 +71,12 @@ async def run(a):
                 two.append(await ask(http, a.port, ids, a.tokens))
             result[k] = dict(compare(solo[k], two[0]), batch_repeats=two[0] == two[1])
             print(k, json.dumps(result[k]), flush=True)
+            if a.ids and "first_difference" in result[k]:  # both have the same tokens up to there: for the fp32 reference
+                at = result[k]["first_difference"]
+                own = [int(t.rsplit(":", 1)[1]) for t in solo[k][0]]
+                Path(a.ids).mkdir(parents=True, exist_ok=True)
+                name = Path(a.ids) / k.replace(" ", "_")
+                name.with_suffix(".json").write_text(json.dumps(dict(ids=list(ids) + own[:at], alone=solo[k][1][at], batch=two[0][1][at])))
         stop.set()
         for t in fill:
             t.cancel()
@@ -82,6 +88,7 @@ def main():
     ap = args(__doc__)
     ap.add_argument("--tokens", type=int, default=64)
     ap.add_argument("--texts", nargs="*", default=[], help="npz files with ids")
+    ap.add_argument("--ids", help="folder: context and both distributions of every first difference")
     ap.add_argument("--cuts", nargs="*", type=int, default=[300, 1000, 2500])
     a = ap.parse_args()
     report(a, asyncio.run(run(a)))
