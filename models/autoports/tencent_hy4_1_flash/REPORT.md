@@ -51,3 +51,8 @@ Accuracy at 32K against fp32 (the assistant's tokens):
 | 8192-16383 | 57 | 0.036 | 0.161 | 94.7 |
 | 16384-32767 | 489 | 0.022 | 0.092 | 94.1 |
 | 32768-33151 | 383 | 0.018 | 0.073 | 95.8 |
+
+## API parameter tests, first server build (2026-12-26 03:00Z, server started from commit 41ae96b7858)
+
+22 of 22 passed in 533 s, none waived (suite commit b823d3c0b83b, thinking off in the test requests only; 16-user steps run row by
+row, prompts through decode). To be repeated on the final build. Log: work/serve/8000/api_first_build.log.
