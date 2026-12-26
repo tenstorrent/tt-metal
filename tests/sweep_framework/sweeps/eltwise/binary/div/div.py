@@ -99,7 +99,7 @@ def run(
             partial(torch_random, low=-100, high=100, dtype=torch.float32), input_b_dtype
         )(input_shape)
 
-    torch_output_tensor = torch.div(torch_input_tensor_a, torch_input_tensor_b)
+    torch_output_tensor = torch.div(torch_input_tensor_a, torch_input_tensor_b, rounding_mode=rounding_mode)
 
     input_tensor_a = ttnn.from_torch(
         torch_input_tensor_a,
@@ -122,6 +122,7 @@ def run(
         input_tensor_a,
         input_tensor_b,
         fast_and_approximate_mode=fast_and_approximate_mode,
+        rounding_mode=rounding_mode,
         memory_config=output_memory_config,
     )
     output_tensor = ttnn.to_torch(output_tensor)

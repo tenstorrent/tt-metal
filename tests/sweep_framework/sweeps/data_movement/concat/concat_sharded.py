@@ -306,7 +306,7 @@ def run(
             use_height_and_width_as_shard_shape=False,
         )
         input_mem_config_b = ttnn.create_sharded_memory_config(
-            shape=concat_specs["shape1"],
+            shape=concat_specs["shape2"],
             core_grid=ttnn.CoreGrid(x=concat_specs["num_cores2"][1], y=concat_specs["num_cores2"][0]),
             strategy=ttnn.ShardStrategy.WIDTH,
             orientation=ttnn.ShardOrientation.ROW_MAJOR,
@@ -325,7 +325,11 @@ def run(
         output_mem_config = ttnn.create_sharded_memory_config(
             shape=shape_list,
             core_grid=ttnn.CoreGrid(x=concat_specs["num_cores1"][1], y=concat_specs["num_cores1"][0]),
-            strategy=ttnn.ShardStrategy.BLOCK,
+            strategy={
+                ttnn.TensorMemoryLayout.BLOCK_SHARDED: ttnn.ShardStrategy.BLOCK,
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED: ttnn.ShardStrategy.HEIGHT,
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED: ttnn.ShardStrategy.WIDTH,
+            }[output_mem_config.memory_layout],
             orientation=ttnn.ShardOrientation.ROW_MAJOR,
             use_height_and_width_as_shard_shape=False,
         )
