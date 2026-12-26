@@ -1,8 +1,8 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
 Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. In the backend since 6fa4716d2b4, **off by default**
-(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until the pass is measured on own_swe32k, the groups on own_quantum are compared, and soak
-and server session with the final build have passed.
+(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until the groups on own_quantum are compared, and soak and server session with the final build
+have passed.
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -569,7 +569,7 @@ So in these slots there is no sign of a fault in either program. It does not rul
 - The device figures of the first fp32 table are lower bounds (256 best logits, the rest as one class). The second table has full logits.
 - 7 steps of the one-user program and 8 of the pass are above 1 where variant A is not. The boards' arithmetic may be the reason; not shown.
 - 16 users have fp32 figures at the six steps only.
-- The three slots end at 1,801 tokens. Past 2048, where the choice of groups starts and jumps are six times as frequent, nothing here is compared with fp32; own_swe32k takes that place (`tests/test_spec_long.py`).
+- The three slots end at 1,801 tokens. Past 2048, where the choice of groups starts and jumps are six times as frequent, nothing here is compared with fp32; own_swe32k takes that place (next section).
 
 **4. Every program on every program's state** (b6fbb399d68, `1226_164920_spec.log`, PASS; the 16-user program's sums of routing scores are exact again in this build). The difference goes with the state, not the program:
 
@@ -598,6 +598,25 @@ Mean KL 2.37 between states and 0.66 between programs; at 35 steps the state cou
   No difference between these is outside its 95 % interval (+-0.05 to 0.08). 19 steps are above 1 in all five.
 
 So the jumps are small rounding differences in the state that these texts magnify in the middle layers, not wrong rows and not a wrong step. Not covered: which positions the attention used at the 80 steps, and fp32 past 2048 on these texts.
+
+### The pass on a long agent text of the model's own (own_swe32k, 3e0a69de436, `1226_172035_spec.log`)
+PASS (`tests/test_spec_long.py`). 36,864 tokens in passes of 4 and 5 rows in turns; scored are the positions whose next token the model wrote. Run 1: from position 0. Run 2: 16,384 tokens by prefill in calls of 2048, as the
+server gives them, passes from there on. One user: decode from position 0 (`1226_164659_own32k_decode.log`, build fd5149841c9), at the same positions. Bounds, set before the run: KL at most 0.020, top-1 at least
+95.0, KL at most 0.0005 above one user's.
+
+| Run, positions | n | pass: KL, top-1 | above 0.3 / 1 / 3 | one user: KL, top-1 | above 0.3 / 1 / 3 | pass less one user |
+|---|---|---|---|---|---|---|
+| **1, all** | 17,509 | **0.00829, 97.36** | 33 / 1 / 0 | 0.00818, 97.38 | 26 / 0 / 0 | **+0.00011 (+-0.00020)** |
+| 2048-8192 | 274 | 0.00630, 97.45 | 1 / 0 / 0 | 0.00504, 98.18 | 0 / 0 / 0 | +0.00127 (+-0.00260) |
+| 8192-16384 | 1,415 | 0.00622, 96.68 | 0 / 0 / 0 | 0.00635, 97.03 | 0 / 0 / 0 | -0.00013 (+-0.00057) |
+| 16384-24576 | 6,777 | 0.00919, 97.08 | 12 / 1 / 0 | 0.00908, 97.03 | 10 / 0 / 0 | +0.00011 (+-0.00039) |
+| 24576-30720 | 5,273 | 0.00927, 97.23 | 13 / 0 / 0 | 0.00931, 97.14 | 13 / 0 / 0 | -0.00005 (+-0.00027) |
+| 30720-36863 | 3,770 | 0.00622, 98.28 | 7 / 0 / 0 | 0.00592, 98.41 | 3 / 0 / 0 | +0.00031 (+-0.00040) |
+| **2, all** | 15,820 | **0.00846, 97.40** | 28 / 1 / 0 | 0.00840, 97.40 | 26 / 0 / 0 | **+0.00006 (+-0.00021)** |
+
+- Largest single KL: pass 1.48 (position 22,680; one user 0.81) in run 1 and 1.18 (34,661; 0.93) in run 2; one user 0.93. Between the two programs: mean 0.0012, largest 0.46.
+- The pass behind the prefill less the pass from 0, same positions: -0.00005 (+-0.00023). Against the one-user step behind the same prefill (1,122 positions from 16,384 on): 0.00000 (+-0.00027).
+- One text. Below 8192 it has only 274 scored positions; that range rests on the four own_* texts. The drafter did not run here, so this says nothing about acceptance or speed.
 
 ### Bound for the window attention (on paper, nothing built)
 Stamps, us after the item's input: one-user step layer 6 at position 1000 (`1226_014948_dec.log`), pass with 4 rows layer 40 (`1226_140943_spec.log`). No stamps with one row exist yet; up to 4 rows
