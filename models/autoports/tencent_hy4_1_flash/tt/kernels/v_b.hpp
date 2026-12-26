@@ -302,7 +302,7 @@ void item(const Job& J) {
                 }
             }
             if (c.fin) {
-                lists(m, c, B, tag(J.seq, m.rel), q[s]);
+                lists(m, c, B, LISTED | tag(J.seq, m.rel), q[s]);
                 todo &= ~(1u << s);
             } else {
                 count_again(m, c, q[s]);

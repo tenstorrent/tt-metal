@@ -180,6 +180,10 @@ void item(const Job& J) {
     }
     W(B + UQ + QTAG)[0] = J.seq;
     (void)W(B + UQ + QTAG)[0];
+    // Words of the lists before may lie where the histograms end, and a word of a list can have any value. No list can come in behind this:
+    // those of the item before have all been waited for; no histogram before it: the cores make them from the query
+    for (uint32_t r = 0; r < u.cores; ++r) W(B + HIN + r * 1024 + 1020)[0] = 0;
+    (void)*W(B + HIN + u.cores * 1024 - 4);
     for (uint32_t r = 0; r < u.cores; ++r) noc_async_write_one_packet(B + UQ, at(u.xy[r], arg(A_VB) + Q + me * QS), QTAG + 4);
     uint32_t cand, need;
     u.cut(cand, need);
@@ -189,7 +193,7 @@ void item(const Job& J) {
     uint32_t mineG[CAP], k = 0;
     for (uint32_t r = 0; r < u.cores; ++r) {
         volatile tt_l1_ptr uint32_t* s = src(r) + SELS / 4 - 4;  // header, behind the list
-        wait_eq((uint32_t)(s + 3), tag(J.seq, r));
+        wait_eq((uint32_t)(s + 3), LISTED | tag(J.seq, r));
         const uint32_t ns = s[0], na = s[1];
         s -= s[2] / 4;
         for (uint32_t i = 0; i + 4 <= ns; i += 4) {

@@ -22,6 +22,10 @@ constexpr uint32_t CHUNK = 96, CAPT = K * CHUNK, RINGP = 24, ADRP = 8;      // b
 constexpr uint32_t OFFB = 0x40000000;                                       // bucket tiles hold OFFB + 2 x bucket (a plain float for the packer)
 constexpr uint32_t GID = 0x7FFFF;  // a group in the pool; above it K cores keep batch * 64 + word
 constexpr uint32_t tag(uint32_t seq, uint32_t k) { return seq << 6 | k; }
+// The end of a core's list. Histograms land at the same place before the list does, and two counts can equal tag() (from item 1024 on: r and
+// 1). A count is at most CHUNK * 64, so they never have the top bit
+constexpr uint32_t LISTED = 0x80000000;
+static_assert(CHUNK * 64 < 0x8000);
 // common runtime args from V_ARG0 on. KEYS: bytes per bank and layer of the keys
 enum Arg : uint32_t { A_VB, A_VU, A_VL, A_CHIP, A_KEY, A_KEYS, A_PT, A_KXY, A_UXY = A_KXY + K, A_LXY = A_UXY + U, A_PART = A_LXY + 2, A_VK, A_END };
 struct Job { uint32_t seq, sub; const volatile uint32_t *pos, *slot; };     // seq from 1, never the same again; pos -1: row not in use
