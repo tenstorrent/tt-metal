@@ -42,6 +42,11 @@ elif [[ $1 != --host-sampling ]]; then
 fi
 export VLLM_PLUGINS=tt,tt_model_registry MESH_DEVICE=P300x2 TT_METAL_TRACE_ALLOC_TRACKING=1
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false
+# The qualification runs and the normal endpoint collect the same
+# timing and union counters. No prompts or generated text in these files.
+export CASCADE_PROFILE_DECODE=${CASCADE_PROFILE_DECODE:-1}
+export CASCADE_PROFILE_PREFILL=${CASCADE_PROFILE_PREFILL:-1}
+export CASCADE_PROFILE_PREFILL_EVENTS=${CASCADE_PROFILE_PREFILL_EVENTS:-1}
 export CASCADE_SAMPLING_COUNTS="$PWD/sampling_counts.bin"
 export TT_MODEL_CLASS_OVERRIDES="TTNemotronHForCausalLM=models.autoports.nemotron_cascade.$class"
 worker_l1=$("$root/python_env/bin/python" -c "import ttnn; print(ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024)" | grep -E '^[0-9]+$' | tail -1)

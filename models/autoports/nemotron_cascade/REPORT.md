@@ -1,4 +1,4 @@
-Current item — retire expert output tiles at their sole next writer | 2026-12-26T21:02:36Z | Next — verify joint page schedules | B1 32768 DRAM 67.00%
+Current item — enable multipage expert relay and matching server counters | 2026-12-26T21:06:25Z | Next — validate partial and full prompt schedules | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1483,3 +1483,16 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * Pre-fix ac29ac04559 at T256 E1 returned 53932 differing values of 344064 at the first comparison, maximum .00140381 at row 94. 593dbd9d5c1 at 191 active rows differed on 10943 of 513408, maximum .000320435 at row 94. 8.003 and 9.002 s. Both use the same unprotected cross-row scratch space as 30ebb80dcd1. Keep the full trace and partial-page exactness checks for 96068529dcf.
 * Estimate .30 h plus .07 h device. The long T1024 path spends up to 322141 cycles on the final rendezvous over 54 waves. That is 5.49 ms across 23 layers including skew. Only the previous neighbor in the five-worker ring and the local owner write into the retired space. Notify the neighbor as soon as the last local down result is copied. Wait for a single matching permission from the next worker before sending. Each wave still has the full up retirement barrier. It protects the two input staging windows and guarantees at most one outstanding permission. Keep the global retirement for the final wave, before starting TP. At one microsecond per replaced global barrier with .2 µs peer cost this would gain .98 ms at T1024 plus possible reduction of skew. Reject on any deviation from T128 or from the first marked pass.
+
+### Joined expert schedules
+
+* 96068529dcf at 21:02:05 and 21:04:49 UTC. 164.037 + 63.023 s. The corrected input staging passed all T128 comparisons, including 1, 32, 33, 64, 65, 96, 97 and 128 live rows. Both precisions, both routing distributions, 3 layers, four schedules. T256, T512, T1024, 5 layers, two distributions and 17 combinations of length and schedule, all ranks exact against independent T128 pieces, then exact in trace. Timings are estimates over 23 layers from the mean of 3 or 5 independent medians. Each cell is varied / repeated in ms.
+
+| Length | Control | Local relays and gathering | Plus early scatter | Plus packed rank | Rank repeat, separate job | Plus early first prefix |
+|---|---|---|---|---|---|---|
+| 256 | 46.698 / 16.757 | 40.943 / 14.643 | 40.857 / 13.618 | 40.587 / 13.412 | 40.635 / 13.378 | 40.437 / 13.321 |
+| 512 | 58.815 / 29.829 | 50.421 / 25.207 | 49.335 / 23.075 | 48.766 / 22.660 | 48.843 / 22.663 | 48.491 / 22.538 |
+| 1024 | 71.756 / 42.929 | Already in control | 68.860 / 39.106 | 68.312 / 38.508 | 68.240 / 38.529 | 67.694 / 38.231 |
+
+* Keep all four changes on multipage prompt lengths. Aggregate gains of 6.26/10.32/4.06 ms. Early first prefix alone saved .198/.353/.547 vs .60/.90/1.42 projected. On single-page lengths BF16 36.445/14.105 original to 37.586/8.077 with separate lists, staging and packed rank. Tail precision analog 31.905/13.550 to 33.295/7.825. Exactly one of the three sampled layers uses mixed weights here. Await full-layer timings before selecting single-page defaults.
+* Set profiling counters on in the default launcher to match qualification settings. The timing and union files contain monotonic timestamps, step, bucket, count and traffic fields. At the 4fd3de21cf2 solo rate and three 16-byte timing events plus one 31-byte union per step, estimated 60 MB/h. The earlier estimate of .2% throughput cost is preferable to testing a different server configuration. Estimate .10 h setup. 7de4c0acb06 offline compile passed, peer release remains experimental.
