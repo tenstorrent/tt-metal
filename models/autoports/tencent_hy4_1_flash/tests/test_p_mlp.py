@@ -39,7 +39,7 @@ def one(m, layer, T, text, cap):
     print(f"RES --- layer {layer}, {text}, {T} tokens", flush=True)
     wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
     down = F.dram(m, F.shared_down(layer), 16384)
-    f = F.Frame(m, T, cap=cap)
+    f = F.Frame(m, T, cap=cap, parked=True)  # as in the chain
     f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
     M = F.Mlp(f, layer, off)  # programs name the block they run on, so it is filled in place below
     mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
@@ -150,4 +150,4 @@ def look(name, f, M, gold, T):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    main([int(x) for x in a[0].split(",")], [int(x) for x in a[1].split(",")], a[2].split(","), int(a[3]) if len(a) > 3 else 64)
+    main([int(x) for x in a[0].split(",")], [int(x) for x in a[1].split(",")], a[2].split(","), int(a[3]) if len(a) > 3 else None)
