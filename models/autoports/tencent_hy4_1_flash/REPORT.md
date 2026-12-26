@@ -102,6 +102,18 @@ By users and prompt length on real text, 256 tokens each at temperature 0.9 (`se
 
 First token at 128/128: about 60 of the 81 ms are the chunk on the boards, 7.6 the last prompt token through decode, about 11 the host.
 
+The same build without the drafter, 21:10-21:20Z, same host load (first token cold / cached in s; drafter's figures from the table above):
+
+| Users | Prompt | Tokens/s per user without | with the drafter | First token without | with |
+|---|---|---|---|---|---|
+| 1 | 128 random / 128 out | 156.5 | 254.8 | 0.089 | 0.083 |
+| 1 | 128 | 155.3 | 214.8 | 0.084 / 0.083 | 0.102 / 0.093 |
+| 1 | 4096 | 158.6 | 232.3 | 0.568 / 0.138 | 0.572 / 0.161 |
+| 1 | 32768 | 160.0 | 217.8 | 5.07 / 0.188 | 5.14 / 0.203 |
+| 1 | 131072 | 159.9 | 230.9 | 23.55 / 0.322 | 23.89 / 0.433 |
+| 2 | 4096 | 87.3 | 110.3 in turns (without the server; `HY41_SPEC_USERS=2`, not served yet) | 0.86 / 0.220 | - |
+| 3 / 4 / 6 | 4096 | 79.9 / 73.6 / 59.2 | not used | 1.17 / 1.45 / 2.47 | - |
+
 ## 4. Accuracy
 
 Bounds, set before the comparison they decide: over the four own_* texts (12,050 tokens, 11,188 written by the served model) KL mean at most 0.020, top-1 at least 95.0, and from
