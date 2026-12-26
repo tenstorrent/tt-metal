@@ -295,7 +295,7 @@ def codes_path(l, recipe=RECIPE):
 def run(layers):
     ck = hy_ref.Checkpoint()
     os.makedirs(f"{OUT}/{RECIPE}", exist_ok=True)
-    json.dump(dict(OPT, recipe=RECIPE), open(f"{OUT}/{RECIPE}/recipe.json", "w"))
+    json.dump(dict(OPT, recipe=RECIPE, calibration=CALIB), open(f"{OUT}/{RECIPE}/recipe.json", "w"))
     for l in layers:
         p, t0 = codes_path(l), time.time()
         if os.path.exists(p):

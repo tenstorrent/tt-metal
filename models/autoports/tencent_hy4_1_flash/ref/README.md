@@ -185,11 +185,15 @@ KL goes about with this energy):
 | 2 | 0.370 | 0.475 | 0.365 |
 | 5 | 0.487 | 0.672 | 0.480 |
 | 11 | 0.374 | - | - |
+| 20 | 0.746 | - | - |
+| 30 | 0.556 | - | - |
+| 41 | 0.436 | - | - |
 
-Per text, calibrated on the replies: 0.32 to 0.49, except own_bio on layer 5 (0.713). Text of the same kind as the test text is worth more than
-three times as much other text. Expected KL therefore about 0.0169 - 0.015 x (1 - 0.41) = **about 0.008**, above the 0.003 that would have
-stopped the work. Layers above 11 are not in the table yet, and calibration and test text came from the same eval here, which the shipped
-weights will not.
+Per text, calibrated on the replies: 0.32 to 0.60, except own_bio on layer 5 (0.713) and all four on layer 20 (0.70 to 0.79). Text of the same
+kind as the test text is worth more than twice as much other text (layers 2 and 5). Mean ratio of the six layers 0.50, so the expected KL is
+0.0169 - 0.015 x 0.50 = **about 0.0095** (the first estimate, 0.008, rested on layers 2, 5 and 11 only). It counts every layer the same, which
+is not measured. The gain stays above the 0.003 that would have stopped the work. Calibration and test text come from the same eval here;
+the shipped weights will not have that advantage.
 
 ### Calibration text: generated, never an eval's text (`calib_prompts.py`)
 No text of an eval we report may be fitted on, GPQA replies included, so the calibration text is generated: 82 prompts written here (34
