@@ -2,8 +2,11 @@
 #include "dec.hpp"
 using namespace bnd;
 void kernel_main() {
-    const uint32_t B = get_common_arg_val<uint32_t>(dec::A_BASE), item0 = get_common_arg_val<uint32_t>(dec::A_ITEM0), items = get_common_arg_val<uint32_t>(dec::A_ITEMS),
+    const uint32_t B = get_common_arg_val<uint32_t>(dec::A_BASE), items = get_common_arg_val<uint32_t>(dec::A_ITEMS),
                    ntab = get_common_arg_val<uint32_t>(dec::A_TABLE);
+    invalidate_l1_cache();
+    volatile uint32_t* state = reinterpret_cast<volatile uint32_t*>(B + dec::STATE + 32 * dec::TR);
+    const uint32_t item0 = state[7];
     compute_kernel_hw_startup(C_DST, C_O32);
     begin_sfpu();
     for (uint32_t item = item0; item < item0 + items; ++item) {
@@ -21,4 +24,5 @@ void kernel_main() {
         cb_reserve_back(H_STATS, 1);
         cb_push_back(H_STATS, 1);
     }
+    PACK((state[7] = item0 + items));
 }

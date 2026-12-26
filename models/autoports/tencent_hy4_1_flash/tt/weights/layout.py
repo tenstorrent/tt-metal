@@ -13,6 +13,8 @@ CHIPS, BANKS, READERS, CORES = 4, 8, 4, 32
 H, QA, LAT, KROT, HD, KNOPE, INT = 3072, 1024, 512, 64, 256, 192, 1536
 NE, VOCAB, DENSE = 512, 120832, 13824
 KVH = KNOPE + HD  # kv_b outputs per head: K part, then V part
+HEAD = 42  # the "layer" that holds the LM head
+ENGRAM = (1, 11, 21, 31)
 DSA = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
 TILE = {("bfp8", 32): 1088, ("bfp8", 16): 544, ("bfp4", 32): 576, ("bfp4", 16): 288, ("bf16", 32): 2048}
 ALIGN = 64  # DRAM read alignment on Blackhole
@@ -75,7 +77,6 @@ def attention(layer, chip, bank, reader, fmt="bfp8"):
     outs = np.r_[R(n), np.full(-n % 32, -1)]
     s += [Seg("kv_a", tuple(small), outs, split(R(H), w, CORES), 4)]  # input split: partial sums, reduced over cores
     o = h * HD + mine(HD)
-    s += [Seg("gate", (p + "linear_gate.weight",), o, R(H), 4)]
     if layer in DSA:
         # 16 query heads x 128 over 4 chips and 32 cores: 16 outputs per core, so split the inputs in the bank instead
         q = split(split(R(2048), chip, CHIPS), bank, BANKS)
@@ -83,6 +84,8 @@ def attention(layer, chip, bank, reader, fmt="bfp8"):
     s += [Seg("q_b", (p + "q_b_proj.weight",), o, R(QA), 4)]
     # query [192] -> latent [512]: kv_b's K rows used transposed; its "outputs" are latent indices
     s += [Seg("k_t", (kv_b,), mine(LAT), h * KVH + R(KNOPE), 4, transpose=True)]
+    # the gate needs only the layer input: multiplied while the K cores attend
+    s += [Seg("gate", (p + "linear_gate.weight",), o, R(H), 4)]
     s += [Seg("v", (kv_b,), h * KVH + KNOPE + mine(HD), R(LAT), 4)]
     s += [Seg("o_proj", (p + "o_proj.weight",), R(H), o, 4)]
     assert nh * HD % CHIPS == 0
@@ -130,5 +133,16 @@ def head(chip, bank, reader, fmt="bfp8"):
     return [Seg("lm_head", ("lm_head.weight",), v, R(H), 3, fmt=fmt)]
 
 
+def engram(layer, chip, bank, reader, fmt="bfp8"):
+    """The four key projections and the value projection stacked; inputs split over the chips, outputs over the cores."""
+    p = f"model.layers.{layer}.engram_layer."
+    t = tuple(p + f"key_projs.{i}.weight" for i in range(4)) + (p + "value_proj.weight",)
+    return [Seg("engram", t, split(R(5 * H), bank * READERS + reader, CORES), split(R(INT), chip, CHIPS), 4, fmt=fmt)]
+
+
 def static(layer, chip, bank, reader, fmt="bfp8"):
+    if layer == HEAD:
+        return head(chip, bank, reader, fmt)
+    if layer in ENGRAM:
+        return engram(layer, chip, bank, reader, fmt) + attention(layer, chip, bank, reader, fmt) + mlp(layer, chip, bank, reader, fmt)
     return attention(layer, chip, bank, reader, fmt) + mlp(layer, chip, bank, reader, fmt)

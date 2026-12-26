@@ -19,7 +19,30 @@ void kernel_main() {
     };
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
-        if (kind == MOE) {
+        if (kind == START) continue;
+        if (kind == ENG) {
+            take(H);
+            for (uint32_t j = 0; j < 15; ++j) {  // tile t of 5 matrices x 96 hidden tiles
+                const uint32_t t = 15 * w + j, m = t / 96, h = t % 96;
+                noc_async_write(B + OEG + 128 * j, owner(h >> 1, EI + 256 * m + 128 * (h & 1)), 128);
+                noc_semaphore_inc(owner(h >> 1, S_EI), 1);
+            }
+        } else if (kind == HEAD) {
+            take(H);
+            stamp(B, DM1, it, 0);
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint32_t* b = L(B + OBEST);
+            auto key = [](int32_t v) { return v ^ (int32_t)((uint32_t)(v >> 31) >> 1); };
+            uint32_t best = 0;
+            for (uint32_t i = 2; i < 64; i += 2)
+                if (key(b[i]) > key(b[best])) best = i;
+            b[65] = chip * 30208 + w * 960 + (uint32_t) reinterpret_cast<volatile tt_l1_ptr float*>(b)[best + 1];
+            b[64] = b[best];
+            noc_async_write(B + OBEST + 256, at(root, B + BW + 16 * w), 16);
+            noc_semaphore_inc(at(root, B + S_BW), 1);
+            noc_async_writes_flushed();
+            continue;
+        } else if (kind == MOE) {
             take(H);
             to_owners(8, OPR);  // latent in (6 owners) and router logits (2)
             stamp(B, DM1, it, 0);
@@ -44,6 +67,9 @@ void kernel_main() {
                 noc_semaphore_inc(owner(t >> 1, S_IN2), 1);
             }
             stamp(B, DM1, it, 3);
+        } else if (kind == DENSE) {
+            take(H);
+            to_owners(OWNERS, OOP);
         } else {
             take(H);
             noc_async_write(B + OQA, at(root, B + QIN + 128 * w), 128);
@@ -71,4 +97,5 @@ void kernel_main() {
         stamp(B, DM1, it, 4);
     }
     noc_async_full_barrier();
+    cnt.save(items);
 }

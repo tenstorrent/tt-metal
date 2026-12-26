@@ -30,6 +30,7 @@ constexpr uint32_t word_of(uint32_t p) { return p / 32 * 1024 + p % 32 / 8 * 256
 #include <utility>
 #include "sfpi.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_converter.h"
 namespace ckernel::sfpu {
 using namespace sfpi;
 constexpr float HC_EPS = 1e-6f, RMS_EPS = 1e-5f;
@@ -283,6 +284,189 @@ inline void rms_norm() {
     }
     s = rsqrt(s * (1.0f / n) + RMS_EPS);
     for (int p = 0; p < n / 32; ++p) dst_reg[p] = vFloat(dst_reg[p]) * s * dst_reg[32 + p];
+}
+// ---- START: tile 1, first group = the owner's 64 embedding values; tile 0 = V: every stream starts as the embedding
+template <int f, int row>
+sfpi_inline void start_face() {
+    vFloat a = dst_reg[32], e = dst_reg[33];
+    v_if((vConstTileId >> 4) != row) { a = 0.0f; e = 0.0f; }
+    v_endif;
+    rowsum2(a, e);
+    dst_reg[f] = a; dst_reg[f + 1] = e;
+}
+sfpi_inline void no_output(int f) { for (int p = 2; p < 6; ++p) dst_reg[f + p] = 0.0f; }
+template <int half>
+inline void owner_start() {
+    start_face<0, 2 * half>(); start_face<8, 2 * half + 1>();
+    no_output(0); no_output(8);
+    round_planes(std::make_integer_sequence<int, 6>{});
+}
+
+// ---- ENG. The five projections of an owner's 64 values travel as groups (4 x 16), the streams as rows
+// tile 0 = EI (5 groups: this chip's part), tile 1 = a quarter of the biases, same layout -> tile 0
+template <int... p>
+sfpi_inline void eng_bias_(std::integer_sequence<int, p...>) { ((dst_reg[p] = vFloat(dst_reg[p]) + vFloat(dst_reg[32 + p])), ...); }
+inline void eng_bias() { eng_bias_(std::make_integer_sequence<int, 10>{}); }
+// tile 1 = P of matrix m (a group per chip). Tile 2: planes 0-7 row i = key projection i, 8-15 = value projection in all rows
+template <int m, int q>
+sfpi_inline void eng_take_q() {
+    vFloat a = dst_reg[32], e = dst_reg[33];
+    a = a + dst_reg[34]; e = e + dst_reg[35];
+    a = a + dst_reg[36]; e = e + dst_reg[37];
+    a = a + dst_reg[38]; e = e + dst_reg[39];
+    v_if((vConstTileId >> 4) != q) { a = 0.0f; e = 0.0f; }
+    v_endif;
+    rowsum2(a, e);
+    if constexpr (m == 4) {
+        dst_reg[72 + 2 * q] = a; dst_reg[73 + 2 * q] = e;
+    } else {
+        v_if((vConstTileId >> 4) == m) { dst_reg[64 + 2 * q] = a; dst_reg[65 + 2 * q] = e; }
+        v_endif;
+    }
+}
+template <int m>
+inline void eng_take() { eng_take_q<m, 0>(); eng_take_q<m, 1>(); eng_take_q<m, 2>(); eng_take_q<m, 3>(); }
+// tile 0 planes 0-7: norm_key * norm_query (rows i), tile 3 / 1: V of the two halves. Partial sums over this owner, per row:
+// tile 2 plane 16 key^2, 17 key * nn * s, 18 value^2, 19 s^2
+template <int q>
+sfpi_inline void eng_dot_q(vFloat& kk, vFloat& ks, vFloat& vv, vFloat& ss) {
+    constexpr int v = (q < 4 ? 96 : 32) + q % 4 / 2 * 8 + q % 2;
+    vFloat k = dst_reg[64 + q], s = dst_reg[v];
+    kk = k * k + kk;
+    ss = s * s + ss;
+    k = k * dst_reg[q];
+    ks = k * s + ks;
+    s = dst_reg[72 + q];
+    vv = s * s + vv;
+}
+inline void eng_dots() {
+    vFloat kk = 0.0f, ks = 0.0f, vv = 0.0f, ss = 0.0f;
+    eng_dot_q<0>(kk, ks, vv, ss); eng_dot_q<1>(kk, ks, vv, ss); eng_dot_q<2>(kk, ks, vv, ss); eng_dot_q<3>(kk, ks, vv, ss);
+    eng_dot_q<4>(kk, ks, vv, ss); eng_dot_q<5>(kk, ks, vv, ss); eng_dot_q<6>(kk, ks, vv, ss); eng_dot_q<7>(kk, ks, vv, ss);
+    dst_reg[80] = kk; dst_reg[81] = ks; dst_reg[82] = vv; dst_reg[83] = ss;
+}
+sfpi_inline vFloat colsum(vFloat a) {
+    vFloat s = a;
+    for (int i = 0; i < 7; ++i) {
+        a = subvec_shflror1(a);
+        s = s + a;
+    }
+    return s;
+}
+// root: tile 0 plane 0 key^2, 1 key.query (sums over the owners, still per column); tile 3 planes 0 value^2, 1 s^2
+// -> tile 3 = the owners' message: rows 0-3 gate_i c, rows 4-7 c; c = 1 / rms(value)
+inline void eng_root() {
+    constexpr float D = 1.0f / 3072.0f, EPS = 1.1920929e-7f;
+    vFloat kn = colsum(dst_reg[0]);
+    kn = rsqrt(kn * D + EPS);
+    dst_reg[2] = kn;
+    vFloat sn = colsum(dst_reg[97]);
+    sn = rsqrt(sn * D + EPS);
+    vFloat g = colsum(dst_reg[1]);
+    g = g * sn * dst_reg[2] * 0.018042195912175804f;  // 1 / sqrt(3072)
+    vFloat m = sfpi::max(sfpi::setsgn(g, 0), 1e-6f);
+    m = m * rsqrt(m);
+    m = sfpi::copysgn(m, g);
+    dst_reg[2] = sigmoid32(m);
+    vFloat c = colsum(dst_reg[96]);
+    c = rsqrt(c * D + EPS);
+    vFloat u = c * dst_reg[2];
+    dst_reg[96] = u; dst_reg[97] = u; dst_reg[104] = u; dst_reg[105] = u;
+    dst_reg[98] = c; dst_reg[99] = c; dst_reg[106] = c; dst_reg[107] = c;
+}
+// owner: tile 0 = V half j, 1 = the message, 2 = ES (planes 8-15 value projection), 3 = constants (8-15 scale_i gamma, 16-23 gamma)
+// s_i += (gate_i c gamma + c scale_i gamma) value; tile 0 and 1 then as after owner_start
+template <int j, int o>
+sfpi_inline void eng_add_q() {
+    constexpr int f = o / 2 * 8 + o % 2, q = 4 * j + o;
+    vFloat a = vFloat(dst_reg[32]) * dst_reg[96 + 16 + q];
+    a = vFloat(dst_reg[34]) * dst_reg[96 + 8 + q] + a;
+    dst_reg[f] = a * dst_reg[72 + q] + dst_reg[f];
+}
+template <int j>
+inline void eng_add() {
+    eng_add_q<j, 0>(); eng_add_q<j, 1>(); eng_add_q<j, 2>(); eng_add_q<j, 3>();
+    no_output(0); no_output(8);
+    round_planes(std::make_integer_sequence<int, 6>{});
+}
+
+// ---- layer 0 MLP: tile 0 = 7 x [16 gate | 16 up], rows of a face -> tiles 2-3 as 8 faces, y_t in row 0 of face t
+template <int q>
+sfpi_inline void dense_glu_q() {
+    constexpr int A = 64 + 2 * q * 8, C = A + 8;
+    vFloat a = dst_reg[2 * q], e = dst_reg[2 * q + 1], b = 0.0f, c = 0.0f, d = 0.0f, f = 0.0f, g = 0.0f, h = 0.0f;
+    subvec_transp(a, b, c, d, e, f, g, h);  // row 0: gate, up, gate, up
+    dst_reg[A] = a; dst_reg[A + 1] = e; dst_reg[A + 2] = b; dst_reg[A + 3] = f;
+    dst_reg[C] = c; dst_reg[C + 1] = g; dst_reg[C + 2] = d; dst_reg[C + 3] = h;
+}
+template <int p>
+sfpi_inline void dense_glu_p() {
+    vFloat y = sigmoid32(vFloat(dst_reg[p]));
+    dst_reg[p] = y * dst_reg[p] * dst_reg[p + 2];
+}
+template <int... t>
+sfpi_inline void dense_glu_all(std::integer_sequence<int, t...>) { ((dense_glu_p<64 + 8 * t>(), dense_glu_p<65 + 8 * t>()), ...); }
+inline void dense_glu() {
+    dense_glu_q<0>(); dense_glu_q<1>(); dense_glu_q<2>(); dense_glu_q<3>();
+    dense_glu_all(std::make_integer_sequence<int, 7>{});
+}
+
+// ---- sampling: argmax of logit / T + Gumbel noise. The noise is a hash of (seed, vocabulary index): the same for every
+// batch size and placement. Per lane: tile 1 plane 0 = best value, plane 1 = its index on this core as a float
+sfpi_inline vFloat log32(vFloat x) {  // cephes logf, x > 0
+    vInt e = sfpi::exexp(x);
+    vFloat m = sfpi::setexp(x, 127);
+    v_if(m >= 1.4142135f) { m = m * 0.5f; e = e + 1; }
+    v_endif;
+    m = m - 1.0f;
+    vFloat y = 7.0376836292e-2f;
+    y = y * m - 1.1514610310e-1f;
+    y = y * m + 1.1676998740e-1f;
+    y = y * m - 1.2420140846e-1f;
+    y = y * m + 1.4249322787e-1f;
+    y = y * m - 1.6668057665e-1f;
+    y = y * m + 2.0000714765e-1f;
+    y = y * m - 2.4999993993e-1f;
+    y = y * m + 3.3333331174e-1f;
+    vFloat z = m * m;
+    y = y * m * z - z * 0.5f + m;
+    vFloat n = sfpi::convert<vFloat>(e, RoundMode::Nearest);
+    return n * 0.6931471806f + y;
+}
+sfpi_inline vUInt hash32(vUInt a) {  // R. Jenkins' 32-bit integer hash
+    a = (a + vUInt(0x7ed55d16)) + (a << 12);
+    a = (a ^ vUInt(0xc761c23c)) ^ (a >> 19);
+    a = (a + vUInt(0x165667b1)) + (a << 5);
+    a = (a + vUInt(0xd3a2646c)) ^ (a << 9);
+    a = (a + vUInt(0xfd7046c5)) + (a << 3);
+    a = (a ^ vUInt(0xb55a4f09)) ^ (a >> 16);
+    return a;
+}
+inline void sample_best(uint32_t inv_t, uint32_t noise, uint32_t seed0, uint32_t seed1, uint32_t first, uint32_t valid) {
+    dst_reg[32] = -3.0e38f;
+    dst_reg[33] = 0.0f;
+    for (uint32_t p = 0; p < 30; ++p) {
+        const uint32_t base = p / 8 * 256 + p % 8 / 2 * 64 + (p & 1);  // values lie in face order
+        vInt i = vConstTileId + vInt((int)base);
+        vFloat v = dst_reg[p];
+        v = v * Converter::as_float(inv_t);
+        if (noise) {
+            vUInt h = as<vUInt>(i) + vUInt(first + seed0);
+            h = hash32(h);
+            h = hash32(h ^ vUInt(seed1));
+            vFloat u = sfpi::convert<vFloat>(as<vInt>(h >> 1), RoundMode::Nearest) * 4.656612873e-10f + 2.3283064e-10f;
+            vFloat w = sfpi::max(1.0f - u, 5.9604645e-8f);
+            vFloat e = -log32(w);
+            v_if(u < 0.015625f) { e = (((u * 0.25f + 0.33333334f) * u + 0.5f) * u + 1.0f) * u; }  // -log(1 - u) without cancellation
+            v_endif;
+            v = v - log32(e);
+        }
+        v_if(i < (int)valid && v > dst_reg[32]) {
+            dst_reg[32] = v;
+            dst_reg[33] = sfpi::convert<vFloat>(i, RoundMode::Nearest);
+        }
+        v_endif;
+    }
 }
 }  // namespace ckernel::sfpu
 #endif

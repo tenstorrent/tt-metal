@@ -63,8 +63,8 @@ def offsets(layer, dense="bfp8", experts="bfp4"):
         streams.append((at, n.copy().pop()))
         at += n.pop()
     base = -(-at // PAGE) * PAGE
-    size = sum(s.bytes for s in L.expert(layer, 0, 0, experts)) if layer else 0
-    return dict(streams=streams, expert_base=base, expert_bytes=size, pages=-(-(base + L.NE * size) // PAGE))
+    size = sum(s.bytes for s in L.expert(layer, 0, 0, experts)) if 0 < layer < L.HEAD else 0
+    return dict(streams=streams, expert_base=base, expert_bytes=size, pages=-(-(base + (L.NE * size if size else 0)) // PAGE))
 
 
 def path(layer, dense="bfp8", experts="bfp4"):
@@ -81,7 +81,7 @@ def build(layer, dense="bfp8", experts="bfp4"):
     for s in L.static(layer, 0, 0, 0, dense):
         matrix(src, s, cache)
     out = np.memmap(tmp, np.uint8, "w+", shape=(L.CHIPS, off["pages"], L.BANKS, PAGE))
-    ex = [src(s.tensor[0]) for s in L.expert(layer, 0, 0, experts)] if layer else []
+    ex = [src(s.tensor[0]) for s in L.expert(layer, 0, 0, experts)] if 0 < layer < L.HEAD else []
 
     def bank(cb):
         c, b = cb

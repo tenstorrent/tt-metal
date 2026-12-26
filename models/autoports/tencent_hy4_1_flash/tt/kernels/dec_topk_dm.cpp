@@ -7,7 +7,7 @@ void kernel_main() {
     DEC_ARGS;
     DEC_WHO(DM0);
     const uint32_t root = get_common_arg_val<uint32_t>(A_ROOT);
-    uint32_t moe = 0;
+    uint32_t& moe = cnt[0];
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         if (e[T_KIND] != MOE) continue;
@@ -37,7 +37,7 @@ void kernel_main() {
             if (v > key[0]) down(0, v, i);
         }
         stamp(B, DM0, it, 1);
-        volatile tt_l1_ptr uint32_t *t = L(B + TB), *o = L(B + TO), *b = L(B + TBIAS + e[T_BIAS] * 2048), *w = L(B + TIDS + 32);
+        volatile tt_l1_ptr uint32_t *t = L(B + TB), *o = L(B + TO), *b = L(B + TBIAS + e[T_SUB] * 2048), *w = L(B + TIDS + 32);
         volatile tt_l1_ptr uint16_t* n = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(B + TIDS);
         for (uint32_t i = 0; i < TOPK; ++i) {
             n[i] = id[i];
@@ -54,4 +54,5 @@ void kernel_main() {
         stamp(B, DM0, it, 2);
     }
     noc_async_full_barrier();
+    cnt.save(items);
 }

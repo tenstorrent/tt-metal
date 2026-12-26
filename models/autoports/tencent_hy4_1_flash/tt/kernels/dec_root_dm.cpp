@@ -17,13 +17,50 @@ void kernel_main() {
         noc_async_write_multicast_loopback_src(B + S_SRC, box | (B + sem), 4, nd, false);
         noc_async_writes_flushed();
     };
-    uint32_t moe = 0, att = 0;
+    // MoE items, attention items, boundaries' sums, messages to the owners, inputs, logits; ex: fabric exchanges
+    uint32_t &moe = cnt[0], &att = cnt[1], &g = cnt[2], &km = cnt[3], &xg = cnt[4], &heads = cnt[5], &ex = cnt[6];
     volatile tt_l1_ptr uint32_t *t = L(B + T), *o = L(B + O), *k = L(B + K), *gs = L(B + GS), *fs = L(B + FS);
     for (uint32_t it = item0; it < item0 + items; ++it) {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
+        if (kind != HEAD) ex += kind == START ? 0 : kind == ENG ? 5 : kind == MOE ? 3 : 1;
+        if (kind == START) {  // the token's row of the embedding table, to all owners
+            invalidate_l1_cache();
+            const uint32_t tok = *L(B + TOK);
+            noc_async_read(get_noc_addr_from_bank_id<true>(tok & 7, e[T_EXPERTS] + (tok >> 3) * 6144), B + X, 6144);
+            noc_async_read_barrier();
+            bcast(X, X, 6144, S_X, it + 1);
+        } else if (kind == HEAD) {  // best of the chip, then of the four chips
+            wait_for(B + S_BW, WS * ++heads);
+            invalidate_l1_cache();
+            auto better = [](int32_t v, int32_t w) { return (v ^ (int32_t)((uint32_t)(v >> 31) >> 1)) > (w ^ (int32_t)((uint32_t)(w >> 31) >> 1)); };
+            auto pick = [&](uint32_t from, uint32_t n, uint32_t step) {
+                uint32_t b = 0;
+                for (uint32_t i = 1; i < n; ++i)
+                    if (better(L(from + i * step)[0], L(from + b * step)[0])) b = i;
+                return from + b * step;
+            };
+            const uint32_t b = pick(B + BW, WS, 16);
+            L(B + BEST)[0] = L(b)[0];
+            L(B + BEST)[1] = L(b)[1];
+            const uint32_t lane = get_arg_val<uint32_t>(5);
+            noc_async_write(B + BEST, at(lane, B + LS + (ex % GENS * 4 + chip) * PKT), 16);
+            noc_semaphore_inc(at(lane, B + S_O), 1);
+            wait_for(B + S_BEST, 4 * heads);
+            invalidate_l1_cache();
+            *L(B + TOK) = L(pick(B + BESTS, 4, 16))[1];
+            stamp(B, DM0, it, 0);
+            ++ex;
+            continue;
+        }
         for (uint32_t i = 0; i < 10; ++i) t[word_of((i < 8 ? PL_BASE : PL_SCALE - 8) + i)] = L(B + HCB + e[T_CONST] * 64)[i];
-        if (kind == MOE) {
+        if (kind == ENG) {
+            wait_for(B + S_G, g += OWNERS);
+            give(H_P);
+            take(H_STATS);
+            bcast(O, K, 1536, S_K, ++km);
+            stamp(B, DM0, it, 0);
+        } else if (kind == MOE) {
             ++moe;
             wait_for(B + S_LX, 8 * moe);
             bcast(LX, MX, 3072, S_MX, moe);
@@ -34,7 +71,7 @@ void kernel_main() {
             wait_for(B + S_MSG, 6 * moe);
             bcast(MSG, MS, 768, S_MS, moe);
             stamp(B, DM0, it, 2);
-        } else if (kind != DENSE) {
+        } else if (kind == SWA || kind == DSA) {
             ++att;
             wait_for(B + S_QIN, WS * att);
             give(H_P);
@@ -42,7 +79,7 @@ void kernel_main() {
             bcast(Q, Q, 2048, S_Q, att);
             stamp(B, DM0, it, 0);
         }
-        wait_for(B + S_G, (it + 1) * OWNERS);
+        wait_for(B + S_G, g += OWNERS);
         stamp(B, DM0, it, 3);
         give(H_P);
         take(H_STATS);
@@ -72,12 +109,13 @@ void kernel_main() {
                 k[320 + 16 * i + c] = q;
             }
         }
-        bcast(K, K, 1536, S_K, it + 1);
+        bcast(K, K, 1536, S_K, ++km);
         stamp(B, DM0, it, 6);
         for (uint32_t i = 0; i < 4; ++i) t[word_of(PL_POST + i)] = o[word_of(PL_POST2 + i - 96)];
-        wait_for(B + S_XG, (it + 1) * OWNERS);
+        wait_for(B + S_XG, xg += OWNERS);
         bcast(X, X, 6144, S_X, it + 2);
         stamp(B, DM0, it, 7);
     }
     noc_async_full_barrier();
+    cnt.save(items);
 }

@@ -5,7 +5,8 @@
 constexpr uint32_t BURST = 16384, SLOTS_S = get_compile_time_arg_val(0), SLOTS_E = get_compile_time_arg_val(1), APRON = get_compile_time_arg_val(2);
 // CBs. Weights: bfp8, bfp8 half tiles, bfp4, bfp4 half tiles. CIN bf16 1x32, OUT fp32 1x32, Y the gated activations;
 // D32, D16 fp32 into DEST (32x32, 16x16); B16 bf16 16x16. H: results ready, to the io RISC; HL: packed data read back here
-constexpr uint32_t W8 = 0, W8H = 1, W16 = 3, W4 = 2, W4H = 9, CIN = 4, OUT = 6, Y = 10, SS = 8, SE = 12, D32 = 13, D16 = 14, B16 = 15, H = 16, HL = 17;
+constexpr uint32_t W8 = 0, W8H = 1, W16 = 3, W4 = 2, W4H = 9, CIN = 4, OUT = 6, Y = 10, SS = 8, SE = 12, D32 = 13, D16 = 14, B16 = 15, H = 16, HL = 17,
+                   W8F = 18, CHALF = 5, B32 = 19;  // layer 0: bfp8 16x32, bf16 16x16 input; bf16 32x32
 
 #ifdef TRISC_MATH
 namespace sd {  // xp::down_init for bfp8: all four fidelity phases, up to 8 rows
@@ -146,6 +147,30 @@ void mm(uint32_t in, uint32_t out) {
     constexpr uint32_t n = NR * NC * TB, pad = (n + 63) / 64 * 64 - n;
     if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
 }
+// [1 x 16 NR] @ [16 NR x 32 NC], half tiles, inputs as 16x16 tiles with the user in row 0
+template <uint32_t NR, uint32_t NC, uint32_t CT>
+void mm_half(uint32_t in, uint32_t out) {
+    reconfig_full_operand<SrcOrder::Reverse>(CHALF, W8F);
+    pack_reconfig_data_format<true>(OUT);
+    rd(CHALF, B + in);
+    wr(OUT, B + out);
+    matmul_block_init(CHALF, W8F, 0, CT, 1, NR);
+    for (uint32_t c = 0; c < NC; c += CT) {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < NR; ++k) {
+            S.need(CT * 544);
+            rd(W8F, S.addr());
+            matmul_block(CHALF, W8F, k, 0, 0, 0, CT, 1, NR);
+            S.adv(CT * 544);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < CT; ++j) pack_tile<true>(j, OUT, c + j);
+        tile_regs_release();
+    }
+    constexpr uint32_t n = NR * NC * 544, pad = (n + 63) / 64 * 64 - n;
+    if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
+}
 void pack_y() {
     cb_reserve_back(Y, 1);
     for (uint32_t j = 0; j < 3; ++j) {  // each pack overwrites the one before from its second face on
@@ -258,13 +283,17 @@ void experts(uint32_t x, uint32_t out) {
 void kernel_main() {
     using namespace dec;
     B = get_common_arg_val<uint32_t>(A_BASE);
-    const uint32_t item0 = get_common_arg_val<uint32_t>(A_ITEM0), items = get_common_arg_val<uint32_t>(A_ITEMS), ntab = get_common_arg_val<uint32_t>(A_TABLE);
-    const uint32_t w = get_arg_val<uint32_t>(0), part = w & 1;
+    invalidate_l1_cache();
+    volatile uint32_t* state = L(B + STATE + 32 * TR);
+    const uint32_t item0 = state[7], items = get_common_arg_val<uint32_t>(A_ITEMS), ntab = get_common_arg_val<uint32_t>(A_TABLE);
+    const uint32_t w = get_arg_val<uint32_t>(0), part = w & 1, chip = get_common_arg_val<uint32_t>(A_CHIP);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CIN, W8, OUT);
-    uint32_t moe = 0, att = 0;
+    uint32_t moe = state[0], att = state[1], eng = state[2];
+    round_ = moe;
     for (item = item0; item < item0 + items; ++item) {
         volatile uint32_t* t = L(B + TABLE + item % ntab * 32);
         const uint32_t kind = t[T_KIND];
+        if (kind == START) continue;
         wait_sem(S_X, item + 1);
         STAMP_U(0);
         if (kind == MOE) {
@@ -300,8 +329,6 @@ void kernel_main() {
             ready();
             mm<3, 18, 4>(X + 192 * w, OKV);
             ready();
-            mm<96, 4, 4>(X, OG);
-            STAMP_P(1);
             wait_sem(S_Q, att + 1);
             STAMP_U(2);
             mm<32, 4, 4>(Q, OQB);
@@ -332,13 +359,15 @@ void kernel_main() {
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format<true>(D16);
-                wr(D16, B + OQV + 1024);
+                wr(D16, B + OQR);
                 pack_tile<true>(0, D16, 0);
                 tile_regs_release();
             }
             wait_sem(S_PAIR, 2 * (att + 1));
             mm<6, 8, 4>(QP, OQV);
             ready();
+            STAMP_P(1);
+            mm<96, 4, 4>(X, OG);  // while the K cores attend
             STAMP_P(3);
             wait_sem(S_OL, att + 1);
             STAMP_U(4);
@@ -362,7 +391,50 @@ void kernel_main() {
             ready();
             STAMP_P(5);
             ++att;
+        } else if (kind == ENG) {
+            wait_sem(S_EV, ++eng);
+            mm<12, 15, 4>(EV + 768 * t[T_SUB], OEG);
+            ready();
+        } else if (kind == DENSE) {
+            mm<96, 7, 4>(X, OPR);
+            sfpu_begin(D16);
+            pack_reconfig_data_format<true>(B32);
+            readback();
+            tile_regs_acquire();
+            rd(D16, B + OPR);
+            copy_tile(D16, 0, 0);
+            BSFPU(dense_glu);
+            tile_regs_commit();
+            tile_regs_wait();
+            wr(B32, B + DGI);
+            pack_tile<true>(2, B32, 0);
+            pack_tile<true>(3, B32, 1);
+            tile_regs_release();
+            readback();
+            mm_half<7, 96, 4>(DGI, OOP);
+            ready();
+        } else if (kind == HEAD) {
+            mm<96, 30, 3>(X, OHD);
+            sfpu_begin(D32);
+            pack_reconfig_data_format<true>(D32);
+            readback();
+            tile_regs_acquire();
+            rd(D32, B + OHD);
+            copy_tile(D32, 0, 0);
+            MATH(({
+                invalidate_l1_cache();
+                volatile uint32_t* s = L(B + SAMP);
+                const uint32_t it = s[0], noise = s[1], s0 = s[2], s1 = s[3];
+                SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, sample_best, 0, VectorMode::RC_custom, it, noise, s0, s1, chip * 30208 + w * 960, w == 31 ? 448 : 960);
+            }));
+            tile_regs_commit();
+            tile_regs_wait();
+            wr(D32, B + OBEST);
+            pack_tile<true>(1, D32, 0);
+            tile_regs_release();
+            ready();
         }
         if (t[T_FLAGS] & 1) S.align();
     }
+    PACK((state[0] = moe, state[1] = att, state[2] = eng, state[7] = item0 + items));
 }

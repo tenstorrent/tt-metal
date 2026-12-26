@@ -52,7 +52,7 @@ if __name__ == "__main__":
             for s in L.static(layer, c, b, r):
                 n += check(s, bank[at : at + s.bytes], I.matrix(src, s, cache))
                 at += s.bytes
-            for e in rng.integers(0, 512, 4) if layer else ():
+            for e in rng.integers(0, 512, 4) if 0 < layer < 42 else ():
                 at = off["expert_base"] + int(e) * off["expert_bytes"]
                 for s in L.expert(layer, c, b):
                     n += check(s, bank[at : at + s.bytes], src(s.tensor[0])[e])

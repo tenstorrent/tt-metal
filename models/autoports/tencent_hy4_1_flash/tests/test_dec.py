@@ -1,6 +1,8 @@
 """Items of the resident decode program against the fp32 goldens, all 4 chips, one user.
 
-  python tests/test_dec.py 2 mlp [token] [chain]    one item from golden inputs, then `chain` items of the same table for time"""
+  python tests/test_dec.py 2 mlp|attn [token] [chain]    one item from golden inputs, then `chain` items of the same table for time
+  python tests/test_dec.py 0 mlp                         layer 0's dense MLP
+  python tests/test_dec.py 1 eng ; 0 start ; 42 head     engram layer, embedding, LM head with sampling"""
 import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -52,14 +54,71 @@ def latents_out(g, ck, l, tok):
     return p @ lat / (p.sum(1, keepdims=True) + np.exp(w("learnable_sink_param").reshape(-1, 1))), qv
 
 
+def gumbel(n, s0, s1):
+    """the noise of sample_best (bnd.hpp) for vocabulary entries 0..n-1"""
+
+    def h(a):
+        a = (a + np.uint32(0x7ED55D16)) + (a << np.uint32(12))
+        a = (a ^ np.uint32(0xC761C23C)) ^ (a >> np.uint32(19))
+        a = (a + np.uint32(0x165667B1)) + (a << np.uint32(5))
+        a = (a + np.uint32(0xD3A2646C)) ^ (a << np.uint32(9))
+        a = (a + np.uint32(0xFD7046C5)) + (a << np.uint32(3))
+        return (a ^ np.uint32(0xB55A4F09)) ^ (a >> np.uint32(16))
+
+    i = np.arange(n, dtype=np.uint32)
+    u = (h(h(i + np.uint32(s0)) ^ np.uint32(s1)) >> np.uint32(1)).astype(np.float64) * 2.0**-31 + 2.0**-32
+    return -np.log(-np.log1p(-u))
+
+
+def head(tok):
+    """logits of the golden final hidden state, greedy and sampled tokens"""
+    global ok
+    g, ck = Golden("reason"), Checkpoint()
+    x, want = g.final_hidden()[tok].numpy(), g.logits()[tok]
+    with mesh("FABRIC_1D_RING") as m:
+        d = D.Decode(m, ck, [(D.HEAD, 42)], bail=30_000_000)
+        r = d.r
+        d.put(D.GRID, M.X, D.bf16(x))
+        res = []
+        seeds = [(1.0, 0, 0, 0)] + [(1 / 0.9, 1, 7 * i, 12345 + i) for i in range(1, 6)]
+        for inv, noise, s0, s1 in seeds:
+            d.put(D.GRID, M.S_X, np.array([1], np.uint32))
+            d.put(r.W, M.SAMP, np.array([np.float32(inv).view(np.uint32), noise, s0, s1], np.uint32))
+            d.upload()
+            d.run(1)
+            got = d.read()
+            stuck(d, got)
+            res.append(int(got[0, d.ix[r.root], M.TOK // 4]))
+            same = (got[:, d.ix[r.root], M.TOK // 4] == res[-1]).all()
+            ok &= bool(same)
+        lg = np.concatenate([got[c, d.ix[w], M.OHD // 4 :][:960].copy().view(np.float32).reshape(-1, 32) for c in range(4) for w in r.W])
+    # tiles of 32 values are written one after the other: already in vocabulary order
+    lg = lg.reshape(4, -1)[:, :30208].reshape(-1)
+    rep("logits", np.repeat(lg[None], 4, 0), want, 1e-2)
+    p = lambda z: np.exp(z - z.max()) / np.exp(z - z.max()).sum()
+    a, b = p(want.astype(np.float64)), p(lg.astype(np.float64))
+    print(f"RES KL {(a * np.log(np.maximum(a, 1e-30) / np.maximum(b, 1e-30))).sum():.2e}")
+    for (inv, noise, s0, s1), t in zip(seeds, res):
+        z = lg.astype(np.float64) * inv + (gumbel(len(lg), s0, s1) if noise else 0)
+        o = np.argsort(-z)[:2]
+        good = t == o[0] or (t == o[1] and z[o[0]] - z[o[1]] < 1e-4)
+        ok &= bool(good)
+        print(f"RES token {t} host computes {o[0]} (margin {z[o[0]] - z[o[1]]:.3f}) noise {noise} {'ok' if good else 'BAD'}")
+    print("RES", "PASS" if ok else "FAIL")
+    sys.exit(not ok)
+
+
 def main(l, what, tok, chain):
     g, ck = Golden("reason"), Checkpoint()
     st = lambda n: g.stage(l, n)[tok].numpy()
     hc = D.Hc(ck)
-    kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE}[what]
+    kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE, "eng": D.ENG, "start": D.START}[what]
     if what == "mlp":
         s, x, post = st("resid_mid"), st("ffn_in"), st("ffn_hc_post_w")
         s1, nxt = g.resid_in(l + 1)[tok].numpy(), hc.start(l + 1, True)
+    elif what in ("eng", "start"):
+        s, x, post = g.resid_in(l)[tok].numpy(), st("attn_in"), st("attn_hc_post_w")
+        s1, nxt = s + (st("engram_add") if what == "eng" else 0), hc.start(l, True)
     else:
         s, x, post = g.resid_in(l)[tok].numpy(), st("attn_in"), st("attn_hc_post_w")
         if l in (1, 11, 21, 31):
@@ -73,7 +132,12 @@ def main(l, what, tok, chain):
             for j in range(2):
                 d.put([c], M.V + j * 4096, D.tile(s[:, 64 * k + 32 * j : 64 * k + 32 * j + 32]))
         d.put(D.GRID, M.X, D.bf16(x))
-        d.put(D.GRID, M.S_X, np.array([1], np.uint32))
+        d.put(D.GRID, M.S_X, np.array([int(kind != D.START)], np.uint32))
+        d.put([r.root], M.TOK, np.array([int(g.tokens[tok])], np.uint32))
+        if kind == D.ENG:
+            for c in range(4):
+                d.put(r.W, M.EV, D.bf16(st("engram_vec")[384 * c :][:384]), c)
+            d.put(r.W, M.S_EV, np.array([1000], np.uint32))
         for i in range(4):
             d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
         if kind == D.SWA:  # stand-in for the K cores
@@ -86,11 +150,11 @@ def main(l, what, tok, chain):
             d.put(r.W, M.S_OL, np.array([1000], np.uint32))
         d.upload()
         print(f"RES set up in {time.time() - t0:.1f} s")
-        d.run(0, 1)
+        d.run(1)
         got = d.read()
         stuck(d, got)
         d.upload()
-        d.run(0, chain)
+        d.run(chain)
         tm = d.read()
         stuck(d, tm)
     f = lambda c, off, n, dt=np.float32: got[:, d.ix[c]].copy().view(dt)[:, off // np.dtype(dt).itemsize :][:, :n]
@@ -130,10 +194,17 @@ def main(l, what, tok, chain):
         four = lambda a: np.repeat(np.asarray(a).reshape(1, -1), 4, 0)
         q = st("q")
         rep("q plain", four(core(M.QP, 192, h)[::2]), q[:, :192], 1e-2)
-        rep("q rope", four(core(M.OQV + 1024, 64)[1::2]), q[:, 192:], 1e-2)
+        rep("q rope", four(core(M.OQR, 64)[1::2]), q[:, 192:], 1e-2)
         rep("q . K^T", four(core(M.OQV, 256)), qv, 1e-2)
         rep("gated heads", four(core(M.AO, 128, h)), st("attn_heads") * st("attn_gate"), 1e-2)
         rep("o_proj", four(parts(r.W, M.OOP, 3072).sum((0, 1))), st("o_proj"), 1e-2)
+    if kind == D.ENG:
+        e = parts(r.W, M.OEG, 480).reshape(4, 5, 3072).sum(0)  # without the biases
+        w = lambda n: ck.raw(f"model.layers.{l}.engram_layer." + n).float().numpy().astype(np.float64)
+        for i, n in enumerate([f"key_projs.{i}" for i in range(4)] + ["value_proj"]):
+            rep(n, np.repeat(e[i][None], 4, 0), w(n + ".weight") @ st("engram_vec"), 2e-2)
+    if kind == D.DENSE:
+        rep("mlp out", np.repeat(parts(r.W, M.OOP, 3072).sum((0, 1))[None], 4, 0), st("mlp_out") if "mlp_out" in g.stage_names(0) else st("ffn_out"), 2e-2)
     v = np.zeros((4, 4, 3072), np.float32)
     for k, c in enumerate(r.own):
         for j in range(2):
@@ -176,4 +247,6 @@ def times(d, tm, chain, kind):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if a[1] == "head":
+        head(int(a[2]) if len(a) > 2 else 1000)
     main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 1000, int(a[3]) if len(a) > 3 else 8)

@@ -3,6 +3,8 @@
 // expert k of the 16 belongs to reader k % 4 of every bank. Bursts of 16 KB, FLY in flight, landing in order.
 #include "dec_dm.hpp"
 using namespace dec;
+// this kernel is on DM RISC 1 where the bank is read on NoC 0, on RISC 0 otherwise; its place in the L1 tables is fixed
+constexpr uint32_t ROLE = DM0;
 constexpr uint32_t BURST = 16384, SS = 8, SE = 12, FLY = get_compile_time_arg_val(0), SLOTS_S = get_compile_time_arg_val(1), SLOTS_E = get_compile_time_arg_val(2),
                    APRON = get_compile_time_arg_val(3);
 constexpr uint32_t EXPERT = 124416, XB = (EXPERT + BURST - 1) / BURST, LAST = EXPERT - (XB - 1) * BURST;
@@ -12,6 +14,7 @@ struct Ring {
 };
 void kernel_main() {
     DEC_ARGS;
+    DEC_WHO(ROLE);
     const uint32_t bank = get_arg_val<uint32_t>(0), reader = get_arg_val<uint32_t>(1);
     Ring s{SS, B + RINGS, SLOTS_S}, x{SE, B + RINGS + SLOTS_S * BURST + APRON, SLOTS_E};
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
@@ -20,10 +23,13 @@ void kernel_main() {
     uint32_t head = 1, tail = 1, fly = 0, len = BURST;
     Ring* of[FLY + 1];
     uint32_t si = 0, sp = 0;                           // static: item, burst
-    uint32_t xi = 0, round = 0, e = TOPK, p = 0;       // experts: item, rounds announced, next expert, burst
+    uint32_t& round = cnt[0];
+    uint32_t xi = 0, e = TOPK, p = 0;                  // experts: item, next expert, burst
     uint16_t ids[TOPK];
     auto next_moe = [&]() { while (xi < items && entry(B, item0 + xi, ntab)[T_KIND] != MOE) ++xi; };
     next_moe();
+    auto next_static = [&]() { while (si < items && entry(B, item0 + si, ntab)[T_BURSTS] == 0) ++si; };
+    next_static();
     auto issue = [&](Ring& r, uint32_t addr, uint32_t size) {
         if (size != len) {
             while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
@@ -52,7 +58,7 @@ void kernel_main() {
                 (void)meta[1];
                 meta[0] = ++round;
                 xbase = entry(B, item0 + xi, ntab)[T_EXPERTS];
-                stamp(B, DM0, item0 + xi, 0);
+                stamp(B, ROLE, item0 + xi, 0);
                 e = reader;
                 p = 0;
                 ++xi;
@@ -68,8 +74,8 @@ void kernel_main() {
             if (si < items && cb_pages_reservable_at_back(SS, s.fly + 1)) {
                 volatile tt_l1_ptr uint32_t* t = entry(B, item0 + si, ntab);
                 issue(s, t[T_STATIC] + sp * BURST, BURST);
-                if (sp == 0) stamp(B, DM0, item0 + si, 1);
-                if (++sp == t[T_BURSTS]) sp = 0, ++si;
+                if (sp == 0) stamp(B, ROLE, item0 + si, 1);
+                if (++sp == t[T_BURSTS]) { sp = 0; ++si; next_static(); }
                 continue;
             }
         }
@@ -87,4 +93,5 @@ void kernel_main() {
         }
     }
     noc_async_read_set_trid(0);
+    cnt.save(items);
 }

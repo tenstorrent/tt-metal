@@ -21,7 +21,16 @@ inline void wait_for(uint32_t a, uint32_t v) {
 #endif
     }
 }
-#define DEC_WHO(w) dec::stuck_at = B + dec::STUCK + 16 * (w)
+struct Counts {  // running counts of one RISC, kept in L1 between launches
+    uint32_t addr, n[8];
+    explicit Counts(uint32_t a) : addr(a) { invalidate_l1_cache(); for (uint32_t i = 0; i < 8; ++i) n[i] = L(a)[i]; }
+    void save(uint32_t items) { n[7] += items; for (uint32_t i = 0; i < 8; ++i) L(addr)[i] = n[i]; }
+    uint32_t& operator[](uint32_t i) { return n[i]; }
+};
+#define DEC_WHO(w)                                       \
+    dec::stuck_at = B + dec::STUCK + 16 * (w);           \
+    dec::Counts cnt(B + dec::STATE + 32 * (w));          \
+    const uint32_t item0 = cnt[7]
 inline volatile tt_l1_ptr uint32_t* entry(uint32_t base, uint32_t item, uint32_t ntab) { return L(base + TABLE + item % ntab * 32); }
 inline void stamp(uint32_t base, uint32_t who, uint32_t item, uint32_t k) { *L(base + stamp_at(who, item, k)) = get_timestamp_32b(); }
 inline uint64_t at(uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 0xFF, xy >> 8, addr); }

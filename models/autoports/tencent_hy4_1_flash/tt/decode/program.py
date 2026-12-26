@@ -12,7 +12,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
 
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels/")
 GRID = [(x, y) for y in range(10) for x in range(11)]
-SWA, DSA, MOE, DENSE = range(4)
+SWA, DSA, MOE, DENSE, START, ENG, HEAD = range(7)
 BURST, APRON = 16384, 8192
 
 
@@ -73,6 +73,8 @@ class Hc:
         p = f"model.layers.{l}."
         if attn:
             return self.w(p + "self_attn.post_proj_norm.weight"), *self.start(l, False)
+        if l == 41:
+            return self.w(p + "mlp.combine_output_norm.weight"), *self.end()
         out = self.w(p + ("mlp.post_fc2_norm.weight" if l == 0 else "mlp.combine_output_norm.weight"))
         return out, *self.start(l + 1, True)
 
@@ -81,6 +83,25 @@ class Hc:
         p = f"model.layers.{l}."
         hc, n = (p + "hc_attn_layer.hc_pre.hc_", p + "input_layernorm.weight") if attn else (p + "hc_mlp_layer.hc_pre.hc_", p + "post_attention_layernorm.weight")
         return self.w(hc + "fn").reshape(32, 3072), self.w(hc + "base"), self.w(hc + "scale"), self.w(n)
+
+    def end(self):
+        """the same for the LM head: four weights and one scale, nothing to add back"""
+        p, z = "model.hc_head.hc_head_", np.zeros(4, np.float32)
+        return np.concatenate([self.w(p + "fn").reshape(16, 3072), np.zeros((16, 3072), np.float32)]), np.r_[self.w(p + "base").reshape(-1), z], np.r_[self.w(p + "scale").reshape(-1), z[:1]], self.w("model.norm.weight")
+
+    def boundary(self, kind, l):
+        if kind in (START, ENG):
+            return np.zeros(3072, np.float32), *self.start(l, True)
+        return self.after(l, kind in (SWA, DSA))
+
+
+def half_layers(layers, start=False, head=False):
+    """the item list of whole layers"""
+    out = [(START, layers[0])] if start else []
+    for l in layers:
+        out += [(ENG, l)] if l in L.ENGRAM else []
+        out += [(DSA if l in L.DSA else SWA, l), (MOE if l else DENSE, l)]
+    return out + ([(HEAD, L.HEAD)] if head else [])
 
 
 class Decode:
@@ -93,10 +114,14 @@ class Decode:
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)
         self.ix = {c: i for i, c in enumerate(GRID)}
         self.weights, self.off = {}, {}
-        for l in sorted({l for _, l in items}):
+        for l in sorted({l for k, l in items if k != START}):
             img, self.off[l] = I.load(l)
             a = torch.from_numpy(np.array(img).reshape(4, 1, -1, BURST).view(np.int32))
             self.weights[l] = ttnn.from_torch(a, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(m, dim=0))
+        self.emb, self.hc = None, Hc(ck)
+        if any(k == START for k, _ in items):
+            e = ck.raw("model.embed_tokens.weight").float().numpy()
+            self.emb = ttnn.from_torch(torch.from_numpy(bf16(e).view(np.int16).reshape(1, 1, -1, 3072).view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
         self._constants(ck)
 
     def at(self, chip, core, off, dtype=np.float32):
@@ -109,38 +134,64 @@ class Decode:
             self.mem[chip, self.ix[c], off // 4 : off // 4 + a.size] = a
 
     def _constants(self, ck):
-        r, hc = self.r, Hc(ck)
-        moe = att = 0
+        r, hc, w = self.r, self.hc, self.hc.w
+        count, runs = {}, []
         for i, (kind, l) in enumerate(self.items):
-            attn = kind in (SWA, DSA)
-            out_norm, fn, base, scale, n2 = hc.after(l, attn)
-            # the matmul unpacker truncates to 10 mantissa bits: half a unit added here makes it round
-            fn = (np.ascontiguousarray(fn).view(np.uint32) + np.uint32(0x1000)).view(np.float32)
-            for k, core in enumerate(r.own):
-                for j in range(2):
-                    h = slice(64 * k + 32 * j, 64 * k + 32 * j + 32)
-                    c = M.CONSTS + i * M.CONST_BYTES + j * 4096
-                    self.put([core], c + M.C_F, tile(fn[:, h]))
-                    self.put([core], c + M.C_NW, tile(np.concatenate([np.repeat(out_norm[None, h], 4, 0), np.repeat(n2[None, h], 4, 0)])))
-            self.put([r.root], M.HCB + i * 64, np.concatenate([base, scale]))
-            bias = 0
-            if attn:
-                bias, att = att, att + 1
-                self.put([r.root], M.QWS + bias * 4096, hc.w(f"model.layers.{l}.self_attn.q_a_layernorm.weight"))
+            sub = count[kind] = count.get(kind, -1) + 1
+            if kind in (SWA, DSA):  # one list for both: the q norms
+                sub = sum(k in (SWA, DSA) for k, _ in self.items[:i])
+            if kind != HEAD:
+                out_norm, fn, base, scale, n2 = hc.boundary(kind, l)
+                # the matmul unpacker truncates to 10 mantissa bits: half a unit added here makes it round
+                fn = (np.ascontiguousarray(fn).view(np.uint32) + np.uint32(0x1000)).view(np.float32)
+                c = M.CONSTS + i * M.CONST_BYTES
+                for k, core in enumerate(r.own):
+                    h = slice(64 * k, 64 * k + 64)
+                    self.put([core], c + M.C_F, np.concatenate([tile(fn[:, h][:, :32]), tile(fn[:, h][:, 32:]), out_norm[h], n2[h]]))
+                self.put([r.root], M.HCB + i * 64, np.concatenate([base, scale]))
+            if kind in (SWA, DSA):
+                self.put([r.root], M.QWS + sub * 4096, w(f"model.layers.{l}.self_attn.q_a_layernorm.weight"))
             elif kind == MOE:
-                bias, moe = moe, moe + 1
-                b = hc.w(f"model.layers.{l}.mlp.gate.e_score_correction_bias").reshape(-1)
-                self.put([r.topk], M.TBIAS + bias * 2048, b)
+                b = w(f"model.layers.{l}.mlp.gate.e_score_correction_bias").reshape(-1)
+                self.put([r.topk], M.TBIAS + sub * 2048, b)
                 for c in range(4):
                     for o in (6, 7):
-                        self.put([r.own[o]], M.BIAS + bias * 256, b[128 * c + 64 * (o - 6) :][:64], c)
-            segs = [L.attention(l, 0, 0, 0), L.mlp(l, 0, 0, 0)]
-            skip, n = (0 if attn else sum(s.bytes for s in segs[0])), sum(s.bytes for s in segs[0 if attn else 1])
-            base_addr = self.weights[l].buffer_address()
-            for core in GRID:
-                rd = r.W.index(core) % 4 if core in r.noc else 0
-                row = [kind, i, bias, base_addr + self.off[l]["streams"][rd][0] + skip, -(-n // BURST), base_addr + self.off[l]["expert_base"], 1, 0]
-                self.put([core], M.TABLE + i * 32, np.array(row, np.uint32))
+                        self.put([r.own[o]], M.BIAS + sub * 256, b[128 * c + 64 * (o - 6) :][:64], c)
+            elif kind == ENG:
+                p = f"model.layers.{l}.engram_layer."
+                bias = np.stack([w(p + f"key_projs.{m}.bias") for m in range(4)] + [w(p + "value_proj.bias")]) / 4
+                nn = np.stack([w(p + f"norm_key.{m}.weight") * w(p + f"norm_query.{m}.weight") for m in range(4)])
+                gamma = w(p + "unified_pre_gamma")
+                sg = np.stack([w(p + f"unified_per_hc_scales.{m}") * gamma for m in range(4)])
+                for k, core in enumerate(r.own):
+                    h = slice(64 * k, 64 * k + 64)
+                    rows = lambda a: a[:, h].reshape(4, 4, 16).transpose(1, 0, 2).reshape(-1)  # face: row 4 g + i = values 16 g.. of stream i
+                    self.put([core], M.EB4 + sub * 4096, bias[:, h])
+                    self.put([core], M.ECE + sub * 4096, np.concatenate([rows(nn), rows(sg), rows(np.repeat(gamma[None], 4, 0))]))
+            # extents: consecutive items of a layer are read as one
+            segs = [] if kind == START else L.head(0, 0, 0) if kind == HEAD else [L.engram, L.attention, L.mlp][{ENG: 0, SWA: 1, DSA: 1}.get(kind, 2)](l, 0, 0, 0)
+            n = sum(s.bytes for s in segs)
+            skip = 0
+            if l in L.ENGRAM and kind != ENG:
+                skip += sum(s.bytes for s in L.engram(l, 0, 0, 0))
+            if kind in (MOE, DENSE):
+                skip += sum(s.bytes for s in L.attention(l, 0, 0, 0))
+            if n and runs and runs[-1]["last"] == i - 1 and runs[-1]["layer"] == l and runs[-1]["skip"] + runs[-1]["n"] == skip:
+                runs[-1]["n"] += n
+                runs[-1]["last"] = i
+            elif n:
+                runs.append(dict(first=i, last=i, layer=l, skip=skip, n=n))
+            self.rows = getattr(self, "rows", []) + [[kind, i, sub]]
+        by = {x["first"]: x for x in runs}
+        lasts = {x["last"] for x in runs}
+        for i, (kind, l) in enumerate(self.items):
+            x = by.get(i)
+            for rd in range(4):
+                static = self.weights[l].buffer_address() + self.off[l]["streams"][rd][0] + x["skip"] if x else 0
+                experts = self.emb.buffer_address() if kind == START else self.weights[l].buffer_address() + self.off[l]["expert_base"]
+                row = np.array(self.rows[i] + [static, -(-x["n"] // BURST) if x else 0, experts, int(i in lasts), 0], np.uint32)
+                self.put([c for c in GRID if (r.W.index(c) % 4 if c in r.noc else 0) == rd], M.TABLE + i * 32, row)
+        assert len(self.items) <= 128 and M.CONSTS + len(self.items) * M.CONST_BYTES <= self.size
 
     def upload(self):
         if getattr(self, "l1", None) is not None:
@@ -183,16 +234,17 @@ class Decode:
             return ttnn.CBDescriptor(total_size=16 * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=16)])
 
         c = [cb(W, *a) for a in ((0, b8, (32, 32)), (1, b8, (32, 16)), (2, b4, (32, 32)), (3, b16, (32, 32)), (9, b4, (32, 16)), (4, b16, (1, 32)), (6, f32, (1, 32)), (10, f32, (32, 32)),
-                                 (13, f32, (32, 32)), (14, f32, (16, 16)), (15, b16, (16, 16)))]  # fmt: skip
+                                 (13, f32, (32, 32)), (14, f32, (16, 16)), (15, b16, (16, 16)),
+                                 (18, b8, (16, 32)), (5, b16, (16, 16)), (19, b16, (32, 32)))]  # fmt: skip
         c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2)]
         c += [cb(V, *a) for a in ((0, f32, (32, 32)), (1, f32, (32, 32)), (2, f32, (16, 32)), (3, f32, (16, 32)), (4, f32, (32, 32)), (5, b16, (1, 32)), (6, b16, (16, 16)),
                                   (12, f32, (16, 16)), (13, b16, (32, 32)))]  # fmt: skip
         return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
 
-    def program(self, chip, item0, n):
+    def program(self, chip, n):
         r, m, P, N = self.r, self.m, ttnn.DataMovementProcessor, ttnn.NOC
         B = self.l1.buffer_address()
-        common = [B, item0, n, len(self.items), chip, self.xy(r.root), self.xy(r.topk)]
+        common = [B, 0, n, len(self.items), chip, self.xy(r.root), self.xy(r.topk)]
         ks, K = [], ttnn.KernelDescriptor
 
         def add(src, cores, args, config, ct=(), defs=()):
@@ -216,15 +268,16 @@ class Decode:
         # lanes first: the fabric connections are appended to kernel 0's arguments
         add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)], dm(1, 0), defs=[("SEND", "1")])
         add("dec_lane.cpp", r.lanes, lambda c: [r.lanes.index(c)] + own[r.lanes.index(c) :: 2], dm(0, 1), defs=[("SEND", "0")])
-        for n in (0, 1):
+        for n in (0, 1):  # NoC of the bank reads
             cs = [c for c in r.W if r.noc[c] == n]
             add("dec_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
             add("dec_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]], dm(1 - n, n))
         add("dec_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14]), ct=[*self.slots, APRON])
         add("dec_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])], dm(1, 0))
+        add("dec_own_prep.cpp", r.own, lambda c: [], dm(0, 1))
         add("dec_own_c.cpp", r.own, lambda c: [r.own.index(c)], cc([0, 12]))
         a, b = self.xy((0, 0)), self.xy((10, 9))
-        add("dec_root_dm.cpp", [r.root], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110], dm(1, 0))
+        add("dec_root_dm.cpp", [r.root], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("dec_root_c.cpp", [r.root], lambda c: [], cc([0]))
         add("dec_topk_dm.cpp", [r.topk], lambda c: [], dm(1, 0))
         add("dec_topk_c.cpp", [r.topk], lambda c: [], cc([0]))
@@ -235,9 +288,9 @@ class Decode:
                 p.kernels[0].runtime_args[c[0]][c[1]].extend(ttnn.setup_fabric_connection(m, nid(chip), nid(chip + d), h, p, ttnn.CoreCoord(*c)))
         return p
 
-    def run(self, item0, n):
+    def run(self, n=None):
         d = ttnn.MeshProgramDescriptor()
         for c in range(4):
             k = ttnn.MeshCoordinate(0, c)
-            d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, item0, n)
-        ttnn.generic_op([self.l1, *self.weights.values(), self.l1], d)
+            d[ttnn.MeshCoordinateRange(k, k)] = self.program(c, n or len(self.items))
+        ttnn.generic_op([self.l1, *self.weights.values(), *([self.emb] if self.emb is not None else []), self.l1], d)
