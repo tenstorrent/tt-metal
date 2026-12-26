@@ -331,9 +331,6 @@ const TensorParamName CONFIG_TENSOR{"config"};
 const DFBSpecName DFB_IN_SCALAR_0{"in_scalar_cb_0"};
 const DFBSpecName DFB_CLEAR_VALUE{"clear_value_cb"};
 const DFBSpecName DFB_IN_SHARD{"in_shard_cb"};  // raw_in_cb (borrowed input)
-// [DEBUG scratch->out workaround] borrowed OUTPUT view for the DM readers, so they can NoC-copy the
-// correct full-tile scratch row 0 into the output tensor (bypassing the broken narrow pack). (remove after)
-const DFBSpecName DFB_OUT_SHARD{"out_shard_cb"};
 const DFBSpecName DFB_READER_INDICES{"reader_indices_cb"};
 const DFBSpecName DFB_IN_0{"in_cb_0"};
 const DFBSpecName DFB_IN_IDX{"in_idx_cb"};
@@ -350,10 +347,6 @@ const DFBSpecName DFB_FAST_TILIZE{"fast_tilize_cb"};
 const DFBSpecName DFB_OUT{"out_cb"};
 const DFBSpecName DFB_OUT_IDX{"out_idx_cb"};
 const DFBSpecName DFB_CONFIG{"config_cb"};
-// [DEBUG] Scratch pack-untilize target, read out (DPRINT'd) from the DM reader — only DM-core
-// L1 reads are reliable on the sim.
-const DFBSpecName DFB_SCRATCH_0{"scratch_cb_0"};  // (remove after)
-
 const KernelSpecName READER0_KERNEL{"reader0"};
 const KernelSpecName READER1_KERNEL{"reader1"};
 const KernelSpecName COMPUTE_KERNEL{"compute"};
@@ -592,18 +585,10 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         in_w,
         output_layout,
         mesh_device->arch());
-    // This factory packs through the scratch CB on every arch, not only on Quasar.
-    params.has_scratch_cb = !return_indices;
-    // The raw-view DFBs below (raw_view_geometry) give every reader lane its own 16 B-aligned entry. When the
-    // output shard is smaller than 16 B per lane (e.g. one output stick of a 16-channel width shard is 32 B, less
-    // than 4 lanes x 16 B), it cannot be split across lanes, so run on a single lane. raw_view_geometry still
-    // rejects any view too small for the lane count.
-    {
-        const auto& out_shard_shape = output_tensors[0].shard_spec()->shape;
-        const uint32_t out_shard_bytes = out_shard_shape[0] * out_shard_shape[1] * params.nbytes;
-        if (out_shard_bytes < params.num_threads_per_cluster * 16u) {
-            params.num_threads_per_cluster = 1;
-        }
+    // Row-major output on Quasar: thread i packs output sticks i, i + num_threads, ... straight into the shard, and
+    // each thread needs its own first stick, so run no more threads than the shard has sticks.
+    while (params.num_threads_per_cluster > output_tensors[0].shard_spec()->shape[0]) {
+        params.num_threads_per_cluster /= 2;
     }
     // Host-side record of the lane count programmed (TT_LOGGER_LEVEL=Debug), observable without a
     // kernel probe.
@@ -654,8 +639,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         config_tensor_in_dram,
         tt::tt_metal::experimental::get_device_properties(*mesh_device).dram_alignment(),
         reader_indices_actual_page_size,
-        /*scalar_config_actual_page_size=*/std::nullopt,
-        QUASAR_POOL_PRE_TILIZE_TILE_ROWS);
+        /*scalar_config_actual_page_size=*/std::nullopt);
 
     const auto& input_shape = input.padded_shape();
     const uint32_t shard_width = input.shard_spec()->shape[1];
@@ -860,7 +844,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
             cb_sizes.pre_tilize_cb_pagesize,
             cb_sizes.pre_tilize_cb_npages,
             params.data_format,
-            tt::tt_metal::Tile());  // full 32x32 pack_untilize target (see the pre_tilize sizing above)
+            tt::tt_metal::Tile({1, tt::constants::TILE_WIDTH}));
         pre.advanced_options.alias_with = {DFB_FAST_TILIZE};
         DataflowBufferSpec fast = local_dfb(
             DFB_FAST_TILIZE, fast_tilize_page_size, pre_tilize_total / fast_tilize_page_size, params.data_format);
@@ -870,8 +854,25 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     }
 
     // output CB (borrowed output) + optional output index CB (borrowed output_idx)
-    if (is_output_tiled || return_indices) {
-        // Compute packs into out_cb (tiles, or the mpwi row-major faces): keep the real page geometry.
+    TT_FATAL(
+        is_output_tiled || output_shard_shape[1] % tt::constants::FACE_WIDTH == 0,
+        "Row-major pool output shard width {} must be a multiple of {}",
+        output_shard_shape[1],
+        tt::constants::FACE_WIDTH);
+    const uint32_t out_stick_faces = output_shard_shape[1] / tt::constants::FACE_WIDTH;
+    if (mesh_device->arch() == tt::ARCH::QUASAR && !is_output_tiled && !return_indices) {
+        // One entry per output stick. The entry count must be a multiple of the thread count, so up to num_threads - 1
+        // trailing sticks have no entry; the compute kernel addresses every stick from its thread's first entry.
+        const uint32_t out_stick_width =
+            out_stick_faces % 2 == 0 ? tt::constants::TILE_WIDTH : tt::constants::FACE_WIDTH;
+        dfbs.push_back(borrowed_dfb(
+            DFB_OUT,
+            output_shard_shape[1] * params.nbytes,
+            tt::round_down(output_shard_shape[0], params.num_threads_per_cluster),
+            params.output_data_format,
+            OUTPUT_TENSOR,
+            tt::tt_metal::Tile({1, out_stick_width})));
+    } else {
         dfbs.push_back(borrowed_dfb(
             DFB_OUT,
             cb_sizes.out_cb_pagesize,
@@ -879,36 +880,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
             params.output_data_format,
             OUTPUT_TENSOR,
             is_output_tiled ? std::nullopt : std::optional{pack_untilize_tile}));
-    } else {
-        // Row-major output: compute packs into the scratch DFB and the reader writes the shard via
-        // DFB_OUT_SHARD, so out_cb is census-only -- no kernel touches its pages. Its natural page
-        // count need not divide the lane count, so reuse the lane-agnostic raw-view geometry.
-        const auto [out_view_entry_size, out_view_num_entries] =
-            raw_view_geometry(cb_sizes.out_cb_pagesize * cb_sizes.out_cb_npages);
-        dfbs.push_back(
-            borrowed_dfb(DFB_OUT, out_view_entry_size, out_view_num_entries, params.output_data_format, OUTPUT_TENSOR));
-    }
-    // [DEBUG scratch] local (non-borrowed) pack-untilize target, same spec as out_cb's RM view, so the
-    // compute kernel can pack the reduced DEST into it and DPRINT the result in isolation (remove after).
-    if (!return_indices) {
-        // [DEBUG scratch 32x32] FULL-TILE pack target: the default 32x32 tile (four 16x16 faces) so the
-        // pack reads DEST as a full 32x32 tile (not the narrow face_r_dim=1 pool output). Sized for one full
-        // 32-row write: output_shard_width * out_nbytes * TILE_HEIGHT (page = FACE_WIDTH*nbytes face unit).
-        // Sized by calculate_pool_cb_sizes (2 entries per thread for row-major output).
-        dfbs.push_back(local_dfb(
-            DFB_SCRATCH_0,
-            cb_sizes.scratch_cb_pagesize,
-            cb_sizes.scratch_cb_npages,
-            params.output_data_format,
-            tt::tt_metal::Tile()));
-        // [DEBUG scratch->out] borrowed OUTPUT view (per-stick RM rows) that the DM readers write into
-        // via NoC. page = output row bytes; npages = output sticks per core. Mirrors DFB_IN_SHARD.
-        const uint32_t out_row_bytes = output_shard_shape[1] * params.nbytes;
-        // Same raw-view treatment as DFB_IN_SHARD (num_threads * k aligned-down entries, base-only use).
-        const uint32_t out_shard_total_bytes = out_row_bytes * output_shard_shape[0];
-        const auto [out_shard_entry_size, out_shard_num_entries] = raw_view_geometry(out_shard_total_bytes);
-        dfbs.push_back(borrowed_dfb(
-            DFB_OUT_SHARD, out_shard_entry_size, out_shard_num_entries, params.output_data_format, OUTPUT_TENSOR));
     }
     if (cb_sizes.has_out_idx) {
         TT_FATAL(output_tensors.size() == 2, "return_indices requires two outputs, got {}", output_tensors.size());
@@ -961,10 +932,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         {"pool_type_is_avg", static_cast<uint32_t>(params.is_avg_pool)},
         {"one_scalar_per_core", static_cast<uint32_t>(one_scalar_per_core)},
         {"in_nbytes_c", in_nbytes_c},
-        // [DEBUG scratch->out] output row stride (bytes) for the DM NoC copy of scratch row 0.
-        {"out_row_bytes", output_shard_shape[1] * params.nbytes},
-        // [DEBUG scratch->out] unused by the kernel (it waits/pops one scratch entry per stick).
-        {"scratch_npages", (output_shard_shape[1] / tt::constants::FACE_WIDTH) * tt::constants::TILE_HEIGHT},
         {"shard_width_bytes", shard_width_bytes},
         {"multi_buffering_factor", params.multi_buffering_factor},
         {"stride_w", stride_w},
@@ -1107,19 +1074,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
                 .dfb_spec_name = DFB_CLEAR_VALUE,
                 .accessor_name = "clear_value_cb",
                 .endpoint_type = DFBEndpointType::PRODUCER});
-            // [DEBUG scratch->DM] each reader consumes its own scratch CB (reader0->scratch_cb_0,
-            // reader1->scratch_cb_1) so the DM core can read the compute-packed L1 (only DM-core L1 reads
-            // are reliable on the sim), then NoC-copy scratch row 0 into the output. (remove after)
-            b.push_back(DFBBinding{
-                .dfb_spec_name = DFB_SCRATCH_0,
-                .accessor_name = "scratch_cb",
-                .endpoint_type = DFBEndpointType::CONSUMER});
-            // [DEBUG scratch->out] borrowed OUTPUT view for the NoC write (producer face only,
-            // mirrors in_shard_cb).
-            b.push_back(DFBBinding{
-                .dfb_spec_name = DFB_OUT_SHARD,
-                .accessor_name = "out_shard_cb",
-                .endpoint_type = DFBEndpointType::PRODUCER});
         }
         return b;
     };
@@ -1159,16 +1113,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         reader0_defines.insert({"HAS_CONFIG", "1"});
         reader1_defines.insert({"HAS_CONFIG", "1"});
     }
-    // Mirror compute_defines' OUTPUT_TILED gate (below) onto the readers: for TILED output, compute
-    // packs straight into the real out_cb (borrowed from the output tensor) and never produces
-    // scratch_cb_0/1, so the reader's scratch-consume/NoC-copy-to-out_shard workaround (which only
-    // exists to route around the ROW_MAJOR path's broken narrow pack) must not run -- otherwise the
-    // reader deadlocks forever on scratch_cb.wait_front waiting for pushes that will never come.
-    if (is_output_tiled) {
-        reader0_defines.insert({"OUTPUT_TILED", "1"});
-        reader1_defines.insert({"OUTPUT_TILED", "1"});
-    }
-
     KernelSpec reader0{
         .unique_id = READER0_KERNEL,
         .source = reader_path,
@@ -1218,8 +1162,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         {"is_output_tiled", static_cast<uint32_t>(is_output_tiled)},
         {"is_output_block_format", static_cast<uint32_t>(is_output_block_format)},
         {"max_tiles_per_reduction", params.MAX_TILES_PER_REDUCTION},
-        // [DEBUG scratch->out] unused by the kernel (it reserves/pushes one scratch entry per stick).
-        {"scratch_npages", (output_shard_shape[1] / tt::constants::FACE_WIDTH) * tt::constants::TILE_HEIGHT},
+        {"out_stick_faces", out_stick_faces},
     };
     if (return_indices) {
         compute_cta["stride_h"] = stride_h;
@@ -1253,8 +1196,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         for (const auto& [spec, name] : std::initializer_list<std::pair<DFBSpecName, const char*>>{
                  {DFB_IN_SHARD, "census_in_shard"},
                  {DFB_READER_INDICES, "census_reader_indices"},
-                 {DFB_CLEAR_VALUE, "census_clear_value"},
-                 {DFB_OUT_SHARD, "census_out_shard"}}) {
+                 {DFB_CLEAR_VALUE, "census_clear_value"}}) {
             compute_bindings.push_back(
                 DFBBinding{.dfb_spec_name = spec, .accessor_name = name, .endpoint_type = DFBEndpointType::CONSUMER});
         }
@@ -1279,13 +1221,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
             .dfb_spec_name = DFB_OUT,
             .accessor_name = "out_cb",
             .endpoint_type = DFBEndpointType::CONSUMER,
-            .access_pattern = DFBAccessPattern::STRIDED});
-        // [DEBUG scratch->DM] compute is PRODUCER of the per-reader scratch CB(s); the matching DM reader
-        // is the CONSUMER (see make_reader_bindings), so it can wait_front + DPRINT the packed L1.
-        compute_bindings.push_back(DFBBinding{
-            .dfb_spec_name = DFB_SCRATCH_0,
-            .accessor_name = "scratch_cb_0",
-            .endpoint_type = DFBEndpointType::PRODUCER,
             .access_pattern = DFBAccessPattern::STRIDED});
         if (cb_sizes.has_pre_tilize) {
             compute_bindings.push_back(DFBBinding{

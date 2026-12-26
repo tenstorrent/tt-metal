@@ -418,13 +418,13 @@ UNIT_CASES = [
             cores=1,
         ),
     ),
-    # Output-DFB entry count = sticks x 16-wide faces; 2 sticks x 3 faces (48 channels per core) is
-    # not a multiple of 4 lanes. The row-major out_cb is only a census binding (compute packs to the
-    # scratch DFB, the reader writes DFB_OUT_SHARD), so the factory gives it raw-view geometry. Found
-    # by gap_b1_width_max_1stick on the ZeBu emulator (1 stick x 2 faces -> TT_FATAL at T=4).
+    # Odd stick widths (in 16-channel faces) are packed as 1x16 tiles: 17 faces over 3 uneven c-blocks, and 5 faces
+    # x 10 sticks, where the last 2 sticks have no out_cb entry of their own.
+    ("wide_c272_17faces", dict(channels=272, in_h=8, in_w=4, cores=1)),
+    ("sticks10_c80", dict(channels=80, batch=5, in_h=8, in_w=4, stride=(4, 4), cores=1)),
+    # Fewer sticks per core than compute threads: the factory drops to one thread per stick.
     ("sticks2_c48_2cores", dict(channels=48, in_h=8, in_w=8, stride=(4, 4), cores=2)),
-    # 1 output stick of a 16-channel width shard is 32 B, too small for 4 lanes x 16 B raw-view entries:
-    # the factory runs it on one lane.
+    # 1 output stick of a 16-channel width shard: one thread, one 1x16 tile.
     (
         "stick1_c16_width_1x2",
         dict(
