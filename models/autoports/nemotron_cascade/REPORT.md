@@ -1,4 +1,4 @@
-Current item — enable multipage expert relay and matching server counters | 2026-12-26T21:06:25Z | Next — validate partial and full prompt schedules | B1 32768 DRAM 67.00%
+Current item — measure single-user router publication | 2026-12-26T21:08:53Z | Next — verify full and partial pages | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1495,4 +1495,9 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 | 1024 | 71.756 / 42.929 | Already in control | 68.860 / 39.106 | 68.312 / 38.508 | 68.240 / 38.529 | 67.694 / 38.231 |
 
 * Keep all four changes on multipage prompt lengths. Aggregate gains of 6.26/10.32/4.06 ms. Early first prefix alone saved .198/.353/.547 vs .60/.90/1.42 projected. On single-page lengths BF16 36.445/14.105 original to 37.586/8.077 with separate lists, staging and packed rank. Tail precision analog 31.905/13.550 to 33.295/7.825. Exactly one of the three sampled layers uses mixed weights here. Await full-layer timings before selecting single-page defaults.
-* Set profiling counters on in the default launcher to match qualification settings. The timing and union files contain monotonic timestamps, step, bucket, count and traffic fields. At the 4fd3de21cf2 solo rate and three 16-byte timing events plus one 31-byte union per step, estimated 60 MB/h. The earlier estimate of .2% throughput cost is preferable to testing a different server configuration. Estimate .10 h setup. 7de4c0acb06 offline compile passed, peer release remains experimental.
+* Set profiling counters on in the default launcher to match qualification settings. The timing and union files contain monotonic timestamps, step, bucket, count and traffic fields. At the 4fd3de21cf2 solo rate and four asynchronous 16-byte timing events plus one 31-byte union per step, estimated 72 MB/h. The earlier estimate of .2% throughput cost is preferable to testing a different server configuration. Estimate .10 h setup. 7de4c0acb06 offline compile passed, peer release remains experimental.
+
+### Single-user router publication
+
+* 4fd3de21cf2 short control suite started 21:07:07 UTC, original 65536 output budget. 5ada16060fa queued a second long-tail integration test to include the protected multi-page scatter, stacked with device sampling and union counters. Estimate .07 h on device.
+* B1 C32768, 24bf08ffbbd expert programs took 2158.11 µs vs 1696.90 DRAM, with 292.67 µs attributed to selection and shared weight prefetch in parallel. Replace one ~1 µs grid barrier with four atomic arrivals to the merge worker and retain the publication barrier. Then hand off raw Q24 values and a common denominator so each column calculates the original BF16 gate during its routed up read. At 30–60 cycles per division and BF16 conversion this takes ~3–6 µs off the serial path across layers. Arrival target .015–.020 ms. Estimate .32 h implementation and .07 h device. Require exact logged IDs and gates, including ties, unmarked replay results and logits across the recurrent trajectory.

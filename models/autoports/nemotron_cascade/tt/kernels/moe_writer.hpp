@@ -19,6 +19,16 @@ inline int32_t q24(uint32_t bits) {
 #include "moe_split_gate.hpp"
 #endif
 
+#if GATE_PUBLISH & 2
+// The reader needs only the first eight words. Instead of waiting for
+// the merge worker to do all six divisions, each column scales its
+// gate while the reader is fetching the routed projection.
+inline uint32_t scale_gate(const volatile tt_l1_ptr uint32_t* route, uint32_t e) {
+    const auto denominator = route[14];
+    return router_topk::q16_to_bf16(denominator ? (route[8 + e] * 160u + denominator / 2) / denominator : 0);
+}
+#endif
+
 inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_t dest, uint32_t first = 0) {
     const auto* raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scores);
     const auto* corr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bias);
@@ -60,7 +70,11 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     uint32_t denominator = (sum + 512) >> 10;
     for (uint32_t i = 0; i < 6; i++) {
         routes[i] = ids[i];
+#if GATE_PUBLISH & 2
+        routes[8 + i] = vals[i];
+#else
         routes[8 + i] = router_topk::q16_to_bf16(denominator ? (vals[i] * 160u + denominator / 2) / denominator : 0);
+#endif
     }
 #ifndef ROUTE_UNION
     // Match ascending expert order in the union schedule. Keep each gate
@@ -80,7 +94,21 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
 #endif
     routes[6] = 128;
     routes[7] = 129;
+#if GATE_PUBLISH & 2
+    routes[14] = denominator;
+    routes[15] = 0x3f80;
+#ifdef LOG_ROUTES
+    // Preserve the public trace format in the retired merge scratch.
+    auto* normalized = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scores);
+    for (uint32_t j = 0; j < 8; ++j) {
+        normalized[j] = routes[j];
+        normalized[8 + j] = j < 6 ? scale_gate(routes, j) : 0x3f80;
+    }
+    dest = scores;
+#endif
+#else
     routes[14] = routes[15] = 0x3f80;
+#endif
 #ifdef LOG_ROUTES
     const InterleavedAddrGen<true> trace = {.bank_base_address = get_arg_val<uint32_t>(19), .page_size = 64};
     noc_async_write_page(first + row, trace, dest);
@@ -163,8 +191,20 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
 #endif
         noc_async_write_barrier();
         cb_pop_front(10, 1);
+#if GATE_PUBLISH & 1
+        noc_semaphore_inc(peer_addr(0, get_semaphore(2)), 1);
+#endif
     }
+#if GATE_PUBLISH & 1
+    // This is the only merge of the program. The four disjoint writes
+    // have been acknowledged before each signal. All cores still meet
+    // at the release barrier after route publication.
+    if (core == 0) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 4);
+    }
+#else
     barrier(core);
+#endif
     stamp(3);
     if (core < 84) {
         cb_reserve_back(16, 1);
@@ -203,7 +243,11 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         for (uint32_t col = core; col < up_width; col += 100) {
             cb_reserve_back(13, 1);
             auto* gate = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(13));
+#if GATE_PUBLISH & 2
+            gate[row * 16] = scale_gate(route, col / 15);
+#else
             gate[row * 16] = route[8 + col / 15];
+#endif
             cb_push_back(13, 1);
 #ifdef DUAL_DOWN
             trailing_weights(core, route);

@@ -15,7 +15,7 @@ from . import model
 from .timeline import Timeline
 
 
-def test(mesh, modes, compact, selective, norm=False, network=False, mamba=False):
+def test(mesh, modes, compact, selective, norm=False, network=False, mamba=False, publish=False):
     tokens = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["tokens"].int().flatten()
     m = model.Model(mesh, 16, 1048576, prefix_slots=128)
     original = model.run
@@ -27,7 +27,9 @@ def test(mesh, modes, compact, selective, norm=False, network=False, mamba=False
         m.warmup(1, sample=True)
         m._table(torch.tensor([[31]], dtype=torch.int32))
         configurations = [(0, None, 0)]
-        if mamba:
+        if publish:
+            configurations = [(0, False, i) for i in range(4)]
+        elif mamba:
             configurations = [(0, False, 36)] + [(cut, False, k) for cut in modes for k in (0, 12, 24, 36)]
         elif network:
             configurations = [(0, False, 0)] + [(cut, False, lead) for cut in modes for lead in (0, 1)]
@@ -44,6 +46,10 @@ def test(mesh, modes, compact, selective, norm=False, network=False, mamba=False
             if norm:
                 return original(*args, **kwargs, norm_group=io)
             family = kwargs.get("mode", args[2] if len(args) > 2 else None)
+            if publish:
+                if family == "MOE":
+                    return original(*args, **kwargs, gate_publish=io)
+                return original(*args, **kwargs)
             if mamba:
                 if family == "MAMBA":
                     return original(*args, **kwargs, split=mode, mamba_probe=1 | ((io // 12) << 3))
@@ -91,6 +97,7 @@ def test(mesh, modes, compact, selective, norm=False, network=False, mamba=False
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--publish", action="store_true")
     parser.add_argument("--modes", type=int, nargs="+", default=list(range(5)))
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--selective", action="store_true")
@@ -119,6 +126,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(mesh, args.modes, args.compact, args.selective, args.norm, args.network, args.mamba)
+        test(mesh, args.modes, args.compact, args.selective, args.norm, args.network, args.mamba, args.publish)
     finally:
         ttnn.close_mesh_device(mesh)

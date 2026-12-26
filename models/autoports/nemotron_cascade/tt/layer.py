@@ -117,6 +117,7 @@ def run(
     head_depth=168,
     dual_expert=None,
     split_gate=True,
+    gate_publish=0,
     packed_rank=None,
     early_collect=None,
     pair_read=None,
@@ -396,7 +397,7 @@ def run(
             # selected expert activations arrive at the same addresses.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
-    sem_count = 3 if line_exchange >= 6 or decode_ring or union_wave == 3 or shared_io else 2
+    sem_count = 3 if line_exchange >= 6 or decode_ring or union_wave == 3 or shared_io or gate_publish else 2
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(6 if share_up else sem_count)]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
@@ -494,6 +495,10 @@ def run(
         defines.append(("UNION_LOG", "1"))
     if union_shared:
         defines.append(("UNION_SHARED", str(union_shared)))
+    if gate_publish:
+        assert early_shared and split_gate and not shared_io and not decode_ring
+        assert gate_publish in (1, 2, 3) and decode_cut is None
+        defines.append(("GATE_PUBLISH", str(gate_publish)))
     if packed_rank is None:
         packed_rank = early_shared
     if packed_rank:
