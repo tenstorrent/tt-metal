@@ -179,6 +179,8 @@ tt::tt_metal::ProgramDescriptor ChunkGdnMonoProgramFactory::create_descriptor(
     compute.core_ranges = cores;
     compute.compile_time_args = ct_args;
     compute.config = gdn_compute_config(attrs.compute_kernel_config);
+    // chunk_gated_delta_rule sits near the kernel config buffer limit: main's code size (llk_kernel_flags.h).
+    compute.defines.emplace_back("LLK_SIZE_MODE", "1");
     compute.runtime_args.reserve(BH);
 
     auto* q_buf = in.q.buffer();
