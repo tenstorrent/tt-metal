@@ -236,6 +236,20 @@ def exercise(mesh, args):
                         return last(timer, probe, mode)
 
                     compare_probe(launch, residual, got, f"{case} {kind}", stages, 84, suffix)
+            if args.granule_sweep and not direct:
+                assert length == 128 and args.fp32 and pool.worker_gates and not args.unicast
+                assert os.getenv("CASCADE_POST_GRANULE", "4") == "4"
+                assert os.getenv("CASCADE_TP_SENDER_SCHEDULE", "2") == "2"
+                for granule in (1, 2, 4):
+                    name = f"{case} {kind} granule {granule}"
+                    with patch.dict(os.environ, CASCADE_POST_GRANULE=str(granule)):
+                        last()
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
+                        if args.benchmark:
+                            benchmark(mesh, last, name, length)
+                        if args.profile:
+                            profile(last, stages, 84)
+                        torch.testing.assert_close(shards(residual), got, atol=0, rtol=0)
             if args.pipeline_sweep and not direct:
                 if not args.fp32 or length <= 128 or os.getenv("CASCADE_POST_PIPELINE") == "1":
                     raise ValueError("Compare to a nonpipelined FP32 control for T256 or longer")
@@ -284,6 +298,7 @@ if __name__ == "__main__":
     compare.add_argument("--sender-sweep", action="store_true")
     compare.add_argument("--dual-sweep", action="store_true")
     compare.add_argument("--pipeline-sweep", action="store_true")
+    compare.add_argument("--granule-sweep", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--multicast", action="store_true", default=None)
     mode.add_argument("--direct", action="store_false", dest="multicast")

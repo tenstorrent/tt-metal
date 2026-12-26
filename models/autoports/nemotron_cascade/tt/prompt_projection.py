@@ -248,6 +248,12 @@ def _run(
         raise ValueError("The packet launch schedule requires worker-pair receivers")
     if sender_schedule >= 2:
         flags.append(("EARLY_ROWS", "1"))
+        if groups == 1 and weight is not None and fp_output and scan is None and multicast != "unicast":
+            granule = int(os.getenv("CASCADE_POST_GRANULE", "4"))
+            if granule not in (1, 2, 4):
+                raise ValueError("Unknown T128 post projection granularity")
+            if granule < 4:
+                flags.append(("POST_GRANULE", str(granule)))
     if fp_input:
         flags.append(("FP32_INPUT", "1"))
     if fp_output:

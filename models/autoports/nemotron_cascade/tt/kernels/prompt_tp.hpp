@@ -17,6 +17,13 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
     // read pointer is four-tile aligned even when it also carries output.
     if (pair == 0) {
         for (uint32_t r = 0; r < 4; ++r) {
+#ifdef POST_GRANULE
+            // Preserve the address of row zero through all four sends.
+            // Incremental waits cover exactly the prefix now available.
+            if (r && !(r % POST_GRANULE)) {
+                cb_wait_front(6, r + POST_GRANULE);
+            }
+#endif
             noc_async_write(get_read_ptr(6) + r * 2048, helper(sender, slots + r * payload), 2048);
 #ifdef EARLY_ROWS
             // Publish the first two rows independently. Rows 2 and 3

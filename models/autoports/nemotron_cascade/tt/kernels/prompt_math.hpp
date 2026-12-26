@@ -45,6 +45,22 @@ inline void project_columns(uint32_t core) {
     cb_wait_front(3, ktiles);
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
     matmul_init(2, 3);
+#ifdef POST_GRANULE
+    static_assert(ktiles == 32 && GROUPS == 1);
+    // CB2 contains every K slice of all four rows. Keep that window
+    // until the last row retires. The TP sender can start on row zero.
+    cb_wait_front(2, 128);
+    for (uint32_t first = 0; first < 4; first += POST_GRANULE) {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < ktiles; ++k) {
+            for (uint32_t r = 0; r < POST_GRANULE; ++r) {
+                matmul_tiles(2, 3, 4 * k + first + r, k, r);
+            }
+        }
+        emit<6, POST_GRANULE>();
+    }
+    cb_pop_front(2, 128);
+#else
     tile_regs_acquire();
 #ifdef UNICAST_INPUT
     for (uint32_t r = 0; r < 4; ++r) {
@@ -69,6 +85,7 @@ inline void project_columns(uint32_t core) {
     }
 #endif
     emit<6, 4>();
+#endif
 #endif
 #if defined(POST) && !defined(PIPE_POST)
     for (uint32_t row = 0; row < 4; ++row) {

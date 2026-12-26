@@ -293,7 +293,11 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
     if (core >= 84) {
         return;
     }
+#ifdef POST_GRANULE
+    cb_wait_front(6, POST_GRANULE);
+#else
     cb_wait_front(6, 4);
+#endif
     stamp(6);
 #ifdef PAIRED
     for (uint32_t pair = 0; pair < 2; ++pair) {
