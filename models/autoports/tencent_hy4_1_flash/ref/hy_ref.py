@@ -536,7 +536,8 @@ class HyRef:
 
         hcat = torch.cat([h for _, h in hs]) if len(hs) > 1 else hs[0][1]
         if c.dense[l]:
-            o = self.mlp(hcat, p + "mlp.")
+            step = len(hcat) if len(hcat) <= 1 << 17 else 1 << 15  # 27648 hidden values a token: 29 GB at 266K tokens
+            o = torch.cat([self.mlp(h, p + "mlp.") for h in hcat.split(step)])
             cap_all("mlp_out", o)
             o = rms(o, self.w(p + "mlp.post_fc2_norm.weight"), c.eps)
         else:

@@ -176,17 +176,17 @@ def calib(layers=None, every=4):
 
     ref.moe = moe
     state, start = f"{CALIB}/state.safetensors", 0
-    lens = [s.T for s in seqs]
     if os.path.exists(state):
         with safe_open(state, "pt") as f:
             start = int(f.get_tensor("next"))
-            for s, x in zip(seqs, f.get_tensor("x").split(lens)):
-                s.x = x.clone()
+            for i, s in enumerate(seqs):
+                s.x = f.get_tensor(f"x{i}")
+                assert s.x.shape[0] == s.T, "the state belongs to another set"
         print("resume at layer", start, flush=True)
 
     def done(l, ss):
         if (l + 1) % every == 0:
-            save_file({"x": torch.cat([s.x for s in ss]), "next": torch.tensor(l + 1)}, state + ".tmp")
+            save_file({f"x{i}": s.x for i, s in enumerate(ss)} | {"next": torch.tensor(l + 1)}, state + ".tmp")
             os.replace(state + ".tmp", state)
 
     fin = ref.run(seqs, layers, on_layer_done=done, start=start)
