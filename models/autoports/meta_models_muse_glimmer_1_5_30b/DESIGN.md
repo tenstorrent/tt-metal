@@ -168,3 +168,18 @@ text as a stream (a draw depends on seed and index only), the plugin's verify st
 as a record arrives. tests/test_speculator.py on the boards, without a drafter: 114 requests in three random schedules (1 to 9 users, aborts,
 host-sampled requests, greedy and sampled) all equal their plain text; the first run differed in 11 of 38 because the accepted anchor was not
 left where the verify reads it (accept.cpp). Host step = device cycle: 19.3 / 19.0 / 18.8 ms at 1 / 2 / 4 users, so the host adds nothing.
+
+Long contexts, 2026-12-26 05:10Z. The 16 rows of a verify each read their request's KV blocks: 16 times the same bytes. Since 4bd35e30766 the
+rows of a group share the reads in units of 4 in full-attention layers from 64 blocks (8192 tokens) on: a unit has one core order, each block is read
+once and four rows attend to it. Units of 16 would need 160 KB for the rows' partial sums and gain nothing: without any KV read the step takes
+27.3 ms at 131K, so the compute binds.
+
+| 16 rows, ms per step with the sampler, 1 request | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| every row reads (as 16 users; without sampler) | 18.9 | 22.5 | 35.2 | 166.8 |
+| units of 4 rows, KV ring of 6 blocks | 20.3 | 22.3 | 29.5 | 95.6 |
+| the same, ring of 5 blocks (L1 for the drafter) | 20.3 | 22.2 | 29.9 | 99.2 |
+
+Estimated 31 at 131K; hours 1.0 / 0.6. tests/test_verify.py (29 cases up to 1M, rejected drafts written before, idle rows): bits of one-row steps.
+Drafter: 2.83 ms per launch (DRAFT.md). Expected ms per token at 1 user, K = 15, 4.07 tokens per cycle: 5.7 at 4K, 8.0 at 131K; at 1M 25
+against 23.2 of plain decoding, so near the longest contexts a request should decode plainly.
