@@ -20,19 +20,27 @@ turns thinking off. The job directory contains `sampling_counts.bin`, two little
 
 The adapter maps scheduler slots to physical recurrent slots. A new prompt at position zero resets
 a slot, a continuing prompt must match its current length, and a full remap preserves omitted
-requests even in a one-row bucket. The `--prefix` path uses asynchronous decode, resident
+requests even in a one-row bucket. The default `--prefix` path uses asynchronous decode, resident
 greedy and nucleus sampling during prefill and decode, and matched attention/Mamba cache hits.
-With simultaneous traffic it requests three decode steps per 1,024-token prefill chunk.
+It normally requests three decode steps per 1,024-token prefill chunk.
+With only one decoder and one partial prefill running it can request
+twelve when six steps per remaining whole prompt chunk would suffice
+to finish the incumbent. See [the staggered tests](#bounded-bursts-with-a-short-generation-and-long-incoming-prompt).
 At most two prefill submissions are in flight. An explicit top-k above
 one (except the full vocabulary), logprobs and penalties use the host sampler. The generation
 speed probes preserve the server's native temperature and top-p. Only the determinism checks
 request greedy output. Run `validate.sh` with the desired checks in order. In addition to the
-checks above, `probe` exercises staggered sessions and solo replays, `mixed` submits a new
+checks above, `probe` exercises staggered sessions and solo replays,
+`packed` compares 16 seeded prompts in forward and reverse waves against solo draws,
+`mixed` submits a new
 32k prompt during 16 generations, and `sweep` visits the configured lengths and user counts.
 `quick-sweep` covers the same lengths up to 131,072 while the full sweep adds the maximum
 context cases. A quick sweep alone cannot satisfy the requested full sweep.
 The runner prints the output directory for each job. A nonzero status from one check is
-retained even when later checks succeed.
+retained even when later checks succeed. To check the issued decode rows,
+KV lengths, observed arrivals and async markers after a clean run, use
+`python -m models.autoports.nemotron_cascade.serving.audit JOB --reconcile`
+with the validation output directory as JOB.
 
 ## Journal (UTC)
 
@@ -2237,3 +2245,60 @@ checks or final HTTP qualification.
   No new L1 allocation. Nine offline SFPI builds and 16,128 mock
   worker placements passed. `tt.collective --split-rx-sweep`
   compares control, trial and repeat control on both layer sites.
+
+### Counted tails with grouped scheduling
+
+The same cold, cached, packed and continuation probes passed again on
+5ada16060fa, 21:31:24–21:34:20 UTC. The parent scheduled this
+integration comparison. New measured savings for 161, 289, 641
+and 1023 live rows after restoring 128 were 17.703, 14.135, 27.755
+and 86.864 ms. The 1024-row headless controls measured 116.919
+and 116.905 ms. Repeating the projection on the same historical
+suffixes gives 77.04 s saved on SWE30, 7.57 s Terminal, 45.03 s
+Tau and 3.15 s GPQA198. The choice of crossover stays unchanged.
+Host analysis ~0.01 h within the previous integration estimate.
+
+### Decode packed RMS measurements
+
+* 8ceae291431, 21:44:17–21:50:37 UTC. Device time 380.079 s,
+  ~0.18 h total active against 0.20 h estimated plus 0.22 h
+  waiting. The comparison kept peer reads, compressed expert
+  layers at the end of the stack, and active-row residual handoff.
+  Exact comparisons passed over 160,169,984 logits and 4,992 rank
+  draws including partially filled B6 and B16. Six additional
+  self-fed 96-step loops matched the final logits, positions and
+  IDs. Positive numbers below are saved µs over the complete step.
+
+| Context and measurement | B1 | B2 | B4 | B6 | B8 | B16 |
+|---|---|---|---|---|---|---|
+| 4096 paired median | −2.51 | 35.84 | 20.17 | 24.41 | 11.10 | 11.64 |
+| 32768 paired median | 6.83 | 28.66 | 23.99 | 4.21 | 21.55 | 14.40 |
+| 4096 continuous | 2.31 | — | — | 17.10 | — | 14.10 |
+| 32768 continuous | 2.72 | — | — | 19.39 | — | 17.11 |
+
+At 4096 the 5→6 and 15→16 padded medians saved 36.35 and
+24.88 µs, while their paired means saved −70.11 and 21.14 µs.
+The packed reduction fell short of the 35–75 µs target in
+every continuous test. The largest continuous gain was below
+0.2%. Leave `CASCADE_PACK_RMS` off.
+
+### Distributed TP measurements
+
+* 6b609a38941, 22:03:11–22:03:23 UTC, 12.002 s on device
+  after 0.38 h waiting, ~0.11 h active vs 0.15 h estimated.
+  All 600 FP32 comparisons on the four ranks matched exactly
+  over 11,612,160 elements. Each variant changed its input
+  between alternating sites four times. It also replayed five
+  sets of 100 paired steps on the final input.
+
+| Batch | Initial control µs | Separate receivers µs | Repeated control µs | Projected saving over 52 layers µs |
+|---|---|---|---|---|
+| 2 | 15.035 | 15.138 | 15.031 | −5.46 |
+| 4 | 15.462 | 15.845 | 15.491 | −19.16 |
+| 6 | 16.104 | 16.425 | 16.089 | −17.08 |
+| 8 | 16.761 | 17.097 | 16.740 | −18.02 |
+| 16 | 20.764 | 20.369 | 20.769 | 20.67 |
+
+Use the average of the two control medians. The B16 difference
+would save under 0.11% against the previous 19.95 ms step and
+the smaller batches regressed. Leave the receive layout unchanged.
