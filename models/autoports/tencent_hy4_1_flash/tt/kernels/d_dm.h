@@ -22,14 +22,16 @@ inline bool gave_up([[maybe_unused]] uint32_t t0, [[maybe_unused]] uint32_t a, [
 #endif
     return false;
 }
-inline void wait_for(uint32_t a, uint32_t v) {
+__attribute__((noinline)) inline void wait_for(uint32_t a, uint32_t v) {
     const uint32_t t0 = get_timestamp_32b();
     do { invalidate_l1_cache(); } while (!reached(a, v) && !gave_up(t0, a, v));
 }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
 inline uint32_t groups_of(uint32_t own, uint32_t chip) { return (own + 3 - chip) >> 2; }  // groups < own with g % 4 == chip
 // to the same address on all K cores: data, then `flag` = v (from `fsrc`, a word of this RISC). self: this core is in box 1
-inline void to_k(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32_t v, uint32_t fsrc, bool self) {
+// one copy of the longer helpers: sliding-window and sparse kernels together must fit the kernel buffer
+#define D_ONCE __attribute__((noinline, noclone))
+D_ONCE inline void to_k(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32_t v, uint32_t fsrc, bool self) {
     noc_async_writes_flushed();
     *W(fsrc) = v;
     (void)*W(fsrc);
@@ -50,7 +52,7 @@ inline void to_k(uint32_t src, uint32_t dst, uint32_t len, uint32_t flag, uint32
 struct Units {
     uint32_t B, me, half, done, lat, seq;  // half 0: slots 0-3 of a unit (DM a), 1: slots 4-7 (DM b)
     // group G (block * 16 + slot in block): 36 pieces of 128 B = [4 tokens x 16 values]
-    inline void read(uint32_t G, uint32_t s) const {
+    D_ONCE void read(uint32_t G, uint32_t s) const {
         const uint32_t u = B + UNITS + (s >> 3) / K * UNIT + (s >> 2 & 1) * 1024 + (s & 3) * 128;
         const uint64_t a = get_noc_addr_from_bank_id<true>(G & 7, lat + (G >> 3) * GROUP);
         noc_async_read_one_packet_set_state(a, 128);

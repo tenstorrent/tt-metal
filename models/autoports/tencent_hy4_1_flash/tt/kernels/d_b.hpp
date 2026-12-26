@@ -28,7 +28,7 @@ inline void hist_first(uint32_t i, const Mine& m) {
     }
 }
 // the value a score is compared by: itself, or among equal scores (tie mode) the group id, lower first
-inline bool value(const Win& c, uint32_t y, uint32_t g, uint32_t& x) {
+D_ONCE inline bool value(const Win& c, uint32_t y, uint32_t g, uint32_t& x) {
     x = y;
     if (c.tie) {
         if (y < c.v) return false;
@@ -36,7 +36,7 @@ inline bool value(const Win& c, uint32_t y, uint32_t g, uint32_t& x) {
     }
     return x >= c.lo;
 }
-inline void hist_again(const Win& c, const Mine& m) {
+D_ONCE inline void hist_again(const Win& c, const Mine& m) {
     volatile tt_l1_ptr uint32_t* h = W(B + HOWN);
     for (uint32_t i = 0; i < 256; ++i) h[i] = 0;
     for (uint32_t i = 0; i < m.batches; ++i) {
@@ -48,7 +48,7 @@ inline void hist_again(const Win& c, const Mine& m) {
         }
     }
 }
-inline void send_hist() {
+D_ONCE inline void send_hist() {
     noc_async_write(B + HOWN, kat(HUB, B + HIN + me * 1024), 1024);
     noc_semaphore_inc(kat(HUB, B + C_HIST), 1);
     noc_async_writes_flushed();

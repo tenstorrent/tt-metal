@@ -174,16 +174,16 @@ inline bool gave_up([[maybe_unused]] uint32_t t0, [[maybe_unused]] uint32_t a, [
 #endif
     return false;
 }
-inline void wait_ge(uint32_t a, uint32_t v) {
+__attribute__((noinline)) inline void wait_ge(uint32_t a, uint32_t v) {
     const uint32_t t0 = now();
     do { ckernel::invalidate_data_cache(); } while ((int32_t)(*W(a) - v) < 0 && !gave_up(t0, a, v));
 }
-inline void wait_eq(uint32_t a, uint32_t v) {
+__attribute__((noinline)) inline void wait_eq(uint32_t a, uint32_t v) {
     const uint32_t t0 = now();
     do { ckernel::invalidate_data_cache(); } while (*W(a) != v && !gave_up(t0, a, v));
 }
-inline void get(uint32_t cb, uint32_t addr, uint32_t dst) { rd_at(cb, addr); copy_tile(cb, 0, dst); }
-inline void put(uint32_t cb, uint32_t addr, uint32_t dst) {
+__attribute__((noinline)) inline void get(uint32_t cb, uint32_t addr, uint32_t dst) { rd_at(cb, addr); copy_tile(cb, 0, dst); }
+__attribute__((noinline)) inline void put(uint32_t cb, uint32_t addr, uint32_t dst) {
     wr_at(cb, addr);
     pack_tile<true>(dst, cb, 0);
 }
