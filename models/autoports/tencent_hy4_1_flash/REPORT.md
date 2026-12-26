@@ -7,14 +7,18 @@ Started 2026-12-25T23:14:25Z, budget 60 h.
 ## Whole model, one user, first complete run (2026-12-26 02:24Z, commit 804b516337d)
 
 `tests/test_model.py reason,code,agentic,mixed4k`: every token of a text forced through the traced decode step, logits
-against the fp32 reference at the positions the model wrote itself, then 200 free-running steps from the end of the text.
+against the fp32 reference at the assistant's positions, then 200 free-running steps from the end of the text.
 
 | Text | Scored | KL mean | KL p95 | Top-1 % | ms per step after it |
 |---|---|---|---|---|---|
 | reason | 1840 | 0.0110 | 0.053 | 95.65 | 6.49 |
 | code | 1810 | 0.0096 | 0.052 | 98.34 | 6.77 |
 | agentic | 739 | 0.0128 | 0.061 | 97.29 | 6.79 |
-| mixed4k (not written by the model) | 186 | 0.0395 | 0.137 | 93.55 | 6.45 |
+| mixed4k (repo files, few assistant tokens) | 186 | 0.0395 | 0.137 | 93.55 | 6.45 |
+
+**The reference texts are written by hand, not samples of the model** (ref/README.md); the fp32 model's own argmax agrees with only
+part of their tokens. The comparison with fp32 holds position by position, but the bounds should rest on text this model wrote: that set
+is still to be made from the served model's replies.
 
 Same formats simulated on the CPU (weights only, rest fp32), all texts: KL mean 0.0106, p95 0.057, top-1 97.0. So the error is
 that of the bfp4 experts; the kernels add nothing that shows.
@@ -39,7 +43,7 @@ scores; the state is not that of a real long text, so this gives times, not accu
 | 131072 | 6.91 | 4.84 | 0.70 | 145 |
 | 1048576 | 8.29 | 5.18 | 0.62 | 121 |
 
-Accuracy at 32K against fp32 (tokens the model wrote):
+Accuracy at 32K against fp32 (the assistant's tokens):
 
 | Positions | Scored | KL mean | KL p95 | Top-1 % |
 |---|---|---|---|---|

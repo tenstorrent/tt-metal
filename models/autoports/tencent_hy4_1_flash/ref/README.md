@@ -68,9 +68,9 @@ predicts token i + 1. The texts are written by hand or are repo files; they are 
 ## Semantics that are easy to get wrong
 - Engram hash multipliers are drawn from the *range* of the lookup table (max + 1 = 92620), not its length (120818). HF's
   constructor uses the length and its loading path replaces it. Mean row norm at layer 1, bigram / trigram heads: 92620
-  11.07 / 9.87, 120818 8.39 / 9.12, random rows of the same heads 8.38 / 9.12, so only 92620 finds trained rows. The wrong choice costs only KL 0.10 / top-1 93% on model-written tokens.
+  11.07 / 9.87, 120818 8.39 / 9.12, random rows of the same heads 8.38 / 9.12, so only 92620 finds trained rows. The wrong choice costs only KL 0.10 / top-1 93% on the assistant's tokens (hand-written).
 - `config.json` says `engram_fp8_embedding: false`; HF discards the flag and always does the fp8 round trip. The goldens follow HF.
-  Without it: KL mean 0.0011, top-1 99.1% on model-written tokens (code + agentic).
+  Without it: KL mean 0.0011, top-1 99.1% on the assistant's tokens (hand-written) (code + agentic).
 - Engram RMS norms use eps 1.19e-7 (nn.RMSNorm's fp32 default); in a bf16 HF model the default would be 7.8e-3. All others: 1e-5.
 - The own group is always recalled besides 511 prior groups, so 2045 to 2048 tokens are visible. Up to T = 2048 nothing is dropped.
 - Layer numbers in the config's `engram_*` keys are 1-based (2, 12, 22, 32), and so is the seed (10007 * layer number).

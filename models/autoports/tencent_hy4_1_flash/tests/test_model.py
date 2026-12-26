@@ -1,7 +1,7 @@
 """The whole one-user decode step against the fp32 goldens: the text's tokens are forced one after the other (this also fills
 all state), logits compared at the scored positions, then a free run for the time per step.
 
-  python tests/test_model.py reason,code [first tokens]   KL, top-1 on the model-written tokens; ms per step; breakdown: us per item
+  python tests/test_model.py reason,code [first tokens]   KL, top-1 on the assistant's tokens; ms per step; breakdown: us per item
   python tests/test_model.py long32k contexts          then the time per step at every context of the run spec
   python tests/test_model.py reason 8 layers 0-3 disk  only these layers between embedding and LM head: does a step end, no comparison; careful: one step at a time"""
 import sys, time
@@ -18,7 +18,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 
 def scored(g, n):
-    """-> positions with reference logits on tokens the model wrote, and their rows in g.logits()"""
+    """-> positions with reference logits on the assistant's tokens, and their rows in g.logits()"""
     at = np.asarray(g.logit_positions())
     rows = np.flatnonzero((at < n) & metrics.target_mask(g.model_mask, np.arange(len(g.tokens)))[at])
     return at[rows], rows
