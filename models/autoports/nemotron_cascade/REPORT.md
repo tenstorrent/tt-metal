@@ -1,4 +1,4 @@
-Current item — split expert traffic across both NoCs | 2026-12-26T04:13:43Z | Next — joined latency and accuracy | B1 32768 DRAM 57.92%
+Current item — prompt local row transfers | 2026-12-26T04:15:29Z | Next — joined latency and accuracy | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -343,3 +343,6 @@ Mean marker interval 0.901 µs.
 
 * f28423ab0b5 measured 128-token layer 1. Row replication and column multicast reduced 2.476 to 2.291 ms. Splitting DRAM and column traffic across NoCs on a 4:3 pattern reduced that to 1.863, or 1.771 ms with whole-expert placement (vs 2.368). The latter projects to 13.7 ms per 128-token prompt including improved weight throughput. Two-sided BFP8_B on a single read network with whole-expert placement took 1.840 ms. T1024 direct sends vs column multicast 9.306→8.637 ms or 7.797→7.247 for identical rows, ~15.4 ms saving per 1024 tokens. Matched each rank bit-for-bit against smaller chunks. Use column multicasts and the split on T128, column multicasts on T1024, and test the joined setup.
 * Additional splits estimate 0.15 h. Take the 4:3 split from T128 to the B16 and T1024 programs. If throughput rose by the same 19% at B16 and T1024 on the part limited by DRAM, from 12.83 ms and ~74 ms of compulsory reads respectively, a further 2–3 ms and 12–15 ms might be recoverable.
+
+* 0e2092eba29 reducing the RMS payload from four to two faces or the 32 individual column-zero values took 2.517/2.485 ms at T128 and 9.618/9.416 ms at T1024 vs 2.476 and 9.306 baseline. Additional packet costs exceeded the traffic savings. Drop both.
+* Prompt row transfers estimate 0.25 h. On 4a44cfa2e4e eliminating local movement saved 0.151/0.589 ms per expert layer at 128/1024. Cache the same-worker and packet size registers during row transfers. At T1024 give six separate tiles to the six up transfers then stagger their destinations, eliminating per-tile flushes. If one quarter of the local movement cost can be recovered this saves ~0.87/3.39 ms per prompt.

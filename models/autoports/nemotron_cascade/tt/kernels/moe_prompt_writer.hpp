@@ -380,12 +380,20 @@ inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bo
         return;
     }
 #endif
+#if LOCAL_MOVES & 1
+    noc_async_read_one_packet_set_state(get_noc_addr(0), 16 * bytes);
+#endif
     for (uint32_t r = 0; r < wave[1]; ++r) {
         uint32_t t = wave[8 + r];
         uint32_t src = from + offset(scatter ? r : t) * bytes;
         uint32_t dst = to + offset(scatter ? t : r) * bytes;
+#if LOCAL_MOVES & 1
+        noc_async_read_one_packet_with_state(src, dst);
+        noc_async_read_one_packet_with_state(src + 256 * bytes, dst + 256 * bytes);
+#else
         noc_async_read(get_noc_addr(src), dst, 16 * bytes);
         noc_async_read(get_noc_addr(src + 256 * bytes), dst + 256 * bytes, 16 * bytes);
+#endif
     }
     noc_async_read_barrier();
 }

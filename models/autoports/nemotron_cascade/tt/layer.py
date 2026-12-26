@@ -74,6 +74,7 @@ def run(
     line_exchange=None,
     sparse_exchange=0,
     lookahead=False,
+    local_moves=0,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -139,6 +140,8 @@ def run(
         fp = {16: 4, 19: 1, 20: 1}
         if long_prompt:
             bf.update({6: 2, 15: 30, 17: 1, 50: 32})
+            if local_moves & 2:
+                bf[22] = 6
             fp[16] = 32
         specs.update({i: (n, ttnn.bfloat16) for i, n in bf.items()})
         specs.update({i: (n, ttnn.float32) for i, n in fp.items()})
@@ -267,6 +270,9 @@ def run(
             defines.append(("SPLIT_GATE", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if local_moves:
+            assert local_moves == 1 or long_prompt and local_moves in (2, 3)
+            defines.append(("LOCAL_MOVES", str(local_moves)))
         if lookahead:
             defines.append(("LOOKAHEAD", "1"))
         if sparse_exchange:

@@ -59,12 +59,20 @@ inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
 #endif
     const uint32_t n = (record >> 16) & 255;
     auto entries = plan + (record & 65535);
+#if LOCAL_MOVES & 1
+    noc_async_read_one_packet_set_state(get_noc_addr(0), 16 * bytes);
+#endif
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t t = entries[r] >> 16;
         auto from = src + offset(scatter ? r : t) * bytes;
         auto to = dst + offset(scatter ? t : r) * bytes;
+#if LOCAL_MOVES & 1
+        noc_async_read_one_packet_with_state(from, to);
+        noc_async_read_one_packet_with_state(from + 256 * bytes, to + 256 * bytes);
+#else
         noc_async_read(get_noc_addr(from), to, 16 * bytes);
         noc_async_read(get_noc_addr(from + 256 * bytes), to + 256 * bytes, 16 * bytes);
+#endif
     }
     noc_async_read_barrier();
 }
@@ -83,7 +91,9 @@ inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
             peer = 0;
         }
     }
+#if !(LOCAL_MOVES & 2)
     noc_async_writes_flushed();
+#endif
 }
 }  // namespace prompt_moe
 
@@ -117,8 +127,17 @@ inline void long_writer(uint32_t core) {
         auto list = plan + 1 + begin;
         if (core < 84) {
             for (uint32_t j = 0; j < n; j++) {
-                move_rows<2, false>(plan, list[j], get_read_ptr(50), get_write_ptr(22));
-                assign_tile(core, j, get_write_ptr(22));
+#if LOCAL_MOVES & 2
+                // Every peer gets its own packed tile. The phase barrier
+                // completes the six groups of writes before buffer reuse.
+                const uint32_t slice = (j + core) % n;
+                const uint32_t staging = get_write_ptr(22) + slice * 2048;
+#else
+                const uint32_t slice = j;
+                const uint32_t staging = get_write_ptr(22);
+#endif
+                move_rows<2, false>(plan, list[slice], get_read_ptr(50), staging);
+                assign_tile(core, slice, staging);
             }
         }
         barrier(core);
