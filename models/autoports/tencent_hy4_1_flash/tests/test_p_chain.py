@@ -156,7 +156,7 @@ def main(first, last, T, text, used_tokens=None):
 
             beat = os.environ["P_BEAT"]
             open(beat, "w").write("start, a wrong sum is coming")
-            p_dump.start(c, st.l1, beat, 30)
+            dump = p_dump.start(c, st.l1, beat, 30)
         st.fill(mem)
 
         def before(l, name):  # the last line of a run that hangs
@@ -172,7 +172,8 @@ def main(first, last, T, text, used_tokens=None):
                 print("RES FAIL a wrong sum went through")
             except Exception as e:
                 print(f"RES PASS the host got {type(e).__name__} {time.time() - t0:.1f} s after the first program: {str(e)[:600]}", flush=True)
-            os._exit(3)  # the devices cannot be closed; djob resets them
+            dump.wait(90)
+            os._exit(130)  # the devices cannot be closed; djob resets them
         c.run(each, before)
         used = lambda: ttnn.get_memory_view(m, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank * 8
         t0, was = time.perf_counter(), used()
