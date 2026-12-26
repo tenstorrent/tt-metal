@@ -301,7 +301,7 @@ def _get_t5_prompt_embeds(
 
     if text_encoder is None:
         return torch.zeros(
-            (batch_size * num_images_per_prompt, tokenizer_max_length, joint_attention_dim),
+            (batch_size * num_images_per_prompt, max_sequence_length, joint_attention_dim),
             dtype=torch.bfloat16,
         )
 
