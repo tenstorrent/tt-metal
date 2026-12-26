@@ -10,6 +10,7 @@ PAGE = 16384
 class Arena:
     def __init__(self, m, size):
         self.m, self.size, self.images, self.now = m, (size + PAGE - 1) // PAGE * PAGE, {}, None
+        self.settle = None  # waits until the host has written the last engram rows into L1 (OneUser.settle)
         self.full = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))])
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(self.full, [1, self.size // 4], ttnn.ShardOrientation.ROW_MAJOR))
         self.l1 = ttnn.from_torch(torch.zeros((110, self.size // 4), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=mc, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
@@ -23,9 +24,18 @@ class Arena:
         self.now = None
 
     def load(self, name):
-        """enqueues the copy unless the program's image is what L1 holds already"""
+        """puts the program's image into L1 unless that is what L1 holds already. Returns when nothing of the program before can arrive any
+        more. First the chips: all have ended it and loaded, so none sends to one that has not. Then the host: it has answered the last
+        token with engram rows, which no program waits for. Steps that follow one of the same program pay nothing"""
         if self.now == name:
             return False
+        self._copy(name)
+        ttnn.synchronize_device(self.m)
+        if self.settle:
+            self.settle()
+        return True
+
+    def _copy(self, name):
         t, pages, zero = self.images[name]
         ra, K = ttnn.RuntimeArgs(), ttnn.KernelDescriptor
         for i, (x, y) in enumerate(GRID):
@@ -34,4 +44,3 @@ class Arena:
         k = K(kernel_source=KD + "l1_load.cpp", source_type=K.SourceType.FILE_PATH, core_ranges=self.full, compile_time_args=[], defines=[], runtime_args=ra, common_runtime_args=[self.l1.buffer_address(), t.buffer_address(), pages, len(zero), *zero], config=c)
         ttnn.generic_op([t, self.l1], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]))
         self.now = name
-        return True
