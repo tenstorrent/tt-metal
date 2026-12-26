@@ -281,9 +281,16 @@ all from before the build now served; no item test has run since the limits are 
 | copies in other rows (test_step16) | equal bits | equal values, 87d05a3505c: +0 and -0 passed as equal | all rows equal at every run of `repeat`, which compares values too | not known for the sign of a zero |
 
 Causes, as far as known:
-- divisors and sums: exp(score / 16) enlarges the errors of what goes in, the query (6.7e-3 to 7.0e-3 off on the latents) and the latents in bf16. Against fp64 on the device's own query
-  the divisors are off by 1.4e-3 and 2.2e-3, the sums by 2.7e-3 and 7.6e-3 (per user there, not per head: a milder measure). Rounding to bf16 alone
-  was computed as up to 1.1e-2 for the divisors, so it does not explain 1.9e-2 by itself. Their quotient, o, is within its limit (5.9e-3, 7.6e-3 of 1e-2).
+- divisors and sums: exp(score / 16) enlarges the errors of what goes in, the query (6.7e-3 to 7.0e-3 off on the latents) and the latents in bf16. The formats alone (input, queries, latents
+  and keys bf16, weights bfp8, everything else fp64; `format_share` in test_spec_item.py; on the host, the same 16 positions) give for the worst row:
+
+  | | sums per head: formats alone | measured | divisors: formats alone | measured |
+  |---|---|---|---|---|
+  | reason, 709-1980 | 2.7e-2 | 2.6e-2 | 1.3e-2 | 1.9e-2 |
+  | mixed4k, 711-3888 | 3.9e-2 | 2.5e-2 | 1.7e-2 | 1.2e-2 |
+
+  So with these formats no kernel can keep the two limits, and both checks stay as failed. What the kernels add themselves: against fp64 on the device's own query the divisors are off by
+  1.4e-3 and 2.2e-3, the sums by 2.7e-3 and 7.6e-3 per user. Per head (limit 1e-2) the check is new and has not run. o, the quotient, is within its limit (5.9e-3, 7.6e-3 of 1e-2).
 - moe_in: the bfp8 weights, by the one-user test's check on the same weights (2.3e-3 and 1.8e-3 of 4e-3, 1226_012858_dsadec); this test has no such check of its own.
 - kv_a: not established. Nothing was written down when the check went. Only the first version was concerned, which is deleted; the one left checks the token's rotary part.
 

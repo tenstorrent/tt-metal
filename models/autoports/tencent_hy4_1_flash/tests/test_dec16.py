@@ -9,6 +9,7 @@ import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tests.test_dec import attn_inputs, gumbel, hc_ref, keys, latents_out
+from models.autoports.tencent_hy4_1_flash.tests.test_spec_item import format_share
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.decode import program as one
 from models.autoports.tencent_hy4_1_flash.tt.decode16 import program as D
@@ -321,6 +322,9 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         mine = [sp.o(d, t[u : u + 1], own_q=q18[u]) for u in range(16)]
         rep("divisors, from the device's query", den, np.stack([x[1] for x in mine]), 1e-2)
         rep("sums, from the device's query", num.reshape(16, -1), np.stack([x[0] for x in mine]).reshape(16, -1), 1e-2)
+        rep("sums, from the device's query, per head", num.reshape(-1, 512), np.stack([x[0] for x in mine]).reshape(-1, 512), 1e-2)
+        alone = np.array([format_share(ck, g, l, int(n))[0] for n in t])
+        print(f"RES   the formats alone, fp64 otherwise, worst head at these positions: query on the latents {alone[:, 0].max():.1e}, sums {alone[:, 1].max():.1e} (row {alone[:, 1].argmax()}). Information, not a limit")
         ol = h(M.OL, 512)
         check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
