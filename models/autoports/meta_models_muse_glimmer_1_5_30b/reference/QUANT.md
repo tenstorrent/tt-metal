@@ -50,3 +50,8 @@ Weight error (relative L2): bfp8 0.75%, bfp4 11.6% in all tensors and layers sam
 by 1-2% of itself, except k and v of layer 51 (11.7% and 12.2% along outputs, 14.5% and 15.0% along inputs); choosing the exponent by squared error instead of the maximum gives bfp4 11.0%. The weights have no
 outlier structure that a cheap rescaling could exploit. Error feedback (GPTQ, `gptq.py`) cuts the *output* error of bfp4
 on held-out text 1.4x (up), 1.9x (q), 2.6x (o); its result is an ordinary bfp4 tensor (same speed).
+
+**Not done: error-feedback bfp8 for the whole model.** On layer 27, held-out text, `gptq.py --bits 7` cuts the output error of bfp8
+2.0x (q), 2.7x (o), 1.7x (gate), 1.5x (up) and 1.3x (down). Whether that halves the KL was never measured: the run over all layers was
+stopped at layer 6 of 52 (coordinator's decision, 2026-12-26, plain bfp8 being well inside the bounds). To finish: about
+1.5 h of 6 cores for the weights, 0.5 h for the KL. Its output is folded weights (norm gains already multiplied in), to be packed as is.

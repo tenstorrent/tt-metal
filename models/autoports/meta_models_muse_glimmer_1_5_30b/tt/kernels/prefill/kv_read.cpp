@@ -20,7 +20,8 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(CB_KV);
     Popped pop(CB_KV);
     auto land = [&](bool all) {
-        while (landed < issued && (all || ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + landed % TR))) {
+        // the count of a read still in the command buffer is 0: poll it only once the buffer is ready
+        while (landed < issued && (all || (noc_cmd_buf_ready(noc_index, read_cmd_buf) && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + landed % TR)))) {
             if (all) noc_async_read_barrier_with_trid(1 + landed % TR);
             cb_reserve_back(CB_KV, 32);
             cb_push_back(CB_KV, 32);

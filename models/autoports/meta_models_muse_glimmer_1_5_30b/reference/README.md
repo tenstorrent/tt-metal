@@ -10,6 +10,7 @@ Data: `/home/ttuser/bringup-muse-opus56/work/ref/` (not in git). Code: this fold
 | `gen_texts.py`, `score.py` | the short teacher-forcing texts (written by the model itself) and their fp32 log-probs |
 | `compare.py` | TT logits against the reference: KL mean and p95, top-1, gain, per text and position bucket |
 | `long_context.py` | the same at 32768 / 131072 tokens of context |
+| `drafter.py`, `draft_accept.py`, `verify_drafter.py` | the DFlash-2 drafter in fp32, its acceptance length, checks: DRAFTER.md |
 | `bfp.py`, `quant.py`, `gptq.py` | block-float simulation and the precision study: QUANT.md |
 
 ## Verified against HF (2400 tokens, real weights, fp32, all 52 layers)

@@ -44,3 +44,20 @@ def test_coverage():
     assert c.start(b, 700) == 310 and c.start(b, 4000) == 4000 - 2048
     c.fill(b[20:], 0, 64)  # its block 0 is another text's block 20 now
     assert c.start(b, 22 * BLOCK) == 21 * BLOCK
+
+
+@pytest.mark.parametrize("accept, narrow", [("0.55", True), ("0.99", False)])
+def test_the_lane_follows_the_acceptance(spec, model, monkeypatch, accept, narrow):  # noqa: F811
+    monkeypatch.setenv("MUSE_STANDIN_ACCEPT", accept)
+    for users in (1, 2, 3):
+        before = dict(model.stats.c)
+        p = Plugin(model, 350)
+        qs = [p.add(words(90 + i, 7 * users + i), 5 + i, limit=900) for i in range(users)]
+        while p.live:
+            p.step()
+        n = {k: model.stats.c[k] - before[k] for k in before}
+        share = n["spec_narrow"] / n["spec_users"]
+        assert (share > 0.8) == (narrow and users < 3) and (share < 0.2) == (not narrow or users == 3), (users, n)
+        assert n["spec_switches"] < 12
+        for q in qs:
+            assert q["text"] == plain(model, q)

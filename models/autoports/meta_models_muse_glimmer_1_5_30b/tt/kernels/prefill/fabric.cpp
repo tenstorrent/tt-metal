@@ -95,7 +95,8 @@ void kernel_main() {
         }
         if (sent < rd) {
             const uint32_t k = sent % NB;
-            if (ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + k) && conn.edm_has_space_for_packet()) {
+            // the count of a read still in the command buffer is 0: poll it only once the buffer is ready
+            if (noc_cmd_buf_ready(noc_index, read_cmd_buf) && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + k) && conn.edm_has_space_for_packet()) {
                 const uint32_t len = fifo[k].len;
                 conn.send_payload_without_header_non_blocking_from_address(ring + k * PKT, len);
                 conn.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(h[k]), sizeof(Hdr));

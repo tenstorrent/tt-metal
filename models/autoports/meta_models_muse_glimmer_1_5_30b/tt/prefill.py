@@ -337,7 +337,7 @@ class Prefill:
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
         if self.draft is not None:
             d["TAP_MASK"] = f"{sum(1 << l for l in TAP_LAYERS)}ull"
-        d |= {"EXP_CUBIC": self.fid["EXP"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
+        d |= {"EXP_SHORT": self.fid["EXP"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
               "W_FWD": int(os.environ.get("PF_FWD", 1))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
         defs = [(k, str(v)) for k, v in d.items()]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])

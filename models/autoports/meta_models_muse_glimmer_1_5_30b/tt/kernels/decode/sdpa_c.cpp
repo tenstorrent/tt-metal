@@ -17,6 +17,7 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/columns.hpp"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
 namespace {
 constexpr VectorMode TOP = VectorMode::R;
@@ -83,12 +84,19 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
                     exp_tile<false>(i, TOP);
                 }
                 if ((mask_first && b == 0) || (mask_last && b == k - 1)) {
+                    // Zeros are written, not multiplied in: while the core of a group's last row writes the tail block back, another row's
+                    // core may read a new row half written; that row is masked here, but its exp can be inf, and inf * 0 is NaN.
                     cb_wait_front(d::MASK, 4);
-                    copy_from(d::MASK);
-                    for (uint32_t i = 0; i < 4; ++i) {
-                        copy_tile(d::MASK, i, 4);
-                        sfpu_mul_bcast_row_init();
-                        sfpu_mul_bcast_row(i, 4);
+                    drop_columns_init();
+                    const bool low = mask_first && b == 0, high = mask_last && b == k - 1;
+                    const int keep0 = low ? (pos - d::WINDOW + 1) % d::BLOCK : 0, keep1 = high ? pos % d::BLOCK + 1 : d::BLOCK;
+                    for (int i = 0; i < 4; ++i) {
+                        if (keep0 > 32 * i) {
+                            drop_columns(i, 0, keep0 - 32 * i);
+                        }
+                        if (keep1 < 32 * i + 32) {
+                            drop_columns(i, keep1 > 32 * i ? keep1 - 32 * i : 0, 32);
+                        }
                     }
                     cb_pop_front(d::MASK, 4);
                 }

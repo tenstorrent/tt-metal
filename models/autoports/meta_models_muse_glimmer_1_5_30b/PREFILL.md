@@ -113,7 +113,7 @@ instructions x 128 vectors + packs). DEST has two banks, so an E can hide one ma
 
 Built (512ad1b335b), same unit, ms:
 
-| start | before | ring of 6 + overlap (default) | + cubic exp (`PF_EXP=1`, not accepted yet) |
+| start | before | ring of 6 + overlap (default) | + cubic exp (not used, see below) |
 |---|---|---|---|
 | 131072 | 2.37 | 1.89 | 1.53 |
 | 1048064 | 18.86 | 14.97 | 12.09 |
@@ -127,8 +127,27 @@ full prefills of 4796, 33468 and 131772 tokens (last hidden state; K, V of the l
 prefill, in chunks of 512, 256 and 128, from starts that are no multiple of 512, in other blocks, and with another request between
 or in the same call. Passes in the accepted build, in the new one, and with the cubic exp.
 
-Cubic exp on the 14 texts (KL mean / p95 / top-1 %): 0.00272 / 0.00637 / 98.90, against 0.00260 / 0.00629 / 98.65 with the exact
-exp. The long text decides (limits: the accepted 0.00135 and 99.09); not run yet.
+The cubic exp misses the bound and is not used (measured 512ad1b335b with `PF_EXP=1`; removed since). KL mean / p95 / top-1 %:
+
+| | accepted build | cubic exp |
+|---|---|---|
+| long text, 32768 tokens, 2080 positions (decides) | 0.00135 / 0.00551 / 99.09 | 0.00143 / 0.00582 / 98.94: missed |
+| 14 texts | 0.00260 / 0.00629 / 98.65 | 0.00272 / 0.00637 / 98.90 |
+
+Its times: 131072 tokens 22.7 s (1034 MHz), 1048576 458 s (estimate, 1264 MHz), no gain at 32768 (4.55-4.59 s, about 994 MHz).
+
+Next, same bits. The exp in use is the in-tree bf16 one (`exp_21f`: `exp_packthread_tile` with is_fp32_dest_acc_en = false), 16
+instructions per vector plus latency stalls; "exact exp" in this file means that one. Four of the 16 only clamp x / ln2 + 127 to
+0..255. |q| <= 3.87 and |k| <= sqrt(128), so |x| <= 43.8 and the clamps never act. Without them and with two vectors interleaved it
+is 12 instructions (masked tokens: next paragraph), as many as the cubic exp, so the bound is the cubic exp's measured time: 12.1 ms from 15.0 at 1048064, 1.53
+from 1.89 at 131072. Built behind `PF_EXP=1`; a numpy model of both bodies agrees on 20 million inputs; not run on the device yet.
+
+Scores of tokens that are masked afterwards, and what their K holds. Later tokens of a row's own block, padding included: every
+row of a call is rounded up to whole blocks, all 128 K rows of a block are computed in the same chunk (padding is token 0), and the
+broadcaster reads the block only after all 8 K / V cores have finished their DRAM writes. Tokens before the sliding window: real
+ones. Earlier blocks: complete, since a start is a multiple of 128 (asserted; generator_vllm.py rounds a start inside a block down
+and computes that block again). So no score meets old contents, provided the caller's prefix is valid.
+`tests/test_prefill_stale.py` fills every K, V outside the prefix with +-1e30 and compares bits; not run yet.
 
 ## Design
 

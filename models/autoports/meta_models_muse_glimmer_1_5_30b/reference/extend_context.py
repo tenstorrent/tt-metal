@@ -7,7 +7,7 @@ python extend_context.py 524288    resumable: run it again after an interruption
 work/ref/long512k/
   prefix.json                ids[:131072] are those of long128k; kinds; pos: scored positions of the new part
   seg_S/kv_XX.safetensors    fp32 K, V of segment S (full layers: the segment's own entries; sliding: last 2047)
-  seg_S/hidden_LL.pt         hidden states after LL layers, every 4 layers, removed when the segment is done
+  seg_S/hidden_LL.pt         hidden states after LL layers, one file, removed when the segment is done
   seg_S/rows.safetensors     fp32 log-probs of the segment's scored positions, compare.py's format
   partial/                   everything scored so far as a complete compare.py set, rewritten after each segment
   texts.json, agent_N.safetensors, answer.txt    at the end, with the question and the model's answer
@@ -16,13 +16,14 @@ The first segment ends right after the scored turn at 262144.
 
 import argparse
 import json
+import os
 import random
 import time
 
 import model as ref
 import torch
 from gen_texts import EOT, MODEL, SITE, TOOL, USER
-from long_context import FILES, QUESTION, WORK, generate, score_rows
+from long_context import FILES, QUESTION, WORK, checkpoint, generate, score_rows
 from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer
 
@@ -126,13 +127,8 @@ def run_segment(d, pre, s, W):
             k, v, k0 = k[:, -(b - a) :], v[:, -(b - a) :], a
         kv = dict(k=k.contiguous().clone(), v=v.contiguous().clone(), k0=torch.tensor(k0))
         save_file(kv, str(e / f"kv_{i:02d}.safetensors"))
-        if i % 4 == 3 and i + 1 < ref.CFG.n_layers:
-            f = e / f"hidden_{i + 1:02d}.pt"
-            torch.save(x, str(f) + ".tmp")
-            (e / (f.name + ".tmp")).rename(f)
-            for c in ck:
-                c.unlink()
-            ck = [f]
+        if i + 1 < ref.CFG.n_layers:
+            ck = checkpoint(x, e / f"hidden_{i + 1:02d}.pt", ck)
         print(f"segment {s} layer {i}: {time.time() - t:.0f} s", flush=True)
     rows = [p - a for p in pre["pos"] if a <= p < b]
     if rows:
@@ -161,6 +157,7 @@ def main():
     torch.set_num_threads(ref.THREADS)
     d, name = WORK / f"long{a.n // 1024}k", f"agent_{a.n}"
     d.mkdir(parents=True, exist_ok=True)
+    (d / "PID").write_text(f"{os.getpid()}\n")  # to pause: kill -STOP / -CONT
     tok = AutoTokenizer.from_pretrained(ref.snapshot_dir())
     W = ref.Weights()
     if not (d / "prefix.json").exists():
