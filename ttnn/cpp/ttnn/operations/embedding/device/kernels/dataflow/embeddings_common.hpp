@@ -79,7 +79,8 @@ FORCE_INLINE void prepare_local_cache(
 }
 
 // Issues an async read of one token's weight stick (or a chunk of it) into the local destination
-// `dst`. Caller must barrier before use.
+// `dst`. Caller must barrier before use. A token at or past `num_embeddings` (the logical row count, so
+// padding rows count as past the table) has no row: it gets zeros instead of whatever follows in DRAM.
 //
 // `chunk_offset_bytes` selects the chunk within the (already column-sliced) stick and applies to
 // both the DRAM read and the local-cache replay. `weight_col_offset_bytes` is the core's column
@@ -106,12 +107,18 @@ FORCE_INLINE void read_token_async(
     const Noc& noc,
     input_token_t token,
     const T& weights,
+    uint32_t num_embeddings,
     CoreLocalMem<D> dst,
     uint32_t size_bytes,
     uint32_t chunk_offset_bytes = 0,
     uint32_t weight_col_offset_bytes = 0) {
     const uint32_t weight_offset_bytes = weight_col_offset_bytes + chunk_offset_bytes;
     const uint32_t token_id = decoded_token_id(token);
+    if (token_id >= num_embeddings) {
+        noc.async_write_zeros(dst, size_bytes);
+        noc.write_zeros_l1_barrier();
+        return;
+    }
 #if defined PADDED
     if (token_id == pad_token) {
         // NoC loopback read out of this core's local cache.
@@ -135,6 +142,7 @@ FORCE_INLINE void read_token_async(
     const Noc& noc,
     input_token_t token,
     const T& weights,
+    uint32_t num_embeddings,
     uint32_t dst_l1_addr,
     uint32_t size_bytes,
     uint32_t chunk_offset_bytes = 0,
@@ -143,6 +151,7 @@ FORCE_INLINE void read_token_async(
         noc,
         token,
         weights,
+        num_embeddings,
         CoreLocalMem<uint32_t>(dst_l1_addr),
         size_bytes,
         chunk_offset_bytes,
