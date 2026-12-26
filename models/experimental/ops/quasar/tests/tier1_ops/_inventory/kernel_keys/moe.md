@@ -133,7 +133,7 @@ Validate: emb_dim % 32 == 0 and ≤ 8 DFB tiles; tokens % 32 == 0 (`:84-101`). C
 
 Collapsed: `tp_axis` (only `tp_factor`, numeric), `num_layers`/`layer_idx`, `slot_idx`, cache size. `INPUT_SHARDED` (`reader:81`) is never defined: dead code.
 
-The 30 minimax records collapse to 2 keys (HasMeta or not). Shrink: input seq 32, cache seq 64 ND_SHARDED over **2 DRAM banks** (`grid [[0,0,1,0]]`; Quasar tt-sim has 2 DRAM channels), 1x1 mesh.
+The 30 minimax records collapse to 2 keys (HasMeta or not). Shrink: input seq 32, cache seq 64 ND_SHARDED over **2 DRAM banks** (`grid [[0,0,1,0]]`; Quasar tt-sim has 4 DRAM channels), 1x1 mesh.
 
 ### moe_grouped_topk (DP; Gen1)
 | Property | Effect | Cite |
@@ -216,7 +216,7 @@ One factory. Validate (`…_device_operation.cpp:23-69`):
 - `k ≤ 32`;
 - hidden % 32 == 0.
 
-Cores are the DRAM-bank-aligned workers. `cores_per_group = 3` if there are ≥ 12 (WH), else 2 (BH). This is a structural difference (2 vs 1 senders), so the key carries it by arch. **It needs ≥ 8 such cores**, so it **cannot run on Quasar** (2 DRAM channels), and it cannot be shrunk below 8 (BH) / 12 (WH) cores. Shapes are kept.
+Cores are the DRAM-bank-aligned workers. `cores_per_group = 3` if there are ≥ 12 (WH), else 2 (BH). This is a structural difference (2 vs 1 senders), so the key carries it by arch. **It needs ≥ 8 such cores**, so it **cannot run on Quasar** (4 DRAM channels), and it cannot be shrunk below 8 (BH) / 12 (WH) cores. Shapes are kept.
 
 ### moe_routing_remap (Gen1)
 `SingleCore` on (0,0). `expert_parallel_size` must equal the cluster-axis extent (`moe_routing_remap_device_operation.cpp:61-70`). Shrink: 1x1 mesh, EP=1, `[1,32]` weights.

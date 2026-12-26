@@ -23,11 +23,10 @@
  *   worker 2-2 reads (2,2); under the QSR1 boot image it reads (4,4). The
  *   endpoint words here are grendel_qsr1's with its frame offset taken off,
  *   and this map's offset is zero.
- * - DRAM. ttsim has the descriptor's two channels, Mimir tiles (9,7) and
- *   (7,0), and each takes a bare offset. QSR1 reaches four channels through
- *   Mimir nodes that take the whole address. The DRAM window keeps
- *   grendel_qsr1's place and shape but translates, and its rows are ttsim's
- *   two tiles.
+ * - DRAM. ttsim has the descriptor's 4 Mimirs, two lane tiles each, and each
+ *   takes a bare offset. QSR1's Mimir nodes take the whole address. The DRAM
+ *   window keeps grendel_qsr1's place and shape but translates, and its rows
+ *   are grendel_qsr1's in the descriptor frame.
  *
  * The frame conversion below (package_to_descriptor_frame) is here only
  * because of the first difference. Which frame Quasar uses is being settled in
@@ -115,9 +114,28 @@ inline constexpr const auto& ATT_FULL_TILE_ENDPOINT_WORDS = FULL_TILE_ENDPOINTS.
 // Worker 2-2 is selector 0 and reads (2,2).
 static_assert(ATT_WORKER_ENDPOINT_WORDS[0] == ((2u << 6) | 2u));
 
-// DRAM channels 0 and 1 are the descriptor's dram tiles (9,7) and (7,0).
-inline constexpr std::uint16_t ATT_DRAM_ENDPOINT_WORDS[] = {0x1c9, 0x007};
-inline constexpr std::uint8_t ATT_LOGICAL_DRAM_SELECTORS[] = {0, 1};
+// DRAM channels 0..3 are the descriptor's 4 Mimirs: lane A (d2d0) at selectors 0..3, lane B (d2d1) at 16..19, as
+// grendel_qsr1's table in the descriptor frame (written out: package_to_descriptor_frame would wrap the zero rows).
+// clang-format off
+inline constexpr std::uint16_t ATT_DRAM_ENDPOINT_WORDS[] = {
+    0x1c4, 0x1c8, 0x007, 0x003, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x1c5, 0x1c9, 0x006, 0x002, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+// clang-format on
+inline constexpr std::uint8_t ATT_LOGICAL_DRAM_SELECTORS[] = {0, 1, 2, 3};
+
+constexpr bool dram_words_are_grendel_qsr1s() {
+    constexpr std::size_t rows = sizeof(ATT_DRAM_ENDPOINT_WORDS) / sizeof(std::uint16_t);
+    static_assert(rows == sizeof(qsr1::ATT_DRAM_ENDPOINT_WORDS) / sizeof(std::uint16_t));
+    for (std::size_t i = 0; i < rows; ++i) {
+        const std::uint16_t package_word = qsr1::ATT_DRAM_ENDPOINT_WORDS[i];
+        if (ATT_DRAM_ENDPOINT_WORDS[i] != (package_word == 0 ? 0 : package_to_descriptor_frame(package_word))) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(dram_words_are_grendel_qsr1s(), "a DRAM row is not grendel_qsr1's tile in the descriptor frame");
 
 // grendel_qsr1's DRAM window with translate on (BAR 0), so a channel receives
 // the bare offset, the address XY addressing delivers. The window carries
