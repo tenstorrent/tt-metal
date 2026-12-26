@@ -43,6 +43,27 @@ def variant(original, target, kind):
     shutil.copytree(original, target)
     path = target / "attention_prefill_overlap.hpp"
     data = path.read_text()
+    if kind.startswith("rowmax"):
+        a = data.index("        binary_max_tile_init();")
+        b = data.index("        if (!initial) {", data.index("        ckernel::cascade_center_scale", a))
+        data = (
+            '#include "attention_max.hpp"\n'
+            + data[:a]
+            + """
+        if (!initial) {
+            reconfig_data_format_srca(state);
+            copy_init(state);
+            copy_tile(state, h, prev);
+        }
+        binary_max_tile_init();
+        ckernel::cascade_page_max<scale>(curr, peak, initial);
+"""
+            + data[b:]
+        )
+        if kind == "rowmax":
+            path.write_text(data)
+            return target
+        kind = kind.split("_")[1]
     start = data.index("        for (uint32_t", data.index("        exp_packthread_tile_init<"))
     end = data.index("        PACK(TTI_STALLWAIT", start)
     if kind == "fourtile":
@@ -73,11 +94,17 @@ def main():
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--reps", type=int, default=2)
+    p.add_argument(
+        "--cuts",
+        nargs="+",
+        default=["fourtile", "replay", "centered"],
+        choices=("fourtile", "replay", "centered", "rowmax", "rowmax_fourtile", "rowmax_replay", "rowmax_centered"),
+    )
     args = p.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(1546)
     original = attention_prefill.KERNELS
-    variants = {k: variant(original, Path.cwd() / f"sdpa-exp-{k}", k) for k in ("fourtile", "replay", "centered")}
+    variants = {k: variant(original, Path.cwd() / f"sdpa-exp-{k}", k) for k in args.cuts}
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=24576,
