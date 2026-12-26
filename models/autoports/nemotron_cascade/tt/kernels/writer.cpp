@@ -29,7 +29,16 @@ inline void collect(uint32_t core, uint32_t active, uint32_t n, uint32_t dst) {
 #endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-    collect(core, 12, 1, 7);
+    cb_reserve_back(7, 12);
+    if (core < 12) {
+        cb_wait_front(33, 1);
+        // Only column zero of the first 16 rows participates in the scale.
+        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, BATCH_SIZE * 64);
+        noc_async_write_barrier();
+        cb_pop_front(33, 1);
+    }
+    barrier(core);
+    cb_push_back(7, 12);
     collect(core, 12, 7, 2);
 #ifdef MOE
     expert_exchange(core);

@@ -42,10 +42,19 @@ inline void normalize(uint32_t core) {
         }
         sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
         sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
-        emit();
+        // A BF16 reciprocal amplified the QK error in attention layer 19.
+        // Keep the partial sums and scale in FP32 until gamma is applied.
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(33, 1);
+        pack_reconfig_data_format(33);
+        pack_tile(0, 33);
+        cb_push_back(33, 1);
+        tile_regs_release();
         cb_wait_front(7, 12);
         cb_wait_front(1, 7);
         tile_regs_acquire();
+        reconfig_data_format_srca(7);
         copy_init(7);
         copy_tile(7, 0, 0);
         add_binary_tile_init();
@@ -61,15 +70,20 @@ inline void normalize(uint32_t core) {
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(8, 1);
+        pack_reconfig_data_format(8);
         pack_tile(0, 8);
+        pack_reconfig_data_format(6);
         cb_push_back(8, 1);
         tile_regs_release();
         cb_wait_front(8, 1);
         for (uint32_t i = 0; i < 7; i++) {
             tile_regs_acquire();
+            reconfig_data_format_srca(8);
+            copy_init(8);
+            copy_tile(8, 0, 1);
+            reconfig_data_format_srca(0);
             copy_init(0);
             copy_tile(0, i, 0);
-            copy_tile(8, 0, 1);
             copy_tile(1, i, 2);
             sfpu_bcast_col_init();
             sfpu_mul_bcast_col(0, 1);

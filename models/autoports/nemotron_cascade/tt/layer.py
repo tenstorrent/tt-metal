@@ -71,6 +71,7 @@ def run(
     if ids is not None:
         specs[9] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
+    specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     cbs = []
     for i, (n, dtype) in specs.items():
         size = 2048 if dtype == ttnn.bfloat16 else 4096
@@ -100,8 +101,9 @@ def run(
             math_approx_mode=False,
         ),
     }
-    if modes:
-        configs["compute"].unpack_to_dest_mode = modes
+    modes = list(modes) if modes else [ttnn.UnpackToDestMode.Default] * 64
+    modes[7] = modes[8] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    configs["compute"].unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / (name + ".cpp")),
