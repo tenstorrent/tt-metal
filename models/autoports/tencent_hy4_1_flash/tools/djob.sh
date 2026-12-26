@@ -13,7 +13,8 @@ LOG=$WORK/logs/$(date -u +%m%d_%H%M%S)_$N.log
 exec 9>$WORK/jobs/device.lock
 # The queue: a ticket per waiting job, class.arrival.pid, taken in that order. Class 0: DJOB_FIRST=1 (for the job the most work
 # depends on; not for routine runs), and every job that has waited 15 minutes. Class 1: the others.
-Q=$WORK/jobs/queue; mkdir -p "$Q"; TICKET=$Q/$([ -n "$DJOB_FIRST" ] && echo 0 || echo 1).$(date +%s%N).$$
+# DJOB_FIRST=now: before all that wait (the search for a defect that everything else waits for).
+Q=$WORK/jobs/queue; mkdir -p "$Q"; TICKET=$Q/$([ -n "$DJOB_FIRST" ] && echo 0 || echo 1).$(( $(date +%s%N) - $([ "$DJOB_FIRST" = now ] && echo 86400000000000 || echo 0) )).$$
 : >"$TICKET"; trap 'rm -f "$TICKET"' EXIT
 head_of_queue() {  # -> the pid whose turn it is
   local f b c t p old=$(( ($(date +%s) - 900) * 1000000000 ))
