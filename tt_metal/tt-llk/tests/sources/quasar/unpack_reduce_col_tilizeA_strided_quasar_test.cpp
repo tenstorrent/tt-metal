@@ -90,7 +90,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     // The strided reduce MOP emits one SrcB scale face and
                     // all SrcA data faces for each tile.
-                    perf_unpack_set_srcb_once_then_srca_per_face(1 /*srcb_once_count*/, num_faces);
+                    const std::uint32_t srca_dvalids = (num_faces == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM) ? 1u : num_faces;
+                    perf_unpack_set_srcb_once_then_srca_per_face(1 /*srcb_once_count*/, srca_dvalids);
                 }
             }
         }
@@ -201,7 +202,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
                 {
-                    perf_math_clear_srca_per_face_then_srcb_once(num_faces, 1 /*srcb_once_count*/);
+                    const std::uint32_t srca_dvalids = (num_faces == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM) ? 1u : num_faces;
+                    perf_math_clear_srca_per_face_then_srcb_once(srca_dvalids, 1 /*srcb_once_count*/);
                 }
             }
         }
