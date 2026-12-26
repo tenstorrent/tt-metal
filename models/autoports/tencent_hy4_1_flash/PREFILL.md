@@ -670,6 +670,29 @@ same error (max 4.8e-3 at 2048). The waiting for room halves, but the last worke
 stays at 32 rows: 128 would cost 288 KB on the 32 bank-side cores. A simulation of the stage had predicted 105 us less; it has the last
 worker 40 us behind the mean, the boards 85 to 195. Its bounds are not used until it reproduces this. Why the last worker is late: open.
 
+### Experts at 2048 tokens: where 1.8 ms go, and the bound (from p_finb1, written before p_fxk1 has run)
+
+Mean of the two runs as built (layer 2, mixed4k). A worker's time, mean of 78 workers and 4 chips, up to the end of the slowest chip:
+
+| | us a layer | ms of 41 layers |
+|---|---|---|
+| FPU at its floor (5.12 us per 32 rows and slice), all units full | 538 | 22.1 |
+| (a) units with at most 16 of 32 rows | 140 | 5.7 |
+| (a) compute kernel above that floor (7.83 instead of 5.12 us) | 360 | 14.7 |
+| (a) untilize (about), tilize and task headers | 105 + 32 | 5.6 |
+| (b) task list, before anything can start | 77 | 3.2 |
+| (b) waiting for inputs / for weights | 77 / 144 | 9.1 |
+| (b) waiting for room for the output (about) | 243 | 10.0 |
+| (c) from the mean worker's end to the slowest chip's | 109 | 4.5 |
+| Sum | 1824 | 74.8 |
+
+The same time seen from DRAM: the floor is 995 us (each expert read once at 512 GB/s). At 128 and 512 tokens, where reading is the limit,
+the stage gets about 460 GB/s up to the last read; with the task list in front that makes 1186. 125 of the 637 tasks are further parts of
+an expert and read its weights again, 124 of 634 MB: 1455. So a faster worker alone cannot bring the stage below about 1.45 ms, at most
+15 of the 33 ms. The workers' own limit, without any waiting for weights or room and with the present uneven end, is about as high
+(1.44 ms). That two limits lie so close together probably explains why p_finb1 gained nothing: with a second output block the workers waited 150 us less for room, but
+94 more for weights; the mean worker ended 53 us earlier, the slowest chip 26. The simulation, corrected, still promises more than that.
+
 ### Long prompts: what a chunk is expected to cost behind token 2048 (written before p_lengths has run)
 
 One layer alone, chunk of 2048, sum of the four passes, us: position 0: 4,110; position 2048: 6,700 to 6,960 (12 runs). So the second
