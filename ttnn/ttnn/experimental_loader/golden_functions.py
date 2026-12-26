@@ -25,11 +25,11 @@ ttnn.attach_golden_function(ttnn.exp, _golden_function)
 
 
 def _golden_function(
-    input_tensor,
-    kv_input_tensor,
+    input,
+    input_kv,
     *,
     num_heads,
-    num_kv_heads,
+    num_kv_heads=None,
     transpose_k_heads=True,
     **_,
 ):
@@ -38,15 +38,15 @@ def _golden_function(
     if num_kv_heads is None:
         num_kv_heads = num_heads
 
-    batch_size, Z, sequence_size, hidden_size = input_tensor.shape
+    batch_size, Z, sequence_size, hidden_size = input.shape
     head_size = hidden_size // num_heads
 
-    query = torch.reshape(input_tensor, (batch_size, sequence_size, num_heads, head_size))
+    query = torch.reshape(input, (batch_size, sequence_size, num_heads, head_size))
     query = torch.permute(query, (0, 2, 1, 3)).contiguous().clone()
 
-    batch_size, Z, sequence_size, hidden_size = kv_input_tensor.shape
+    batch_size, Z, sequence_size, hidden_size = input_kv.shape
     head_size = hidden_size // num_kv_heads // 2
-    split_tensors = kv_input_tensor.split(kv_input_tensor.shape[-1] // (2 * num_kv_heads), dim=-1)
+    split_tensors = input_kv.split(input_kv.shape[-1] // (2 * num_kv_heads), dim=-1)
     key = torch.concat(split_tensors[::2], dim=-1)
     value = torch.concat(split_tensors[1::2], dim=-1)
 
