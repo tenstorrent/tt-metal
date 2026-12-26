@@ -20,9 +20,10 @@ import ttnn
 from ..roofline import DRAM, SPEC, decode, prefill
 from .model import Model, host_tensor
 from .sweep import counts, weight_tiles
+from .timeline import Timeline
 
 
-def prepare(m, batches, append_guard):
+def prepare(m, batches, append_guard, timeline=None):
     # Physical 0..8191 hold the prompt, 8192..8207 are used *only* for
     # appending in the probe. 8208..8223 allow distinct final input pages.
     m.allocate_cache(8224, 128)
@@ -49,9 +50,14 @@ def prepare(m, batches, append_guard):
     for b in batches:
         m.warmup(b)
     m.prompt.warmup()
+    if timeline:
+        timeline.warmup()
     for b in batches:
-        m._trace(b, True)
-        m.traces["route", b] = m.traces.pop((b, True))
+        if timeline:
+            m.traces["route", b] = timeline.capture(lambda batch=b: m._forward(batch), False)
+        else:
+            m._trace(b, True)
+            m.traces["route", b] = m.traces.pop((b, True))
     instrument(False)
     for b in batches:
         m._trace(b, True)
@@ -59,10 +65,12 @@ def prepare(m, batches, append_guard):
         if p:
             p.trace(False)
             p.trace(True)
+            if timeline and p.length > 32:
+                m.traces["timed", p.length] = timeline.capture(lambda group=p: group.forward(True), True)
     return routes
 
 
-def branch(m, tokens, context, batch, routes, repeats):
+def branch(m, tokens, context, batch, routes, repeats, timeline=None):
     private = torch.arange(batch, dtype=torch.int32)
     table = torch.arange(8192, dtype=torch.int32).repeat(batch, 1)
     endpoint = context // 128
@@ -94,6 +102,8 @@ def branch(m, tokens, context, batch, routes, repeats):
         else:
             torch.testing.assert_close(output, reference, atol=0, rtol=0)
             samples.append(ms)
+    if timeline:
+        timeline.report(batch, context)
     parts = decode(batch, context, union, **weight_tiles(m))
     floor = sum(parts.values()) * 1000 / DRAM
     print(
@@ -120,27 +130,36 @@ def run(mesh, options):
     assert tokens.numel() > options.length
     m = Model(mesh, 16, 1048576, prefix_slots=128)
     try:
-        routes = prepare(m, options.batch, options.length == 1048576)
+        timeline = Timeline(m, options.mhz) if options.breakdown else None
+        if timeline:
+            assert m.bulk and m.grouped
+        routes = prepare(m, options.batch, options.length == 1048576, timeline)
         base = torch.arange(8192, dtype=torch.int32)
         timings = []
         for _ in range(6):
             start = time.perf_counter()
-            m.prefill(tokens[:128], 0, 0, base)
+            short = m.prefill(tokens[:128], 0, 0, base)
             timings.append(time.perf_counter() - start)
         print(json.dumps(dict(length=128, seconds=statistics.median(timings[1:]), samples=timings)), flush=True)
+        if timeline:
+            timeline.prompt(m, tokens[:128], 0, 0, short)
         elapsed = 0
         tick = time.monotonic()
         for pos in range(0, options.length, 1024):
             end = pos + 1024
             point = end in SPEC["prefill_lengths"]
             measure = point and end in SPEC["decode_contexts"]
+            # In breakdown mode only, checkpoint the start of each profiled
+            # chunk. Re-run this chunk with markers after the regular trace.
+            previous = timeline and end + 1024 in SPEC["prefill_lengths"]
+            save, through = (18, end - 128) if measure else ((19, end) if previous else (0, 0))
             start = time.perf_counter()
-            last = m.prompt.prefill(
-                tokens[pos:end], pos, 0, base, save=18 if measure else 0, save_at=end - 128 if measure else 0
-            )
+            last = m.prompt.prefill(tokens[pos:end], pos, 0, base, save=save, save_at=through)
             elapsed += time.perf_counter() - start
             assert last.isfinite().all()
             if point:
+                if timeline:
+                    timeline.prompt(m, tokens[pos:end], pos, 19, last)
                 tiles = prefill(end)
                 floor = sum(tiles.values()) * 64 / (110 * options.mhz * 1e6)
                 print(
@@ -161,7 +180,7 @@ def run(mesh, options):
                 tick = time.monotonic()
             if measure:
                 for batch in options.batch:
-                    branch(m, tokens, end, batch, routes, options.reps)
+                    branch(m, tokens, end, batch, routes, options.reps, timeline)
                 # Restore the original session without including the probes
                 # or the redundant last page in prefill latency.
                 restored = m.prompt.prefill(tokens[end - 128 : end], end - 128, 0, base, restore=18)
@@ -176,6 +195,7 @@ if __name__ == "__main__":
     p.add_argument("--tokens", default="/tmp/cascade-reference/long.pt")
     p.add_argument("--batch", nargs="+", type=int, default=SPEC["batch_sizes"])
     p.add_argument("--mhz", type=float, required=True)
+    p.add_argument("--breakdown", action="store_true")
     p.add_argument("--reps", type=int, default=5)
     options = p.parse_args()
     torch.set_num_threads(6)

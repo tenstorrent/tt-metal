@@ -1,4 +1,4 @@
-Current item — overlap expert routing and normalization | 2026-12-26T03:35:55Z | Next — two-hop exchange in fused waves | B1 32768 DRAM 52.17% synthetic
+Current item — joined per-stage timing and real traffic | 2026-12-26T03:37:15Z | Next — measure combined precision and wave changes | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 15 passes, 1 failure, 6 unfinished on a diagnostic B16-only server | Missed | 36e17092431 |
-| DRAM, B1 at 32768 | ≥50% | 52.17% synthetic, 6.653 ms, final build pending | Missed pending final check | 38b2df9d47d |
+| DRAM, B1 at 32768 | ≥50% | 57.96% real prefix, 5.988 ms | Met in trial, final check pending | 4a44cfa2e4e |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 84.81 tokens/s | Missed | a5f2b6bce90 |
 | Served first token, same point | ≤56 ms | 284.19 ms | Missed | a5f2b6bce90 |
 | GPQA Diamond | ≥159/198 | No score, dataset access denied | Missed | — |
@@ -185,3 +185,16 @@ FP32 residuals improve p95 in the two sensitive agent buckets. In aggregate the 
 * T128 two-hop exchange estimate 0.2 h. Direct NoC1 writes to 84 peers need 14.45 MB and 34.99 µs. On a single 32 B/cycle ingress the receive floor is 3.98 µs at 1350 MHz. Replicating a row then multicasting contiguous blocks of 10 tiles down the columns should cut bisection traffic, with a second synchronization. A 15 µs saving twice per wave across 31 waves × 23 layers is worth up to 21.4 ms before overlap. Probe both axes with multicast or unicast.
 * 4a44cfa2e4e expert ablations, median ms on layer 1. Full probe bitwise equal to production. T128/T1024 baseline 2.4954/9.6175, no weight reads 2.4428/7.5164, no inter-worker activation payloads 2.1121/6.1578, no FMAs 2.2704/9.1344, no local permutations 2.3440/9.0289. Removing both weight and activation movement 0.7957/3.9965, then also FMAs 0.5658/3.5116, all four 0.4422/2.1585. Savings are non-additive because transfers overlap. The isolated weight reduction has little impact at T128 until the activation path improves.
 * Prompt routing pipeline estimate 0.3 h. T128/T1024 prologue before scheduling took 224618/1746122 cycles (0.166/1.293 ms), 3.83/29.75 ms across 23 layers. Map 12 partial norms and 4 gate columns to otherwise idle workers, gather only the two FP32 row faces at each of 32 top-k workers and overlap top-k and gate matmul with next block normalization. At two barriers vs four per block and half the old time, expected 1.9/14.9 ms gain. Compare each rank to existing fixed-order unions and eight calls to T128.
+
+### Joined real-prefix trial
+
+4a44cfa2e4e with FP32 residuals and T1024 enabled, BF16 weights. A single trajectory grows to 32768. Snapshot before each endpoint’s last 128 tokens, then branch the last page to independent physical pages for B16. The instrumented trace and all five measured traces agree bitwise at every endpoint, including after restoring the unbranched prefix. Each measurement is a single blocking traced step through logits. No sampler in these timings. Use the separate server measurements for requests. At 32768, the change vs the earlier synthetic 6.653 ms is −0.665 ms, including a different test fixture.
+
+| Batch | Cached tokens | ms | DRAM floor ms | Utilization |
+|---|---|---|---|---|
+| 1 | 4096 | 5.650 | 3.299 | 58.38% |
+| 16 | 4096 | 34.186 | 15.639 | 45.75% |
+| 1 | 32768 | 5.988 | 3.471 | 57.96% |
+| 16 | 32768 | 38.471 | 17.726 | 46.08% |
+
+Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FPU, 2.54%) and 13.958 s at 32768 (410.87 ms FPU, 2.94%). Long chunks include a logit read each 1024 tokens. The expected gain from joining the new T128 Mamba and attention projections alone is ~7.5 ms. Stage timing estimate 0.35 h. Measure wall-clock counters between programs and an empty series for dispatch overhead, and check logits against the uninstrumented path before interpreting timings.
