@@ -1,4 +1,4 @@
-Current item — GPQA Diamond on 65950df9335 | 2026-12-26T17:27:56Z | Next — prompt exchange, QKV and expert precision comparisons | B1 32768 DRAM 66.17%
+Current item — Diamond error analysis and prompt grouping | 2026-12-26T18:59:07Z | Next — QKV and precision comparisons | B1 32768 DRAM 66.17%
 
 ## Release gates
 
@@ -10,7 +10,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | DRAM, B1 at 32768 | ≥50% | 65.56% real prefix, 5.0632 ms | Met in trial, final check pending | 65950df9335 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 212.91 tokens/s | Met in trial, final check pending | 65950df9335 |
 | Served first token, same point | ≤56 ms | 44.436 ms | Met in trial, final check pending | 65950df9335 |
-| GPQA Diamond | ≥159/198 | 9/10 smoke only, 198 pending | Missed | — |
+| GPQA Diamond | ≥159/198 | 152/198, 76.77% | Missed | 65950df9335 |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
@@ -1370,3 +1370,8 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 20261226-172516-7e453b5b89d BF16 experts, 159.027 s or .0442 h. At 4096, B1 4.7023 ms (66.93%), B16 20.5078 (75.52%). At 32768, B1 5.0162 (66.17%), B16 23.2736 (75.51%). Standalone 128/4096/32768 with final logits .046098/.542292/4.722551 s or 2.83/7.73/8.70% FPU utilization. This is the matching precision control for the five-layer BFP8_B trial. It precedes the combined 4fd3de21cf2 trial.
 * 20261226-172756-65950df9335 with harness d3996274d7d started at 17:27:56. Estimate 1.5–2.4 h for the full 198-question default reasoning run including startup. The 14 concurrent clients allow the 65536-token per-problem output cap without shrinking the context of the server. Keep the scored list fixed, do not stop on intermediate accuracy. The release run will use the selected final build with the same task order.
+
+* **Missed**. 20261226-172756-65950df9335, 152/198 (76.77%, 95% Wilson 70.41–82.11) vs 84.8% on the card. Seven fewer than the required 159. Nine capped with no final answer, three other answer-format failures, 34 wrong matching choices. Verification retained every task and the same answer order. One capped response flagged for repetition, four other responses for review. Keep the cap, prompt and grader fixed pending evidence of a difference from the card. Do not select speed or precision by task outcomes. Audit and quantitative fp32 diagnosis estimate .55 h plus the reference calculation.
+* 5382.087 s including startup, 5190.967 s measured wall, 2994400 generated IDs, 48163 uncached inputs, no replay or preemption. Host samples 0/244265 steps. TTFT .185684 s, 44.263 t/s/user and 579.412 active total, 576.848 including waits. The job used 14 clients at temperature 1, top-p .95 and default thinking. The card does not specify the GPQA wrapper, answer extraction, prompt or output budget. See [the eval records](evals/README.md) for remaining differences.
+* The #143 user prompt contains a Unicode line separator, which broke an ad hoc text scanner. Evaluation already uses physical JSON lines. 31f2bf93cf1 and e0faf4824fe fixed secondary readers with tests for all three non-LF Unicode separators. The other post-run defect affected gates.validate_suite with flags. In-memory tuples had been serialized to arrays. 1179e17b150 emits lists in memory and on disk, retaining all flags. Recomputed the identical full saved object from all 198 task records, with all original checks.
+* At 18:19 UTC the resumed CPU calculation saved layer 26. Through layer 32 at 18:48. Two quadratic attention layers remain.
