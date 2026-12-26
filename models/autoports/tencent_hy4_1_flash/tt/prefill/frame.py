@@ -101,7 +101,9 @@ class Matmul:
 
 
 class Frame:
-    def __init__(self, m, T, size=0x15A000, cap=64, slots=3, l1=None):
+    def __init__(self, m, T, size=0x15A000, cap=None, slots=3, l1=None, parked=False):
+        """parked: the residual is in DRAM while this frame's stages run (only where they need its place: 2048 tokens)"""
+        cap = cap or (96 if T > 512 else 64)
         self.m, self.T, self.R, self.cap, self.slots = m, T, T // 32, cap, slots
         self.st = Stage(m, size, l1)
         self.xy = {c: noc(m, c) for c in GRID}
@@ -112,10 +114,12 @@ class Frame:
         # from the top: residual, post weights, shared experts' y; then the shuffles' scratch and the first glue's outputs
         self.res = size - 4 * n * 4096
         self.pp = self.res - 8192
-        self.yh = self.pp - p * 6 * 2048
+        self.parked = parked and T > 1024
+        self.yh = (size if self.parked else self.pp) - p * 6 * 2048
         self.top = self.yh
-        self.region("residual", self.res, 4 * n * 4096, 0, 99)
-        self.region("post weights", self.pp, 8192, 0, 99)
+        if not self.parked:
+            self.region("residual", self.res, 4 * n * 4096, 0, 99)
+            self.region("post weights", self.pp, 8192, 0, 99)
         self.region("shared y", self.yh, p * 6 * 2048, 3, 8)
 
     def region(self, name, at, size, first, last):
@@ -172,6 +176,23 @@ class Frame:
         return shuffle_program(self.st, tab, pages, CTL, scratch, images), tab, pages * PAGE + 16 * 4096
 
 
+class Park:
+    """moves the residual to DRAM and back around an MLP that needs its place"""
+
+    def __init__(self, f):
+        g, n = S.groups(f.R)
+        at, end = f.pp // PAGE * PAGE, f.res + 4 * n * 4096
+        self.f, self.pages = f, -(-(end - at) // PAGE)
+        assert at + self.pages * PAGE <= f.st.size and f.parked is False
+        self.at, self.cores = at, [GRID[i] for q in g for i in q]
+        self.t = dram(f.m, np.zeros((4, len(self.cores) * self.pages, PAGE), np.uint8), PAGE)
+
+    def program(self, park):
+        c = crs(self.cores)
+        k = kernel("p_park.cpp", c, dm(0, 1) if park else dm(1, 0), {x: [i] for i, x in enumerate(self.cores)}, [self.f.B(), self.t.buffer_address()], [("PK_PAGES", self.pages), ("PK_AT", self.at)] + [("PARK", 1)] * park)
+        return ("park" if park else "unpark", ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]), [self.t, self.f.st.l1])
+
+
 START = 84  # boundary_table's entry in front of layer 0; 85 + i: behind the i-th engram layer
 
 
@@ -185,31 +206,42 @@ def constants(hc, m):
 class Edge:
     """between two halves of a layer: the output's parts to the tokens' owners, the boundary, the next normed input to every chip.
     out_at: layout of the output (bf16), ending at `end`, None at the start of the model or behind an engram layer; home: of the next
-    matmul's inputs (6 tiles per step), None in front of an engram layer; t: step number"""
+    matmul's inputs (6 tiles per step), None in front of an engram layer; loads: [(offset, bytes)] of the images the last shuffle brings;
+    t: step number"""
 
-    def __init__(self, f, out_at, end, home, t):
+    def __init__(self, f, out_at, end, home, t, loads=()):
         self.f, R = f, f.R
         g, n = S.groups(R)
-        d, at = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp), end
-        sizes = dict(B_PART=4 * n * 2048, B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=2 * n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
-        for k, v in sizes.items():
-            d[k], at = at, f.region(f"{k} {t}", at, v, t if k == "B_PART" else t + 1, t + 2 if k == "B_OUT" else t + 1)
-        self.scratch = f.top - PAGE - 65536
-        self.d, self.out, self.tab1, self.tab2 = d, None, None, None
+        d = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_PART=end, B_OUT=end + 4 * n * 2048)
+        keep = f.region(f"B_PART {t}", end, 4 * n * 2048, t, t + 1), f.region(f"B_OUT {t}", d["B_OUT"], n * 2048, t + 1, t + 2)
+        rest = dict(B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=2 * n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
+        # behind those two if there is room, else from the bottom: the outputs are dead once they are sent
+        at = keep[1] if keep[1] + sum(rest.values()) <= f.top else IMG
+        for k, v in rest.items():
+            if at < keep[1] and at + v > end:
+                at = keep[1]
+            d[k], at = at, f.region(f"{k} {t}", at, v, t + 1, t + 1)
+        for i, (o, b) in enumerate(loads):
+            f.region(f"image {i} {t}", o, b, t + 2, t + 2)
+        self.d, self.tab1, self.tab2 = d, None, None
+
+        def table(runs, step):
+            t, pages = f.table(runs)
+            at = f.top - pages * PAGE - 16 * 4096
+            f.region(f"scratch {step}", at, pages * PAGE + 16 * 4096, step, step)
+            return t, pages, at
+
         if out_at:
-            f.region(f"scratch {t}", self.scratch, PAGE + 65536, t, t)
-            self.out, self.tab1, a = f.shuffle(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)), self.scratch)
-            assert a <= PAGE + 65536
+            self.tab1, pages, at = table(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)), t)
+            self.out = shuffle_program(f.st, self.tab1, pages, CTL, at)
         if home:
-            f.region(f"scratch {t + 2}", self.scratch, PAGE + 65536, t + 2, t + 2)
             f.region(f"next home {t}", home, -(-16 // S.ROWS) * S.per(R) * 6 * 2048, t + 2, t + 3)
-            self.tab2, self.pages2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
-            assert self.pages2 == 1
+            self.tab2, self.pages2, self.scratch = table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)), t + 2)
 
     def programs(self, consts, index, images=()):
         """images: tables and constants of what follows, [(DRAM tensor, pages, L1 offset)]"""
         f, l1 = self.f, self.f.st.l1
-        out = [("shuffle out", self.out, [self.tab1, l1])] * bool(self.out) + [("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index), [consts, l1])]
+        out = ([("shuffle out", self.out, [self.tab1, l1])] if self.tab1 is not None else []) + [("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index), [consts, l1])]
         if self.tab2 is not None:
             out.append(("shuffle in", shuffle_program(f.st, self.tab2, self.pages2, CTL, self.scratch, images), [self.tab2, *(i[0] for i in images), l1]))
         return out
@@ -438,7 +470,7 @@ class Mlp:
         g1 = p * (nb * 2048 + nr * 8192)
         self.g1 = f.top - g1
         self.scratch = self.g1 - 2 * PAGE - 16 * 4096
-        self.bias = self.scratch  # one page: the biases of the core's router columns, loaded before the glue
+        self.bias = -(-(cb1 + c) // 4096) * 4096  # one page: the biases of the core's router columns, loaded before matmul 1
         f.region("glue 1", self.g1, g1, 2, 3); f.region("bias", self.bias, PAGE, 0, 2); f.region("scratch 1", self.scratch, 2 * PAGE + 16 * 4096, 3, 3)  # fmt: skip
         where, runs1 = {}, {}
         for i, (x, y) in enumerate(GRID):

@@ -19,8 +19,8 @@ D.noc = F.noc = common.noc
 F.dram = lambda m, a, page: MagicMock(shape=np.shape(a))
 
 
-def stage(name, make):
-    f = F.Frame(MagicMock(), T, cap=CAP.get(T, 64), l1=MagicMock())
+def stage(name, make, parked=False):
+    f = F.Frame(MagicMock(), T, l1=MagicMock(), parked=parked)
     try:
         r = make(f)
         top = max(a + s for n, a, s, *_ in f.regions if a + s <= f.yh)
@@ -32,14 +32,15 @@ def stage(name, make):
         return None, f
 
 
-CAP = {128: 64, 512: 64, 1024: 96, 2048: 96}
 for T in [int(a) for a in sys.argv[1:]] or [128, 512, 2048]:
     o1, o2 = I.offsets(1), I.offsets(2)
-    M, _ = stage("MLP half, experts", lambda f: F.Mlp(f, 2, o2))
+    M, _ = stage("MLP half, experts", lambda f: F.Mlp(f, 2, o2), True)
     if M:
-        stage("edge behind it", lambda f: F.Edge(f, M.out_at, M.end, F.IMG + F.MIMG, 60))
-    d, _ = stage("dense MLP", lambda f: F.Dense(f, I.offsets(0), 50))
-    for n, l, o in (("sliding", 2, o2), ("sparse", 5, I.offsets(5))):
-        stage(f"first matmul of the {n} attention", lambda f: F.AttnIn(f, l, o, np.zeros((110, 1024), np.uint32), 2))
-        stage(f"o_proj of the {n} attention", lambda f: F.Oproj(f, l, o, 5))
-    stage("engram", lambda f: F.Engram(f, 1, o1, 11))
+        for n, l in (("sliding", 2), ("sparse", 5)):
+            A, _ = stage(f"first matmul of the {n} attention", lambda f: F.AttnIn(f, l, I.offsets(l), np.zeros((110, 1024), np.uint32), 2))
+            loads = [(A.BASE, F.PAGE), (A.tables, F.MIMG)]
+            stage(f"edge from the experts to the {n} attention", lambda f: F.Edge(f, M.out_at, M.end, A.home, 60, loads))
+            O, _ = stage(f"o_proj of the {n} attention", lambda f: F.Oproj(f, l, I.offsets(l), 5))
+            stage(f"edge from the {n} attention to the experts", lambda f: F.Edge(f, O.out_at, O.end, M.m1.home, 60, [(F.IMG, F.MIMG), (M.bias, F.PAGE)]))
+    d, _ = stage("dense MLP", lambda f: F.Dense(f, I.offsets(0), 50), True)
+    stage("engram", lambda f: F.Engram(f, 1, o1, 11), True)

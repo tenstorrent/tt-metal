@@ -21,42 +21,45 @@ class Chain:
         self.m, self.W, self.T, self.att, self.layers, self.stop = m, W, T, attention, list(layers), stop
         self.w = lambda n: ck.raw(n).float().numpy()
         t0 = time.time()
-        frame = lambda: F.Frame(m, T, size=size, l1=l1)
+        frame = lambda parked=False: F.Frame(m, T, size=size, l1=l1, parked=parked)
         kind = lambda l: "dsa" if l in L.DSA else "swa"
         first = {k: next(l for l in self.layers if kind(l) == k) for k in {kind(l) for l in self.layers}}
         self.consts = F.constants(Hc(ck), m)
         self.A, self.O, self.after_att, self.after_mlp, self.before, self.mlp, self.dense = {}, {}, {}, {}, {}, None, None
         if any(self.layers):
             l = next(l for l in self.layers if l)
-            self.mlp = F.Mlp(frame(), l, W.off[l])
+            self.mlp = F.Mlp(frame(True), l, W.off[l])
         if 0 in self.layers:
-            self.dense = F.Dense(frame(), W.off[0], 50)
+            self.dense = F.Dense(frame(True), W.off[0], 50)
         for k, l in first.items():
             a = attention[k]
             f = frame()
             A = self.A[k] = F.AttnIn(f, l, W.off[l], a.control, 2)
-            O = self.O[k] = F.Oproj(f, l, W.off[l], 5, home=a.home, tables=f.top - 2 * F.PAGE - 65536 - F.MIMG, t0=1)
+            O = self.O[k] = F.Oproj(f, l, W.off[l], 5, home=a.home, tables=f.top - 4 * F.PAGE - 65536 - F.MIMG, t0=1)
             f.region("attention's output", a.home, 4096, 3, 4)
             for d in ([False] if self.dense and k == "dsa" else []) + [True] * bool(self.mlp):
                 h = (self.mlp if d else self.dense).m1.home
-                self.after_att[k, d] = F.Edge(f, O.out_at, O.end, h, 10 if d else 20)
-        self.eng = F.Engram(frame(), 1, W.off[1], 11) if 1 in self.layers else None
+                loads = [(F.IMG, F.MIMG)] + ([(self.mlp.bias, F.PAGE)] if d else [])
+                self.after_att[k, d] = F.Edge(f, O.out_at, O.end, h, 10 if d else 20, loads)
+        self.eng = F.Engram(frame(True), 1, W.off[1], 11) if 1 in self.layers else None
         if self.eng is None and set(self.layers) & set(L.ENGRAM):
             l = min(set(self.layers) & set(L.ENGRAM))
-            self.eng = F.Engram(frame(), l, W.off[l], 11)
+            self.eng = F.Engram(frame(True), l, W.off[l], 11)
         for k in first:
-            h = self.A[k].home
+            h, A = self.A[k].home, self.A[k]
+            loads = [(A.BASE, F.PAGE), (A.tables, F.MIMG), (self.O[k].m.base, F.MIMG)]
             for n, s in (("moe", self.mlp), ("dense", self.dense)):
                 if s:
-                    self.after_mlp[n, k] = F.Edge(frame(), s.out_at, s.end, h, 60)
+                    self.after_mlp[n, k] = F.Edge(frame(), s.out_at, s.end, h, 60, loads)
             if self.eng:
-                self.before["engram", k] = F.Edge(frame(), None, self.eng.end, h, 60)
+                self.before["engram", k] = F.Edge(frame(), None, self.eng.end, h, 60, loads)
         for n, s in (("moe", self.mlp), ("dense", self.dense)):
             if s:
                 self.after_mlp[n, None] = F.Edge(frame(), s.out_at, s.end, None, 60)
         f = frame()
         self.start_edge = F.Edge(f, None, F.IMG + 2 * F.MIMG + 65536, self.A[kind(self.layers[0])].home, 2)
         self.start = F.Start(f, self.start_edge, W.embedding(), 1)
+        self.park = F.Park(f) if frame(True).parked else None
         self.oimg = {k: f.image(o.m.image) for k, o in self.O.items()}
         moe = [l for l in self.layers if l and l != stop]
         self.bias = {l: dram(m, self.mlp.bias_image(l, self.w), F.PAGE) for l in moe}
@@ -83,7 +86,9 @@ class Chain:
                 o += self.O[k].programs(W.buf[l])
                 s = self.mlp if l else self.dense
                 o += self.after_att[k, bool(l)].programs(self.consts, 2 * l, s.images(self.bias[l]) if l else s.images())
+                o += [self.park.program(True)] if self.park else []
                 o += s.programs(W.buf[l], self.down[l], W.off[l]["expert_base"]) if l else s.programs(W.buf[0], self.down[0])
+                o += [self.park.program(False)] if self.park else []
                 n = "moe" if l else "dense"
                 if nxt is None:
                     o += self.after_mlp[n, None].programs(self.consts, 2 * l + 1)

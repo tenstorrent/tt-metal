@@ -42,10 +42,11 @@ def main(layer, T, text, repeats):
         consts = F.dram(m, np.repeat(two[None], 4, 0), 16384)
         f = F.Frame(m, T)
         f.st.write(np.zeros((4, 110, f.st.size // 4), np.uint32))
-        M = F.Mlp(f, layer, off) if layer else F.Dense(f, off, 1)
+        fm = F.Frame(m, T, l1=f.st.l1, parked=True)
+        M = F.Mlp(fm, layer, off) if layer else F.Dense(fm, off, 1)
         O = F.Oproj(f, layer, off, 21)
         images = M.images(F.dram(m, M.bias_image(layer, w), 16384)) if layer else M.images()
-        e1 = F.Edge(f, O.out_at, O.end, M.m1.home, 23)
+        e1 = F.Edge(f, O.out_at, O.end, M.m1.home, 23, [(i[2], i[1] % 256 * 16384) for i in images])
         e2 = F.Edge(f, M.out_at, M.end, F.IMG + F.MIMG, 11)
         mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
         by = mem.view(np.uint8)
@@ -77,7 +78,8 @@ def main(layer, T, text, repeats):
             return np.stack([untile(a) for a in s1], 1), h1
 
         t0 = time.perf_counter()
-        progs = [*O.programs(wt), *e1.programs(consts, 0, images), *(M.programs(wt, down, off["expert_base"]) if layer else M.programs(wt, down)), *e2.programs(consts, 1)]
+        park = F.Park(f) if fm.parked else None
+        progs = [*O.programs(wt), *e1.programs(consts, 0, images), *([park.program(True)] if park else []), *(M.programs(wt, down, off["expert_base"]) if layer else M.programs(wt, down)), *([park.program(False)] if park else []), *e2.programs(consts, 1)]
         print(f"RES {len(progs)} programs described in {(time.perf_counter() - t0) * 1e3:.0f} ms", flush=True)
         for rep in range(repeats):
             if rep:  # the counters only ever count up
