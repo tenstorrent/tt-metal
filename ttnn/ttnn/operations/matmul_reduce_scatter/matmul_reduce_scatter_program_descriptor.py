@@ -508,7 +508,7 @@ def create_mesh_program_descriptor(mesh, a, w, out, plan, *, cluster_axis, ring,
         for leader, members in _groups(served[l]):
             leaders[leader] = members
 
-    mesh_desc = ttnn.MeshProgramDescriptor()
+    programs = []  # [(MeshCoordinateRange, ProgramDescriptor)]: the caller patches tensor addresses per call
     for grp in groups:
         for p, coord in enumerate(grp):
             steps = chip_steps(G, p, ring)
@@ -786,5 +786,24 @@ def create_mesh_program_descriptor(mesh, a, w, out, plan, *, cluster_axis, ring,
             program.cbs = cbs
             program.kernels = kernels
             r, c = coord
-            mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))] = program
+            programs.append((ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c)), program))
+    return programs
+
+
+# kernels whose common runtime args start with (A, W, OUT) buffer addresses: reader, compute, writer
+ADDR_KERNELS = (0, 1, 2)
+
+
+def patch_and_assemble(programs, addrs):
+    """Write this call's (A, W, OUT) addresses into the cached per-chip programs and assemble the mesh descriptor
+    (a MeshProgramDescriptor stores copies, so it is rebuilt per call; ~tens of us, no plan or fabric work)."""
+    mesh_desc = ttnn.MeshProgramDescriptor()
+    for rng, program in programs:
+        for ki in ADDR_KERNELS:
+            k = program.kernels[ki]
+            args = k.common_runtime_args
+            if list(args[:3]) != list(addrs):
+                args[0:3] = addrs
+                k.common_runtime_args = args
+        mesh_desc[rng] = program
     return mesh_desc

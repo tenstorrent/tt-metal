@@ -175,16 +175,12 @@ def matmul_reduce_scatter(
             o_dtype=output_dtype,
         )
         _DESC_CACHE[("plan",) + pkey] = plan
-    dkey = pkey + (
-        str(cfg.math_fidelity),
-        int(input_tensor.buffer_address()),
-        int(weight.buffer_address()),
-        int(out.buffer_address()),
-        str(memory_config.buffer_type),
-    )
-    desc = _DESC_CACHE.get(dkey)
-    if desc is None:
-        desc = pd.create_mesh_program_descriptor(
+    # Host cost: the plan and the per-chip programs are built once per call signature (no tensor addresses in the
+    # key); a call only patches the (A, W, OUT) addresses into the cached programs (op_design "Host cost").
+    dkey = pkey + (str(cfg.math_fidelity), str(memory_config.buffer_type))
+    programs = _DESC_CACHE.get(dkey)
+    if programs is None:
+        programs = pd.create_mesh_program_descriptor(
             mesh,
             input_tensor,
             weight,
@@ -198,6 +194,9 @@ def matmul_reduce_scatter(
         )
         if len(_DESC_CACHE) > 256:
             _DESC_CACHE.clear()
-        _DESC_CACHE[dkey] = desc
+        _DESC_CACHE[dkey] = programs
+    desc = pd.patch_and_assemble(
+        programs, [int(input_tensor.buffer_address()), int(weight.buffer_address()), int(out.buffer_address())]
+    )
     result = ttnn.generic_op([input_tensor, weight, out], desc)
     return result
