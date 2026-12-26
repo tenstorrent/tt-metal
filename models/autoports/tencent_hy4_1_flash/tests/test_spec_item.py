@@ -489,7 +489,7 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
     if kind == D.START:
         got = np.stack([r.f32(W[0], M.ROPE + 2048 * k, 64) for k in range(4)], 1)
         check("rotary values", abs(got - rope(t)).max() < 2e-6, f"max error {abs(got - rope(t)).max():.1e}")
-    lim = 0.05 if kind == D.MOE else 1e-2
+    lim = 0.05 if kind == D.MOE else 5e-3  # as test_dec
     rep("streams after", r.v().reshape(4, U, -1), s1.reshape(U, -1), lim)
     xs = r.mem[:, :, M.X // 4 : (M.X + 96 * 512) // 4]
     check("next input identical on all cores and chips", (xs == xs[:1, :1]).all())
