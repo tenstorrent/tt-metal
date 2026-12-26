@@ -12,6 +12,7 @@
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
+#include "sfpu/ckernel_sfpu_load_config.h"
 
 using namespace sfpi;
 
@@ -183,12 +184,72 @@ inline void _relu_min_impl_(const int iterations, VecType threshold, const Thres
     }
 }
 
+#ifndef DISABLE_SFPLOADMACRO
+// Float relu_min (and relu, which is relu_min with a zero threshold) with one SFPLOADMACRO per row.
+//
+// Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+//
+// t | Load | Simple             | MAD | Round | Store       |
+// - | ---- | ------------------ | --- | ----- | ----------- |
+// 0 | [a]  |                    |     |       |             |
+// 1 |      | flags = (thr > a)  |     |       |             |
+// 2 |      | flags = all lanes  |     |       | [a] <- thr  |
+//
+// The row is the same compare and the same predicated store of the threshold that the sfpi form
+//   v_if(a < threshold) { dst_reg[0] = threshold; } v_endif;
+// compiles to, so the lanes at or above the threshold are not written at all and keep their Dest bits. Only the
+// SFPLOAD and the SFPSTORE are folded into the SFPLOADMACRO: it loads the row into LREG1 and schedules a store of
+// LREG0 (the threshold) to the same row, and its ADDR_MOD_6 advances Dest, so the row needs no counter instruction.
+//
+// The store sub-unit counts instructions (Misc bit 11), so the scheduled store executes one slot after the SFPGT
+// that follows the SFPLOADMACRO, whatever the spacing of the two: it runs under the lane flags the SFPGT set, and
+// the SFPENCC behind it restores the flags no earlier than the cycle that store executes in. The next SFPLOADMACRO
+// is behind the SFPENCC, so its load sees all lanes enabled. The store of the last row is released by its own
+// SFPGT, so nothing has to follow the loop.
+//
+// relu_min_init programs the macro; it must run on this thread before this function, and any other SFPLOADMACRO
+// kernel initialised in between replaces the program.
+template <int ITERATIONS>
+inline void _relu_min_float_impl_(const std::uint32_t threshold) {
+    constexpr int thr = p_sfpu::LREG0;  // the scheduled store reads LREG0
+    constexpr int a = p_sfpu::LREG1;
+
+    sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
+    sfpi::l_reg[sfpi::LRegs::LReg1].in_use();
+    if ((threshold & 0xFFFF) == 0) {
+        // The low half is zero (relu's 0.0, and any threshold with at most 7 mantissa bits): one full-register load.
+        TT_SFPLOADI(thr, sfpi::SFPLOADI_MOD0_FLOATB, threshold >> 16);
+    } else {
+        _sfpu_load_imm32_(thr, threshold);
+    }
+#pragma GCC unroll 32
+    for (int d = 0; d < ITERATIONS; d++) {
+        TTI_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, a >> 2);
+        TTI_SFPGT(0, a, thr, 1);  // lane flag = (thr > a), the compare `a < threshold` compiles to
+        TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
+    }
+}
+#endif
+
 // Wrappers
 template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _relu_min_(T threshold) {
     static_assert(
         std::is_same_v<VectorType, sfpi::vFloat> || std::is_same_v<VectorType, sfpi::vInt>,
         "VectorType must be sfpi::vFloat or sfpi::vInt");
+
+#ifndef DISABLE_SFPLOADMACRO
+    if constexpr (std::is_same_v<VectorType, sfpi::vFloat>) {
+        static_assert(
+            std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>, "Threshold type must be float or uint32_t");
+        if constexpr (std::is_same_v<T, float>) {
+            _relu_min_float_impl_<ITERATIONS>(Converter::as_uint(threshold));
+        } else {
+            _relu_min_float_impl_<ITERATIONS>(threshold);
+        }
+        return;
+    }
+#endif
 
     VectorType v_threshold;
     // The integer path alone reads this; its compare is the one that splits on the sign.
@@ -341,7 +402,39 @@ inline void relu_clamp_int(uint threshold) {
         }
     }
 }
-inline void relu_min_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
+// The float _relu_min_ (relu_tile, relu_min_tile) runs the SFPLOADMACRO program below.
+inline void relu_min_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+#ifndef DISABLE_SFPLOADMACRO
+    // Macro 0: no instruction template. The store sub-unit stores LREG0 (0x80: the register the built-in SFPSTORE
+    // names, not the loaded one) to the row the SFPLOADMACRO loaded, one instruction slot after the instruction
+    // that follows the SFPLOADMACRO.
+    {
+        constexpr uint simple_bits = 0;
+        constexpr uint mad_bits = 0;
+        constexpr uint round_bits = 0;
+        constexpr uint store_bits = 0x80 | 0x00 | (1 << 3) | 3;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 0, 0);
+    }
+
+    // Misc: {
+    //   StoreMod0: DEFAULT,
+    //   UsesLoadMod0ForStore: {1},
+    //   UnitDelayKind: store sub-unit counts instructions (bit 11), the others have nothing scheduled
+    // }
+    TTI_SFPCONFIG(0x810, 8, 1);
+
+    // Four SFPU instructions follow the sequence and Misc writes before the first SFPLOADMACRO can be issued,
+    // whatever the caller issues next.
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+#endif
+}
 
 template <bool APPROXIMATION_MODE>
 inline void relu_min(uint uint_threshold) {
