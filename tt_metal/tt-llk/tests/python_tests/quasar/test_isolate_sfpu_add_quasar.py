@@ -10,8 +10,13 @@ result packed from SrcS slice 2 to L1.
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import BinarySFPUGolden, get_golden_generator
-from helpers.llk_params import MathOperation, format_dict
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Add,
+    SfpuSpec,
+    get_golden,
+)
+from helpers.llk_params import format_dict
 from helpers.param_config import (
     flat_axes,
     generate_quasar_srcs_format_dest_acc_combinations,
@@ -28,7 +33,11 @@ from helpers.stimuli_generator import (
     format_elem_max,
     generate_stimuli,
 )
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     NUM_FACES,
@@ -73,6 +82,19 @@ SFPU_ADD_INT_COMBINATIONS = [
 ]
 
 
+def _add_golden(src_A, src_B, formats, dest_acc, num_faces):
+    """A + B, as SrcS adds each slice of a tile, or None when nothing reads it."""
+    if not should_compute_direct_golden():
+        return None
+    return get_golden(SfpuSpec(Add(), unpack_to_srcs=True), QUASAR).run(
+        [src_A, src_B],
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_acc,
+        num_faces=num_faces,
+    )
+
+
 @pytest.mark.quasar
 @parametrize(**flat_axes(SFPU_ADD_FLAT_NAMES, SFPU_ADD_COMBINATIONS))
 def test_isolate_sfpu_add_quasar(formats, dest_acc, input_dimensions):
@@ -80,6 +102,7 @@ def test_isolate_sfpu_add_quasar(formats, dest_acc, input_dimensions):
     Test isolated SFPU add (binary): UNPACK2 (UNP_S) x2 -> SrcS -> SFPU -> PACK1 -> L1.
     No MATH kernel (stub only). Two input operands unpacked to SrcS, added, packed.
     """
+    skip_if_direct_golden_unsupported("the heavyweight SFPU add golden")
 
     torch.manual_seed(42)
 
@@ -115,24 +138,7 @@ def test_isolate_sfpu_add_quasar(formats, dest_acc, input_dimensions):
 
     num_faces = 4
 
-    # Golden: use BinarySFPUGolden so we can swap ops for future binary kernels.
-    # SrcS path is untilized, so skip_tilize=True. Concatenate full tensors:
-    # [all A tiles | all B tiles], then index by tile count offset.
-    generate_golden = get_golden_generator(BinarySFPUGolden)
-    golden_tensor = generate_golden(
-        MathOperation.SfpuElwadd,
-        torch.cat([src_A, src_B]),
-        0,  # src1_idx: first tile of A
-        tile_cnt_A,  # src2_idx: first tile of B
-        0,  # dst_idx: write result starting at tile 0
-        tile_cnt_A * 32,  # num_iterations: 32 rows per tile
-        [input_dimensions[0] * 2, input_dimensions[1]],
-        formats.output_format,
-        skip_tilize=True,
-        input_format=formats.input_format,
-    )[
-        : src_A.numel()
-    ]  # Extract only the result region (A's tiles)
+    golden_tensor = _add_golden(src_A, src_B, formats, dest_acc, num_faces)
 
     configuration = TestConfig(
         "sources/quasar/isolate_sfpu_add_quasar_test.cpp",
@@ -282,6 +288,7 @@ def test_isolate_sfpu_add_exact_quasar(formats, dest_acc, input_dimensions):
 @parametrize(**flat_axes(SFPU_ADD_FLAT_NAMES, SFPU_ADD_INT_COMBINATIONS))
 def test_isolate_sfpu_add_int_quasar(formats, dest_acc, input_dimensions):
     """Int32 out = in0 + in1 on the SrcS path, wrapping like 2's complement Int32."""
+    skip_if_direct_golden_unsupported("the heavyweight SFPU add golden")
 
     torch.manual_seed(42)
 
@@ -299,20 +306,7 @@ def test_isolate_sfpu_add_int_quasar(formats, dest_acc, input_dimensions):
 
     num_faces = 4
 
-    # SrcS path is untilized, so skip_tilize=True; A and B are concatenated and indexed by tile offset.
-    generate_golden = get_golden_generator(BinarySFPUGolden)
-    golden_tensor = generate_golden(
-        MathOperation.SfpuElwadd,
-        torch.cat([src_A, src_B]),
-        0,  # src1_idx: first tile of A
-        tile_cnt_A,  # src2_idx: first tile of B
-        0,  # dst_idx: write result starting at tile 0
-        tile_cnt_A * 32,  # num_iterations: 32 rows per tile
-        [input_dimensions[0] * 2, input_dimensions[1]],
-        formats.output_format,
-        skip_tilize=True,
-        input_format=formats.input_format,
-    )[: src_A.numel()]
+    golden_tensor = _add_golden(src_A, src_B, formats, dest_acc, num_faces)
 
     configuration = TestConfig(
         "sources/quasar/isolate_sfpu_add_quasar_test.cpp",

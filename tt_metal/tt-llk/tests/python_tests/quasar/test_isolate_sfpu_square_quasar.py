@@ -12,8 +12,12 @@ import math
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import UnarySFPUGolden, get_golden_generator
-from helpers.llk_params import MathOperation
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuSpec,
+    Square,
+    get_golden,
+)
 from helpers.param_config import (
     flat_axes,
     generate_quasar_srcs_format_dest_acc_combinations,
@@ -29,7 +33,11 @@ from helpers.stimuli_generator import (
     format_elem_max,
     generate_stimuli,
 )
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     NUM_FACES,
@@ -70,6 +78,7 @@ def test_isolate_sfpu_square_quasar(formats, dest_acc, input_dimensions):
     Test isolated SFPU square: UNPACK2 (UNP_S) -> SrcS -> SFPU -> PACK1 -> L1.
     No MATH kernel (stub only).
     """
+    skip_if_direct_golden_unsupported("the heavyweight SFPU square golden")
 
     torch.manual_seed(42)
 
@@ -110,16 +119,15 @@ def test_isolate_sfpu_square_quasar(formats, dest_acc, input_dimensions):
 
     num_faces = 4
 
-    generate_golden = get_golden_generator(UnarySFPUGolden)
-    golden_tensor = generate_golden(
-        MathOperation.Square,
-        src_A,
-        formats.output_format,
-        dest_acc,
-        formats.input_format,
-        input_dimensions,
-        unpack_to_srcs=True,
-    )
+    golden_tensor = None
+    if should_compute_direct_golden():
+        golden_tensor = get_golden(SfpuSpec(Square(), unpack_to_srcs=True), QUASAR).run(
+            src_A,
+            formats.input_format,
+            formats.output_format,
+            dest_acc=dest_acc,
+            num_faces=num_faces,
+        )
 
     configuration = TestConfig(
         "sources/quasar/isolate_sfpu_square_quasar_test.cpp",
