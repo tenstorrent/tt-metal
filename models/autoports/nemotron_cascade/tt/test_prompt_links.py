@@ -67,12 +67,14 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     valid(length)
     trials = []
     for label in settings:
-        fields = list(map(int, label.split(",")))
+        owner = int(label.removeprefix("owner")) if label.startswith("owner") else 0
+        fields = [0, 0, 0] if owner else list(map(int, label.split(",")))
         if len(fields) not in (3, 4, 5, 7):
             raise ValueError("Expected lead,balance,store[,chunk[,rotate[,first,second]]]")
         lead, phase, mode, chunk, rotate, first, second = fields + [0, 0, 8, 9][len(fields) - 3 :]
         trials.append(
             dict(
+                CASCADE_TP_OWNER=str(owner),
                 CASCADE_TP_LEAD=str(lead),
                 CASCADE_TP_BALANCE=str(phase),
                 CASCADE_TP_STORE=str(mode),
@@ -168,7 +170,7 @@ if __name__ == "__main__":
         "--settings",
         nargs="+",
         required=True,
-        help="lead,balance,store[,chunk[,rotate[,first,second]]] schedules to compare to the control",
+        help="owner1, owner2 or lead,balance,store[,chunk[,rotate[,first,second]]] schedules to compare to the control",
     )
     parser.add_argument("--reps", type=int, default=9)
     options = parser.parse_args()

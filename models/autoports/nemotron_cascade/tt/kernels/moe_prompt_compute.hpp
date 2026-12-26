@@ -347,6 +347,13 @@ inline void prompt_compute(uint32_t core) {
 #ifdef EXPERT_TP
             if ((i & 3) == 3) {
                 for (uint32_t r = 0; r < 4; ++r) {
+#if TP_OWNER
+                    if (r != get_arg_val<uint32_t>(13)) {
+                        cb_wait_front(35, 1);
+                        cb_pop_front(35, 1);
+                        continue;
+                    }
+#endif
                     collective_sum(core);
                 }
                 // The source and destination now both hold FP32 data.

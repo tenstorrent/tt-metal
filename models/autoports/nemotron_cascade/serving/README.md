@@ -2584,3 +2584,61 @@ program lengths against the original transfer.
   349,536 reuse checks and 17,052 partner notifications. Descriptor
   checks passed for 96,768 worker assignments. All 21 Blackhole
   SFPI builds including alternate receivers passed.
+
+### Paired transfer results
+
+* 27f1c649759, 23:32:14–23:33:33 UTC. Queued 0.429 h, device
+  0.022 h. Deferred store and publication took 0.11 active h
+  (0.18 estimated), priming 0.043 active h (0.13 estimated),
+  including their shared comparison. Mamba, attention, E1
+  BF16 and E51 compressed had exact full outputs on every
+  chip, including partial experts. Medians of paired savings
+  over nine interleaved samples in µs at T1024, projected
+  onto 23, 6, 18 and five layers respectively. T128 estimates
+  include neutral controls with identical code and up to
+  0.048 ms of apparent gain from timing variation.
+
+| Lead, balance, store | M | Attention | E1 | E51 | T1024 ms | T128 ms |
+|---|---:|---:|---:|---:|---:|---:|
+|0,0,1|9.97|10.06|1.45|3.14|0.332|0.048|
+|0,0,2|0.58|−0.87|1.20|5.03|0.055|0.018|
+|0,0,3|10.88|10.03|2.28|8.24|0.393|0.021|
+|0,0,4|22.76|22.75|0.08|0.32|0.663|−0.015|
+|0,0,5|20.61|21.85|1.25|3.82|0.647|0.009|
+|8,1,0|26.36|25.90|25.91|27.52|1.366|0.050|
+|8,1,3|27.77|28.44|25.95|30.65|1.430|0.074|
+|8,3,3|28.84|27.78|25.99|28.30|1.439|0.091|
+
+### Rank-owned results in grouped experts
+
+* 7d495cba25f, 23:37:36–23:38:11 UTC. Queued 0.332 h, device
+  0.010 h. Host and analysis 0.10 h, total active 0.11 h vs
+  0.33 estimated. All repeated traces, per-rank equality and
+  FP32 checks passed. Timings in µs below. The ranked transport
+  gain exceeded the link volume estimate, since it also
+  removes three of four residual sums from each rank and
+  avoids the waits between row pairs. Values describe the
+  standalone kernel, with direct used as a transport proxy.
+
+| Length | Program | Default | Two-threshold | Owner 1 | Owner 2 |
+|---:|---|---:|---:|---:|---:|
+|128|Direct|70.899|71.018|56.847|53.439|
+|128|M|87.475|86.681|83.251|79.435|
+|128|Attention|87.951|86.310|82.851|79.643|
+|1024|Direct|481.752|456.408|381.986|348.410|
+|1024|M|516.729|489.525|419.903|386.903|
+|1024|Attention|518.270|489.792|419.725|387.416|
+
+* 23:39 UTC. Extend owner mode to grouped experts. Estimate
+  0.14 agent-hours to implement and validate against real E1
+  and E51. Extrapolating direct and post timings predicts
+  0.64 ms gain T128, 6.84 ms T1024 over the control. Reuse
+  the existing four pages of CB6, four peer inputs, four
+  residuals and four FP32 outputs. Place broadcasts in the
+  last receive slot, so even a subsequent legacy exchange
+  cannot overwrite them before hearing from the peer. Preserve
+  expert timer arguments and the original writer stage stamps.
+  The two owner modes passed 1,344 descriptor checks on split
+  and ordinary writers. Sender mocks passed again after moving
+  the receive slot. Eighteen SFPI builds included both grouped
+  expert lengths with the existing stage timers.

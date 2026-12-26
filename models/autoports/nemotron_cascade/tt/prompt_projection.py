@@ -92,7 +92,17 @@ def _ring(
             if lead or chunk:
                 writer_flags.append(("TP_ALT_GATE", "1"))
                 sender_flags.append(("TP_ALT_GATE", "1"))
-    owner = int(dict(kernels[1].defines).get("TP_OWNER", "0"))
+    if expert_writers is not None:
+        owner = int(os.getenv("CASCADE_TP_OWNER", "0"))
+        if owner:
+            if owner not in (1, 2) or "FP32_OUTPUT" not in dict(kernels[1].defines):
+                raise ValueError("Expert owner reduction requires mode 1 or 2 and FP32 output")
+            # Split writer descriptors can have different NoCs. Every
+            # owner also needs the rank in the compute descriptor.
+            for index in {*expert_writers, len(kernels) - 1}:
+                kernels[index].defines = [*kernels[index].defines, ("TP_OWNER", str(owner))]
+    else:
+        owner = int(dict(kernels[1].defines).get("TP_OWNER", "0"))
     if owner:
         if not worker_gates or sender_schedule != 2 or dual or sender_flags or writer_flags:
             raise ValueError("Owner transport requires the default two senders and worker pairs")
@@ -144,7 +154,7 @@ def _ring(
             program.kernels = writers
         tables = {j: program.kernels[j].runtime_args for j in set(writer_ids)}
         if owner:
-            compute_args = program.kernels[2].runtime_args
+            compute_args = program.kernels[len(kernels) - 1].runtime_args
             for i in range(84):
                 compute_args[i % 10][i // 10][13] = rank
         alternate = 31 if expert_writers is not None else 15

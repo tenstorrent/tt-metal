@@ -84,7 +84,7 @@ void kernel_main() {
                 noc_async_writes_flushed();
             }
             const uint32_t xy = get_arg_val<uint32_t>((col & 1 ? 36 : 11) + col / 2);
-            const auto op = packet(xy, 16384, get_arg_val<uint32_t>(33));
+            const auto op = packet(xy, 49152, get_arg_val<uint32_t>(35));
             const uint32_t src = base + (col < 21 ? 3 * payload + col * 4096 : (col - 21) * 4096);
             const uint8_t hops = ((col ^ link ^ group) & 1) ? 2 : 1;
             auto* a = headers[off];

@@ -16,7 +16,9 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
     const uint32_t permit = col < lead ? 64 : 1;
     auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link));
     cb_wait_front(6, 4);
+#ifndef EXPERT_TP
     stamp(6);
+#endif
     for (uint32_t step = 0; step < 3; ++step) {
         const uint32_t delta = step == 0 ? 1 : step == 1 ? 3 : 2;
         const uint32_t source = get_read_ptr(6) + ((rank + delta) % 4) * 2048;
@@ -36,7 +38,9 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
         auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
         noc_semaphore_wait_min(gate, group + 1);
     }
+#ifndef EXPERT_TP
     stamp(8);
+#endif
     cb_reserve_back(34, 4);
     for (uint32_t peer = 0; peer < 4; ++peer) {
         const uint64_t src = peer == rank ? get_noc_addr(get_read_ptr(6) + rank * 2048)
@@ -58,22 +62,26 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
     noc_async_write_barrier();
     cb_pop_front(52, 1);
     noc_semaphore_inc(helper(sender, get_semaphore(2)), permit);
+#ifndef EXPERT_TP
     stamp(10);
+#endif
     // The next BF16 group can only be issued after this rank's
     // broadcast arrived. Its FP32 reply then proves the peer has
     // received our own next BF16 deposit. The two inboxes alternate.
-    auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(36));
+    auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(38));
     noc_semaphore_wait(gate, 3);
     noc_semaphore_set(gate, 0);
+#ifndef EXPERT_TP
     stamp(11);
+#endif
     for (uint32_t peer = 0; peer < 4; ++peer) {
         if (peer != rank) {
-            noc_async_write_page((group * 4 + peer) * 84 + core, out, base + 16384 + peer * 4096);
+            noc_async_write_page((group * 4 + peer) * 84 + core, out, base + 49152 + peer * 4096);
         }
     }
     noc_async_write_barrier();
     noc_semaphore_wait_min(done, 2 * group + 2);
-#ifdef STAGE_TIMES
+#if defined(STAGE_TIMES) && !defined(EXPERT_TP)
     stamp(12);
     const InterleavedAddrGen<true> timer = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 128};
     noc_async_write_page(core, timer, get_write_ptr(36));

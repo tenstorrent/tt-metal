@@ -27,8 +27,16 @@ inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t 
 
 #ifdef EXPERT_TP
 #include "prompt_tp.hpp"
+#if TP_OWNER
+#include "prompt_owner.hpp"
+#endif
 
 inline void reduce_experts(uint32_t core) {
+#if TP_OWNER
+    for (uint32_t group = 0; group < prompt_moe::blocks / 4; ++group) {
+        owner_exchange(core, group);
+    }
+#else
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 4096};
     for (uint32_t group = 0; group < prompt_moe::blocks / 4; ++group) {
 #ifdef POST_GRANULE
@@ -51,6 +59,7 @@ inline void reduce_experts(uint32_t core) {
         noc_async_write_barrier();
         cb_pop_front(52, 4);
     }
+#endif
 }
 #endif
 
