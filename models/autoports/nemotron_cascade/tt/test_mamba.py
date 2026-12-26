@@ -39,7 +39,17 @@ def prefill(weights, i, x):
 
 
 def exercise(
-    mesh, layer_index, steps, batch, benchmark=False, stagger=False, dump=None, against=None, solo=None, probe=0
+    mesh,
+    layer_index,
+    steps,
+    batch,
+    benchmark=False,
+    stagger=False,
+    dump=None,
+    against=None,
+    solo=None,
+    probe=0,
+    active_math=None,
 ):
     import ttnn
 
@@ -64,6 +74,7 @@ def exercise(
         modes = vector(modes)
 
     captures = []
+    images = None
 
     def replay(pos):
         rows = torch.zeros(32, 2688)
@@ -93,6 +104,7 @@ def exercise(
             extra_cbs=mamba.cbs(),
             modes=modes,
             mamba_probe=probe,
+            active_math=active_math,
         )
         partials = [ttnn.to_torch(t).reshape(32, -1)[:batch].float() for t in ttnn.get_device_tensors(out)]
         if dump or against or solo:
@@ -132,6 +144,7 @@ def exercise(
                 extra_cbs=mamba.cbs(),
                 modes=modes,
                 mamba_probe=probe,
+                active_math=active_math,
             )
 
         launch()
@@ -183,7 +196,7 @@ def exercise(
             torch.testing.assert_close(outputs, baseline[:, positions], rtol=0, atol=0)
             print(f"Solo outputs matched {len(positions)} active rows exactly across all ranks")
         if against:
-            baseline = torch.load(against, weights_only=True)
+            baseline = against if isinstance(against, dict) else torch.load(against, weights_only=True)
             for name, data in images.items():
                 same = (data == baseline[name]).double().mean()
                 delta = (data - baseline[name]).abs().max()
@@ -196,6 +209,32 @@ def exercise(
             aux[2 + k] = ttnn.from_torch(data, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
         for pos in range(63, 67):
             replay(pos)
+    return images
+
+
+def bucket_sweep(dev, solo, steps):
+    # First take the original 12-tile writer burst and full-row math.
+    # For each following schedule compare all active rows with the solo
+    # run as well as the complete history and state with this baseline.
+    for batch in (2, 4, 8):
+        baseline = None
+        for i, probe in enumerate((8, 8, 25, 57, 304, 312, 368, 376)):
+            print(f"Bucket B={batch} active_math={bool(i)}", flush=True)
+            print(f"Mamba probe {probe}", flush=True)
+            observed = exercise(
+                dev,
+                0,
+                steps,
+                batch,
+                benchmark=True,
+                stagger=True,
+                against=baseline,
+                solo=solo,
+                probe=probe,
+                active_math=bool(i),
+            )
+            if i == 0:
+                baseline = observed
 
 
 def main():
@@ -207,7 +246,10 @@ def main():
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--stagger", action="store_true")
     parser.add_argument("--steps", type=int, default=128)
-    parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
+    parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8, 16), default=1)
+    parser.add_argument(
+        "--bucket-sweep", action="store_true", help="Compare B2/B4/B8 masks on staggered rows and final caches."
+    )
     parser.add_argument("--dump", help="Save per-rank outputs and final caches for exact comparison")
     parser.add_argument("--against", help="Require exact equality with a previous dump")
     parser.add_argument("--solo", help="Require exact agreement with a one-user dump for each active row")
@@ -228,6 +270,17 @@ def main():
         parser.error("Paired replay expects a single B1 layer and a baseline with at least 32 steps")
     if (args.dump or args.against or args.solo) and (args.all_layers or args.steps < 1):
         parser.error("Capture requires one layer and at least one step")
+    if args.bucket_sweep and (
+        not args.solo
+        or not 8 <= args.steps <= 128
+        or args.layer
+        or args.all_layers
+        or args.also_stagger
+        or args.dump
+        or args.against
+        or args.probe != [None]
+    ):
+        parser.error("Bucket sweep requires a solo layer-0 dump and 8..128 steps, without other probes")
     torch.set_num_threads(2)
     dev = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
@@ -236,6 +289,9 @@ def main():
         worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
     )
     try:
+        if args.bucket_sweep:
+            bucket_sweep(dev, args.solo, args.steps)
+            return
         if args.all_layers:
             from .layer import Weights
 
