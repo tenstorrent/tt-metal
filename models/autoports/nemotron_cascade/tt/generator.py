@@ -17,6 +17,7 @@ class Generator:
         self.ends = [0] * batch_size
         self.prefix = None
         self.packed = {}
+        self.pack_padding = set()
 
     def allocate_cache(self, pages, block):
         if self.block is not None:
@@ -37,17 +38,22 @@ class Generator:
                 from .packed_prompt import eligible
 
                 for width, pack in self.packed.items():
-                    if eligible(width, i, chunks, positions, slots, page_table, histories, original_lens, readouts):
-                        consumed = i + width
-                        rows = slice(i, consumed)
-                        selected = None if readouts is None else readouts[rows]
-                        logits.extend(
-                            pack.prefill(
-                                self.prefix, histories[rows], slots[rows], page_table[rows, 0].tolist(), selected
+                    for live in range(width, width // 2, -1):
+                        if live != width and live not in self.pack_padding:
+                            continue
+                        if eligible(live, i, chunks, positions, slots, page_table, histories, original_lens, readouts):
+                            consumed = i + live
+                            rows = slice(i, consumed)
+                            selected = None if readouts is None else readouts[rows]
+                            logits.extend(
+                                pack.prefill(
+                                    self.prefix, histories[rows], slots[rows], page_table[rows, 0].tolist(), selected
+                                )
                             )
-                        )
-                        for dest in slots[rows]:
-                            self.ends[dest] = 128
+                            for dest in slots[rows]:
+                                self.ends[dest] = 128
+                            break
+                    if consumed > i:
                         break
                 if consumed > i:
                     continue
@@ -108,7 +114,14 @@ class Generator:
 
     def close(self):
         if self.packed:
-            print("Cascade packed prompt calls", {k: p.calls for k, p in self.packed.items()}, flush=True)
+            print(
+                "Cascade packed prompts",
+                {
+                    k: dict(calls=p.calls, clients=p.active, guard_rows=k * p.calls - p.active)
+                    for k, p in self.packed.items()
+                },
+                flush=True,
+            )
         if self.prefix is not None:
             import vllm_tt_plugin
 
@@ -131,6 +144,9 @@ class DeviceGenerator(Generator):
         if self.prefix is not None and os.getenv("CASCADE_PACK_PROMPTS") == "1":
             from .packed_prompt import PackedPrompt
 
+            self.pack_padding = {int(n) for n in os.getenv("CASCADE_PACK_PADDING", "").split(",") if n}
+            if not self.pack_padding.issubset((3, 5, 6, 7)):
+                raise ValueError("CASCADE_PACK_PADDING expects client counts from 3,5,6,7")
             for variant in (prompt.bulk, *prompt.intermediate):
                 if variant is not None and variant.length // 128 <= self.batch_size and self.context >= 128:
                     self.packed[variant.length // 128] = PackedPrompt(variant)

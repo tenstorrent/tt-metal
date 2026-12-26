@@ -1695,3 +1695,21 @@ generator, actual 0.376 h device shared with the main run ledger.
   B8, mode 1 at B16, unchanged B1 and prompt behavior. Individual
   environment overrides remain available. Both switches default
   off. Mock checks passed 96 sampler and 72 TP descriptors.
+
+### Incomplete groups of one-page clients
+
+* 16:45:18–16:47:33 UTC, estimate 0.13 h through device testing,
+  actual 0.038 h host. At measured 2/4/8 costs of 63.7/90.7/135.3
+  ms and ~43.3 ms solo, padding a 7-client tail to 8 and avoiding
+  splitting 4+2+1 could save 62.4 ms. A group of 6 could save
+  19.1 ms, 3 could save 16.3 ms, 5 could cost 1.3 ms.
+* `CASCADE_PACK_PADDING=3,5,6,7` enables the trials only alongside
+  `CASCADE_PACK_PROMPTS=1`. Missing clients execute fixed zero IDs
+  from position zero in the reserved Mamba slot and reserved KV
+  pages beyond the active pool. They have no host-visible histories,
+  callbacks, sampling draws, active rows or token counts. Shutdown
+  reports live and guard counts separately. The 640 dispatch cases
+  passed with both policies. Twelve additional mock placements
+  checked metadata, guards, ID uploads, addresses and exposed draws.
+  `tt.test_packed --padding` checks complete caches after priming
+  guard pages, then times serial, padded and unpadded splits.

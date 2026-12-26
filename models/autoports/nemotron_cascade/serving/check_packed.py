@@ -24,7 +24,7 @@ class Packed:
         self.n = n
 
     def prefill(self, prefix, histories, slots, pages, readouts):
-        assert len(slots) == self.n
+        assert self.n // 2 < len(slots) <= self.n
         prefix.calls.append(tuple(slots))
         return [x[:128].sum() + p + s for x, s, p in zip(histories, slots, pages, strict=True)]
 
@@ -37,10 +37,11 @@ def check():
     generator = torch.Generator().manual_seed(227)
     for trial in range(640):
         n = trial % 16 + 1
+        g.pack_padding = {3, 5, 6, 7} if trial % 32 >= 16 else set()
         histories = torch.randint(0, 131072, (n, 256), generator=generator)
         table = torch.randperm(2 * n, generator=generator).view(n, 2).int() + 1
         slots = torch.randperm(16, generator=generator).tolist()[:n]
-        if trial < 16:
+        if trial < 32:
             ends = [128] * n
         else:
             choice = [127, 128, 128, 128, 128, 129, 256]
@@ -60,6 +61,8 @@ def check():
         assert [g.ends[s] for s in slots] == ends
         if trial < 16:
             assert len(g.prefix.calls) == n // 8 + (n % 8).bit_count()
+        elif trial < 32:
+            assert len(g.prefix.calls) == (n + 7) // 8
         for group in g.prefix.calls:
             assert len(group) == 1 or all(ends[slots.index(slot)] == 128 for slot in group)
 

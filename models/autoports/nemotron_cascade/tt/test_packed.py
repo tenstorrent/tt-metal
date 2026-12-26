@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cross-check shared projections against independent traces on unrelated histories."""
 
+import argparse
 import os
 import statistics
 import time
@@ -36,10 +37,19 @@ def exact(a, b, label):
 def compare(g, tokens, clients):
     m = g.model
     packs = g.packed
-    slots = [11, 2, 9, 0, 6, 14, 4, 12][:clients]
-    pages = torch.tensor(
+    padding = g.pack_padding
+    physical = next(n for n in (2, 4, 8) if n >= clients)
+    pad = physical != clients
+    all_slots = [11, 2, 9, 0, 6, 14, 4, 12]
+    slots = all_slots[:clients]
+    all_pages = torch.tensor(
         [[33, 64], [5, 65], [29, 66], [13, 67], [17, 68], [37, 69], [21, 70], [41, 71]], dtype=torch.int32
-    )[:clients]
+    )
+    pages = all_pages[:clients]
+    if pad:
+        # Prime every guard byte with its zero-input result. The active
+        # tests can then compare complete caches without excluding scratch.
+        packs[physical].warmup()
     rows = tokens[:clients]
     poisoned = tokens[8 : 8 + clients]
     samplers = [
@@ -50,7 +60,10 @@ def compare(g, tokens, clients):
     def prefill(batch, packed, samples=False, timings=None):
         g.packed = packs if packed else {}
         histories = batch[:, :128]
-        calls = packs[clients].calls
+        g.pack_padding = set() if packed == 2 else padding
+        calls = packs[physical].calls
+        active = packs[physical].active
+        idle = {i: (g.ends[i], g.prefix.live[i]) for i in range(16) if i not in slots}
         start = time.perf_counter()
         out = g.prefill(
             histories.unbind(),
@@ -63,7 +76,10 @@ def compare(g, tokens, clients):
         )
         if timings is not None:
             timings.append(1000 * (time.perf_counter() - start))
-        assert packs[clients].calls == calls + int(packed)
+        assert packs[physical].calls == calls + int(packed == 1)
+        assert packs[physical].active == active + clients * int(packed == 1)
+        assert all((g.ends[s], g.prefix.live[s]) == values for s, values in idle.items())
+        assert out.shape[0] == clients
         assert all(g.ends[slot] == 128 for slot in slots)
         assert [g.prefix.live[s] for s in slots] == [x.numpy().tobytes() for x in histories]
         return out
@@ -73,14 +89,17 @@ def compare(g, tokens, clients):
         logits = []
         for k in range(4):
             order = torch.arange(clients).roll(k + 1).flip(0)
-            t = batch[order, 128 + k]
-            pos = torch.full((clients,), 128 + k, dtype=torch.int32)
-            logits.append(g.decode(t, pos, [slots[i] for i in order], pages[order]))
+            t = torch.zeros(physical, dtype=torch.int32)
+            t[:clients] = batch[order, 128 + k]
+            pos = torch.full((physical,), -1, dtype=torch.int32)
+            pos[:clients] = 128 + k
+            order = torch.cat((order, torch.arange(clients, physical)))
+            logits.append(g.decode(t, pos, [all_slots[i] for i in order], all_pages[order])[:clients])
         return torch.stack(logits)
 
     start_logits = prefill(rows, False)
     expected = follow(rows)
-    cached = dict(states(m)) if clients == 8 else {}
+    cached = dict(states(m)) if pad or clients == 8 else {}
     # Refill the very same slots and KV pages with different histories.
     # A missing write in the packed run cannot inherit the reference.
     assert not torch.equal(start_logits, prefill(poisoned, False))
@@ -100,24 +119,29 @@ def compare(g, tokens, clients):
     # uploads and token reads, and exclude untimed warmups and comparisons.
     answer = prefill(rows, False, True)
     exact(prefill(rows, True, True), answer, "seeded IDs")
-    trials = [[], []]
+    if pad:
+        exact(prefill(rows, 2, True), answer, "unfilled tail IDs")
+    trials = [[], [], []] if pad else [[], []]
     for rep in range(5):
-        for packed in (bool(rep & 1), not bool(rep & 1)):
+        for i in range(len(trials)):
+            packed = (rep + i) % len(trials)
             actual = prefill(rows, packed, True, trials[packed])
             exact(answer, actual, "repeated seeded IDs")
+    g.pack_padding = padding
+    g.packed = packs
     print(
         "Packed P128",
         clients,
         "exact logits",
         start_logits.numel() + expected.numel(),
-        "serial/packed ms",
+        "serial/packed/unfilled ms" if pad else "serial/packed ms",
         [round(statistics.median(t), 3) for t in trials],
         trials,
         flush=True,
     )
 
 
-def run(mesh):
+def run(mesh, padding):
     tok = torch.load("/tmp/cascade-reference/bench-context.pt", weights_only=True, mmap=True)
     if isinstance(tok, dict):
         tok = tok["tokens"]
@@ -132,7 +156,7 @@ def run(mesh):
         for b in (2, 4, 8):
             m._trace(b, True)
         assert sorted(g.packed) == [2, 4, 8]
-        for b in (2, 4, 8):
+        for b in range(2, 9) if padding else (2, 4, 8):
             compare(g, tokens, b)
         assert not g.prefix.saved
     finally:
@@ -140,6 +164,11 @@ def run(mesh):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--padding", action="store_true")
+    opts = parser.parse_args()
+    if opts.padding:
+        os.environ["CASCADE_PACK_PADDING"] = "3,5,6,7"
     os.environ["CASCADE_PACK_PROMPTS"] = "1"
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -150,6 +179,6 @@ if __name__ == "__main__":
         trace_region_size=256000000,
     )
     try:
-        run(device)
+        run(device, opts.padding)
     finally:
         ttnn.close_mesh_device(device)

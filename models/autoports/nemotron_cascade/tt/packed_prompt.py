@@ -41,7 +41,7 @@ class PackedPrompt:
 
         self.meta = rows(32)
         self.tables = rows(8192)
-        self.calls = 0
+        self.calls = self.active = 0
 
     def inputs(self, tokens, slots, pages):
         m = self.model
@@ -97,12 +97,22 @@ class PackedPrompt:
         if min(slots) < 0 or max(slots) >= m.capacity or min(pages) < 0 or max(pages) >= m.pages:
             raise ValueError("Packed slot or page outside the active cache")
         tokens = histories[:, :128].contiguous().int()
-        if tokens.shape != (self.clients, 128):
+        live = len(slots)
+        if tokens.shape != (live, 128) or len(pages) != live or not self.clients // 2 < live <= self.clients:
             raise ValueError("Expected complete, independent prompt pages")
-        self.inputs(tokens, slots, pages)
+        # Unused segments read constant token zero. Their state is reset at
+        # position 0 independently, then discarded. Only the active prefix
+        # of the result supplies sampler rows, logits or user accounting.
+        missing = self.clients - live
+        if missing:
+            padded = tokens.new_zeros(self.clients, 128)
+            padded[:live] = tokens
+            self.inputs(padded, [*slots, *([m.capacity] * missing)], [*pages, *range(m.pages, m.pages + missing)])
+        else:
+            self.inputs(tokens, slots, pages)
         ttnn.execute_trace(m.mesh, m.traces[self.key], cq_id=0, blocking=False)
         if readouts is None or readouts[0] is None:
-            result = m.read(self.clients).unbind()
+            result = m.read(live).unbind()
         else:
             result = [readout(index) for index, (_, readout) in enumerate(readouts)]
         # Complete 128-token prompts have no snapshot boundary strictly
@@ -111,4 +121,5 @@ class PackedPrompt:
             for slot, row in zip(slots, tokens, strict=True):
                 prefix.live[slot] = row.numpy().tobytes()
         self.calls += 1
+        self.active += live
         return result
