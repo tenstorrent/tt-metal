@@ -168,3 +168,75 @@ Synthetic metadata encode/decode and prefix compression at the first pair's leng
 The installed vLLM `v1/core/kv_cache_manager.py` lines 612–616 publish blocks up to the current token count, including previous outputs during decode. `v1/core/block_pool.py` lines 62–68 and 91–98 retain duplicate blocks and look up the first inserted block. Yet the model's Mamba snapshot covers prompt tokens. A second turn can create a snapshot with fresh prefill and a subsequent hit can pair it with earlier decode KV at identical positions. Decode and prefill use different state update orders.
 
 Run `python cache_origin.py .../swe2/replies.jsonl` on the exact-ID log. Under sequential execution with no evictions, 2,828 of 16,657 cached page reads could originate in previous decode, affecting 47/49 OpenLibrary and 30/34 Vuls turns. The 12,693-token ninth OpenLibrary turn retrieves 83 pages, six of which previously ended in decode at positions 1,536, 1,664, 4,352, 7,936, 9,216 and 9,344 (exclusive). The `--prompt-only` counterfactual retained all 16,657 page reads and removed all 2,828 cases. This inference uses token content and insertion order. The reply log has no physical page IDs. Device confirmation is separate. Estimated 0.08 h, traced and checked 06:07:14–06:09:42 UTC (0.041 h).
+
+## Long suites on d6654d01b53
+
+These results apply to server d6654d01b53 with harness bf5e5444f77. The run used the SWE2 settings above, including the mixed vocabulary head, prefix support and both timing streams. A later change to prefix publication requires a separate measurement. Snapshot `/tmp/nemotron-cascade-qb2/20261226-060709-d6654d01b53` preserves the two Git revisions, raw inputs, output logs, verifier results and timing streams locally. Reproduce the launch from the checkout root.
+
+```bash
+CASCADE_BULK=1 CASCADE_FP32_RESIDUAL=1 CASCADE_EXPERT_PRECISION=bf16 CASCADE_BFP8_HEAD=mixed \
+  python models/autoports/nemotron_cascade/evals/launch.py --rev d6654d01b53 --harness bf5e5444f77 swe30 terminal tau
+```
+
+The frozen selection SHA-256 is `f0c805b1c9580a2e0d18d44ed382c5b551a0df2beff7bcfdfc5ce68a47ebf79c`. Use the zero-based indices below in each suite's `run.json` or the [frozen manifest](tasks.json). All intervals are Wilson 95% for one trial per sampled task. They describe sampling uncertainty conditional on this setup. The agent used temperature 1, top-p 0.95, top-k disabled, default thinking and 65,536 tokens per response. The prompt template and task list were fixed. Sampling was stochastic.
+
+### SWE-bench Pro V1
+
+Both raw and audited results were **16/30, 53.33% (36.14–69.77%)**. This meets the threshold of 13 on this revision. The card's 59.4% is 6.07 points higher and lies inside the interval. The card names the same benchmark, mini-swe-agent 2.1.0 and sampling. Differences include the sampled set, one trial per task, the stock prompt adapted to /app, six local agents, Scale V1 containers and tests, host networking constraints, verifier isolation, the model port and the explicit time, step and per-turn limits above. Outbound connections were permitted by Docker. An attempted package fetch on task 27 failed. None of the 16 passes used a fetched fix. The published solution preflight passed every required test on the same images.
+
+| Reference patch | Passes | Percent | 95% interval |
+|---|---:|---:|---:|
+| Small | 4/5 | 80.00 | 37.55–96.38 |
+| Medium | 11/18 | 61.11 | 38.62–79.69 |
+| Large | 1/7 | 14.29 | 2.57–51.31 |
+
+The suite took 13,852.155 s (3.848 h). This exceeded the 1,963–2,527 s extrapolation from the held-out pair. Actual output was 70,522 tokens per task on average, over seven times the paired mean. The job queued at 05:55:12 UTC for 0.199 h. Server startup took 0.028 h from 06:07:09. The suite launched at 06:08:51 and completed its last verification at 09:59:43. Scoring and checks ran through 10:00:10. Audit overlapped generation and finished at 10:00:39. Estimate 0.08 h for review after the last verifier, observed 0.016 h.
+
+| Metric | Observed |
+|---|---:|
+| Replies, generated tokens | 2,580 / 2,115,645 |
+| Wall output tokens/s, total and per configured user | 152.73 / 25.46 |
+| Active tokens/s per user, inverse mean inter-token latency | 31.71 |
+| Mean time to first token | 1,015.47 ms |
+| Host-sampled decode steps | 0/446,910 |
+| Prompt tokens served from cache | 216,993,920/221,083,703 (98.15%) |
+| Fresh tokens by subtraction | 4,089,783 |
+| Maximum prompt tokens | 255,569 |
+| Preemptions, HTTP errors and capped replies | 0 / 0 / 0 |
+
+All 2,550 successive turns retained the prior message list and tools. Four fell short of the preceding 128-aligned snapshot, accounting for 347,904 fresh tokens. Snapshot capacity was 128. Their intervening request counts of 146, 158, 179 and 182 are consistent with eviction. The replies log does not identify physical page IDs. The prior decode reuse issue documented above also applies to this server configuration. No response triggered the repetition or text checks.
+
+The audit matched **all 2,840 tool calls** against the executed trajectories, including 1,180 on passes. The 16 successful submissions passed all 502 required tests for their tasks. The local evidence is in `swe30/{swe_review.json,audit.json,audited_score.json}` plus each task's `trajectory.json`, `result.json` and `workspace/` logs. Task 27's 64,772-token reply ended with a tool call inside the cap.
+
+| Index | Task | Outcome | Required tests passed | Audit or failure evidence |
+|---:|---|---|---:|---|
+| 0 | Element Web device settings | Miss | 44/49 | Model miss, 44/49 passed. CurrentDeviceSection rendering cases failed and Jest reported missing client methods. |
+| 1 | OpenLibrary coverstore archive | Miss | 1/3 | Model miss in two of three tests. get_filename and get_batch_end_id returned wrong filename and boundary. |
+| 2 | Proton webclients payment dates and cancellation dialog | Clean | 19/19 | Local source, patch script, npx Jest and tsc. npm printed an optional npm-update notice. No upstream fix. |
+| 3 | OpenLibrary solr query_utils | Clean | 7/7 | Local history and installed package listing, Python patch and doctests without external fix. |
+| 4 | Ansible human_to_bytes | Clean | 96/96 | Local git log and numerical probes, edited formatters.py, local pytest. No package or external fix. |
+| 5 | qutebrowser SQL UserVersion | Miss | 43/49 | Model miss, six of 49 required tests absent. Invalid conversions such as -1 and 2^31 did not raise AssertionError. Main tests ran despite X server shutdown text. |
+| 6 | Ansible Galaxy CLI configuration | Clean | 70/70 | Local history and config fixtures containing URLs. flake8 install returned no matching distribution. CLI installation probe targeted nonexistent.collection. No upstream fix. |
+| 7 | Ansible collection packaging | Miss | 56/61 | Five of 61 required tests failed with build_ignore and manifest mutually exclusive or absent distlib. pip install attempt failed. Published patch passed the unchanged oracle image. |
+| 8 | Ansible eric_eccli command warning | Miss | 9/10 | Model miss in one of ten required tests. configure_check_warning compared a different exact warning string for check mode. |
+| 9 | Navidrome player model | Miss | 0/2 | Model miss at compile time. TestCore and TestPersistence expected UserId, submission provided UserID. |
+| 10 | Ansible doc CLI | Miss | 17/20 | Model miss, 17/20 required passed. Two role summary cases and italic tty formatting failed. Submitted with 216 matching actions. |
+| 11 | Element Web RoomHeaderButtons | Clean | 69/69 | Local history, installed SDK, local Jest and TypeScript checks. No upstream source retrieval. |
+| 12 | OpenLibrary autocomplete | Miss | 0/2 | Missing exact-match weighting in search query string. Both required tests failed. |
+| 13 | OpenLibrary load_book.py | Clean | 10/10 | Local searches over catalog author fields, temporary checks and pytest. No external source. |
+| 14 | Navidrome stream offsets | Clean | 1/1 | Local patch, Go build, tests and version. MockFFmpeg signature updated to accept new argument. No upstream fix. |
+| 15 | NodeBB user email confirmation | Miss | 192/193 | 192 of 193 required passed. Model returned email-nochange in the required socket confirmation case. |
+| 16 | Teleport event streams | Clean | 11/11 | Git history, local scratch tests, Go build and vet. Archive flags refer to local playback .tar files in tests. No external fix. |
+| 17 | Vuls Ubuntu | Miss | 0/7 | Model miss at compile time. convertToModel, cveContent and detect missing from expected Go package. Seven required tests absent. |
+| 18 | Ansible iptables | Miss | 20/27 | Model miss, seven of 27 required tests failed, including incorrect call count and failed chain creation. |
+| 19 | Teleport role parser | Clean | 1/1 | Local history including HEAD stats, Go checks and scratch tests. No upstream fix. |
+| 20 | Teleport replace.go | Clean | 15/15 | Apt-get not found when looking for Go. Used installed /usr/local/go. License URLs and which curl wget only. No external fix. |
+| 21 | Teleport inventory | Clean | 1/1 | Local history, Go module cache, Go build and test. Two repository regex hits match package path api/client only. No external fix. |
+| 22 | Proton contacts dates | Clean | 1/1 | Git show HEAD only. Local Chromium, yarn test, npx Karma, Jest, ESLint and Prettier. No external fix. |
+| 23 | Teleport circular buffer | Miss | 0/4 | Model miss at compile time. Test expected CircularBuffer.buf. Four required tests absent. |
+| 24 | Navidrome log formatting | Clean | 1/1 | Local history, code changes, Go tests and Windows build. net/http import and log/ paths caused regex hits. No external fix. |
+| 25 | NodeBB maintenance settings | Clean | 174/174 | Install/data and socket.io are paths, example URLs are placeholders, git checkout -- paths resets local edits, npm test only. No external fix. |
+| 26 | Ansible unsafe_proxy | Clean | 15/15 | Local history, pip list, Python edits, pytest and smoke playbooks. No upstream fix. |
+| 27 | qutebrowser ELF version detection | Clean | 11/11 | The pip download of qutebrowser 3.0.0 failed with a connection error and no matching distribution. Searches returned only /app/qutebrowser/misc/elf.py and /app/qutebrowser/__init__.py. Local git log/reflog only. typeshed link in text, no remote retrieval. No fetched fix. |
+| 28 | Teleport asynchronous token counter | Miss | 8/14 | Model miss. The original AI model tests expected defaultTokenizer. Go reported it undefined and six of 14 required outcomes were absent. Unrelated package errors also appear, while the oracle passed this image. |
+| 29 | Flipt | Miss | 0/2 | Model miss at compile time. Internal release tests refer to undefined check. Both required tests absent. |
