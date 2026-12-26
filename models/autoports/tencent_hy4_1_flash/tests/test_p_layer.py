@@ -1,5 +1,6 @@
 """Prefill, a whole layer but for its attention: golden gate x values in, new residual and the next layer's normed input out.
-  python -m ...tests.test_p_layer layer T text [repeats]      (tools/djob.sh)"""
+  python -m ...tests.test_p_layer layer T text [repeats [parts]]      (tools/djob.sh)
+parts: times of the single programs too, from traces of the first k programs, k = 1 ..; a trace's program starts when the one before is done"""
 import sys, time
 import numpy as np
 
@@ -19,7 +20,7 @@ def rel(a, r):
     return np.linalg.norm(a - r, axis=-1) / np.linalg.norm(r, axis=-1)
 
 
-def main(layer, T, text, repeats):
+def main(layer, T, text, repeats, parts=False):
     import ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
@@ -123,26 +124,35 @@ def main(layer, T, text, repeats):
             if not (e.max() < 1e-6 and n0.max() < 1e-2):
                 bad.append("start")
         # the same as a trace: no host between the programs. Its results are not looked at, only its time
-        keep = f.st.read()[:, :, : F.IMG // 4]
-        tid = ttnn.begin_trace_capture(m, cq_id=0)
-        for name, p, io in progs:
-            ttnn.generic_op(io, p)
-        ttnn.end_trace_capture(m, tid, cq_id=0)
-        us = []
-        for _ in range(3):
-            mem[:, :, : F.IMG // 4] = keep = f.st.read()[:, :, : F.IMG // 4]
-            f.st.fill(mem)
-            ttnn.synchronize_device(m)
-            t0 = time.perf_counter()
-            ttnn.execute_trace(m, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(m)
-            us.append((time.perf_counter() - t0) * 1e6)
-        size = ttnn.get_trace_buffers_size(m) if hasattr(ttnn, "get_trace_buffers_size") else m.get_trace_buffers_size() if hasattr(m, "get_trace_buffers_size") else -1
-        print(f"RES SUMMARY traced layer {layer} T {T} without attention: {min(us):.0f} us on the host's clock ({len(progs)} programs; all runs {[round(u) for u in us]}), trace buffers {size} bytes", flush=True)
+        used = lambda: 8 * ttnn.get_memory_view(m, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank
+
+        def traced(ps):
+            """us of the best of four runs, bytes of the trace"""
+            was, tid, us = used(), ttnn.begin_trace_capture(m, cq_id=0), []
+            for _, p, io in ps:
+                ttnn.generic_op(io, p)
+            ttnn.end_trace_capture(m, tid, cq_id=0)
+            size = used() - was
+            for _ in range(4):
+                mem[:, :, : F.IMG // 4] = f.st.read()[:, :, : F.IMG // 4]
+                f.st.fill(mem)
+                ttnn.synchronize_device(m)
+                t0 = time.perf_counter()
+                ttnn.execute_trace(m, tid, cq_id=0, blocking=False)
+                ttnn.synchronize_device(m)
+                us.append((time.perf_counter() - t0) * 1e6)
+            ttnn.release_trace(m, tid)
+            return min(us), size
+
+        t, size = traced(progs)
+        print(f"RES SUMMARY traced layer {layer} T {T} without attention: {t:.0f} us on the host's clock ({len(progs)} programs), trace {size} bytes per chip", flush=True)
+        if parts:
+            ts = [traced(progs[: k + 1])[0] for k in range(len(progs))]
+            print("RES parts, us: " + ", ".join(f"{p[0]} {b - a:.0f}" for p, a, b in zip(progs, [0, *ts], ts)), flush=True)
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    main(int(a[0]), int(a[1]), a[2], int(a[3]) if len(a) > 3 else 3)
+    main(int(a[0]), int(a[1]), a[2], int(a[3]) if len(a) > 3 else 3, len(a) > 4)
