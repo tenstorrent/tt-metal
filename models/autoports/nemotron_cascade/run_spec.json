@@ -1,0 +1,117 @@
+{
+  "target": {
+    "name": "qb2",
+    "chips": 4,
+    "mesh": [
+      1,
+      4
+    ],
+    "mesh_device": "P300x2"
+  },
+  "budget_hours": 60.0,
+  "batch_sizes": [
+    1,
+    16
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    131072,
+    1048576
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    131072,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.5,
+    "batch": 1,
+    "context": 32768
+  },
+  "limits": {
+    "min_context_per_request": 131072,
+    "max_context": "up to 1048576 where accuracy holds",
+    "users": "16",
+    "min_shared_kv_tokens": 1048576,
+    "accuracy": "checked against the original weights at 32768 and at the longest context served",
+    "mixed_load": "16 users decoding while new 32768-token prompts arrive: report first token and tokens/s per user; target: no active user below 5 tokens/s"
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-bench-pro-short"
+  ],
+  "long_evals": [
+    "GPQA Diamond",
+    "SWE-bench Pro V1",
+    "Terminal-Bench 2.1",
+    "Tau3"
+  ],
+  "gates": {
+    "api_tests": {
+      "suite": "tenstorrent/tt-inference-server main, llm_module/test_vllm_chat_completions.py",
+      "pass": "22/22, no waivers"
+    },
+    "speed": {
+      "dram_util": "50% at batch 1, context 32768",
+      "served_128_128_1_user": "at least 174 tokens/s, first token at most 56 ms (COMPLETE)"
+    },
+    "GPQA Diamond": {
+      "tasks": 198,
+      "pass": "at least 159"
+    },
+    "SWE-bench Pro V1": {
+      "tasks": 30,
+      "pass": "at least 13"
+    },
+    "Terminal-Bench 2.1": {
+      "tasks": 10,
+      "pass": "at least 3"
+    }
+  },
+  "report_only": {
+    "Tau3": "20 tasks; name the simulated-user model used"
+  },
+  "reference_scores": {
+    "GPQA Diamond": {
+      "score": 84.8,
+      "source": "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md",
+      "setup": "card table"
+    },
+    "SWE-bench Pro V1": {
+      "score": 59.4,
+      "source": "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md",
+      "setup": "mini-swe-agent 2.1.0, temperature 1.0, top_p 0.95"
+    },
+    "Terminal-Bench 2.1": {
+      "score": 85.3,
+      "source": "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md",
+      "setup": "card names mini-swe-agent 2.4.6 and Claude Code 2.1.332, temperature 1.0, top_p 0.95"
+    },
+    "Tau3": {
+      "score": 72.9,
+      "source": "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md",
+      "setup": "card table; simulated-user model not named"
+    }
+  },
+  "card_sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95
+  },
+  "started_at": "2026-12-26T01:39:56Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@19d964d7ad6297e8356f4f896d5a29c1c308702d",
+    "tt_metal": "57d4ca8d9112119828b9c47dbc014116b570aa8c",
+    "tt_metal_patches": 36,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 17,
+    "vllm": "0.32.0",
+    "tt_metal_base": "8db5747f21dac7075891f7b4351be0ed4332d978",
+    "vllm_tt_plugin_checkout": "/home/ttuser/bringup-cascade-astra/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "2162f95499e706c55487e6d76afaea5e5d2263cd"
+  }
+}
