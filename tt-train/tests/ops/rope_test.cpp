@@ -911,4 +911,37 @@ TEST_F(RoPETest, CustomInvFreqRejectsBadArguments) {
         ThrowsMessage<std::invalid_argument>(HasSubstr("must be finite")));
 }
 
+TEST_F(RoPETest, AtPositionsMatchesTheTableRows) {
+    constexpr uint32_t seq_len = 64U;
+    constexpr uint32_t head_dim = 64U;
+    // Rows in reverse order, each at its own position: row i of the result is row seq_len - 1 - i of the table.
+    std::vector<uint32_t> positions(seq_len);
+    for (uint32_t i = 0; i < seq_len; ++i) {
+        positions[i] = seq_len - 1U - i;
+    }
+    const auto table = ops::build_rope_params(seq_len, head_dim);
+    const auto at = ops::build_rope_params_at_positions(positions, head_dim);
+    EXPECT_EQ(at.sequence_length, seq_len);
+    const xt::xarray<float> table_cos = core::to_xtensor(table.cos_cache);
+    const xt::xarray<float> table_sin = core::to_xtensor(table.sin_cache);
+    const xt::xarray<float> at_cos = core::to_xtensor(at.cos_cache);
+    const xt::xarray<float> at_sin = core::to_xtensor(at.sin_cache);
+    for (uint32_t i = 0; i < seq_len; ++i) {
+        const auto want_cos = xt::view(table_cos, 0, 0, positions[i], xt::all());
+        const auto want_sin = xt::view(table_sin, 0, 0, positions[i], xt::all());
+        EXPECT_TRUE(xt::allclose(xt::view(at_cos, 0, 0, i, xt::all()), want_cos, 1e-2, 1e-2)) << "cos row " << i;
+        EXPECT_TRUE(xt::allclose(xt::view(at_sin, 0, 0, i, xt::all()), want_sin, 1e-2, 1e-2)) << "sin row " << i;
+    }
+
+    // inv_freq replaces the theta-derived frequencies: all zero gives cos 1 and sin 0 everywhere.
+    const auto flat = ops::build_rope_params_at_positions(positions, head_dim, 10000.0F, {}, std::vector<float>(32U));
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(flat.cos_cache), xt::ones<float>({1U, 1U, seq_len, head_dim})));
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(flat.sin_cache), xt::zeros<float>({1U, 1U, seq_len, head_dim})));
+
+    EXPECT_THROW(ops::build_rope_params_at_positions(std::vector<uint32_t>(33U), head_dim), std::invalid_argument);
+    EXPECT_THROW(
+        ops::build_rope_params_at_positions(positions, head_dim, 10000.0F, {}, std::vector<float>(31U)),
+        std::invalid_argument);
+}
+
 }  // namespace ttml::modules::tests
