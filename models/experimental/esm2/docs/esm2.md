@@ -84,8 +84,7 @@ manual attention path.
 ## Tests
 
 - `tests/test_portable_model.py` — portable, host-only, no device.
-- `tests/test_ttnn_bringup.py`, `tests/test_op_fidelity.py`,
-  `tests/test_offline_encoder_layer.py`, `tests/test_hidden_mini.py` —
+- `tests/test_ttnn_bringup.py`, `tests/test_hidden_mini.py` —
   component gates used during bring-up.
 - Development probes (attribution, floor studies, A/B comparisons) were used
   during porting but are not part of the shipped test set.

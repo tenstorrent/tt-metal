@@ -19,6 +19,12 @@ Download the Panoptic-DeepLab CityScapes weights file:
 
 Place the downloaded `model_final_bd324a.pkl` file in `models/experimental/panoptic_deeplab/weights/`
 
+### Add Input Images
+
+The demo needs at least one image in `models/experimental/panoptic_deeplab/images/`, which is not in the
+repository. Copy in any street-scene images (the model is trained on Cityscapes, at 1024x512). CI downloads its
+images from the `vision-models/panoptic_deeplab/images` model cache instead.
+
 ## How to Run
 
 The model supports both optimized 20-core (5x4 grid) and all-core (11x10 grid) configurations:
@@ -63,16 +69,9 @@ TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/panopt
 
 ### Run the Demo
 ```bash
-# Single image with custom output directory
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" python models/experimental/panoptic_deeplab/tt/demo.py <image_path> <weights_path> <output_dir>
-
-# Batch processing of directory
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" python models/experimental/panoptic_deeplab/tt/demo.py <input_dir> <weights_path> <output_dir> --batch
-```
-
-For help with demo options:
-```bash
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" python models/experimental/panoptic_deeplab/tt/demo.py --help
+# Runs on the images in models/experimental/panoptic_deeplab/images/ and writes results to
+# models/experimental/panoptic_deeplab/demo_outputs/<model_category>/
+TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" pytest models/experimental/panoptic_deeplab/demo/demo.py
 ```
 
 ### Demo Output Files
