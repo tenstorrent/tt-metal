@@ -89,14 +89,14 @@ void kernel_main() {
     const uint32_t ntask = list[0];
     st[2] = get_timestamp_32b();
 
-    uint32_t task[HDRS], taken = 0, q = 0, g = 0, r = 0, stage = 0, gather = 0;
+    uint32_t task[HDRS], tick[HDRS], taken = 0, q = 0, g = 0, r = 0, stage = 0, gather = 0;
     bool fin = false;
-    auto mail = [&](uint32_t bank, uint32_t seq, uint32_t expert, uint32_t slot, uint32_t flag) {
+    auto mail = [&](uint32_t bank, uint32_t reader, uint32_t expert, uint32_t slot, uint32_t flag) {
         const uint32_t s = B + STAGE + 16 * stage;
         stage = (stage + 1) & 7;
-        W32(s)[0] = expert; W32(s)[1] = B + PRING + slot * EXPERT; W32(s)[2] = slot | flag << 8; W32(s)[3] = seq;
+        W32(s)[0] = expert; W32(s)[1] = B + PRING + slot * EXPERT; W32(s)[2] = slot | flag << 8; W32(s)[3] = flag;
         (void)W32(s)[3];
-        noc_async_write(s, at(B, RD + bank * 4 + (me & 3), B + MAIL + (me >> 2) * 16), 16);
+        noc_async_write(s, at(B, RD + bank * 4 + reader, B + MAIL + me * 16), 16);
         noc_async_writes_flushed();
     };
     for (;;) {
@@ -113,11 +113,12 @@ void kernel_main() {
                 volatile uint32_t* h = hdr(B, taken);
                 h[1] = 0; (void)h[1]; h[0] = taken + 1;
             } else {
+                tick[taken % HDRS] = t;
                 task[taken++ % HDRS] = list[4 + t];
             }
         }
         if (q < taken * 8 && q - freed < PSLOTS) {
-            mail((q + me) & 7, (q >> 3) + 1, task[(q >> 3) % HDRS] & 0x1ff, q % PSLOTS, q + 1);
+            mail((q + me) & 7, tick[(q >> 3) % HDRS] & 3, task[(q >> 3) % HDRS] & 0x1ff, q % PSLOTS, q + 1);
             ++q;
             continue;
         }
@@ -176,7 +177,6 @@ void kernel_main() {
         }
         if (fin && freed == q) break;
     }
-    for (uint32_t b = 0; b < 8; ++b) mail(b, taken + 1, STOP, 0, 0);
     noc_async_write_barrier();
     st[3] = get_timestamp_32b();
     st[4] = taken;
