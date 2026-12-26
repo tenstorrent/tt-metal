@@ -430,6 +430,22 @@ chip, 79 at 400, 144 at 800.
 | 131,072 | 64 | 3.42 | 25 to 31 | 11 to 14 % | |
 | 1,048,576 | 512 | 31.9 | 210 to 270 | 12 to 15 % | |
 
+### Short chunks: the matmuls, not the attention, are the largest gap at 128 tokens
+
+| 128 tokens, 41 layers with experts | Measured, us a layer | ms of 41 layers | Floor, ms |
+|---|---|---|---|
+| Attention matmul | 330 | 13.5 | 1.2 (its weights from DRAM) |
+| o_proj | 296 | 12.1 | 1.1 (the same) |
+| Matmul 1 | 131 | 5.4 | 0.3 (the same) |
+| Matmuls 2 and 3 | 87 | 3.6 | 0.2 (the same) |
+| The matmuls together | 844 | 34.6 | 2.8 |
+| Experts | 938 | 38.5 | 31.5 (DRAM) |
+
+Layer 2, one run each (p_fmm1 for the attention matmul, p_flay5 on prefill-fast for the others), taken as the time of every layer; the
+chunk is 87.1 ms. So the matmuls are about 40 % of the time to the first token of a short prompt, and about 32 ms of it is above their floor. At 512
+tokens o_proj and matmuls 1 to 3 are 21.8 ms of 138.9; the attention matmul is not measured there. At 2048 they matter least (gap 14.6 ms).
+P4 found what they wait for: the handshake of every step, and in the attention matmul the multicasts along the rows too.
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
