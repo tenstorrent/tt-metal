@@ -164,7 +164,9 @@ Two rules are worth stating once:
   `UInt32` ride in `int32` and `int64`, whose ranges are far wider than the
   format and would let a negative value through. Signed formats stop at
   `min + 1`, since the register is sign-magnitude and the most negative value
-  has no encoding.
+  has no encoding. With `Geometry(twos_complement=True)` an integer that
+  unpacks into, or packs from, a Dest of its own format is a raw word and
+  is not clamped, so -2³¹ survives.
 
   It clamps in `float64`, because `int32`'s max is not representable in
   `float32`: the bound would round *up* to 2³¹ and leave the cast undefined.
@@ -982,6 +984,7 @@ loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 | `sfpload`, `sfpstore` | Modes SRCB, BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. SRCB takes the format the register holds, and a load has to read that format. A store leaves Dest in its own format, and keeps what that format keeps (below). `reg=SfpuReg.SRCS` reaches SrcS instead, bit 10 of the address in the ISA, where a store too has to keep the format SrcS holds |
 | `sfploadi`, `sfpconfig` | A constant into an LReg. SFPCONFIG of LReg[11..14], and the reset of LaneConfig |
 | `sfpencc`, `sfpgt`, `sfpmov`, `sfpabs` | Lane predication without the flag stack. SFPMOV without the special sources |
+| `sfpsetcc` | Quasar's form. The lane flags from LReg[VC] compared with 0 as a 32-bit word, so -0.0 is not zero unless bit 11 of the immediate says so |
 | `sfpmad`, `sfpmul`, `sfpadd` | fp32 `a * b + c`, rounded once. Both negate modifiers, no indirect VA or VD. SFPADD is SFPMAD with VA 10, which holds 1.0 |
 | `sfpaddi`, `sfpmuli` | The same MAD with a BF16 immediate: `VD + imm` and `VD * imm`. A zero product keeps its sign. Mod1 0 only |
 | `sfpiadd` | 32-bit integer add, subtract or add of a signed immediate, wrapping. Sets the lane flags on the sign unless CC_NONE |

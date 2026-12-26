@@ -12,7 +12,7 @@ from typing import FrozenSet, Mapping, Optional, Tuple
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import PackerReluType, StochasticRounding
+from helpers.llk_params import PackerReluType, StochasticRounding, format_dict
 
 from ..l1_support import Geometry, L1Buffer, L1Support, rows_to_tiles, tiles_to_rows
 from ..storage import (
@@ -200,7 +200,17 @@ class Pack:
         warn_dest_ties_unmodelled(
             dest_values, dest_format, self.dest_ties_away, self.l1.name
         )
-        values = to_dest_storage(dest_values, dest_format, self.dest_ties_away)
+        # A two's complement word packs into its own format unchanged, -2**31
+        # included, which the sign-magnitude range would saturate.
+        raw_word = (
+            geometry.twos_complement
+            and l1_format.is_integer()
+            and l1_format == dest_format
+        )
+        if raw_word:
+            values = dest_values.to(format_dict[dest_format])
+        else:
+            values = to_dest_storage(dest_values, dest_format, self.dest_ties_away)
         pack_src = self.pack_src_format(dest_format, l1_format)
         # Don't test ``pack_src != dest_format`` here. That gives the same
         # answer today only because Float32 Dest to Float32 L1 has a no-op
@@ -240,7 +250,11 @@ class Pack:
                 )
             else:
                 values = truncated
-        if self.saturates_integer_output and l1_format in INT_FORMAT_RANGE:
+        if (
+            self.saturates_integer_output
+            and l1_format in INT_FORMAT_RANGE
+            and not raw_word
+        ):
             if l1_format is DataFormat.UInt8 and not values.is_floating_point():
                 # Packing a signed integer to UInt8 drops the sign and keeps
                 # the magnitude, so -5 lands as 5, not 0.

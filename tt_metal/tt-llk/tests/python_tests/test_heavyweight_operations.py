@@ -52,6 +52,7 @@ from helpers.golden_generator.heavyweight.operations import (
     SfpuSpec,
     Square,
     Typecast,
+    Where,
     get_golden,
     profile_for,
 )
@@ -66,6 +67,7 @@ from helpers.llk_params import (
     ReduceDimension,
     ReducePool,
     Transpose,
+    VectorMode,
     format_dict,
 )
 from helpers.tile_constants import MAX_TILE_ELEMENTS
@@ -1963,6 +1965,111 @@ def test_binop_with_scalar_the_compiler_cannot_fold_is_refused_by_granular(
     ):  # allow-pytest.raises: host-only test
         _binop_scalar(mathop, bits, tile, fmt, SfpuModel.Granular)
     _binop_scalar(mathop, bits, tile, fmt, SfpuModel.Simplified)
+
+
+def _where(operands, fmt, model, vector_mode=VectorMode.RC, out_tile=0, **kwargs):
+    """`operands` unpacked to Dest tiles 0, 1 and 2, where, and the out tile packed."""
+    golden = get_golden(SfpuSpec(Where(vector_mode, out_tile)), QUASAR)
+    return golden.run(
+        list(operands),
+        fmt,
+        fmt,
+        dest_acc=fmt.is_32_bit(),
+        dest_format=fmt,
+        sfpu_model=model,
+        **kwargs,
+    ).flatten()
+
+
+_FACE = TILE // 4
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+def test_where_takes_in1_where_the_condition_is_not_zero(fmt, model):
+    """A -0.0 condition in Dest is not zero as a word, so it takes in1. The
+    op runs on Dest values here, as the unpack leaves no -0.0."""
+    dtype = format_dict[fmt]
+    cond = _tile_repeating([0.0, 1.0, -0.0, -3.0], dtype)
+    true_val = torch.full((TILE,), 2.0, dtype=dtype)
+    false_val = torch.full((TILE,), 11.0, dtype=dtype)
+    out = Where().apply(
+        QUASAR.blocks(), (cond, true_val, false_val), fmt, Geometry(), model
+    )
+    assert out[:4].tolist() == [11.0, 2.0, 2.0, 2.0]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "vector_mode, faces",
+    [
+        (VectorMode.None_, [0]),
+        (VectorMode.R, [0, 1]),
+        (VectorMode.C, [0, 2]),
+        (VectorMode.RC, [0, 1, 2, 3]),
+    ],
+)
+@pytest.mark.parametrize("out_tile", [0, 3])
+def test_where_runs_the_vector_mode_faces_and_leaves_the_rest(
+    vector_mode, faces, out_tile, model
+):
+    """Faces outside the vector mode keep the condition when the result goes
+    over it, and the zeros of a cleared Dest when it goes past the operands."""
+    cond = torch.full((TILE,), 5.0)
+    true_val = torch.full((TILE,), 2.0)
+    false_val = torch.full((TILE,), 11.0)
+    out = _where(
+        (cond, true_val, false_val),
+        DataFormat.Float32,
+        model,
+        vector_mode=vector_mode,
+        out_tile=out_tile,
+    )
+    kept = 5.0 if out_tile == 0 else 0.0
+    for face in range(4):
+        expected = 2.0 if face in faces else kept
+        assert torch.all(out[face * _FACE : (face + 1) * _FACE] == expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_where_on_int32_keeps_every_word(model):
+    """-2**31 is not zero, and lands unchanged from L1 through Dest and back
+    when L1 holds two's complement words."""
+    cond = _tile_repeating([0, -(2**31), 1], torch.int32)
+    true_val = _tile_repeating([-(2**31), 7, 2**31 - 1], torch.int32)
+    false_val = _tile_repeating([-5, 9, 0], torch.int32)
+    out = _where(
+        (cond, true_val, false_val), DataFormat.Int32, model, twos_complement=True
+    )
+    assert out[:3].tolist() == [-5, 7, 2**31 - 1]
+    assert torch.equal(out, torch.where(cond != 0, true_val, false_val))
+
+
+def test_where_steps_run_per_result_tile():
+    trace = []
+    operands = [torch.zeros(2 * TILE)] * 3
+    _where(operands, DataFormat.Float32, SfpuModel.Granular, out_tile=3, trace=trace)
+    names = [record.name for record in trace]
+    assert names[:5] == [
+        "l1_to_dest(in0)",
+        "l1_to_dest(in1)",
+        "l1_to_dest(in2)",
+        "where(dest_t3)",
+        "dest_to_l1(out)",
+    ]
+    assert len(names) == 10
+
+
+def test_where_is_refused_on_a_16_row_tile():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="32x32"
+    ):  # allow-pytest.raises: host-only test
+        _where(
+            [torch.zeros(TILE // 2)] * 3,
+            DataFormat.Float32,
+            SfpuModel.Granular,
+            num_faces=2,
+        )
 
 
 def _on_srcs(op, operands, fmt, model=SfpuModel.Granular, out=None, trace=None):

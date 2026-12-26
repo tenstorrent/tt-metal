@@ -13,7 +13,7 @@ from typing import FrozenSet, Mapping, Optional, Union
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import DestAccumulation, Transpose
+from helpers.llk_params import DestAccumulation, Transpose, format_dict
 from helpers.tile_constants import FACE_C_DIM, MAX_FACE_R_DIM, MAX_NUM_FACES
 
 from ..l1_support import Geometry, L1Buffer, L1Support, rows_to_tiles
@@ -365,6 +365,14 @@ class Unpack:
         keep = DEST_MANTISSA_BITS.get(dest_format)
         if keep is not None:
             values = truncate_mantissa(values, keep)
+        if (
+            geometry.twos_complement
+            and l1_format.is_integer()
+            and dest_format == l1_format
+        ):
+            # A two's complement word lands unchanged, -2**31 included, which
+            # the sign-magnitude range would saturate.
+            return values.to(format_dict[dest_format])
         return to_dest_storage(values, dest_format)
 
     # ------------------------------------------------------------------
