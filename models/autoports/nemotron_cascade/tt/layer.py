@@ -78,7 +78,7 @@ def run(
     lookahead=False,
     local_moves=None,
     parallel_bucket=None,
-    retain_down=0,
+    retain_down=None,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -142,6 +142,8 @@ def run(
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     long_prompt = prompt_groups and x.shape[-2] == 1024
+    if retain_down is None:
+        retain_down = 2 if long_prompt else 0
     if decode_ring is None:
         decode_ring = batch == 16 and mode in ("MAMBA", "ATTENTION") and not split
     if batch_router is None:

@@ -1,4 +1,4 @@
-Current item — joined B16 and prompt network validation | 2026-12-26T04:51:43Z | Next — four-way and tail results, server candidate | B1 32768 DRAM 59.61%
+Current item — integrated timing and exact logits at d6654d01b53 | 2026-12-26T04:56:58Z | Next — validation server and short SWE | B1 32768 DRAM 59.61%
 
 ## Release gates
 
@@ -19,6 +19,105 @@ Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals
 ### Environment and scope
 
 Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7ad6297e8356f4f896d5a29c1c308702d. tt-metal 57d4ca8d9112119828b9c47dbc014116b570aa8c plus 36 patches through 8db5747f21dac7075891f7b4351be0ed4332d978. vllm-tt-plugin 0.1.0, f6fe76b63366053b648a7152e087daa3a507d033 plus 17 patches through 2162f95499e706c55487e6d76afaea5e5d2263cd. vLLM 0.32.0+empty installed without source commit metadata (commit_id is None). The plugin checkout remains unchanged. No changes in tt-metal outside this model folder. All device measurements use a committed archive of the model on the 1×4 mesh. Cost and hours are tracked with bringup/run_cost.py.
+
+<!-- cost begin -->
+
+### Accounting through 2026-12-26 04:56:58 UTC
+
+$376.7146 API-equivalent · 720,586,904 tokens
+
+Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
+
+| Work item | input | cached | writes | output | total | USD | hours |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| (before first status) | 36621 | 23766 | 0 | 206 | 36827 | 0.1206 | 0.0071 |
+| host and fusion survey, started 2026-12-26 01:39:56 UTC. Next — layer floors and device harness. B1 32768 DRAM utilizati | 4586208 | 4413641 | 0 | 14465 | 4600673 | 3.7246 | 0.0376 |
+| QB2 bandwidth and dispatch probe | 12969152 | 12791864 | 0 | 38138 | 13007290 | 8.0606 | 0.0800 |
+| fused projection and RMSNorm | 17874846 | 17744903 | 0 | 35737 | 17910583 | 9.5670 | 0.0666 |
+| fused expert routing and reduction | 18085443 | 17994929 | 0 | 28621 | 18114064 | 9.0669 | 0.0545 |
+| TP integration and vocabulary head | 15433502 | 15361166 | 0 | 19997 | 15453499 | 7.5230 | 0.0427 |
+| joined decoder and fp32 replay | 14044460 | 13973264 | 0 | 19043 | 14063503 | 6.9206 | 0.0422 |
+| joined layer timing and validation | 22244164 | 22156643 | 0 | 37442 | 22281606 | 11.0605 | 0.0735 |
+| batched expert reuse | 33021376 | 32875767 | 0 | 30179 | 33051555 | 15.5223 | 0.0826 |
+| active-row multicast | 18738532 | 18564393 | 0 | 31394 | 18769926 | 10.0746 | 0.0854 |
+| prompt integration | 12241777 | 12100888 | 0 | 29998 | 12271775 | 7.1674 | 0.0683 |
+| direct L1 reads | 5005764 | 4968281 | 0 | 8902 | 5014666 | 2.6433 | 0.0235 |
+| prompt and decode sweep | 13010658 | 12923394 | 0 | 26448 | 13037106 | 6.9254 | 0.0633 |
+| precompile before capture | 1198687 | 1189445 | 0 | 2541 | 1201228 | 0.6514 | 0.0060 |
+| burst weight streams | 2448844 | 2435230 | 0 | 3300 | 2452144 | 1.2150 | 0.0092 |
+| prompt tails and route validation | 2280307 | 2264458 | 0 | 5607 | 2285914 | 1.2569 | 0.0111 |
+| aligned prefix snapshots | 3388188 | 3366380 | 0 | 8779 | 3396967 | 1.8722 | 0.0168 |
+| parallel normalization | 11310558 | 11242572 | 0 | 22879 | 11333437 | 5.9561 | 0.0566 |
+| prefetch shared expert | 6225936 | 6194830 | 0 | 9242 | 6235178 | 3.0965 | 0.0258 |
+| deterministic expert accumulation | 6219094 | 6188983 | 0 | 10653 | 6229747 | 3.1426 | 0.0256 |
+| DRAM projection layouts | 3428259 | 3407485 | 0 | 6569 | 3434828 | 1.7919 | 0.0116 |
+| RMS row invariance | 19984516 | 19888028 | 0 | 38595 | 20023111 | 10.2709 | 0.0955 |
+| grouped prefill MoE | 4483919 | 4461008 | 0 | 9190 | 4493109 | 2.3353 | 0.0161 |
+| joined batch invariance | 34722082 | 34608143 | 0 | 39908 | 34761990 | 16.3511 | 0.1045 |
+| NoC selection | 7501357 | 7475249 | 0 | 9450 | 7510807 | 3.5770 | 0.0216 |
+| Mamba weight prefetch | 14048747 | 13986296 | 0 | 17125 | 14065872 | 6.7791 | 0.0418 |
+| packed expert weights and routing | 11930922 | 11785315 | 0 | 21635 | 11952557 | 6.7444 | 0.0621 |
+| split NoC reads | 2924476 | 2863693 | 0 | 7780 | 2932256 | 1.9429 | 0.0191 |
+| activation exchange | 4554519 | 4500891 | 0 | 11396 | 4565915 | 2.6852 | 0.0252 |
+| projection prefetch depth | 2338060 | 2296143 | 0 | 5250 | 2343310 | 1.4638 | 0.0163 |
+| NoC0 integration and active-row head | 3403653 | 3343704 | 0 | 8310 | 3411963 | 2.1495 | 0.0187 |
+| active-row SFPU | 7075100 | 7002902 | 0 | 18828 | 7093928 | 4.1319 | 0.0447 |
+| FP32 residual stream | 9170899 | 9102346 | 0 | 25547 | 9196446 | 5.2112 | 0.0546 |
+| split readers in the fused program | 2280359 | 2261042 | 0 | 6078 | 2286437 | 1.3021 | 0.0152 |
+| packed prefill transport | 10929089 | 10857029 | 0 | 23221 | 10952310 | 5.8481 | 0.0582 |
+| 1024-token expert projection | 7807760 | 7757817 | 0 | 19224 | 7826984 | 4.2716 | 0.0451 |
+| 1024-token integration | 13957222 | 13882882 | 0 | 22610 | 13979832 | 7.0523 | 0.0559 |
+| physical context sweep | 11868095 | 11816130 | 0 | 19026 | 11887121 | 5.9032 | 0.0451 |
+| vocabulary read balance | 4181223 | 4167743 | 0 | 5359 | 4186582 | 1.9893 | 0.0104 |
+| allocation check reliability | 5897324 | 5869268 | 0 | 15662 | 5912986 | 3.1986 | 0.0340 |
+| two readers per routed projection | 8250302 | 8209044 | 0 | 12702 | 8263004 | 4.1218 | 0.0348 |
+| all-layer golden replay | 5777001 | 5751924 | 0 | 10995 | 5787996 | 2.9412 | 0.0203 |
+| attention L1 overlap | 5467869 | 5450099 | 0 | 5844 | 5473713 | 2.5560 | 0.0200 |
+| vocabulary weight precision | 11300283 | 11262903 | 0 | 17898 | 11318181 | 5.5201 | 0.0387 |
+| joint optimized decode | 2979111 | 2967836 | 0 | 4704 | 2983815 | 1.4655 | 0.0160 |
+| expert wave cost breakdown | 7934886 | 7817426 | 0 | 14063 | 7948949 | 4.6292 | 0.0558 |
+| expert precision and traffic | 9322182 | 9257518 | 0 | 17326 | 9339508 | 4.9134 | 0.0469 |
+| row and column multicast | 4274513 | 4245623 | 0 | 10997 | 4285510 | 2.3692 | 0.0265 |
+| overlap expert routing and normalization | 6661736 | 6621962 | 0 | 14516 | 6676252 | 3.5476 | 0.0354 |
+| joined per-stage timing and real traffic | 7915149 | 7873539 | 0 | 18324 | 7933473 | 4.2153 | 0.0504 |
+| six-slice batched decode | 12918558 | 12857674 | 0 | 19020 | 12937578 | 6.3909 | 0.0506 |
+| avoid split expert weight reads | 4250743 | 4176002 | 0 | 12299 | 4263042 | 2.7603 | 0.0439 |
+| check expert encoding against CPU | 677461 | 668219 | 0 | 2233 | 679694 | 0.4305 | 0.0092 |
+| two-hop exchange in packed expert programs | 5021227 | 4983090 | 0 | 9673 | 5030900 | 2.6853 | 0.0371 |
+| prompt expert counts and suffix timings | 8529494 | 8485842 | 0 | 9664 | 8539158 | 4.1301 | 0.0285 |
+| clean vLLM shutdown and device recovery | 4561299 | 4543742 | 0 | 8090 | 4569389 | 2.2816 | 0.0217 |
+| account for stage timing and floors | 6129367 | 6101548 | 0 | 9095 | 6138462 | 3.0270 | 0.0270 |
+| adopt bulk prefill and pipelined routing | 1190229 | 1180741 | 0 | 2390 | 1192619 | 0.6438 | 0.0102 |
+| compact normalization traffic | 5863972 | 5836684 | 0 | 10539 | 5874511 | 2.9745 | 0.0384 |
+| expert wave critical path | 3751494 | 3738287 | 0 | 7601 | 3759095 | 1.9050 | 0.0185 |
+| integrate six-slice batched decode | 2393500 | 2382547 | 0 | 4001 | 2397501 | 1.2007 | 0.0131 |
+| integrate ordered expert placement | 5047996 | 5028100 | 0 | 6581 | 5054577 | 2.4336 | 0.0333 |
+| sparse activation exchange | 7696567 | 7658561 | 0 | 13994 | 7710561 | 3.9272 | 0.0431 |
+| parallel top-six router | 8029090 | 7992748 | 0 | 15121 | 8044211 | 4.0927 | 0.0414 |
+| partial 128-token pages | 9706901 | 9560358 | 0 | 21194 | 9728095 | 5.8442 | 0.0722 |
+| overlap prompt expert waves | 5719904 | 5645733 | 0 | 20155 | 5740059 | 3.6579 | 0.0388 |
+| expert activation rings | 3165549 | 3138238 | 0 | 6504 | 3172053 | 1.7339 | 0.0174 |
+| split expert traffic across both NoCs | 5720193 | 5672620 | 0 | 17062 | 5737255 | 3.3321 | 0.0292 |
+| prompt local row transfers | 2914787 | 2895670 | 0 | 7771 | 2922558 | 1.6220 | 0.0135 |
+| adapter precision qualification | 5576334 | 5542598 | 0 | 9810 | 5586144 | 2.8793 | 0.0321 |
+| qualify defaults and session tails | 7277836 | 7232430 | 0 | 11483 | 7289319 | 3.7155 | 0.0353 |
+| decode gather barriers | 6124424 | 6094476 | 0 | 11913 | 6136337 | 3.1539 | 0.0267 |
+| align activation rings with DRAM networks | 6532348 | 6501662 | 0 | 13145 | 6545493 | 3.3720 | 0.0263 |
+| in-kernel attribution across decode contexts | 2323641 | 2312413 | 0 | 2775 | 2326416 | 1.1258 | 0.0120 |
+| batched expert network split and joined replay | 19954712 | 19878643 | 0 | 22850 | 19977562 | 9.4740 | 0.0667 |
+| replay served expert choices for first-token floors | 7245666 | 7215386 | 0 | 13050 | 7258716 | 3.6504 | 0.0283 |
+| qualify packed expert output weights | 8181415 | 8150618 | 0 | 11635 | 8193050 | 3.9720 | 0.0378 |
+| B16 normalization and input transfer | 8861640 | 8769220 | 0 | 13070 | 8874710 | 4.7698 | 0.0382 |
+| split T1024 and retain common vocabulary rows | 14909462 | 14840550 | 0 | 19158 | 14928620 | 7.2538 | 0.0556 |
+| parallel T1024 expert scheduling | 14510377 | 14305829 | 0 | 29424 | 14539801 | 8.5357 | 0.0979 |
+| four-way parallel prompt router | 7547949 | 7434089 | 0 | 21079 | 7569028 | 4.7277 | 0.0493 |
+| remove padded experts at batch 16 | 4521373 | 4483611 | 0 | 11483 | 4532856 | 2.5549 | 0.0298 |
+| mixed head and B1 expert candidate | 5199519 | 5156411 | 0 | 10314 | 5209833 | 2.8200 | 0.0309 |
+| retain T1024 expert weights across repeated slices | 4099704 | 4068943 | 0 | 11212 | 4110916 | 2.3221 | 0.0237 |
+| joined B16 and prompt network validation | 20406113 | 20282932 | 0 | 34239 | 20440352 | 10.4682 | 0.0873 |
+| Total (elapsed) | 719295574 | 714382000 | 0 | 1291330 | 720586904 | 376.7146 | 3.2839 |
+
+<!-- cost end -->
 
 ### Observations
 
@@ -519,3 +618,9 @@ Mean marker interval 0.914 µs.
 * cd2f06728d0 four-way router including the explicit CB57 FP32 unpack. E1/E8 at T128 1.706/1.612 ms on 4:3 multicast and 1.693/1.560 on horizontal 6:4 relays. Prologue on relays 60.1/63.1 µs, about 49 µs saved per layer vs target 42–57 µs. All choices matched BF16-rounded CPU scores, every rank matched four reference unions. T1024 E1 prologue 1034122→513386 cycles, total 5.578→5.179 ms (identical-row stress 4.696→4.283), on 4:3 multicast. Both exact vs eight T128 calls. Enable four-way and retain the faster network.
 * e6961297de4 six real and eleven synthetic attention cases exact vs 40647b3448e, including last position. B1 at 128/4096/32768/131072/1048576 in µs 92.994/118.648/175.046/311.493/1380.562→83.777/109.537/161.595/290.349/1448.533. B16 138.014/260.984/857.065/2805.262/21125.736→128.138/245.136/853.364/2808.004/21489.768. Keep investigating the long-context regression.
 * 0c7490ce795 E1/22 µs. Cutting the last group to its active size gave B16 904.8/706.9→873.3/669.0, T32 1228.1/1031.6→1205.6/1024.4, 5 valid rows 511.3/441.9→502.1/401.9 and all zero 250.9/250.2→207.6/206.1. Direct sends with 6:4 row split at B16 863.8/656.5, five rows 492.8/393.5, zero 191.3/189.4. The 6:4 relays took 871.7/663.0, 498.5/397.9 and 194.8/192.7. T32 preferred 4:3. All exact on every chip before and after timing. Enable direct sends, trimmed final groups and B16 row split for projected 1.05 ms gain per B16 step. Drop the additional relays.
+
+### Integrated validation at d6654d01b53
+
+Measure joined timing, then compare every raw logit of both cached and cold responses with 3b38f6eebf7. Use the prompt sampling mask on the serving adapter to elide intermediate vocabulary work. Repeat all individual layer and batch checks. Estimate 0.3 h for the integrated jobs, then ~0.5 h live validation. This commit freezes a candidate for service trials with four-way gate, parallel buckets, mixed vocabulary, B16 trimmed union and relays. No changes to the plugin or platform. Further optimizations below apply to later versions only.
+
+* 32c3951a36c T1024 retaining down weights. E1/8 in ms 5.312/5.406→4.739/4.986, with overlapping gathers 4.555/4.777. Repeated rows 4.435/4.436→4.262/4.257→3.979/3.998. All rank data identical vs 128-row groups. Expected ~15.9 ms per 1024 at the full-model level vs 5.2 predicted. Enable both after d6654d01b53. Verify again with four-way routing and the full KV pool.
