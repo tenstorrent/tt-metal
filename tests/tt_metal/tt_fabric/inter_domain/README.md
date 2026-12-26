@@ -90,11 +90,21 @@ unless an owner and its aux have live cables into the peer domain and the receiv
 | `PermanentLeave` | Domain 0 closes after one connection. Domain 1 checks local traffic without requesting a rejoin. |
 | `AllPairs` | The same sends, launched together in waves. |
 | `AllAtOnce` | Every cable's exit chip sends to every peer chip at once; also reads router telemetry and checks that each intra-domain link forwarded exactly the packets VC2's Y-then-X routing predicts. |
+| `PeerDropsAChipPastItsMesh` | Each exit sends to a chip one past the end of each peer mesh. Use multiple meshes (`0:1 2:3`) to exercise the per-mesh bound. |
+| `PeerDropsALandingOutsideTheDomain` | Each exit sends to an invalid mesh. |
+| `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 | `SplitCreditOrder` | While the far router is paused, bandwidth telemetry must show exactly one packet sent on the owner's link and one on the aux link. The first packet stays in flight and the worker gets no credit. After the far router resumes, both packets land and earn their credits. An even/odd stream then wraps the worker's ring several times and checks delivery and credits. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
-The lifecycle cases use fixed connection counts independent of `TT_INTER_DOMAIN_ROUNDS`.
+Each `PeerDrops*` case sends 64 packets per cable, invalid header and destination mesh in both directions.
+The receiving domain sums `get_inter_domain_control(port).refused_packets` across its cable routers.
+This 32-bit counter starts at router initialization and counts each refused VC2 slot once, including
+landings rejected by a relay owner. A refused slot returns its normal credit without reporting an error
+to the sender. The tests check the exact increase for each fault, an untouched receive region and no
+additional refusals during a valid `AllPairs` round on the same links. The sender counts unsplittable
+oversized packets separately in `oversized_drops`, reset by the sender at each connect attempt.
+The lifecycle cases and `PeerDrops*` use fixed connection counts independent of `TT_INTER_DOMAIN_ROUNDS`.
 
 On a multi-chip survivor, look for `received Down`, distinct endpoint IDs and `checked 1024 words` before
 `sending Resume`. A permanent departure has no `Resume`. A single-chip survivor logs `no survivor transfer`.
@@ -197,8 +207,8 @@ Check the result with `sacct -j <jobid>`, `inter_domain_<jobid>.out`, and the fi
 
 ## Verify
 
-Each connection in `Sanity`, `AllPairs`, `AllAtOnce` and the lifecycle cases exchanges planned
-transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
+Each connection in `Sanity`, `AllPairs`, `AllAtOnce`, `PeerDrops*` and the lifecycle cases exchanges
+planned transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
 the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for
 each local ASIC and channel apply until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
 The launcher fails if any rank logs `no disconnect from the peer, forcing`, even if gtest passes.

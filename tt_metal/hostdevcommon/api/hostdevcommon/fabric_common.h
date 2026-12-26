@@ -1340,11 +1340,13 @@ struct RouterStateManager {
 };
 
 // An inter-domain router's control block and its command and state codes: defined in the HAL codegen schema
-// (fabric_telemetry_msgs.h), through which the host reads and writes the block.
+// (fabric_telemetry_msgs.h), from which the host takes the block's size and field offsets.
 using ::InterDomainCommand;
 using ::InterDomainRouterControl;
 using ::InterDomainState;
-static_assert(sizeof(InterDomainRouterControl) == 80);
+static_assert(sizeof(InterDomainRouterControl) == 96);
+static_assert(offsetof(InterDomainRouterControl, refused_packets) == 80);
+static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 84);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
 static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
 

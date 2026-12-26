@@ -61,23 +61,6 @@ size_t control_offset(const InterDomainPort& port, ControlBlock::Field field) {
     return control_layout(port).offset_of<ControlBlock>(field);
 }
 
-// What the host reads of a router's control block: its command (NONE once taken), its state and its oversized drops
-struct Control {
-    InterDomainCommand command;
-    InterDomainState state;
-    uint32_t oversized_drops;
-};
-
-Control read_control(const InterDomainPort& port) {
-    auto block = control_layout(port).create<ControlBlock>();
-    fabric_context(port).get_cluster().read_core(block.data(), block.size(), router_core(port), ctrl_addr(port));
-    const auto view = block.view();
-    return Control{
-        .command = static_cast<InterDomainCommand>(view.command()),
-        .state = static_cast<InterDomainState>(view.state()),
-        .oversized_drops = view.oversized_drops()};
-}
-
 void write_and_flush(const tt::Cluster& cluster, const void* data, uint32_t size, tt_cxy_pair core, uint64_t addr) {
     cluster.write_core(data, size, core, addr);
     cluster.l1_barrier(core.chip, {tt::tt_metal::CoreCoord(core.x, core.y)});
@@ -109,9 +92,9 @@ void send_command(const InterDomainPort& port, InterDomainCommand command) {
 }
 
 template <typename Done>
-std::optional<Control> wait_for(const InterDomainPort& port, Clock::time_point deadline, Done done) {
+std::optional<InterDomainRouterControl> wait_for(const InterDomainPort& port, Clock::time_point deadline, Done done) {
     while (true) {
-        const auto c = read_control(port);
+        const auto c = get_inter_domain_control(port);
         if (done(c)) {
             return c;
         }
@@ -137,6 +120,8 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
           control_layout(port).size_of<ControlBlock>(),
           control_offset(port, ControlBlock::Field::peer_marker),
           control_offset(port, ControlBlock::Field::marker),
+          control_offset(port, ControlBlock::Field::refused_packets),
+          control_offset(port, ControlBlock::Field::oversized_drops),
           // a VC2 route spans the larger domain's grid: both ends size their headers alike
           fabric_context(port).get_fabric_packet_header_size_bytes()}) {
         h = (h ^ static_cast<uint32_t>(v)) * 16777619u;
@@ -173,9 +158,21 @@ InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint3
         .layout_fingerprint = layout_fingerprint(port)};
 }
 
-InterDomainState get_inter_domain_state(const InterDomainPort& port) { return read_control(port).state; }
+InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port) {
+    const size_t size = control_layout(port).size_of<ControlBlock>();
+    TT_FATAL(
+        size == sizeof(InterDomainRouterControl),
+        "inter-domain: the HAL's control block is {} bytes, the router's {}",
+        size,
+        sizeof(InterDomainRouterControl));
+    InterDomainRouterControl c{};
+    fabric_context(port).get_cluster().read_core(&c, sizeof(c), router_core(port), ctrl_addr(port));
+    return c;
+}
 
-uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port) { return read_control(port).oversized_drops; }
+uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port) {
+    return get_inter_domain_control(port).oversized_drops;
+}
 
 void connect_inter_domain(
     const InterDomainPort& port,
@@ -200,7 +197,7 @@ void connect_inter_domain(
         port.node,
         port.eth_chan,
         peer.domain_id);
-    const auto before = read_control(port);
+    const auto before = get_inter_domain_control(port);
     TT_FATAL(
         before.state == InterDomainState::DRAIN && before.command == InterDomainCommand::NONE,
         "inter-domain: {} eth channel {} is {}, not DRAIN",
@@ -253,7 +250,6 @@ void connect_inter_domain(
             most_pieces);
     }
 
-    write_word(port, control_offset(port, ControlBlock::Field::oversized_drops), 0);
     write_word(port, control_offset(port, ControlBlock::Field::local_domain_id), domain_id);
     write_word(port, control_offset(port, ControlBlock::Field::peer_domain_id), peer.domain_id);
     write_word(port, control_offset(port, ControlBlock::Field::peer_vc2_receiver_addr), peer.vc2_receiver_channel_addr);
@@ -261,7 +257,7 @@ void connect_inter_domain(
     write_word(port, control_offset(port, ControlBlock::Field::peer_max_packet_size_bytes), peer.max_packet_size_bytes);
     send_command(port, InterDomainCommand::CONNECT);
 
-    auto settled = [](const Control& c) { return c.command == InterDomainCommand::NONE; };
+    auto settled = [](const InterDomainRouterControl& c) { return c.command == InterDomainCommand::NONE; };
     auto c = wait_for(port, Clock::now() + timeout, settled);
     if (!c) {
         send_command(port, InterDomainCommand::ABORT);
@@ -292,7 +288,7 @@ void disconnect_inter_domain(const InterDomainPort& port, bool force, std::chron
         "inter-domain: {} eth channel {} has no connectable router (its link is down or it has none)",
         port.node,
         port.eth_chan);
-    auto drained = [](const Control& c) {
+    auto drained = [](const InterDomainRouterControl& c) {
         return c.command == InterDomainCommand::NONE && c.state == InterDomainState::DRAIN;
     };
     // nothing more splits onto it: what already did drains with the rest of its traffic
