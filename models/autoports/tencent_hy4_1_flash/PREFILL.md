@@ -295,6 +295,37 @@ order in which rows reach an adder core (fixed by a grid of 2^-21, as in decode)
 slices of an expert in bf16, which followed from the worker instead of the task. That was all: the whole model
 gives the same logits bit for bit in four runs (128 tokens).
 
+### Glue 2 cleared the experts' inboxes while its scores still lay there (fixed in 7d3d05222f9)
+
+`p_g_zero.cpp` cleared the trailers of the experts' inboxes in the same program in which `p_g_topk.cpp` still read keys and scores
+from the same place in L1: at 128 and 512 tokens the two regions overlap, at 2048 they do not. The check of the L1 map did not see it,
+because the clear wrote into the experts' region one step before the one that region is declared from. The agent of the sliding-window
+attention found it by reading. Since the fix the clear is a program of its own behind glue 2. **All results of prefill on builds before
+7d3d05222f9 were measured with this bug.**
+
+Extent, tests/test_p_mlp.py (what glue 2 chose against the keys that had arrived), layers 2, 5, 11, texts mixed4k, reason, code,
+agentic, each case once, counted over 4 chips (the chips agree, so a token counts four times):
+
+| | build before the fix (09740603c81) | with the fix (cac6276886c) |
+|---|---|---|
+| 128 tokens, wrong experts | 336 of 6,144, in all 12 cases: 2 to 11 of the 128 tokens, only tokens 0-7 and 32-39 | 0 of 6,144 |
+| 512 tokens, wrong experts | none: the sets are as often the golden ones as with the fix | 0 of 24,576 |
+| 512 tokens, worst error of a token's weights against the golden | 0.29 to 0.66 | 4.4e-4 to 1.5e-3 |
+| 512 tokens, worst token of the MLP's output | 0.62 | 0.18 |
+
+I had written that the clear nearly always wins the race; that was a guess, and wrong. My first version of this check compared the
+choice only and printed PASS at 512 on the old build. It now compares the weights with the scores that arrived, too.
+
+### What else could go wrong at a change of program
+
+- The compute kernel of the experts looked at a task's first word and read the weights behind it, without dropping the cache first if
+  the word was there at the first look. By reading, never seen to fail; fixed in 73fad0f51f3.
+- A chip that is through with its load of prefill's counters starts the first shuffle, which counts on other chips. If one of them is
+  still loading, the count is lost (a stop); if it is still in decode, it falls into decode's L1. By reading, never seen; the host
+  now waits for all chips behind the load (73fad0f51f3).
+- The host's engram thread answers a decode step's token with rows in L1 after the step has ended, where the chunk behind it may
+  already work. By reading, not seen; the barrier belongs into tt/decode/arena.py.
+
 ### The experts stage stopped now and then: a wrong answer from an atomic
 
 What happened. A test with 128 and 512 tokens stopped once in a trace run, and a server on 128 tokens stopped once after minutes of work.

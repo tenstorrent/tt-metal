@@ -35,11 +35,21 @@ class OneUser:
         base = self.d.l1.buffer_address() + M.EVR
         self.loop = E.TokenLoop(tables, list(m.get_device_ids()), [(a.x, a.y, a.x, a.y, base + i * M.EVS) for i in range(4)], max_bucket=16)
         self.d.host_page = self.loop.host_addr(0)
+        if arena:
+            arena.settle = self.settle
+
+    def settle(self, timeout_s=10.0):
+        """with no step under way: until the host has answered the last feed given out, i.e. has written rows into L1 for the last time"""
+        end = time.monotonic() + timeout_s
+        while self.loop.served < self.feed:
+            if self.loop.failed or time.monotonic() > end:
+                raise RuntimeError(f"engram loop: feed {self.feed} not answered{' (loop failed)' if self.loop.failed else f' in {timeout_s} s'}, the last one was {self.loop.served}")
+            time.sleep(2e-5)
 
     def force(self, last3, pos, slot=0, sampling=GREEDY):
         """the next step consumes last3[2] at pos"""
-        if self.d.arena and self.d.arena.load("one"):
-            ttnn.synchronize_device(self.m)  # the host's rows must not come before the image that clears their flags
+        if self.d.arena:
+            self.d.arena.load("one")  # and waits: the host's rows must not come before the image that clears their flags
         self.feed += 1
         self.forced += 1
         if self.forced % 8 == 0:  # the host's loop holds a limited number of reloads
