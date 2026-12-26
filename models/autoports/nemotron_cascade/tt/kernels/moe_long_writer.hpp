@@ -208,6 +208,12 @@ inline uint32_t staging_base(uint32_t begin) {
     return get_write_ptr(7);
 }
 #endif
+#ifdef PEER_RETIRE
+// CB7 holds 12 retired FP32 norm tiles. The alternating scatter uses
+// at most the first 17 BF16 tiles. This final word is private to the
+// neighbor permission sent after down, never shared with either ring.
+inline uint32_t release_word() { return get_write_ptr(7) + 23 * 2048; }
+#endif
 inline void relay_input(uint32_t core, uint32_t begin) {
     const auto base = get_write_ptr(2);
     const auto lane = core % group_width;
@@ -241,6 +247,18 @@ inline void relay_input(uint32_t core, uint32_t begin) {
     const auto neighbor = (lane + direction) % group_width;
     auto* pending = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     const auto remote = peer_addr(start + neighbor, get_semaphore(2));
+#ifdef PEER_RETIRE
+    if (begin) {
+        // The full-grid barrier after up separates successive signals.
+        // Signal only after retiring the aliased CB5 and resetting the
+        // ring counter from the previous down exchange.
+        const auto prev = start + (lane + group_width - direction) % group_width;
+        auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(release_word());
+        noc_semaphore_inc(peer_addr(prev, release_word()), 1);
+        noc_semaphore_wait(ready, 1);
+        noc_semaphore_set(ready, 0);
+    }
+#endif
     uint32_t index = lane;
     for (uint32_t hop = 1; hop < group_width; hop++) {
         send(index, neighbor);
@@ -519,6 +537,9 @@ inline void long_writer(uint32_t core) {
 #ifdef EARLY_SCATTER
     // Only the first scatter needs its own barrier. The others
     // share the up or down retirement barrier in the preceding wave.
+#ifdef PEER_RETIRE
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(release_word()), 0);
+#endif
     scatter(0, count < 6 ? count : 6, plan + 1);
     barrier(core);
     release_inputs();
@@ -665,7 +686,13 @@ inline void long_writer(uint32_t core) {
             }
         }
         segment(28);
+#ifdef PEER_RETIRE
+        if (!next) {
+            barrier(core);
+        }
+#else
         barrier(core);
+#endif
 #if EARLY_SCATTER == 2
         if (next) {
             release_inputs();

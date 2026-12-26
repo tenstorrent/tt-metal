@@ -96,6 +96,7 @@ def run(
     row_offsets=0,
     local_relay=0,
     early_scatter=0,
+    peer_retire=False,
     overlap_prefix=0,
     share_up=0,
     shared_tail=0,
@@ -583,6 +584,10 @@ def run(
             assert long_prompt and retain_down == 2 and parallel_bucket and not pipe_gather
             assert overlap_prefix in (1, 2, 3) and ablation is None
             defines.append(("OVERLAP_PREFIX", str(overlap_prefix)))
+        if peer_retire:
+            assert early_scatter == 1 and ring_finish == 3 and local_relay == 2
+            assert specs[7] == (12, ttnn.float32)
+            defines.append(("PEER_RETIRE", "1"))
         if early_scatter:
             assert local_relay == 2 and long_prompt and reader_gather == 3 and batch_router
             assert early_scatter in (1, 2) and retain_down == 2 and not pipe_gather
