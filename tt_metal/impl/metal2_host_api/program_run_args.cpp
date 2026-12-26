@@ -1086,6 +1086,18 @@ void PatchPerNodeBindingRtas(
     }
 }
 
+void CheckBorrowedDFBFits(
+    uint32_t dfb_id, uint64_t dfb_total_bytes, const TensorParamName& tensor_name, const Buffer& buffer) {
+    TT_FATAL(
+        dfb_total_bytes <= buffer.aligned_size_per_bank(),
+        "Borrowed-memory DFB id {} (from TensorParameter '{}') has total size {} B, which exceeds the borrowed "
+        "Buffer's per-bank size of {} B.",
+        dfb_id,
+        tensor_name,
+        dfb_total_bytes,
+        buffer.aligned_size_per_bank());
+}
+
 uint32_t ResolveBorrowedDFBTensorAddress(
     const experimental::dfb::detail::DataflowBufferImpl& dfb,
     const TensorParamName& tensor_name,
@@ -1103,15 +1115,7 @@ uint32_t ResolveBorrowedDFBTensorAddress(
         "Borrowed-memory DFB id {} (from TensorParameter '{}') requires an L1-resident backing memory.",
         dfb.id,
         tensor_name);
-    const uint32_t dfb_total_bytes = dfb.config.entry_size * dfb.config.num_entries;
-    TT_FATAL(
-        dfb_total_bytes <= buffer.aligned_size_per_bank(),
-        "Borrowed-memory DFB id {} (from TensorParameter '{}') has total size {} B, which exceeds the borrowed "
-        "Buffer's per-bank size of {} B.",
-        dfb.id,
-        tensor_name,
-        dfb_total_bytes,
-        buffer.aligned_size_per_bank());
+    CheckBorrowedDFBFits(dfb.id, dfb.config.entry_size * dfb.config.num_entries, tensor_name, buffer);
     const auto address = buffer.address();
     TT_FATAL(
         address <= std::numeric_limits<uint32_t>::max(),
@@ -1166,6 +1170,35 @@ void AttachBorrowedDFBBuffers(
         // re-serializes the DFB config from the cache this populates, so no further dispatch-command
         // invalidation is needed for either first-call or re-entry.
         dfb->set_borrowed_memory_base_addr(ResolveBorrowedDFBTensorAddress(*dfb, *tensor_name, *it->second));
+    }
+}
+
+// The size half of the attach-time check, for the sizes this call asks for. Run it before
+// apply_dfb_size_overrides, so that a borrowed DFB too big for its backing buffer is rejected while every DFB
+// still holds its old size.
+void CheckBorrowedDFBResizes(detail::ProgramImpl& program_impl, const ProgramRunArgs& params) {
+    for (const auto& dfb_params : params.dfb_run_overrides) {
+        if (!dfb_params.entry_size.has_value() && !dfb_params.num_entries.has_value()) {
+            continue;
+        }
+        const uint32_t dfb_id = program_impl.get_dfb_handle(*dfb_params.dfb);
+        for (const auto& binding : program_impl.get_dfb_storage_bindings()) {
+            const auto* tensor_name = std::get_if<TensorParamName>(&binding.source);
+            if (tensor_name == nullptr || binding.dfb_id != dfb_id) {
+                continue;
+            }
+            const auto argument = params.tensor_args.get(*tensor_name);
+            if (!argument) {
+                continue;
+            }
+            const auto& config = program_impl.get_dataflow_buffer(dfb_id)->config;
+            CheckBorrowedDFBFits(
+                dfb_id,
+                uint64_t{dfb_params.entry_size.value_or(config.entry_size)} *
+                    dfb_params.num_entries.value_or(config.num_entries),
+                *tensor_name,
+                *mesh_tensor_of(*argument).mesh_buffer().get_reference_buffer());
+        }
     }
 }
 
@@ -1563,6 +1596,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         size_overrides.push_back(
             {program_impl.get_dfb_handle(*dfb_params.dfb), dfb_params.entry_size, dfb_params.num_entries});
     }
+    CheckBorrowedDFBResizes(program_impl, params);
     program_impl.apply_dfb_size_overrides(size_overrides);
     AttachBorrowedDFBBuffers(program_impl, tensor_by_param);
 
@@ -2027,6 +2061,7 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
         size_overrides.push_back(
             {program_impl.get_dfb_handle(*dfb_params.dfb), dfb_params.entry_size, dfb_params.num_entries});
     }
+    CheckBorrowedDFBResizes(program_impl, params);
     program_impl.apply_dfb_size_overrides(size_overrides);
 
     // ---- Tensor bindings: patch CRTA address slots for SUPPLIED tensors only ----

@@ -291,7 +291,8 @@ void run_borrowed_memory_dfb_program(
 void run_update_address_test(
     distributed::MeshDevice& mesh_device,
     const NodeCoord& node,
-    std::optional<uint32_t> reentry_num_entries_override = std::nullopt) {
+    std::optional<uint32_t> reentry_num_entries_override = std::nullopt,
+    bool reject_oversized_resize = false) {
     const ARCH arch = mesh_device.arch();
 
     constexpr uint32_t num_entries  = 16;
@@ -426,6 +427,29 @@ void run_update_address_test(
         EXPECT_EQ(input_a, output);
     }
 
+    if (reject_oversized_resize) {
+        // A borrowed ring cannot outgrow its backing tensor. Both entry points must reject the resize and leave
+        // the DFB at its old size, so that the next launch is unchanged.
+        ProgramRunArgs full = params1;
+        full.dfb_run_overrides.push_back({.dfb = DFBSpecName{"borrowed_dfb"}, .num_entries = 2 * num_entries});
+        ProgramRunArgs partial;
+        partial.tensor_args = {{TensorParamName{"dfb_ring_tensor"}, TensorArgument{ring_tensor_a}}};
+        partial.dfb_run_overrides.push_back({.dfb = DFBSpecName{"borrowed_dfb"}, .num_entries = 2 * num_entries});
+        const auto rejected = ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("exceeds the borrowed Buffer's per-bank size"));
+        EXPECT_THAT([&] { program.set_program_run_args(full); }, rejected);
+        EXPECT_EQ(program.impl().dataflow_buffers()[0]->config.num_entries, num_entries);
+        EXPECT_THAT([&] { program.update_program_run_args(partial); }, rejected);
+        EXPECT_EQ(program.impl().dataflow_buffers()[0]->config.num_entries, num_entries);
+
+        slow_dispatch::WriteToBuffer(dst_tensor.mesh_buffer(), std::vector<uint32_t>(total_words, 0u));
+        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), workload, /*blocking=*/true);
+        std::vector<uint32_t> output;
+        slow_dispatch::ReadFromBuffer(dst_tensor.mesh_buffer(), output);
+        EXPECT_EQ(input_a, output);
+        return;
+    }
+
     // --- Run 2: ring redirected to ring_tensor_b ---
     // When reentry_num_entries_override is set, Run 2 re-binds the ring to a different tensor AND
     // applies a num_entries override in the same Program::set_program_run_args. When unset, Run 2 uses the
@@ -522,6 +546,14 @@ TEST_F(UnitMeshAnyDispatchFixture, BorrowedMemoryDMDM1Sx1S_UpdateAddress) {
 
 TEST_F(UnitMeshAnyDispatchFixture, BorrowedMemoryDMDM1Sx1S_UpdateAddressAndSize) {
     run_update_address_test(this->device(), NodeCoord{0, 0}, /*reentry_num_entries_override=*/8);
+}
+
+TEST_F(UnitMeshAnyDispatchFixture, BorrowedMemoryDMDM1Sx1S_RejectedOversizedResizeLeavesDfbUnchanged) {
+    run_update_address_test(
+        this->device(),
+        NodeCoord{0, 0},
+        /*reentry_num_entries_override=*/std::nullopt,
+        /*reject_oversized_resize=*/true);
 }
 
 TEST_F(UnitMeshFixture, BorrowedMemoryDMDM1Sx1S_NumEntriesOverride) {
