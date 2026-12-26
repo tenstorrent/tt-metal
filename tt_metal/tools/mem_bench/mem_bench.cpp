@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <benchmark/benchmark.h>
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -14,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
@@ -23,7 +27,10 @@
 #include "device_utils.hpp"
 #include "perf/perf_contract_benchmark.hpp"
 #include "host_utils.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/program/program_impl.hpp"
+#include <llrt/tt_cluster.hpp>
+#include <tt-umd/utils/mmio_timeout_config.hpp>
 #include "tt-metalium/workload/program.hpp"
 #include "tt_metal/impl/dispatch/util/size_literals.hpp"
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
@@ -489,6 +496,316 @@ TestResult mem_bench_copy_with_read_and_write_kernel(benchmark::State& state) {
     return results;
 }
 
+// Host writes into every DRAM view through Cluster::write_dram_vec, one view after another. No device kernel runs.
+// Each view is written from region_base to the end of the allocatable bank, so the reserved bottom is the only part
+// left out. The soc descriptor lists only unharvested channels. On Blackhole one view is one channel.
+struct HostWriteDramTarget {
+    int device_id;
+    int num_dram_views;
+    DeviceAddr region_base;
+    uint64_t chunks_per_bank;
+    const uint8_t* src_bytes;
+    tt::umd::SysmemBuffer* pinned_src;
+};
+
+struct HostWriteDramReadback {
+    uint64_t mismatched_words{0};
+    std::vector<std::string> view_lines;
+    std::string failing_views;
+    int first_mismatch_view{-1};
+    DeviceAddr first_mismatch_addr{0};
+    uint32_t first_expected{0};
+    uint32_t first_observed{0};
+};
+
+// Every MMIO device (all NUMA nodes) gets its DRAM written by its own host thread, all at the same time. Honors
+// --device-id.
+// Writes use Relaxed ordering. With use_dma false, writes go through the MMIO TLB window
+// page_size must be below the DMA threshold (64kb).
+// For MMIO writes, page_size must be greater than or equal to the DMA threshold.
+// "pinned" only applies to DMA. Each device gets its own copy of the source in a pinned buffer of that device,
+// so UMD DMAs straight from it and skips its bounce buffer. The case is skipped, not failed, when the IOMMU is
+// off or the pinned allocation throws, so the other cases still run.
+// With readback false, the readback is skipped.
+// "size" is the size of the random source buffer, not the amount written: the buffer is reused around the bank.
+// Reports host bw summed over all devices. After the timed iterations, one thread for each device reads every view
+// back and the test fails on any mismatch.
+TestResult host_write_dram(benchmark::State& state, const bool use_dma, const bool readback) {
+    TestResult results;
+    auto device_ids = g_user_device_id.has_value() ? get_device_ids_for_single_device(g_user_device_id)
+                                                   : get_mmio_device_ids(get_number_of_mmio_devices(), -1);
+    TT_FATAL(!device_ids.empty(), "No device to write");
+    auto devices = distributed::MeshDevice::create_unit_meshes(device_ids);
+    const uint32_t source_size = state.range(0);
+    const uint32_t chunk_size = state.range(1);
+    TT_FATAL(source_size % chunk_size == 0, "size {} must be a multiple of page_size {}", source_size, chunk_size);
+    const uint32_t dma_write_min_bytes =
+        MetalContext::instance().hal().get_dma_write_min_bytes(tt::umd::IoOrdering::Relaxed);
+    if (use_dma) {
+        TT_FATAL(
+            chunk_size >= dma_write_min_bytes,
+            "page_size {} would go through MMIO (DMA threshold {}). This benchmark uses PCIe DMA only.",
+            chunk_size,
+            dma_write_min_bytes);
+    } else {
+        TT_FATAL(
+            chunk_size < dma_write_min_bytes,
+            "page_size {} would go through PCIe DMA (threshold {}). This benchmark uses MMIO only.",
+            chunk_size,
+            dma_write_min_bytes);
+    }
+
+    const bool pinned = use_dma && state.range(2) != 0;
+    if (pinned && !MetalContext::instance().get_cluster().is_iommu_enabled()) {
+        state.SkipWithError("pinned=1 needs the IOMMU, which is off");
+        return results;
+    }
+
+    auto src_data = generate_random_src_data(source_size);
+    const auto* src_bytes = reinterpret_cast<const uint8_t*>(src_data.data());
+    const auto& cluster = MetalContext::instance().get_cluster();
+    const uint64_t num_source_chunks = source_size / chunk_size;
+    std::vector<std::unique_ptr<tt::umd::SysmemBuffer>> pinned_buffers;
+
+    // tt-metal reserves the DRAM below the allocator base, so the writes stay in the allocatable range of each bank.
+    std::vector<HostWriteDramTarget> targets;
+    uint64_t bytes_per_iteration = 0;
+    // One target per device: the plan its write thread and its readback thread follow. Pinned buffers are allocated
+    // here.
+    for (const int device_id : device_ids) {
+        const auto& allocator = devices[device_id]->allocator();
+        const DeviceAddr region_base = allocator->get_base_allocator_addr(HalMemType::DRAM);
+        const DeviceAddr region_end = region_base + allocator->get_bank_size(BufferType::DRAM);
+        const int num_dram_views = static_cast<int>(cluster.get_soc_desc(device_id).get_num_dram_views());
+        const uint64_t chunks_per_bank = (region_end - region_base) / chunk_size;
+        const uint8_t* target_src_bytes = src_bytes;
+        tt::umd::SysmemBuffer* pinned_src = nullptr;
+        if (pinned) {
+            try {
+                pinned_buffers.push_back(cluster.allocate_sysmem_buffer(device_id, source_size));
+            } catch (const std::exception& e) {
+                state.SkipWithError(
+                    "pinned=1: pinned buffer allocation failed on device " + std::to_string(device_id) + ": " +
+                    e.what());
+                return results;
+            }
+            pinned_src = pinned_buffers.back().get();
+            std::memcpy(pinned_src->get_va(), src_bytes, source_size);
+            target_src_bytes = static_cast<const uint8_t*>(pinned_src->get_va());
+            // Cluster::write_core uses the bounce buffer for a source IOVA below the end of the host channel windows.
+            uint64_t host_channel_windows_end = 0;
+            for (uint32_t channel = 0; channel < cluster.get_num_host_channels(device_id); channel++) {
+                host_channel_windows_end += cluster.get_host_channel_size(device_id, channel);
+            }
+            TT_FATAL(
+                pinned_src->get_iova(0) >= host_channel_windows_end,
+                "Pinned source IOVA {:#x} is below the host channel windows end {:#x}: DMA would use the bounce buffer",
+                pinned_src->get_iova(0),
+                host_channel_windows_end);
+        }
+        targets.push_back({device_id, num_dram_views, region_base, chunks_per_bank, target_src_bytes, pinned_src});
+        bytes_per_iteration += chunks_per_bank * chunk_size * num_dram_views;
+    }
+
+    // Source chunk for bank chunk c in view v: the lap c / num_source_chunks and the view v both shift the source
+    // index. Every bank then holds different data, and an address one source-length away holds different data too,
+    // so a write that lands in the wrong place shows up as a mismatch.
+    auto source_chunk_index = [&](uint64_t chunk, int dram_view) {
+        return ((chunk % num_source_chunks) + (chunk / num_source_chunks) + dram_view) % num_source_chunks;
+    };
+
+    auto write_device = [&](const HostWriteDramTarget& target, double& write_loop_seconds, double& barrier_seconds) {
+        const double write_start = get_current_time_seconds();
+        for (int dram_view = 0; dram_view < target.num_dram_views; ++dram_view) {
+            for (uint64_t chunk = 0; chunk < target.chunks_per_bank; ++chunk) {
+                cluster.write_dram_vec(
+                    target.src_bytes + (source_chunk_index(chunk, dram_view) * chunk_size),
+                    chunk_size,
+                    target.device_id,
+                    dram_view,
+                    target.region_base + (chunk * chunk_size),
+                    tt::umd::IoOrdering::Relaxed,
+                    target.pinned_src);
+            }
+        }
+        // Relaxed writes are not acknowledged. The barrier makes the time include the arrival of all data in DRAM.
+        const double barrier_start = get_current_time_seconds();
+        write_loop_seconds = barrier_start - write_start;
+        cluster.dram_barrier(target.device_id);
+        barrier_seconds = get_current_time_seconds() - barrier_start;
+    };
+
+    for ([[maybe_unused]] auto _ : state) {
+        const double start_timestamp = get_current_time_seconds();
+        std::vector<std::thread> threads;
+        threads.reserve(targets.size());
+        std::vector<double> write_loop_seconds(targets.size(), 0.0);
+        std::vector<double> barrier_seconds(targets.size(), 0.0);
+        // Iterate over each device.
+        for (size_t i = 0; i < targets.size(); ++i) {
+            threads.emplace_back(
+                write_device, std::cref(targets[i]), std::ref(write_loop_seconds[i]), std::ref(barrier_seconds[i]));
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        const double elapsed_s = get_current_time_seconds() - start_timestamp;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            std::cout << "Timing device " << targets[i].device_id << ": write loop " << write_loop_seconds[i]
+                      << " s, dram_barrier " << barrier_seconds[i] << " s, total " << elapsed_s << " s" << std::endl;
+        }
+
+        results.host_bytes_processed += bytes_per_iteration;
+        results.host_time_elapsed += elapsed_s;
+        state.SetIterationTime(elapsed_s);
+    }
+
+    state.SetBytesProcessed(static_cast<int64_t>(bytes_per_iteration) * state.iterations());
+
+    if (!readback) {
+        return results;
+    }
+
+    const size_t words_per_chunk = chunk_size / sizeof(uint32_t);
+    std::vector<HostWriteDramReadback> readbacks(targets.size());
+    auto read_back_device = [&](const HostWriteDramTarget& target, HostWriteDramReadback& readback_result) {
+        const auto& soc_desc = cluster.get_soc_desc(target.device_id);
+        std::vector<uint32_t> readback(words_per_chunk);
+        for (int dram_view = 0; dram_view < target.num_dram_views; ++dram_view) {
+            uint64_t view_mismatched_words = 0;
+            for (uint64_t chunk = 0; chunk < target.chunks_per_bank; ++chunk) {
+                const DeviceAddr chunk_addr = target.region_base + (chunk * chunk_size);
+                cluster.read_dram_vec(readback.data(), chunk_size, target.device_id, dram_view, chunk_addr);
+                const uint32_t* expected_words =
+                    src_data.data() + (source_chunk_index(chunk, dram_view) * words_per_chunk);
+                for (size_t word = 0; word < words_per_chunk; ++word) {
+                    if (readback[word] != expected_words[word]) {
+                        if (readback_result.first_mismatch_view < 0) {
+                            readback_result.first_mismatch_view = dram_view;
+                            readback_result.first_mismatch_addr = chunk_addr + (word * sizeof(uint32_t));
+                            readback_result.first_expected = expected_words[word];
+                            readback_result.first_observed = readback[word];
+                        }
+                        ++view_mismatched_words;
+                    }
+                }
+            }
+            const size_t channel = soc_desc.get_channel_for_dram_view(dram_view);
+            readback_result.view_lines.push_back(
+                "Readback device " + std::to_string(target.device_id) + " view " + std::to_string(dram_view) +
+                " (channel " + std::to_string(channel) + "): " + std::to_string(view_mismatched_words) + " of " +
+                std::to_string(target.chunks_per_bank * words_per_chunk) + " words mismatched");
+            if (view_mismatched_words != 0) {
+                readback_result.failing_views += " view " + std::to_string(dram_view) + " (channel " +
+                                                 std::to_string(channel) +
+                                                 "): " + std::to_string(view_mismatched_words) + " words;";
+            }
+            readback_result.mismatched_words += view_mismatched_words;
+        }
+    };
+    {
+        std::vector<std::thread> threads;
+        threads.reserve(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) {
+            threads.emplace_back(read_back_device, std::cref(targets[i]), std::ref(readbacks[i]));
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
+
+    uint64_t mismatched_words = 0;
+    uint64_t checked_words = 0;
+    size_t first_failing_index = targets.size();
+    for (size_t i = 0; i < targets.size(); ++i) {
+        for (const auto& line : readbacks[i].view_lines) {
+            std::cout << line << std::endl;
+        }
+        mismatched_words += readbacks[i].mismatched_words;
+        checked_words += targets[i].chunks_per_bank * words_per_chunk * targets[i].num_dram_views;
+        if (readbacks[i].mismatched_words != 0 && first_failing_index == targets.size()) {
+            first_failing_index = i;
+        }
+    }
+    if (mismatched_words != 0) {
+        const auto& first = readbacks[first_failing_index];
+        TT_FATAL(
+            false,
+            "Host DRAM write readback: {} of {} words mismatched across {} devices. First failing device {}:{} First "
+            "in view {} at {:#x}: expected {:#010x}, observed {:#010x}",
+            mismatched_words,
+            checked_words,
+            targets.size(),
+            targets[first_failing_index].device_id,
+            first.failing_views,
+            first.first_mismatch_view,
+            first.first_mismatch_addr,
+            first.first_expected,
+            first.first_observed);
+    }
+
+    return results;
+}
+
+TestResult mem_bench_host_write_dram(benchmark::State& state) { return host_write_dram(state, false, true); }
+
+// "mmio_timeout" 0 sets the UMD per-op MMIO timeout budget to 0 for the run. That removes one of the two clock reads
+// that umd::memcpy_to_device does for each 256-byte block. 1 keeps the UMD default.
+TestResult mem_bench_host_mmio_write_dram(benchmark::State& state) {
+    const auto default_timeout = tt::umd::MmioTimeoutConfig::get_op_timeout();
+    if (state.range(2) == 0) {
+        tt::umd::MmioTimeoutConfig::set_op_timeout(std::chrono::milliseconds(0));
+    }
+    auto results = host_write_dram(state, false, false);
+    tt::umd::MmioTimeoutConfig::set_op_timeout(default_timeout);
+    return results;
+}
+
+// "readback" 1 reads every view back after the timed iterations and fails on any mismatch.
+TestResult mem_bench_host_dma_write_dram(benchmark::State& state) {
+    return host_write_dram(state, true, state.range(3) != 0);
+}
+
+// Control for the host write tests. Same devices and one thread for each device as "Host Writing Device DRAM", but each
+// thread copies "size" bytes into the hugepage of its device with copy_to_hugepage, and the time comes from
+// execute_work_synced_start, as in mem_bench_copy_with_active_kernel. No write to device DRAM and no dram_barrier.
+// Reports host bw summed over all devices. Honors --device-id.
+TestResult mem_bench_host_copy_hugepage_devices(benchmark::State& state) {
+    TestResult results;
+    auto device_ids = g_user_device_id.has_value() ? get_device_ids_for_single_device(g_user_device_id)
+                                                   : get_mmio_device_ids(get_number_of_mmio_devices(), -1);
+    TT_FATAL(!device_ids.empty(), "No device to write");
+    auto devices = distributed::MeshDevice::create_unit_meshes(device_ids);
+    const uint32_t total_size = state.range(0);
+    const uint32_t page_size = state.range(1);
+    auto src_data = generate_random_src_data(total_size);
+    std::vector<double> copy_seconds(device_ids.size(), 0.0);
+
+    for ([[maybe_unused]] auto _ : state) {
+        const double iteration_time = execute_work_synced_start(
+            static_cast<int>(device_ids.size()),
+            [&](int thread_idx) {
+                const int device_id = device_ids[thread_idx];
+                copy_seconds[thread_idx] = copy_to_hugepage(
+                    get_hugepage(device_id, 0), get_hugepage_size(device_id), src_data, total_size, page_size, false);
+            },
+            []() {});
+        const double bytes_per_iteration = static_cast<double>(total_size) * device_ids.size();
+        const auto [min_copy, max_copy] = std::minmax_element(copy_seconds.begin(), copy_seconds.end());
+        std::cout << "Timing " << device_ids.size() << " devices: synced wall " << iteration_time
+                  << " s, per-thread copy_to_hugepage min " << *min_copy << " s, max " << *max_copy << " s"
+                  << std::endl;
+
+        results.host_bytes_processed += bytes_per_iteration;
+        results.host_time_elapsed += iteration_time;
+        state.SetIterationTime(iteration_time);
+    }
+
+    state.SetBytesProcessed(static_cast<int64_t>(total_size) * device_ids.size() * state.iterations());
+    state.counters["num_devices"] = device_ids.size();
+    return results;
+}
+
 void global_bench_args(benchmark::internal::Benchmark* b) { b->UseManualTime()->Iterations(5); }
 
 void register_basic_benchmark_suite() {
@@ -592,6 +909,43 @@ void register_full_benchmark_suite() {
             {0},
             {1},
         });
+    // 32 KB chunks are below the 64 KiB DMA threshold, so they go through MMIO.
+    ::benchmark::RegisterBenchmark("Host Writing Device DRAM", mem_bench_host_write_dram)
+        ->Apply(global_bench_args)
+        ->ArgNames({"size", "page_size"})
+        ->ArgsProduct({
+            {1_GB},
+            {32_KB},
+        });
+    // Same MMIO writes as "Host Writing Device DRAM", over a range of chunk sizes. No readback.
+    ::benchmark::RegisterBenchmark("Host MMIO Writing Device DRAM", mem_bench_host_mmio_write_dram)
+        ->Apply(global_bench_args)
+        ->ArgNames({"size", "page_size", "mmio_timeout"})
+        ->ArgsProduct({
+            {1_GB},
+            {4_KB, 8_KB, 16_KB, 32_KB},
+            {1, 0},
+        });
+    // Chunks at or above the 64 KiB DMA threshold go through PCIe DMA. The sweep has no readback. The one readback
+    // case checks the data written from a pinned source.
+    ::benchmark::RegisterBenchmark("Host DMA Writing Device DRAM", mem_bench_host_dma_write_dram)
+        ->Apply(global_bench_args)
+        ->ArgNames({"size", "page_size", "pinned", "readback"})
+        ->ArgsProduct({
+            {1_GB},
+            {64_KB, 128_KB, 256_KB, 512_KB, 1_MB, 2_MB, 4_MB, 8_MB},
+            {0, 1},
+            {0},
+        })
+        ->Args({1_GB, 8_MB, 1, 1});
+    // Control: host copy into the hugepage of each device. No device DRAM write.
+    ::benchmark::RegisterBenchmark("Host Copy Hugepage Devices", mem_bench_host_copy_hugepage_devices)
+        ->Apply(global_bench_args)
+        ->ArgNames({"size", "page_size"})
+        ->ArgsProduct({
+            {1_GB},
+            {32_KB, 1_MB},
+        });
 }
 
 void print_help() {
@@ -600,7 +954,9 @@ void print_help() {
     std::cout << "          [--full] Run all tests\n";
     std::cout << "          [--device-id=<id>] Use specific device ID instead of auto-selection\n";
     std::cout << "\nCounters\n";
-    std::cout << "          bytes_per_second: Aggregate Host copy to hugepage bandwidth. 0 if not measured.\n";
+    std::cout
+        << "          bytes_per_second: Aggregate host write bandwidth, to the hugepage or to device DRAM. 0 if not "
+           "measured.\n";
     std::cout << "          dev_bw: Average single device core PCIe r/w bandwidth. 0 if not measured.\n";
     std::cout << "          kernel_0: Single core PCIe r/w bandwidth. 0 if not measured.\n";
     std::cout << "          min_dev_bw, min_dev_id: Slowest device in the multi device tests.\n";
