@@ -81,20 +81,13 @@ void kernel_main() {
         uint32_t it = (n - 1) * LAYERS;
         for (uint32_t l = 0; l < LAYERS; ++l) {
             ++it;
-            uint32_t q = 0, o = 0;
-            while (o < 4) {  // queries in as they come; sums out
-                invalidate_l1_cache();
-                if (q < 4 && d::reached(d::F_Q + 4 * x + q, it)) {
-                    d::push(d::T_EV);
-                    ++q;
-                }
-                if (cb_pages_available_at_front(d::T_OUT, 1)) {
-                    cb_pop_front(d::T_OUT, 1);
-                    const uint32_t px = get_arg_val<uint32_t>(7 + 2 * o), py = get_arg_val<uint32_t>(8 + 2 * o);
-                    noc_async_write(d::addr(d::S_OUT + 5 * o), get_noc_addr(px, py, d::addr(d::P_SLOT + 5 * i)), i5);
-                    d::flag(px, py, d::F_R + i, it);
-                    ++o;
-                }
+            d::wait_ge(d::F_QALL, it);
+            d::push(d::T_EV, 4);
+            for (uint32_t o = 0; o < 4; ++o) {
+                d::take(d::T_OUT);
+                const uint32_t px = get_arg_val<uint32_t>(7 + 2 * o), py = get_arg_val<uint32_t>(8 + 2 * o);
+                noc_async_write(d::addr(d::S_OUT + 5 * o), get_noc_addr(px, py, d::addr(d::P_SLOT + 5 * i)), i5);
+                d::flag(px, py, d::F_R + i, it);
             }
             d::mark(1 + l);
         }

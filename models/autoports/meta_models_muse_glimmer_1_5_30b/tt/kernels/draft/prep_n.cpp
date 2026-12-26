@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// Prep core of q head H, NCRISC (NoC1): q columns in, normed and rotated queries to every core; the block's own k, v in; the SDPA cores'
+// Prep core of q head H, NCRISC (NoC1): q columns in, normed and rotated queries to the collector; the block's own k, v in; the SDPA cores'
 // partial sums in; 4 tiles of attention output to the collector.
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
 void kernel_main() {
     const uint32_t h = get_arg_val<uint32_t>(0), col_x = get_arg_val<uint32_t>(1), col_y = get_arg_val<uint32_t>(2), gains = get_arg_val<uint32_t>(3);
-    const uint64_t all = get_noc_multicast_addr(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), 0);
     const uint32_t n = d::launch(), x = h / 4;
     const auto g = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), gains, d::TB32);
     for (uint32_t i = 0; i < 8 * LAYERS; ++i) {
@@ -45,11 +44,9 @@ void kernel_main() {
         d::mark(5 * l);
         d::push(d::T_EV);
         d::take(d::T_OUT);
-        const uint32_t q = d::addr(d::Q + 4 * h), f = SYNC + 16 * (d::F_Q + h);
-        noc_async_write_multicast(q, all | q, 4 * d::TB16, 109);
-        noc_async_writes_flushed();
-        *d::word(d::F_Q + h) = it;
-        noc_semaphore_set_multicast(f, all | f, 109);
+        const uint32_t q = d::addr(d::Q + 4 * h);
+        noc_async_write(q, get_noc_addr(col_x, col_y, q), 4 * d::TB16);
+        d::flag(col_x, col_y, d::F_Q + h, it);
         d::mark(5 * l + 1);
         for (uint32_t s : {16 + 2 * x, 17 + 2 * x, 20 + 2 * x, 21 + 2 * x}) {
             d::wait_ge(d::F_QK + s, it);

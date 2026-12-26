@@ -32,6 +32,22 @@ void gather(uint32_t to, uint32_t tiles, bool together) {
     }
     d::mark(marks++);
 }
+// the queries, 4 tiles from each head's prep core, to every core: one flight, because eight multicasts from the prep cores block each other
+// (up to 55 us) where they cross the SDPA cores' results
+void gather_queries() {
+    for (uint32_t h = 0; h < 8; ++h) {
+        d::wait_ge(d::F_Q + h, n_att + 1);
+    }
+    const uint32_t f = SYNC + 16 * d::F_QALL, a = d::addr(d::Q);
+    noc_async_writes_flushed();
+    *d::word(d::F_QALL) = n_att + 1;
+    for (uint32_t o = 0; o < 32 * d::TB16; o += 16384) {
+        const uint32_t n = 32 * d::TB16 - o < 16384 ? 32 * d::TB16 - o : 16384;
+        noc_async_write_multicast(a + o, all | (a + o), n, 109);
+    }
+    noc_semaphore_set_multicast(f, all | f, 109);
+    d::mark(marks++);
+}
 // the attention output, 4 tiles from each head's prep core
 void gather_attention() {
     ++n_att;
@@ -83,6 +99,7 @@ void kernel_main() {
         for (uint32_t l = 0; l < LAYERS; ++l) {
             gather(d::ACT_H, d::HC, l == 0);
             gather(d::ACT_H, d::HC, true);
+            gather_queries();
             gather_attention();
             if (HALVES == 1 && l + 1 == LAYERS) {
                 break;

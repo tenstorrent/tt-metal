@@ -24,7 +24,9 @@ def marks(dr, chip=0):
             if k in (0, l - 1):
                 for i, n in enumerate(("x out", "hc out", "q, k, v out", "attention in", "y out", "F out", "down reduced")): say(f"layer {k} {n}", st[:, 1, 4 + 8 * k + i])
                 for i, n in enumerate(("q in", "q out", "parts in", "attention out")): say(f"layer {k} prep: {n}", torch.stack([at(c)[1, 5 * k + i] for c in DR.PREP]))
+                say(f"layer {k} SDPA done", torch.stack([at(c)[1, 1 + k] for c in dr.sd if at(c)[1, 1 + k]]))
             else: say(f"layer {k} x out", st[:, 1, 4 + 8 * k])
+        i = 2 * A + 1; print("OUT     collector, layers 0 and 1:", [(n, round(float(us(at(DR.D.HUBS[1])[1, i + j])), 1)) for j, n in enumerate(["x", "hc", "q", "att", "y", "gc", "F"] * 2)])
     if dr.head is not None:
         say("head: h out", st[:, 1, 44]); say("head: maxima out", st[:, 1, 45]); o = [at(c) for r, c in enumerate(dr.owners[: dr.rows]) if r]
         for i, n in enumerate(("best tiles", "own list out", "lists in", "selector's operands", "done")): say(f"owners: {n}", torch.stack([x[1, i] for x in o]))

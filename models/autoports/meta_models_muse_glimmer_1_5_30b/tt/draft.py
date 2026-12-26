@@ -225,7 +225,7 @@ class Draft:
         args("rope_n", ROPE, [*(addr(t) for t in self.rope), *strips, 30, *box(PREP[0], PREP[-1]), *[0] * 4, 8])
         args("rope_c", ROPE, [0])
         for h, c in enumerate(PREP):
-            args("prep_n", c, [h, *xy([D.HUBS[1]]), addr(self.gains)] + full)
+            args("prep_n", c, [h, *xy([D.HUBS[1]]), addr(self.gains)])
             args("prep_c", c, [h])
         for i, c in enumerate(self.sd):
             x, kv = i // NS, [addr(t[i // NS]) for t in self.kv]
