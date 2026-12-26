@@ -319,7 +319,7 @@ the host's CPUs at the same time, effect not separated). 22 API tests: 22 passed
 others (two programs), token by token those of the last session. Pair test: every figure as in the last session.
 
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
-(found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the last row's; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
+(found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
 (relative error against fp32, worst user):
 
 | Check | Limit | Measured | Raised or dropped in | Cause |
