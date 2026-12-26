@@ -11,6 +11,7 @@ from models.autoports.tencent_hy4_1_flash.tt.decode.program import Hc, bf16
 from models.autoports.tencent_hy4_1_flash.tt.prefill import shuffle as S
 from models.autoports.tencent_hy4_1_flash.tt.prefill.constants import planes
 from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
+from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
 
 
 def rel(a, r):
@@ -29,6 +30,8 @@ def main(layer, T, text, repeats):
     st = lambda n: g.stage(layer, n)[:T].float().numpy()
     v = (st("attn_heads").reshape(T, -1) * st("attn_gate").reshape(T, -1)).reshape(T, 4, -1)
     s0, post, want = g.resid_in(layer)[:T].numpy(), st("attn_hc_post_w"), g.resid_in(layer + 1)[:T].numpy()
+    if layer in L.ENGRAM:  # resid_in is in front of the engram layer
+        s0 = s0 + st("engram_add")
     R, bad = T // 32, []
     gr, n = S.groups(R)
     with mesh("FABRIC_1D_RING", trace=40_000_000) as m:
@@ -91,7 +94,7 @@ def main(layer, T, text, repeats):
             got, h1 = look()
             e, same = rel(got, want), bool((h1 == h1[:1]).all())
             line = f"RES SUMMARY layer {layer} {text} T {T}, attention from the golden: residual {e.mean():.3e} mean, {e.max():.3e} max; the layer's update alone {np.linalg.norm(got - want) / np.linalg.norm(want - s0):.3e}; chips' next inputs equal {same}"
-            if layer + 1 in (1, 2, 5, 11):
+            if layer + 1 in (2, 5):
                 line += f"; next normed input {rel(untile(h1[0]), g.stage(layer + 1, 'attn_in')[:T].float().numpy()).mean():.3e} mean"
             print(line, flush=True)
             if not (np.isfinite(e).all() and e.mean() < 0.05 and same):
