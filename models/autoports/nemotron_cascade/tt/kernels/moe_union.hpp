@@ -5,6 +5,13 @@
 // One router per row. Exchange disjoint dense 130-way gate vectors and
 // membership bitsets. The root issues groups of six or eight unique expert slices.
 inline void expert_exchange(uint32_t core, uint32_t base) {
+#ifdef SPLIT_GATE
+    if (core < BATCH_SIZE * 4) {
+        const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
+        noc_async_read_page(core % 4, bias, get_write_ptr(11));
+        noc_async_read_barrier();
+    }
+#else
     if (core < BATCH_SIZE) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
         for (uint32_t i = 0; i < 4; i++) {
@@ -12,6 +19,7 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         }
         noc_async_read_barrier();
     }
+#endif
     if (core < 4) {
         cb_wait_front(10, 1);
         exchange(core, get_read_ptr(10), get_write_ptr(12) + 4096 * core, 4096);
@@ -22,8 +30,17 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
     stamp(3);
     const uint32_t scratch = get_write_ptr(9);
     const uint32_t gates = get_write_ptr(17);
+#ifdef SPLIT_GATE
+    if (core < BATCH_SIZE * 4) {
+        gate_candidates(core % 4, core / 4);
+    }
+    barrier(core);
+    const uint32_t scores = scratch + 512;
+#else
+    const uint32_t scores = get_write_ptr(12);
+#endif
     if (core < BATCH_SIZE) {
-        select_experts(core, get_write_ptr(12), get_write_ptr(11), scratch);
+        select_experts(core, scores, get_write_ptr(11), scratch);
         const auto* routes = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         auto* values = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch + 64);
         auto* bits = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 64 + 288);
@@ -35,12 +52,21 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             values[idx] = routes[8 + j];
             bits[idx / 32] |= 1u << (idx % 32);
         }
+#ifdef GATHER_GATES
+        noc_async_write(scratch + 64, peer_addr(0, gates + 320 * core), 320);
+#else
         exchange(core, scratch + 64, gates + 320 * core, 320);
+#endif
     }
     barrier(core);
     cb_reserve_back(14, 1);
     const uint32_t schedule = get_write_ptr(14);
     if (core == 0) {
+#ifdef GATHER_GATES
+        // One multicast after all disjoint 320-byte rows have arrived.
+        // The local copy remains valid during schedule construction.
+        noc_async_write_multicast(gates, grid_addr(gates), 320 * BATCH_SIZE, 99);
+#endif
         auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         uint32_t count = 0;
         for (uint32_t word = 0; word < 5; word++) {

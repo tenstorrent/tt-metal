@@ -36,7 +36,11 @@ inline void collect(uint32_t core) {
     const uint32_t base = get_read_ptr(source);
     const uint32_t dest = get_write_ptr(target);
 #ifdef DECODE_RING
+#ifdef ROUTE_UNION
+    relay_tiles<false, true, 1024>(core, active, base, dest);
+#else
     relay_tiles<false>(core, active, base, dest);
+#endif
 #else
     for (uint32_t i = 0; i < active; ++i) {
         uint32_t peer = (i + core) % active;

@@ -11,8 +11,13 @@ struct GateItem {
     uint32_t value;
 };
 
-inline void gate_candidates(uint32_t shard) {
+inline void gate_candidates(uint32_t shard, uint32_t row = 0) {
+#ifdef ROUTE_UNION
+    // B16 uses just the first two faces, each with 16 FP32 values per row.
+    auto raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(12) + 4096 * shard + 64 * row);
+#else
     auto raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(10));
+#endif
     auto bias = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(11));
     auto sorted = reinterpret_cast<volatile tt_l1_ptr GateItem*>(get_write_ptr(9));
     for (uint32_t i = 0; i < 6; i++) {
@@ -37,7 +42,11 @@ inline void gate_candidates(uint32_t shard) {
             sorted[pos].value = value;
         }
     }
+#ifdef ROUTE_UNION
+    noc_async_write(get_write_ptr(9), peer_addr(row, get_write_ptr(9) + 512 + shard * 96), 96);
+#else
     noc_async_write(get_write_ptr(9), peer_addr(0, get_write_ptr(12) + shard * 96), 96);
+#endif
 }
 
 inline void merge_gate(uint32_t source, uint32_t* ids, uint32_t* vals) {

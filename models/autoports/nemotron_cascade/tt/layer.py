@@ -67,6 +67,7 @@ def run(
     route_union=False,
     union_wave=None,
     trim_union=None,
+    union_gate=0,
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
@@ -295,10 +296,19 @@ def run(
     if timing is not None:
         defines.append(("STAGE_TIMES", "1"))
     if decode_ring:
-        assert mode in ("MAMBA", "ATTENTION") and not split and not prompt_groups
+        if route_union:
+            assert batch == 16 and split in (4, 5)
+        else:
+            assert mode in ("MAMBA", "ATTENTION") and not split and not prompt_groups
         defines.append(("DECODE_RING", "1"))
     if early_collect:
         defines.append(("EARLY_COLLECT", "1"))
+    if union_gate:
+        assert route_union and batch == 16 and union_gate in (1, 2, 3)
+        if union_gate & 1:
+            defines.append(("GATHER_GATES", "1"))
+        if union_gate & 2:
+            defines.append(("SPLIT_GATE", "1"))
     if trim_union:
         assert union_wave in (2, 3)
         defines.append(("TRIM_UNION", "1"))
