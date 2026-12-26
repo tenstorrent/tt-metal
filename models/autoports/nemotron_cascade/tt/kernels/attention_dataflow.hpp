@@ -17,7 +17,7 @@ constexpr uint32_t tile_order(uint32_t j, uint32_t core, bool split) {
 
 // Only move the V stream to a second NoC if there is enough time to
 // recover the initial wait for the Q projection on the writer.
-constexpr bool split_kv(uint32_t pages) { return pages > group * 8; }
+constexpr bool split_kv(uint32_t pages, uint32_t slots) { return pages > slots * 8; }
 
 // Do not read any uninitialized cache values, even with a score mask. A NaN
 // in an unused V row would otherwise poison P @ V even with probability zero.

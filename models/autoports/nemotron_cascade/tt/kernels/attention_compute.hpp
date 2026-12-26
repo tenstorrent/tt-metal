@@ -178,15 +178,18 @@ inline void mixer(uint32_t core) {
     using namespace cascade_attention;
     cb_wait_front(10, 1);
     const uint32_t pos = read_tile_value(10, 0, 0);
+    const uint32_t packed_lane = adaptive ? read_tile_value(10, 0, 1) : 0;
     cb_pop_front(10, 1);
-    const uint32_t lane = core % group, pages = pages_for(pos), n = workers(pages);
+    const uint32_t slots = adaptive ? packed_lane >> 8 : group;
+    const uint32_t lane = adaptive ? packed_lane & 255u : core % group;
+    const uint32_t pages = pages_for(pos), n = workers(pages, slots);
     cb_wait_front(4, 40);
     if (lane < n) {
         cb_wait_front(q, 4);
         matmul_init(q, k);
         uint32_t state = 20;
-        const auto width = span(pages);
-        const auto end = stop(pages, lane);
+        const auto width = span(pages, slots);
+        const auto end = stop(pages, lane, slots);
         for (uint32_t leaf = lane * width; leaf < end; ++leaf) {
             state = 20;
             for (uint32_t page = leaf; page < pages; page += 96) {

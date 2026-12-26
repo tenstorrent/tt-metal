@@ -10,10 +10,10 @@ namespace cascade_attention {
 // The reader starts fetching K before the Q projection is complete.
 // After publishing Q and the last KV row, the writer owns V on the other NoC.
 // Both streams advance in leaf order with independent double buffers.
-inline void stream_values(uint32_t core, uint32_t lane, uint32_t pages, uint32_t pos) {
+inline void stream_values(uint32_t core, uint32_t lane, uint32_t pages, uint32_t pos, uint32_t slots) {
     const InterleavedAddrGen<true> values = {.bank_base_address = get_arg_val<uint32_t>(17), .page_size = 2048};
     auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(30));
-    for (uint32_t leaf = lane * span(pages); leaf < stop(pages, lane); ++leaf) {
+    for (uint32_t leaf = lane * span(pages, slots); leaf < stop(pages, lane, slots); ++leaf) {
         for (uint32_t page = leaf; page < pages; page += 96) {
             const uint32_t n = page == pages - 1 ? (pos % 128 + 1) : 128;
             cb_reserve_back(14, 16);
@@ -57,13 +57,13 @@ inline void append(uint32_t src, uint32_t addr, uint32_t row, uint32_t pos, uint
 // For one child, count the consumed pages and the lower levels of its
 // reduction tree. Each alternates state banks once. Both banks are
 // exactly one state, so the reader pointers always return to their base.
-inline uint32_t published_state(uint32_t pages, uint32_t child) {
-    const uint32_t last = stop(pages, child) - 1;
+inline uint32_t published_state(uint32_t pages, uint32_t child, uint32_t slots) {
+    const uint32_t last = stop(pages, child, slots) - 1;
     uint32_t steps = 1 + (pages - 1 - last) / 96;
-    for (uint32_t stride = 1; stride < span(pages); stride *= 2) {
+    for (uint32_t stride = 1; stride < span(pages, slots); stride *= 2) {
         steps += (last & stride) != 0;
     }
-    for (uint32_t stride = 1; !(child & stride) && child + stride < workers(pages); stride *= 2) {
+    for (uint32_t stride = 1; !(child & stride) && child + stride < workers(pages, slots); stride *= 2) {
         ++steps;
     }
     return steps % 2 ? 17 : 20;
@@ -85,13 +85,15 @@ inline void receive(uint32_t child, uint32_t state) {
 
 inline void mixer(uint32_t core) {
     using namespace cascade_attention;
-    const uint32_t row = core / group, lane = core % group;
     cb_reserve_back(5, 32);
     cb_wait_front(12, 1);
     auto* info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(12));
     const uint32_t pos = info[0], last_page = info[1];
-    cb_pop_front(12, 1);
-    const uint32_t pages = pages_for(pos), n = workers(pages);
+    const uint32_t row = adaptive ? info[2] : core / group;
+    const uint32_t packed_lane = adaptive ? info[3] : 0;
+    const uint32_t lane = adaptive ? packed_lane & 255u : core % group;
+    const uint32_t slots = adaptive ? packed_lane >> 8 : group;
+    const uint32_t pages = pages_for(pos), n = workers(pages, slots);
     const uint32_t ready = get_write_ptr(31);
     for (uint32_t i = 0; i < 7; ++i) {
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready + i * 32), 0);
@@ -116,7 +118,7 @@ inline void mixer(uint32_t core) {
                 }
             }
         }
-        if (lane == ((pages - 1) % 96) / span(pages)) {
+        if (lane == ((pages - 1) % 96) / span(pages, slots)) {
             append(packed + 32 * 2048, get_arg_val<uint32_t>(16), row, pos, last_page);
             append(packed + 36 * 2048, get_arg_val<uint32_t>(17), row, pos, last_page);
             noc_async_write_barrier();
@@ -134,8 +136,8 @@ inline void mixer(uint32_t core) {
     barrier(core);
     stamp(10);
     if (lane < n) {
-        if (split_kv(pages)) {
-            stream_values(core, lane, pages, pos);
+        if (split_kv(pages, slots)) {
+            stream_values(core, lane, pages, pos, slots);
         }
         for (uint32_t stride = 1, level = 0; stride < n; stride *= 2, ++level) {
             const uint32_t signal = ready + level * 32;
@@ -148,7 +150,7 @@ inline void mixer(uint32_t core) {
             if (lane + stride < n) {
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 1);
                 stamp(11 + level * 2);
-                receive(core + stride, published_state(pages, lane + stride));
+                receive(core + stride, published_state(pages, lane + stride, slots));
                 stamp(12 + level * 2);
             }
         }
@@ -196,7 +198,8 @@ inline void mixer(uint32_t core) {
             const uint32_t strip = get_write_ptr(30);
             for (uint32_t i = 0; i < BATCH_SIZE; ++i) {
                 const uint32_t user = (i + core) % BATCH_SIZE;
-                noc_async_read(peer_addr(user * group, src), strip + user * 32, 32);
+                const uint32_t origin = adaptive ? info[4 + user] : user * group;
+                noc_async_read(peer_addr(origin, src), strip + user * 32, 32);
             }
             noc_async_read_barrier();
             const uint32_t out = dst + t * 2048 + half * 512;
@@ -209,5 +212,6 @@ inline void mixer(uint32_t core) {
     if (lane == 0 && n) {
         cb_pop_front(28, 4);
     }
+    cb_pop_front(12, 1);
     cb_push_back(5, 32);
 }

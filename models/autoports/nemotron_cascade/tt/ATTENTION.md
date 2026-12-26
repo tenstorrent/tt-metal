@@ -357,6 +357,7 @@ Use `python -m models.autoports.nemotron_cascade.tt.test_attention_batch --sdpa 
 Run e73883c7051 in `20261226-123630-e73883c7051` via `python -m models.autoports.nemotron_cascade.tt.test_attention_prefill --wide --cases 0,1024 127,1024 129,1024 400,1024 831,1024 1536,1024 32768,1024 --sweep-lengths 128 1024 --layers 19 --reps 2`. The queue wait was 0.560 h. Device time 12:36:30–12:36:53 UTC (0.006 h), plus 0.110 h design and host checks against 0.35 h estimated.
 
 All 1,024 outputs and full KV matched eight T128 launches bit for bit on every rank at each of the seven requested starts. The 131,072-prefix T1024 test took 23.494 ms with FP32 PCC 0.99999857 and relative error 0.00172. The last T1024 of a one-million-token prompt took 178.146 ms, PCC 0.99999875 and relative error 0.00179. The 25.430 ms measured saving vs b364b45487c matched the expected 25.4 ms. Other T1024 results were 948.1 µs cold and 6.863 ms with 32,768 cached. Use 110 workers by default for T1024. T128 still uses 96. The test accepts `--no-wide` for a direct eight-wave control. The larger program must also fit with persistent model trace and transport buffers.
+
 ## Fused correction study
 
 Each of two pairs of numerators on four heads currently reads and writes a temporary FP32 value in DEST after scaling, then re-reads it for addition. Keeping these values live across the add saves 128 SFPU loads and stores per pair, plus 176 broadcast instructions by sharing a factor. Across the full page that is 2,432 instructions, ~9.8 ms per T1024 at 1M. Also test the single-tile path for the denominator, at most 1 ms extra. Keep separate FP32 multiply and add rounding, then compare every result against baseline T128. Estimate 0.10 h, draft 05:00:18–05:02:11 (0.031 h, overlapping SWE2 coordination and queue).
@@ -370,3 +371,27 @@ Private probe drafted 06:06:31–06:07:14 and 06:10:10–06:10:40 UTC. Work thus
 ### Joint experiment after moving to seven waves
 
 The full-page profile exposed 38.25 ms for old numerator correction in eight waves, plus at least 11.67 ms for QK. At seven waves the savings from eliminating correction traffic and duplicate broadcasts are bounded at 8.6 ms, with up to roughly 10.9 ms from overlapping the next QK. The test-only `--study` selector compares baseline (0), paired numerator (1), paired numerator with denominator (3), QK overlap only (4) and overlap with paired corrections (5 or 7). Keep the same 128-token split and FP32 rounding. Check against unchanged T128 and retained KV. Earlier LLK investigation and host code are described above. Adaptation, preprocessor checks and integration estimate 0.08 h. A study variant cannot be selected by the ordinary caller.
+
+### Intermediate-width results
+
+At ba9e9df5bb5 all rows matched B1 exactly in the projection-free FP32 SDPA checks at 4,096 and 32,768, with independent mixed positions and randomized page mappings. The complete layer with real projections, FP32 residual and TP also matched B1 bit for bit on all four ranks for every native and padded bucket below. The device run in `20261226-124921-ba9e9df5bb5` took 12:49:21–12:50:39 (0.022 h), after 0.207 h in queue. Times below include input normalization through TP and residual addition. Native bucket B6 serves both five and six rows.
+
+| Live | 4,096 native / padded to 16 µs | 32,768 native / padded to 16 µs | 131,072 native / padded to 16 µs |
+|---:|---:|---:|---:|
+| 2 | 117.596 / 194.293 | 220.543 / 626.973 | 469.478 / 1,959.979 |
+| 4 | 133.864 / 197.143 | 294.562 / 628.142 | 801.094 / 1,962.730 |
+| 5 | 143.280 / 195.673 | 374.687 / 631.941 | 1,041.216 / 1,964.624 |
+| 6 | 148.457 / 196.658 | 400.301 / 634.358 | 1,099.604 / 1,966.191 |
+| 8 | 159.815 / 197.361 | 473.653 / 642.712 | 1,431.759 / 1,976.686 |
+
+A B6 mixer with six active rows at 131,072 took 1,376,980 cycles or 1,020 µs at 1,350 MHz, against a 786 µs KV floor. Interpolation between B4 and B8 at full worker occupancy predicts ~999 µs. For six equal histories, moving from 12 to 16 workers per row therefore has only about 21 µs expected gain. At 32,768, native B6 saved 234 µs vs padded B16 against the original 253 µs estimate. Padding five or six to B8 instead of B6 changes the full-layer measurement by less than 2 µs.
+
+### Allocating more workers to longer contexts
+
+Uneven positions leave substantially more room. Run `python attention_occupancy.py /tmp/nemotron-cascade-qb2/20261226-060709-d6654d01b53` to reconstruct the estimate. Match each d6654 Pro30 monotonic step timestamp to its wall-clock HTTP request windows. Keep steps whose active-row count equals the number of windows. This covers 101,722/116,009 steps at five active rows and all 194,047 at six. The other 14,287 steps had extra windows. Interpolate each request's position from the prompt length through its generated length over the whole request. This approximate clock alignment and interpolation cannot recover the exact per-step page table.
+
+Model the mixer as the larger of 85 µs plus 10.4 µs per page on the busiest worker and 20 µs plus aggregate KV read time. These approximate constants come from the equal-position run above. At 400 GB/s, estimated mixer times for five live rows are 2,412 µs padded to 16, 1,253 µs at native B6, 743 µs with 24 workers for the longest three and 685 µs with adaptive groups. At six rows the respective predictions are 2,221, 1,156, 773 with 24 for the longest two, and 746 µs. Adaptive falls within 2 µs of the best of all full dyadic allocations in this model. The predicted adaptive mixer savings over B6 span 537–570 µs and 366–418 µs for five and six live rows respectively, using 350–512 GB/s effective bandwidth.
+
+The reader uses positions already loaded on every core to assign groups of 6, 12, 24, 48 or 96 workers. Start with six per live row. Double the group of the busiest fitting row until no useful expansion fits. Retain exactly the original 96-stripe order, partial-state merges and rounding on all ranks. Inactive rows share a zero-filled output at worker 96. There is no new host work, collective or metadata transfer.
+
+The offline C++ assignment test checked every active mask at launch widths 1, 2, 4, 5, 6, 8 and 16. It verified disjoint intervals, root and lane assignments and zero-row sources. At every page count 0 through 8,193 and each possible group width, a second test reconstructed the exact parenthesized merge expression and checked each worker's published state bank against the compute schedule. Use `python -m models.autoports.nemotron_cascade.tt.test_attention_batch --sdpa 4096 32768 --study --mixed` to compare native and adaptive execution. The mixed vectors use nearest observed five- and six-user page-count profiles to the marginal 25th, 50th and 75th percentiles. Additional cases mix threshold crossings, sparse inactive rows, holes and permutations. Analysis and design estimate 0.22 h, observed 12:51:05–12:58:30 (0.124 h). The joint prefill study adaptation also took 12:38:15–12:39:46 (0.025 h).

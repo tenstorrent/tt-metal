@@ -53,7 +53,6 @@ inline void scatter_current(uint32_t row, uint32_t pos) {
 
 inline void mixer(uint32_t core) {
     using namespace cascade_attention;
-    const uint32_t row = core / group, lane = core % group;
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
     const InterleavedAddrGen<true> table = {.bank_base_address = get_arg_val<uint32_t>(9), .page_size = 32768};
     const InterleavedAddrGen<true> keys = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 2048};
@@ -65,11 +64,22 @@ inline void mixer(uint32_t core) {
     noc_async_read_page(0, meta, info);
     noc_async_read_barrier();
     auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info);
+    auto* writer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(12));
+    Assignment assigned{core / group, core % group, group};
+    if constexpr (adaptive) {
+        assigned = distribute(core, words, writer + 4);
+    }
+    const uint32_t row = assigned.row, lane = assigned.lane, slots = assigned.slots;
     const uint32_t pos = row < BATCH_SIZE ? words[2 * row + 1] : 0xffffffffu;
     words[0] = pos;
+    if constexpr (adaptive) {
+        words[1] = (slots << 8) | lane;
+        writer[2] = row;
+        writer[3] = words[1];
+    }
     cb_push_back(10, 1);
     const uint32_t pages = pages_for(pos);
-    const bool live = lane < workers(pages);
+    const bool live = lane < workers(pages, slots);
     auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page_base);
     if (live) {
 #ifdef BENCHMARK_FULL_CACHE
@@ -86,7 +96,6 @@ inline void mixer(uint32_t core) {
         noc_async_read(table.get_noc_addr(row), page_base, ((listed + 15) / 16) * 64);
         noc_async_read_barrier();
     }
-    auto* writer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(12));
     writer[0] = pos;
     writer[1] = live ? map[pages - 1] : 0;
     cb_push_back(12, 1);
@@ -97,8 +106,8 @@ inline void mixer(uint32_t core) {
     auto* counters = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(36));
     uint32_t reads = 0, blocked = 0, reads_max = 0, blocked_max = 0, full = 0;
 #endif
-    const bool split = split_kv(pages);
-    for (uint32_t leaf = lane * span(pages); leaf < stop(pages, lane); ++leaf) {
+    const bool split = split_kv(pages, slots);
+    for (uint32_t leaf = lane * span(pages, slots); leaf < stop(pages, lane, slots); ++leaf) {
         for (uint32_t page = leaf; page < pages; page += 96) {
             const bool tail = page == pages - 1;
             const uint32_t n = tail ? (pos % 128 + 1) : 128;
