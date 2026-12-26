@@ -1,4 +1,4 @@
-Current item — grouped prefill MoE | 2026-12-26T02:39:04Z | Next — joined batch invariance | B1 32768 DRAM 28.54% synthetic
+Current item — joined batch invariance | 2026-12-26T02:39:59Z | Next — grouped prompt validation | B1 32768 DRAM 28.54% synthetic
 
 
 
@@ -88,3 +88,4 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * e983c0f48f7 longer weight bursts 261.81 µs E, 156.05 M, 152.07 GQA, 769.95 head. Against 261d172ecd6 this recovered 0.27 ms including head, below the 1.70 ms estimate. Other Mamba changes included. 2969c9ae5ad B1 early shared expert 227.46 µs before sorting.
 * 36e17092431 B16-only diagnostic with 128-token prefix reuse. 4224/4225 hits and all 24 greedy tokens equal a cold prefill. First token 9196.34 ms cold and 55.34 ms warm. Sixteen concurrent copies diverged at the second generated token. This predates fixed expert accumulation and fixed RMS ordering.
 * Grouped prefill estimate 1.5 h. Golden trajectory with 6-slice packed waves, 30.96 waves and 128.70 active slices per layer, vs 4 × (64.54+2) separate expert reads. Expected 29.84 ms weight floor for all 23 layers vs ~62 ms, excluding routers. Process each set of up to 32 distinct tokens on 90 up and 84 down workers, restoring FP32 sums before the next FMAs. Align expert order with the small-block path. Use one program for normalization, gate, packing, both matmuls, and accumulation. Stage the final residual separately until multi-block TP is available.
+* Joined invariance diagnostic estimate 0.25 h. Compare per-layer outputs after a shared 129-token prompt, independent pages and slot IDs, solo vs padded vs fully occupied, and mixed token values with a reversed slot map. The greedy parameter fix passed the top-k=1 check in 36e17092431. 12/13 non-penalty checks passed in this diagnostic, with seed reproducibility still failing.
