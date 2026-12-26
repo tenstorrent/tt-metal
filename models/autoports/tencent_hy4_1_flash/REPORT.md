@@ -38,16 +38,20 @@ One user (1400bec6376; the builds from 6ccbcdf5d03 on take 6.24-6.31 ms at 2,200
 | 131072 | 6.91 | 4.84 | 0.70 | 145 |
 | 1048576 | 8.29 | 5.18 | 0.62 | 121 |
 
-16 users with 16 different texts (6ccbcdf5d03, log 1226_100037_step16; free runs of 9ce1b20a885: 23.33 / 21.64 / 22.39 / 32.89 ms):
+16 users with 16 different texts (25b8830d868, whose 16-user code is that of d5da20123ad; HY41_ROT=4, HY41_SUM=1; log 1226_204136_step16, one run). The fixed step is the same
+step 96 times; its experts are counted, and floor and utilization belong to it. Tokens per second are the free run's (100 steps):
 
-| Context | ms per step | tok/s, all | per user | Experts read per layer | Floor, ms | DRAM utilization |
-|---|---|---|---|---|---|---|
-| 4096 | 23.53 | 686 | 42.9 | 161.8 | 17.16 | 0.73 |
-| 32768 | 21.64 | 737 | 46.1 | 134.9 | 15.19 | 0.70 |
-| 131072 | 22.32 | 710 | 44.4 | 132.4 | 15.58 | 0.70 |
-| 1048576 | 33.68 | 487 | 30.4 | 136.5 | 21.41 | 0.64 |
+| Context | Fixed step, ms | Free run, ms | tok/s, all | per user | Experts read per layer | Floor, ms | DRAM utilization |
+|---|---|---|---|---|---|---|---|
+| 4096 | 23.42 | 23.12 | 692 | 43.3 | 161.7 | 17.15 | 0.73 |
+| 32768 | 21.48 | 21.69 | 738 | 46.1 | 134.6 | 15.16 | 0.71 |
+| 131072 | 22.30 | 22.62 | 707 | 44.2 | 133.1 | 15.63 | 0.70 |
+| 1048576 | 32.74 | 32.56 | 491 | 30.7 | 132.3 | 21.07 | 0.64 |
 
-Gap at 32K with 16 users (6.4 ms): experts 2.65, sparse layers 1.76, window layers 1.42, engram 0.29; at 1M the sparse layers 7.4. The pool holds 1.5M
+Against the settings before (ROT=1, SUM=0; 1226_151540) the fixed step is 0.15 / 0.20 / 0.22 / 0.32 ms faster; two runs with equal bits differ by up to 0.02, four at 4K by up to 0.05. The figures that
+stood here before (21.64 / 22.32 / 33.68 from 32K on) had other blocks in the page table and cannot be compared.
+
+Gap at 32K with 16 users (6.3 ms): experts 2.56, sparse layers 1.77, window layers 1.26, start, head and between steps 0.42, engram 0.29; at 1M the sparse layers 7.1. The pool holds 1.5M
 tokens, so 16 users at 1M at once do not fit (not required). Part by part: DESIGN.md (one user), DECODE16.md (16 users).
 
 Speculative decoding with the checkpoint's own drafter (`HY41_SPEC=3`, off until its open question is answered, see "Open"): 207 tok/s at 700 tokens and 206 at 2,300

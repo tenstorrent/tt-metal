@@ -135,6 +135,8 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form, 16 different texts: 21.75 ms at 32K, 23.36 at 4K, 33.07 at 1M (first version 29.63, 30.46, 117.5) |
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
+| HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
+| HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
 | Withdrawn 2026-12-26 20:25Z, never run: `repeat 0` and `speed` on the selection's kernels before and after the tag fix (ef2b1f534ed, ea1be335812, 77d1174d073, c076bbe0dcc), `list` on both (52f6d3183dd, 9ce1b20a885) | - | - | - | those builds are gone; `repeat` 0 and 2 passed on the final setting. So it is not shown that `repeat` and `list` would have caught the old fault; `miss`, `copy` and `slow` did |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
@@ -190,6 +192,28 @@ beyond 4096 the block a step wrote stood at older places of its own context too 
 **With the selection's fixes** (37c1df92390, kernels of 9ce1b20a885): texts, every figure in all printed digits as above (log 1226_120927_step16); free run 23.33 / 21.64 / 22.39 /
 32.89 ms, one fixed step 23.58 / 21.66 / 22.36 / 33.76 ms (log 1226_120931_step16): no difference beyond the runs' own. Checksums at 4096 equal, beyond not
 comparable (see above).
+
+**The final setting** (25b8830d868: tt/decode16 and kernels of 0c4763cf7d0; ROT=4, SUM=1 outside the router, no guesses; log 1226_204136_step16, one run, no wait gave up):
+
+| Context | Free run, ms per step | tokens/s, all / per user | One fixed step, ms | Its experts per layer (min-max) | Floor, ms | DRAM utilization |
+|---|---|---|---|---|---|---|
+| 4096 | 23.12 | 692 / 43.3 | 23.42 | 161.7 (119-193) | 17.15 | 73.2 % |
+| 32768 | 21.69 | 738 / 46.1 | 21.48 | 134.6 (110-176) | 15.16 | 70.6 % |
+| 131072 | 22.62 | 707 / 44.2 | 22.30 | 133.1 (96-179) | 15.63 | 70.1 % |
+| 1048576 | 32.56 | 491 / 30.7 | 32.74 | 132.3 (97-163) | 21.07 | 64.4 % |
+
+Checksums, free tokens / logits: 1ac9fe36 / c6962859, 1599ebbf / 0a60e791, 35a132dc / 07eafaaa, 11278e1c / de43c394.
+
+Gap of the fixed step by part, ms (items' times on the hub less roofline.py's bytes at 512 GB/s):
+
+| | experts | sparse | window | start, head, between steps | engram | dense | all |
+|---|---|---|---|---|---|---|---|
+| 4096 | 2.58 | 1.47 | 1.51 | 0.41 | 0.29 | 0.01 | 6.3 |
+| 32768 | 2.56 | 1.77 | 1.26 | 0.42 | 0.29 | 0.01 | 6.3 |
+| 131072 | 2.55 | 2.13 | 1.25 | 0.42 | 0.29 | 0.01 | 6.7 |
+| 1048576 | 2.54 | 7.08 | 1.25 | 0.49 | 0.29 | 0.01 | 11.7 |
+
+What ROT=4 and SUM=1 are worth together: "HY41_ROT, HY41_SUM and the ring split" below.
 
 ## The gap to the floor, part by part (32K, ms per step; items timed on the hub, output sent to output sent)
 | Items | Measured | Floor | Gap | us per item |
@@ -286,7 +310,7 @@ Not the default: it would take the same bank time as the guesses, and they are w
 
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
-21.4 ms, to be replaced by the run of 0c4763cf7d0. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
+21.4 ms; measured since: 21.48 at 134.6 experts, 21.43 at 134 (1226_204136). The table is still that of 3d77ca4766d. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
 
 | Part | Measured, ms | Floor, ms | Gap, ms | Where the gap is |
 |---|---|---|---|---|
@@ -434,8 +458,26 @@ code changed too in 3bb4a6dbce4 (shared functions, for room in the kernel config
 | rings 22,32 | +0.115 | +0.159 | +0.105 | +0.077 | 1226_151600 | slower; 38,16 stays |
 
 HY41_ROT=4 costs more than its limit of 0.1 ms per step at 1M (0.139). The limit named no length, so it is not kept there. The main session accepted that knowingly on 2026-12-26: 16
-users at 1M at once do not fit in the pool, ROT=4 and SUM=1 together are expected to be faster than before at 1M too (sum of the two rows; the combination itself is still to be timed),
+users at 1M at once do not fit in the pool, ROT=4 and SUM=1 together were expected to be faster than before at 1M too (they are, by 0.32, next table),
 and it brings layer 1's failing check under its limit.
+
+**Both together, router exact, as they stay** (2026-12-26 22:49Z). Fixed step, ms: same tokens at the same positions, read in as given tokens before, same `speed` test in both builds. Between 3d77ca4766d and
+25b8830d868 the 16-user program changed only in these settings and in the router's sums, which are SUM=0's again:
+
+| | 4K | 32K | 128K | 1M |
+|---|---|---|---|---|
+| old settings, 3d77ca4766d (1226_151540) | 23.565 | 21.679 | 22.519 | 33.060 |
+| new settings, 25b8830d868 (1226_204136) | 23.420 | 21.482 | 22.295 | 32.742 |
+| difference | -0.145 | -0.197 | -0.224 | -0.318 |
+| the same at equal numbers of experts (0.080 ms per step for one more per layer) | -0.137 | -0.229 | -0.208 | -0.342 |
+| sum of the two single rows above | -0.261 | -0.354 | -0.291 | -0.298 |
+
+Spread: two runs with equal checksums (rings 38,16 and 30,24) differ by 0.004 to 0.017; the four runs of the old settings at 4K with equal checksums, from three builds, lie within 0.053. The new settings ran once. So a gain is shown at all four
+lengths, at 4K about three times that spread, but smaller than the single rows promised at 4K to 128K. The router's exact sums were estimated at 0.07 of it; the rest is not explained. The state differs in last bits
+between the settings, so the experts do too (by 0.1 to 0.4 per layer).
+Free runs in the same two logs: 23.34 / 22.11 / 23.09 / 33.06 -> 23.12 / 21.69 / 22.62 / 32.56; their texts part, so they show less. Runs before 77d1174d073 (13:00Z, among them 21.64 / 22.39 / 32.89) had another page table
+behind 4096 and are no comparison there.
+ROT=4 is not there for speed: it costs 0.02 to 0.14 and brings the worst error of layer 1's heads from 1.2e-2 to 7.7e-3 (limit 1e-2). SUM=1 more than pays for it.
 
 ### Where HY41_SUM=1 is allowed, and the bar for it
 SUM=1 reads the partial sums as TF32 (11 significant bits). Sums that feed a choice were looked at one by one, SUM=0 -> SUM=1:
