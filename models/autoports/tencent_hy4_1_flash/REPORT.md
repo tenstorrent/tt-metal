@@ -257,6 +257,21 @@ golden 0.0798-0.0881 (mixed4k 3150; forced 0.0826), 0.0145 (agentic; 0.0119), 0.
 Known gap: in the soak each prompt met the same kind of garbage every time; 2049 and 2460 are covered with both kinds by the first check, 129 and 2048
 not yet (corrected test queued).
 
+## Next build 6ccbcdf5d03: prefill with the multicast rule and the faster shuffles (10:31Z, jobs p_n1_*)
+
+| Prompt | Prefill before (8c3ef958bc6) ms | Now ms | With first token ms | KL to fp32: prefilled / forced |
+|---|---|---|---|---|
+| code 129 | 87.2 | 62.4 | 70.4 | 0.0343 / 0.0323 |
+| reason 300 | 136.6 | 100.8 | 111.2 | 0.0092 / 0.0111 |
+| code 641 (one 2048 chunk) | 345.6 | 255.6 | 266.0 | 0.0062 / 0.0056 |
+| agentic 1500 | 348.6 | 256.2 | 272.5 | 0.0142 / 0.0119 |
+| mixed4k 2460 | 494.6 | 366.0 | 389.2 | 0.0075 / 0.0087 |
+| mixed4k 3150 | 708.7 | 521.6 | 545.9 | 0.0843 / 0.0826 |
+
+Six-layer chains 9.41 / 14.42 / 37.85 ms at 128 / 512 / 2048 (13.06 / 19.91 / 51.73 before), every accuracy line as before. All seven jobs passed: experts
+right in 36 cases, seven prompts behind a cached prefix with the same KL as before, a wrong sum ends in an exception after 31.0 s, soak of 600 chunks in
+490 s with both kinds of garbage, 40 of 40 repeats of logits and state equal. Traces 24.5 MB per chip.
+
 ## Second 16-user sparse version, 42 layers to 4096 positions (6cf56eb5ccf, log 1226_062535_step16)
 
 PASS, 12559 of 12559 rows bit for bit. KL mean / top-1: reason 0.0106 / 96.4, code 0.0095 / 98.2, agentic 0.0136 / 96.9, mixed4k 0.0352 / 94.1
