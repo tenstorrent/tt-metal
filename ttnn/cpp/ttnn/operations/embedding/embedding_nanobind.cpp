@@ -29,9 +29,12 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `input tensor memory config`.
             output_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
             padding_idx (int, optional): the padding token. Default to `None`.
-            layout (ttnn.Layout): the layout of the output tensor. Defaults to `ttnn.ROW_MAJOR_LAYOUT`.
+            layout (ttnn.Layout, optional): the layout of the output tensor. Defaults to `None`, which uses the layout of `weight`.
             embeddings_type (ttnn.EmbeddingsType): the type of embeddings. Defaults to `ttnn._ttnn.operations.embedding.EmbeddingsType.GENERIC`.
-            dtype (ttnn.DataType, optional): the data type for the output tensor. Defaults to `None`.
+            dtype (ttnn.DataType, optional): requested dtype for tile-layout output. With the default `None`, the
+                result uses the lookup table's dtype. Tiled BFLOAT8_B weights are converted to BFLOAT16 before lookup.
+                Only `ttnn.TILE_LAYOUT` output applies the requested conversion. If row-major layout is inferred from
+                the weight, requesting a different dtype may raise an error. Set `layout=ttnn.TILE_LAYOUT` to convert.
             runtime_rows (bool, optional): with a TILE_LAYOUT output and an interleaved output and weight table, derive the per-core rows on device so one program serves every index length and table row count (an interleaved TILE_LAYOUT table is then converted by the native untilize the same way). Defaults to `False`.
 
         Returns:
