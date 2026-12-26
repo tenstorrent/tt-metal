@@ -28,6 +28,10 @@ void kernel_main() {
 
     const auto s = TensorAccessor(tensor::src);
 
+    // A tile smaller than 32x32 has a page shorter than the entry; read only the page, so the read
+    // stays inside the source buffer.
+    const uint32_t page_bytes = std::min(s.get_aligned_page_size(), tile_bytes);
+
     uint32_t page_id = start_id;
     for (uint32_t done = 0; done < num_tiles;) {
         uint32_t left_in_block = num_tiles - done < tiles_per_block ? num_tiles - done : tiles_per_block;
@@ -40,7 +44,7 @@ void kernel_main() {
             uint32_t l1_write_addr = dfb_in.get_write_ptr();
             for (uint32_t t = 0; t < n; ++t) {
                 CoreLocalMem<uint32_t> dst(l1_write_addr);
-                noc.async_read(s, dst, tile_bytes, {.page_id = page_id, .offset_bytes = 0}, {.offset_bytes = 0});
+                noc.async_read(s, dst, page_bytes, {.page_id = page_id, .offset_bytes = 0}, {.offset_bytes = 0});
                 l1_write_addr += tile_bytes;
                 ++page_id;
             }
