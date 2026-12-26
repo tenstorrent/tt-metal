@@ -155,6 +155,16 @@ def main(first, last, T, text, used_tokens=None):
         print(f"RES SUMMARY layers {first}-{last} {text} T {T}, {N} tokens: residual at the end {e.mean():.3e} mean, {np.median(e):.3e} median; as a trace {min(us):.2f} ms (all {[round(u, 2) for u in us]}), {len(c.progs)} programs, capture {t1 - t0:.1f} s, trace {size} bytes per chip", flush=True)
         if not np.isfinite(e).all() or e.mean() > 0.1:
             bad.append("end")
+        if first == 0:  # as after another chunk size or decode: nothing but the counters' page has a known content
+            clean = st.read()
+            for kind, junk in (("ones", np.full((4, 110, SIZE // 4), 0xFFFFFFFF, np.uint32)), ("random", np.random.default_rng(0).integers(0, 1 << 32, (4, 110, SIZE // 4), np.uint32))):
+                junk[:, :, : 0x1000 // 4] = st.read()[:, :, : 0x1000 // 4]
+                st.fill(junk)
+                ttnn.synchronize_device(m)
+                c.run(lambda l, name: None, lambda l, name: print(f"{kind}: layer {l} {name}", flush=True))
+                same = np.array_equal(residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R), residual(clean.view(np.uint8).reshape(4, 110, -1), f, R))
+                print(f"RES on used memory ({kind}): residual {'equal' if same else 'DIFFERENT'}", flush=True)
+                bad += [] if same else [kind]
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
 
