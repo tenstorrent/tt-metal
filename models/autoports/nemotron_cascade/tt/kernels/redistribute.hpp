@@ -59,13 +59,14 @@ inline void redistribute(uint32_t core, uint32_t width, uint32_t src, uint32_t d
 // Scatter each column to its row once, then forward contiguous groups
 // to the next worker in the vertical ring. Each hop writes a different
 // K range. Wait for data acknowledgement before notifying the receiver.
-template <bool reverse, bool horizontal = false>
+template <bool reverse, bool horizontal = false, uint32_t payload = 2048>
 inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t dst) {
+    static_assert(horizontal || payload == 2048);
     const uint32_t row = core / 10, col = core % 10;
     if (core < width) {
         for (uint32_t i = 0; i < 10; ++i) {
             const uint32_t target = horizontal ? (row + i) % 10 * 10 + col : row * 10 + (col + i) % 10;
-            noc_async_write(src, peer_addr(target, dst + 2048 * core), 2048);
+            noc_async_write(src, peer_addr(target, dst + 2048 * core), payload);
         }
     }
     barrier(core);
@@ -78,7 +79,7 @@ inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t ds
         if constexpr (horizontal) {
             for (uint32_t k = sender; k < width; k += 10) {
                 const uint32_t p = dst + 2048 * k;
-                noc_async_write(p, peer_addr(adjacent, p), 2048);
+                noc_async_write(p, peer_addr(adjacent, p), payload);
             }
         } else if (sender * 10 < width) {
             const uint32_t left = width - sender * 10;

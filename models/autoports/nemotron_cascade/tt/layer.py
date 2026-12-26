@@ -66,6 +66,7 @@ def run(
     embeddings=None,
     route_union=False,
     union_wave=None,
+    trim_union=False,
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
@@ -112,7 +113,7 @@ def run(
     if union_wave is None:
         union_wave = 2 if route_union else 0
     if union_wave:
-        assert route_union and union_wave in (1, 2)
+        assert route_union and union_wave in (1, 2, 3)
         # A complete K column of up and all six down slices fit at once.
         specs[5] = (90, ttnn.bfloat16)
         specs[3] = (84, ttnn.bfloat16)
@@ -229,7 +230,7 @@ def run(
         cbs.append(ttnn.CBDescriptor(total_size=n * size, core_ranges=cores, format_descriptors=formats))
     sem = [
         ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0)
-        for i in range(3 if line_exchange >= 6 or decode_ring else 2)
+        for i in range(3 if line_exchange >= 6 or decode_ring or union_wave == 3 else 2)
     ]
     args = [x, gamma, up, down, output, xy(0, 0), xy(9, 9), metadata, pages] + [0] * 4 + [ids, timing] + list(aux)
     if mode == "LM_HEAD":
@@ -274,6 +275,11 @@ def run(
         defines.append(("DECODE_RING", "1"))
     if early_collect:
         defines.append(("EARLY_COLLECT", "1"))
+    if trim_union:
+        assert union_wave in (2, 3)
+        defines.append(("TRIM_UNION", "1"))
+    if union_wave == 3:
+        assert batch in (16, 32) and split in (4, 5)
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
         if union_wave:
@@ -390,7 +396,7 @@ def run(
         # on the opposite NoC so the read and write counters stay private.
         assert read_noc0
         if split in (2, 3, 4, 5):
-            assert prompt_groups
+            assert prompt_groups or union_wave
             lanes = range(10)
             on_zero = {0, 2, 4, 5, 7, 9} if split in (2, 4) else set(lanes[::2])
             writers = [1 if (i % 10 if split < 4 else i // 10) in on_zero else 3 for i in range(100)]

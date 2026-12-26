@@ -7,7 +7,7 @@
 #include "api/compute/eltwise_unary/relu.h"
 
 template <uint32_t A, uint32_t B, uint32_t K, uint32_t block>
-inline void product(bool continuing = false, bool routed = false) {
+inline void product(bool continuing = false, bool routed = false, uint32_t limit = K) {
     tile_regs_acquire();
 #ifdef ROUTE_UNION
     // Restore the prefix sum before issuing more FMAs. Adding partial
@@ -22,7 +22,7 @@ inline void product(bool continuing = false, bool routed = false) {
     }
 #endif
     matmul_init(A, B);
-    for (uint32_t k = 0; k < K; k += block) {
+    for (uint32_t k = 0; k < limit; k += block) {
 #ifdef EARLY_SHARED
         uint32_t weight = K == 120 && k >= 90 ? 51 : B;
 #ifdef DUAL_DOWN
@@ -101,12 +101,20 @@ inline void expert_math(uint32_t core) {
 #ifdef ROUTE_UNION
     cb_wait_front(18, 1);
     const auto groups = read_tile_value(18, 0, 0);
+#ifdef TRIM_UNION
+    const auto tail_width = read_tile_value(18, 0, 1);
+#endif
     cb_pop_front(18, 1);
 #else
     constexpr uint32_t groups = BATCH_SIZE;
 #endif
     for (uint32_t row = 0; row < groups; row++) {
-        for (uint32_t col = core; col < up_width; col += 100) {
+#ifdef TRIM_UNION
+        const uint32_t width = row + 1 == groups ? tail_width : up_width;
+#else
+        constexpr uint32_t width = up_width;
+#endif
+        for (uint32_t col = core; col < width; col += 100) {
 #if defined(BFP8_UP) || defined(BFP8_DOWN)
             reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
 #endif
@@ -131,7 +139,11 @@ inline void expert_math(uint32_t core) {
 #if defined(BFP8_UP) || defined(BFP8_DOWN)
             reconfig_data_format<SrcOrder::Reverse>(5, 15);
 #endif
+#ifdef TRIM_UNION
+            product<5, 15, union_width, 5>(row > 0, false, width);
+#else
             product<5, 15, union_width, 5>(row > 0);
+#endif
 #ifdef ROUTE_UNION
             if (row + 1 < groups) {
                 tile_regs_commit();

@@ -20,16 +20,28 @@ def benchmark(mesh, layer, source, batch, valid):
     out = upload(mesh, torch.zeros((4, 32, 2688)), True)
 
     def step(wave):
-        run(mesh, batch, x=inputs, output=out, route_union=True, union_wave=2, split=wave, **layer)
+        split, protocol, trim = wave
+        run(
+            mesh,
+            batch,
+            x=inputs,
+            output=out,
+            route_union=True,
+            union_wave=protocol,
+            split=split,
+            trim_union=trim,
+            **layer,
+        )
 
     def read():
         return torch.stack([ttnn.to_torch(t).view(32, -1)[:batch].clone() for t in ttnn.get_device_tensors(out)])
 
-    for wave in (0, 1):
+    control = (1, 2, False)
+    for wave in (control, (1, 2, True), (4, 2, True), (4, 3, True)):
         step(wave)
         result = read()
         assert result.isfinite().all()
-        if wave:
+        if wave != control:
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
         else:
             reference = result

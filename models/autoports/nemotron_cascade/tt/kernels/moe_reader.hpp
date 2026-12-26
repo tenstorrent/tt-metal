@@ -14,10 +14,12 @@ inline void experts(uint32_t core) {
         cb_wait_front(14, 1);
         const auto* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(14));
 #endif
-#ifdef EARLY_SHARED
+#ifdef TRIM_UNION
+        const uint32_t slices = group + 1 == plan[0] ? plan[136] : union_slices;
+#elif defined(EARLY_SHARED)
         constexpr uint32_t slices = 6;
 #else
-        constexpr uint32_t slices = union_slices;
+    constexpr uint32_t slices = union_slices;
 #endif
         for (uint32_t col = core; col < slices * 15; col += 100) {
             uint32_t first = (ids[col / 15] < 130 ? ids[col / 15] : 129) * 1260 + col % 15;
@@ -36,7 +38,7 @@ inline void experts(uint32_t core) {
 #ifdef DUAL_DOWN
             constexpr uint32_t early = slices - DUAL_DOWN / 15;
 #else
-            constexpr uint32_t early = slices;
+            const uint32_t early = slices;
 #endif
             for (uint32_t e = 0; e < early; e++) {
                 const uint32_t first = (ids[e] < 130 ? ids[e] : 129) * 1260 + core;

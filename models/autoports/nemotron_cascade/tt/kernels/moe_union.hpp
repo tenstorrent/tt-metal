@@ -55,9 +55,15 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             }
         }
         out[0] = (count + union_slices - 1) / union_slices;
+#ifdef TRIM_UNION
+        // Record the number of real slices in the last group separately.
+        // The expert list occupies at most entries 1..130.
+        out[136] = count - (out[0] - 1) * union_slices;
+#else
         while (count % union_slices) {
             out[++count] = 130;
         }
+#endif
         exchange(core, scratch, schedule, 576);
     }
     barrier(core);
@@ -66,13 +72,21 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
     cb_push_back(14, 1);
     cb_reserve_back(18, 1);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18)) = plan[0];
+#ifdef TRIM_UNION
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18))[1] = plan[136] * 15;
+#endif
     cb_push_back(18, 1);
     for (uint32_t group = 0; group < plan[0]; group++) {
+#ifdef TRIM_UNION
+        uint32_t active = group + 1 == plan[0] ? plan[136] * 15 : union_width;
+#else
+        constexpr uint32_t active = union_width;
+#endif
         cb_reserve_back(5, union_width);
         if (group > 0) {
             barrier(core);
         }
-        for (uint32_t col = core; col < union_width; col += 100) {
+        for (uint32_t col = core; col < active; col += 100) {
             uint32_t id = plan[1 + group * union_slices + col / 15];
             cb_reserve_back(13, 1);
             auto* gate = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(13));
@@ -96,10 +110,12 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
             }
             noc_async_read_barrier();
         }
+#elif SIX_SLICES == 3
+        relay_tiles<false, true, BATCH_SIZE * 64>(core, active, get_read_ptr(6), get_write_ptr(5));
 #else
         // Each producer publishes to all 84 consumers. Before the next
         // group, every receiving CB must be free again (barrier above).
-        if (core < union_width) {
+        if (core < active) {
             const uint32_t src = get_read_ptr(6);
             const uint32_t dst = get_write_ptr(5) + core * 2048;
             for (uint32_t i = 0; i < 84; i++) {
@@ -116,7 +132,7 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         }
 #endif
         barrier(core);
-        if (core < union_width) {
+        if (core < active) {
             cb_pop_front(6, 1);
         }
 #else
