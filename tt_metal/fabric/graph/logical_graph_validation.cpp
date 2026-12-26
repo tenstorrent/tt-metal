@@ -381,12 +381,6 @@ std::vector<std::string> first_level_ack_problems(
 std::vector<std::string> bubble_flow_control_problems(
     const LogicalGraph& graph, const std::vector<bool>& enters_ring, const VcPredicate& runs_bubble_flow_control) {
     std::vector<std::string> problems;
-    std::set<std::pair<RouterIndex, uint32_t>> ring_members;  // (router, vc)
-    for (const auto& ring : graph.rings) {
-        for (const auto r : ring.members) {
-            ring_members.emplace(r, ring.vc);
-        }
-    }
     for (const auto& e : graph.edges) {
         const auto& from = graph.channels[e.from];
         const auto& to = graph.channels[e.to];
@@ -406,20 +400,31 @@ std::vector<std::string> bubble_flow_control_problems(
                 graph.routers[to.router].id,
                 to.vc));
         }
-        const bool into_ring = from.kind == ChannelKind::Sender && to.kind == ChannelKind::Receiver &&
-                               from.vc == to.vc && runs_bubble_flow_control(from.vc) &&
-                               ring_members.contains({to.router, to.vc});
-        if (!into_ring || enters_ring[e.from]) {
+    }
+    // every sender a ring's router has on its VC enters the ring under the bubble check, continues along the ring (it
+    // is fed from the port linked to the router before), or is a turn no route takes
+    for (const auto& ring : graph.rings) {
+        if (!runs_bubble_flow_control(ring.vc)) {
             continue;
         }
-        const auto facing = *graph.routers[from.router].port.direction;
-        const bool continues_along_ring = from.from && **from.from == get_opposite_direction(facing);
-        if (!continues_along_ring) {
-            problems.push_back(fmt::format(
-                "{} VC{} {} enters a ring without bubble flow control",
-                graph.routers[from.router].id,
-                from.vc,
-                channel_name(from)));
+        const size_t n = ring.members.size();
+        for (size_t i = 0; i < n; ++i) {
+            const RouterIndex member = ring.members[i];
+            const RouterIndex before = ring.members[(i + n - 1) % n];
+            const auto along = graph.routers[*graph.routers[before].peer].port.direction;
+            for (ChannelIndex c : graph.channels_of(member, ChannelKind::Sender)) {
+                const auto& ch = graph.channels[c];
+                const bool continues_along_ring = ch.from && *ch.from == along;
+                if (ch.vc != ring.vc || enters_ring[c] || continues_along_ring || ch.on_no_route) {
+                    continue;
+                }
+                problems.push_back(fmt::format(
+                    "{} VC{} {} enters a ring without bubble flow control ({})",
+                    graph.routers[member].id,
+                    ch.vc,
+                    channel_name(ch),
+                    ring.id));
+            }
         }
     }
     return problems;

@@ -49,7 +49,6 @@ public:
         for (const auto& vc : g_.vcs) {
             add_eth_edges(vc.id);
         }
-        add_rings();
         return std::move(g_);
     }
 
@@ -336,46 +335,6 @@ private:
                     g_.edges.push_back(
                         LogicalEdge{.from = c, .to = *rx, .transport = peer ? Transport::Eth : Transport::Dynamic});
                 }
-            }
-        }
-    }
-
-    // walk E (or N) routers chip to chip; getting back to the start means it's a ring
-    void add_rings() {
-        std::set<RouterIndex> seen;
-        for (RouterIndex start = 0; start < g_.routers.size(); ++start) {
-            const auto& s = g_.routers[start].port;
-            const bool walks = *s.direction == RoutingDirection::E || *s.direction == RoutingDirection::N;
-            if (s.capability != EdgeCapability::INTRAMESH_CARDINAL || !walks || seen.contains(start)) {
-                continue;
-            }
-            std::vector<RouterIndex> members{start};
-            RouterIndex at = start;
-            bool closed = false;
-            while (members.size() <= g_.routers.size()) {
-                const auto& far = g_.routers[*g_.routers[at].peer].port;
-                const auto next = by_key_.find(RouterKey{far.node, s.direction, s.plane});
-                if (next == by_key_.end() || !g_.routers[next->second].peer ||
-                    g_.routers[next->second].port.capability != EdgeCapability::INTRAMESH_CARDINAL) {
-                    break;
-                }
-                if (next->second == start) {
-                    closed = true;
-                    break;
-                }
-                members.push_back(next->second);
-                at = next->second;
-            }
-            seen.insert(members.begin(), members.end());
-            if (!closed) {
-                continue;
-            }
-            for (const auto& vc : g_.vcs) {
-                g_.rings.push_back(Ring{
-                    .id = "ring." + g_.routers[start].id + ".vc" + std::to_string(vc.id),
-                    .vc = vc.id,
-                    .plane = s.plane,
-                    .members = members});
             }
         }
     }

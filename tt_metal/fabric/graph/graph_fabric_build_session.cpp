@@ -21,6 +21,7 @@
 #include "logical_graph_lowering.hpp"
 #include "logical_graph_validation.hpp"
 #include "physical_graph_lowering.hpp"
+#include "ring_lowering.hpp"
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -266,6 +267,9 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     const auto rules = stock_wiring_rules(ports, options);
     auto logical = lower_to_logical(ports, *rules);
     validate(logical, *rules, ValidationLimits{});
+    add_rings(logical, control_plane.get_mesh_graph(), [&control_plane](MeshId mesh, int axis) {
+        return control_plane.axis_topology(mesh, axis);
+    });
     if (inter_domain) {
         record_planes_and_splits(fabric_context, logical);
     }

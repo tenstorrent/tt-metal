@@ -42,8 +42,8 @@ std::vector<std::string> first_level_ack_problems(
     const RouterVcPredicate& runs_bubble_flow_control,
     const std::function<bool(uint32_t)>& vc_runs_bubble_flow_control);
 
-// On each VC with bubble flow control, every sender into one of the graph's rings either continues along it or is a
-// ring entry; on every VC, no edge steps down to a lower VC.
+// On each VC with bubble flow control, every sender on one of the graph's rings enters it, continues along it, or is a
+// turn no route takes; on every VC, no edge steps down to a lower VC.
 using VcPredicate = std::function<bool(uint32_t)>;
 std::vector<std::string> bubble_flow_control_problems(
     const LogicalGraph& graph, const std::vector<bool>& enters_ring, const VcPredicate& runs_bubble_flow_control);

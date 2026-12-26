@@ -2280,42 +2280,20 @@ bool ControlPlane::express_routing_enabled(MeshId mesh_id) const {
     return this->routing_table_generator_->get_express_rings(mesh_id) != nullptr;
 }
 
-// The ring covering `direction` from `local`: the express decomposition for a hop on the express axis
-// (Z always is), the ordinary orthogonal ring otherwise. Null for non-express meshes, and when the
-// orthogonal dimension does not close.
+ExpressMeshRings ControlPlane::express_mesh_rings(MeshId mesh_id) const {
+    return {
+        this->get_mesh_graph(),
+        mesh_id,
+        this->routing_table_generator_->get_express_rings(mesh_id),
+        this->routing_table_generator_->get_orthogonal_rings(mesh_id)};
+}
+
 const AxisRouteTopology* ControlPlane::ring_for_direction(MeshId mesh_id, RoutingDirection direction) const {
-    const auto* express = this->routing_table_generator_->get_express_rings(mesh_id);
-    if (express == nullptr) {
-        return nullptr;
-    }
-    const int axis = [&] {
-        switch (direction) {
-            case RoutingDirection::N:
-            case RoutingDirection::S: return 0;
-            case RoutingDirection::E:
-            case RoutingDirection::W: return 1;
-            case RoutingDirection::Z: return express->axis_dim;
-            default: TT_THROW("ring_for_direction: {} is not a port direction", enchantum::to_string(direction));
-        }
-    }();
-    if (axis == express->axis_dim) {
-        return express;
-    }
-    return this->routing_table_generator_->get_orthogonal_rings(mesh_id);
+    return this->express_mesh_rings(mesh_id).ring_for_direction(direction);
 }
 
 const AxisRouteTopology* ControlPlane::axis_topology(MeshId mesh_id, int axis) const {
     return this->routing_table_generator_->get_axis_topology(mesh_id, axis);
-}
-
-// Coordinate of `node` along the ring's axis, and of the neighbor reached by `direction`.
-std::optional<int> ControlPlane::ring_coord_of_neighbor(
-    const AxisRouteTopology& rings, FabricNodeId local, RoutingDirection direction) const {
-    const auto neighbors = this->get_intra_chip_neighbors(local, direction);
-    if (neighbors.empty()) {
-        return std::nullopt;
-    }
-    return static_cast<int>(this->get_mesh_graph().chip_to_coordinate(local.mesh_id, neighbors[0])[rings.axis_dim]);
 }
 
 bool ControlPlane::has_protected_ring(FabricNodeId fabric_node_id, RoutingDimension dimension) const {
@@ -2330,66 +2308,16 @@ bool ControlPlane::has_protected_ring(FabricNodeId fabric_node_id, RoutingDimens
 }
 
 bool ControlPlane::is_protected_ring_edge(FabricNodeId local, RoutingDirection egress) const {
-    const auto* rings = this->ring_for_direction(local.mesh_id, egress);
-    if (rings == nullptr) {
-        return false;
-    }
-    const int coord =
-        static_cast<int>(this->get_mesh_graph().chip_to_coordinate(local.mesh_id, local.chip_id)[rings->axis_dim]);
-    const auto peer = this->ring_coord_of_neighbor(*rings, local, egress);
-    if (!peer.has_value() || rings->is_leaf(coord) || rings->is_leaf(*peer)) {
-        return false;
-    }
-    if (rings->domain_of[coord] != rings->domain_of[*peer]) {
-        return false;  // a crossover joins two rings; it belongs to neither
-    }
-    return rings->ring_distance(rings->domain_of[coord], coord, *peer) == 1;
+    return this->express_mesh_rings(local.mesh_id).is_protected_ring_edge(local.chip_id, egress);
 }
 
 bool ControlPlane::are_same_directed_ring_edges(
     FabricNodeId local, RoutingDirection ingress, RoutingDirection egress) const {
-    const auto* rings = this->ring_for_direction(local.mesh_id, ingress);
-    // Both hops must ride the same ring, so a turn between the two axes is never the same view.
-    if (rings == nullptr || rings != this->ring_for_direction(local.mesh_id, egress) ||
-        !this->is_protected_ring_edge(local, ingress) || !this->is_protected_ring_edge(local, egress)) {
-        return false;
-    }
-    const int coord =
-        static_cast<int>(this->get_mesh_graph().chip_to_coordinate(local.mesh_id, local.chip_id)[rings->axis_dim]);
-    const auto from = this->ring_coord_of_neighbor(*rings, local, ingress);
-    const auto to = this->ring_coord_of_neighbor(*rings, local, egress);
-    if (!from.has_value() || !to.has_value()) {
-        return false;
-    }
-    const int domain = rings->domain_of[coord];
-    const int n = static_cast<int>(rings->forward_cycle[domain].size());
-    const auto forward_step = [&](int a, int b) {
-        return (rings->pos_in_domain[b] - rings->pos_in_domain[a] + n) % n == 1;
-    };
-    // Arriving from the ingress neighbor and leaving toward the egress one must step the same way
-    // around the cycle: both forward, or both reverse.
-    return (forward_step(*from, coord) && forward_step(coord, *to)) ||
-           (forward_step(coord, *from) && forward_step(*to, coord));
+    return this->express_mesh_rings(local.mesh_id).are_same_directed_ring_edges(local.chip_id, ingress, egress);
 }
 
 bool ControlPlane::continuation_allowed(FabricNodeId local, RoutingDirection ingress, RoutingDirection egress) const {
-    const auto* rings = this->routing_table_generator_->get_express_rings(local.mesh_id);
-    if (rings == nullptr || this->ring_for_direction(local.mesh_id, egress) != rings ||
-        !this->is_protected_ring_edge(local, egress)) {
-        return true;  // nothing protected on the express axis is being acquired, so nothing to gate
-    }
-    const int row =
-        static_cast<int>(this->get_mesh_graph().chip_to_coordinate(local.mesh_id, local.chip_id)[rings->axis_dim]);
-    const auto from_row = this->ring_coord_of_neighbor(*rings, local, ingress);
-    if (!from_row.has_value() || rings->is_leaf(row) || rings->is_leaf(*from_row)) {
-        return true;  // worker injection, or arrival over a leaf-run or anchor edge
-    }
-    if (rings->domain_of[*from_row] == rings->domain_of[row]) {
-        return true;  // already riding this ring: transit, not an acquisition
-    }
-    // Arrived over a crossover, so the packet carries the ingress side's family. Only the family
-    // marked as continuing may acquire the other; the reverse crossing is terminal.
-    return rings->domain_of[*from_row] == rings->continue_src_domain;
+    return this->express_mesh_rings(local.mesh_id).continuation_allowed(local.chip_id, ingress, egress);
 }
 
 bool ControlPlane::mesh_has_protected_ring_in_axis_of(MeshId mesh_id, RoutingDirection axis_direction) const {

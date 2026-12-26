@@ -6,6 +6,7 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
+#include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 
 namespace tt::tt_fabric {
@@ -35,17 +36,23 @@ bool is_static_dor_forbidden(
 bool is_injection_effect(ProtectedDomainEffect effect) { return effect == ProtectedDomainEffect::ENTER; }
 
 ProtectedRingQueries make_protected_ring_queries(const ControlPlane& control_plane, FabricNodeId local) {
+    return make_protected_ring_queries(control_plane.express_mesh_rings(local.mesh_id), local.chip_id);
+}
+
+ProtectedRingQueries make_protected_ring_queries(const ExpressMeshRings& rings, ChipId chip) {
     ProtectedRingQueries queries;
-    queries.is_protected_ring_edge = [&control_plane, local](RoutingDirection egress) {
-        return control_plane.is_protected_ring_edge(local, egress);
+    queries.is_protected_ring_edge = [rings, chip](RoutingDirection egress) {
+        return rings.is_protected_ring_edge(chip, egress);
     };
-    queries.are_same_directed_ring_edges = [&control_plane, local](RoutingDirection ingress, RoutingDirection egress) {
-        return control_plane.are_same_directed_ring_edges(local, ingress, egress);
+    queries.are_same_directed_ring_edges = [rings, chip](RoutingDirection ingress, RoutingDirection egress) {
+        return rings.are_same_directed_ring_edges(chip, ingress, egress);
     };
-    queries.continuation_allowed = [&control_plane, local](RoutingDirection ingress, RoutingDirection egress) {
-        return control_plane.continuation_allowed(local, ingress, egress);
+    queries.continuation_allowed = [rings, chip](RoutingDirection ingress, RoutingDirection egress) {
+        return rings.continuation_allowed(chip, ingress, egress);
     };
-    queries.express_axis = express_axis_of(control_plane, local.mesh_id);
+    if (const auto* express = rings.ring_for_direction(RoutingDirection::Z)) {
+        queries.express_axis = express->axis_dim == 0 ? ExpressAxis::Y : ExpressAxis::X;
+    }
     return queries;
 }
 
