@@ -1,0 +1,164 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""128-row prompt projections and four alternating B32 TP exchanges per post."""
+
+from pathlib import Path
+
+import ttnn
+
+from .collective import _grid
+
+KERNELS = Path(__file__).parent / "kernels"
+
+
+def _workers():
+    return _grid(0, 0, 9, 9)
+
+
+def _cb(index, count, fp=False):
+    dtype = ttnn.float32 if fp else ttnn.bfloat16
+    size = 4096 if fp else 2048
+    desc = ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=size)
+    return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
+
+
+def _ring(collective, kernels, cbs):
+    if collective.batch != 32:
+        raise ValueError("Prompt TP requires the full-tile ring")
+    pool = collective.pool
+    mesh = collective.mesh
+    all_cores = _workers().merge(_grid(10, 0, 10, 3))
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 6, 7, 8)]
+    base = pool.buf.buffer_address()
+    gate = ttnn.get_global_semaphore_address(pool.sem)
+    coords = [c.x + (c.y << 8) for c in pool.targets]
+    desc = ttnn.MeshProgramDescriptor()
+    for rank in range(4):
+        program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
+        rt = program.kernels[1].runtime_args
+        for i in range(84):
+            row = rt[i % 10][i // 10]
+            row[10] = base
+            row[11], row[12] = coords[:2]
+            row[13] = rank
+            row[15], row[16] = coords[2:]
+        corners = list(rt[0][0])[6:8]
+        for helper, core in enumerate(pool.helpers):
+            link = helper % 2
+            sender = helper < 2
+            args = ttnn.RuntimeArgs()
+            args[core.x][core.y] = [
+                base + rank * collective.payload,
+                gate,
+                coords[link],
+                coords[link + 2],
+                link,
+                *corners,
+            ]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KERNELS / "prompt_sender.cpp"),
+                core_ranges=_grid(core.x, core.y, core.x, core.y),
+                compile_time_args=[collective.chunk],
+                defines=[("SENDER", str(int(sender)))],
+                runtime_args=args,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+            )
+            program.kernels = [*program.kernels, kernel]
+            if sender:
+                fabric = []
+                for delta in (1, -1):
+                    fabric.append(1)
+                    fabric.extend(
+                        ttnn.setup_fabric_connection(
+                            mesh_device=mesh,
+                            src_fabric_node_id=mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, rank)),
+                            dst_fabric_node_id=mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, (rank + delta) % 4)),
+                            link_idx=link,
+                            program_descriptor=program,
+                            worker_core=core,
+                        )
+                    )
+                program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
+        coord = ttnn.MeshCoordinate(0, rank)
+        desc[ttnn.MeshCoordinateRange(coord, coord)] = program
+    return desc
+
+
+def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings):
+    post = collective is not None
+    if width not in (40, 81, 84):
+        raise ValueError("Expected TP4 Mamba, attention, or output projection")
+    if (ids is None) != (embeddings is None):
+        raise ValueError("Token ids and the embedding shards must be supplied together")
+    cbs = [_cb(2, 128 if post else 336), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4)]
+    if post:
+        cbs.extend([_cb(34, 4), _cb(35, 4)])
+    else:
+        cbs.extend(
+            [_cb(0, 7), _cb(1, 1), _cb(7, 12, True), _cb(8, 1, True), _cb(9, 4, True), _cb(33, 1, True), _cb(50, 4)]
+        )
+    flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32")]
+    if post:
+        flags.append(("POST", "1"))
+        if weight is None:
+            flags.append(("PARTIAL_ONLY", "1"))
+    if ids is not None:
+        flags.append(("EMBED", "1"))
+        cbs.append(_cb(10, 2))
+
+    def xy(i):
+        c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i))
+        return c.x + (c.y << 8)
+
+    args = [x, weight, extra, 0, output, xy(0), xy(9)] + [0] * 6 + [ids, 0, 0] + (embeddings or [])
+    address = [a.buffer_address() if isinstance(a, ttnn.Tensor) else a or 0 for a in args]
+    rt = ttnn.RuntimeArgs()
+    for i in range(100):
+        rt[i % 10][i // 10] = [i, *address]
+    compute = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    if not post:
+        for i in (7, 8, 9, 33):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute.unpack_to_dest_mode = modes
+    cfg = {
+        "reader": ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+        ),
+        "writer": ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+        ),
+        "compute": compute,
+    }
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / f"prompt_{name}.cpp"),
+            core_ranges=_workers(),
+            defines=flags,
+            compile_time_args=[xy(i) for i in range(10)] if name == "writer" else [],
+            runtime_args=rt,
+            config=config,
+        )
+        for name, config in cfg.items()
+    ]
+    if post:
+        desc = _ring(collective, kernels, cbs)
+    else:
+        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in range(2)]
+        desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
+    ttnn.generic_op([a for a in args if isinstance(a, ttnn.Tensor) and a is not output] + [output], desc)
+    return output
+
+
+def project(mesh, x, layer, output, ids=None, embeddings=None):
+    """Normalize and multiply 128 token rows by one input projection."""
+    return _run(mesh, x, layer["up"], layer["gamma"], output, layer["width"], None, ids, embeddings)
+
+
+def post(mesh, x, mixed, layer, output, collective, ids=None, embeddings=None):
+    """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
+    return _run(mesh, x, None if layer is None else layer["down"], mixed, output, 84, collective, ids, embeddings)

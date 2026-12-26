@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#define PROJECTION_ONLY 1
+#include "fabric.hpp"
+
+#ifndef POST
+inline void normalize(uint32_t core) {
+    if (core < 84) {
+        cb_wait_front(49, 4);
+    }
+    barrier(core);
+    // Preserve the decoder's 12 groups of 7 feature tiles per row.
+    if (core < 48) {
+        cb_reserve_back(0, 7);
+        for (uint32_t k = 0; k < 7; ++k) {
+            noc_async_read(
+                peer_addr((core % 12) * 7 + k, get_read_ptr(49) + (core / 12) * 2048),
+                get_write_ptr(0) + k * 2048,
+                2048);
+        }
+        noc_async_read_barrier();
+        cb_push_back(0, 7);
+        cb_wait_front(33, 1);
+    }
+    barrier(core);
+    if (core < 4) {
+        cb_reserve_back(7, 12);
+        for (uint32_t i = 0; i < 12; ++i) {
+            noc_async_read(peer_addr(core * 12 + i, get_read_ptr(33)), get_write_ptr(7) + i * 4096, 4096);
+        }
+        noc_async_read_barrier();
+        cb_push_back(7, 12);
+        cb_wait_front(8, 1);
+    }
+    barrier(core);
+    if (core < 48) {
+        cb_pop_front(33, 1);
+    }
+    if (core < 84) {
+        cb_reserve_back(9, 4);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t row = (core + i) % 4;
+            noc_async_read(peer_addr(row, get_read_ptr(8)), get_write_ptr(9) + row * 4096, 4096);
+        }
+        noc_async_read_barrier();
+        cb_push_back(9, 4);
+    }
+}
+#endif
+
+template <uint32_t cb, uint32_t cols>
+inline void gather(uint32_t core) {
+    if (core < cols) {
+        cb_wait_front(cb, 4);
+    }
+    barrier(core);
+    if (core < WIDTH) {
+        cb_reserve_back(2, cols * 4);
+        for (uint32_t i = 0; i < cols; ++i) {
+            const uint32_t peer = (core + i) % cols;
+            noc_async_read(peer_addr(peer, get_read_ptr(cb)), get_write_ptr(2) + peer * 8192, 8192);
+        }
+        noc_async_read_barrier();
+        cb_push_back(2, cols * 4);
+    }
+    if (core < cols) {
+        cb_pop_front(cb, 4);
+    }
+}
+
+#ifdef POST
+inline uint64_t helper(uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 255, xy >> 8, addr); }
+
+inline void exchange_row(uint32_t core, uint32_t row) {
+    // All outgoing packets originate at the even helper pair. The
+    // alternation only changes where remote receive slots reside.
+    constexpr uint32_t payload = 42 * 2048;
+    const uint32_t link = core / 42;
+    const uint32_t sender = get_arg_val<uint32_t>(11 + link);
+    const uint32_t target = row % 2 ? get_arg_val<uint32_t>(15 + link) : sender;
+    const uint32_t slots = get_arg_val<uint32_t>(10) + (core % 42) * 2048;
+    const uint32_t rank = get_arg_val<uint32_t>(13);
+    cb_wait_front(6, 1);
+    noc_async_write(get_read_ptr(6), helper(sender, slots + rank * payload), 2048);
+    noc_async_write_barrier();
+    cb_pop_front(6, 1);
+    noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
+    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore((row % 2 ? 2 : 7) + link));
+    noc_semaphore_wait(ready, 1);
+    noc_semaphore_set(ready, 0);
+    cb_reserve_back(34, 4);
+    for (uint32_t peer = 0; peer < 4; ++peer) {
+        noc_async_read(
+            helper(peer == rank ? sender : target, slots + peer * payload), get_write_ptr(34) + 2048 * peer, 2048);
+    }
+    noc_async_read_barrier();
+    cb_push_back(34, 4);
+}
+#endif
+
+void kernel_main() {
+    const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef POST
+#ifndef PARTIAL_ONLY
+    gather<49, 32>(core);
+#endif
+    if (core >= 84) {
+        return;
+    }
+    for (uint32_t row = 0; row < 4; ++row) {
+        exchange_row(core, row);
+    }
+#else
+    normalize(core);
+    gather<50, 84>(core);
+    if (core < 4) {
+        cb_pop_front(8, 1);
+    }
+    if (core >= WIDTH) {
+        return;
+    }
+#endif
+    const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
+    cb_wait_front(6, 4);
+    for (uint32_t r = 0; r < 4; ++r) {
+        noc_async_write_page(r * WIDTH + core, out, get_read_ptr(6) + r * 2048);
+    }
+    noc_async_write_barrier();
+    cb_pop_front(6, 4);
+}

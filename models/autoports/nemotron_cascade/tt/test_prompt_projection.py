@@ -1,0 +1,137 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Validate contiguous prompt projections and TP against the four B32 blocks."""
+
+import argparse
+import statistics
+import time
+
+import torch
+
+import ttnn
+
+from .collective import Collective, CollectivePool
+from .layer import Weights, check, run, upload
+from .model import host_tensor, load_layer
+from .prompt_projection import post, project
+
+
+def benchmark(mesh, fn, name):
+    fn()
+    ttnn.synchronize_device(mesh)
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        for _ in range(12):
+            fn()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    times = []
+    try:
+        for _ in range(7):
+            start = time.perf_counter()
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            times.append((time.perf_counter() - start) * 1e6 / 12)
+    finally:
+        ttnn.release_trace(mesh, trace)
+    print(f"{name} T128 median us {statistics.median(times):.3f} samples={times}", flush=True)
+
+
+def shards(tensor):
+    return torch.stack([ttnn.to_torch(t).reshape(128, -1).float() for t in ttnn.get_device_tensors(tensor)])
+
+
+def exercise(mesh, args):
+    torch.manual_seed(1435)
+    weights = Weights()
+    gold = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
+    collective = Collective(mesh, 32, CollectivePool(mesh))
+    embeddings = []
+    if args.embed:
+        for part in weights["backbone.embeddings.weight"].chunk(8):
+            embeddings.append(ttnn.to_device(host_tensor(mesh, part.reshape(-1, 32).clone()), mesh))
+            ttnn.synchronize_device(mesh)
+    for idx, kind in [(0, "M"), (5, "*")]:
+        layer = load_layer(mesh, weights, idx, kind, 1)
+        x_host = gold["hidden"][idx].bfloat16()
+        x = upload(mesh, x_host)
+        embed = {}
+        if idx == 0 and embeddings:
+            ids = ttnn.to_device(host_tensor(mesh, gold["tokens"].reshape(4, 32).int()), mesh)
+            embed = dict(ids=ids, embeddings=embeddings)
+            x = embeddings[0]
+        width = layer["width"]
+        projected = upload(mesh, torch.zeros(4, 128, width * 32), True)
+        residual = upload(mesh, torch.zeros(4, 128, 2688), True)
+        if "project" in args.cases:
+
+            def first():
+                project(mesh, x, layer, projected, **embed)
+
+            print(f"project {kind}", flush=True)
+            first()
+            actual = shards(projected)
+            gamma, w = weights.layer(idx)
+            norm = torch.nn.functional.rms_norm(x_host.float(), (2688,), gamma.float(), 1e-5)
+            matrix = shards_matrix(layer["up"], 2688)
+            check(actual, norm @ matrix)
+            for block, part in enumerate(x_host.split(32)):
+                short = upload(mesh, torch.zeros(4, 32, width * 32), True)
+                run(mesh, 32, "PROJECTION_ONLY", width, upload(mesh, part), layer["gamma"], layer["up"], None, short)
+                ref = torch.stack([ttnn.to_torch(t).reshape(32, -1) for t in ttnn.get_device_tensors(short)])
+                torch.testing.assert_close(actual[:, block * 32 : (block + 1) * 32], ref.float(), atol=0, rtol=0)
+            if args.benchmark:
+                benchmark(mesh, first, f"project {kind}")
+            assert torch.equal(actual, shards(projected))
+        for case in ("direct", "post"):
+            if case not in args.cases or (case == "direct" and idx != 0):
+                continue
+            direct = case == "direct"
+            raw = torch.randn(4, 128, 2688 if direct else 1024, dtype=torch.bfloat16)
+            mixed = upload(mesh, raw, True)
+            partial = raw.float() if direct else (raw.float() @ shards_matrix(layer["down"], 1024))
+            want = partial[0].clone()
+            for i in (1, 2, 3):
+                want += partial[i]
+            want = (want + x_host.float()).bfloat16().float()
+
+            def last():
+                post(mesh, x, mixed, None if direct else layer, residual, collective, **embed)
+
+            print(f"{case} {kind}", flush=True)
+            last()
+            got = shards(residual)
+            check(got[0], want)
+            if direct:
+                torch.testing.assert_close(got[0], want, atol=0, rtol=0)
+            assert torch.equal(got, got[:1].expand_as(got))
+            if args.benchmark:
+                benchmark(mesh, last, f"{case} {kind}")
+            else:
+                last()
+            assert torch.equal(got, shards(residual))
+
+
+def shards_matrix(tensor, k):
+    return torch.stack([ttnn.to_torch(t).reshape(k, -1).float() for t in ttnn.get_device_tensors(tensor)])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--cases", nargs="+", choices=["project", "post", "direct"], default=["project", "post", "direct"]
+    )
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--embed", action="store_true")
+    args = parser.parse_args()
+    torch.set_num_threads(3)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        trace_region_size=32000000,
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+    )
+    try:
+        exercise(mesh, args)
+    finally:
+        ttnn.close_mesh_device(mesh)
