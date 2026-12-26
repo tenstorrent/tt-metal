@@ -43,7 +43,7 @@ def close(name, a, b):
     kl, top1 = metrics.compare(b, a)
     d = np.abs(a - b).max(1) / np.abs(b).max(1)
     print(f"RES {name}: KL mean {np.mean(kl):.2e} max {np.max(kl):.2e}, top-1 {100 * np.mean(top1):.1f} %, largest difference of a logit, median {np.median(d):.1e}", flush=True)
-    check(name, np.isfinite(a).all() and np.mean(kl) < 0.02)
+    check(name, np.isfinite(a).all() and np.mean(kl) < 0.02 and np.mean(top1) >= 0.9)  # the logits of a few layers are so flat that KL alone sees nothing
 
 
 def main(layers, text, a):
