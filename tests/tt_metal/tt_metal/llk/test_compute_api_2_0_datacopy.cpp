@@ -15,9 +15,10 @@
 // tiles where the compute side is BLOCKED or one compute thread faces BLOCKED DM threads, and one tile per wait and
 // pop through the tile forms everywhere else.
 // Blackhole2_0: the same cases on Blackhole silicon, minus what Gen1 host validation rejects: more than one thread per
-// kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _relu / _l1acc cases are
-// Quasar-only for now (not yet run on Blackhole).
-// _relu / _l1acc: S2 with the pack features: ReLU (negatives -> 0) and L1 accumulation (each section packed twice,
+// kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _l1acc case is Quasar-only for
+// now (not yet run on Blackhole).
+// _relu / _l1acc: S2 with the pack features: ReLU (negatives -> 0 in the first half of the tiles; the second half is
+// packed after a plain pack_init, which turns the ReLU off) and L1 accumulation (each section packed twice,
 // out = 2 x in).
 // _loop: S2 through a compute self-loop DFB (compute -> compute: in -> compute -> mid -> compute -> out), mid one
 // section deep so it wraps every section. _scratch: S2 (two sections) copied out of a compute Scratchpad the unpack
@@ -180,7 +181,8 @@ std::vector<CopyCase> copy_cases() {
 std::vector<CopyCase> bh_copy_cases() {
     std::vector<CopyCase> cases;
     for (const CopyCase& c : copy_cases()) {
-        if (c.family < 0 && c.s != 7 && c.variant == 0 && !c.loop && !c.scratch) {  // (also drops S7_*_mix)
+        if (c.family < 0 && c.s != 7 && (c.variant == 0 || c.variant == 20) && !c.loop &&
+            !c.scratch) {  // (also drops S7_*_mix)
             cases.push_back(c);
         }
     }
@@ -439,8 +441,9 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
                 }
                 want = t;
             }
-            for (std::uint16_t& v : want) {
-                if (c.variant == 20 && (v & 0x8000)) {
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                std::uint16_t& v = want[i];
+                if (c.variant == 20 && i < want.size() / 2 && (v & 0x8000)) {
                     v = 0;  // ReLU
                 } else if (c.variant == 21) {
                     v = float_to_bf16(2.0f * bf16_to_float(v));  // exact: a doubling

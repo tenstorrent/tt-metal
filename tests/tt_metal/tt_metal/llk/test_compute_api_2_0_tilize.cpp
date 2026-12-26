@@ -12,6 +12,7 @@
 // pack_untilize_src_to_dest_block (unpack, copy and pack in one call). _rt<n>_off<k>: one pack_untilize_dest_block
 // packs n tile rows (block_rt_dim) from Dest tile 2 * k (both Dest offsets are k). _idx: every tile row is reserved
 // (untilize_src: and waited for) at once and each block is picked by the block op's input / output tile index.
+// _relu: the untilize init's packer ReLU (negatives -> 0).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -32,6 +33,7 @@ struct TilizeCase {
     std::uint32_t off = 0;    // untilize only: tile_dst_ct_offset and tile_dst_rt_offset
     bool src = false;         // untilize only, Blackhole: pack_untilize_src_to_dest_block
     bool at_once = false;  // untilize only: one reserve (src: and one wait) for all rows; tile indices pick the block
+    bool relu = false;     // untilize only: the init's Relu::Zero
 };
 
 std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
@@ -48,7 +50,8 @@ std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
     }
     return std::string(op) + "_b" + std::to_string(c.block) + (c.untilize ? "_f" + std::to_string(c.full) : "") +
            format + (c.entry > 1 ? "_e" + std::to_string(c.entry) : "") +
-           (c.rt > 1 ? "_rt" + std::to_string(c.rt) + "_off" + std::to_string(c.off) : "") + (c.at_once ? "_idx" : "");
+           (c.rt > 1 ? "_rt" + std::to_string(c.rt) + "_off" + std::to_string(c.off) : "") + (c.at_once ? "_idx" : "") +
+           (c.relu ? "_relu" : "");
 }
 
 constexpr std::uint32_t ROWS = 2;  // tile rows
@@ -72,9 +75,9 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
     io.fp32_l1 = c.fp32_l1;
     const std::uint32_t h = c.fp32_l1 ? 2 : 1;  // uint16 halves per element
     io.entry_tiles = c.entry;
-    std::uint32_t op = 0;  // kernel op: 0 tilize, 1 untilize, 2 untilize from L1; + 4: all rows at once
+    std::uint32_t op = 0;  // kernel op: 0 tilize, 1 untilize, 2 untilize from L1; + 4: all rows at once; + 8: ReLU
     if (c.untilize) {
-        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0);
+        op = (c.src ? 2 : 1) + (c.at_once ? 4 : 0) + (c.relu ? 8 : 0);
     }
     io.ct_args = {
         {"op", op},
@@ -100,7 +103,8 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
                 if (c.untilize) {
                     const std::uint32_t src =
                         untilize_in_tile(c, row / 32, col / 32) * TILE_ELEMS + tile_elem(row % 32, col % 32);
-                    want[rm * h + k] = in[src * h + k];
+                    const std::uint16_t v = in[src * h + k];
+                    want[rm * h + k] = c.relu && (v & 0x8000) ? 0 : v;  // ReLU cases are Float16_b
                 } else {
                     want[tiled * h + k] = in[rm * h + k];
                 }
@@ -124,6 +128,7 @@ std::vector<TilizeCase> tilize_cases() {
         {true, 4, 4, true, 1, true},
         {true, 2, 4, false, 1, false, 2, 1},
         {.untilize = true, .block = 2, .full = 4, .fp32 = false, .at_once = true},
+        {.untilize = true, .block = 2, .full = 4, .fp32 = false, .relu = true},
     };
 }
 
@@ -144,6 +149,7 @@ std::vector<TilizeCase> bh_tilize_cases() {
         cases.push_back({.untilize = true, .block = block, .full = full, .fp32 = false, .src = true});
     }
     cases.push_back({.untilize = true, .block = 2, .full = 4, .fp32 = false, .src = true, .at_once = true});
+    cases.push_back({.untilize = true, .block = 2, .full = 4, .fp32 = false, .src = true, .relu = true});
     // Float32 in and out at a 32-bit Dest: tilize_block's 32-bit branch (the input is unpacked straight to Dest).
     // Blackhole only: the Quasar tilize takes Float16_b input.
     cases.push_back({.untilize = false, .block = 4, .full = 4, .fp32 = true, .fp32_l1 = true});

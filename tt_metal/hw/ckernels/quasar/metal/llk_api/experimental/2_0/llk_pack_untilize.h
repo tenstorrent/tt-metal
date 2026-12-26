@@ -14,7 +14,9 @@
 
 /**
  * @brief Init for untilizing `block_ct_dim`-tile blocks of a `full_ct_dim`-tile-wide row: Pack0 descriptor at
- * `l1_base`, packer formats (L1 accumulation off), MOP. Full 32x32 tiles; no narrow_row / dense / partial rows.
+ * `l1_base`, packer formats (L1 accumulation off), ReLU (zero) or none, MOP. Full 32x32 tiles; no narrow_row / dense /
+ * partial rows.
+ * @tparam relu_zero: true = packer ReLU (max(x, 0)), false = none.
  */
 template <
     ckernel::experimental::LLKMemDescriptor OUT_DESC,
@@ -23,7 +25,8 @@ template <
     std::uint32_t full_ct_dim = block_ct_dim,
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
-    bool dense = false>
+    bool dense = false,
+    bool relu_zero = false>
 __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_base = 0) {
     static_assert(
         !narrow_row && !dense && row_num_datums == TILE_C_DIM,
@@ -40,7 +43,8 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
         OUT_DESC.shape, l1_base, static_cast<std::uint32_t>(OUT_DESC.format));
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
-        qd::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(), ckernel::ReluConfig::none());
+        qd::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(),
+        relu_zero ? ckernel::ReluConfig::zero() : ckernel::ReluConfig::none());
     // _llk_pack_hw_configure_ turned L1 accumulation off
     _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, OUT_DESC.shape, OUT_DESC.format);
     qd::tdma_guard_set_base<qd::PACK0>(l1_base);

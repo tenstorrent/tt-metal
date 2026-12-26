@@ -13,7 +13,8 @@
 // is a whole number of sections, so the block divides the full dim), mode: 0 = one run, 6 = three runs of 3, 5, 3
 // sections, re-init between, 7 = two DFB pairs (in0 -> out0 then in1 -> out1, num_tiles / 2 each), 12 = early return by
 // runtime arg skip: 1 = before compute_kernel_hw_startup, 2 = right after it, 3 = after one copied + packed section,
-// inside a second section after its copy; 0 = one run. 20 = one run packed with ReLU (pack_init<Relu::Zero>), 21 = one
+// inside a second section after its copy; 0 = one run. 20 = two runs of num_tiles / 2, the first packed with ReLU
+// (pack_init<Relu::Zero>), the second after a plain pack_init, 21 = one
 // run with each section packed twice to the same output tiles, the second time with L1 accumulation on (out = 2 x in).
 // 40 = one run through the tile forms (copy_src_to_dest_tile / copy_direct_to_dest_tile and pack_tile per tile).
 // Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 42 = one run that
@@ -138,11 +139,7 @@ void copy_sections(DfbIn& in, DfbOut& out) {
     } else {
         copy_init(in.template front<In>());
     }
-#ifdef ARCH_QUASAR  // packer ReLU is Quasar-only in 2.0 (Blackhole skips mode 20)
     ex::pack_init<RELU ? ex::Relu::Zero : ex::Relu::None>(out.template back<Out>());
-#else
-    ex::pack_init(out.template back<Out>());
-#endif
     for (std::uint32_t i = 0; i < NumTiles / TPS; ++i) {
         copy_section<TPS, In, Out, L1_ACC>(in, out);
     }
@@ -258,7 +255,8 @@ void kernel_main() {
         }
 #endif
     } else if constexpr (MODE == 20) {
-        copy_sections<num_tiles, In0, Out0, /*RELU=*/true>(in0, out0);
+        copy_sections<num_tiles / 2, In0, Out0, /*RELU=*/true>(in0, out0);
+        copy_sections<num_tiles / 2, In0, Out0>(in0, out0);  // its pack_init turns the ReLU off again
     } else if constexpr (MODE == 21) {
         copy_sections<num_tiles, In0, Out0, /*RELU=*/false, /*L1_ACC=*/true>(in0, out0);
     } else {

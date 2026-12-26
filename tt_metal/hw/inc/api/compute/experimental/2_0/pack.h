@@ -17,7 +17,8 @@
 namespace ckernel {
 namespace experimental {
 
-// Packer ReLU applied by pack_init's packer config: None, or Zero (max(x, 0)). Zero is Quasar only.
+// Packer ReLU a pack / untilize init programs: None, or Zero (max(x, 0)). The legacy pack_relu_config is sticky state
+// beside the inits; here every pack / untilize init programs the ReLU of its op, on both architectures.
 enum class Relu : std::uint8_t { None, Zero };
 
 namespace detail {
@@ -43,11 +44,12 @@ constexpr void pack_check() {
  * base, so one init serves every back() of the ring. Re-init when another op ran in between (Quasar rule) and before
  * packing to a different output: pack uses one fixed buffer descriptor, so the last pack_init picks the output base.
  * No uninit. Float16_b, or Float32 at a 32-bit Dest. Restores the pass-through packer edge mask if a reduce_init
- * programmed one. Blackhole: relu must be None.
+ * programmed one. Blackhole: programs the packer ReLU `relu` (the legacy pack_relu_config(ReluConfig::zero() / none())
+ * before the pack), so the ReLU of an earlier init never carries into this one.
  *
  * | Param Type | Name                | Description                                       | Type        | Valid Range        | Required |
  * |------------|---------------------|---------------------------------------------------|-------------|--------------------|----------|
- * | Template   | relu                | Packer ReLU                                       | Relu        | None, Zero (Quasar) | False    |
+ * | Template   | relu                | Packer ReLU                                       | Relu        | None, Zero         | False    |
  * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, Float32 (32-bit Dest) | True |
  * | Function   | out                 | Output operand (e.g. DataflowBuffer::back)        | LLKOperand  | N/A                | True     |
  */

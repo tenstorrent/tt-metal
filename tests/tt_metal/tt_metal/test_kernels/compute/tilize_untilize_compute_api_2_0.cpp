@@ -5,9 +5,9 @@
 // 2.0 tilize / untilize (Quasar and Blackhole) with only the id-free 2.0 compute API.
 // Compile-time args: op (kind in bits 0-1: 0 = tilize, 1 = untilize, 2 = untilize from L1, Blackhole; + 4, untilize:
 // every tile row is reserved (from L1: and waited for) at once and each block is picked by the block op's tile
-// indices), rows (tile rows), block, full (row width in tiles), entry (tiles per DFB entry; divides block, so DFB
-// counts are tiles / entry), rt (untilize: tile rows per call; divides rows), off (untilize: Dest offset, used as both
-// tile_dst_ct_offset and tile_dst_rt_offset).
+// indices; + 8, untilize: packed with ReLU, the init's Relu::Zero), rows (tile rows), block, full (row width in tiles),
+// entry (tiles per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize: tile rows per call;
+// divides rows), off (untilize: Dest offset, used as both tile_dst_ct_offset and tile_dst_rt_offset).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
 //     tilize_block self-syncs Dest. With entry > 1 all tile rows are waited for at once and each is picked by
 //     tilize_block's tile indices (row r starts at tile r * block).
@@ -38,6 +38,7 @@ void kernel_main() {
     using Out = LLKOperandFrom<dfb::out0>;
     constexpr std::uint32_t op = get_arg(args::op) & 3;
     constexpr bool at_once = (get_arg(args::op) & 4) != 0;
+    constexpr ex::Relu relu = (get_arg(args::op) & 8) != 0 ? ex::Relu::Zero : ex::Relu::None;
     constexpr std::uint32_t rows = get_arg(args::rows);
     constexpr std::uint32_t block = get_arg(args::block);
     constexpr std::uint32_t full = get_arg(args::full);
@@ -76,7 +77,14 @@ void kernel_main() {
         ex::tilize_uninit(in.template front<In>(), out.template back<Out>());
     } else if constexpr (op == 1) {
         copy_init(in.template front<In>());
-        ex::pack_untilize_dest_init<block, full>(out.template back<Out>());
+        ex::pack_untilize_dest_init<
+            block,
+            full,
+            false /*diagonal*/,
+            false /*narrow_row*/,
+            TILE_C_DIM /*row_num_datums*/,
+            false /*dense*/,
+            relu>(out.template back<Out>());
         if constexpr (at_once) {
             out.reserve_back(rows * full / entry);
         }
@@ -113,7 +121,7 @@ void kernel_main() {
         ex::pack_untilize_uninit(out.template back<Out>());
     } else {
 #ifndef ARCH_QUASAR  // pack_untilize_src_to_dest_* is Blackhole-only
-        ex::pack_untilize_src_to_dest_init<block, full>(in.template front<In>(), out.template back<Out>());
+        ex::pack_untilize_src_to_dest_init<block, full, relu>(in.template front<In>(), out.template back<Out>());
         if constexpr (at_once) {
             in.wait_front(rows * full / entry);
             out.reserve_back(rows * full / entry);

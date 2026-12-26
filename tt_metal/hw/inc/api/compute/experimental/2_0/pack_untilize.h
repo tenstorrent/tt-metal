@@ -8,6 +8,7 @@
 #include "api/compute/common_globals.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
+#include "api/compute/experimental/2_0/pack.h"  // Relu
 #include "experimental/2_0/llk_formats.h"  // per-arch operand legality (llk_*_format)
 
 #ifdef TRISC_MATH
@@ -32,6 +33,7 @@ namespace detail {
 template <
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim,
+    Relu relu,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
@@ -67,8 +69,14 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
     // untilize dest-offset registers (all inside llk_pack_untilize_init).
     MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
     PACK(
-        (llk_pack_untilize_init<LLKOperand<OutFormat, OutShape>::descriptor, DST_ACCUM_MODE, block_ct_dim, full_ct_dim>(
-            out.l1_address)));
+        (llk_pack_untilize_init < LLKOperand<OutFormat, OutShape>::descriptor,
+         DST_ACCUM_MODE,
+         block_ct_dim,
+         full_ct_dim,
+         false /*narrow_row*/,
+         TILE_C_DIM /*row_num_datums*/,
+         false /*dense*/,
+         relu == Relu::Zero > (out.l1_address)));
 }
 
 template <
@@ -132,10 +140,12 @@ ALWI void pack_untilize_block(
  * Quasar: not exercised by a Quasar test yet (the Quasar tests untilize from Dest with pack_untilize_dest_*).
  * The block form writes one contiguous row-major region: bind out's DFB BLOCKED or 1:1, since a multi-thread STRIDED
  * binding gives stride_tiles > 1.
+ * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize).
  *
  * | Param Type | Name                     | Description                               | Type       | Valid Range | Required |
  * |------------|--------------------------|-------------------------------------------|------------|-------------|----------|
  * | Template   | block_ct_dim/full_ct_dim | Block width / full input width in tiles   | uint32_t   |             | False    |
+ * | Template   | relu                     | Packer ReLU                               | Relu       | None, Zero  | False    |
  * | Function   | in                       | Input operand (tilized; format+geometry)  | LLKOperand |             | True     |
  * | Function   | out                      | Output operand (row-major destination)    | LLKOperand |             | True     |
  */
@@ -143,12 +153,13 @@ ALWI void pack_untilize_block(
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
+    Relu relu = Relu::None,
     DataFormat InFormat,
     TensorShape InShape,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out) {
-    detail::pack_untilize_init<block_ct_dim, full_ct_dim>(in, out);
+    detail::pack_untilize_init<block_ct_dim, full_ct_dim, relu>(in, out);
 }
 
 // clang-format off
@@ -198,6 +209,8 @@ ALWI void pack_untilize_src_to_dest_block(
  * Quasar: programs a Pack0 buffer descriptor at out's base, the packer input format (Float32 with a 32-bit Dest),
  * L1 accumulation off, and the untilize strides + MOP. out's base is the DFB ring base, so one init serves every
  * back() of the ring. Re-init when another op ran in between (Quasar rule). 32x32 tiles; formats as pack_init.
+ * Programs the packer ReLU `relu`, as pack_init does (legacy: pack_relu_config before the untilize), so an untilize
+ * can apply the ReLU and the ReLU of an earlier init never carries into this one.
  *
  * | Param Type | Name          | Description                                       | Type       | Valid Range               | Required              |
  * |------------|---------------|---------------------------------------------------|------------|---------------------------|-----------------------|
@@ -207,6 +220,7 @@ ALWI void pack_untilize_src_to_dest_block(
  * | Template   | narrow_row    | Whether the provided input is narrow              | bool       | true/false                | False                 |
  * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1; <= 16 if narrow_row | False                 |
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
+ * | Template   | relu          | Packer ReLU                                       | Relu       | None, Zero                | False (default None)  |
  * | Function   | out           | Output operand (row-major destination; format+geometry) | LLKOperand |                     | True                  |
  */
 // clang-format on
@@ -217,6 +231,7 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false,
+    Relu relu = Relu::None,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
@@ -226,14 +241,15 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_init: full_ct_dim must be a positive multiple of block_ct_dim.");
     MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
-    PACK((llk_pack_untilize_init<
-          LLKOperand<OutFormat, OutShape>::descriptor,
-          DST_ACCUM_MODE,
-          block_ct_dim,
-          full_ct_dim,
-          narrow_row,
-          row_num_datums,
-          dense>(out.l1_address)));
+    PACK(
+        (llk_pack_untilize_init < LLKOperand<OutFormat, OutShape>::descriptor,
+         DST_ACCUM_MODE,
+         block_ct_dim,
+         full_ct_dim,
+         narrow_row,
+         row_num_datums,
+         dense,
+         relu == Relu::Zero > (out.l1_address)));
 }
 
 // clang-format off
