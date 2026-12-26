@@ -12,15 +12,17 @@ from helpers.constraints import (
 )
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
-from helpers.golden_generators import (
-    DataCopyGolden,
-    PackGolden,
-    get_golden_generator,
-    quantize_mx_tensor_chunked,
-    saturate_integer,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    FoldLayout,
+    PackEffects,
+    get_golden,
 )
+from helpers.golden_generators import PackGolden
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
+    DataCopyType,
     DestAccumulation,
     DestSync,
     PackerReluType,
@@ -43,7 +45,11 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (  # generate_stimuli_w_tile_dimensions
     generate_stimuli,
 )
-from helpers.test_config import BootMode
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -276,7 +282,6 @@ def test_pack_quasar(
     if pack_block_tiles is not None:
         # One block per DEST section, so block packs reach the section capacity.
         num_blocks, tiles_in_block = tile_cnt_A // pack_block_tiles, pack_block_tiles
-    # Same method as test_pack.py for original ReLu testing and threshold tolerance issue
     unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
     data_formats = infer_data_formats(
         input_format=formats.input_format,
@@ -291,61 +296,52 @@ def test_pack_quasar(
         intermediate_format=data_formats.pack_src,
     )
 
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
     if not is_perf:
-        # HW flow with relu: unpack input -> dest -> apply relu in pack_src
-        # space -> pack to output (one MX quantization, block scale derived at pack
-        # time from post-relu values). DataCopyGolden, given an MX output format,
-        # does a pre-relu MxInt4 quantization that HW doesn't do. That extra
-        # quantization can shift values across the relu threshold, producing
-        # divergence from HW that grows with threshold-relu (most visible for
-        # MxFp4 -> MxInt4 + MaxThresholdRelu). For MX outputs we route through
-        # pack_src instead and apply the single output MX quantization ourselves
-        # after relu. Signed integer -> UInt8 outputs also route through pack_src and
-        # apply the UInt8 conversion after relu, which runs before the packer format
-        # conversion.
-
-        generate_golden = get_golden_generator(DataCopyGolden)
-        signed_integer_to_uint8 = (
-            formats.output_format == DataFormat.UInt8
-            and data_formats.pack_src in (DataFormat.Int8, DataFormat.Int32)
+        skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if not is_perf and should_compute_direct_golden():
+        # The kernel copies through SrcA unless it unpacks straight to Dest.
+        golden = get_golden(
+            DataCopySpec(None if unpack_to_dest else DataCopyType.A2D), QUASAR
         )
-        datacopy_out_format = (
-            data_formats.pack_src
-            if formats.output_format.is_mx_format() or signed_integer_to_uint8
-            else formats.output_format
-        )
-        golden_tensor = generate_golden(
-            src_A,
-            datacopy_out_format,
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
             num_faces=num_faces,
             face_r_dim=tile_shape.face_r_dim,
-            input_dimensions=input_dimensions,
-            input_format=formats.input_format,
-            tile_shape=tile_shape,
         )
-
-        # THCON_PACKER<n>_RELU_THRESHOLD has to be a +ve number, so use the mean magnitude
+        # THCON_PACKER<n>_RELU_THRESHOLD has to be a +ve number, so use the
+        # mean magnitude of the input.
         tensor_average = (
-            torch.mean(torch.abs(golden_tensor)).item()
+            torch.mean(torch.abs(src_A.float())).item()
             if not formats.output_format.is_integer()
             else 0.0
         )
-
         relu_config = PackGolden.generate_relu_config(
             relu_type,
             relu_threshold=tensor_average,
             intermediate_format=data_formats.pack_src,
         )
-
-        golden_tensor = PackGolden.apply_relu(
-            golden_tensor,
-            relu_config,
-            data_formats.pack_src,
+        golden_tensor = golden.run(
+            stimuli_A,
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            # A Float32 input does not name its own register family, so a
+            # 16-bit Dest needs the format the harness configured.
+            dest_format=(
+                None if dest_acc == DestAccumulation.Yes else data_formats.unpack_A_dst
+            ),
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            layout=FoldLayout(),
+            pack=PackEffects(relu_type=relu_type, relu_threshold=tensor_average),
         )
-
-        if signed_integer_to_uint8:
-            golden_tensor = saturate_integer(golden_tensor, formats.output_format)
-
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
@@ -372,9 +368,9 @@ def test_pack_quasar(
             ),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
@@ -388,13 +384,6 @@ def test_pack_quasar(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
-
-    # Single output MX quantization, after relu — matches HW's pack-time
-    # block-scale derivation from post-relu values.
-    if not is_perf and formats.output_format.is_mx_format():
-        golden_tensor = quantize_mx_tensor_chunked(
-            golden_tensor.to(torch.bfloat16), formats.output_format
-        )
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -410,45 +399,13 @@ def test_pack_quasar(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    test_passed = passed_test(
+    assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
         print_errors=False,
         tile_shape=tile_shape,
-    )
-
-    # Same method as test_pack.py for original ReLu testing and threshold tolerance issue
-    # Could be adjusted to have Golden model HW behaviour for pack ReLu activation which applies ReLu on datum format in dst and then converts to output format
-    # Check issue/request: https://github.com/tenstorrent/tt-llk/issues/1391
-    if (
-        not test_passed
-        and relu_type
-        in [
-            PackerReluType.MinThresholdRelu,
-            PackerReluType.MaxThresholdRelu,
-        ]
-        and PackGolden.is_relu_threshold_tolerance_issue(
-            golden_tensor,
-            res_tensor,
-            relu_config,
-            data_formats.pack_src,
-            # MxInt4's lattice step is 0.25 * block_scale, so values that
-            # disagree across a threshold can sit ~0.5 apart while still both
-            # being "near the threshold" relative to the format's resolution.
-            # The default rtol/atol of 0.01 is calibrated for finer-precision
-            # formats (Bfp8_b etc.) and misses these legitimate near-threshold
-            # flips for MxInt4. Use the format's tolerance entries.
-            **(
-                {"atol": 0.5, "rtol": 0.35}
-                if formats.output_format == DataFormat.MxInt4
-                else {}
-            ),
-        )
-    ):
-        test_passed = True
-
-    assert test_passed, "Assert against golden failed"
+    ), "Assert against golden failed"
 
 
 def generate_pack_block_combinations():
