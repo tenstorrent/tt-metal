@@ -27,6 +27,9 @@ struct alignas(32) Packet {
 };
 struct alignas(32) Scratch {
     Packet here, result, peers[64];
+#ifdef SAMPLE_GROUPS
+    uint32_t group_max[N / 16];
+#endif
     uint64_t hist[64], merged[64][64];
     uint64_t weight[N];
     uint32_t keys[N];
@@ -51,6 +54,23 @@ static_assert(__builtin_offsetof(Scratch, merged) % 32 == 0);
 static_assert(__builtin_offsetof(Scratch, params) % 32 == 0);
 static_assert(__builtin_offsetof(Scratch, ids) % 32 == 0);
 static_assert(__builtin_offsetof(Scratch, tiles) % 32 == 0);
+
+// A face row stays contiguous in sharded and dense input. Cache its
+// maximum during argmax. Later scans can discard the whole row as soon
+// as its maximum falls strictly below the current cutoff.
+#ifdef SAMPLE_GROUPS
+constexpr uint32_t span = 16;
+#else
+constexpr uint32_t span = N;
+#endif
+
+inline bool below(volatile Scratch* s, uint32_t block, uint32_t key) {
+#ifdef SAMPLE_GROUPS
+    return s->group_max[block / span] < key;
+#else
+    return false;
+#endif
+}
 
 inline uint32_t x(uint32_t i) { return get_arg_val<uint32_t>(8 + i % 8) & 255; }
 inline uint32_t y(uint32_t i) { return get_arg_val<uint32_t>(8 + i / 8) >> 8; }
@@ -172,16 +192,26 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
 #endif
     mark(s, 3);
     uint32_t best = 0, token = 0;
-    for (uint32_t i = 0; i < N; ++i) {
+    for (uint32_t block = 0; block < N; block += span) {
+        uint32_t peak = 0, position = 0;
+        for (uint32_t i = block; i < block + span; ++i) {
 #ifdef SHARD_VOCAB
-        const uint32_t key = ordered(raw[(i >> 5) * 1024 + ((i >> 4) & 1) * 256 + (i & 15)]);
+            const uint32_t key = ordered(raw[(i >> 5) * 1024 + ((i >> 4) & 1) * 256 + (i & 15)]);
 #else
-        const uint32_t key = ordered(data[i]);
+            const uint32_t key = ordered(data[i]);
 #endif
-        s->keys[i] = key;
-        if (key > best) {
-            best = key;
-            token = i;
+            s->keys[i] = key;
+            if (key > peak) {
+                peak = key;
+                position = i;
+            }
+        }
+#ifdef SAMPLE_GROUPS
+        s->group_max[block / span] = peak;
+#endif
+        if (peak > best) {
+            best = peak;
+            token = position;
         }
     }
     mark(s, 4);
@@ -304,11 +334,16 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         } else
 #endif
         {
-            for (uint32_t i = 0; i < N; ++i) {
-                uint32_t key = s->keys[i];
-                if ((key & mask) == prefix) {
-                    const uint32_t bin = (key >> shift) & (bins - 1);
-                    s->hist[bin] += s->weight[i];
+            for (uint32_t block = 0; block < N; block += span) {
+                if (below(s, block, prefix)) {
+                    continue;
+                }
+                for (uint32_t i = block; i < block + span; ++i) {
+                    uint32_t key = s->keys[i];
+                    if ((key & mask) == prefix) {
+                        const uint32_t bin = (key >> shift) & (bins - 1);
+                        s->hist[bin] += s->weight[i];
+                    }
                 }
             }
         }
@@ -417,18 +452,23 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     if (!near_peak)
 #endif
     {
-        for (uint32_t i = 0; i < N; ++i) {
-            uint32_t key = s->keys[i];
+        for (uint32_t block = 0; block < N; block += span) {
+            if (below(s, block, prefix)) {
+                continue;
+            }
+            for (uint32_t i = block; i < block + span; ++i) {
+                uint32_t key = s->keys[i];
 #ifdef COUNT_KEYS
-            if (counted && key >= prefix) {
-                s->weight[i] = key == peak_key ? (uint64_t(1) << 40) : score(key);
-            }
+                if (counted && key >= prefix) {
+                    s->weight[i] = key == peak_key ? (uint64_t(1) << 40) : score(key);
+                }
 #endif
-            if (key > prefix) {
-                mass += s->weight[i];
-            }
-            if (key == prefix) {
-                ++ties;
+                if (key > prefix) {
+                    mass += s->weight[i];
+                }
+                if (key == prefix) {
+                    ++ties;
+                }
             }
         }
     }
@@ -486,20 +526,30 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     if (core == s->result.owner) {
         uint64_t draw_mass = s->result.mass;
         uint32_t take = s->result.count;
-        for (uint32_t i = 0; i < N; ++i) {
-            uint32_t key = s->keys[i];
-            if (key < prefix || (key == prefix && !take)) {
+        bool found = false;
+        for (uint32_t block = 0; block < N; block += span) {
+            if (below(s, block, prefix)) {
                 continue;
             }
-            if (key == prefix) {
-                --take;
+            for (uint32_t i = block; i < block + span; ++i) {
+                uint32_t key = s->keys[i];
+                if (key < prefix || (key == prefix && !take)) {
+                    continue;
+                }
+                if (key == prefix) {
+                    --take;
+                }
+                if (draw_mass < s->weight[i]) {
+                    s->here.token = offset + core * N + i;
+                    noc_async_write(addr(&s->here), peer(0, addr(&s->result)), sizeof(Packet));
+                    found = true;
+                    break;
+                }
+                draw_mass -= s->weight[i];
             }
-            if (draw_mass < s->weight[i]) {
-                s->here.token = offset + core * N + i;
-                noc_async_write(addr(&s->here), peer(0, addr(&s->result)), sizeof(Packet));
+            if (found) {
                 break;
             }
-            draw_mass -= s->weight[i];
         }
     }
     barrier(core);

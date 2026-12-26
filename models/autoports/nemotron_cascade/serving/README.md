@@ -1516,3 +1516,25 @@ generator, actual 0.376 h device shared with the main run ledger.
   descriptors across sites with ordinary and split expert writers.
   `tt.collective --readback-sweep` checks each rank before capture
   and after each set of 100 traced pairs, five sets per point.
+
+### Skip impossible groups in the sampler
+
+* 14:34:40–14:36:24 UTC, estimate 0.13 h through device tests,
+  0.029 h host. In a 256-row agentic sample at the card settings,
+  grouping 16 consecutive scores decreased the mean worst worker
+  singleton check from 512 to 148 keys per shard worker or from
+  2,048 to 324 keys per row worker. Non-singleton final selection
+  examines an estimated 51 or 82 keys instead of 512 or 2,048.
+  This estimate uses the BF16 logits and their top 512 exponentials.
+  All agentic estimated boundaries fit, while 12/128 short rows
+  exceeded the estimate's range. The device algorithm has no cap.
+  At 6–12 cycles per key for two 2,048-key scans, about 18–36 µs
+  per lane is exposed before accounting for the overhead of caching
+  maxima. Expected saving 2–8 µs B1, 10–24 µs B16 on agentic rows.
+* `CASCADE_SAMPLE_GROUPS=1,2,4,6,8,16` records each group's maximum
+  with argmax. A group strictly below a scan's lower bound cannot
+  contribute to its histogram, ties or retained mass. The original
+  order of all viable IDs is preserved. All 36 SFPI builds passed.
+  Against the ungrouped CPU simulation, both counted and row-table
+  paths matched all 4,096 random rows exactly. The agentic and
+  stress fixture matched the independent oracle on all 272 cases.

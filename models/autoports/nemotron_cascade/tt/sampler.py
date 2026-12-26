@@ -87,6 +87,9 @@ class Sampler:
         self.singleton_bound = {int(b) for b in os.getenv("CASCADE_SINGLETON_BOUND", "").split(",") if b}
         if not self.singleton_bound.issubset((1, 2, 4, 6, 8, 16)):
             raise ValueError("CASCADE_SINGLETON_BOUND expects a subset of 1,2,4,6,8,16")
+        self.groups = {int(b) for b in os.getenv("CASCADE_SAMPLE_GROUPS", "").split(",") if b}
+        if not self.groups.issubset((1, 2, 4, 6, 8, 16)):
+            raise ValueError("Unsupported grouped sampling batch")
         self.counted = os.getenv("CASCADE_COUNT_KEYS", "0") == "1"
         self.near_peak = os.getenv("CASCADE_NEAR_PEAK", "0") == "1"
         self.narrow = os.getenv("CASCADE_NARROW_SAMPLER", "1") == "1"
@@ -240,6 +243,8 @@ class Sampler:
             rt[i % 8][i // 8] = [i, *args]
         sharded = (self.shard_vocab and batch == 1) or pair
         defines = [("BATCH_SIZE", str(batch))]
+        if batch in self.groups:
+            defines.append(("SAMPLE_GROUPS", "1"))
         if sharded:
             defines.append(("SHARD_VOCAB", "1"))
         if self.timing is not None:

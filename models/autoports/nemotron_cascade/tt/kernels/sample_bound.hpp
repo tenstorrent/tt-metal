@@ -21,10 +21,15 @@ inline bool certify_peak(uint32_t core, volatile Scratch* s, uint32_t best, int3
     const uint32_t cut = tail_key(max_q);
     uint64_t mass = uint64_t(N) << 17;
     if (best > cut) {
-        for (uint32_t i = 0; i < N; ++i) {
-            const uint32_t key = s->keys[i];
-            if (key > cut) {
-                mass += weight(key, max_q, scale, s->lut);
+        for (uint32_t block = 0; block < N; block += span) {
+            if (below(s, block, cut + 1)) {
+                continue;
+            }
+            for (uint32_t i = block; i < block + span; ++i) {
+                const uint32_t key = s->keys[i];
+                if (key > cut) {
+                    mass += weight(key, max_q, scale, s->lut);
+                }
             }
         }
     }
