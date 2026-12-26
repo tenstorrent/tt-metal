@@ -20,9 +20,67 @@ class ModelOptimizations:
         # self.bfp4_mlp = "Qwen3-VL-32B" in model_name
 
 
+VISION_PRECISIONS = ("demo", "full")
+
+
+def vision_optimizations(precision, depth, model_name):
+    """(optimizations, weight dtype) to pass to VisionModelArgs / DropInVisionTransformer for a vision precision.
+
+    demo: DecodersPrecision.accuracy with BFP8 default weights, as demo.py.
+    full: BF16 weights, activations and attention inputs, HiFi4 for the QKV/SDPA/WO matmuls; pass
+          vision_precision="full" to VisionModelArgs as well (it raises the formats the modules choose themselves).
+    """
+    from models.tt_transformers.tt.model_config import DecodersPrecision, MathFidelitySetting
+    from models.tt_transformers.tt.model_config import ModelOptimizations as DecoderOptimizations
+    from models.tt_transformers.tt.model_config import OpGroup, PrecisionSetting, TensorGroup
+
+    assert precision in VISION_PRECISIONS, f"vision precision {precision!r} not in {VISION_PRECISIONS}"
+    if precision == "demo":
+        return DecodersPrecision.accuracy(depth, model_name), ttnn.bfloat8_b
+    hifi4 = MathFidelitySetting.HIFI4
+    conf = DecoderOptimizations(
+        {
+            "TensorPrecision": {
+                TensorGroup.WQKV: PrecisionSetting.BF16,
+                TensorGroup.KV_CACHE: PrecisionSetting.BF16,
+                TensorGroup.WO: PrecisionSetting.BF16,
+                TensorGroup.ACTIVATION: PrecisionSetting.BF16,
+            },
+            "OpFidelity": {
+                OpGroup.LI_QKV_DECODE: hifi4,
+                OpGroup.LI_QKV_PREFILL: hifi4,
+                OpGroup.SDPA_DECODE: hifi4,
+                OpGroup.SDPA_PREFILL: hifi4,
+                OpGroup.LI_O_DECODE: hifi4,
+                OpGroup.LI_O_PREFILL: hifi4,
+            },
+        }
+    )
+    opt = DecodersPrecision(depth, model_name, conf)
+    opt.__name__ = "accuracy+vision_full"
+    return opt, ttnn.bfloat16
+
+
 class VisionModelArgs(ModelArgs):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, vision_precision="demo", mask_padding=True, **kwargs):
+        """vision_precision: "demo" keeps the block formats the vision modules hard-code (BFP8 QKV / MLP weights and
+        attention inputs, LayerNorm without fp32 accumulation, HiFi2/fp16-acc MLP and mergers). "full" raises all of
+        them to BF16 / HiFi4 with fp32 accumulation; use it with vision_optimizations("full", ...).
+        mask_padding: the tower pads each image's patch sequence; mask the padded keys in attention (HF attends only
+        within the image)."""
         super().__init__(*args, **kwargs)
+        assert (
+            vision_precision in VISION_PRECISIONS
+        ), f"vision_precision {vision_precision!r} not in {VISION_PRECISIONS}"
+        self.vision_precision = vision_precision
+        full = vision_precision == "full"
+        # formats the vision modules would otherwise hard-code as block floats
+        self.vision_bfp8_dtype = ttnn.bfloat16 if full else ttnn.bfloat8_b
+        self.vision_bfp4_dtype = ttnn.bfloat16 if full else ttnn.bfloat4_b
+        self.vision_layernorm_fp32_acc = full
+        self.vision_mask_padding = mask_padding
+        if full:
+            self.compute_kernel_config_hifi2_fp16 = self.compute_kernel_config_hifi4
 
         # Core dimensions from HF config
         self.dim = self.hf_config.vision_config.hidden_size
