@@ -178,7 +178,27 @@ Built, 16 rows, ms per step without the sampler, blocks of every row contiguous 
 
 Accuracy, before -> after, same 5443 positions (test_decode_model.py acc, 2048 steps): KL mean 0.00258 -> 0.00240, p95 0.00552 -> 0.00573, top-1
 98.92 -> 98.97 %; served (test_served_accuracy.py, 2790 positions): 0.00206 -> 0.00210, 0.00397 -> 0.00395, 99.18 -> 99.25 %. p95 is a little
-above the 0.0055 of the program before; resampled over the text, the difference is within the noise.
+above the 0.0055 of the program before; resampled over the text, the difference is within the noise. At 8K to 32K (test_long_accuracy.py, one
+text, 2080 positions, both runs with the same prefill): KL mean 0.00135 -> 0.00145 (95 % interval of the difference +0.00002 to +0.00018, blocks
+of 32 positions), p95 0.00551 -> 0.00597 (-0.0002 to +0.0012), top-1 99.09 -> 99.09 %. So a small loss is measurable there. Not
+separated: the products in halves and the cubic exp (relative error 1e-4).
+
+What separates 16 rows from the DRAM floor, worked out from the times above and the probe's rates, not measured part by part (7594f94443e):
+
+| ms | 131K, contiguous / random blocks | 1M, contiguous / random blocks |
+|---|---|---|
+| floor: weights 13.8 + KV 15.2 / 116.6 at 512 GB/s | 29.0 / 29.0 | 130.4 / 130.4 |
+| the rest of the step that no read hides, taken as the gap at 4K | 1.6 / 1.9 | 1.6 / 1.9 |
+| KV slower than 512 GB/s: remainder | 0.6 / 1.8 | 18.7 / 11.1 |
+| KV rate that this means, GB/s | 491 / 459 | 441 / 468 |
+| KV rate of the probe, GB/s (32 blocks per row and core) | 502 / 470 | 502 / 470 |
+| step | 31.3 / 32.7 | 150.7 / 143.3 |
+
+With random blocks the program reads as fast as the probe: the loss is banks and NoC. With contiguous blocks at 1M it is 16 ms slower than the
+probe predicts, cause unknown; the time test repeats 256 blocks, and a core stays on one bank for 128 blocks where the probe has 32.
+
+Fault found on the way (four groups, 7 of 24 trials wrong on bringup): masked tokens were multiplied by 0 after the exp, and inf * 0 = NaN. Tokens
+outside a row's range must be written as 0. That the inf came from a tail block read while another core rewrote it is inferred.
 
 KV reads alone (tests/probe/kv_seq.py: 64 cores, 16 users, the program's order), GB/s with contiguous / random blocks: NoC0 only 371 / 387;
 every second block over NoC1, 4 packets in flight (as before) 424 / 444, 8 in flight 402 / 441; the NoC with fewer in flight, 4 packets
