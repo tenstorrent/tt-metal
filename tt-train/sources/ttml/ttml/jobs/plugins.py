@@ -145,11 +145,12 @@ def registered_components() -> dict[str, list[str]]:
 
     from .data import dataset_provider_names
     from .model import model_provider_names
-    from .presets import presets
+    from .presets import presets, trainable_models
     from .strategies import sft, strategy_names
 
     return {
         "strategies": strategy_names(),
+        "trainable_models": [model.id for model in trainable_models()],
         "model_providers": model_provider_names(),
         "dataset_providers": dataset_provider_names(),
         "losses": sft.loss_names(),

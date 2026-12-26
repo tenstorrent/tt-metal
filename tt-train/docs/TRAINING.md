@@ -212,18 +212,17 @@ transformer_config: {max_sequence_length: 512}
 
 `ttml.jobs.registered_components()` lists what a config can name once the plug-ins are loaded.
 
-## Presets
+## Trainable models and presets
 
-A preset is how to train a model on a kind of hardware with a method: the part of the config that depends on those
-and not on the job (the mesh and its parallelism, the implementation and runner, the precision), and the limits it was
-run at. A job (the data, the hyperparameters, the run length, validation and checkpoints) is laid over it:
+Each trainable model is registered separately (under `tt-train/configs/training_models/` or via
+`ttml.jobs.register_trainable_model(path_or_mapping)`) so `ttml.jobs` and training servers keep track of every model
+offered as trainable:
 
 ```yaml
-# tt-train/configs/training_presets/llama_3_1_8b/p150_lora.yaml
-preset:
-  name: llama-3.1-8b/p150-lora
-  models: [meta-llama/Llama-3.1-8B-Instruct, meta-llama/Llama-3.1-8B]
-  hf_config:                        # what the limits depend on in the models' config.json
+# tt-train/configs/training_models/llama_3_1_8b_instruct.yaml
+model:
+  id: meta-llama/Llama-3.1-8B-Instruct
+  hf_config:                        # what the limits depend on in the model's config.json
     model_type: llama
     hidden_size: 4096
     intermediate_size: 14336
@@ -232,6 +231,17 @@ preset:
     num_key_value_heads: 8
     vocab_size: 128256
     tie_word_embeddings: false
+```
+
+A preset binds one registered trainable model to a strategy, device type, method, tested limits, device mesh, and
+optional component configuration — decoupled from `train.py`'s `training_config` / `transformer_config` layout:
+
+```yaml
+# tt-train/configs/training_presets/llama_3_1_8b_instruct/sft_p150_lora_1k.yaml
+preset:
+  name: llama-3.1-8b-instruct/sft-p150-lora-1k
+  model: meta-llama/Llama-3.1-8B-Instruct
+  strategy: sft
   device_type: p150
   method: lora                      # lora: sft_config.lora is set; full: every weight trains
   limits:                           # the largest job it was run at
@@ -245,39 +255,41 @@ components:
 ```
 
 ```bash
+python -m ttml.jobs --list-models
 python -m ttml.jobs --list-presets
-python -m ttml.jobs --preset llama-3.1-8b/p150-lora job.yaml
+python -m ttml.jobs --preset llama-3.1-8b-instruct/sft-p150-lora-1k job.yaml
 ```
 
-A preset has three top-level blocks — decoupled from `train.py`'s `training_config` / `transformer_config` layout:
+A preset has three top-level blocks:
 
-- `preset`: identity, covered models (`models`, optional `hf_config`), `device_type`, `method` (`lora` or `full`),
-  optional `strategy` (default `sft`), and tested `limits`.
+- `preset`: `name` (reflecting model, strategy, device, method, and limits), `model` (a registered trainable model id),
+  optional `strategy` (default `sft`), `device_type`, `method` (`lora` or `full`), and tested `limits`.
 - `device`: mesh and parallelism (`mesh_shape`, `enable_ddp`, `enable_fsdp`, `enable_tp`, ...).
-- `components`: optional pinned component implementations and execution settings:
+- `components`: optional pinned component implementations and execution settings (each built-in or external):
   - `model`: `provider`, `model_type`, `runner_type`, `embedding_placement`, `reduce_dtype`, `options`;
   - `optimizer`: `type`, `master_dtype`, `options` (merged at key level so the job still sets hyperparameters like `lr`);
   - `loss`: `type`, `options`.
 
 `ttml.jobs.apply_preset(name, job)` translates the preset onto a job config with no device, before anything is
-downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset doesn't cover, whose
-method isn't the preset's, or that is longer or wider than its limits. `find_presets(model, device_type, method)` finds
-the presets for a deployment, which is how a training server picks one.
+downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset's trainable model doesn't
+cover, whose method isn't the preset's, or that is longer or wider than its limits.
+`find_presets(model, device_type, method)` finds the presets for a deployment, which is how a training server picks one.
 
-A preset covers the hub ids in its `models`, and a local directory whose `config.json` has every value its optional
-`hf_config` lists: a copy of one of those models, or a fine-tune of one, such as a `ttml.jobs.export` directory.
-The limits depend on the architecture and its sizes, not on the name. A hub id it doesn't name isn't looked up: nothing
-is downloaded before the job is accepted.
+A registered trainable model covers its hub `id`, and a local directory whose `config.json` has every value its optional
+`hf_config` lists: a copy of that model, or a fine-tune of it, such as a `ttml.jobs.export` directory.
+The limits depend on the architecture and its sizes, not on the name. A hub id that isn't registered isn't looked up:
+nothing is downloaded before the job is accepted.
 
-The built-in presets are the files under `tt-train/configs/training_presets`; a plug-in registers its own with
-`ttml.jobs.register_preset(path_or_mapping)`. `tests/e2e/test_training_presets.py` runs every built-in preset of
+The built-in models live under `tt-train/configs/training_models` and built-in presets under
+`tt-train/configs/training_presets`; a plug-in registers its own with `ttml.jobs.register_trainable_model(...)` and
+`ttml.jobs.register_preset(...)`. `tests/e2e/test_training_presets.py` runs every built-in preset of
 the machine's device types (`TT_TRAINING_DEVICE_TYPE=p150`) at its limits, and checks that the validation loss falls
-and that the preset's `hf_config` is its model's: what a preset's limits claim is what it ran.
+and that the model's `hf_config` matches its checkpoint: what a preset's limits claim is what it ran.
 
 | Preset | Mesh | Limits (sequence, tokens a device) |
 |---|---|---|
-| `llama-3.1-8b/p150-lora`, `p300-lora`, `p300x2-lora` | one chip | 1024, 2048 |
-| `llama-3.1-8b/p300x2-full` | 4 chips, FSDP | 1024, 1024 |
+| `llama-3.1-8b-instruct/sft-p150-lora-1k`, `sft-p300-lora-1k`, `sft-p300x2-lora-1k` | one chip | 1024, 2048 |
+| `llama-3.1-8b-instruct/sft-p300x2-full-1k` | 4 chips, FSDP | 1024, 1024 |
 
 All of them run `memory_efficient` (gradient checkpointing).
 

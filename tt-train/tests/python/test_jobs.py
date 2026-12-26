@@ -1223,6 +1223,7 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
 
     assert set(registered_components()) == {
         "strategies",
+        "trainable_models",
         "model_providers",
         "dataset_providers",
         "losses",

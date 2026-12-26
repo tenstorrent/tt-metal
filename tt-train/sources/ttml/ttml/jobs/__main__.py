@@ -21,7 +21,7 @@ import sys
 from collections.abc import Mapping
 from typing import Optional, Sequence
 
-from . import JobCallback, TrainingJob, apply_preset, load_plugins, presets
+from . import JobCallback, TrainingJob, apply_preset, load_plugins, presets, trainable_models
 from .config import _load_yaml_file
 
 
@@ -109,6 +109,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "config", nargs="?", help="YAML file in train.py's layout, with a strategy block (ttml.jobs.config)"
     )
     parser.add_argument("--preset", default=None, help="lay the config, a job, over this registered preset")
+    parser.add_argument("--list-models", action="store_true", help="list the registered trainable models and exit")
     parser.add_argument("--list-presets", action="store_true", help="list the registered presets and exit")
     parser.add_argument(
         "--max-steps", type=int, default=None, help="override training_config.max_steps (and drop num_epochs)"
@@ -123,17 +124,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     load_plugins(args.plugin)
+    if args.list_models:
+        for model in trainable_models():
+            print(f"{model.id} ({model.source})")
+        return 0
     if args.list_presets:
         for preset in presets():
             limits = preset.limits
             print(
-                f"{preset.name}: {preset.method} on {preset.device_type}, {', '.join(preset.models)}; up to "
+                f"{preset.name}: {preset.strategy}/{preset.method} on {preset.device_type}, {preset.model_id}; up to "
                 f"{limits.max_sequence_length} tokens a sequence, {limits.max_tokens_per_device} a device "
                 f"({preset.source})"
             )
         return 0
     if args.config is None:
-        parser.error("a config is needed, unless --list-presets")
+        parser.error("a config is needed, unless --list-presets or --list-models")
     config = load_config(args.config, args.max_steps, args.output_dir)
     if args.preset is not None:
         config = apply_preset(args.preset, config)
