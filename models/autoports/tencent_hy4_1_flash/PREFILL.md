@@ -365,6 +365,61 @@ others, prompts of 4097 to 8192 tokens, a prompt that is joined by a second user
 P4 and P5 touch different kernels and can work at the same time; 3 and 5 both change the shuffles' files and the chain, so 5 is merged onto 3. If only two items can be had: 1 and 2 for long
 prompts; 3 is the only one that also helps prompts of 512 and 2048 tokens.
 
+### Paths in the served prefill kernels that no judged test has taken (26.12. 21:55Z, read by P4, P5 and me independently; nothing changed)
+
+No kernel counts its paths today, so "taken" is concluded from the prompts that have run. From now on every new path has a counter, and a test fails if it stays at 0.
+"p_paths" = tests/test_p_prompt.py on 125cdc9e685 (tt/prefill and p_* as in the evals' candidate), queued 22:00Z; its limits, set before: short prompts and the repeated token as always
+(prefilled within 0.05 nats of forced, repeats bit for bit), own_* one read, mean KL to fp32 at most 0.02 and shown beside the runs with 2048-token edges.
+
+| # | Where | Path | Input that takes it | Test |
+|---|---|---|---|---|
+| **Ordinary inputs, never judged** | | | | |
+| 1 | p_d2_a/b, p_d3_j/s | chunk of 128 or 512 far behind the start: second portion of scores from token 27,648 (128) and 39,936 (512), rows over 250 groups with other half sizes | short new turn behind a long cached prefix | p_paths: 100 and 400 tokens behind 32,768; 99 and 195 behind 130,560 and 130,304 |
+| 2 | p_d1_b | the chunk's page-table entries lie across a 64-byte line | 2048 chunk that starts at an edge of 6400 to 7936, and so every 8192 tokens; never when a prompt is read from 0 | p_paths: starts 6400, 7168, 7936 |
+| 3 | all stages | chunk with 1 to 64 real tokens (one or two tile rows; the shortest judged one had 77) | prompt under 65 tokens, or a few tokens past an edge | p_paths: prompts of 6, 10, 21; 8 tokens behind 1024 |
+| 4 | p_d3_j/s | a chip without any group for a row that has tokens | prompt of 2 to 13 tokens | p_paths: 6 and 10 |
+| 5 | p_k_a/b | 128 tokens with a half window before them (8 rows) | cached prefix of 256 and up to 128 new tokens | p_paths: 380 from 256 |
+| 6 | p_d1_b | unfinished group on chip 1 | 135 tokens | p_paths: 135 |
+| **Run, but only repeats were compared** | | | | |
+| 7 | p_d2 | later portions in 2048 chunks, exactly full portion, members without a tile, wrap of the score ring; clearing between passes | prompts over 36,864 | p_paths: 130,304 of own_131k, against fp32 |
+| 8 | all of p_d* | behind 131,072 | long1m has run to 1,047,808 (its last chunk of 2048 ends exactly at the end of the tables), but fp32 judged decode on the state it left, not the state | none possible against fp32; test_long for sense |
+| **Unusual inputs** | | | | |
+| 9 | Prefill.take, all stages | chunks of 128 and 512 where 2048 would pass the end of the tables (start from 1,046,784) | context filled to its last 1,792 tokens | choice: test_p_take, host. Boards: not written; repeated page table as test_spec_end, last 400 tokens prefilled against forced |
+| 10 | p_x_work/out/c | fewer tasks than workers; an expert cut in 22 parts (largest seen 1531 of 2048 tokens) | one token over and over | p_paths: "same" 120 and 2100 |
+| 11 | p_d2 keep_best, p_d2_m | equal scores at a chip's cut and at the cut over all chips | the same | p_paths: "same" 2100 has them where a row has over 511 groups before it |
+| 12 | p_d3_j | joined list over 4080 groups: several packets of masks | perhaps near 1M (most seen 1,730) | P5: made-up lists in test_p_dsa3 |
+| 13 | p_d2 cut | scores outside the intervals (under -32, from 32 on) | not known | host test only |
+| 14 | p_g_top_c | equal keys at 16th and 17th expert; fewer than 16 keys above 0 | the first about once in 4096 tokens and layer; the second by no text (at least 499 above 0) | host test with planted keys, to be written |
+| 15 | p_x_add | one contribution of 2 or more leaves the grid that makes sums independent of the order | not seen (largest sum 0.85) | test_p_experts with scaled inputs |
+| 16 | p_d1_b | page-table read past the slot's page (start from 1,040,384): 64 bytes that nobody uses | 1M | run by long1m |
+| **Waits, taken or not: unknown without a counter** | | | | |
+| 17 | p_s_tx, p_s_rd | ring full, 8 reads under way, no free slot | probably every 2048 chunk | counter comes with item 3 of the plan |
+| 18 | p_x_out | inbox full, row tried again | nearly certain at 2048; 128 and 512 unknown | counter with the next change of the experts |
+| 19 | p_x_read, p_x_serve | ring full, three requests under way | probably always | the same |
+| 20 | p_g_top | reader core waits until its row has been fetched by all | unknown | the same |
+
+Found nothing: p_m* and p_b* (no branch on data), the cut last row of the window ring (judged with 1500 and 3150 tokens), the experts' lists (ids and counts fit at 2048 even if all
+tokens want one expert; the list of tasks has room for 1788, at most 512 + 32,768 / 96 = 853 come).
+
+### The chunk of 128 tokens once more: where the rest of the 66 ms could come from (26.12., on paper)
+
+66.3 ms counted up, 62.4 in the whole model. Floor 35: the DRAM reads 395 of 512 experts a layer, and that is 30.7 of it. No layout changes that. Of the 31 above it:
+
+| What | Has now, ms | Can give, ms | Hours | Basis |
+|---|---|---|---|---|
+| Last token in the chunk instead of a decode step behind it | 7.6 + 0.4 change of program, outside the chunk | about 5: layer 41 whole (about 1.7), norm, head and sampler (about 1, not measured) come in | 4 | the prompt of 128 fits a chunk of 128 with its last token |
+| Matmuls: weights in batches | 12.3, floor of this grid 5.0 | 1.5 to 2 | 2.5 | P4 |
+| Matmuls: weights read during the stage before | the same | at most 2.4 (all their reading), partly the same time as the batches | 2 on top | DRAM idles in shuffles, boundaries and sliding attention, and L1 is mostly free at 128 tokens |
+| Matmuls on 8 of 11 grid columns | the same | 2.2, at most 6.8 | over 3 | P4 |
+| Experts: before the first and behind the last read | 4.9 | 1 to 2, unknown | - | reading runs at 86 % of the DRAM; about 120 us a layer lie outside it |
+| About 1050 programs a chunk | 1.3 between them, more in their starts and stragglers | 1 with everything merged that touches | - | 0.18 ms gaps in 151 programs |
+| Boundary beside both shuffles | 6.6 | 0.2 | in the plan | P4's edge model |
+| Sparse attention, choice of experts, sliding attention | 9.8 | 1 to 2 | - | many short waits, no large one |
+
+**Result: no large piece is hidden.** The largest single one is not in the chunk but behind it: the last token's decode step. With it and the batches the first token at 128/128 would come
+after about 76 instead of 83 ms. It would give the same 5 ms at any prompt length, and first tokens would then come from prefill's kernels, so it needs the KL check of its own. Below 83 ms
+nothing is asked for (the tier's limit is 278), so it stays behind the long prompts.
+
 ### What waits for prefill, in order of expected gain per hour (2026-12-26 15:38)
 
 All gains are expected unless marked as measured; ms per 2048 chunk. Hours: work left, without waiting for boards. "Bound": not an expected gain (added 16:15).
