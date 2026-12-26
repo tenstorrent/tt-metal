@@ -19,12 +19,18 @@ else:
     from streaming import streamed_block
 
 
-def cases(path, side, suffix):
+def cases(path, side, suffix, candidate_stop=False):
     for i, line in enumerate(path.read_text().splitlines()):
         sample = json.loads(line)
         if len(sample["native"]) != sample["prompt_tokens"]:
             raise ValueError(f"Prompt usage mismatch for record {i}")
         if side and sample["side"] != side:
+            continue
+        if candidate_stop:
+            generated = sample["generated_ids"]
+            if len(generated) + 1 != sample["completion_tokens"]:
+                raise ValueError("Expected all completion IDs except one candidate stop")
+            yield i, "retokenized_stop", sample["native"] + generated, sample
             continue
         if suffix:
             generated = sample.get("generated_ids")
@@ -82,7 +88,7 @@ def summarize(logits, tokens, suffix, eos):
 
 
 @torch.inference_mode()
-def probe(weights, path, output, side=None, suffix=False):
+def probe(weights, path, output, side=None, suffix=False, candidate_stop=False):
     started_at = time.monotonic()
     eos = json.loads((weights / "generation_config.json").read_text())["eos_token_id"]
     eos = [eos] if isinstance(eos, int) else list(eos)
@@ -90,7 +96,7 @@ def probe(weights, path, output, side=None, suffix=False):
     inputs = {}
     labels = {}
     ranges = {}
-    for i, form, ids, sample in cases(path, side, suffix):
+    for i, form, ids, sample in cases(path, side, suffix, candidate_stop):
         if sample["eos"] != eos:
             raise ValueError("EOS mismatch with checkpoint")
         tokens = torch.tensor(ids, dtype=torch.int64)
@@ -163,11 +169,17 @@ def main():
     parser.add_argument("cases", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--side", choices=("user", "agent"))
-    parser.add_argument("--suffix", action="store_true")
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument("--suffix", action="store_true")
+    window.add_argument(
+        "--candidate-stop",
+        action="store_true",
+        help="Predict the final ID given the reconstructed completion before a single stop",
+    )
     parser.add_argument("--threads", type=int, default=3)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
-    probe(args.weights, args.cases, args.output, args.side, args.suffix)
+    probe(args.weights, args.cases, args.output, args.side, args.suffix, args.candidate_stop)
 
 
 if __name__ == "__main__":
