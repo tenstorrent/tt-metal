@@ -305,7 +305,7 @@ def create_sharded_memory_config_(
             raise RuntimeError("Invalid core_grid type")
 
         grid_coord_1 = ttnn.CoreCoord(core_grid[0].x - 1, core_grid[0].y - 1)
-        grid_coord_2 = ttnn.CoreCoord(core_grid[1].x - 1, core_grid[0].y)
+        grid_coord_2 = ttnn.CoreCoord(core_grid[1].x - 1, core_grid[0].y + core_grid[1].y - 1)
         shard_grid = ttnn.CoreRangeSet(
             {
                 ttnn.CoreRange(ttnn.CoreCoord(0, 0), grid_coord_1),
