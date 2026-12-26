@@ -22,7 +22,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 
-from ttml.jobs import register_model_provider, register_preset
+from ttml.jobs import register_model_provider, register_preset, register_trainable_model
 from ttml.jobs.verify import main, verify_model
 from ttml.models import Llama
 
@@ -69,19 +69,25 @@ def fp32_dir(hf_dir, tmp_path_factory):
 
 
 @pytest.fixture
-def registries():
-    """The presets, model providers, losses, and loaded plug-ins as the test found them, afterwards."""
+def registries(hf_dir):
+    """The trainable models, presets, model providers, losses, and loaded plug-ins as the test found them."""
     presets = importlib.import_module("ttml.jobs.presets")
     model_mod = importlib.import_module("ttml.jobs.model")
     plugins_mod = importlib.import_module("ttml.jobs.plugins")
     sft_mod = importlib.import_module("ttml.jobs.strategies.sft")
     presets._load_builtins()
+    saved_models = dict(presets._MODELS)
+    saved_models_loaded = presets._builtin_models_loaded
     saved_presets = dict(presets._PRESETS)
     saved_loaded_flag = presets._builtins_loaded
     saved_providers = dict(model_mod._MODEL_PROVIDERS._factories)
     saved_plugins = dict(plugins_mod._loaded)
     saved_losses = dict(sft_mod._LOSSES._factories)
+    register_trainable_model({"id": str(hf_dir)})
     yield
+    presets._MODELS.clear()
+    presets._MODELS.update(saved_models)
+    presets._builtin_models_loaded = saved_models_loaded
     presets._PRESETS.clear()
     presets._PRESETS.update(saved_presets)
     presets._builtins_loaded = saved_loaded_flag
@@ -147,7 +153,7 @@ def test_the_presets_of_the_model_are_checked(hf_dir, registries):
             {
                 "preset": {
                     "name": name,
-                    "models": [str(hf_dir)],
+                    "model": str(hf_dir),
                     "device_type": "p150",
                     "method": "lora",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -170,17 +176,17 @@ def test_the_presets_of_the_model_are_checked(hf_dir, registries):
 
 
 def test_a_presets_hf_config_must_be_the_checkpoints(hf_dir, registries):
-    """A preset names the model's hub id; its hf_config, what covers local copies of the model, is checked against
-    the checkpoint. Without a model name, the presets are the ones whose hf_config the checkpoint has."""
+    """A preset binds to a registered trainable model; its hf_config, what covers local copies of the model, is
+    checked against the checkpoint. Without a model name, the presets are the ones whose hf_config the checkpoint has."""
     hidden = json.loads((hf_dir / "config.json").read_text())["hidden_size"]
 
-    def preset(name, hidden_size):
+    def preset(name, model_id, hidden_size):
+        register_trainable_model({"id": model_id, "hf_config": {"model_type": "llama", "hidden_size": hidden_size}})
         register_preset(
             {
                 "preset": {
                     "name": name,
-                    "models": ["my-org/tiny"],
-                    "hf_config": {"model_type": "llama", "hidden_size": hidden_size},
+                    "model": model_id,
                     "device_type": "p150",
                     "method": "full",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -189,12 +195,12 @@ def test_a_presets_hf_config_must_be_the_checkpoints(hf_dir, registries):
             }
         )
 
-    preset("tiny/one", hidden)
+    preset("tiny/one", "my-org/tiny", hidden)
     for name in ("my-org/tiny", None):
         check = _by_name(verify_model(hf_dir, model_name=name))["its presets apply to a job"]
         assert check.ok and check.detail == "tiny/one", name
-    preset("tiny/wider", 2 * hidden)
-    check = _by_name(verify_model(hf_dir, model_name="my-org/tiny"))["its presets apply to a job"]
+    preset("tiny/wider", "my-org/tiny-wider", 2 * hidden)
+    check = _by_name(verify_model(hf_dir, model_name="my-org/tiny-wider"))["its presets apply to a job"]
     assert check.ok is False and f"its config.json has hidden_size {hidden}, not {2 * hidden}" in check.detail
 
 
@@ -252,11 +258,12 @@ def test_verify_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_pat
     tied_tensors = safetensors_numpy.load_file(str(tied_dir / "model.safetensors"))
     tied_tensors["lm_head.weight"] = tied_tensors["model.embed_tokens.weight"].copy()
     safetensors_numpy.save_file(tied_tensors, str(tied_dir / "model.safetensors"))
+    register_trainable_model({"id": str(tied_dir)})
     register_preset(
         {
             "preset": {
                 "name": "tiny/dp-tp-2x2",
-                "models": [str(tied_dir)],
+                "model": str(tied_dir),
                 "device_type": "p300x2",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 128},
@@ -454,7 +461,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
         {
             "preset": {
                 "name": "nested/p150-lora",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -467,7 +474,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
         {
             "preset": {
                 "name": "nested/p150-other",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p300",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -480,7 +487,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
         {
             "preset": {
                 "name": "nested/p150-empty-opts",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p300x2",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -623,12 +630,17 @@ def test_an_external_model_provider_passes_verify_checks_without_device(hf_dir, 
     assert "custom_verify_arch" in hf_checks["check_hf takes the checkpoint"].detail
 
     _register_custom_provider("custom_verify")
+    register_trainable_model(
+        {
+            "id": "my-org/custom-model",
+            "hf_config": {"model_type": "custom_verify_arch", "hidden_size": cfg["hidden_size"]},
+        }
+    )
     register_preset(
         {
             "preset": {
                 "name": "custom/p150-lora",
-                "models": ["my-org/custom-model"],
-                "hf_config": {"model_type": "custom_verify_arch", "hidden_size": cfg["hidden_size"]},
+                "model": "my-org/custom-model",
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -730,7 +742,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
         {
             "preset": {
                 "name": "tiny/full-prec",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p150",
                 "method": "full",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -759,7 +771,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
         {
             "preset": {
                 "name": "tiny/bad-opt",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p300",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -776,7 +788,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
         {
             "preset": {
                 "name": "tiny/bad-loss",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p300x2",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -839,7 +851,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         {
             "preset": {
                 "name": "tiny/bad-prov",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -869,7 +881,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         {
             "preset": {
                 "name": "rec/p150-lora",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -882,7 +894,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         {
             "preset": {
                 "name": "rec/tp-empty-opts",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p300",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -947,7 +959,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         {
             "preset": {
                 "name": "req/p150-lora",
-                "models": [str(hf_dir)],
+                "model": str(hf_dir),
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -967,11 +979,12 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     tied_dir = Path(hf_dir).parent / f"tied_tp_leak_{uuid.uuid4().hex[:8]}"
     hf_llama(tied_dir, tied=True)
     try:
+        register_trainable_model({"id": str(tied_dir)})
         register_preset(
             {
                 "preset": {
                     "name": "tied/p150-rep",
-                    "models": [str(tied_dir)],
+                    "model": str(tied_dir),
                     "device_type": "p150",
                     "method": "lora",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -984,7 +997,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
             {
                 "preset": {
                     "name": "tied/p300-tp",
-                    "models": [str(tied_dir)],
+                    "model": str(tied_dir),
                     "device_type": "p300",
                     "method": "lora",
                     "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
@@ -1012,12 +1025,17 @@ def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path
     (custom_dir / "config.json").write_text(json.dumps(cfg))
 
     _register_custom_provider("custom_verify_dev")
+    register_trainable_model(
+        {
+            "id": "my-org/custom-dev",
+            "hf_config": {"model_type": "custom_verify_arch", "hidden_size": cfg["hidden_size"]},
+        }
+    )
     register_preset(
         {
             "preset": {
                 "name": "custom-dev/p150-lora",
-                "models": ["my-org/custom-dev"],
-                "hf_config": {"model_type": "custom_verify_arch", "hidden_size": cfg["hidden_size"]},
+                "model": "my-org/custom-dev",
                 "device_type": "p150",
                 "method": "lora",
                 "limits": {"max_sequence_length": 32, "max_tokens_per_device": 64},
