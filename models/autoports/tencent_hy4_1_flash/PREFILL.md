@@ -368,7 +368,7 @@ prompts; 3 is the only one that also helps prompts of 512 and 2048 tokens.
 ### Paths in the served prefill kernels that no judged test has taken (26.12. 21:55Z, read by P4, P5 and me independently; nothing changed)
 
 No kernel counts its paths today, so "taken" is concluded from the prompts that have run. From now on every new path has a counter, and a test fails if it stays at 0.
-"p_paths" = tests/test_p_prompt.py on 125cdc9e685 (tt/prefill and p_* as in the evals' candidate), queued 22:00Z; its limits, set before: short prompts and the repeated token as always
+"p_paths" = tests/test_p_prompt.py on 125cdc9e685 (tt/prefill and p_* as in the evals' candidate), main moved it to the front, a condition for the evals; its limits, set before: short prompts and the repeated token as always
 (prefilled within 0.05 nats of forced, repeats bit for bit), own_* one read, mean KL to fp32 at most 0.02 and shown beside the runs with 2048-token edges.
 
 | # | Where | Path | Input that takes it | Test |
@@ -382,15 +382,15 @@ No kernel counts its paths today, so "taken" is concluded from the prompts that 
 | 6 | p_d1_b | unfinished group on chip 1 | 135 tokens | p_paths: 135 |
 | **Run, but only repeats were compared** | | | | |
 | 7 | p_d2 | later portions in 2048 chunks, exactly full portion, members without a tile, wrap of the score ring; clearing between passes | prompts over 36,864 | p_paths: 130,304 of own_131k, against fp32 |
-| 8 | all of p_d* | behind 131,072 | long1m has run to 1,047,808 (its last chunk of 2048 ends exactly at the end of the tables), but fp32 judged decode on the state it left, not the state | none possible against fp32; test_long for sense |
+| 8 | all of p_d* | behind 131,072 | long1m has run to 1,047,808 (its last chunk of 2048 ends exactly at the end of the tables), but fp32 judged decode on the state it left, not the state | the long-context comparison and the needle check through the server; what they do not judge is a limit for the report |
 | **Unusual inputs** | | | | |
-| 9 | Prefill.take, all stages | chunks of 128 and 512 where 2048 would pass the end of the tables (start from 1,046,784) | context filled to its last 1,792 tokens | choice: test_p_take, host. Boards: not written; repeated page table as test_spec_end, last 400 tokens prefilled against forced |
+| 9 | Prefill.take, all stages | chunks of 128 and 512 where 2048 would pass the end of the tables (start from 1,046,784) | context filled to its last 1,792 tokens | choice: test_p_take, host. Boards: tests/test_p_end.py (77b7b509183), written, not run; needed before the build we ship |
 | 10 | p_x_work/out/c | fewer tasks than workers; an expert cut in 22 parts (largest seen 1531 of 2048 tokens) | one token over and over | p_paths: "same" 120 and 2100 |
 | 11 | p_d2 keep_best, p_d2_m | equal scores at a chip's cut and at the cut over all chips | the same | p_paths: "same" 2100 has them where a row has over 511 groups before it |
 | 12 | p_d3_j | joined list over 4080 groups: several packets of masks | perhaps near 1M (most seen 1,730) | P5: made-up lists in test_p_dsa3 |
-| 13 | p_d2 cut | scores outside the intervals (under -32, from 32 on) | not known | host test only |
-| 14 | p_g_top_c | equal keys at 16th and 17th expert; fewer than 16 keys above 0 | the first about once in 4096 tokens and layer; the second by no text (at least 499 above 0) | host test with planted keys, to be written |
-| 15 | p_x_add | one contribution of 2 or more leaves the grid that makes sums independent of the order | not seen (largest sum 0.85) | test_p_experts with scaled inputs |
+| 13 | p_d2 cut | scores outside the intervals (under -32, from 32 on) | not known | host test only; P5: test_p_dsa2 with scaled head weights, before the build we ship |
+| 14 | p_g_top_c | equal keys at 16th and 17th expert; fewer than 16 keys above 0 | the first about once in 4096 tokens and layer; the second by no text (at least 499 above 0) | tests/test_p_scan.py (host, the kernel's own source, every path counted): 12 of 12; with two faults put in 5 fail |
+| 15 | p_x_add | one contribution of 2 or more leaves the grid that makes sums independent of the order | not seen (largest sum 0.85) | P4: test_p_experts with scaled inputs, before the build we ship |
 | 16 | p_d1_b | page-table read past the slot's page (start from 1,040,384): 64 bytes that nobody uses | 1M | run by long1m |
 | **Waits, taken or not: unknown without a counter** | | | | |
 | 17 | p_s_tx, p_s_rd | ring full, 8 reads under way, no free slot | probably every 2048 chunk | counter comes with item 3 of the plan |
