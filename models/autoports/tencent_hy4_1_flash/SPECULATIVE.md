@@ -1,0 +1,209 @@
+# Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
+
+Status: a bound and a design. Acceptance, routes and drafter wiring are measured on the CPU; the device times are computed
+from measured rates of the existing programs. No device kernel exists.
+
+**Result.** The drafter works with our reference. For one user the expected speed is about **300 tokens/s greedy and 290 at temperature 0.9,
+against 171 without it (1.7-1.8x)**, if the pass over 2-8 rows stays within 25 us per layer of its DRAM time plus today's one-user overhead; with
+today's 16-row latencies and 1 ms of host time per pass it is 230-240 (1.35-1.4x). It depends on the text: 1.2-1.4x for prose, 2x or more
+for tool calls and maths. Recommendation: build it, after the 42-layer programs are served; see the end.
+
+## How the drafter works
+Read from vLLM (`vllm/models/hy_v4/nvidia/dfly.py`, `common/dfly_speculator.py`, `common/dfly_inputs.py`, `hy_v4_flash/dfly_config.py`)
+and SGLang, which both ship it, and from the README's figure. The transformers PR ignores these tensors. SGLang's Flash class has the
+older hidden-state correction, not this checkpoint's logit correction, so vLLM is the reference. Our version: `ref/dfly.py`.
+
+- **Anchor**: the newest token, at position p. The target has sampled it but not processed it. The block is 7 rows at positions
+  p .. p+6: the anchor's embedding, then 6 times the embedding of the mask token 120009 (the target's embedding table).
+  Row i proposes the token of position p+i+1 (`sample_from_anchor`); "block size 8" counts the target's extra token.
+- **Fusion** (`fuse012`): f = eh_proj([enorm(E(anchor)); hnorm(h)]), h = the target's last hidden state at p-1 (the input of its lm_head).
+  Rows 0, 1, 2 get + gate * f, + gate1 * f, + gate2 * f, gates per channel.
+- **5 layers**: plain pre-norm residual (no hyper-connections, no experts): x += post_proj_norm(o_proj(heads * sigmoid(linear_gate(h)))),
+  x += SwiGLU MLP of 9216. MLA with 32 heads as in the target's sparse layers, sink and rope theta 1e7 included, own weights for everything.
+- **What a layer attends to**: draft layer j reads the cached latents (after kv_a_layernorm) and rotated keys of target layer
+  25, 29, 33, 37, 41, expands them with its **own** kv_b, and only at the positions the target layer's index **selected at p-1** (511 groups + the
+  own one). Then the block's rows up to itself (causal), with latents from its own kv_a. So no cache of its own, nothing to do in prefill,
+  no index search.
+- **Logits**: lm_head (the target's) on final_norm(x), all rows at once. Then a chain over the rows: logits_i += out_proj(slot_scale[i] *
+  down(silu(gate(z)) * up(z))), z = [hidden_norm(x_i); embed_norm(E(previous token))], previous token = the anchor, then the draft just chosen.
+- **Confidence head**: sigmoid(w . [x_i; the 128 values before out_proj] + b) = chance that draft i is accepted if those before it were.
+
+Proof (goldens `reason`, 230 positions; share of draft i equal to the target's argmax while text and drafts followed it):
+
+| Wiring | slot 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| as above | .839 | .851 | .863 | .764 | .877 | .784 | .784 |
+| no logit correction | .796 | .497 | .569 | .294 | .200 | 0 | - |
+| block not causal | .804 | .806 | .815 | .827 | .846 | .700 | .818 |
+| latents of the five layers in reverse order | .052 | .111 | - | | | | |
+| fusion on row 0 only | .839 | .857 | .856 | .787 | .866 | .788 | .789 |
+| positions + 1 | .830 | .843 | .862 | .795 | .867 | .788 | .763 |
+
+The last two do not differ measurably here: for them the source code is the only evidence. The same holds for the selected
+positions: on `mixed4k` (positions 2100-4096, repository text, 166 positions) slot 0 gives .313 with the selection and .319 with all positions.
+**Acceptance at long context (32K and up) is not measured.**
+
+## Method
+The golden texts are written by hand, not by the model (ref/README.md), and the model's argmax follows them at only 79% of the tokens. So
+`ref/spec_gen.py` generates: the prompts of `reason`, `code` and `agentic` (its third assistant turn) and one plain essay question (`prose`), each
+greedy and at temperature 0.9, prompts included below 2048 tokens. The target is the reference with a cache, dense
+weights fp32, routed experts rounded to bfp4 in RAM (from disk a pass takes minutes); with fp32 experts it matches the goldens to KL 1e-7,
+with bfp4 to KL 0.03-0.09 on the first 220 tokens of `code`, mostly prompt. The device will also run bfp4 experts.
+`ref/spec_eval.py` then drafts at **every** position of these texts and replays the passes.
+
+Temperature 0.9: the token of position q is argmax(logits / 0.9 + g(seed, q)), g Gumbel noise from seed and position only, as our device
+sampler does. A draft counts when it equals that token, so the text is identical with and without speculation. "Same noise": the drafter
+adds the same g(seed, q) to its own logits before its argmax.
+
+## Measured acceptance
+P(draft i accepted | the drafts before it were), over every position; "tokens per pass" replays the passes with 7 drafts, the target's own token included.
+
+| Text (tokens) | Mode | slot 0 | 1 | 2 | 3 | 4 | 5 | 6 | Tokens per pass, k = 7 |
+|---|---|---|---|---|---|---|---|---|---|
+| agentic, tool call (70) | greedy | .89 | .93 | .92 | .92 | .89 | .87 | .82 | 4.6 |
+| reason, thinking (365) | greedy | .86 | .86 | .82 | .83 | .82 | .82 | .71 | 4.6 |
+| code, answer (145) | greedy | .82 | .80 | .78 | .80 | .79 | .82 | .83 | 3.8 |
+| code, thinking (236) | greedy | .74 | .73 | .73 | .76 | .81 | .73 | .72 | 3.0 |
+| prose, answer (101) | greedy | .71 | .69 | .83 | .89 | .88 | .83 | .80 | 2.5 |
+| prose, thinking (183) | greedy | .65 | .60 | .59 | .57 | .52 | .50 | .17 | 2.4 |
+| agentic (87) | 0.9, same noise | .88 | .89 | .87 | .94 | .94 | .92 | .91 | 4.1 |
+| reason (323) | 0.9, same noise | .88 | .86 | .84 | .80 | .80 | .78 | .76 | 4.1 |
+| code, answer (138) | 0.9, same noise | .79 | .77 | .75 | .73 | .72 | .71 | .68 | 3.5 |
+| code, thinking (217) | 0.9, same noise | .75 | .76 | .76 | .81 | .78 | .79 | .83 | 2.8 |
+| prose, answer (92) | 0.9, same noise | .76 | .63 | .56 | .61 | .71 | .50 | .40 | 2.5 |
+| prose, thinking (179) | 0.9, same noise | .65 | .62 | .72 | .86 | .79 | .82 | .82 | 2.2 |
+
+| All texts | Share of positions with 0, 1, .. 7 of 7 drafts accepted | Tokens per pass, k = 1 .. 7 |
+|---|---|---|
+| greedy | .22 .17 .13 .09 .07 .06 .06 .18 | 1.75 2.28 2.68 2.88 3.11 3.23 3.35 |
+| 0.9, drafts by argmax | .28 .19 .13 .08 .06 .05 .04 .17 | 1.69 2.09 2.39 2.55 2.67 2.75 2.83 |
+| 0.9, drafts with the same noise | .21 .18 .13 .09 .08 .06 .05 .20 | 1.74 2.24 2.57 2.76 2.89 3.01 3.10 |
+
+- The same noise in the drafter wins back half or more of what temperature 0.9 costs. It is free on the device: same seeds, same function.
+- The confidence head is usable as it is (greedy): of the drafts it gives < .2, .2-.4, .4-.6, .6-.8, .8-.95, > .95, the shares .19, .25, .40, .56, .75, .98
+  are accepted; half of all drafts are in the last class.
+- Passes start where a draft failed, so tokens per pass are fewer than the average over positions + 1 (greedy: 3.35 against about 4).
+
+## Distinct experts of consecutive tokens
+Per layer, mean over the 41 MoE layers:
+
+| Consecutive tokens | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| generated texts | 16 | 26.5 | 35.3 | 43.2 | 50.4 | 57.0 | 63.2 | 68.9 |
+| golden texts, layers 1, 2, 5, 11 | 16 | 29.2 | 41.4 | 52.8 | 63.7 | 74.0 | 83.8 | 93.1 |
+
+By layer 44 to 102 for 8 tokens; layers 1 and 2 are among the most scattered. Neighbouring tokens share little: each further token costs 6-10 experts,
+12-20 us per layer. **This, not the drafter, limits the gain.** Rows of wrong drafts are taken to cost what the right ones do.
+
+## Expected speed, one user
+Assumptions, per chip: one-user step 130 us x 42 + 0.4 ms = 5.86 ms (171 tokens/s), of which 16 experts per layer; every further
+distinct expert 1.96 us (measured in the 16-user program; DRAM 1.94). Static weights, latents and index keys are read once per pass. The drafter, bfp8:
+
+| Part | Bytes per chip | us |
+|---|---|---|
+| 5 layers: q_b, kv_b, gate, o_proj, MLP split over the chips, q_a and kv_a whole; 2048 latents | 45.9 MB each | 5 x (90 + 10 latency) |
+| fusion eh_proj | 5 MB | 10 |
+| lm_head, 7 rows at once | 98.6 MB | 193 + 15 |
+| logit correction, per slot, one after the other | 9.2 MB (the part on x_i is done for all rows ahead) | 18 + 17 for two reduces and the argmax |
+
+Extra latency per layer for 8 rows instead of 1: today's 16-row program needs about 168 us per sliding-window layer besides the experts, the
+one-user program 99, the DRAM 92. "Expected" takes +25 us per layer, "today's 16-row program" +70.
+
+Pass time in ms (k drafts, k + 1 rows verified; k = 0 is the ordinary step):
+
+| k | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|
+| no extra latency (floor) | 5.86 | 7.45 | 8.20 | 8.87 | 9.48 | 10.05 | 10.58 | 11.08 |
+| **expected**: +25 us per layer | 5.86 | 8.50 | 9.25 | 9.92 | 10.53 | 11.10 | 11.63 | 12.13 |
+| today's 16-row program: +70 us per layer, and 1 ms of host per pass | 5.86 | 11.39 | 12.14 | 12.81 | 13.42 | 13.99 | 14.52 | 15.02 |
+
+Tokens/s, all texts together (tokens / time over all passes). "Confidence": the chain goes on while the next draft still pays.
+
+| Temperature | Case | k = 1 | 2 | 3 | 4 | 5 | 6 | 7 | Confidence |
+|---|---|---|---|---|---|---|---|---|---|
+| greedy | floor | 235 | 278 | 303 | 303 | 309 | 305 | 302 | 339 |
+| | **expected** | 206 | 247 | 271 | 273 | 280 | 278 | 276 | **304** |
+| | expected + 1 ms host | 185 | 223 | 246 | 249 | 257 | 256 | 255 | 277 |
+| | 16-row program + 1 ms host | 154 | 188 | 210 | 214 | 222 | 223 | 223 | 240 |
+| 0.9, same noise | floor | 233 | 273 | 290 | 291 | 288 | 285 | 280 | 326 |
+| | **expected** | 204 | 242 | 259 | 262 | 260 | 259 | 256 | **292** |
+| | expected + 1 ms host | 183 | 219 | 236 | 239 | 239 | 238 | 236 | 266 |
+| | 16-row program + 1 ms host | 153 | 185 | 201 | 206 | 207 | 207 | 207 | 229 |
+| 0.9, argmax drafts | **expected** | 198 | 226 | 241 | 242 | 240 | 236 | 233 | **264** |
+
+By text, expected case, best fixed k: agentic 388 / 342 (greedy / 0.9 same noise), reason 382 / 338, code answer 315 / 301, code thinking 258 / 241, prose answer
+227 / 232, prose thinking 219 / 209. Between k = 3 and 7 the speed hardly changes: k = 7 with the confidence head is the design point.
+
+Without the drafter (drafts copied from the last earlier occurrence of the newest 3 tokens): 186 greedy, 180 at 0.9. Not worth a verify pass.
+
+## Serving fit (vllm-tt-plugin 5731313)
+The plugin can use it as it stands, through `method: custom_class`, `model: vllm_tt_plugin.model_owned_drafter`:
+
+| Question | Answer |
+|---|---|
+| Sampled requests with seeds | Yes. `spec_ids_are_sampled: True`: the verify returns the device sampler's token of every row, the host walks ids. Because our draw depends only on (seed, position), the reply is the same as without speculation, provided the 1-row and 8-row programs give the same logits. |
+| 1 user speculates, 16 do not | Yes. `SpecPlan(supports_narrow_decode=True, k_by_rows=((1, 7), (16, 0)))`: with more than one live row drafts are dropped and steps are the ordinary bucket-16 decode. |
+| Async decode | Ordinary steps keep their overlap. A **verify never overlaps** another step: readback, walk, commit, proposal and submission are serial, so the host's time per pass is added. A launch with async scheduling also needs `supports_async_spec_decode`. |
+| Hiding that host time | Allowed: "a verify may be answered from a result computed at proposal time". The device can accept by itself, draft and verify the next block at once, and the adapter hands results out, after checking that the block sent is the one it evaluated. |
+| Prefix cache, rings as recurrent state | No rule against the combination in code or contract; not tested by anyone we know of. The ring of 1024 has room: 255 to the block edge + 511 window + 8 rows + overrun < 1024. |
+| KV blocks | `custom_class` reserves K + 1 positions ahead, exactly what a verify writes. |
+| Host-sampled requests | With `accept_modes` = ids only, the server **refuses** requests with logprobs, structured output (forced tool choice included), bad words, allowed ids, min_tokens. The API tests use logprobs. So `logits` must be declared too: `[B, 8, 120832]` read-back for such steps, or the adapter offers no drafts for them. |
+| Lost in any speculating launch | `logit_bias` and `min_p` > 1e-5 are refused by vLLM itself, for every user, also at 16. |
+
+Adapter (`tt/generator_vllm.py`) needs: the capabilities above, `spec_plan`, `propose_draft_tokens` (one block, `num_valid` from the confidence
+head), `decode_forward` with `[B, 8]` tokens, `num_valid_drafts`, `accepted_counts`, `spec_mode`; `written` and the id history advanced by the accepted
+count when the pass is read, not by one at submission; `release_request` must drop an outstanding block. Backend: `draft_verify(slot) -> handle`
+beside `decode`. CONTRACT.md rule 5 (two outstanding steps) and invariant 1 (a position is written once) change: a position may be
+rewritten by the pass that follows a rejection.
+
+## Device design
+One resident program for a pass: **verify** (42 layers, rows = anchor + k drafts) -> **accept** -> **draft** (5 layers, chain) -> next pass.
+
+| Part | From | New |
+|---|---|---|
+| Boundary, MoE, dense MLP, head, engram items | the 16-row program (`u_*`): rows are rows. Experts by union, sums exact in any order | tile height 8 or 16 with fewer rows; all rows share one sampler setting |
+| Sliding window | one-user K kernels (24 cores split one user's window) with 8 query rows. The 16-row program gives a core to each user and would read the same ring 8 times | row j sees up to its own position: mask per row; the block's own latents appended before scoring |
+| Sparse attention | `d_*`: page table, group keys and scoring are read once for all rows | 8 score sets and top-k; union of the selected units; groups completed **inside** the block must be pooled before the later rows score |
+| Sampler | per-row Gumbel argmax, seeds from (seed, position) | position per row; compare with the drafts, count |
+| Drafter layers | gate, o_proj, dense MLP segments of the W stream; attention over given units = the second half of the sparse item | items DFLY (residual on one stream, two norms), q and latent projections from its own weights |
+| Fusion, logit correction, confidence | matmul segments, argmax | the chain: 7 times token embedding -> W cores -> argmax. Its split halves (4.1 + 5 MB) may stay in L1 of spare cores |
+
+State after a rejection. Everything is addressed by position, so nothing is copied back:
+- **Rings and paged latents**: rows beyond the accepted count are stale; attention masks by position, the next pass overwrites them.
+- **Index groups**: keep the raw token keys of the open group (at most 3 before the anchor) and pool again whenever a group is written; a group
+  that contains a rejected token is never a candidate before the correct tokens have rewritten it, because only groups < own group are.
+- **n-gram feeds**: the anchor's rows can be fetched early, those of the drafts only when the chain is done: 8 rows x 16 heads for 4 layers, the
+  host loop's answer for half a bucket of 16. Row i needs drafts i-1 and i-2. The feed number counts passes, not tokens.
+- **For the drafter**: per row the last hidden state and the selections of layers 25..41 (8 x 5 x 511 ids, 40 KB per chip) until the count is known.
+- **Sampler**: no state, position and seed only.
+- After a prefill the first step is an ordinary decode, which leaves the drafter's inputs; prefill does not change.
+
+## Hours (agent time, estimated; past items took a quarter to a half of their estimates)
+| Item | h |
+|---|---|
+| Verify pass, 8 rows of one user: boundary, MoE, head from the 16-row program, masks, sampler rows; test against the goldens | 3 |
+| Sparse attention for 8 rows, groups inside the block | 2 |
+| Drafter layers, fusion, chain, confidence; test against ref/dfly.py | 3 |
+| Accept on device, engram feed of 8 rows, pass loop | 1.5 |
+| Backend, adapter, stand-in backend, served checks (same text with and without) | 2 |
+| Closing the latency from +70 to about +25 us per layer | 2 |
+| **Sum** | **13.5** |
+
+## Recommendation
+**Build it, but after the 42-layer one-user and 16-user programs are complete and served**, and in this order, each step with a stop rule:
+
+1. Verify pass with 8 rows (5 h). Measure it with true tokens as drafts. Go on if the pass with 4 rows is below about 10 ms (expected 9.1 without the drafter's part);
+   at 13 ms or more the gain at temperature 0.9 is under 1.3x and the rest is not worth it.
+2. Drafter items and chain against `ref/dfly.py` (3 h), then the loop on the device with the confidence head (1.5 h).
+3. Serving with ids and logits modes, off by default until the API tests and the same-text check pass (2 h).
+
+It speeds up one user only. At 16 users the experts are 80% of the step and grow with every row, so drafts would cost more than they give.
+
+## Uncertain
+- **Latency of 8 rows**: the +25 us per layer is a target, not a measurement. Each 10 us per layer is 0.42 ms per pass, about 4% of the speed.
+- **The base step**, 130 us x 42 + 0.4 ms, is itself an extrapolation from a few chained layers.
+- **Long context**: acceptance is measured below 2048 tokens. The drafter then sees at most 2048 positions, as it was trained; the README claims long-context use.
+- **Sample**: about 1100 tokens greedy and 1040 at 0.9, four prompts, mostly the first few hundred tokens of a reply. Texts differ by 2x, so the mean depends on the mix.
+- **Drafter in bfp8**, and the target's own bfp8/bfp4 errors in the hidden state and latents, are not simulated; only the bfp4 experts are.
+- **Host time per pass** (1 ms) is assumed.
+- Two wiring details rest on the source code alone (see Proof).

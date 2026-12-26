@@ -57,8 +57,8 @@ class DFly:
         self.p = {n[len("model.dfly_layers.") :]: ck.raw(n).float() for n in ck.where if ".dfly_layers." in n}
         self.emb, self.head = ck.raw("model.embed_tokens.weight"), ck.raw("lm_head.weight").float()
 
-    def hidden(self, hist, toks, anchors, fuse=(0, 1, 2), causal=True, shift=0, idx=TARGET):
-        """[A, 7, 3072] normed output rows."""
+    def hidden(self, hist, toks, anchors, fuse=(0, 1, 2), causal=True, shift=0, idx=TARGET, start=None):
+        """[A, 7, 3072] normed output rows. start [A]: where each anchor's text starts in toks and hist, if they hold several."""
         c, p, A = self.c, self.p, len(anchors)
         x = self.emb[MASK].float().expand(A, N, -1).clone()
         x[:, 0] = self.emb[toks[anchors]].float()
@@ -68,10 +68,11 @@ class DFly:
         for i in fuse:
             x[:, i] += p["mtp_fusion.gate" + ("", "1", "2")[i]] * f
         x = x.flatten(0, 1)
-        pos = (anchors[:, None] + torch.arange(N) + shift).flatten()
+        start = torch.zeros_like(anchors) if start is None else start
+        pos = (anchors[:, None] - start[:, None] + torch.arange(N) + shift).flatten()
         cos, sin = rope_tables(pos, c.rope, c.theta_dsa)
         Tm, dq, H = int(anchors.max()), c.nope + c.rope, 32
-        past = torch.arange(Tm)[None] < anchors[:, None]
+        past = (torch.arange(Tm)[None] < anchors[:, None]) & (torch.arange(Tm)[None] >= start[:, None])
         blk = torch.ones(N, N, dtype=torch.bool)
         blk = blk.tril() if causal else blk
         for j in range(5):
@@ -84,12 +85,11 @@ class DFly:
             kva = F.linear(h, p[q_ + "kv_a_proj_with_mqa.weight"])
             lat = rms(kva[:, : c.kv_rank], p[q_ + "kv_a_layernorm.weight"], c.eps)
 
-            def kv(lat, krot):  # the draft layer's own kv_b on the target's latents and on the block's
-                y = F.linear(lat, p[q_ + "kv_b_proj.weight"]).view(-1, H, c.nope + c.vdim).transpose(0, 1)
-                return torch.cat((y[..., : c.nope], krot[None].expand(H, -1, -1)), -1), y[..., c.nope :]
-
-            kt, vt = kv(hist.lat[t][:Tm], hist.krot[t][:Tm])
-            kb, vb = kv(lat, apply_rope(kva[:, c.kv_rank :], cos, sin))
+            # the draft layer's own kv_b on the target's latents and on the block's; both are linear, so q goes to the latents
+            w = p[q_ + "kv_b_proj.weight"].view(H, c.nope + c.vdim, -1)
+            ql, wv = torch.bmm(q[..., : c.nope], w[:, : c.nope]), w[:, c.nope :].transpose(1, 2)
+            score = lambda lat, krot: (ql @ lat.T + q[..., c.nope :] @ krot.T) * dq**-0.5
+            lt = hist.lat[t][:Tm]
             m = past
             if hist.sel is not None:  # the target layer's selection at the last processed position, p - 1
                 g = torch.zeros(A, Tm // c.kpool + 2, dtype=torch.bool)
@@ -98,13 +98,14 @@ class DFly:
                 g[:, -1] = False
                 g[torch.arange(A), (anchors - 1) // c.kpool] = True
                 m = past & g[:, torch.arange(Tm) // c.kpool]
-            st = (q @ kt.transpose(1, 2)).mul_(dq**-0.5).view(H, A, N, Tm).masked_fill_(~m[None, :, None], float("-inf"))
-            sb = torch.einsum("hand,hakd->hank", q.reshape(H, A, N, dq), kb.reshape(H, A, N, dq)) * dq**-0.5
+            st = score(lt, hist.krot[t][:Tm]).view(H, A, N, Tm).masked_fill_(~m[None, :, None], float("-inf"))
+            sb = score(lat, apply_rope(kva[:, c.kv_rank :], cos, sin)).view(H, A, N, A, N)
+            sb = sb.diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2).clone()  # rows of the same block only
             sb.masked_fill_(~blk, float("-inf"))
             sink = p[q_ + "learnable_sink_param"][:, None, None, None].expand(H, A, N, 1)
             a = torch.cat((st, sb, sink), -1).softmax(-1)
-            o = (a[..., :Tm].flatten(1, 2) @ vt).view(H, A, N, -1) + a[..., Tm : Tm + N] @ vb.reshape(H, A, N, -1)
-            o = o.permute(1, 2, 0, 3).reshape(A * N, -1) * torch.sigmoid(F.linear(h, p[q_ + "linear_gate.weight"]))
+            o = (a[..., :Tm].flatten(1, 2) @ lt).view(H, A, N, -1) + a[..., Tm : Tm + N] @ lat.view(A, N, -1)
+            o = torch.bmm(o.flatten(1, 2), wv).transpose(0, 1).reshape(A * N, -1) * torch.sigmoid(F.linear(h, p[q_ + "linear_gate.weight"]))
             x = x + rms(F.linear(o, p[q_ + "o_proj.weight"]), p[q_ + "post_proj_norm.weight"], c.eps)
             h = rms(x, p[f"{j}.post_attention_layernorm.weight"], c.eps)
             x = x + F.linear(F.silu(F.linear(h, p[f"{j}.mlp.gate_proj.weight"])) * F.linear(h, p[f"{j}.mlp.up_proj.weight"]), p[f"{j}.mlp.down_proj.weight"])
@@ -113,11 +114,14 @@ class DFly:
     def draft(self, hist, toks, anchors, pick=None, correct=True, forced=None, **kw):
         """Proposals [A, 7] and the confidence head's probabilities [A, 7]. pick(logits [A, V], positions [A]) chooses the
         tokens of the given positions (default argmax). forced [A, 7]: previous tokens of slots 1.. given instead of drafted."""
+        return self.chain(self.hidden(hist, toks, anchors, **kw), toks, anchors, pick, correct, forced)
+
+    def chain(self, h, toks, anchors, pick=None, correct=True, forced=None, base=None):
         c, p = self.c, self.p
-        h = self.hidden(hist, toks, anchors, **kw)
+        base = F.linear(h, self.head) if base is None else base
         prev, out, conf = toks[anchors], [], []
         for i in range(N):
-            lg = F.linear(h[:, i], self.head)
+            lg = base[:, i].clone()
             z = torch.cat((rms(h[:, i], p["logit_correction.hidden_norm.weight"], c.eps),
                            rms(self.emb[prev].float(), p["logit_correction.embed_norm.weight"], c.eps)), -1)  # fmt: skip
             z = F.silu(F.linear(z, p["logit_correction.gate_proj.weight"])) * F.linear(z, p["logit_correction.up_proj.weight"])
@@ -144,7 +148,7 @@ def proof(texts, variants, step):
         t0 = time.time()
         choice = torch.from_numpy(np.concatenate([g.logits()[i : i + 256].argmax(-1) for i in range(0, T, 256)]))  # [i] -> token i + 1
         hist = hist_from_resid(ref, g.resid_in, g.final_hidden(), T, sel=T > 2048)
-        mm = torch.from_numpy(g.model_mask)
+        mm = torch.from_numpy(g.model_mask) if T <= 2048 else torch.ones(T, dtype=torch.bool)
         anchors = torch.arange(1, T - N - 1)
         anchors = anchors[mm[anchors + 1] & (anchors > (2100 if T > 2048 else 0))][::step]
         print(f"{t}: T {T}, {len(anchors)} anchors, text = argmax at {(toks[1:] == choice[:-1])[mm[1:]].float().mean():.3f} of the model's tokens", flush=True)
@@ -155,8 +159,8 @@ def proof(texts, variants, step):
             cases |= {"no logit correction": dict(correct=False), "fusion on row 0 only": dict(fuse=(0,)),
                       "block not causal": dict(causal=False), "positions + 1": dict(shift=1),
                       "latents of layers reversed": dict(idx=TARGET[::-1])}  # fmt: skip
-            if hist.sel is not None:
-                cases["all positions instead of the selection"] = "nosel"
+        if hist.sel is not None:
+            cases = {"as documented": {}, "every position, no selection": "nosel"}
         for name, kw in cases.items():
             hh = hist
             if kw == "nosel":
