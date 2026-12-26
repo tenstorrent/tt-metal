@@ -27,6 +27,7 @@ def test_ci_dispatch(model_weights):
     # Pass the exit code of pytest to proper keep track of failures during runtime
     exit_code = pytest.main(
         [
+            "models/demos/wormhole/bge_m3/tests/test_layernorm_sharded_config_host.py",
             "models/demos/wormhole/bge_m3/tests/pcc/test_layernorm.py",
             "models/demos/wormhole/bge_m3/tests/pcc/test_embeddings.py",
             "models/demos/wormhole/bge_m3/tests/pcc/test_mlp.py",
