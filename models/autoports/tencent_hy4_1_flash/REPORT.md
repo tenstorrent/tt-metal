@@ -272,6 +272,21 @@ Six-layer chains 9.41 / 14.42 / 37.85 ms at 128 / 512 / 2048 (13.06 / 19.91 / 51
 right in 36 cases, seven prompts behind a cached prefix with the same KL as before, a wrong sum ends in an exception after 31.0 s, soak of 600 chunks in
 490 s with both kinds of garbage, 40 of 40 repeats of logits and state equal. Traces 24.5 MB per chip.
 
+### 16 users on 6ccbcdf5d03, second sparse version (10:46Z, logs 1226_100028 / 100033 / 100037_step16)
+
+| Context | Free run: ms per step | tokens/s, all | per user | One counted step: ms | experts per layer | Floor ms | DRAM utilization |
+|---|---|---|---|---|---|---|---|
+| 4096 | 23.34 | 686 | 42.9 | 23.53 | 161.8 | 17.16 | 0.73 |
+| 32768 | 21.72 | 737 | 46.1 | 21.64 | 134.9 | 15.19 | 0.70 |
+| 131072 | 22.53 | 710 | 44.4 | 22.32 | 132.4 | 15.58 | 0.70 |
+| 1048576 | 32.85 | 487 | 30.4 | 33.68 | 136.5 | 21.41 | 0.64 |
+
+16 different texts of 3840 real tokens; longer contexts repeat each user's blocks in the page table (times, not accuracy). Utilization is that of a fixed
+step whose experts are counted. Gap at 32K: experts 2.65 ms, sparse layers 1.76, window layers 1.42, engram 0.29; at 1M the sparse layers 7.4.
+Repeat: 115,200 of 115,200 rows equal (16 / 16 / 4 rounds at 2060-2259, 3700-3899, 1000-1199). Accuracy, 11,188 positions of the four own texts: KL
+0.0169, top-1 95.69; below 2048 95.86, from 2048 on 95.43 (difference -0.43, 95 % interval -1.20 to +0.35); at 32K (8dac547f319, same kernels but for
+the links and top-k) 0.0183 / 95.56.
+
 ## Second 16-user sparse version, 42 layers to 4096 positions (6cf56eb5ccf, log 1226_062535_step16)
 
 PASS, 12559 of 12559 rows bit for bit. KL mean / top-1: reason 0.0106 / 96.4, code 0.0095 / 98.2, agentic 0.0136 / 96.9, mixed4k 0.0352 / 94.1
