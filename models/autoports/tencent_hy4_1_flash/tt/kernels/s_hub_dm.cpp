@@ -38,8 +38,10 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* e = entry(B, it, ntab);
         const uint32_t kind = e[T_KIND];
         if (kind == START) {
+            noc_async_read(get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(A_MBOX)), B + MBL, 4 * MB_WORDS);
+            noc_async_read_barrier();
             invalidate_l1_cache();
-            volatile tt_l1_ptr uint32_t* mb = L(get_common_arg_val<uint32_t>(A_MBOX));
+            volatile tt_l1_ptr uint32_t* mb = L(B + MBL);
             if (mb[MB_RELOAD] != h[H_RELOAD]) {
                 h[H_RELOAD] = mb[MB_RELOAD];
                 h[H_FEED] = mb[MB_FEED];

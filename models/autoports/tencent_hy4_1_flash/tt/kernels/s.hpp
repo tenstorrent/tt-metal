@@ -36,8 +36,8 @@ constexpr uint32_t stamp_at(uint32_t who, uint32_t item, uint32_t k) { return ST
 
 // step header, multicast by START: words 0-15 feed and reload numbers, whether any user samples, then position [16] (-1: row not in use), slot [16]
 constexpr uint32_t HDR = 0x700, H_FEED = 0, H_RELOAD = 1, H_NOISE = 2, H_POS = 16, H_SLOT = 32, H_SEED0 = 48, H_SEED1 = 64, H_TOKEN = 80, HDR_BYTES = 384;
-// host -> hub: 0 reload number, 1 feed, then per user token, position, slot, 1/T, noise, seed (2 words), each [16]
-constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_TOKEN = 16, MB_POS = 32, MB_SLOT = 48, MB_INVT = 64, MB_NOISE = 80, MB_SEED0 = 96, MB_SEED1 = 112, MB_WORDS = 128;
+// host -> hub, a page in DRAM that the hub reads to MBL: 0 reload number, 1 feed, then per user token, position, slot, 1/T, noise, seed (2 words), each [16]
+constexpr uint32_t MB_RELOAD = 0, MB_FEED = 1, MB_TOKEN = 16, MB_POS = 32, MB_SLOT = 48, MB_INVT = 64, MB_NOISE = 80, MB_SEED0 = 96, MB_SEED1 = 112, MB_WORDS = 128, MBL = 0xC00;
 
 // Every core: targets of the hub's multicasts
 constexpr uint32_t X = 0x2000;                               // 96 half tiles bf16

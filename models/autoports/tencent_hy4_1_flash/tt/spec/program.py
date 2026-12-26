@@ -96,8 +96,9 @@ class Program:
         self.host_page = 0  # TokenLoop.host_addr(0): where chip 0 publishes the sampled tokens
         kw = dict(dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m)
         rep, z = ttnn.ReplicateTensorToMesh(m), lambda *s: torch.zeros(s, dtype=torch.int32)
-        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs([self.r.hub]), [1, M.MB_WORDS], ttnn.ShardOrientation.ROW_MAJOR))
-        self.mbox = ttnn.from_torch(z(1, M.MB_WORDS), memory_config=mc, mesh_mapper=rep, **kw)
+        # one page in DRAM, read by the hub: no L1 beside the arena (the 16-user program's circular buffers need all but 320 B), and no image
+        # that is loaded after the host has written can overwrite it
+        self.mbox = ttnn.from_torch(z(1, 1, 1, M.MB_WORDS), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.reloads = 0
         self.logits = ttnn.from_torch(z(1, 1, 32, 30 * M.H32 // 4), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
         self.ropet = ttnn.from_torch(torch.from_numpy(rope_table().view(np.int32)), memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep, **kw)
@@ -128,7 +129,7 @@ class Program:
         put(M.MB_NOISE, ((T > 0) & (pos >= 0)).astype(np.float32).view(np.uint32))
         put(M.MB_SEED0, (sd & np.uint64(0xFFFFFFFF)).astype(np.uint32))
         put(M.MB_SEED1, (sd >> np.uint64(32)).astype(np.uint32))
-        h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
+        h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[None, None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
         ttnn.copy_host_to_device_tensor(h, self.mbox)
 
     def read_logits(self):
