@@ -138,7 +138,7 @@ def test(mesh, start, length, reps, real=None, tail=None):
     assert torch.isfinite(result).all()
     if tail is not None:
         assert torch.count_nonzero(result[:, length:]) == 0
-    if (length in (128, 1024) and real is None) or tail is not None:
+    if (length in (128, 256, 512, 1024) and real is None) or tail is not None:
         stride = 32 if tail is not None or length == 128 else 128
         # Compare the resident program with separately launched
         # shorter programs on a fresh shuffled cache. This includes ranks and
@@ -185,7 +185,11 @@ def test(mesh, start, length, reps, real=None, tail=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cases", nargs="*", default=["0,128", "127,129", "3141,31", "0,1536", "0,4096", "32768,4096"])
+    parser.add_argument(
+        "--cases",
+        nargs="*",
+        default=["0,128", "127,129", "0,256", "127,512", "3141,31", "0,1536", "0,4096", "32768,4096"],
+    )
     parser.add_argument("--tails", action="store_true")
     parser.add_argument("--layers", type=int, nargs="*", default=[5, 12, 19, 26, 33, 42])
     parser.add_argument("--sweep-lengths", nargs="+", type=int)

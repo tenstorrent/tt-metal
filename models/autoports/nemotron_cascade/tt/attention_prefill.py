@@ -22,13 +22,14 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
     # maintaining enough independent work to fill the grid.
     # A 4096-row chunk has 1024 query tiles. Five per traversal leaves
     # 205 traversals for two waves on the full 110-core worker grid.
-    heads = 5 if length == 4096 else 4 if tiles >= 96 or length in (128, 1024) else 2 if tiles >= 48 else 1
+    aligned = length in (128, 256, 512, 1024)
+    heads = 5 if length == 4096 else 4 if tiles >= 96 or aligned else 2 if tiles >= 48 else 1
     width = 11 if heads == 5 else 10
     # Small prompt tiles have too few independent queries to fill the grid.
     # Stripe their KV traversal and combine partial online states in L1.
-    # Run eight complete 128-token waves in one program. Use the same
+    # Run up to eight complete 128-token waves in one program. Use the same
     # head grouping, page stripes and merge tree as a cached T128 resume.
-    lanes = 12 if length == 1024 else max(1, 96 // ((tiles * 8 + heads - 1) // heads))
+    lanes = 12 if aligned else max(1, 96 // ((tiles * 8 + heads - 1) // heads))
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(width - 1, 9))])
     n = heads
     bf = {0: 1, 1: 16, 2: 8, 3: 1, 4: 8 * n, 5: 32, 6: 32, 7: 8 * n, 8: 8 * n}
