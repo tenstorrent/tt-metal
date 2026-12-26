@@ -1,6 +1,8 @@
 """Switches between the programs that share L1, provoked: engram rows that come late, and a chip that is behind the others.
 
-  python tests/test_p_switch.py [sizes]   (tools/djob.sh)   default 512,2048; three layers: 0 (dense), 1 (engram, sparse), 2 (sliding window)
+  python tests/test_p_switch.py [sizes] [verify]   (tools/djob.sh)   default 512,2048; three layers: 0 (dense), 1 (engram, sparse), 2
+(sliding window). The programs: one user, prefill and 16 users, as served; with `verify` the verify pass in place of the 16 users, as its
+own mailbox in L1 takes the room that the 16-user program's circular buffers need (320 bytes are left without it).
 
 Ways to load an image: "plain" only enqueues the copy (prefill before 73fad0f51f3), "chips" then waits for all chips (since then), "behind"
 then also until the host has answered the last feed (6cf56eb5ccf), "all": both waits in front of the copy, the chips again behind it
@@ -111,13 +113,14 @@ def main(sizes):
         one = OneUser(m, W, tab, layers, slots=2, bail=300_000_000, pool_blocks=64, arena=arena)
         for s in range(2):
             one.d.write_table(s, 0, 1 + 16 * s + np.arange(16))
-        six, ver = SixteenUsers(one, bail=300_000_000), Verify(one, bail=300_000_000)
+        other, make = ("verify", Verify) if "verify" in sys.argv else ("sixteen", SixteenUsers)
+        many = make(one, bail=300_000_000)
         p = Prefill(m, ck, W, tab, one.d, arena, sizes, layers)
         before = set(os.listdir("/proc/self/task"))
         start = dict(one=lambda: one.force(text[300:303], 300, 1),
-                     sixteen=lambda: six.force([text[300:303]] + [[PAD_ID] * 3] * 15, [300] + [-1] * 15, [1] * 16, [GREEDY] * 16),
-                     verify=lambda: ver.block(text[300:310], 300, 1))  # fmt: skip
-        prog = dict(one=one, sixteen=six, verify=ver)
+                     sixteen=lambda: many.force([text[300:303]] + [[PAD_ID] * 3] * 15, [300] + [-1] * 15, [1] * 16, [GREEDY] * 16),
+                     verify=lambda: many.block(text[300:310], 300, 1))  # fmt: skip
+        prog = {"one": one, other: many}
         start["one"]()
         time.sleep(0.05)
         threads = [int(t) for t in set(os.listdir("/proc/self/task")) - before]
@@ -223,8 +226,8 @@ def main(sizes):
             return [one.loop.tokens(i)[:8].tolist() for i in f], log
 
         diff = lambda a, b: [int((x != y).sum()) for x, y in zip(a[0], b[0])] + [int(a[1] != b[1])]
-        ref = {(T, n): chunk(T, n, "all") for T in sizes for n in ("one", "sixteen")}
-        two = [("one", "sixteen"), ("sixteen", "one"), ("verify", "one"), ("one", "verify")]
+        ref = {(T, n): chunk(T, n, "all") for T in sizes for n in prog}
+        two = [("one", other), (other, "one")]
         pref = {q: pair(*q, "all")[0] for q in two}
         for k, r in ref.items():
             d = diff(r, chunk(*k, "all"))
@@ -252,7 +255,7 @@ def main(sizes):
                     bad.append(("late", q))
 
         # 3. cost of a switch when nothing is under way
-        for a, b in (("one", "prefill"), ("one", "sixteen")):
+        for a, b in (("one", "prefill"), ("one", other)):
             quiet()
             set_()
             L.load(a)
@@ -293,4 +296,4 @@ def main(sizes):
 
 
 if __name__ == "__main__":
-    main(tuple(int(x) for x in sys.argv[1].split(",")) if len(sys.argv) > 1 else (512, 2048))
+    main(tuple(int(x) for x in sys.argv[1].split(",")) if sys.argv[1:] and sys.argv[1][0].isdigit() else (512, 2048))
