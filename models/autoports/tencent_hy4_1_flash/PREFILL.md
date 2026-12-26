@@ -220,7 +220,22 @@ The evals fix the build from 27.12. 04:00Z on; only what is measured and committ
 - p_dsafresh2 (sparse attention of X on memory full of garbage): p_dsabfr_b asks it of the code to be served. **If today's build is served instead, this test is missing for it.**
 - The 1M part of p_n1_lengths (two runs, over 10 minutes): tests/test_long.py reads 1,047,808 tokens of a real text and prints the seconds between its forks.
 
-Queued in this order: p_len_now, p_rel_same, p_rel_b8, p_rel_ch2048, p_late_ab2, p_fmix_b, p_dsabfr_b, p_dsaedge3. Branch pf-rel = today's build + empty lists + B + bfp8 outputs.
+p_dsafresh2 came back the same evening as p_dsafresh3, on d16a5624f62 (the evals' candidate), whatever happens to the branch.
+
+### What decides whether pf-rel goes into the evals' build (set 20:50Z, before any of it ran; limit 01:30Z)
+
+pf-rel (80ce3b1addd) = today's build + empty lists + B + bfp8 outputs. P_OUT16=1 takes the bfp8 out again.
+
+| Question | Job | Rule |
+|---|---|---|
+| Do empty lists and B change any bit? | p_rel_same2 (pf-rel, bf16 outputs) against p_len_now2 (today's build) | the checksums of the logits of 13 prompts and of 4K, 32K and 131K tokens all equal, and the KL of every position of two own_* texts |
+| Do they hold on memory full of garbage and at uneven edges? | p_dsabfr_b, p_dsaedge3 | pass |
+| What do they give? | the same two | at least 3 ms per 2048 chunk, else they stay out |
+| bfp8: accuracy | p_rel_b8_2 against p_rel_same2, tests/p_pair.py | eight prompts of own_* texts, about 10,000 scored positions, paired: the upper end of the 95 % interval of the rise at most 0.001 |
+| bfp8: gain | p_rel_ch16 against p_rel_ch8 (six layers), and the long prompts of the two jobs above | at least 5 ms per 2048 chunk of 42 layers |
+
+Expected: bits equal; empty lists and B 4.6 ms on a first chunk, 7 at 32K; bfp8 4.8 to 4.9 ms, so just under its limit.
+The build of record until all of that is there is today's.
 
 ### What waits for prefill, in order of expected gain per hour (2026-12-26 15:38)
 
