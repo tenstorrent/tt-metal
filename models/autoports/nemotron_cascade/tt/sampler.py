@@ -105,6 +105,23 @@ class Sampler:
     def set_params(self, temperature, top_p, seeds):
         ttnn.copy_host_to_device_tensor(_host(self.mesh, _params(temperature, top_p, seeds)), self.params)
 
+    def sample_prompt(self, logits, ids, meta, row, position, temperature, top_p, seed):
+        """Sample a single requested row using the warmed B1 program.
+
+        The prompt invalidates resident decode metadata but does not replace
+        the separate decode parameter table. The first decode after prefill
+        reloads metadata and token IDs under the plugin's explicit contract.
+        """
+        if not self.shard_vocab or not 0 <= row < 32 or not 0 <= position < 1048576:
+            raise ValueError("Expected a valid prompt row and the TP4 sharded sampler")
+        state = torch.full((1, 32), -1, dtype=torch.int32)
+        state[0, 0] = 0x10000 | row
+        state[0, 1] = position
+        state[0, 2:6] = _params([temperature], [top_p], [seed])[0, :4]
+        ttnn.copy_host_to_device_tensor(_host(self.mesh, state), meta)
+        self.run(logits, ids, meta, 1)
+        return self.read(ids, 1)[0, 0]
+
     def _sender(self, program, rank, link, batch, ids):
         sharded = self.shard_vocab and batch == 1
         core = self.helpers[link]
@@ -291,6 +308,7 @@ def probe(
         rows[:] = rows[0].clone()
     scores = torch.zeros(4, 32, 32768, dtype=torch.bfloat16)
     scores[:, :16] = rows.view(16, 4, 32768).transpose(0, 1)
+    scores[:, 16:] = scores[:, :16].flip(1)
     logits = ttnn.from_torch(
         scores,
         dtype=ttnn.bfloat16,
@@ -367,6 +385,17 @@ def probe(
             ttnn.release_trace(mesh, trace)
 
     if shard_vocab and not repeat:
+        sampler.set_params([0.0], [1.0], [0])
+        for row in range(32):
+            prompt = scores[:, row].flatten()
+            seed = (1 << 62) + row
+            for temperature in (0.0, 1.0):
+                token = sampler.sample_prompt(logits, ids, meta, row, 1024 + row, temperature, 0.95, seed)
+                assert token.item() == oracle(prompt, temperature, 0.95, seed, 1024 + row), (row, temperature, token)
+        ttnn.copy_host_to_device_tensor(_host(mesh, torch.zeros_like(state)), meta)
+        sampler.run(logits, ids, meta, 1)
+        assert sampler.read(ids, 1).item() == rows[0].argmax().item()
+        print("Prefill greedy and nucleus exact on every tile row, resident greedy draw preserved")
         # Equal logits put the top-p boundary inside the tied IDs on rank 3.
         # Check draws from all four ranks across the CDF.
         uniform = torch.zeros_like(scores)

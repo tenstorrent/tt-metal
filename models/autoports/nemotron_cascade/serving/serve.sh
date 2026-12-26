@@ -24,6 +24,10 @@ elif [[ ${1:-} == --device-sampling || ${1:-} == --prefix ]]; then
     fi
     scheduling=--async-scheduling
     sampling='"sample_on_device_mode":"decode_only",'
+    if [[ $1 == --prefix && ${CASCADE_DEVICE_PREFILL:-0} == 1 ]]; then
+        class=tt.generator_vllm:PromptCascadeForCausalLM
+        sampling='"sample_on_device_mode":"all",'
+    fi
 elif [[ $1 != --host-sampling ]]; then
     echo "Unknown serving mode" >&2
     exit 2

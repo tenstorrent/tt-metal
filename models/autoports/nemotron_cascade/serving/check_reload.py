@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import torch
 
 from ..tt.generator import DeviceGenerator, Generator
-from ..tt.generator_vllm import DeviceCascadeForCausalLM
+from ..tt.generator_vllm import DeviceCascadeForCausalLM, PromptCascadeForCausalLM
+from ..tt.prefix import PromptCache
 
 
 class MockModel:
@@ -52,8 +53,72 @@ def check_warmup():
         assert calls[3:] == [(n, head) for n in expected for head in (False, True)]
 
 
+def check_prompt_draw():
+    model = MockModel()
+    samples, heads = [], []
+
+    def sample(logits, ids, meta, row, pos, temp, p, seed):
+        samples.append((row, pos, temp, p, seed))
+        return torch.tensor(57)
+
+    def prefill(tokens, pos, slot, table, *, readout=None, project=True, **kwargs):
+        heads.append(project)
+        return torch.ones(131072) if readout is None else readout((tokens.numel() - 1) % 32)
+
+    model.ids = model.meta = model.logits = None
+    model.sampler.sample_prompt = sample
+    model.prompt = SimpleNamespace(prefill=prefill)
+    g = Generator(model, 2, 1048576)
+    g.prefix = PromptCache(2, 2)
+    adapter = PromptCascadeForCausalLM(g)
+    cache = adapter.allocate_kv_cache((8208, 1, 128, 128), None, 6)
+    params = SimpleNamespace(temperature=[1.0, 1.0], top_p=[0.95, 0.0], top_k=[-1, 1], seed=[None, 7])
+    tokens = torch.arange(300, dtype=torch.int32).repeat(2, 1)
+    table = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+    out = adapter.prefill_forward(
+        tokens,
+        [0, 0],
+        [128, 145],
+        table,
+        cache,
+        empty_slots=[1, 0],
+        sampling_params=params,
+        prefill_sampling_mask=[False, True],
+        original_prompt_lens=[300, 145],
+    )
+    assert heads == [False, True] and out.tolist() == [[0], [57]]
+    assert samples == [(16, 144, 0.0, 1.0, 7)] and adapter.streams == [None, None]
+    out = adapter.prefill_forward(
+        tokens[:1],
+        [128],
+        [300],
+        table[:1],
+        cache,
+        empty_slots=[1],
+        sampling_params=params,
+        prefill_sampling_mask=[True],
+        original_prompt_lens=[300],
+    )
+    assert out.tolist() == [[57]] and adapter.streams[1] is not None
+    assert samples[-1] == (11, 299, 1.0, 0.95, adapter.streams[1])
+    out = adapter.prefill_forward(
+        tokens,
+        [0, 0],
+        [128, 145],
+        table,
+        cache,
+        empty_slots=[1, 0],
+        sampling_params=None,
+        prefill_sampling_mask=[False, True],
+        original_prompt_lens=[300, 145],
+    )
+    assert out.shape == (2, 1, 131072) and out[0].sum() == 0 and out[1].sum() == 131072 and len(samples) == 2
+    print("Prompt mask, greedy override, row selection, host logits and seed ownership passed")
+
+
 def main():
     check_warmup()
+    check_prompt_draw()
     model = MockModel()
     adapter = DeviceCascadeForCausalLM(Generator(model, 2, 1048576))
     cache = adapter.allocate_kv_cache((8208, 1, 128, 128), None, 6)

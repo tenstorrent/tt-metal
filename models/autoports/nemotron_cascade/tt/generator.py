@@ -24,7 +24,7 @@ class Generator:
         self.cache = self.model
         return self.cache
 
-    def prefill(self, chunks, positions, slots, page_table, *, histories=None, original_lens=None):
+    def prefill(self, chunks, positions, slots, page_table, *, histories=None, original_lens=None, readouts=None):
         logits = []
         for i, (tokens, pos, slot) in enumerate(zip(chunks, positions, slots, strict=True)):
             if self.prefix is None and pos != 0 and pos != self.ends[slot]:
@@ -47,6 +47,7 @@ class Generator:
                     self.ends[slot],
                     slot,
                     page_table[i],
+                    readout=None if readouts is None else readouts[i],
                 )
             logits.append(output)
             self.ends[slot] = end

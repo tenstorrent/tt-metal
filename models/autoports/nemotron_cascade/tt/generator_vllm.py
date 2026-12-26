@@ -82,8 +82,10 @@ class CascadeForCausalLM:
         **kwargs,
     ):
         self._check_cache(kv_cache)
-        if sampling_params is not None or enable_trace:
-            raise ValueError("This path only returns eager logits")
+        if enable_trace or (
+            sampling_params is not None and not self.model_capabilities.get("supports_prefill_sampling_mask")
+        ):
+            raise ValueError("Incompatible prefill mode")
         batch = tokens.shape[0]
         logical = list(range(batch)) if empty_slots is None else list(map(int, empty_slots))
         if len(logical) != batch or len(set(logical)) != batch or not set(logical).issubset(range(len(self.physical))):
@@ -97,11 +99,20 @@ class CascadeForCausalLM:
         # Prompt execution overwrites the same metadata used by resident decode.
         # The plugin issues an explicit reload even if slot ownership did not change.
         self.resident = None
+        slots = [self.physical[s] for s in logical]
+        readouts = None
+        if self.model_capabilities.get("supports_prefill_sampling_mask"):
+            mask = kwargs.get("prefill_sampling_mask", [True] * batch)
+            readouts = [
+                self._prompt_readout(i, slot, int(end), final, sampling_params)
+                for i, (slot, end, final) in enumerate(zip(slots, prompt_lens, mask, strict=True))
+            ]
         return self.generator.prefill(
             chunks,
             positions,
-            [self.physical[s] for s in logical],
+            slots,
             page_table,
+            readouts=readouts,
             histories=tokens,
             original_lens=kwargs.get("original_prompt_lens"),
         )
@@ -143,7 +154,7 @@ class CascadeForCausalLM:
 
     def warmup_model_prefill(self, kv_cache, can_sample_on_device, enable_trace, **kwargs):
         self._check_cache(kv_cache)
-        if can_sample_on_device or enable_trace:
+        if enable_trace or (can_sample_on_device and not self.model_capabilities.get("supports_prefill_sampling_mask")):
             raise ValueError("Incompatible warmup mode")
         self.generator.prepare_traces(
             self.tt_supported_decode_batch_sizes, self.model_capabilities["supports_sample_on_device"]
@@ -195,6 +206,22 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
             for batch in self.tt_supported_decode_batch_sizes:
                 self.generator.model._trace(batch, True, sample=True)
 
+    def _draw_params(self, sampling_params, i, slot):
+        import secrets
+
+        t = sampling_params.temperature[i]
+        k = sampling_params.top_k[i]
+        if t > 0 and k not in (-1, 0, 1, 131072):
+            raise ValueError("Explicit bounded top-k requires host sampling")
+        # TT plugin input_batch maps explicit top_k=1 to top_p=0
+        # for legacy samplers. Our greedy branch ignores nucleus mass.
+        seed = sampling_params.seed[i]
+        if seed is None or seed == -1:
+            if self.streams[slot] is None:
+                self.streams[slot] = secrets.randbits(63)
+            seed = self.streams[slot]
+        return (0.0, 1.0, seed) if k == 1 else (t, sampling_params.top_p[i], seed)
+
     def decode_forward(
         self,
         tokens,
@@ -211,8 +238,6 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
         reset_sampling_state=False,
         **kwargs,
     ):
-        import secrets
-
         self._check_cache(kv_cache)
         if (
             "reset_batch" in kwargs
@@ -253,19 +278,9 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
                     ps.append(1.0)
                     seeds.append(0)
                     continue
-                t = sampling_params.temperature[i]
-                k = sampling_params.top_k[i]
-                if t > 0 and k not in (-1, 0, 1, 131072):
-                    raise ValueError("Explicit bounded top-k requires host sampling")
-                temperatures.append(0.0 if k == 1 else t)
-                # TT plugin input_batch maps explicit top_k=1 to top_p=0
-                # for legacy samplers. Our greedy branch ignores nucleus mass.
-                ps.append(1.0 if k == 1 else sampling_params.top_p[i])
-                seed = sampling_params.seed[i]
-                if seed is None or seed == -1:
-                    if self.streams[slot] is None:
-                        self.streams[slot] = secrets.randbits(63)
-                    seed = self.streams[slot]
+                t, p, seed = self._draw_params(sampling_params, i, slot)
+                temperatures.append(t)
+                ps.append(p)
                 seeds.append(seed)
             # The RNG is counter-based. A reset binds seeds above and absolute
             # positions through reload_inputs, with no mutable stream to advance.
@@ -318,3 +333,26 @@ class CachedCascadeForCausalLM(DeviceCascadeForCausalLM):
         "supports_original_prompt_lens": True,
     }
     factory = staticmethod(build_cached_generator)
+
+
+class PromptCascadeForCausalLM(CachedCascadeForCausalLM):
+    """Draw only completed requests and skip the head for intermediate chunks."""
+
+    model_capabilities = {
+        **CachedCascadeForCausalLM.model_capabilities,
+        "supports_prefill_sampling_mask": True,
+    }
+
+    def _prompt_readout(self, i, slot, end, final, sampling_params):
+        import torch
+
+        if not final:
+            # Keep the plugin's row order. Intermediate results are discarded.
+            if sampling_params is None:
+                return False, lambda row: torch.zeros(131072)
+            return False, lambda row: torch.tensor(0, dtype=torch.long)
+        if sampling_params is None:
+            return None
+        model = self.generator.model
+        params = self._draw_params(sampling_params, i, slot)
+        return True, lambda row: model.sampler.sample_prompt(model.logits, model.ids, model.meta, row, end - 1, *params)

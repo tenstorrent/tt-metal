@@ -109,6 +109,10 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     const uint32_t rank = get_arg_val<uint32_t>(18);
     const uint32_t offset = rank * 32768;
     uint32_t selected_rank = 0;
+    // A prefill ends at any row of its last tile. Decode always starts at row zero.
+    const uint32_t source_row = (s->meta[0] >> 16) == 1 ? s->meta[0] & 31 : 0;
+    const auto* raw =
+        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(s->tiles) + (source_row >> 4) * 512 + (source_row & 15) * 16;
 #else
     constexpr uint32_t offset = 0;
 #endif
@@ -116,8 +120,6 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     uint32_t best = 0, token = 0;
     for (uint32_t i = 0; i < N; ++i) {
 #ifdef SHARD_VOCAB
-        // Each 32-column tile contributes just the top row of its upper faces.
-        const auto* raw = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(s->tiles);
         const uint32_t key = ordered(raw[(i >> 5) * 1024 + ((i >> 4) & 1) * 256 + (i & 15)]);
 #else
         const uint32_t key = ordered(data[i]);
@@ -374,6 +376,14 @@ void kernel_main() {
 #endif
     noc_async_read_barrier();
 #ifdef SHARD_VOCAB
+    // 0x10000 | row is outside the valid decode slot range. Prefill carries
+    // its own draw parameters in unused slots so a resident decode group
+    // can resume after the prompt with its original parameters intact.
+    if ((s->meta[0] >> 16) == 1) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            s->params[0][i] = s->meta[2 + i];
+        }
+    }
     if (!core) {
         command_sender(2, s->meta[1] == 0xffffffffu ? 1 : s->params[0][0] ? 3 : 2);
     }

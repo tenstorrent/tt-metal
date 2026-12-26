@@ -40,7 +40,7 @@ class PromptCache:
                     return len(key) // 4
             return 0
 
-    def prefill(self, prompt, history, original, pos, end, prior_end, slot, table):
+    def prefill(self, prompt, history, original, pos, end, prior_end, slot, table, readout=None):
         # Match token bytes, including when an occupied row was recycled at
         # exactly the same position. A continuation keeps its active state.
         encoded = np.asarray(history[:end], dtype=np.int32).tobytes()
@@ -66,7 +66,10 @@ class PromptCache:
                     save = self.free.pop() if self.free else self.saved.popitem(last=False)[1]
                     save_at = boundary
 
-        logits = prompt.prefill(history[pos:end], pos, slot, table, restore=restore, save=save, save_at=save_at)
+        kwargs = {} if readout is None else {"project": readout[0], "readout": readout[1]}
+        logits = prompt.prefill(
+            history[pos:end], pos, slot, table, restore=restore, save=save, save_at=save_at, **kwargs
+        )
         with self.lock:
             self.live[slot] = encoded
             if save:

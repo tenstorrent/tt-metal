@@ -139,8 +139,10 @@ class Prompt:
             m.traces[key] = trace
         return m.traces[key]
 
-    def prefill(self, tokens, pos, slot, table, *, restore=0, save=0, save_at=0):
+    def prefill(self, tokens, pos, slot, table, *, restore=0, save=0, save_at=0, readout=None, project=True):
         m = self.model
+        if not project and readout is None:
+            raise ValueError("An unprojected chunk has no logits to read")
         n = tokens.numel()
         first = m.capacity + 2
         if any(index and not first <= index < first + m.prefix_slots for index in (restore, save)):
@@ -155,7 +157,7 @@ class Prompt:
             size = group.length
             stop = n - n % size
             middle = group.trace(False) if n > size else None
-            last = group.trace(True) if stop == n else None
+            last = group.trace(project) if stop == n else None
             m._table(table.reshape(1, -1))
             for start in range(0, stop, size):
                 through = save_at - pos - start
@@ -170,12 +172,19 @@ class Prompt:
                 )
                 ttnn.execute_trace(m.mesh, last if start + size == n else middle, cq_id=0, blocking=False)
             if n == stop:
-                return m.read(32)[-1]
+                return m.read(32)[-1] if readout is None else readout(31)
             return self.prefill(
-                tokens[stop:], pos + stop, slot, table, save=save if save_at > pos + stop else 0, save_at=save_at
+                tokens[stop:],
+                pos + stop,
+                slot,
+                table,
+                save=save if save_at > pos + stop else 0,
+                save_at=save_at,
+                readout=readout,
+                project=project,
             )
         middle = self.trace(False) if n > 32 else None
-        last = self.trace(True)
+        last = self.trace(project)
         m._table(table.reshape(1, -1))
         for start in range(0, n, 32):
             self.inputs(
@@ -187,4 +196,5 @@ class Prompt:
             )
             trace = last if start + 32 >= n else middle
             ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
-        return m.read(32)[(n - 1) % 32]
+        index = (n - 1) % 32
+        return m.read(32)[index] if readout is None else readout(index)
