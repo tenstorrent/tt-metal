@@ -17,7 +17,7 @@ constexpr uint32_t IPK = H16 + TAIL, QPK = 12 * 256 + TAIL, OPK = 4352;  // pack
 // user cores
 constexpr uint32_t UIQ = 0x77000, UIT = UIQ + 0x2000, UIP = UIT + 0x800, UQST = UIP + 0x1100, UQT = UQST + 0x9100, UPT = UQT + 18 * 2048, UOS = UPT + 8 * 2048,
                    UOB = UOS + 17 * T32, UCH = UOB + 16 * 2048, UDT = UCH + 8 * OPK, URC = UDT + T32, UOF = URC + T32, UHW = UOF + 2 * T32, UONES = UHW + T32, USINK = UONES + 2048,
-                   UBD = USINK + 0x300, URDY = UBD + 32, VUK = USINK + 0x400, VUK_BYTES = 0x10400;
+                   UBD = USINK + 0x300, URDY = UBD + 32, UCL = UBD + 48, VUK = USINK + 0x400, VUK_BYTES = 0x10400;
 constexpr uint32_t UNITB = 18 * 2048, NUNIT = 16, UUN = VUK + VUK_BYTES, UUN_END = UUN + NUNIT * UNITB;
 // lanes: the selection's block, then a slot per packet
 constexpr uint32_t LVK = LDSA, LIQ = LDSA + 0x5800, LQV = 0xB0000, LOC = 0xC2400, LDSA_END = LOC + 48 * OPK;

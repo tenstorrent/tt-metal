@@ -30,7 +30,8 @@ void kernel_main() {
             vs::item(U_SEL_JOB(sparse, sub));
             stamp(B, DM1, it, 0);
             const Attend a{B, me, chip, it, sparse, get_common_arg_val<uint32_t>(V_ARG0 + vs::A_END) + sub * get_common_arg_val<uint32_t>(V_ARG0 + vs::A_END + 1), 1, pos};
-            a.run(RD_B, FR_B);
+            Attend::Ahead h;
+            a.run(h, RD_B, FR_B);
             stamp(B, DM1, it, 1);
             a.parts(lanes, FR_B);
             stamp(B, DM1, it, 2);

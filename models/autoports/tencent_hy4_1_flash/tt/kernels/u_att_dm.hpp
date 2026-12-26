@@ -1,5 +1,5 @@
-// user core, data movement of the sparse attention (u_dsa.hpp), the same on both RISCs: half 0 reads groups 0-3 of every unit and moves latents
-// 0-255 of the output, half 1 the others
+// user core, data movement of the sparse attention (u_dsa.hpp), the same on both RISCs: they share the reads, half 0 moves latents 0-255 of
+// the output, half 1 the others
 #pragma once
 #include "u_dm.hpp"
 #include "u_user_cbs.hpp"
@@ -41,36 +41,85 @@ struct Attend {
         }
         noc_async_write_barrier();
     }
-    // the batches: 64 groups each, two buffers. Both RISCs give a page for every batch, also where they had nothing to read
-    void run(uint32_t rd, uint32_t fr) const {
-        const volatile tt_l1_ptr uint32_t *l = L(B + VUK + vs::LST), *h2 = L(B + VUK + vs::HDR2);
-        wait_tag(B + VUK + vs::C_L1, seq);
-        const uint32_t n1 = *L(B + VUK + vs::HDR1);
-        uint32_t m = ~0u, b = 0;
-        auto all = [&] { if (m == ~0u) wait_tag(B + VUK + vs::C_L2, seq), m = h2[0]; };
-        for (;; ++b) {
+    // Reading the units. A batch is 64 groups, 16 pieces of 4; two batches fit. RISC 1 takes a batch's pieces from the front as soon as the
+    // list is there, RISC 0 (it brings the query meanwhile) from the back, also while it waits: `Ahead`. Who takes a piece says so first:
+    // the front looks at the back's claims before it claims, the back after it, so a piece can be read twice, but never by nobody.
+    // The new token's group is RISC 0's alone: its row is put in behind the read, and a second read would undo that.
+    struct Ahead {
+        uint32_t b = 0, i = 0, n1 = 0, m = ~0u;  // batch, own pieces of it so far, certain groups, all groups (~0: not known yet)
+        bool n1_known = false;
+    };
+    inline bool own_here() const { return (pos >> 2 & 3) == chip; }
+    inline volatile tt_l1_ptr uint32_t* claim(uint32_t who, uint32_t b) const { return L(B + UCL + who * 16 + (b & 1) * 4); }
+    inline uint32_t claimed(uint32_t who, uint32_t b) const {
+        const uint32_t v = *claim(who, b);
+        return v >> 5 == vs::tag(seq, b) ? v & 31 : 0;
+    }
+    // what is known of the list; wait: until group s is
+    inline bool known(Ahead& h, uint32_t s, bool wait) const {
+        if (!h.n1_known) {
+            if (wait) wait_tag(B + VUK + vs::C_L1, seq);
+            else if (*L(B + VUK + vs::C_L1) != seq) return false;
+            h.n1 = *L(B + VUK + vs::HDR1);
+            h.n1_known = true;
+        }
+        if (s < h.n1 || h.m != ~0u) return true;
+        if (wait) wait_tag(B + VUK + vs::C_L2, seq);
+        else if (*L(B + VUK + vs::C_L2) != seq) return false;
+        h.m = L(B + VUK + vs::HDR2)[0];
+        return true;
+    }
+    // the next piece of batch h.b: false if it is not known yet or none is left for this RISC (h.i = 16)
+    __attribute__((noinline)) bool piece(Ahead& h, bool wait) const {
+        if (h.i == 16) return false;
+        const uint32_t p = half ? h.i : 15 - h.i, s0 = h.b * 64 + p * 4;
+        if (!known(h, s0 + 3, wait)) return false;
+        invalidate_l1_cache();
+        const uint32_t mine = vs::tag(seq, h.b) << 5 | (h.i + 1);
+        if (half) {
+            if (claimed(0, h.b) >= 16 - p) return h.i = 16, false;
+            *claim(1, h.b) = mine;
+        } else {
+            *claim(0, h.b) = mine;
+            (void)*claim(0, h.b);
+            invalidate_l1_cache();
+            if (claimed(1, h.b) > p) return h.i = 16, false;
+        }
+        const volatile tt_l1_ptr uint32_t* l = L(B + VUK + vs::LST);
+        const uint32_t end = h.m == ~0u ? h.n1 : own_here() ? h.m - 1 : h.m;
+        for (uint32_t s = s0; s < s0 + 4 && s < end; ++s) read(l[s], s);
+        ++h.i;
+        return true;
+    }
+    inline void ahead(Ahead& h) const {  // a piece if there is one to read now
+        if (h.b < 2 && !piece(h, false) && h.i == 16) ++h.b, h.i = 0;
+    }
+    void run(Ahead& h, uint32_t rd, uint32_t fr) const {
+        for (uint32_t b = 0;; ++b) {
             if (b >= 2) take(fr);
-            for (uint32_t g = b * 64 + half * 4; g < b * 64 + 64; g += 8) {
-                for (uint32_t s = g; s < g + 4; ++s) {
-                    if (s >= n1) all();
-                    if (s < m) read(l[s], s);
-                }
+            if (h.b == b) {
+                while (piece(h, true));
+                ++h.b, h.i = 0;
             }
-            if (b * 64 + 64 >= n1) all();
-            const bool last = b * 64 + 64 >= m;
+            known(h, b * 64 + 63, true);
+            const bool last = h.m != ~0u && b * 64 + 64 >= h.m, own = last && !half && own_here();
+            const uint32_t end = h.m - 1, G = own ? L(B + VUK + vs::LST)[end] : 0;
+            if (own) read(G, end);
             noc_async_read_barrier();
             stamp(B, half ? DM1 : DM0, item, (half ? 4 : 13) + (b != 0));
-            if (last && (int32_t)pos >= 0 && (pos >> 2 & 3) == chip && ((m - 1) >> 2 & 1) == half) own_row(l[m - 1], m - 1);
+            if (own) own_row(G, end);
             if (!half) {
                 volatile tt_l1_ptr uint32_t* d = L(B + UBD + (b & 1) * 16);
-                d[0] = last ? (m - b * 64 + 7) >> 3 : 8, d[1] = last ? h2[1] - b * 256 : 256, d[2] = last;
+                d[0] = last ? (h.m - b * 64 + 7) >> 3 : 8, d[1] = last ? L(B + VUK + vs::HDR2)[1] - b * 256 : 256, d[2] = last;
                 (void)d[2];
                 d[3] = vs::tag(seq, b + 1);
             }
             give(rd);
-            if (last) break;
+            if (last) {
+                for (uint32_t i = 0; i < (b ? 2u : 1u); ++i) take(fr);
+                return;
+            }
         }
-        for (uint32_t i = 0; i < (b ? 2u : 1u); ++i) take(fr);
     }
     // this half of o of every chip's 8 heads and the divisors of 4 of them: to the lane, or here
     void parts(const uint32_t* lanes, uint32_t fr) const {
