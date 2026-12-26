@@ -1254,6 +1254,7 @@ inline void noc_async_write_pcie(
  * | offset                       | Custom address offset                | uint32_t  | 0..1MB                                         | False    |
  * | noc                          | Which NOC to use for the transaction | uint8_t   | 0 to NUM_NOCS - 1                              | False    |
  * | AddrGen (template parameter) | Address generator class              | typename  | Any AddrGen class in \a dataflow_api_addrgen.h | True     |
+ * | enable_noc_tracing (template parameter) | NOC tracing enable        | bool      | true or false                                  | False    |
  */
 // clang-format on
 template <typename AddrGen, bool enable_noc_tracing = true>
