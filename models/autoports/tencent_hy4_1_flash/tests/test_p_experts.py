@@ -172,6 +172,8 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
     print(f"RES us, mean/max over cores and chips: ids sorted {f(us(sw[:, :, 1] - t0))}, task list {f(us(sw[:, :, 2] - t0))}, first slice {f(us(sw[:, :, 10] - t0))}, last slice used {f(us(sw[:, :, 12] - t0))},"
           f" readers done {f(us(sr[:, :, 16] - t0))}, adders done {f(us(sr[:, :, 18] - t0))}")  # fmt: skip
     print(f"RES   tasks {sw[0, 0, 6]}, per worker {sw[:, :, 4].min()}-{sw[:, :, 4].max()}, compute waits for weights {f(us(sw[:, :, 11]))}, gather {f(us(sw[:, :, 5]))}, send {f(us(sw[:, :, 9]))}; slices per reader {sr[:, :, 17].min()}-{sr[:, :, 17].max()}")
+    print("RES   compute, us: " + ", ".join(f"{a} {f(us(sw[:, :, 28 + i]))}" for i, a in enumerate(("no inputs", "tilize", "slices", "output")))
+          + f"; {sw[0, :, 32].sum()} units of 32 rows, {us(sw[:, :, 30].sum() / sw[:, :, 32].sum()) / 8:.2f} us per slice and unit")  # fmt: skip
     names = ("no request", "ring full", "DRAM only", "sending")
     n1 = np.array([n for bank in w_noc() for n in bank])
     for no in (0, 1):

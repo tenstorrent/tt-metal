@@ -23,23 +23,31 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(X32, WGU, OUT32);
     PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init)));
     [[maybe_unused]] uint32_t starved = 0, first = 0, q = 0;
+    // unpack thread, cycles: 0 no task or no inputs yet, 1 tilize, 2 slices with their weights there, 3 output of a task; units done
+    [[maybe_unused]] uint32_t ph[4] = {0, 0, 0, 0}, nunits = 0, mark = now();
+#define PHASE(i) UNPACK((ph[i] += now() - mark, mark = now()))
     for (uint32_t t = 0;; ++t) {
         volatile uint32_t* h = hdr(B, t);
         while (h[0] != t + 1) invalidate_l1_cache();
         const uint32_t units = h[1], blocks = (units + 1) / 2;
         if (units == 0) break;
+        nunits += blocks;
         reconfig_full_operand_srca(XRM);
         pack_reconfig_data_format<true>(X32);
         tilize_init(XRM, 48, X32);
         cb_reserve_back(X32, CAPT);
+        PHASE(1);
         for (uint32_t b = 0; b < blocks; ++b) {
             cb_wait_front(XRM, 48);
+            PHASE(0);
             tilize_block(XRM, 48, X32, 0, b * 48);
             cb_pop_front(XRM, 48);
+            PHASE(1);
         }
         cb_push_back(X32, CAPT);
         tilize_uninit(XRM, X32);
         cb_wait_front(X32, CAPT);
+        PHASE(1);
         cb_reserve_back(OUT32, CAPT);
         [[maybe_unused]] uint32_t x = 0, out = 0;
         UNPACK((x = get_local_cb_interface(X32).fifo_rd_ptr));
@@ -51,6 +59,7 @@ void kernel_main() {
             const uint32_t t0 = now();
             while (*W32(B + FLAGS + (q % PSLOTS) * 16) != q + 1) invalidate_l1_cache();
             if (q) starved += now() - t0; else first = now();
+            mark = now();
 #endif
             for (uint32_t u = 0; u < blocks; ++u) {
                 const uint32_t halves = 2 * u + 1 < units ? 2 : 1;
@@ -101,6 +110,7 @@ void kernel_main() {
 #ifdef TRISC_UNPACK
             ckernel::tensix_sync();
             *W32(B + C_FREED) = q + 1;
+            PHASE(2);
 #endif
         }
         pack_reconfig_l1_acc(0);
@@ -122,10 +132,13 @@ void kernel_main() {
         UNPACK((get_local_cb_interface(OUT32).fifo_rd_ptr -= blocks * BLK >> 4));
         pack_untilize_uninit(RMO);
         cb_pop_front(OUT32, CAPT);
+        PHASE(3);
     }
 #ifdef TRISC_UNPACK
     W32(B + STAMPS)[10] = first;
     W32(B + STAMPS)[11] = starved;
     W32(B + STAMPS)[12] = now();
+    for (uint32_t i = 0; i < 4; ++i) W32(B + STAMPS)[28 + i] = ph[i];
+    W32(B + STAMPS)[32] = nunits;
 #endif
 }
