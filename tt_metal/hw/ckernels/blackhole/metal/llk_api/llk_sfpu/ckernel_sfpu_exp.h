@@ -52,12 +52,14 @@ sfpi_inline sfpi::vInt _float_to_int32_for_exp_21f_(sfpi::vFloat val) {
  * Use this variant when the caller has already clamped its input (e.g. i1's
  * asymptotic path operates on |x| ∈ [10, 88.5]).
  *
- * The overload taking c0, c1 and c2 is for a caller that evaluates it once per element
- * (e.g. logaddexp): it can load the fractional-part coefficients once, before its loop.
- * Each is a full fp32 value, two SFPLOADIs, which the one-argument form reloads on every
- * call. Pass EXP_21F_BF16_C0..C2, each as a float or as a vFloat already holding it: like
- * PolynomialEvaluator::eval, the overload takes either, so the one-argument form, which
- * passes floats, compiles exactly as it did before.
+ * The five-argument overload (val, one_ln2, c0, c1, c2) is for a caller that evaluates it once
+ * per element (e.g. logaddexp): it can load 1/ln 2 and the fractional-part coefficients once,
+ * before its loop. Each is a full fp32 value, two SFPLOADIs, which the one-argument form
+ * reloads on every call. Pass EXP_21F_BF16_ONE_LN2 and EXP_21F_BF16_C0..C2, each as a float or
+ * as a vFloat already holding it: like PolynomialEvaluator::eval, the overload takes either.
+ * The four-argument overload (val, c0, c1, c2) forwards to it with 1/ln 2 as a float and is
+ * what the one-argument form calls with float coefficients, so the one-argument form compiles
+ * exactly as it did before.
  *
  * @param val The input value, must be in the safe range described above.
  * @return sfpi::vFloat Result of exp(val), 21-bit accuracy (~3 FP32 ULP).
@@ -66,10 +68,13 @@ constexpr float EXP_21F_BF16_C0 = 1.0017248f;
 constexpr float EXP_21F_BF16_C1 = 7.839635491371155e-08f;
 constexpr float EXP_21F_BF16_C2 = 4.791750143340323e-15f;
 
-template <bool is_fp32_dest_acc_en, typename C0, typename C1, typename C2>
-sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, C0 c0, C1 c1, C2 c2) {
-    constexpr float ONE_LN2 = 1.4426950216293334961f;
-    sfpi::vFloat xlog2 = (val * ONE_LN2 + 127.f);
+constexpr float EXP_21F_BF16_ONE_LN2 = 1.4426950216293334961f;  // 0x3FB8AA3B
+
+// The overload that also takes 1/ln 2 (EXP_21F_BF16_ONE_LN2) is for a caller with a register to
+// spare for it across its loop; as a float it is materialised where it is used, as before.
+template <bool is_fp32_dest_acc_en, typename K, typename C0, typename C1, typename C2>
+sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, K one_ln2, C0 c0, C1 c1, C2 c2) {
+    sfpi::vFloat xlog2 = (val * one_ln2 + 127.f);
 
     sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
 
@@ -97,6 +102,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, C0 c0, C1 
     return y;
 }
 
+template <bool is_fp32_dest_acc_en, typename C0, typename C1, typename C2>
+sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, C0 c0, C1 c1, C2 c2) {
+    return _sfpu_exp_21f_bf16_unsafe_<is_fp32_dest_acc_en>(val, EXP_21F_BF16_ONE_LN2, c0, c1, c2);
+}
+
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val) {
     return _sfpu_exp_21f_bf16_unsafe_<is_fp32_dest_acc_en>(val, EXP_21F_BF16_C0, EXP_21F_BF16_C1, EXP_21F_BF16_C2);
@@ -106,7 +116,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val) {
 // evaluate exp inside a row loop pass them in through the five-argument overload instead, built once before
 // the loop (sfpi (through 7.89.0) never hoists an SFPLOADI literal out of a loop on its own, so each fp32 literal
 // otherwise costs an SFPLOADI pair per row). Same values either way: the two forms are bit-identical.
-constexpr float EXP_21F_ONE_LN2 = 1.4426950216293334961f;  // 0x3FB8AA3B
+constexpr float EXP_21F_ONE_LN2 = EXP_21F_BF16_ONE_LN2;  // 0x3FB8AA3B
 constexpr float EXP_21F_C0 = EXP_21F_BF16_C0;
 constexpr float EXP_21F_C1 = EXP_21F_BF16_C1;
 constexpr float EXP_21F_C2 = EXP_21F_BF16_C2;
