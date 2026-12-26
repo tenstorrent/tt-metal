@@ -1,6 +1,6 @@
 # Device jobs
 
-332 completed wrappers, 45 nonzero exits, 5 reset notices, 18.7074 h inside the job command.
+359 completed wrappers, 50 nonzero exits, 5 reset notices, 20.1949 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -342,4 +342,31 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261226-210205 | 96068529dcf | shell wrapper | 0.04557 | 0 | — |
 | 20261226-210449 | 96068529dcf | shell wrapper | 0.01751 | 0 | — |
 | 20261226-210552 | 53141b4aaa8 | tt.test_prompt_projection, tt.test_mamba_prefill | 0.02056 | 0 | — |
-| 20261226-210707 | 4fd3de21cf2 | evals.serve_eval | — | — | — |
+| 20261226-210707 | 4fd3de21cf2 | evals.serve_eval | 0.28534 | 0 | — |
+| 20261226-212414 | 8fc1d5bce63 | tt.test_long_tails | 0.05056 | 0 | — |
+| 20261226-212717 | 453885c0d85 | tt.test_page_schedules | 0.02223 | 0 | — |
+| 20261226-212837 | ba47f063f2c | tt.test_attention_exponential, tt.test_attention_unity, tt.test_attention_poly | 0.02056 | 1 | — |
+| 20261226-212951 | 7de4c0acb06 | shell wrapper | 0.01695 | 0 | — |
+| 20261226-213052 | 96068529dcf | tt.test_group_tails | 0.00861 | 0 | — |
+| 20261226-213124 | 5ada16060fa | tt.test_long_tails | 0.04890 | 0 | — |
+| 20261226-213420 | aee2e164c29 | tt.test_prompt_projection | 0.02445 | 0 | — |
+| 20261226-213548 | 5b52e78ad9d | shell wrapper | 0.02723 | 0 | — |
+| 20261226-213726 | 4fd3de21cf2 | serving.validate | 0.11391 | 0 | — |
+| 20261226-214417 | 8ceae291431 | tt.test_joint_decode | 0.10558 | 0 | — |
+| 20261226-215037 | c63c2dd3bdf | tt.test_attention_unity, tt.test_attention_poly | 0.04334 | 0 | — |
+| 20261226-215313 | 96068529dcf | tt.test_page_schedules | 0.01195 | 1 | — |
+| 20261226-215356 | 65950df9335 | reference.compare | 0.03417 | 0 | — |
+| 20261226-215600 | f3f04f4502a | shell wrapper | 0.07363 | 1 | — |
+| 20261226-220025 | af8b8cf9b18 | shell wrapper | 0.04612 | 1 | — |
+| 20261226-220311 | 6b609a38941 | tt.collective | 0.00333 | 0 | — |
+| 20261226-220324 | 592596d4c46 | shell wrapper | 0.03056 | 0 | — |
+| 20261226-220514 | f891a3616a1 | tt.test_attention_exponential, tt.test_attention_prefill, tt.test_long_tails | 0.05418 | 0 | — |
+| 20261226-220829 | 11b2e7e2a35 | tt.test_prompt_projection, tt.test_mamba, tt.test_mamba_prefill | 0.09474 | 0 | — |
+| 20261226-221410 | c6f141e3fee | shell wrapper | 0.07585 | 0 | — |
+| 20261226-221844 | 31d6b2ae708 | shell wrapper | 0.05140 | 1 | — |
+| 20261226-222149 | cf0c37e8cd6 | tt.test_joint_decode | 0.08446 | 0 | — |
+| 20261226-222653 | de446a08bca | tt.test_attention_consistent, tt.test_attention_prefill, tt.test_attention | 0.04112 | 0 | — |
+| 20261226-222922 | 44aac2aac37 | tt.test_page_schedules | 0.04890 | 0 | — |
+| 20261226-223218 | 0fc855b2559 | shell wrapper | 0.01695 | 0 | — |
+| 20261226-223319 | c5686da7d82 | tt.test_prompt_projection, tt.test_mamba_prefill | 0.05251 | 0 | — |
+| 20261226-223628 | c6f141e3fee | serving.validate | — | — | — |

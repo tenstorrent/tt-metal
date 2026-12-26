@@ -1,4 +1,4 @@
-Current item — distribute short-prompt expert weight reads across workers | 2026-12-26T22:34:20Z | Next — BF16 and compressed prompt comparison | B1 32768 DRAM 67.00%
+Current item — validate the five-layer expert format in vLLM | 2026-12-26T22:40:29Z | Next — audit short evals and confirm combined defaults | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 21:20:22 UTC
+### Accounting through 2026-12-26 22:40:30 UTC
 
-$910.1736 API-equivalent · 1,764,011,631 tokens
+$967.0356 API-equivalent · 1,871,146,464 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -250,8 +250,21 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | precompile all four expert schedule probes | 4755658 | 4734828 | 0 | 5503 | 4761161 | 2.2807 | 0.0198 |
 | retire expert output tiles at their sole next writer | 4915357 | 4878613 | 0 | 7243 | 4922600 | 2.5351 | 0.0637 |
 | enable multipage expert relay and matching server counters | 5820233 | 5788626 | 0 | 6060 | 5826293 | 2.8107 | 0.0413 |
-| measure single-user router publication | 5869770 | 5849465 | 0 | 6122 | 5875892 | 2.7471 | 0.1913 |
-| Total (elapsed) | 1761143506 | 1749235017 | 0 | 2868125 | 1764011631 | 910.1736 | 19.6741 |
+| measure single-user router publication | 5869770 | 5849465 | 0 | 6122 | 5875892 | 2.7471 | 0.1914 |
+| audit BF16 short evaluations and gate release evidence | 11914909 | 11880970 | 0 | 11677 | 11926586 | 5.4910 | 0.1477 |
+| integrate counted tails and grouped page ranking | 17151789 | 16974038 | 0 | 30312 | 17182101 | 9.4241 | 0.1472 |
+| combined tail precision, packed prompts and counted suffix validation | 3848708 | 3820248 | 0 | 9012 | 3857720 | 2.1163 | 0.0257 |
+| bound full expert compression alongside f3f04f4502a | 11653474 | 11585894 | 0 | 20732 | 11674206 | 6.0043 | 0.1171 |
+| send router rows only to their batched selectors | 17473098 | 17361892 | 0 | 25889 | 17498987 | 8.8700 | 0.2407 |
+| prewarm inspected decode and verify traced L1 output | 8004663 | 7965909 | 0 | 11556 | 8016219 | 3.9586 | 0.0497 |
+| bound expert precision beyond the fifth KV update | 4021227 | 3996875 | 0 | 5449 | 4026676 | 2.0115 | 0.0415 |
+| validate targeted gate sends on full decode and padded batches | 2544642 | 2483895 | 0 | 5738 | 2550380 | 1.7091 | 0.0407 |
+| compact FP32 prompt RMS traffic for grouped experts | 3563543 | 3520034 | 0 | 9948 | 3573491 | 2.1540 | 0.0599 |
+| overlap first up-projection products with input relay | 8779881 | 8646938 | 0 | 23411 | 8803292 | 5.4588 | 0.1365 |
+| pin final job sequence and model defaults | 7936183 | 7875765 | 0 | 17509 | 7953692 | 4.3340 | 0.1444 |
+| overlap routed page gathers with the current expert up projection | 5908688 | 5864443 | 0 | 11094 | 5919782 | 3.1435 | 0.0816 |
+| distribute short-prompt expert weight reads across workers | 4143385 | 4117463 | 0 | 8316 | 4151701 | 2.1870 | 0.1025 |
+| Total (elapsed) | 1868087696 | 1855329381 | 0 | 3058768 | 1871146464 | 967.0356 | 21.0095 |
 
 <!-- cost end -->
 
@@ -1591,3 +1604,8 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 * 0fc855b2559 61.014 s. Reject early launch. 23-layer T1024 estimates using E1/8/22/43/51 medians. Original varied/repeated 67.670/38.486 ms, 16 multicast 75.166/54.218, 32 multicast 97.103/74.090, 16 direct 72.283/45.973, 32 direct 78.889/49.518. All rank results exact, controls include eight individual T128 calls. Replicating even a partial input outweighs the 1–2 ms of potential overlap. Keep the earlier scatter with the activation relay.
 * 22:30 UTC. CPU reference checkpoint at layer 33 complete after 13525.31 s of attention. Estimated completion around 03:25 UTC Dec 27. The fixed-point prefill maximum comparison has the same fp32 error at reported precision as the unity-corrected path and preserves decode bits. Keep the latter isolated.
 * Estimate .25 h plus .04 h device. T128 uses about 31 waves and 119 slices across 100 workers per layer, of which 27 waves are routed. The busiest 15 projection workers read 28 × 84 up and ~113 × 15 down tiles vs ~3390 tiles per worker if perfectly distributed across 84 workers doing down and 100 doing up. If individual worker throughput limits completion, up to ~16% of 26.13 ms on later waves could be recovered. Test cyclic placement across 90 and 100 workers, then a dedicated first 15 on workers 84–98 while rotating the rest. Expect .5–1.5 ms on a full page. Require exact logits, all original rows and unchanged tile counts.
+
+### Server checks with compressed post-attention experts
+
+* 20261226-223628 at c6f141e3fee, tail setting as in adapter test, other options unchanged. API and 128/128 through the actual HTTP scheduler, mixed and packed traffic, determinism and equality to the isolated adapter. Estimate .43 h with warmed JIT, plus .1 h for the newly compiled traces. Use the original five distinct cold 128/128 prompts. Keep all first-token observations.
+* c5686da7d82 Mamba prefix check. T1024 372.782→373.513 µs, exact. Leave disabled. Layer 35 of the maximum FP32 reference completed at elapsed 30113.43 s since resume. d5aa0167332 and 505dc3aee95 driver tests passed bash syntax, unknown workload, override, inconsistent revision and absent-record rejection. A missing record first caused a secondary lookup with no parent directory. It now returns before any lookup. Test directories are under /tmp/casc-qualification-test.*.
