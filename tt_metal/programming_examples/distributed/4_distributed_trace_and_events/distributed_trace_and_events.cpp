@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Hardware: needs a 2x4 mesh (8 devices, for example a T3K). On other systems it exits with code 77 (skipped).
+
+#include "hardware_requirements.hpp"
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
@@ -128,6 +131,7 @@ int main() {
     constexpr uint32_t ADD_OP_ID = 0;
     constexpr uint32_t MULTIPLY_OP_ID = 1;
     constexpr uint32_t SUBTRACT_OP_ID = 2;
+    examples::require_hardware(MeshShape(2, 4));
     // Create a 2x4 MeshDevice with 2 MeshCQs, 16MB allocated to the trace region and Ethernet Dispatch enabled
     auto mesh_device = MeshDevice::create(
         MeshDeviceConfig(MeshShape(2, 4)),  // Shape of MeshDevice
