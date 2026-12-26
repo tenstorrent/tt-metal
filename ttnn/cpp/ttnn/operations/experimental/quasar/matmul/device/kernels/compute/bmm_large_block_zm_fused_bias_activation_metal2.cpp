@@ -5,14 +5,24 @@
 // Fused-bias matmul on the 2.0 compute API (Quasar). Bound by the Quasar mcast_1d, mcast_2d, DRAM-sharded,
 // batched-HS DRAM-sharded and optimized matmul factories.
 //
-// in0: the cb_in0 DFB the reader fills, or with IN0_RESIDENT this node's shard of the in0 tensor read in place (a
-// LocalTensorAccessor, one in0 block after the other per batch and block row; no cb_in0, nothing to wait for).
+// Engines: the kernel runs on every Tensix engine the host gives it (get_num_threads()). The output subblocks are
+// dealt round-robin over the engines, counted over the whole run: engine t computes subblocks t, t + T, ... in its
+// own Dest. Every engine reads all of in0, in1 and bias (DFBs bound ALL: one copy in L1, a read cursor per engine),
+// so every engine waits and pops every chunk, with an unpack_nop when it had no subblock to unpack for.
+//   - in0: IN0_RESIDENT names this node's shard of the in0 tensor (a LocalTensorAccessor, one in0 block after the
+//     other per batch and block row); otherwise the cb_in0 DFB the reader fills.
+//   - out: OUT_RESIDENT names this node's shard of the out tensor (a LocalTensorAccessor, one block after the
+//     other; nobody reads it in this program, and it is never untilized); otherwise the cb_out DFB to the writer,
+//     bound BLOCKED by one subblock on more than one engine so the writer still sees the subblocks in order.
 //
 // Per output block, K is split into num_blocks_inner_dim chunks:
-//   - Chunks before the last pack each subblock into the partials scratchpad. Chunk 0 overwrites, later chunks
-//     L1-accumulate onto the same tiles. This is done with or without PACKER_L1_ACC: the result is the same sum.
-//     Only this kernel's PACK and UNPACK threads touch the partials, so the compute semaphore `packed` orders them
-//     (no DFB): PACK ups after the last partials pack, UNPACK takes it for the reload.
+//   - Chunks before the last pack each subblock into the partials. Chunk 0 overwrites, later chunks L1-accumulate
+//     onto the same tiles. This is done with or without PACKER_L1_ACC: the result is the same sum.
+//     The partials are the cb_intermed0 scratchpad, or with PARTIALS_ON_OUT the output block's own tiles of the
+//     resident out shard (same format; the final pack of a subblock overwrites the tiles its reload read).
+//     Only this kernel's PACK and UNPACK threads touch the partials, and each engine only its own subblocks, so
+//     the compute semaphore `packed` (one count per engine) orders them (no DFB): PACK ups after the last partials
+//     pack, UNPACK takes it for the reload.
 //   - The last chunk seeds Dest with partials + bias (add_tiles_bcast<ROW> or add_tiles; a plain copy without bias),
 //     adds its matmul on top and packs to out. With one chunk the seed is the bias alone. There is no separate bias
 //     pass. Packer ReLU (PACK_RELU) applies to the final pack only, so it sees the full sum.
@@ -40,6 +50,7 @@
 #include "api/compute/experimental/2_0/tile_move_copy.h"
 #include "api/compute/experimental/2_0/transpose.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/scratchpad.h"
 #include "api/semaphore.h"
@@ -139,6 +150,7 @@ void kernel_main() {
     constexpr std::uint32_t batch = get_arg(args::batch);
     constexpr std::uint32_t OUT_BLK = get_arg(args::out_block_num_tiles);
     constexpr std::uint32_t OUT_W = SW * in1_num_subblocks;
+    constexpr std::uint32_t BLOCK_SUBBLOCKS = in0_num_subblocks * in1_num_subblocks;
     constexpr bool UNTILIZE = get_arg(args::untilize_out);
     static_assert(
         !get_arg(args::get_batch_from_reader),
@@ -147,10 +159,18 @@ void kernel_main() {
     static_assert(!(UNTILIZE && RELU == ex::Relu::Zero), "2.0 fused-bias matmul: untilize_out with packer ReLU");
     static_assert(VALID_W >= 1 && VALID_W <= SW);
 
-    // First tile of the current in0 block in the resident shard (0 on a DFB: its front is the block).
+    // First tile of the current block in a resident shard (0 on a DFB: its front / back is the block). The out
+    // blocks follow each other in the shard as they did in the DFB that borrowed it.
     std::uint32_t in0_base = 0;
+    std::uint32_t out_base = 0;
 #if defined(IN0_TRANSPOSE_TILE_PATH) && defined(IN0_RESIDENT)
 #error "2.0 fused-bias matmul: the in0 transpose path reads in0 from the cb_in0 DFB, not from a resident shard"
+#endif
+#if defined(PARTIALS_ON_OUT) && !defined(OUT_RESIDENT)
+#error "2.0 fused-bias matmul: PARTIALS_ON_OUT needs the resident out shard (OUT_RESIDENT)"
+#endif
+#ifdef OUT_RESIDENT
+    static_assert(!UNTILIZE, "2.0 fused-bias matmul: an untilized out goes through the cb_out DFB");
 #endif
 #if defined(IN0_TRANSPOSE_TILE_PATH)
     // in0 arrives in cb_in0; each chunk is transposed into cb_in0_transposed, which the matmul reads.
@@ -170,12 +190,37 @@ void kernel_main() {
     const auto in0_front = [&] { return in0.front<In0>(); };
 #endif
     using In1 = LLKOperandFrom<dfb::cb_in1>;
-    using Out = LLKOperandFrom<dfb::cb_out>;
-    using Part = LLKOperandFrom<scratch::cb_intermed0>;
     DataflowBuffer in1(dfb::cb_in1);
+#ifdef OUT_RESIDENT
+    // The shard is packed as the tiles the matmul produces, in0's tile rows by in1's tile columns (what the cb_out
+    // DFB declares). The tensor itself may declare another tile over the same bytes (a caller's output_tile), so
+    // only its format is taken from it.
+    using Out = ex::LLKOperand<
+        LLKOperandFrom<tensor::out>::descriptor.format,
+        ckernel::TensorShape{
+            In0::descriptor.shape.face_r_dim,
+            In1::descriptor.shape.face_c_dim,
+            In0::descriptor.shape.num_faces_r_dim,
+            In1::descriptor.shape.num_faces_c_dim}>;
+    const Out out_shard = LocalTensorAccessor<std::uint16_t>(tensor::out).operand<Out>();
+    const auto out_back = [&] { return out_shard; };
+#else
+    using Out = LLKOperandFrom<dfb::cb_out>;
     DataflowBuffer out(dfb::cb_out);
+    const auto out_back = [&] { return out.back<Out>(); };
+#endif
+#ifdef PARTIALS_ON_OUT
+    using Part = Out;
+    const Part part = out_shard;
+#else
+    using Part = LLKOperandFrom<scratch::cb_intermed0>;
     const Part part = Scratchpad<std::uint16_t>(scratch::cb_intermed0).operand<Part>();
+#endif
     Semaphore packed(sem::packed);
+    // Engine `me` of `engines` owns the subblocks whose running number is me modulo engines.
+    const std::uint32_t engines = get_num_threads();
+    const std::uint32_t me = get_my_thread_id();
+    std::uint32_t first_subblock = 0;  // running number of the current block's subblock 0
 
 #ifdef FUSE_BIAS
     using Bias = LLKOperandFrom<dfb::cb_bias>;
@@ -212,6 +257,12 @@ void kernel_main() {
 #ifdef IN0_RESIDENT
                 in0_base = (b * num_blocks_h_dim + bh) * in0_block_num_tiles;
 #endif
+#ifdef PARTIALS_ON_OUT
+                const std::uint32_t part_base = out_base;
+#else
+                constexpr std::uint32_t part_base = 0;
+#endif
+                bool mine = false;  // this engine has a subblock in this block (the same ones in every chunk)
                 for (std::uint32_t k = 0; k < NUM_K; ++k) {
                     const bool last = k == NUM_K - 1;
                     const bool reload = last && NUM_K > 1;
@@ -249,10 +300,12 @@ void kernel_main() {
                     }
                     if (last) {
                         if constexpr (UNTILIZE) {
+#ifndef OUT_RESIDENT
                             out.reserve_back(OUT_BLK);
-                            ex::pack_untilize_dest_init<SW, OUT_W>(out.back<Out>());
+#endif
+                            ex::pack_untilize_dest_init<SW, OUT_W>(out_back());
                         } else {
-                            ex::pack_init<RELU>(out.back<Out>());  // also clears L1 acc
+                            ex::pack_init<RELU>(out_back());  // also clears L1 acc
                         }
                     } else {
                         ex::pack_init(part);  // every chunk packs (and L1-accumulates) onto the same tiles
@@ -262,6 +315,10 @@ void kernel_main() {
                     for (std::uint32_t sh = 0; sh < in0_num_subblocks; ++sh) {
                         for (std::uint32_t sw = 0; sw < in1_num_subblocks; ++sw) {
                             const std::uint32_t s = sh * in1_num_subblocks + sw;
+                            if ((first_subblock + s) % engines != me) {
+                                continue;  // another engine's subblock
+                            }
+                            mine = true;
                             const std::uint32_t in0_off = in0_base + sh * in0_subblock_num_tiles;
                             const std::uint32_t in1_off = sw * SW;
                             // DRAM-sharded: the last subblock's lanes past VALID_W have no in1 / bias tiles. They
@@ -279,12 +336,13 @@ void kernel_main() {
                                 if constexpr (ROW_BIAS) {
                                     ex::bcast_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW>(pf, bf);
                                     for (std::uint32_t i = 0; i < SUB; ++i) {
-                                        ex::add_tiles_bcast<BroadcastType::ROW>(pf, bf, s * SUB + i, bias_tile(i), i);
+                                        ex::add_tiles_bcast<BroadcastType::ROW>(
+                                            pf, bf, part_base + s * SUB + i, bias_tile(i), i);
                                     }
                                 } else {
                                     ex::add_init(pf, bf);
                                     for (std::uint32_t i = 0; i < SUB; ++i) {
-                                        ex::add_tiles(pf, bf, s * SUB + i, bias_tile(i), i);
+                                        ex::add_tiles(pf, bf, part_base + s * SUB + i, bias_tile(i), i);
                                     }
                                 }
                             } else if (last) {  // one chunk: the bias alone
@@ -304,7 +362,7 @@ void kernel_main() {
                             }
 #else
                             if (reload) {  // partials
-                                copy_to_dest<SW, SH>(part, s * SUB);
+                                copy_to_dest<SW, SH>(part, part_base + s * SUB);
                             }
 #endif
                             if (last && (FUSE || reload)) {
@@ -324,11 +382,11 @@ void kernel_main() {
                             ckernel::tile_regs_commit();
                             if (!last) {
                                 ckernel::tile_regs_wait();
-                                ex::pack_block<SW, SH>(part, 0, s * SUB);
+                                ex::pack_block<SW, SH>(part, 0, part_base + s * SUB);
                                 ckernel::tile_regs_release();
                             } else if constexpr (UNTILIZE) {
                                 // Row r of the subblock goes to output tile row sh * SH + r, column block sw.
-                                const Out ob = out.back<Out>();
+                                const Out ob = out_back();
                                 ckernel::tile_regs_wait();
                                 activate();
                                 for (std::uint32_t r = 0; r < SH; ++r) {
@@ -339,20 +397,29 @@ void kernel_main() {
                                 }
                                 ckernel::tile_regs_release();
                             } else {
+#ifdef OUT_RESIDENT
+                                ckernel::tile_regs_wait();
+                                activate();
+                                ex::pack_block<SW, SH>(out_shard, 0, out_base + s * SUB);
+                                ckernel::tile_regs_release();
+#else
                                 out.reserve_back(SUB);
                                 ckernel::tile_regs_wait();
                                 activate();
                                 ex::pack_block<SW, SH>(out.back<Out>(), 0);
                                 ckernel::tile_regs_release();
                                 out.push_back(SUB);
+#endif
                             }
                         }
                     }
+#ifndef OUT_RESIDENT
                     if constexpr (UNTILIZE) {
                         if (last) {
                             out.push_back(OUT_BLK);
                         }
                     }
+#endif
                     if constexpr (NUM_K > 1) {
                         if (k == NUM_K - 2) {
                             PACK((packed.up(1)));  // the partials are complete: the last chunk reloads them
@@ -361,13 +428,26 @@ void kernel_main() {
                             UNPACK((packed.down(1)));  // after the reload's unpacks
                         }
                     }
+                    if (!mine) {  // the unpack the hardware needs between each buffer's wait and pop
+#ifndef IN0_RESIDENT
+                        ex::unpack_nop(in0_front());
+#endif
+                        ex::unpack_nop(in1.front<In1>());
+                    }
 #ifndef IN0_RESIDENT
                     in0.pop_front(in0_block_num_tiles);
 #endif
                     in1.pop_front(in1_block_num_tiles);
                 }
+                first_subblock += BLOCK_SUBBLOCKS;
+#ifdef OUT_RESIDENT
+                out_base += BLOCK_SUBBLOCKS * SUB;  // what a block pushes into a cb_out DFB
+#endif
 #ifdef FUSE_BIAS
                 if constexpr (num_blocks_w_dim > 1) {
+                    if (!mine) {
+                        ex::unpack_nop(bias.front<Bias>());  // as for in1: this engine never read it
+                    }
                     bias.pop_front(bias_ntiles);
                 }
 #endif
@@ -376,6 +456,9 @@ void kernel_main() {
     }
 #ifdef FUSE_BIAS
     if constexpr (num_blocks_w_dim == 1) {
+        if (me >= first_subblock) {
+            ex::unpack_nop(bias.front<Bias>());  // an engine with no subblock at all never read it
+        }
         bias.pop_front(bias_ntiles);
     }
 #endif

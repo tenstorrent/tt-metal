@@ -110,6 +110,29 @@ uint32_t get_interleaved_tile_stride(const tt::tt_metal::distributed::MeshDevice
     return tt::align(tile_size, noc_dram_read_alignment);
 }
 
+uint32_t get_compute_num_threads(tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile) {
+    return arch == tt::ARCH::QUASAR && !untilize_into_dfb && !in0_transpose_tile ? 4 : 1;
+}
+
+void bind_compute_engines(
+    tt::tt_metal::KernelSpec& compute,
+    uint32_t num_threads,
+    const tt::tt_metal::DFBSpecName& out_dfb,
+    uint32_t out_subblock_num_tiles) {
+    if (num_threads == 1) {
+        return;
+    }
+    compute.num_threads = num_threads;
+    for (auto& binding : compute.dfb_bindings) {
+        if (binding.endpoint_type == tt::tt_metal::DFBEndpointType::CONSUMER) {
+            binding.access_pattern = tt::tt_metal::DFBAccessPattern::ALL;
+        } else if (binding.dfb_spec_name == out_dfb) {
+            binding.access_pattern = tt::tt_metal::DFBAccessPattern::BLOCKED;
+            binding.block_size = out_subblock_num_tiles;
+        }
+    }
+}
+
 uint32_t get_max_l1_space(const ttnn::Tensor& input_tensor_a) {
     auto* device = input_tensor_a.device();
     auto lowest_address = device->lowest_occupied_compute_l1_address();

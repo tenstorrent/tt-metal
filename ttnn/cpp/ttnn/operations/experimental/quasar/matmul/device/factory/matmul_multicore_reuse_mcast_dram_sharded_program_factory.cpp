@@ -262,7 +262,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     }
 
     uint32_t out_block_tiles = per_core_M * per_core_N_compute;
-    uint32_t out_num_entries = out_block_tiles;
+    const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
+        device.arch(), untilize_out, /*in0_transpose_tile=*/false);
+    // Whole rounds of the engines' subblocks, so each engine's blocks stay inside the ring.
+    uint32_t out_num_entries = tt::round_up(out_block_tiles, compute_threads * out_subblock_h * out_subblock_w);
 
     uint32_t in0_shard_width_in_tiles = in0_tensor.shard_spec()->shape[1] / in0_tile.get_tile_shape()[1];
     // The activation multicast is one semaphore-gated block per sender, so its cost is the block
@@ -1121,6 +1124,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     ////////////////////////////////////////////////////////////////////////////
     //                      Assemble
     ////////////////////////////////////////////////////////////////////////////
+
+    // After the bias binding: every consumed DFB is read by all the engines.
+    operations::experimental::quasar::matmul::utilities::bind_compute_engines(
+        compute, compute_threads, OUT_DFB, out_subblock_num_tiles);
 
     Group<KernelSpec> kernels;
     kernels.reserve(3);

@@ -185,6 +185,14 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     uint32_t out_block_tiles = per_core_M * per_core_N;
     uint32_t out_CB_tiles = out_block_tiles;
 
+    // A sharded out is packed in place: compute names this node's shard of the tensor (no out DFB) and the
+    // reader/writer has nothing to do for it. The partials sit on the same tiles when they have the output's format.
+    // An untilized out keeps its DFB.
+    const bool out_resident = output_is_sharded && !untilize_out;
+    const bool partials_on_out = out_resident && interm0_data_format == output_data_format;
+    const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
+        device.arch(), untilize_out, in0_transpose_tile);
+
     // Compute kernel args
     uint32_t in0_num_subblocks = (per_core_M_per_batch / out_subblock_h);
     uint32_t in0_subblock_num_tiles = out_subblock_h * in0_block_w;
@@ -301,11 +309,12 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     }
 
     // out. The partials (intermed0) are a compute scratchpad, declared with the ProgramSpec below.
-    {
+    if (!out_resident) {
         DataflowBufferSpec out_dfb{
             .unique_id = RO_OUT_DFB,
             .entry_size = output_single_tile_size,
-            .num_entries = out_CB_tiles,
+            // Whole rounds of the engines' subblocks, so each engine's blocks stay inside the ring.
+            .num_entries = tt::round_up(out_CB_tiles, compute_threads * out_subblock_h * out_subblock_w),
             .data_format_metadata = output_data_format,
             .tile_format_metadata = output_tile,
         };
@@ -337,6 +346,9 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     if (output_is_sharded) {
         reader_writer_defines.insert({"OUT_SHARDED", "1"});
     }
+    if (out_resident) {
+        reader_writer_defines.insert({"OUT_RESIDENT", "1"});
+    }
 
     std::map<std::string, std::string> mm_kernel_defines;
     if (in1_transpose_tile) {
@@ -353,6 +365,12 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
         device.arch(), num_cores, mm_kernel_defines, throttle_level);
     KernelSpec::CompilerOptions::Defines compute_defines(mm_kernel_defines);
+    if (out_resident) {
+        compute_defines.insert({"OUT_RESIDENT", "1"});
+    }
+    if (partials_on_out) {
+        compute_defines.insert({"PARTIALS_ON_OUT", "1"});
+    }
 
     // A core's consecutive output blocks walk the M blocks of a batch, then move to the next batch
     // (per_core_N == N, so a batch has no N blocks to walk).
@@ -410,8 +428,6 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
             {
                 DFBBinding{
                     .dfb_spec_name = RO_IN1_DFB, .accessor_name = "in1", .endpoint_type = DFBEndpointType::PRODUCER},
-                DFBBinding{
-                    .dfb_spec_name = RO_OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER},
             },
         .tensor_bindings =
             {
@@ -449,6 +465,10 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
+    if (!out_resident) {
+        reader_writer.dfb_bindings.push_back(ConsumerOf(RO_OUT_DFB, "out"));
+    }
+
     ComputeHardwareConfig compute_hw_config =
         ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config.value());
 
@@ -459,9 +479,18 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                 .dfb_spec_name = RO_IN0_DFB, .accessor_name = "cb_in0", .endpoint_type = DFBEndpointType::CONSUMER},
             DFBBinding{
                 .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = DFBEndpointType::CONSUMER},
-            DFBBinding{
-                .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = DFBEndpointType::PRODUCER},
         };
+        std::vector<TensorBinding> tensor_bindings;
+        if (out_resident) {
+            tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = RO_OUT_TENSOR, .accessor_name = "out"});
+        } else {
+            dfb_bindings.push_back(ProducerOf(RO_OUT_DFB, "cb_out"));
+        }
+        std::vector<ScratchpadBinding> scratchpad_bindings;
+        if (!partials_on_out) {
+            scratchpad_bindings.push_back(
+                ScratchpadBinding{.scratchpad_spec_name = RO_INTERM0_SCRATCH, .accessor_name = "cb_intermed0"});
+        }
         if (in0_transpose_tile) {
             // The compute kernel both produces (transposes into) and consumes the transposed in0 DFB.
             dfb_bindings.push_back(DFBBinding{
@@ -483,7 +512,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
             }
         }
 
-        return KernelSpec{
+        KernelSpec compute{
             .unique_id = unique_id,
             .source =
                 std::filesystem::path("ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/compute/"
@@ -491,8 +520,8 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
             .compiler_options = {.defines = compute_defines},
             .dfb_bindings = std::move(dfb_bindings),
             .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = RO_PACKED_SEM, .accessor_name = "packed"}},
-            .scratchpad_bindings = {ScratchpadBinding{
-                .scratchpad_spec_name = RO_INTERM0_SCRATCH, .accessor_name = "cb_intermed0"}},
+            .scratchpad_bindings = std::move(scratchpad_bindings),
+            .tensor_bindings = std::move(tensor_bindings),
             .compile_time_args =
                 {
                     {"in0_block_w", in0_block_w},
@@ -515,6 +544,9 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                 },
             .hw_config = std::move(hw_config),
         };
+        operations::experimental::quasar::matmul::utilities::bind_compute_engines(
+            compute, compute_threads, RO_OUT_DFB, out_subblock_num_tiles);
+        return compute;
     };
 
     const bool group_2_present = !core_group_2.ranges().empty();
@@ -601,17 +633,22 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     SemaphoreSpec packed_sem{.unique_id = RO_PACKED_SEM, .target_nodes = all_cores};
     packed_sem.advanced_options.max_value = 1;
 
+    // One tile when K is not split (the kernel names the scratchpad either way); none with the partials on out.
+    Group<ScratchpadSpec> scratchpads;
+    if (!partials_on_out) {
+        scratchpads.push_back(ScratchpadSpec{
+            .unique_id = RO_INTERM0_SCRATCH,
+            .size_per_node = (num_blocks > 1 ? out_block_tiles : 1) * interm0_single_tile_size,
+            .data_format_metadata = interm0_data_format,
+            .tile_format_metadata = output_tile});
+    }
+
     ProgramSpec spec{
         .name = "matmul_multicore_reuse_optimized",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
         .semaphores = {std::move(packed_sem)},
-        // One tile when K is not split: the kernel names the scratchpad either way.
-        .scratchpads = {ScratchpadSpec{
-            .unique_id = RO_INTERM0_SCRATCH,
-            .size_per_node = (num_blocks > 1 ? out_block_tiles : 1) * interm0_single_tile_size,
-            .data_format_metadata = interm0_data_format,
-            .tile_format_metadata = output_tile}},
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };

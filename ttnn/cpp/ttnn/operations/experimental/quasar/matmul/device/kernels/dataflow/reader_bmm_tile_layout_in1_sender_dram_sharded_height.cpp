@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Batch-sharded DRAM matmul - in1 reader and output writer kernel
+// Batch-sharded DRAM matmul - in1 reader kernel
 // For batched matmul: [1, B, M, K] x [1, B, K, N] = [1, B, M, N]
 // Each worker handles B/num_workers batches independently
 // Input B (weights) is DRAM sharded by batch - each bank has B/num_workers complete [K, N] matrices
-// Output is NOC written to the output storage cores, which are the worker cores themselves
+// The output storage cores are the worker cores themselves: compute packs the output straight into their shards
 
 #include <stdint.h>
 
@@ -16,7 +16,6 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
-#include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -31,34 +30,26 @@ void kernel_main() {
     const uint32_t dram_bank_id = get_arg(args::dram_bank_id);
     const uint32_t vc = get_arg(args::vc);
 
-    // Output L1 shard. The factory requires the output storage core to be this worker core, so the
-    // shard is this core's own L1 and is written as a loopback NoC destination (output_storage_noc_x/y
-    // name this core and are not needed).
-    const LocalTensorAccessor<uint32_t> output_shard(tensor::output);
+    // The output needs nothing from this kernel: the output storage core is this worker core, and compute packs
+    // each batch straight into its L1 shard (output_storage_noc_x/y name this core and are not needed).
 
     // COMPILE TIME ARGS
     constexpr auto in1_page_size = get_arg(args::in1_page_size);
     constexpr auto in1_block_num_tiles = get_arg(args::in1_block_num_tiles);    // in0_block_w * per_core_N
     constexpr auto num_blocks = get_arg(args::num_blocks);                      // K / in0_block_w
-    constexpr auto out_block_num_tiles = get_arg(args::out_block_num_tiles);    // per_core_M * per_core_N
     constexpr auto num_batches_per_core = get_arg(args::num_batches_per_core);  // B / num_cores
     constexpr auto in1_tensor_stride_batch_bytes =
         get_arg(args::in1_tensor_stride_batch_bytes);  // bytes per batch in in1
-    constexpr auto out_tensor_stride_batch_bytes =
-        get_arg(args::out_tensor_stride_batch_bytes);  // bytes per batch in output
 
 #ifdef FUSE_BIAS
     constexpr auto in3_block_tiles = get_arg(args::in3_block_tiles);  // per_core_N tiles for bias
 #endif
 
     constexpr uint32_t in1_single_tile_size_bytes = get_tile_size(dfb::in1);
-    constexpr uint32_t out_single_tile_size_bytes = get_tile_size(dfb::out);
     constexpr uint32_t in1_block_size_bytes = in1_block_num_tiles * in1_single_tile_size_bytes;
-    constexpr uint32_t out_block_size_bytes = out_block_num_tiles * out_single_tile_size_bytes;
 
     const Noc noc;
     DataflowBuffer dfb_in1(dfb::in1);
-    DataflowBuffer dfb_out(dfb::out);  // Local output buffer (compute writes here)
     // DRAM read setup
     const BankView dram_bank(in1_accessor);
 #ifdef FUSE_BIAS
@@ -108,18 +99,5 @@ void kernel_main() {
             dfb_in1.push_back(in1_block_num_tiles);
             l1_read_addr_in1 += in1_block_size_bytes;
         }
-
-        // Wait for compute to finish this batch
-        dfb_out.wait_front(out_block_num_tiles);
-
-#ifdef OUT_SHARDED
-        // NOC write output into the output tensor's own L1 shard on the output storage core (this core)
-        const uint32_t out_batch_offset = batch * out_tensor_stride_batch_bytes;
-        noc.async_write(
-            dfb_out, output_shard, out_block_size_bytes, {.offset_bytes = 0}, {.offset_bytes = out_batch_offset});
-        noc.async_write_barrier();
-#endif
-
-        dfb_out.pop_front(out_block_num_tiles);
     }
 }

@@ -212,14 +212,21 @@ void kernel_main() {
 #endif
 
     // WRITER
-    dfb_out.wait_front(out_block_num_tiles);
+    // Compute hands the block over one subblock at a time (its engines take turns). Take them all, then write back
+    // from where the block starts: compute fills each tile of the ring once per run, so the tiles are still as
+    // compute left them.
+    const uint32_t out_block_addr = dfb_out.get_read_ptr();
+    for (uint32_t t = 0; t < out_block_num_tiles; t += out_subblock_h * out_subblock_w) {
+        dfb_out.wait_front(out_subblock_h * out_subblock_w);
+        dfb_out.pop_front(out_subblock_h * out_subblock_w);
+    }
 
 #ifndef SKIP_WRITE_BACK
     uint32_t index_offset = 0;
     uint32_t l1_read_addr_out_offset = 0;
 
     for (uint32_t i = 0; i < num_shard_to_write_back; ++i) {
-        uint32_t l1_read_addr_out = dfb_out.get_read_ptr() + l1_read_addr_out_offset;
+        uint32_t l1_read_addr_out = out_block_addr + l1_read_addr_out_offset;
         // Raw address needed: the shard sits at the same L1 address on every core, so this core's base is the
         // remote write address on the storage core.
         uint32_t l1_write_addr_out_reshard =
@@ -251,7 +258,7 @@ void kernel_main() {
                     const uint32_t tile = (h / out_subblock_h) * out_subblock_h * out_row_tiles +
                                           (col / out_subblock_w) * out_subblock_h * out_subblock_w +
                                           (h % out_subblock_h) * out_subblock_w + col % out_subblock_w;
-                    source = dfb_out.get_read_ptr() + tile * out_tile_bytes;
+                    source = out_block_addr + tile * out_tile_bytes;
                     const uint32_t subblock_bytes = (out_subblock_w - col % out_subblock_w) * out_tile_bytes;
                     const uint32_t remaining = per_core_N_reshard_bytes - written;
                     bytes = subblock_bytes < remaining ? subblock_bytes : remaining;
@@ -275,8 +282,6 @@ void kernel_main() {
     }
     noc.async_write_barrier();
 #endif
-
-    dfb_out.pop_front(out_block_num_tiles);
 
 #ifdef ARCH_QUASAR
     // Quasar's command buffer has no NOC_CTRL (it's split into NOC_CTRL_LO/HI, and under NOC API v2/v3 reads use the

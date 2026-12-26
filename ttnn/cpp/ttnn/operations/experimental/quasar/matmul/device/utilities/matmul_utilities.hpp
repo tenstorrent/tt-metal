@@ -8,6 +8,8 @@
 #include <optional>
 #include <vector>
 
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -64,6 +66,27 @@ tt::DataFormat get_interm_data_format(bool packer_l1_acc_en, bool fp32_dest_acc_
  * from NOC_DRAM_READ_ALIGNMENT_BYTES.
  */
 uint32_t get_interleaved_tile_stride(const tt::tt_metal::distributed::MeshDevice& device, uint32_t tile_size);
+
+/**
+ * Engines per node the fused-bias matmul compute kernel (bmm_large_block_zm_fused_bias_activation_metal2.cpp) runs
+ * on: every engine of a Quasar node, one elsewhere. One also where the kernel cannot deal its output subblocks to
+ * the engines: it untilizes into a DFB (whole rows of a block, not subblocks), or it transposes in0 through a DFB
+ * that only it reads and writes.
+ */
+uint32_t get_compute_num_threads(tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile);
+
+/**
+ * Sets the KernelSpec of that kernel, or of the blank kernel that stands in for it on a node without work, to
+ * `num_threads` engines. Nothing changes for one engine. For more:
+ *   - every DFB it consumes is bound ALL: one copy in L1, each engine reads every entry through its own cursor;
+ *   - `out_dfb`, where it produces it, is bound BLOCKED by `out_subblock_num_tiles`: the engines fill one subblock
+ *     each in turn, so the consumer still sees the subblocks in order.
+ */
+void bind_compute_engines(
+    tt::tt_metal::KernelSpec& compute,
+    uint32_t num_threads,
+    const tt::tt_metal::DFBSpecName& out_dfb,
+    uint32_t out_subblock_num_tiles);
 
 uint32_t get_max_l1_space(const ttnn::Tensor& input_tensor_a);
 
