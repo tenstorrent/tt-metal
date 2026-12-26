@@ -8,8 +8,10 @@ was tested at.
 A preset holds what depends on the model, the hardware and the method, and not on the job: the mesh and its
 parallelism (``device_config``), the implementation, runner and TP embedding placement (``transformer_config``'s
 ``model_type``, ``runner_type`` and ``embedding_placement``), the precision (``training_config.precision``), and
-optionally the model provider that builds the model (``training_config.sft_config.model``'s ``provider`` and
-``options``). A job (the data, the hyperparameters, the run length, validation and checkpoints) is laid over it.
+optionally a pinned optimizer (``training_config.optimizer``, merged at key level so the job may still supply
+hyperparameters such as ``lr``), model provider (``training_config.sft_config.model``'s ``provider`` and ``options``),
+or loss (``training_config.sft_config.loss``'s ``type`` and ``options``). A job (the data, the hyperparameters, the run
+length, validation and checkpoints) is laid over it.
 ``tt-train/configs/training_presets/llama_3_1_8b/p150_lora.yaml``:
 
     preset:
@@ -52,7 +54,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Callable, Literal, Mapping, Optional
 
 from pydantic import Field, model_validator
 
@@ -64,10 +66,22 @@ logger = logging.getLogger(__name__)
 PRESET_KEYS = {
     "device_config": None,  # all of it
     "transformer_config": ("model_type", "runner_type", "embedding_placement"),
-    "training_config": ("precision", "sft_config"),
+    "training_config": ("precision", "optimizer", "sft_config"),
 }
-_PRESET_SFT_KEYS = ("model",)
+_PRESET_SFT_KEYS = ("model", "loss")
 _PRESET_SFT_MODEL_KEYS = ("provider", "options")
+_PRESET_SFT_LOSS_KEYS = ("type", "options")
+
+
+@dataclass(frozen=True)
+class _StrategyPresetRules:
+    """Strategy-specific preset rules, isolated so future strategies (e.g. GRPO or specialized trainers) can plug in
+    or own these hooks on ``JobStrategy`` without changing ``Preset.from_mapping`` or ``apply_preset``."""
+
+    config_key: str
+    validate_block: Callable[[Any, str], None]
+    merge_block: Callable[[str, dict[str, Any], Mapping[str, Any]], None]
+    method_of: Callable[[Mapping[str, Any]], str]
 
 
 def _strict_equal(a: Any, b: Any) -> bool:
@@ -136,6 +150,7 @@ class PresetHeader(Block):
     device_type: NonEmptyStr
     method: Literal["lora", "full"]
     limits: Limits
+    strategy: NonEmptyStr = "sft"
     description: Optional[str] = None
 
 
@@ -152,6 +167,7 @@ class Preset:
     source: str
     description: Optional[str] = None
     hf_config: Optional[Mapping[str, Any]] = None
+    strategy: str = "sft"
 
     @property
     def model_provider(self) -> Optional[str]:
@@ -164,6 +180,28 @@ class Preset:
         """The ``sft_config.model.options`` this preset pins (empty mapping when unset)."""
         sft = (self.config.get("training_config") or {}).get("sft_config") or {}
         return (sft.get("model") or {}).get("options") or MappingProxyType({})
+
+    @property
+    def loss_type(self) -> Optional[str]:
+        """The ``sft_config.loss.type`` this preset pins, or None when the job picks it."""
+        sft = (self.config.get("training_config") or {}).get("sft_config") or {}
+        return (sft.get("loss") or {}).get("type")
+
+    @property
+    def loss_options(self) -> Mapping[str, Any]:
+        """The ``sft_config.loss.options`` this preset pins (empty mapping when unset)."""
+        sft = (self.config.get("training_config") or {}).get("sft_config") or {}
+        return (sft.get("loss") or {}).get("options") or MappingProxyType({})
+
+    @property
+    def optimizer(self) -> Mapping[str, Any]:
+        """The ``training_config.optimizer`` keys this preset pins (empty mapping when unset)."""
+        return (self.config.get("training_config") or {}).get("optimizer") or MappingProxyType({})
+
+    @property
+    def optimizer_type(self) -> Optional[str]:
+        """The ``training_config.optimizer.type`` this preset pins, or None when the job picks it."""
+        return self.optimizer.get("type")
 
     def covers(self, model: str) -> bool:
         """Whether the preset trains *model*: a name in ``models``, or a local HuggingFace directory whose
@@ -212,17 +250,23 @@ class Preset:
                 _check_finite_values(header.hf_config, "preset.hf_config")
             except ValueError as error:
                 raise ValueError(f"{source}: {error}") from None
+        strategy = header.strategy.strip()
+        rules = _strategy_rules(strategy, source)
+        allowed_training = ("precision", "optimizer", rules.config_key)
         config = {key: value for key, value in raw.items() if key != "preset"}
         for block, value in config.items():
             if block not in PRESET_KEYS:
                 raise ValueError(f"{source}: a preset sets {list(PRESET_KEYS)} only; {block} is the job's")
             if not isinstance(value, Mapping):
                 raise ValueError(f"{source}: {block} must be a mapping")
-            allowed = PRESET_KEYS[block]
+            allowed = allowed_training if block == "training_config" else PRESET_KEYS[block]
             if allowed is not None and (extra := sorted(set(value) - set(allowed))):
                 raise ValueError(f"{source}: of {block}, a preset sets {list(allowed)} only; {extra} are the job's")
-            if block == "training_config" and "sft_config" in value:
-                _validate_preset_sft_config(value["sft_config"], source)
+            if block == "training_config":
+                if "optimizer" in value:
+                    _validate_preset_optimizer(value["optimizer"], source)
+                if rules.config_key in value:
+                    rules.validate_block(value[rules.config_key], source)
         probe = {"training_config": dict(config.get("training_config") or {})}
         if "device_config" in config:
             probe["device_config"] = dict(config["device_config"])
@@ -258,6 +302,7 @@ class Preset:
             source=source,
             description=header.description,
             hf_config=_freeze(header.hf_config) if header.hf_config is not None else None,
+            strategy=strategy,
         )
 
 
@@ -343,11 +388,18 @@ def get_preset(name: str) -> Preset:
     raise ValueError(f"no preset named {name!r}; registered: {registered}")
 
 
-def find_presets(model: str, device_type: str, method: str) -> list[Preset]:
+def find_presets(model: str, device_type: str, method: str, *, strategy: Optional[str] = None) -> list[Preset]:
     """The presets that train *model* (a hub id, or a local directory: ``Preset.covers``) on *device_type* with
-    *method* (``lora`` or ``full``)."""
+    *method* (``lora`` or ``full``), optionally filtered to *strategy*."""
+    wanted_device = device_type.strip().lower()
+    wanted_strategy = strategy.strip() if strategy is not None else None
     return [
-        p for p in presets() if p.device_type == device_type.strip().lower() and p.method == method and p.covers(model)
+        p
+        for p in presets()
+        if p.device_type == wanted_device
+        and p.method == method
+        and (wanted_strategy is None or p.strategy == wanted_strategy)
+        and p.covers(model)
     ]
 
 
@@ -360,35 +412,106 @@ def method_of(config: Mapping[str, Any]) -> str:
     return "lora" if sft.get("lora") is not None else "full"
 
 
+def _validate_preset_optimizer(raw: Any, source: str) -> None:
+    """Validate ``training_config.optimizer`` inside a preset: requires a non-empty ``type`` string and finite values."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{source}: training_config.optimizer must be a mapping")
+    opt_type = raw.get("type")
+    if not isinstance(opt_type, str) or not opt_type.strip():
+        raise ValueError(f"{source}: training_config.optimizer.type must be a non-empty string")
+    try:
+        _check_finite_values(raw, "training_config.optimizer")
+    except ValueError as error:
+        raise ValueError(f"{source}: {error}") from None
+
+
 def _validate_preset_sft_config(raw: Any, source: str) -> None:
-    """Validate ``training_config.sft_config`` inside a preset: only ``model.{provider, options}`` may be pinned."""
+    """Validate ``training_config.sft_config`` inside a preset: only ``model.{provider, options}`` and
+    ``loss.{type, options}`` may be pinned."""
     if not isinstance(raw, Mapping):
         raise ValueError(f"{source}: training_config.sft_config must be a mapping")
     if extra := sorted(set(raw) - set(_PRESET_SFT_KEYS)):
         raise ValueError(
             f"{source}: of training_config.sft_config, a preset sets {list(_PRESET_SFT_KEYS)} only; {extra} are the job's"
         )
-    if "model" not in raw:
+    if "model" in raw:
+        model = raw["model"]
+        if not isinstance(model, Mapping):
+            raise ValueError(f"{source}: training_config.sft_config.model must be a mapping")
+        if extra := sorted(set(model) - set(_PRESET_SFT_MODEL_KEYS)):
+            raise ValueError(
+                f"{source}: of training_config.sft_config.model, a preset sets {list(_PRESET_SFT_MODEL_KEYS)} only; "
+                f"{extra} are the job's"
+            )
+        if "provider" in model and (not isinstance(model["provider"], str) or not model["provider"].strip()):
+            raise ValueError(f"{source}: training_config.sft_config.model.provider must be a non-empty string")
+        if "options" in model:
+            if not isinstance(model["options"], Mapping):
+                raise ValueError(f"{source}: training_config.sft_config.model.options must be a mapping")
+            try:
+                _check_finite_values(model["options"], "training_config.sft_config.model.options")
+            except ValueError as error:
+                raise ValueError(f"{source}: {error}") from None
+    if "loss" in raw:
+        loss = raw["loss"]
+        if not isinstance(loss, Mapping):
+            raise ValueError(f"{source}: training_config.sft_config.loss must be a mapping")
+        if extra := sorted(set(loss) - set(_PRESET_SFT_LOSS_KEYS)):
+            raise ValueError(
+                f"{source}: of training_config.sft_config.loss, a preset sets {list(_PRESET_SFT_LOSS_KEYS)} only; "
+                f"{extra} are the job's"
+            )
+        loss_type = loss.get("type")
+        if not isinstance(loss_type, str) or not loss_type.strip():
+            raise ValueError(f"{source}: training_config.sft_config.loss.type must be a non-empty string")
+        if "options" in loss:
+            if not isinstance(loss["options"], Mapping):
+                raise ValueError(f"{source}: training_config.sft_config.loss.options must be a mapping")
+            try:
+                _check_finite_values(loss["options"], "training_config.sft_config.loss.options")
+            except ValueError as error:
+                raise ValueError(f"{source}: {error}") from None
+
+
+def _merge_pinned_mapping(
+    preset_name: str,
+    parent: dict[str, Any],
+    key: str,
+    pinned: Mapping[str, Any],
+    *,
+    path: str,
+    empty_mapping_keys: tuple[str, ...] = (),
+) -> None:
+    """Merge *pinned* keys into ``parent[key]`` (creating it if absent or None), preserving unpinned job keys and
+    refusing a job that explicitly sets a key pinned by the preset."""
+    if not pinned:
         return
-    model = raw["model"]
-    if not isinstance(model, Mapping):
-        raise ValueError(f"{source}: training_config.sft_config.model must be a mapping")
-    if extra := sorted(set(model) - set(_PRESET_SFT_MODEL_KEYS)):
-        raise ValueError(
-            f"{source}: of training_config.sft_config.model, a preset sets {list(_PRESET_SFT_MODEL_KEYS)} only; "
-            f"{extra} are the job's"
-        )
-    if "provider" in model and (not isinstance(model["provider"], str) or not model["provider"].strip()):
-        raise ValueError(f"{source}: training_config.sft_config.model.provider must be a non-empty string")
-    if "options" in model and not isinstance(model["options"], Mapping):
-        raise ValueError(f"{source}: training_config.sft_config.model.options must be a mapping")
+    raw_target = parent.get(key)
+    if raw_target is None:
+        target: dict[str, Any] = {}
+        parent[key] = target
+    elif isinstance(raw_target, Mapping):
+        target = dict(raw_target)
+        parent[key] = target
+    else:
+        raise ValueError(f"{path} must be a mapping, got {raw_target!r}")
+    clash = []
+    for k in pinned:
+        if k not in target:
+            continue
+        val = target[k]
+        if val is None or (k in empty_mapping_keys and isinstance(val, Mapping) and not val):
+            continue
+        clash.append(k)
+    if clash:
+        raise ValueError(f"the preset {preset_name!r} sets {path} {sorted(clash)}: the job may not")
+    target.update(_thaw(pinned))
 
 
-def _merge_preset_sft_model(preset_name: str, held_training: dict[str, Any], preset_sft: Mapping[str, Any]) -> None:
-    """Merge a preset's ``training_config.sft_config.model`` keys into *held_training*, preserving job keys such as
-    ``revision`` and refusing a job that explicitly sets a key the preset pins."""
-    preset_model = preset_sft.get("model")
-    if not preset_model:
+def _merge_preset_sft_config(preset_name: str, held_training: dict[str, Any], preset_sft: Mapping[str, Any]) -> None:
+    """Merge a preset's ``training_config.sft_config`` (``model`` and ``loss``) into *held_training*, preserving
+    unpinned job keys and refusing clashes."""
+    if not any(preset_sft.get(section) for section in _PRESET_SFT_KEYS):
         return
     raw_sft = held_training.get("sft_config")
     if raw_sft is None:
@@ -399,28 +522,42 @@ def _merge_preset_sft_model(preset_name: str, held_training: dict[str, Any], pre
         held_training["sft_config"] = held_sft
     else:
         raise ValueError(f"training_config.sft_config must be a mapping, got {raw_sft!r}")
-    raw_model = held_sft.get("model")
-    if raw_model is None:
-        held_model: dict[str, Any] = {}
-        held_sft["model"] = held_model
-    elif isinstance(raw_model, Mapping):
-        held_model = dict(raw_model)
-        held_sft["model"] = held_model
-    else:
-        raise ValueError(f"training_config.sft_config.model must be a mapping, got {raw_model!r}")
-    clash = []
-    for key in preset_model:
-        if key not in held_model:
-            continue
-        val = held_model[key]
-        if val is None or (key == "options" and isinstance(val, Mapping) and not val):
-            continue
-        clash.append(key)
-    if clash:
-        raise ValueError(
-            f"the preset {preset_name!r} sets training_config.sft_config.model {sorted(clash)}: the job may not"
+    if preset_model := preset_sft.get("model"):
+        _merge_pinned_mapping(
+            preset_name,
+            held_sft,
+            "model",
+            preset_model,
+            path="training_config.sft_config.model",
+            empty_mapping_keys=("options",),
         )
-    held_model.update(_thaw(preset_model))
+    if preset_loss := preset_sft.get("loss"):
+        _merge_pinned_mapping(
+            preset_name,
+            held_sft,
+            "loss",
+            preset_loss,
+            path="training_config.sft_config.loss",
+            empty_mapping_keys=("options",),
+        )
+
+
+_STRATEGY_PRESET_RULES: dict[str, _StrategyPresetRules] = {
+    "sft": _StrategyPresetRules(
+        config_key="sft_config",
+        validate_block=_validate_preset_sft_config,
+        merge_block=_merge_preset_sft_config,
+        method_of=method_of,
+    ),
+}
+
+
+def _strategy_rules(strategy: str, source: str) -> _StrategyPresetRules:
+    if (rules := _STRATEGY_PRESET_RULES.get(strategy)) is None:
+        raise ValueError(
+            f"{source}: preset.strategy {strategy!r}: supported preset strategies are {sorted(_STRATEGY_PRESET_RULES)}"
+        )
+    return rules
 
 
 def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
@@ -435,6 +572,7 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
         preset = get_preset(preset)
     elif not isinstance(preset, Preset):
         raise TypeError(f"preset must be a Preset or str, got {type(preset).__name__}")
+    rules = _strategy_rules(preset.strategy, preset.source)
     config = _thaw(job)
     raw_training = config.get("training_config")
     if raw_training is not None and not isinstance(raw_training, Mapping):
@@ -461,12 +599,22 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
             config[block] = held
         else:
             raise ValueError(f"{block} must be a mapping, got {raw_held!r}")
-        if block == "training_config" and "sft_config" in fragment:
-            other = {k: v for k, v in fragment.items() if k != "sft_config"}
+        if block == "training_config":
+            merged_keys = {"optimizer", rules.config_key}
+            other = {k: v for k, v in fragment.items() if k not in merged_keys}
             if clash := sorted(set(held) & set(other)):
                 raise ValueError(f"the preset {preset.name!r} sets {block} {clash}: the job may not")
             held.update(_thaw(other))
-            _merge_preset_sft_model(preset.name, held, fragment["sft_config"])
+            if "optimizer" in fragment:
+                _merge_pinned_mapping(
+                    preset.name,
+                    held,
+                    "optimizer",
+                    fragment["optimizer"],
+                    path="training_config.optimizer",
+                )
+            if rules.config_key in fragment:
+                rules.merge_block(preset.name, held, fragment[rules.config_key])
             continue
         clash = sorted(held if keys is None else set(held) & set(fragment))
         if clash:
@@ -481,7 +629,7 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     if (why := preset._not_covered(source)) is not None:
         local = " or a local directory whose config.json has its hf_config" if preset.hf_config else ""
         raise ValueError(f"{name} trains {list(preset.models)}{local}, not {source!r}{why}")
-    if (method := method_of(config)) != preset.method:
+    if (method := rules.method_of(config)) != preset.method:
         raise ValueError(f"{name} is for {preset.method} training, and the job's is {method}")
     length = read_transformer(config).max_sequence_length
     limits = preset.limits
