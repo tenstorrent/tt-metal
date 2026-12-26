@@ -112,12 +112,27 @@ shuffles about 34 ms of 24.5 expected. Experts and sparse attention are now half
 the host looks up the engram rows of 2048 tokens and lays them out: 6.6-8.5 ms for the lookup, 12.5-21 for the layout, 5-6 per copy of the
 26 MB (measured on the host alone, tables mapped from files, other jobs beside it). Offline, later chunks of a prompt hide it behind the
 device's work. In the server they did not: until d6e94a00952 the backend waited for the boards after every call, so every chunk paid. At 512
-tokens it is about 5 ms, at 128 about 3. Two changes, neither run on the boards yet (branch pf-host, job p_late_host2):
+tokens it is about 5 ms, at 128 about 3. Two changes, both in 206e24c9fc8 (branch pf-host, job p_late_host2; results below):
 - the trace in two parts, rows laid out with one copy, the padding mask once (0a927331faa): the first trace is submitted as soon as layer 1's rows
   are there. Host alone, without the transfer: 21.6 -> 9.6 ms until the first submission at 2048, 4.0 -> 3.3 at 512, 2.0 -> 0.3 at 128. All
   pages equal to those of 6ccbcdf5d03 in 388 chunks (five texts, three sizes, starts at 0 and random 256 edges up to 33K, full and partial).
 - a call without a result waits for the call before it only (d6e94a00952, main): the next chunk's rows are prepared while this one runs.
 Expected: 15-20 ms less for a first chunk of 2048, 1-3 ms for 512, up to 24 ms for every later chunk in the server, the same bits.
+
+**Measured (p_late_host2, 570c849667e, 2026-12-26 16:22, rc 0).** long32k, 32,769 tokens through DeviceBackend.prefill in calls of 2048 with the server's page writes and
+snapshots, on a pool of 65,536 tokens, two runs each; first token's logits, latents, pooled keys, open group, all rings and both snapshots: 0 words differ in all four runs.
+
+| | Seconds | A chunk on average, ms | FPU utilization (floor 0.837 s) |
+|---|---|---|---|
+| boards idle before each call | 5.457, 5.315 | 336 | 0.16 |
+| next call queued behind the running chunk | 5.052, 5.035 | 315 | 0.17 |
+
+- The queue gives 0.34 s, 6 %, about 21 ms a chunk: as expected (up to 24).
+- **The early start gives nothing measurable.** The six prompts, best of four, before -> now: 129: 62.4 -> 63.0 ms, 300: 100.8 -> 100.3, 641: 255.6 -> 255.8, 1500: 256.2 -> 254.9,
+  2460: 366.0 -> 370.6, 3150: 521.6 -> 524.2. Expected were 15-20 ms at 2048. Cause not known; the two builds ran at different times under other load on the host.
+  All KL lines are those of 6ccbcdf5d03. It is merged because the two changes were tested together, not for its gain. Next: old and new in turns on one opening; without a gain it goes out again.
+- What grows with the start, on the boards alone (queued runs, end to end of neighbouring chunks, mean of two): 236 ms at 0, 272 at 2048, 285, 296, 303, 305, 308, 318 at 14336, 324, 326, 334,
+  331, 339, 336, 344 at 28672, 354 at 30720 (its end includes the last token's step and the wait for its logits). Predicted from 256 at 0: 279 at 2048 and 333-343 at 32K.
 
 ### The first token of a 128-token prompt in the server, stage by stage (2026-12-26 15:45)
 
@@ -178,12 +193,12 @@ every fourth tile row, 88 cores share it and none has more than 2 rows instead o
 
 ### What waits for prefill, in order of expected gain per hour (2026-12-26 15:38)
 
-All gains are expected, none measured; ms per 2048 chunk. Hours: work left, without waiting for boards. "Bound": not an expected gain (added 16:15).
+All gains are expected unless marked as measured; ms per 2048 chunk. Hours: work left, without waiting for boards. "Bound": not an expected gain (added 16:15).
 
 | Item | At 0-2048 | At 32K | Hours | State |
 |---|---|---|---|---|
-| Host: early start and layout | 15-20 | 15-20 | 0.2 | built, job queued |
-| Host: no wait after a call without a result | - | up to 24, not in addition to the line above | - | built (main), same job |
+| Host: early start and layout | measured: 0 (15-20 expected) | not separable | 0.5 | merged with the next line; to be compared in turns, or taken out |
+| Host: no wait after a call without a result | - | **measured: 21** a chunk (32K: 5.39 -> 5.04 s) | done | merged, 206e24c9fc8 |
 | bfp8 outputs | 4.8 | 4.8 | 0.3 | built, jobs queued; bits change, KL rule |
 | No lists between chips up to 2048 | 4.6, first chunk only | 0 | 0.2 | built, job queued |
 | B, choice skips what cannot win | 0-1.6 | 7 | 0.2 | built, jobs queued |
