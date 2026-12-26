@@ -90,14 +90,16 @@ def grouped_attention(layer, x, block=8192):
         for proj, dest in ((attn.q_proj, q), (attn.k_proj, k), (attn.v_proj, v)):
             dest[sl].copy_(proj(norm).reshape_as(dest[sl]))
     # Each group of 16 queries shares one KV head. Limit temporary SDPA
-    # output to 4 heads (2 GiB for 1M tokens) and reuse Q storage.
+    # output to 8 heads (4 GiB for 1M tokens) and reuse Q storage.
     with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.FLASH_ATTENTION):
-        for start in range(0, 32, 4):
-            query = q[:, start : start + 4].transpose(0, 1).unsqueeze(0)
+        for start in range(0, 32, 8):
+            query = q[:, start : start + 8].transpose(0, 1).unsqueeze(0)
             j = start // 16
-            keys = k[:, j].expand(1, 4, -1, -1)
-            values = v[:, j].expand(1, 4, -1, -1)
-            result = F.scaled_dot_product_attention(query, keys, values, is_causal=True, scale=attn.scaling)
+            keys = k[:, j].contiguous().expand(1, 8, -1, -1)
+            values = v[:, j].contiguous().expand(1, 8, -1, -1)
+            result = F.scaled_dot_product_attention(
+                query.contiguous(), keys, values, is_causal=True, scale=attn.scaling
+            )
             query.copy_(result)
             del result
     for start in range(0, length, block):

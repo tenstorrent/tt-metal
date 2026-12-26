@@ -22,7 +22,7 @@ R=models/autoports/nemotron_cascade/reference
 python "$R/goldens.py" "$W" "$D/short.pt"
 python "$R/trajectory.py" "$W" "$D/agent.pt" --context 512 --steps 512 --threads 3
 python "$R/trajectory.py" "$W" "$D/long.pt"
-python "$R/trajectory.py" "$W" "$D/max.pt" --context 1048192 --steps 384
+python "$R/trajectory.py" "$W" "$D/max.pt" --context 1048192 --steps 384 --threads 8
 python "$R/../job.py" --timeout 7200 --idle 900 -- python -m models.autoports.nemotron_cascade.reference.compare "$D/short.pt" "$D/agent.pt" "$D/long.pt" "$D/max.pt"
 ```
 
@@ -57,7 +57,11 @@ HF contraction on the 128-token goldens. A 2099-token layer-zero run
 crossing the 2048-token cache boundary had relative error 1.09e-7.
 The six attention blocks gave bit-identical results on the goldens with
 the memory-linear SDPA backend. Above 65536 tokens the CPU path processes
-four query heads at a time with their correct KV group, reusing the query
+eight query heads at a time with their correct KV group, reusing the query
 buffer. This also agreed exactly on all six attention blocks at 128 tokens.
-The 1M run projects to roughly 31 host hours at the observed 32K rate,
-scaling the six attention blocks quadratically and the rest linearly.
+A CPU probe at 32768 tokens measured 17.09 s for SDPA with non-contiguous
+four-head groups on six threads, versus 11.86 to 12.90 s for contiguous
+eight-head groups on eight threads, extrapolated per layer from one group.
+The first head was bit-identical. This reduces the 1M reference projection
+from 31 to about 25 host hours, scaling the six attention blocks
+quadratically and the rest linearly. These are estimates, not 1M results.
