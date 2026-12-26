@@ -1883,3 +1883,32 @@ generator, actual 0.376 h device shared with the main run ledger.
   62.4 ms. A five-user tail should split 4+1 (1.95 ms faster).
   This predicts about 313 ms of adapter prefill for the 1+8+7
   pattern previously measured at 665 ms.
+
+### Residual handoff trial 0105a236663
+
+* 19:26:10–19:33:51 UTC. After 2.05 h waiting the device test
+  took 461.12 s (0.128 h), including 430 cold compile warnings.
+  The earlier 300 s watchdog estimate had been too short. With
+  `CASCADE_TP_READBACK=1 CASCADE_FAST_SAMPLER=1` the pinned L1
+  residuals matched the DRAM control at all 160,169,984 logits
+  and 4,992 rank-local sampled IDs per variant. This included
+  active counts 5 and 15 inside the next larger buckets. After
+  96 consecutive self-fed draws the final logits, IDs and every
+  active position on all four chips matched at 1, 6 and 16 users.
+
+| Batch | 4096 paired gain µs | 32768 paired gain µs | 4096 continuous step µs | 32768 continuous step µs |
+|---:|---:|---:|---:|---:|
+| 1 | 102.06 | 111.34 | 4678.68→4574.07 | 5038.12→4930.83 |
+| 2 | 193.44 | 187.41 | — | — |
+| 4 | 232.36 | 222.36 | — | — |
+| 6 | 178.83 | 192.53 | 11510.40→11333.19 | 12892.56→12714.65 |
+| 8 | 138.57 | 101.86 | — | — |
+| 16 | 149.35 | 147.78 | 20717.13→20574.76 | 21749.64→21615.20 |
+
+* The paired columns show median time saved in 12 identical
+  teacher-forced steps with active faces (mode 1). At B8 after
+  4096 the mean regressed 150.47 µs despite the median gain.
+  All other paired means improved. The continuous B1 gains
+  104.61/107.29 µs exceeded the 15–51 µs estimate. Whole-tile
+  mode saved only 67.06/69.48 µs at B1. Choose mode 1 for the
+  integrated trial and keep these controls opt-in here.
