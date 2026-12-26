@@ -132,17 +132,28 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_wr
 // The 16-bit transpose: read the four faces into SrcB, then write them back, F1 and F2 swapped when TRANSPOSE_OF_FACES. Every move reads
 // transpose_dest_zero_addrmod() (ADDR_MOD_2 on 8-row, ADDR_MOD_1 on 4-row), so no counter moves.
 template <bool TRANSPOSE_OF_FACES>
-inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_moves_()
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_reads_()
 {
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(16 /*srcb_row_base*/, 16 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 32 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(48 /*srcb_row_base*/, 48 /*dest_row_base*/);
+}
 
+template <bool TRANSPOSE_OF_FACES>
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_writes_()
+{
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(16 /*srcb_row_base*/, TRANSPOSE_OF_FACES ? 32 : 16 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, TRANSPOSE_OF_FACES ? 16 : 32 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(48 /*srcb_row_base*/, 48 /*dest_row_base*/);
+}
+
+template <bool TRANSPOSE_OF_FACES>
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_moves_()
+{
+    _llk_math_transpose_dest_emit_16b_reads_<TRANSPOSE_OF_FACES>();
+    _llk_math_transpose_dest_emit_16b_writes_<TRANSPOSE_OF_FACES>();
 }
 
 // Slots one REPLAY can address (one bank); the paired 32-bit face layout does not fit them on the 4-row arch, so the RISC issues F0 and F3 there.
@@ -269,15 +280,27 @@ inline void _llk_math_transpose_dest_init_()
  *       and runs no MOP. On the other 4-row modes it runs the bank0 MOP that init programmed.
  * @note On the unpack thread, @ref _llk_unpack_set_srcB_dummy_valid_ (T0) must set a dummy SrcB dvalid, since the MOVD2B reads here stall on SrcB validity.
  */
-template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST, bool HOLD_SRCB = false, bool USE_SETRWC = false>
 inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
 {
-    _set_dst_write_addr_<DstTileShape::Tile32x32>(tile_idx);
+    if constexpr (USE_SETRWC)
+    {
+        const std::uint32_t dst_row =
+            (tile_idx << ckernel::trisc::get_dest_tile_size_log2(DstTileShape::Tile32x32)) + ckernel::trisc::_get_dest_buffer_base_();
+        TT_SETRWC(p_setrwc::CLR_NONE, 0, dst_row, p_setrwc::SET_D);
+    }
+    else
+    {
+        _set_dst_write_addr_<DstTileShape::Tile32x32>(tile_idx);
+    }
 
     // Wait condition SRCB_VLD is required as MOVD2B doesn't automatically wait
     // for SrcB[MatrixUnit.SrcBBank].AllowedClient == SrcClient::MatrixUnit. MATH drains the
     // preceding math instructions so their source-bank release has landed before SRCB_VLD tests it.
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD);
+    if constexpr (!HOLD_SRCB)
+    {
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD);
+    }
 
     // The Quasar LLK CI jobs build the eight-row arch; the four-row path is built by the emulator nightly.
     if constexpr (transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
@@ -299,8 +322,16 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     else if constexpr (transpose_dest_8row_from_risc_mode() && !EN_32BIT_DEST)
     {
         _llk_math_transpose_dest_emit_16b_moves_<TRANSPOSE_OF_FACES>();
-        TTI_CLEARDVALID(
-            p_cleardvalid::CLR_SRCB_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/);
+        if constexpr (!HOLD_SRCB)
+        {
+            TTI_CLEARDVALID(
+                p_cleardvalid::CLR_SRCB_VLD,
+                0 /*cleardvalid_S*/,
+                0 /*dest_dvalid_reset*/,
+                0 /*dest_dvalid_client_bank_reset*/,
+                0 /*dest_pulse_last*/,
+                0 /*reset*/);
+        }
     }
     else if constexpr (transpose_dest_8row_from_risc_mode() && EN_32BIT_DEST && !TRANSPOSE_OF_FACES)
     {
@@ -313,8 +344,16 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
         _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
-        TTI_CLEARDVALID(
-            p_cleardvalid::CLR_SRCB_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/);
+        if constexpr (!HOLD_SRCB)
+        {
+            TTI_CLEARDVALID(
+                p_cleardvalid::CLR_SRCB_VLD,
+                0 /*cleardvalid_S*/,
+                0 /*dest_dvalid_reset*/,
+                0 /*dest_dvalid_client_bank_reset*/,
+                0 /*dest_pulse_last*/,
+                0 /*reset*/);
+        }
     }
     else if constexpr (transpose_dest_8row_from_risc_mode() && EN_32BIT_DEST && TRANSPOSE_OF_FACES)
     {
@@ -328,8 +367,16 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
         _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 32 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
-        TTI_CLEARDVALID(
-            p_cleardvalid::CLR_SRCB_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/);
+        if constexpr (!HOLD_SRCB)
+        {
+            TTI_CLEARDVALID(
+                p_cleardvalid::CLR_SRCB_VLD,
+                0 /*cleardvalid_S*/,
+                0 /*dest_dvalid_reset*/,
+                0 /*dest_dvalid_client_bank_reset*/,
+                0 /*dest_pulse_last*/,
+                0 /*reset*/);
+        }
     }
     else
     {
