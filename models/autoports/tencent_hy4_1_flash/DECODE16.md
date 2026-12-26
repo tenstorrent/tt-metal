@@ -177,9 +177,9 @@ Not taken, open: counting and lists on both data-movement RISCs (even batches on
 comes after 39 instead of 45 us (both with the interleaved scorer), mostly because each RISC makes half of the lists; at 4K nothing changes, and
 at 128K it takes 100 instead of 94 us, as A counts instead of asking for key pages. It would pay between those, for about 4 KB more code.
 
-Measured, slowest of 16 users of about the same length, us from the start of the item (list of the certain groups / final list): 4K 16.0 / 17.6,
-32K 41.5 / 43.9, 128K 83.2 / 86.3; with the interleaved scorer: 256K in two passes 181 / 185. Many equal scores at 32K 72 / 75, scores outside the
-histogram at 4K 43 / 45.
+Measured (commit 45bf14fdbc9), slowest of 16 users of about the same length, us from the start of the item (list of the certain groups / final
+list): 4K 15.6 / 17.5, 32K 41.9 / 44.5, 128K 83.6 / 86.5, 256K in two passes 163.8 / 168.0. Many equal scores at 32K 70.9 / 73.4, scores outside
+the histogram at 4K 43.1 / 44.6.
 
 New tokens' keys (v_kb.hpp, v_kc.hpp): K core 16 + layer % 8 of the owner chip of a user's group norms the token's key, writes it to the slot's
 list, and with a group's last token pools the four and writes the pooled key into the index page, after the selection of the same layer.
