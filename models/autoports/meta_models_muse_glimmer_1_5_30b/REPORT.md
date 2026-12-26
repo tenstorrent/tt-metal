@@ -1,4 +1,4 @@
-**Status:** current item: serve build b8 (faster prefill attention, logit_bias and min_p beside speculation), all short checks | started: 2026-12-26T14:33Z | next: odd replies against fp32, speed sweep, accuracy at 262K | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: KV blocks spread over the DRAM banks, speculation for up to 8 users | started: 2026-12-26T15:27Z | next: serve build b9 with all short checks, accuracy at 262K, gated evals on the final build | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -71,7 +71,57 @@ sampling: (surprise - fp32's entropy) / its deviation is between -1.0 and +1.5 p
 itself goes on with the loop of omni-227 (surprise 0.000 per token over its last 1349 tokens), gives the stray `<|message|>` 1.5 % (rank 11), and expects 37 +- 3 `???` in the last 800 positions of each reply where 31 were
 served. Not compared: the broken characters in gpqa-079, half an emoji within the same `"???"` habit, 47,000 tokens into the reply.
 
+## Served speed (build b8, `serve/bench.py`, natural text, card sampling, nothing cached)
+At least 24 requests per point; tokens/s are harmonic means over the requests, after the first token. All requests of a point arrive together, so the first token includes waiting for the others' prompts.
+Steps sampled on the host: 0 of 9747.
+
+| tokens in | users | tokens/s per user | tokens/s in total | first token, mean s | longest s |
+|---|---|---|---|---|---|
+| 128 | 1 | 181.0 | 181 | 0.03 | 0.03 |
+| 128 | 2 | 153.1 | 334 | 0.08 | 0.15 |
+| 128 | 4 | 115.1 | 480 | 0.15 | 0.20 |
+| 128 | 8 | 65.6 | 525 | 0.26 | 0.31 |
+| 128 | 16 | 59.2 | 948 | 0.49 | 0.52 |
+| 4096 | 1 | 194.4 | 194 | 0.52 | 0.53 |
+| 4096 | 2 | 150.9 | 351 | 0.83 | 1.17 |
+| 4096 | 4 | 121.3 | 512 | 1.46 | 2.42 |
+| 4096 | 8 | 63.5 | 508 | 2.68 | 4.81 |
+| 4096 | 16 | 56.6 | 905 | 5.08 | 9.56 |
+| 32768 | 1 | 175.0 | 175 | 4.60 | 4.65 |
+| 32768 | 2 | 163.0 | 382 | 7.25 | 9.94 |
+| 32768 | 4 | 126.2 | 529 | 12.58 | 20.60 |
+| 32768 | 8 | 44.4 | 355 | 23.17 | 41.54 |
+| 32768 | 16 | 36.5 | 584 | 44.31 | 83.91 |
+
+At 32768 tokens with 8 and 16 users this server was slower than its decode program: 22.5 and 27.4 ms per step, against 17.35 and 21.1 on a fresh server. Most of that was one DRAM bank holding all blocks
+of a prompt (next section); fixed after b8.
+
+**128 in / 128 out, 1 user, warm:** first token 26.5 ms, floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
+itself. 135 +- 10 tokens/s with speculation; the plain decode floor is 72 (13.9 ms per token). Tier by tt-inference-server's convention: ceiling step = 26.7 G parameters x 2 bytes / (4 x 560 GB/s) = 23.8 ms, so 42 tokens/s
+and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: **COMPLETE** (needs 0.5 x and 2 x), and above the ceilings themselves. Without speculation the build before it (b3) gave 70.3, 1.7 x.
+
+**First token at 1 user, cold:** floor = the prompt's FPU floor at 1350 MHz and one decode step.
+
+| tokens in | first token, s | floor, s | share |
+|---|---|---|---|
+| 2048 | 0.259 | 0.109 | 42 % |
+| 8192 | 1.054 | 0.407 | 39 % |
+| 32768 | 4.45 | 1.69 | 38 % |
+| 131072 | 22.95 | 8.43 | 37 % |
+
 ## Defects found and fixed in the model
+- **A request could get another request's length limit** (every build with speculation, b4 to b8; found 2026-12-26 15:43Z by a host test, fixed in 2f9fa030a7a). The speculator looked up a request by position and last token only. Two
+  requests at the same position with the same token (say, the same prompt sent twice at once with different `max_tokens`) could swap limits, and the longer one could get a token 0 inside its text. Not seen in a served
+  check: the probe's and the evals' requests that run side by side differ or have equal limits. Now matched by the batch row the answer was given for; `test_twins_keep_their_own_limits` fails without the fix.
+- **Decode up to 23 % slower on a server that has run for a while** (every build up to b8; found by the b8 sweep, fixed in 05c67389a19). A KV block's DRAM bank is its number mod 8. vLLM hands freed blocks out in order, so users that decode
+  side by side get every 8th or 16th block, all on one bank. The adapter now renames blocks one to one within each group of 8 by a hash. `tests/test_kv_banks.py`, ms per step at 32K:
+
+  | rows | blocks in order | every 8th block, before | every 8th block, now | random blocks, before / now |
+  |---|---|---|---|---|
+  | 1 | 14.31 | 16.20 | 14.33 | 14.36 / 14.34 |
+  | 8 | 17.04 | 21.07 | 16.90 | 17.11 / 17.04 |
+  | 16 | 20.10 | 24.64 | 20.30 | 20.62 / 20.55 |
+
 - **Wrong logits at long contexts with several users, in every build up to b3** (found 2026-12-26 04:48Z, fixed in 917078ee5f4). An SDPA core waited for a
   user's last KV block by comparing 16-bit counters, which fails once its reads are more than 60 blocks behind. On the old kernel
   (tests/test_deep.py, 752b095d255) 16 users at 4K and 32K were right; at 131K all 16 rows were wrong and changed from run to run, and with 4 users
@@ -114,8 +164,8 @@ Floor: bytes each chip must read per step / 512 GB/s: weights 7.088 GB = 13.84 m
 | rows | 4096 | 32768 | 131072 | 1048512 |
 |---|---|---|---|---|
 | 1 | 14.13 (0.985) | 14.32 (0.986) | 15.01 (0.985) | 21.74 (0.972) |
-| 4 (before the 8-row tiles) | 14.98 (0.943) | 15.93 (0.937) | 19.36 (0.911) | 51.3 (0.838) |
-| 8 (before the 8-row tiles) | 15.60 (0.924) | 17.46 (0.916) | 23.98 (0.893) | 88.8 (0.812) |
+| 4 | 14.46 (0.976) | 15.30 (0.975) | 18.92 (0.932) | 44.8 (0.959) |
+| 8 | 15.43 (0.934) | 17.07 (0.937) | 22.71 (0.943) | 79.9 (0.903) |
 | 16 | 16.59 (0.903) | 20.10 (0.903) | 31.26 (0.928) | 151.0 (0.863) |
 | floor, 1 / 16 rows | 13.91 / 15.0 | 14.11 / 18.1 | 14.79 / 29.0 | 21.13 / 130.4 |
 
@@ -136,20 +186,21 @@ The sampler adds 0.1-0.4 ms (tests/test_generator_decode.py).
 Teacher-forced decode from position 0 against fp32, 14 short texts, 5409 positions: KL mean 0.0022, p95 0.0055, top-1 98.93%; positions 0-511
 0.0021 / 0.0053 / 98.90%, 512-2047 0.0026 / 0.0065 / 99.06%.
 
-## Prefill: seconds and FPU utilization (traced, alone on the device, no head; 2026-12-26, 05ccfcd0c44 with PF_SCT=2 = the default since 09d180cd2ea)
-Floor at 1350 MHz: attention HiFi3, feed-forward HiFi2 (`python tt/prefill_floor.py`). Build b7 is without PF_SCT=2 (bit-equal; global attention 2991 cycles per block and
-row instead of 2816).
+## Prefill: seconds and FPU utilization (traced, alone on the device, no head; 2026-12-26, 2690d65a2d6 = build b8)
+Floor at 1350 MHz: attention HiFi3, feed-forward HiFi2 (`python tt/prefill_floor.py`). Since b7 (4.38 s at 32768, 22.4 at 131072) the global attention went from 2991 to 2343 cycles per block and row, bit-equal: two score tiles per section, an exp of 9.4 cycles per vector instead of 13.5, and KV
+blocks passed on in chains. The table by part below is from before the last two.
 
 | tokens | seconds | FPU floor, s | FPU utilization | at the measured clock |
 |---|---|---|---|---|
 | 128 | 0.0238 | 0.0058; the DRAM floor binds: 0.0132 | 24 % (55 % of the DRAM floor) | not sampled |
-| 4096 | 0.497 | 0.193 | 39 % | not sampled |
-| 32768 | 4.38 | 1.68 | 38 % | 51 % (1014 MHz) |
-| 131072 | 22.3 to 22.4 | 8.42 | 38 % | 49 % (1030 to 1037 MHz) |
-| 1048576 | 440, an estimate from single chunks | 193.7 | 44 % | 47 % (1254 MHz) |
+| 4096 | 0.51 | 0.193 | 38 % | not sampled |
+| 32768 | 4.28 to 4.29 | 1.68 | 39 % | 52 % |
+| 131072 | 21.5 | 8.42 | 39 % | 52 % |
+| 1048576 | 388, an estimate: 440 from single chunks of the build before, less the attention's gain | 193.7 | 50 % | not sampled |
 
 **The clock:** near the start of a prompt every chip runs at its power limit (114 to 125 W measured, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. There
-only less energy per chunk helps. Board settings were not changed.
+only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
+tokens instead of 256 costs more energy (31.9 against 30.4 J per chunk).
 
 The gap by part: time / the part's own FPU floor, seconds at 1350 MHz, from one run of a 4-layer program times 13 ("-": no matmuls, should be hidden):
 
@@ -222,7 +273,7 @@ vllm-tt-plugin, after its base 431a5cb621b1; each is off by default and turned o
 |---|---|---|
 | 3022e08 | a pending ordinary decode may say `host_answered`: the plugin does not block on it when submitting | the first token no longer waits for the first speculation cycle, about 22 ms |
 | 477313a | `spec_last_positions`: the model is told where each request ends | no cycle runs on after `max_tokens`: up to 18 ms less before the next request's first token |
-| d00476f | `spec_serves_logit_bias_min_p`: such requests are accepted while speculation is on and decoded without drafts, sampled on the host | API feature kept; on the CPU stand-in 71 completions equal those of a launch without speculation. Not in builds up to b7. While such a request runs, nobody in its steps speculates |
+| d00476f | `spec_serves_logit_bias_min_p`: such requests are accepted while speculation is on and decoded without drafts, sampled on the host | API feature kept; on the CPU stand-in 71 completions equal those of a launch without speculation. In the builds since b8, checked there on the boards (serve/host_params.py). While such a request runs, nobody in its steps speculates |
 
 The plugin's AGENTS.md (section 6) asks for a person's approval of every new model capability. The run's rules allow such switches here; before a pull request to the plugin the two new keys
 (`spec_last_positions`, `spec_serves_logit_bias_min_p`) still need that approval.
@@ -252,3 +303,4 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 - current item: serve build b7 (both speculation lanes, first-token fix), all short checks | started: 2026-12-26T11:01Z
 - current item: long evals on build b7: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300) | started: 2026-12-26T11:33Z
 - current item: odd replies in the question evals against fp32; device checks of the faster prefill attention | started: 2026-12-26T14:06Z
+- current item: serve build b8 (faster prefill attention, logit_bias and min_p beside speculation), all short checks | started: 2026-12-26T14:33Z
