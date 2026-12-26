@@ -1,7 +1,7 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
-Status: pass, drafter and loop run on the boards and give the tokens of single rows. **Not served:** a test stopped on the boards without a known cause, and the switches between all
-programs with the drafter have not been tested (see "Before it is served").
+Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. **Not served yet:** 20 repeated starts are still to run, then the
+backend's part is committed (see "Before it is served").
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -383,11 +383,12 @@ With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
 
 ### Before it is served
 
-- **OPEN: a stop on the boards** (`tests/test_spec.py 0-41 mixed4k parts ram`, log 1226_142110, 14:39Z). Nothing printed for 150 s, ended by the watchdog, no dump. Either at the start (80 one-user steps, then
-  the first passes, with traces), as in a server, or in a one-user program cut short, which only this test runs. With stand-ins for the boards the test's own logic ends. The test now
-  prints every step, takes a dump, and repeats the start (`starts=20`). To be explained before anything is served.
-- **OPEN: `tests/test_spec_switch.py 2 drafter`.** Without the drafter, on 3 layers, 12 of 12 switches are right (1226_140008). With it, on 42 layers, the first run stopped while building the 16-user
-  program: the snapshot was older than that program's fix 67113f2b5e3.
+- **A stop on the boards, explained: the test's own cut programs** (`tests/test_spec.py 0-41 mixed4k parts`, logs 1226_142110 and 1226_145315, dump `work/logs/dfly_1226_150003.triage`). The one-user program was
+  run with its first 4 of 90 items, ending on layer 1's engram item. A layer's consecutive items have their weights read as one stretch, booked on the first of them (`tt/decode/program.py`), so the
+  readers (`dec_read.cpp`, line 74) waited for room for weights that no item took; all other kernels of the program had finished. A complete program ends with a layer. Since e75c20fb1a6 the test cuts at
+  layer ends. The first stop left no dump; same code, same first cut.
+- **To run: the start of a server 20 times** (`parts starts=20`, e75c20fb1a6): traces and cached programs dropped, L1 loaded anew, 80 one-user steps, 10 passes, the same logits every time. Once it went through.
+- **Switches between the programs** (`tests/test_spec_switch.py 2 drafter`, ba6ac390bca, log 1226_145306): one user, 16 users, prefill, pass, pass with drafter, 42 layers: 40 of 40 switches, no logit different.
 - **Multicasts of the sparse layers.** Four hubs, WCORE and HOME sent to the K cores for several rows with nothing that orders them, which the path-reservation fault needs
   (`tt/kernels/multicasts.md`; the probe lost none in 5.4e8 overlaps). They now write to each core by itself (`to_each`). It costs no time: mixed4k at 80, 4 rows 10.943 ms before (9af03cedda3), 10.935
   after (51f439cd1e5); 8 rows 13.798 and 13.785. Bits: 80 of 80 positions as single rows, on 42 layers, at 0-79 and at 2440-2519.
