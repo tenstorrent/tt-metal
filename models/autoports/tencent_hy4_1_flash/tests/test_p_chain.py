@@ -71,7 +71,7 @@ def main(first, last, T, text, used_tokens=None):
                 for j, core in enumerate(gr[r % (R // 4)]):
                     by[r // (R // 4), core, f.res : f.res + 4 * n * 4096] = np.ascontiguousarray(s4[:, r, j * n : j * n + n]).reshape(-1).view(np.uint8)
         c.inputs(np.r_[[120002, 120002], ids[:N]].astype(np.int32), 0, N, 0, Tables(ram=False))
-        bad, seen = [], {}
+        bad, seen, passed = [], {}, {}
 
         def tile(x, chip, core, off, wide):
             """a tile at (core, off) of a chip, fp32 [32, 32]"""
@@ -141,6 +141,9 @@ def main(first, last, T, text, used_tokens=None):
                 at = S.mm_out(R, A.P, A.cols, "q_a", A.out, 4096)
                 report("q_a", l, np.concatenate([np.concatenate([tile(y, 0, *at(r, j), True) for j in range(32)], 1) for r in range(R)]), gold("q_a"))
             elif name == {"swa": "swa", "dsa": "sum of parts"}[k]:
+                passed[l] = passed.get(l, 0) + 1
+                if passed[l] < len(getattr(c.att[k], "passes", [0])):
+                    return  # the output is whole behind the last pass
                 y = x()
                 report("gate x values", l, bf16_rows(y, S.mm_home(R, 8, c.att[k].home), 128 if k == "swa" else 64, range(4)), (gold("attn_gate") * gold("attn_heads")).reshape(T, -1))
                 report("post weights behind the attention", l, post(y), gold("attn_hc_post_w"))
