@@ -7,7 +7,9 @@ PROGRAM: one (one user), sixteen (HY41_SPARSE=1), sixteen2 (the default), verify
 The programs' own code hands out sources, defines, compile-time arguments, RISCs and NoCs, against a stand-in for ttnn (tests/p_l1.py's
 for prefill, 128, 512 and 2048 tokens, all layers). Compile and link options are those of tt-metal's build for this host, with LTO.
 Taken from the newest build of the same kernel in the cache, as only the device's build writes it: the file with the circular buffers'
-formats (chlkc_descriptors.h) and, for compute kernels, the three threads' files. It has to have been built once."""
+formats (chlkc_descriptors.h) and, for compute kernels, the three threads' files. It has to have been built once.
+Also the size of the decode programs and the verify pass on every core against tt-metal's kernel config buffer: the binaries of the core's
+five RISCs and the largest arguments and circular buffers of any core, as finalize_kernel_bins (dispatch.cpp) lays them out."""
 import glob, hashlib, json, os, re, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -26,6 +28,8 @@ H, L = "tt_metal/hw", "tt_metal/tt-llk"
 INC = ["", "ttnn", "ttnn/cpp", H + "/inc", L + "/common", L + "/tools/include", "tt_metal/hostdevcommon/api", "tt_metal/api"]
 INC2 = [H + "/ckernels/blackhole/metal/common", H + "/ckernels/blackhole/metal/llk_io", H + "/inc/internal/tt-1xx", H + "/inc/internal/tt-1xx/blackhole", H + "/inc/internal/tt-1xx/blackhole/blackhole_defines", H + "/inc/internal/tt-1xx/blackhole/noc", L + "/tt_llk_blackhole/common/inc", L + "/tt_llk_blackhole/llk_lib", L + "/tt_llk_blackhole/llk_lib/hal"]
 LLK = [H + "/ckernels/blackhole/metal/llk_api", H + "/ckernels/blackhole/metal/llk_api/llk_sfpu"]
+CONFIG = 70704  # bytes of the kernel config buffer of a worker core
+FIXED = 96  # in it beside what sizes() counts: the same difference to tt-metal's figure in three programs that did not fit (72816, 71520, 79408 B)
 FABRIC = {"ROUTING_MODE": "145", "FABRIC_1D_PKT_HDR_EXTENSION_WORDS": "0"}  # set by setup_fabric_connection
 
 
@@ -37,10 +41,15 @@ def variants(bail, names):
         def __init__(self, **k):
             self.__dict__.update(k)
 
-    got = []
+    got, cbs = [], []
 
     def record(prog, src, defs, ct, cfg):
         got.append(dict(prog=prog, src=os.path.basename(src), defs=[[str(a), str(b)] for a, b in defs], ct=[int(x) for x in ct], **cfg))
+
+    class Args(dict):
+        def __missing__(self, x):
+            self[x] = {}
+            return self[x]
 
     def fake(prog):
         t = MagicMock()
@@ -59,10 +68,16 @@ def variants(bail, names):
             SourceType = MagicMock()
 
             def __init__(self, kernel_source, compile_time_args, defines, config, **k):
-                self.runtime_args = MagicMock()
+                self.runtime_args = k["runtime_args"]
                 record(prog, kernel_source, defines, compile_time_args, config)
+                got[-1]["opt"] = k.get("opt_level")
+                got[-1]["cores"] = [[x, y, len(a)] for x, c in self.runtime_args.items() for y, a in c.items()]
+                got[-1]["common"] = len(k["common_runtime_args"])
 
-        t.KernelDescriptor = K
+        t.KernelDescriptor, t.RuntimeArgs = K, Args
+        t._ttnn.operations.experimental.fabric_mux.KernelBuildOptLevel = Any(**{o: "-" + o for o in ("O0", "O1", "O2", "O3", "Os", "Ofast", "Oz")})
+        t.Tile = lambda shape: Any(get_tile_size=lambda d: 1024)
+        t.CBFormatDescriptor = lambda buffer_index, **k: cbs.append(buffer_index)
         return t
 
     import importlib, inspect
@@ -79,9 +94,12 @@ def variants(bail, names):
             items = D.half_layers(range(42), start=True, head=True)
             d.__dict__.update(r=mod.Roles(), m=MagicMock(), items=items, slots=inspect.signature(cls.__init__).parameters["slots"].default, fly=3, rings=16, defs=[], host_page=0, l1=A(), mbox=A(), logits=A(), ropet=A(), consts=A(), ring=A(), pool=[A() for _ in range(4)], pool_stride=[0, 0], sparse=max(two, 1))
             d.dsa, d.swa = [l for k, l in items if k == D.DSA], [l for k, l in items if k == D.SWA]
-            if hasattr(mod, "V"):
+            if hasattr(mod, "defines"):
+                d.defs = mod.defines(two, items)
+            elif hasattr(mod, "V"):
                 d.defs = [("HAS_DSA", str(two or 1))]
-            cls.xy, cls._cbs = lambda self, c: 0, lambda self: []
+            cls.xy = lambda self, c: 0
+            cbs.clear()
             d.program(0, len(items))
 
         for n, name, cls, two in (("one", "decode", "Decode", 0), ("sixteen", "decode16", "Decode16", 1), ("sixteen2", "decode16", "Decode16", 2), ("verify", "spec", "Program", 0)):
@@ -90,6 +108,8 @@ def variants(bail, names):
                 mod.ttnn = fake(n)
                 before = len(got)
                 make(getattr(mod, cls), mod, two)
+                for g in got[before:]:
+                    g["cbs"] = max(cbs) + 1
                 for g in got[before:]:  # as their __init__ does
                     if n == "verify":
                         g["defs"].insert(0, ["HAS_DSA", "1"])
@@ -121,7 +141,7 @@ LOAD = {}
 # ---- compile and link
 def build(v, tree, out):
     k = v["src"][:-4]
-    h = hashlib.sha1(json.dumps([v[x] for x in ("src", "defs", "ct", "risc", "noc")] + [v.get("fid"), v.get("full")]).encode()).hexdigest()[:16]
+    h = hashlib.sha1(json.dumps([v[x] for x in ("src", "defs", "ct", "risc", "noc")] + [v.get("fid"), v.get("full"), v.get("opt")]).encode()).hexdigest()[:16]
     d = f"{out}/tt-metal-cache{KEY}/kernels/{k}/{h}"
     v["dir"] = d
     like = v["like"]
@@ -150,6 +170,7 @@ def build(v, tree, out):
             cpu, opt, fw, objs = ["-mcpu=tt-bh", "-fno-tree-loop-distribute-patterns"], "-O2", r + "k", ["noc.o"] if b else []
             inc = INC + INC2
         gpp = S.BIN + "g++"
+        opt = v.get("opt") or opt
         cc = [gpp, opt, *FLAGS, *WARN, *cpu, "-I.", "-I..", *[f"-I{CK}/{i}" for i in inc], f"-I{CK}/{H}/firmware/src/tt-1xx", f"-I{kd}", *DEFS, *own, *ct, f'-DFULL_KERNEL_NAME="{k}/{h}/"', "-c", "-o", f"{fw}.o", f"{CK}/{H}/firmware/src/tt-1xx/{fw}.cc"]
         ld = [gpp, opt, f"-Wl,--just-symbols={CK}/tt_metal/pre-compiled/{KEY}/{r}/{r}_weakened.elf", *FLAGS, "-Wl,-z,max-page-size=16", "-Wl,-z,common-page-size=16", "-nostartfiles", *cpu, "-Wno-stringop-overflow", f"-T{CK}/runtime/hw/toolchain/blackhole/kernel_{r}.ld", "-Wl,--emit-relocs", *[f"{CK}/runtime/hw/lib/blackhole/{o}" for o in objs + ["substitutes.o"]], f"{fw}.o", "-o", f"{r}.elf"]
         for c in (cc, ld):
@@ -184,9 +205,12 @@ def main():
     line = next((l for l in me.stdout.splitlines() if l.startswith("VARIANTS")), None)
     if not line:
         sys.exit("the programs could not be built:\n" + me.stderr[-3000:])
-    vs, seen = [], {}
+    vs, seen, placed = [], {}, []  # placed: what lies on which cores
     for v in json.loads(line[8:]):
+        place = {x: v.pop(x) for x in ("cores", "common", "cbs") if x in v}
         key = json.dumps({x: v[x] for x in v if x != "prog"})
+        if place:
+            placed.append((v["prog"], key, place))
         if key in seen:
             if v["prog"] not in seen[key]["progs"]:
                 seen[key]["progs"].append(v["prog"])
@@ -221,7 +245,37 @@ def main():
     with ThreadPoolExecutor(6) as ex:
         rows = list(ex.map(S.check, fs))
     bad = S.report(rows, int(opt["-m"]), False)
-    sys.exit(2 if errs or missing else int(bad))
+    big = sizes(placed, seen)
+    sys.exit(2 if errs or missing else int(bad or big))
+
+
+def sizes(placed, seen):
+    """per program: the fullest core's binaries, and whether they fit the kernel config buffer beside the arguments"""
+    up = lambda n: n + 15 & ~15
+    big = False
+    for prog in dict.fromkeys(p for p, _, _ in placed):
+        cores = {}
+        for p, key, place in placed:
+            v = seen[key]
+            if p != prog or "dir" not in v:
+                continue
+            text = 0
+            for e in glob.glob(v["dir"] + "/*/*.elf"):
+                n = subprocess.run([S.BIN + "size", e], capture_output=True, text=True, check=True).stdout.splitlines()[1].split()
+                text += up(int(n[0]) + int(n[1]))
+            for x, y, n in place["cores"]:
+                c = cores.setdefault((x, y), [0, 0, 0, [], place["cbs"]])
+                c[0] += text; c[1] += 4 * n; c[2] += 4 * place["common"]; c[3].append(v["src"][:-4])
+        head = up(max(c[1] for c in cores.values())) + up(max(c[2] for c in cores.values())) + 16 * max(c[4] for c in cores.values()) + FIXED
+        kinds = {}
+        for c in cores.values():
+            kinds[tuple(c[3])] = max(kinds.get(tuple(c[3]), 0), c[0])
+        print(f"\n{prog}: arguments and circular buffers up to {head} B, then the binaries; buffer {CONFIG} B")
+        for k, n in sorted(kinds.items(), key=lambda x: -x[1])[:4]:
+            left = CONFIG - head - n
+            big |= left < 0
+            print(f"  {n:6d} B, left {left:6d}{'  DOES NOT FIT' if left < 0 else ''}: {' '.join(k)}")
+    return big
 
 
 if __name__ == "__main__":

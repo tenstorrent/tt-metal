@@ -1,4 +1,4 @@
-Status: current: qualification of build 8c3ef958bc6 (decode fixed past 2048; prefill 128, 512, 2048) | started at: 2026-12-26T08:39:00Z | next: server session, 16-user speed sweep, long soak | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: next build (multicast rule kept in all kernels, faster prefill, 16 users version 2): merge and qualification | started at: 2026-12-26T09:54:00Z | next: server session on it (API tests, 128/128, calibration text, SWE short), 16-user speed sweep | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -245,6 +245,8 @@ users sat at position 50, long contexts in all slots are the next soak.
 
 Memory per chip 816 MB with traces. Splitting: the chunks of a prompt are chosen by measured time (87 / 138 / 350 ms), so 641 tokens are 512 + 128
 and not one chunk of 2048 (346 ms against 224); 1025 to 2048 tokens are one chunk (350 ms against 414 to 552 before).
+Chunks behind a cached prefix (p_edge, 6589ac86be5): seven prompts whose chunks start at 256, 768, 2304, 2816, 3072 or 4864, whole model: KL to the
+golden 0.0798-0.0881 (mixed4k 3150; forced 0.0826), 0.0145 (agentic; 0.0119), 0.0052 (code; 0.0056), 0.0171 (long32k 7019; 0.0186), repeats equal.
 Known gap: in the soak each prompt met the same kind of garbage every time; 2049 and 2460 are covered with both kinds by the first check, 129 and 2048
 not yet (corrected test queued).
 

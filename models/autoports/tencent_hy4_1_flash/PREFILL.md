@@ -35,6 +35,42 @@ these patterns only. No stop of ours is traced to it.
 
 Programs do not meet each other: each ends behind its acknowledgements. The dispatcher's multicasts use another virtual channel.
 
+### What the rule's fixes did (pf-release, 3318ba07be2: matmuls, sliding-window and sparse attention; 2026-12-26 09:32-09:53)
+
+| Six layers 0-5, mixed4k from 0, traced, ms | Before (8c3ef958bc6) | Expected (stage times of p_rule1) | Measured | Per layer | Error of the residual, before / after |
+|---|---|---|---|---|---|
+| 128 | 13.06 | 10.2 | 10.22 | -473 us | 4.060e-02 / 4.060e-02 |
+| 512 | 19.91 | 17.4 | 17.29 | -437 us | 4.082e-02 / 4.082e-02 |
+| 2048 | 51.73 | 50.6 | 50.43 | -217 us | 3.846e-02 / 3.846e-02 |
+
+I had expected no gain at all: the fixes were made for safety. Probably the matmuls gain because eleven senders no longer wait for each other's path; not measured by itself.
+
+| Stage | Before | After | Checks |
+|---|---|---|---|
+| Sparse attention, layer 5, 2048-4096, four passes: attention alone / the whole layer's attention, us | 3712-3887 / 6709-6957 (twelve runs) | 2966 / 5957 (one run) | errors as before, equal bits on used memory and in traces |
+| the same, layer 1, 3072-3584 in a 512 chunk | 970-1014 / 1731-1777 | 794 / 1559 | the same |
+| Sliding-window attention, 2048 / 512 / 128, medians | 559 / 194 / 92 | 555 / 193 / 94 | equal bits in six cases |
+
+The runs before and after of the sparse attention come from different openings; p_dsarule0 repeats the old one with the same cases. Expected
+was no change. Probably it gains because a sender now has its block ready at the casting core when the heads ask for it, instead of starting to send then.
+
+p_swarule said FAIL for layer 2 from 256: the test ran the case six times on a ring that the first run had overwritten. Repeated with the
+ring written anew before each run (p_fswarule2): all four cases pass.
+
+### Chunks that start at any 256 edge (p_edge, served build 6589ac86be5)
+
+As behind a cached prefix; until then only prompts with chunks from multiples of 2048 had been judged. All seven pass, repeats equal.
+
+| Prompt | A chunk starts at | KL to the golden, prefilled / forced | KL to forced |
+|---|---|---|---|
+| mixed4k 3150 | 256 | 0.0798 / 0.0826 | 0.0053 |
+| mixed4k 3150 | 2304 | 0.0880 / 0.0826 | 0.0046 |
+| mixed4k 3150 | 2816 | 0.0881 / 0.0826 | 0.0034 |
+| mixed4k 3150 | 3072 | 0.0814 / 0.0826 | 0.0036 |
+| agentic 1500 | 768 | 0.0145 / 0.0119 | 0.0028 |
+| code 641 | 256 | 0.0052 / 0.0056 | 0.0004 |
+| long32k 7019 | 4864, a full 2048 chunk | 0.0171 / 0.0186 | 0.0049 |
+
 ## Floors per chip (4 chips, 110 cores, 1.35 GHz, 512 GB/s; dense weights bfp8 at 3 phases, experts bfp4 at 2)
 
 | Chunk | SWA+MoE FPU / DRAM, us | DSA+MoE | DSA+dense | 42 layers, ms: FPU / DRAM / larger per layer |
@@ -374,9 +410,24 @@ the same bits on L1 filled with other values.
 | matmul 3 | 60 | 23 | 4 | 84 | 26 | 9 | 81 | 40 | 26 |
 | together | 839 | 370 | 129 | 850 | 424 | 259 | 1061 | 866 | 776 |
 
-So what cost the time was senders in each other's way, not the number of multicasts as such. o_proj keeps the largest gap at 128 and 512:
-each of its steps lies in one DRAM bank (the variant that asks for all weights at once is in prefill-fast). The floors in the tables above
-are averages over all cores; these are the slowest core's, as only 4 of 11 columns have tokens at 128.
+So what cost the time was senders in each other's way, not the number of multicasts as such. The chain of layers 0-5, with the sparse
+attention's senders in turns too (3318ba07be2, measured by the prefill lead), ms: 128: 13.06 -> 10.22, 512: 19.91 -> 17.29, 2048: 51.73 -> 50.43.
+
+All weights asked for at once (prefill-fast, p_fmmfast, another opening, one run each), us: o_proj 170 -> 116 at 128, 191 -> 145 at 512,
+306 -> 333 at 2048; matmul 1 45 -> 42, 50 -> 49, 93 -> 106. At 2048 the first step waits for the reads of all steps (o_proj 33 us instead of
+17, matmul 1 12 instead of 4), and later steps gain nothing, as the FPU is slower than the reads. So it is used below 2048 tokens only (5618ce6dde6).
+
+What is left, with the faster variant at each size: measured, FPU of the slowest core, and the gap over 42 layers if every layer were like
+layer 2 (a bound, not a forecast):
+
+| | 128 | 512 | 2048 |
+|---|---|---|---|
+| five matmuls, us a layer | 313 | 376 | 866 |
+| FPU of the slowest core | 129 | 259 | 776 |
+| gap, ms a chunk | 7.7 | 4.9 | 3.8 |
+
+At 2048 they are at 90 % of the floor. The design with weights in batches of several steps (section on short chunks) is not built: about
+3 to 4 ms at 128 by estimate, for more L1 and another table layout.
 
 Two stops and fails on the way that were faults of the probes: p_fmm2's variant M_FLAG sent 4-byte counts to addresses that differ from
 their source modulo 16, which the NoC does not allow (Alignment.md), and stopped; p_swarule's case at 2048 tokens from position 256
