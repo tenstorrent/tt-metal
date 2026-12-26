@@ -1,4 +1,4 @@
-"""The whole decode step (embedding .. raw logits). args: acc [max steps] | time [rows...]
+"""The whole decode step (embedding .. raw logits). args: [fid=HiFi4] [ring=KB] [ctx=128,32768] acc [max steps] | time [rows...]
 acc: the 14 short reference texts side by side in 16 rows, teacher-forced from position 0, against the fp32 log-probs.
 time: ms per traced step at the decode contexts that fit the pool."""
 import json, os, sys, time, torch, ttnn
@@ -18,10 +18,15 @@ def load(mesh, ck, layers=52, blocks=256):
     return dict(weights=w, post_w=pw, kv=kv, head=head, embed=D.embed_tensors(mesh, ck))
 
 
-def accuracy(mesh, m, steps, blocks):
+def free(dec):
+    for t in (dec.sync, dec.pos, dec.x, dec.sums, dec.state, dec.tok):
+        ttnn.deallocate(t)
+
+
+def accuracy(mesh, m, steps, blocks, kw):
     ref = f"{WORK}ref/short"
     texts = json.load(open(ref + "/texts.json"))
-    dec = D.Decode(mesh, **m, rows=16, valid=16, max_blocks=1024)
+    dec = D.Decode(mesh, **m, rows=16, valid=16, max_blocks=1024, **kw)
     nb = blocks // 16
     table = torch.randperm(blocks, generator=torch.Generator().manual_seed(1)).reshape(16, nb)
     dec.set_table(table)
@@ -54,14 +59,15 @@ def accuracy(mesh, m, steps, blocks):
             print(f"NOT FINITE {n}: {len(bad)} of {len(p)} positions, first {bad[:8]}", flush=True)
     res = {n: C.compare_text(ref, n, torch.stack(x).float(), torch.tensor(p)) for n, (p, x) in got.items() if p}
     C.report(res)
+    free(dec)
 
 
-def timing(mesh, m, rows_list, blocks):
+def timing(mesh, m, rows_list, blocks, ctxs, kw):
     for rows in rows_list:
-        dec = D.Decode(mesh, **m, rows=rows, valid=rows, max_blocks=8192)
+        dec = D.Decode(mesh, **m, rows=rows, valid=rows, max_blocks=8192, **kw)
         dec.set_table(torch.arange(8192)[None].expand(rows, -1) % blocks)
         tid = None
-        for ctx in (128, 4096, 32768, 131072, 1048576 - 64):
+        for ctx in ctxs:
             dec.set_pos([ctx - 1] * rows); dec.set_tokens([1000 + r for r in range(rows)])
             if tid is None:
                 dec.run(); ttnn.synchronize_device(mesh)
@@ -77,19 +83,26 @@ def timing(mesh, m, rows_list, blocks):
             fl = (wb + kb) / 512e9 * 1e3
             print(f"TIME rows {rows} ctx {ctx}: {ms:.3f} ms/step, floor {fl:.3f} ms (weights {wb/1e9:.3f} GB, kv {kb/1e9:.3f} GB), DRAM util {fl/ms:.3f}", flush=True)
         ttnn.release_trace(mesh, tid)
-        for t in (dec.sync, dec.pos, dec.x, dec.sums, dec.state, dec.tok):
-            ttnn.deallocate(t)
+        free(dec)
 
 
 if __name__ == "__main__":
     ck = L.Checkpoint(); mesh = open_mesh(); t0 = time.time(); blocks = 256
     try:
         m = load(mesh, ck, blocks=blocks); print(f"loaded in {time.time() - t0:.0f} s", flush=True)
-        a = sys.argv[1:]
+        a, kw, ctxs = sys.argv[1:], {}, (128, 4096, 32768, 131072, 1048576 - 64)
         while a:
             k = a.pop(0); n = []
+            if "=" in k:
+                k, v = k.split("=")
+                if k == "ctx":
+                    ctxs = [int(c) for c in v.split(",")]
+                else:
+                    kw["fidelity" if k == "fid" else "ring_kb"] = v if k == "fid" else int(v)
+                print("SET", k, v, flush=True)
+                continue
             while a and a[0].isdigit():
                 n.append(int(a.pop(0)))
-            accuracy(mesh, m, (n or [4096])[0], blocks) if k == "acc" else timing(mesh, m, n or [1, 16], blocks)
+            accuracy(mesh, m, (n or [4096])[0], blocks, kw) if k == "acc" else timing(mesh, m, n or [1, 16], blocks, ctxs, kw)
     finally:
         close_mesh(mesh)
