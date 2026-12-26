@@ -333,6 +333,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   | page table that repeats a prompt, 8K to 1M | 5,674 of 22,080 | wrong from 32K on | 0 of 64 in all 48 cases |
   | real, 8K to 1,047,808 at 8 lengths, not forced | 179 of 14,720 with the fix (1.2 %; not counted without) | 0 of 64, and 200 tokens by rounds as single rows | the same (bf654be3850, 1226_212812_spec; its rc 1 is only the wrong count of groups) |
 
+  With both fixes a reply runs to the very end of the context by rounds: 511 tokens up to number 1,048,576 the same as single rows (`tests/test_spec_end.py` on bf654be3850, 1226_212815_spec; before, they differed from 1,048,080).
   The one-user and 16-user programs do not contain the code. The served figures of 0c4763cf7d0 with the drafter were taken with this fault in the build; they are repeated on the build with the fix.
 - **Second fault at the end of a 1M context, in every build so far:** a cached start inside the last 2,048 tokens that is no multiple of 2048, with a long rest behind it, chose a chunk whose size reaches past 1,048,576; an
   assertion then ended the server (no wrong data). Fixed: `Prefill.take` knows the start and leaves such sizes out; `tests/test_p_take.py` (host) sees the fault without it and none with it.
