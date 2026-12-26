@@ -45,6 +45,54 @@ def again(lane, rec, launch):
     D.l1_sharded(lane.mesh, [G.SAMPLER_HUB], r, ttnn.uint32, into=lane.accept.record); launch(); return record(lane)[49 : 48 + lane.rows].tolist()
 
 
+def names():
+    """word of the config registers -> its fields (cfg_defines.h: ADDR32 of the state registers, then those of the threads)"""
+    import re
+    from pathlib import Path
+    f, out = (Path(DR.__file__).parents[4] / "tt_metal/hw/inc/internal/tt-1xx/blackhole/cfg_defines.h").read_text(), {}
+    cut = f.index("// Registers for ALU")  # the threads' come first
+    for m in re.finditer(r"#define (\w+)_ADDR32 (\d+)", f): out.setdefault((m.start() > cut, int(m[2])), []).append(m[1])
+    return out
+
+
+SEQ = [0]
+
+
+def state(g):
+    """[4 chips x cores, 3072] the registers of every core (kernels/draft/state.cpp)"""
+    dr = g.spec_by_rows[8].drafter.block; cores = [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])]; SEQ[0] += 1
+    base = dr.words()[:, dr.cores.index(dr.st[0]), 4 * 129].unique().tolist(); assert len(base) == 1 and base[0]
+    out = ttnn.from_torch(torch.zeros(1, 1, len(cores), 3072, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=g.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(g.mesh))
+    def kernel(cfg):
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(cores): rt[c[0]][c[1]] = [base[0], out.buffer_address(), i, 0x51A7E000 + SEQ[0]]
+        return ttnn.KernelDescriptor(kernel_source=DR.KD + "state.cpp", source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=D.crs(cores), compile_time_args=[], runtime_args=rt, config=cfg)
+    cb = lambda i, n: ttnn.CBDescriptor(total_size=n, core_ranges=D.crs(cores), format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=4096)])  # noqa: E731
+    ks = [kernel(ttnn.ReaderConfigDescriptor()), kernel(ttnn.WriterConfigDescriptor()), kernel(ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, dst_full_sync_en=True))]
+    ttnn.generic_op([dr.shared.sync, out], ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=[cb(0, 12288), cb(1, 4096)]))
+    r = torch.cat([ttnn.to_torch(t)[0, 0] for t in ttnn.get_device_tensors(out)]).to(torch.int64) & 0xFFFFFFFF; ttnn.deallocate(out); return r
+
+
+def registers(g, ids, text, b, c):
+    """registers that differ after the same stage B of 8 rows in the right and in the wrong state: those it does not set itself"""
+    lane, s = g.spec_by_rows[8], N; dr = lane.drafter; full = dr.block; name = names()
+    right = lambda: next((i for i, (x, y) in enumerate(zip(begin(g, 8, text[s], s, b, False), text[s + 1 :])) if x != y), 7)  # noqa: E731
+    snap = {"right": [], "wrong": []}
+    for k in ("right", "wrong", "right", "wrong"):
+        fill(g, ids[:300], c); r = [right()]
+        if k == "wrong": lane.dec.run(); lane.sampler.run(lane.program); lane.accept.run(); dr.run(); r.append(right())
+        snap[k].append(state(g)); r.append(right()); print(f"OUT   {k}: {r} drafts right (the last one after the registers were read)", flush=True)
+    if os.environ.get("DUMP"): torch.save(snap, os.environ["DUMP"] + "/registers.pt")
+    (a, a2), (w, w2) = snap["right"], snap["wrong"]; d = (a == a2) & (w == w2) & (a != w); roles = dict(stream=full.st, hub=D.HUBS, prep=DR.PREP, sdpa=full.sd, rope=[DR.ROPE])
+    where = {(x, y): [r for r, cs in roles.items() if (x, y) in cs] for x in range(D.GRID[0]) for y in range(D.GRID[1])}; every = list(where)
+    print(f"OUT   {int(d.any(0).sum())} words differ on some core; {int(((a != a2) | (w != w2)).any(0).sum())} are not reproducible", flush=True)
+    for i in d.any(0).nonzero().flatten().tolist():
+        on = d[:, i].nonzero().flatten().tolist(); role = {}
+        for o in on: role[str(where[every[o % len(every)]])] = role.get(str(where[every[o % len(every)]]), 0) + 1
+        what = f"config {i // 224} word {i % 224} {name.get((True, i % 224), name.get((False, i % 224)))}" if i < 672 else f"thread {(i - 672) // 68} word {(i - 672) % 68} {name.get((False, (i - 672) % 68))}" if i < 876 else f"word {i}"
+        print(f"OUT     {what}: {len(on)} cores {role}, e.g. {every[on[0] % len(every)]}: {int(a[on[0], i]):#x} right, {int(w[on[0], i]):#x} wrong", flush=True)
+
+
 def begin(g, R, token, pos, blocks, traced):
     """the lane's start: loads the state of a cycle and drafts -> the first drafts"""
     lane = g.spec_by_rows[R]; table = np.zeros((R, 8192), np.int32); table[:, : len(blocks)] = blocks; g.spec = lane
@@ -129,7 +177,7 @@ if __name__ == "__main__":
                 if MORE:  # the last cycle's A + B once more, now after a program of the drafter
                     lane = g.spec_by_rows[R]; rec = record(lane); lo = len(text) - 1 - hist[-1]; again(lane, rec, lane.drafter.run); twice = cache(g, a, lo, len(text) - 1)
                 fill(g, text, b)
-                if MORE and R == 16: probe(g, ids, text, b, SPARE); mean[8] = 0; break
+                if MORE and R == 16: (registers if sys.argv[3] == "registers" else probe)(g, ids, text, b, SPARE); mean[8] = 0; break
                 want = cache(g, b, N, len(text) - 1)
                 print(f"OUT {R} rows, {'traced' if traced else 'untraced'}: tokens per cycle {hist}, {mean[R]:.2f} counting at most 8; cycles whose drafts differ from stage B's alone: {differ}", flush=True)
                 off = compare(f"{R} rows, context the cycles stored", got, want); ok &= off < 0.1
