@@ -78,6 +78,7 @@ def run(
     lookahead=False,
     local_moves=None,
     parallel_bucket=False,
+    retain_down=0,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -154,6 +155,9 @@ def run(
             if local_moves & 2:
                 bf[22] = 6
             fp[16] = 32
+            if retain_down == 2:
+                fp[19] = 2
+                fp[20] = 2
         specs.update({i: (n, ttnn.bfloat16) for i, n in bf.items()})
         specs.update({i: (n, ttnn.float32) for i, n in fp.items()})
     reuse_up = full_columns and early_shared
@@ -310,6 +314,9 @@ def run(
         defines.append(("GROUP_PROMPT", "1"))
         if batch_router:
             defines.append(("BATCH_ROUTER", "1"))
+        if retain_down:
+            assert long_prompt and retain_down in (1, 2)
+            defines.append(("RETAIN_DOWN", str(retain_down)))
         if parallel_bucket:
             assert long_prompt and route_pipeline
             defines.append(("PARALLEL_BUCKET", "1"))

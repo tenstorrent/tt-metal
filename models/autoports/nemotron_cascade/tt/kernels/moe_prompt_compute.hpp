@@ -89,6 +89,9 @@ inline void prompt_compute(uint32_t core) {
             cb_pop_front(2, 90);
         }
         if (core < 84) {
+#ifdef RETAIN_DOWN
+            const auto retire = read_tile_value(18, 0, g + 1);
+#endif
             for (uint32_t s = 0; s < steps; s++) {
                 cb_wait_front(19, 1);
                 tile_regs_acquire();
@@ -99,6 +102,18 @@ inline void prompt_compute(uint32_t core) {
                 cb_wait_front(5, 90);
                 reconfig_data_format<SrcOrder::Reverse>(5, 15);
                 matmul_init(5, 15);
+#ifdef RETAIN_DOWN
+                cb_wait_front(15, 15);
+#ifdef ABLATE_EXPERT
+                if (!(get_arg_val<uint32_t>(19) & 4))
+#endif
+                    for (uint32_t k = 0; k < 15; ++k) {
+                        matmul_tiles(5, 15, s * 15 + k, k, 0);
+                    }
+                if ((retire >> s) & 1) {
+                    cb_pop_front(15, 15);
+                }
+#else
                 for (uint32_t k = 0; k < ktiles; k += 5) {
                     cb_wait_front(15, 5);
 #ifdef ABLATE_EXPERT
@@ -109,6 +124,7 @@ inline void prompt_compute(uint32_t core) {
                         }
                     cb_pop_front(15, 5);
                 }
+#endif
 
                 tile_regs_commit();
                 tile_regs_wait();

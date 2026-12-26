@@ -56,6 +56,12 @@ inline void prompt_reader(uint32_t core) {
         }
         if (core < 84) {
             for (uint32_t i = 0; i < n; i++) {
+#ifdef RETAIN_DOWN
+                const uint32_t pos = begin + i;
+                if (pos && (plan[pos] >> 24) == (list[i] >> 24)) {
+                    continue;
+                }
+#endif
                 fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), (list[i] >> 24) * 1260 + core, 15, 84);
             }
         }

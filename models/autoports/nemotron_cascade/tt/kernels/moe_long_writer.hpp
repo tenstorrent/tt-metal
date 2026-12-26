@@ -211,6 +211,21 @@ inline void long_writer(uint32_t core) {
     cb_push_back(14, 18);
     cb_reserve_back(18, 1);
     words(get_write_ptr(18))[0] = count;
+#ifdef RETAIN_DOWN
+    // One bit per slice retires the resident down column. Adjacent
+    // slices of the same expert may straddle a six-slice boundary.
+    if (core < 84) {
+        for (uint32_t begin = 0; begin < count; begin += 6) {
+            uint32_t retire = 0;
+            for (uint32_t j = 0; j < 6 && begin + j < count; ++j) {
+                const uint32_t index = begin + j + 1;
+                const bool last = index == count || (plan[index] >> 24) != (plan[index + 1] >> 24);
+                retire |= static_cast<uint32_t>(last) << j;
+            }
+            words(get_write_ptr(18))[1 + begin / 6] = retire;
+        }
+    }
+#endif
     cb_push_back(18, 1);
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[20] = count;
@@ -273,9 +288,22 @@ inline void long_writer(uint32_t core) {
             cb_reserve_back(5, 90);
             cb_push_back(5, 90);
             for (uint32_t j = 0; j < n; j++) {
-                cb_reserve_back(19, 1);
-                move_rows<4, false>(plan, list[j], get_write_ptr(16), get_write_ptr(19));
-                cb_push_back(19, 1);
+#if RETAIN_DOWN == 2
+                // Two slices of a single expert have disjoint token lists.
+                // Prefetch the second prefix while computing the first.
+                if (!j || (list[j] >> 24) != (list[j - 1] >> 24)) {
+#endif
+                    cb_reserve_back(19, 1);
+                    move_rows<4, false>(plan, list[j], get_write_ptr(16), get_write_ptr(19));
+                    cb_push_back(19, 1);
+#if RETAIN_DOWN == 2
+                }
+                if (j + 1 < n && (list[j] >> 24) == (list[j + 1] >> 24)) {
+                    cb_reserve_back(19, 1);
+                    move_rows<4, false>(plan, list[j + 1], get_write_ptr(16), get_write_ptr(19));
+                    cb_push_back(19, 1);
+                }
+#endif
                 cb_wait_front(20, 1);
                 move_rows<4, true>(plan, list[j], get_read_ptr(20), get_write_ptr(16));
                 cb_pop_front(20, 1);
