@@ -66,6 +66,17 @@ CHECKS = (
         ),
     ),
     (
+        "scripts/test_detect_legacy_device_op.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/precommit_common.py",
+                "scripts/detect_legacy_device_op.py",
+                "scripts/test_detect_legacy_device_op.py",
+            }
+        ),
+    ),
+    (
         "scripts/test_python_imports.py",
         frozenset(
             {

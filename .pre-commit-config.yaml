@@ -208,6 +208,7 @@ repos:
           scripts/precommit_common\.py|
           scripts/(test_)?validate_no_global_torch_imports\.py|
           scripts/(test_)?check_bool_from_arithmetic\.py|
+          scripts/(test_)?detect_legacy_device_op\.py|
           scripts/(test_)?python_imports\.py|
           scripts/(test_)?check_ttnn_test_imports\.py|
           scripts/(test_)?check_unit_tests_do_not_import_models\.py|

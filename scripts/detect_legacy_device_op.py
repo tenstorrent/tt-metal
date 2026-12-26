@@ -19,9 +19,14 @@ import re
 import subprocess
 import sys
 
+from precommit_common import blank_noncode
+
 # Compile regex patterns once at module level for the methods we check
 _METHOD_NAMES = ["validate", "compute_output_specs", "create_program", "create_program_at"]
 _METHOD_PATTERNS = {name: re.compile(rf"\b{re.escape(name)}\s*[<(]") for name in _METHOD_NAMES}
+# A declaration has a return type right before the name; a call has an operator, "::", "." or nothing.
+_ENDS_IN_TYPE = re.compile(r"(?:[\w>\]]|[\w>]\s*[&*])$")
+_ENDS_IN_KEYWORD = re.compile(r"\b(?:return|else|co_return|co_await|throw)$")
 
 
 def check_has_non_static_method(filepath, method_name):
@@ -35,6 +40,9 @@ def check_has_non_static_method(filepath, method_name):
     except FileNotFoundError:
         return False
 
+    # So that "static" or a method name in a comment or a string does not count.
+    content = blank_noncode(content)
+
     # Get pre-compiled pattern for the known method
     method_pattern = _METHOD_PATTERNS[method_name]
 
@@ -42,9 +50,12 @@ def check_has_non_static_method(filepath, method_name):
     for match in method_pattern.finditer(content):
         match_pos = match.start()
 
-        # Look backwards for "static" keyword (within reasonable distance, ~200 chars)
-        lookback_start = max(0, match_pos - 200)
-        context = content[lookback_start:match_pos]
+        # Look for "static" in this declaration only: a neighbouring static member says nothing about it.
+        declaration_start = max(content.rfind(separator, 0, match_pos) for separator in ";{}") + 1
+        context = content[declaration_start:match_pos].rstrip()
+
+        if not _ENDS_IN_TYPE.search(context) or _ENDS_IN_KEYWORD.search(context):
+            continue  # This is a call, not a declaration
 
         # Check if "static" appears before the method name
         if re.search(r"\bstatic\s+", context):
