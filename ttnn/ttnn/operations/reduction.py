@@ -11,8 +11,13 @@ from ttnn.operations.golden_common import golden_compute_gradients, golden_prepa
 def _scale_linearly(output, scalar, input_dtype):
     import torch
 
-    if input_dtype == torch.int32 and scalar != 1.0:
+    if scalar == 1.0:
+        return output
+    if input_dtype == torch.int32:
         return (output.to(torch.float32) * scalar).to(torch.int32)
+    if input_dtype == torch.uint32:
+        scaled = (output.to(torch.float32) * scalar).to(torch.float64)
+        return scaled.clamp(0, 2**32 - 1).trunc().to(torch.int64)
     return output * scalar
 
 
@@ -34,8 +39,10 @@ class _ReductionGoldenSpec(NamedTuple):
     values_only: bool = False
     # TTNN exposes correction explicitly, so the golden must not fall back to PyTorch's default.
     passes_correction: bool = False
-    # PyTorch has no unsigned argmax kernel; widening preserves the ordering of every value.
+    # PyTorch has no unsigned max/min/argmax kernel; widening preserves the ordering of every value.
     widen_unsigned: bool = False
+    # Value reductions return the input dtype, so widened unsigned results must be cast back.
+    preserve_input_dtype: bool = False
     # argmax reduces the flattened tensor when dim is None instead of expanding to all dims.
     dim_none_means_flatten: bool = False
     # Applies TTNN's scalar argument to the reduced output as (output, scalar, input_dtype).
@@ -45,8 +52,22 @@ class _ReductionGoldenSpec(NamedTuple):
 _REDUCTION_GOLDEN_SPECS = {
     "mean": _ReductionGoldenSpec("mean", scale_output=_scale_linearly),
     "sum": _ReductionGoldenSpec("sum", scale_output=_scale_linearly),
-    "max": _ReductionGoldenSpec("max", multi_axis_torch_name="amax", values_only=True, scale_output=_scale_linearly),
-    "min": _ReductionGoldenSpec("min", multi_axis_torch_name="amin", values_only=True, scale_output=_scale_linearly),
+    "max": _ReductionGoldenSpec(
+        "max",
+        multi_axis_torch_name="amax",
+        values_only=True,
+        widen_unsigned=True,
+        preserve_input_dtype=True,
+        scale_output=_scale_linearly,
+    ),
+    "min": _ReductionGoldenSpec(
+        "min",
+        multi_axis_torch_name="amin",
+        values_only=True,
+        widen_unsigned=True,
+        preserve_input_dtype=True,
+        scale_output=_scale_linearly,
+    ),
     "var": _ReductionGoldenSpec("var", passes_correction=True, scale_output=_scale_squared),
     "std": _ReductionGoldenSpec("std", passes_correction=True, scale_output=_scale_absolute),
     "argmax": _ReductionGoldenSpec("argmax", widen_unsigned=True, dim_none_means_flatten=True),
@@ -96,9 +117,11 @@ def _create_golden_function(torch_function_name):
             torch_kwargs["correction"] = correction
 
         output = _reduce(spec, input_tensor, dim, keepdim, **torch_kwargs)
-        if spec.scale_output is None:
-            return output
-        return spec.scale_output(output, scalar, input_dtype)
+        if spec.scale_output is not None:
+            output = spec.scale_output(output, scalar, input_dtype)
+        if spec.preserve_input_dtype and input_dtype in (torch.uint16, torch.uint32):
+            output = output.to(input_dtype)
+        return output
 
     return golden_function
 

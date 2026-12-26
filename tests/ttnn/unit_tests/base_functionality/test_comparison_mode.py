@@ -143,6 +143,30 @@ def test_reduction_goldens_match_ttnn_output_contracts():
     assert torch.equal(argmax_output, torch.tensor([0, 1]))
 
 
+def test_unsigned_max_min_goldens_widen_and_keep_uint32_output():
+    input_tensor = torch.tensor([[2**32 - 1, 0], [2**31, 2**31 - 1]], dtype=torch.uint32)
+    widened_input = input_tensor.to(torch.int64)
+
+    for ttnn_op, torch_op in ((ttnn.max, torch.amax), (ttnn.min, torch.amin)):
+        golden_function = ttnn.get_golden_function(ttnn_op)
+        for dim in (-1, 1, (0, 1), None):
+            for keepdim in (False, True):
+                output = golden_function(input_tensor, dim=dim, keepdim=keepdim)
+                expected = torch_op(widened_input, dim=dim, keepdim=keepdim).to(torch.uint32)
+                assert output.dtype == torch.uint32
+                assert torch.equal(output, expected)
+
+
+def test_unsigned_max_min_goldens_clamp_scaled_results():
+    for op in (ttnn.max, ttnn.min):
+        golden = ttnn.get_golden_function(op)
+        for value, scalar, expected in ((2**31, 2.0, 2**32 - 1), (5, -1.0, 0), (5, 0.5, 2)):
+            input_tensor = torch.full((2, 2), value, dtype=torch.uint32)
+            output = golden(input_tensor, dim=1, scalar=scalar, keepdim=False)
+            assert output.dtype == torch.uint32
+            assert output.tolist() == [expected, expected]
+
+
 def test_batch_norm_golden_accepts_ttnn_channel_shapes_and_one_running_stat():
     input_tensor = torch.randn(2, 3, 4, 4)
     running_mean = torch.zeros(1, 3, 1, 1)
