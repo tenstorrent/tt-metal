@@ -42,6 +42,9 @@ downstream can hold a chunk it has not produced.
 These defaults assume a run loop that takes every input in, computes, then sends its outputs one after another in
 list order. A pipeline whose run loop differs, or that moves chunks its counters do not see, overrides state(),
 judge() or the counts they use.
+
+Every poll also reads one word of L1 from each device other than (0,0). If any read times out in tt-exalens, the
+device has hung: the stage is the culprit at once, with the same print, command and SIGKILL but no counts.
 """
 
 from __future__ import annotations
@@ -245,7 +248,31 @@ class StreamHangWatcher:
             w.raw = raw
         return moved
 
+    def declare_hang(self, verdict: str) -> int:
+        """Print the verdict, run the command and SIGKILL the rank. With no command, leave the rank hung."""
+        print(f"{self.label()} is the culprit -- {verdict}", file=sys.stderr, flush=True)
+        if not self.settings.command:
+            return 0
+        # Its own session, so a timeout ends everything the shell started, not just the shell.
+        command = subprocess.Popen(self.settings.command, shell=True, start_new_session=True)
+        try:
+            command.wait(timeout=self.settings.command_timeout_s)
+        except subprocess.TimeoutExpired:
+            print(
+                f"{self.label()}: command still running after {self.settings.command_timeout_s:g} s, killed it",
+                file=sys.stderr,
+                flush=True,
+            )
+            os.killpg(command.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(self.pid, signal.SIGKILL)
+        return 1
+
     def run(self) -> int:
+        # Imported here: the rank imports this class too, and only the watcher process needs tt-exalens.
+        from ttexalens import TimeoutDeviceRegisterError
+        from ttexalens import tt_exalens_lib as lib
+
         dev00 = self.devices[0]
         frozen_since: float | None = None
         left_out: list[str] = []
@@ -258,9 +285,14 @@ class StreamHangWatcher:
 
             try:
                 moved = self.read(dev00)
+                # Liveness: any read of a hung device times out.
+                for device in self.devices[1:]:
+                    lib.read_word_from_device("0,0", 0, device_id=device.uid)
+            except TimeoutDeviceRegisterError as e:
+                return self.declare_hang(f"a device stopped responding: {e}")
             except Exception as e:
                 print(
-                    f"{self.label()}: reading device (0,0) failed, no longer watching: {e!r}",
+                    f"{self.label()}: polling the devices failed, no longer watching: {e!r}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -277,6 +309,8 @@ class StreamHangWatcher:
                 for device in self.devices[1:]:
                     try:
                         self.read(device)
+                    except TimeoutDeviceRegisterError as e:
+                        return self.declare_hang(f"a device stopped responding: {e}")
                     except Exception as e:
                         print(
                             f"{self.label()}: reading device ({device.r},{device.c}) failed, no longer watching: {e!r}",
@@ -297,28 +331,7 @@ class StreamHangWatcher:
                         if len(judgement.culprits) == judged
                         else "devices " + " ".join(f"({d.r},{d.c})" for d in judgement.culprits)
                     )
-                    print(
-                        f"{self.label()} is the culprit -- {judgement.blame}, on {where}\n{judgement.counts}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    if not self.settings.command:
-                        return 0
-                    # Its own session, so a timeout ends everything the shell started, not just the shell.
-                    command = subprocess.Popen(self.settings.command, shell=True, start_new_session=True)
-                    try:
-                        command.wait(timeout=self.settings.command_timeout_s)
-                    except subprocess.TimeoutExpired:
-                        print(
-                            f"{self.label()}: command still running after {self.settings.command_timeout_s:g} s, "
-                            "killed it",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        os.killpg(command.pid, signal.SIGKILL)
-                    with contextlib.suppress(ProcessLookupError):
-                        os.kill(self.pid, signal.SIGKILL)
-                    return 1
+                    return self.declare_hang(f"{judgement.blame}, on {where}\n{judgement.counts}")
 
             time.sleep(self.settings.poll_s)
 
