@@ -8,6 +8,7 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
@@ -318,6 +319,45 @@ std::vector<Tensor> sort(
         rank == 0 ? 1 : original_lshape[dim < 0 ? static_cast<int32_t>(rank) + dim : static_cast<int32_t>(dim)];
     operations::data_movement::CMAKE_UNIQUE_NAMESPACE::validate_preallocated_output_tensors(
         optional_output_tensors, original_lshape, input_tensor.dtype(), sort_dim_size);
+
+    // Whole padding tiles past the logical shape would be sorted as data. An output that has some takes a copy: the
+    // device op writes its pages in the order of the default tile grid.
+    const auto needs_copy = [&](const Tensor& output) {
+        return output.layout() == input_tensor.layout() &&
+               operations::data_movement::has_non_default_tile_padding(output);
+    };
+    if (optional_output_tensors.has_value()) {
+        auto& [values, indices] = *optional_output_tensors;
+        const bool copy_values = needs_copy(values);
+        const bool copy_indices = needs_copy(indices);
+        if (copy_values || copy_indices) {
+            Tensor new_values = copy_values ? reduction_common::allocate_with_default_padding(values) : Tensor();
+            Tensor new_indices = copy_indices ? reduction_common::allocate_with_default_padding(indices) : Tensor();
+            const auto results = sort(
+                operations::data_movement::with_default_tile_padding(input_tensor),
+                dim,
+                descending,
+                stable,
+                memory_config,
+                std::tuple<Tensor&, Tensor&>(copy_values ? new_values : values, copy_indices ? new_indices : indices));
+            if (copy_values) {
+                reduction_common::copy_into_padded_output(results[0], values);
+            }
+            if (copy_indices) {
+                reduction_common::copy_into_padded_output(results[1], indices);
+            }
+            return {values, indices};
+        }
+    }
+    if (operations::data_movement::has_non_default_tile_padding(input_tensor)) {
+        return sort(
+            operations::data_movement::with_default_tile_padding(input_tensor),
+            dim,
+            descending,
+            stable,
+            memory_config,
+            optional_output_tensors);
+    }
 
     // Check for early exit for scalar tensors
     if ((original_lshape == ttnn::Shape{}) || (original_lshape == ttnn::Shape{1})) {

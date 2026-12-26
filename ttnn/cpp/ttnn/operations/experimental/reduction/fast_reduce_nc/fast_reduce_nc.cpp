@@ -8,6 +8,8 @@
 #include "ttnn/operations/experimental/reduction/fast_reduce_nc/fast_reduce_nc.hpp"
 #include "ttnn/operations/experimental/reduction/fast_reduce_nc/device/fast_reduce_nc_device_operation.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/reduction/reduction_common/reduction_common.hpp"
 
 namespace ttnn::experimental::reduction {
 
@@ -28,6 +30,47 @@ ttnn::Tensor fast_reduce_nc(
         input.storage_type());
 
     TT_FATAL(!dims.empty(), "fast_reduce_nc dims should not be empty");
+
+    // Whole padding tiles past the logical shape would be reduced as data and kept in the result's shape.
+    if (const auto rebuilt = reduction_common::rebuild_nc_reduction_input(
+            input, output.has_value() ? &output.value() : nullptr, sub_core_grids)) {
+        return fast_reduce_nc(
+            *rebuilt,
+            dims,
+            output,
+            memory_config,
+            compute_kernel_config,
+            sub_core_grids,
+            output_dtype,
+            fp32_intermediate_stages,
+            fast_and_approximate_mode,
+            post_mul_scaler);
+    }
+
+    // The device op writes its pages in the order of the input's tile grid, so an output with whole padding tiles that
+    // the input doesn't have takes a copy.
+    namespace dm = operations::data_movement;
+    if (output.has_value() && dm::has_non_default_tile_padding(*output)) {
+        TT_FATAL(
+            !sub_core_grids.has_value(),
+            "fast_reduce_nc: sub_core_grids is not supported with an output that has whole padding tiles (shape {}, "
+            "padded shape {}): the copy into it uses the whole grid",
+            output->logical_shape(),
+            output->padded_shape());
+        const auto result = fast_reduce_nc(
+            input,
+            dims,
+            reduction_common::allocate_with_default_padding(*output),
+            memory_config,
+            compute_kernel_config,
+            sub_core_grids,
+            output_dtype,
+            fp32_intermediate_stages,
+            fast_and_approximate_mode,
+            post_mul_scaler);
+        reduction_common::copy_into_padded_output(result, *output);
+        return *output;
+    }
 
     const auto arch = input.device()->arch();
     const auto kernel_config_val = init_device_compute_kernel_config(

@@ -69,6 +69,10 @@ Tensor prod_impl(
     const bool keepdim,
     const std::optional<MemoryConfig>& memory_config) {
     ttnn::prim::validate_reduce_op_default_tile(input_a, "ttnn.prod", "the input");
+    // Whole padding tiles past the logical shape would be multiplied in as data.
+    if (data_movement::has_non_default_tile_padding(input_a)) {
+        return prod_impl(data_movement::with_default_tile_padding(input_a), dim, keepdim, memory_config);
+    }
     auto output_mem_config = memory_config.value_or(input_a.memory_config());
     const Tensor input_a_padded =
         input_a.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input_a, 1.0f) : input_a;
@@ -219,6 +223,17 @@ Tensor prod_nc_impl(
     ttnn::prim::validate_reduce_op_default_tile(input, "ttnn.prod", "the input");
     if (!dims.empty()) {
         ttnn::prim::validate_reduce_op_default_tile(output, "ttnn.prod", "the output");
+    }
+    // As in prod_impl.
+    if (const auto rebuilt = reduction_common::rebuild_nc_reduction_input(input, dims.empty() ? nullptr : &output)) {
+        return prod_nc_impl(*rebuilt, output, dims, memory_config);
+    }
+    // The device op writes its pages in the order of the input's tile grid.
+    if (!dims.empty() && data_movement::has_non_default_tile_padding(output)) {
+        const Tensor result =
+            prod_nc_impl(input, reduction_common::allocate_with_default_padding(output), dims, memory_config);
+        reduction_common::copy_into_padded_output(result, output);
+        return output;
     }
     auto mem_cfg = memory_config.value_or(input.memory_config());
     const Tensor input_padded = input.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input, 1.0f) : input;
