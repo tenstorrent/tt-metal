@@ -1803,3 +1803,37 @@ generator, actual 0.376 h device shared with the main run ledger.
   not emit choices in this scheduler. All loopback cases passed,
   including both transfer types and deliberately missing, altered
   or repeated prompt IDs. Live checks still required.
+
+### Integrated readback and sampling trial
+
+* 17:17:28–17:20:52 UTC, 2469fe42a4a, device 0.057 h following
+  0.907 h waiting, 0.020 h additional host setup and analysis.
+  Exact 160,169,984 active logits and 4,992 rank-local draws
+  in the combined trial. TP-only matched all 156,762,112 logits
+  and 4,888 draws compared. Included fresh 128-token suffixes
+  after shared 3,968- or 32,640-token histories, noncontiguous
+  slots, permuted pages, 13 steps each. Below are paired median
+  savings in µs versus the same inputs under the control, timed
+  from dispatch to completion, 12 samples excluding first use.
+  At 4,096 with only 5 or 15 active users the gains were 152.94
+  and 251.36 µs respectively.
+
+| Width | TP 4096 | TP and sampling 4096 | TP 32768 | TP and sampling 32768 |
+|---:|---:|---:|---:|---:|
+| 1 | — | 26.13 | — | 36.60 |
+| 2 | 70.82 | 107.07 | 95.09 | 122.98 |
+| 4 | 87.59 | 202.75 | 90.06 | 206.55 |
+| 6 | 28.55 | 154.68 | 52.18 | 157.90 |
+| 8 | 60.97 | 191.25 | 44.16 | 155.29 |
+| 16 | 46.22 | 265.28 | 33.21 | 279.40 |
+
+* Gains at B6/B8 were below isolated TP projections of 122/120
+  µs but positive. B1 after 4,096 had mean −12.85 µs despite
+  positive median gains, B1 after 32,768 had mean +32.84 µs.
+  Trial selected group maximum rejection at every width.
+  The later fast preset restricts it to B6 and above per the
+  isolated dense-draw results. Keep this setting for integrated
+  verification. At 17:21:36 the handoff waiter was interrupted
+  during its exclusive lock wait without opening a device.
+  In light of 199 cold JIT builds over 204 s here, the additional
+  L1 variants and 96 self-fed draws need a longer watchdog.
