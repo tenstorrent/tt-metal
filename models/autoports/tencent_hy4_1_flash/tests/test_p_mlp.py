@@ -22,7 +22,7 @@ def main(layer, T, text, cap):
     g, ck = Golden(text), Checkpoint()
     w = lambda n: ck.raw(n).float().numpy()
     img, off = I.load(layer)
-    gold = {n: g.stage(layer, n)[:T].numpy() for n in ("ffn_in", "top_ids", "top_w", "moe_in", "moe_sum", "moe_up", "shared_out")}
+    gold = {n: g.stage(layer, n)[:T].numpy() for n in ("ffn_in", "top_ids", "top_w", "moe_in", "moe_sum", "moe_up", "shared_out", "router_logits")}
     R, bad = T // 32, []
     with mesh("FABRIC_1D_RING") as m:
         wt = F.dram(m, np.array(img).reshape(4, -1), 16384)
@@ -46,7 +46,7 @@ def main(layer, T, text, cap):
             ttnn.generic_op(io, p)
             ttnn.synchronize_device(m)
             us.append((name, (time.perf_counter() - t0) * 1e3))
-            if name in ("glue 2", "add parts"):
+            if name in ("matmul 1", "glue 1", "shuffle 1", "glue 2", "add parts"):
                 look(name, f, M, gold, T)
         got = f.st.read().view(np.uint8).reshape(4, 110, -1)
         out = np.zeros((4, R, 96, 1024), np.float32)
@@ -66,7 +66,36 @@ def main(layer, T, text, cap):
 def look(name, f, M, gold, T):
     """intermediate results against the goldens"""
     x = f.st.read().view(np.uint8).reshape(4, 110, -1)
-    if name == "glue 2":
+    worst = lambda a, r: f"mean {rel(a, r).mean():.2e} max {rel(a, r).max():.2e} largest value {np.abs(a).max():.3g}"
+    f32 = lambda c, i, o: np.ascontiguousarray(x[c, i, o : o + 4096]).view(np.float32)
+    if name in ("matmul 1", "glue 1"):
+        R, m, b = f.R, M.m1, max(sum(s != "router" for s, _ in c) for _, c, _ in M.P1)
+        pre, rt, rb = np.zeros((R, 48, 1024), np.float32), np.zeros((R, 16, 1024), np.float32), np.zeros((R, 16, 1024), np.float32)
+        for c in range(4):
+            for r in range(R):
+                a, q = r // m.per, r % m.per
+                for y in range(10):
+                    nb = nr = 0
+                    for j, (seg, hf) in enumerate(M.P1[y][1]):
+                        i = y * 11 + a
+                        if seg == "router":
+                            at = M.g1 + m.per * (b * 2048 + nr * 8192) + q * 4096
+                            rt[r, 4 * c + hf // 32] = f32(c, i, m.out + (q * m.cols + j) * 4096) if name == "matmul 1" else f32(c, i, at)
+                            rb[r, 4 * c + hf // 32] = f32(c, i, at + m.per * 4096)
+                        else:
+                            if seg == "pre":
+                                pre[r, 12 * c + hf // 32] = f32(c, i, m.out + (q * m.cols + j) * 4096) if name == "matmul 1" else wide(x[c, i, M.g1 + (m.per * nb + q) * 2048 :][:2048])
+                            nb += 1
+                        nr += seg == "router"
+        lg = gold["router_logits"].astype(np.float32)
+        print(f"RES {name}: pre {worst(untile(pre), gold['moe_in'])}; router {worst(untile(rt), lg if name == 'matmul 1' else 1 / (1 + np.exp(-lg)))}", flush=True)
+        if name == "glue 1":
+            print(f"RES   score + bias - score: {np.unique((untile(rb) - untile(rt)).round(5), axis=0)[:2, :6]}", flush=True)
+    elif name == "shuffle 1":
+        t = np.stack([np.stack([wide(x[0, r, M.u + k * 2048 :][:2048]) for k in range(48)]) for r in range(f.R)])
+        s = np.stack([np.stack([f32(0, r, M.u + 48 * 2048 + 65536 + k * 4096) for k in range(16)]) for r in range(f.R)])
+        print(f"RES shuffle 1: pre {worst(untile(t), gold['moe_in'])}; score {worst(untile(s), 1 / (1 + np.exp(-gold['router_logits'].astype(np.float32))))}", flush=True)
+    elif name == "glue 2":
         X, n = M.X, T // 32
         c = [y * 11 + a for a, y in M.workers[:32]]
         ids = np.stack([np.ascontiguousarray(x[:, i, X + 0xC000 : X + 0xC000 + n * 32]).view(np.uint16).reshape(4, n, 16) for i in c], 1).reshape(4, T, 16)
