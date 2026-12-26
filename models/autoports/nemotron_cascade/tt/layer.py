@@ -149,6 +149,11 @@ def run(
         assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
         specs[51] = (30, ttnn.bfloat16)
         specs[59] = (30, ttnn.bfloat16)
+        # The down projection consumes five tiles per block and the
+        # reader posts fifteen. Keep four such bursts outstanding while
+        # preserving space for the persistent TP and sampler mailboxes.
+        specs[15] = (60, ttnn.bfloat16)
+        specs[6] = (2, ttnn.bfloat16)
     if mode == "MAMBA":
         # One gate and one X/B/C or dt tile per worker. Use the space for
         # the complete input projection column while RMS is in flight.

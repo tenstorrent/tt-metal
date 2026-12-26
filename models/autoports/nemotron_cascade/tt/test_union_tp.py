@@ -13,6 +13,7 @@ import ttnn
 from .collective import Collective, CollectivePool
 from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
+from .sampler import Sampler
 
 
 def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=False):
@@ -22,6 +23,8 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
     assert len(ids) == 23
     data = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)["hidden"]
     collective = Collective(mesh, batch, CollectivePool(mesh, prompt_pairs=True))
+    # Include the resident L1 allocations made by the real generator.
+    _sampler = Sampler(mesh) if shared else None
     layers = []
     for index in ids:
         layer = load_layer(mesh, w, index, "E", batch)

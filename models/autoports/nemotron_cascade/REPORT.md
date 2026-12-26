@@ -1,4 +1,4 @@
-Current item — verify early shared projection outputs across every live batch size | 2026-12-26T13:09:13Z | Next — run API, mixed-load and determinism checks on db4ecd5fea7 | B1 32768 DRAM 61.05%
+Current item — fit the shared expert probe beside resident L1 buffers | 2026-12-26T13:10:09Z | Next — review db4ecd5fea7 server | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1144,3 +1144,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * Last prompt row conversion, estimate .1 h. The direct host logits path was joining all 32 output rows before converting them to FP32 and returning one row. Full-width storage 16 MiB vs 512 KiB. On 60 comparisons of four BF16 shards of [32,32768], CPU only, six threads median/p95 in ms 2.845/5.284→.021/.038, one thread 7.551/10.291→.026/.140. Move row selection ahead of host concatenation. Still read the same four device outputs. The device sampler is unaffected. Keep full-row checks in the independent comparison. Target ~2 ms improvement for direct prompt calls under CPU load.
 
 * 0824990a2a4 started 13:08:59 UTC. Compare 24 TP programs (23 layers, plus first on the opposite mailbox) with 0–16 active rows in shuffled positions. The control schedule groups both shared projections with routed choices. New variants compute them during gate selection on workers 64–93, with different publication points. The early down inputs occupy a separate buffer until the routed sum is complete. The overlap requires 120 KiB additional L1.
+
+* 0824990a2a4, 18.00 s then automatic reset on TT_THROW. Baseline ran. First new program rejected before execution. Static CB end 1238016 was 34048 bytes above the resident TP allocation at 1203968. Reduce the down read window 90→60 and the up result FIFO 8→2, saving 73728 bytes. Include the sampler’s 16384-byte shard and counters in the next probe, leaving >22 KiB of margin. Estimate .1 h plus queue time.
