@@ -82,6 +82,35 @@ Global attention stage of layer 3, one half-chunk of 256 tokens at start 1048064
 The broadcast alone takes half of the time: one core sends 34816 B per 1577 cycles, 30 GB/s, where a NoC link carries 64 B per
 cycle (544 cycles). The rest adds to it instead of hiding under it. My first guess, that the exp alone was the limit, was wrong.
 
+Second ablation (1b1225a6266), same unit:
+
+| variant | ms | only receiving, ms |
+|---|---|---|
+| KV ring of 4 blocks (as built) | 18.86 | 9.57 |
+| compute alone, blocks not sent | 16.89 | |
+| ring of 6 blocks | 16.89 | |
+| ring of 8 blocks | 16.89 | |
+| ring of 4, up to 2 blocks per multicast chain | 19.67 | 7.09 |
+| ring of 8, up to 4 blocks per chain | 16.90 | 5.82 |
+| compute alone, cubic exp | 13.98 | |
+| ring of 8, chains of 4, cubic exp | 13.99 | |
+
+With 6 blocks in the ring the broadcast hides completely under the compute. Three cores share the blocks of a head, and with 4
+blocks they waited for each other. After that the compute binds: 4177 cycles per KV block and tile row of a core, of which the
+FPU needs 1600 (scores 768, value sums 768, row sums 64).
+
+Bounds, written before building. E = exp and pack of a row's 4 tiles on the pack thread: about 1700 cycles with the cubic exp (12
+instructions x 128 vectors + packs). DEST has two banks, so an E can hide one matmul section, not both.
+
+| idea | bound, ms (from 18.86) |
+|---|---|
+| ring of 6 blocks | 16.9 (measured) |
+| + cubic exp | 14.0 (measured, compute alone) |
+| + a row's value sums start while the exp of the next row runs | about 11 (E + one matmul + row sums + inits: 2700 cycles) |
+| reads shared by 512 tokens | nothing more: the transport is hidden once the ring has 6 blocks |
+| faster broadcast (chains) | nothing more, same reason |
+| exp free, everything on the FPU | 6.5 (1600 cycles) |
+
 ## Design
 
 One program per chip loops over all layers for a chunk. Buckets (R tile rows per core, half-chunks NH): 1x1, 2x1, 2x2 = 128,
