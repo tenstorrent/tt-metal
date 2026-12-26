@@ -208,6 +208,8 @@ const map<std::string, std::map<std::string, std::string>> sfpu_op_to_op_name = 
     // expm1_tile's iteration count and vector mode; the lanes each writes are in sfpu_partial_tile_ops.
     {"expm1_r2", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 2>(0, VectorMode::R);"}}},
     {"expm1_c8", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 8>(0, VectorMode::C);"}}},
+    // log_tile with a vector mode: faces 0 and 2 only.
+    {"log_c8", {{"SFPU_OP_CHAIN_0", "log_tile_init(); log_tile(0, VectorMode::C);"}}},
     {"expm1_r1", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 1>(0, VectorMode::R);"}}},
     // rsqrt_tile and the binop-with-scalar ops with ITERATIONS and vector_mode: <op>_r2 is rows 0..3 of faces 0 and 1
     // (VectorMode::R, 2), <op>_n1 rows 0..3 of the even columns of face 0 (VectorMode::None, 1). They run their op's
@@ -1291,6 +1293,7 @@ bool is_add_top_row_element(size_t element_in_tile) {
 const std::map<std::string, std::pair<std::array<bool, 4>, size_t>> sfpu_partial_tile_ops = {
     {"expm1_r2", {{true, true, false, false}, 2}},
     {"expm1_c8", {{true, false, true, false}, 8}},
+    {"log_c8", {{true, false, true, false}, 8}},
     {"expm1_r1", {{true, true, false, false}, 1}},
     {"rsqrt_r2", {{true, true, false, false}, 2}},
     {"add_unary_r2", {{true, true, false, false}, 2}},
@@ -1803,7 +1806,7 @@ float sfpu_function(const std::string& op_name, float input) {
     if (op_name == "silu") {
         return input / (1 + std::exp(-input));
     }
-    if (op_name == "log") {
+    if (op_name == "log" || op_name == "log_c8") {
         return logf(input);
     }
     if (op_name == "tanh") {
@@ -2450,7 +2453,7 @@ vector<uint32_t> generate_packed_sfpu_input(const unsigned int numel, const std:
         // A lane's running product spans 32 values: keep them near 1.
         return generate_packed_uniform_random_vector<uint32_t, bfloat16>(0.9f, 1.1f, numel, seed);
     }
-    if ((op_name == "sqrt") || (op_name == "log") || (op_name == "rsqrt")) {
+    if ((op_name == "sqrt") || (op_name == "log") || (op_name == "log_c8") || (op_name == "rsqrt")) {
         return generate_packed_uniform_random_vector<uint32_t, bfloat16>(0.0001f, 4.0f, numel, seed);
     }
     if ((op_name == "exponential") || (op_name == "gelu") || (op_name == "reciprocal")) {
@@ -2698,7 +2701,7 @@ std::pair<float, float> sfpu_tolerance(const std::string& op_name, bool fp32_des
         // path, so hold it to a much tighter tolerance.
         return fp32_dest ? std::pair<float, float>{0.02f, 0.01f} : std::pair<float, float>{0.1f, 0.1f};
     }
-    if (op_name == "log") {
+    if (op_name == "log" || op_name == "log_c8") {
         return {0.03f, 0.02f};
     }
     if (op_name == "softplus") {
@@ -4818,6 +4821,7 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1"),
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
+        std::make_tuple(1, "log_c8"),
         std::make_tuple(1, "expm1_r1"),
         std::make_tuple(1, "rsqrt_r2"),
         std::make_tuple(1, "rsqrt_n1"),
@@ -5151,6 +5155,7 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1"),
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
+        std::make_tuple(1, "log_c8"),
         std::make_tuple(1, "expm1_r1"),
         std::make_tuple(1, "rsqrt_r2"),
         std::make_tuple(1, "rsqrt_n1"),
