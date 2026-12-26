@@ -223,7 +223,18 @@ inline void _llk_unpack_A_mop_config_(
         }
         else
         {
-            hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, hal_lib::unpack_A::unpack_srcb), hal_lib::unpack_A::srcb_clear_z));
+            if (row_bcast_datacopy_uses_srca(unpack_dst_format))
+            {
+                // As in the SCALAR MOP, the zeroed SrcA bank goes before SrcB: a MOVB2D waits only on SrcB, then releases both.
+                hal::mop::program(hal::mop::loop(
+                    outerloop,
+                    hal::mop::loop(innerloop, hal_lib::unpack_A::unpack_srca_set_dvalid, hal_lib::unpack_A::unpack_srcb),
+                    hal_lib::unpack_A::srcb_clear_z));
+            }
+            else
+            {
+                hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, hal_lib::unpack_A::unpack_srcb), hal_lib::unpack_A::srcb_clear_z));
+            }
         }
     }
     else if constexpr (BType == BroadcastType::SCALAR)
@@ -327,6 +338,8 @@ inline void _llk_unpack_A_mop_config_(
  *       because unpacker X counters are reprogrammed by init.
  * @note For BType != NONE, pass the same acc_to_dest as @ref _llk_math_eltwise_unary_datacopy_init_ and
  *       @ref _llk_math_eltwise_unary_datacopy_ on the math thread; a mismatch drops the accumulation or hangs on SrcA.
+ * @note For ROW broadcast, unpack_dst_format must equal the dst_format of @ref _llk_math_eltwise_unary_datacopy_init_:
+ *       both threads use it to agree whether a zeroed SrcA bank goes with each face (row_bcast_datacopy_uses_srca).
  * @ref _llk_unpack_A_ is the matching execute call.
  * @ref _llk_math_eltwise_unary_datacopy_init_ is the matching init on the math thread (datacopy/transpose consumer).
  */

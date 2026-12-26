@@ -18,8 +18,8 @@ std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
 // SrcA/SrcB valids one tile publishes outside unpack-to-dest; the isolate modes
-// fake them for the absent unpack or math side.
-inline std::uint32_t srca_valids_per_tile(const std::uint32_t num_faces)
+// fake them for the absent unpack or math side. srcb_format is the unpacker's SrcB output format.
+inline std::uint32_t srca_valids_per_tile(const std::uint32_t num_faces, [[maybe_unused]] const std::uint32_t srcb_format)
 {
     if constexpr (BROADCAST_TYPE == ckernel::BroadcastType::NONE)
     {
@@ -27,7 +27,11 @@ inline std::uint32_t srca_valids_per_tile(const std::uint32_t num_faces)
     }
     else if constexpr (BROADCAST_TYPE == ckernel::BroadcastType::ROW)
     {
+#ifdef ARCH_BLACKHOLE
+        return ckernel::row_bcast_datacopy_uses_srca(srcb_format) ? num_faces : 0; // one zeroed SrcA bank per face
+#else
         return 0;
+#endif
     }
     else
     {
@@ -65,9 +69,9 @@ struct SrcValidsPerTile
     std::uint32_t b_only;
 };
 
-inline SrcValidsPerTile src_valids_per_tile(const std::uint32_t num_faces)
+inline SrcValidsPerTile src_valids_per_tile(const std::uint32_t num_faces, const std::uint32_t srcb_format)
 {
-    const std::uint32_t srca_valids = srca_valids_per_tile(num_faces);
+    const std::uint32_t srca_valids = srca_valids_per_tile(num_faces, srcb_format);
     const std::uint32_t srcb_valids = srcb_valids_per_tile(num_faces);
     LLK_ASSERT(srca_valids <= srcb_valids, "Without acc_to_dest no broadcast type publishes more SrcA than SrcB valids");
     return {srca_valids, srcb_valids - srca_valids};
@@ -76,9 +80,9 @@ inline SrcValidsPerTile src_valids_per_tile(const std::uint32_t num_faces)
 // Fakes the absent side's valids for `tiles` tiles: sets them in place of unpack, clears them in place of math.
 // COL must alternate its paired and SrcB-only valid per tile; every other type posts one kind, issued in one call.
 template <bool set_valids, PerfRunType RUN_TYPE>
-inline void fake_src_valids(const std::uint32_t tiles, const std::uint32_t num_faces)
+inline void fake_src_valids(const std::uint32_t tiles, const std::uint32_t num_faces, const std::uint32_t srcb_format)
 {
-    const SrcValidsPerTile valids = src_valids_per_tile(num_faces);
+    const SrcValidsPerTile valids = src_valids_per_tile(num_faces, srcb_format);
     if constexpr (BROADCAST_TYPE == ckernel::BroadcastType::COL)
     {
         if constexpr (set_valids)
@@ -168,7 +172,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            fake_src_valids<true /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces);
+            fake_src_valids<true /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces, formats.math);
         }
         else
         {
@@ -275,7 +279,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            fake_src_valids<false /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces);
+            fake_src_valids<false /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces, formats.unpack_A_dst);
         }
         else
         {

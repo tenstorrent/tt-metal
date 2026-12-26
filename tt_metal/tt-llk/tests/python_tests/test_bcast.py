@@ -60,6 +60,9 @@ supported_formats = [
     DataFormat.Float16_b,
     DataFormat.Bfp8_b,
 ]
+# On Blackhole a Float16 ROW broadcast moves through a zeroed SrcA bank (row_bcast_datacopy_uses_srca).
+if get_chip_architecture() == ChipArchitecture.BLACKHOLE:
+    supported_formats.append(DataFormat.Float16)
 
 # Sweep tile dimensions from tiny ([1,32]..[16,32]) through full ([32,32]).
 # Tiny tiles have fewer faces (num_faces=2) and variable face_r_dim;
