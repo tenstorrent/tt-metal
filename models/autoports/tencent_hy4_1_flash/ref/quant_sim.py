@@ -224,6 +224,8 @@ def main():
             pool = []
             for g, sq in zip(gold, seqs):
                 pos = g.logit_positions()
+                while not os.path.exists(f"{g.dir}/logits.npy"):  # make_goldens.py may still be on its way
+                    time.sleep(2)
                 lg = ref.logits(ref.final(sq)[pos])
                 kl, top1 = metrics.compare(g.logits(), lg)
                 m = metrics.target_mask(g.score_mask, pos)
