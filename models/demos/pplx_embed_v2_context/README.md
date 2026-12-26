@@ -175,10 +175,14 @@ vectors; median over changing images after warm-up. Not timed: PNG decoding and 
 
 | Worker grid | Images per call | ms per call | Images/s |
 |---|---|---|---|
-| 11x10 (p300c, one chip) | 1 | 9.0 | 111 |
-| 11x10 (p300c, one chip) | 4 | 30.9 | 130 |
+| 11x10 (p300c, one chip) | 1 | 9.4 | 107 |
+| 11x10 (p300c, one chip) | 4 | 31.8 | 126 |
+| 11x10 (p300c, one chip) | 8 | 65.1 | 123 |
+| 11x10 (p300c, one chip) | 16 | 131.0 | 122 |
 | 12x10 (p150) | 1 | 9.0 | 111 |
-| 12x10 (p150) | 4 | 27.1 | 147 |
+| 12x10 (p150) | 4 | 26.9 | 149 |
+| 12x10 (p150) | 8 | 54.9 | 146 |
+| 12x10 (p150) | 16 | 124.7 | 128 |
 
 The host checks and converts the pixels on torch's threads. With several processes on one host, set `OMP_NUM_THREADS` so
 that processes x threads is at most the number of cores; otherwise some calls take several times longer.
@@ -186,7 +190,14 @@ that processes x threads is at most the number of cores; otherwise some calls ta
 Accuracy against HF fp32 (cosine per band, int8 vectors), on 24 images that are not part of the tests (photos, generated
 images, plots, screenshots, printed text, handwriting, nearly blank pages): mean over the images 0.997 to 0.998 on both
 grids, lowest single band 0.9904 (12x10) and 0.9907 (11x10), both on a full page of handwriting; all images
-without handwriting are at 0.996 or better. Repeated calls are bit-identical. `tests/pcc/test_image_pipeline.py` checks calls with changing image sizes in any order.
+without handwriting are at 0.996 or better. `tests/pcc/test_image_pipeline.py` checks calls with changing image sizes in any order.
+
+Calls of 16 images have more rows than the fast text path takes (16,384), so equal images run in equal groups. Under
+continuous load the chip lowers its clock, which is why large calls take longer per image.
+
+Known issue: repeated calls are expected to be bit-identical, and in nearly all stress runs they were. In one run of 140,139
+calls with the same image, on one p300c chip, 13 calls returned different vectors. The size of the differences was not
+recorded. Another 668,000 such calls on the same and three other p300c chips did not show it again; the cause is not known.
 
 The first call after a change of image size, batch size or between text and images replaces the captured trace, which
 takes 0.2 to 0.5 s for one image and 0.4 to 1.2 s for four, depending on the host.
