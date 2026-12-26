@@ -49,14 +49,6 @@ def exercise(mesh, layer_index, steps, batch):
     g = upload(mesh, gamma.expand(32, -1))
     out = upload(mesh, torch.zeros(4, 32, 2688), True)
     aux = mamba.prepare(mesh, w, batch)
-    for rows, dtype in [(193, torch.bfloat16), (2, torch.float32)]:
-        aux.append(
-            ttnn.from_torch(
-                torch.zeros((4 * rows, 1024), dtype=dtype),
-                device=mesh,
-                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
-            )
-        )
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for index in (10, 19, 25):
         modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -83,10 +75,6 @@ def exercise(mesh, layer_index, steps, batch):
         residual = rows[:batch] + actual
         maxerr = (residual - expected[pos]).abs().max()
         print(f"layer={layer_index} pos={pos} B={batch} residual_maxerr={maxerr:.6g}", flush=True)
-        torch.save(
-            [torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(a)]) for a in aux],
-            f"/tmp/cascade-reference/debug{pos}.pt",
-        )
         check(actual, desired.expand_as(actual))
         check(residual, expected[pos].expand_as(residual))
 
