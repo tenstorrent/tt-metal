@@ -283,9 +283,10 @@ def _load_parameters(model_cache_path: pathlib.Path) -> ParameterDict:
 
         if path.is_dir():
             parameters = _load_parameters(path)
-            if all(str(key).isdigit() for key in parameters):
-                parameters = {int(key): value for key, value in parameters.items()}
-                parameters = ParameterList([parameters[index] for index in sorted(parameters.keys())])
+            # Only a gapless 0..n-1 index set was a list. A dict with gaps (an nn.Sequential whose ReLU
+            # has no parameters saves 0, 2, ...) must keep its keys, or parameters[2] is another layer.
+            if set(parameters.keys()) == set(range(len(parameters))):
+                parameters = ParameterList([parameters[index] for index in range(len(parameters))])
             output[name] = parameters
         elif extension == ".tensorbin":
             output[name] = ttnn.load_tensor(path)
