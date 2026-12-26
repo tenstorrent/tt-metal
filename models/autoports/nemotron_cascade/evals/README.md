@@ -636,3 +636,20 @@ Both runs processed every fresh token once, with zero preemption, regenerated hi
 Pro recorded all 82 exact prompt and reply ID sequences, verified against usage. All 82 tool calls matched the execution trajectories. OpenLibrary changed only the MARC publisher parser and passed 59/59 required tests. Its only two network warnings were XML namespace strings at calls 50 and 51. Vuls changed Ubuntu support dates in `config/os.go` and passed 60/60. No fetched fixes or package installs. Both size strata scored 1/1, Wilson 20.65–100%. The 67 logged prefill chunks for 24 requests covered 54,344 tokens with no omissions or duplicated work.
 
 Device wall 21:07:07–21:24:14 UTC, 0.285 h including startup and cleanup. Diamond took 0.160 h vs 0.25–0.75 h estimated and Pro 0.068 h vs 0.08 h. Monitoring overlapped other work. Audit and documentation 21:20:16–21:24:59 UTC (0.079 h including verifier waits, estimated 0.10 h).
+
+## Follow-up on Diamond 198 at 65950df9335
+
+See [CPU fixtures and teacher windows](../reference/README.md#gpqa-diamond-paired-diagnostics)
+and [same-build adapter replay](../reference/README.md#device-check-on-the-same-gpqa-precision).
+The task 95 cap contained an exact loop. Given the reconstructed history, FP32
+predicted the recorded continuation throughout the last 128 positions and the
+device and FP32 top choices matched at every position. For task 31, the
+longest unflagged wrong answer with matching usage after retokenization,
+both preferred the recorded wrong option with probability over 0.999999.
+These observations are conditional on the existing histories. They cannot
+establish what initiated the loop or the incorrect chain of reasoning.
+The original sampled IDs are missing, task 95 retokenizes one ID shorter
+than usage and a reconstructed task 31 token falls outside the device
+nucleus. The new protocol records the IDs directly. Neither diagnostic
+changes a score or the frozen selection. Review and links 22:03:22–22:03:58
+UTC, 0.010 h vs 0.01 h estimated.
