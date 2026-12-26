@@ -2,8 +2,8 @@
 
 A wait ends when a word has a value. If the same word holds data at another time, or an old flag whose number has come round, the wait can
 end before what it stands for is there: wrong numbers, or a stop. Read for this table: the one-user decode and
-the verify pass (b4197c6f26f), prefill (pf-next, e0b6c027fbe). The sparse layers of the
-16-user program (4db09578d22). Host tests: `tests/test_flags.py`, `tests/test_flags16.py`.
+the verify pass (b4197c6f26f), prefill (pf-next, e0b6c027fbe). The 16-user
+program in its default mode (34a52cc6901). Host tests: `tests/test_flags.py`, `tests/test_flags16.py`.
 
 Rules for a new flag:
 - a word of its own, that nothing else ever covers, set to zero by the image, compared with `>=` as a signed difference; or
@@ -24,20 +24,36 @@ therefore come round at every load; large ones (2^26 and more per step counter) 
 | the same place the other way round, `HIN` | seq << 6 \| round, exact | words of the lists of the item before, any value | - | wrong cut | fixed in ae79d5b618d: cleared before the query goes out. Reading only: `list` has not failed on the old kernels yet |
 | 16 users, default, `SEGH` + 12 on a K core without batches | seq << 6 \| pass, exact | nothing, but the next item's number can replace it before a compute thread has seen it | any | a stop | fixed in 4db09578d22. Test: `slow` |
 
-## 16 users, default mode, the sparse layers: no further hole
+## 16 users, default mode: no further hole
 
-Places computed from the headers (`tests/test_flags16.py`: every part of L1 per kind of core, 258 flags; the build before the fix is reported),
-orders by reading. Two parts lie over others: HIN and SEL (above), and the multicasts to EVB over the units UUN of a user core, where no
-flag lies. All flags lie below 0xF5400, inside the image. Not read: the kernels with guesses (`HY41_GUESS`, off).
+Every wait of the program, listed from its sources and compared with a table (`tests/test_flags16.py`): 169 looks at L1 and loops in 44
+files, 79 flags. A wait without an entry fails the test. Places are computed from the headers for each kind of core; the orders below are
+read. A flag that has a place of its own is safe from data; what is left is whether the next number, or another sender's count, can come first.
+Parts that lie over each other hold no flags, but for HIN and SEL (above). Not covered: `HY41_GUESS`, `HY41_SUM`, `HY41_KWHEN` (all off).
 
-| Core | Flags | Else in the word | Why the next number cannot come first |
+One launch is one step, and a chip's next launch starts when all its kernels have ended. So on its own chip no header and no key of the next
+step can meet a kernel of this one. Another chip can be ahead by one item at most: every item but START needs a packet of this chip.
+
+| Core | Flags | Else in the word | Why nothing can come first |
 |---|---|---|---|
+| all | the hub's `S_X`, `S_H`, `S_Q`, `S_MX`, `S_SC`, `S_ID`, `S_TW`, `S_MS`, `S_K`, `S_EV` | nothing, on any core | one sender; numbers only grow |
+| hub | `S_LX`: 16 from its own owners, 2 from each other chip | nothing | the last packet of a lane counts, behind the others on the same way. The next ones need this chip's P |
+| hub | `S_XG`, `S_KM`, `S_QIN`, `S_IDS`, `S_WTS`, `S_MSG`, `S_BW`, `S_BEST` | nothing | the next ones need X or K, which the hub sends after this wait |
+| hub | `S_QF`, set to zero by the hub | nothing | the next ones come one sparse layer later |
+| hub | `EVR`, the host's feed number, `>=`; all ones: the host's loop has ended | flag line before the rows | the image clears it, and the host writes only after that (users.py `force`) |
+| owner | `S_IN`: two rounds in an attention or MoE item | nothing | a W core's second round needs the result of the first: MoE by the weights (all scores), attention by the user core of any row in use, which waits for all owners. With no row in use (only the warm-up step, backend.py) rounds can mix in attention: the counts are right again at the item's end, so no stop, and only rows nobody reads can be wrong |
+| owner | `S_IN2`, `S_EI`, `S_NX`, `S_ITEM` | nothing | the next ones need X of this item |
+| owner | `P`, `P2`, `PE`: last words of packets, `>=` | their own packets only | P has two places, for even and odd items; the next P2 and PE need this chip's P |
+| W | `S_GU`, `S_PAIR`, `S_OL`, `S_KO` | nothing | the next ones need X. `S_OL` is set on a head's first core and counted up on the others: both give the number of attention items |
+| user | `S_G`, `S_KV`, `S_QS`, `S_UIQ`, `S_UQV`, `S_HALF` | nothing | as above; a row not in use skips waits, but its counts go on |
 | user | `V_IN`, `C_L1`, `C_L2`, `URDY`, `UBD`, `CMD` | nothing | set by the core itself; the next needs an answer to this one |
 | user | `UCL`, 27 bits of the item's number | nothing | as above. From item 2^21 on (step 174,763 of one image) claims are not recognised: both RISCs read all parts then, the numbers stay the same |
 | user | `UIP`, `UQST`, `UCH`, `AX`: last words of packets | their own packets only | the other chips need this chip's part of the same item |
 | user | `HX` | histograms, 504 counts, end behind them | another chip is at most one round ahead, and the two rounds have two places |
-| K | `CUT`, `Q`, `SEGH`, `BUSY`; the window's `KQ` | nothing | the next cut or query needs this core's histogram or list |
-| K 16-23 | `KIN`, a new token's key | nothing | **by time only**: the same core's next key comes 4 sparse layers later at the earliest, about 5 ms against 10 to 20 us. If it did come first, the wait would not end. A build with wait limits notes it |
+| K 0-15 | `S_KTOK`, `S_KROT`, `S_KQ`, `S_KWIN`, the query's `KQ` | nothing | the next ones need this layer's o. A row not in use gives its count only after the query |
+| K | `CUT`, `Q`, `SEGH`, `BUSY` | nothing | the next cut or query needs this core's histogram or list |
+| K 16-23 | `KIN`, a new token's key | nothing | **by time only**, within a step: the same core's next key comes 8 sparse layers later, against 10 to 20 us of work. If it did come first, the wait would not end. A build with wait limits notes it |
+| lane | `LCNT`, a count per slot | nothing | owners fill a slot in the order in which the lane empties it |
 | lane | `LDESC` (for `LSLOT`, `LCAND`), `LIQ`, `LQV`, `LOC` | nothing | the next packet needs what the other chips send after this one |
 
 ## One user: no hole
