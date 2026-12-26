@@ -105,7 +105,7 @@ A model provider makes the model in two steps, so a bad request fails before a d
   `tokenizer`, the `base_model` name checkpoints record, whether it `exports_hf`.
 - `provider.build()` runs on the open device and returns a `BuiltModel`: the model that trains (a `LoraModel` with
   LoRA), the base model, its `hf_spec` (which the `peft` and `hf` formats need; without one a run saves `tt`
-  checkpoints), optional `hf_source_dir`, and optional `loaded` (`ttml.formats.hf.LoadResult` so `ttml.jobs.bringup`
+  checkpoints), optional `hf_source_dir`, and optional `loaded` (`ttml.formats.hf.LoadResult` so `ttml.jobs.verify`
   can verify every parameter was loaded).
 
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
@@ -328,10 +328,10 @@ registered from its plug-in (see [Plug-ins](#plug-ins)):
    `hf_config` that covers local copies of the model ([Presets](#presets)).
 4. **Components of its own**, if any: a model provider, datasets, a loss, an optimizer.
 
-`ttml.jobs.bringup` checks a package on a checkpoint of its model:
+`ttml.jobs.verify` verifies a package on a checkpoint of its model:
 
 ```bash
-python -m ttml.jobs.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model --device --check-reuse
+python -m ttml.jobs.verify <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model --device --check-reuse
 ```
 
 Pass `--model-provider <name>` (or `--preset <name>`, which supplies the preset's `device_config` and

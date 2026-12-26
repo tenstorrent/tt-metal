@@ -58,7 +58,7 @@ class BuiltModel:
             ``hf`` checkpoint formats write by; None when the model has no HF form (it saves ``tt`` checkpoints alone).
         hf_source_dir: An HF directory whose config and tokenizer files an ``hf`` checkpoint copies.
         loaded: Optional :class:`ttml.formats.hf.LoadResult` returned by ``ttml.formats.hf.load`` so
-            ``ttml.jobs.bringup`` can verify no parameter was left at initialization; None when a provider does not
+            ``ttml.jobs.verify`` can verify no parameter was left at initialization; None when a provider does not
             report a load result.
     """
 

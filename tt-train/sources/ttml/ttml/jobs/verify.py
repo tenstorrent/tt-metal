@@ -2,12 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The checks a model bring-up runs on its package before a training server offers its model.
+"""Model verification checks run on a model package before a training server offers it.
 
-A bring-up delivers, from a package outside ttml: the model on ttml modules, its declarative HF translation
-(``@classmethod def hf_spec(...) -> HfSpec`` on the model class), presets for the hardware and methods it trains on
-(``ttml.jobs.register_preset``), and any components of its own (a model or dataset provider, a loss, an optimizer), all
-registered from its plug-in. ``check_bringup`` checks them on a checkpoint of the model, and reports each check:
+A model package (built-in or from a plug-in outside ttml) delivers: the model on ttml modules, its declarative HF
+translation (``@classmethod def hf_spec(...) -> HfSpec`` on the model class), presets for the hardware and methods it
+trains on (``ttml.jobs.register_preset``), and any components of its own (a model or dataset provider, a loss, an
+optimizer), all registered from its plug-in. ``verify_model`` runs the verification checks on a checkpoint of the
+model, and reports each check:
 
 - with no device: the plug-ins load; the model provider (``hf`` by default, or one registered via
   ``ttml.jobs.register_model_provider``) takes the checkpoint (its config, every tensor the ``hf_spec`` names with the
@@ -23,9 +24,9 @@ registered from its plug-in. ``check_bringup`` checks them on a checkpoint of th
 - worker reuse (``check_reuse=True``): runs two back-to-back ``TrainingJob`` runs on one instance (one aborted mid-step
   and one completing a step) with ``release_metal_env()`` between them, verifying the provider leaks no device state.
 
-    python -m ttml.jobs.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model [--device]
+    python -m ttml.jobs.verify <hf_dir> --plugin my_model.ttml_plugin --model-name my-org/my-model [--device]
 
-A bring-up's own CI then runs each of its presets at its limits on its hardware, as
+A model package's own CI then runs each of its presets at its limits on its hardware, as
 ``tests/e2e/test_training_presets.py`` does for the built-in ones.
 """
 
@@ -182,7 +183,7 @@ def _resolve_provider_defaults(
     return resolved_provider, resolved_options, resolved_type, runner_type, embedding_placement
 
 
-def check_bringup(
+def verify_model(
     hf_dir: str | os.PathLike,
     *,
     model_name: Optional[str] = None,
@@ -197,7 +198,7 @@ def check_bringup(
     check_reuse: bool = False,
     logits_tolerance: float = 3e-2,
 ) -> list[Check]:
-    """Check the model in the HF checkpoint *hf_dir*, as a bring-up's plug-ins (*plugins*, loaded first) build it with
+    """Verify the model in the HF checkpoint *hf_dir*, as its plug-ins (*plugins*, loaded first) build it with
     *model_provider* (by default the preset's ``sft_config.model.provider`` or ``hf``) and implementation *model_type*
     (by default the checkpoint's). *model_name* is the name its presets cover (by default *hf_dir*, which a preset
     covers by its ``hf_config``). *preset*, when given, selects the preset whose ``device_config`` and model settings
@@ -785,7 +786,7 @@ def report(checks: Sequence[Check]) -> str:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m ttml.jobs.bringup", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="python -m ttml.jobs.verify", description=__doc__.split("\n\n")[0])
     parser.add_argument("hf_dir", help="a HuggingFace checkpoint of the model")
     parser.add_argument(
         "--model-name", default=None, help="the name its presets cover (by default hf_dir: covered by hf_config)"
@@ -839,7 +840,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not isinstance(parsed, dict):
             parser.error("--model-options must be a JSON object")
         model_options = parsed
-    checks = check_bringup(
+    checks = verify_model(
         args.hf_dir,
         model_name=args.model_name,
         model_type=args.model_type,
@@ -859,9 +860,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 __all__ = [
     "Check",
-    "check_bringup",
     "main",
     "report",
+    "verify_model",
 ]
 
 if __name__ == "__main__":
