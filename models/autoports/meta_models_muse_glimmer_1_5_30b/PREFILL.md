@@ -220,6 +220,22 @@ test_long_accuracy.py on long32k KL mean and p95 are at most 10 % above multicas
 (c) test_generator.py passes, resumed = full bit for bit, and K and V after 32768 tokens are no worse than multicast's per
 layer. (a) is met by the numbers above (mean -16 %, p95 -3 %, top-1 -0.04 points). (b) and (c): not run yet.
 
+## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
+
+Simulated: bfp8 weights and KV as tt_metal packs them, bf16 activations into every weight matmul, at HiFi2 with the lowest of
+their 8 mantissa bits cut (srcB takes 7), the all-reduce in bf16. Not simulated: norms, rope, activation functions and the
+attention's own q and e, all exact here. The simulation with everything in fp32 gives the reference to 2e-7. Output rel. error:
+
+| layer | HiFi2, bf16 all-reduce (as built) | device | HiFi3/4 | HiFi3/4 and exact all-reduce |
+|---|---|---|---|---|
+| 0 | 4.99e-3 | 5.26e-3 | 4.63e-3 | 4.11e-3 |
+| 3 | 4.50e-3 | 4.50e-3 to 4.55e-3 | 4.17e-3 | 3.96e-3 |
+
+So in these layers the formats explain the device's error, and bfp8 weights and KV are most of it. The cut bit shrinks each
+product by 0.28 %: V has gain -2.7e-3 to -3.1e-3 on the device. The post norms remove most of it. Layer 0's remaining
+difference (about 1.7e-3 if independent) is not attributed. Predicted before the run: HiFi4 everywhere lowers layer 3 to
+about 4.17e-3 and layer 0 by about 0.36e-3. What this is worth in KL is not known.
+
 ## Clock (measured, `tests/test_prefill_clock.py`, commit 499432b1142, ring version)
 
 512-token chunks back to back, traced: device stamps against the host clock give 0.98-1.16 GHz by chip, the driver's readings
