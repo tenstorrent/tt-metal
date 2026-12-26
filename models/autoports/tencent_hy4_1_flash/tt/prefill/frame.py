@@ -278,7 +278,7 @@ class Edge:
         self.f, R = f, f.R
         g, n = S.groups(R)
         d = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_PART=end)
-        self.d, self.tab1, self.tab2 = d, None, None
+        self.d, self.tab1, self.tab2, self.loads = d, None, None, loads
         f.region(f"B_PART {t}", end, 4 * n * 2048, t, t + 1)
         for i, (o, b) in enumerate(loads):
             f.region(f"image {i} {t}", o, b, t + 2, t + 2)
@@ -302,6 +302,8 @@ class Edge:
 
     def programs(self, consts, index, images=()):
         """images: tables and constants of what follows, [(DRAM tensor, pages, L1 offset)]"""
+        for _, w, at in images:  # the shuffle reads B_OUT while they arrive: their places have to be known when this edge is laid out
+            assert any(o <= at and at + image_bytes(w) <= o + b for o, b in self.loads), f"image at {at:#x} was not announced"
         f, l1 = self.f, self.f.st.l1
         out = ([("shuffle out", self.out, [self.tab1, l1])] if self.tab1 is not None else []) + [("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index), [consts, l1])]
         if self.tab2 is not None:

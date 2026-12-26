@@ -62,9 +62,9 @@ class Chain:
         if self.eng is None and set(self.layers) & set(L.ENGRAM):
             l = min(set(self.layers) & set(L.ENGRAM))
             self.eng = F.Engram(frame(), l, W.off[l], 11)
+        loads_of = lambda k: [(self.A[k].BASE, F.PAGE), (self.A[k].tables, F.MIMG), (self.O[k].m.base, F.MIMG)]
         for k in first:
-            h, A = self.A[k].home, self.A[k]
-            loads = [(A.BASE, F.PAGE), (A.tables, F.MIMG), (self.O[k].m.base, F.MIMG)]
+            h, loads = self.A[k].home, loads_of(k)
             for n, s in (("moe", self.mlp), ("dense", self.dense)):
                 if s:
                     self.after_mlp[n, k] = F.Edge(frame(), s.out_at, s.end, h, 60, loads)
@@ -74,7 +74,7 @@ class Chain:
             if s:
                 self.after_mlp[n, None] = F.Edge(frame(), s.out_at, s.end, None, 60)
         f = frame()
-        self.start_edge = F.Edge(f, None, 0x96000, self.A[kind(self.layers[0])].home, 2)
+        self.start_edge = F.Edge(f, None, 0x96000, self.A[kind(self.layers[0])].home, 2, loads_of(kind(self.layers[0])))
         self.start = F.Start(f, self.start_edge, W.embedding(), 1)
         self.park = F.Park(f) if frame(True).parked else None
         el = fixed.eng
