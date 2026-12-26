@@ -62,8 +62,18 @@ def _hot(model, stage, meshes):
             [[504, 559], [616, 671], [728, 783], [840, 895]],
         ),
         (S4X4, [(0, 0)], [[0, 15]], [[0, 55]]),
-        (S4X4, ubb_chips(0, S4X4), [[0, 127]], [[0, 447]]),
-        (S4X4, ubb_chips(1, S4X4), [[128, 255]], [[448, 895]]),
+        (
+            S4X4,
+            ubb_chips(0, S4X4),
+            [[0, 31], [64, 95], [128, 159], [192, 223]],
+            [[0, 111], [224, 335], [448, 559], [672, 783]],
+        ),
+        (
+            S4X4,
+            ubb_chips(1, S4X4),
+            [[32, 63], [96, 127], [160, 191], [224, 255]],
+            [[112, 223], [336, 447], [560, 671], [784, 895]],
+        ),
         (SUB, [(0, 0)], [[0, 15]], [[0, 55]]),
     ],
 )
@@ -80,8 +90,8 @@ def test_8x4_hot_chip_is_row_major(r, c):
 
 
 @pytest.mark.parametrize("r, c", [(r, c) for r in range(4) for c in range(4)])
-def test_4x4_tray_half_is_column_major_and_subtorus_row_major(r, c):
-    assert chip_experts((r, c), GLM, S4X4) == range(16 * (4 * c + r), 16 * (4 * c + r) + 16)
+def test_4x4_tray_half_and_subtorus_are_row_major(r, c):
+    assert chip_experts((r, c), GLM, S4X4) == range(16 * (4 * r + c), 16 * (4 * r + c) + 16)
     assert chip_experts((r, c), GLM, SUB) == range(16 * (4 * r + c), 16 * (4 * r + c) + 16)
 
 
@@ -96,7 +106,7 @@ def test_every_expert_on_exactly_one_chip(model, stage):
 
 def test_placement_rule_text():
     assert placement_rule(S8X4) == "e//epc -> mesh (n//4, n%4), sp_axis 0"
-    assert placement_rule(S4X4) == "e//epc -> mesh (n%4, n//4), sp_axis 1"
+    assert placement_rule(S4X4) == "e//epc -> mesh (n//4, n%4), sp_axis 0"
     assert placement_rule(SUB) == "e//epc -> mesh (n//4, n%4), sp_axis 0"
 
 
@@ -119,7 +129,7 @@ def test_ubb_formula():
 
 def test_kv_stripes():
     assert [kv_stripe((r, c), S8X4) for r, c in [(0, 0), (0, 3), (1, 0), (7, 3)]] == [0, 3, 4, 31]
-    assert [kv_stripe((r, c), S4X4) for r, c in [(0, 0), (1, 0), (0, 1), (3, 3)]] == [0, 1, 4, 15]
+    assert [kv_stripe((r, c), S4X4) for r, c in [(0, 0), (1, 0), (0, 1), (3, 3)]] == [0, 4, 1, 15]
     assert [kv_stripe((r, c), SUB) for r, c in [(0, 0), (1, 0), (0, 1), (3, 3)]] == [0, 4, 1, 15]
 
 

@@ -48,7 +48,8 @@ class Model:
 
 STAGES = {
     "8x4": Stage("8x4", 8, 4, 0, 5120, True),
-    "4x4": Stage("4x4", 4, 4, 1, 2560, True),
+    # every prefill stage runs SP on mesh axis 0 (runner_utils.SP_AXIS); the tray half's ring carries TP
+    "4x4": Stage("4x4", 4, 4, 0, 2560, True),
     # SUBTORUS_4X4_ENV keeps devices 2,3,6,7,...: part of several trays, no whole UBB
     "4x4-subtorus": Stage("4x4-subtorus", 4, 4, 0, 2560, False),
 }
