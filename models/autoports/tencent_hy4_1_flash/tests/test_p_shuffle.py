@@ -26,7 +26,11 @@ def kinds(R):
     into = S.to_all(R, 96, S.boundary(R, A), S.mm_home(R, 6, home))
     ends = parts + 4 * n * 2048, home + 2 * p * 6 * 2048
     assert max(ends) <= SCR, ends
-    return {"out": out, "in": into}
+    # as the MLP's first shuffle: neighbours at the destination come from different cores, so two of them share a packet
+    rows = A + p * 5 * 2048
+    mix = S.to_all(R, 48, S.mm_home(R, 1, A), lambda r, k: (r, rows + k * 2048))
+    assert any(len(a) > 1 for a in S.packets([r for r in mix[0] if r[4]]))
+    return {"out": out, "in": into, "mix": mix}
 
 
 def host(mem, runs):
