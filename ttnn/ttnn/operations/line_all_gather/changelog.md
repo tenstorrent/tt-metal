@@ -90,3 +90,20 @@
 
 ### Helper bypasses — none
 (The op has no compute; its raw fabric sender predates this round and no kernel_lib helper covers fabric packets.)
+
+## Perf 2 — stopped early: no lever above noise
+
+- **Reference**: the Perf 1 result (eval/ccl_perf.py, 5 experiments): focus 148.10 / 148.42 us (fastest / slowest).
+- **Breakdown re-run** (zones, focus case, after Perf 1; the dim-2 path is unchanged by Perf 1's scatter walk):
+  end-hop senders (chip 1 -> 0, chip 2 -> 3) `LAG-TX` 146.3-147.0 us for 3 shards = 3.45 MB per link: 23.6 GB/s per
+  link per direction, vs 23.2-23.3 GB/s for a bare one-hop L1 -> L1 stream with both directions busy (Perf 1
+  `link_rate_knobs`; the same bytes as a bare stream: 143.5 / 147.6 us). Ready wait (launch skew) 0.8 us on the
+  end-hop chain (1.7-2.9 us on chips whose sends are not on the critical path); end chips' drain ends 1.1 us after the
+  last send; own-shard reads and the copy (28-32 us) are hidden.
+- **Stop rule**: every part is within the noise band of its measured limit — the end-hop transport at the bare-stream
+  link rate (the fabric's limit on this box, not an op knob), the fence + drain ~1.9 us = 1.3% of the call (below the
+  2-3% noise band). The calculator ranks nothing ahead of the current design (opgraph relay = multicast 157.3 us, and
+  multicast measured slower in Perf 1). Remaining gap to the rated SOL (69 us, 2.15x) is the link rate itself.
+- **Outcome**: no experiments fanned out; op unchanged.
+
+### Helper bypasses — none

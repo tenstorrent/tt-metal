@@ -1,4 +1,4 @@
-# Verification report: line_all_gather (Phase 0)
+# Verification report: line_all_gather
 
 ## Review (self, as a sceptic)
 - Registry: INPUT_TAGGERS {alignment}, SUPPORTED, EXCLUSIONS ([]) inline; validate() is the entry's first call:
@@ -38,3 +38,31 @@ bf8b dim 2, seeds 0, 1, 2: **0 / 0 / 0** (test_bit_exact_vs_stock).
 - The box's links run at ~24 GB/s per link per direction (the dim-2 cases sit at 1.00-1.04x the measured-link floor);
   beating it needs a fabric-level change (router payload / config), not this op.
 - Ring can only be validated on hardware with a wrap link (Galaxy TP axis with a torus config, or a QB2 snake ring).
+
+## Final state (after Refinement 1 and Perf 1-2; generated/solo_golden/line_all_gather/final)
+- Golden: 201 passed, 1 skipped (ring-mock placeholder), 0 failed / hangs. verify_supported: supported_pass 190,
+  supported_fail 0, xpass_drift 0, xfail_wrong_mode 0, no_axes_found 12 (regression + loose rows, all passed).
+  SUPPORTED is honest: Ring added in Refinement 1 is pruned from the golden matrix on this box (no wrap link); its
+  kernels were verified bit-exact on hardware through the test-only routed wrap (test_line_all_gather_ring_debug.py).
+- Acceptance criterion: 0 differing elements vs stock ttnn.all_gather(Linear) on every chip, focus case, seeds 0, 1,
+  2 — **0 / 0 / 0** on the final kernels; precision baseline exact (PCC 1, 0 abs error) on 3 shapes.
+- Perf (eval/ccl_perf.py, fastest / slowest chip, us; box G = 4, (1,4) FABRIC_2D, 2 links):
+
+  | case | stock | final | /stock | /SOL@50 | /SOL@24 |
+  |---|---|---|---|---|---|
+  | [1408,1536] bf8b d2 (**focus**, 100 experiments) | 159.4 | **148.11 / 148.43** | 0.93 | 2.15 | 1.03 |
+  | [1408,7680] bf8b d2 (biggest, guard) | 730.7 | 717.9 | 0.98 | 2.08 | 1.00 |
+  | [1792,1408] bf8b d3 | 188.9 | **171.4** | 0.91 | 2.13 | 1.02 |
+  | [1408,512] bf16 d2 | 107.9 | 93.3 | 0.86 | 2.16 | 1.04 |
+  | [384,1408] bf8b d2 | 41.1 | 42.2 | 1.03 | 2.45 | 1.17 |
+  | [1408,1024] bf16 d2 | 197.4 | 185.2 | 0.94 | 2.14 | 1.03 |
+  | [2048,1408] bf8b d2 | 207.8 | 196.8 | 0.95 | 2.14 | 1.03 |
+  | [1408,5632] bf8b d2 | 542.6 | 528.1 | 0.97 | 2.09 | 1.00 |
+  | [1408,8192] bf8b d2 | 778.9 | 767.1 | 0.98 | 2.09 | 1.00 |
+  | [704,7680] bf8b d2 | 371.5 | 360.4 | 0.97 | 2.09 | 1.00 |
+
+  measured - SOL@24 on the focus: +4.4 us; measured - SOL@50: +79 us (the link rate: a bare one-hop stream on this box
+  tops out at ~24 GB/s per link per direction, Perf 1 link_rate_knobs, so the rated-rate SOL is out of reach of any op
+  using the fabric API here).
+- Recommendations: the per-link rate (fabric router / Ethernet on this Galaxy) is the remaining lever for every large
+  call; [384,1408] (small) is fixed-cost bound (+1 us over stock): a cheaper fence would help small calls only.
