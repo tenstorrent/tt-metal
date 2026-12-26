@@ -83,7 +83,7 @@ class Decode16:
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in u.hpp
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
-        self.defs += [("HAS_DSA", str(self.sparse * int(any(k == DSA for k, _ in items))))]
+        self.defs += [("HAS_DSA", str(self.sparse * int(any(k == DSA for k, _ in items)))), ("K_WHEN", os.environ.get("HY41_KWHEN", "0"))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128
         assert M.EVR == one.M.EVR and M.EVS == one.M.EVS and M.END == one.M.PM_TOP + 4 * one.M.PM_GEN  # one place for the host's rows
         self.size, self.arena = M.END, arena

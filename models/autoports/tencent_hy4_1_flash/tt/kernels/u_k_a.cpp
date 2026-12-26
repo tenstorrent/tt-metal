@@ -37,6 +37,14 @@ void kernel_main() {
         if (K_SPARSE_ONLY) return;
         if (y.pos < 0) return skip_out(B, 0, y.seq);
         if (HAS_DSA == 1) wait_for(B + S_GO, y.jobs);  // the sparse layers' kernels share the space, also with what other cores send
+#if HAS_DSA == 2 && K_WHEN
+        // Not right behind the window layer before: its output projection still comes from the same banks (32 us per layer). The experts' item
+        // in between leaves the banks idle until the ids are known
+        wait_for(B + S_X, y.item);
+#if K_WHEN == 2
+        for (const uint32_t t0 = get_timestamp_32b(); get_timestamp_32b() - t0 < 35 * 1350;);
+#endif
+#endif
         for (uint32_t h = 0; h < 16; ++h) {  // exp(sink) of head h in the even columns of row h
             const uint32_t v = L(B + KSINK + y.sub * 64)[h];
             for (uint32_t c = 0; c < 16; c += 2) L(B + KT)[16 * h + c] = v;
@@ -46,6 +54,9 @@ void kernel_main() {
             const uint32_t i = (me + k) & 15, back = ((p >> 5) - i) & 15;
             const int32_t a = (int32_t)(p >> 5) - (int32_t)(back ? back : 16);
             if (a >= 0) noc_async_read(page(y.first + (a & 31), 0), B + kl(i), KUNIT); else zero_unit(B + kl(i));
+#if HAS_DSA == 2 && K_WHEN == 3
+            noc_async_read_barrier();
+#endif
         }
         noc_async_read_barrier();
         if (r) {  // its rows that are already of the current page
