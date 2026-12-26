@@ -1,8 +1,8 @@
 # Speculative decoding for one user with the checkpoint's drafter (DFly2.1)
 
 Status: pass, drafter and loop run on the boards and give the tokens of single rows; every switch between the five programs is right. In the backend since 6fa4716d2b4, **off by default**
-(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until the pass is measured on own_swe32k, the engram rows are checked at the steps with large differences, the
-groups on own_quantum are compared, and soak and server session with the final build have passed.
+(`HY41_SPEC=3` turns it on). A 30-minute soak with it passed (6fa4716d2b4). It stays off until the pass is measured on own_swe32k, the groups on own_quantum are compared, and soak
+and server session with the final build have passed.
 
 **Result** (4b63bdd2a92, lookup tables in RAM, one user, against 160 tokens/s of the one-user step, 6.24 ms). Round = pass + drafter, one trace, 40 rounds. Tokens/s = acceptance on the four
 own_* texts at temperature 0.9 divided by the measured round.
@@ -570,7 +570,34 @@ So in these slots there is no sign of a fault in either program. It does not rul
 - 7 steps of the one-user program and 8 of the pass are above 1 where variant A is not. The boards' arithmetic may be the reason; not shown.
 - 16 users have fp32 figures at the six steps only.
 - The three slots end at 1,801 tokens. Past 2048, where the choice of groups starts and jumps are six times as frequent, nothing here is compared with fp32; own_swe32k takes that place (`tests/test_spec_long.py`).
-- Whether decode writes the right state is open until every program has run on every program's state (`tests/test_spec_part.py cross`), with the engram rows in L1 against the tables.
+
+**4. Every program on every program's state** (b6fbb399d68, `1226_164920_spec.log`, PASS; the 16-user program's sums of routing scores are exact again in this build). The difference goes with the state, not the program:
+
+| Steps with KL above 1, of the 80 | |
+|---|---|
+| one user's step, on two of the four states (one user, pass, 16 users, prefill): six pairs | 32 to 48 |
+| the pass's step / the 16-user step, the same | 33 to 48 / 31 to 38 |
+| two programs on one state: twelve pairs | 8 to 19 |
+
+Mean KL 2.37 between states and 0.66 between programs; at 35 steps the state counts more than four times as much as the program, at none the other way round. All pairs of states are far apart, not one state from the others.
+
+- **Engram rows** in L1 before the 80 steps, 4 layers on 4 chips, against the tables: 0 of 1,280 differ. The one-user step going on by itself and given its tokens: the same bits at 80 of 80.
+- **Words of the states** at five of the steps (10/292, 15/235, 3/77, 7/94, 6/20), relative distance by layer and position: the median grows with depth from 1e-4 to about 5 %. In the first 4 sparse and the first 12 window
+  layers no decoded position is off by more than 5 % between any two states. Single positions are off by up to 95 % from the middle layers on. In the last layers the three decode states are as far from each other
+  (3.4 to 4.2 %) as from prefill's (3.8 to 4.7 %). Two prefills of the same prompt's last block with other chunks differ alike: single positions by up to 91 %. What both read from the snapshot is the same bits.
+- **Without any prefill** the jumps stay. Slots 10, 15 and 3 against fp32, 900 steps, full logits:
+
+| | KL mean | above 0.3 / 1 / 3 | top-1 |
+|---|---|---|---|
+| one user, behind the prefill | 0.199 | 62 / 28 / 16 | 93.7 % |
+| one user, all tokens by decode from position 0 | 0.222 | 68 / 34 / 16 | 92.7 % |
+| pass, behind the prefill | 0.204 | 69 / 31 / 16 | 93.9 % |
+| pass, from position 0 | 0.211 | 66 / 30 / 15 | 93.2 % |
+| variant A, no board | 0.196 | 62 / 25 / 14 | 94.0 % |
+
+  No difference between these is outside its 95 % interval (+-0.05 to 0.08). 19 steps are above 1 in all five.
+
+So the jumps are small rounding differences in the state that these texts magnify in the middle layers, not wrong rows and not a wrong step. Not covered: which positions the attention used at the 80 steps, and fp32 past 2048 on these texts.
 
 ### Bound for the window attention (on paper, nothing built)
 Stamps, us after the item's input: one-user step layer 6 at position 1000 (`1226_014948_dec.log`), pass with 4 rows layer 40 (`1226_140943_spec.log`). No stamps with one row exist yet; up to 4 rows
