@@ -75,7 +75,6 @@ def one_user(b, last3, pos, slot, sampling, n):
 def main(minutes, seed, most):
     rng, ids, bail = np.random.default_rng(seed), prompt_ids(), int(os.environ.get("HY41_BAIL", 0))
     os.environ.setdefault("HY41_PREFILL", "128,512,2048")
-    os.environ.setdefault("HY41_POOL_TOKENS", str(1 << 20))
     with mesh("FABRIC_1D_RING", trace=300_000_000) as m:
         plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
         b = DeviceBackend(m, SNAP, None, plan)
@@ -99,11 +98,15 @@ def main(minutes, seed, most):
             print("RES last operations:", *list(b.last_ops)[-12:], sep="\nRES   ", flush=True)
             return n
 
-        edge, first, page, hist = {}, {}, 1, {}
+        # pages from all over the server's pool, as its allocator hands them out: a page from 4,096 on has group numbers of more than 16 bits
+        blocks = plan.pool_tokens // plan.kv_block
+        pages, page, high = np.random.default_rng(7).permutation(np.arange(1, blocks)), 0, 0
+        edge, first, hist = {}, {}, {}
         t0 = time.time()
         for s, n in enumerate(LENGTHS):
             k = -(-(n + MOST + 2) // 256)
-            b.write_pages(s, 0, np.arange(page, page + k)), b.write_pages(s, k, np.zeros(1, np.int64))
+            b.write_pages(s, 0, pages[page : page + k].astype(np.int64)), b.write_pages(s, k, np.zeros(1, np.int64))
+            high += int((pages[page : page + k] > 4095).sum())
             page += k
             at = 2500 * s
             hist[s] = [PAD_ID, PAD_ID] + ids[at : at + n]
@@ -113,7 +116,8 @@ def main(minutes, seed, most):
                 b.prefill(s, np.asarray(hist[s][at : to + 2]), at, to, "none", None)
             b.snapshot_save(s, edge[s], s)
             first[s] = b.prefill(s, np.asarray(hist[s][edge[s] :]), edge[s], n, "token", GREEDY)
-        print(f"RES {sum(LENGTHS)} prompt tokens read in {time.time() - t0:.1f} s, {page} pages", flush=True)
+        print(f"RES {sum(LENGTHS)} prompt tokens read in {time.time() - t0:.1f} s, {page} pages of {blocks}, {high} of them above 4,095", flush=True)
+        assert high or blocks <= 4096, "no page above 4,095"
         moved = set()  # slots that ran since they were last read again
         ref, wrong, steps, stretches, prompts, slow, say, end = {}, 0, {1: 0, 16: 0}, 0, 0, 0.0, time.time() + 60, time.time() + 60 * minutes
 
