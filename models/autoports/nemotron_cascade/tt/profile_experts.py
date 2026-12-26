@@ -32,7 +32,10 @@ def probe(mesh, layer, source, length):
     step(None)
     correct = read()
     steps = 12 if length == 128 else 4
-    for mask in (0, 1, 2, 4, 8, 3, 7, 15):
+    masks = (0, 16, 32, 1, 2, 4, 8, 3, 7, 15)
+    if length == 1024:
+        masks += (64, 128, 1 | 64, 1 | 128, 9, 10, 12)
+    for mask in masks:
         step(mask)
         ttnn.synchronize_device(mesh)
         if not mask:
@@ -62,6 +65,8 @@ def probe(mesh, layer, source, length):
             ts[0, 0, 20].item(),
             "cycles",
             cyc,
+            "wave cycles",
+            ts[:, :84, 25:30].flatten(0, 1).median(dim=0).values.tolist() if length == 1024 else [],
             flush=True,
         )
     step(None)

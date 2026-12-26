@@ -172,7 +172,7 @@ def run(
     if dense_tiles is None:
         # Keep aligned input tiles in place and retain the 84-tile up
         # column when the same expert occupies this lane in the next wave.
-        dense_tiles = 3 if long_prompt and buffer_wave and not ablation else 0
+        dense_tiles = 3 if long_prompt and buffer_wave else 0
     if retain_down is None:
         retain_down = 2 if long_prompt else 0
     # A horizontal relay keeps the two data networks on distinct rows.
@@ -312,7 +312,7 @@ def run(
         assert mode == "MOE" and len(args) == 18
         args += [routes]
     if ablation is not None:
-        assert prompt_groups and routes is None and timing is not None and 0 <= ablation < 16
+        assert prompt_groups and routes is None and timing is not None and 0 <= ablation < 256
         assert len(args) == 18
         args.append(ablation)
     if embeddings is not None:
@@ -427,7 +427,7 @@ def run(
             assert long_prompt and (local_moves & 2) and retain_down == 2 and pipe_gather in (1, 2, 3)
             defines.append(("PIPE_GATHER", str(pipe_gather)))
         if dense_tiles:
-            assert long_prompt and dense_tiles in (1, 2, 3) and buffer_wave and not ablation
+            assert long_prompt and dense_tiles in (1, 2, 3) and buffer_wave
             defines.append(("DENSE_TILES", str(dense_tiles)))
         if retain_down:
             assert long_prompt and retain_down in (1, 2)

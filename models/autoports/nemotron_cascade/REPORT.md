@@ -1,4 +1,4 @@
-Current item — compare prompt projections and verify prefix page provenance | 2026-12-26T12:07:53Z | Next — select decode I/O and grouped TP defaults | B1 32768 DRAM 61.05%
+Current item — isolate remaining expert traffic and compute costs | 2026-12-26T12:09:46Z | Next — replay prefix-page defect and test paired up weights | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1047,3 +1047,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * b364b45487c SDPA ablation, 58.01 s. Last T1024 at 1M, per-layer baseline 203.576 ms, resident KV 203.476, read-only 89.859, empty 2.417. Removing exponential work saves 58.112, previous numerator 38.251, centering 17.949, QK/PV 11.667/12.406 before a 6.591 ms filler correction, max 8.328, rescale factor 6.632 and sum packs 2.353. Prioritize computation and full-grid use. Seven scheduling waves could reach ~178 ms (12.5% saving) holding KV layout and reductions fixed.
 
 * 713e9e17892 diagnostic, five-step medians. B1/B16 at 4096 5.1353/20.9162 ms, 32768 5.4375/23.8293 ms (61.047/73.754%), 131072 6.2165/34.2310 ms. Exact restored 256/512/1024-token prompt suffixes at all three offsets. Same executable and clock, unmarked uninterrupted second pass 0.6657/5.8372/30.6116 s at 4096/32768/131072. Larger trace region cleared the previous startup failure, with no direct failure message tying it to trace capacity.
+
+* 238c8661388 row multicast, 29.01 s, all exact. T1024 E1/E8 3.9340/4.0476 ms direct, 6.8280/7.0604 multicast, 6.8638/7.0827 interleaved multicast. Repeated input 2.3710/2.3691 → 4.9220/4.9244 and 4.9342/4.9149. Drop both, despite ~7.5× lower source traffic. 713e9e17892 completed the full marked replay in a 272.07 s job with all chunk outputs exact.
+* Expert profiling estimate 0.2 h. At 131072, a restored 1024-token suffix runs 23 expert wavesets in 90.0 ms, of which 77.55 ms after the first wave. The repeated-read weight floor (whole suffix) exceeds the compulsory floor by 15.82 ms, while even E1 with identical decisions spends 2.37 ms on 256 records, of which 2441496 cycles are after wave one. Re-isolate reads, row gathering, activation traffic and math with the new tile retention and overlapped gate active. Preserve the CB protocol for retained columns in the no-math control.

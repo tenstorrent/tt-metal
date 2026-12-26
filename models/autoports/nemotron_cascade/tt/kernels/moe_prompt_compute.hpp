@@ -58,9 +58,16 @@ inline void prompt_compute(uint32_t core) {
             if (get_arg_val<uint32_t>(19) & 4) {
                 tile_regs_acquire();
                 matmul_init(2, expert_up);
-                for (uint32_t k = 0; k < 84; k += 4) {
-                    cb_wait_front(expert_up, 4);
-                    cb_pop_front(expert_up, 4);
+#if DENSE_TILES & 2
+                if (read_tile_value(18, 0, 96 + g)) {
+                    cb_wait_front(expert_up, 84);
+                } else
+#endif
+                {
+                    for (uint32_t k = 0; k < 84; k += 4) {
+                        cb_wait_front(expert_up, 4);
+                        cb_pop_front(expert_up, 4);
+                    }
                 }
             } else
 #endif

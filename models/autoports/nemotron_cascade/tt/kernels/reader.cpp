@@ -7,7 +7,9 @@ inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_
     const InterleavedAddrGen<true> src = {.bank_base_address = addr, .page_size = Bytes};
     cb_reserve_back(cb, n);
 #ifdef ABLATE_EXPERT
-    if ((get_arg_val<uint32_t>(19) & 1) && (addr == get_arg_val<uint32_t>(16) || addr == get_arg_val<uint32_t>(17))) {
+    const auto mask = get_arg_val<uint32_t>(19);
+    if (((mask & (1 | 16)) && addr == get_arg_val<uint32_t>(16)) ||
+        ((mask & (1 | 32)) && addr == get_arg_val<uint32_t>(17))) {
         cb_push_back(cb, n);
         return;
     }

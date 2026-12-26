@@ -154,7 +154,7 @@ inline bool contiguous_tile(Words entries, uint32_t n) {
 template <uint32_t bytes, bool scatter, bool defer = false>
 inline void move_rows(Words plan, uint32_t record, uint32_t src, uint32_t dst) {
 #ifdef ABLATE_EXPERT
-    if (get_arg_val<uint32_t>(19) & 8) {
+    if (get_arg_val<uint32_t>(19) & (8 | (bytes == 2 ? 64 : 128))) {
         return;
     }
 #endif
