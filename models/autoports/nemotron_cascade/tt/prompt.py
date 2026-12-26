@@ -22,15 +22,16 @@ class Prompt:
         self.projections = {n: upload(mesh, torch.zeros(4, length, n), True) for n in (2592, 1280)}
         self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
 
-        if length == 128:
+        if length >= 128:
             self.buffers = [upload(mesh, torch.zeros(length, 2688), dtype=model.residual_dtype) for _ in range(2)]
             self.partials = upload(mesh, torch.zeros(4, length, 2688), True)
+        self.bulk = Prompt(model, 1024) if length == 32 and model.bulk else None
         self.wide = Prompt(model, 128) if length == 32 and model.grouped else None
 
-    def inputs(self, tokens, pos, slot, *, restore=0, save=0):
+    def inputs(self, tokens, pos, slot, *, restore=0, save=0, through=0):
         m = self.model
         valid = tokens.numel()
-        if not 1 <= valid <= self.length or (self.length == 128 and valid != 128):
+        if not 1 <= valid <= self.length or (self.length > 32 and valid != self.length):
             raise ValueError("Bad number of prompt rows")
         ids = torch.zeros(self.length, dtype=torch.int32)
         ids[:valid] = tokens.flatten()
@@ -41,6 +42,7 @@ class Prompt:
         meta[0, 2] = valid
         meta[0, 3] = restore
         meta[0, 4] = save
+        meta[0, 5] = through
         m._copy(meta, m.meta)
 
     def wide_forward(self, head, observe):
@@ -64,9 +66,9 @@ class Prompt:
                 z = self.projections[layer["width"] * 32]
                 prompt_projection.project(mesh, x, layer, z, **embed)
                 if layer["mode"] == "MAMBA":
-                    mamba_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, 128)
+                    mamba_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, self.length)
                 else:
-                    attention_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, m.table, 128)
+                    attention_prefill.run(mesh, z, self.mixed, layer["aux"], m.meta, m.table, self.length)
                 prompt_projection.post(mesh, x, self.mixed, layer, y, self.collective, **embed)
             x = y
             if observe is not None:
@@ -75,7 +77,7 @@ class Prompt:
             run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
 
     def forward(self, head, observe=None):
-        if self.length == 128:
+        if self.length >= 128:
             return self.wide_forward(head, observe)
         m = self.model
         mesh = m.mesh
@@ -104,11 +106,17 @@ class Prompt:
         if head:
             run(mesh, 32, "LM_HEAD", 1024, x, m.norm, m.head, None, m.logits)
 
+    def guard_table(self):
+        first = self.model.pages
+        return torch.arange(first, first + max(1, self.length // 128), dtype=torch.int32).view(1, -1)
+
     def warmup(self):
+        if self.bulk is not None:
+            self.bulk.warmup()
         if self.wide is not None:
             self.wide.warmup()
         m = self.model
-        m._table(torch.tensor([[m.pages]], dtype=torch.int32))
+        m._table(self.guard_table())
         self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
         self.forward(True)
         ttnn.synchronize_device(m.mesh)
@@ -118,8 +126,8 @@ class Prompt:
         key = (self.length, head)
         if key not in m.traces:
             # Warmup can occur between chunks of a live request. Use the
-            # reserved final KV page and Mamba slot beyond the admitted pool.
-            m._table(torch.tensor([[m.pages]], dtype=torch.int32))
+            # reserved KV pages and Mamba slot beyond the admitted pool.
+            m._table(self.guard_table())
             self.inputs(torch.zeros(self.length, dtype=torch.int32), 0, m.capacity)
             self.forward(head)
             ttnn.synchronize_device(m.mesh)
@@ -141,23 +149,31 @@ class Prompt:
             raise ValueError("Can only restore a positive multiple of 128 tokens")
         if save and (save_at % 128 or not pos < save_at <= pos + n or (save_at - pos) % 32):
             raise ValueError("Snapshot requires a completed, aligned prompt page")
-        if self.wide is not None and n >= 128 and pos % 128 == 0:
-            stop = n - n % 128
-            middle = self.wide.trace(False) if n > 128 else None
-            last = self.wide.trace(True) if stop == n else None
+        for group in (self.bulk, self.wide):
+            if group is None or n < group.length or pos % 128:
+                continue
+            size = group.length
+            stop = n - n % size
+            middle = group.trace(False) if n > size else None
+            last = group.trace(True) if stop == n else None
             m._table(table.reshape(1, -1))
-            for start in range(0, stop, 128):
-                self.wide.inputs(
-                    tokens[start : start + 128],
+            for start in range(0, stop, size):
+                through = save_at - pos - start
+                take = save and 0 < through <= size
+                group.inputs(
+                    tokens[start : start + size],
                     pos + start,
                     slot,
                     restore=restore if not start else 0,
-                    save=save if pos + start + 128 == save_at else 0,
+                    save=save if take else 0,
+                    through=through if take else 0,
                 )
-                ttnn.execute_trace(m.mesh, last if start + 128 == n else middle, cq_id=0, blocking=False)
+                ttnn.execute_trace(m.mesh, last if start + size == n else middle, cq_id=0, blocking=False)
             if n == stop:
                 return m.read(32)[-1]
-            return self.prefill(tokens[stop:], pos + stop, slot, table)
+            return self.prefill(
+                tokens[stop:], pos + stop, slot, table, save=save if save_at > pos + stop else 0, save_at=save_at
+            )
         middle = self.trace(False) if n > 32 else None
         last = self.trace(True)
         m._table(table.reshape(1, -1))

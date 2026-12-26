@@ -66,11 +66,11 @@ def run(
     read_noc0=True,
     prompt_groups=False,
     buffer_wave=True,
-    push_wave=False,
-    pair_shared=False,
+    push_wave=True,
+    pair_shared=True,
     full_columns=True,
     active_math=None,
-    split=0,
+    split=None,
     full_cache=False,
     routes=None,
 ):
@@ -169,8 +169,8 @@ def run(
         defines.append(("STAGE_TIMES", "1"))
     if route_union:
         defines.append(("ROUTE_UNION", "1"))
-    if mode == "LM_HEAD" and x.shape[-2] == 128:
-        defines.append(("HEAD_OFFSET", "252"))
+    if mode == "LM_HEAD" and x.shape[-2] > 32:
+        defines.append(("HEAD_OFFSET", str((x.shape[-2] // 32 - 1) * 84)))
     if early_shared:
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:
@@ -222,6 +222,8 @@ def run(
         )
 
     writers = None
+    if split is None:
+        split = int(mode == "LM_HEAD" and read_noc0)
     if split:
         # Each core still has a dedicated read NoC. Keep the paired BRISC
         # on the opposite NoC so the read and write counters stay private.

@@ -52,7 +52,9 @@ def load_layer(mesh, weights, index, kind, capacity):
 
 
 class Model:
-    def __init__(self, mesh_device, batch_size, context, *, prefix_slots=0, grouped=True, fp32_residual=None):
+    def __init__(
+        self, mesh_device, batch_size, context, *, prefix_slots=0, grouped=True, fp32_residual=None, bulk=None
+    ):
         if tuple(mesh_device.shape) != (1, 4) or not 1 <= batch_size <= 16 or not 1 <= context <= 1048576:
             raise ValueError("Cascade requires TP4, 1..16 slots, context <= 1048576")
         self.mesh = mesh_device
@@ -60,6 +62,9 @@ class Model:
             raise ValueError("Negative prefix slot count")
         self.prefix_slots = prefix_slots
         self.grouped = grouped
+        if bulk is None:
+            bulk = os.environ.get("CASCADE_BULK", "0") == "1"
+        self.bulk = grouped and bulk
         if fp32_residual is None:
             fp32_residual = os.environ.get("CASCADE_FP32_RESIDUAL", "0") == "1"
         self.residual_dtype = ttnn.float32 if fp32_residual else ttnn.bfloat16
@@ -102,7 +107,7 @@ class Model:
             raise ValueError("Expected first allocation of 128-token blocks")
         for args in self.layers:
             if args["mode"] == "ATTENTION":
-                args["aux"] = attention.prepare(self.mesh, pages + 1, block)
+                args["aux"] = attention.prepare(self.mesh, pages + (8 if self.bulk else 1), block)
         self.pages = pages
         ttnn.synchronize_device(self.mesh)
         print(f"Cascade allocated {pages*block} KV tokens on TP4", flush=True)
