@@ -193,12 +193,6 @@ void kernel_main() {
     // DFBs bound under the same accessor names, so the kernel references one name regardless
     // of reader_id (the host binds the right DFB per reader KernelSpec).
     constexpr uint32_t in_cb_id = dfb::in_cb;
-    // [DEBUG scratch->DM] this reader's scratch CB (reader0->scratch_cb_0, reader1->scratch_cb_1; the
-    // factory routes dfb::scratch_cb per reader). Compute produces it; we consume it and NoC-copy row 0
-    // into out_shard_cb (borrowed OUTPUT view), working around the broken narrow pack.
-    constexpr uint32_t scratch_cb_id = dfb::scratch_cb;
-    constexpr uint32_t out_shard_cb_id = dfb::out_shard_cb;
-    constexpr uint32_t out_row_bytes = get_arg(args::out_row_bytes);
     constexpr uint32_t in_shard_cb_id = dfb::in_shard_cb;
     constexpr uint32_t in_reader_indices_cb_id = dfb::reader_indices_cb;
     constexpr uint32_t clear_value_cb_id = dfb::clear_value_cb;
@@ -247,9 +241,6 @@ void kernel_main() {
     DataflowBuffer in_cb(in_cb_id);
     DataflowBuffer clear_value_cb(clear_value_cb_id);
     DataflowBuffer in_shard_cb(in_shard_cb_id);
-    DataflowBuffer scratch_cb(scratch_cb_id);      // [DEBUG scratch->DM]
-    DataflowBuffer out_shard_cb(out_shard_cb_id);  // [DEBUG scratch->out] borrowed OUTPUT view (NoC dest)
-    constexpr uint32_t scratch_npages = get_arg(args::scratch_npages);
     DataflowBuffer reader_indices_cb(in_reader_indices_cb_id);
 #ifdef HAS_CONFIG
     DataflowBuffer in_scalar_cb(in_scalar_cb_id);
@@ -367,19 +358,24 @@ void kernel_main() {
     uint32_t stick_lane = 0;
     uint32_t deal_left = sticks_per_deal;
 
-#ifndef OUTPUT_TILED
+#ifdef STICK_SCRATCH
+    // Row-major output sticks that are not a whole number of tiles wide: compute packs each stick into a scratch entry
+    // (it can only write whole tiles) and this reader copies the stick into the borrowed output shard. Every other
+    // output is packed by compute alone.
     // Copy each output stick out only after the next window is pushed, so the second in_cb entry
     // (multi_buffering_factor) gathers window n+1 while compute reduces window n. Chunks and c-blocks within a
-    // window already overlapped; the scratch wait after each window's last one did not. Not needed once compute
-    // packs straight into out_cb.
+    // window already overlapped; the scratch wait after each window's last one did not.
+    constexpr uint32_t out_row_bytes = get_arg(args::out_row_bytes);
+    DataflowBuffer scratch_cb(dfb::scratch_cb);
+    DataflowBuffer out_shard_cb(dfb::out_shard_cb);
     bool stick_pending = false;
     uint32_t pending_stick = 0;
     Noc out_noc;
     UnicastEndpoint out_self_ep;
     auto write_out_stick = [&](uint32_t global_stick) __attribute__((always_inline)) {
         scratch_cb.wait_front(1);
-        // Untilized row 0 = the result. Scratch and the borrowed output shard are both local L1: copy the row with a
-        // local NoC read (DM-core loads and stores are slow on Quasar).
+        // Scratch and the borrowed output shard are both local L1: copy the stick with a local NoC read (DM-core
+        // loads and stores are slow on Quasar).
         out_noc.async_read(
             out_self_ep,
             out_shard_cb,
@@ -389,7 +385,7 @@ void kernel_main() {
         out_noc.async_read_barrier();
         scratch_cb.pop_front(1);
     };
-#endif  // !OUTPUT_TILED
+#endif  // STICK_SCRATCH
 
     while (num_segments--) {
         uint32_t start_end_segment = reader_indices_ptr[segments_counter++];
@@ -436,31 +432,19 @@ void kernel_main() {
                 in_cb_sz,
                 bf16_init_value,
                 max_tiles_per_reduction>(in_cb, clear_value_cb, ind, in_l1_read_base_addr);
-            // [DEBUG scratch->out workaround] We just fed the input for this output stick; compute reduces
-            // it and packs the CORRECT full-tile reduced DEST into our scratch CB (row 0 = all channels).
-            // write_out_stick (for the previous stick) wait_fronts that push (ordering for free via the SPSC
-            // credit), then, from this DM core (the only reliable L1 path on the sim), copies scratch row 0 ->
-            // the output tensor at that stick's row, bypassing the broken narrow pack entirely, and releases it.
-            //
-            // OUTPUT_TILED (TILE output layout): compute packs straight into the real out_cb (borrowed
-            // from the output tensor, via pre_tilize_cb -> tilize_block -> out_cb) and never produces
-            // scratch_cb_0/1 in that mode (see compute_pool_2d.cpp's `if constexpr (is_output_tiled)`
-            // branch). This whole scratch-consume/NoC-copy workaround exists only to route around the
-            // ROW_MAJOR path's broken narrow pack, so it must be skipped here -- otherwise this wait_front
-            // blocks forever on a push that will never come (the actual bug behind this fix).
-#ifndef OUTPUT_TILED
+#ifdef STICK_SCRATCH
             if (stick_pending) {
                 write_out_stick(pending_stick);
             }
             stick_pending = true;
             pending_stick = stick_idx;
-#endif  // !OUTPUT_TILED
+#endif
             stick_idx++;
         }
     }
-#ifndef OUTPUT_TILED
+#ifdef STICK_SCRATCH
     if (stick_pending) {
         write_out_stick(pending_stick);
     }
-#endif  // !OUTPUT_TILED
+#endif
 }  // kernel_main()

@@ -5,12 +5,14 @@
 //
 // Per output stick, per channel block: the window's row-major sticks (one in_cb entry per chunk of at most
 // max_sticks_for_reduction sticks, rows past the window holding the pool identity) are tilized on unpack and
-// column-reduced with the scaler (MAX: 1.0, AVG: 1 / window) into Dest, chunk after chunk. Row 0 of the result is the
-// output stick's channel slice; the full 32-row untilize pack writes it:
-//   - row-major output: into the stick's scratch entry, which the DM reader copies into the output shard.
-//   - TILE output: into stick row `row` of this thread's part of the pre_tilize scratchpad (two tile rows per
-//     thread; rows 1..31 of each pack spill below and are overwritten by the next sticks). After 32 sticks (or the
-//     last stick) the first tile row is tilized into this node's shard of the output tensor (a LocalTensorAccessor).
+// column-reduced with the scaler (MAX: 1.0, AVG: 1 / window) into Dest, chunk after chunk. The result row is the
+// output stick's channel slice: the reduce lays it out in Dest as tiles of one row (dense_tiles) and the untilize
+// packs those (output tiles of one row, RowOf):
+//   - row-major output: into the stick's row of this node's shard of the output tensor (a LocalTensorAccessor).
+//   - row-major output, STICK_SCRATCH (a stick that is not a whole number of tiles wide; the untilize writes whole
+//     tiles): into the stick's scratch entry, which the DM reader copies into the output shard.
+//   - TILE output: into stick row `row` of this thread's tile row of the pre_tilize scratchpad. After 32 sticks (or
+//     the last stick) the tile row is tilized into this node's shard of the output tensor (a LocalTensorAccessor).
 //     Only this kernel touches the two, so there is no DFB: the compute semaphore `packed` (capacity 1, one per
 //     engine) orders the PACK thread's untilize writes before the UNPACK thread's tilize read, and that read before
 //     the next tile row's writes.
@@ -35,6 +37,11 @@
 #include "experimental/kernel_args.h"
 
 namespace ex = ckernel::experimental;
+
+// The untilize target seen as tiles of one row (1x32), the shape the dense reduce leaves in Dest; a tile index counts
+// stick rows of one tile width.
+template <const auto& Token>
+using RowOf = ex::LLKOperand<get_dataformat(Token), ckernel::TensorShape{1, 16, 1, 2}>;
 
 // in_cb, the per-stick scaler and scratch entries hold several contiguous tiles (a channel block, a full tile of the
 // 1x16 scaler face, a whole stick) on rings STRIDED over the compute threads. front()/back() cannot name such an
@@ -93,25 +100,31 @@ void kernel_main() {
     auto sc = [&]() { return scalar_pad.operand<Sc>(); };
 #endif
 #ifdef OUTPUT_TILED
-    // The untilize target: two tile rows of whole tiles per thread (the last stick's pack spills into the second),
-    // each stick a row offset from the start.
-    using Pk = LLKOperandFrom<scratch::pre_tilize>;
+    // The untilize target: one tile row per thread, packed a stick row at a time (Pk) and read back by the tilize as
+    // 32x32 tiles (Til).
+    using Pk = RowOf<scratch::pre_tilize>;
+    using Til = LLKOperandFrom<scratch::pre_tilize>;
     using Out = LLKOperandFrom<tensor::output>;
-    const Pk pk = Scratchpad<std::uint16_t>(scratch::pre_tilize).operand<Pk>();
+    const Scratchpad<std::uint16_t> pre_tilize(scratch::pre_tilize);
+    const Pk pk = pre_tilize.operand<Pk>();
+    const Til til = pre_tilize.operand<Til>();
     const Out out = LocalTensorAccessor<std::uint16_t>(tensor::output).operand<Out>();
     Semaphore packed(sem::packed);
-    const std::uint32_t pk_row = 2 * 32 * get_my_thread_id();   // this thread's first scratchpad row
     std::uint32_t out_tile = get_my_thread_id() * in_ntiles_c;  // first output tile of the current tile row
-#else
+#elif defined(STICK_SCRATCH)
+    // Missing in the 2.0 untilize: a last tile narrower than 32 datums (narrow_row / partial rows are off on Quasar).
+    // Whole tiles packed straight into the shard would run past such a stick, so it takes this detour.
     using Pk = LLKOperandFrom<dfb::scratch_cb_0>;
-    DataflowBuffer pk(dfb::scratch_cb_0);  // one full-width 32-row stick per entry
-    constexpr std::uint32_t pk_row = 0;
+    DataflowBuffer stick_cb(dfb::scratch_cb_0);  // one stick row of whole tiles per entry
+#else
+    using Pk = RowOf<tensor::output>;
+    const Pk pk = LocalTensorAccessor<std::uint16_t>(tensor::output).operand<Pk>();
 #endif
     auto pk_back = [&]() {
-#ifdef OUTPUT_TILED
-        return pk;
+#ifdef STICK_SCRATCH
+        return back_entry<Pk>(stick_cb);
 #else
-        return back_entry<Pk>(pk);
+        return pk;
 #endif
     };
 
@@ -137,18 +150,23 @@ void kernel_main() {
 #ifdef HAS_CONFIG
         scal.wait_front(1);
 #endif
+        // The stick's row in the untilize target.
 #ifdef OUTPUT_TILED
         if (row == 0) {
             PACK((packed.wait_not_full()));  // the tilize has read the previous tile row
         }
+        const std::uint32_t pk_stick = 32 * get_my_thread_id() + row;
+#elif defined(STICK_SCRATCH)
+        stick_cb.reserve_back(1);
+        constexpr std::uint32_t pk_stick = 0;
 #else
-        pk.reserve_back(1);
+        const std::uint32_t pk_stick = n * num_threads + get_my_thread_id();  // stick k goes to thread k % T
 #endif
         for (std::uint32_t c = 0; c < in_nblocks_c; ++c) {
             ckernel::tile_regs_acquire();
             for (std::uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
                 in.wait_front(1);
-                ex::reduce_tilize_init<REDUCE_OP, BLK>(front_entry<In>(in), sc());
+                ex::reduce_tilize_init<REDUCE_OP, BLK, true /*dense_tiles*/>(front_entry<In>(in), sc());
                 ex::reduce_tilize_block<REDUCE_OP, BLK>(front_entry<In>(in), sc(), 0, 0);
                 in.pop_front(1);
             }
@@ -156,22 +174,22 @@ void kernel_main() {
             ckernel::tile_regs_wait();
             ex::pack_untilize_dest_init<BLK, in_ntiles_c>(pk_back());
             ex::pack_untilize_dest_block<BLK, in_ntiles_c>(
-                pk_back(), c, 0, 0 /*output_tile_index*/, pk_row + row /*row_offset*/);
+                pk_back(), c, 0, pk_stick * in_ntiles_c /*output_tile_index*/);
             ckernel::tile_regs_release();
         }
 #ifdef OUTPUT_TILED
         if (++row == 32 || n == sticks - 1) {  // 32 sticks fill a tile row
-            // Tilize this thread's first tile row of the scratchpad into the output shard.
+            // Tilize this thread's tile row of the scratchpad into the output shard.
             PACK((packed.up(1)));  // the tile row's sticks are packed
             UNPACK((packed.wait_min(1)));
-            ex::tilize_init<in_ntiles_c>(pk, out);
-            ex::tilize_block<in_ntiles_c>(pk, out, pk_row / 32 * in_ntiles_c, out_tile);
+            ex::tilize_init<in_ntiles_c>(til, out);
+            ex::tilize_block<in_ntiles_c>(til, out, get_my_thread_id() * in_ntiles_c, out_tile);
             UNPACK((packed.down(1)));  // after the tilize's unpack
             out_tile += num_threads * in_ntiles_c;
             row = 0;
         }
-#else
-        pk.push_back(1);  // the DM reader copies row 0 of the stick into the output shard
+#elif defined(STICK_SCRATCH)
+        stick_cb.push_back(1);  // the DM reader copies the stick into the output shard
 #endif
 #ifdef HAS_CONFIG
         scal.pop_front(1);
