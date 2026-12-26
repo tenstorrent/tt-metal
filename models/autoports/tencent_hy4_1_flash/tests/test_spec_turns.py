@@ -7,8 +7,11 @@ the order in which it was submitted, page writes too, and only when somebody wai
 a request that has ended meets its new owner. The driver plays the plugin: steps of changing sets of 1 to 4 rows in changing order, one step ahead, requests that end (at any
 token, or with the page table) and new ones in their place, prompts read in parts between a few steps, snapshots at block edges, tokens read after the next run began.
 Every token must be that of the text without speculation. Then the faults that the rules are there for, planted one by one: each has to be seen."""
+import queue
 import random
 import sys
+import threading
+import time
 
 import numpy as np
 
@@ -274,6 +277,57 @@ def tried(i, **k):
         return [f"{type(e).__name__}: {str(e)[:160]}"], 0, {}
 
 
+def threads(runs, users):
+    """steps from one thread, results read by another, as in the plugin; lines take real time. Both threads read lines"""
+    bad = []
+    for i in range(runs):
+        rng = random.Random(i)
+        d = Dev(rng, [rng.choice([0.0, 0.5, 0.8, 1.0]) for _ in range(SLOTS)], 0.5)
+        lock = threading.RLock()
+        for name in ("block", "raise_limit", "round", "line"):
+
+            def locked(*a, f=getattr(d, name), wait=name == "line", **k):
+                if wait and a[1]:
+                    time.sleep(rng.random() * 2e-4)
+                with lock:
+                    return f(*a, **k)
+
+            setattr(d, name, locked)
+        s, todo, got, room = L.Stream(d, SLOTS, COLS + 1, users=users), queue.Queue(), [], threading.Semaphore(2)
+        reqs = [Request(rng, slot, 1700, False) for slot in range(users)]
+        for j, r in enumerate(reqs):
+            r.blocks = list(range(1 + 7 * j, 8 + 7 * j))
+            d.todo.append(("pages", r.slot, r.blocks + [0]))
+            s.pages(r.slot, 0, r.blocks + [0])
+            d.todo.append(("text", r.slot, 0, r.ids[: r.pos], r.seed))
+        n = min(r.n - 1 - r.pos for r in reqs)
+
+        def reader():
+            try:
+                while (q := todo.get()) is not None:
+                    got.append(s.token(q))
+                    room.release()
+            except Exception as e:
+                bad.append(f"{type(e).__name__}: {e}")
+                room.release(1 << 20)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        rl = Reload(np.array([r.slot for r in reqs] + [-1] * (16 - users)), np.array([r.pos for r in reqs] + [-1] * (16 - users)), np.zeros((16, 3), np.int64), [Sampling(0.9, r.seed) for r in reqs])
+        for j, r in enumerate(reqs):
+            rl.last3[j] = r.ids[r.pos - 2 : r.pos + 1]
+        for k in range(n):
+            room.acquire()
+            todo.put(s.decode(DecodeStep(16, "token", None if k else rl)))
+        todo.put(None)
+        t.join(60)
+        if len(got) != n or any(x != r.ids[r.pos + 1 + k] for k, row in enumerate(got) for r, x in zip(reqs, row)):
+            bad.append(f"run {i}: {len(got)} of {n} steps read, or wrong tokens")
+        bad += d.wrong
+    print(f"RES {'WRONG' if bad else 'ok   '} two threads, {users} in turns: {runs} runs, {len(bad)} mistakes {bad[:2]}", flush=True)
+    return len(bad)
+
+
 def main(runs):
     fail = 0
     for users in (1, 2, 3):
@@ -286,6 +340,7 @@ def main(runs):
                 print(f"RES WRONG users {users}, run {i}: {len(b)}: {b[:3]}")
         print(f"RES {'ok   ' if not bad else 'WRONG'} up to {users} in turns: {runs} runs, {tokens} tokens, {given} by rounds ({rounds} read), {starts} starts in turns: {bad} runs with mistakes", flush=True)
         fail += bad + (users > 1 and not starts)
+    fail += threads(12, 2) + threads(12, 3)
     for users in (2, 3):
         for name, patch in faults().items():
             if users == 2 and "single row" in name:

@@ -670,7 +670,7 @@ a round of one user 2.65 to 3.19 tokens in 12.96 ms.
 
 | Check, no boards | Result |
 |---|---|
-| `tests/test_spec_turns.py`: pool, rings, raw keys, mailbox and header as the boards keep them; changing sets of 1 to 4 rows in changing order, new and ended requests, prompts in parts, early and late pages, snapshots, late reads, texts to the table's end | 1, 2 and 3 in turns: 200 runs each, 0 with mistakes; every planted fault seen (6 with two slots, 7 with three) |
+| `tests/test_spec_turns.py`: pool, rings, raw keys, mailbox and header as the boards keep them; changing sets of 1 to 4 rows in changing order, new and ended requests, prompts in parts, early and late pages, snapshots, late reads, texts to the table's end | 1, 2 and 3 in turns: 200 runs each, 0 with mistakes; every planted fault seen (6 with two slots, 7 with three); steps from one thread and results read by another: 12 runs each with two and three slots, 0 mistakes |
 | `tests/test_spec_feed.py`: the real lookup loop, reload before, while and after the line of the round before | 6000 rounds with 2 and with 3 texts, 0 with wrong rows; both planted faults seen |
 
 Bar on the boards, fixed before the first run: two users on real text at 4K at 0.9 get at least 95 tokens/s each and at least 15 % more than from the 16-user program, no wrong token
