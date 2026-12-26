@@ -80,7 +80,10 @@ class Chain:
         el = fixed.eng
         self.vec = {l: dram(m, np.zeros((4, -(-T * 384 * 2 // F.PAGE) + -(-T // 512), F.PAGE), np.uint8), F.PAGE) for l in el}
         self.page = page  # DRAM, one page: start, end, slot, ring; the attentions read it
-        self.progs, self.tid = self._list(kind, el), None
+        self.progs, self.tids, self.late = self._list(kind, el), [], []
+        # the second trace begins with the first program that reads the rows of the chain's second engram layer: until then the host may
+        # still be preparing them and those of the layers behind it
+        self.cut = next(i for i, (_, _, _, io) in enumerate(self.progs) if any(t is self.vec[el[1]] for t in io)) if len(el) > 1 else 0
         print(f"prefill chain T {T}: {len(self.progs)} programs for {len(self.layers)} layers described in {time.time() - t0:.1f} s", flush=True)
 
     def _into(self, l):
@@ -121,8 +124,9 @@ class Chain:
         x = np.ascontiguousarray(a).reshape(-1).view(np.int32).reshape(4, 1, -1, F.PAGE // 4)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.from_numpy(x), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0)), t)
 
-    def inputs(self, tokens, start, end, slot, tables):
-        """tokens: ids of positions start - 2 .. end - 1; tables: the engram tables on the host"""
+    def inputs(self, tokens, start, end, slot, tables, late=False):
+        """tokens: ids of positions start - 2 .. end - 1; tables: the engram tables on the host. late: go() sends the rows of all engram
+        layers but the first, when the first part of the trace is under way"""
         n = end - start
         assert start % 256 == 0 and 0 < n <= self.T and len(tokens) == n + 2
         ids = np.full(self.T, 120002, np.int32)
@@ -133,14 +137,18 @@ class Chain:
         self.put(self.page, page)
         if self.vec:
             rows = tables.tiles(np.r_[tokens[:2], ids].astype(np.int32))
-            for l, t in self.vec.items():
-                self.put(t, F.engram_input(self.start.f, rows[L.ENGRAM.index(l)], ids))
+            masks = F.engram_masks(ids)
+            send = [lambda l=l, t=t: self.put(t, F.engram_input(rows[L.ENGRAM.index(l)], masks)) for l, t in self.vec.items()]
+            n = 1 if late and len(self.tids) > 1 else len(send)
+            for f in send[:n]:
+                f()
+            self.late = send[n:]
         for k in self.A:
             self.att[k].inputs(start)
 
-    def run(self, each=None, before=None):
+    def run(self, each=None, before=None, part=slice(None)):
         """untraced; each(layer, name): called behind every program, before(layer, name): in front of it"""
-        for l, name, p, io in self.progs:
+        for l, name, p, io in self.progs[part]:
             if before:
                 before(l, name)
             ttnn.generic_op(io, p)
@@ -149,9 +157,17 @@ class Chain:
                 each(l, name)
 
     def trace(self):
-        self.tid = ttnn.begin_trace_capture(self.m, cq_id=0)
-        self.run()
-        ttnn.end_trace_capture(self.m, self.tid, cq_id=0)
+        self.tids = []
+        for part in [slice(0, self.cut), slice(self.cut, None)] if self.cut else [slice(None)]:
+            t = ttnn.begin_trace_capture(self.m, cq_id=0)
+            self.run(part=part)
+            ttnn.end_trace_capture(self.m, t, cq_id=0)
+            self.tids.append(t)
 
     def go(self):
-        ttnn.execute_trace(self.m, self.tid, cq_id=0, blocking=False)
+        ttnn.execute_trace(self.m, self.tids[0], cq_id=0, blocking=False)
+        for f in self.late:  # wait on the command queue behind the first part, in front of the second
+            f()
+        self.late = []
+        for t in self.tids[1:]:
+            ttnn.execute_trace(self.m, t, cq_id=0, blocking=False)

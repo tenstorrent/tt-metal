@@ -427,17 +427,29 @@ def engram_constants(w, layers=L.ENGRAM):
     return out.reshape(-1, PAGE)
 
 
-def engram_input(f, rows, ids, pad=120002):
-    """rows: uint16 [R, 48, 1024] tiles of one layer (engram Tables.tiles), ids [T] -> [4, pages, PAGE]: a chip's 12 columns, its masks"""
-    R = f.R
-    a = np.ascontiguousarray(rows.reshape(R, 4, 12, 1024).transpose(1, 0, 2, 3)).reshape(4, -1).view(np.uint8)
-    first = -(-a.shape[1] // PAGE)
-    out = np.zeros((4, first + -(-R // 16), PAGE), np.uint8)
-    out.reshape(4, -1)[:, : a.shape[1]] = a
+def engram_masks(ids, pad=120002):
+    """ids [T] -> uint8 [4, pages, PAGE], the same for all layers: which tokens have rows"""
+    R = len(ids) // 32
     m = (np.asarray(ids).reshape(4, R // 4, 32) != pad).astype(np.float32)
+    z = np.zeros((4, -(-R // 16), PAGE // 4), np.float32)
     for c in range(4):
         for r in range(R // 4):
-            out[c, first + r // 4, r % 4 * 4096 :][:4096] = planes(np.repeat(m[c, r][None], 4, 0)).view(np.uint8)
+            z[c, r // 4, r % 4 * 1024 :][:1024] = planes(np.repeat(m[c, r][None], 4, 0))
+    return z.view(np.uint8)
+
+
+def engram_input(rows, masks):
+    """rows: uint16 [R, 48, 1024] tiles of one layer (engram Tables.tiles) -> [4, pages, PAGE]: a chip's 12 columns, then its masks. Always a
+    new array: the write to the device may still read it when this is called for the next chunk"""
+    R = len(rows)
+    size = R * 12 * 2048
+    first = -(-size // PAGE)
+    out = np.empty((4, first + masks.shape[1], PAGE), np.uint8)
+    for c in range(4):
+        b = out[c].reshape(-1)
+        b[:size].view(np.uint16).reshape(R, 12, 1024)[...] = rows[:, 12 * c : 12 * c + 12]
+        b[size : first * PAGE] = 0
+        out[c, first:] = masks[c]
     return out
 
 
