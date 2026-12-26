@@ -343,6 +343,13 @@ uint32_t fidelity_phases(
     return 1 + (wide_SrcA && requested > 1) + (wide_SrcB && requested > 2) + (wide_SrcA && wide_SrcB && requested > 3);
 }
 
+// Whether the Quasar matmul LLK takes a subblock's tile products as a sweep (matmul_block_is_sweep in the LLK's
+// llk_matmul_sweep.h): the operand it has fewer tiles of pairs up, and then each tile of a K tile is unpacked once
+// instead of once per product.
+bool quasar_sweeps_subblock(uint32_t subblock_M_tiles, uint32_t subblock_N_tiles) {
+    return std::min(subblock_M_tiles, subblock_N_tiles) % 2 == 0;
+}
+
 // Estimated cycles of a plan, and the busiest core's pipeline alone (see MatmulUnifiedPlan::estimated_cycles). The
 // busiest core runs its C slices' K chunks as a pipeline (reader threads fetch later K chunks while compute multiplies
 // this one), and DRAM bandwidth bounds all cores together. The terms follow the kernels; ArchCostModel holds the
@@ -608,6 +615,10 @@ std::optional<MatmulUnifiedPlan> plan_unified_matmul(
         output.has_value() ? output->memory_config().is_dram() : attributes.output_mem_config.is_dram();
     const uint32_t num_cores = static_cast<uint32_t>(config.cores.num_cores());
     std::optional<MatmulUnifiedPlan> best;
+    // Ranks a plan: C slices that are a sharded C's shards, then the lowest estimate, then on Quasar a subblock the
+    // LLK sweeps (the estimate does not tell it from one it does not).
+    using PlanRank = std::tuple<bool, std::pair<double, double>, bool>;
+    PlanRank best_rank;
     // After the loops, the last tried (the smallest C slice, a 1x1 subblock and the shortest K chunk): the L1 error
     // reports it.
     MatmulUnifiedPlan candidate;
@@ -636,7 +647,8 @@ std::optional<MatmulUnifiedPlan> plan_unified_matmul(
             batch_group_counts.push_back(spread_batch_groups);
         }
         for (const uint32_t num_batch_groups : batch_group_counts) {
-            // Widest first, so a tie keeps the wider subblock (measured slightly faster on Wormhole and Quasar).
+            // Widest first, so a tie keeps the wider subblock (measured slightly faster on Wormhole and Quasar); on
+            // Quasar a subblock the LLK sweeps goes ahead of one it does not (quasar_sweeps_subblock).
             for (uint32_t subblock_N_tiles =
                      config.subblock_N_tiles.value_or(std::min(dst_capacity_tiles, C_slice_N_tiles));
                  subblock_N_tiles >= config.subblock_N_tiles.value_or(1);
@@ -678,10 +690,13 @@ std::optional<MatmulUnifiedPlan> plan_unified_matmul(
                             A.memory_config().is_dram(),
                             B.memory_config().is_dram(),
                             C_in_dram);
-                        if (!best.has_value() ||
-                            std::make_pair(!candidate.C_slices_are_C_shards, candidate.estimated_cycles) <
-                                std::make_pair(!best->C_slices_are_C_shards, best->estimated_cycles)) {
+                        const PlanRank rank{
+                            !candidate.C_slices_are_C_shards,
+                            candidate.estimated_cycles,
+                            !(is_quasar && quasar_sweeps_subblock(subblock_M_tiles, subblock_N_tiles))};
+                        if (!best.has_value() || rank < best_rank) {
                             best = candidate;
+                            best_rank = rank;
                         }
                     }
                 }

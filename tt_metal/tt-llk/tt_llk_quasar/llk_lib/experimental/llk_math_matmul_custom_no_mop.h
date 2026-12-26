@@ -183,6 +183,65 @@ inline void _llk_math_matmul_init_no_mop_(
 }
 
 /**
+ * @brief Takes the tile products of one K step of a matmul sweep without a MOP, in the order of llk_matmul_sweep.h.
+ *
+ * @param fidelity: Phase schedule from init, see @ref math_fidelity_schedule.
+ * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
+ * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
+ * @param replay_op: REPLAY instruction that issues the MVMULs of a tile product ahead of its closing MVMUL.
+ * @note Call it for a block that @ref matmul_block_is_sweep accepts. It sets the Dest address to tile 0 itself.
+ * @note Always inlined, so a compile-time window issues an immediate REPLAY.
+ */
+TT_ALWAYS_INLINE void _llk_math_matmul_sweep_no_mop_(
+    const MathFidelitySchedule fidelity, const std::uint8_t ct_dim, const std::uint8_t rt_dim, const std::uint32_t replay_op)
+{
+    constexpr std::uint8_t fidelity_phase_completion_addr_mod = ADDR_MOD_4;
+    constexpr std::uint8_t tile_completion_addr_mod           = ADDR_MOD_5;
+    const bool stream_a                                       = matmul_block_streams_src_a(ct_dim, rt_dim);
+
+    // A tile product up to its closing MVMUL, and that MVMUL: the stream of _llk_math_matmul_run_no_mop_.
+    const auto open_product = [fidelity, replay_op]
+    {
+        for (std::uint32_t phase = 1; phase < fidelity.phase_count; phase++)
+        {
+            TT_INSN(replay_op);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, fidelity_phase_completion_addr_mod, 0);
+        }
+        TT_INSN(replay_op);
+    };
+    const auto close_product = [](const bool release_src_a)
+    {
+        if (release_src_a)
+        {
+            TTI_MVMUL(p_setrwc::CLR_A, 0, tile_completion_addr_mod, 0);
+        }
+        else
+        {
+            TTI_MVMUL(p_setrwc::CLR_B, 0, tile_completion_addr_mod, 0);
+        }
+    };
+
+    _llk_math_matmul_sweep_(
+        ct_dim,
+        rt_dim,
+        [&](const std::uint32_t num_products, const auto& behind_op)
+        {
+            // Every product of a run releases the stream register but the last: the resident one.
+            for (std::uint32_t product = 1; product < num_products; product++)
+            {
+                open_product();
+                close_product(stream_a);
+            }
+            // The instruction behind the run is built while the last product's MVMULs are issued: nothing stands
+            // between the closing MVMUL and it.
+            open_product();
+            const std::uint32_t behind = behind_op();
+            close_product(!stream_a);
+            TT_INSN(behind);
+        });
+}
+
+/**
  * @brief Issues the MVMUL stream for a block of tiles with one replay window.
  *
  * @tparam ENABLE_2X_FORMAT: When true, replays the non-DI MXFP4_2x sequence.
@@ -279,6 +338,25 @@ inline void _llk_math_matmul_block_no_mop_(
 {
     constexpr std::uint32_t replay_buf_len = _llk_math_matmul_replay_buf_len_<ENABLE_2X_FORMAT>();
     const auto fidelity                    = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
+    if (matmul_block_is_sweep(ct_dim, rt_dim))
+    {
+        // The order @ref _llk_unpack_matmul_ unpacks such a block for (llk_matmul_sweep.h), with the same replay
+        // window as below.
+        std::uint32_t replay_window = _llk_math_matmul_no_mop_replay_window_(MATMUL_NO_MOP_FULL_TILE_REPLAY_START_IDX, replay_buf_len);
+        if constexpr (!ENABLE_2X_FORMAT)
+        {
+            replay_window = _llk_math_matmul_no_mop_shapes_are_constant_(src_b_shape, src_a_shape)
+                                ? _llk_math_matmul_no_mop_shape_replay_window_(src_b_shape, src_a_shape)
+                                : ckernel::trisc::matmul_no_mop_replay_window;
+        }
+        _llk_math_matmul_sweep_no_mop_(
+            fidelity,
+            ct_dim,
+            rt_dim,
+            TT_OP_REPLAY(_llk_math_matmul_no_mop_replay_start_(replay_window), _llk_math_matmul_no_mop_replay_len_(replay_window), 0, 0, 0, 0));
+        return;
+    }
+
     if constexpr (ENABLE_2X_FORMAT)
     {
         // 2x keeps its fixed full-tile image.

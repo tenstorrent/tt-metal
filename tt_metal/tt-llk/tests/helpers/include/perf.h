@@ -9,6 +9,9 @@
 
 #include "ckernel.h"
 #include "llk_defs.h"
+#ifdef ARCH_QUASAR
+#include "llk_matmul_sweep.h"
+#endif
 #include "tensor_shape.h"
 
 // === L1 layout for perf tests ===
@@ -621,6 +624,71 @@ inline void _perf_unpack_to_dest_handshakes(const std::uint32_t tiles = 1)
 }
 #endif
 
+#ifdef ARCH_QUASAR
+// The source handshakes of a Quasar matmul sweep (llk_matmul_sweep.h), k_steps K steps of a block. REUSE is the
+// register with fewer tiles in the block (SRCB if CT_DIM >= RT_DIM, else SRCA), RELOAD the other one; a K step takes
+// the reused tiles a pair at a time.
+
+/*
+ * The valids the unpack thread sets for a pair: the first reloaded tile and both reused tiles, then every reloaded
+ * tile after the first with a hand-back of a reused tile behind it.
+ *   RELOAD, REUSE, REUSE, (RELOAD, REUSE) * (RELOAD_LOOP - 1)
+ */
+inline void _perf_unpack_matmul_sweep_mock(const std::uint32_t k_steps, const std::uint32_t rt_dim, const std::uint32_t ct_dim)
+{
+    const std::uint32_t reuse_reg   = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
+    const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
+    const std::uint32_t reuse_loop  = std::min(ct_dim, rt_dim);
+    const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
+
+    for (std::uint32_t k_step = 0; k_step < k_steps; k_step++)
+    {
+        for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter += 2)
+        {
+            _perf_unpack_set_valid(reload_reg);
+            _perf_unpack_set_valid(reuse_reg);
+            _perf_unpack_set_valid(reuse_reg);
+
+            for (std::uint32_t i = 1; i < reload_loop; i++)
+            {
+                _perf_unpack_set_valid(reload_reg);
+                _perf_unpack_set_valid(reuse_reg);
+            }
+        }
+    }
+}
+
+/*
+ * The releases of the math thread for a pair: its first product releases the reused register, every two products
+ * after it the reloaded one and then the reused one, and its last product the reused one and then the reloaded one.
+ *   REUSE, (RELOAD, REUSE) * (RELOAD_LOOP - 1), REUSE, RELOAD
+ */
+inline void _perf_math_matmul_sweep_mock(const std::uint32_t k_steps, const std::uint32_t rt_dim, const std::uint32_t ct_dim)
+{
+    const std::uint32_t reuse_reg   = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
+    const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
+    const std::uint32_t reuse_loop  = std::min(ct_dim, rt_dim);
+    const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
+
+    for (std::uint32_t k_step = 0; k_step < k_steps; k_step++)
+    {
+        for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter += 2)
+        {
+            _perf_math_clear_valid(reuse_reg);
+
+            for (std::uint32_t i = 1; i < reload_loop; i++)
+            {
+                _perf_math_clear_valid(reload_reg);
+                _perf_math_clear_valid(reuse_reg);
+            }
+
+            _perf_math_clear_valid(reuse_reg);
+            _perf_math_clear_valid(reload_reg);
+        }
+    }
+}
+#endif
+
 template <PerfRunType RUN_TYPE>
 inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
 {
@@ -628,6 +696,12 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
         return llk_perf_mock::matmul<true>(loop_factor, rt_dim, kt_dim, ct_dim, num_blocks);
+    }
+#endif
+#ifdef ARCH_QUASAR
+    if (ckernel::matmul_block_is_sweep(ct_dim, rt_dim))
+    {
+        return _perf_unpack_matmul_sweep_mock(loop_factor * num_blocks * kt_dim, rt_dim, ct_dim);
     }
 #endif
     for (std::uint32_t loop = 0; loop < loop_factor; loop++)
@@ -675,7 +749,7 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
 
                 /*
-                 * BLACKHOLE/QUASAR SCHEME:
+                 * BLACKHOLE/QUASAR SCHEME (Quasar: a block that is not swept, see above):
                  * Utilizes only one source register bank.
                  * IF CT_DIM >= RT_DIM ->
                  *   SRCB, SRCA * CT_DIM, SRCB, SRCA * CT_DIM, ...
@@ -705,6 +779,12 @@ inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_d
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
         return llk_perf_mock::matmul<false>(loop_factor, rt_dim, kt_dim, ct_dim, num_blocks);
+    }
+#endif
+#ifdef ARCH_QUASAR
+    if (ckernel::matmul_block_is_sweep(ct_dim, rt_dim))
+    {
+        return _perf_math_matmul_sweep_mock(loop_factor * num_blocks * kt_dim, rt_dim, ct_dim);
     }
 #endif
     for (std::uint32_t loop = 0; loop < loop_factor; loop++)
@@ -752,7 +832,7 @@ inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_d
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
 
                 /*
-                 * BLACKHOLE/QUASAR SCHEME:
+                 * BLACKHOLE/QUASAR SCHEME (Quasar: a block that is not swept, see above):
                  * Utilizes only one source register bank.
                  * IF CT_DIM >= RT_DIM ->
                  *  SRCA * CT_DIM, SRCB, SRCA * CT_DIM, SRCB, ...

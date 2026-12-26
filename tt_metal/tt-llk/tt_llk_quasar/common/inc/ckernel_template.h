@@ -42,6 +42,9 @@ class ckernel_template
     // This means that in this case, last_inner_loop_instr will be replaced by the last_outer_loop_instr
 
 public:
+    // Largest outer loop count a run can be launched with (run_bank0_sw_cntl with outer_loop_len).
+    static constexpr std::uint32_t MAX_RUN_OUTER_LOOP_LEN = 1023;
+
     inline ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op);
     inline ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op0, std::uint32_t loop_op1);
     inline void set_end_ops(std::uint32_t end_op0, std::uint32_t end_op1);
@@ -60,6 +63,9 @@ public:
     inline static void run_and_finish(
         volatile std::uint32_t *instrn_buffer); // runs and switches mop_config bank - assumes that registers were already programmed
     inline static void run_bank0_sw_cntl(volatile std::uint32_t *instrn_buffer);   // run bank 0 in SW control mode
+    inline static void run_bank0_sw_cntl(
+        volatile std::uint32_t *instrn_buffer,
+        std::uint32_t outer_loop_len); // run bank 0 in SW control mode with outer_loop_len (1..MAX_RUN_OUTER_LOOP_LEN) outer loop iterations
     inline static void run_bank1_sw_cntl(volatile std::uint32_t *instrn_buffer);   // run bank 1 in SW control mode
     inline void program_and_run(volatile std::uint32_t *instrn_buffer);            // calls program, then run
     inline void program_and_run_and_finish(volatile std::uint32_t *instrn_buffer); // calls program, then runs and switches the mop_config bank
@@ -368,6 +374,16 @@ void ckernel_template::run([[maybe_unused]] volatile std::uint32_t *instrn_buffe
 void ckernel_template::run_bank0_sw_cntl([[maybe_unused]] volatile std::uint32_t *instrn_buffer)
 {
     TTI_MOP(1, 0, 0, 0); // run the double-loop template
+}
+
+void ckernel_template::run_bank0_sw_cntl([[maybe_unused]] volatile std::uint32_t *instrn_buffer, const std::uint32_t outer_loop_len)
+{
+    // A nonzero outer loop count in the MOP replaces the programmed one for that run: bits [5:0] of it lie in bits
+    // [14:9] of zmask_lo8_or_loop_count, above the 9-bit inner loop count, and bits [9:6] in loop_count.
+    constexpr std::uint32_t OUTER_LOOP_LO_BITS  = 6;
+    constexpr std::uint32_t OUTER_LOOP_LO_MASK  = (1U << OUTER_LOOP_LO_BITS) - 1;
+    constexpr std::uint32_t OUTER_LOOP_LO_SHIFT = 9;
+    TT_MOP(1 /*mop_type*/, 0 /*done*/, outer_loop_len >> OUTER_LOOP_LO_BITS, (outer_loop_len & OUTER_LOOP_LO_MASK) << OUTER_LOOP_LO_SHIFT);
 }
 
 void ckernel_template::run_and_finish([[maybe_unused]] volatile std::uint32_t *instrn_buffer)
