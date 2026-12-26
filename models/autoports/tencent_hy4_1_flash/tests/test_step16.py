@@ -5,9 +5,12 @@ different times.
   python tests/test_step16.py 1-3 40           these layers between embedding and LM head: does a step end; copies agree bit for bit
   python tests/test_step16.py 0-5 12           from layer 0: also both programs' logits against the reference's residual behind the last layer
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
+  python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on four of them, three the served model's own replies
+  python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
-import sys, time
+import json, sys, time
+from pathlib import Path
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -103,6 +106,90 @@ def speed(layers, ram):
             print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
             if stuck(six.d, f"context {ctx}"):
                 return
+        one.close()
+
+
+def texts(layers, ram, long):
+    """no two rows alike. Rows 0-3 are scored, 4-15 read windows of a 130K-token prompt made of code"""
+    names = ("own_chem", "own_quantum", "own_phys", "mixed4k")
+    ck, g = Checkpoint(), [Golden(t) for t in names]
+    tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    ids = np.array(json.load(open(Path(__file__).resolve().parents[5] / "work/own/own_131k_prompt.json"))["ids"])
+    toks = [x.tokens for x in g] + [ids[8000 * u : 8000 * u + 4237] for u in range(12)]
+    hist = [np.r_[120002, 120002, t] for t in toks]
+    size, blocks, greedy, slot = np.array([len(t) for t in toks]), 18, [GREEDY] * 16, np.random.default_rng(3).permutation(16).tolist()
+    at = [scored(x, 1 << 20) for x in g]
+    keep = [set(a[0].tolist()) for a in at]
+    lg, lblocks = Golden("long32k"), 130
+    lpos, lrows = scored(lg, 1 << 20)
+    lh = np.r_[120002, 120002, lg.tokens]
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        t0 = time.time()
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + lblocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        own = [1 + u * blocks + np.arange(blocks) for u in range(16)]
+        for u in range(16):
+            one.d.write_table(slot[u], 0, own[u])
+        one.force(hist[0][:3], 0, slot[0])
+        one.step()
+        if one.d.stuck_report():
+            return check("one user's first step", False)
+        print(f"RES loaded in {time.time() - t0:.1f} s", flush=True)
+        got, t0 = [{} for _ in range(4)], time.time()
+        for k in range(int(size.max())):
+            p = np.where(k < size, k, -1)
+            six.force([hist[u][k : k + 3] if p[u] >= 0 else [PAD_ID] * 3 for u in range(16)], p.tolist(), slot, greedy)
+            six.step()
+            if k == 0:
+                if stuck(six.d, "step 0"):
+                    return
+                one.capture()
+                six.capture()
+            if any(k in x for x in keep):
+                x = six.read_logits()
+                for u in range(4):
+                    if k in keep[u]:
+                        got[u][k] = x[u]
+            if k % 1024 == 1023:
+                print(f"RES step {k + 1}, {time.time() - t0:.1f} s", flush=True)
+        ttnn.synchronize_device(m)
+        print(f"RES forced {k + 1} steps in {time.time() - t0:.1f} s", flush=True)
+        if stuck(six.d, "forced steps"):
+            return
+
+        def score(name, ref, pos, rows, have):
+            check(f"{name}: logits finite", all(np.isfinite(v).all() and np.abs(v).max() > 0 for v in have.values()))
+            kl, top1 = metrics.compare(np.asarray(ref.logits()[rows]), np.stack([have[int(v)] for v in pos]))
+            for b, s in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192, 16384, 32768]):
+                if s.get("n", 1):
+                    print("RES", name, b, s, flush=True)
+
+        for u in range(4):
+            score(names[u], g[u], *at[u], got[u])
+        if long:
+            n0, t0 = 32768, time.time()
+            one.d.write_table(slot[0], 0, 1 + 16 * blocks + np.arange(lblocks))
+            for i in range(n0):
+                one.force(lh[i : i + 3], i, slot[0])
+                one.step()
+                if i % 4096 == 4095:
+                    print(f"RES position {i + 1} of the long text, {time.time() - t0:.1f} s", flush=True)
+            ttnn.synchronize_device(m)
+            if one.d.stuck_report():
+                return check("one user's steps", False)
+            for u in range(1, 16):  # the others' own blocks again and again: all keys are read and scored
+                one.d.write_table(slot[u], 0, np.resize(own[u][:8], lblocks))
+            lp = lpos[lpos >= n0]
+            keepl, gotl = set(lp.tolist()), {}
+            for k in range(len(lg.tokens) - n0):
+                six.force([lh[n0 + k : n0 + k + 3]] + [ids[90000 + 2500 * u + k :][:3] for u in range(1, 16)], [n0 + k] * 16, slot, greedy)
+                six.step()
+                if n0 + k in keepl:
+                    gotl[n0 + k] = six.read_logits()[0]
+            ttnn.synchronize_device(m)
+            if stuck(six.d, "steps at 32K"):
+                return
+            score("long32k", lg, lp, lrows[lpos >= n0], gotl)
         one.close()
 
 
@@ -230,6 +317,8 @@ if __name__ == "__main__":
     layers = list(range(a, b + 1))
     if sys.argv[2] == "speed":
         speed(layers, "ram" in sys.argv)
+    elif sys.argv[2] == "texts":
+        texts(layers, "ram" in sys.argv, "long" in sys.argv)
     else:
         main(layers, int(sys.argv[2]), "ram" in sys.argv)
     print("RES", "PASS" if ok else "FAIL")
