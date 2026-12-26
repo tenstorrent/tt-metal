@@ -45,9 +45,15 @@ def main(first, last, T, text):
             rings = dram(m, np.zeros((4, len(swa) * 32 * 40960), np.uint8), 40960)
             att["swa"] = Swa(m, ck, T, st.l1, 0x1000, swa, (rings, 1, swa), page)
         if dsa:
-            from models.autoports.tencent_hy4_1_flash.tt.prefill.dsa import Dsa
+            from types import SimpleNamespace
+            from models.autoports.tencent_hy4_1_flash.tt.prefill import dsa as X
 
-            att["dsa"] = Dsa(m, ck, T, st.l1, 0x1000, dsa, None, page)
+            z, blocks = (lambda n, p: dram(m, np.zeros((4, n * p), np.uint8), p)), 16
+            table = np.zeros((16, X.PTPAGE // 2), np.uint16)
+            table[:, : blocks - 1] = np.arange(1, blocks)
+            pool = SimpleNamespace(pool=[z(len(dsa) * blocks * 16, X.GROUP), z(len(dsa) * blocks, X.KEYPAGE), z(len(dsa) * 16, X.PARTPAGE), X.same(m, table, X.PTPAGE)],
+                                   pool_stride=(blocks * 2 * X.GROUP, blocks // 8 * X.KEYPAGE), dsa=dsa)  # fmt: skip
+            att["dsa"] = X.Dsa(m, ck, T, st.l1, 0x1000, dsa, pool, page, fixed=X.Fixed(m, ck, dsa, stop=None))
         c = C.Chain(m, C.Fixed(m, ck, W, ls), W, T, st.l1, SIZE, att, page)
         f = c.start.f
         mem = np.zeros((4, 110, SIZE // 4), np.uint32)
