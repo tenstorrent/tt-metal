@@ -78,6 +78,6 @@ class Prefill:
     def chunk(self, slot, tokens, start, n):
         assert start % BLOCK == 0 and 0 < n <= self.sizes[-1] and len(tokens) == n + 2
         c = self.chains[next(T for T in self.sizes if n <= T)]
-        c.inputs(np.asarray(tokens, np.int32), start, start + n, slot, self.tables)
+        c.inputs(np.asarray(tokens, np.int32), start, start + n, slot, self.tables, late=True)
         self._load()
         c.go()
