@@ -2,9 +2,12 @@
 
 A layout maps (tile row r of the chunk, tile column k) to (core index, byte offset); core index = y * 11 + x. A shuffle is a list
 of runs per source chip; `tables` turns it into one table per chip and core. Chip q owns tile rows q * R / 4 .. of the residual."""
+import os
+
 import numpy as np
 
-COLS, ROWS, PKT = 11, 10, 4096
+COLS, ROWS = 11, 10
+PKT = int(os.environ.get("P_PKT", 4096))  # the fabric's largest payload has to be at least this
 LANES = ((5, 0), (6, 0))
 PAGE = 16384
 

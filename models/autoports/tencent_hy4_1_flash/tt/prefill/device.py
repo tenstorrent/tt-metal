@@ -76,9 +76,10 @@ def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None):
     lanes, rest = list(S.LANES), [c for c in GRID if c not in S.LANES]
 
     def build(c):
-        ks = [kernel("p_s_tx.cpp", crs(lanes), dm(0, 1), {x: [i] for i, x in enumerate(lanes)}, common),
-              kernel("p_s_rd.cpp", crs(lanes), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in lanes}, common, [("LANE", 1)]),
-              kernel("p_s_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in rest}, common)]  # fmt: skip
+        pkt = [("S_PACKET", S.PKT)]
+        ks = [kernel("p_s_tx.cpp", crs(lanes), dm(0, 1), {x: [i] for i, x in enumerate(lanes)}, common, pkt),
+              kernel("p_s_rd.cpp", crs(lanes), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in lanes}, common, [("LANE", 1), *pkt]),
+              kernel("p_s_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in rest}, common, pkt)]  # fmt: skip
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=[])
         for i, x in enumerate(lanes):
             connect(st.m, p, x, c, i, 0)

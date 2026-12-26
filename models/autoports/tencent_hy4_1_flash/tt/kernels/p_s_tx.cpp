@@ -1,14 +1,16 @@
 // Prefill, shuffle, lane core: sends the ring's runs over its link, to the right and to the left.
-#include "fab_ring.hpp"
+#include "p_fab.hpp"
 #include "p_s.hpp"
 void kernel_main() {
     const uint32_t B = get_common_arg_val<uint32_t>(0), C = B + get_common_arg_val<uint32_t>(1), S = B + get_common_arg_val<uint32_t>(2), pages = get_common_arg_val<uint32_t>(4);
     size_t a = 1;
-    fr::Dir r, l;
-    r.open(a);
-    l.open(a);
+    pf::Dir r, l;
+    r.open(a, C + S_HDRS);
+    l.open(a, C + S_HDRS + pf::PF_HDR * pf::HDR_BYTES);
+    static_assert(2 * pf::PF_HDR * pf::HDR_BYTES <= S_HDRS_END - S_HDRS);
     // every chip says that it is here, and waits for the other three
-    fr::to_all(r, l, C + S_NOTE, 16, my_x[noc_index], my_y[noc_index], C + S_READY, true);
+    r.send(C + S_NOTE, 16, my_x[noc_index], my_y[noc_index], C + S_NOTE, C + S_READY, 2);
+    l.send(C + S_NOTE, 16, my_x[noc_index], my_y[noc_index], C + S_NOTE, C + S_READY, 1);
     const uint32_t want = W32(C + S_WANT)[0] + 3;
     W32(C + S_WANT)[0] = want;
     wait_ge(C + S_READY, want);

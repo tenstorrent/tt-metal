@@ -47,7 +47,7 @@ def main(Ts):
     from models.autoports.tencent_hy4_1_flash.tt.prefill.device import Stage, dram, shuffle_program
 
     bad = []
-    with mesh("FABRIC_1D_RING") as m:
+    with mesh("FABRIC_1D_RING", payload=S.PKT if S.PKT > 4096 else None) as m:
         home = [(x, y) for y in range(10) for x in range(11)]
         xy = [noc(m, c) for c in home]
         for T in Ts:
