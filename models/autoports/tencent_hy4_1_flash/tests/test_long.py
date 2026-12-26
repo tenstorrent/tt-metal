@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Accuracy at lengths where fp32 cannot start from position 0: the boards read a long text, go on behind it, and their state is kept for ref/on_state.py.
 
-  python tests/test_long.py controls    (tools/djob.sh)  own_swe32k behind 8192 .. 32768 and own_131k behind 130,432 tokens: fp32 of the whole text exists there
+  python tests/test_long.py controls [NAME]  (tools/djob.sh)  own_swe32k behind 8192 .. 32768 and own_131k behind 130,304 tokens: fp32 of the whole text exists there
   python tests/test_long.py text        (tools/djob.sh)  long1m (ref/long_text.py): 32,768 to 1,047,808 tokens of one text; behind each a question and 640 tokens at 0.9
   python tests/test_long.py score NAME ...               no boards: the boards against fp32 on their state, and against the whole pass where there is one
 
@@ -23,7 +23,7 @@ def cases(which):
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 
     out = []
-    for name, forks in (("own_swe32k", (8192, 16384, 24576, 32768)), ("own_131k", (130432,))):
+    for name, forks in (("own_swe32k", (8192, 16384, 24576, 32768)), ("own_131k", (130304,))):
         ids = np.asarray(Golden(name).tokens).astype(np.int32)
         out.append((name, ids, [(P, ids[P : P + 640], 640, 0) for P in forks]))
     return out
@@ -73,7 +73,7 @@ class Reader:
             lat[i].flush()
 
 
-def boards(which):
+def boards(which, names=()):
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
@@ -81,7 +81,8 @@ def boards(which):
     from models.autoports.tencent_hy4_1_flash.tt.backend_api import PAD_ID, Sampling
 
     torch.set_num_threads(2)
-    todo = cases(which)
+    todo = [c for c in cases(which) if not names or c[0] in names]
+    assert todo and all(P % 256 == 0 for _, _, forks in todo for P, *_ in forks), "prompts are cut at blocks"
     need = 1 + sum(-(-forks[-1][0] // 256) + sum(-(-n // 256) for _, _, n, _ in forks) for _, _, forks in todo)
     os.environ["HY41_POOL_TOKENS"] = str((need + 7) // 8 * 8 * 256)
     os.environ.setdefault("HY41_SIXTEEN", "0")
@@ -100,7 +101,6 @@ def boards(which):
             b.write_pages(slot, 0, np.r_[table, 0])
             hist, at, kept, meta = np.r_[[PAD_ID, PAD_ID], ids].astype(np.int32), 0, {}, []
             for P, tail, steps, first in forks:
-                assert P % 256 == 0
                 while at < P:
                     e = min(P, at + 2048)
                     b.prefill(slot, hist[at : e + 2], at, e, "none", None)
@@ -174,4 +174,4 @@ def score(names):
 
 
 if __name__ == "__main__":
-    score(sys.argv[2:]) if sys.argv[1] == "score" else boards(sys.argv[1])
+    score(sys.argv[2:]) if sys.argv[1] == "score" else boards(sys.argv[1], sys.argv[2:])
