@@ -80,7 +80,8 @@ SDPAForwardPlan plan_of(const operation_attributes_t& args, const tensor_args_t&
         tensor_args.value,
         args.mask_type,
         args.has_gate,
-        args.return_intermediates);
+        args.return_intermediates,
+        args.seq_range);
     const SDPAForwardChunks chunks =
         resolve_chunks(args.program_config, shape, available_l1_bytes(*device), num_available_cores);
     return SDPAForwardPlan{
@@ -318,15 +319,19 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
 
     // Reader compile-time arguments
     std::vector<uint32_t> reader_compile_args = {
-        shape.qWt,        // num tile in inner dim in query/key (d_qk/TILE_W)
-        shape.vWt,        // num tile in inner dim in value (d_v/TILE_W)
-        shape.St,         // num tile in query seq len dim (Sq/TILE_H)
-        shape.q_heads,    // number of heads in query
-        heads_per_group,  // number of heads per group
-        Sk_chunk_t,       // K/V tiles per inner-loop step
-        Sq_chunk_t,       // query tile-rows per Q chunk
-        heads_per_item,   // Q heads stacked in one item
-        shape.Kt,         // num tile in key/value seq len dim (Sk/TILE_H)
+        shape.qWt,            // num tile in inner dim in query/key (d_qk/TILE_W)
+        shape.vWt,            // num tile in inner dim in value (d_v/TILE_W)
+        shape.St,             // active query seq len in tiles
+        shape.q_heads,        // number of heads in query
+        heads_per_group,      // number of heads per group
+        Sk_chunk_t,           // K/V tiles per inner-loop step
+        Sq_chunk_t,           // query tile-rows per Q chunk
+        heads_per_item,       // Q heads stacked in one item
+        shape.Kt,             // active key/value seq len in tiles
+        shape.St_stride,      // full query tensor seq len in tiles (DRAM stride)
+        shape.q_tile_offset,  // starting Q tile-row inside the full tensor
+        shape.Kt_stride,      // full key/value tensor seq len in tiles (DRAM stride)
+        shape.k_tile_offset,  // starting K/V tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(key_buffer).append_to(reader_compile_args);
@@ -339,11 +344,13 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         all_cores, /* reader_compile_args */ reader_compile_args, defines, kReaderKernelPath));
 
     std::vector<uint32_t> writer_compile_args = {
-        shape.vWt,       // num tile in inner dim in output/value (d_v/TILE_W)
-        shape.St,        // num tile in query seq len dim (Sq/TILE_H)
-        shape.q_heads,   // number of heads in query
-        Sq_chunk_t,      // query tile-rows per Q chunk
-        heads_per_item,  // Q heads stacked in one item
+        shape.vWt,            // num tile in inner dim in output/value (d_v/TILE_W)
+        shape.St,             // active query seq len in tiles
+        shape.q_heads,        // number of heads in query
+        Sq_chunk_t,           // query tile-rows per Q chunk
+        heads_per_item,       // Q heads stacked in one item
+        shape.St_stride,      // full query tensor seq len in tiles (DRAM stride)
+        shape.q_tile_offset,  // starting Q tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(intermediates_buffer).append_to(writer_compile_args);

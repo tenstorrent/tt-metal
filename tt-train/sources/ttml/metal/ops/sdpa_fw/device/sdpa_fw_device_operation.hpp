@@ -40,6 +40,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const ttml::metal::SDPAForwardProgramConfig& program_config = {},
     const std::optional<ttnn::Tensor>& preallocated_intermediate = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt,
-    const std::optional<ttnn::Tensor>& gate = std::nullopt);
+    const std::optional<ttnn::Tensor>& gate = std::nullopt,
+    const ttml::metal::SDPASequenceRange& seq_range = {});
 
 }  // namespace ttnn::prim

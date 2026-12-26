@@ -144,14 +144,21 @@ SDPAForwardShape shape_of(
     const ttnn::Tensor& value,
     AttentionMaskType mask_type,
     bool has_gate,
-    bool return_intermediates) {
+    bool return_intermediates,
+    const SDPASequenceRange& seq_range) {
     const auto [qB, qNH, qS, qE] = query.padded_shape().to_array_4D();
+    const ResolvedSDPASequenceRange resolved = resolve_and_validate_seq_range(
+        qS / tt::constants::TILE_HEIGHT, key.padded_shape()[-2] / tt::constants::TILE_HEIGHT, seq_range, mask_type);
     return SDPAForwardShape{
         .batch = qB,
         .q_heads = qNH,
         .kv_heads = key.padded_shape()[1],
-        .St = qS / tt::constants::TILE_HEIGHT,
-        .Kt = key.padded_shape()[-2] / tt::constants::TILE_HEIGHT,
+        .St = resolved.St_active,
+        .Kt = resolved.Kt_active,
+        .St_stride = resolved.St_full,
+        .q_tile_offset = resolved.q_tile_offset,
+        .Kt_stride = resolved.Kt_full,
+        .k_tile_offset = resolved.k_tile_offset,
         .qWt = qE / tt::constants::TILE_WIDTH,
         .vWt = value.padded_shape()[-1] / tt::constants::TILE_WIDTH,
         .mask_type = mask_type,

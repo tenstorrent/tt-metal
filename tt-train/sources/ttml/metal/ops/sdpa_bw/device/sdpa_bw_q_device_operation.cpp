@@ -256,6 +256,12 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
             grad_gate.logical_shape(),
             grad_output_shape);
     }
+
+    resolve_and_validate_seq_range(
+        query.padded_shape()[-2] / tt::constants::TILE_HEIGHT,
+        key.padded_shape()[-2] / tt::constants::TILE_HEIGHT,
+        operation_attributes.seq_range,
+        operation_attributes.mask_type);
 }
 
 SDPABackwardQDeviceOperation::spec_return_value_t SDPABackwardQDeviceOperation::compute_output_specs(
@@ -345,7 +351,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    const ttml::metal::SDPASequenceRange& seq_range) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
     using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
 
@@ -356,11 +363,13 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
         .has_gate = gate.has_value(),
-        .outputs = outputs.value_or(Outputs{
-            .grad_query = true,
-            .u_scaler = true,
-            .grad_gate = gate.has_value(),
-            .gated_grad_output = gate.has_value()})};
+        .outputs = outputs.value_or(
+            Outputs{
+                .grad_query = true,
+                .u_scaler = true,
+                .grad_gate = gate.has_value(),
+                .gated_grad_output = gate.has_value()}),
+        .seq_range = seq_range};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

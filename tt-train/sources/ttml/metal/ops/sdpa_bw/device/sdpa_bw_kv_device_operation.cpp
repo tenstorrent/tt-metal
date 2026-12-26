@@ -219,6 +219,12 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         "Mask tensor provided but mask_type is not Arbitrary. "
         "Use AttentionMaskType::Arbitrary to apply a custom mask, "
         "or remove the mask tensor for None/Causal modes.");
+
+    resolve_and_validate_seq_range(
+        query.padded_shape()[-2] / tt::constants::TILE_HEIGHT,
+        key.padded_shape()[-2] / tt::constants::TILE_HEIGHT,
+        operation_attributes.seq_range,
+        operation_attributes.mask_type);
 }
 
 SDPABackwardKVDeviceOperation::spec_return_value_t SDPABackwardKVDeviceOperation::compute_output_specs(
@@ -276,11 +282,12 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     const float dropout_probability,
     const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
-    const std::optional<ttnn::Tensor>& preallocated_grad_value) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_value,
+    const ttml::metal::SDPASequenceRange& seq_range) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .outputs = outputs};
+        .mask_type = mask_type, .dropout_probability = dropout_probability, .outputs = outputs, .seq_range = seq_range};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

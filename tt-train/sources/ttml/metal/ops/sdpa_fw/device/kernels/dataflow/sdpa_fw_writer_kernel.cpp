@@ -24,12 +24,14 @@ void kernel_main() {
     constexpr uint32_t q_heads = get_compile_time_arg_val(2);         // num of heads in query
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(3);      // query tile-rows per Q chunk
     constexpr uint32_t heads_per_item = get_compile_time_arg_val(4);  // Q heads stacked in one item
+    constexpr uint32_t Ht_stride = get_compile_time_arg_val(5);       // full query tensor S / TILE_H
+    constexpr uint32_t q_tile_offset = get_compile_time_arg_val(6);   // starting Q tile-row
     constexpr uint32_t q_num_chunks = Ht / Sq_chunk_t;
     constexpr uint32_t rows = Sq_chunk_t * heads_per_item;  // tile-rows of one item
 
     const uint32_t tile_bytes = get_tile_size(cb_output);
 
-    constexpr auto output_args = TensorAccessorArgs<5>();
+    constexpr auto output_args = TensorAccessorArgs<7>();
     const auto output_addr_generator = TensorAccessor(output_args, output_addr);
 
     [[maybe_unused]] constexpr auto intermediates_args =
@@ -75,7 +77,8 @@ void kernel_main() {
         cb_wait_front(cb_output, rows * vWt);
         uint32_t l1_read_addr = get_read_ptr(cb_output);
         for (uint32_t h = 0; h < heads_per_item; ++h) {
-            const uint32_t start_idx = ((w.batch * q_heads + w.head0 + h) * Ht + w.first_row_tile) * vWt;
+            const uint32_t start_idx =
+                ((w.batch * q_heads + w.head0 + h) * Ht_stride + q_tile_offset + w.first_row_tile) * vWt;
             for (uint32_t t = 0; t < out_tiles_per_head; ++t) {
                 noc_async_write_page(start_idx + t, output_addr_generator, l1_read_addr);
                 l1_read_addr += tile_bytes;
@@ -89,7 +92,8 @@ void kernel_main() {
         cb_wait_front(cb_intermediates, rows);
         uint32_t l1_intermediates_read_addr = get_read_ptr(cb_intermediates);
         for (uint32_t h = 0; h < heads_per_item; ++h) {
-            const uint32_t first_page = (w.batch * q_heads + w.head0 + h) * Ht + w.first_row_tile;
+            const uint32_t first_page =
+                (w.batch * q_heads + w.head0 + h) * Ht_stride + q_tile_offset + w.first_row_tile;
             for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                 noc_async_write_page(first_page + r, intermediates_addr_generator, l1_intermediates_read_addr);
                 l1_intermediates_read_addr += interm_tile_bytes;

@@ -211,9 +211,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     const auto [kB, kNH, kS, kEmbd] = key.padded_shape().to_array_4D();
     const auto [vB, vNH, vS, vEmbd] = value.padded_shape().to_array_4D();
 
-    // For query backward pass we split work over rows of Q
-    const uint32_t St = qS / tt::constants::TILE_HEIGHT;  // num of tiles in seq len dim
-    const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;  // num of tiles in key/value seq len dim
+    // For query backward pass we split work over active rows of Q
+    const ResolvedSDPASequenceRange resolved = resolve_and_validate_seq_range(
+        qS / tt::constants::TILE_HEIGHT, kS / tt::constants::TILE_HEIGHT, args.seq_range, args.mask_type);
+    const uint32_t St = resolved.St_active;  // active query tiles
+    const uint32_t Kt = resolved.Kt_active;  // active key/value tiles
     const uint32_t NC = qB * qNH;
     const uint32_t total_rows_to_process =
         NC * St;                   // total rows to process = batch_size * num_heads * num_tiles_in_seq_len
@@ -464,12 +466,16 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
 
     // Reader compile-time arguments
     std::vector<uint32_t> reader_compile_args = {
-        qWt,              // 0: Q/K width in tiles
-        vWt,              // 1: V/dO/O width in tiles
-        St,               // 2: sequence length in tiles
-        q_heads,          // 3: number of query heads
-        heads_per_group,  // 4: heads per group
-        Kt,               // 5: key/value sequence length in tiles
+        qWt,                     // 0: Q/K width in tiles
+        vWt,                     // 1: V/dO/O width in tiles
+        St,                      // 2: active query sequence length in tiles
+        q_heads,                 // 3: number of query heads
+        heads_per_group,         // 4: heads per group
+        Kt,                      // 5: active key/value sequence length in tiles
+        resolved.St_full,        // 6: full query tensor sequence length in tiles (DRAM stride)
+        resolved.q_tile_offset,  // 7: starting Q tile-row inside the full tensor
+        resolved.Kt_full,        // 8: full key/value tensor sequence length in tiles (DRAM stride)
+        resolved.k_tile_offset,  // 9: starting K/V tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(grad_output_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(attn_output_buffer).append_to(reader_compile_args);
@@ -486,9 +492,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
 
     // Writer compile-time arguments
     std::vector<uint32_t> writer_compile_args = {
-        qWt,  // 0: query width in tiles
-        St,   // 1: sequence length in tiles
-        vWt,  // 2: V/dO width in tiles (grad_gate / gated dO rows)
+        qWt,                     // 0: query width in tiles
+        St,                      // 1: active query sequence length in tiles
+        vWt,                     // 2: V/dO width in tiles (grad_gate / gated dO rows)
+        resolved.St_full,        // 3: full query tensor sequence length in tiles (DRAM stride)
+        resolved.q_tile_offset,  // 4: starting Q tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(grad_query_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(u_scaler_buffer).append_to(writer_compile_args);
@@ -669,13 +677,12 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
     const auto* gated_grad_output_buffer = get_buffer_or_null(gated_grad_output_tensor);
 
     const auto [qB, qNH, qS, qEmbd] = tensor_args.query.padded_shape().to_array_4D();
+    const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
+    const ResolvedSDPASequenceRange resolved = resolve_and_validate_seq_range(
+        qS / tt::constants::TILE_HEIGHT, kS / tt::constants::TILE_HEIGHT, args.seq_range, args.mask_type);
     const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
     const RowSplit row_split = choose_row_split(
-        args.mask_type,
-        args.outputs.grad_query,
-        qS / tt::constants::TILE_HEIGHT,
-        qB * qNH,
-        static_cast<uint32_t>(grid.x * grid.y));
+        args.mask_type, args.outputs.grad_query, resolved.St_active, qB * qNH, static_cast<uint32_t>(grid.x * grid.y));
 
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/sdpa_seq_range.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::sdpa_bw::device::q {
@@ -24,6 +25,7 @@ struct SDPABackwardQParams {
     bool has_gate{false};
     // Ring SDPA builds these params with only the mask type and dropout set and relies on the defaults.
     SDPABackwardQOutputs outputs{};
+    SDPASequenceRange seq_range{};
 };
 
 struct SDPABackwardQInputs {
