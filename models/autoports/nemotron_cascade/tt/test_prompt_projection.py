@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Validate contiguous prompt projections and TP against the four B32 blocks."""
+"""Validate contiguous prompt projections and TP against B32 blocks."""
 
 import argparse
 import statistics
@@ -17,7 +17,7 @@ from .prompt_projection import post, project
 from .sampler import Sampler
 
 
-def benchmark(mesh, fn, name):
+def benchmark(mesh, fn, name, length):
     fn()
     ttnn.synchronize_device(mesh)
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -34,11 +34,13 @@ def benchmark(mesh, fn, name):
             times.append((time.perf_counter() - start) * 1e6 / 12)
     finally:
         ttnn.release_trace(mesh, trace)
-    print(f"{name} T128 median us {statistics.median(times):.3f} samples={times}", flush=True)
+    print(f"{name} T{length} median us {statistics.median(times):.3f} samples={times}", flush=True)
 
 
 def shards(tensor):
-    return torch.stack([ttnn.to_torch(t).reshape(128, -1).float() for t in ttnn.get_device_tensors(tensor)])
+    return torch.stack(
+        [ttnn.to_torch(t).reshape(tensor.shape[-2], -1).float() for t in ttnn.get_device_tensors(tensor)]
+    )
 
 
 def exercise(mesh, args):
@@ -60,6 +62,11 @@ def exercise(mesh, args):
             ttnn.from_torch(t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper), mesh
         )
 
+    length = args.length
+    if length < 128 or length % 128:
+        raise ValueError("Use multiples of 128")
+    # Vary group order to catch stale payloads and wrong DRAM offsets.
+    order = torch.cat([torch.arange(128).roll(i * 19) for i in range(length // 128)])
     embeddings = []
 
     def profile(fn, stages, workers):
@@ -76,16 +83,16 @@ def exercise(mesh, args):
             ttnn.synchronize_device(mesh)
     for idx, kind in [(0, "M"), (5, "*")]:
         layer = load_layer(mesh, weights, idx, kind, 1)
-        x_host = gold["hidden"][idx] if args.fp32 else gold["hidden"][idx].bfloat16()
+        x_host = gold["hidden"][idx, order] if args.fp32 else gold["hidden"][idx, order].bfloat16()
         x = hidden(x_host)
         embed = {}
         if idx == 0 and embeddings:
-            ids = ttnn.to_device(host_tensor(mesh, gold["tokens"].reshape(4, 32).int()), mesh)
+            ids = ttnn.to_device(host_tensor(mesh, gold["tokens"][order].reshape(-1, 32).int()), mesh)
             embed = dict(ids=ids, embeddings=embeddings)
             x = embeddings[0]
         width = layer["width"]
-        projected = upload(mesh, torch.zeros(4, 128, width * 32), True)
-        residual = hidden(torch.zeros(4, 128, 2688), True)
+        projected = upload(mesh, torch.zeros(4, length, width * 32), True)
+        residual = hidden(torch.zeros(4, length, 2688), True)
         if "project" in args.cases:
 
             def first(timing=None):
@@ -113,7 +120,7 @@ def exercise(mesh, args):
                 ref = torch.stack([ttnn.to_torch(t).reshape(32, -1) for t in ttnn.get_device_tensors(short)])
                 torch.testing.assert_close(actual[:, block * 32 : (block + 1) * 32], ref.float(), atol=0, rtol=0)
             if args.benchmark:
-                benchmark(mesh, first, f"project {kind}")
+                benchmark(mesh, first, f"project {kind}", length)
             if args.profile:
                 profile(first, [0, 1, 2, 3, 4, 5, 11, 12], width)
             assert torch.equal(actual, shards(projected))
@@ -121,7 +128,7 @@ def exercise(mesh, args):
             if case not in args.cases or (case == "direct" and idx != 0):
                 continue
             direct = case == "direct"
-            raw = torch.randn(4, 128, 2688 if direct else 1024, dtype=torch.bfloat16)
+            raw = torch.randn(4, length, 2688 if direct else 1024, dtype=torch.bfloat16)
             mixed = upload(mesh, raw, True)
             partial = raw.float() if direct else (raw.float() @ shards_matrix(layer["down"], 1024))
             want = partial[0].clone()
@@ -153,7 +160,7 @@ def exercise(mesh, args):
                 torch.testing.assert_close(got[0], want, atol=0, rtol=0)
             assert torch.equal(got, got[:1].expand_as(got))
             if args.benchmark:
-                benchmark(mesh, last, f"{case} {kind}")
+                benchmark(mesh, last, f"{case} {kind}", length)
             else:
                 last()
             if args.profile:
@@ -176,6 +183,7 @@ if __name__ == "__main__":
     parser.add_argument("--multicast", action="store_true")
     parser.add_argument("--read-noc0", action="store_true")
     parser.add_argument("--fp32", action="store_true")
+    parser.add_argument("--length", type=int, default=128)
     args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

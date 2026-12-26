@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// Four consecutive exchanges with the two receive sites in collective.py.
+// Consecutive four-row exchanges with the two receive sites in collective.py.
 // One connection per link stays open throughout. Each sender gathers 42
 // columns locally and targets alternating helper pairs on its ring peers.
 #include "api/dataflow/dataflow_api.h"
@@ -44,7 +44,7 @@ void kernel_main() {
         backward[h] = PacketHeaderPool::allocate_header();
     }
     fabric.open_finish();
-    for (uint32_t row = 0; row < 4; ++row) {
+    for (uint32_t row = 0; row < 4 * GROUPS; ++row) {
         const uint32_t xy = row % 2 ? odd : even;
         const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, recv, 0);
         noc_semaphore_wait(local, 42);
@@ -80,7 +80,7 @@ void kernel_main() {
     }
     fabric.close();
 #else
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < 2 * GROUPS; ++i) {
         // Wait for local send completion as well as the three remote
         // payloads before letting the workers reuse the outgoing slot.
         noc_semaphore_wait(local, 1);

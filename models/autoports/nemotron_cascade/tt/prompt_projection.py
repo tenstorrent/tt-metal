@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""128-row prompt projections and four alternating B32 TP exchanges per post."""
+"""Grouped prompt projections with alternating B32 TP exchanges."""
 
 from pathlib import Path
 
@@ -22,7 +22,7 @@ def _cb(index, count, fp=False):
     return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
 
 
-def _ring(collective, kernels, cbs):
+def _ring(collective, kernels, cbs, groups):
     if collective.batch != 32:
         raise ValueError("Prompt TP requires the full-tile ring")
     pool = collective.pool
@@ -59,7 +59,7 @@ def _ring(collective, kernels, cbs):
                 kernel_source=str(KERNELS / "prompt_sender.cpp"),
                 core_ranges=_grid(core.x, core.y, core.x, core.y),
                 compile_time_args=[collective.chunk],
-                defines=[("SENDER", str(int(sender)))],
+                defines=[("SENDER", str(int(sender))), ("GROUPS", str(groups))],
                 runtime_args=args,
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
@@ -88,6 +88,10 @@ def _ring(collective, kernels, cbs):
 
 def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast, read_noc0):
     post = collective is not None
+    rows = output.shape[-2]
+    if rows <= 0 or rows % 128:
+        raise ValueError("Expected full 128-row groups")
+    groups = rows // 128
     if width not in (40, 81, 84):
         raise ValueError("Expected TP4 Mamba, attention, or output projection")
     if (ids is None) != (embeddings is None):
@@ -109,7 +113,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
                 _cb(50, 4),
             ]
         )
-    flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32")]
+    flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
     if fp_input:
         flags.append(("FP32_INPUT", "1"))
     if fp_output:
@@ -169,7 +173,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
         for name, config in cfg.items()
     ]
     if post:
-        desc = _ring(collective, kernels, cbs)
+        desc = _ring(collective, kernels, cbs, groups)
     else:
         sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in range(2)]
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
@@ -178,7 +182,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
 
 
 def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=False, read_noc0=False):
-    """Normalize and multiply 128 token rows by one input projection."""
+    """Normalize and multiply groups of 128 token rows by one input projection."""
     return _run(
         mesh,
         x,

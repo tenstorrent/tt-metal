@@ -14,7 +14,7 @@ inline void column(uint32_t cb, uint32_t addr, uint32_t col, uint32_t stride, ui
     cb_push_back(cb, rows);
 }
 
-inline void input(uint32_t cb, uint32_t core) {
+inline void input(uint32_t cb, uint32_t core, uint32_t group) {
 #ifdef EMBED
     // One contiguous interleaved 64-byte stick per token and column.
     const InterleavedAddrGen<true> tokens = {.bank_base_address = get_arg_val<uint32_t>(14), .page_size = 128};
@@ -22,7 +22,7 @@ inline void input(uint32_t cb, uint32_t core) {
     const auto* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
     cb_reserve_back(cb, 4);
     for (uint32_t t = 0; t < 4; ++t) {
-        noc_async_read_page(t, tokens, buf);
+        noc_async_read_page(4 * group + t, tokens, buf);
         noc_async_read_barrier();
         for (uint32_t r = 0; r < 32; ++r) {
             const uint32_t id = ids[r];
@@ -42,9 +42,9 @@ inline void input(uint32_t cb, uint32_t core) {
     cb_push_back(cb, 4);
 #else
 #ifdef FP32_INPUT
-    column<4096>(cb, get_arg_val<uint32_t>(1), core, 84);
+    column<4096>(cb, get_arg_val<uint32_t>(1), core + group * 336, 84);
 #else
-    column(cb, get_arg_val<uint32_t>(1), core, 84);
+    column(cb, get_arg_val<uint32_t>(1), core + group * 336, 84);
 #endif
 #endif
 }
@@ -54,21 +54,27 @@ void kernel_main() {
     if (core >= 84) {
         return;
     }
+    for (uint32_t group = 0; group < GROUPS; ++group) {
 #ifdef POST
 #ifdef PARTIAL_ONLY
-    column(2, get_arg_val<uint32_t>(3), core, 84);
+        column(2, get_arg_val<uint32_t>(3), core + group * 336, 84);
 #else
-    if (core < 32) {
-        column(49, get_arg_val<uint32_t>(3), core, 32);
-    }
-    column(3, get_arg_val<uint32_t>(2), core, 84, 32);
+        if (core < 32) {
+            column(49, get_arg_val<uint32_t>(3), core + group * 128, 32);
+        }
+        if (!group) {
+            column(3, get_arg_val<uint32_t>(2), core, 84, 32);
+        }
 #endif
-    input(35, core);
+        input(35, core, group);
 #else
-    input(49, core);
-    column(1, get_arg_val<uint32_t>(3), core, 84, 1);
-    if (core < WIDTH) {
-        column(3, get_arg_val<uint32_t>(2), core, WIDTH, 84);
-    }
+        input(49, core, group);
+        if (!group) {
+            column(1, get_arg_val<uint32_t>(3), core, 84, 1);
+            if (core < WIDTH) {
+                column(3, get_arg_val<uint32_t>(2), core, WIDTH, 84);
+            }
+        }
 #endif
+    }
 }

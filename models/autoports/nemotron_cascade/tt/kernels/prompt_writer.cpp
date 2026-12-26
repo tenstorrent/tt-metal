@@ -97,6 +97,11 @@ inline void gather(uint32_t core) {
         }
     }
 #endif
+#if GROUPS > 1 && !defined(MULTICAST_INPUT)
+    // Prevent a fast producer from reusing its payload while other
+    // receivers still consume the previous group.
+    barrier(core);
+#endif
     stamp(5);
     if (core < cols) {
         cb_pop_front(cb, 4);
@@ -135,47 +140,49 @@ inline void exchange_row(uint32_t core, uint32_t row) {
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-    stamp(0);
+    for (uint32_t group = 0; group < GROUPS; ++group) {
+        stamp(0);
 #ifdef POST
 #ifndef PARTIAL_ONLY
-    gather<49, 32>(core);
+        gather<49, 32>(core);
 #endif
-    if (core >= 84) {
-        return;
-    }
-    cb_wait_front(6, 4);
-    stamp(6);
-    for (uint32_t row = 0; row < 4; ++row) {
-        exchange_row(core, row);
-        stamp(7 + row);
-    }
+        if (core >= 84) {
+            continue;
+        }
+        cb_wait_front(6, 4);
+        stamp(6);
+        for (uint32_t row = 0; row < 4; ++row) {
+            exchange_row(core, row);
+            stamp(7 + row);
+        }
 #else
-    normalize(core);
-    gather<50, 84>(core);
-    if (core < 4) {
-        cb_pop_front(8, 1);
-    }
-    if (core >= WIDTH) {
-        return;
-    }
+        normalize(core);
+        gather<50, 84>(core);
+        if (core < 4) {
+            cb_pop_front(8, 1);
+        }
+        if (core >= WIDTH) {
+            continue;
+        }
 #endif
 #ifdef FP32_OUTPUT
-    constexpr uint32_t dst = 52, bytes = 4096;
+        constexpr uint32_t dst = 52, bytes = 4096;
 #else
-    constexpr uint32_t dst = 6, bytes = 2048;
+        constexpr uint32_t dst = 6, bytes = 2048;
 #endif
-    const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes};
-    cb_wait_front(dst, 4);
-    stamp(11);
-    for (uint32_t r = 0; r < 4; ++r) {
-        noc_async_write_page(r * WIDTH + core, out, get_read_ptr(dst) + r * bytes);
-    }
-    noc_async_write_barrier();
-    cb_pop_front(dst, 4);
+        const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes};
+        cb_wait_front(dst, 4);
+        stamp(11);
+        for (uint32_t r = 0; r < 4; ++r) {
+            noc_async_write_page((group * 4 + r) * WIDTH + core, out, get_read_ptr(dst) + r * bytes);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(dst, 4);
 #ifdef STAGE_TIMES
-    stamp(12);
-    const InterleavedAddrGen<true> timing = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 128};
-    noc_async_write_page(core, timing, get_write_ptr(36));
-    noc_async_write_barrier();
+        stamp(12);
+        const InterleavedAddrGen<true> timing = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 128};
+        noc_async_write_page(core, timing, get_write_ptr(36));
+        noc_async_write_barrier();
 #endif
+    }
 }

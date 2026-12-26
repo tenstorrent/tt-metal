@@ -6,9 +6,9 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/matmul.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/reconfig_data_format.h"
 #ifdef POST
 #include "collective_compute.hpp"
 #else
@@ -33,6 +33,7 @@ inline void normalize(uint32_t core) {
     if (core < 48) {
         cb_wait_front(0, 7);
         tile_regs_acquire();
+        reconfig_data_format_srca(0);
         copy_init(0);
         for (uint32_t i = 0; i < 7; ++i) {
             uint32_t d = i != 0;
@@ -97,7 +98,6 @@ inline void normalize(uint32_t core) {
     cb_push_back(50, 4);
     cb_pop_front(9, 4);
     cb_pop_front(49, 4);
-    cb_pop_front(1, 1);
 }
 #endif
 
@@ -108,47 +108,60 @@ void kernel_main() {
     }
 #ifndef POST
     compute_kernel_hw_startup(0, 1, 6);
-    normalize(core);
-    if (core >= WIDTH) {
-        return;
-    }
     constexpr uint32_t ktiles = 84;
 #else
     compute_kernel_hw_startup(2, 3, 6);
     constexpr uint32_t ktiles = 32;
 #endif
-#ifdef PARTIAL_ONLY
-    cb_wait_front(2, 4);
-    tile_regs_acquire();
-    copy_init(2);
-    for (uint32_t i = 0; i < 4; ++i) {
-        copy_tile(2, i, i);
-    }
-    emit<6, 4>();
-    cb_pop_front(2, 4);
-#else
-    constexpr uint32_t depth = ktiles == 84 ? 21 : 32;
-    cb_wait_front(3, ktiles);
-    reconfig_data_format<SrcOrder::Reverse>(2, 3);
-    matmul_init(2, 3);
-    tile_regs_acquire();
-    // K-major activations. Four output tiles accumulate concurrently,
-    // sharing the weights read from DRAM by this output-column worker.
-    for (uint32_t k0 = 0; k0 < ktiles; k0 += depth) {
-        cb_wait_front(2, depth * 4);
-        for (uint32_t k = 0; k < depth; ++k) {
-            for (uint32_t r = 0; r < 4; ++r) {
-                matmul_tiles(2, 3, k * 4 + r, k0 + k, r);
-            }
+    for (uint32_t group = 0; group < GROUPS; ++group) {
+#ifndef POST
+        normalize(core);
+        if (core >= WIDTH) {
+            continue;
         }
-        cb_pop_front(2, depth * 4);
-    }
-    emit<6, 4>();
-    cb_pop_front(3, ktiles);
+#endif
+#ifdef PARTIAL_ONLY
+        cb_wait_front(2, 4);
+        tile_regs_acquire();
+        reconfig_data_format_srca(2);
+        copy_init(2);
+        for (uint32_t i = 0; i < 4; ++i) {
+            copy_tile(2, i, i);
+        }
+        emit<6, 4>();
+        cb_pop_front(2, 4);
+#else
+        constexpr uint32_t depth = ktiles == 84 ? 21 : 32;
+        cb_wait_front(3, ktiles);
+        reconfig_data_format<SrcOrder::Reverse>(2, 3);
+        matmul_init(2, 3);
+        tile_regs_acquire();
+        // K-major activations. Four output tiles accumulate concurrently,
+        // sharing the weights read from DRAM by this output-column worker.
+        for (uint32_t k0 = 0; k0 < ktiles; k0 += depth) {
+            cb_wait_front(2, depth * 4);
+            for (uint32_t k = 0; k < depth; ++k) {
+                for (uint32_t r = 0; r < 4; ++r) {
+                    matmul_tiles(2, 3, k * 4 + r, k0 + k, r);
+                }
+            }
+            cb_pop_front(2, depth * 4);
+        }
+        emit<6, 4>();
+
 #endif
 #ifdef POST
-    for (uint32_t row = 0; row < 4; ++row) {
-        collective_sum(core);
+        for (uint32_t row = 0; row < 4; ++row) {
+            collective_sum(core);
+        }
+#endif
+    }
+#ifndef POST
+    cb_pop_front(1, 1);
+#endif
+#ifndef PARTIAL_ONLY
+    if (core < WIDTH) {
+        cb_pop_front(3, ktiles);
     }
 #endif
 }
