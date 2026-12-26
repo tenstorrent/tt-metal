@@ -89,6 +89,7 @@ def run(
     dense_tiles=None,
     row_multicast=0,
     share_up=0,
+    shared_tail=0,
     pipe_gather=0,
     overlap_gate=None,
     buffer_wave=True,
@@ -424,6 +425,9 @@ def run(
         if overlap_gate:
             assert long_prompt and batch_router and overlap_gate in (1, 2)
             defines.append(("OVERLAP_GATE", str(overlap_gate)))
+        if shared_tail:
+            assert not long_prompt and buffer_wave and pair_shared and not sparse_exchange and shared_tail in (1, 2, 3)
+            defines.append(("SHARED_TAIL", str(shared_tail)))
         if share_up:
             assert long_prompt and dense_tiles == 3 and share_up in (1, 2, 3)
             assert aux[0].dtype == ttnn.bfloat16

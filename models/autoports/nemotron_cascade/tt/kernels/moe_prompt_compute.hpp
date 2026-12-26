@@ -40,6 +40,10 @@ inline void prompt_compute(uint32_t core) {
     const uint32_t groups = (count + 5) / 6;
 #else
     const auto groups = read_tile_value(18, 0, 0);
+#if SHARED_TAIL & 1
+    const auto shared_start = read_tile_value(18, 0, 96);
+    const auto pad = read_tile_value(18, 0, 97);
+#endif
 #endif
     for (uint32_t g = 0; g < groups; g++) {
 #ifdef LONG_PROMPT
@@ -58,8 +62,12 @@ inline void prompt_compute(uint32_t core) {
             if (get_arg_val<uint32_t>(19) & 4) {
                 tile_regs_acquire();
                 matmul_init(2, expert_up);
-#if DENSE_TILES & 2
+#if (DENSE_TILES & 2) || (SHARED_TAIL & 1)
+#if SHARED_TAIL & 1
+                if (g >= shared_start && g + 1 < groups) {
+#else
                 if (read_tile_value(18, 0, 96 + g)) {
+#endif
                     cb_wait_front(expert_up, 84);
                 } else
 #endif
@@ -72,8 +80,12 @@ inline void prompt_compute(uint32_t core) {
             } else
 #endif
             {
-#if DENSE_TILES & 2
+#if (DENSE_TILES & 2) || (SHARED_TAIL & 1)
+#if SHARED_TAIL & 1
+                const bool hold = g >= shared_start && g + 1 < groups;
+#else
                 const auto hold = read_tile_value(18, 0, 96 + g);
+#endif
                 if (hold) {
                     tile_regs_acquire();
                     matmul_init(2, expert_up);
@@ -135,16 +147,34 @@ inline void prompt_compute(uint32_t core) {
                     cb_pop_front(15, 15);
                 }
 #else
-                for (uint32_t k = 0; k < ktiles; k += 5) {
-                    cb_wait_front(15, 5);
+#if SHARED_TAIL & 1
+                if (g >= shared_start) {
+                    if (g == shared_start && pad) {
+                        cb_wait_front(15, 15);
+                        cb_pop_front(15, 15);
+                    }
+                    cb_wait_front(15, 30);
 #ifdef ABLATE_EXPERT
                     if (!(get_arg_val<uint32_t>(19) & 4))
 #endif
-                        for (uint32_t j = 0; j < 5; ++j) {
-                            matmul_tiles(5, 15, s * 15 + k + j, j, 0);
+                        for (uint32_t k = 0; k < 30; ++k) {
+                            matmul_tiles(5, 15, k, k, 0);
                         }
-                    cb_pop_front(15, 5);
-                }
+                    if (g + 1 == groups) {
+                        cb_pop_front(15, 30);
+                    }
+                } else
+#endif
+                    for (uint32_t k = 0; k < ktiles; k += 5) {
+                        cb_wait_front(15, 5);
+#ifdef ABLATE_EXPERT
+                        if (!(get_arg_val<uint32_t>(19) & 4))
+#endif
+                            for (uint32_t j = 0; j < 5; ++j) {
+                                matmul_tiles(5, 15, s * 15 + k + j, j, 0);
+                            }
+                        cb_pop_front(15, 5);
+                    }
 #endif
 
                 tile_regs_commit();

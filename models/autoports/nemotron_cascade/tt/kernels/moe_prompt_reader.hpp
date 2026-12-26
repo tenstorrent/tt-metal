@@ -132,8 +132,22 @@ inline void prompt_reader(uint32_t core) {
         }
     }
 #else
+#if SHARED_TAIL & 1
+    uint32_t issued = 0;
+#endif
     for (uint32_t g = 0; g < plan[0]; ++g) {
         auto wave = plan + header + g * stride;
+#if SHARED_TAIL & 1
+        // Both shared columns remain live in place for the last
+        // one to four groups. Align a pair straddling the end of CB15.
+        if (wave[2] == 128) {
+            if (core < 84 && issued % 6 == 5) {
+                cb_reserve_back(15, 15);
+                cb_push_back(15, 15);
+            }
+        }
+        issued += wave[0];
+#endif
         if (core < wave[0] * 15) {
             const uint32_t first = wave[2 + core / 15] * 1260 + core % 15;
             for (uint32_t k = 0; k < 84; k += 12) {
@@ -145,6 +159,11 @@ inline void prompt_reader(uint32_t core) {
                 fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), wave[2 + i] * 1260 + core, 15, 84);
             }
         }
+#if SHARED_TAIL & 1
+        if (wave[2] == 128) {
+            break;
+        }
+#endif
     }
 #endif
     cb_pop_front(14, 18);

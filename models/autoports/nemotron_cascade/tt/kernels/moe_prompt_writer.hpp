@@ -600,6 +600,14 @@ inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bo
         return;
     }
 #endif
+#if SHARED_TAIL & 2
+    if (wave[2] == 128 && wave[1] == 32) {
+        const auto delta = offset(wave[8]) * bytes;
+        noc_async_read(get_noc_addr(from + (scatter ? 0 : delta)), to + (scatter ? delta : 0), 1024 * bytes);
+        noc_async_read_barrier();
+        return;
+    }
+#endif
 #if LOCAL_MOVES & 1
     noc_async_read_one_packet_set_state(get_noc_addr(0), 16 * bytes);
 #endif
@@ -668,13 +676,27 @@ inline void prompt_writer(uint32_t core) {
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[20] = plan[0];
 #endif
-    uint32_t slices = 0;
+    uint32_t slices = 0, issued = 0;
+#if SHARED_TAIL & 1
+    list[96] = plan[0];
+    list[97] = 0;
+#endif
     for (uint32_t g = 0; g < plan[0]; ++g) {
         list[g + 1] = plan[header + g * stride];
+#if SHARED_TAIL & 1
+        if (plan[header + g * stride + 2] == 128 && list[96] == plan[0]) {
+            list[96] = g;
+            list[97] = slices % 6 == 5;
+        }
+        if (g <= list[96])
+#endif
+            issued += list[g + 1];
         slices += list[g + 1];
     }
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[21] = slices;
+    words(get_write_ptr(36))[23] = issued;
+    words(get_write_ptr(36))[24] = issued;
 #endif
     cb_push_back(18, 1);
     for (uint32_t g = 0; g < plan[0]; ++g) {

@@ -1,4 +1,4 @@
-Current item — check grouped expert TP and column sharing together | 2026-12-26T12:13:25Z | Next — decide integrated prompt settings and test accuracy | B1 32768 DRAM 61.05%
+Current item — retain shared projections across the four 128-token prompt waves | 2026-12-26T12:15:46Z | Next — integrate measured grouped TP policy | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1057,3 +1057,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * 5ffae393714 column pairing took 38.01 s. E1/E8 T1024 control 3.8263/3.9412 ms, fixed 42-tile pairing 3.8967/4.0076, variable pairing 3.8868/4.0031, 14-tile bursts 3.7609/3.8804. Repeated control 2.2609/2.2585 and bursts 2.2722/2.2748 ms. All exact, projected 1.45 ms saving on nonconstant prompts vs 1.73 expected. Check width dependence and TP interaction before enabling it.
 * 07a31716c5a expert TP job, 10 s. The split-NoC descriptor reused the activation variable as a grid index. AttributeError at the new TP shape lookup before the first fused call. Rename the loop index and verify fused reduction both with the original inbox and with worker pairs. Combine with the column trial on the same inputs to isolate the two effects. Estimate 0.25 h.
+
+* Shared prompt tail estimate 0.55 h. Four final waves use exactly experts 128 and 129 for disjoint sets of 32 consecutive rows. Read both up and down once, hold the same CB fronts through all four projections and align a would-be wrap with a 15-tile skip. Six fewer matrix pairs at 1260 tiles per side, 2048 B per tile, save 30.966 MB per layer or 1.391 ms on a 128-token prefill at 512 GB/s. Also test one local packet per contiguous tile vs 64 face fragments. Compare against original outputs across TP ranks, including the partial-page path.

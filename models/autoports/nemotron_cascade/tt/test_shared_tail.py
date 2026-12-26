@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Compare cached shared weights and contiguous-row moves at all four shared wave counts."""
+
+import statistics
+import time
+
+import torch
+
+import ttnn
+
+from .layer import Weights, run, upload
+from .model import host_tensor, load_layer
+
+
+def test(mesh):
+    hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
+    weights = Weights()
+    out = upload(mesh, torch.zeros(4, 128, 2688), True)
+    meta = ttnn.to_device(host_tensor(mesh, torch.zeros(1, 32, dtype=torch.int32)), mesh)
+    timings = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
+    for i in (1, 8, 51):
+        layer = load_layer(mesh, weights, i, "E", 16)
+        x = upload(mesh, hidden[i].float().reshape(128, 2688), dtype=ttnn.float32)
+
+        def step(mask, stamps=None):
+            run(mesh, 32, x=x, output=out, metadata=meta, prompt_groups=True, shared_tail=mask, timing=stamps, **layer)
+
+        def read():
+            return torch.stack([ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(out)])
+
+        traces = []
+        try:
+            for n in (128, 97, 96, 65, 64, 33, 32, 1):
+                host = torch.zeros(1, 32, dtype=torch.int32)
+                host[0, 2] = n
+                ttnn.copy_host_to_device_tensor(host_tensor(mesh, host), meta)
+                for mask in range(4):
+                    step(mask, timings)
+                    actual = read()
+                    if not mask:
+                        assert torch.isfinite(actual).all() and actual.abs().sum() > 0
+                        expected = actual
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    stats = ttnn.to_torch(ttnn.get_device_tensors(timings)[0]).long()[0]
+                    assert int(stats[21] - stats[23]) == (2 * ((n - 1) // 32) if mask & 1 else 0)
+                    if n == 128:
+                        step(mask)
+                        ttnn.synchronize_device(mesh)
+                        tr = ttnn.begin_trace_capture(mesh, cq_id=0)
+                        try:
+                            step(mask)
+                        finally:
+                            ttnn.end_trace_capture(mesh, tr, cq_id=0)
+                        traces.append(tr)
+                    samples = []
+                    for _ in range(7 if n == 128 else 1):
+                        start = time.perf_counter()
+                        for t in range(6 if n == 128 else 1):
+                            ttnn.execute_trace(mesh, traces[mask], cq_id=0, blocking=False)
+                        ttnn.synchronize_device(mesh)
+                        samples.append((time.perf_counter() - start) * 1000 / (t + 1))
+                    torch.testing.assert_close(read(), expected, atol=0, rtol=0)
+                    if n == 128:
+                        print(
+                            "shared tail",
+                            i,
+                            mask,
+                            "slices",
+                            int(stats[21]),
+                            int(stats[23]),
+                            "ms",
+                            round(statistics.median(samples), 5),
+                            flush=True,
+                        )
+                print("equal", i, n, flush=True)
+        finally:
+            for trace in traces:
+                ttnn.release_trace(mesh, trace)
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(4)
+    dev = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+        l1_small_size=24576,
+        trace_region_size=16000000,
+    )
+    try:
+        test(dev)
+    finally:
+        ttnn.close_mesh_device(dev)

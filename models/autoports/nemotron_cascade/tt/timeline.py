@@ -187,12 +187,12 @@ class Timeline:
             # T256 and up have one independent tile per record. T128 shares
             # token rows and records the number of slices separately.
             count = 20 if size > 128 else 21
-            for key in (count, 22, 23, 24) if size > 128 else (count, 22):
+            for key in (count, 22, 23, 24):
                 assert ranks[:, 0, key].unique().numel() == 1
             ids.append(int(ranks[0, 0, 22]))
             slices.append(int(ranks[0, 0, count]))
-            up_slices.append(int(ranks[0, 0, 24]) if size > 128 else slices[-1])
-            down_slices.append(int(ranks[0, 0, 23]) if size > 128 else slices[-1])
+            up_slices.append(int(ranks[0, 0, 24]))
+            down_slices.append(int(ranks[0, 0, 23]))
             totals.append((ranks[:, :84, 1:6] - ranks[:, :84, :5]) % 2**32)
         assert all(6 <= n <= 128 and w >= n + 2 for n, w in zip(ids, slices))
         assert all(u + 2 <= d <= n for u, d, n in zip(ids, down_slices, slices, strict=True))
