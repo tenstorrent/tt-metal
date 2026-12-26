@@ -375,6 +375,8 @@ def texts(layers, ram, long):
             return kl, top1, pos
 
         res = {names[u]: score(names[u], g[u], *at[u], got[u]) for u in range(len(names))}
+        if os.environ.get("HY41_SAVE"):  # per position, to compare two builds in pairs (tools/paired_kl.py)
+            np.savez(os.environ["HY41_SAVE"], **{f"{n}_{k}": v for n, r in res.items() for k, v in zip(("kl", "top1", "pos"), r)})
         # the bounds hold for the served model's own replies together; the other texts are reported beside them
         kl, top1, pos = (np.concatenate(x) for x in zip(*[v for n, v in res.items() if n.startswith("own_")]))
         check("own_* together: KL mean at most 0.020, top-1 at least 95.0", kl.mean() <= 0.020 and top1.mean() >= 0.95, str(metrics.summary(kl, top1)))

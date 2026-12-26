@@ -246,7 +246,7 @@ that. Behind the last
 expert it costs the experts' item 8 of the 20 us, so 0.02 ms are left at 32K (0.035 at 4K, none at 128K, 0.10 at 1M, one run each).
 Not the default: it would take the same bank time as the guesses, and they are worth more.
 
-**The latency chain: where its time goes, and what is built for it** (times: log 1226_023239_dec16; HY41_SUM is off by default).
+**The latency chain: where its time goes, and what is built for it** (times: log 1226_023239_dec16; HY41_SUM=1 is the default since cc512c24067, measured below).
 The exchanges between the chips are not what is slow in the tail, the owners' sums are. An owner adds 32 half tiles per half tile of result (10 for the
 up projection) in fp32 on the SFPU: 4 KB to DEST, then a chain of dependent additions, about 105 cycles per half tile, one after the other.
 
@@ -258,7 +258,7 @@ up projection) in fp32 on the SFPU: 4 KB to DEST, then a chain of dependent addi
 | o's parts from the W cores: the last one arrives so long after the last product | 10.5 | about 3 | all 32 cores send to the same 4 owners at a time, 196 KB into each at 64 B per cycle = 2.3 us per group, and the matmul needs 2.0: in bf16 half of that (HY41_SUM=2) |
 | 16 best of 512 | 7.1 | 5.8 | the heap built with -O2 (counted instructions, with a model that gives 7.2 for the form before) |
 
-Together per step, if they add up on the critical path: HY41_SUM=1 42 x 5.5 + 41 x 3.4 us = 0.37 ms, HY41_SUM=2 42 x 7.5 us = 0.31 ms more, the heap 0.05 ms.
+Estimate per step, if they add up on the critical path: HY41_SUM=1 42 x 5.5 + 41 x 3.4 us = 0.37 ms, HY41_SUM=2 42 x 7.5 us = 0.31 ms more, the heap 0.05 ms.
 Accuracy on the host (reason, layers 2 / 5, 16 rows, o over the four chips against fp32): now 1.26e-3 / 1.61e-3, TF32 1.26e-3 / 1.62e-3, bf16 parts 1.61e-3 / 2.16e-3.
 Dropped before building: a threshold for the 16 best from the step before (golden scores: missed in 4-36 % of the steps, and 110-340 of 512 scores
 pass it), and collecting with rare cuts instead of a heap (exact, but about twice the heap's time).
@@ -328,7 +328,7 @@ Evidence, layer 1, mixed4k (1226_135514), the model computed on the host from th
 An error of 0.16 in a score is 1 % in its exponential, so it shows where one token carries most of a head's sum (position 1891, head 16: 80 %). In o it mostly cancels (3.9e-3 there), as
 sum and divisor carry the same factor.
 
-`HY41_ROT=4` (u_att_c.hpp, default 1): the rotary tiles in 4 passes, pass p with the query's places p, p + 4, .. and zeros elsewhere, so 2 products share a lane instead of 8. Other
+`HY41_ROT=4` (u_att_c.hpp, the default since cc512c24067; 1 is as before): the rotary tiles in 4 passes, pass p with the query's places p, p + 4, .. and zeros elsewhere, so 2 products share a lane instead of 8. Other
 orders by the model, rms of the score on layer 1: 2 passes 0.032, 4 passes 0.020, 8 passes 0.011; the two sources swapped 0.044; the places sorted by size 0.033.
 
 Measured from 3bb4a6dbce4, mixed4k, 32 rows x 32 heads, against fp64 on the device's own query, groups and row:
@@ -341,9 +341,23 @@ Measured from 3bb4a6dbce4, mixed4k, 32 rows x 32 heads, against fp64 on the devi
 | layer 5, 1 pass | 4.3e-3 | 0 | 0 | 3.2e-3 | 2.5e-3 | 1226_135510 |
 | layer 5, 4 passes | 4.2e-3 | 0 | 0 | 2.8e-3 | 2.5e-3 | 1226_144104 |
 
-Against the fp32 reference o does not get better (layer 1 7.8e-3 to 8.2e-3, layer 5 7.6e-3 to 7.7e-3): the rounding of the inputs is larger than this effect. Time per step and the
-texts are not measured yet, so the default stays 1. The split query has no L1 of its own: it stands in UOB, which the same kernel fills after the last score. The default's
+Against the fp32 reference o does not get better (layer 1 7.8e-3 to 8.2e-3, layer 5 7.6e-3 to 7.7e-3): the rounding of the inputs is larger than this effect. The split query has no L1 of its own: it stands in UOB, which the same kernel fills after the last score. The default's
 code changed too in 3bb4a6dbce4 (shared functions, for room in the kernel config buffer); all its words of query, exponentials, sums and parts on layer 1 are equal to those before.
+
+### HY41_ROT, HY41_SUM and the ring split: time per step and decision
+`test_step16.py 0-41 speed` from 3d77ca4766d, the same step 96 times, ms, difference from the default of that commit (ROT=1, SUM=0, rings 38,16):
+
+| | 4K | 32K | 128K | 1M | log | decision |
+|---|---|---|---|---|---|---|
+| default then | 23.565 | 21.679 | 22.519 | 33.060 | 1226_151540 | |
+| HY41_ROT=4 | +0.020 | +0.049 | +0.020 | +0.139 | 1226_151545 | default, **over its limit at 1M** |
+| HY41_SUM=1 | -0.281 | -0.403 | -0.311 | -0.437 | 1226_151549 | default (asked for: 0.15) |
+| HY41_SUM=2 | -0.393 | -0.508 | -0.539 | -0.582 | 1226_151553 | removed: 0.11, 0.11, 0.23, 0.15 beyond SUM=1, asked for: 0.2 |
+| rings 30,24 | +0.017 | +0.004 | +0.016 | -0.005 | 1226_151556 | no gain; equal checksums, so this is also how far two runs differ |
+
+HY41_ROT=4 costs more than its limit of 0.1 ms per step at 1M (0.139). The limit named no length, so it is not kept there. The main session accepted that knowingly on 2026-12-26: 16
+users at 1M at once do not fit in the pool, ROT=4 and SUM=1 together are expected to be faster than before at 1M too (sum of the two rows; the combination itself is still to be timed),
+and it brings layer 1's failing check under its limit.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
