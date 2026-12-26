@@ -8,6 +8,8 @@ Code here, data in `/home/ttuser/bringup-hy41-opus56/work/goldens/<text>/` (`HY_
 | `check_hf.py` | proof against HF's classes (runs in `ref/venv` with the PR tree, see its docstring) |
 | `texts.py` | the fixed texts: tokens, roles, masks |
 | `make_goldens.py` | `short` (resid, stages, logits), `long` (32768 + 384, resumable), `ids` (token files, see below) |
+| `own_texts.py` | token files for `make_goldens.py ids` from the eval proxy's log: one-turn replies, agent conversations, the 131072 text |
+| `sampled.py` | were the served tokens drawn from the fp32 distribution at the serving temperature |
 | `goldens.py` | loader: `Golden("reason").stage(1, "top_ids")` |
 | `metrics.py` | KL(ref \|\| test) mean/p95, top-1, per position bucket |
 | `quant_sim.py` | simulated bfp8/bfp4 weights, `--selftest` against tt_metal's packer rules |
@@ -37,6 +39,41 @@ predicts token i + 1. The texts are written by hand or are repo files; they are 
 - Checked with the first 900 tokens of `reason` and 700 of `code`, killed at layer 24 and resumed, against the short goldens: `code`
   KL at most 2e-11. `reason` KL at most 1.3e-3 and 1 of 714 argmaxes differs: at layer 15, position 416 the 16th and 17th experts score
   0.173274353 and 0.173274338, one fp32 step apart, and the pick depends on the batch. Expect such ties in any comparison of two runs.
+
+## The served model's own replies: `own_*`
+From GPQA-10, run `gpqa10_a` (server build 2daf31a9dd6, thinking on, temperature 0.9, top_p 1), made with `own_texts.py reply`:
+
+| Text | Item | Subject | Tokens | The model's | Of them past 2048 | Reply tokens here / served |
+|---|---|---|---|---|---|---|
+| `own_chem` | recZbxrocrxh9YENH | chemistry | 4237 | 4046 | 2188 | 4046 / 4070 |
+| `own_quantum` | recN4DY9Q5V03glmQ, first 4096 | physics | 4096 | 3908 | 2047 | 7983 / 8037 (whole reply) |
+| `own_phys` | recLB0EkQ54bYVhnd | physics | 2238 | 2023 | 189 | 2023 / 2043 |
+| `own_bio` | recafnH3RRnMBXEb1 | biology | 1479 | 1211 | 0 | 1211 / 1215 |
+
+- That log has no token ids, so the text was tokenised again. Prompts have the served length and everything decodes to the same text, but the
+  replies are 0.3 to 1% shorter: the model did not always split words as the tokeniser does. These are not exactly the served ids. Logs from
+  ea23d9d55b2 on have the ids, and `own_texts.py` uses them.
+- Not for calibration: these four items, whole replies. Free for it from this run: recE2ihVfqEK4R9d0, recSBcGLPatKb3Ygu, recv7GsQg3f0fvB1f,
+  recrHBEJJoDTV05JR, recZt4x514UQNnsgy, recZWeueB7lSPR6wN (77293 served tokens, 88% of them from the last two).
+- Simulated device weights (variant A: bfp8, experts bfp4, router bf16; the rest fp32), the model's tokens only:
+
+| Text | n | KL mean | KL p95 | Top-1 % |
+|---|---|---|---|---|
+| `own_chem` | 4046 | 0.0143 | 0.056 | 95.80 |
+| `own_quantum` | 3908 | 0.0181 | 0.074 | 95.19 |
+| `own_phys` | 2023 | 0.0121 | 0.056 | 96.74 |
+| `own_bio` | 1211 | 0.0296 | 0.142 | 94.63 |
+| all | 11188 | 0.0169 | 0.069 | 95.63 |
+| all before / from position 2048 | 6764 / 4424 | 0.0178 / 0.0155 | 0.075 / 0.060 | 95.73 / 95.48 |
+
+  The hand-written texts give 0.0106 / 0.057 / 97.02, so they understated the cost of the formats. 1% of the positions hold 24% of the sum.
+- `sampled.py`: the served tokens are 0.032 +- 0.008 nats more surprising under fp32 at 0.9 than tokens drawn from it (z +4.0); they look like
+  temperature 0.94. The formats explain part: variant A predicts them 0.014 nats better than fp32 (at temperature 1). The rest is about 2
+  standard errors and may come from tokenising again. Not a proven fault of the sampler; repeat it on replies with served ids.
+
+`own_texts.py session LOG NAME=ITEM --total 33152` makes the 32K text from an agent's conversation; turns that no logged reply matches stay
+unmasked. `own_texts.py prompt own_131k` has written `<work>/own/own_131k_prompt.json` (130432 tokens of repository files and a question);
+`own_texts.py ask own_131k` sends it to the server and keeps the ids of the reply of at most 640 tokens. Neither text exists yet.
 
 ## Stage tensors (H = 32 heads in sparse layers, 64 in sliding ones; G = ceil(T / 4) groups)
 | Name | Shape | Value |
@@ -95,8 +132,9 @@ predicts token i + 1. The texts are written by hand or are repo files; they are 
   By part: experts 1438 s, sparse attention 1438 s, attention projections 625 s, sliding attention 679 s. Peak RSS 13.7 GB.
 - The fp32 model at the last 640 positions of `long32k`: top-1 61.7%, NLL 1.45 on 639 of the assistant's tokens. That answer was written by
   hand, so these numbers describe the text, not a defect.
-- 131072 tokens, extrapolated: 3 to 4 h on an idle host, 7 to 10 h beside other jobs; about 25 GB RSS. The spread comes from how many
-  groups 128 neighbouring queries select together (72% of the prefix at 32K).
+- 131072 tokens, 6 threads on 3 cores: 7 to 9 h. Everything but the sparse attention 3.2 h (scaled from `own_*`), sparse attention 3.5 to 5.5 h
+  (5.2 M query-key pairs/s measured on 131072 keys; 72% to 100% of the 103 G pairs, 72% is the share at 32K). On all 8 cores, idle: 4 to 5 h.
+  Peak RSS about 31 GB: 8.0 / 9.9 / 13.7 GB at 1.6K / 12K / 33K tokens lie on a line. Disk: 3 GB, and 6.4 GB for the state while it runs.
 
 ## GPTQ rounding of the experts (`gptq.py`, `gptq.cpp`, `calib_texts.py`): gate missed, not in use
 Gate: relative error of `moe_sum` on the golden stages at most 0.6x of plain bfp4. Error at the assistant's (hand-written) tokens:
