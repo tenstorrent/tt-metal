@@ -372,3 +372,16 @@ retained even when later checks succeed.
   one-chunk prompt the final draw or logits transfer is synchronous.
   For longer requests earlier chunks may overlap host processing. Loopback
   and the counter-enabled reload fixture passed.
+* 03:52:35–03:52:56, 2964e051829, scatter and fused histogram tests.
+  Device 0.006 h, 0.313 h elapsed since work began including the server
+  queue. The 3 multicast stages on the B1 root went from 340,490 cycles
+  combined to 26,069 by sending each bin only to its reducing core.
+  With owner-only transfer, banked lookup and singleton shortcut, B1
+  stochastic replay was 162.91/164.31 µs before folding in histogram 1,
+  then 152.97/151.37 µs after, against 408.89 µs. B16 stochastic took
+  1,443.26/1,521.57 then 1,395.77/1,518.21 µs against 2,577.84/2,447.68.
+  Singleton B1 took 90.24 then 80.26 µs. Both modes passed activity,
+  padding, reload, uniform boundary, tied logits, seed and owner tests
+  at all four ranks. Promote all four optimizations together, reducing
+  the sampler inbox reservation by 48 KiB per worker and predicting
+  182–185 tokens/s if the measured decode time drops by 0.27–0.34 ms.

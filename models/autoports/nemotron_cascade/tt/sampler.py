@@ -61,10 +61,10 @@ class Sampler:
         *,
         shard_vocab=True,
         profile=False,
-        fast_peak=False,
-        owner_only=False,
-        bank_lut=False,
-        histogram="multicast",
+        fast_peak=True,
+        owner_only=True,
+        bank_lut=True,
+        histogram="fused",
     ):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
@@ -284,10 +284,10 @@ def probe(
     repeat=False,
     shard_vocab=True,
     profile=False,
-    fast_peak=False,
-    owner_only=False,
-    bank_lut=False,
-    histogram="multicast",
+    fast_peak=True,
+    owner_only=True,
+    bank_lut=True,
+    histogram="fused",
 ):
     sampler = Sampler(
         mesh,
@@ -477,10 +477,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard-vocab", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--fast-peak", action="store_true")
-    parser.add_argument("--owner-only", action="store_true")
-    parser.add_argument("--bank-lut", action="store_true")
-    parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="multicast")
+    parser.add_argument("--fast-peak", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--owner-only", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--bank-lut", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="fused")
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
