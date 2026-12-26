@@ -78,10 +78,14 @@ class Rig:
         D.l1_sharded(self.mesh, self.all, torch.cat([i32(pos), torch.zeros(16, dtype=torch.int32), torch.full((16,), 77, dtype=torch.int32)]).expand(1, len(self.all), 1, 48), ttnn.uint32, into=self.pos)
         D.l1_sharded(self.mesh, [D.HUBS[1]], torch.cat([i32(npos), i32(lead)]).reshape(1, 1, 1, 32), ttnn.uint32, into=self.state)
         rec = torch.zeros(1, 1, 1, 128, dtype=torch.int32); rec[..., 32:48] = i32(npos); rec[..., 48:64] = i32(tok)
-        D.l1_sharded(self.mesh, [DR.WALK], rec, ttnn.uint32, into=self.record)
+        self.rec = rec; self.load_record()
         T = torch.stack(taps).reshape(16, 5, 26, 256).permute(2, 1, 0, 3).reshape(1, 26, 80, 256)
         D.l1_sharded(self.mesh, self.st, T, ttnn.bfloat16, ttnn.Tile((16, 32)), into=self.taps)
         self.starts, self.lead, self.n = starts, lead, n
+
+    def load_record(self):
+        """a launch puts its drafts where it found the mask tokens"""
+        D.l1_sharded(self.mesh, [DR.WALK], self.rec, ttnn.uint32, into=self.record)
 
     def stored(self, l, x):
         """per group: k, v [4 chips, accepted rows, 128] as the cache holds them now"""
@@ -184,7 +188,7 @@ if __name__ == "__main__":
             for c in cfgs:
                 rig.load(g, ctx, feats, "A" not in c); dr = prog[c]; dr.set_starts(rig.starts)
                 for _ in range(2):  # the second launch checks what a launch leaves behind
-                    dr.run(); ttnn.synchronize_device(mesh)
+                    rig.load_record(); dr.run(); ttnn.synchronize_device(mesh)
                 print(f"OUT {case} {c}: groups {g['groups'].tolist()}, ring {dr.ring >> 10} KB of {dr.room >> 10}", flush=True); check(rig, dr, c, g, ctx)
     finally:
         close_mesh(mesh)
