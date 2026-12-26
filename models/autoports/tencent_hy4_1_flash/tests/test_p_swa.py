@@ -104,7 +104,7 @@ def main(layer, T, start, end, text, reps):
                         mem[c, i, at : at + 1024] = tl[seg][r, hf // 32 + (c * 128 if seg == "gate" else 0)].view(np.uint32)
         st = D.Stage(m, size)
         t = dict(w=D.dram(m, swa.weights(src, layer), swa.WPAGE), const=D.dram(m, swa.constants(w("q_a_layernorm.weight"), w("kv_a_layernorm.weight"), w("learnable_sink_param")), swa.CPAGE),
-                 rope=D.dram(m, np.repeat(swa.rope_table(start, T)[None], 4, 0), swa.KRPAGE), ring=D.dram(m, np.repeat(ring_pages(ring.reshape(-1, 1024, 640)).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE))  # fmt: skip
+                 rope=D.dram(m, np.repeat(swa.rope_table(start, T)[None], 4, 0), swa.KRPAGE), ring=D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE))  # fmt: skip
         z = lambda pages, page: ttnn.from_torch(torch.zeros((1, 1, pages, page // 4), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=m, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(m))
         t.update(qa=z(R, swa.QPAGE), lat=z(R + 16, swa.LPAGE), kr=z(R + 16, swa.KRPAGE), gate=z(R * 16, swa.OPAGE), out=z(R * 8, swa.OPAGE))
         times = []
@@ -118,7 +118,7 @@ def main(layer, T, start, end, text, reps):
             times.append(((sb[..., 6].max(1) - t0[:, 0, 0]) / 1350).max())
             if k + 1 < reps:  # the ring as before
                 ttnn.deallocate(t["ring"])
-                t["ring"] = D.dram(m, np.repeat(ring_pages(ring.reshape(-1, 1024, 640)).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE)
+                t["ring"] = D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE)
         after = np.stack([ttnn.to_torch(a).numpy().reshape(6 * 32, -1) for a in ttnn.get_device_tensors(t["ring"])]).astype(np.int64).astype(np.uint32)
     ok = []
     # output

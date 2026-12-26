@@ -8,11 +8,14 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 namespace ckernel::sfpu {
 using namespace sfpi;
+inline void next_tile() {  // 64 rows of DEST
+    for (int i = 0; i < 8; ++i) TTI_INCRWC(p_setrwc::CR_D, 8, 0, 0);
+}
 #define TILES(name, body, n)                                      \
     inline void name() {                                          \
         for (int t = 0; t < n; ++t) {                             \
             each<body>(std::make_integer_sequence<int, 32>{});    \
-            dst_reg += 32;                                        \
+            next_tile();                                          \
         }                                                         \
     }
 template <template <int> class F, int... p>
@@ -76,18 +79,17 @@ template <int g> struct squares_ { RUN {
 } };
 PLANES(squares, squares_, 8)
 // tile 0 = the sums -> 1 / rms; rows from `n` on: 0
-template <int D>
-inline void inverse_rms(int n) {
-    for (int g = 0; g < 8; ++g) {
-        vFloat s = rsqrt(vFloat(dst_reg[0]) * (1.0f / D) + 1e-5f);
+template <int D, int... g>
+inline void inverse_rms(int n, std::integer_sequence<int, g...>) {
+    (([&]() __attribute__((always_inline)) {
+        vFloat s = rsqrt(vFloat(dst_reg[plane_of(g)]) * (1.0f / D) + 1e-5f);
         v_if((vConstTileId >> 4) >= n - 4 * g) { s = 0.0f; }
         v_endif;
-        dst_reg[0] = s;
-        dst_reg += g == 3 ? 10 : 2;
-    }
+        dst_reg[plane_of(g)] = s;
+    }()), ...);
 }
-inline void inverse_rms_q(int n) { inverse_rms<1024>(n); }
-inline void inverse_rms_k(int n) { inverse_rms<512>(n); }
+inline void inverse_rms_q(int n) { inverse_rms<1024>(n, std::make_integer_sequence<int, 8>{}); }
+inline void inverse_rms_k(int n) { inverse_rms<512>(n, std::make_integer_sequence<int, 8>{}); }
 // tiles 0, 1 times tile 3 (1 / rms) times the weights of tile 2: plane 4 t + quarter of columns, t = tile % 8
 template <int p, int T, int K>
 sfpi_inline void scale_plane() {
@@ -180,7 +182,7 @@ inline void exps(uint32_t n, uint32_t lo, uint32_t hi) {
         if (t == lo) exp_tile<1>(S{});
         else if (t == hi) exp_tile<2>(S{});
         else exp_tile<0>(S{});
-        dst_reg += 32;
+        next_tile();
     }
 }
 // tile 3 = the row sums in all columns, tiles 0-2 gates -> gate / (sum + bias)
