@@ -807,6 +807,129 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     assert reuse_bad.ok is False and "leaked tensor from first job" in reuse_bad.detail
     assert events[-2:] == ["cleanup:2", "release"]
 
+    # Specialized trainer that only fires on_step_end (no on_after_forward) with a mapping loss also works.
+    seen_errors.clear()
+
+    class StepEndOnlyJob(FakeJob):
+        def train(self):
+            try:
+                for cb in self.callbacks:
+                    cb.on_step_end(self, 1, {"train_loss": 0.75})
+            except BaseException as exc:
+                seen_errors.append(type(exc))
+                for cb in self.callbacks:
+                    cb.on_train_error(self, exc)
+                raise
+
+    monkeypatch.setattr("ttml.jobs.job.TrainingJob", StepEndOnlyJob)
+    step_only = _by_name(verify_model(hf_dir, max_sequence_length=32, check_reuse=True))
+    reuse_step = step_only["back-to-back TrainingJob runs release the device cleanly"]
+    assert reuse_step.ok is True and "loss 0.7500" in reuse_step.detail and seen_errors == [_AbortStep]
+
+
+def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_multidevice_logits(
+    hf_dir, registries, monkeypatch
+):
+    """Verify check_model_options in presets_apply, explicit empty options: {} in tensor_parallel, empty lora_targets
+    with covering lora presets, and multi-device _logits gather + reset_graph."""
+    import ttml
+    import ttml.sharding as sharding_mod
+    from ttml.jobs.model import HfModelProvider
+    from ttml.jobs.verify import _logits
+
+    # 1. presets_apply calls check_model_options so an unregistered provider in a covering non-TP preset fails.
+    register_preset(
+        {
+            "preset": {
+                "name": "tiny/bad-prov",
+                "models": [str(hf_dir)],
+                "device_type": "p150",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"model": {"provider": "unregistered_prov_xyz"}}},
+        }
+    )
+    bad_prov = _by_name(verify_model(hf_dir, model_provider="hf", max_sequence_length=32))
+    assert bad_prov["its presets apply to a job"].ok is False
+    assert "unregistered_prov_xyz" in bad_prov["its presets apply to a job"].detail
+
+    # 2. tensor_parallel respects explicit empty options: {} instead of inheriting provider_options, and
+    #    presets_apply succeeds with lora_targets=() even when covering presets have method="lora".
+    tp_seen_opts: list[dict] = []
+
+    class _RecordingProvider(HfModelProvider):
+        def __init__(self, settings, mesh):
+            if mesh.tensor_parallel:
+                tp_seen_opts.append(dict(settings.options))
+            super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
+
+    register_model_provider("rec_tp_prov", _RecordingProvider)
+    presets_mod = importlib.import_module("ttml.jobs.presets")
+    presets_mod._PRESETS.pop("tiny/bad-prov", None)
+    register_preset(
+        {
+            "preset": {
+                "name": "rec/p150-lora",
+                "models": [str(hf_dir)],
+                "device_type": "p150",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"model": {"provider": "rec_tp_prov", "options": {"k": "v"}}}},
+        }
+    )
+    register_preset(
+        {
+            "preset": {
+                "name": "rec/tp-empty-opts",
+                "models": [str(hf_dir)],
+                "device_type": "p300",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 2], "enable_tp": True},
+            "training_config": {"sft_config": {"model": {"provider": "rec_tp_prov", "options": {}}}},
+        }
+    )
+    tp_checks = _by_name(verify_model(hf_dir, preset="rec/p150-lora", lora_targets=(), max_sequence_length=32))
+    assert tp_checks["the presets' tensor-parallel splits"].ok is True
+    assert tp_checks["its presets apply to a job"].ok is True, tp_checks["its presets apply to a job"]
+    assert tp_seen_opts == [{}], f"expected explicit empty options {{}}, got {tp_seen_opts}"
+
+    # 3. Multi-device _logits calls Sharding.from_tensor(logits).gather(..., verify_replicas=True) and resets graph.
+    reset_calls: list[int] = []
+    gather_calls: list[bool] = []
+    fake_out = np.arange(8, dtype=np.float32).reshape(1, 1, 2, 4)
+
+    class _FakeSharding:
+        def gather(self, _tensor, *, verify_replicas=False):
+            gather_calls.append(verify_replicas)
+            return fake_out
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ttml.autograd.Tensor, "from_numpy", staticmethod(lambda arr, *_a, **_kw: arr))
+        mp.setattr("ttml.common.utils.build_causal_mask", lambda _n, device=True: None)
+        mp.setattr(
+            ttml.autograd.AutoContext,
+            "get_instance",
+            lambda: SimpleNamespace(
+                get_gradient_mode=lambda: None,
+                set_gradient_mode=lambda _m: None,
+                reset_graph=lambda: reset_calls.append(1),
+            ),
+        )
+        mp.setattr(sharding_mod.Sharding, "from_tensor", classmethod(lambda cls, _t: _FakeSharding()))
+        out = _logits(
+            lambda _t, _m: object(),
+            np.array([1, 2], dtype=np.int64),
+            SimpleNamespace(mesh=SimpleNamespace(shape=(1, 2))),
+        )
+    assert gather_calls == [True] and reset_calls == [1]
+    np.testing.assert_array_equal(out, fake_out.reshape(2, 4))
+
 
 @pytest.mark.requires_device
 def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path, registries, release_metal_env):

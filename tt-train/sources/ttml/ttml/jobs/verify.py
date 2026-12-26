@@ -320,7 +320,8 @@ def verify_model(
             tp_mesh = plan_mesh(tp_device)
             p_tf = p.config.get("transformer_config") or {}
             p_provider = p.model_provider or provider_name
-            if p.model_options:
+            preset_model = ((p.config.get("training_config") or {}).get("sft_config") or {}).get("model") or {}
+            if "options" in preset_model:
                 p_options = _thaw(p.model_options)
             elif p.model_provider is None or p.model_provider == provider_name:
                 p_options = _thaw(provider_options)
@@ -358,7 +359,7 @@ def verify_model(
                     model_block["options"] = _thaw(provider_options)
                 sft["model"] = model_block
             if p.method == "lora":
-                sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets)}
+                sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets) or ["q_proj"]}
             optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in p.optimizer}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.
             for source in dict.fromkeys([model_name, source_dir] if p.hf_config else [model_name]):
@@ -375,6 +376,7 @@ def verify_model(
                 settings = read_config(apply_preset(p, job))
                 check_optimizer(settings.optimizer)
                 check_sft(settings)
+                check_model_options(settings.model)
         return ", ".join(p.name for p in covering)
 
     _run(checks, "its presets apply to a job", presets_apply)
@@ -645,7 +647,7 @@ def _device_checks(
 
 
 class _AbortStep(Exception):
-    """Sentinel raised inside ``on_after_forward`` to test mid-step failure recovery."""
+    """Sentinel raised inside ``on_after_forward`` or ``on_step_end`` to test mid-step failure recovery."""
 
 
 def _synthetic_dataset(source_dir: str, max_sequence_length: int, count: int) -> Any:
@@ -773,7 +775,7 @@ def _reuse_checks(
             except _AbortStep:
                 pass
             else:
-                raise AssertionError("the first job did not abort in on_after_forward")
+                raise AssertionError("the first job did not abort in on_after_forward or on_step_end")
             if probe.train_errors != 1:
                 raise AssertionError(f"expected 1 on_train_error callback, got {probe.train_errors}")
         finally:
