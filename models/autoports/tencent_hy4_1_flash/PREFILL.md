@@ -574,7 +574,7 @@ Expected from the branch: p_flay5's times of layer 2 against this profile, times
 75 ms for 41 layers, so 252 to 262 ms are expected for the chunk.
 Floors: tools/prefill_floor.py; for the choice of experts two instructions per key on 330 threads (5 us a layer). The sparse attention's
 floor is P5's, with the links: 0.46 ms a layer at position 0 (5.1 ms for 11 layers) and 0.79 from 2048 on (8.7 ms), DRAM not counted; the
-1.5 and 3.0 ms that stood here first were the FPU alone, for all 11 layers (0.14 and 0.27 a layer). The "about 1050" and "about 1300" us in
+1.5 and 3.0 ms that stood here first were the FPU alone, for all 11 layers (0.136 and 0.277 a layer: `parts(2048, pos)["attention"]` in the tool). The "about 1050" and "about 1300" us in
 the table of results are first estimates for the same chunks; 0.46 and 0.79 replace them. Alone it takes 6.7 to 6.9 ms a layer at 2048-4095.
 
 ### Experts at 2048 tokens: more room for the output does not help (p_finb1, probe 877e393d075, 26.12. 09:56)
