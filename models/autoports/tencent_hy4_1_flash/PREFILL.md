@@ -273,8 +273,11 @@ Probe (tests/test_p_draw.py: 78 cores draw at once, rows as in the stage beside 
 
 | Task counter on | Task numbers wrong | of | Row numbers wrong | of |
 |---|---|---|---|---|
-| worker 0, which draws too | 383 | 37,440,000 | 0 | 99,840,000 |
-| reader 0, which does not | 0 | 37,440,000 | 0 | 99,840,000 |
+| worker 0, which draws too | 383 + 1,103 | 149,760,000 | 0 | 399,360,000 |
+| reader 0, which does not | 0 | 149,760,000 | 0 | 399,360,000 |
+
+(Two runs, 20 and 60 rounds.) One fault per 101,000 draws in the old place, with more cores drawing at the same time than in the stage.
+Speed: 962 us at 128 tokens, 957 before.
 
 Fix. The counter is on reader 0. Atomics that a core with a counter whose answers are used can issue or receive while draws are under way:
 
