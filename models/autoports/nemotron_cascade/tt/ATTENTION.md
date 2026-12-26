@@ -532,3 +532,28 @@ Static verification 16:51:10–16:54:08 UTC (0.049 h) generated all five private
 The stock Blackhole SDPA correction applies `calculate_exponential_polynomial<true,4,false,4,true,0x3F80>` in `ckernel_sfpu_sdpa.h`. The constant term rounds to FP32 1.0000001192092896. If this value survives the FMA and store, the exact-factor detector cannot exploit stationary peaks, and bypassing a zero difference changes old results. In particular, bypassing only when *all* rows have zero difference could make a row's answer depend on a later row in its tile. A separate study replaces the full-page correction with the same accurate exponential used for scores. That makes an unchanged row receive the exact mathematical factor one whether any other row has a record or not. Check each optimizing path bit for bit against this new control and compare both controls against FP32 SDPA at actual projected rows, near the context limit, on split chunks and on tails. No relaxation of the original comparison. The 16-vector accurate exponential costs up to ~6 ms above the original eight-vector correction if run on every page and head. Running it for only changing heads could recover ~20–30 ms of the original 155.04 ms. Estimate 0.07 h implementation and 0.03 h testing.
 
 LLK inspection 16:52:13–16:52:48 UTC, implementation 16:55:38–16:56:22 (combined 0.022 h). Host-only generation accepted all seven kernel trees. Use `python -m models.autoports.nemotron_cascade.tt.test_attention_unity`. No path selected by the deployed model.
+
+### Post-fusion stage probes
+
+Run 845e86d6bb7 in `20261226-170251-845e86d6bb7`, 17:02:51–17:04:20 UTC (0.025 device hours, 0.727 h queued). The default mixer passed all six short hidden-state projections, the aligned and unaligned 128 and 1,024 splits, 18 dynamic-length cases including fallback cases, KV bit comparisons and the long-context FP32 sweep. At T1024 after 1,047,552 rows, `profile_attention_prefill --reps 1` gave the following medians in ms.
+
+| Configuration | Traced time | Saving vs baseline |
+|---|---:|---:|
+| Baseline | 155.176 | 0 |
+| Repeated baseline | 155.231 | −0.055 |
+| Resident KV | 155.034 | 0.142 |
+| Drain KV | 88.085 | 67.091 |
+| Minimal work | 2.126 | 153.050 |
+| Fill calibration | 160.053 | −4.877 |
+| Omit QK, retain handshakes | 151.483 | 3.693 |
+| Omit PV, fill four slots | 144.333 | 10.843 |
+| Omit exponential | 109.542 | 45.634 |
+| Omit centering | 140.520 | 14.656 |
+| Omit maximum | 147.138 | 8.038 |
+| Omit sum repacking | 153.062 | 2.114 |
+| Omit numerator correction | 128.287 | 26.889 |
+| Omit prior factor, fill one slot | 149.577 | 5.599 |
+
+The unchanged program measures only 0.14 ms slower than the resident control. QK now exposes 3.69 ms vs 14.45 ms of FPU work. The remaining visible costs include 45.63 ms of exponential work vs about 39.79 ms of SFPU issue for the 22-instruction loop, and 22.69 ms for maximum and centering together vs the 10.85 ms lower bound above. Estimates overlap.
+
+The same run next executed the isolated raw exponential test on 409,600 FP32 values. Production passed with 3.795e−8 maximum absolute error, 7.435e−8 relative error and zero BF16 differences. The alternate degree-five sequence failed the strict 1e−6 limit, maximum absolute 0.138002 and relative 0.195168, with 394,652 BF16 differences. Only synthetic raw values ran. The shell stopped before the unrelated conditional correction tests, which were queued separately. No approximation was promoted. At the negative endpoint x = −ln(2)/2, omitting the last multiply-add predicts expm1(x)/x = 0.845111 instead of exp(x) = 0.707107, precisely the observed absolute and relative maxima. Move the independent underflow bias between the final floating-point multiply-add and integer exponent addition, with unchanged operation count, coefficients and error bounds. Predicted gain over that failed sequence is zero cycles. Diagnosis and edit 17:04:27–17:06:32 UTC, 0.035 h against a 0.05 h estimate.

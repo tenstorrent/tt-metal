@@ -25,7 +25,6 @@ inline void pack_exp_four() {
         TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LCONST_neg1, p_sfpu::LREG1, p_sfpu::LREG2, 0);
         TTI_SFPSHFT(23, 0, p_sfpu::LREG1, 1);
         TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG0, p_sfpu::LREG3, 0);
-        TTI_SFPADDI(0x42ae, p_sfpu::LREG0, 0);
         TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG3, p_sfpu::LREG3, 0);
         if constexpr (degree5) {
             TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATA, 0x2042);
@@ -37,6 +36,9 @@ inline void pack_exp_four() {
         TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG6, p_sfpu::LREG2, 0);
         TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LCONST_1, p_sfpu::LREG2, 0);
         TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LCONST_1, p_sfpu::LREG2, 0);
+        // The integer adder needs the rounded result of the final
+        // multiply-add. Issue the lower-bound test's bias in between.
+        TTI_SFPADDI(0x42ae, p_sfpu::LREG0, 0);
         TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
         TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);
         TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
