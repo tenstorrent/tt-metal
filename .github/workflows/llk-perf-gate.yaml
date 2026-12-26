@@ -158,11 +158,11 @@ jobs:
           for GATE in pr nightly; do
             echo "$GATE=$(python3 -c 'import json,sys; print(json.dumps(json.load(open("tt_metal/tt-llk/perf/gate_policy.json"))[sys.argv[1]]))' "$GATE")" >> "$GITHUB_OUTPUT"
           done
+      # Only the approver list. The team check runs in the merge queue (merge-gate.yaml).
       - id: accept
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-          TEAM_TOKEN: ${{ secrets.CODEOWNERS_GROUP_ANALYSIS_PAT }}
         run: .github/scripts/llk-perf-regression-accepted.sh "${{ github.event.pull_request.number }}"
 
   llk-perf-gate:

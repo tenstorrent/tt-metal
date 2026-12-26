@@ -633,11 +633,18 @@ jobs:
         (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
       }}
     runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
     outputs:
       changed: ${{ steps.classify.outputs.changed }}
       # The gate's thresholds, for the compare job and for stage 2 in the Blackhole legs.
       thresholds: ${{ steps.policy.outputs.merge }}
+      # The approver list accepts the label.
       accepted: ${{ steps.accept.outputs.accepted }}
+      # Who set the label, for the team check. Empty when the label is missing or cannot count.
+      labeler-id: ${{ steps.accept.outputs.labeler-id }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
@@ -656,7 +663,6 @@ jobs:
         id: accept
         env:
           GH_TOKEN: ${{ github.token }}
-          TEAM_TOKEN: ${{ secrets.CODEOWNERS_GROUP_ANALYSIS_PAT }}
           HEAD_REF: ${{ github.event.merge_group.head_ref }}
         # The queue branch is gh-readonly-queue/<base>/pr-<number>-<sha>.
         run: .github/scripts/llk-perf-regression-accepted.sh "$(echo "$HEAD_REF" | sed -nE 's#.*/pr-([0-9]+)-[0-9a-f]+$#\1#p')"
@@ -670,6 +676,62 @@ jobs:
           CHANGED=$(git diff --name-only --diff-filter=ACMRT "$BASE" HEAD | .github/scripts/llk-perf-inputs-changed.sh)
           echo "LLK perf inputs changed in ${BASE}..$(git rev-parse HEAD): ${CHANGED}"
           echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
+
+  # Is the person who set the label in tenstorrent/regression-approve? The only job of this file
+  # that can sign in to OSPO's setup, which admits only merge_group and only this commit of the
+  # shared workflow. A check that fails leaves the decision to .github/llk-perf-approvers.
+  # It also runs when the list already accepts, on purpose: each run then shows that the team
+  # check works, before the list is removed. It does not run when the gate itself does not run.
+  llk-perf-merge-gate-team-check:
+    name: LLK perf merge gate (team check)
+    needs: [llk-perf-merge-gate-changes]
+    if: >-
+      ${{ github.event_name == 'merge_group'
+          && needs.llk-perf-merge-gate-changes.outputs.changed == 'true'
+          && needs.llk-perf-merge-gate-changes.outputs.labeler-id != '' }}
+    permissions:
+      id-token: write
+    uses: tenstorrent/.github/.github/workflows/org-member-check.yml@67d43b17311f35e9580c4d3425db119f1544a669 # org-member-check-v1.1.1
+    with:
+      role: org-member-check-mq
+      team: regression-approve
+    secrets:
+      user-id: ${{ needs.llk-perf-merge-gate-changes.outputs.labeler-id }}
+
+  # Only logs which source decided; llk-perf-merge-gate reads the two answers itself. The log is
+  # public: name no person here, and do not show the team answer when the list already accepts.
+  llk-perf-merge-gate-label:
+    name: LLK perf merge gate (label decision)
+    needs: [llk-perf-merge-gate-changes, llk-perf-merge-gate-team-check]
+    if: ${{ !cancelled() && needs.llk-perf-merge-gate-changes.outputs.labeler-id != '' }}
+    runs-on: ubuntu-slim
+    permissions: {}
+    steps:
+      - name: Log which source decided on the label
+        env:
+          IN_LIST: ${{ needs.llk-perf-merge-gate-changes.outputs.accepted }}
+          TEAM_RESULT: ${{ needs.llk-perf-merge-gate-team-check.result }}
+          TEAM_ANSWERED: ${{ needs.llk-perf-merge-gate-team-check.outputs.team-member != '' }}
+          TEAM_ACCEPTS: >-
+            ${{ needs.llk-perf-merge-gate-changes.outputs.accepted != 'true'
+                && needs.llk-perf-merge-gate-team-check.outputs.team-member == 'true' }}
+        run: |
+          if [ "$TEAM_ANSWERED" = true ]; then
+            TEAM="gave an answer"
+          elif [ "$TEAM_RESULT" = skipped ]; then
+            TEAM="did not run"
+          else
+            TEAM="failed (no answer, job result: ${TEAM_RESULT})"
+          fi
+          if [ "$IN_LIST" = true ]; then
+            echo "::notice::Label accepted by .github/llk-perf-approvers. The team check ${TEAM}; it was not needed."
+          elif [ "$TEAM_ACCEPTS" = true ]; then
+            echo "::notice::Label accepted by the tenstorrent/regression-approve team check."
+          else
+            # One text for "refused" and for "no answer": the changes job names the person, so this
+            # line must not say which one it was. The team check job shows if it failed.
+            echo "::notice::Label not accepted by .github/llk-perf-approvers or by the tenstorrent/regression-approve team check."
+          fi
 
   llk-perf-merge-gate-measure:
     name: LLK perf merge gate (measure)
@@ -693,7 +755,8 @@ jobs:
 
   llk-perf-merge-gate:
     name: LLK perf merge gate (${{ matrix.arch }})
-    needs: [llk-perf-merge-gate-changes, llk-perf-merge-gate-measure]
+    needs: [llk-perf-merge-gate-changes, llk-perf-merge-gate-team-check, llk-perf-merge-gate-measure]
+    # always(): a team check that failed or was skipped must not skip the gate.
     if: always() && !cancelled() && needs.llk-perf-merge-gate-changes.outputs.changed == 'true'
     strategy:
       fail-fast: false
@@ -703,7 +766,8 @@ jobs:
     with:
       arch: ${{ matrix.arch }}
       gate_name: >-
-        ${{ needs.llk-perf-merge-gate-changes.outputs.accepted == 'true'
+        ${{ (needs.llk-perf-merge-gate-changes.outputs.accepted == 'true'
+             || needs.llk-perf-merge-gate-team-check.outputs.team-member == 'true')
             && 'LLK perf merge gate (regression accepted with the llk-perf-accept-regression label)'
             || 'LLK perf merge gate' }}
       baseline_pipeline: merge_baseline
@@ -721,9 +785,10 @@ jobs:
       stage2_baseline_artifact: llk-perf-stage2-baseline
       # A measurement that did not complete, a missing baseline or a comparison that did not finish
       # fails the job, and blocks the merge. On Blackhole, so does a regression stage 2 confirms,
-      # unless a member of tenstorrent/regression-approve, not the PR author, gave the PR the
-      # llk-perf-accept-regression label (.github/scripts/llk-perf-regression-accepted.sh).
-      fail_on_regression: ${{ matrix.arch == 'blackhole' && needs.llk-perf-merge-gate-changes.outputs.accepted != 'true' }}
+      # unless a member of tenstorrent/regression-approve or a person in .github/llk-perf-approvers,
+      # not the PR author, gave the PR the llk-perf-accept-regression label
+      # (.github/scripts/llk-perf-regression-accepted.sh). Without a team answer, only the list counts.
+      fail_on_regression: ${{ matrix.arch == 'blackhole' && needs.llk-perf-merge-gate-changes.outputs.accepted != 'true' && needs.llk-perf-merge-gate-team-check.outputs.team-member != 'true' }}
       fail_without_baseline: true
       # llk-perf-merge-gate-notify posts one message for both arches, so each arch does not post.
       slack: false
@@ -882,6 +947,7 @@ jobs:
     # changed) is OK. The changes job is there too: when it fails, the gate skips.
     # llk-perf-merge-gate-measure is not: the gate already fails on a measuring leg that did not
     # complete, and a failed warehouse upload or report-only stage 2 must not block.
+    # llk-perf-merge-gate-team-check is left out on purpose: its failure must not block a merge.
     needs: [static-checks, docker-images, find-changes, build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, ttnn-smoke-tests, ttnn-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, train-merge-gate-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate-measure, llk-perf-merge-gate]
     runs-on: ubuntu-slim
     steps:
