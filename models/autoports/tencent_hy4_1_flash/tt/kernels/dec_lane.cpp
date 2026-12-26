@@ -62,6 +62,7 @@ void kernel_main() {
             continue;
         }
         if (kind == ENG) {
+            wait_for(B + S_O, own + 5 * OWNERS / LANES);  // the owners send all five at once: 24 counts may be 5 owners' packets
             for (uint32_t m = 0; m < 5; ++m) {
 #if SEND
                 exchange(OWNERS / LANES, 128);
