@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3-Flash vision tower (HF ``Glm5NextVisionModel``) on one chip.
+"""GLM-5.3-Flash vision tower (HF ``Glm5NextVisionModel``) on one chip. GLM-5.4's (HF ``GlmLoopVisionModel``) is the
+same tower with ``out_hidden_size=6144`` and no SwiGLU clamp (``swiglu_limit=None``).
 
 Pipeline (HF names in parentheses), all per image token unless noted:
     patches [N, 3*2*14*14] -> patch_embed (Conv3d, kernel == stride, i.e. a matmul over the already
@@ -71,7 +72,7 @@ class GLM53VisionConfig:
     spatial_merge_size: int = 2
     rms_norm_eps: float = 1e-5
     layer_norm_eps: float = 1e-5  # torch.nn.LayerNorm default (merger.post_projection_norm)
-    swiglu_limit: float = 10.0
+    swiglu_limit: float | None = 10.0  # None (or <= 0): no clamp, as in GLM-5.4
     rope_theta: float = 10000.0
     image_token_id: int = 154854
     image_start_token_id: int = 154830
@@ -114,7 +115,7 @@ class GLM53VisionConfig:
             in_channels=v["in_channels"],
             spatial_merge_size=v["spatial_merge_size"],
             rms_norm_eps=v["rms_norm_eps"],
-            swiglu_limit=v["swiglu_limit"],
+            swiglu_limit=v.get("swiglu_limit"),
             rope_theta=rope.get("rope_theta", 10000.0),
             image_token_id=cfg["image_token_id"],
             image_start_token_id=cfg["image_start_token_id"],
@@ -341,7 +342,8 @@ def _fold_rows(x: ttnn.Tensor, width: int) -> ttnn.Tensor:
 # modules
 # ---------------------------------------------------------------------------------------------
 class TtClampedSwiGLUBias(LightweightModule):
-    """``down(silu(clamp(gate, max=L)) * clamp(up, -L, L))`` with optional biases (vision MLP, merger)."""
+    """``down(silu(clamp(gate, max=L)) * clamp(up, -L, L))`` with optional biases (vision MLP, merger); with ``limit``
+    None or <= 0, ``down(silu(gate) * up)``."""
 
     def __init__(
         self,
@@ -360,7 +362,7 @@ class TtClampedSwiGLUBias(LightweightModule):
         mm: TowerMatmuls | None = None,
     ):
         """``split``: gate and up as two weights (two linears, no slices) instead of the concatenated ``w13``"""
-        self.limit = float(limit)
+        self.limit = float(limit) if limit is not None and limit > 0 else None
         self.act_dtype = act_dtype
         self.intermediate = gate_w.shape[0]
         self.split, self.mm = bool(split), mm
@@ -386,8 +388,9 @@ class TtClampedSwiGLUBias(LightweightModule):
             gate = ttnn.slice(gu, [0, 0, 0, 0], [1, 1, S, self.intermediate])
             up = ttnn.slice(gu, [0, 0, 0, self.intermediate], [1, 1, S, 2 * self.intermediate])
             ttnn.deallocate(gu)
-        gate = ttnn.clamp(gate, min=None, max=self.limit, output_tensor=gate)
-        up = ttnn.clamp(up, min=-self.limit, max=self.limit, output_tensor=up)
+        if self.limit is not None:
+            gate = ttnn.clamp(gate, min=None, max=self.limit, output_tensor=gate)
+            up = ttnn.clamp(up, min=-self.limit, max=self.limit, output_tensor=up)
         act = ttnn.silu(gate)
         ttnn.deallocate(gate)
         h = ttnn.multiply(act, up, output_tensor=act)
