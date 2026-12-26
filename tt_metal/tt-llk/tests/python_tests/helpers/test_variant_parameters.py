@@ -1443,8 +1443,7 @@ class REINIT_MODE(TemplateParameter):
 class CLOBBER_OP(TemplateParameter):
     """Op run between reduce init and reinit to overwrite the reduce MOP/addrmods
     (reconfig-escape guard for the reinit paths):
-    0=none, 1=eltwise binary (all addrmods + MOP), 2=minimal_safe (ADDR_MOD_1/2/6 only),
-    3=addrmod_all (ADDR_MOD_1/2/3/6).
+    0=none, 1=eltwise binary (all addrmods + MOP), 2=addrmod_3 (ADDR_MOD_3 only), 3=addrmod_all (ADDR_MOD_1/2/3).
     """
 
     clobber_op: int = 0

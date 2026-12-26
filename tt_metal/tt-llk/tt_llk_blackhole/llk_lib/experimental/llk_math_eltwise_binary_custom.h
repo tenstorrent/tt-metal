@@ -121,7 +121,7 @@ inline void _bcast_cols_op_()
  *                   lands on its own dest slots; single-tile-row callers leave it at 0.
  * @note Canonical description of the shared blocked bcast-col mechanism; other files reference this one.
  * @note Programs ADDR_MOD_1/2/4/5 on every call and leaves the ADDR_MOD_6/7 invariants untouched, so nothing is
- *       restored on return. ADDR_MOD_3 is not used: the SDPA reduce's minimal reinit expects it preserved.
+ *       restored on return. ADDR_MOD_3 is not used.
  * @note Call @ref _llk_math_eltwise_binary_init_custom_ first; re-run it after any op that leaves the Src zero flag
  *       at keep.
  */

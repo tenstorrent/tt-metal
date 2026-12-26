@@ -51,14 +51,11 @@ inline void reduce_max_row_configure_addrmod_reinit_runtime()
     reduce_block_max_math::set_addr_mod_3();
 }
 
-// Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul). Skips ADDR_MOD_3 which is preserved from the
-// previous reduce (matmul doesn't touch 3, sub_exp custom doesn't touch 3,
-// copy_tile_custom_v2 doesn't touch 3).
+// Minimal reinit: ADDR_MOD_1, ADDR_MOD_2 and ADDR_MOD_3, all clobbered by matmul. The MOP and the replay buffer must
+// be intact.
 inline void reduce_max_row_configure_addrmod_reinit_minimal_runtime()
 {
-    namespace reduce_block_max_math = hal_lib::reduce_block_max_math;
-    reduce_block_max_math::set_addr_mod_1();
-    reduce_block_max_math::set_addr_mod_2();
+    reduce_max_row_configure_addrmod_runtime();
 }
 
 /**
@@ -191,7 +188,7 @@ inline void _llk_math_reduce_block_max_row_reinit_short_runtime_(std::uint32_t b
 
 /**
  * Minimal reinitialization for block-based reduce_max_row operation.
- * Only reconfigures ADDR_MOD_1 and ADDR_MOD_2 (preserves ADDR_MOD_3).
+ * Only reconfigures ADDR_MOD_1, ADDR_MOD_2 and ADDR_MOD_3.
  * Used when only specific addrmods were clobbered by previous operations.
  */
 inline void _llk_math_reduce_block_max_row_reinit_minimal_runtime_()
