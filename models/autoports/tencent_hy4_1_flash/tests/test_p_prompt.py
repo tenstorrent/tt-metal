@@ -2,6 +2,8 @@
 
   python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
 
+text "rep": the tokens of long32k over and over, for the time of a prompt of any length; nothing to compare with.
+
 Only the assistant's tokens are scored, as in test_model.py: in other text (mixed4k 128-189) both ways are 0.6 nats from fp32.
 Passes if the prefilled run is within 0.05 nats of the forced one and not more than 0.01 further from the golden than that one is.
 Prefill comes first, when the state holds what the captures left (pad tokens), so a part of the state that it does not write shows
@@ -36,7 +38,8 @@ def main(cases, sizes):
         t0 = time.time()
         W = Weights(m, ck)
         arena = Arena(m, max(M.PM_TOP + 4 * M.PM_GEN, SIZE))
-        u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=256, arena=arena, slots=16 if n else 1)
+        blocks = max(256, max(n + k for _, n, k in cases) // 256 + 18)
+        u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=blocks, arena=arena, slots=16 if n else 1)
         six = SixteenUsers(u, bail=300_000_000) if n else None
         u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks - 15))
         for s in range(1, 16 if n else 0):
@@ -61,7 +64,7 @@ def main(cases, sizes):
         dram = ttnn.get_memory_view(m, ttnn.BufferType.DRAM)
         print(f"RES prefill captured in {time.time() - t0:.1f} s, traces {used() - was} bytes per chip; DRAM free {dram.total_bytes_free_per_bank * 8 / 1e6:.0f} MB per chip", flush=True)
         for text, k, more in cases:
-            bad += [(text, k, w) for w in one(m, u, p, Golden(text), text, k, more, sizes)]
+            bad += [(text, k, w) for w in (timing(m, u, p, k, sizes) if text == "rep" else one(m, u, p, Golden(text), text, k, more, sizes))]
         if n and not bad:
             bad += stress(m, u, six, p, *cases[0][:2], sizes, n)
         if six:
@@ -139,6 +142,38 @@ def stress(m, u, six, p, text, n, sizes, rounds):
     dump.kill()
     print(f"RES stress: {count} chunks of so many tokens in {time.time() - t0:.0f} s, no hang; wrong: {wrong or 'nothing'}; logits of the 16-user step behind them {'equal' if same16 else 'DIFFERENT'}", flush=True)
     return [("stress", n, w) for w in wrong + ["logits of 16 users"] * (not same16)]
+
+
+def timing(m, u, p, n, sizes):
+    """a prompt of n tokens twice: as fast as it goes, then chunk by chunk"""
+    text = np.asarray(Golden("long32k").tokens)
+    ids = np.r_[[120002, 120002], np.tile(text, -(-n // len(text)))[: n + 1]].astype(np.int32)
+    chunks = [(at, min(sizes[-1], n - 1 - at)) for at in range(0, n - 1, sizes[-1])]
+
+    def run(each):
+        ttnn.synchronize_device(m)
+        t = [time.perf_counter()]
+        for i, (at, k) in enumerate(chunks):
+            p.chunk(0, ids[at : at + k + 2], at, k)
+            if each or i % 16 == 15:  # not more than 16 in the queue
+                ttnn.synchronize_device(m)
+            if each:
+                t.append(time.perf_counter())
+            if i % 64 == 63:
+                print(f"{at + k} of {n} tokens", flush=True)
+        ttnn.synchronize_device(m)
+        t.append(time.perf_counter())
+        u.force(ids[n - 1 : n + 2], n - 1)
+        u.step()
+        return np.array(t), u.d.read_logits()
+
+    t, a = run(False)
+    s, b = run(True)
+    d, same = np.diff(s)[: len(chunks)] * 1e3, np.array_equal(a, b)
+    show = sorted({min(int(q), len(d) - 1) for q in [0, 1, *2.0 ** np.arange(1, 10), len(d) - 2] if q >= 0})
+    print(f"RES SUMMARY prompt of {n} tokens: {t[-1] - t[0]:.3f} s, {(n - 1) / (t[-1] - t[0]):.0f} tokens/s, {len(chunks)} chunks; one by one {d.sum() / 1e3:.3f} s, ms at token: "
+          + ", ".join(f"{chunks[q][0]}: {d[q]:.1f}" for q in show) + f"; repeat {'equal' if same else 'DIFFERENT'}", flush=True)
+    return [] if same and np.isfinite(a).all() else ["repeat"]
 
 
 def one(m, u, p, g, text, n, more, sizes):

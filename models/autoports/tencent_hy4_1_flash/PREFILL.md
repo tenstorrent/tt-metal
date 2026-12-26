@@ -282,6 +282,19 @@ Changes by gain per hour (branch prefill-fast; bounds from the table, not result
 | o_proj, matmul 1: all weights asked for at once | 65 + 56; at 512 tokens about 200 | 0.4 | written, compiled, not run |
 | Experts stage nearer to its DRAM floor | 809 | open | after the fix of the counters |
 
+Expected from merging prefill-fast, written before it was measured in the chain (512 tokens; from one layer's times above; the
+measured column comes from the chain of layers 0-5 on both builds, tests/test_p_time.py chain):
+
+| Stage | Now, ms of 42 layers | Expected, ms | Why this much | Measured |
+|---|---|---|---|---|
+| Choice of 16 experts | 10.9 | 1 | 110 cores with three threads each instead of 32 cores with one | |
+| o_proj | 12.0 | 4 | reads from all banks at once instead of one: 244 of 293 us were its reads | |
+| Matmul 1 | 5.0 | 2.5 | the same change; half of the gap assumed | |
+| Shuffles between the layers | 12.1 | 8 | half of the gap to the links assumed | |
+| Shuffles inside the MLP | 7.3 | 4.5 | the same | |
+| Boundaries | 3.2 | 1.5 | constants come during the shuffle before; half assumed | |
+| Together | 50.5 | 21.5 | 138.9 ms would become about 110 | |
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
