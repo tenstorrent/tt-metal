@@ -455,3 +455,29 @@ retained even when later checks succeed.
   CPU tests passed for synthetic overlap and a 3 ms host gap, plus
   the adapter's reload, cancellation and mask fixtures. Diagnostic
   recording is off by default.
+* 04:14:52–04:15:56, generator handoff guard, estimate 0.025 h,
+  elapsed 0.018 h. Before the independent generator comparison the
+  validation script now inspects the server log for a forced worker
+  kill, then checks board availability and allocation. Replayed the
+  guard against both a known forced kill and a normal exit.
+* 04:19:54–04:20:05, 031b478b396, extra prompt capture, 0.003 h
+  device, 0.31 h elapsed since work began including queue. All rows
+  and rank comparisons passed with and without the trace. Median
+  time from parameters to ID read 451.72→342.99 µs stochastic and
+  579.10→389.69 µs greedy. These include the host launches in
+  isolation. A preceding prompt already overlaps most of that work.
+  Leave the extra capture off pending direct serving evidence.
+* 04:23:34–04:24:04, 76ac20c4e90 diagnostic, estimate 0.10 h, elapsed
+  0.14 h from submission at 04:15:48. Startup stopped at
+  weight_cache.py:115 with __getitem__ incompatible arguments before
+  any requests. Retry with corrected shape handling in c57a960995b.
+* 04:22:45, B16 sampler estimate 0.20 h. Each rank draws four rows
+  serially. Assign rows 0 and 2 of each rank to BRISC and 1 and 3 to
+  NCRISC. The two processors use private scratch and barriers. Each
+  runs the exact single-processor algorithm for its assigned rows.
+  The 1,396 µs baseline includes 123 µs for an all-padding replay,
+  giving an ideal 760 µs if the remaining work halves. Target
+  820–1,000 µs. Existing B16 worker CB0 has 512 KiB, large enough
+  for a 128 KiB NCRISC scratch area. Only the fabric helpers were
+  using CB0. No additional tensor L1 reservation, one extra local
+  semaphore per worker.

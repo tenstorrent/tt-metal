@@ -66,6 +66,7 @@ class Sampler:
         owner_only=True,
         bank_lut=True,
         histogram="fused",
+        parallel_rows=False,
     ):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
@@ -78,6 +79,7 @@ class Sampler:
         if histogram not in ("multicast", "scatter", "fused"):
             raise ValueError("Invalid histogram mode")
         self.histogram = histogram
+        self.parallel_rows = parallel_rows
         self.owner_only = owner_only
         self.bank_lut = bank_lut
         width = 256 if owner_only else 1024
@@ -201,7 +203,10 @@ class Sampler:
             return ttnn.CBDescriptor(total_size=1024 * kb, core_ranges=grid, format_descriptors=[fmt])
 
         cbs = [cb(0, self.all_cores, 32 * batch), cb(1, self.all_cores, 128)]
-        sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(5)]
+        parallel = self.parallel_rows and batch == 16
+        sem = [
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.all_cores, 0) for i in range(6 if parallel else 5)
+        ]
         args = [x.buffer_address() for x in [logits, ids, meta, self.params, self.lut, self.recv]]
         args.append(ttnn.get_global_semaphore_address(self.sem))
         args.extend(p.x + (p.y << 8) for p in self.coords + self.targets)
@@ -224,6 +229,8 @@ class Sampler:
             defines.append(("SCATTER_BINS", "1"))
         if self.histogram == "fused":
             defines.append(("FUSE_HISTOGRAM", "1"))
+        if parallel:
+            defines.append(("PARALLEL_ROWS", "1"))
         worker = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "sample_worker.hpp"),
             core_ranges=self.workers,
@@ -231,11 +238,26 @@ class Sampler:
             runtime_args=rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
+        kernels = [worker]
+        if parallel:
+            companion_defines = [d for d in defines if d[0] != "SAMPLE_PROFILE"]
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNELS / "sample_worker.hpp"),
+                    core_ranges=self.workers,
+                    defines=[*companion_defines, ("SAMPLE_COMPANION", "1")],
+                    runtime_args=rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
+                    ),
+                )
+            )
         mesh_program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
-            program = ttnn.ProgramDescriptor(kernels=[worker], semaphores=sem, cbs=cbs)
+            program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sem, cbs=cbs)
             for i in range(64):
-                program.kernels[0].runtime_args[i % 8][i // 8].append(rank)
+                for worker_index in range(len(kernels)):
+                    program.kernels[worker_index].runtime_args[i % 8][i // 8].append(rank)
                 if sharded:
                     program.kernels[0].runtime_args[i % 8][i // 8].append(
                         ttnn.get_global_semaphore_address(self.alt_sem)
@@ -314,6 +336,7 @@ def probe(
     owner_only=True,
     bank_lut=True,
     histogram="fused",
+    parallel_rows=False,
 ):
     sampler = Sampler(
         mesh,
@@ -323,6 +346,7 @@ def probe(
         owner_only=owner_only,
         bank_lut=bank_lut,
         histogram=histogram,
+        parallel_rows=parallel_rows,
     )
     reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
     scores = reference["logits"].bfloat16()
@@ -410,6 +434,28 @@ def probe(
                 profile_steps(sampler, batch)
             ttnn.release_trace(mesh, trace)
 
+    if parallel_rows and not repeat:
+        temperatures = [0.0 if i % 3 == 0 else 1.0 for i in range(16)]
+        seeds = [(1 << 60) + i for i in range(16)]
+        sampler.set_params(temperatures, [0.95] * 16, seeds)
+        for mask in (0xF0F0, 0x0F0F, 0xAA55, 0x1991):
+            state.fill_(-1)
+            expected = torch.zeros(16, dtype=torch.long)
+            for row in range(16):
+                if mask & (1 << row):
+                    state[0, 2 * row] = 15 - row
+                    state[0, 2 * row + 1] = 123 + row
+                    expected[row] = oracle(rows[row], temperatures[row], 0.95, seeds[row], 123 + row)
+            ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+            sampler.run(logits, ids, meta, 16)
+            ttnn.synchronize_device(mesh)
+            updated = state.clone()
+            pos = updated[0, 1::2]
+            pos[pos >= 0] += 1
+            for device, dmeta in zip(ttnn.get_device_tensors(ids), ttnn.get_device_tensors(meta), strict=True):
+                torch.testing.assert_close(ttnn.to_torch(device).flatten().long(), expected, atol=0, rtol=0)
+                torch.testing.assert_close(ttnn.to_torch(dmeta), updated, atol=0, rtol=0)
+            print(f"Parallel B16 mask={mask:#x} greedy and nucleus passed")
     if shard_vocab and not repeat:
         sampler.set_params([0.0], [1.0], [0])
         for traced in (False, True):
@@ -527,6 +573,7 @@ if __name__ == "__main__":
     parser.add_argument("--owner-only", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--bank-lut", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--histogram", choices=("multicast", "scatter", "fused"), default="fused")
+    parser.add_argument("--parallel-rows", action=argparse.BooleanOptionalAction, default=False)
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -545,6 +592,7 @@ if __name__ == "__main__":
             owner_only=opts.owner_only,
             bank_lut=opts.bank_lut,
             histogram=opts.histogram,
+            parallel_rows=opts.parallel_rows,
         )
         print("Identical seed, position, and logits across every active row")
         probe(
@@ -556,6 +604,7 @@ if __name__ == "__main__":
             owner_only=opts.owner_only,
             bank_lut=opts.bank_lut,
             histogram=opts.histogram,
+            parallel_rows=opts.parallel_rows,
         )
     finally:
         ttnn.close_mesh_device(mesh)

@@ -39,7 +39,10 @@ static_assert(__builtin_offsetof(Scratch, tiles) % 32 == 0);
 inline uint32_t x(uint32_t i) { return get_arg_val<uint32_t>(8 + i % 8) & 255; }
 inline uint32_t y(uint32_t i) { return get_arg_val<uint32_t>(8 + i / 8) >> 8; }
 inline uint64_t peer(uint32_t i, uint32_t offset) { return get_noc_addr(x(i), y(i), offset); }
-inline uint64_t multicast(uint32_t offset) { return get_noc_multicast_addr(x(0), y(0), x(63), y(63), offset); }
+inline uint64_t multicast(uint32_t offset) {
+    return noc_index ? get_noc_multicast_addr(x(63), y(63), x(0), y(0), offset)
+                     : get_noc_multicast_addr(x(0), y(0), x(63), y(63), offset);
+}
 inline uint32_t addr(const volatile void* p) { return reinterpret_cast<uint32_t>(p); }
 
 inline void mark(volatile Scratch* s, uint32_t stage) {
@@ -48,18 +51,23 @@ inline void mark(volatile Scratch* s, uint32_t stage) {
 #endif
 }
 
+#ifdef SAMPLE_COMPANION
+constexpr uint32_t lane = 1;
+#else
+constexpr uint32_t lane = 0;
+#endif
 inline void barrier(uint32_t core) {
     noc_async_write_barrier();
-    auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
-    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(lane * 2));
+    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(lane * 2 + 1));
     if (!core) {
         noc_semaphore_wait(count, 63);
         noc_semaphore_set(count, 0);
         noc_semaphore_set(ready, 1);
-        noc_semaphore_set_multicast(get_semaphore(1), multicast(get_semaphore(1)), 63);
+        noc_semaphore_set_multicast(get_semaphore(lane * 2 + 1), multicast(get_semaphore(lane * 2 + 1)), 63);
         noc_async_write_barrier();
     } else {
-        noc_semaphore_inc(peer(0, get_semaphore(0)), 1);
+        noc_semaphore_inc(peer(0, get_semaphore(lane * 2)), 1);
         noc_semaphore_wait(ready, 1);
         noc_semaphore_set(ready, 0);
     }
@@ -359,9 +367,18 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
 void kernel_main() {
     using namespace cascade_sample;
     uint32_t core = get_arg_val<uint32_t>(0);
-    auto* s = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1));
+    // The helpers use CB0 for the incoming logits. On a worker it is
+    // unused and large enough at B16 for a private NCRISC scratch page.
+#ifdef PARALLEL_ROWS
+    static_assert(BATCH_SIZE == 16 && sizeof(Scratch) <= 32 * 1024 * BATCH_SIZE);
+    auto* launch = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
+    auto* finished = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
+#endif
+    auto* s = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1 - lane));
     mark(s, 0);
-    relay(core, s);
+    if constexpr (!lane) {
+        relay(core, s);
+    }
     mark(s, 1);
     const InterleavedAddrGen<true> ids = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 64};
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 128};
@@ -387,6 +404,12 @@ void kernel_main() {
     if (!core) {
         command_sender(2, s->meta[1] == 0xffffffffu ? 1 : s->params[0][0] ? 3 : 2);
     }
+#elif defined(SAMPLE_COMPANION)
+    noc_semaphore_wait(launch, 1);
+    noc_semaphore_set(launch, 0);
+    // Even an all-padding launch must finish reading metadata on every
+    // core before the primary root returns the advanced positions.
+    barrier(core);
 #else
     auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(7));
 #ifdef OWNER_ONLY
@@ -398,12 +421,20 @@ void kernel_main() {
     // A rank with no live rows must still wait for every rank to enter
     // this program before its helper can send the ID completion packet.
     barrier(core);
+#ifdef PARALLEL_ROWS
+    noc_semaphore_set(launch, 1);
+#endif
 #endif
     mark(s, 2);
     const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {
-            if (BATCH_SIZE == 1 || (row % 4) == get_arg_val<uint32_t>(18)) {
+#ifdef PARALLEL_ROWS
+            const bool assigned = ((row / 4) & 1) == lane;
+#else
+            constexpr bool assigned = true;
+#endif
+            if (assigned && (BATCH_SIZE == 1 || (row % 4) == get_arg_val<uint32_t>(18))) {
 #ifdef OWNER_ONLY
                 row_sample(core, row, s, data + (row / 4) * N);
 #else
@@ -415,6 +446,21 @@ void kernel_main() {
             s->ids[row] = 0;
         }
     }
+#ifdef SAMPLE_COMPANION
+    if (!core) {
+        noc_semaphore_set(finished, 1);
+    }
+    return;
+#elif defined(PARALLEL_ROWS)
+    if (!core) {
+        noc_semaphore_wait(finished, 1);
+        noc_semaphore_set(finished, 0);
+        const auto* other = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(0));
+        for (uint32_t row = 4 + get_arg_val<uint32_t>(18); row < BATCH_SIZE; row += 8) {
+            s->ids[row] = other->ids[row];
+        }
+    }
+#endif
     mark(s, 23);
     if (!core) {
         if constexpr (BATCH_SIZE == 1) {
