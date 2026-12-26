@@ -71,6 +71,28 @@ X = the rule's fixes + prefill-fast (shuffles, choice of 16 experts, residual to
 All accuracy lines of the logs (40 / 56 / 84) are the same as in the qualification of the old build; residuals equal on used memory; no
 wrong sums of experts. How the gain at 2048 divides over the stages is not measured yet (needs the profile of X).
 
+Qualification of X on prefill's side: all seven jobs pass (n1_ch128/512/2048, n1_mlp, n1_edge, n1_bad, n1_soak). n1_mlp gives the same 36
+error lines as the old build. n1_soak: 600 chunks (195 / 205 / 200 of 128 / 512 / 2048 tokens), no hang, 40 repeat checks equal.
+
+| Prompt, chunks from 0 | Old build, ms | X, ms | X with the first token | KL to the golden, prefilled / forced |
+|---|---|---|---|---|
+| code 129 | 87.2 | 62.4 | 70.4 | 0.0343 / 0.0323 |
+| reason 300 | 136.6 | 100.8 | 111.2 | 0.0092 / 0.0111 |
+| code 641 | 345.6 | 255.6 | 266.0 | 0.0062 / 0.0056 |
+| agentic 1500 | 348.6 | 256.2 | 272.5 | 0.0142 / 0.0119 |
+| mixed4k 2460 | 494.6 | 366.0 | 389.2 | 0.0075 / 0.0087 |
+| mixed4k 3150 | 708.7 | 521.6 | 545.9 | 0.0843 / 0.0826 |
+
+With a chunk edge as in p_edge (n1_edge), old -> X: 3150 from 256 832.6 -> 601.2, from 2304 861.6 -> 617.3, from 2816 845.0 -> 622.4, from 3072
+800.3 -> 583.7; 1500 from 768 685.0 -> 511.4; 641 from 256 272.7 -> 199.9; 7019 from 4864 1566.9 -> 1157.3. KL as in the table below, to
+every digit.
+
+**Idea, not built: the shuffles' tiles as bf8.** 1088 instead of 2048 bytes, four tiles in a packet of 4352: the links' floor at 2048 would
+fall from 121 to about 64 us (out) and from 91 to about 48 us (in), at most 8.4 ms per chunk of 42 layers with two of each per layer.
+Rounding, from the goldens of layers 0, 2, 5, 11 (mixed4k, code, first 2048 tokens): 0.7-1.3 % per token (max 1.8 %), where the MLP half
+alone is off by 4-8 % by the weights' formats. Not included: the partial sums of the chips can be larger than their sum, then the error is
+too. To be decided with the profile of X.
+
 ### Chunks that start at any 256 edge (p_edge, served build 6589ac86be5)
 
 As behind a cached prefix; until then only prompts with chunks from multiples of 2048 had been judged. All seven pass, repeats equal.
