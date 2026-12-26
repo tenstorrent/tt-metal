@@ -15,7 +15,7 @@ from . import model
 from .timeline import Timeline
 
 
-def test(mesh, modes, compact, selective, norm=False):
+def test(mesh, modes, compact, selective, norm=False, network=False):
     tokens = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["tokens"].int().flatten()
     m = model.Model(mesh, 16, 1048576, prefix_slots=128)
     original = model.run
@@ -27,7 +27,9 @@ def test(mesh, modes, compact, selective, norm=False):
         m.warmup(1, sample=True)
         m._table(torch.tensor([[31]], dtype=torch.int32))
         configurations = [(0, None, 0)]
-        if norm:
+        if network:
+            configurations = [(0, False, 0)] + [(cut, False, lead) for cut in modes for lead in (0, 1)]
+        elif norm:
             configurations = [(1, True, cfg) for cfg in modes]
         elif selective:
             configurations = [(1, True, 0), (1, True, 1), (1, True, 2), (1, True, 3), (2, True, 3)]
@@ -40,6 +42,10 @@ def test(mesh, modes, compact, selective, norm=False):
             if norm:
                 return original(*args, **kwargs, norm_group=io)
             family = kwargs.get("mode", args[2] if len(args) > 2 else None)
+            if network:
+                if family == "MOE":
+                    return original(*args, **kwargs, split=mode, shared_io=io)
+                return original(*args, **kwargs)
             packed = 0 if selective and family in ("MAMBA", "LM_HEAD") else io
             return original(*args, **kwargs, pair_read=mode, early_collect=early, compact_io=packed)
 
@@ -83,7 +89,10 @@ if __name__ == "__main__":
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--selective", action="store_true")
     parser.add_argument("--norm", action="store_true")
+    parser.add_argument("--network", action="store_true")
     args = parser.parse_args()
+    if args.network and (args.norm or args.compact or args.selective or any(not 1 <= i <= 100 for i in args.modes)):
+        parser.error("Network test requires --network --modes followed by the primary reader cuts")
     if args.norm and not set(args.modes) <= set(range(4)):
         parser.error("Use --norm --modes 0 1 2 3")
     torch.set_num_threads(4)
@@ -95,6 +104,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(mesh, args.modes, args.compact, args.selective, args.norm)
+        test(mesh, args.modes, args.compact, args.selective, args.norm, args.network)
     finally:
         ttnn.close_mesh_device(mesh)

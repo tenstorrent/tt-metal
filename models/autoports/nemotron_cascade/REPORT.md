@@ -1,4 +1,4 @@
-Current item — retain split experts across adjacent short prompt waves | 2026-12-26T13:59:26Z | Next — verify HTTP replay and compare both head formats | B1 32768 DRAM 61.05%
+Current item — compare recurrent network cuts and recorded conversation logits | 2026-12-26T14:03:47Z | Next — benchmark private speaker history on Tau3 | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1205,3 +1205,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * Network assignment estimate .25 h. After routing the first 60 workers send 60×(48+90) + 30×36 = 9360 tiles to NoC0 out of 15120 or 61.9%. Around 56 gives 59.2%. An even split near the measured 60:40 link balance could recover ~2 µs per layer or up to 46 µs per step. Vary the contiguous cut and the spatial pattern. Use all 23 expert sites, 21 repetitions, nonzero then zero inputs.
 
 * T128 split expert estimate .55 h. In five 33c22b0785f replays of d6654 served prompts, 135/149/134/133/147 routed slices in addition to each distinct expert were issued because a 32-row wave overflowed. Mean 139.6 across 23 layers, 1.407 ms minimum extra reads of up and down matrices. Keep the last column resident whenever the same expert begins the next wave. Assign the first column of the next wave to the producer that already owns it and forward its activation to the correct logical column. Retain the down column by withholding its last FIFO retirement. Expected .5–.9 ms net depending on imbalance. Compare both directions independently and together, with full and truncated pages and measured read counts. Keep the same gate, packed rows and down accumulation order.
+
+* db4ecd5fea7 mixed HTTP replay, job 434.08 s, 255.277 s test. All 19449 recorded target IDs across 83 prompts validated in order. Diagnostic teacher forcing uses 19366/19366 host steps. On task 0 turn 8 all 63963136 logits match cold and restored adapters exactly, compared with 58249341 differences before the fix. Top-1 481/488 (98.566%) vs fp32, mean KL .000768415, p95 .00401925. The result validates the prompt-only cache publication fix through the complete server. The serving speed measurements continue to use the device sampler.
