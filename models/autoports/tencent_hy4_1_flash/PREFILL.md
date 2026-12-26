@@ -382,6 +382,27 @@ Not covered: in this soak every prompt met the same kind of garbage each time (c
 for 2049 and 2460 tokens, not for 129 and 2048. DRAM: 795 MB and 20.6 MB of traces per chip, 116 above the 700 aimed at, accepted by the
 main session if the pool of 1.5M tokens still fits; free memory with that pool is not measured yet.
 
+### Order of work by gap at 2048 tokens (written before the merge of prefill-fast)
+
+| Part, 2048 tokens at position 0 | Now, ms | Floor, ms | Gap, ms | prefill-fast takes off (expected), ms | Gap then, ms |
+|---|---|---|---|---|---|
+| Sparse attention, all of it (11 layers: choice of groups, lists, attention, parts) | 44.5 | 1.5 | 43.0 | - | 43.0 |
+| Choice of 16 experts (glue 2) | 42.5 | 0.2 | 42.3 | 38.0 | 4.3 |
+| Shuffles out and in | 53.2 | 17.0 | 36.2 | 9.2 | 27.0 |
+| Experts | 73.2 | 39.8 | 33.4 | - | 33.4 |
+| Shuffles 1 and 2 | 26.5 | 6.6 | 19.9 | 15.3 | 4.6 |
+| Sliding attention (30 layers) | 16.3 | 6.6 | 9.7 | - | 9.7 |
+| o_proj, matmuls 1 to 3 | 22.3 | 14.1 | 8.2 | - | 8.2 |
+| Boundaries | 9.6 | 1.6 | 8.0 | 2.1 | 5.9 |
+| Attention matmul | 16.3 | 9.9 | 6.4 | - | 6.4 |
+| Sum of these lines | 304.4 | 97.3 | 207.1 | 64.6 | 142.5 |
+
+Now: the profile above (ee330d86fab). Not in the lines: engram 10.0, parking 6.8, conversions and layer 0's MLP, about 6 (no floors).
+Expected from the branch: p_flay5's times of layer 2 against this profile, times 41 layers. Its whole layer gained more, 1.84 ms or
+75 ms for 41 layers, so 252 to 262 ms are expected for the chunk.
+Floors: tools/prefill_floor.py; for the choice of experts two instructions per key on 330 threads (5 us a layer). The sparse attention's
+floor doubles from position 2048 on (3.0 ms), where it scores all earlier groups; its time there is not profiled yet.
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
