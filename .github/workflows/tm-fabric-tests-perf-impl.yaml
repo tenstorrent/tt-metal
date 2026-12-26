@@ -100,7 +100,7 @@ jobs:
     runs-on: ${{ matrix.test-group.runs_on }}
     # Coverage: bind the mainline GH environment on main so the fabric BW /
     # latency SFTP upload secrets below are available.
-    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || startsWith(github.ref, 'refs/heads/ci-only/') && 'CI-testing' || '' }}
     # ARCH_NAME is derived inline from matrix.test-group.sku:
     # bh_* / *blackhole* -> blackhole; wh_* / *wormhole* -> wormhole_b0; else '' so
     # run_cpp_fabric_tests.sh / run_t3000_unit_tests.sh trip their -z guards on

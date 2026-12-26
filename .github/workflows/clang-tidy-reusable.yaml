@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 240
     # Prio runner pool is reserved for merge-queue traffic.
     runs-on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-2204-large-prio-stable' || 'tt-ubuntu-2204-large-stable' }}
-    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || startsWith(github.ref, 'refs/heads/ci-only/') && 'CI-testing' || '' }}
     permissions:
       pull-requests: write
       contents: write # to allow posting inline PR review suggestions and auto-closing conversations
