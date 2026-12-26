@@ -148,13 +148,64 @@ def comparison_kernels(original, revision):
     return directory
 
 
-MERGE_STUDIES = ("short", "early", "factor", "both", "overlap")
+MERGE_STUDIES = ("short", "early", "factor", "both", "overlap", "held", "pages", "tree", "whole", "whole_early")
+
+
+def hold_vectors(path, pages, tree):
+    body = path.read_text()
+    start = body.index("namespace cascade_attention")
+    header = Path(__file__).with_name("test_attention_retain.hpp").read_text()
+    body = body[:start] + header + body[start:]
+    if pages:
+        before = "cascade_state::accumulate<1, VectorMode::R>(m, f, new_m);"
+        assert body.count(before) == 1
+        body = body.replace(before, "update_page(m, f, new_m);")
+    if tree:
+        start = body.index("void merge_child(")
+        for fifo in ("f", "child_f"):
+            for op in ("reserve_back", "pop_front"):
+                text = f"    cb_{op}({fifo}, 1);\n"
+                assert body[start:].count(text) == 1
+                body = body[:start] + body[start:].replace(text, "")
+        a = body.index("    tile_regs_commit();", start)
+        b = body.index("    cb_push_back(new_l", a)
+        body = (
+            body[:a]
+            + """
+    ckernel::cascade_save_factors<true>();
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(2, new_m);
+    tile_regs_release();
+    cb_push_back(new_m, 1);
+    cb_wait_front(l, 1);
+    cb_wait_front(child_l, 1);
+    cb_reserve_back(new_l, 1);
+    tile_regs_acquire();
+    copy_tile(l, 0, 0);
+    copy_tile(child_l, 0, 1);
+    ckernel::cascade_apply_factors<true, false>();
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, new_l);
+    tile_regs_release();
+    cb_wait_front(o, 4);
+    cb_wait_front(child_o, 4);
+    cb_reserve_back(new_o, 4);
+    update_values<true>(o, child_o, new_o);
+"""
+            + body[b:]
+        )
+    path.write_text(body)
 
 
 def study_kernels(original, name):
     """Generate a private kernel tree. The production build has no experiment flags."""
     directory = Path.cwd() / f"gqa-merge-{name}"
     shutil.copytree(original, directory)
+    candidate = name
+    if name in ("tree", "whole", "whole_early"):
+        name = "overlap" if name == "whole_early" else "both"
     if name in ("short", "early", "both", "overlap"):
         path = directory / "attention_writer.hpp"
         body = path.read_text()
@@ -204,6 +255,10 @@ def study_kernels(original, name):
             + body[end:]
         )
         path.write_text(body)
+    if candidate in ("held", "pages", "tree", "whole", "whole_early"):
+        hold_vectors(
+            directory / "attention_compute.hpp", candidate in ("pages", "whole", "whole_early"), candidate != "pages"
+        )
     return directory
 
 
