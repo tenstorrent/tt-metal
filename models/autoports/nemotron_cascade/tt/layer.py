@@ -677,11 +677,18 @@ def run(
             modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
 
+    rms_multicast = (
+        collective is not None
+        and batch <= 16
+        and mode in ("MAMBA", "MOE", "ATTENTION")
+        and os.getenv("CASCADE_RMS_MULTICAST", "0") == "1"
+    )
+
     def descriptor(name, config, group, runtime):
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / (name + ".cpp")),
             core_ranges=group,
-            defines=defines,
+            defines=defines + [("RMS_MULTICAST", "1")] if rms_multicast and name == "writer" else defines,
             compile_time_args=(
                 [xy(i, i) for i in range(10)] if name == "writer" or (share_up and name == "reader") else []
             ),

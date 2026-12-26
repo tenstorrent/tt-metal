@@ -1948,3 +1948,19 @@ generator, actual 0.376 h device shared with the main run ledger.
   Verify both users on asymmetric arrivals and replay the mixed
   waves before choosing any setting. The loopback timing harness
   matched 1,369 fixed-seed IDs across the five new cases.
+
+### Decode RMS partials
+
+* 19:44:56 UTC, estimate 0.16 h for a paired physical-step
+  comparison. A layer's 12 producers handle 84×12 RMS reads of
+  64 bytes per active row, or 86,016 B each for 16 rows. At
+  roughly 40 GB/s per source the lower bound for that exchange
+  is 2.15 µs. Multicast each stripe once, including the local
+  copy, before the existing writer barrier. The aggregate source
+  volume falls by 84× while each destination still receives 12
+  stripes. Estimate 70–95 µs saved over 52 layers at B16 and
+  15–35 µs at B1 where packet issue dominates. The switch
+  `CASCADE_RMS_MULTICAST=1` affects decode writers only. Offline
+  SFPI compilation passed for Mamba B1, attention B4 and MoE
+  B16. Compare on `tt.test_joint_decode --rms` with the L1
+  residual handoff, sampler and TP readback options enabled.

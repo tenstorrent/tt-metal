@@ -165,9 +165,15 @@ void kernel_main() {
     cb_reserve_back(7, 12);
     if (core < 12) {
         cb_wait_front(33, 1);
+#ifdef RMS_MULTICAST
+        // CB7 starts at the same offset on every worker. Each producer
+        // writes one disjoint RMS stripe, including its local copy.
+        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, BATCH_SIZE * 64);
+#endif
     }
     barrier(core);
     if (core < 84) {
+#ifndef RMS_MULTICAST
 #if defined(PROJECTION_ONLY) || BATCH_SIZE > 16
         constexpr uint32_t bytes = 4096;
 #else
@@ -177,6 +183,7 @@ void kernel_main() {
             noc_async_read(peer_addr(i, get_read_ptr(33)), get_write_ptr(7) + i * 4096, bytes);
         }
         noc_async_read_barrier();
+#endif
         if (core < 12) {
             cb_pop_front(33, 1);
         }

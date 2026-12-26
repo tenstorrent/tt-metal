@@ -4,6 +4,7 @@
 
 import argparse
 import copy
+import os
 import statistics
 import time
 
@@ -15,13 +16,15 @@ from .collective import Collective
 from .model import Model
 
 
-def variants(width, handoff):
+def variants(width, handoff, rms):
+    if rms:
+        return ("control", "multicast")
     if handoff:
         return ("control", "active", "full")
     return ("control", "draw") if width == 1 else ("control", "tp", "draw")
 
 
-def prepare(m, widths, handoff):
+def prepare(m, widths, handoff, rms):
     # Share the sampler inbox, gates, parameters and LUT. Rebuild only
     # descriptors so every trace has exactly the serving L1 layout.
     candidate = m.sampler
@@ -33,6 +36,9 @@ def prepare(m, widths, handoff):
     control.counted = False
 
     def select(width, name):
+        if rms:
+            os.environ["CASCADE_RMS_MULTICAST"] = "1" if name == "multicast" else "0"
+            return
         if handoff:
             assert m.ring_pool.worker_gates and m.residual_dtype == ttnn.float32
             m.handoff = {"control": 0, "active": 1, "full": 2}[name]
@@ -42,7 +48,7 @@ def prepare(m, widths, handoff):
         m.rings[width] = Collective(m.mesh, width, m.ring_pool, readback=mode)
 
     for width in widths:
-        for name in variants(width, handoff):
+        for name in variants(width, handoff, rms):
             print("warming", width, name, flush=True)
             select(width, name)
             m.warmup(width, sample=True)
@@ -51,13 +57,13 @@ def prepare(m, widths, handoff):
         for head in (False, True):
             p.trace(head)
     for width in widths:
-        for name in variants(width, handoff):
+        for name in variants(width, handoff, rms):
             select(width, name)
             m._trace(width, True, True)
             m.traces[("test", width, name)] = m.traces.pop((width, True, True))
 
 
-def compare(m, tokens, context, widths, handoff):
+def compare(m, tokens, context, widths, handoff, rms):
     # Shared read-only pages, private last page and private decode block.
     start = context - 128
     pages = context // 128
@@ -70,7 +76,7 @@ def compare(m, tokens, context, widths, handoff):
         m.sampler.set_params([1.0] * b, [0.95] * b, [2**58 + 786 * i for i in range(b)])
         for live in [b, b - 1] if b in (6, 16) and context == 4096 else [b]:
             control = {}
-            for name in variants(b, handoff):
+            for name in variants(b, handoff, rms):
                 for i in range(live):
                     m.prompt.prefill(tokens[ends[i] - 128 : ends[i]], start, slots[i], table[i], restore=18)
                 m._table(table[:b])
@@ -118,7 +124,7 @@ def compare(m, tokens, context, widths, handoff):
                     flush=True,
                 )
 
-                if handoff and live == b and b in (1, 6, 16):
+                if (handoff or rms) and live == b and b in (1, 6, 16):
                     # Continue the identical thirteen-step trajectory with
                     # no uploads, completions or synchronization in the loop.
                     begin = time.perf_counter()
@@ -150,23 +156,25 @@ def compare(m, tokens, context, widths, handoff):
                     )
 
 
-def run(mesh, handoff=False):
+def run(mesh, handoff=False, rms=False):
     data = torch.load("/tmp/cascade-reference/bench-context.pt", weights_only=True, mmap=True)
     tokens = (data["tokens"] if isinstance(data, dict) else data).flatten().int()
     m = Model(mesh, 16, 1048576, prefix_slots=2)
     widths = (1, 2, 4, 6, 8, 16)
     try:
         m.allocate_cache(320, 128)
-        prepare(m, widths, handoff)
+        prepare(m, widths, handoff, rms)
         for context in (4096, 32768):
-            compare(m, tokens, context, widths, handoff)
+            compare(m, tokens, context, widths, handoff, rms)
     finally:
         m.close()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rms", action="store_true", help="Compare 12 RMS multicasts with the 84-by-12 peer reads")
+    mode.add_argument(
         "--handoff",
         action="store_true",
         help="Compare pinned worker residuals with DRAM at the configured TP and sampler settings",
@@ -181,6 +189,6 @@ if __name__ == "__main__":
         trace_region_size=256000000,
     )
     try:
-        run(device, args.handoff)
+        run(device, args.handoff, args.rms)
     finally:
         ttnn.close_mesh_device(device)
