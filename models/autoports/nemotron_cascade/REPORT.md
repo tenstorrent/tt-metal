@@ -1,4 +1,4 @@
-Current item — B16 expert input and routing under TP | 2026-12-26T05:09:06Z | Next — live validation and SWE trajectories | B1 32768 DRAM 59.93%
+Current item — operating instructions and checkpoint selection | 2026-12-26T05:13:02Z | Next — long probe and SWE2 review | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -6,7 +6,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
-| API parameter suite | 22/22 | 22/22, 497.18 s | Met in trial, final check pending | 4a44cfa2e4e |
+| API parameter suite | 22/22 | 22/22, 430.89 s | Met in trial, final check pending | d6654d01b53 |
 | DRAM, B1 at 32768 | ≥50% | 59.93% real prefix, 5.539 ms | Met in trial, final check pending | d6654d01b53 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 192.89 tokens/s | Met in trial, final check pending | d6654d01b53 |
 | Served first token, same point | ≤56 ms | 50.579 ms | Met in trial, final check pending | d6654d01b53 |
@@ -855,3 +855,6 @@ Mean marker interval 0.904 µs.
 * d6654d01b53 exact prefix comparisons. Cold 4225 first token 839.65 ms vs warm 26.46, 16 concurrent and 8 seeded reuses matched, host 0/214. Mixed 16 active plus one incoming 32768-token user with 3:1 interleave. Equal start existing users mean/minimum/aggregate 48.347/47.960/749.626 tokens/s, arrival TTFT 27.494 s including 20.571 s waiting for a slot, then 189.017 tokens/s. Staggered existing 36.912/36.079/557.118, arrival TTFT 18.906 s including 10.027 s waiting, then 43.605 tokens/s. During the overlap existing minimum 10.700 tokens/s. Host 0/1156 and 0/1029 with no preemption. Keep 3:1 for margin over 5 tokens/s. B16 full mean period 20.2283 ms, submission .0567 ms, gap .0033 ms and 1015/1017 overlapped. Bounding depth reduced the last outstanding interval from 9.426 to .510 s.
 * Intermediate prompts estimate 0.6 h. On the 71-turn short SWE sample at 4a44cfa2e4e, 74657 of 1554849 input tokens were new after prefix reuse. Suffix quartiles 410, 633, 1379. Decomposing into current buckets gives 41×1024, 273×128 and 15×32 or 21.21 s with representative 210/45/21 ms costs. With 512 and 256 available, the respective 1024/512/256/128/32 counts become 41/27/35/95/15. At 116 and 69 ms per new group expect 2.46 s off that prefill time. Keep only groups that save time, with exact outputs including snapshot restores.
 * B16 TP routing and gather estimate 0.5 h. Revisit the gap between E1/22 probes and 23 deployed expert layers. At d6654d01b53, step 1→2 at C32768 spans 689 µs over the 23 layers vs 329 at c57a960995b. 6:4 whole rows may contend when all 100 workers pull 84 columns. A 10 µs relay on each layer could recover 0.23–0.36 ms. Selection plus schedule is 852 µs, of which 597 µs follows sigmoid publication. Have a single worker broadcast the assembled 5120-byte gate table instead of sixteen competing grid multicasts. Probe also the four-way selection that saved 3k cycles per E1 at B1, across 16 independent tokens. Aim to cut 0.15–0.25 ms. Compare all 23 layers with TP, including residuals, on full and sparse requests.
+
+* d6654d01b53 passed all 22 API tests, 430.89 s pytest, 431.261 s including phase wrapper. n, max_tokens, stop two each, seed, echo, nonuniform seed, logprobs one each, greedy deterministic three and penalty nine. No failures or waivers. 8888/13947 steps (63.73%) used host sampling in this suite, including penalty and logprob requests. Chat with thinking and tools passed separately. The upstream template provides enable_thinking, so only the suite requests disable it.
+* Operating instructions and loader alignment estimate 0.15 h. The vLLM wrapper accepted CASCADE_CHECKPOINT but the weight loader still globbed a revision prefix in the default location. Honor the explicitly selected directory for the model as well and pin the entire revision by default. No change to the snapshot used for measurements. Keep the allocation-specific job runner separate from the model interface.

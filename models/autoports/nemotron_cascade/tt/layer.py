@@ -17,10 +17,12 @@ KERNELS = Path(__file__).parent / "kernels"
 class Weights:
     def __init__(self, path=None):
         if path is None:
-            path = next(
-                (Path(os.environ["TT_METAL_HOME"]).parent / "hf/hub").glob(
-                    "models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B/snapshots/382ac0c*"
-                )
+            path = os.environ.get("CASCADE_CHECKPOINT")
+        if not path:
+            path = (
+                Path(os.environ["TT_METAL_HOME"]).parent
+                / "hf/hub/models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B"
+                / "snapshots/382ac0c782af4bf77e1648df08cbfd219b99dcf1"
             )
         self.path = Path(path)
         self.index = json.loads((self.path / "model.safetensors.index.json").read_text())["weight_map"]

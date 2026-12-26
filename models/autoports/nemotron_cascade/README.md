@@ -1,0 +1,35 @@
+# Nemotron Labs Cascade 3 30B A3B on QB2
+
+This folder contains a text generator, vLLM adapter, device kernels, reference implementation, benchmarks and release checks for a 1×4 Blackhole mesh. [REPORT.md](REPORT.md) tracks measured results and unresolved release gates. The agreed hardware, software versions and workload are in [run_spec.json](run_spec.json).
+
+## Run a committed build
+
+Use the checkout's existing build and Python environment. The default weight source is the original BF16 checkpoint at revision `382ac0c782af4bf77e1648df08cbfd219b99dcf1` under `../hf/hub`. To use a local copy, set `CASCADE_CHECKPOINT` to the absolute snapshot directory, including its tokenizer, template, parser and safetensors. The loader packs expert weights into a private local archive on first use. `CASCADE_WEIGHT_CACHE` selects the directory, default `/tmp/cascade-reference/weights`. Setting it to `0` disables the archive.
+
+Run these commands from the checkout root on this allocation. The runner verifies Slurm job 312892 on qb2-120-p04t04 and exclusive board access. It archives the requested commit, holds the device lock and logs under `/tmp/nemotron-cascade-qb2`. The first line printed by the runner identifies that directory. The watchdog limits below are seconds.
+
+```bash
+source python_env/bin/activate
+model=models/autoports/nemotron_cascade
+python "$model/job.py" --rev HEAD --timeout 43200 --idle 600 -- bash @/serving/serve.sh
+```
+
+The model is `nemotron-cascade-3` at `http://127.0.0.1:8394/v1`. The vLLM process uses one worker that controls all four chips. Tensor parallelism inside this worker is four. Thinking defaults on. The card settings are temperature 1 and top-p 0.95. The server admits up to 16 concurrent requests, with a shared KV pool and a maximum combined prompt and completion length of 1,048,576 per request. Admission of very long requests can be serialized by the shared capacity. See the [serving notes](serving/README.md) for the parameter suite, concurrent checks and token accounting.
+
+## Architecture
+
+Each decode layer is one Metal program with a dedicated reader, compute and writer on the 10×10 worker grid and fabric helpers on the remaining column. The program performs normalization, projections, the layer-specific operations, TP reduction and the residual update. `tt/model.py` captures token and logit traces. `tt/prompt.py` groups prompt rows, manages state checkpoints and chooses the final logit. `tt/generator_vllm.py` connects the mesh to vLLM. See [Mamba](tt/MAMBA.md) and [attention](tt/ATTENTION.md) for their state and arithmetic checks.
+
+## Reproduce measurements
+
+The [reference instructions](reference/README.md) produce the CPU fixtures used by the following commands. The device runner replaces `@` with the committed model folder. Run each measurement under its own device lock. For full-length measurements use a token fixture longer than the endpoint, including a probe token. The server observes the normal sequence limit.
+
+```bash
+export TT_METAL_TRACE_ALLOC_TRACKING=1
+mod=models.autoports.nemotron_cascade
+python "$model/job.py" --timeout 900 --idle 240 -- python -m "$mod.tt.test_layers"
+python "$model/job.py" --timeout 900 --idle 240 -- python -m "$mod.tt.test_batch"
+python "$model/job.py" --timeout 1200 --idle 240 -- python -m "$mod.tt.context_sweep" --length 32768 --mhz 1350 --detail --whole
+```
+
+Use `python -m "$mod.stages" /path/to/job.log --mhz 1350` to derive the per-program comparisons for this host clock. The 128/128 serving tier uses a separate BF16-equivalent ceiling. `--point /path/to/point.jsonl` on the context sweep reconstructs the actual five prompt expert unions. [Evaluation instructions](evals/README.md) cover the frozen tasks, local graders, and the recorded trajectory format.
