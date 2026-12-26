@@ -55,7 +55,7 @@ def _params(temperature, top_p, seeds):
 
 
 class Sampler:
-    def __init__(self, mesh, *, shard_vocab=True, profile=False):
+    def __init__(self, mesh, *, shard_vocab=True, profile=False, fast_peak=False, owner_only=False, bank_lut=False):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
         self.mesh = mesh
@@ -64,13 +64,16 @@ class Sampler:
         self.all_cores = self.workers.merge(_grid(10, 0, 10, 1))
         self.coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i)) for i in range(8)]
         self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
+        self.owner_only = owner_only
+        self.bank_lut = bank_lut
+        width = 256 if owner_only else 1024
         mem = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(self.workers, (32, 1024), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(self.workers, (32, width), ttnn.ShardOrientation.ROW_MAJOR),
         )
         self.recv = ttnn.empty(
-            [1, 1, 32, 64 * 1024],
+            [1, 1, 32, 64 * width],
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=mesh,
@@ -79,10 +82,11 @@ class Sampler:
         self.sem = ttnn.create_global_semaphore(mesh, self.workers, 0)
         self.timing = ttnn.to_device(_host(mesh, torch.zeros(64, 32, dtype=torch.int32)), mesh) if profile else None
         self.shard_vocab = shard_vocab
+        self.fast_peak = fast_peak
         self.alt_sem = ttnn.create_global_semaphore(mesh, self.workers, 0) if shard_vocab else None
         self.params = ttnn.to_device(_host(mesh, _params([0.0] * 16, [1.0] * 16, [0] * 16)), mesh)
         table = torch.exp2(-torch.arange(4096, dtype=torch.float64) / 4096).mul(1 << 31).round().long().int()
-        self.lut = ttnn.to_device(_host(mesh, table.reshape(1, -1)), mesh)
+        self.lut = ttnn.to_device(_host(mesh, table.expand(8 if bank_lut else 1, -1)), mesh)
         self.programs = {}
 
     def set_params(self, temperature, top_p, seeds):
@@ -103,12 +107,17 @@ class Sampler:
             self.targets[0].x,
             self.targets[0].y,
         ]
+        defines = [("BATCH_SIZE", str(batch))]
+        if self.fast_peak:
+            defines.append(("FAST_PEAK", "1"))
+        if self.owner_only and batch > 4:
+            defines.append(("OWNER_ONLY", "1"))
         program.kernels = [
             *program.kernels,
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / ("sample_shard_sender.hpp" if sharded else "sample_sender.hpp")),
                 core_ranges=_grid(core.x, core.y, core.x, core.y),
-                defines=[("BATCH_SIZE", str(batch))],
+                defines=defines,
                 runtime_args=rt,
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
@@ -149,6 +158,12 @@ class Sampler:
             defines.append(("SHARD_VOCAB", "1"))
         if self.timing is not None:
             defines.append(("SAMPLE_PROFILE", "1"))
+        if self.fast_peak:
+            defines.append(("FAST_PEAK", "1"))
+        if self.owner_only and batch > 4:
+            defines.append(("OWNER_ONLY", "1"))
+        if self.bank_lut:
+            defines.append(("BANK_LUT", "1"))
         worker = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "sample_worker.hpp"),
             core_ranges=self.workers,
@@ -230,8 +245,10 @@ def profile_steps(sampler, batch):
     )
 
 
-def probe(mesh, repeat=False, shard_vocab=True, profile=False):
-    sampler = Sampler(mesh, shard_vocab=shard_vocab, profile=profile)
+def probe(mesh, repeat=False, shard_vocab=True, profile=False, fast_peak=False, owner_only=False, bank_lut=False):
+    sampler = Sampler(
+        mesh, shard_vocab=shard_vocab, profile=profile, fast_peak=fast_peak, owner_only=owner_only, bank_lut=bank_lut
+    )
     reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
     scores = reference["logits"].bfloat16()
     by_peak = scores.float().softmax(-1).amax(-1).argsort()
@@ -344,6 +361,47 @@ def probe(mesh, repeat=False, shard_vocab=True, profile=False):
             for dev in ttnn.get_device_tensors(ids):
                 assert ttnn.to_torch(dev).reshape(-1)[0].item() == gold
             print("B1 uniform boundary owner", owner, "token", gold)
+        if fast_peak:
+            for p in (1 / 131072, 1 / 131072 + 1 / (1 << 24), 1 / 131072):
+                # Exactly one retained tied ID, then two, then one again.
+                seed = seeds[3]
+                gold = oracle(uniform[0, 0].repeat(4), 1.0, p, seed, 1)
+                sampler.set_params([1.0], [p], [seed])
+                ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+                sampler.run(shared, ids, meta, 1)
+                for dev in ttnn.get_device_tensors(ids):
+                    assert ttnn.to_torch(dev).reshape(-1)[0].item() == gold
+                print("B1 uniform exact Q40 threshold", p, "token", gold)
+            peak_rows = torch.zeros_like(scores)
+            peak_rows[3, 0, 31001] = 120
+            peak = ttnn.from_torch(
+                peak_rows,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+                device=mesh,
+            )
+            sampler.set_params([1.0], [0.95], [47])
+            ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+            sampler.run(peak, ids, meta, 1)
+            ttnn.synchronize_device(mesh)
+            trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+            try:
+                sampler.run(peak, ids, meta, 1)
+            finally:
+                ttnn.end_trace_capture(mesh, trace, cq_id=0)
+            ttnn.synchronize_device(mesh)
+            ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
+            ttnn.synchronize_device(mesh)
+            start = time.perf_counter()
+            for _ in range(100):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            print(f"B1 single-token nucleus replay us={(time.perf_counter()-start)*10000:.2f}")
+            for dev in ttnn.get_device_tensors(ids):
+                assert ttnn.to_torch(dev).reshape(-1)[0].item() == 3 * 32768 + 31001
+            for dev in ttnn.get_device_tensors(meta):
+                assert ttnn.to_torch(dev).reshape(-1)[1].item() == 101
+            ttnn.release_trace(mesh, trace)
         state.fill_(-1)
         ttnn.copy_host_to_device_tensor(_host(mesh, state), meta)
         sampler.run(shared, ids, meta, 1)
@@ -358,6 +416,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard-vocab", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--fast-peak", action="store_true")
+    parser.add_argument("--owner-only", action="store_true")
+    parser.add_argument("--bank-lut", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -368,8 +429,23 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        probe(mesh, shard_vocab=opts.shard_vocab, profile=opts.profile)
+        probe(
+            mesh,
+            shard_vocab=opts.shard_vocab,
+            profile=opts.profile,
+            fast_peak=opts.fast_peak,
+            owner_only=opts.owner_only,
+            bank_lut=opts.bank_lut,
+        )
         print("Identical seed, position, and logits across every active row")
-        probe(mesh, repeat=True, shard_vocab=opts.shard_vocab, profile=opts.profile)
+        probe(
+            mesh,
+            repeat=True,
+            shard_vocab=opts.shard_vocab,
+            profile=opts.profile,
+            fast_peak=opts.fast_peak,
+            owner_only=opts.owner_only,
+            bank_lut=opts.bank_lut,
+        )
     finally:
         ttnn.close_mesh_device(mesh)

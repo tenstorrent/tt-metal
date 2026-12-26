@@ -28,6 +28,13 @@ void kernel_main() {
     const uint32_t count = *mode == 3 ? 6 : *mode - 1;
     for (uint32_t phase = 0; phase < count; ++phase) {
         noc_semaphore_wait_min(ready, phase + 1);
+#ifdef FAST_PEAK
+        // A single-token nucleus still needs both max and high histogram
+        // packets, even if their producer has already signalled termination.
+        if (phase >= 2 && *ready >= 64) {
+            break;
+        }
+#endif
         const uint32_t bytes = phase == 1 ? 512 : (phase == 2 || phase == 3 ? 256 : 32);
         const auto dst = safe_get_noc_addr(x, y, buffer + (phase * 4 + rank) * 512, 0);
         const auto sem = safe_get_noc_addr(x, y, get_arg_val<uint32_t>(phase % 2 ? 13 : 1), 0);

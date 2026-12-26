@@ -202,17 +202,38 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
                 }
                 need = threshold(total, p);
             }
-            for (uint32_t i = bins; i > 0; --i) {
-                const uint64_t mass = s->peers[i - 1].mass;
-                if (mass >= need) {
-                    s->result.key = prefix | ((i - 1) << shift);
-                    break;
+#ifdef FAST_PEAK
+            // Every maximum has exactly one unit of Q40 mass. When that
+            // covers the entire nucleus, stable truncation always keeps the
+            // first maximum ID selected above. No mutable RNG state to skip.
+            if (!pass && need <= (uint64_t(1) << 40)) {
+                s->result.key = 65536;  // outside all BF16 sort keys
+#ifdef SHARD_VOCAB
+                command_sender(3, 64);
+#endif
+            } else
+#endif
+            {
+                for (uint32_t i = bins; i > 0; --i) {
+                    const uint64_t mass = s->peers[i - 1].mass;
+                    if (mass >= need) {
+                        s->result.key = prefix | ((i - 1) << shift);
+                        break;
+                    }
+                    need -= mass;
                 }
-                need -= mass;
             }
         }
         broadcast(core, s);
         mark(s, 10 + pass * 4);
+#ifdef FAST_PEAK
+        if (s->result.key == 65536) {
+            if (!core) {
+                s->ids[row] = s->result.token;
+            }
+            return;
+        }
+#endif
         prefix = s->result.key;
         mask |= (bins - 1) << shift;
     }
@@ -323,7 +344,11 @@ void kernel_main() {
     const InterleavedAddrGen<true> lut = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 16384};
     noc_async_read_page(0, meta, addr(s->meta));
     noc_async_read_page(0, params, addr(s->params));
+#ifdef BANK_LUT
+    noc_async_read_page(core % 8, lut, addr(s->lut));
+#else
     noc_async_read_page(0, lut, addr(s->lut));
+#endif
     noc_async_read_barrier();
 #ifdef SHARD_VOCAB
     if (!core) {
@@ -331,7 +356,11 @@ void kernel_main() {
     }
 #else
     auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(7));
+#ifdef OWNER_ONLY
+    noc_semaphore_wait(sem, (BATCH_SIZE + 3 - get_arg_val<uint32_t>(18)) / 4);
+#else
     noc_semaphore_wait(sem, BATCH_SIZE);
+#endif
     noc_semaphore_set(sem, 0);
     // A rank with no live rows must still wait for every rank to enter
     // this program before its helper can send the ID completion packet.
@@ -342,7 +371,11 @@ void kernel_main() {
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {
             if (BATCH_SIZE == 1 || (row % 4) == get_arg_val<uint32_t>(18)) {
+#ifdef OWNER_ONLY
+                row_sample(core, row, s, data + (row / 4) * N);
+#else
                 row_sample(core, row, s, data + row * N);
+#endif
             }
             ++s->meta[2 * row + 1];
         } else if (!core) {

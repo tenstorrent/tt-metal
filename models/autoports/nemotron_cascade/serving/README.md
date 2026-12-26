@@ -261,3 +261,36 @@ retained even when later checks succeed.
   invokes the generator directly, using its logits and host argmax for every
   output in the first live record. An accepted JSONL can also be passed as
   CASCADE_PROBE_BASELINE for comparison against an earlier live run.
+* 03:14:11–03:24:24, estimate 0.15 h, elapsed 0.17 h overlapping CPU
+  checks. Added worker and rank timing f0c6cd79bfa. Slurm socket timed out on
+  the allocation check, so no boards opened for this attempt. The initial
+  72748bd7944 server queue entry failed the same way at 03:24:44. Resubmitted
+  the same server command at 03:24:47 with the identical preflight checks.
+* 03:17:14–03:20:16, CPU sampler audit, estimate 0.10 h, actual 0.051 h.
+  On BF16-cast fp32 short, agent and long score rows the C++ Q40 nucleus
+  probabilities differed from a float64 exponential on those same logits
+  by 0.00001710, 0.00000207 and 0.00000157 mean total variation at T1 and
+  p=.95. Worst across all three was 0.00004089. Five short positions changed
+  the exact cutoff, no agent or long positions did. Rounding the LUT index
+  gave 0.00000882 on short, 256-point linear interpolation gave 0.00000237.
+  Leave both out pending any evidence that this small numerical effect merits
+  changing draws or adding interpolation work. These comparisons exclude
+  errors in the model logits themselves.
+* 03:20:50, estimate 0.20 h. The Q40 threshold fits the first maximum ID
+  exactly when it is at most 2^40. Verified this equivalence for all 2,895
+  scored distributions at T1/.9/.1. At T1 the remaining radix passes and CDF
+  draw are unnecessary for 29/128 short, 422/479 agent and 334/358 long rows
+  in these fixtures. A peak shortcut could remove about half of B1's 363 µs
+  stochastic overhead per qualifying step. A 14.8-logit gap test before any
+  mass calculation would cover only 0, 26 and 42 rows respectively.
+* 03:23:00, estimate 0.15 h. Sending B16 logits to the sampling rank alone
+  reduces the replicated 3 MiB received per chip to 768 KiB, with a 48 KiB
+  L1 saving per worker. The full B16 all-padding time was ~180 µs, a target
+  of 60–90 µs saved. CPU route enumeration matched rank and worker counts
+  at all sixteen batch sizes. Separately, distribute LUT traffic over eight
+  banks, targeting up to 14 µs saved on 64 simultaneous 16 KiB reads from
+  one bank at a nominal 64 GB/s per bank. Both ideas and the peak shortcut
+  are opt-in while testing.
+* 03:26:04, E B1 after the helper read change, 72b9be2ee74 critical rank
+  publish/wait/peer reads/add and store 523/1,881/1,593/1,580 cycles. Reads
+  1.18 µs vs 2.67 µs at 61f136bc244, a 1.49 µs reduction.

@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // Each chip contributes 16 contiguous 2048-token vocabulary ranges. Two
-// independent links broadcast eight ranges each to the same 8x8 receiver grid.
+// independent links route eight ranges each to the same 8x8 receiver grid.
+// For batches wider than four, send each row only to its sampling rank.
+// Every rank owns at least one row, including padding, so observing all
+// incoming ranges still proves the other three senders are live.
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
@@ -29,7 +32,11 @@ void kernel_main() {
         for (uint32_t i = 0; i < 8; ++i) {
             const uint32_t x = get_arg_val<uint32_t>(3 + i);
             const uint32_t h = i % 4;
+#ifdef OWNER_ONLY
+            const uint32_t p = buffer + 4096 * (row / 4);
+#else
             const uint32_t p = buffer + 4096 * row;
+#endif
             const uint32_t src = get_write_ptr(0) + (row * 8 + i) * 4096;
             const auto dst = safe_get_noc_addr(x, y, p, 0);
             const auto sem = safe_get_noc_addr(x, y, recv, 0);
@@ -37,21 +44,41 @@ void kernel_main() {
                 noc_async_writes_flushed();
             }
             auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* hdr, uint8_t hops) {
+#ifdef OWNER_ONLY
+                hdr->to_chip_unicast(hops);
+#else
                 hdr->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
+#endif
                 hdr->to_noc_fused_unicast_write_atomic_inc(
                     tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, sem, 1, true}, 4096);
                 conn.wait_for_empty_write_slot();
                 conn.send_payload_without_header_non_blocking_from_address(src, 4096);
                 conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
             };
+#ifdef OWNER_ONLY
+            const uint32_t hops = (row - rank) & 3;
+            if (hops == 0) {
+                noc_async_write(src, get_noc_addr(x, y, p), 4096);
+            } else if (hops == 1 || (hops == 2 && (i & 1))) {
+                send(fabric.get_forward_connection(), fwd[h], hops);
+            } else {
+                send(fabric.get_backward_connection(), bwd[h], 4 - hops);
+            }
+#else
             send(fabric.get_forward_connection(), fwd[h], 1 + i % 2);
             send(fabric.get_backward_connection(), bwd[h], 2 - i % 2);
             noc_async_write(src, get_noc_addr(x, y, p), 4096);
+#endif
         }
     }
     noc_async_write_barrier();
+#ifdef OWNER_ONLY
+    const uint32_t packets = (BATCH_SIZE + 3 - rank) / 4;
+#else
+    constexpr uint32_t packets = BATCH_SIZE;
+#endif
     for (uint32_t i = 0; i < 8; ++i) {
-        noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(3 + i), y, recv), BATCH_SIZE);
+        noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(3 + i), y, recv), packets);
     }
     // By the time any chip can finish its local sample, every source has
     // opened this program and published logits. CB1 and semaphore 4 are
