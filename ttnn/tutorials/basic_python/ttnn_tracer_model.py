@@ -11,7 +11,7 @@ from ttnn.tracer import trace, visualize
 
 
 def main():
-    os.environ["TTNN_CONFIG_OVERRIDES"] = '{"enable_fast_runtime_mode": false}'
+    ttnn.CONFIG.enable_fast_runtime_mode = False
 
     transformers.logging.set_verbosity_error()
 
