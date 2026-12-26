@@ -15,6 +15,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt/kernels/")
 WORK = "/home/ttuser/bringup-hy41-opus56/work/xref"
 EXPERT, NI, NR, NHOME, SLOTS = 124416, 32, 32, 110, 3
+SERVE = int(os.environ.get("SERVE", 1))  # NoC 0 readers forward on NoC 0 too
 IDS, WTS, COORD, C_ONE, XH = 0xC000, 0xE000, 0x7400, 0x60, 0x12000
 
 
@@ -124,6 +125,9 @@ def run(layer, T, text, cap, SLOTS):
             for no in (0, 1):
                 mine = [k for k in range(32) if W[k // 4][k % 4][1] == no]
                 at = crs([readers[k] for k in mine])
+                if no == 0 and SERVE:
+                    kern("p_x_serve.cpp", at, cfg(1, 0), {readers[k]: [k // 4, k % 4] for k in mine}, [base, wt.buffer_address() + off["expert_base"]])
+                    continue
                 kern("p_x_read.cpp", at, cfg(1 - no, no), {readers[k]: [k // 4, k % 4] for k in mine}, [base, wt.buffer_address() + off["expert_base"]])
                 kern("p_x_send.cpp", at, cfg(no, 1 - no), {}, [base])
             kern("p_x_add.cpp", cr, comp(), {c: [len(range(k, T, NR)) * 16] for k, c in enumerate(readers)}, [base])
