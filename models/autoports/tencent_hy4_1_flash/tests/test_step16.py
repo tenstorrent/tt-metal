@@ -11,7 +11,7 @@ import sys, time
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
-from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, HyRef, Seq
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, HyRef, Seq, rms
 from models.autoports.tencent_hy4_1_flash.tests.test_model import scored
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
@@ -150,12 +150,17 @@ def main(layers, n, ram):
                     one.step()
                     ttnn.synchronize_device(m)
                     ref.append(one.d.read_logits())
-                if layers[0] == 0:  # the reference's residual behind these layers, through its final norm and LM head
+                if layers[0] == 0:  # the reference's residual behind these layers, through the norm that follows and the LM head
                     model = HyRef(ck)
-                    sq = Seq(hist[t][2 : 2 + len(ref)])
+                    sq, nl = Seq(hist[t][2 : 2 + len(ref)]), layers[-1] + 1
                     sq.x = torch.as_tensor(np.array(g[t].resid_out(layers[-1])[: len(ref)])).float()
                     with torch.no_grad():
-                        want = model.logits(model.final(sq)).numpy()
+                        if whole:
+                            h = model.final(sq)
+                        else:  # an item ends with the mix and the norm of the item that follows it in the whole model: here layer nl's attention
+                            _, h = model.hc(sq.x, f"model.layers.{nl}.hc_attn_layer.hc_pre.", "attn_hc", lambda n, v: None)
+                            h = rms(h, model.w(f"model.layers.{nl}.input_layernorm.weight"), model.c.eps)
+                        want = model.logits(h).numpy()
                     for name, have in (("one user", ref), ("16 users", [raw[t].get(q) for q in range(len(ref))])):
                         print(f"RES   text {t}: {name} against the reference by position", [None if v is None else float(f"{rel(np.asarray(v), want[q]):.1e}") for q, v in enumerate(have)])
                 for u in range(t, 16, 4):
