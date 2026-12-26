@@ -1,5 +1,6 @@
 """The weight image of all layers, the LM head and the embedding on the devices: one copy, used by every program."""
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -23,7 +24,7 @@ class Weights:
 
     def layers(self, ls, readers=3):
         """loads what is not there yet; files are read ahead by a few threads"""
-        ls = [l for l in ls if l not in self.buf]
+        ls, t0 = [l for l in ls if l not in self.buf], time.time()
 
         def read(l):
             img, off = I.load(l)
@@ -37,6 +38,8 @@ class Weights:
                 if i + readers < len(ls):
                     todo.append(ex.submit(read, ls[i + readers]))
                 self.buf[l] = self._up(a, True)
+                if i % 6 == 5 or i + 1 == len(ls):
+                    print(f"weights: {i + 1} of {len(ls)} layers on the devices after {time.time() - t0:.0f} s", flush=True)
         return self
 
     def embedding(self):
