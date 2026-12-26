@@ -5,6 +5,7 @@
 namespace dsa {
 
 static uint32_t B, me, chip, seq;
+static uint32_t wide = 0, chosen = 0;  // cuts of a hub that lay outside the first window, and all: for tests
 static uint32_t cuts[NB], hists = 0, rounds = 0, cmds = 0, ambs = 0, axs = 0, sels = 0;  // counters that go on over the items; the last six: of a hub's row
 // SV_LOOPS (tests: stages): when the choice's parts end, and the time spent in its loops. Without it nothing is compiled in
 #ifdef SV_LOOPS
@@ -141,6 +142,7 @@ void hub_cut(uint32_t row) {
             above += x;
         }
         const bool open = first && (b == 0 || b == 255);  // the first window's ends take everything beyond them
+        wide += open;
         const uint32_t lo = first && b == 0 ? 0 : c.lo + (b << c.sh);
         const uint32_t top = c.lo + ((b + 1) << c.sh);  // not above the window's own end: what lies there is counted already
         if (!(first && b == 255) && top < c.hi) c.hi = top;
@@ -168,6 +170,7 @@ void hub_cut(uint32_t row) {
         to_each(B + fb(row) + FSO, B + fb(row) + FCUT, 32, B + C_CUT + 4 * row, ++said, B + FLAG_B + 4 * row);
         if (c.fin) break;
     }
+    ++chosen;
     command(3, 0);
 }
 // the k-th largest of n distinct values
@@ -290,12 +293,14 @@ inline void start() {
     for (uint32_t i = 0; i < NB; ++i) cuts[i] = s[i];
     hists = s[4], rounds = s[5], cmds = s[6], ambs = s[7], axs = s[8], sels = s[9];
     Units::parts() = s[12];
+    wide = s[13], chosen = s[14];
 }
 inline void finish() {
     volatile tt_l1_ptr uint32_t* s = W(B + SAVE);
     for (uint32_t i = 0; i < NB; ++i) s[i] = cuts[i];
     s[4] = hists, s[5] = rounds, s[6] = cmds, s[7] = ambs, s[8] = axs, s[9] = sels;
     s[12] = Units::parts();
+    s[13] = wide, s[14] = chosen;
 }
 // 128 fp32 values at src -> key k of a bfp8 page read to `page`, and its bytes to DRAM. Rounded to nearest; never a negative
 // zero, which the unpacker reads as a huge number

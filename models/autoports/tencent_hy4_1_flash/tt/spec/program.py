@@ -324,6 +324,11 @@ class Program:
         """[4 chips] parts behind the first one of batches of rows that did not fit (s_d_map.h NU), since the image was loaded; the drafter's among them"""
         return mem[:, self.ix[self.r.d[SB.HUB]], (SB.DBLK + SB.SAVE) // 4 + 12].astype(np.int64) // (2 * SB.K)
 
+    def cuts(self, mem):
+        """[2]: choices of 511 groups whose cut lay outside the first window of scores, and all of them, since the image was loaded; chip 0's, all chips make the same"""
+        w = (SB.DBLK + SB.SAVE) // 4 + 13
+        return sum(mem[0, self.ix[self.r.d[SB.HUB - i if i < 3 else 18]], w : w + 2].astype(np.int64) for i in range(4))
+
     def stuck(self, mem):
         """waits that gave up: (chip, core's role, RISC, counter, wanted, had)"""
         names, out = {}, []

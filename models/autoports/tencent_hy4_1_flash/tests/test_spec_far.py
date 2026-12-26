@@ -106,11 +106,18 @@ def main(what):
             one, l1 = passes(seq, P, slot, [1], count=N)
             runs = {"single rows again": passes(seq, P, slot, [1], count=N)} | {k: passes(seq, P, slot, s, count=N) for k, s in plans.items()}
             runs["row 0 before 3 wrong drafts"] = passes(seq, P, slot, [4], wrong=True, count=N)
-            kept[f"{name}_{P}"] = one
+            kept[f"{name}_{P}"], kept[f"{name}_{P}_lists"] = one, l1
             if against:
                 d = (known[f"{name}_{P}"].view(np.uint32) != one.view(np.uint32)).any(1)
                 print(f"RES {'WRONG' if d.any() else 'ok   '} {name} {P}: single rows against the other run's: {int(d.sum())} of {N} positions differ", flush=True)
                 bad.extend([(name, P, "against")] if d.any() else [])
+                if (old := known.get(f"{name}_{P}_lists")) is not None:
+                    a, c = ([[t[4 : 4 + t[0]] for t in x.reshape(-1, x.shape[-1])] for x in (old, l1)])
+                    sets = np.array([len(p) != len(q) or (np.sort(p) != np.sort(q)).any() for p, q in zip(a, c)])
+                    order = np.array([len(p) != len(q) or (p != q).any() for p, q in zip(a, c)])
+                    at = [tuple(int(v) for v in np.unravel_index(i, l1.shape[:3])) for i in np.flatnonzero(sets)[:4]]
+                    print(f"RES {'WRONG' if sets.any() else 'ok   '} {name} {P}: lists against the other run's: {int(sets.sum())} of {len(sets)} hold other groups, (chip, position, layer of 5) {at}; {int((order & ~sets).sum())} the same groups in another order", flush=True)
+                    bad.extend([(name, P, "against, groups")] if sets.any() else [])
             far = np.arange(N) + P >> 2 > 511  # these choose 511 groups, and have their own one
             for what_, l in {"single rows": l1, **{k: v[1] for k, v in runs.items()}}.items():
                 n = l[..., 0][:, far].sum(0)  # over the chips
@@ -135,7 +142,7 @@ def main(what):
                     text += f"; position {i}: " + ("lists equal" if not seen else "; ".join(seen[:4]))
                     bad.append((name, P, what_))
                 print(f"RES {'WRONG' if d.any() else 'ok   '} {name} {P}: {what_}: {text}", flush=True)
-            o = ordinary(seq, P, slot, N)
+            o = kept[f"{name}_{P}_one"] = ordinary(seq, P, slot, N)
             for n_, x in (("single rows", one), (next(iter(plans)), runs[next(iter(plans))][0])):
                 kl, top = metrics.compare(o, x)
                 print(f"RES       {name} {P}: one-user program || {n_}: KL {np.mean(kl):.5f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top):.1f} [{time.time() - t0:.0f} s]", flush=True)
@@ -248,6 +255,9 @@ def main(what):
             bad.append("no batch ran in parts: not tested")
         if save:
             np.savez(save, **kept)
+        if hasattr(v.d, "cuts"):
+            w = v.d.cuts(mem)
+            print(f"RES cuts outside the first window of scores since the last change of programs: {w[0]} of {w[1]}", flush=True)
         stuck = v.d.stuck(mem)
         print("RES waits that gave up:", stuck[:4], flush=True)
         b.close()
