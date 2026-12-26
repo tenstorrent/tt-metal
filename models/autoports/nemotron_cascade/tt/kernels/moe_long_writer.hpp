@@ -195,12 +195,27 @@ inline void relay_input(uint32_t core) {
     const auto base = get_write_ptr(2);
     const auto lane = core % group_width;
     const auto start = core - lane;
+#ifdef EARLY_SCATTER
+    // Only CB7's first 17 BF16 tiles are used. All twelve FP32
+    // partials have been retired by batch_router. The owner sends
+    // its segment directly while placing its own copy into CB2.
+    static_assert(group_span <= 24 && group_width == 5);
+    const auto initial = get_write_ptr(7);
+    const auto offset = lane * group_span;
+    const auto size = 84 - offset > group_span ? group_span : 84 - offset;
+    noc_async_read(get_noc_addr(initial), base + offset * 2048, size * 2048);
+#endif
     auto send = [&](uint32_t index, uint32_t peer) {
         const auto first = index * group_span;
         if (first < 84) {
             const auto n = 84 - first > group_span ? group_span : 84 - first;
             const auto tile = base + 2048 * first;
-            noc_async_write(tile, peer_addr(start + peer, tile), n * 2048);
+#ifdef EARLY_SCATTER
+            const auto from = index == lane ? initial : tile;
+#else
+            const auto from = tile;
+#endif
+            noc_async_write(from, peer_addr(start + peer, tile), n * 2048);
         }
     };
 #if LOCAL_RELAY == 2
@@ -219,6 +234,9 @@ inline void relay_input(uint32_t core) {
         index = (index + group_width - direction) % group_width;
     }
     noc_semaphore_set(pending, 0);
+#ifdef EARLY_SCATTER
+    noc_async_read_barrier();
+#endif
 #else
     for (uint32_t i = 1; i < group_width; i++) {
         send(lane, (lane + i) % group_width);
@@ -233,7 +251,11 @@ inline void assign_tile(uint32_t core, uint32_t index, uint32_t src) {
         return;
     }
 #endif
+#ifdef EARLY_SCATTER
+    const uint32_t dst = get_write_ptr(7) + 2048 * (core % group_span);
+#else
     const uint32_t dst = get_write_ptr(2) + 2048 * core;
+#endif
 #ifdef LOCAL_RELAY
     for (uint32_t j = 0; j < 15; j += group_width) {
         const auto owner = index * 15 + j + core / group_span;
@@ -385,9 +407,7 @@ inline void long_writer(uint32_t core) {
 #else
     auto segment = [](uint32_t) {};
 #endif
-    for (uint32_t begin = 0; begin < count; begin += 6) {
-        uint32_t n = count - begin > 6 ? 6 : count - begin;
-        auto list = plan + 1 + begin;
+    auto scatter = [&](uint32_t begin, uint32_t n, Words list) {
         if (core < 84) {
 #ifdef READER_GATHER
             cb_wait_front(22, 6);
@@ -425,12 +445,31 @@ inline void long_writer(uint32_t core) {
                 assign_tile(core, slice, staging);
             }
         }
-        barrier(core);
+    };
+    auto release_inputs = [&]() {
 #ifdef READER_GATHER
-        // All writes sourcing this staging window are complete.
         if (core < 84) {
             cb_pop_front(22, 6);
         }
+#endif
+    };
+#ifdef EARLY_SCATTER
+    // Only the first scatter needs its own barrier. The others
+    // share the up or down retirement barrier in the preceding wave.
+    scatter(0, count < 6 ? count : 6, plan + 1);
+    barrier(core);
+    release_inputs();
+#endif
+    for (uint32_t begin = 0; begin < count; begin += 6) {
+        uint32_t n = count - begin > 6 ? 6 : count - begin;
+        auto list = plan + 1 + begin;
+#ifdef EARLY_SCATTER
+        const auto remaining = count - begin - n;
+        const auto next = remaining > 6 ? 6 : remaining;
+#else
+        scatter(begin, n, list);
+        barrier(core);
+        release_inputs();
 #endif
 #ifdef LOCAL_RELAY
         if (core < n * 15) {
@@ -472,10 +511,20 @@ inline void long_writer(uint32_t core) {
             }
         }
 #endif
+#if EARLY_SCATTER == 1
+        if (next) {
+            scatter(begin + 6, next, list + 6);
+        }
+#endif
         if (core < n * 15) {
             cb_wait_front(21, 1);
         }
         barrier(core);
+#if EARLY_SCATTER == 1
+        if (next) {
+            release_inputs();
+        }
+#endif
         if (!begin) {
             stamp(8);
         }
@@ -523,6 +572,11 @@ inline void long_writer(uint32_t core) {
                     cb_push_back(19, 1);
                 }
 #endif
+#if EARLY_SCATTER == 2
+                if (!j && next) {
+                    scatter(begin + 6, next, list + 6);
+                }
+#endif
                 cb_wait_front(20, 1);
                 move_rows<4, true>(plan, list[j], get_read_ptr(20), get_write_ptr(16));
                 cb_pop_front(20, 1);
@@ -533,6 +587,11 @@ inline void long_writer(uint32_t core) {
         }
         segment(28);
         barrier(core);
+#if EARLY_SCATTER == 2
+        if (next) {
+            release_inputs();
+        }
+#endif
         segment(29);
         if (!begin) {
             stamp(3);

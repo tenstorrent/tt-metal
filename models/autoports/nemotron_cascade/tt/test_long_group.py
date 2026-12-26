@@ -46,6 +46,7 @@ def exercise(mesh, weights, data, index, fp32, repeated):
             row_multicast=args.row_multicast,
             row_offsets=args.row_offsets,
             local_relay=args.local_relay,
+            early_scatter=args.early_scatter,
             pipe_gather=args.gather,
             reader_gather=args.reader_gather,
             relay_packet=args.packets,
@@ -102,6 +103,7 @@ if __name__ == "__main__":
     p.add_argument("--local", type=int, default=0)
     p.add_argument("--overlap-gate", type=int, default=0)
     p.add_argument("--share-up", type=int, default=0)
+    p.add_argument("--early-scatter", type=int, choices=(0, 1, 2), default=0)
     p.add_argument("--local-relay", type=int, default=0)
     p.add_argument("--row-offsets", type=int, default=0)
     p.add_argument("--row-multicast", type=int, default=0)

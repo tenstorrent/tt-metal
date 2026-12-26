@@ -94,6 +94,7 @@ def run(
     row_multicast=0,
     row_offsets=0,
     local_relay=0,
+    early_scatter=0,
     share_up=0,
     shared_tail=0,
     carry_expert=0,
@@ -540,6 +541,10 @@ def run(
             assert long_prompt and local_moves & 2 and local_relay in (1, 2, 3)
             assert not row_multicast and ablation is None and line_exchange == 8 and split == 4
             defines.append(("LOCAL_RELAY", str(local_relay)))
+        if early_scatter:
+            assert local_relay == 2 and long_prompt and reader_gather == 3 and batch_router
+            assert early_scatter in (1, 2) and retain_down == 2 and not pipe_gather
+            defines.append(("EARLY_SCATTER", str(early_scatter)))
         if row_offsets:
             assert long_prompt and local_moves & 1 and row_offsets in (1, 2, 3)
             defines.append(("ROW_OFFSETS", str(row_offsets)))
