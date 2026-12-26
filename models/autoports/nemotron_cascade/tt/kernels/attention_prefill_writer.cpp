@@ -50,11 +50,58 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+    if constexpr (lanes > 1) {
+        for (uint32_t level = 0; level < 4; ++level) {
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(22) + level * 32), 0);
+        }
+    }
     barrier(core);
     cb_push_back(0, 1);
 
     const uint32_t total = count(length);
-    for (uint32_t i = core; i < total; i += 100) {
+    for (uint32_t work = core; work < total * lanes; work += 100) {
+        const uint32_t i = work / lanes;
+        const uint32_t lane = work % lanes;
+        if constexpr (lanes > 1) {
+            const uint32_t row = task(i, total) / groups * 32;
+            const uint32_t n = active(start + row);
+            const uint32_t pages = (start + minimum(row + 32, length) + 127) / 128;
+            if (lane >= n) {
+                continue;
+            }
+            for (uint32_t stride = 1, level = 0; stride < n; stride *= 2, ++level) {
+                const uint32_t signal = get_write_ptr(22) + level * 32;
+                if (lane & stride) {
+                    cb_wait_front(21, 1);
+                    noc_semaphore_inc(peer_addr(core - stride, signal), 1);
+                    cb_pop_front(21, 1);
+                    break;
+                }
+                const uint32_t child = lane + stride;
+                if (child < n) {
+                    // The state alternates banks for every page and merge.
+                    uint32_t steps = 1 + (pages - 1 - child) / n;
+                    for (uint32_t s = 1; s < stride && child + s < n; s *= 2) {
+                        ++steps;
+                    }
+                    const uint32_t state = steps % 2 ? 13 : 10;
+                    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 1);
+                    cb_reserve_back(17, 1);
+                    cb_reserve_back(18, 1);
+                    cb_reserve_back(19, 4);
+                    noc_async_read(peer_addr(core + stride, get_read_ptr(state)), get_write_ptr(17), 4096);
+                    noc_async_read(peer_addr(core + stride, get_read_ptr(state + 1)), get_write_ptr(18), 4096);
+                    noc_async_read(peer_addr(core + stride, get_read_ptr(state + 2)), get_write_ptr(19), 4 * 4096);
+                    noc_async_read_barrier();
+                    cb_push_back(17, 1);
+                    cb_push_back(18, 1);
+                    cb_push_back(19, 4);
+                }
+            }
+            if (lane) {
+                continue;
+            }
+        }
         cb_wait_front(8, heads * 4);
         const auto src = get_read_ptr(8);
         const uint32_t tile = task(i, total) * heads * 4;
@@ -63,5 +110,8 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(8, heads * 4);
+    }
+    if constexpr (lanes > 1) {
+        barrier(core);
     }
 }

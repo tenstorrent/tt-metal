@@ -55,11 +55,17 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[1] = length;
     cb_push_back(3, 1);
     const uint32_t total = count(length);
-    for (uint32_t i = core; i < total; i += 100) {
+    for (uint32_t work = core; work < total * lanes; work += 100) {
+        const uint32_t i = work / lanes;
+        const uint32_t lane = work % lanes;
         const uint32_t item = task(i, total);
         const uint32_t row = item / groups * 32;
         const uint32_t first = start + row;
         const uint32_t end = start + minimum(row + 32, length);
+        const uint32_t n = active(first);
+        if (lane >= n) {
+            continue;
+        }
         const uint32_t qtile = row / 32 * 40 + item % groups * heads * 4;
         cb_reserve_back(4, heads * 4);
         const uint32_t qbase = get_write_ptr(4);
@@ -74,7 +80,7 @@ void kernel_main() {
             noc_async_read_barrier();
         }
         cb_push_back(4, heads * 4);
-        for (uint32_t page = 0; page * 128 < end; ++page) {
+        for (uint32_t page = lane; page * 128 < end; page += n) {
             cb_reserve_back(5, 16);
             cb_reserve_back(6, 16);
             const uint32_t base = map[page] * 16;

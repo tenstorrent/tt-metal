@@ -27,13 +27,19 @@ void kernel_main() {
     const uint32_t total = count(length);
     cb_pop_front(3, 1);
     matmul_init(q, k);
-    for (uint32_t i = core; i < total; i += 100) {
+    for (uint32_t work = core; work < total * lanes; work += 100) {
+        const uint32_t i = work / lanes;
+        const uint32_t lane = work % lanes;
         const uint32_t row = task(i, total) / groups * 32;
         const uint32_t first = start + row;
         const uint32_t end = start + minimum(row + 32, length);
+        const uint32_t n = active(first);
+        if (lane >= n) {
+            continue;
+        }
         uint32_t state = 10, next = 13;
         cb_wait_front(q, heads * 4);
-        for (uint32_t page = 0; page * 128 < end; ++page) {
+        for (uint32_t page = lane; page * 128 < end; page += n) {
             reconfig_data_format(k, q);
             pack_reconfig_data_format(scores);
             matmul_blocks(q, k, scores, heads, 4, 4, heads, 1, 4, 1, 4, true);
@@ -41,7 +47,7 @@ void kernel_main() {
                 add_mask_block_fp32(scores, mask, heads * 4);
                 cb_pop_front(mask, heads * 4);
             }
-            reduce_max_row_fp32<scores, heads>(next, state, 4, page != 0);
+            reduce_max_row_fp32<scores, heads>(next, state, 4, page != lane);
             reconfig_data_format(scores, next);
             pack_reconfig_data_format(scores);
             sub_exp_block_bcast_cols_inplace<scores, heads, scale, true, true, VectorMode::RC>(next, next + 1, 4);
@@ -49,7 +55,7 @@ void kernel_main() {
             pack_reconfig_data_format(next + 2);
             matmul_blocks(scores, v, next + 2, heads, 4, 4, heads, 1, 4, 1, 4, false);
             cb_pop_front(scores, heads * 4);
-            if (page != 0) {
+            if (page != lane) {
                 sub_exp_block<scale>(state, next, f, heads);
                 cb_pop_front(state, heads);
                 online_mul_add_fp32<heads, 1, true, false>(state + 1, f, next + 1);
@@ -61,6 +67,35 @@ void kernel_main() {
         }
         cb_pop_front(q, heads * 4);
         online_reduce_sum_fp32(state + 1, heads);
+        if constexpr (lanes > 1) {
+            constexpr uint32_t child_m = 17, child_l = 18, child_o = 19, child_f = 20;
+            for (uint32_t stride = 1; stride < n; stride *= 2) {
+                if (lane & stride) {
+                    break;
+                }
+                if (lane + stride < n) {
+                    reconfig_data_format_srca(state);
+                    pack_reconfig_data_format(next);
+                    max_block<VectorMode::C>(state, child_m, next, 1);
+                    sub_exp_block<scale>(state, next, f, 1);
+                    sub_exp_block<scale>(child_m, next, child_f, 1);
+                    online_mul_add_fp32<1, 1, false, false>(state + 1, f, next + 1);
+                    online_mul_add_fp32<1, 1, true, false>(child_l, child_f, next + 1);
+                    online_mul_add_fp32<1, 4, false, true>(state + 2, f, next + 2);
+                    online_mul_add_fp32<1, 4, true, true>(child_o, child_f, next + 2);
+                    cb_pop_front(state, 1);
+                    cb_pop_front(child_m, 1);
+                    uint32_t last = state;
+                    state = next;
+                    next = last;
+                }
+            }
+            if (lane) {
+                cb_reserve_back(21, 1);
+                cb_push_back(21, 1);
+                continue;
+            }
+        }
         recip_block_inplace(state + 1, heads);
         online_mul_add_fp32<heads, 4, false, true, true>(state + 2, state + 1, out);
         cb_pop_front(state, heads);

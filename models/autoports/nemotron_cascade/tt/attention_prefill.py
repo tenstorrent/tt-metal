@@ -21,10 +21,16 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
     # Share each 128-token KV read across as many heads as possible while
     # maintaining enough independent work to fill the grid.
     heads = 4 if tiles >= 96 else 2 if tiles >= 48 else 1
+    # Small prompt tiles have too few independent queries to fill the grid.
+    # Stripe their KV traversal and combine partial online states in L1.
+    lanes = max(1, 96 // (tiles * (8 // heads)))
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
     n = heads
     bf = {0: 1, 1: 16, 2: 8, 3: 1, 4: 8 * n, 5: 32, 6: 32, 7: 8 * n, 8: 8 * n}
     fp = {9: 4 * n, 10: n, 11: n, 12: 4 * n, 13: n, 14: n, 15: 4 * n, 16: n}
+    if lanes > 1:
+        bf.update({21: 1, 22: 1})
+        fp.update({17: 1, 18: 1, 19: 4, 20: 1})
     cbs = []
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for mapping, dtype, size in ((bf, ttnn.bfloat16, 2048), (fp, ttnn.float32, 4096)):
@@ -61,7 +67,8 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
         ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / ("attention_prefill_" + name + ".cpp")),
             core_ranges=cores,
-            defines=[("Q_HEADS", str(heads)), ("BATCH_SIZE", "32")],
+            defines=[("Q_HEADS", str(heads)), ("BATCH_SIZE", "32"), ("KV_LANES", str(lanes)), ("ATTENTION", "1")],
+            compile_time_args=[xy(i) for i in range(10)] if name == "writer" else [],
             runtime_args=rt,
             config=config,
         )
