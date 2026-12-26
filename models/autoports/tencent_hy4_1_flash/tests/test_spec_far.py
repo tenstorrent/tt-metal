@@ -129,6 +129,10 @@ def main(what):
                 miss += max(0, sum(got.values()) - sum(want.values()))
             return miss, away, float(f([cut])[0]) - 96, int((val == cut).sum())
 
+        def words(own):
+            """of scores that a core has at most"""
+            return 64 * (((own + 3 >> 2) + 24 * 64 - 1) // (24 * 64))  # it takes every 24th of the chip's blocks of 16 groups, 4 blocks at a time
+
         def exact(name, P, seq, slot):
             d, res = v.d, {"pass": [], "one-user program": []}
             b.snapshot_load(1, slot, P)
@@ -144,7 +148,7 @@ def main(what):
                     at = b.u.d.table[slot][own >> 6] * 16 + (own >> 2 & 15)  # the row's own group, the last one of its chip's list
                     l = [h[c, 4 : 4 + h[c, 0] - (c == own % 4)] for c in range(4)]
                     assert h[own % 4, 3 + h[own % 4, 0]] == at
-                    res["pass"].append(best(mem[:, K, base + (SB.SCO + r * SB.SCO1) // 4 :][:, :, : SB.SCO1 // 4], own, slot, l))
+                    res["pass"].append((mem[:, K, base + (SB.SCO + r * SB.SCO1) // 4 :][:, :, : words(own)].copy(), own, l))
             b.snapshot_load(1, slot, P)
             d, K = u.d, [u.d.ix[c] for c in u.d.r.d]
             for i in range(N):
@@ -154,10 +158,17 @@ def main(what):
                     ttnn.synchronize_device(m)
                     mem, own = d.read(), P + i >> 2
                     h, l = (mem[:, K[0], (SB.DBLK + q) // 4 :][:, :512].astype(np.int64) for q in (SB.HDR2, SB.LST))
-                    res["one-user program"].append(best(mem[:, K, (SB.DBLK + SB.SCORES) // 4 :][:, :, : SB.SCO1 // 4], own, slot, [l[c, : h[c, 0] - (c == own % 4)] for c in range(4)]))
+                    res["one-user program"].append((mem[:, K, (SB.DBLK + SB.SCORES) // 4 :][:, :, : words(own)].copy(), own, [l[c, : h[c, 0] - (c == own % 4)].copy() for c in range(4)]))
+            if save:  # before anything is judged
+                raw = {f"{who}_{i}_{k}": v for who, r in res.items() for i, (sc, own, l) in enumerate(r) for k, v in dict(scores=sc, own=own, **{f"list{c}": l[c] for c in range(4)}).items()}
+                np.savez(f"{save[:-4]}_scores_{P}.npz", table=b.u.d.table[slot], **raw)
+            judge(name, P, slot, res)
+
+        def judge(name, P, slot, res):
             for who, r in res.items():
+                r = [best(sc, own, slot, l) for sc, own, l in r]
                 miss, away, cut, same = (np.array(q) for q in zip(*r))
-                print(f"RES {'WRONG' if miss.any() else 'ok   '} {name} {P}: {who}, last sparse layer: {int((miss > 0).sum())} of {len(r)} lists are not the 511 best of the device's scores, {int(miss.sum())} groups, at most {away:.4f} from the cut; cut at {cut.min():.2f} to {cut.max():.2f} (first window -16 to 16), up to {same.max()} groups with its score [{time.time() - t0:.0f} s]", flush=True)
+                print(f"RES {'WRONG' if miss.any() else 'ok   '} {name} {P}: {who}, last sparse layer: {int((miss > 0).sum())} of {len(r)} lists are not the 511 best of the device's scores, {int(miss.sum())} groups, at most {away.max():.4f} from the cut; cut at {cut.min():.2f} to {cut.max():.2f} (first window -16 to 16), up to {same.max()} groups with its score [{time.time() - t0:.0f} s]", flush=True)
                 bad.extend([(name, P, who, "exact choice")] if miss.any() else [])
 
         def ordinary(seq, P, slot, count=N):
@@ -299,6 +310,8 @@ def main(what):
                 print(f"RES {P} tokens of text read [{time.time() - t0:.0f} s]", flush=True)
                 before = share.copy()
                 compare("text", P, ids[P:], 3)
+                if save:
+                    np.savez(save, **kept)
                 if "exact" in what:
                     exact("text", P, ids[P:], 3)
                 print(f"RES       text {P}: {share[0] - before[0]} of {share[1] - before[1]} batches in parts", flush=True)
