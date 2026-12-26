@@ -23,10 +23,16 @@ class Prompt:
 
     def inputs(self, tokens, pos, slot):
         m = self.model
-        m._copy(tokens.int().view(1, 32), self.ids)
+        valid = tokens.numel()
+        if not 1 <= valid <= 32:
+            raise ValueError("Expected 1..32 tokens")
+        ids = torch.zeros(1, 32, dtype=torch.int32)
+        ids[0, :valid] = tokens.flatten()
+        m._copy(ids, self.ids)
         meta = torch.full((1, 32), -1, dtype=torch.int32)
         meta[0, 0] = slot
         meta[0, 1] = pos
+        meta[0, 2] = valid
         m._copy(meta, m.meta)
 
     def forward(self, head, observe=None):
@@ -83,14 +89,11 @@ class Prompt:
     def prefill(self, tokens, pos, slot, table):
         m = self.model
         n = tokens.numel()
-        blocks, tail = divmod(n, 32)
-        middle = self.trace(False) if blocks > 1 or tail else None
-        last = self.trace(True) if not tail else None
+        middle = self.trace(False) if n > 32 else None
+        last = self.trace(True)
         m._table(table.reshape(1, -1))
-        for start in range(0, blocks * 32, 32):
+        for start in range(0, n, 32):
             self.inputs(tokens[start : start + 32], pos + start, slot)
-            trace = last if start + 32 == n else middle
+            trace = last if start + 32 >= n else middle
             ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
-        if tail:
-            return m.recurrent(tokens[blocks * 32 :], pos + blocks * 32, slot, table)
-        return m.read(32)[-1]
+        return m.read(32)[(n - 1) % 32]

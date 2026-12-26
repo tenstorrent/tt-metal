@@ -1,4 +1,5 @@
-Current item — burst weight streams | 2026-12-26T02:23:56Z | Next — prompt tails and router | B1 32768 DRAM unmeasured
+Current item — prompt tails and route validation | 2026-12-26T02:24:28Z | Next — weight and norm profile | B1 32768 DRAM unmeasured
+
 
 
 
@@ -48,3 +49,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 
 * 261d172ecd6 direct activation pulls B1 position zero. Traced MoE 263.98 µs, Mamba 160.45 µs, GQA 148.35 µs and head 911.37 µs. Combined savings vs 09a7ed38d2f about 10.7 ms, including Mamba mixer improvement. Full head norm exchange regressed to 222540 cycles vs ~36k. Restore one multicast per seven-tile stripe when all rows are needed.
 * Weight bursts estimate 0.25 h. MoE critical up and down intervals 157136/85080 cycles vs 54432/54432 at peak. Mamba first projection and exchange 85895 vs 36742. Increase the number of outstanding reads before a fence from 4/5 to 12/15, two full groups buffered. Recovering half of these MoE and Mamba gaps would save 1.56 ms per step. Also expect ~0.14 ms from undoing the full head exchange regression.
+
+* Prompt tails estimate 0.25 h. 7581b8c92c3 isolated Mamba at 16 lengths, including tails around face and tile boundaries, exact state and valid outputs under two distinct paddings. 1825ec5a843 GQA partial lengths passed with cache checks. Metadata now carries valid row count so a partial tile can update the two caches without padding tokens entering either one. Average serial tail cost before the direct-read change was 15.5 × 21.98 = 341 ms vs 76 ms per whole block. A single-token warmup may cost more but fixed partitions improve repeated session consistency.
+* 1825ec5a843 TP sampler B16 nucleus 2.431 ms vs 9.327 ms (6.896 ms gain vs estimated 6.7), greedy 0.337 vs 0.788. Sparse and empty buckets also matched. B1 nucleus 0.650 and greedy 0.083 ms. 42/42 task containers preflighted. Tau3 fixture completed three local domains. No task grades inferred.
