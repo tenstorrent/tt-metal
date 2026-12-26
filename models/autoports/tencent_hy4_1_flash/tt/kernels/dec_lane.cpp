@@ -9,7 +9,7 @@ void kernel_main() {
     DEC_ARGS;
     DEC_WHO(SEND ? DM0 : DM1);
     const uint32_t me = get_arg_val<uint32_t>(0);
-    uint32_t &ex = cnt[0], &own = cnt[1], it = 0;
+    uint32_t &ex = cnt[0], &own = cnt[1], &fab = cnt[2], it = 0;  // fab: arrivals per peer; lane 1 has none in a head item
 #if SEND
     size_t a = 1;
     fr::Dir r, l;
@@ -34,13 +34,14 @@ void kernel_main() {
             if (get_timestamp_32b() - t0 > DEC_BAIL) { wait_for(B + S_O, own + 1000); todo = 0; break; }
 #endif
             for (uint32_t c = 0; c < 4; ++c) {
-                if (!(todo >> c & 1) || !(c == chip ? reached(B + S_O, own) : reached(B + S_FAB + 16 * c, ex + 1))) continue;
+                if (!(todo >> c & 1) || !(c == chip ? reached(B + S_O, own) : reached(B + S_FAB + 16 * c, fab + 1))) continue;
                 todo &= ~(1u << c);
                 use(c, B + LS + (ex % GENS * 4 + c) * PKT);
             }
         }
         noc_async_writes_flushed();
         ++ex;
+        ++fab;
     };
     auto to_all = [&](uint32_t c, uint32_t src, uint32_t len) {  // chip c's packet to every core, then the count of this lane and chip
         *L(B + FLG_SRC + 16 * me + 4 * c) = ex + 1;
