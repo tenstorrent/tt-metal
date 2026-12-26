@@ -49,7 +49,17 @@ struct Stream {
         const uint32_t used = (issued - *get_cb_tiles_acked_ptr(cb)) & 0xFFFF;
         return used + need <= size / UNIT;
     }
-    // one packet: endpoint e, bank address src, len bytes (a multiple of 64)
+    // the NoC with fewer packets still in flight: what lands first is asked for again first, so each NoC carries what it can
+    FORCE_INLINE uint32_t freer() {
+        uint32_t f[2] = {0, 0};
+        for (uint32_t k = n_done; k != n_issued; ++k) {
+            const uint32_t t = tid0 + k % window;
+            f[on[t]] += !ncrisc_noc_read_with_transaction_id_flushed(on[t], t);
+        }
+        return f[noc_index ^ 1] < f[noc_index];
+    }
+    // one packet: endpoint e, bank address src, len bytes (a multiple of 64); other: over the other NoC, FREER: over freer()'s
+    static constexpr uint32_t FREER = 2;
     void chunk(uint32_t e, uint32_t src, uint32_t len, uint32_t other = 0) {
         const uint32_t n = len / UNIT + pend_skip;
         while (n_issued - n_done == window || !room(n)) {
@@ -62,6 +72,9 @@ struct Stream {
                 idle += static_cast<uint32_t>(get_timestamp()) - t0;
             }
 #endif
+        }
+        if (other == FREER) {
+            other = freer();
         }
         const uint32_t t = tid0 + (n_issued % window);
         const uint64_t from = other ? noc1[e] : noc[e];
