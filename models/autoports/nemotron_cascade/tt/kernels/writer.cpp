@@ -32,8 +32,13 @@ void kernel_main() {
     cb_reserve_back(7, 12);
     if (core < 12) {
         cb_wait_front(33, 1);
+#ifdef PROJECTION_ONLY
+        // Projection ablations also validate the padded rows against CPU.
+        exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, 4096);
+#else
         // Only column zero of the first 16 rows participates in the scale.
         exchange(core, get_read_ptr(33), get_write_ptr(7) + core * 4096, BATCH_SIZE * 64);
+#endif
         noc_async_write_barrier();
         cb_pop_front(33, 1);
     }
