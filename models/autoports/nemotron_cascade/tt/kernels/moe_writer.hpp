@@ -93,7 +93,7 @@ inline void expert_exchange(uint32_t core) {
             gate[row * 16] = route[8 + col / 15];
             cb_push_back(13, 1);
             cb_wait_front(6, 1);
-            exchange(core, get_read_ptr(6), get_write_ptr(5) + col * 2048, 2048);
+            exchange_rows(core, get_read_ptr(6), get_write_ptr(5) + col * 2048);
             noc_async_write_barrier();
             cb_pop_front(6, 1);
         }

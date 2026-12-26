@@ -1,4 +1,4 @@
-Current item — batched expert reuse | 2026-12-26T02:04:10Z | Next — joined trace and fp32 comparison | B1 32768 DRAM unmeasured
+Current item — active-row multicast | 2026-12-26T02:09:08Z | Next — decoder accuracy and prompt kernels | B1 32768 DRAM unmeasured
 
 ## Starting point
 
@@ -21,3 +21,14 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * Layer profiling estimate 0.2 h. Replay ordinary traces, separately sample 32-bit wall-clock counters on writer cores. Report phase deltas from identical cores. Use two sites just as in consecutive layers. Gate initial optimization on the traced times.
 * First joined load bed9b79e22f stalled before any layer reported progress. Host RSS stuck at 500 MB with the 13 checkpoint mappings open through the watchdog interval. 5f6bb010289 bounds replicated transfers at 84 MiB, uses 64-byte aligned embedding pages and emits loading milestones.
 * Expert union, estimate 0.6 h. reference/routes.py on 128 fp32 golden tokens across 23 MoE layers sees 43.13 unique experts per 16 adjacent rows (24–72), 64.54 per 32, 107.26 per 128. With groups of eight including shared weights, predicted 6.09 groups vs 16 at B16, saving 62% of expert reads or up to 18.39 ms/step at nominal bandwidth across all layers. The first B16 group of layer 1 uses 72 experts, giving 10 groups, 37.5% fewer. This is a planning probe, not the served B16 union. Preserve an FP32 sum between groups.
+* Long attention hang root cause was a gap between the seventh and eighth NoC0 worker columns. The host now supplies the virtual addresses. f7c125c738a passed all six layers over 128 real positions, and shuffled synthetic KV through 1048575 (worst relative L2 0.001821, 0.001717 at 32768). The same build passed all 23 Mamba layers, 6118 branch and residual checks including reset and CPU state handoff, min PCC 0.99976832 and max relative L2 0.021917. Median Mamba trace before TP sum 453.33 µs. f8289c03ce7 standalone SSD mixer T128 631.99 µs and T256 1245.86 µs, output relative L2 0.00365/0.00378. The first stalled load also blocked tt-triage in the driver, so the watchdog now bounds triage before reaping a stuck worker.
+* 09a7ed38d2f isolated B1 at position zero, TP residual included, 1350 MHz on all four chips. Median traced µs vs compulsory DRAM floors (no input norm weights or residual traffic attributed to these floors).
+
+| Part | Traced µs | DRAM µs | Gap µs |
+|---|---:|---:|---:|
+| MoE | 396.71 | 81.99 | 314.72 |
+| Mamba | 481.94 | 39.06 | 442.88 |
+| GQA | 216.21 | 24.19 | 192.02 |
+| LM head | 785.43 | 344.06 | 441.37 |
+
+* Active-row multicast estimate 0.25 h. Baseline median writer cycles for norm exchange, first projection with exchange, mixer and output through TP were 32094, 178698, 315173 and 105374 for Mamba. MoE up with exchange took 268344 cycles. B1 needs 64 B of each 2048 B tile per core. Restrict the NoC writes to active faces, a 32× payload reduction at B1. Even recovering half the excess over the weight floors of Mamba input and MoE up would save about 3.03 ms over 23 pairs. Test against identical goldens.

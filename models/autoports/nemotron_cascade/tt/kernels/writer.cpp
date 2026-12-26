@@ -13,7 +13,7 @@ inline void collect(uint32_t core, uint32_t active, uint32_t n, uint32_t dst) {
     cb_reserve_back(dst, active * n);
     if (core < active) {
         cb_wait_front(6, n);
-        exchange(core, get_read_ptr(6), get_write_ptr(dst) + core * n * 2048, n * 2048);
+        exchange_rows(core, get_read_ptr(6), get_write_ptr(dst) + core * n * 2048, n);
         noc_async_write_barrier();
         cb_pop_front(6, n);
     }
