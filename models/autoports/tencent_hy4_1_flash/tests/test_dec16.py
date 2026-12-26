@@ -1,5 +1,6 @@
 """Items of the 16-user decode program against the fp32 goldens, all 4 chips.
 
+  python tests/test_dec16.py 5 attn 5 mixed4k  the text of 4096 tokens: from position 2048 on a sparse layer has to select
   python tests/test_dec16.py 2 mlp|attn [chain]    0 mlp    1 eng    0 start    42 head    2 layers 4 [passes]
 Per item: (a) 16 users at 16 positions of a golden text; (b) user 0 of (a) again in row 7 between 15 other users; (c) the same user
 alone in row 0, the unused rows full of NaN. The user's results must be the same bit for bit. Then `chain` items for time."""
@@ -156,8 +157,9 @@ class Sparse:
         bad = [int((a != b).sum()) for a, b in zip(got, self.h)]
         check("pool in DRAM: the new rows and keys and nothing else", not any(bad), f"{bad} words differ")
 
-    def o(self, d, t, parts=False):
-        """[16, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64"""
+    def o(self, d, t, parts=False, own_q=None):
+        """[16, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64. own_q [32, 576]: the device's query,
+        then also over the latents as the pool holds them (bf16)"""
         w = lambda n: d.hc.w(f"model.layers.{self.l}.self_attn." + n).astype(np.float64)
         kv, sink, out = w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192], np.exp(w("learnable_sink_param").reshape(-1, 1)), []
         for n in t:
@@ -167,6 +169,10 @@ class Sparse:
             p = p[p <= n]
             q = self.q[i]
             qv = np.einsum("hk,hkl->hl", q[:, :192], kv)
+            if own_q is not None:
+                a = (self.rows[p].astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+                z = np.exp(own_q.astype(np.float64) @ a.T / 16)
+                return z @ a[:, :512], z.sum(1)
             z = np.exp((qv @ self.lat[p].T + q[:, 192:] @ self.kr[p].T) / 16)
             if parts:  # of the only user: query on the latents, rotary query, sums, their divisor without the sink
                 return qv, q[:, 192:], z @ self.lat[p], z.sum(1)
@@ -174,8 +180,8 @@ class Sparse:
         return np.stack(out)
 
 
-def main(l, what, chain, big=None):
-    g, ck = Golden("reason"), Checkpoint()
+def main(l, what, chain, big=None, text="reason"):
+    g, ck = Golden(text), Checkpoint()
     kind = {"attn": D.DSA if l in D.L.DSA else D.SWA, "mlp": D.DENSE if l == 0 else D.MOE, "eng": D.ENG, "start": D.START}[what]
     toks = np.random.default_rng(16).permutation(len(g.tokens) - 600)[:31] + 600
     A, B = toks[:16], np.r_[toks[16:23], toks[0], toks[23:31]]
@@ -312,7 +318,13 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
                     num[u] += np.concatenate(list(tile(r.raw(users[u], M.UOS, 16 * 1024, np.float32)[c])), 1)
                     den[u] += tile(r.raw(users[u], M.UOS + 16 * 4096, 1024, np.float32)[c])[0][:, 0]
             rep("sums over all chips, per head", num.reshape(-1, 512), np.stack([x[2] for x in ref]).reshape(-1, 512), 3e-2)
-            rep("divisors", den, np.stack([x[3] for x in ref]), 1e-2)
+            # score / 16 is 6 on average and up to 19: rounding the inputs to bf16 alone moves the divisors by up to 1.1e-2 (o, their quotient, by
+            # 3e-3), so against the reference they are only shown. The kernel's own error: against fp64 on the inputs it had
+            e = np.linalg.norm(den - np.stack([x[3] for x in ref]), axis=1) / np.linalg.norm(np.stack([x[3] for x in ref]), axis=1)
+            print(f"RES   divisors against the reference (inputs' rounding included): worst {e.max():.1e}, median {np.median(e):.1e}")
+            mine = [sp.o(d, t[u : u + 1], own_q=q18[u]) for u in range(16)]
+            rep("divisors, from the device's query", den, np.stack([x[1] for x in mine]), 1e-2)
+            rep("sums, from the device's query", num.reshape(16, -1), np.stack([x[0] for x in mine]).reshape(16, -1), 1e-2)
             ol = h(M.OL, 512)
             check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
             rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
@@ -569,9 +581,9 @@ def layers(a, b, reps):
 
 
 if __name__ == "__main__":
-    a = sys.argv[1:]
+    a = [v for v in sys.argv[1:] if v != "mixed4k"]
     if a[1] == "layers":
         layers(int(a[0]), int(a[2]), int(a[3]) if len(a) > 3 else 2)
     if a[1] == "head":
         head()
-    main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 6, float(a[3]) if len(a) > 3 else None)
+    main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 6, float(a[3]) if len(a) > 3 else None, "mixed4k" if "mixed4k" in sys.argv else "reason")
