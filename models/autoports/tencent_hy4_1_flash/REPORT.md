@@ -300,6 +300,11 @@ work did not wait for its compute threads): 9ce1b20a885. test_v_sel: the three c
 Search for the same in all programs (tt/kernels/flags.md, tests/test_flags.py, test_flags16.py): one-user decode and prefill have none, by reading; the verify
 pass (not served yet) had one, fixed; the served 16-user program's 169 waits are listed by the test, none left. A wait without an entry fails the test.
 
+**Qualification of 9ce1b20a885 so far.** Soak (tests/test_soak.py 25 min, wait limits, log 1226_115203_soak): 76,339 steps of 16 users and 5,883 of one in 794
+stretches of changing sets of rows, 1,602 prompts read again from snapshots between them: 0 tokens or first tokens differ, no wait gave up, longest wait for a
+step 31 ms. The same test (its first version) on 6ccbcdf5d03 stopped after about 5,500 steps. Repeat, 16 users (log 1226_115157_step16): 172,800 of 172,800 rows
+bit-equal at 1000, 2060 and 3700.
+
 "batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
 be reset while requests run), so its chunks differ. Expected to explain the difference; to be checked with a cache key per run.
 
