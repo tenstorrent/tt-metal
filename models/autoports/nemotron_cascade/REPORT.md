@@ -1,4 +1,4 @@
-Current item — activation exchange | 2026-12-26T02:54:58Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
+Current item — projection prefetch depth | 2026-12-26T02:56:28Z | Next — slim RMS and router | B1 32768 DRAM 28.54% synthetic
 
 ## Release gates
 
@@ -117,3 +117,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * 606ad8a75d8 all 131072 logits equal for a 129-token prompt followed by one step solo, padded, copied across 16 users, and in a staggered batch with different page and slot assignments. Each intermediate residual also matched.
 * Two-network DRAM probe estimate 0.15 h. Split the seven 12-tile K segments across two NoCs in each worker, and compare with splitting columns. Going from 235 to 450 GB/s would save 3.05 ms for 1.5 GB of weights. Even at 400 GB/s, an additional 50 GB/s is worth 0.42 ms. Test the routed, Mamba and head shapes, and short vs many waves.
 * Activation exchange estimate 0.2 h. 84 × 100 peer pulls requiring two 32-byte requests each could use one 544-byte request or a compact 64-byte row. A ~30 µs normalization tail also includes FP32 scale computation. Halving the tail across 53 sites would recover ~0.8 ms. Measure isolated pulls, direct writes, multicasts and single-packet alternatives including the 16- and 32-row cases.
+* b3248b2d70a layer 1, B16 union vs solo, all 172032 BF16 partials identical. Branch relative L2 vs fp32 0.001056.
+* 57a89c1e378 initial served adapter comparison, T32 prompt, BF16 weights. Short 124/128 matches, mean KL 0.004766, p95 0.01626. Agent chat cold 472/479 matches, worst p95 0.137. Splitting at token 255 yielded 474/479, worst p95 0.114 and maximum logit change 7.875. At 32768 cold and unaligned resume both matched 355/358. Cold KL mean/p95 by bucket 0.003103/0.000756, 0.001301/0.000062, 0.003906/0.001130. Resume 0.003926/0.000775, 0.000427/0.000055, 0.001927/0.001235, maximum logit change 4.008. Diagnose sensitivity and test shipping aligned cache separately.
+* Projection prefetch estimate 0.2 h. Use the 84-column input buffer and expert exchange space at different times. Buffer all 84 K weights for the routed and shared up projection, 90 routed and 30 shared for down. At 220 GB/s the extra 60 down weights per worker allow ~47 µs more overlap in each MoE. The 40-column attention input gets room for 60 more weights per worker (~22 µs). LM head gains 60 tiles of overlap with normalization. Maximum gain ~1.27 ms.

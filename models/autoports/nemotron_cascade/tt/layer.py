@@ -66,6 +66,7 @@ def run(
     read_noc0=False,
     prompt_groups=False,
     buffer_wave=False,
+    full_columns=False,
     full_cache=False,
     routes=None,
 ):
@@ -104,14 +105,21 @@ def run(
         fp = {16: 4, 19: 1, 20: 1}
         specs.update({i: (n, ttnn.bfloat16) for i, n in bf.items()})
         specs.update({i: (n, ttnn.float32) for i, n in fp.items()})
+    reuse_up = full_columns and early_shared
+    if reuse_up:
+        specs[2] = (120, ttnn.bfloat16)
+        specs[3] = (84, ttnn.bfloat16)
+        specs[15] = (90, ttnn.bfloat16)
+    if full_columns and mode in ("ATTENTION", "LM_HEAD"):
+        specs[3] = (84, ttnn.bfloat16)
     cbs = []
     for i, (n, dtype) in specs.items():
-        if prompt_groups and i == 5:
+        if (prompt_groups or reuse_up) and i == 5:
             continue
         size = 2048 if dtype == ttnn.bfloat16 else 4096
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         formats = [fmt]
-        if prompt_groups and i == 2:
+        if (prompt_groups or reuse_up) and i == 2:
             # The all-producer barrier retires the packed inputs before
             # selected expert activations arrive at the same addresses.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=5, data_format=dtype, page_size=size))

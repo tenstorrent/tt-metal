@@ -80,6 +80,7 @@ def profile(mesh, weights, source, idx, batch, reps, union, context=0, read_noc0
             args.update(pages=ttnn.to_device(host_tensor(mesh, table), mesh), aux=cache)
 
     args["read_noc0"] = read_noc0
+    args["full_columns"] = opts.full_columns
 
     def step(site, clock=None):
         run(mesh, batch, x=inputs, output=out, timing=clock, site=site, **args)
@@ -156,6 +157,7 @@ if __name__ == "__main__":
     parser.add_argument("--reps", type=int, default=40)
     parser.add_argument("--union", action="store_true")
     parser.add_argument("--read-noc0", action="store_true")
+    parser.add_argument("--full-columns", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
