@@ -11,6 +11,7 @@ Work in progress; the gates table goes here.
 | b3 | 79feb21b193 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited; no request flagged | 70.3 tok/s, first token 31 ms | ring prefill, attention at HiFi3; determinism probe passed; wrong with several users beyond ~60 blocks per core, see Defects |
 | b4 | a4aa43b23a0 | not run | not run | not run | 100.1 tok/s, first token 48 ms | speculation on by default; **determinism probe failed** (2 of 9 batched requests differ from solo), stopped after the mixed load; not kept |
 | b5 | 5c29791abac | not run | not run | not run | **60.3 tok/s**, first token 40 ms | determinism probe passed, but mostly in the new 8-row lane, whose drafts are almost all wrong (1.02 tokens per cycle; the 16-row lane 3.2 to 6.1); texts right; not kept |
+| b6 | cdaa2eaae23 | **22/22** | not run yet | not run yet | **113.1 tok/s**, first token 38.9 ms (28.7 to 45.4) | 16-row speculation lane only; determinism probe passed, 14 of 14, with 4.7 tokens per cycle and request; mixed load: 15 users 21.6 tok/s each with one 32K arrival, 12 users 8.7 with four at once, worst 5 s 5.6 |
 
 b3, 1 user, nothing cached: first token at 2048 / 8192 / 32768 tokens in 256 ms / 1.06 s / 4.69 s. Mixed load, 32768-token prompts arriving:
 one at a time beside 15 users: 20.5 tokens/s per running user, worst 5 s 5.6, longest gap 0.70 s, first token of the arrivals 5.3 s; four at
@@ -94,8 +95,8 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
   rows; the speculator takes the lane that promised more tokens per ms by the last cycles. Texts equal plain decoding in 15 of 15 runs with random changes.
 - **First token with speculation:** 128 tokens take 24 ms on the device with and without it. vLLM submits the first decode step before it sends the
   first token, and the adapter waited there for a whole cycle (about 22 ms); now it waits where the answer is read. This needs plugin commit 3022e08 (a model
-  may mark a pending answer `host_answered`; no effect for other models). A request that arrives right after another one was cut off by
-  `max_tokens` still waits up to 18 ms for that one's last cycle.
+  may mark a pending answer `host_answered`; no effect for other models). Since b6 no cycle runs on after a reply cut off by
+  `max_tokens` (plugin commit 477313a: a model may ask where each request ends).
 
 ## Accuracy up to 131K tokens (served path, 5c29791abac)
 tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in chunks of 4096 tokens, then decoded teacher-forced; against fp32.
@@ -137,4 +138,3 @@ but the worst of five versions on the short texts (KL mean 0.00302, p95 0.00611)
 - current item: build b5: 8-row attention tiles, 8-row speculation lane | started: 2026-12-26T08:07Z
 - current item: serve build b5, all short checks | started: 2026-12-26T09:16Z
 - current item: the 8-row speculation lane accepts almost no drafts (served build b5) | started: 2026-12-26T09:30Z
-- current item: the 8-row speculation lane accepts almost no drafts | started: 2026-12-26T09:30Z
