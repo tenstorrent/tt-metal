@@ -225,7 +225,7 @@ struct GlobalSemaphoreBindingHandle {
 };
 
 // Metal 2.0: per-kernel resolved MeshSocket binding. The config address is a run argument:
-// Program::set_program_run_args writes the bound MeshSocket's config buffer address into the word at addr_crta_word.
+// Program::set_program_run_args writes the bound socket's config buffer address into the word at addr_crta_word.
 struct MeshSocketBindingHandle {
     std::string accessor_name;               // user-facing identifier (kernel symbol in `mesh_socket::`)
     std::string mesh_socket_parameter_name;  // refers back to the program-level MeshSocketParameter

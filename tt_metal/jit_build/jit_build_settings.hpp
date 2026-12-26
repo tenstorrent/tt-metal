@@ -314,7 +314,7 @@ public:
     // MeshSocket binding callback (Metal 2.0):
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `mesh_socket::` namespace
     //  - addr_crta_word: word index, within the kernel's CRTA buffer, of the word holding the
-    //    bound MeshSocket's config buffer address
+    //    bound socket's config buffer address
     virtual void process_mesh_socket_binding_handles(
         // NOLINTNEXTLINE(performance-unnecessary-value-param)
         std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const {}

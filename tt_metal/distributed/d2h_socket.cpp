@@ -1029,4 +1029,8 @@ bool D2HSocketTryReadAccess::try_read(
     return socket.try_read_impl(data, num_pages, notify_sender);
 }
 
+bool D2HSocketEndpointAccess::is_on_tensix_core(const distributed::D2HSocket& socket) {
+    return socket.sender_core_type_ == HalProgrammableCoreType::TENSIX && !socket.is_l2cpu_;
+}
+
 }  // namespace tt::tt_metal::experimental::detail
