@@ -140,8 +140,8 @@ inline void custom_mm_reuse_dest_srcb_configure_mop()
         });
 }
 
-// Loads the replay program.  May run before the first matmul: custom_mm reloads only
-// the base of the window, which this program sits clear of.
+// Loads the replay program.  May run before the first matmul only around a LoFi custom_mm; see
+// CUSTOM_MM_REUSE_REPLAY_OFFSET for the HiFi2 order.
 inline void _llk_math_custom_mm_reuse_dest_srcb_replay_init_()
 {
     custom_mm_reuse_dest_srcb_configure_mop();
