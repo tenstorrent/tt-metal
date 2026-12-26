@@ -6089,10 +6089,6 @@ OPT_IN_REFUSALS = {
         {"x0": 4, "chunked": True},
         "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
-    "ccl_row_sink": (
-        {"x0": 4, "sink": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
-    ),
     "ccl_row_causal": ({"x0": 4, "is_causal": True}, "ccl_row_sdpa_start_x supports non-causal, unbalanced attention"),
     "ccl_row_balanced": (
         {"x0": 4, "is_balanced": True},
@@ -8382,8 +8378,10 @@ def run_ring_joint_non_causal(
     inputs=None,
     check_rows=None,
     timed_iterations=0,
+    ccl_row=False,
 ):
-    """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call)."""
+    """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call).
+    ccl_row: the all-gather runs row-major on the last core row below a full-width SDPA grid, not on the CCL column."""
     sp, tp = mesh_config.sp_size, mesh_config.tp_size
     nh, sq = heads_per_chip * tp, local_seq * sp
     logical_n = sq - pad_rows
@@ -8415,8 +8413,12 @@ def run_ring_joint_non_causal(
     gather_k, gather_v = (to_device(torch.zeros(1, nh, sq, head_dim), kv_dtype, None) for _ in range(2))
     fence_persistent_buffers(mesh_device)
     tt_sink = to_device(sink, ttnn.bfloat16, None) if sink is not None else None
+    sdpa_grid, ccl_core_grid_offset = runtime.sdpa_compute_grid, None
+    if ccl_row:
+        full_grid = mesh_device.compute_with_storage_grid_size()
+        sdpa_grid, ccl_core_grid_offset = (full_grid.x, full_grid.y - 1), (0, full_grid.y - 1)
     program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+        compute_with_storage_grid_size=sdpa_grid,
         q_chunk_size=q_chunk_size,
         k_chunk_size=k_chunk_size,
         exp_approx_mode=False,
@@ -8443,6 +8445,7 @@ def run_ring_joint_non_causal(
             worker_sub_device_id=runtime.worker_sub_device_id,
             ccl_column=runtime.ccl_column,
             attention_sink=tt_sink,
+            ccl_core_grid_offset=ccl_core_grid_offset,
         )
 
     tt_out = run()
@@ -8517,6 +8520,39 @@ def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
             kv_dtype=kv_dtype,
             use_attention_sink=use_attention_sink,
         )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [{"sink": (ttnn.bfloat16,), "bf8_kv_sink": (ttnn.bfloat8_b,)}, NON_CAUSAL_SHAPE_AXIS], {"bf8_kv_sink-padded"}
+    ),
+)
+def test_ring_joint_attention_ccl_row_cores_sink_and_bf8_kv(local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype):
+    """ccl_row_sdpa_start_x with an attention sink and bf16 or bf8 K / V: every SDPA core, the CCL row's included, gets
+    Q chunks, and the output equals the rectangle's byte for byte."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        grid = runtime.mesh_device.compute_with_storage_grid_size()
+        start_x = 2 * runtime.num_links  # the all-gather takes 2 cores per link
+        workers = grid.x * (grid.y - 1) + grid.x - start_x
+        case = dict(
+            heads_per_chip=math.ceil(workers / math.ceil(local_seq / q_chunk_size)),
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=True,
+            ccl_row=True,
+        )
+        rectangle, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, **case)
+        with_ccl_row, _ = run_ring_joint_non_causal(
+            runtime, MESH_CONFIG, program_config_kwargs={"ccl_row_sdpa_start_x": start_x}, **case
+        )
+        assert torch.equal(rectangle, with_ccl_row), "the CCL row's cores changed the output"
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 
