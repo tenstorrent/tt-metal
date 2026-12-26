@@ -133,7 +133,8 @@ def run(
         union_wave = 2 if route_union else 0
     if trim_union is None:
         trim_union = union_wave in (2, 3)
-    if union_wave and batch == 16 and split is None and read_noc0:
+    intermediate = batch in (2, 4, 6, 8)
+    if union_wave and (batch == 16 or intermediate) and split is None and read_noc0:
         split = 4
     if union_wave:
         assert route_union and union_wave in (1, 2, 3)
@@ -149,7 +150,14 @@ def run(
         # state products at B1. At B16 expand histories on the reader,
         # broadcast dt, relay the outputs and hold the state in full Dst.
         if mamba_probe is None:
-            mamba_probe = {1: (3 << 3) | 1, 16: (2 << 3) | 32 | 64 | 128 | 256}.get(batch, 1 << 3)
+            mamba_probe = {
+                1: (3 << 3) | 1,
+                2: (3 << 3) | 1,
+                4: (2 << 3) | 32 | 256,
+                6: (2 << 3) | 32 | 64 | 256,
+                8: (2 << 3) | 32 | 64 | 256,
+                16: (2 << 3) | 32 | 64 | 128 | 256,
+            }.get(batch, 1 << 3)
         late_k = ((mamba_probe >> 3) & 3) * 12
         if late_k:
             specs[53] = (late_k, ttnn.bfloat16)
@@ -184,12 +192,13 @@ def run(
     if retain_down is None:
         retain_down = 2 if long_prompt else 0
     # A horizontal relay keeps the two data networks on distinct rows.
-    # Four gate selectors feed a single publication on the 16-user path.
-    paired_union = batch == 16 and union_wave == 2 and split == 4
+    # Four gate selectors per row feed one publication. Only the full
+    # 16-user trace uses the 1024-byte ring for normalized inputs.
+    paired_union = (batch == 16 or intermediate) and union_wave == 2 and split == 4
     if union_gate is None:
         union_gate = 3 if paired_union else 0
     if decode_ring is None:
-        decode_ring = paired_union or (batch == 16 and mode in ("MAMBA", "ATTENTION") and not split)
+        decode_ring = batch == 16 and (paired_union or (mode in ("MAMBA", "ATTENTION") and not split))
     if batch_router is None:
         batch_router = prompt_groups and route_pipeline and not partial_layout
     if parallel_bucket is None:
@@ -351,7 +360,7 @@ def run(
     if fp32_output:
         defines.append(("FP32_OUTPUT", "1"))
     if active_math is None:
-        active_math = batch == 1 or paired_union
+        active_math = batch == 1 or paired_union or (intermediate and mode == "MAMBA")
     if active_math and batch <= 16 and mode != "PROJECTION_ONLY":
         defines.append(("ACTIVE_MATH", "1"))
     if ids is not None:

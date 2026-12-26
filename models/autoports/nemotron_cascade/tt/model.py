@@ -146,7 +146,7 @@ class Model:
                 ids=self.ids if not i else None,
                 embeddings=self.embeddings if not i else None,
                 route_union=batch > 1 and args["mode"] == "MOE",
-                omit_padding=batch == 16 and args["mode"] == "MOE",
+                omit_padding=batch in (2, 4, 6, 8, 16) and args["mode"] == "MOE",
                 **args,
             )
             x = y

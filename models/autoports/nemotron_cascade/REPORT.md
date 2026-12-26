@@ -1,4 +1,4 @@
-Current item — verify sampled intermediate decode graphs against padded B16 | 2026-12-26T12:46:22Z | Next — choose serving widths and check the integrated prefill path | B1 32768 DRAM 61.05%
+Current item — enable 2, 4, 6 and 8 row decode traces | 2026-12-26T12:48:58Z | Next — verify joined settings on cold and cached trajectories | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1104,3 +1104,15 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * faf09880cfa long prompt address table, 36.01 s. With 14-tile paired up bursts at T1024 E1/E8 ms, control 3.7464/3.8576, precomputed offsets 3.7184/3.8162, also manual packet count 3.7221/3.7922, also unrolled by four 3.7184/3.7876. Identical-row controls 2.2673/2.2693 vs 2.2690/2.2654 for the unrolled case. All 16 rank comparisons against eight T128 runs exact. Enable all three on the tested 1024 width, ~1.13 ms saving vs 1.57 expected. The first grouped TP integration at 33c22b0785f is the control before this and the shared-tail change.
 
 * 99f877bc091 includes both short and long prompt changes. In d10672609f5 the intermediate graph comparison is warming all five sizes. Record signed differences to 16-row execution and only retain narrower sizes that improve timings and agree on every active logit and sample. Actual server adoption still requires adapter, mixed-load and API checks.
+
+* d10672609f5 bucket comparison took 178.04 s. All 119275520 active logits and 840 T1 p=.95 samples matched B16 exactly at 4096 and 32768, including the 13th logit-only step at each occupancy. Each run restored the same prefix before varying the final page. Narrower traces reduced Mamba time by 553–910 µs (vs ~740 µs estimated), attention by 231–463 µs at 4096 and 1005–2425 µs at 32768. Weight the measured differences by the observed first Pro occupancy histogram, holding context constant, for a projected 480 s at 4096, 1023 s at 32768. Actual wall time depends on positions, concurrency and generated lengths.
+
+| Users | Trace | 4096 B16 ms | New ms | 32768 B16 ms | New ms |
+|---:|---:|---:|---:|---:|---:|
+|2|2|9.2408|7.7466|11.8536|8.2996|
+|3|4|10.4883|9.0948|13.2062|9.9887|
+|4|4|11.6196|10.2520|14.2201|11.2460|
+|5|6|12.7706|11.6342|15.2310|12.9628|
+|6|6|13.9374|12.9065|16.2881|14.1073|
+|7|8|15.0348|14.2723|17.0380|15.3991|
+|8|8|15.8570|15.1250|17.9506|16.4748|

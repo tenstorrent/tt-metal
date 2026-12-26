@@ -5,7 +5,6 @@
 import argparse
 import statistics
 import time
-from unittest.mock import patch
 
 import torch
 
@@ -22,33 +21,21 @@ def run(mesh, options):
     tokens = tokens.flatten().int()
     widths = sorted({16, *options.widths}, reverse=True)
     m = model.Model(mesh, 16, 1048576, prefix_slots=128)
-    base = model.run
-
-    def candidate(mesh, batch, *args, **kwargs):
-        if batch in (2, 4, 6, 8):
-            mode = kwargs.get("mode", args[0] if args else None)
-            if mode == "MOE":
-                kwargs.update(omit_padding=True, union_gate=3, split=4, decode_ring=False, active_math=True)
-            if mode == "MAMBA":
-                kwargs.update(mamba_probe={2: 25, 4: 304, 6: 368, 8: 368}[batch], active_math=True, decode_ring=False)
-        return base(mesh, batch, *args, **kwargs)
-
     try:
         m.allocate_cache(8225, 128)
         t = Timeline(m, 1350)
         t.index = 0
         t.tick()
-        with patch.object(model, "run", candidate):
-            for b in widths:
-                print("warm", b, flush=True)
-                m.warmup(b, sample=True)
-            m.prompt.warmup()
-            for p in (m.prompt, m.prompt.wide, m.prompt.bulk, *m.prompt.intermediate):
-                for head in (False, True):
-                    p.trace(head)
-            for b in widths:
-                m._trace(b, True, True)
-                m.traces["stamp", b] = t.capture(lambda b=b: m._forward(b), False)
+        for b in widths:
+            print("warm", b, flush=True)
+            m.warmup(b, sample=True)
+        m.prompt.warmup()
+        for p in (m.prompt, m.prompt.wide, m.prompt.bulk, *m.prompt.intermediate):
+            for head in (False, True):
+                p.trace(head)
+        for b in widths:
+            m._trace(b, True, True)
+            m.traces["stamp", b] = t.capture(lambda b=b: m._forward(b), False)
 
         for length in options.contexts:
             # Fork immediately before the final input page. Keep shared KV
