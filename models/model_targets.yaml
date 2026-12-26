@@ -919,9 +919,9 @@ targets:
               prefill_t/s: 283.7325
               prefill_time_to_token: 0.2608
               compile_decode: 0.0337
-              # Bimodal by runner, same code: 144-146 s on f10cs06/f10cs08,
-              # 118-122 s on f10cs09 (host-wide speed-up since 10-14); centred so both pass at +/-15%.
-              compile_prefill: 133.0
+              # Bimodal by runner, same code: 146.6-157.1 s on f10cs05/06/08,
+              # 126.0-134.8 s on f10cs07/09 (29 scheduled nights 11-27..12-26); centred so both pass at +/-15%.
+              compile_prefill: 142.0
             accuracy: {}
             owner_id: U03PUAKE719 # Miguel Tairum Cruz
             team: models
@@ -1506,7 +1506,8 @@ targets:
               decode_t/s: 10.44
               prefill_t/s: 12.8039
               prefill_time_to_token: 1.4058
-              compile_decode: 35.88
+              # 38.9-40.8 s on f10cs07/09, 43.2-48.9 s on f10cs05/06/08 (29 scheduled nights 11-27..12-26).
+              compile_decode: 40.0
               compile_prefill: 40.83
               # Widened to +/-30% (default is +/-15%): compile_* calibrated on fast f10cs09
               # (run 105412280076); slow f10cs06/f10cs08 run 105288186828 measured 51.24s
