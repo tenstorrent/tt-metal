@@ -178,6 +178,12 @@ def run(
         specs[3] = (84, ttnn.bfloat16)
     if mode == "LM_HEAD":
         assert 1 <= head_workers <= 100 and head_depth in (84, 168, 252)
+        if isinstance(up, tuple):
+            assert down is None and head_workers == 64
+            up, down = up
+            assert up.dtype == ttnn.bfloat8_b and down.dtype == ttnn.bfloat16
+            assert up.shape[-2] == 960 * 84 * 32 and down.shape[-2] == 64 * 84 * 32
+            specs[56] = (84, ttnn.bfloat16)
         specs[3] = (head_depth, up.dtype)
         specs.pop(4)
         specs.pop(5)
@@ -271,6 +277,8 @@ def run(
             defines.append(("BFP8_DOWN", "1"))
     if mode == "LM_HEAD" and up.dtype == ttnn.bfloat8_b:
         defines.append(("BFP8_HEAD", "1"))
+        if down is not None:
+            defines.append(("MIXED_HEAD", "1"))
     if metadata is not None and (prompt_groups or mode == "LM_HEAD"):
         assert x.shape[-2] == 128
         defines.append(("PARTIAL_PAGE", "1"))

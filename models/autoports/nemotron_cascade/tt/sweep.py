@@ -44,7 +44,8 @@ def weight_tiles(m):
     def size(t):
         return 1088 if t.dtype == ttnn.bfloat8_b else 2048
 
-    return dict(head_tile=size(m.head), up_tile=size(up), down_tile=size(down))
+    head_bytes = (15 * size(m.head[0]) + size(m.head[1])) // 16 if isinstance(m.head, tuple) else size(m.head)
+    return dict(head_tile=head_bytes, up_tile=size(up), down_tile=size(down))
 
 
 def counts(log, batch):

@@ -126,17 +126,18 @@ inline void normalize(uint32_t core) {
     }
 }
 
+template <uint32_t weight_cb = 3>
 inline void project(uint32_t input, uint32_t kt) {
     cb_wait_front(input, kt);
-    reconfig_data_format<SrcOrder::Reverse>(input, 3);
+    reconfig_data_format<SrcOrder::Reverse>(input, weight_cb);
     pack_reconfig_data_format(6);
-    matmul_init(input, 3);
+    matmul_init(input, weight_cb);
     tile_regs_acquire();
     for (uint32_t k = 0; k < kt; k += 4) {
 #ifdef MAMBA_DUAL_UP
         const uint32_t weights = k >= 84 - MAMBA_DUAL_UP ? 53 : 3;
 #else
-        constexpr uint32_t weights = 3;
+        constexpr uint32_t weights = weight_cb;
 #endif
         cb_wait_front(weights, 4);
         for (uint32_t j = 0; j < 4; j++) {
@@ -182,6 +183,12 @@ void kernel_main() {
     constexpr uint32_t workers = 100;
 #endif
     for (uint32_t col = core; core < workers && col < WIDTH; col += workers) {
+#ifdef MIXED_HEAD
+        if (col < 64) {
+            project<56>(2, 84);
+            continue;
+        }
+#endif
         project(2, 84);
     }
 #if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)

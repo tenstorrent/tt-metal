@@ -20,7 +20,16 @@ def vocabulary(mesh, weights):
     # Place one output tile column's 84 K tiles in successive DRAM banks.
     # A K-major stride of 1024 pinned each worker to a single bank.
     matrix = weights["lm_head.weight"].view(4, 1024, 32, 84, 32).permute(0, 1, 3, 4, 2)
-    dtype = ttnn.bfloat8_b if os.environ.get("CASCADE_BFP8_HEAD", "0") == "1" else ttnn.bfloat16
+    mode = os.environ.get("CASCADE_BFP8_HEAD", "0")
+    if mode == "mixed":
+        # One entire 64-worker wave covers 2048 vocabulary entries per
+        # rank, including the first shard's control and byte tokens.
+        original = upload(mesh, matrix[:, :64].reshape(4, -1, 32), True)
+        packed = upload(mesh, matrix[:, 64:].reshape(4, -1, 32), True, dtype=ttnn.bfloat8_b)
+        return packed, original
+    if mode not in ("0", "1"):
+        raise ValueError("Unknown CASCADE_BFP8_HEAD mode")
+    dtype = ttnn.bfloat8_b if mode == "1" else ttnn.bfloat16
     return upload(mesh, matrix.reshape(4, -1, 32), True, dtype=dtype)
 
 
@@ -99,7 +108,7 @@ class Model:
             print(f"embedding shard {len(self.embeddings)} loaded", flush=True)
         self.norm = upload(self.mesh, weights["backbone.norm_f.weight"].expand(32, -1))
         self.head = vocabulary(self.mesh, weights)
-        print("Cascade head", self.head.dtype, flush=True)
+        print("Cascade head", "mixed" if isinstance(self.head, tuple) else self.head.dtype, flush=True)
         for index, kind in enumerate(pattern):
             self.layers.append(load_layer(self.mesh, weights, index, kind, self.capacity + 1 + self.prefix_slots))
             if kind == "E":

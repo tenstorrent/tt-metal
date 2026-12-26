@@ -152,7 +152,13 @@ void kernel_main() {
 #endif
     for (uint32_t col = core; core < workers && col < WIDTH; col += workers) {
         for (uint32_t k = 0; k < input_k; k += 12) {
-#ifdef LM_HEAD
+#ifdef MIXED_HEAD
+            if (col < 64) {
+                fetch(56, get_arg_val<uint32_t>(4), col * 84 + k, 12);
+            } else {
+                fetch<head_bytes>(3, get_arg_val<uint32_t>(3), (col - 64) * 84 + k, 12);
+            }
+#elif defined(LM_HEAD)
             if (get_arg_val<uint32_t>(17)) {
                 fetch<head_bytes>(3, get_arg_val<uint32_t>(3), col * 84 + k, 12);
                 continue;
