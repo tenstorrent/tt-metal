@@ -134,6 +134,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Sparse attention, first version: jobs on the one-user kernels, W and lane edges, class SixteenUsers, test of whole steps | 2.5 | 1.5 | 530 us per item | whole step passes on 42 layers: 4105 steps, 12559 of 12559 compared rows bit for bit equal in other rows and slots; KL as with one user (3931465b735). 24.0 ms per step to 600 tokens, 26.4 ms to 4096, but with only 4 different texts |
 | Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form, 16 different texts: 21.75 ms at 32K, 23.36 at 4K, 33.07 at 1M (first version 29.63, 30.46, 117.5) |
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
+| Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the
@@ -224,11 +225,34 @@ Guessing, on real routes (16 users = 4 places in each of the 4 golden texts, 260
 |---|---|---|---|
 | layers 1 / 2 / 5 / 11 | 0.77 / 0.92 / 0.96 / 0.84 | 0.70 / 0.85 / 0.90 / 0.81 | 0.67 / 0.79 / 0.87 / 0.78 |
 
-Eight guesses are 7 experts: expected 13.6 us per layer, 0.56 ms per step. Built, off (HY41_GUESS=8, commit 1120bb6bed0). Not
-measured yet. Two runs stopped. The second (log 1226_112107_g8, L1 of all cores read while it stood): the hub had waited 0.22 s for the host's engram
-rows, longer than waits last in tests, because the test read the lookup tables from a cold disk (238 ms a feed for 16 users, measured on the host
-minutes later). The test now fills the tables first and checks the time of a feed (b624655d934). The first (log 1226_074220_step16) was the same test
-and probably the same cause; there is no dump to show it. That guesses do not stop the program is not shown either.
+More routes (tools/guess_hits.py, 2026-12-26 19:15Z, without boards; the hub's ranking in its own integers, started from zeros; the first table above is
+reproduced within 0.05). own_swe32k's routes were not kept (only residuals of its last 640 positions), so the long agent texts of the calibration stand
+for it. Layers 11-41 are known for the first row only, where they hit more often than layers 1-10 (7.9 against 7.8 of 8).
+
+| 16 users | layers | experts read | needed of 8 | needed of 16 | same, first 16 steps after a load of the image | ms per step, 8 / 16 |
+|---|---|---|---|---|---|---|
+| 16 places in 10 texts the model wrote | 1-41 | 151 | 7.90 | 15.5 | 7.4 / 14.4 | 0.63 / 1.23 |
+| 16 different long replies, all subjects | 1-10 | 185 | 7.54 | 14.4 | 6.9 / 13.0 | 0.60 / 1.14 |
+| 16 places in 4 agent texts of 10K-12K | 1-10 | 175 | 7.59 | 14.6 | 6.9 / 13.2 | 0.60 / 1.16 |
+| 4 places in each of the 4 golden texts | 1, 2, 5, 11 | 188 | 7.09 | 13.5 | 6.5 / 12.3 | 0.56 / 1.07 |
+
+Time: 1.94 us per needed expert x 41 layers. 16 guesses also need rings of 22,32, which cost 0.16 ms (measured without guesses): about 1.0 ms net.
+**Forecast: 8 guesses 0.60 ms (0.56-0.63), 16 guesses 1.0 ms.** A measurement with the same step again and again guesses right every time (8 of 8)
+and shows up to 0.04 ms (8) or 0.12 ms (16) more than texts do: correct it by the hits counted with 16 different texts.
+
+Built, off (HY41_GUESS=8, commit 1120bb6bed0). Two runs stopped:
+- 1226_112107_g8: **shown from its dump** (work/hang/g8.1.npz). On all four chips the hub's first wait that gave up is the one for the host's engram
+  rows of the 4th step (item 72 since the start): wanted feed 7, had 6, and the step's header says 7. Every other core's first wait is for that item or a
+  later one: W the 4th engram rows and the 74th header, user cores the owners' 73rd exchange (had 72), lanes and owners the 74th item, K0-15 the 19th window
+  layer, K17-19 of chip 0 the new keys of sparse items 14, 15, 16 (layers 1, 5, 9 of this step; K16 has layer 0's, the 13th, which comes before the engram).
+  The flag stood at 9 when the dump was read: the host had written feeds 7, 8, 9 by then, without any progress on the device. So the host was late, by more
+  than the 222 ms after which waits give up in tests; served builds wait without a limit.
+  Why it was late: the test read the lookup tables from the disk. The rows of just these steps read again past the page cache: 125-223 ms a
+  feed over 48 steps, the 6th 223 (238 measured on the day).
+- 1226_074220_step16: **not shown**. Same test, same guesses, tables also from the disk, also silent within the first 256 steps after step 1. No dump. The test is
+  shown to be able to stop itself this way, not that it did. Runs without guesses read from the disk too and did not stop (85-116 s for 3840 steps, so most of
+  their rows were in the page cache). What can decide it on boards: the same commit and arguments with the tables in RAM, where the inputs of the
+  first steps are the same, 10 times 3840 steps.
 Until 3e6128d0a11 the hub's scores of the experts lay partly outside the image that a change of program restores, so after a prefill they began as
 foreign data.
 
