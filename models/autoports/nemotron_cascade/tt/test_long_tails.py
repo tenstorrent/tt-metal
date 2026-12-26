@@ -41,7 +41,7 @@ def test(mesh, *, save_logits=None, compare_logits=None, long_prefix=0):
 
         # Build a separate control without the dynamic kernel defines.
         # Warm both sets of programs before capturing either one.
-        fixed = os.getenv("CASCADE_FIXED_PEAK", "0")
+        fixed = os.getenv("CASCADE_FIXED_PEAK", "1")
         unity = int(os.getenv("CASCADE_UNITY", "0"))
         control_env = dict(CASCADE_LONG_TAILS="0", CASCADE_FIXED_PEAK="0", CASCADE_UNITY="2" if unity else "0")
         print("Fixed peak", fixed, "unity", unity, "static control", control_env, flush=True)

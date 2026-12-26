@@ -27,7 +27,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     unity = int(os.getenv("CASCADE_UNITY", "0"))
     if unity not in (0, 1, 2):
         raise ValueError("Expected CASCADE_UNITY 0, 1 (accelerated) or 2 (control)")
-    fixed = os.getenv("CASCADE_FIXED_PEAK", "0") == "1" if not unity else unity == 1
+    fixed = os.getenv("CASCADE_FIXED_PEAK", "1") == "1" if not unity else unity == 1
     fixed_peak = fixed and length in (256, 512, 1024)
     long_tails = os.environ.get("CASCADE_LONG_TAILS", "1") == "1" and length in (256, 512, 1024)
     heads = 5 if length == 4096 else 4 if tiles >= 96 or aligned else 2 if tiles >= 48 else 1

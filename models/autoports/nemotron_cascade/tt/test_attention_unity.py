@@ -3,6 +3,7 @@
 """Separate full-page correction study with exact exp(0) for every head and row."""
 
 import argparse
+import os
 import re
 import shutil
 from pathlib import Path
@@ -54,6 +55,8 @@ def main():
     parser.add_argument("--legacy", action="store_true", help="Keep exp(0) exactly equal to the prior LLK")
     parser.add_argument("--reps", type=int, default=1)
     args = parser.parse_args()
+    # Keep the original control for these historical generated kernels.
+    os.environ.update(CASCADE_FIXED_PEAK="0", CASCADE_UNITY="0")
     torch.manual_seed(8336)
     torch.set_num_threads(4)
     original = attention_prefill.KERNELS

@@ -883,3 +883,82 @@ including 131,072 across the normal/subnormal transition. It then
 uses all four ranks of the ordinary prefill program. No model or
 arithmetic defaults change. Estimate 0.08 h source, 0.03 h device.
 Study 22:15:08–22:18:49 UTC, 0.061 h including the queue wait.
+
+### Corrected online factors through decode
+
+`20261226-222653-de446a08bca` compared `CASCADE_UNITY=1` with the
+ungrouped corrected control. The short programs and decode also
+use the corrected factors. The grouped and ungrouped corrected
+variants matched every BF16 bit across the six 8K projection
+histories, all ten isolated trials on four chips and 60 unaligned,
+full and partial splits (22 against T32, 38 against T128).
+Every split's full KV allocation matched. Maximum tested prefix
+1,047,552 followed by 1024 queries. All six original layers
+passed the FP32 residual tests.
+
+| T1024 prefix | Fixed peak ms | Ungrouped corrected ms | Grouped corrected ms | Repeat corrected control ms |
+|---:|---:|---:|---:|---:|
+| 8,193 | 2.439 | 2.549 | 2.513 | 2.546 |
+| 32,768 | 5.632 | 5.996 | 5.809 | 6.024 |
+| 131,072 | 18.078 | 20.117 | 17.648 | 20.141 |
+| 262,144 | 34.100 | 38.813 | 32.073 | 38.860 |
+| 1,047,552 | 127.055 | 150.237 | 113.435 | 150.385 |
+
+Fixed timing is from f891a3616a1 above. The additional saving at
+the limit was 13.620 ms vs 13 ms forecast. Linear interpolation
+between the measured gains, anchored at zero for an empty prefix,
+across 1024 chunks × six attention layers estimates cold 1M savings
+of 57.68 s for fixed vs original, plus 37.00 s for corrected vs
+fixed. By 32K the corresponding estimates are 25.7 ms saved and
+19.8 ms lost. These extrapolations use independent Gaussian data.
+Actual prompts can have different rates of maximum changes.
+
+| FP32 comparison | Fixed arithmetic | Corrected |
+|---|---:|---:|
+| Mean relative error, 24 projected 128-row samples | 0.002114171 | 0.002114204 |
+| Worst relative error | 0.0028686 | 0.0028686 |
+| Worst PCC | 0.99999422 | 0.99999422 |
+| Max absolute | 0.049595 | 0.049595 |
+| Synthetic 1M T1024, relative on 8 rows | 0.0017617 | 0.0017620 |
+| Synthetic 1M T1024, max absolute | 0.000017 | 0.000017 |
+
+Corrected changed 532/25,165,824 projected BF16 values relative
+to the original. This exceeds the earlier 410 because masked
+updates and both tree factors now also use the accurate
+exponential. There is no material FP32 improvement on these
+samples. Prefer fixed when the priority is retaining exact
+logits across builds. Corrected requires separate qualification.
+
+Decode changed its corrections at every site. The corrected
+8-head path matched all bits from a full 32-row corrected control.
+B16 at 0, 127, 128, 4096 and 32768 matched all 16 individual
+B1 launches for all three variants. B1 at 1,048,575 prior tokens
+reached PCC 0.99999845, relative error 0.0017198 and maximum
+absolute 0.000011. B1/B16 full attention layer at 32768 cost
+132.521/789.868 µs against 133.809/796.573 and 133.331/797.052
+in the two all-row controls. This comparison isolates active
+row count within the corrected arithmetic. Device time
+22:26:53–22:29:21 UTC (0.041 h after 0.307 h queued).
+Analysis and documentation 22:28:14–22:30:30 UTC, 0.038 h vs
+0.04 h estimated.
+
+### Selection after the joined 16K comparison
+
+`20261226-225913-9aa1e408a00` used the original BF16 expert
+default with `CASCADE_FIXED_PEAK=1` and `CASCADE_UNITY=0`. A cold
+16,384-token prefill matched the unmodified control on every
+final logit and on all 1,220,722,688 bytes of the KV, convolution
+and SSD allocation. Across 34 tails all 22,282,240 compared logits
+and five additional complete cache snapshots matched exactly.
+Each trial included the three decode continuations, alternate
+trace schedule, restore and seeded sampling. The 16K pair took
+2.0292 and 2.0358 s. Headless T1024 at prefix zero averaged
+119.240 and 119.087 ms. No substantial gain was expected there.
+Wall 22:59:13–23:02:17 UTC, 0.051 h after 0.498 h queued.
+
+Select fixed peak for 256, 512 and 1024 tokens. Leave 32 and
+128, packed queries and decode unchanged. `CASCADE_FIXED_PEAK=0`
+restores the original. Corrected unity remains opt-in. The
+historical `test_attention_unity` probe explicitly uses the
+ungrouped original control regardless of the current defaults.
+Selection and reporting 23:02:17–23:03 UTC, about 0.012 h.
