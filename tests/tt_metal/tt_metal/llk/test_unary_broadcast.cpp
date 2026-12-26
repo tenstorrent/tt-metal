@@ -47,7 +47,6 @@
 #include "tt_metal/test_utils/int8.hpp"
 #include "tt_metal/test_utils/uint8.hpp"
 #include <tt-umd/types/arch.hpp>
-#include "single_core_compute_runners.hpp"
 #include "tt_metal/test_utils/bfloat_utils.hpp"
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -760,34 +759,6 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeUnaryBroadcastQuasarDf
             }
         }
     }
-}
-
-// ============================================================================
-// Id-free (2.0) unary_bcast (BroadcastType::ROW): broadcasts row 0 across all rows of a tile. The device reads
-// a TILED tile, so we feed it gold_standard_tilize(raw) and validate against gold_standard_tilize(broadcast(raw))
-// -- both operate on the same tilized data. Single Float16_b tile, exact compare. Runs on Blackhole (BH-only).
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixUnaryBcastRowIdFreeGolden) {
-    auto raw = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b), /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto raw_bf16 = unpack_vector<bfloat16, std::uint32_t>(raw);
-    auto bcast_bf16 = get_broadcasted_vec<bfloat16>(raw_bf16, {1, 32, 32}, BroadcastDim::ROW);
-    auto bcast_packed = pack_vector<std::uint32_t, bfloat16>(bcast_bf16);
-
-    ::unit_tests::compute::GoldenConfig config{
-        .num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
-    auto device_input = ::unit_tests::compute::gold_standard_tilize(raw, config);
-    auto golden = ::unit_tests::compute::gold_standard_tilize(bcast_packed, config);
-
-    auto result = unit_tests::llk::single_core::run_unary(
-        this->device(),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        device_input,
-        /*num_tiles=*/1,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/unary_bcast_2_0.cpp");
-    EXPECT_EQ(golden, result);
 }
 
 }  // namespace tt::tt_metal

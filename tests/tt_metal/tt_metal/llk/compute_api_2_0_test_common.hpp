@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Shared host side of the Quasar 2.0 compute API op tests (datacopy, eltwise binary, matmul): one compute kernel
+// Shared host side of the compute API 2.0 op tests (Quasar2_0* and Blackhole2_0* suites): one compute kernel
 // fed by one DRAM reader per input DFB and drained by one DRAM writer per output DFB, all 1 producer x 1 consumer,
 // Float16_b 32x32 tiles (Float32 with ProgramIo::fp32_l1; per-input FPU operand formats with ProgramIo::in_formats).
 // Outputs are pre-filled with a sentinel so a skipped section shows as a wrong tile. ProgramIo::threads / pattern /
-// readers / writers set multi-thread DFB topologies. It also drives the Blackhole 2.0 datacopy suite
-// (test_compute_api_2_0_datacopy.cpp).
+// readers / writers set multi-thread DFB topologies.
+// Blackhole allows two DM kernels per core, so with more than one input a single reader
+// (direct_reader_n_ary_2_0.cpp) fills every input DFB, each deep enough for its whole stream.
 // ProgramIo::lta: no DM kernels and no DFBs; every input and output is a resident L1 tensor (one shard on the node)
 // bound to the compute kernel as tensor::in<i> / tensor::out<i>, read through LocalTensorAccessor::operand<>().
 // ProgramIo::mid_depth: a compute self-loop DFB `mid` (pack -> unpack inside the compute kernel), bound as producer
@@ -117,6 +118,9 @@ inline std::string fmt_suffix(tt::DataFormat f) {
     }
 }
 
+// Whether a Blackhole2_0 suite runs an FPU operand of L1 format f: no MX formats on Blackhole.
+inline bool bh_fpu_operand(tt::DataFormat f) { return f == tt::DataFormat::Float16_b || f == tt::DataFormat::Float32; }
+
 // Element (row, col) of a 32x32 tile stored as four 16x16 row-major faces.
 inline std::uint32_t tile_elem(std::uint32_t r, std::uint32_t c) {
     return ((r / 16) * 2 + (c / 16)) * 256 + (r % 16) * 16 + (c % 16);
@@ -134,6 +138,7 @@ struct ProgramIo {
     bool full_sync = false;
     bool fp32_l1 = false;  // every DFB Float32 (needs fp32_dest); Tiles hold (lo, hi) 16-bit halves per element
     std::uint32_t fp32_in_mask = 0;  // input DFBs (bit i = in<i>) that are Float32 even without fp32_l1
+    tt::DataFormat l1_format = tt::DataFormat::Float16_b;  // every DFB's L1 format, unless overridden here
     bool lta = false;  // operands are resident L1 tensors (LocalTensorAccessor), not DFBs fed by DM kernels
     // DFB topology: compute / reader / writer threads per DFB; the compute side's pattern on in<i> (pattern) and out<i>
     // (out_pattern), the DM readers' on in<i>, the DM writers' on out<i>; every BLOCKED side's block. A DM call moves
@@ -160,9 +165,9 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         if (i < io.in_formats.size()) {
             return io.in_formats[i];
         }
-        return io.fp32_l1 || ((io.fp32_in_mask >> i) & 1) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+        return io.fp32_l1 || ((io.fp32_in_mask >> i) & 1) ? tt::DataFormat::Float32 : io.l1_format;
     };
-    const tt::DataFormat out_format = io.fp32_l1 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat out_format = io.fp32_l1 ? tt::DataFormat::Float32 : io.l1_format;
     auto tile_halves = [](tt::DataFormat f) { return tt::tile_size(f) / 2; };  // uint16 per tile
 
     auto make_buffer = [&](std::uint32_t tiles, tt::DataFormat f) {
@@ -263,6 +268,8 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
 
     std::vector<std::shared_ptr<distributed::MeshBuffer>> in_bufs, out_bufs;
     ProgramRunArgs params;
+    // Blackhole takes two DM kernels per core: one reader (kernels[0]) feeds every input DFB.
+    const bool one_reader = mesh_device.arch() != tt::ARCH::QUASAR && io.inputs.size() > 1;
     for (std::size_t i = 0; i < io.inputs.size(); ++i) {
         const std::string dfb = "in" + std::to_string(i);
         const tt::DataFormat fmt = in_format(i);
@@ -273,8 +280,37 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
             compute.tensor_bindings.push_back({.tensor_parameter_name = TensorParamName{dfb}, .accessor_name = dfb});
             continue;
         }
-        dfbs.push_back(dfb_spec(dfb, io.in_depth[i], fmt));
+        in_bufs.push_back(make_buffer(std::max(tiles, 1u), fmt));  // 0 tiles: the reader reads nothing
+        if (tiles != 0) {
+            distributed::EnqueueWriteMeshBuffer(cq, in_bufs.back(), pack32(io.inputs[i]), /*blocking=*/true);
+        }
         compute.dfb_bindings.push_back(bind(io.pattern, /*producer=*/false, dfb, dfb));
+        if (one_reader) {
+            // The reader pushes the streams one after the other, so every DFB but the last holds its whole stream.
+            const bool last = i + 1 == io.inputs.size();
+            dfbs.push_back(dfb_spec(dfb, last ? io.in_depth[i] : std::max(tiles / io.entry_tiles, 1u), fmt));
+            if (i == 0) {
+                kernels.push_back(KernelSpec{
+                    .unique_id = KernelSpecName{"reader"},
+                    .source =
+                        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_n_ary_2_0.cpp",
+                    .hw_config = CreateReaderDataMovementConfig(),
+                });
+                kernels[0].compiler_options.defines["NUM_IN"] = std::to_string(io.inputs.size());
+                names.push_back(kernels[0].unique_id);
+                params.kernel_run_args.push_back({.kernel = kernels[0].unique_id});
+            }
+            const std::string n = std::to_string(i);
+            kernels[0].dfb_bindings.push_back(ProducerOf(DFBSpecName{dfb}, "out" + n));
+            for (const auto& [arg, v] :
+                 {std::pair{"src_addr" + n, std::uint32_t(in_bufs.back()->address())},
+                  std::pair{"num_tiles" + n, tiles / io.entry_tiles}}) {
+                kernels[0].runtime_arg_schema.runtime_arg_names.push_back(arg);
+                params.kernel_run_args[0].runtime_arg_values[arg][node] = v;
+            }
+            continue;
+        }
+        dfbs.push_back(dfb_spec(dfb, io.in_depth[i], fmt));
         const KernelSpecName name{"reader" + std::to_string(i)};
         kernels.push_back(KernelSpec{
             .unique_id = name,
@@ -286,10 +322,6 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         });
         set_pages_per_call(kernels.back(), io.reader_pattern);
         names.push_back(name);
-        in_bufs.push_back(make_buffer(std::max(tiles, 1u), fmt));  // 0 tiles: the reader reads nothing
-        if (tiles != 0) {
-            distributed::EnqueueWriteMeshBuffer(cq, in_bufs.back(), pack32(io.inputs[i]), /*blocking=*/true);
-        }
         params.kernel_run_args.push_back(
             {.kernel = name,
              .runtime_arg_values = MakeRuntimeArgsForSingleNode(

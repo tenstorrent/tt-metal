@@ -31,34 +31,22 @@ using std::vector;
 
 namespace unit_tests::llk::fp8_typecast {
 
-// The two datacopy compute kernels validated here (identity/typecast datacopy c_0 -> c_16). Each case()
-// validates the device output against a host golden = the decoded input (an identity typecast is lossless up
-// to the output format's quantization), so these are ordinary golden tests. The SAME golden validates BOTH
-// kernels; every case is run once per kernel so the two APIs get identical coverage:
-//   - kLegacyKernel: the shipping CB-id datacopy (copy_init/copy_tile/pack_tile) -- pre-existing fp8 coverage
-//     from #40287, kept so the CB-id typecast path stays tested.
-//   - kComputeKernel: the id-free (2.0) datacopy using the LLKOperand API (format+geometry as NTTPs, absolute
-//     L1 address at runtime).
+// The legacy CB-id datacopy kernel (copy_init / copy_tile / pack_tile). Each case validates the device output
+// against a host golden = the decoded input. The compute API 2.0 twins of these cases are the typed copy
+// cases of Blackhole2_0Datacopy (test_compute_api_2_0_datacopy.cpp).
 static constexpr const char* kLegacyKernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_fp8.cpp";
-static constexpr const char* kComputeKernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_fp8_2_0.cpp";
 
 // Run a datacopy kernel with different input/output CB formats.
 // The hardware unpacker reads input_fmt and the packer writes output_fmt,
 // performing the format conversion implicitly. fp32_dest_acc_en controls
-// whether the Dest register operates in 32-bit mode. compute_kernel selects
-// the legacy vs id-free kernel (both take a single {num_tiles} compile-time arg).
+// whether the Dest register operates in 32-bit mode.
 static vector<std::uint32_t> run_fp8_typecast(
     distributed::MeshDevice& mesh_device,
     tt::DataFormat input_fmt,
     tt::DataFormat output_fmt,
     const vector<std::uint32_t>& src_vec,
     std::uint32_t num_tiles,
-    bool fp32_dest_acc_en,
-    const std::string& compute_kernel,
-    // CB depth in tiles. Default 1 (streaming double-... single-buffer, as the per-tile kernels use). Block
-    // kernels that keep >1 tile resident (copy_block/pack_block: wait_front(BLOCK)) must pass a depth >= their
-    // block size, else wait_front/reserve_back can never be satisfied in a 1-tile CB and the device deadlocks.
-    std::uint32_t cb_depth_tiles = 1) {
+    bool fp32_dest_acc_en) {
     Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
 
@@ -75,14 +63,12 @@ static vector<std::uint32_t> run_fp8_typecast(
         {.page_size = num_tiles * output_tile_size, .buffer_type = BufferType::DRAM},
         &mesh_device);
 
-    CircularBufferConfig cb_src_config =
-        CircularBufferConfig(cb_depth_tiles * input_tile_size, {{tt::CBIndex::c_0, input_fmt}})
-            .set_page_size(tt::CBIndex::c_0, input_tile_size);
+    CircularBufferConfig cb_src_config = CircularBufferConfig(input_tile_size, {{tt::CBIndex::c_0, input_fmt}})
+                                             .set_page_size(tt::CBIndex::c_0, input_tile_size);
     CreateCircularBuffer(program, core, cb_src_config);
 
-    CircularBufferConfig cb_dst_config =
-        CircularBufferConfig(cb_depth_tiles * output_tile_size, {{tt::CBIndex::c_16, output_fmt}})
-            .set_page_size(tt::CBIndex::c_16, output_tile_size);
+    CircularBufferConfig cb_dst_config = CircularBufferConfig(output_tile_size, {{tt::CBIndex::c_16, output_fmt}})
+                                             .set_page_size(tt::CBIndex::c_16, output_tile_size);
     CreateCircularBuffer(program, core, cb_dst_config);
 
     auto reader = CreateKernel(
@@ -98,10 +84,7 @@ static vector<std::uint32_t> run_fp8_typecast(
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
     CreateKernel(
-        program,
-        compute_kernel,
-        core,
-        ComputeConfig{.fp32_dest_acc_en = fp32_dest_acc_en, .compile_args = {num_tiles}});
+        program, kLegacyKernel, core, ComputeConfig{.fp32_dest_acc_en = fp32_dest_acc_en, .compile_args = {num_tiles}});
 
     auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src_buffer, src_vec, /*blocking=*/true);
@@ -135,17 +118,17 @@ using tt::test_utils::is_close;
 using tt::test_utils::is_close_vectors;
 
 // ============================================================================
-// Per-conversion cases. Each runs the id-free datacopy kernel and validates the
+// Per-conversion cases. Each runs the datacopy kernel and validates the
 // device output against a host-computed golden (the decoded input).
 // ============================================================================
 
 // fp8_e4m3 -> Float16_b. Widening: every fp8 value is exactly representable in BF16 -> lossless.
-static void case_fp8_to_bf16(distributed::MeshDevice& md, const std::string& kernel) {
+static void case_fp8_to_bf16(distributed::MeshDevice& md) {
     constexpr std::uint32_t num_tiles = 64;
     auto src_vec = create_random_vector_of_float8_e4m3(
         tt::tile_size(tt::DataFormat::Fp8_e4m3) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
     auto result_vec = run_fp8_typecast(
-        md, tt::DataFormat::Fp8_e4m3, tt::DataFormat::Float16_b, src_vec, num_tiles, /*fp32_dest_acc_en=*/true, kernel);
+        md, tt::DataFormat::Fp8_e4m3, tt::DataFormat::Float16_b, src_vec, num_tiles, /*fp32_dest_acc_en=*/true);
     auto src_floats = fp8_to_floats(src_vec);
     auto dst_floats = bf16_to_floats(result_vec);
     EXPECT_TRUE(is_close_vectors<float>(
@@ -154,12 +137,12 @@ static void case_fp8_to_bf16(distributed::MeshDevice& md, const std::string& ker
 }
 
 // Float16_b -> fp8_e4m3. Narrowing: rtol=0.125 covers the max relative fp8 quantization error (~1/8).
-static void case_bf16_to_fp8(distributed::MeshDevice& md, const std::string& kernel) {
+static void case_bf16_to_fp8(distributed::MeshDevice& md) {
     constexpr std::uint32_t num_tiles = 64;
     auto src_vec = create_random_vector_of_bfloat16(
         tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
     auto result_vec = run_fp8_typecast(
-        md, tt::DataFormat::Float16_b, tt::DataFormat::Fp8_e4m3, src_vec, num_tiles, /*fp32_dest_acc_en=*/true, kernel);
+        md, tt::DataFormat::Float16_b, tt::DataFormat::Fp8_e4m3, src_vec, num_tiles, /*fp32_dest_acc_en=*/true);
     auto src_floats = bf16_to_floats(src_vec);
     auto dst_floats = fp8_to_floats(result_vec);
     EXPECT_TRUE(is_close_vectors<float>(
@@ -168,12 +151,12 @@ static void case_bf16_to_fp8(distributed::MeshDevice& md, const std::string& ker
 }
 
 // fp8_e4m3 -> Bfp8_b. Widening into a shared-exponent block format.
-static void case_fp8_to_bfp8(distributed::MeshDevice& md, const std::string& kernel) {
+static void case_fp8_to_bfp8(distributed::MeshDevice& md) {
     constexpr std::uint32_t num_tiles = 64;
     auto src_vec = create_random_vector_of_float8_e4m3(
         tt::tile_size(tt::DataFormat::Fp8_e4m3) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
     auto result_vec = run_fp8_typecast(
-        md, tt::DataFormat::Fp8_e4m3, tt::DataFormat::Bfp8_b, src_vec, num_tiles, /*fp32_dest_acc_en=*/true, kernel);
+        md, tt::DataFormat::Fp8_e4m3, tt::DataFormat::Bfp8_b, src_vec, num_tiles, /*fp32_dest_acc_en=*/true);
     auto src_floats = fp8_to_floats(src_vec);
     auto dst_floats = bfp8_to_floats(result_vec);
     EXPECT_TRUE(is_close_vectors<float>(
@@ -182,7 +165,7 @@ static void case_fp8_to_bfp8(distributed::MeshDevice& md, const std::string& ker
 }
 
 // Bfp8_b -> fp8_e4m3. Narrowing.
-static void case_bfp8_to_fp8(distributed::MeshDevice& md, const std::string& kernel) {
+static void case_bfp8_to_fp8(distributed::MeshDevice& md) {
     constexpr std::uint32_t num_tiles = 64;
     auto src_vec = tt::test_utils::create_random_vector_of_bfp8(
         tt::tile_size(tt::DataFormat::Bfp8_b) * num_tiles,
@@ -191,7 +174,7 @@ static void case_bfp8_to_fp8(distributed::MeshDevice& md, const std::string& ker
         /*seed=*/42,
         /*offset=*/-10.0f);
     auto result_vec = run_fp8_typecast(
-        md, tt::DataFormat::Bfp8_b, tt::DataFormat::Fp8_e4m3, src_vec, num_tiles, /*fp32_dest_acc_en=*/true, kernel);
+        md, tt::DataFormat::Bfp8_b, tt::DataFormat::Fp8_e4m3, src_vec, num_tiles, /*fp32_dest_acc_en=*/true);
     auto src_floats = bfp8_to_floats(src_vec);
     auto dst_floats = fp8_to_floats(result_vec);
     EXPECT_TRUE(is_close_vectors<float>(
@@ -200,7 +183,7 @@ static void case_bfp8_to_fp8(distributed::MeshDevice& md, const std::string& ker
 }
 
 // Bfp8_b -> Bfp8_b identity. fp32_dest_acc_en selects Dest 16b vs 32b mode.
-static void case_bfp8_to_bfp8(distributed::MeshDevice& md, const std::string& kernel, bool fp32_dest_acc_en) {
+static void case_bfp8_to_bfp8(distributed::MeshDevice& md, bool fp32_dest_acc_en) {
     constexpr std::uint32_t num_tiles = 64;
     auto src_vec = tt::test_utils::create_random_vector_of_bfp8(
         tt::tile_size(tt::DataFormat::Bfp8_b) * num_tiles,
@@ -208,8 +191,8 @@ static void case_bfp8_to_bfp8(distributed::MeshDevice& md, const std::string& ke
         /*rand_max_float=*/20,
         /*seed=*/42,
         /*offset=*/-10.0f);
-    auto result_vec = run_fp8_typecast(
-        md, tt::DataFormat::Bfp8_b, tt::DataFormat::Bfp8_b, src_vec, num_tiles, fp32_dest_acc_en, kernel);
+    auto result_vec =
+        run_fp8_typecast(md, tt::DataFormat::Bfp8_b, tt::DataFormat::Bfp8_b, src_vec, num_tiles, fp32_dest_acc_en);
     auto src_floats = bfp8_to_floats(src_vec);
     auto dst_floats = bfp8_to_floats(result_vec);
     EXPECT_TRUE(is_close_vectors<float>(
@@ -218,12 +201,12 @@ static void case_bfp8_to_bfp8(distributed::MeshDevice& md, const std::string& ke
 }
 
 // fp8_e4m3 -> fp8_e4m3 identity. Lossless round-trip.
-static void case_fp8_to_fp8(distributed::MeshDevice& md, const std::string& kernel) {
+static void case_fp8_to_fp8(distributed::MeshDevice& md) {
     constexpr std::uint32_t num_tiles = 64;
     auto src_vec = create_random_vector_of_float8_e4m3(
         tt::tile_size(tt::DataFormat::Fp8_e4m3) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
     auto result_vec = run_fp8_typecast(
-        md, tt::DataFormat::Fp8_e4m3, tt::DataFormat::Fp8_e4m3, src_vec, num_tiles, /*fp32_dest_acc_en=*/true, kernel);
+        md, tt::DataFormat::Fp8_e4m3, tt::DataFormat::Fp8_e4m3, src_vec, num_tiles, /*fp32_dest_acc_en=*/true);
     auto src_floats = fp8_to_floats(src_vec);
     auto dst_floats = fp8_to_floats(result_vec);
     EXPECT_TRUE(is_close_vectors<float>(
@@ -232,12 +215,12 @@ static void case_fp8_to_fp8(distributed::MeshDevice& md, const std::string& kern
 }
 
 // Float16_b -> Float16_b identity. Lossless round-trip. fp32_dest_acc_en selects Dest 16b vs 32b mode.
-static void case_bf16_to_bf16(distributed::MeshDevice& md, const std::string& kernel, bool fp32_dest_acc_en) {
+static void case_bf16_to_bf16(distributed::MeshDevice& md, bool fp32_dest_acc_en) {
     constexpr std::uint32_t num_tiles = 64;
     auto src_vec = create_random_vector_of_bfloat16(
         tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
     auto result_vec = run_fp8_typecast(
-        md, tt::DataFormat::Float16_b, tt::DataFormat::Float16_b, src_vec, num_tiles, fp32_dest_acc_en, kernel);
+        md, tt::DataFormat::Float16_b, tt::DataFormat::Float16_b, src_vec, num_tiles, fp32_dest_acc_en);
     auto src_floats = bf16_to_floats(src_vec);
     auto dst_floats = bf16_to_floats(result_vec);
     EXPECT_TRUE(is_close_vectors<float>(
@@ -252,53 +235,22 @@ using namespace unit_tests::llk::fp8_typecast;
 // ============================================================================
 // Legacy CB-id datacopy API — pre-existing fp8 typecast coverage (#40287), validated against a host golden.
 // ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToFloat16b) { case_fp8_to_bf16(this->device(), kLegacyKernel); }
-TEST_F(LLKBlackholeSingleCardFixture, TensixFloat16bToFp8e4m3) { case_bf16_to_fp8(this->device(), kLegacyKernel); }
-TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToBfp8b) { case_fp8_to_bfp8(this->device(), kLegacyKernel); }
-TEST_F(LLKBlackholeSingleCardFixture, TensixBfp8bToFp8e4m3) { case_bfp8_to_fp8(this->device(), kLegacyKernel); }
+TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToFloat16b) { case_fp8_to_bf16(this->device()); }
+TEST_F(LLKBlackholeSingleCardFixture, TensixFloat16bToFp8e4m3) { case_bf16_to_fp8(this->device()); }
+TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToBfp8b) { case_fp8_to_bfp8(this->device()); }
+TEST_F(LLKBlackholeSingleCardFixture, TensixBfp8bToFp8e4m3) { case_bfp8_to_fp8(this->device()); }
 TEST_F(LLKBlackholeSingleCardFixture, TensixBfp8bToBfp8b) {
-    case_bfp8_to_bfp8(this->device(), kLegacyKernel, /*fp32_dest_acc_en=*/false);
+    case_bfp8_to_bfp8(this->device(), /*fp32_dest_acc_en=*/false);
 }
 TEST_F(LLKBlackholeSingleCardFixture, TensixBfp8bToBfp8bFp32Dest) {
-    case_bfp8_to_bfp8(this->device(), kLegacyKernel, /*fp32_dest_acc_en=*/true);
+    case_bfp8_to_bfp8(this->device(), /*fp32_dest_acc_en=*/true);
 }
-TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToFp8e4m3) { case_fp8_to_fp8(this->device(), kLegacyKernel); }
+TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToFp8e4m3) { case_fp8_to_fp8(this->device()); }
 TEST_F(LLKBlackholeSingleCardFixture, TensixFloat16bToFloat16b) {
-    case_bf16_to_bf16(this->device(), kLegacyKernel, /*fp32_dest_acc_en=*/false);
+    case_bf16_to_bf16(this->device(), /*fp32_dest_acc_en=*/false);
 }
 TEST_F(LLKBlackholeSingleCardFixture, TensixFloat16bToFloat16bFp32Dest) {
-    case_bf16_to_bf16(this->device(), kLegacyKernel, /*fp32_dest_acc_en=*/true);
-}
-
-// ============================================================================
-// Id-free (2.0) datacopy API — same cases/golden as above, exercising the LLKOperand kernel.
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToFloat16bIdFreeGolden) {
-    case_fp8_to_bf16(this->device(), kComputeKernel);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixFloat16bToFp8e4m3IdFreeGolden) {
-    case_bf16_to_fp8(this->device(), kComputeKernel);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToBfp8bIdFreeGolden) {
-    case_fp8_to_bfp8(this->device(), kComputeKernel);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixBfp8bToFp8e4m3IdFreeGolden) {
-    case_bfp8_to_fp8(this->device(), kComputeKernel);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixBfp8bToBfp8bIdFreeGolden) {
-    case_bfp8_to_bfp8(this->device(), kComputeKernel, /*fp32_dest_acc_en=*/false);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixBfp8bToBfp8bFp32DestIdFreeGolden) {
-    case_bfp8_to_bfp8(this->device(), kComputeKernel, /*fp32_dest_acc_en=*/true);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixFp8e4m3ToFp8e4m3IdFreeGolden) {
-    case_fp8_to_fp8(this->device(), kComputeKernel);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixFloat16bToFloat16bIdFreeGolden) {
-    case_bf16_to_bf16(this->device(), kComputeKernel, /*fp32_dest_acc_en=*/false);
-}
-TEST_F(LLKBlackholeSingleCardFixture, TensixFloat16bToFloat16bFp32DestIdFreeGolden) {
-    case_bf16_to_bf16(this->device(), kComputeKernel, /*fp32_dest_acc_en=*/true);
+    case_bf16_to_bf16(this->device(), /*fp32_dest_acc_en=*/true);
 }
 
 }  // namespace tt::tt_metal

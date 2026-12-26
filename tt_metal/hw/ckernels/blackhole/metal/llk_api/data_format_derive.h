@@ -68,6 +68,18 @@ constexpr DataFormat infer_unpack_dst_format(DataFormat l1_format, bool fp32_des
     return l1_format;
 }
 
+// ---- unpack register format of one operand that goes into a Src register -----------------------------
+// As infer_unpack_dst_format, except for a Float32 buffer at fp32 Dest: Float32 is the format of an unpack straight to
+// Dest only. Into a Src register the buffer unpacks as Tf32, which is what the legacy host gives a Float32 buffer in
+// the default unpack mode (jit_build/genfiles.cpp, compute_data_formats). For two operands use
+// infer_unpack_dst_format_2op.
+constexpr DataFormat infer_unpack_src_format(DataFormat l1_format, bool fp32_dest_acc) {
+    if (l1_format == DataFormat::Float32 && fp32_dest_acc) {
+        return DataFormat::Tf32;
+    }
+    return infer_unpack_dst_format(l1_format, fp32_dest_acc);
+}
+
 // ---- pack Dest register format  (mirrors get_single_pack_src_format, datacopy scope) -----------------
 constexpr DataFormat infer_pack_src_format(DataFormat l1_format, bool fp32_dest_acc) {
     const DataFormat cond = fp32_dest_acc ? DataFormat::Float32 : DataFormat::Float16_b;
@@ -164,15 +176,17 @@ constexpr bool common_exp_is_b() {
 
 // Unpack-dst (register) format for the SELF operand of a two-operand op, honoring the common exp-width family
 // so both source registers agree. Non-Float32 formats are unchanged (identical to the single-operand infer);
-// a Float32 operand adopts the common family: Float32 under fp32-dest-acc, else Float16_b (b) / Float16 (a).
-// For matching formats this is exactly infer_unpack_dst_format(Self, ...), so it changes nothing on that path
+// a Float32 operand adopts the common family: Tf32 under fp32-dest-acc in the b family, else Float16_b (b) /
+// Float16 (a). This is the legacy host's conditional format (jit_build/genfiles.cpp, compute_data_formats): both
+// operands go into Src registers, so Float32 itself (the unpack-to-Dest format) is never the answer.
+// For other matching formats this is exactly infer_unpack_dst_format(Self, ...), so it changes nothing on that path
 // -- its job is the Float32-rebias case and the compile-time mixed-width guard.
 template <DataFormat Self, DataFormat Other>
 constexpr DataFormat infer_unpack_dst_format_2op(bool fp32_dest_acc) {
     static_cast<void>(common_exp_is_b<Self, Other>());  // fires the mixed-width static_assert for any pairing
     if constexpr (Self == DataFormat::Float32) {
-        if (fp32_dest_acc) {
-            return DataFormat::Float32;
+        if (fp32_dest_acc && common_exp_is_b<Self, Other>()) {
+            return DataFormat::Tf32;
         }
         return common_exp_is_b<Self, Other>() ? DataFormat::Float16_b : DataFormat::Float16;
     } else {
