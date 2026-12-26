@@ -206,6 +206,19 @@ def write_rings(d):
 SHARED = {}
 
 
+def rounded_o(ck, st, t, s0, s1):
+    """layer 0: rounding o_proj's weights to bfp8, as every program holds them, alone moves its output by 1.1e-2 and the streams by up to 1.7e-2.
+    The reference's o_proj and streams with these weights, so that the limits keep to what the kernels do"""
+    w = ck.raw("model.layers.0.self_attn.o_proj.weight").float().numpy().astype(np.float64).T
+    x = w.reshape(len(w), -1, 16)
+    q = 2.0 ** (np.floor(np.log2(np.abs(x).max(2, keepdims=True))) - 6)
+    o = (st("attn_heads", t) * st("attn_gate", t)).reshape(len(t), -1).astype(np.float64) @ (np.clip(np.rint(x / q), -127, 127) * q).reshape(w.shape)
+    n = ck.raw("model.layers.0.self_attn.post_proj_norm.weight").float().numpy().astype(np.float64)
+    a = st("o_proj", t) * n
+    u = ((s1 - s0).astype(np.float64) * a[:, None]).sum(2) / (a * a).sum(1)[:, None]  # what each stream takes of it
+    return o, s0 + u[..., None] * (o * n)[:, None]
+
+
 def item(m, g, l, what):
     global ok
     ok, ck = True, SHARED["ck"]
@@ -361,7 +374,10 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
             print("RES   divisor", den[:8].round(2).tolist(), "sink", sink[:8].round(2).tolist())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(U, -1), 1e-2)
         rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(U, -1), 1e-2)
-        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
+        oref = st("o_proj", t)
+        if l == 0:
+            oref, s1 = rounded_o(ck, st, t, g.resid_in(0).numpy()[t], s1)
+        rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), oref, 1e-2)
     if kind == D.MOE:
         rep("latent (moe_in)", r.b16(W[0], M.MX, 1536), st("moe_in", t), 2e-2)
         ids = np.stack([r.raw(c, M.TIDS, 16, np.uint16) for c in d.r.user], 1)
