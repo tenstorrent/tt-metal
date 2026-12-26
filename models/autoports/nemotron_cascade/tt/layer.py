@@ -66,7 +66,7 @@ def run(
     embeddings=None,
     route_union=False,
     union_wave=None,
-    trim_union=False,
+    trim_union=None,
     read_noc0=True,
     prompt_groups=False,
     route_pipeline=True,
@@ -113,6 +113,10 @@ def run(
     specs.update(extra_cbs or {})
     if union_wave is None:
         union_wave = 2 if route_union else 0
+    if trim_union is None:
+        trim_union = union_wave in (2, 3)
+    if union_wave and batch == 16 and split is None and read_noc0:
+        split = 4
     if union_wave:
         assert route_union and union_wave in (1, 2, 3)
         # A complete K column of up and all six down slices fit at once.
