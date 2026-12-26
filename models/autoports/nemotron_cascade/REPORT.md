@@ -1,4 +1,4 @@
-Current item — contiguous expert tiles and weight reuse | 2026-12-26T05:38:57Z | Next — intermediate prompt replay | B1 32768 DRAM 59.93%
+Current item — intermediate prompt defaults and B16 routing | 2026-12-26T05:41:08Z | Next — teacher-forced Pro trajectory comparisons | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -920,3 +920,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * 8e0f2d06698 Mamba, 135.04 s across 14 variants. All rank and state checks exact. B1 63.067 to 62.066 µs with the SFPU variant. B16 128.019 to 118.575 µs with 24 trailing K tiles, history reads, dt broadcast and horizontal relay. bcbda30547e selects them in the next build. 31713b8c614 GQA job 229.05 s. Prefill passed 24 output and cache checks on all four ranks plus all six layers against fp32. Cold T128 41.58 µs. T1024 at 0, 32768, 131072 and last chunk of 1048576 took 0.993, 7.772, 26.751, 203.497 ms/layer. In the same job paired bank reads improved 1048576 B16 attention 21.651 to 21.181 ms/layer and B1 1.449 to 1.442 ms with bitwise agreement.
 
 * faafdd55e47 T1024, 37.01 s device job. E1/E8 medians (ms) 4.2224/4.4464 baseline, 4.0515/4.2783 contiguous copies, 4.0899/4.2016 retained up columns and 3.9303/4.0425 with both. Single-row repeat stress 3.6634/3.6560 to 2.3701/2.3665. Every result on all four ranks agreed with eight T128 calls before and after tracing. Expected 2.3 + 6.03 ms saving over the 23 layers, E1/E8 extrapolation 8.00 ms after overlap. Select both when a full column fits and recheck the complete model.
+
+* 396eb18106c, 134.06 s including SDPA and full warmup with the device sampler. T256 and T512 passed all 22 full-model cases against T128 grouping, for both cold and 128-token restores, including three following decode rows at each of 256, 257, 383, 384, 512, 545, 700, 768, 1023, 1536 and 1792. Every logit matched. At 256 cold and restored 101.00/120.19 to 81.98/77.04 ms. At 512, 213.19/198.02 to 129.66/112.51. At 768, 281.75/286.41 to 185.39/200.67. Faster in 21 cases, with a single cold 384 sample up from 142.58 to 144.12 ms. Use both intermediate groups, then remeasure on served turns.

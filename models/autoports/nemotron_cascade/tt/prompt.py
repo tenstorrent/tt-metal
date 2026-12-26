@@ -37,7 +37,7 @@ class Prompt:
         self.wide = Prompt(model, 128) if length == 32 and model.grouped else None
         self.intermediate = ()
         if self.bulk and self.wide:
-            policy = os.environ.get("CASCADE_INTERMEDIATE", "0")
+            policy = os.environ.get("CASCADE_INTERMEDIATE", "both")
             if policy not in ("0", "256", "512", "both"):
                 raise ValueError("Unknown CASCADE_INTERMEDIATE setting")
             self.intermediate = tuple(Prompt(model, n) for n in (512, 256) if policy in ("both", str(n)))
