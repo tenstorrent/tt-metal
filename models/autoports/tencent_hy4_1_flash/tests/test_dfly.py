@@ -124,7 +124,7 @@ def run(text, a):
         one.close()
 
 
-def check(text):
+def check(text, file):
     import torch
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/../ref")
@@ -136,7 +136,7 @@ def check(text):
 
     torch.set_num_threads(6)
     torch.set_grad_enabled(False)
-    z, s = np.load(f"{W}/dfly_{text}.npz"), torch.load(f"{W}/own/{text}.pt", weights_only=False)
+    z, s = np.load(f"{W}/dfly_{file}.npz"), torch.load(f"{W}/own/{text}.pt", weights_only=False)
     ck = hy_ref.Checkpoint()
     ref = type("R", (), dict(c=hy_ref.load_cfg(), ck=ck))()
     p, hist = torch.from_numpy(z["p"]).long(), Hist(s["lat"], s["krot"], s["hidden"], s["sel"])
@@ -172,5 +172,5 @@ def check(text):
 
 
 if __name__ == "__main__":
-    text = next((x for x in sys.argv[2:] if x != "ram"), "own_chem")
-    check(text) if sys.argv[1] == "check" else run(text, sys.argv[2:])
+    text = next((x for x in sys.argv[2:] if x != "ram" and "=" not in x), "own_chem")
+    check(text, next((x[5:] for x in sys.argv if x.startswith("file=")), text)) if sys.argv[1] == "check" else run(text, sys.argv[2:])
