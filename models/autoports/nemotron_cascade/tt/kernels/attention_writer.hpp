@@ -83,6 +83,7 @@ inline void mixer(uint32_t core) {
     // notifications. Each child publishes only once and then keeps its
     // state live in L1 through the closing multicast barrier.
     barrier(core);
+    stamp(10);
     if (lane < n) {
         for (uint32_t stride = 1, level = 0; stride < n; stride *= 2, ++level) {
             const uint32_t signal = ready + level * 32;
@@ -94,11 +95,14 @@ inline void mixer(uint32_t core) {
             }
             if (lane + stride < n) {
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 1);
+                stamp(11 + level * 2);
                 receive(core + stride);
+                stamp(12 + level * 2);
             }
         }
         if (lane == 0) {
             cb_wait_front(28, 4);
+            stamp(23);
             const uint32_t src = get_read_ptr(28);
             for (uint32_t h = 0; h < 8; ++h) {
                 for (uint32_t t = 0; t < 4; ++t) {
@@ -112,6 +116,7 @@ inline void mixer(uint32_t core) {
                 }
             }
             noc_async_write_barrier();
+            stamp(24);
             cb_pop_front(28, 4);
         }
     }
