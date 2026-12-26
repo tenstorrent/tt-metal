@@ -41,7 +41,9 @@ void kernel_main() {
     constexpr uint32_t sem_rinv = get_compile_time_arg_val(13);
     constexpr uint32_t rd_depth = get_compile_time_arg_val(14);   // stats blocks per read batch (one barrier)
     constexpr uint32_t in_blocks = get_compile_time_arg_val(15);  // cb_in depth in blocks (>= 2 * rd_depth)
-    constexpr auto x_args = TensorAccessorArgs<16>();
+    constexpr uint32_t resident = get_compile_time_arg_val(16);   // R3: stats rows stay in cb_in (L1 -> L1 normalize)
+    constexpr uint32_t row_pages = get_compile_time_arg_val(17);  // cb_in pages per resident row
+    constexpr auto x_args = TensorAccessorArgs<18>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t GWt = G * Wt;
@@ -59,6 +61,8 @@ void kernel_main() {
     const uint32_t norm_count = get_arg_val<uint32_t>(a++);
     const uint32_t norm_rows = get_arg_val<uint32_t>(a++);
     const uint32_t need_idx = a;  // per stats row: increments expected per remote slice (links with chunks in it)
+    const uint32_t row_src_idx = need_idx + n_stats_rows;  // resident: per normalize row (stats core xy, slot)
+    const uint32_t cb_in_base = get_write_ptr(cb_in);      // before any reserve: the CB base (same on every worker)
 
     const uint32_t x_tile = get_tile_size(cb_in);
     const auto x_acc = TensorAccessor(x_args, x_addr, x_tile);
@@ -173,15 +177,30 @@ void kernel_main() {
             const uint32_t t = idx / GWt;
             const uint32_t row_end = (t + 1) * GWt;
             const uint32_t seg_end = row_end < end ? row_end : end;
+            uint64_t row_noc = 0;
+            uint32_t row_slot_off = 0;
+            if constexpr (resident) {
+                const uint32_t k = t - (norm_start / GWt);
+                const uint32_t xy = get_arg_val<uint32_t>(row_src_idx + 2 * k);
+                row_noc = get_noc_addr(xy >> 16, xy & 0xffff, cb_in_base);
+                row_slot_off = get_arg_val<uint32_t>(row_src_idx + 2 * k + 1) * row_pages;
+            }
             for (uint32_t b = idx; b < seg_end; b += norm_block) {
                 const uint32_t n = (seg_end - b) < norm_block ? (seg_end - b) : norm_block;
                 const uint32_t c0 = b - t * GWt;
                 cb_reserve_back(cb_xn, norm_block);
                 uint32_t wptr = get_write_ptr(cb_xn);
 #ifndef AGR_ABL_NORM_DM
-                for (uint32_t i = 0; i < n; ++i) {
-                    noc_async_read(src_addr(t, c0 + i), wptr, x_tile);
-                    wptr += x_tile;
+                if constexpr (resident) {
+                    // x tiles (t, c0 .. c0+n-1) are consecutive pages of the stats core's resident row: one read.
+                    // Safe: this worker's rinv for row t exists only after every block of the row was read there,
+                    // and nothing overwrites a resident row for the rest of the call.
+                    noc_async_read(row_noc + (row_slot_off + c0) * x_tile, wptr, n * x_tile);
+                } else {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        noc_async_read(src_addr(t, c0 + i), wptr, x_tile);
+                        wptr += x_tile;
+                    }
                 }
 #endif
                 if constexpr (has_gamma) {

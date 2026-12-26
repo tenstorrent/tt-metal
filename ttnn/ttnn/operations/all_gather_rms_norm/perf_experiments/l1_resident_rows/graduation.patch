@@ -1,0 +1,175 @@
+diff -ru a/all_gather_rms_norm_program_descriptor.py b/all_gather_rms_norm_program_descriptor.py
+--- a/all_gather_rms_norm_program_descriptor.py	2026-12-26 05:51:58.607869963 +0000
++++ b/all_gather_rms_norm_program_descriptor.py	2026-12-26 05:51:58.668870656 +0000
+@@ -64,6 +64,11 @@
+ EX2PE_PAGES = 8  # stock's im4_t
+ PORT_CB_BYTES = 112 * 1024  # port chunk CB budget (fabric_all_gather: 4 chunks per batch best)
+ COUNTER_WORDS = 256  # landing-counter words per core in the persistent scratch: rows_per_stats * G must fit
++# R3 (l1_resident_rows): every stats row stays resident in its stats core's cb_in (rows_per_stats * padded row pages,
++# never wrapped); the normalize workers read x from that L1 over the NoC instead of re-reading DRAM. Used when the
++# resident rows fit this budget (bytes per worker; every worker declares the CB so its address is uniform).
++# AGRMS_L1ROW=0 forces the streaming path (A/B in one session).
++RESIDENT_ROWS_BYTES = 1024 * 1024
+ 
+ 
+ def build_groups(mesh_shape, cluster_axis):
+@@ -267,9 +272,14 @@
+ # ======================================================================================================================
+ 
+ 
+-def plan_work(Mt, GWt, n_workers):
++def plan_work(Mt, GWt, n_workers, colocate=True):
+     """Stats rows over the workers (independent tile-rows, contiguous), then the output tiles (Mt * GWt, flattened
+-    row-major == output page order) in contiguous ranges over all workers. Returns per-worker dicts."""
++    row-major == output page order) in contiguous ranges over all workers. Returns per-worker dicts and stats_w (the
++    worker index of stats core i, which owns rows i*rps ..).
++
++    colocate (rows_per_stats == 1 only): row t's stats core is the worker whose normalize range holds the row's middle
++    tile, so the row's normalize workers are its grid neighbours (short L1 -> L1 paths, stats cores spread over the
++    grid). Distinct per row: a normalize range (<= GWt tiles when Mt <= workers) holds at most one row middle."""
+     n_stats = min(Mt, n_workers)
+     rps = -(-Mt // n_stats)
+     n_stats = -(-Mt // rps)
+@@ -277,10 +287,17 @@
+     n_norm = min(n_workers, total)
+     per = -(-total // n_norm)
+     n_norm = -(-total // per)
++    if colocate and rps == 1:
++        stats_w = [(t * GWt + GWt // 2) // per for t in range(Mt)]
++        assert len(set(stats_w)) == Mt
++    else:
++        stats_w = list(range(n_stats))
++    owner = {w: i for i, w in enumerate(stats_w)}
+     work = []
+     for w in range(n_workers):
+-        row0 = w * rps
+-        nst = max(0, min(rps, Mt - row0)) if w < n_stats else 0
++        i = owner.get(w)
++        row0 = i * rps if i is not None else 0
++        nst = max(0, min(rps, Mt - row0)) if i is not None else 0
+         start = w * per
+         cnt = max(0, min(per, total - start)) if w < n_norm else 0
+         nrows = ((start + cnt - 1) // GWt - start // GWt + 1) if cnt > 0 else 0
+@@ -289,7 +306,7 @@
+                 stats_row0=row0, n_stats=nst, norm_start=start, norm_count=cnt, norm_row0=start // GWt, norm_rows=nrows
+             )
+         )
+-    return work, n_stats, rps
++    return work, n_stats, rps, stats_w
+ 
+ 
+ def _port_chunks(Mt, Wt, num_banks, run_pages, link, num_links):
+@@ -354,7 +371,9 @@
+     GWt = G * Wt
+     W = G * int(input_tensor.shape[-1])
+     workers = pl["workers"]
+-    work, n_stats, rps = plan_work(Mt, GWt, len(workers))
++    work, n_stats, rps, stats_w = plan_work(
++        Mt, GWt, len(workers), colocate=os.environ.get("AGRMS_STATS_PLACE", "colo") == "colo"
++    )
+     if rps * G > COUNTER_WORDS:
+         raise RuntimeError(f"all_gather_rms_norm: {rps} stats rows per core x G={G} exceed the counter scratch")
+     max_norm_rows = max(1, max(w["norm_rows"] for w in work))
+@@ -362,6 +381,9 @@
+     cfg = compute_kernel_config
+     block_size = STATS_BLOCK_FP32 if cfg.fp32_dest_acc_en else 8  # stock: fp32_dest_acc_en ? 4 : 8
+     x_tile = int(input_tensor.buffer_aligned_page_size())
++    row_pages = -(-GWt // block_size) * block_size  # a row in cb_in: tile (s, c) at page s * row_pages + c
++    resident = os.environ.get("AGRMS_L1ROW", "1") != "0" and rps * row_pages * x_tile <= RESIDENT_ROWS_BYTES
++    cb_in_pages = rps * row_pages if resident else STATS_CB_BLOCKS * block_size
+     out_page = int(output_tensor.buffer_aligned_page_size())
+     x_dtype, out_dtype = input_tensor.dtype, output_tensor.dtype
+     has_gamma = gamma is not None
+@@ -401,7 +423,7 @@
+     hv = virt(hub)
+     worker_set = _merged(workers)
+     wv = [virt(c) for c in workers]
+-    stats_coords = [(wv[s].x << 16) | wv[s].y for s in range(n_stats)]
++    stats_coords = [(wv[stats_w[i]].x << 16) | wv[stats_w[i]].y for i in range(n_stats)]
+ 
+     modes = [ttnn.UnpackToDestMode.Default] * 64
+     modes[CB_ACCUMULATE] = ttnn.UnpackToDestMode.UnpackToDestFp32  # stock: ACCUMULATE is UnpackToDest
+@@ -423,7 +445,7 @@
+ 
+     # every worker declares the same CB set: cb_rinv must sit at one address on all of them
+     worker_cbs = [
+-        cb(CB_IN, x_dtype, x_tile, STATS_CB_BLOCKS * block_size, worker_set),
++        cb(CB_IN, x_dtype, x_tile, cb_in_pages, worker_set),
+         cb(CB_SCALER, ttnn.bfloat16, bf16_tile, 1, worker_set),
+         cb(CB_EPS, ttnn.bfloat16, bf16_tile, 1, worker_set),
+         cb(CB_XMM2, interm, i_tile, 2 * block_size, worker_set),
+@@ -454,6 +476,8 @@
+             block_size,
+             NORM_BLOCK,
+             SEM_RINV,
++            int(resident),
++            row_pages,
+         ]
+         + in_ct
+         + out_ct
+@@ -530,6 +554,10 @@
+                 w["norm_count"],
+                 w["norm_rows"],
+             ] + [need_per_row] * w["n_stats"]
++            if resident:  # per normalize row: the row's stats core and its slot there
++                for k in range(w["norm_rows"]):
++                    t = w["norm_row0"] + k
++                    r_args += [stats_coords[t // rps], t % rps]
+             w_args = [out_addr, w["n_stats"], w["norm_start"], w["norm_count"]]
+             for s in range(w["n_stats"]):
+                 tl = targets[w["stats_row0"] + s]
+diff -ru a/kernels/all_gather_rms_norm_reader.cpp b/kernels/all_gather_rms_norm_reader.cpp
+--- a/kernels/all_gather_rms_norm_reader.cpp	2026-12-26 05:51:58.611870008 +0000
++++ b/kernels/all_gather_rms_norm_reader.cpp	2026-12-26 05:51:58.613870031 +0000
+@@ -39,7 +39,9 @@
+     constexpr uint32_t block_size = get_compile_time_arg_val(11);
+     constexpr uint32_t norm_block = get_compile_time_arg_val(12);
+     constexpr uint32_t sem_rinv = get_compile_time_arg_val(13);
+-    constexpr auto x_args = TensorAccessorArgs<14>();
++    constexpr uint32_t resident = get_compile_time_arg_val(14);   // R3: stats rows stay in cb_in (L1 -> L1 normalize)
++    constexpr uint32_t row_pages = get_compile_time_arg_val(15);  // cb_in pages per resident row
++    constexpr auto x_args = TensorAccessorArgs<16>();
+     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+     constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+     constexpr uint32_t GWt = G * Wt;
+@@ -57,6 +59,8 @@
+     const uint32_t norm_count = get_arg_val<uint32_t>(a++);
+     const uint32_t norm_rows = get_arg_val<uint32_t>(a++);
+     const uint32_t need_idx = a;  // per stats row: increments expected per remote slice (links with chunks in it)
++    const uint32_t row_src_idx = need_idx + n_stats_rows;  // resident: per normalize row (stats core xy, slot)
++    const uint32_t cb_in_base = get_write_ptr(cb_in);      // before any reserve: the CB base (same on every worker)
+ 
+     const uint32_t x_tile = get_tile_size(cb_in);
+     const auto x_acc = TensorAccessor(x_args, x_addr, x_tile);
+@@ -138,15 +142,28 @@
+             const uint32_t t = idx / GWt;
+             const uint32_t row_end = (t + 1) * GWt;
+             const uint32_t seg_end = row_end < end ? row_end : end;
++            uint64_t row_noc = 0;
++            uint32_t row_slot_off = 0;
++            if constexpr (resident) {
++                const uint32_t k = t - (norm_start / GWt);
++                const uint32_t xy = get_arg_val<uint32_t>(row_src_idx + 2 * k);
++                row_noc = get_noc_addr(xy >> 16, xy & 0xffff, cb_in_base);
++                row_slot_off = get_arg_val<uint32_t>(row_src_idx + 2 * k + 1) * row_pages;
++            }
+             for (uint32_t b = idx; b < seg_end; b += norm_block) {
+                 const uint32_t n = (seg_end - b) < norm_block ? (seg_end - b) : norm_block;
+                 const uint32_t c0 = b - t * GWt;
+                 cb_reserve_back(cb_xn, norm_block);
+                 uint32_t wptr = get_write_ptr(cb_xn);
+ #ifndef AGR_ABL_NORM_DM
+-                for (uint32_t i = 0; i < n; ++i) {
+-                    noc_async_read(src_addr(t, c0 + i), wptr, x_tile);
+-                    wptr += x_tile;
++                if constexpr (resident) {
++                    // x tiles (t, c0 .. c0+n-1) are consecutive pages of the stats core's resident row: one read
++                    noc_async_read(row_noc + (row_slot_off + c0) * x_tile, wptr, n * x_tile);
++                } else {
++                    for (uint32_t i = 0; i < n; ++i) {
++                        noc_async_read(src_addr(t, c0 + i), wptr, x_tile);
++                        wptr += x_tile;
++                    }
+                 }
+ #endif
+                 if constexpr (has_gamma) {

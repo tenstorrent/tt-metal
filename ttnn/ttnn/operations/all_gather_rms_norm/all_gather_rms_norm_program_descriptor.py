@@ -66,6 +66,11 @@ NORM_CB_BLOCKS = 2  # cb_xn / cb_gamma / cb_fusion / cb_out depth in blocks
 EX2PE_PAGES = 8  # stock's im4_t
 PORT_CB_BYTES = 112 * 1024  # port chunk CB budget (fabric_all_gather: 4 chunks per batch best)
 COUNTER_WORDS = 256  # landing-counter words per core in the persistent scratch: rows_per_stats * G must fit
+# R3 (Perf 1): every stats row stays resident in its stats core's cb_in (rows_per_stats * padded row pages, never
+# wrapped); the normalize workers read x from that L1 over the NoC instead of re-reading DRAM. Used when the resident
+# rows fit this budget (bytes per worker; every worker declares the CB so its address is uniform); otherwise cb_in
+# streams (STATS_CB_BLOCKS blocks) and the normalize reads DRAM.
+RESIDENT_ROWS_BYTES = 1024 * 1024
 
 
 def build_groups(mesh_shape, cluster_axis):
@@ -271,7 +276,13 @@ def plan(mesh_device, *, cluster_axis, topology, num_links):
 
 def plan_work(Mt, GWt, n_workers):
     """Stats rows over the workers (independent tile-rows, contiguous), then the output tiles (Mt * GWt, flattened
-    row-major == output page order) in contiguous ranges over all workers. Returns per-worker dicts."""
+    row-major == output page order) in contiguous ranges over all workers. Returns per-worker dicts and stats_w (the
+    worker index of stats core i, which owns rows i*rps ..).
+
+    rows_per_stats == 1: row t's stats core is the worker whose normalize range holds the row's middle tile, so the
+    row's normalize workers are its grid neighbours (short L1 -> L1 paths for the resident row, stats cores spread over
+    the grid; clustered stats cores measured +16 us from NoC congestion). Distinct per row: a normalize range
+    (<= GWt tiles when Mt <= workers) holds at most one row middle."""
     n_stats = min(Mt, n_workers)
     rps = -(-Mt // n_stats)
     n_stats = -(-Mt // rps)
@@ -279,10 +290,17 @@ def plan_work(Mt, GWt, n_workers):
     n_norm = min(n_workers, total)
     per = -(-total // n_norm)
     n_norm = -(-total // per)
+    if rps == 1:
+        stats_w = [(t * GWt + GWt // 2) // per for t in range(Mt)]
+        assert len(set(stats_w)) == Mt
+    else:
+        stats_w = list(range(n_stats))
+    owner = {w: i for i, w in enumerate(stats_w)}
     work = []
     for w in range(n_workers):
-        row0 = w * rps
-        nst = max(0, min(rps, Mt - row0)) if w < n_stats else 0
+        i = owner.get(w)
+        row0 = i * rps if i is not None else 0
+        nst = max(0, min(rps, Mt - row0)) if i is not None else 0
         start = w * per
         cnt = max(0, min(per, total - start)) if w < n_norm else 0
         nrows = ((start + cnt - 1) // GWt - start // GWt + 1) if cnt > 0 else 0
@@ -291,7 +309,7 @@ def plan_work(Mt, GWt, n_workers):
                 stats_row0=row0, n_stats=nst, norm_start=start, norm_count=cnt, norm_row0=start // GWt, norm_rows=nrows
             )
         )
-    return work, n_stats, rps
+    return work, n_stats, rps, stats_w
 
 
 def _port_chunks(Mt, Wt, num_banks, run_pages, link, num_links):
@@ -356,7 +374,7 @@ def create_mesh_program_descriptor(
     GWt = G * Wt
     W = G * int(input_tensor.shape[-1])
     workers = pl["workers"]
-    work, n_stats, rps = plan_work(Mt, GWt, len(workers))
+    work, n_stats, rps, stats_w = plan_work(Mt, GWt, len(workers))
     if rps * G > COUNTER_WORDS:
         raise RuntimeError(f"all_gather_rms_norm: {rps} stats rows per core x G={G} exceed the counter scratch")
     max_norm_rows = max(1, max(w["norm_rows"] for w in work))
@@ -364,6 +382,9 @@ def create_mesh_program_descriptor(
     cfg = compute_kernel_config
     block_size = STATS_BLOCK_FP32 if cfg.fp32_dest_acc_en else 8  # stock: fp32_dest_acc_en ? 4 : 8
     x_tile = int(input_tensor.buffer_aligned_page_size())
+    row_pages = -(-GWt // block_size) * block_size  # a resident row in cb_in: tile (s, c) at page s * row_pages + c
+    resident = rps * row_pages * x_tile <= RESIDENT_ROWS_BYTES
+    cb_in_pages = rps * row_pages if resident else STATS_CB_BLOCKS * block_size
     out_page = int(output_tensor.buffer_aligned_page_size())
     x_dtype, out_dtype = input_tensor.dtype, output_tensor.dtype
     has_gamma = gamma is not None
@@ -403,7 +424,7 @@ def create_mesh_program_descriptor(
     hv = virt(hub)
     worker_set = _merged(workers)
     wv = [virt(c) for c in workers]
-    stats_coords = [(wv[s].x << 16) | wv[s].y for s in range(n_stats)]
+    stats_coords = [(wv[stats_w[i]].x << 16) | wv[stats_w[i]].y for i in range(n_stats)]
 
     modes = [ttnn.UnpackToDestMode.Default] * 64
     modes[CB_ACCUMULATE] = ttnn.UnpackToDestMode.UnpackToDestFp32  # stock: ACCUMULATE is UnpackToDest
@@ -425,7 +446,7 @@ def create_mesh_program_descriptor(
 
     # every worker declares the same CB set: cb_rinv must sit at one address on all of them
     worker_cbs = [
-        cb(CB_IN, x_dtype, x_tile, STATS_CB_BLOCKS * block_size, worker_set),
+        cb(CB_IN, x_dtype, x_tile, cb_in_pages, worker_set),
         cb(CB_SCALER, ttnn.bfloat16, bf16_tile, 1, worker_set),
         cb(CB_EPS, ttnn.bfloat16, bf16_tile, 1, worker_set),
         cb(CB_XMM2, interm, i_tile, STATS_GROUP_BLOCKS * block_size, worker_set),  # must hold a whole group
@@ -457,7 +478,9 @@ def create_mesh_program_descriptor(
             NORM_BLOCK,
             SEM_RINV,
             STATS_READ_BATCH,
-            STATS_CB_BLOCKS,
+            cb_in_pages // block_size,
+            int(resident),
+            row_pages,
         ]
         + in_ct
         + out_ct
@@ -538,6 +561,10 @@ def create_mesh_program_descriptor(
                 w["norm_count"],
                 w["norm_rows"],
             ] + [need_per_row] * w["n_stats"]
+            if resident:  # per normalize row: the row's stats core and its slot there
+                for k in range(w["norm_rows"]):
+                    t = w["norm_row0"] + k
+                    r_args += [stats_coords[t // rps], t % rps]
             w_args = [out_addr, w["n_stats"], w["norm_start"], w["norm_count"]]
             for s in range(w["n_stats"]):
                 tl = targets[w["stats_row0"] + s]
