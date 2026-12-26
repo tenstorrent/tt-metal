@@ -3354,3 +3354,24 @@ class TILIZEA_REDUCE_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.reduce_reinit_per_block).lower()};"
+
+
+@dataclass
+class PACK_TILE_SHAPE(TemplateParameter):
+    """``#define PACK_TILE_SHAPE_COMPILE_TIME``: the output tile shape as compile-time values, as the JIT build gives it to production pack kernels."""
+
+    pack_face_r_dim: int
+    pack_face_c_dim: int
+    pack_num_faces_r_dim: int
+    pack_num_faces_c_dim: int
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define PACK_TILE_SHAPE_COMPILE_TIME",
+                f"constexpr std::uint32_t PACK_TILE_FACE_R_DIM = {self.pack_face_r_dim};",
+                f"constexpr std::uint32_t PACK_TILE_FACE_C_DIM = {self.pack_face_c_dim};",
+                f"constexpr std::uint32_t PACK_TILE_NUM_FACES_R_DIM = {self.pack_num_faces_r_dim};",
+                f"constexpr std::uint32_t PACK_TILE_NUM_FACES_C_DIM = {self.pack_num_faces_c_dim};",
+            ]
+        )
