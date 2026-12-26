@@ -1,6 +1,6 @@
 # Device jobs
 
-303 completed wrappers, 39 nonzero exits, 4 reset notices, 16.6785 h inside the job command.
+316 completed wrappers, 40 nonzero exits, 5 reset notices, 17.7705 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -313,4 +313,17 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261226-185738 | f0d5b1d131a | tt.test_shared_tail, tt.test_long_group | 0.01973 | 0 | — |
 | 20261226-185849 | 7d83c6734a6 | tt.test_shared_tail | 0.00250 | 1 | reset notice |
 | 20261226-190041 | 16ceb039dc5 | tt.test_packed | 0.04723 | 0 | — |
-| 20261226-190332 | 7fd98f9d714 | tt.test_qkv_split | — | — | — |
+| 20261226-190332 | 7fd98f9d714 | tt.test_qkv_split | 0.01223 | 0 | — |
+| 20261226-190416 | d6654d01b53 | evals.serve_eval | 0.32815 | 0 | — |
+| 20261226-192358 | 6aac47bfbe8 | tt.test_attention_exponential | 0.02667 | 1 | — |
+| 20261226-192534 | ea4a751e02a | tt.test_long_group | 0.01000 | 0 | — |
+| 20261226-192610 | 0105a236663 | tt.test_joint_decode | 0.12809 | 0 | — |
+| 20261226-193352 | fc9def41875 | tt.test_prompt_projection, tt.test_mamba, tt.test_mamba_prefill | 0.08057 | 0 | — |
+| 20261226-193842 | 4fd3de21cf2 | shell wrapper | 0.06668 | 0 | — |
+| 20261226-194243 | 7e453b5b89d | tt.context_sweep | 0.04723 | 0 | — |
+| 20261226-194533 | 732b1832829 | tt.test_shared_tail | 0.00695 | 0 | — |
+| 20261226-194558 | 085a6dc37ff | tt.test_qkv_split | 0.01278 | 0 | — |
+| 20261226-194645 | c8e02fb852c | tt.test_long_group | 0.01306 | 0 | — |
+| 20261226-194732 | ecc4466a4eb | shell wrapper | 0.04056 | 0 | — |
+| 20261226-194958 | 4a44cfa2e4e | evals.serve_eval | 0.31898 | 0 | reset notice |
+| 20261226-201050 | a0586a133f2 | tt.test_attention | — | — | — |

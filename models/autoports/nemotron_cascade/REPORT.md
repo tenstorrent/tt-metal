@@ -1,4 +1,4 @@
-Current item — verify expert counts and outputs at dynamic prefill lengths | 2026-12-26T19:52:55Z | Next — HTTP controls and optimum prompt scheduling | B1 32768 DRAM 64.01%
+Current item — per-width results and counted-tail integration | 2026-12-26T20:11:27Z | Next — served comparison and precision selection | B1 32768 DRAM 64.01%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-26 19:03:38 UTC
+### Accounting through 2026-12-26 20:11:27 UTC
 
-$836.4170 API-equivalent · 1,619,302,701 tokens
+$878.1874 API-equivalent · 1,697,914,031 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -231,8 +231,18 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | GPQA Diamond on 65950df9335 | 26575869 | 26477709 | 0 | 30849 | 26606718 | 12.6103 | 1.5124 |
 | Diamond error analysis and prompt grouping | 3202616 | 3191016 | 0 | 3632 | 3206248 | 1.5145 | 0.0110 |
 | compile and verify single-page independent row lists | 12262388 | 12188233 | 0 | 18815 | 12281203 | 6.2211 | 0.0642 |
-| QKV and precision comparisons | 201806 | 200543 | 0 | 93 | 201899 | 0.0940 | -0.0000 |
-| Total (elapsed) | 1616651824 | 1605699915 | 0 | 2650877 | 1619302701 | 836.4170 | 17.3953 |
+| QKV and precision comparisons | 3860820 | 3818726 | 0 | 6758 | 3867578 | 2.1346 | 0.0250 |
+| qualify attention and expert exchange settings | 1133360 | 1124486 | 0 | 2880 | 1136240 | 0.6360 | 0.0170 |
+| overlap disjoint prompt down projections | 1993191 | 1962071 | 0 | 6987 | 2000178 | 1.3133 | 0.0594 |
+| accelerate exact expert ranking | 4795696 | 4772351 | 0 | 8616 | 4804312 | 2.4403 | 0.2451 |
+| measure expert staging and joined BF16 accuracy | 5406195 | 5378688 | 0 | 10212 | 5416407 | 2.7800 | 0.0524 |
+| compare expert schedules across all prefill widths | 10733485 | 10684363 | 0 | 16554 | 10750039 | 5.3289 | 0.1419 |
+| account for served expert traffic with mixed weights | 16468486 | 16355181 | 0 | 25861 | 16494347 | 8.4830 | 0.1675 |
+| validate the five-layer precision choice and single-page scheduler | 3091982 | 3051161 | 0 | 3841 | 3095823 | 1.7007 | 0.0232 |
+| time real and synthetic prompt pages in the complete model | 3860531 | 3820551 | 0 | 10200 | 3870731 | 2.2561 | 0.0541 |
+| combine faster ranking and first prefix reads | 7500105 | 7447376 | 0 | 13152 | 7513257 | 3.9269 | 0.0355 |
+| verify expert counts and outputs at dynamic prefill lengths | 19829358 | 19627407 | 0 | 34959 | 19864317 | 10.8649 | 0.3090 |
+| Total (elapsed) | 1695123227 | 1683541733 | 0 | 2790804 | 1697914031 | 878.1874 | 18.5254 |
 
 <!-- cost end -->
 
@@ -1443,3 +1453,6 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 * Joint estimate .12 h plus .04 h device. The first prefix read and the 17 incoming input tiles can contend on the same writer. Test both together at T256, T512, T1024. The incremental opportunity estimates are .60/.90/1.42 ms. Require all projections and their traces to agree with independent T128 references. Use the 50:50 QKV split and optimized B1 ranking for the next cut.
 
 * Longer partial blocks estimate .30 h for expert checks, .04 h device. At 1023 valid inputs, 512 + 256 + 128 + 128 calls avoid just one row, yet at suffix 32768 the three shorter widths each reread 26–29 ms of expert and projection weights. Reusing the T1024 program at the end of a prompt can avoid three extra dispatches and most of those duplicate matrix reads. The mixed traces project 46.9 s potential on Pro30, 5.1 on Terminal, 30.0 on Tau, 2.5 on GPQA198 across all widths. Verify exact independent T128 controls, with zero expert output for every invalid row, including after replay with a larger active count, and check that only the valid rows contribute to counts. The current parallel histogram already reads metadata when PARTIAL_PAGE is defined. Add a compile-time guard for the combination with dynamic lengths and keep the optimization off pending qualification.
+
+* 20261226-194958-4a44cfa2e4e, historical GPQA-10 with harness f501db147e7. Shell completed 1148.325 s, eval 985.976 s. Diagnostic 9/10, Wilson 59.58–98.21. 157497 generated IDs, 1.6979 s TTFT, 43.903 t/s/user, 159.737 t/s total over eval wall, 0/52862 host steps. The old server had a zero-second shutdown timeout. Job log lines 1775–6 show a forced EngineCore termination despite the parent process returning zero. The wrapper rejected it and recorded reset notice line 1792. Allocation and device checks, guarded reset of 0–3 and wait completed before 20:10:50. Subsequent job opened the mesh normally. This snapshot fails the clean-exit check. 390da5d3e22 already selected 60 s for shutdown in later builds. See [evals](evals/README.md) for answer and audit details.
+* 593dbd9d5c1 queued grouped tail verification. Candidate selection will preserve the original single-page path unless a joint trial improves the actual prompt traces. Compare all timing results with the same output shape, cache policy and precision. No release decision based on an abbreviated eval.
