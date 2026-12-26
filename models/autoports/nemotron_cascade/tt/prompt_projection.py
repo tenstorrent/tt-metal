@@ -97,6 +97,12 @@ def _ring(
         if not worker_gates or sender_schedule != 2 or dual or sender_flags or writer_flags:
             raise ValueError("Owner transport requires the default two senders and worker pairs")
         sender_flags.append(("TP_OWNER", str(owner)))
+    rotate = groups > 1 and groups % 2 == 0 and int(os.getenv("CASCADE_TP_ROTATE", "0"))
+    if rotate:
+        if rotate != 1 or not worker_gates or sender_schedule != 2 or dual or owner or store & 4:
+            raise ValueError("Alternate receivers need ordinary paired sends without priming or owner reduction")
+        writer_flags.append(("TP_ROTATE", "1"))
+        sender_flags.append(("TP_ROTATE", "1"))
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     helpers = list(pool.helpers)
     if worker_gates:
@@ -120,7 +126,7 @@ def _ring(
         for i in range(0, 84, 2):
             c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % 10, i // 10))
             inboxes.append(c.x + (c.y << 8))
-    if owner:
+    if owner or rotate:
         odds = []
         for i in range(1, 84, 2):
             c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % 10, i // 10))
@@ -175,7 +181,7 @@ def _ring(
                     args[core.x][core.y].extend([partner_gate, rank % 2])
                 if worker_gates:
                     args[core.x][core.y].extend(inboxes[link * 21 : (link + 1) * 21] + worker_gates)
-                if owner:
+                if owner or rotate:
                     args[core.x][core.y].extend(odds[link * 21 : (link + 1) * 21])
                 if cycles:
                     args[core.x][core.y].extend([sender_timer.buffer_address()])

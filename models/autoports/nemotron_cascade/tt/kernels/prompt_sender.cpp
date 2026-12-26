@@ -70,12 +70,17 @@ void kernel_main() {
 #if TP_BALANCE || TP_ORDER
     const uint32_t rank = (buffer - get_arg_val<uint32_t>(7)) / 4096;
 #endif
+#if TP_ROTATE
+    constexpr uint32_t suffix = 57;
+#else
+    constexpr uint32_t suffix = 36;
+#endif
 #if TP_CYCLES
     static_assert(!TP_DUAL && GROUPS <= 8);
-    const uint32_t timer = get_arg_val<uint32_t>(36);
-    size_t arg = 37;
+    const uint32_t timer = get_arg_val<uint32_t>(suffix);
+    size_t arg = suffix + 1;
 #else
-    size_t arg = 36;
+    size_t arg = suffix;
 #endif
 #elif PAIRED
     const uint32_t destinations[] = {even, get_arg_val<uint32_t>(8), odd, get_arg_val<uint32_t>(9)};
@@ -232,7 +237,12 @@ void kernel_main() {
             const uint32_t h = c % depth;
             const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
 #if WORKER_PAIRS
-            const uint32_t xy = get_arg_val<uint32_t>(11 + packet);
+#if TP_ROTATE
+            const uint32_t first = (row & 4) ? 36 : 11;
+#else
+            constexpr uint32_t first = 11;
+#endif
+            const uint32_t xy = get_arg_val<uint32_t>(first + packet);
             const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, gate_address, 0);
             const uint64_t dest = safe_get_noc_addr(xy & 255, xy >> 8, row_slot, 0);
 #else

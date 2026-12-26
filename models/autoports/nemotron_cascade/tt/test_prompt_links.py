@@ -68,13 +68,17 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     trials = []
     for label in settings:
         fields = list(map(int, label.split(",")))
-        lead, phase, mode, chunk = fields + [0] if len(fields) == 3 else fields
+        if len(fields) not in (3, 4, 5, 7):
+            raise ValueError("Expected lead,balance,store[,chunk[,rotate[,first,second]]]")
+        lead, phase, mode, chunk, rotate, first, second = fields + [0, 0, 8, 9][len(fields) - 3 :]
         trials.append(
             dict(
                 CASCADE_TP_LEAD=str(lead),
                 CASCADE_TP_BALANCE=str(phase),
                 CASCADE_TP_STORE=str(mode),
                 CASCADE_TP_CHUNK=str(chunk),
+                CASCADE_TP_ROTATE=str(rotate),
+                CASCADE_TP_HELPERS=f"{first},{second}",
             )
         )
     # Warm the complete program cache before capturing the first variant.
@@ -161,7 +165,10 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, nargs="+", default=[0, 5, 1, 51])
     parser.add_argument("--lengths", type=int, nargs="+", choices=[128, 256, 512, 1024], default=[128, 1024])
     parser.add_argument(
-        "--settings", nargs="+", required=True, help="lead,balance,store[,chunk] schedules to compare to the control"
+        "--settings",
+        nargs="+",
+        required=True,
+        help="lead,balance,store[,chunk[,rotate[,first,second]]] schedules to compare to the control",
     )
     parser.add_argument("--reps", type=int, default=9)
     options = parser.parse_args()

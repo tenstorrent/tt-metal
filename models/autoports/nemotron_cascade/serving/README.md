@@ -2558,3 +2558,29 @@ against the best measured two-threshold control.
   gather stamps on the pipelined path. Estimated 0.04 h to
   correct and confirm. Add three placements near the early
   result at helper rows 4 and 9 to the unchanged checks.
+
+### Alternate receivers, 23:26 UTC
+
+Estimate 0.17 agent-hours through isolated validation. In the
+578de16505f direct T128 pilot, the send loops used 30.63 µs but
+waiting for row 0/1 ACKs cost another 7.10 + 2.88 µs. For
+T1024, overlap those two waits in the last seven groups. This
+bounds the gain at 70 µs per layer before extra drain time.
+Aim for 20–50 µs each. Keep the first group unchanged to handle
+inter-program reuse. For `CASCADE_TP_ROTATE=1`, alternate between
+the even and odd worker of the same pair as the receiving site
+of successive 128-row groups. The matching four global counters
+already exist at both sites. Sending a group after consuming
+the previous one from all peers proves those peers have released
+the site from two groups earlier. Thus after group zero all
+four rows can be released upon local publication. Keep the
+source completion fence, prohibit priming early and test mixed
+program lengths against the original transfer.
+
+* The switch only changes even counts of groups, with a final
+  odd worker inbox. For any odd count, including T128, keep the
+  single inbox and its ACKs. A model of all 343 consecutive
+  triples among T128 and T256/512/1024 with either policy passed
+  349,536 reuse checks and 17,052 partner notifications. Descriptor
+  checks passed for 96,768 worker assignments. All 21 Blackhole
+  SFPI builds including alternate receivers passed.
