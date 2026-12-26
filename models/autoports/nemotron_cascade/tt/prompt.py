@@ -23,7 +23,7 @@ class Prompt:
             if not 33 <= minimum <= 128:
                 raise ValueError("Expected CASCADE_TAIL_MIN from 33 to 128")
             self.tail_min = minimum if minimum < 128 else None
-        elif length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "0") == "1":
+        elif length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "1") == "1":
             # At these crossovers the shorter traces would revisit most
             # expert weights at least once. Compare with test_long_tails.
             self.tail_min = {256: 161, 512: 289, 1024: 641}[length]
@@ -104,7 +104,7 @@ class Prompt:
                     reader_gather=3 if self.length > 128 else 0,
                     early_scatter=int(self.length > 128),
                     overlap_prefix=int(self.length > 128),
-                    packed_rank=self.length > 128,
+                    packed_rank=True,
                     ring_finish=3,
                     relay_packet=2,
                     metadata=tail_meta,

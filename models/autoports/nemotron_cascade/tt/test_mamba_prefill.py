@@ -186,7 +186,7 @@ def exercise(
             assert torch.equal(slots[:, 4], snap)
         print(f"Prefix restore at {split} exactly agrees with cold prefill", flush=True)
     if counted:
-        long_case = length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "0") == "1"
+        long_case = length in (256, 512, 1024) and os.getenv("CASCADE_LONG_TAILS", "1") == "1"
         if length != 128 and not long_case:
             raise ValueError("Counted scan requires T128 or opt-in long projected input")
         # Prime slot 1 (physical slot 2), restore from physical slot 3

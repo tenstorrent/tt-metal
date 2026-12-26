@@ -138,7 +138,7 @@ def exercise(mesh, layer, index, hidden, length):
 
 
 if __name__ == "__main__":
-    if os.getenv("CASCADE_LONG_TAILS") != "1":
+    if os.getenv("CASCADE_LONG_TAILS", "1") != "1":
         raise ValueError("Set CASCADE_LONG_TAILS=1 for grouped tail traces")
     torch.set_num_threads(4)
     torch.manual_seed(40073)

@@ -529,7 +529,7 @@ def run(
         if down is not None:
             defines.append(("MIXED_HEAD", "1"))
     if metadata is not None and (prompt_groups or mode == "LM_HEAD"):
-        if os.getenv("CASCADE_LONG_TAILS", "0") == "1" and x.shape[-2] in (256, 512, 1024):
+        if os.getenv("CASCADE_LONG_TAILS", "1") == "1" and x.shape[-2] in (256, 512, 1024):
             assert batch == 32 and mode in ("LM_HEAD", "MOE")
             assert metadata.dtype in (ttnn.int32, ttnn.uint32) and metadata.shape[-1] == 32
         else:

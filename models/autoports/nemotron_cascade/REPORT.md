@@ -1,4 +1,4 @@
-Current item — audit BF16 short evaluations and gate release evidence | 2026-12-26T21:20:22Z | Next — validate grouped prompt traces | B1 32768 DRAM 67.00%
+Current item — integrate counted tails and grouped page ranking | 2026-12-26T21:29:14Z | Next — check peer release and joint traces before server | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1516,3 +1516,18 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 * 4fd3de21cf2, 20261226-210707, fixed GPQA-10 at the old 65536 output limit with ten clients. 8/10, 95% Wilson 49.02–94.33. One cap at index 8. TTFT .572500 s, 97.450 tokens/s/user, 342.476 over 575.802 s wall. 197198 generated and 1959 uncached input tokens. 0/65538 sampled on host. No preemptions. Both Pro tasks in the same job. Wait for clean shutdown and recompute scores before including this snapshot.
 * 53141b4aaa8 Mamba checks exact through 15/9/13/20 valid lengths at T128/256/512/1024 for both control and decay sharing, including snapshots at interior positions. 25575d328f9 attention passed 31 partial multi-page lengths and 18 single-page tails. The later unity probe hit a noncontiguous host view, changed to reshape in ba47f063f2c. The isolated 1M attention 1024-row measurement was 155.298→146.925 vs repeat 155.260 ms, under separate test. No change to attention precision from this result.
 * 5b52e78ad9d passed offline SFPI compilation of both gate optimizations plus route logging, all five RISC images. Queued the tie test and 128-step comparisons in a single immutable job.
+
+### Counted prompt trial
+
+* 4fd3de21cf2 short job closed normally at 21:24:14 UTC after 1027.235 s. Independent recomputation from all task records agrees. GPQA-10 active total 342.946 t/s. The other miss was a normal stop at 50185 output tokens. Short Pro 2/2, Wilson 34.24–100%. All 82 tool trajectories matched. Verifiers 59/59 and 60/60. No fetched fix. 25090 output, 1996849 input, .26428 s first token, 200.945 per user and 200.867 total while active, 102.252 over 245.374 s wall. Host 0/25090.
+* CPU FP32 replay on Diamond #31 finished in 3658.51 s. Of 128 observed IDs near the answer, 112 were top-1 given the reconstructed reasoning, 102/128 near the closing delimiter. All are inside the .95 nucleus. The final wrong option has probability .999999309 under FP32 on that history, correct .0000003702. This supports the observed choice conditional on the reasoning. It cannot identify divergence earlier in generation. Both windows have exact text, no raw token trace on that earlier harness.
+* 8fc1d5bce63 at 21:24:14. 182.032 s, all 20316160 logits exact for 31 lengths, 4127916032 cache bytes, 186 seeded draws, 393216 packed logits, 8 headless continuations, cold and restored. After 128 cached, new lengths 161, 289, 641 and 1023 went from 67.035/87.015/138.878/222.855 to 55.346/73.609/102.897/122.626 ms. At full 1024, headless 121.302→121.323 ms. Use minima 161, 289, 641. Constrain partial snapshots to completed pages. Packed clients retain independent metadata. Still require combined grouped-expert verification on 5ada16060fa before the server trial.
+* 453885c0d85, 80.017 s, all four full-model traces exact after precompilation. Mean of per-prompt medians in ms, 8 interleaved repeats per mode.
+
+| Text | Count | Ordinary | Packed ranking | Independent lists | Independent with staging |
+|---|---:|---:|---:|---:|---:|
+| Point prompts | 5 | 36.482 | 36.356 | 35.510 | 35.034 |
+| Natural full pages | 13 | 38.244 | 38.111 | 38.922 | 38.557 |
+| Partial natural pages | 9 | 33.175 | 33.045 | 34.814 | 34.590 |
+
+* Keep packed ranking with ordinary single-page grouping for all requests. It improves all three groups consistently. The late staging option regressed the common partial and natural cases, despite faster point prompts. Enable dynamic metadata across all four participating operators. Estimated .08 h integration. No changes to the template, flags or precision from this selection.
