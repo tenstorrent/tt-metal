@@ -25,14 +25,39 @@ def _f32_bits(v):
 
 
 class RowAttention:
-    def __init__(self, mesh_device, rows, n_heads, n_kv, head_dim, block_size, max_chunks, cores_start=(0, 0)):
-        """cores: the 8-wide block of rows x n_kv logical cores at cores_start."""
+    def __init__(
+        self,
+        mesh_device,
+        rows,
+        n_heads,
+        n_kv,
+        head_dim,
+        block_size,
+        max_chunks,
+        cores_start=(0, 0),
+        core_list=None,
+        user_rows=None,
+    ):
+        """cores: the 8-wide block of rows x n_kv logical cores at cores_start, or core_list (rows x n_kv logical cores,
+        any shape: the 16-row verify when no 8 x 4 block is free)."""
         assert head_dim == 64 and n_heads <= TILE and n_heads // n_kv == 8, "one 32-row tile of heads, 8 per kv head"
         self.mesh, self.M, self.nq, self.nkv, self.hd = mesh_device, rows, n_heads, n_kv, head_dim
         self.block, self.max_chunks = block_size, max_chunks
+        # rows per user (two-user verify: user u's block is rows u user_rows ..): a row waits for the QKV writes from
+        # its own user's first position (kernels/row_attn_reader.cpp RA_USER_ROWS)
+        self.user_rows = user_rows or rows
+        # (TREE, set by dflash/verify.py on the 4-row batch-1 verify) a row position word with bit 30: K / V slot
+        # = the low bits, logical position 2 less, slots - 2 / - 1 masked (kernels/row_attn_reader.cpp RA_TREE)
+        self.tree = False
+        assert rows % self.user_rows == 0
         x0, y0 = cores_start
-        self.core_list = [ttnn.CoreCoord(x0 + (i % 8), y0 + i // 8) for i in range(rows * n_kv)]
-        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.core_list[0], self.core_list[-1])])
+        if core_list is not None:
+            assert len(core_list) == rows * n_kv
+            self.core_list = list(core_list)
+            self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.core_list])
+        else:
+            self.core_list = [ttnn.CoreCoord(x0 + (i % 8), y0 + i // 8) for i in range(rows * n_kv)]
+            self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.core_list[0], self.core_list[-1])])
         # the output in L1 (the o_proj stream reads rows straight from it; a DRAM source is staged whole tiles first)
         self.out = ttnn.from_torch(
             torch.zeros(1, rows, n_heads, head_dim),
@@ -45,7 +70,7 @@ class RowAttention:
 
     def parts(self, q, k_cache, v_cache, pos, page_table, sinks, scale, window, wait):
         """(kernels, cbs, io) of the op. q: [1, M, heads, 64] BF16 tiles (row r's heads in tile row r); pos: INT32 [M];
-        page_table: INT32 [*, blocks] (row 0 used); sinks: the heads' [heads, 32] BF16 sink tile (column 0 = sink /
+        page_table: INT32 [>= M, blocks] (row r used by row r: its user's); sinks: the heads' [heads, 32] BF16 sink tile (column 0 = sink /
         scale); wait = (semaphore id, count): the QKV writers' signal that q and the block's K / V rows are written
         (the reader reads the older chunks first, Q and the block's chunks after the count)."""
         NK = self.max_chunks
@@ -107,7 +132,12 @@ class RowAttention:
                 compile_time_args=reader_ct,
                 runtime_args=reader_rt,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
-                defines=[("RA_WAIT_SEM", str(wait[0])), ("RA_WAIT_N", str(wait[1]))],
+                defines=[
+                    ("RA_WAIT_SEM", str(wait[0])),
+                    ("RA_WAIT_N", str(wait[1])),
+                    ("RA_USER_ROWS", str(self.user_rows)),
+                ]
+                + ([("RA_TREE", "1")] if self.tree else []),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "row_attn_writer.cpp"),
@@ -115,6 +145,7 @@ class RowAttention:
                 compile_time_args=writer_ct,
                 runtime_args=writer_rt,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+                defines=[("RA_TREE", "1")] if self.tree else [],
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "row_attn_compute.cpp"),

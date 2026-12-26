@@ -109,7 +109,7 @@ class ModelArgs:
             self.rope_scaling = None  # Keep simple like original GPT-OSS
 
         # Add missing attributes that Generator expects
-        self.max_prefill_chunk_size = 128 * 1024
+        self.max_prefill_chunk_size = 128 * 1024  # prompts above this prefill in chunks
         self.model_name = Path(self.model_path).name
         assert self.model_name in [
             "gpt-oss-20b",
@@ -134,6 +134,10 @@ class ModelArgs:
         self.disable_batched_prefill = not (
             self.model_name == "gpt-oss-20b" and mesh_shape == (1, 4) and is_blackhole()
         )
+        import os as _os_nbp
+
+        if _os_nbp.environ.get("DFLASH_NO_BATCHED_PREFILL", "0") == "1":  # AgentX: long prompts, sequential prefill
+            self.disable_batched_prefill = True
         # Padded length -> users per batched forward where all users do not fit the generator's token budget
         # (batched_prefill_group_size).
         self.batched_prefill_groups = dict(BATCHED_PREFILL_GROUPS)
@@ -207,7 +211,10 @@ class ModelArgs:
     def base_model_name(self):
         return get_base_model_name(self.model_name)
 
-    def get_padded_prefill_len(self, seq_len):
+    # (generator: a resumed prompt's suffix is padded with get_padded_prefill_len(n, resumed=True))
+    pads_resumed_suffix = True
+
+    def get_padded_prefill_len(self, seq_len, resumed=False):
         """Prefill bucket, read by the generator in place of common.get_padded_prefill_len (opt-in hook).
 
         The next power of two, at least 128. It differs from the shared rule only for 129-512 tokens, which pad to
@@ -215,7 +222,32 @@ class ModelArgs:
         """
         if seq_len <= 128:
             return 128
-        return 1 << (int(seq_len) - 1).bit_length()
+        p = 1 << (int(seq_len) - 1).bit_length()
+        q = int(os.environ.get("DFLASH_PAD_Q", "1"))  # sub-buckets per octave above 8K (multiples of 2048)
+        # (DFLASH_PAD_RESUMED_MIN / _STEP_MIN: finer buckets for a resumed suffix only. Fresh prompts keep the coarse
+        # ones: with the extra fresh buckets warmed, a fresh 98304-row prefill's rms_norm sized its circular buffers
+        # into the batch-1 runner's resident L1 and segfaulted)
+        pmin = int(
+            os.environ.get(
+                "DFLASH_PAD_RESUMED_MIN" if resumed and "DFLASH_PAD_RESUMED_MIN" in os.environ else "DFLASH_PAD_MIN",
+                "8192",
+            )
+        )
+        smin = int(os.environ.get("DFLASH_PAD_RESUMED_STEP_MIN", "2048")) if resumed else 2048
+        if p > 65536 and not resumed:  # (DFLASH_PAD_Q_BIG: sub-buckets per octave for fresh prompts past 64K only)
+            q = int(os.environ.get("DFLASH_PAD_Q_BIG", str(q)))
+        if q > 1 and pmin < p <= int(os.environ.get("DFLASH_PAD_MAX", str(1 << 30))):
+            # a multiple of 256 (q or the step minimum need not divide p into one: DFLASH_PAD_Q=3), so every bucket is
+            # a multiple of 64; capped at the power of two
+            step = -(-max(smin, p // (2 * q)) // 256) * 256
+            b = -(-int(seq_len) // step) * step
+            skip = {
+                int(x) for x in os.environ.get("DFLASH_PAD_SKIP", "").split(",") if x
+            }  # (sizes that fail: next one)
+            while b in skip and b < p:
+                b += step
+            return min(b, p)
+        return p
 
     def can_enable_trace(self, prefill_seq_len, num_cached_tokens=0):
         """

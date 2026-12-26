@@ -11,6 +11,7 @@ token in row 0 of the same tile (fused_decode/, before its boundary op); with 32
 """
 
 import ttnn
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from .fused_decode.config import residual_memory_config, width_sharded_memory_config
 
@@ -40,7 +41,7 @@ class DecodeAllReduce:
     layer the two all-reduces alternate, and each is an all-rank synchronization, so no device reaches layer i+1's use of
     a slot before every device has finished layer i's."""
 
-    def __init__(self, mesh_device, hidden_size, cluster_axis, topology=ttnn.Topology.Ring):
+    def __init__(self, mesh_device, hidden_size, cluster_axis, topology=_ring_topology()):
         self.mesh_device = mesh_device
         self.cluster_axis = cluster_axis
         self.topology = topology

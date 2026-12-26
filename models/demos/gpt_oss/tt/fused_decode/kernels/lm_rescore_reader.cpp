@@ -14,12 +14,76 @@
 //    dflash/lm_head.py: tile n on bank n % RS_RR, slot n / RS_RR) and run the [rows, 32] x tile matmul (the writer
 //    fills in every entry of n_e).
 //
-// runtime args: [lists1_addr, x_addr, w_addr, r, j, rect noc x0, y0, x1, y1, hub noc x, y]
+// RS_SELECT (the sampled batch-1 / two-user verify, dflash/verify.py: stage 1 streams the BF8 head itself, so its keys
+//    are the logits): only A, on one core per row, which writes the row's K best [key, column] straight into the merge's
+//    lists (entry k of row r at byte 8 (rows k + r) of lists2); no table, no rescore.
+//
+// runtime args: [lists1_addr, x_addr, w_addr, r, j, rect noc x0, y0, x1, y1, hub noc x, y]; RS_SELECT: [lists1_addr,
+// lists2_addr, r]
 
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
 
+// A: merge row r's n1 stage-1 lists (K [key, column] entries each, sorted by key desc, ties to the lower column;
+// pads INT32_MIN / 0xFFFFFFFF last) into its K best (same order) in bk / bi. A list's scan stops at its first entry
+// that does not beat the running K-th: the rest of that list ranks below it.
+template <uint32_t K>
+inline void merge_lists(volatile tt_l1_ptr int32_t* q, uint32_t n1, int32_t* bk, uint32_t* bi) {
+    for (uint32_t k = 0; k < K; ++k) {
+        bk[k] = INT32_MIN;
+        bi[k] = 0xFFFFFFFFu;
+    }
+    for (uint32_t i = 0; i < n1; ++i) {
+        for (uint32_t t = i * K; t < (i + 1) * K; ++t) {
+            const int32_t key = q[2 * t];
+            const uint32_t idx = static_cast<uint32_t>(q[2 * t + 1]);
+            if (!(key > bk[K - 1] || (key == bk[K - 1] && idx < bi[K - 1]))) {
+                break;
+            }
+            uint32_t p = K - 1;
+            while (p > 0 && (key > bk[p - 1] || (key == bk[p - 1] && idx < bi[p - 1]))) {
+                bk[p] = bk[p - 1];
+                bi[p] = bi[p - 1];
+                --p;
+            }
+            bk[p] = key;
+            bi[p] = idx;
+        }
+    }
+}
+
+#ifdef RS_SELECT
+void kernel_main() {
+    const uint32_t lists_addr = get_arg_val<uint32_t>(0);
+    const uint32_t out_addr = get_arg_val<uint32_t>(1);
+    const uint32_t r = get_arg_val<uint32_t>(2);
+    constexpr uint32_t cb_scr = get_compile_time_arg_val(3);
+    constexpr uint32_t n1 = get_compile_time_arg_val(4);
+    constexpr uint32_t K = get_compile_time_arg_val(5);
+    constexpr uint32_t rows = get_compile_time_arg_val(6);
+    constexpr auto l_args = TensorAccessorArgs<10>();
+    constexpr auto o_args = TensorAccessorArgs<l_args.next_compile_time_args_offset()>();
+    const auto s_l = TensorAccessor(l_args, lists_addr, K * 8);
+    const auto s_o = TensorAccessor(o_args, out_addr, K * rows * 8);
+    cb_reserve_back(cb_scr, 1);
+    const uint32_t scr = get_write_ptr(cb_scr);
+    for (uint32_t i = 0; i < n1; ++i) {
+        noc_async_read(s_l.get_noc_addr(i * rows + r), scr + i * K * 8, K * 8);
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    int32_t bk[K];
+    uint32_t bi[K];
+    merge_lists<K>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr), n1, bk, bi);
+    const uint64_t l0 = s_o.get_noc_addr(0);
+    for (uint32_t k = 0; k < K; ++k) {
+        noc_inline_dw_write(l0 + 8 * (rows * k + r), static_cast<uint32_t>(bk[k]));
+        noc_inline_dw_write(l0 + 8 * (rows * k + r) + 4, bi[k]);
+    }
+    noc_async_write_barrier();
+}
+#else
 void kernel_main() {
     const uint32_t lists_addr = get_arg_val<uint32_t>(0);
     const uint32_t x_addr = get_arg_val<uint32_t>(1);
@@ -61,6 +125,8 @@ void kernel_main() {
             noc_async_read(s_x.get_noc_addr(p), xl + p * 2048, nb);
         }
     }
+    constexpr uint32_t l_rows = rows;
+    constexpr uint32_t l_row0 = 0;
     volatile tt_l1_ptr uint16_t* ones = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(xl + kx * row_tile);
     for (uint32_t i = 0; i < 32 * rows; ++i) {
         ones[i] = (i < 16 * rows && i % 16 < nbias) ? 0x3F80 : 0;  // the bias rows (as the stream writers)
@@ -70,31 +136,13 @@ void kernel_main() {
         cb_reserve_back(cb_scr, 1);
         const uint32_t scr = get_write_ptr(cb_scr);
         for (uint32_t i = 0; i < n1; ++i) {
-            noc_async_read(s_l.get_noc_addr(i * rows + r), scr + i * K * 8, K * 8);
+            noc_async_read(s_l.get_noc_addr(i * l_rows + l_row0 + r), scr + i * K * 8, K * 8);
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
-        volatile tt_l1_ptr int32_t* q = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
         int32_t bk[K];
         uint32_t bi[K];
-        for (uint32_t k = 0; k < K; ++k) {
-            bk[k] = INT32_MIN;
-            bi[k] = 0xFFFFFFFFu;
-        }
-        for (uint32_t t = 0; t < n1 * K; ++t) {
-            const int32_t key = q[2 * t];
-            const uint32_t idx = static_cast<uint32_t>(q[2 * t + 1]);
-            if (key > bk[K - 1] || (key == bk[K - 1] && idx < bi[K - 1])) {
-                uint32_t p = K - 1;
-                while (p > 0 && (key > bk[p - 1] || (key == bk[p - 1] && idx < bi[p - 1]))) {
-                    bk[p] = bk[p - 1];
-                    bi[p] = bi[p - 1];
-                    --p;
-                }
-                bk[p] = key;
-                bi[p] = idx;
-            }
-        }
+        merge_lists<K>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr), n1, bk, bi);
         volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
         for (uint32_t k = 0; k < K; ++k) {
             o[k] = bi[k];
@@ -136,3 +184,4 @@ void kernel_main() {
         cb_push_back(cb_w, kx + 1);
     }
 }
+#endif

@@ -14,6 +14,7 @@ offsets, gate/up source, up source, down source, weight_pages): the caller fills
 (op.py reader_common_args / writer_common_args), so the descriptors here hold placeholders of the right length.
 """
 
+import os
 from pathlib import Path
 
 import ttnn
@@ -414,6 +415,11 @@ def build(p, device, t, writer_mcasts_in1):
         reader_defines += [("EXPERT_GROUPS", str(NG)), ("EXPERT_GROUP_RT", str(reader_group_rt))]
         writer_defines += [("EXPERT_GROUPS", str(NG)), ("EXPERT_GROUP_RT", str(writer_group_rt))]
         compute_defines += [("EXPERT_GROUPS", str(NG)), ("EXPERT_GROUP_RT", "5")]
+        if os.environ.get("URX_ROW_WEIGHTS", "0") == "1":
+            # (default off) group_experts weights each group's load by its grid row (kernels/adaptive_chunk.hpp):
+            # the same per-expert work on other groups, so the output is bit-identical
+            for defines in (reader_defines, writer_defines, compute_defines):
+                defines.append(("URX_ROW_WEIGHTS", "1"))
 
     # common runtime args: placeholders of the per-call lengths (op.py fills the addresses)
     reader_common_len = 4 + 4 + 3 * E + 1

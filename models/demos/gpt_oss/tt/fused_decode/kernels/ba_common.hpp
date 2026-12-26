@@ -20,6 +20,7 @@ struct BaSlice {
 };
 
 // c_first: the history's first chunk (a window's start; 0 otherwise): the slices cut chunks [c_first, p_last / 32]
+
 inline BaSlice ba_slice(
     uint32_t p_first, uint32_t p_last, uint32_t s, uint32_t S, uint32_t min_chunks, uint32_t c_first = 0) {
     BaSlice b;

@@ -16,6 +16,7 @@ The MoE forward pass flow is:
 from math import prod
 
 import ttnn
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from .config import AllToAllCombineConfig, AllToAllDispatchConfig, ThroughputExpertConfig, ThroughputProgramConfig
 from .weights import ThroughputExpertWeights
@@ -423,7 +424,7 @@ def decode_forward(
         output_all_reduced = ttnn.all_reduce(
             output,
             num_links=ccl_manager.num_links,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=1,
             memory_config=memory_config,
         )

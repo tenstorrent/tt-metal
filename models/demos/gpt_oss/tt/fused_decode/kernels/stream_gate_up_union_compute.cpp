@@ -26,7 +26,14 @@
 #include "split_meta.hpp"
 #endif
 
+#ifdef ROW_HALVES
+// 16 rows as two [8, 32] halves (DFLASH_B1_LOOK16): in0 cb_x (rows 0-7) and UNION_X2_CB (rows 8-15); per pair the
+// half-0 gate / up / row weights in DST 0 / 1 / 2, half 1's in DST 3 / 4 / 5 (full-sync DST: 8 FP32 tiles), each
+// weight column unpacked once per half while it is at the CB front; SFPU passes over 8 rows
+constexpr uint32_t kRowIters = 4;
+#else
 constexpr uint32_t kRowIters = ROWS <= 4 ? 2 : ROWS / 2;
+#endif
 ALWI void clamp_rows(uint32_t idst, uint32_t lo, uint32_t hi) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_clamp, (APPROX, kRowIters), idst, VectorMode::R, lo, hi));
@@ -110,8 +117,79 @@ void kernel_main() {
 #endif
 
     cb_wait_front(cb_x, kt);
+#ifdef ROW_HALVES
+    cb_wait_front(UNION_X2_CB, kt);
+#endif
     cb_wait_front(cb_id, 1);
     // one union expert (processing index e) from weight CB wcb (UNION_SPLIT: BFP4 pages from wcb, BFP2 pages from wcb2)
+#ifdef ROW_HALVES
+    auto expert = [&](uint32_t e, uint32_t wcb, uint32_t wcb2) {
+        (void)wcb2;
+        for (uint32_t p = 0; p < pairs; ++p) {
+            tile_regs_acquire();
+#ifdef UNION_SPLIT
+            for (uint32_t d = 0; d < 2; ++d) {  // gate column -> DST 0 / 3, up column -> DST 1 / 4
+                cb_wait_front(wcb, 1);
+                compressed_custom_mm_block<dest_layout>(cb_x, wcb, meta4_addr, d, kt4);
+                compressed_custom_mm_block<dest_layout>(UNION_X2_CB, wcb, meta4_addr, 3 + d, kt4);
+                cb_pop_front(wcb, 1);
+                if ((xmask >> e) & 1) {
+                    cb_wait_front(wcb2, 1);
+                    compressed_custom_mm_block<dest_layout>(cb_x, wcb2, meta2_addr, d, kt2);
+                    compressed_custom_mm_block<dest_layout>(UNION_X2_CB, wcb2, meta2_addr, 3 + d, kt2);
+                    cb_pop_front(wcb2, 1);
+                }
+            }
+            reconfig_data_format_srca(cb_id);
+#else
+            for (uint32_t d = 0; d < 2; ++d) {
+                cb_wait_front(wcb, kt);
+                custom_mm_block<dest_layout>(cb_x, wcb, 0, 0, d, kt);
+                custom_mm_block<dest_layout>(UNION_X2_CB, wcb, 0, 0, 3 + d, kt);
+                cb_pop_front(wcb, kt);
+            }
+#endif
+            custom_mm_block_init_short<transpose, dest_layout>(cb_sc, cb_id, cb_act);
+            custom_mm_block<dest_layout>(cb_sc, cb_id, 2 * e, 0, 2, 1);      // row weights, rows 0-7
+            custom_mm_block<dest_layout>(cb_sc, cb_id, 2 * e + 1, 0, 5, 1);  // rows 8-15
+            for (uint32_t h = 0; h < 2; ++h) {
+                const uint32_t g = 3 * h;
+#ifdef DENSE_SILU
+                silu_tile_init();
+                silu_rows(g);
+#else
+                clamp_tile_init();
+                clamp_rows(g, neg_big, limit);
+                clamp_rows(g + 1, neg_limit, limit);
+                binop_with_scalar_tile_init();
+                scalar_rows<MUL_UNARY>(g, alpha);
+                scalar_rows<ADD_UNARY>(g + 1, one);
+                silu_tile_init();
+                silu_rows(g);
+                binop_with_scalar_tile_init();
+                scalar_rows<MUL_UNARY>(g, inv_alpha);
+#endif
+                mul_binary_tile_init();
+                mul_rows(g, g + 1, g);
+                mul_rows(g, g + 2, g);
+            }
+            tile_regs_commit();
+
+            cb_reserve_back(cb_act, 2);
+            tile_regs_wait();
+            pack_tile(0, cb_act);
+            pack_tile(3, cb_act);
+            tile_regs_release();
+            cb_push_back(cb_act, 2);
+
+#ifdef UNION_SPLIT
+            compressed_custom_mm_block_init_short<transpose, dest_layout>(cb_x, wcb, cb_act);
+#else
+            custom_mm_block_init_short<transpose, dest_layout>(cb_x, wcb, cb_act);
+#endif
+        }
+    };
+#else
     auto expert = [&](uint32_t e, uint32_t wcb, uint32_t wcb2) {
         (void)wcb2;
         for (uint32_t p = 0; p < pairs; ++p) {
@@ -176,6 +254,12 @@ void kernel_main() {
 #endif
         }
     };
+#endif
+#ifdef ROW_HALVES
+    constexpr uint32_t sc_per = 2;  // scale tiles per expert
+#else
+    constexpr uint32_t sc_per = 1;
+#endif
 #ifndef UNION_SPLIT
     constexpr uint32_t cb_w2 = cb_w;  // (unused without the split streams)
 #endif
@@ -189,7 +273,7 @@ void kernel_main() {
     PACK(hits = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     for (uint32_t k = 0; k < MOE_PRED; ++k) {
         if ((hits >> k) & 1) {
-            cb_wait_front(cb_sc, e + 1);
+            cb_wait_front(cb_sc, sc_per * (e + 1));
 #ifdef UNION_SPLIT
             // prediction k's BFP4 pages in MOE_PRED_CB and BFP2 pages in MOE_PRED_CB2 (filled only when its exact parts
             // were prefetched: kept, it is then exact; else the pages are skipped)
@@ -223,11 +307,14 @@ void kernel_main() {
 #endif
 #endif
     for (; e < num_sel; ++e) {
-        cb_wait_front(cb_sc, e + 1);  // the writer pushes the scale tiles one by one
+        cb_wait_front(cb_sc, sc_per * (e + 1));  // the writer pushes the scale tiles expert by expert
         expert(e, cb_w, cb_w2);
     }
     cb_pop_front(cb_x, kt);
-    cb_pop_front(cb_sc, num_sel);
+#ifdef ROW_HALVES
+    cb_pop_front(UNION_X2_CB, kt);
+#endif
+    cb_pop_front(cb_sc, sc_per * num_sel);
     cb_pop_front(cb_id, 1);
 #ifdef UNION_SPLIT
     compressed_custom_mm_block_uninit<dest_layout>(cb_act);

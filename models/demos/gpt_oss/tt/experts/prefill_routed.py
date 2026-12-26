@@ -63,9 +63,12 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, get_
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert, routed_expert_weight_memory_config
 from models.demos.gpt_oss.config import Mode
 from models.demos.gpt_oss.settings import flag, setting
+from models.demos.gpt_oss.tt import topo as _topo_
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
 from .combine import post_combine_reduce as combine_reduce
+from .combine.fused_rs import post_combine_reduce_rs as combine_reduce_rs
 from .prefill_routed_placement import ROUTED_EXPERT_PLACEMENT, ROUTED_EXPERT_PLACEMENT_DEVICES
 from .routed_ffn import unified_routed_expert_moe as routed_ffn_moe
 from .tp_route import TpRoute
@@ -269,6 +272,25 @@ def _l1_if_fits(nbytes, held=0):
     return ttnn.L1_MEMORY_CONFIG if nbytes <= ROUTED_L1_CAP_BYTES - held else ttnn.DRAM_MEMORY_CONFIG
 
 
+def pcr_out():
+    """DFLASH_PCR_OUT=1 (default off): the combine writes each block straight into its narrow row view of the
+    preallocated bf16 output (combine op output_tensor), instead of its own output plus a bf16 -> bf16 typecast copy.
+    Bit-exact. "file:PATH" turns it on while PATH exists (in-boot A/B)."""
+    v = os.environ.get("DFLASH_PCR_OUT", "0")
+    if v.startswith("file:"):
+        return os.path.exists(v[5:])
+    return v == "1"
+
+
+def fuse_rs_min():
+    """URX_FUSE_RS_MIN (tokens, default 0 = off): from this batch-1 sequence length on, a sequence-parallel (scatter)
+    prefill whose combine is one block runs the combine fused with the ring reduce-scatter of its output in one
+    program (combine/fused_rs.py, the model's own generic_op op: the combine produces the row
+    slices in the order the ring reads them and signals each finished slice). Bit-exact vs combine +
+    ring_reduce_scatter."""
+    return int(os.environ.get("URX_FUSE_RS_MIN", "0") or "0")
+
+
 def _narrowable(t, dim, start):
     """True when ttnn.narrow can view t from row start along dim (zero-copy): t is DRAM-interleaved, dim is its first
     dimension larger than 1, and the range starts on DRAM bank 0 (start page a multiple of the bank count)."""
@@ -443,6 +465,14 @@ def _bias_dims(num_experts, hidden_size, intermediate_size, state_dict):
     up = gate_up_bias[..., 1::2].reshape(num_experts, intermediate_size)
     down = state_dict["down_proj_bias"].reshape(num_experts, hidden_size)
     return {"gate": gate, "up": up, "down": down}
+
+
+# DFLASH_KVX=1: the per-chunk-length constants that depend only on (C, top-k, rows, groups) (row_init / pair_token and
+# their split-scatter fp32 copies: zeros and arange, only read by ttnn.scatter) are one copy per mesh shared by every
+# layer instead of one per layer (row_init_g alone is 32 x 4C fp32 = 16.8 MB per device at C = 32768: ~3.6 GB per
+# device over 24 layers and the warmup's chunk lengths). Same values: bit-identical.
+KVX_SHARED_CONSTS = os.environ.get("DFLASH_KVX", "0") == "1"
+_SHARED_CHUNK_CONSTS = {}
 
 
 class RoutedPrefillExperts:
@@ -881,6 +911,76 @@ class RoutedPrefillExperts:
         self.cache_dir = None
         self.gate_biases, self.up_biases, self.down_biases = self._dense_tp_biases(dense, il_pad)
 
+    def retarget_b1_kwargs(self, gate_up_stream, gu_kind, stream_inter_pad, down_bal, down_split, bal_plan):
+        """(DFLASH_KVX) dense TP mode: the op arguments that read the same GPTQ tile values from the batch-1 model's
+        weights instead of the batched decode's dense copies: gate / up from its gate|up decode stream (its rounded
+        part: split_stream_layout of kind gu_kind, columns 0 .. n_gu - 1 of the stream_inter_pad padded shard) and down
+        from the batch-1 verify's balanced down copy (experts/weights.py load_decode_down_bal: BFP4 tiles [E, C,
+        seg_inter + 1] per bank; load_decode_down_bal_split (down_split): byte segments [p4][p2][r4], the rounded part
+        r4). Same op, same column / K tile counts, the dense mode's biases: only the table and the sources change.
+        Returns the new _table_kwargs (weight_pages a new device table)."""
+        from ..fused_decode.stream import EXPERT_BANK_ROT
+        from . import stream_pages as sp
+
+        assert self.tp_dense and self.expert_order is None, "retarget_b1: dense TP mode, identity expert order"
+        old = self._table_kwargs
+        assert old["weights_dtype"] == ttnn.bfloat4_b and self.weights_tile_transposed, "GPTQ bfloat4_b dense weights"
+        E, H = self.num_experts, self.hidden_size
+        banks = self.mesh_device.dram_grid_size().x
+        n_gu, n_dn = old["weights_n_gate_up"], old["weights_n_down"]
+        k_gu, k_dn = old["weights_k_gate_up"], old["weights_k_down"]
+        B4, B2 = sp.BFP4_BYTES, sp.BFP2_BYTES
+        gl = sp.split_stream_layout("gate_up", gu_kind, E, H, stream_inter_pad, banks, EXPERT_BANK_ROT)
+        assert gl.k_tiles == k_gu and n_gu <= gl.segs_per_expert // 2 * banks, (gl, k_gu, n_gu)
+        sh = gate_up_stream.memory_config().shard_spec.shape
+        assert gate_up_stream.dtype == ttnn.uint8 and sh[0] * sh[1] == gl.bank_bytes, (gate_up_stream.dtype, sh, gl)
+        bank_cols, seg_inter = bal_plan
+        assert seg_inter == k_dn and len(bank_cols) == banks, (bal_plan, k_dn)
+        assert sum(n for _, n in bank_cols) >= n_dn
+        C = max(n for _, n in bank_cols)
+        if down_split:
+            seg, part = 2 * (seg_inter + 1) * B4 + seg_inter * B2, (seg_inter + 1) * B4 + seg_inter * B2
+        else:
+            seg, part = (seg_inter + 1) * B4, 0
+        dsh = down_bal.memory_config().shard_spec.shape
+        dn_bank = dsh[0] * dsh[1] if down_bal.dtype == ttnn.uint8 else dsh[0] // 32 * B4
+        assert dn_bank == E * C * seg and (down_bal.dtype == ttnn.uint8) == bool(down_split), (
+            down_bal.dtype, dsh, E, C, seg, down_split)  # fmt: skip
+
+        def dn_entry(e, n):
+            for b, (c0, cnt) in enumerate(bank_cols):
+                if c0 <= n < c0 + cnt:
+                    return b, (e * C + n - c0) * seg + part
+            raise AssertionError(f"down column {n} in no bank of {bank_cols}")
+
+        rows = []
+        for e in range(E):
+            row = [sp.gate_up_entry(gl, e, n, False) for n in range(n_gu)]
+            row += [sp.gate_up_entry(gl, e, n, True) for n in range(n_gu)]
+            row += [dn_entry(e, n) for n in range(n_dn)]
+            rows.append([v for entry in row for v in entry])
+        table = torch.tensor(rows, dtype=torch.int64)
+        sp.check_page_table(table, n_gu, n_dn, banks, k_gu, k_dn, B4, B4, B4, gl.bank_bytes, dn_bank)
+        pages = ttnn.from_torch(
+            sp.as_uint32_words(table),
+            device=self.mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        )
+        kw = dict(old)
+        kw.pop("up_weight_source", None)
+        kw.update(weight_pages=pages, gate_up_weight_source=gate_up_stream, down_weight_source=down_bal,
+                  gate_up_k_stride=B4, down_k_stride=B4)  # fmt: skip
+        return kw
+
+    def dense_kwargs(self, gate, up, down):
+        """(DFLASH_KVX check) the dense TP mode's own op arguments with loaded dense gate / up / down."""
+        kw = dict(self._table_kwargs)
+        kw.update(gate_up_weight_source=gate, up_weight_source=up, down_weight_source=down)
+        return kw
+
     def _dense_tp_biases(self, dense, il_pad):
         """Dense TP mode: one (1, N) bf16 TILE bias per expert and projection, copied on device from the dense decode
         biases (gate / up: row 0 of [32, E * il_pad], expert e's column tiles t * E + e (dense_layout.py expert_tile);
@@ -1229,6 +1329,16 @@ class RoutedPrefillExperts:
         nonlocal_f32 = ttnn.rsub(self.local_mask_f32, 1.0)
         consts["nonlocal_spare"] = ttnn.mul(nonlocal_f32, float(spare))
         ttnn.deallocate(nonlocal_f32)
+        if KVX_SHARED_CONSTS:
+            key = (id(self.mesh_device), C, k, rows, consts["scatter_groups"])
+            names = [n for n in ("pair_token", "row_init", "pair_token_g", "row_init_g") if n in consts]
+            shared = _SHARED_CHUNK_CONSTS.get(key)
+            if shared is None:
+                _SHARED_CHUNK_CONSTS[key] = {n: consts[n] for n in names}
+            else:
+                for n in names:
+                    ttnn.deallocate(consts[n])
+                    consts[n] = shared[n]
         self._consts[C] = consts
         return consts
 
@@ -1344,10 +1454,12 @@ class RoutedPrefillExperts:
         ttnn.deallocate(pos)
         return pos_tm, pos_sm
 
-    def _chunk(self, x, indices, weights, out=None, out_start=0, block_tokens=None, reduce_block=None):
+    def _chunk(self, x, indices, weights, out=None, out_start=0, block_tokens=None, reduce_block=None, fuse_rs=None):
         """Partial MoE output of this device's experts for one chunk.
         block_tokens / reduce_block (batched TP prefill): combine block_tokens rows at a time and return
         reduce_block(block, rows) of each block instead of the blocks (the block is freed after).
+        fuse_rs = (cluster axis, links) (URX_FUSE_RS_MIN, one block, no out): returns [the reduce-scattered
+        [1, 1, C / N, H] DRAM rows] from the combine fused with the ring reduce-scatter, as ring_reduce_scatter would.
 
         x: [1, 1, C, H] (any float dtype, TILE); indices: [C, k] uint16 TILE; weights: [C, k] bf16 TILE.
         Returns the [1, 1, Cs, H] bf8 TILE blocks of the output in token order (ROUTED_COMBINE_BLOCK tokens each, the
@@ -1456,6 +1568,39 @@ class RoutedPrefillExperts:
                 # Zero-copy row views where the block starts on DRAM bank 0 (every block start at the default size).
                 block = [_row_view(pos_tm, 0, s, e - s), _row_view(w_rm, 0, s, e - s), _row_view(idx_rm, 1, s, e - s)]
             (pos_s, _), (w_s, _), (idx_s, _) = block
+            if fuse_rs is not None:
+                # URX_FUSE_RS_MIN: the combine fused with the ring reduce-scatter (combine/fused_rs.py)
+                assert s == 0 and e == C and out is None and reduce_block is None and same_dtype
+                f_axis, f_links = fuse_rs
+                pieces.append(
+                    combine_reduce_rs(
+                        out_rm,
+                        w_s,
+                        idx_s,
+                        self.dispatch_table,
+                        pos_s,
+                        skip_row=consts["spare"],
+                        cluster_axis=f_axis,
+                        num_links=f_links,
+                        chunks_per_sync=128,
+                    )
+                )
+                continue
+            if out is not None and same_dtype and reduce_block is None and pcr_out():
+                combine_reduce(
+                    out_rm,
+                    w_s,
+                    idx_s,
+                    self.dispatch_table,
+                    expert_dim=1,
+                    combine_row_index=pos_s,
+                    skip_row=consts["spare"],
+                    output_tensor=ttnn.narrow(out, 2, out_start + s, e - s),
+                )
+                for t, owned in block:
+                    if owned:
+                        ttnn.deallocate(t)
+                continue
             part = combine_reduce(
                 out_rm,
                 w_s,
@@ -1564,11 +1709,41 @@ class RoutedPrefillExperts:
         ):
             return self._reduce_by_chunk(x, topk_indices, topk_weights, C, user_len, axis, links, scatter)
         Cs = self._combine_block(C)
-        # More than one combine block: cast every block into its rows of one preallocated output (narrow views)
-        # instead of concatenating the blocks afterwards (a full read + write of the [S, H] bf8 output), when every
-        # block start is a view start.
+        # (DFLASH_PF_NOPAD) the rows of each chunk to run: up to the real length rounded up to NOPAD_GRID (a grid that
+        # keeps a chunk of >= 4096 tokens at >= 4096, so the op's group layout and K blocks, hence every real row's
+        # sums, are those of the padded run); the rest of the output stays zero.
+        from ..attention import prefill as _apf_
+
+        np_end = _apf_.nopad_rows(seq_len, 64) if batch_size == 1 else seq_len
         out = None
-        if seq_len > Cs:
+        if np_end < seq_len:
+            out = ttnn.zeros(
+                (1, 1, seq_len, self.hidden_size),
+                dtype=self.out_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            starts = (c + b for c in range(0, np_end, C) for b in range(0, min(C, np_end - c), Cs))
+            if not all(_narrowable(out, 2, r) for r in starts):
+                ttnn.deallocate(out)
+                out = None
+                np_end = seq_len
+        _fmin = fuse_rs_min()
+        if (
+            _fmin
+            and not _topo_.LINE  # (fused_rs wraps neighbors modulo the ring: ring fabric only)
+            and seq_len >= _fmin
+            and scatter
+            and batch_size == 1
+            and out is None
+            and np_end == seq_len
+            and seq_len <= C
+            and seq_len <= Cs
+            and self.out_dtype == ttnn.bfloat16
+        ):
+            return self._chunk(x, topk_indices, topk_weights, fuse_rs=(axis, links))[0]
+        if out is None and seq_len > Cs:
             out = ttnn.empty(
                 (1, 1, seq_len, self.hidden_size),
                 dtype=self.out_dtype,
@@ -1581,8 +1756,8 @@ class RoutedPrefillExperts:
                 ttnn.deallocate(out)
                 out = None
         outputs = []
-        for start in range(0, seq_len, C):
-            end = min(start + C, seq_len)
+        for start in range(0, np_end, C):
+            end = min(start + C, np_end)
             if start == 0 and end == seq_len:
                 chunk = [(x, False), (topk_indices, False), (topk_weights, False)]
             else:
@@ -1614,7 +1789,7 @@ class RoutedPrefillExperts:
         reduced = ttnn.all_reduce(
             out,
             num_links=links,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=self.mesh_config.tp_axis,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )

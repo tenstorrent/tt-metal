@@ -4,7 +4,8 @@
 // Batch-32 LM-head argmax, writer (NCRISC): the compute's FP32 max / column tiles -> each row's best (value, vocabulary
 // index) over this core's columns (ties: the smaller index), sent to the row tile's leader (slot `chunk` of its
 // cb_recv, then its semaphore); the leader (chunk 0) reduces the NCH chunks and writes tile rt of the outputs:
-// vals / idx [ROWS, 1] FP32 (column 0; the index as a float, exact below 2^24).
+// vals / idx [ROWS, 1] FP32 (column 0; the index as a float, exact below 2^24). ARGMAX_PACKED (DFLASH_TAIL_FUSE):
+// one [ROWS, 32] FP32 output instead, value in column 0 and index in column 1 (one all-gather for both).
 //
 // runtime args: [rt, chunk, leader noc (x << 8 | y)]; common runtime args: [vals, idx]
 // compile-time args: [cb_part, cb_recv, NCH, SEM, accessors (vals, idx)]
@@ -86,7 +87,11 @@ void kernel_main() {
     noc_async_read_barrier();
     const volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv);
     volatile tt_l1_ptr uint32_t* V = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vt);
+#ifdef ARGMAX_PACKED
+    volatile tt_l1_ptr float* X = reinterpret_cast<volatile tt_l1_ptr float*>(vt) + 1;  // (column 1 of vals)
+#else
     volatile tt_l1_ptr float* X = reinterpret_cast<volatile tt_l1_ptr float*>(it);
+#endif
     for (uint32_t r = 0; r < 32; ++r) {
         uint32_t bk = 0, bb = 0, bi = 0xFFFFFFFFu;
         for (uint32_t c = 0; c < NCH; ++c) {
@@ -102,6 +107,8 @@ void kernel_main() {
         X[o] = static_cast<float>(bi);
     }
     noc_async_write(vt, s_v.get_noc_addr(rt), ftile);
+#ifndef ARGMAX_PACKED
     noc_async_write(it, s_i.get_noc_addr(rt), ftile);
+#endif
     noc_async_write_barrier();
 }

@@ -28,8 +28,69 @@ import struct
 import time
 
 import torch
+from loguru import logger
 
 import ttnn
+
+# (vllm_batched_config.LANE_EARLY) cap each user's accepted drafts at its last allocated KV position
+LANE_KCAP = True
+# the lane round's tail (input unpack, both argmax combines, draft -> verify glue, acceptance) as one-core programs
+# (fused_decode/kernels/tail_fuse.cpp, _tail_* below); off: the op chains
+TAIL_FUSE = True
+# temperature / top-k / top-p verify draws on the lanes (_LaneSample; the tail fusion stays off)
+SAMPLE = True
+# SAMPLE_LEV (with SAMPLE): lane drafts sampled from the drafter's distribution and verified by Leviathan speculative
+# sampling (accept min(1, p / q), else the residual): more accepted drafts than the one-hot rule at T > 0 (the batch-1 /
+# two-user merges follow dflash/verify.py SAMPLE_LEV)
+SAMPLE_LEV = SAMPLE
+# FOLD = F (2 / 4): the lane topk over the vocabulary folded F times by an elementwise maximum
+# (kernels/lane_fold_*: y[j] = max_k x[j + k 65536 / F], topk(y) -> the top-32 positions, their F candidates fetched
+# and the row's exact top 32 kept): F times less topk work, the same per-device lists
+FOLD = 4
+# NOX16: the fold writes no BF16 copy of the logits; the fetch reads (BFP8: decodes) the logits as stored
+NOX16 = True
+# TWO_RISC: the row-bound sampler kernels (lane_fold_fetch, lane_sample) on both data-movement RISCs of each core
+# (unit u: core u // 2, RISCV_(u % 2), each with its own CB): twice the row parallelism
+TWO_RISC = True
+# SEG = S: the fold's y written segment-major [S R, H / S] (ttnn.topk is cheaper on taller, narrower rows); the fetch
+# merges each row's S x 32 segment winners (lane_fold_fetch.cpp SEG)
+SEG = 4
+# LANE_TREE (with SAMPLE_LEV, LANE_KCAP): block-8 lanes verify an 8-row draft tree [t0, a, a2, a3, a3', a2', b, b2]
+# (fused_decode/kernels/lane_tree.hpp) in place of the 7-draft chain for users whose drafter's depth-1 top weight is
+# below LANE_TREE_GATE of its kept mass; exact (recursive rejection over siblings drawn without replacement).
+# _lane_tree_* below.
+LANE_TREE = True
+LANE_TREE_GATE = 0.95
+
+
+def _risc_split(units, allc, mk_kernel, mk_cb):
+    """Per-row units -> (kernels, cbs): one unit per core on RISCV_0 or, with DFLASH_SAMPLE_2RISC, unit u on core
+    u // 2's RISCV_(u % 2) (NOC_(u % 2)). mk_kernel(cores, runtime_args, processor, noc, cb_index) -> KernelDescriptor;
+    mk_cb(cores, cb_index) -> CBDescriptor."""
+    if not TWO_RISC:
+        core_list = allc[: len(units)]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
+        ra = ttnn.RuntimeArgs()
+        for c, un in zip(core_list, units):
+            ra[c.x][c.y] = list(un)
+        return [mk_kernel(cores, ra, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0, 0)], [mk_cb(cores, 0)]
+    kernels, cbs = [], []
+    for k, (proc, noc) in enumerate(((ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
+                                     (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1))):  # fmt: skip
+        mine = units[k::2]
+        if not mine:
+            continue
+        core_list = allc[: len(mine)]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
+        ra = ttnn.RuntimeArgs()
+        for c, un in zip(core_list, mine):
+            ra[c.x][c.y] = list(un)
+        kernels.append(mk_kernel(cores, ra, proc, noc, k))
+        cbs.append(mk_cb(cores, k))
+    return kernels, cbs
+
+
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.tt_transformers.tt.load_checkpoints import reverse_permute, reverse_permute_1d
 
 from ..weight_source import dense_rounded_tag
@@ -68,12 +129,18 @@ def _copy(mesh, dst, t, dtype):
     ttnn.copy_host_to_device_tensor(_replicate(mesh, t, dtype, device=False), dst)
 
 
+PF_L1END_FORCE = 900928
+
+
 def hold_prefill_l1(model):
     """The batched runners' resident L1 (persistent buffers, captured traces' outputs) stays allocated across prefills:
     the model's prefill ops fit their circular buffers below the lowest of it (Model.set_prefill_l1_end, as
     dflash/runner.py does for batch 1). Called after each allocation of resident L1 (it only moves down)."""
     if hasattr(model, "set_prefill_l1_end"):
-        model.set_prefill_l1_end(model.mesh_device.lowest_occupied_compute_l1_address() or 0)
+        # PF_L1END_FORCE = B (0 = off): prefill keeps the l1_end B (with the batch-1 buffers in dead space, B1_DEAD,
+        # prefill keeps the floor it had without it: same prefill programs and numerics)
+        forced = PF_L1END_FORCE
+        model.set_prefill_l1_end(forced or (model.mesh_device.lowest_occupied_compute_l1_address() or 0))
 
 
 class _Parts(list):
@@ -97,6 +164,7 @@ class _TPAllReduce:
     # the CB capped, was 0.14 ms per round faster on a Galaxy, but at 128 users on QuietBox 2 with the release settings
     # the drafter's gate / up matmul CBs then clashed with an L1 buffer, most likely this larger persistent scratch:
     # All Model Tests run 46102423647.)
+    CORES_BY_ROWS = {}  # width-shard cores per row count (rows per call) other than CORES
     PART = 256
     _instances = {}
 
@@ -107,11 +175,12 @@ class _TPAllReduce:
         self.mesh, self.hidden = mesh, hidden
         self.parts = max(1, rows // self.PART)
         rows = rows // self.parts
-        self.memory_config = width_sharded_memory_config(mesh, hidden, self.CORES, rows=rows)
+        cores = self.cores_for(rows)
+        self.memory_config = width_sharded_memory_config(mesh, hidden, cores, rows=rows)
         grid = self.memory_config.shard_spec.grid.bounding_box()
         self.grid = ttnn.CoreCoord(grid.end.x - grid.start.x + 1, grid.end.y - grid.start.y + 1)
         self.shard = list(self.memory_config.shard_spec.shape)
-        scratch = width_sharded_memory_config(mesh, hidden * D, self.CORES, rows=rows)
+        scratch = width_sharded_memory_config(mesh, hidden * D, cores, rows=rows)
         grid = mesh.compute_with_storage_grid_size()
         cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
         self.slots = [
@@ -122,6 +191,12 @@ class _TPAllReduce:
             for _ in range(2)
         ]  # fmt: skip
         self.calls = 0
+
+    @classmethod
+    def cores_for(cls, rows):
+        """Width-shard cores of the all-reduce output for a pass of `rows` rows (one call per PART rows past PART)."""
+        rows = rows // max(1, rows // cls.PART)
+        return cls.CORES_BY_ROWS.get(rows, cls.CORES)
 
     @classmethod
     def get(cls, x):
@@ -159,7 +234,7 @@ class _TPAllReduce:
                     multi_device_global_semaphore=semaphore,
                     memory_config=self.memory_config,
                     dtype=ttnn.bfloat16,
-                    topology=ttnn.Topology.Ring,
+                    topology=_ring_topology(),
                     num_links=self.LINKS,
                 )
             )
@@ -183,8 +258,11 @@ class _ResNorm:
         self.nb = self.nt // self.GX
         grid = ar_mc.shard_spec.grid.bounding_box()
         gw = grid.end.x - grid.start.x + 1
-        assert ar_mc.shard_spec.shape[1] == TILE and gw * (grid.end.y - grid.start.y + 1) == self.nt
-        ar_cores = [ttnn.CoreCoord(grid.start.x + c % gw, grid.start.y + c // gw) for c in range(self.nt)]
+        # (the all-reduce output: arw column tiles per width shard, tile (m, c) on shard core c // arw)
+        self.arw = ar_mc.shard_spec.shape[1] // TILE
+        n_ar = gw * (grid.end.y - grid.start.y + 1)
+        assert ar_mc.shard_spec.shape[1] % TILE == 0 and n_ar * self.arw == self.nt
+        ar_cores = [ttnn.CoreCoord(grid.start.x + c % gw, grid.start.y + c // gw) for c in range(n_ar)]
         self.gy, self.mpc = _row_grid(rows)  # (mpc row tiles per core: the kernels loop over them, RN_MPC)
         res_cores = [ttnn.CoreCoord(x, y) for y in range(self.gy) for x in range(self.GX)]
 
@@ -275,6 +353,8 @@ class _ResNorm:
         defines += ([("RN_F32", "1")] if f32_res else []) + ([("RN_BIAS", "1")] if bias is not None else [])
         if self.mpc > 1:
             defines.append(("RN_MPC", str(self.mpc)))
+        if self.arw > 1:
+            defines.append(("RN_ARW", str(self.arw)))
         reader_ct = [cb_y, cb_r, cb_g, cb_sc, cb_all, self.nb, self.GX, cb_w, cb_lb, cb_lall, cb_b]
         reader_ct += ttnn.TensorAccessorArgs(g).get_compile_time_args()
         ys = list(y) if isinstance(y, _Parts) else [y]
@@ -358,13 +438,374 @@ class _ResNorm:
         return [res2] + [t for t in (out, out8, logits) if t is not None]
 
 
+# the lane passes' TP all-reduces fused into the residual add + RMSNorm programs (_TPAllReduceResNorm); off: the
+# _TPAllReduce + _ResNorm programs
+AR_RN = True
+# _TPAllReduceResNorm's transport and resnorm settings (tuned). They move bytes only: the 4-device sum keeps its ring
+# order (resnorm_compute.cpp), so outputs are bit-identical to the plain fused kernels.
+#   links      fabric links (routing planes) used, one sender core each: min(2, _TPAllReduce.LINKS)
+#   tp         BF8 tiles per fabric packet: as many as the max payload holds, capped at NB = 9
+#   mirror     1: alternate cores of each link mirrored (forward 1 + backward 2 hops), so both directions of a link carry
+#              1.5 partial-halves instead of 2 forward / 1 backward
+#   snoc       NOCs of the forward / backward sender RISCs (NOC_0 / NOC_1)
+#   sender cores: (GX, link), outside the resnorm grid
+#   rn_prog    progressive CB waits between the compute's phases + unpacker reconfigs only on a format change
+#   rn_p1      the 4-device sum's FPU / SFPU add inits once instead of per DST round
+#   rn_xch     the row's square-sum partials exchanged as faces 0 and 2 only (2 KB, not 4 KB, per peer)
+#   rn_f32b    the FP32-residual add (drafter) two tiles per DST round
+#   rn_lsum    the router logits' partial sum (core 0) with batched copy / SFPU inits
+ARRN_MIRROR = 1
+ARRN_SNOC = "01"
+ARRN_MAX_ROWS = 256  # passes above this keep the unfused path
+
+
+class _TPAllReduceResNorm(_ResNorm):
+    """The TP all-reduce of a [rows, hidden] partial sum, the residual add and the RMSNorm in ONE program per boundary
+    (AR_RN; replaces _TPAllReduce + _ResNorm in the lane passes, rows 32 .. 256, ring of 4 devices).
+
+    Per device, on _ResNorm's GX x rows / 32 resnorm cores (core (x, y): row tile y, column tiles x NB .. x NB + NB - 1)
+    plus one sender core per fabric link:
+      reader (kernels/resnorm_reader.cpp, RN_ARRN): the core's NB tiles of this device's partial -> cb_in;
+      compute (kernels/resnorm_compute.cpp, RN_ARRN): cb_in -> BF8 (cb_snd); writer (kernels/arrn_writer.cpp) tells
+        the link's sender (program semaphore SEM_READY) and hands the tiles back to the compute as cb_own;
+      senders (kernels/arrn_sender.cpp, BRISC forward / NCRISC backward per link): each core's BF8 partial in fabric
+        packets (TP tiles each) to the same core of the peers: forward multicast d -> d + 1, d + 2 into receive slot
+        d % 2, backward d -> d - 1 into slot 2; each core's last packet carries the receive semaphore's increment;
+      reader: waits for the 3 increments (one per peer), resets the semaphore, publishes the 3 slots (cb_recv);
+      compute: y = (p0 + p1) + (p2 + p3) in FP32 (device ring order: bitwise identical on every device) -> BF16 cb_y,
+        then resnorm_compute.cpp's residual add + RMSNorm (+ router logits / BF8 copy) unchanged.
+    Partials travel in BF8 (as _TPAllReduce's all_reduce_async inputs); the sum is BF16 like its output.
+
+    Receive buffers: two (alternating per call, as _TPAllReduce's slots), each [3 slots x NB BF8 tiles] per resnorm core
+    (29,376 B at hidden 2880), shared by every row count (one allocation on the full 10 x 8 grid), with a global
+    semaphore each. Reuse without a handshake: device A sends call n + 2's partial for core k (same buffer as call n)
+    only after A's core k finished call n + 1, which needed device B's core-k partial of call n + 1, which B's core k
+    packs only after it finished call n (read the buffer, reset the semaphore). So no buffer or semaphore is written
+    before its previous use is done, provided consecutive calls alternate buffers: every pass makes an even number of
+    calls and starts on buffer 0 (reset(), which asserts it). _TPAllReduce's scratch is not allocated in this mode
+    (published config: 2 x 65,280 B per core for the 32 / 64 / 128 / 256-row instances), so resident L1 drops."""
+
+    SEM_READY = 2  # program semaphore on the sender cores: resnorm cores of the link whose BF8 partial is packed
+    EXPECTED = 3  # receive-semaphore increments per resnorm core per call: one per peer device
+    TILE8 = 1088
+    calls = 0  # (class-wide: the receive buffers are shared by every row count)
+    _bufs = {}
+
+    @classmethod
+    def make(cls, mesh, rows, hidden, res_mc, rn):
+        """The fused boundary for a pass of `rows` rows sharing `rn`'s (its _ResNorm) weight tiles, or None (the
+        unfused path) when AR_RN is off or the pass is not a 1 x 4 ring lane pass of 32 .. 256 rows."""
+        if not AR_RN:
+            return None
+        if rows > ARRN_MAX_ROWS:
+            return None
+        ok = (tuple(mesh.shape) == (1, 4) and rows % TILE == 0 and TILE <= rows <= 256 and hidden % (TILE * cls.GX) == 0
+              and os.environ.get("GPT_OSS_LINE", "0") != "1")  # fmt: skip
+        if not ok:
+            logger.warning(f"gpt-oss batched DFlash: AR_RN off for rows {rows} mesh {tuple(mesh.shape)}")
+            return None
+        return cls(mesh, rows, hidden, res_mc, rn)
+
+    @classmethod
+    def reset(cls):
+        """Start every pass on receive buffer 0 (see the class doc: an odd count would let two consecutive calls share
+        a buffer)."""
+        assert cls.calls % 2 == 0, f"AR_RN: a pass made an odd number of fused boundaries ({cls.calls})"
+        cls.calls = 0
+
+    def __init__(self, mesh, rows, hidden, res_mc, rn):
+        from ..fused_decode.config import width_sharded_memory_config
+
+        super().__init__(mesh, rows, hidden, res_mc,
+                         width_sharded_memory_config(mesh, hidden, _TPAllReduce.cores_for(rows), rows=rows))  # fmt: skip
+        self.gammas = rn.gammas  # (the weight tiles _ResNorm made at setup: shared, not duplicated)
+        assert self.mpc == 1 and self.gy * self.GX <= 80, (rows, self.gy)
+        self.D = mesh.shape[1]
+        NB, T8 = self.nb, self.TILE8
+        self.slot_bytes = NB * T8
+        self.links = max(1, min(_TPAllReduce.LINKS, 2))
+        assert 1 <= self.links <= 4, self.links
+        max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+        self.tp = min(NB, max_payload // T8)  # BF8 tiles per fabric packet
+        assert self.tp >= 1, max_payload
+        self.mirror = ARRN_MIRROR  # (0: every core forward 2 hops / backward 1; 1: alternate cores mirrored; 2: all)
+        grid = mesh.compute_with_storage_grid_size()
+        # sender cores: outside the resnorm grid (x >= GX, else rows >= gy)
+        if grid.x > self.GX:
+            snd = [ttnn.CoreCoord(self.GX, i) for i in range(self.links)]
+        else:
+            assert grid.y > self.gy and grid.x >= self.links, grid
+            snd = [ttnn.CoreCoord(i, self.gy) for i in range(self.links)]
+        assert all(c.x < grid.x and c.y < grid.y for c in snd), grid
+        self.snd = snd
+        self.snd_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in snd])
+        res_cores = [ttnn.CoreCoord(x, y) for y in range(self.gy) for x in range(self.GX)]
+        assert not any((c.x, c.y) in {(s.x, s.y) for s in snd} for c in res_cores)
+        phys = lambda c: mesh.worker_core_from_logical_core(c)
+        # resnorm core i (row-major) -> link i % links; each link's senders get their cores' NOC words (2 per word)
+        self.assign = [[i for i in range(len(res_cores)) if i % self.links == l] for l in range(self.links)]
+        self.assign_noc = []
+        for l in range(self.links):
+            w = [(phys(res_cores[i]).x << 8) | phys(res_cores[i]).y for i in self.assign[l]]
+            w += [0] * (len(w) % 2)
+            self.assign_noc.append([w[i] | (w[i + 1] << 16) for i in range(0, len(w), 2)])
+        self.snd_noc = [(phys(c).x << 8) | phys(c).y for c in snd]
+        self.fwd_hops, self.bwd_hops = 2, 1  # (a mirrored core: 1 / 2, see is_mirror)
+        self.coords = [ttnn.MeshCoordinate(0, c) for c in range(self.D)]
+        self._check_plan(len(res_cores))
+
+    def is_mirror(self, i):
+        """Resnorm core i (row-major) mirrored: its partial goes forward 1 hop (slot 2) and backward 2 hops (slot d % 2)
+        instead of forward 2 (slot d % 2) / backward 1 (slot 2) (ARRN_MIRROR; kernels: the same rule on the
+        core's index q = i // links in its link's list)."""
+        return self.mirror == 2 or (self.mirror == 1 and (i // self.links) % 2 == 1)
+
+    def _check_plan(self, n_cores):
+        """Host-side model of one call (before any program exists): every resnorm core of every device gets exactly
+        EXPECTED increments, one per peer, each peer's partial into its own slot, the slots and packets inside the
+        buffer, and the compute's slot of each source device equal to the sender's (a mismatch would hang or corrupt).
+        """
+        D, NB = self.D, self.nb
+        assert D == 4 and self.fwd_hops + self.bwd_hops == D - 1
+        chunks = [(t0, min(self.tp, NB - t0)) for t0 in range(0, NB, self.tp)]
+        assert sum(n for _, n in chunks) == NB and all(n * self.TILE8 <= self.tp * self.TILE8 for _, n in chunks)
+        assert sorted(i for a in self.assign for i in a) == list(range(n_cores))
+        # (kernels/resnorm_compute.cpp src_tile)
+        compute_slot = lambda s, d, m: 2 if s == (d + (-1 if m else 1)) % D else s % 2
+        assert all(self.assign[l][q] // self.links == q for l in range(self.links) for q in range(len(self.assign[l])))
+        for d in range(D):
+            for i in range(n_cores):
+                incs, slots = {}, {}
+                m = self.is_mirror(i)
+                plan = (((self.bwd_hops, 2, 1), (self.fwd_hops, None, -1)) if m else
+                        ((self.fwd_hops, None, 1), (self.bwd_hops, 2, -1)))  # fmt: skip
+                for s in range(D):
+                    if s == d:
+                        continue
+                    for hops, slot, step in plan:
+                        slot = s % 2 if slot is None else slot
+                        if d in [(s + step * h) % D for h in range(1, hops + 1)]:  # (one link carries core i)
+                            incs[s] = incs.get(s, 0) + 1
+                            slots[s] = slot
+                assert sorted(incs) == [s for s in range(D) if s != d] and all(v == 1 for v in incs.values()), (d, i)
+                assert sum(incs.values()) == self.EXPECTED and len(set(slots.values())) == D - 1, (d, slots)
+                assert all(0 <= v < 3 and compute_slot(s, d, m) == v for s, v in slots.items()), (d, slots)
+        assert 3 * self.slot_bytes == self._shard_bytes()
+
+    def _shard_bytes(self):
+        return 3 * self.nb * self.TILE8
+
+    def _buffers(self):
+        """The two receive buffers (BF8 [3 NB tiles] per core of the 10 x 8 grid) and their global semaphores, made at
+        the first call (an eager run, before any trace capture, as _TPAllReduce's scratch)."""
+        key = (id(self.mesh), self.hidden)
+        if key not in _TPAllReduceResNorm._bufs:
+            grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.GX - 1, 7))])
+            w = 3 * self.nb * TILE
+            mc = ttnn.create_sharded_memory_config((TILE, w), ttnn.CoreGrid(x=self.GX, y=8), ttnn.ShardStrategy.BLOCK,
+                                                   ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)  # fmt: skip
+            bufs = [ttnn.empty([1, 1, 8 * TILE, self.GX * w], dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT,
+                               device=self.mesh, memory_config=mc) for _ in range(2)]  # fmt: skip
+            sems = [ttnn.create_global_semaphore(self.mesh, grid, 0) for _ in range(2)]
+            _TPAllReduceResNorm._bufs[key] = (bufs, sems)
+            logger.info(f"gpt-oss batched DFlash: fused all-reduce + resnorm receive buffers {self._shard_bytes()} B per "
+                        f"core x 2 (AR_RN)")  # fmt: skip
+        return _TPAllReduceResNorm._bufs[key]
+
+    def _sender(self, coord, program, link, fwd, recv, sem_addr, cb_snd, cb_stg):
+        """Append link `link`'s forward (BRISC) or backward (NCRISC) sender with its one fabric connection."""
+        d = coord[1]
+        core = self.snd[link]
+        slot = d % 2 if fwd else 2
+        rt = ttnn.RuntimeArgs()
+        base = [recv.buffer_address() + slot * self.slot_bytes, sem_addr]
+        defines = []
+        if self.mirror:  # (+ the mirrored cores' slot, (d % 2 forward, 2 backward) swapped)
+            base.append(recv.buffer_address() + (2 if fwd else d % 2) * self.slot_bytes)
+            defines.append(("ARRN_MIRROR", str(self.mirror)))
+        rt[core.x][core.y] = base + self.assign_noc[link]
+        noc = ttnn.NOC.NOC_1 if ARRN_SNOC[0 if fwd else 1] == "1" else ttnn.NOC.NOC_0
+        k = ttnn.KernelDescriptor(
+            kernel_source=str(self._kdir / "arrn_sender.cpp"),
+            core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+            compile_time_args=[self.nb, self.tp, self.fwd_hops if fwd else self.bwd_hops, self.SEM_READY,
+                               len(self.assign[link]), cb_snd, cb_stg, 1 if fwd else 0],
+            runtime_args=rt, defines=defines,
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0 if fwd else ttnn.DataMovementProcessor.RISCV_1,
+                noc=noc),
+        )  # fmt: skip
+        program.kernels = list(program.kernels) + [k]
+        dst = ttnn.MeshCoordinate(coord[0], (d + (1 if fwd else -1)) % self.D)
+        conn = ttnn.setup_fabric_connection(
+            mesh_device=self.mesh, src_fabric_node_id=self.mesh.get_fabric_node_id(coord),
+            dst_fabric_node_id=self.mesh.get_fabric_node_id(dst), link_idx=link, program_descriptor=program,
+            worker_core=core,
+        )  # fmt: skip
+        fabric_args = [1] + list(conn) + [0] if fwd else [0, 1] + list(conn)
+        program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric_args)
+
+    def __call__(self, x, res, norm, out_bf16=True, x8=False, router=None, eps=None, bias=None, out_dtype=None):
+        """x: this device's partial sum [1, 1, rows, hidden] (any tile layout; BF16 / FP32 / BF8), not all-reduced;
+        the rest as _ResNorm.__call__ (same outputs)."""
+        from ..fused_decode.boundary import KERNEL_DIR
+
+        self._kdir = KERNEL_DIR
+        bufs, gsems = self._buffers()
+        b = _TPAllReduceResNorm.calls % 2
+        _TPAllReduceResNorm.calls += 1
+        recv, gsem = bufs[b], gsems[b]
+        sem_addr = ttnn.get_global_semaphore_address(gsem)
+        g = self.gamma(norm)
+        shape = [1, 1, self.rows, self.hidden]
+        mk = lambda shp, dt: ttnn.empty(shp, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.mesh,
+                                         memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
+        f32_res = res.dtype == ttnn.float32
+        out_dtype = out_dtype or ttnn.bfloat16
+        eps = norm.eps if eps is None else eps
+        res2 = ttnn.empty(shape, dtype=res.dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=self.res_mc)
+        out = mk(shape, out_dtype) if out_bf16 else None
+        out8 = mk(shape, ttnn.bfloat8_b) if x8 else None
+        logits = mk([1, 1, self.rows, TILE], ttnn.bfloat16) if router is not None else None
+        (cb_y, cb_r, cb_g, cb_sc, cb_all, cb_r2, cb_sq, cb_part, cb_rs, cb_t, cb_n, cb_n8, cb_nm, cb_w, cb_lp, cb_lall,
+         cb_lb, cb_lo, cb_b) = range(19)  # fmt: skip
+        cb_in, cb_snd, cb_recv, cb_stg0, cb_stg1, cb_own = 19, 20, 21, 22, 23, 24
+        f32 = lambda v: struct.unpack("<I", struct.pack("<f", v))[0]
+        cores = self.cores
+        x_page = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}[x.dtype]
+        x_fmt = x.dtype
+        defines = ([("RN_OUT_BF16", "1")] if out_bf16 else []) + ([("RN_X8", "1")] if x8 else [])
+        defines += ([("RN_F32", "1")] if f32_res else []) + ([("RN_BIAS", "1")] if bias is not None else [])
+        reader_ct = [cb_y, cb_r, cb_g, cb_sc, cb_all, self.nb, self.GX, cb_w, cb_lb, cb_lall, cb_b, cb_in, cb_recv,
+                     self.nt, x_page, 3 * self.nb, self.EXPECTED]  # fmt: skip
+        reader_ct += ttnn.TensorAccessorArgs(x).get_compile_time_args()
+        reader_ct += ttnn.TensorAccessorArgs(g).get_compile_time_args()
+        reader_args = [x.buffer_address(), g.buffer_address()]
+        io = [x, res, g, res2, recv]
+        if router is not None:
+            defines.append(("RN_ROUTER", "1"))
+            lb = self.router_bias(router)
+            reader_ct += ttnn.TensorAccessorArgs(router.weight).get_compile_time_args()
+            reader_ct += ttnn.TensorAccessorArgs(lb).get_compile_time_args()
+            reader_args += [router.weight.buffer_address(), lb.buffer_address()]
+            io += [router.weight, lb]
+        if bias is not None:
+            bt = self.row_tiles(bias)
+            reader_ct += ttnn.TensorAccessorArgs(bt).get_compile_time_args()
+            reader_args.append(bt.buffer_address())
+            io.append(bt)
+        reader_args.append(sem_addr)
+        n_tile = 4096 if out_dtype == ttnn.float32 else 2048
+        writer_ct = [cb_part, cb_all, cb_n, self.nb, self.GX, self.nt, cb_n8, cb_lp, cb_lall, cb_lo, n_tile]
+        for t in (out, out8, logits):
+            if t is not None:
+                writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+                io.append(t)
+        writer_args = [t.buffer_address() if t is not None else 0 for t in (out, out8, logits)] + self.res_noc
+        writer_defines = defines + [("ARRN_CB_SND", str(cb_snd)), ("ARRN_CB_OWN", str(cb_own)), ("ARRN_NB", str(self.nb)),
+                                    ("ARRN_GX", str(self.GX)), ("ARRN_SEM", str(self.SEM_READY)),
+                                    ("ARRN_LINKS", str(self.links)), ("ARRN_SNDR_ARG", str(len(writer_args)))]  # fmt: skip
+        writer_args = writer_args + self.snd_noc
+        reader_defines, compute_defines = list(defines), list(defines)
+        if self.mirror:
+            compute_defines += [("ARRN_MIRROR", str(self.mirror)), ("ARRN_LINKS", str(self.links))]
+        # the tuned resnorm settings (rn_prog, rn_p1 init, rn_xch faces, rn_f32b, rn_lsum; see ARRN_MIRROR above)
+        compute_defines += [("ARRN_RN_PROG", "1"), ("ARRN_RN_P1", "1")]
+        writer_defines += [("ARRN_RN_PROG", "1"), ("ARRN_RN_XFACES", "1")]
+        reader_defines.append(("ARRN_RN_XFACES", "1"))
+        if f32_res:
+            compute_defines.append(("ARRN_RN_F32B", "1"))
+        if router is not None:
+            compute_defines.append(("ARRN_RN_LSUM", "1"))
+        compute_ct = [cb_y, cb_r, cb_g, cb_sc, cb_all, cb_r2, cb_sq, cb_part, cb_rs, cb_t, cb_n, self.nb, self.GX,
+                      f32(1.0 / self.hidden), f32(eps), cb_n8, cb_nm, cb_w, cb_lp, cb_lall, cb_lb, cb_lo, cb_b,
+                      cb_in, cb_own, cb_recv, cb_snd]  # fmt: skip
+        dm = ttnn.DataMovementConfigDescriptor
+
+        def cb(i, dtype, page, pages, core_ranges=cores):
+            return ttnn.CBDescriptor(total_size=page * pages, core_ranges=core_ranges,
+                                     format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype,
+                                                                                 page_size=page)])  # fmt: skip
+
+        bf, fp, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
+        nb, T8 = self.nb, self.TILE8
+        rcv = ttnn.cb_descriptor_from_sharded_tensor(cb_recv, recv, core_ranges=cores)
+        rcv.total_size = 3 * nb * T8
+        rcv.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=cb_recv, data_format=b8, page_size=T8)]
+        cbs = [
+            cb(cb_y, bf, 2048, nb),
+            ttnn.cb_descriptor_from_sharded_tensor(cb_r, res),
+            cb(cb_g, bf, 2048, nb),
+            cb(cb_sc, bf, 2048, 1),
+            cb(cb_all, fp, 4096, self.GX),
+            ttnn.cb_descriptor_from_sharded_tensor(cb_r2, res2),
+            ttnn.CBDescriptor(total_size=4096 * nb, core_ranges=cores, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=cb_sq, data_format=fp, page_size=4096),
+                ttnn.CBFormatDescriptor(buffer_index=cb_t, data_format=fp, page_size=4096)]),
+            cb(cb_part, fp, 4096, 1),
+            cb(cb_rs, fp, 4096, 1),
+            cb(cb_in, x_fmt, x_page, nb),
+            # (the BF8 partial: cb_snd packed by the compute, then cb_own (same bytes) back to it; on the sender cores
+            # too, so its address is known there: one CB, one address)
+            ttnn.CBDescriptor(total_size=T8 * nb, core_ranges=cores.merge(self.snd_cores), format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=cb_snd, data_format=b8, page_size=T8),
+                ttnn.CBFormatDescriptor(buffer_index=cb_own, data_format=b8, page_size=T8)]),
+            rcv,
+            cb(cb_stg0, b8, T8, 2 * self.tp, self.snd_cores),
+            cb(cb_stg1, b8, T8, 2 * self.tp, self.snd_cores),
+        ]  # fmt: skip
+        if out_bf16:
+            cbs.append(cb(cb_n, out_dtype, n_tile, 2))
+        if bias is not None:
+            cbs.append(cb(cb_b, bf, 2048, nb))
+        if x8:
+            cbs.append(cb(cb_n8, b8, 1088, 2))
+        if router is not None:
+            cbs += [cb(cb_nm, bf, 2048, nb), cb(cb_w, bf, 2048, nb), cb(cb_lp, fp, 4096, 1),
+                    cb(cb_lall, fp, 4096, self.GX), cb(cb_lb, bf, 2048, 1), cb(cb_lo, bf, 2048, 1)]  # fmt: skip
+
+        mesh_program = ttnn.MeshProgramDescriptor()
+        for coord in self.coords:
+            kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "resnorm_reader.cpp"), core_ranges=cores, compile_time_args=reader_ct,
+                    runtime_args=[], common_runtime_args=reader_args, defines=[*reader_defines, ("RN_ARRN", "1")],
+                    config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "arrn_writer.cpp"), core_ranges=cores, compile_time_args=writer_ct,
+                    runtime_args=[], common_runtime_args=writer_args, defines=writer_defines,
+                    config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "resnorm_compute.cpp"), core_ranges=cores, compile_time_args=compute_ct,
+                    runtime_args=[], common_runtime_args=[coord[1]], defines=[*compute_defines, ("RN_ARRN", "1")],
+                    config=self._ck(f32_res, cb_r),
+                ),
+            ]  # fmt: skip
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+            sems.append(ttnn.SemaphoreDescriptor(self.SEM_READY, ttnn.CoreType.WORKER, cores.merge(self.snd_cores), 0))
+            program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+            for link in range(self.links):
+                self._sender(coord, program, link, True, recv, sem_addr, cb_snd, cb_stg0)
+                self._sender(coord, program, link, False, recv, sem_addr, cb_snd, cb_stg1)
+            mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
+        ttnn.generic_op(io, mesh_program)
+        return [res2] + [t for t in (out, out8, logits) if t is not None]
+
+
 def _all_reduce(x):
     """TP all-reduce over the mesh row of a [1, 1, rows, hidden] partial (any layout): the BF16 sum in the all-reduce's
     width shards (_TPAllReduce.memory_config; _ResNorm reads them)."""
     return _TPAllReduce.get(x)(x)
 
 
-def _mm_config_256(k, n, rows=256):
+# passes of at most this many 32-row tiles run _mm_config_256's projections 1D over up to 96 cores
+# (QKV 17.1 -> 14.3 us on 10 x 4, o_proj 13.2 -> 11.2 on 12 x 8 at 32 rows; 0: off)
+MM1D_MAX_RT = 2
+
+
+def _mm_config_256(k, n, rows=256, allow_1d=True):
     """Program config for the drafter's and the verify's [256, k] x [k, n] projections (None: the auto config).
     Measured on one device: the auto config spreads these narrow outputs over few cores with all 8 row tiles each;
     2D over 10 x 8 cores (one row tile, n / 10 columns each) is 1.4-2.5x faster (drafter QKV 74 -> 37 us, gate / up
@@ -379,6 +820,19 @@ def _mm_config_256(k, n, rows=256):
             out_block_h=8, out_block_w=1, per_core_M=8, per_core_N=1, fuse_batch=True, fused_activation=None,
             mcast_in0=True,
         )  # fmt: skip
+    if (
+        allow_1d and mt <= MM1D_MAX_RT
+    ):  # a small pass: 1D, in0 multicast, the output columns over as many cores as divide them
+        c = max(d for d in range(1, 97) if nt % d == 0)
+        if c >= 16:
+            gx = 12 if c > 60 else 10 if c % 10 == 0 else 8
+            # (the 2D configs in0_block_w: the same K chunking, so the same accumulation order and bits)
+            bw = {90: 10, 60: 12, 32: 8}.get(kt, max(d for d in range(1, 17) if kt % d == 0))
+            return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(gx, -(-c // gx)), in0_block_w=bw, out_subblock_h=1,
+                out_subblock_w=1, out_block_h=mt, out_block_w=nt // c, per_core_M=mt, per_core_N=nt // c,
+                fuse_batch=True, fused_activation=None, mcast_in0=True,
+            )  # fmt: skip
     gx = 10
     if nt % 10:  # (the context pass's K / V projection, 12 tiles: 6 x 8 cores)
         gx = max(d for d in range(1, 12) if nt % d == 0)
@@ -515,17 +969,24 @@ class _Argmax:
     def __init__(self, per_dev, vocab):
         self.per_dev, self.vocab = per_dev, vocab
 
-    def device(self, logits, out_rows=None):
+    def device(self, logits, out_rows=None, packed=False):
         """(values, indices) [1, 1, rows, 1] FLOAT32: each row's maximum over this device's columns and its first
         column index, by the per-row max / index kernels (fused_decode/kernels/b32_argmax_*: one pass over the logits,
         BFP8 or BF16 read as stored; ttnn.topk k = 1 took ~1.0 ms at 256 rows). out_rows: the outputs have out_rows
-        rows, the logits being their last rows (the first ones left unwritten)."""
+        rows, the logits being their last rows (the first ones left unwritten). packed (TAIL_FUSE): (one
+        [1, 1, rows, 32] FLOAT32 tensor,): the value in column 0, the index in column 1 (one all-gather for both)."""
         mesh = logits.device()
         rows, width = logits.shape[-2], logits.shape[-1]
         RT, NT, NCH = rows // TILE, width // TILE, self.NCH
         out_rows = out_rows or rows
         r0 = out_rows // TILE - RT  # the output row tile of logits row tile 0
         f32 = ttnn.float32
+        if packed:
+            pk = ttnn.empty([1, 1, out_rows, TILE], dtype=f32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            for t0 in range(0, RT, 8):
+                self._device_part(logits, pk, pk, t0, min(8, RT - t0), r0, packed=True)
+            return (pk,)
         vals = ttnn.empty([1, 1, out_rows, 1], dtype=f32, layout=ttnn.TILE_LAYOUT, device=mesh,
                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         idx = ttnn.empty([1, 1, out_rows, 1], dtype=f32, layout=ttnn.TILE_LAYOUT, device=mesh,
@@ -535,13 +996,19 @@ class _Argmax:
             self._device_part(logits, vals, idx, t0, min(8, RT - t0), r0)
         return vals, idx
 
-    def _device_part(self, logits, vals, idx, t0, nrt, r0):
+    def _device_part(self, logits, vals, idx, t0, nrt, r0, packed=False):
         """Row tiles t0 .. t0 + nrt - 1 of logits into rows (t0 + r0) 32 .. of vals / idx."""
         from ..fused_decode.boundary import KERNEL_DIR
 
         mesh = logits.device()
         NT, NCH = logits.shape[-1] // TILE, self.NCH
         grid = mesh.compute_with_storage_grid_size()
+        # fast: the vocabulary over the whole grid and shorter reductions (b32_argmax_writer_fast.cpp; the same values
+        # and indices: 91 -> ~25 us per call, round -0.11..-0.19 ms)
+        fast = True
+        if fast:
+            NCH = min(grid.x * grid.y // nrt, NT)
+            assert NCH >= 8
         core_list = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)][: nrt * NCH]
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
         f32 = ttnn.float32
@@ -552,13 +1019,16 @@ class _Argmax:
             ch, rt = i // nrt, i % nrt
             col0, ncol = bounds[ch], bounds[ch + 1] - bounds[ch]
             rd[c.x][c.y] = [t0 + rt, col0, ncol]
-            wr[c.x][c.y] = [t0 + rt + r0, ch, (noc[rt].x << 8) | noc[rt].y]
+            wa = [t0 + rt + r0, ch, (noc[rt].x << 8) | noc[rt].y]
+            if fast:  # (+ the row tile's 8 mergers: chunks 0 .. 7)
+                wa += [(noc[m * nrt + rt].x << 8) | noc[m * nrt + rt].y for m in range(8)]
+            wr[c.x][c.y] = wa
             cp[c.x][c.y] = [col0, ncol]
         B, SEM = 8, 0
         cb_in, cb_part, cb_recv = 0, 1, 2
         tile = 2048 if logits.dtype == ttnn.bfloat16 else 1088
         rct = [cb_in, NT, B] + ttnn.TensorAccessorArgs(logits).get_compile_time_args()
-        wct = [cb_part, cb_recv, NCH, SEM]
+        wct = [cb_part, cb_recv, NCH, SEM] + ([SEM + 1] if fast else [])
         for t in (vals, idx):
             wct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         dm = ttnn.DataMovementConfigDescriptor
@@ -569,9 +1039,11 @@ class _Argmax:
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "b32_argmax_writer.cpp"), core_ranges=cores, compile_time_args=wct,
+                kernel_source=str(KERNEL_DIR / ("b32_argmax_writer_fast.cpp" if fast else "b32_argmax_writer.cpp")),
+                core_ranges=cores, compile_time_args=wct,
                 runtime_args=wr, common_runtime_args=[vals.buffer_address(), idx.buffer_address()],
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+                defines=[("ARGMAX_PACKED", "1")] if packed else [],
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "b32_argmax_compute.cpp"), core_ranges=cores,
@@ -586,10 +1058,11 @@ class _Argmax:
                                      format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype,
                                                                                  page_size=page)])  # fmt: skip
 
-        recv = NCH * 256 + 256 + 2 * 4096
+        recv = (NCH * 32 + 8 * 32 if fast else NCH * 256) + 256 + 2 * 4096
         cbs = [cb(cb_in, logits.dtype, tile, 2 * B), cb(cb_part, f32, 4096, 4), cb(cb_recv, f32, recv, 1)]
-        sems = [ttnn.SemaphoreDescriptor(SEM, ttnn.CoreType.WORKER, cores, 0)]
-        ttnn.generic_op([logits, vals, idx], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(SEM, SEM + 1 + fast)]
+        io = [logits, vals] if packed else [logits, vals, idx]
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
 
     def combine(self, out, mesh):
         """The devices' (value, index) combined on device: [1, 1, rows, 1] FLOAT32 global token ids, the same on every
@@ -643,6 +1116,312 @@ class _Argmax:
         return gi[best, torch.arange(v.shape[1])].tolist()
 
 
+class _Gathered(tuple):
+    """_LaneSample.gather()'s lists; .rows: the real row count (padding rows may follow it)."""
+
+    rows = None
+
+
+class _LaneSample:
+    """SAMPLE on the lanes: temperature / top-k / top-p verify draws instead of the argmax. device(): each
+    device's top K = 32 logits per row (ttnn.topk over its vocabulary columns); sample(): the devices' lists
+    all-gathered and one core per 32-row tile draws each row's token (fused_decode/kernels/lane_sample.cpp, the integer
+    sampler of argmax_merge.cpp SAMPLE) -> [1, 1, rows, 1] FLOAT32 global ids, the combine's format and placement (the
+    same on every device). The global top-32 is within the devices' top-32 lists. Row r = (step r / U, user r % U)
+    draws with user r % U's [seed, inv_temp Q16, top_k, top_p Q16] (params: [1, 4 U] UINT32, host-written) at the
+    position pos_rows[r] (its input token's position: each position commits once, so the draw is exact)."""
+
+    K = 32
+    FOLD_STOP = 0  # (bench only: _fold returns after stage 1 (fold) or 2 (+ topk))
+
+    def __init__(self, per_dev, vocab):
+        self.per_dev, self.vocab = per_dev, vocab
+
+    def device(self, logits):
+        """Each device's top 2 K candidates per row: ttnn.topk takes its multi-core path only at power-of-two widths
+        (50272 columns: 6.6 ms single-core vs 0.30 ms at 32768), so the columns go in as two rows of H = 32768 (the
+        tail padded with -inf) in one BF16 topk (BF16: its BFP8 output loses bits) -> ([rows, 2 K] FP32 values,
+        [rows, 2 K] FP32 device-local column indices)."""
+        mesh = logits.device()
+        R, W = logits.shape[-2], logits.shape[-1]
+        if FOLD and W > 32768:
+            return self._fold(logits, R, W, FOLD)
+        x = ttnn.typecast(logits, ttnn.bfloat16)
+        H = 1 << (W - 1).bit_length()
+        if H == W:  # (a power of two: one row each)
+            v, i = ttnn.topk(x, self.K, dim=-1, largest=True, sorted=True)
+            x.deallocate(True)
+            return tuple(ttnn.typecast(t, ttnn.float32) for t in (v, i))
+        H //= 2
+        assert H < W <= 2 * H and H <= 32768, W
+        if not hasattr(self, "_c"):
+            self._c = {}
+        if R not in self._c:  # (persistent: allocated by the first, eager, pass)
+            rep = ttnn.ReplicateTensorToMesh(mesh)
+            neg = ttnn.from_torch(torch.full((1, 1, R, 2 * H - W), -1.0e30), dtype=ttnn.bfloat16,
+                                  layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)  # fmt: skip
+            off = ttnn.from_torch(torch.cat([torch.zeros(1, 1, R, self.K), torch.full((1, 1, R, self.K), float(H))], -1),
+                                  dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)  # fmt: skip
+            self._c[R] = (neg, off)
+        neg, off = self._c[R]
+        a = ttnn.slice(x, [0, 0, 0, 0], [1, 1, R, H])
+        b = ttnn.slice(x, [0, 0, 0, H], [1, 1, R, W])
+        x.deallocate(True)
+        b2 = ttnn.concat([b, neg], dim=-1)
+        b.deallocate(True)
+        st = ttnn.concat([a, b2], dim=-2)  # [2 R, H]: rows 0 .. R - 1 the head, R .. 2 R - 1 the tail
+        a.deallocate(True)
+        b2.deallocate(True)
+        v, i = ttnn.topk(st, self.K, dim=-1, largest=True, sorted=True)
+        st.deallocate(True)
+        return self._post(v, i, R, off)
+
+    def _post(self, v, i, R, off):
+        """topk's [2 R, K] head / tail lists -> ([R, 2 K] FP32 values, [R, 2 K] FP32 device-local column indices)."""
+        out = []
+        for t, o in ((v, None), (i, off)):
+            f = ttnn.typecast(t, ttnn.float32)
+            t.deallocate(True)
+            h = [ttnn.slice(f, [0, 0, 0, 0], [1, 1, R, self.K]), ttnn.slice(f, [0, 0, R, 0], [1, 1, 2 * R, self.K])]
+            f.deallocate(True)
+            c = ttnn.concat(h, dim=-1)  # [R, 2 K]
+            for y in h:
+                y.deallocate(True)
+            if o is not None:
+                c = ttnn.add(c, o, output_tensor=c)  # (the tail's columns from H)
+            out.append(c)
+        return tuple(out)
+
+    def _fold(self, logits, R, W, F):
+        """DFLASH_SAMPLE_FOLD: (values, columns) [R, K] FP32, each row's exact top K = 32 over this device's columns
+        (ties at equal values: which tied columns are kept is topk's choice, as with the stacked path)."""
+        from ..fused_decode.boundary import KERNEL_DIR
+
+        mesh = logits.device()
+        H = (1 << (W - 1).bit_length()) // F
+        F = -(-W // H)  # (the groups that exist: e.g. W 50272, F 8 -> H 8192, 7 groups; the kernels take this count)
+        assert 2 <= F <= 8 and H * (F - 1) < W <= H * F and W % TILE == 0 and H >= TILE, (W, F)
+        RT, NT, HT = R // TILE, W // TILE, H // TILE
+        if not hasattr(self, "_fb"):
+            self._fb = {}
+        if R not in self._fb:  # (persistent: the BF16 logits and the folded input)
+            rep = ttnn.ReplicateTensorToMesh(mesh)
+            mk = lambda w: ttnn.from_torch(torch.zeros(1, 1, R, w), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                           device=mesh, mesh_mapper=rep)  # fmt: skip
+            self._fb[R] = (
+                None if NOX16 else mk(W),
+                ttnn.from_torch(
+                    torch.zeros(1, 1, SEG * R, H // SEG),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    mesh_mapper=rep,
+                )
+                if SEG
+                else mk(H),
+            )
+        x16, y = self._fb[R]
+        xsrc = logits if NOX16 else x16  # (the fetch's candidate source)
+        xw = y if NOX16 else x16  # (NOX16: the writer's x16 accessor unused)
+        fdef = [("NOX16", "1")] if NOX16 else []
+        if SEG:
+            assert 2 <= SEG <= 8 and HT % SEG == 0 and (H // SEG) % TILE == 0, (SEG, H)
+        wdef = fdef + ([("SEG", str(SEG)), ("SEG_RT", str(RT))] if SEG else [])
+        pb = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[logits.dtype]
+        grid = mesh.compute_with_storage_grid_size()
+        ncore = grid.x * grid.y
+        allc = [ttnn.CoreCoord(xx, yy) for yy in range(grid.y) for xx in range(grid.x)]
+        # 1. fold: one program over the positions (rt, ct < HT)
+        P = RT * HT
+        n = min(ncore, P)
+        core_list = allc[:n]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
+        ra = ttnn.RuntimeArgs()
+        for k, c in enumerate(core_list):
+            ra[c.x][c.y] = [P * k // n, P * (k + 1) // n]
+        cb_in, cb_x, cb_y = 0, 1, 2
+        dm = ttnn.DataMovementConfigDescriptor
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_fold_reader.cpp"), core_ranges=cores,
+                compile_time_args=[cb_in, pb, NT, HT, F] + ttnn.TensorAccessorArgs(logits).get_compile_time_args(),
+                runtime_args=ra, common_runtime_args=[logits.buffer_address()],
+                config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_fold_writer.cpp"), core_ranges=cores,
+                compile_time_args=[cb_x, cb_y, NT, HT, F] + ttnn.TensorAccessorArgs(xw).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(y).get_compile_time_args(),
+                runtime_args=ra, common_runtime_args=[xw.buffer_address(), y.buffer_address()],
+                config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1), defines=wdef,
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_fold_compute.cpp"), core_ranges=cores,
+                compile_time_args=[cb_in, cb_x, cb_y, NT, HT, F], runtime_args=ra,
+                config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
+                                                    math_approx_mode=False), defines=fdef,
+            ),
+        ]  # fmt: skip
+        fmt = lambda i, dt, ps, k: ttnn.CBDescriptor(total_size=k * ps, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])  # fmt: skip
+        cbs = [
+            fmt(cb_in, logits.dtype, pb, 2 * F),
+            fmt(cb_x, ttnn.bfloat16, 2048, F),
+            fmt(cb_y, ttnn.bfloat16, 2048, 2),
+        ]
+        ttnn.generic_op(
+            [logits, y] if NOX16 else [logits, x16, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        )
+        if self.FOLD_STOP == 1:
+            return (y,)
+        # 2. topk over the folded row: the top-32 positions
+        v, i = ttnn.topk(y, self.K, dim=-1, largest=True, sorted=True)
+        if not SEG:  # (SEG: the fetch merges the segments by value)
+            v.deallocate(True)
+        if i.dtype != ttnn.uint16:
+            i2 = ttnn.typecast(i, ttnn.uint16)
+            i.deallocate(True)
+            i = i2
+        if self.FOLD_STOP == 2:
+            return (i,)
+        # 3. fetch: each row's 32 F candidates -> its exact top 32 (rows over cores, as the sampler)
+        vals = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        cols = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        cap = ncore * (2 if TWO_RISC else 1)
+        rpc = next(r for r in (1, 2, 4, 8, 16, 32) if RT * (TILE // r) <= cap)
+        units = [(t, r0, r0 + rpc) for t in range(RT) for r0 in range(0, TILE, rpc)]
+        io = [i, xsrc, vals, cols] + ([v] if SEG else [])
+        ct = [0, NT, H, W, F]
+        for t in io:
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        fdefs = [("SRC_BFP8", "1")] if xsrc.dtype == ttnn.bfloat8_b else []
+        if SEG:
+            fdefs += [("SEG", str(SEG)), ("SEG_RT", str(RT)), ("SEG_HS", str(H // SEG))]
+        size = 64 + 2048 + 32 * F * 128 + 2 * 4096 + 32 * 8 + 32 * F * 4 + 128
+        mk_k = lambda cores, ra, proc, noc, cbi: ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "lane_fold_fetch.cpp"), core_ranges=cores, compile_time_args=[cbi] + ct[1:],
+            runtime_args=ra, common_runtime_args=[t.buffer_address() for t in io],
+            config=dm(processor=proc, noc=noc), defines=fdefs,
+        )  # fmt: skip
+        mk_c = lambda cores, cbi: ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=cbi, data_format=ttnn.float32, page_size=size)])  # fmt: skip
+        kernels, cbs = _risc_split(units, allc, mk_k, mk_c)
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        i.deallocate(True)
+        if SEG:
+            v.deallocate(True)
+        return (vals, cols)
+
+    @staticmethod
+    def param_words(samp):
+        """samp: per user (seed, temperature, top_k, top_p) -> 4 UINT32 words each (greedy: top_k 1; top_k above 32 or
+        unrestricted: 32, dflash/argmax.py sample_top_k)."""
+        from . import argmax as _argmax_mod
+
+        w = []
+        for seed, t, k, p in samp:
+            greedy = t is None or t <= 0.0 or k == 1
+            k = 1 if greedy else _argmax_mod.sample_top_k(k)
+            inv = 65536 if greedy else max(1, min(round(65536.0 / t), 0x7FFFFFFF))
+            pq = 65536 if p is None or p >= 1.0 else max(1, round(p * 65536.0))
+            w += [int(seed) & 0x7FFFFFFF, inv, k, pq]
+        return w
+
+    GATHER_ROWS = 256  # (every lane / drafter candidate list is padded to this many rows before its all-gather)
+
+    @classmethod
+    def gather(cls, out):
+        """The devices' candidate lists ([R, K] each) all-gathered: ([R', D K] FP32 values, [R', D K] FP32 indices),
+        R' = GATHER_ROWS (zero rows after the R real ones) when R is below it. One all-gather shape for all lanes and
+        the drafter: each new ttnn.all_gather program keeps its semaphores in the 16 KB L1_SMALL for good, and the
+        per-R shapes left too little of it for batched prefill's warmup at T > 0. The result's .rows is R: sample()
+        never reads the padding rows."""
+        R = out[0].shape[-2]
+        pad = R < cls.GATHER_ROWS
+        if pad:
+            out = [ttnn.pad(t, padding=[(0, 0), (0, 0), (0, cls.GATHER_ROWS - R), (0, 0)], value=0.0) for t in out]
+        g = _Gathered(ttnn.all_gather(t, dim=3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                                      memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in out)  # fmt: skip
+        if pad:
+            for t in out:
+                t.deallocate(True)
+        g.rows = R
+        return g
+
+    DRAFT_SALT = 0x2545F491  # (the drafter's draws: a stream of their own)
+
+    def sample(self, g, mesh, pos_rows, params, users, rows=None, row0=0, salt=0, lev=None, tree=None):
+        """g: gather()'s lists for output rows row0 .. row0 + R - 1 -> [1, 1, rows, 1] FLOAT32 draws (rows below row0:
+        0). lev (SAMPLE_LEV): (the drafter's gathered lists for output rows drow0 .., drow0, enc [1, rows]
+        UINT32: each row's proposed draft | 1 << 20 for a lookup draft): rows verifying drafter-sampled drafts take
+        Leviathan's accept / residual (kernels/lane_sample.cpp LEV). tree (LANE_TREE): "draft" (the drafter's
+        draws: TREE_DRAFT, a [1, 1, rows, 32] output with the siblings / gate in columns 1, 2), or with lev the block
+        attention's user-major positions carrying the tree flags (LANE_TREE: tree users' rows verified as tree nodes;
+        pos_rows: the logical positions)."""
+        from ..fused_decode.boundary import KERNEL_DIR
+
+        lrows, width = getattr(g, "rows", None) or g[0].shape[-2], g[0].shape[-1]
+        rows = rows or row0 + lrows
+        assert rows % TILE == 0 and width % TILE == 0 and row0 % TILE == 0 and rows % users == 0, (rows, width, row0)
+        nrt, nct = rows // TILE, width // TILE
+        K = width // mesh.get_num_devices()  # (candidates per device)
+        tree_draft = isinstance(tree, str)
+        assert not tree_draft or (tree == "draft" and lev is None)
+        tok = ttnn.empty([1, 1, rows, TILE if tree_draft else 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                         device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        grid = mesh.compute_with_storage_grid_size()
+        # rows per core: the RISC-bound per-row work (list merge, weights, draw: ~38 us a row) over as many cores as
+        # the grid has (32: one core per row tile)
+        ncore = grid.x * grid.y
+        cap = ncore * (2 if TWO_RISC else 1)
+        rpc = next(r for r in (1, 2, 4, 8, 16, 32) if nrt * (TILE // r) <= cap)
+        units = [(t, r0, r0 + rpc) for t in range(nrt) for r0 in range(0, TILE, rpc)]
+        allc = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+        drow0, dlrows = (lev[1], getattr(lev[0], "rows", None) or lev[0][0].shape[-2]) if lev is not None else (0, 0)
+        ct = [nct, users, self.per_dev, self.vocab, rows, K, 0, rows // users, row0, drow0, lrows, dlrows]
+        io = [g[0], g[1], pos_rows, params, tok]
+        if lev is not None:
+            dg = lev[0]
+            assert len(dg) == 2 and dg[0].shape[-1] == width
+            io += [dg[0], dg[-1]] + list(lev[2:])
+        if tree is not None and not tree_draft:  # (LANE_TREE: the flags, common arg 8)
+            assert lev is not None, "lane tree verify: LEV"
+            io.append(tree)
+        for t in io:
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        al = lambda n: (n + 63) // 64 * 64
+        size = 64 + 2 * 4096 + al(rows * 4) + al(users * 16) + 4096 + 32 * 32 * 8 + 384 + 256  # (+ packed words)
+        if lev is not None:
+            size += al(rows * 4) + 32 * 32 * 8 + 384 + 512  # (+ lev_row's q table)
+        if tree is not None and not tree_draft:
+            size += al(rows * 4) + 64  # (+ the tree flags)
+        defines = [("SEED_SALT", f"{salt}u")] if salt else []
+        if lev is not None:
+            defines.append(("LEV", "1"))
+        if tree_draft:
+            defines += [("TREE_DRAFT", "1"), ("TREE_GATE", f"{int(round(LANE_TREE_GATE * 65536))}ull")]
+        elif tree is not None:
+            defines.append(("LANE_TREE", "1"))
+        cargs = [t.buffer_address() for t in io[:4]] + [tok.buffer_address()] + [t.buffer_address() for t in io[5:]]
+        mk_k = lambda cores, ra, proc, noc, cbi: ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "lane_sample.cpp"), core_ranges=cores,
+            compile_time_args=ct[:6] + [cbi] + ct[7:], runtime_args=ra, common_runtime_args=cargs,
+            config=ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc), defines=defines,
+        )  # fmt: skip
+        mk_c = lambda cores, cbi: ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=cbi, data_format=ttnn.float32, page_size=size)])  # fmt: skip
+        kernels, cbs = _risc_split(units, allc, mk_k, mk_c)
+        io_ = []  # (the output last; each tensor once)
+        for t in io[:4] + io[5:]:
+            if not any(t is x for x in io_):
+                io_.append(t)
+        io_.append(tok)
+        ttnn.generic_op(io_, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        return tok
+
+
 class BatchedKVWrite:
     """Every user's block rows (rotated K / V heads in the prefill layout [1, kv_heads, rows, 64], L1 interleaved) ->
     the users' paged BF16 (drafter) or BFP8_b (target) caches, one core per user (fused_decode/kernels/b32_kv_write.cpp: K on BRISC, V on NCRISC),
@@ -665,12 +1444,13 @@ class BatchedKVWrite:
     def _units(self, hpc):
         """Per core of core_list: (u0, u1, h_lo, h_hi): users [u0, u1) of kv heads [h_lo, h_hi)."""
         per = self.kv_heads // hpc
-        n_units = self.users * per
+        nu = self.users
+        n_units = nu * per
         if n_units <= len(self.core_list):
             return [(i // per, i // per + 1, (i % per) * hpc, (i % per) * hpc + hpc) for i in range(n_units)]
         # every head per core, users split evenly
         n = len(self.core_list)
-        return [(self.users * i // n, self.users * (i + 1) // n, 0, self.kv_heads) for i in range(n)]
+        return [(nu * i // n, nu * (i + 1) // n, 0, self.kv_heads) for i in range(n)]
 
     def __call__(self, ks, vs, caches, pos_ui, page_table, src_head_stride=0):
         """ks / vs: per layer [1, kv_heads, rows, hd]; caches: per layer (k_cache, v_cache). src_head_stride: ks / vs
@@ -895,7 +1675,7 @@ class BatchedDraft:
         if share is not None:
             for k in ("fc_full", "hidden_norm", "norm", "L", "kv_joint", "kv_joint_b", "knorm_joint", "block_size",
                       "num_blocks", "ring", "user_tables", "caches", "rope", "ck", "fc_ck", "act_mc", "mm_ck", "lm_head",
-                      "logits_dt", "argmax"):  # fmt: skip
+                      "logits_dt", "argmax", "sampler"):  # fmt: skip
                 setattr(self, k, getattr(share, k))
             self.page_table = _replicate(mesh_device, self.user_tables[:users].contiguous(), ttnn.int32)
             self._setup_passes(mesh_device, users, window)
@@ -1061,6 +1841,7 @@ class BatchedDraft:
         # ISL 256, acceptance in its spread
         self.logits_dt = ttnn.bfloat8_b
         self.argmax = _Argmax(lm8.shape[-1], target.vocab_size)
+        self.sampler = _LaneSample(lm8.shape[-1], target.vocab_size) if SAMPLE_LEV else None
         self._setup_passes(mesh, users, window)
 
     def _setup_passes(self, mesh, users, window):
@@ -1076,7 +1857,9 @@ class BatchedDraft:
         # each residual add (+ the o_proj bias) and the norm after it in one program (_ResNorm, FP32 residual, FP32 norm
         # outputs as the sharded norm's); the all-reduces' outputs stay in their width shards
         self.rn = _ResNorm(mesh, self.rows, self.hidden, self.res_mc,
-                           width_sharded_memory_config(mesh, self.hidden, _TPAllReduce.CORES, rows=self.rows))  # fmt: skip
+                           width_sharded_memory_config(mesh, self.hidden, _TPAllReduce.cores_for(self.rows), rows=self.rows))  # fmt: skip
+        # (AR_RN) each all-reduce + residual add + norm in one program instead (None: off)
+        self.arrn = _TPAllReduceResNorm.make(mesh, self.rows, self.hidden, self.res_mc, self.rn)
         self.kv_write = BatchedKVWrite(mesh, users, self.block, nkv, hd, block_size)
         # (the context pass's 8-layer write: one core per (user, kv head))
         self.kv_write_ctx = BatchedKVWrite(mesh, users, self.block, nkv, hd, block_size, head_split=True)
@@ -1125,8 +1908,9 @@ class BatchedDraft:
         sm_def = [("SM_MPC", str(mpc))] if mpc > 1 else []
         gu_mc = ttnn.create_sharded_memory_config((mpc * TILE, N2 // gx), ttnn.CoreGrid(x=gx, y=gy), ttnn.ShardStrategy.BLOCK,
                                                   ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)  # fmt: skip
-        gu = ttnn.linear(x, L["gu"], program_config=_mm_config_256(K, N2, self.rows), dtype=ttnn.bfloat16,
-                         compute_kernel_config=self.mm_ck, memory_config=gu_mc)  # fmt: skip
+        pc = _mm_config_256(K, N2, self.rows, allow_1d=False)
+        gu = ttnn.linear(x, L["gu"], program_config=pc, dtype=ttnn.bfloat16, compute_kernel_config=self.mm_ck,
+                         memory_config=gu_mc)  # fmt: skip
         act = ttnn.empty([1, 1, self.rows, N2 // 2], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh_device,
                          memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
@@ -1170,6 +1954,14 @@ class BatchedDraft:
         return out
 
     # -- prompt context ---------------------------------------------------------------------------------------------
+    def use_small_hidden_norm(self):
+        """The prompt context's hidden norm with a TILE-layout weight (ttnn.rms_norm then streams the row when its
+        full-width circular buffers do not fit below a batch-1 DFlash runner's resident L1; rms_norm.tile_weight).
+        Call before any trace capture."""
+        from ..rms_norm import tile_weight
+
+        self.small_hidden_norm = tile_weight(self.hidden_norm)
+
     def add_prompt_context(self, features, user, n, chunk=2048, start=0):
         """The prompt's context K / V (prefill-style, paged_fill_cache of block-aligned chunks). features: the target
         features of prompt positions start .. n - 1, [1, 1, >= n - start rows, ctx_in] BF16 on the device
@@ -1202,11 +1994,34 @@ class BatchedDraft:
                 txp = ttnn.pad(tx, [(0, 0), (0, 0), (0, s0 + rows - avail), (0, 0)], value=0.0)
                 free(tx)
                 tx = txp
-            ctx = self._linear(tx, self.fc_full)
+            if rows > 2176:  # (a window past 2048: the projection in 2048-row pieces, whose programs fit L1)
+                parts = []
+                for r0 in range(0, rows, 2048):
+                    tp = ttnn.slice(tx, [0, 0, r0, 0], [1, 1, min(rows, r0 + 2048), self.ctx_in])
+                    parts.append(self._linear(tp, self.fc_full))
+                    tp.deallocate(True)
+                ctx = ttnn.concat(parts, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                for t_ in parts:
+                    t_.deallocate(True)
+            else:
+                ctx = self._linear(tx, self.fc_full)
             free(tx)
-            ctx = ttnn.rms_norm(ctx, epsilon=self.eps, weight=self.hidden_norm, compute_kernel_config=self.ck)
-            cos = self.rope.cos_matrix_prefill[:, :, s0 : s0 + rows, :]
-            sin = self.rope.sin_matrix_prefill[:, :, s0 : s0 + rows, :]
+            w = getattr(self, "small_hidden_norm", None)
+            normed = ttnn.rms_norm(ctx, epsilon=self.eps, weight=self.hidden_norm if w is None else w,
+                                   compute_kernel_config=self.ck)  # fmt: skip
+            ctx.deallocate(True)
+            ctx = normed
+            rg = getattr(self, "_rope_rm", None)
+            if rg is not None and s0 > 0:  # (rows by index: no programme per start position)
+                idx = _replicate(mesh, torch.arange(s0, s0 + rows, dtype=torch.int32)[None], ttnn.uint32)
+                cos, sin = (ttnn.reshape(ttnn.embedding(idx, m, layout=ttnn.TILE_LAYOUT), [1, 1, rows, m.shape[-1]])
+                            for m in rg)  # fmt: skip
+                idx.deallocate(True)
+                gathered = (cos, sin)
+            else:
+                cos = self.rope.cos_matrix_prefill[:, :, s0 : s0 + rows, :]
+                sin = self.rope.sin_matrix_prefill[:, :, s0 : s0 + rows, :]
+                gathered = ()
             trans = self.rope.get_both_trans_mats()["prefill"]
             b0 = s0 // self.block_size
             chunk_pt = _replicate(mesh, pt_host[:, b0 : b0 + rows // self.block_size].contiguous(), ttnn.int32)
@@ -1224,6 +2039,14 @@ class BatchedDraft:
                 qkv.deallocate(True)
             chunk_pt.deallocate(True)
             ctx.deallocate(True)
+            for m in gathered:
+                m.deallocate(True)
+
+    def use_rope_gather(self):
+        """add_prompt_context's RoPE rows from a start past 0 by index (ttnn.embedding over row-major copies of the
+        prefill tables) instead of a slice, whose programme depends on the start: before any trace capture."""
+        self._rope_rm = tuple(ttnn.to_layout(m, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                              for m in (self.rope.cos_matrix_prefill, self.rope.sin_matrix_prefill))  # fmt: skip
 
     # -- passes -----------------------------------------------------------------------------------------------------
     def context(self, features, pos, rot):
@@ -1264,6 +2087,8 @@ class BatchedDraft:
         """tokens: device [1, rows] UINT32 noise block (row 32 i + u: user u's last token for i = 0, else the mask).
         Returns the per-device argmax of every row (rows 32 i + u, i >= 1: the draft of position start_u + i)."""
         _TPAllReduce.reset()
+        if AR_RN:
+            _TPAllReduceResNorm.reset()
         emb = ttnn.embedding(tokens, self.target.embedding_weight, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         # the FP32 residual stays block-sharded: the residual adds and the norms run on its shards (_ResNorm)
         h = ttnn.to_memory_config(ttnn.reshape(emb, [1, 1, self.rows, self.hidden]), self.res_mc, dtype=ttnn.float32)
@@ -1291,18 +2116,31 @@ class BatchedDraft:
             q_rows.deallocate(True)
             partial = self._linear(heads, L["o"])
             heads.deallocate(True)
-            o = _all_reduce(partial)
-            partial.deallocate(True)
-            h2, x = rn(o, h, L["ln2"], eps=self.eps, bias=L["o_b"], out_dtype=f32)
-            o.deallocate(True)
-            h.deallocate(True)
+            if self.arrn is not None:  # (AR_RN: the all-reduce inside the residual add + norm program)
+                h2, x = self.arrn(partial, h, L["ln2"], eps=self.eps, bias=L["o_b"], out_dtype=f32)
+                partial.deallocate(True)
+                h.deallocate(True)
+            else:
+                o = _all_reduce(partial)
+                partial.deallocate(True)
+                h2, x = rn(o, h, L["ln2"], eps=self.eps, bias=L["o_b"], out_dtype=f32)
+                o.deallocate(True)
+                h.deallocate(True)
             act = self._gate_up(x, L)
             x.deallocate(True)
             partial = self._linear(act, L["down"])
             act.deallocate(True)
+            last = li + 1 == self.layers
+            if self.arrn is not None:  # (AR_RN)
+                if last:
+                    h, x8 = self.arrn(partial, h2, self.norm, out_bf16=False, x8=True, eps=self.eps)
+                else:
+                    h, x = self.arrn(partial, h2, self.L[li + 1]["ln1"], eps=self.eps, out_dtype=f32)
+                partial.deallocate(True)
+                h2.deallocate(True)
+                continue
             mlp = _all_reduce(partial)
             partial.deallocate(True)
-            last = li + 1 == self.layers
             if last:  # the final norm straight to BFP8 (the LM head's input)
                 h, x8 = rn(mlp, h2, self.norm, out_bf16=False, x8=True, eps=self.eps)
             else:
@@ -1310,14 +2148,22 @@ class BatchedDraft:
             mlp.deallocate(True)
             h2.deallocate(True)
         h.deallocate(True)
-        # rows 0 .. users - 1 (each user's last token, i = 0) draft nothing: the LM head on the other rows only
-        x8r = ttnn.slice(x8, [0, 0, self.users, 0], [1, 1, self.rows, self.hidden])
-        x8.deallocate(True)
+        # rows 0 .. users - 1 (each user's last token, i = 0) draft nothing: the LM head on the other rows only, from
+        # a whole row tile (fewer than 32 users: every row)
+        s0 = (self.users // TILE) * TILE
+        if s0:
+            x8r = ttnn.slice(x8, [0, 0, s0, 0], [1, 1, self.rows, self.hidden])
+            x8.deallocate(True)
+        else:
+            x8r = x8
         logits = ttnn.matmul(
             x8r, self.lm_head, dtype=self.logits_dt, program_config=_matmul_config(x8r, self.lm_head, True)
         )
         x8r.deallocate(True)
-        out = self.argmax.device(logits, self.rows)
+        if self.sampler is not None:  # (SAMPLE_LEV: each device's top-32 drafter logits per row)
+            out = self.sampler.device(logits)
+        else:
+            out = self.argmax.device(logits, self.rows, packed=getattr(self, "argmax_pack", False))
         logits.deallocate(True)
         return out
 
@@ -1330,7 +2176,7 @@ class _UserBlockAttention:
 
     WAIT_SEM = 8  # the kernels' wait semaphore (count 0: Q and the block's K / V are written by earlier ops)
 
-    def __init__(self, mesh, users, block, n_heads, n_kv, head_dim, block_size, per_program, slices, min_chunks=4, uniform=False, window=0, swin=0):  # fmt: skip
+    def __init__(self, mesh, users, block, n_heads, n_kv, head_dim, block_size, per_program, slices, min_chunks=4, uniform=False, window=0, swin=0, fill=None, tq2=False):  # fmt: skip
         """uniform (the drafter): every row of a block attends [start, start + 7]'s history up to start + 7 (no causal
         mask inside the block, no sinks), within the last `window` positions. swin (the verify's sliding-window layers):
         row r attends [pos_r + 1 - swin, pos_r] (causal, with the sinks)."""
@@ -1338,18 +2184,20 @@ class _UserBlockAttention:
 
         self.mesh, self.users, self.block, self.P = mesh, users, block, per_program
         grid = mesh.compute_with_storage_grid_size()
-        per = BlockAttention.cores_needed(n_kv, block, slices)
+        per = BlockAttention.cores_needed(n_kv, block, slices, tq2)
         cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
         assert per * per_program <= len(cores)
         # one kernel set for the program's users (a set per user: 3 x per_program kernel groups to dispatch, the
         # sliding-window program 57 us); the last program may hold fewer users: more history slices per user, up to
         # the cores of a full program (its users' histories split over the same number of cores)
-        full = per * per_program
+        full = max(
+            fill or 0, per * per_program
+        )  # (fill: a program's core budget, used by fewer users with more slices)
         self.programs = []
         for p0 in range(0, users, per_program):
             n = min(per_program, users - p0)
             s = slices
-            while s < 8 and BlockAttention.cores_needed(n_kv, block, s + 1) * n <= full:
+            while s < 8 and BlockAttention.cores_needed(n_kv, block, s + 1, tq2) * n <= full:
                 s += 1
             self.programs.append((p0, n, s))
         self.inst = {
@@ -1360,7 +2208,7 @@ class _UserBlockAttention:
                 n_kv,
                 head_dim,
                 block_size,
-                cores[: BlockAttention.cores_needed(n_kv, block, s) * n],
+                cores[: BlockAttention.cores_needed(n_kv, block, s, tq2) * n],
                 s,
                 q_rows=True,
                 min_chunks=min_chunks,
@@ -1368,6 +2216,9 @@ class _UserBlockAttention:
                 window=window,
                 swin=swin,
                 users=n,
+                shared_mask_lib=True,  # (fixed contents: one per mesh for every runner's instances)
+                io_buffers=False,  # (q and out are always passed in)
+                tq2=tq2,
             )
             for n, s in sorted({(n, s) for _, n, s in self.programs})
         }
@@ -1395,13 +2246,15 @@ class BatchedVerify:
     """The target's 256-row verify pass for 32 users on the batched decode model's layers (DecoderLayer.batched_decode):
     every op over all 256 rows at once, the residual block sharded on 10 x 8 cores."""
 
-    def __init__(self, model, page_table, kv_cache, users, block, capture_layers, moe_copies=True):
-        """moe_copies: the interleaved MoE weight copies GroupedMoE relays out (False: the grouped MoE is shared)."""
+    def __init__(self, model, page_table, kv_cache, users, block, capture_layers, moe_copies=True, sinks=None):
+        """moe_copies: the interleaved MoE weight copies GroupedMoE relays out (False: the grouped MoE is shared).
+        sinks: another BatchedVerify's L1 copies of the heads' sink tiles (runners sharing a drafter)."""
         self.model = model
         self.mesh = model.mesh_device
         self.users, self.block = users, block
         self.rows = users * block
         self.page_table = page_table
+        self.swa_page_table = page_table  # (SWR: the sliding-window layers' ring tables)
         self.kv_cache = kv_cache
         self.capture_layers = list(capture_layers)
         self.hidden = model.hf_config.hidden_size
@@ -1413,11 +2266,17 @@ class BatchedVerify:
                 continue
             dw = layer.mlp.experts.dense_decode_weights
             n_act = dw.gate.shape[-1]
+
+            def il_copy(w):  # (DFLASH_KVX: a DeferredDense stays one; GroupedMoE loads it with its layer)
+                if hasattr(w, "load"):
+                    return w
+                return ttnn.to_memory_config(w, ttnn.DRAM_MEMORY_CONFIG)
+
             self.moe.append(
                 dict(
-                    gate=ttnn.to_memory_config(dw.gate, ttnn.DRAM_MEMORY_CONFIG),
-                    up=ttnn.to_memory_config(dw.up, ttnn.DRAM_MEMORY_CONFIG),
-                    down=ttnn.to_memory_config(dw.down, ttnn.DRAM_MEMORY_CONFIG),
+                    gate=il_copy(dw.gate),
+                    up=il_copy(dw.up),
+                    down=il_copy(dw.down),
                     gate_bias=ttnn.slice(dw.gate_bias, [0, 0, 0, 0], [1, 1, 1, n_act]),
                     up_bias=ttnn.slice(dw.up_bias, [0, 0, 0, 0], [1, 1, 1, n_act]),
                     down_bias=dw.down_bias,
@@ -1426,6 +2285,7 @@ class BatchedVerify:
             )
         self.lm_head = _even_lm_head(model)
         self.argmax = _Argmax(self.lm_head.shape[-1], model.vocab_size)
+        self.sampler = _LaneSample(self.lm_head.shape[-1], model.vocab_size) if SAMPLE else None
         # the grouped MoE (dflash/grouped_moe.py: only the routed (row, expert) pairs), set by the runner
         self.grouped = None
         from ..fused_decode.config import width_sharded_memory_config
@@ -1441,12 +2301,14 @@ class BatchedVerify:
         # each residual add and the norm after it in one program (_ResNorm); the post-attention one also computes the
         # router's logits (split K over its 10 cores of a row, FP32 sums) and the BFP8 copy for the grouped MoE's gather
         self.resnorm = _ResNorm(self.mesh, self.rows, self.hidden, self.residual_mc,
-                                width_sharded_memory_config(self.mesh, self.hidden, _TPAllReduce.CORES, rows=self.rows))  # fmt: skip
+                                width_sharded_memory_config(self.mesh, self.hidden, _TPAllReduce.cores_for(self.rows), rows=self.rows))  # fmt: skip
         for l in model.layers:  # (the weights' tiles made here, not during a trace capture)
             self.resnorm.gamma(l.input_layernorm)
             self.resnorm.gamma(l.post_attention_layernorm)
             self.resnorm.router_bias(l.mlp.router)
         self.resnorm.gamma(model.norm)
+        # (AR_RN) each all-reduce + residual add + norm in one program instead (None: off)
+        self.arrn = _TPAllReduceResNorm.make(self.mesh, self.rows, self.hidden, self.residual_mc, self.resnorm)
         # the unpadded decode o_proj (batched_decode.BatchedOProj) is DRAM width-sharded: interleaved copies
         self.oproj_w = [
             ttnn.to_memory_config(layer.self_attn.batched_oproj.weight, ttnn.DRAM_MEMORY_CONFIG)
@@ -1458,7 +2320,7 @@ class BatchedVerify:
         # history slices each (96 cores): 24 layers' attention at 16K context 47.9 -> 18.1 ms (16 x 1: 20.3, 4 x 6:
         # 20.6), at 300 11.3 -> 10.9 ms
         # the heads' sink tiles in L1 (every slice-0 core of a program reads them: one DRAM page each)
-        self.sinks = [
+        self.sinks = sinks or [
             ttnn.to_memory_config(l.self_attn.weights.decode_sinks, ttnn.L1_MEMORY_CONFIG) for l in model.layers
         ]
         # (users x slices measured at ISL 256 / 4K / 16K: 8 x 3 18.9 / 21.4 / 26.4 ms per round, 12 x 2 18.5 / 21.0 /
@@ -1472,11 +2334,34 @@ class BatchedVerify:
         # 24.6 ms)
         slices = 3 if users <= 32 else 1  # (more users per pass, e.g. a 512 / 1024-row pass: 1 slice, the grid's width)
         grid = self.mesh.compute_with_storage_grid_size()
-        budget = 96 if block == 8 and users <= 32 else grid.x * grid.y
-        per = min(users, budget // BlockAttention.cores_needed(self.local_kv_heads, block, slices))
-        self.block_attn = _UserBlockAttention(
-            self.mesh, users, block, self.local_heads, self.local_kv_heads, hd, kv_cache[1][0].shape[2], per, slices
+        # the full-attention programs' cores, tuned at <= 16K context
+        budget = min(grid.x * grid.y, 96) if block == 8 and users <= 32 else grid.x * grid.y
+        # both packed Q tiles of a (kv head, slice) on one core: half the cores per user, e.g. 16 users x 3 slices in
+        # one 96-core program; lanes narrower than 16 users keep the base kernel
+        tq2 = (
+            block == 8
+            and users <= 32
+            and users >= 16
+            and users * BlockAttention.cores_needed(self.local_kv_heads, block, 8, True) >= budget
         )
+        per = min(users, budget // BlockAttention.cores_needed(self.local_kv_heads, block, slices, tq2))
+        fill = budget if users <= 32 else None
+        self.block_attn = _UserBlockAttention(
+            self.mesh,
+            users,
+            block,
+            self.local_heads,
+            self.local_kv_heads,
+            hd,
+            kv_cache[1][0].shape[2],
+            per,
+            slices,
+            fill=fill,
+            tq2=tq2,
+        )
+        if not tq2 and block == 8 and users <= 32:
+            for inst in self.block_attn.inst.values():
+                inst.lane_pipe = True  # (lanes below 16 users: base kernel with FIXM + PIPE, 9-13% faster at lanes 4 / 8)
         # sliding-window layers: the same block attention, windowed (row r attends [pos_r + 1 - window, pos_r]: at most
         # 6 chunks), as many users per program as the grid holds on 1 slice each (vs 64 cores: 256 users' plain step
         # 16.6 -> 16.3 ms), instead of one decode SDPA per 32-row step (8 SDPA calls + 8 Q slices + the concat per layer)
@@ -1533,6 +2418,8 @@ class BatchedVerify:
                         program_config=_mm_config_256(heads.shape[-1], self.oproj_w[li].shape[-1], self.rows),
                         dtype=ttnn.bfloat16, compute_kernel_config=self.qkv_ck, memory_config=amc)  # fmt: skip
         heads.deallocate(True)
+        if self.arrn is not None:  # (AR_RN: the partial; the fused boundary all-reduces it)
+            return o
         out = _all_reduce(o)
         o.deallocate(True)
         return out
@@ -1548,11 +2435,14 @@ class BatchedVerify:
         k_cache, v_cache = self.kv_cache[li]
         cos, sin = cos_sin
         qk2, v0, v1 = _qkv_rope(self.mesh, self.trans_rows, qkv, cos, sin, nh + nkv, 1, nh + nkv)
-        self.kv_write.joint(qk2, v0, v1, (k_cache, v_cache), pos[self.block], self.page_table, nh)
+        pt = self.swa_page_table if cfg.sliding_window else self.page_table
+        self.kv_write.joint(qk2, v0, v1, (k_cache, v_cache), pos[self.block], pt, nh)
         v0.deallocate(True)
         v1.deallocate(True)
         ba = self.swin_attn if cfg.sliding_window else self.block_attn
-        out = ba(qk2, k_cache, v_cache, pos[self.block], self.page_table, self.sinks[li], cfg.scaling, q_heads=nh)
+        pba = getattr(self, "pos_ba", None)  # (LANE_TREE: the positions with the tree flags)
+        out = ba(qk2, k_cache, v_cache, pos[self.block] if pba is None else pba, pt, self.sinks[li], cfg.scaling,
+                 q_heads=nh)  # fmt: skip
         qk2.deallocate(True)
         return out
 
@@ -1563,6 +2453,8 @@ class BatchedVerify:
         program (_ResNorm): the attention's and the MoE's all-reduce outputs stay in their width shards, the norms'
         outputs land in L1 interleaved."""
         _TPAllReduce.reset()
+        if AR_RN:
+            _TPAllReduceResNorm.reset()
         model = self.model
         emb = ttnn.embedding(tokens, model.embedding_weight, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         x = ttnn.reshape(emb, [1, 1, self.rows, self.hidden])
@@ -1577,20 +2469,29 @@ class BatchedVerify:
             y = self._attention(li, layer, xin, pos, rot)  # (deallocates xin)
             # the MoE input in BFP8 and the router's logits from the same program; the routing + plan in one program
             # (GroupedMoE.route), the combine adds the down bias
-            res2, x8, logits = self.resnorm(y, res, layer.post_attention_layernorm, out_bf16=False, x8=True,
-                                            router=layer.mlp.router)  # fmt: skip
+            if self.arrn is not None:  # (AR_RN: y is the attention's partial, all-reduced in this program)
+                res2, x8, logits = self.arrn(y, res, layer.post_attention_layernorm, out_bf16=False, x8=True,
+                                             router=layer.mlp.router)  # fmt: skip
+            else:
+                res2, x8, logits = self.resnorm(y, res, layer.post_attention_layernorm, out_bf16=False, x8=True,
+                                                router=layer.mlp.router)  # fmt: skip
             y.deallocate(True)
             res.deallocate(True)
             self.grouped.route(logits, li)
             logits.deallocate(True)
             down = self.grouped.from_x8(li, x8)
             x8.deallocate(True)
-            y = _all_reduce(down)
-            down.deallocate(True)
             nxt = model.layers[li + 1].input_layernorm if li + 1 < L else model.norm
-            res, xin = self.resnorm(y, res2, nxt)
-            y.deallocate(True)
-            res2.deallocate(True)
+            if self.arrn is not None:  # (AR_RN)
+                res, xin = self.arrn(down, res2, nxt)
+                down.deallocate(True)
+                res2.deallocate(True)
+            else:
+                y = _all_reduce(down)
+                down.deallocate(True)
+                res, xin = self.resnorm(y, res2, nxt)
+                y.deallocate(True)
+                res2.deallocate(True)
             if li in self.capture_layers:
                 feats.append(ttnn.to_memory_config(res, ttnn.DRAM_MEMORY_CONFIG, dtype=self.feat_dt))
         features = ttnn.concat(feats, dim=-1) if feats else None
@@ -1603,9 +2504,195 @@ class BatchedVerify:
             normed8, self.lm_head, dtype=ttnn.bfloat8_b, program_config=_matmul_config(normed8, self.lm_head, True)
         )
         normed8.deallocate(True)
-        out = self.argmax.device(logits8)  # (reads the BFP8 logits as stored)
+        if self.sampler is not None:  # (SAMPLE: each device's top 32 per row)
+            out = self.sampler.device(logits8)
+        else:
+            out = self.argmax.device(logits8, packed=getattr(self, "argmax_pack", False))  # (the BFP8 logits as stored)
         logits8.deallocate(True)
         return out, features
+
+
+def _dram_il(t):
+    mc = t.memory_config()
+    return mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+
+
+def _tail_supported(r):
+    """TAIL_FUSE's shapes (else the op chains): U <= 32 users in multiples of 4, whole 32-row tiles, at most 8
+    devices, every input DRAM interleaved (one accessor per layout)."""
+    U, B = r.users, r.block
+    ts = [r.in_i, r.in_u, r.look, r.limit] + [t for t, _ in r.unpack_i + r.unpack_u] + ([r.kcap] if r.kcap is not None else [])  # fmt: skip
+    return U % 4 == 0 and U <= 32 and (U * B) % TILE == 0 and r.mesh.get_num_devices() <= 8 and all(map(_dram_il, ts))
+
+
+def _tail_op(kind, r, am, io, tile_t, rt, scratch, defines=()):
+    """One tail_fuse.cpp program (TAIL_KIND kind) on core (0, 0) of every device; scratch: one transient CB."""
+    from ..fused_decode.boundary import KERNEL_DIR
+
+    c = ttnn.CoreCoord(0, 0)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c)])
+    ct = [r.users, r.block, r.rows, r.mesh.get_num_devices(), am.per_dev, r.in_i.shape[-1], r.in_u.shape[-1],
+          int(r.draft.mask_token_id)]  # fmt: skip
+    ct += (
+        ttnn.TensorAccessorArgs(r.in_i).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(tile_t).get_compile_time_args()
+    )
+    args = ttnn.RuntimeArgs()
+    args[c.x][c.y] = rt
+    k = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "tail_fuse.cpp"), core_ranges=cores, compile_time_args=ct, runtime_args=args,
+        config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        defines=[("TAIL_KIND", str(kind))] + list(defines),
+    )  # fmt: skip
+    cb = ttnn.CBDescriptor(total_size=scratch, core_ranges=cores,
+                           format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=scratch)])  # fmt: skip
+    ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb]))
+
+
+def _tail_gather(r, am, out):
+    """The devices' (value, index) [1, 1, rows, 1] FP32 all-gathered as _Argmax.combine does (the same all-gather
+    configuration, so the same cached programs and their L1_SMALL semaphores: a new shape costs 16 B of L1_SMALL per
+    core for good, and the serve's L1_SMALL is full): ([1, 1, rows, D] values, indexes) (column d: device d); the
+    per-device thresholds of the padded vocabulary (FP32 bits of vocab - d per_dev, 0: no real column)."""
+    g = tuple(ttnn.all_gather(t, dim=3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in out)  # fmt: skip
+    D = r.mesh.get_num_devices()
+    thr = [struct.unpack("<I", struct.pack("<f", float(max(0, am.vocab - d * am.per_dev))))[0] for d in range(D)]
+    return g, thr, D
+
+
+def _tail_unpack(r):
+    """_unpack in one program: in_i / in_u's parts into their tensors."""
+    rt, io = [r.in_i.buffer_address(), r.in_u.buffer_address(), 0], [r.in_i, r.in_u]
+    for k, parts in enumerate((r.unpack_i, r.unpack_u)):
+        off = 0
+        for dst, shape in parts:
+            n = math.prod(shape)
+            rt += [dst.buffer_address(), k, off, n]
+            io.append(dst)
+            off += n
+    rt[2] = (len(rt) - 3) // 4
+    scratch = (r.in_i.shape[-1] + r.in_u.shape[-1]) * 8 + 64 * (rt[2] + 3)
+    _tail_op(0, r, r.draft.argmax, io, r.look, rt, scratch)
+
+
+def _tail_draft(r, pk):
+    """_draft_tail in one gather + one program: the drafter's packed argmax -> (d_tok, verify token input)."""
+    am = r.draft.argmax
+    g, thr, D = _tail_gather(r, am, pk)
+    mesh, rows = r.mesh, r.rows
+    d_tok = ttnn.empty([1, 1, rows, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                       memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    v_tokens = ttnn.empty([1, rows], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    look = r.look
+    rt = [g[0].buffer_address(), look.buffer_address(), r.d_tokens.buffer_address(), d_tok.buffer_address(),
+          v_tokens.buffer_address(), g[1].buffer_address()] + thr  # fmt: skip
+    _tail_op(1, r, am, [*g, look, r.d_tokens, d_tok, v_tokens], g[0], rt, 2 * 2048 + 4096 + 2048 + rows * 8 + 128)
+    for t in g:
+        t.deallocate(True)
+    return d_tok, v_tokens
+
+
+def _tail_accept(r, pk, d_tok):
+    """verify argmax combine + _next_inputs in one gather + one program: -> v_tok; in_i / in_u rewritten."""
+    am = r.verify.argmax
+    g, thr, D = _tail_gather(r, am, pk)
+    mesh, rows = r.mesh, r.rows
+    v_tok = ttnn.empty([1, 1, rows, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                       memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    kcap = r.kcap if LANE_KCAP else None
+    rt = [g[0].buffer_address(), d_tok.buffer_address(), r.in_i.buffer_address(), r.in_u.buffer_address(),
+          v_tok.buffer_address(), r.limit.buffer_address(), (kcap if kcap is not None else r.limit).buffer_address(),
+          g[1].buffer_address()] + thr  # fmt: skip
+    io = [*g, d_tok, r.in_i, r.in_u, r.limit] + ([kcap] if kcap is not None else []) + [v_tok]
+    scratch = 2 * 2048 + 4096 + 256 + rows * 8 + (2 * r.in_i.shape[-1] + r.in_u.shape[-1]) * 4 + 256
+    _tail_op(2, r, am, io, g[0], rt, scratch, [("TAIL_KCAP", "1")] if kcap is not None else [])
+    for t in g:
+        t.deallocate(True)
+    return v_tok
+
+
+def _lane_tree_prog(r, kernel, io, ct, cargs, size, ncores=1, rargs=None, acc=None):
+    """One generic_op of a LANE_TREE kernel: `ncores` cores (rargs: per-core runtime args), one CB of size bytes;
+    acc: the tensors whose accessor args follow ct (default io)."""
+    from ..fused_decode.boundary import KERNEL_DIR
+
+    grid = r.mesh.compute_with_storage_grid_size()
+    cl = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)][:ncores]
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cl])
+    ra = ttnn.RuntimeArgs()
+    for i, c in enumerate(cl):
+        ra[c.x][c.y] = list(rargs[i]) if rargs is not None else []
+    for t in io if acc is None else acc:
+        ct = ct + ttnn.TensorAccessorArgs(t).get_compile_time_args()
+    k = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / kernel), core_ranges=cores, compile_time_args=ct,
+                              runtime_args=ra, common_runtime_args=cargs,
+                              config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                                       noc=ttnn.NOC.NOC_0))  # fmt: skip
+    c = ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
+        ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=size)])  # fmt: skip
+    uniq = []
+    for t in io:
+        if not any(t is x for x in uniq):
+            uniq.append(t)
+    ttnn.generic_op(uniq, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[c]))
+
+
+def _lane_tree_glue(r, d_samp):
+    """(LANE_TREE) the drafter's tree draws [1, 1, rows, 32] -> the drafts [1, 1, rows, 1] FLOAT32 (tree users:
+    slots 4 .. 7 = a3', a2', b, b2), r.vpos_rows (logical positions) and r.pos_ba (flagged user-major positions)
+    (kernels/lane_tree_glue.cpp)."""
+    out = ttnn.empty([1, 1, r.rows, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=r.mesh,
+                     memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    io = [d_samp, r.look, r.kcap, r.pos_rows, r.pos[r.block], out, r.vpos_rows, r.pos_ba]
+    nrt = r.rows // TILE
+    al = lambda n: (n + 63) // 64 * 64
+    size = 64 + 2 * nrt * 4096 + 4096 + 2 * al(r.rows * 4)
+    _lane_tree_prog(r, "lane_tree_glue.cpp", io, [r.users, r.rows, 0], [t.buffer_address() for t in io], size)
+    return out
+
+
+def _lane_tree_walk(r, d_tok, v_tok):
+    """(LANE_TREE) tree users' accepted paths rewritten as chains in d_tok / v_tok (in place); r.tree_mv: the K / V
+    moves (kernels/lane_tree_walk.cpp)."""
+    io = [r.pos_ba, d_tok, v_tok, r.tree_mv]
+    nrt = r.rows // TILE
+    al = lambda n: (n + 63) // 64 * 64
+    size = 64 + al(r.rows * 4) + al(r.users * 64) + 2 * nrt * 4096
+    _lane_tree_prog(r, "lane_tree_walk.cpp", io, [r.users, r.rows, 0], [t.buffer_address() for t in io], size)
+
+
+def _lane_kv_move(r):
+    """(LANE_TREE) the moves r.tree_mv applied to every target and drafter layer's K / V caches
+    (kernels/lane_kv_move.cpp; units (layer, user) over the grid)."""
+    v = r.verify
+    tc = [v.kv_cache[li] for li in range(len(r.model.layers))]
+    dc = list(r.draft.caches)
+    assert all(k.dtype == ttnn.bfloat8_b for k, _ in tc) and all(k.dtype == ttnn.bfloat16 for k, _ in dc)
+    swa = 0
+    for li, layer in enumerate(r.model.layers):
+        if layer.self_attn.config.sliding_window:
+            swa |= 1 << li
+    nt, nd, U = len(tc), len(dc), r.users
+    assert nt <= 32
+    grid = r.mesh.compute_with_storage_grid_size()
+    units = (nt + nd) * U
+    ncores = min(units, grid.x * grid.y)
+    rargs = [(c * units // ncores, (c + 1) * units // ncores) for c in range(ncores)]
+    bt, bd = tc[0][0].shape[2], dc[0][0].shape[2]
+    nkv_t, nkv_d = v.local_kv_heads, r.draft.nkv
+    pt, ps, pd = v.page_table, v.swa_page_table, r.draft.page_table
+    io = [r.tree_mv, tc[0][0], pt, dc[0][0], pd]
+    cargs = [r.tree_mv.buffer_address(), pt.buffer_address(), ps.buffer_address(), pd.buffer_address(), swa]
+    for k, vv in tc + dc:
+        cargs += [k.buffer_address(), vv.buffer_address()]
+    ct = [U, nt, nd, nkv_t, nkv_d, bt, bd, pt.shape[-1] * 4, pd.shape[-1] * 4, 0]
+    size = 64 + (U * 64 + 63) // 64 * 64 + 64 + 2 * 2 * max(nkv_t, nkv_d) * 2 * 2048
+    # (every cache is an input: the program's buffers; the same accessor layout for each layer's)
+    _lane_tree_prog(
+        r, "lane_kv_move.cpp", io + [ps] + [t for kv in tc + dc for t in kv], ct, cargs, size, ncores, rargs, acc=io
+    )
 
 
 class _Lane:
@@ -1668,8 +2755,11 @@ class BatchedDFlashRunner:
             self.capture.on_device = True  # (the prompt features stay on the device: no host round trip per user)
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         self.page_table = _replicate(mesh, page_table[:users].contiguous(), ttnn.int32)
+        # the sliding-window layers' own page table (per-request rings, vllm_batched_swr.py)
+        self.swa_page_table = _replicate(mesh, torch.zeros_like(page_table[:users]).contiguous(), ttnn.int32)
         self.verify = BatchedVerify(model, self.page_table, kv, users, B, self.draft.target_layer_ids,
-                                    moe_copies=share is None)  # fmt: skip
+                                    moe_copies=share is None,
+                                    sinks=share.verify.sinks if share is not None else None)  # fmt: skip
         self.verify.trans_rows = self.draft.rope.get_both_trans_mats()["prefill"]  # (the target's RoPE)
         from .grouped_moe import GroupedMoE
 
@@ -1698,6 +2788,11 @@ class BatchedDFlashRunner:
             lane.page_table = (
                 self.page_table if l == 0 else _replicate(mesh, page_table[u0 : u0 + U].contiguous(), ttnn.int32)
             )
+            lane.swa_page_table = (
+                self.swa_page_table
+                if l == 0
+                else _replicate(mesh, torch.zeros_like(page_table[u0 : u0 + U]).contiguous(), ttnn.int32)
+            )
             lane.draft_page_table = (self.draft.page_table if l == 0 else
                                      _replicate(mesh, self.draft.user_tables[u0 : u0 + U].contiguous(), ttnn.int32))  # fmt: skip
             # persistent per-round inputs (the traces' inputs)
@@ -1719,8 +2814,25 @@ class BatchedDFlashRunner:
             n_u = sum(math.prod(shape) for _, shape in lane.unpack_u)
             lane.in_i = _replicate(mesh, torch.zeros(1, n_i, dtype=torch.int32), ttnn.int32)
             lane.in_u = _replicate(mesh, torch.zeros(1, n_u, dtype=torch.int32), ttnn.uint32)
-            lane.limit = put(torch.zeros(1, 1, 1, U))  # each user's last start position (its token budget)
+            # each user's last start position (its token budget; put: FLOAT32)
+            lane.limit = put(torch.zeros(1, 1, 1, U))
+            if LANE_KCAP:  # each user's last allocated KV position: the device's accepted drafts stop there, as the
+                # host's commit does when a row's later KV slots are not allocated yet
+                lane.kcap = put(torch.full((1, 1, 1, U), 1.0e7))
+            # lookup drafts written by the host: row i * U + u >= 0 replaces the drafter's token there (-1: keep)
+            lane.look = put(torch.full((1, 1, self.rows, 1), -1.0))
+            lane.look_on = False
+            # SAMPLE: each lane user's [seed, inv_temp Q16, top_k, top_p Q16] (host-written; greedy by default)
+            lane.samp = _replicate(
+                mesh, torch.tensor([0, 65536, 1, 65536] * U, dtype=torch.int32).reshape(1, 4 * U), ttnn.uint32
+            )
+            lane.samp_w = None
             lane.round_out = None
+            if LANE_TREE and B == 8 and SAMPLE_LEV and LANE_KCAP:
+                # (LANE_TREE) the round's logical positions, the block attention's flagged positions, the moves
+                lane.vpos_rows = _replicate(mesh, torch.zeros(1, self.rows, dtype=torch.int32), ttnn.uint32)
+                lane.pos_ba = _replicate(mesh, torch.zeros(self.rows, dtype=torch.int32), ttnn.int32)
+                lane.tree_mv = _replicate(mesh, torch.zeros(1, 16 * U, dtype=torch.int32), ttnn.int32)
             self.lanes.append(lane)
         # the next round's inputs are computed on device at the end of a round (acceptance on device): every traced
         # round is queued before the previous round's result is read
@@ -1733,16 +2845,48 @@ class BatchedDFlashRunner:
             device=mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
+        self.lane_tree = getattr(self.lanes[0], "pos_ba", None) is not None
+        if self.lane_tree:
+            if self.rows % TILE:
+                self.lane_tree = False
+                for lane in self.lanes:
+                    del lane.vpos_rows, lane.pos_ba, lane.tree_mv
+            else:
+                for ba in (self.verify.block_attn, self.verify.swin_attn):
+                    for inst in ba.inst.values():
+                        inst.lane_tree = True  # (BA_LANE_TREE: a no-op for chain users)
+                logger.info(f"LANE_TREE: {users}-user lanes, gate {LANE_TREE_GATE}")
+        for lane in self.lanes:  # (TAIL_FUSE where its shapes fit)
+            self._use(lane)
+            lane.tail_ok = TAIL_FUSE and not SAMPLE and _tail_supported(self)
         self._use(self.lanes[0])
         self.traces = None
         hold_prefill_l1(model)
 
     def _use(self, lane):
         """The passes read lane's inputs and page tables (the attributes they use are set to lane's tensors)."""
-        for k in ("d_tokens", "v_tokens", "pos", "bound", "pos_rows", "unpack_i", "unpack_u", "in_i", "in_u", "limit"):
+        for k in (
+            "d_tokens",
+            "v_tokens",
+            "pos",
+            "bound",
+            "pos_rows",
+            "unpack_i",
+            "unpack_u",
+            "in_i",
+            "in_u",
+            "limit",
+            "look",
+            "samp",
+        ):
             setattr(self, k, getattr(lane, k))
+        self.kcap = getattr(lane, "kcap", None)
+        for k in ("vpos_rows", "pos_ba", "tree_mv"):  # (LANE_TREE)
+            setattr(self, k, getattr(lane, k, None))
         self.page_table = lane.page_table
         self.verify.page_table = lane.page_table
+        self.swa_page_table = lane.swa_page_table
+        self.verify.swa_page_table = lane.swa_page_table
         self.draft.page_table = lane.draft_page_table
         self.lane = lane
 
@@ -1774,6 +2918,8 @@ class BatchedDFlashRunner:
 
     def _unpack(self):
         """The packed per-round inputs into their tensors (slices of the two packed rows)."""
+        if getattr(self.lane, "tail_ok", False):
+            return _tail_unpack(self)
         for pack, parts in ((self.in_i, self.unpack_i), (self.in_u, self.unpack_u)):
             off = 0
             for dst, shape in parts:
@@ -1804,12 +2950,85 @@ class BatchedDFlashRunner:
     def _round_pass(self):
         """A whole round on the device: draft, the devices' argmax combined, the verify block [last token, 7 drafts]
         built from it, verify + context. Returns the draft and verify token ids ([1, 1, rows, 1] FLOAT32)."""
+        if getattr(self.lane, "tail_ok", False):
+            return self._round_pass_fused()
         self._unpack()
         rot = self._rot_mats()  # (the draft block's positions are the verify block's: one cos / sin for the round)
         d_out = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
-        d_tok = self.draft.argmax.combine(d_out, self.mesh)
-        for t in d_out:
+        d_tok, v_tokens = self._draft_tail(d_out)
+        tree = getattr(self, "lane_tree", False)
+        if tree:  # (LANE_TREE: the verify rows at their logical positions, the tree's masks)
+            for t in rot:
+                t.deallocate(True)
+            rot = self.draft.rows_cos_sin(self.vpos_rows)
+            self.verify.pos_ba = self.pos_ba
+        out, features = self.verify.forward(v_tokens, self.pos, rot)
+        self.verify.pos_ba = None
+        v_tokens.deallocate(True)
+        self.draft.context(features, self.pos, rot)
+        features.deallocate(True)
+        for t in rot:
             t.deallocate(True)
+        if self.verify.sampler is not None:
+            g = self.verify.sampler.gather(out)
+            lev = None
+            encr = None
+            if getattr(self, "_dg", None) is not None:  # (SAMPLE_LEV) each row's proposed draft, lookup flag
+                flag = ttnn.ge(self.look, 0.0)
+                enc = ttnn.add(d_tok, ttnn.multiply(flag, 1048576.0))
+                flag.deallocate(True)
+                encr = ttnn.reshape(ttnn.to_layout(ttnn.typecast(ttnn.transpose(enc, -2, -1), ttnn.uint32),
+                                                   ttnn.ROW_MAJOR_LAYOUT), [1, self.rows])  # fmt: skip
+                enc.deallocate(True)
+                lev = (self._dg, self._dg_row0, encr)
+            if tree:
+                v_tok = self.verify.sampler.sample(g, self.mesh, self.vpos_rows, self.samp, self.users, lev=lev,
+                                                   tree=self.pos_ba)  # fmt: skip
+            else:
+                v_tok = self.verify.sampler.sample(g, self.mesh, self.pos_rows, self.samp, self.users, lev=lev)
+            for t in g:
+                t.deallocate(True)
+            if lev is not None:
+                for t in self._dg:
+                    t.deallocate(True)
+                if encr is not None:
+                    encr.deallocate(True)
+                self._dg = None
+        else:
+            v_tok = self.verify.argmax.combine(out, self.mesh)
+        for t in out:
+            t.deallocate(True)
+        if tree:  # (LANE_TREE: the accepted path as a chain, its K / V to the logical positions)
+            _lane_tree_walk(self, d_tok, v_tok)
+            _lane_kv_move(self)
+        self._next_inputs(d_tok, v_tok)
+        return d_tok, v_tok
+
+    def _draft_tail(self, d_out, free=True):
+        """The drafter's per-device argmax (d_out; freed after the combine with free) -> d_tok [1, 1, rows, 1] FLOAT32
+        (the drafts; host lookup drafts where written) and the verify token input [1, rows] UINT32 [last tokens,
+        drafts]."""
+        if self.draft.sampler is not None:  # (SAMPLE_LEV) the drafts drawn from the drafter's top-32
+            dg = self.draft.sampler.gather(d_out)
+            row0 = (self.users // TILE) * TILE  # (the drafter's LM head skips the first row tile)
+            tree = getattr(self, "lane_tree", False)
+            d_dr = self.draft.sampler.sample(dg, self.mesh, self.pos_rows, self.samp, self.users, rows=self.rows,
+                                             row0=row0, salt=_LaneSample.DRAFT_SALT,
+                                             tree="draft" if tree else None)  # fmt: skip
+            if tree:  # (LANE_TREE: the gate, the tree's slots 4 .. 7, logical / flagged positions)
+                d_samp = d_dr
+                d_dr = _lane_tree_glue(self, d_samp)
+                d_samp.deallocate(True)
+            self._dg, self._dg_row0 = dg, row0
+        else:
+            d_dr = self.draft.argmax.combine(d_out, self.mesh)
+        if free:
+            for t in d_out:
+                t.deallocate(True)
+        om = ttnn.ge(self.look, 0.0)  # (host lookup drafts replace the drafter's where written)
+        d_tok = ttnn.where(om, self.look, d_dr)
+        om.deallocate(True)
+        d_dr.deallocate(True)
         row = ttnn.transpose(d_tok, -2, -1)  # [1, 1, 1, rows]
         lasts = ttnn.typecast(ttnn.to_layout(self.d_tokens, ttnn.TILE_LAYOUT), ttnn.float32)  # rows 0-31: last tokens
         vt = ttnn.where(self.first_step, ttnn.reshape(lasts, [1, 1, 1, self.rows]), row)
@@ -1817,16 +3036,26 @@ class BatchedDFlashRunner:
         lasts.deallocate(True)
         v_tokens = ttnn.reshape(ttnn.to_layout(ttnn.typecast(vt, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT), [1, self.rows])
         vt.deallocate(True)
-        out, features = self.verify.forward(v_tokens, self.pos, rot)
+        return d_tok, v_tokens
+
+    def _round_pass_fused(self):
+        """_round_pass with TAIL_FUSE: the unpack, each argmax combine (+ the glue / the acceptance) in one
+        program each (one all-gather of the packed (value, index) per combine); the same outputs bit for bit."""
+        _tail_unpack(self)
+        rot = self._rot_mats()
+        pk = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
+        d_tok, v_tokens = _tail_draft(self, pk)
+        for t in pk:
+            t.deallocate(True)
+        pk, features = self.verify.forward(v_tokens, self.pos, rot)
         v_tokens.deallocate(True)
         self.draft.context(features, self.pos, rot)
         features.deallocate(True)
         for t in rot:
             t.deallocate(True)
-        v_tok = self.verify.argmax.combine(out, self.mesh)
-        for t in out:
+        v_tok = _tail_accept(self, pk, d_tok)
+        for t in pk:
             t.deallocate(True)
-        self._next_inputs(d_tok, v_tok)
         return d_tok, v_tok
 
     def _next_inputs(self, d_tok, v_tok):
@@ -1843,9 +3072,22 @@ class BatchedDFlashRunner:
             k = ttnn.add(k, run, output_tensor=k)
         run.deallocate(True)
         m.deallocate(True)
-        last = ttnn.sum(ttnn.multiply(ttnn.eq(self.iota8, k), v8), dim=2, keepdim=True)  # the target's token at row k
+        if not LANE_KCAP:  # (the op order of the tree before LANE_KCAP)
+            last = ttnn.sum(
+                ttnn.multiply(ttnn.eq(self.iota8, k), v8), dim=2, keepdim=True
+            )  # the target's token at row k
         bound = ttnn.slice(self.in_i, [0, 2 * self.rows], [1, 2 * self.rows + U])  # start + B - 1 (int32)
         start = ttnn.typecast(ttnn.to_layout(ttnn.reshape(bound, [1, 1, 1, U]), ttnn.TILE_LAYOUT), ttnn.float32)
+        if LANE_KCAP:
+            if self.kcap is not None:  # k <= last allocated position - anchor (anchor = start + B - 1 - (B - 1))
+                cap = ttnn.add(ttnn.subtract(self.kcap, start), float(B - 1))  # (FLOAT32: exact positions)
+                if cap.dtype != k.dtype:  # (k <= B - 1: a cap below B is exact in any dtype)
+                    cap = ttnn.typecast(cap, k.dtype)
+                k = ttnn.minimum(k, cap, output_tensor=k)
+                cap.deallocate(True)
+            last = ttnn.sum(
+                ttnn.multiply(ttnn.eq(self.iota8, k), v8), dim=2, keepdim=True
+            )  # the target's token at row k
         start = ttnn.minimum(ttnn.add(start, k, output_tensor=start) - float(B - 2), self.limit)  # + k + 1
         steps = ttnn.add(self.iota8, start)  # [i, u]: start_u + i
         rows_i = ttnn.reshape(steps, [1, 1, 1, self.rows])
@@ -1864,17 +3106,34 @@ class BatchedDFlashRunner:
         self.release_traces()
         for lane in self.lanes:  # (compile)
             self._use(lane)
-            for t in self._round_pass():
+            for i, t in enumerate(self._round_pass()):
+                if getattr(lane, "out_bufs", None) is not None:
+                    ttnn.copy(t, lane.out_bufs[i])
                 t.deallocate(True)
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
         for lane in self.lanes:
             self._use(lane)
-            lane.round_out = self._round_pass()
+            outs = self._round_pass()
+            if getattr(lane, "out_bufs", None) is not None:  # (alloc_round_out: the ids copied into resident tensors)
+                for o, b in zip(outs, lane.out_bufs):
+                    ttnn.copy(o, b)
+                    o.deallocate(True)
+                outs = lane.out_bufs
+            lane.round_out = outs
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         self._use(self.lanes[0])
         self.round_out = self.lanes[0].round_out
         self.traces = (tid,)
         hold_prefill_l1(self.model)  # (the passes' first run allocated more resident L1: all-reduce scratch, outputs)
+
+    def alloc_round_out(self):
+        """Resident tensors for the traced round's token ids (one eager round's outputs, kept), allocated before any
+        trace is captured: with several runners sharing a drafter (one trace each), an output allocated by a later
+        capture could sit in memory an earlier trace's intermediates use when it replays."""
+        for lane in self.lanes:
+            self._use(lane)
+            lane.out_bufs = self._round_pass()
+        self._use(self.lanes[0])
 
     def release_traces(self):
         if self.traces is not None:
@@ -1896,6 +3155,18 @@ class BatchedDFlashRunner:
             vu = torch.cat([toks.reshape(-1), steps.reshape(-1)])
             _copy(mesh, lane.in_i, vi.reshape(1, -1), ttnn.int32)
             _copy(mesh, lane.in_u, vu.reshape(1, -1), ttnn.uint32)
+
+    def set_look(self, look):
+        """look: torch [1, 1, rows, 1] float (-1: the drafter's token) for the current lane, or None (all -1)."""
+        lane = self.lane
+        if look is None:
+            if not lane.look_on:
+                return
+            look = torch.full((1, 1, self.rows, 1), -1.0)
+        lane.look_on = look is not None and bool((look >= 0).any())
+        ttnn.copy_host_to_device_tensor(
+            _replicate(self.mesh, look, ttnn.float32, layout=ttnn.TILE_LAYOUT, device=False), lane.look
+        )
 
     def _accept(self, ids, accept, done, dr, post, u0=0):
         """Each user's drafts up to the first mismatch with the target's tokens, plus the target's next token (the

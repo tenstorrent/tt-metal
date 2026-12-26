@@ -174,6 +174,44 @@ inline uint32_t count_in_band(uint32_t count_value, uint32_t min_tokens, uint32_
 // Cost: an expert's tile-rows plus kExpertFixedTiles for its fixed work (one ~45 us expert costs as much as ~16
 // tile-rows of 2 x 12x5 groups); an empty expert costs 1.
 inline constexpr uint32_t kExpertFixedTiles = 16;
+// Row weights (URX_ROW_WEIGHTS, program.py sets it under env URX_ROW_WEIGHTS=1; default off): per-geometry fixed cost
+// and per-group-row slowness (x16) for the static assignment. Light-load 2-row groups pay ~3-4 tile-rows of fixed work
+// per expert (not 16), and on a 10-row grid the top group rows run slower while every group is busy (NoC/DRAM
+// arbitration), so they get proportionally less work. Each expert still runs whole on one group, so the output is
+// bit-identical; only the run time changes. Without the define every weight is 16 and the fixed cost 16, which picks
+// the same groups as the unweighted least-load rule.
+#ifdef URX_ROW_WEIGHTS
+#define URX_FIXED_LIGHT 4
+#define URX_ROWW_LIGHT 28, 25, 20, 17, 16
+#define URX_ROWW_TALL 19, 16
+#endif
+#ifndef URX_FIXED_LIGHT
+#define URX_FIXED_LIGHT 16
+#endif
+#ifndef URX_ROWW_LIGHT
+#define URX_ROWW_LIGHT 16, 16, 16, 16, 16
+#endif
+#ifndef URX_ROWW_TALL
+#define URX_ROWW_TALL 16, 16
+#endif
+inline constexpr uint32_t kGridRows = 10;  // Blackhole worker rows the factory stacks groups over
+inline constexpr uint32_t kGroupRows = (kGridY >= 1 && kGridY <= kGridRows) ? kGridRows / kGridY : 1;
+inline constexpr uint32_t kFixedTiles = kGridY == 2 ? URX_FIXED_LIGHT : kExpertFixedTiles;
+inline uint32_t group_row_weight(uint32_t g, uint32_t NG) {
+    // groups are numbered row-major: g = row * NGX + col, NGX = NG / rows (when it divides)
+    const uint32_t rows = (NG % kGroupRows == 0) ? kGroupRows : NG;
+    const uint32_t ngx = NG / rows;
+    const uint32_t row = g / (ngx ? ngx : 1);
+    if (kGridY == 2 && rows == 5) {
+        constexpr uint32_t w[5] = {URX_ROWW_LIGHT};
+        return w[row < 5 ? row : 4];
+    }
+    if (rows == 2) {
+        constexpr uint32_t w[2] = {URX_ROWW_TALL};
+        return w[row < 2 ? row : 1];
+    }
+    return 16;
+}
 // Local expert ids are kept as uint8_t (run-order arrays on the RISC stack); the host caps experts_per_chip to match
 // (MAX_LOCAL_EXPERTS).
 inline constexpr uint32_t kMaxLocalExperts = 256;
@@ -185,7 +223,7 @@ inline uint32_t group_experts(
     uint8_t sorted[E];
     for (uint32_t e = 0; e < E; ++e) {
         const uint32_t tiles = (count_in_band(counts[idx[e]], min_tokens, max_tokens) + 31) / 32;
-        cost[e] = tiles ? tiles + kExpertFixedTiles : 1u;
+        cost[e] = tiles ? tiles + kFixedTiles : 1u;
         sorted[e] = static_cast<uint8_t>(e);
     }
     // Insertion sort by decreasing cost; stable, so equal costs keep increasing local id.
@@ -199,18 +237,25 @@ inline uint32_t group_experts(
         sorted[j] = v;
     }
     uint32_t load[NG];
+    uint32_t wgt[NG];
     for (uint32_t g = 0; g < NG; ++g) {
         load[g] = 0;
+        wgt[g] = group_row_weight(g, NG);
     }
     uint32_t n = 0;
     for (uint32_t i = 0; i < E; ++i) {
+        // the group that would finish this expert first (weighted finish time; ties: lowest group)
+        const uint32_t c = cost[sorted[i]];
         uint32_t g = 0;
+        uint32_t best = (load[0] + c) * wgt[0];
         for (uint32_t h = 1; h < NG; ++h) {
-            if (load[h] < load[g]) {
+            const uint32_t f = (load[h] + c) * wgt[h];
+            if (f < best) {
+                best = f;
                 g = h;
             }
         }
-        load[g] += cost[sorted[i]];
+        load[g] += c;
         if (g == group) {
             order[n++] = sorted[i];
         }

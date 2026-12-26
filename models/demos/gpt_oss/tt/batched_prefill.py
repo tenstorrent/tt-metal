@@ -16,9 +16,12 @@ Every helper keeps each user's rows bit-identical to the batch-1 prefill of that
   sequence-parallel prefill of each user would; gathers and partitions run on the [B, 1, *, W] view.
 """
 
+import os
+
 import torch
 
 import ttnn
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.tt_transformers.tt.ccl import get_num_links
 
 # Per-device input size up to which ttnn.reduce_scatter (and the reduce-scatter half of ttnn.all_reduce) takes the
@@ -79,7 +82,7 @@ def _input_bytes(x):
     return lead * (shape[-2] // ttnn.TILE_SIZE) * (shape[-1] // ttnn.TILE_SIZE) * tile_bytes
 
 
-def ring_reduce_scatter(x, cluster_axis, num_links, topology=ttnn.Topology.Ring, memory_config=None):
+def ring_reduce_scatter(x, cluster_axis, num_links, topology=_ring_topology(), memory_config=None):
     """ttnn.reduce_scatter (dim 2) of a prefill partial sum, with RING_REDUCE_SCATTER_CHUNKS_PER_SYNC where the call
     takes the ring anyway. Any hyperparameter turns off the direct (one-shot) op in ttnn.reduce_scatter, which sums in
     another order, so an input of at most DIRECT_REDUCE_SCATTER_MAX_BYTES per device (or of unknown size, or another
@@ -87,7 +90,9 @@ def ring_reduce_scatter(x, cluster_axis, num_links, topology=ttnn.Topology.Ring,
     kw = {}
     nbytes = _input_bytes(x)
     if topology == ttnn.Topology.Ring and nbytes is not None and nbytes > DIRECT_REDUCE_SCATTER_MAX_BYTES:
-        kw["chunks_per_sync"] = RING_REDUCE_SCATTER_CHUNKS_PER_SYNC
+        # URX_RS_CPS_UNSET=1 (default off): the ring's own default chunks_per_sync (bit-identical, ring sums alike)
+        if os.environ.get("URX_RS_CPS_UNSET", "0") != "1":
+            kw["chunks_per_sync"] = RING_REDUCE_SCATTER_CHUNKS_PER_SYNC
         if x.memory_config().buffer_type == ttnn.BufferType.L1:
             # The intermediate otherwise takes the input's L1 and stays allocated, low in L1, under every later
             # program's circular buffers (an 8K prefill's L1 combine output: the next 16K prefill's SDPA no longer fit).
@@ -133,7 +138,7 @@ def per_user_reduce(x, batch_size, cluster_axis, num_links, scatter=False):
         out = ttnn.all_reduce(
             xb,
             num_links=num_links,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=cluster_axis,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
@@ -171,7 +176,7 @@ def _all_gather_rows(x, cluster_axis, ccl_manager):
         dim=2,
         cluster_axis=cluster_axis,
         mesh_device=ccl_manager.mesh_device,
-        topology=ttnn.Topology.Ring,
+        topology=_ring_topology(),
         multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(),
         num_links=batched_reduce_links(ccl_manager, cluster_axis),
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -262,7 +267,7 @@ def last_token_rows(hidden, last_token_idx, seq_len, mesh_device, cluster_axis=N
     if num_dev > 1:
         summed = ttnn.all_reduce(
             picked,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=cluster_axis,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )

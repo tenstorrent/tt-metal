@@ -8,6 +8,11 @@
 // into slot nb of the row's core 0 (semaphore 1), and on core 0 the row tile's logits (cb_lo) to the logits output
 // (tile m).
 //
+// ARRN_RN_XFACES (arrn_writer.cpp only, DFLASH_ARRN_RN_XCH=faces): only faces 0 and 2 of the partial (columns 0 .. 15,
+// 2 x 1 KB instead of 4 KB per peer; the receiver's resnorm_reader.cpp zeroed faces 1 and 3 of its slots: the same tile);
+// + ARRN_RN_XMCAST (=mcast): those two faces multicast once to the row's GX cores (loopback: this core too) instead of
+// GX unicasts. The semaphore increments stay unicast, after the write barrier, as before.
+//
 // common runtime args: [n_addr, n8_addr, logits_addr, noc (x << 8 | y) of the grid's cores (y GX + x, 2 per word)]
 // compile-time args: [cb_part, cb_all, cb_n, NB, GX, NT (column tiles of the output), cb_n8, cb_lp, cb_lall, cb_lo,
 // n_tile (bytes of a cb_n tile: BF16 or FP32), accessors ((n), (n8), (logits))]
@@ -67,9 +72,33 @@ void kernel_main() {
         // this row tile's partial into slot mi GX + nb of every core of the row, then their semaphore 0
         cb_wait_front(cb_part, 1);
         const uint32_t src = get_read_ptr(cb_part);
+#if defined(ARRN_RN_XMCAST)
+        {
+            static_assert(RN_MPC == 1, "resnorm_writer: ARRN_RN_XMCAST is one row tile per core");
+            const uint32_t w0 = get_common_arg_val<uint32_t>(noc_arg + (m * GX) / 2) >> (16 * ((m * GX) % 2));
+            const uint32_t w1 = get_common_arg_val<uint32_t>(noc_arg + (m * GX + GX - 1) / 2) >> (16 * ((m * GX + GX - 1) % 2));
+            uint32_t x0 = (w0 >> 8) & 0xFF, y0 = w0 & 0xFF, x1 = (w1 >> 8) & 0xFF, y1 = w1 & 0xFF;
+            if (noc_index == 1) {  // (a NOC_1 multicast rectangle runs high -> low)
+                const uint32_t tx = x0, ty = y0;
+                x0 = x1, y0 = y1, x1 = tx, y1 = ty;
+            }
+            const uint32_t slot = all_base + nb * f32_tile;
+            for (uint32_t f = 0; f < 4; f += 2) {
+                noc_async_write_multicast_loopback_src(
+                    src + f * 1024, get_noc_multicast_addr(x0, y0, x1, y1, slot + f * 1024), 1024, GX);
+            }
+        }
+#elif defined(ARRN_RN_XFACES)
+        for (uint32_t k = 0; k < GX; ++k) {
+            const uint64_t dst = peer(k) + all_base + (mi * GX + nb) * f32_tile;
+            noc_async_write(src, dst, 1024);
+            noc_async_write(src + 2048, dst + 2048, 1024);
+        }
+#else
         for (uint32_t k = 0; k < GX; ++k) {
             noc_async_write(src, peer(k) + all_base + (mi * GX + nb) * f32_tile, f32_tile);
         }
+#endif
         noc_async_write_barrier();
         for (uint32_t k = 0; k < GX; ++k) {
             noc_semaphore_inc(peer(k) + get_semaphore(0), 1);

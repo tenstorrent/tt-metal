@@ -154,6 +154,11 @@ class Attention:
         mode = "decode" if is_decode else "prefill"
         transformation_mat = self.transformation_mats[mode] if self.transformation_mats else None
 
+        if is_decode and page_table is not None and self.config.sliding_window:
+            from . import prefill as _pf
+
+            if _pf.SWR is not None:  # (sliding-window rings: the plain decode runs only in warmups)
+                page_table = _pf.SWR.zero_like(page_table)
         if is_decode:
             return decode_forward(
                 hidden_states=hidden_states,

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Batched DFlash (tt/dflash/batched.py BatchedDFlashRunner, 32 users) served through vllm-tt-plugin's
-speculative-decoding contract. Greedy rows are served from the rounds (the target's argmax); a step with any row the
-rounds cannot answer (temperature > 0, penalties, logprobs, host sampling) runs the plain decode for every row, and
-vLLM offers such a request no drafts.
+speculative-decoding contract. The rounds commit the target's argmax (SAMPLE: temperature / top-k / top-p
+draws); a step with a row they cannot serve (a sampled row without SAMPLE, a penalty, logprobs, a grammar, a
+host-sampled step, or a row without a proposal whose anchor has no KV block) runs the plain decode.
 
 Select it with
     TT_MODEL_CLASS_OVERRIDES="TTGptOssForCausalLM=models.demos.gpt_oss.tt.dflash.vllm_batched:GptOssBatchedDFlashForCausalLM"
@@ -26,228 +26,381 @@ vLLM moves a request's device state to its decode row with slot_remap: the draft
 cache each row's drafter page table points at (no data moves).
 """
 
+import os
 import time
 
 import torch
 from loguru import logger
 
 import ttnn
+from models.ttt_compat.tt.common import get_padded_prefill_len
 from models.ttt_compat.tt.generator_vllm import GptOssForCausalLM
 
-from .vllm import DRAFT_WINDOW, GptOssDFlashForCausalLM, K, RetainedProposal, allocated_drafts
+from .vllm import DRAFT_WINDOW, TAP_DEFER, GptOssDFlashForCausalLM, K
+from .vllm_batched_b1 import _B1Mixin
+from .vllm_batched_build import _BuildMixin
+from .vllm_batched_config import (
+    BOOT_AHEAD,
+    APC,
+    APC_ALIGN,
+    APC_BUCKET_ALIGN,
+    APC_MAX_SUFFIX,
+    APC_TOP,
+    B1,
+    DEFIDX,
+    EARLY,
+    EARLY_B2,
+    KQ,
+    PRE_BOOT,
+    PT_PAD,
+    KV_TOKENS,
+    KVX,
+    L1_FENCE,
+    LANE_EARLY,
+    LANES,
+    LOOKUP,
+    MAX_USERS,
+    PSEED,
+    SAMPLE,
+    SEL,
+    SEL_WARM,
+    SWR,
+    SWR_POOL,
+    SWR_R,
+    SWR_SCR,
+    USERS,
+)
+from .vllm_batched_lookup import _LookupMixin
+from .vllm_batched_prefill import _PrefillMixin
+from .vllm_batched_rounds import _RoundsMixin
+from .vllm_batched_steps import _StepMixin
+from .vllm_batched_swr import _SlidingRings
 
-USERS = 32  # the runner's users per pass (8-row blocks, 256-row passes)
-RING = 24  # each user's drafter cache: a ring of 24 blocks of 64 (the window's 1024 positions + a block)
 
+class GptOssBatchedDFlashForCausalLM(
+    _BuildMixin,
+    _B1Mixin,
+    _RoundsMixin,
+    _StepMixin,
+    _LookupMixin,
+    _PrefillMixin,
+    GptOssDFlashForCausalLM,
+):
+    model_capabilities = {
+        **GptOssDFlashForCausalLM.model_capabilities,
+        # SAMPLE: a round's verify ids are the device's temperature / top-k / top-p draws, so the plugin drafts
+        # for requests with a temperature too. Without it they are argmaxes: the plugin offers a sampled request no
+        # drafts and the plain decode samples it (#67200)
+        "spec_ids_are_sampled": SAMPLE,
+        # vLLM prefix caching (vllm_batched_config.APC)
+        "supports_prefix_caching": APC,
+        "resumed_prefill_token_alignment": APC_ALIGN,
+        "supports_chunked_prefill": False,
+    }
 
-class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
+    @classmethod
+    def get_max_tokens_all_users(cls, *args, **kwargs):
+        return max(super().get_max_tokens_all_users(*args, **kwargs), KV_TOKENS)
+
+    def allocate_kv_cache_per_layer(self, per_layer_specs):
+        if SWR:
+            from ..attention import prefill as _pf
+
+            m = self.model[0]
+            width = -(-(int(self.model_args[0].max_seq_len) + KQ) // 64) + PT_PAD
+            _pf.SWR = self._swr = _SlidingRings(m.mesh_device, USERS + 1, width)
+            specs = []
+            for i, (shape, dtype, idx) in enumerate(per_layer_specs):
+                if m.layers[i].self_attn.config.sliding_window:
+                    shape = (self._swr.blocks,) + tuple(shape[1:])
+                specs.append((shape, dtype, idx))
+            logger.info(f"gpt-oss batched DFlash: sliding-window rings: sliding layers' caches {self._swr.blocks} "
+                        f"blocks (ring {SWR_R} x {USERS + 1}, scratch {SWR_SCR}, pool {SWR_POOL}), full layers "
+                        f"{per_layer_specs[0][0]}")  # fmt: skip
+            per_layer_specs = specs
+        return super().allocate_kv_cache_per_layer(per_layer_specs)
+
+    @classmethod
+    def initialize_vllm_model(cls, hf_config, mesh_device, max_batch_size, *args, **kwargs):
+        # the batched verify runs on the batch-32 decode model (dense decode MoE) whatever --max-num-seqs is (16 with the
+        # batch-1 runner): the class answers every decode step from its rounds, the plain decode runs only in warmup
+        return super().initialize_vllm_model(hf_config, mesh_device, max(int(max_batch_size), USERS), *args, **kwargs)
+
     @classmethod
     def spec_plan(cls, vllm_config, max_num_seqs, requested_k):
         from vllm_tt_plugin.spec_decode import SpecPlan, SpecReject
 
-        if int(max_num_seqs) != USERS:
-            # the rounds verify on the batched dense-decode model, which only a batch-32 build has (fused_decode/config.py
-            # dense_moe_decode_supported: the decode batch is --max-num-seqs); fewer requests run as padding rows
+        if not 1 < int(max_num_seqs) <= MAX_USERS:
+            return SpecReject(reason=f"gpt-oss batched DFlash serves 2 to {MAX_USERS} sequences (LANES "
+                                     f"{','.join(map(str, LANES))}, batch-1 runner {'on' if B1 else 'off'})",
+                              supported_k=())  # fmt: skip
+        if int(requested_k) < KQ:
             return SpecReject(
-                reason=f"gpt-oss batched DFlash requires --max-num-seqs {USERS} (it serves up to {USERS} sequences)",
-                supported_k=(),
+                reason=f"gpt-oss DFlash drafts {KQ} tokens per round (num_speculative_tokens {KQ})", supported_k=(KQ,)
             )
-        if int(requested_k) < K:
-            return SpecReject(
-                reason=f"gpt-oss DFlash drafts {K} tokens per round (num_speculative_tokens {K})", supported_k=(K,)
-            )
+        extra = {}
+        # A round queued on device before the host collects the current one (LANE_EARLY / EARLY / EARLY_B2)
+        # writes one more anchor plus KQ drafts past the KQ + 1 the plugin reserves by default.
+        if (LANE_EARLY or EARLY or EARLY_B2) and "drafter_write_extent_tokens" in getattr(
+            SpecPlan, "__dataclass_fields__", {}
+        ):
+            extra["drafter_write_extent_tokens"] = 2 * (KQ + 1)
         return SpecPlan(
-            effective_k=K,
+            effective_k=KQ,
             lanes_per_request=1,
             extra_bytes_per_seq=0,
             extra_bytes_per_token=0,
             accept_modes=("argmax_ids",),
             drafter_state="internal",
             supports_narrow_decode=True,
+            **extra,
         )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._idx_pending = (
+            {}
+        )  # (DEFIDX) slot -> prompt length whose lookup index is still to build
         self._phys = list(range(USERS))  # state slot -> drafter cache
         self._props = [None] * USERS  # state slot -> RetainedProposal
         # state slot -> the plugin verifies none of its drafts (a request with penalties): it commits one token a step
         self._withheld = [False] * USERS
+        self._plain_step = False  # the latest decode step ran the plain decode: its propose offers no drafts
         self._pt = None  # [USERS, W] the target page table rows of the latest step (row = slot)
-        self._uploaded = (None, None)  # (target, drafter) page tables last copied to the device
+        self._uploaded = {}  # lane -> (target, drafter) page tables last copied to its device tensors
+        self._kcap_up = {}  # (LANE_EARLY) lane -> per-row KV caps last uploaded
+        self._limit_live = {}  # (LANE_EARLY) lane -> live rows its limit was last uploaded for
+        self._last_launch = None  # (LANE_EARLY) the latest round queued by _launch / _lane_early
+        self._le_block = (
+            False  # (LANE_EARLY) a lookup candidate at the early round's anchors: next round the host's way
+        )
+        self._pf_n = 0  # (LANE_EARLY) prefill calls so far
+        self._lanes = {}  # users per pass -> BatchedDFlashRunner (the 32-user one owns the drafter)
         self._prefill_queue = None  # (slot, prompt length) per single-user prefill of the current prefill call
         # a round queued right after the previous one, from each row's expected next (token, position): dict(rows,
         # alloc, host, event); stale once the rows move (slot_remap) or a prefill runs
         self._ahead = None
         self._stale = False
-        self._sampled = False  # the latest step had a row the rounds cannot answer: no proposals until one without
+        self._fresh = set()  # slots prefilled since the round queued ahead was launched
+        self._b1 = None  # the batch-1 runner (B1)
+        self._b2 = None  # the two-user runner on the batch-1 runner (B2)
+        self._b2_tables = None  # (target rows, drafter rings) last uploaded to it
+        self._b1_dt = None  # the drafter cache the batch-1 drafter's page table points at
+        self._b1_pt = None  # the target page table row last copied into the batch-1 verify pass
+        # (row, token, position) the batch-1 runner's last queued round wrote on the device as its next round's inputs,
+        # once that round is collected (None: unknown); a round from exactly there needs no host writes of its inputs
+        self._b1_dev = None
+        self._b1_seq = 0  # batch-1 rounds launched (the collect of the latest one sets _b1_dev)
         self._bstats = dict(rounds=0, bootstrap_rounds=0, ahead_used=0, ahead_dropped=0, tokens=0, partial_rows=0,
-                            steps=0, plain_steps=0, t_decode=0.0, t_propose=0.0, t_wait=0.0)  # fmt: skip
-
-    # -- construction ------------------------------------------------------------------------------------------------
-    def _build_dflash(self, kv_cache):
-        from .batched import BatchedDFlashRunner, hold_prefill_l1
-
-        model = self.model[0]
-        args = self.model_args[0]
-        kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
-        block_size = int(kv[0][0].shape[2])
-        self._kv_block_size = block_size  # vLLM's KV block (page table entries), not the drafter's block
-        # wide enough for a whole round anchored at the last position (max_seq_len - 1 + K): a row near the end offers
-        # only the drafts before max_seq_len (propose_draft_tokens), and the round's rows past it read entries vLLM never
-        # fills (0, its null block), where they write their K / V
-        self._dflash_pt_width = -(-(int(args.max_seq_len) + K) // block_size)
-        self._pt = torch.zeros(USERS, self._dflash_pt_width, dtype=torch.int32)
-        # (block 0 is vLLM's null block: rows no request owns write their K / V there)
-        r = BatchedDFlashRunner(self, model, self._pt.clone(), kv, users=USERS, window=DRAFT_WINDOW, ring=RING,
-                                cache_users=USERS + 1)  # fmt: skip
-        assert r.block == K + 1 and len(r.lanes) == 1, (r.block, len(r.lanes))
-        self._dflash = r
-        self._spare = USERS  # the spare drafter cache (rows that hold no request)
-        # the runner's TargetCapture records every prefill: off; the taps run only around a request's prefill
-        for L in r.draft.target_layer_ids:
-            self._dflash_hooks[L + 1] = lambda t, rows_split=False, L=L: self._tap(L, t, rows_split)
-            model.layers[L + 1].capture_input = None
-        self._tap_layers = list(r.draft.target_layer_ids)
-        self._tap_range = (0, 0)
-        self._tap_rows = {}
-        # every prompt-context shape before vLLM's warmup traces (dflash/vllm.py: a buffer allocated after a trace's
-        # capture can be overwritten when it replays): with the ring, one chunk of ceil((n - first) / 64) blocks
-        bs = int(r.draft.block_size)
-        for n in [bs * k for k in range(1, DRAFT_WINDOW // bs + 1)] + [DRAFT_WINDOW + bs - 1]:
-            f = ttnn.from_torch(torch.zeros(1, 1, n, r.draft.ctx_in), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                device=model.mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(model.mesh_device))  # fmt: skip
-            r.draft.add_prompt_context(f, user=self._spare, n=n)
-            f.deallocate(True)
-        self._seed_round_inputs()
-        for t in r._round_pass():
-            t.deallocate(True)
-        ttnn.synchronize_device(model.mesh_device)
-        hold_prefill_l1(model)
-        logger.info(
-            f"gpt-oss batched DFlash: drafter loaded and compiled ({USERS} users, K={K}, window {DRAFT_WINDOW}, ring "
-            f"{RING} blocks, page table width {self._dflash_pt_width})"
-        )
-
-    def _seed_round_inputs(self):
-        """Every row a padding row (position 0, the null KV block, the spare drafter cache)."""
-        self._upload_tables([None] * USERS)
-        self._dflash._set_inputs([0] * USERS, [int(self._dflash.draft.mask_token_id)] * USERS)
+                            steps=0, t_decode=0.0, t_propose=0.0, t_wait=0.0, t_gap=0.0, t_prefill=0.0,
+                            prefills=0)  # fmt: skip
+        self._t_last = None  # end of the latest decode / propose / prefill call (host time between calls: t_gap)
+        self._hist = [None] * USERS  # state slot -> the request's tokens (prompt + output, through the anchor)
+        self._lidx = [None] * USERS  # state slot -> [dict key -> end indices, indexed length]
+        self._lstat = dict(lr=0, la=0, dr=0, da=0, h=[0] * 9)
+        self._plen = [0] * USERS  # state slot -> prompt length
+        # per slot: running acceptance of its drafter rounds and of its lookup rounds (by source: prompt, output), and
+        # lookup candidates skipped since the last lookup round
+        self._dema = [3.0] * USERS
+        self._lema = [[4.0, 4.0] for _ in range(USERS)]
+        self._lskip = [0] * USERS
+        self._post = [False] * USERS  # (diagnosis) the request committed an end token (<|return|> / <|call|>)
+        # DFLASH_PREEND (log only): per slot [prompt len, first token time, end token time, end token position,
+        # last committed position, last commit time]
+        self._pe = [None] * USERS
+        self._rq = [
+            [0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] for _ in range(USERS)
+        ]  # per slot: lookup rounds, their tokens, drafter rounds, tokens
 
     def warmup_model_decode(self, *args, enable_trace=True, **kwargs):
-        out = GptOssForCausalLM.warmup_model_decode(self, *args, enable_trace=enable_trace, **kwargs)
+        held = []  # (DFLASH_KVX: dense weights loaded for the plain decode, dropped after the round traces)
+        if MAX_USERS < USERS:
+            # vLLM's decode batch (--max-num-seqs) is narrower than the batch-32 model's: the plain decode cannot run,
+            # and is never used (every decode step is answered from the rounds); only the round traces are captured
+            out = None
+        else:
+            held = self._kvx_hold_dense() if KVX else []
+            out = GptOssForCausalLM.warmup_model_decode(self, *args, enable_trace=enable_trace, **kwargs)
         if enable_trace and self._dflash is not None:
             self._seed_round_inputs()
-            self._dflash.capture_traces()
-            logger.info("gpt-oss batched DFlash: round trace captured")
+            self._capture()
+            logger.info(f"gpt-oss batched DFlash: round traces captured (lanes {sorted(self._lanes)})")
+        for dw, name, ph in held:  # (DFLASH_KVX: back to the cache)
+            getattr(dw, name).deallocate(True)
+            object.__setattr__(dw, name, ph)
+        if held:
+            ttnn.synchronize_device(self.model[0].mesh_device)
         return out
-
-    # -- rounds ------------------------------------------------------------------------------------------------------
-    def _upload_tables(self, live):
-        """Device page tables for one round. live[u]: whether row u is live; a live row reads its target page table row
-        and its slot's drafter cache, any other row the null block and the spare drafter cache."""
-        r = self._dflash
-        tgt = torch.zeros(USERS, self._dflash_pt_width, dtype=torch.int32)
-        drf = r.draft.user_tables[[self._phys[u] if live[u] else self._spare for u in range(USERS)]].contiguous()
-        for u in range(USERS):
-            if live[u]:
-                tgt[u] = self._pt[u]
-        mesh = r.mesh
-        for new, old, dst in ((tgt, self._uploaded[0], r.page_table), (drf, self._uploaded[1], r.draft.page_table)):
-            if old is None or not torch.equal(new, old):
-                host = ttnn.from_torch(new, dtype=ttnn.int32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-                ttnn.copy_host_to_device_tensor(host, dst)
-        self._uploaded = (tgt, drf)
-
-    def _launch(self, rows):
-        """Queue one traced round and non-blocking reads of its ids. rows: {row: (anchor token, anchor position)} of
-        the live rows (the inputs are written from the host: the round does not depend on the device's own next
-        inputs, so any other round may run in between)."""
-        r = self._dflash
-        live = [u in rows for u in range(USERS)]
-        mask = int(r.draft.mask_token_id)
-        starts = [rows[u][1] if live[u] else 0 for u in range(USERS)]
-        lasts = [rows[u][0] if live[u] else mask for u in range(USERS)]
-        self._upload_tables(live)
-        r._set_inputs(starts, lasts)
-        self._bstats["rounds"] += 1
-        if r.traces is not None:
-            host, event = r._enqueue_round()
-        else:  # (before the warmup's capture)
-            host, event = [t.cpu() for t in r._round_pass()], None
-        return dict(rows=dict(rows), host=host, event=event)
-
-    def _collect(self, pending):
-        """{row: RetainedProposal} of a launched round."""
-        t = time.perf_counter()
-        if pending["event"] is not None:
-            ttnn.event_synchronize(pending["event"])
-        self._bstats["t_wait"] += time.perf_counter() - t
-        dr, post = (
-            ttnn.to_torch(ttnn.get_device_tensors(h)[0]).reshape(-1).long().tolist() for h in pending["host"][:2]
-        )
-        U, rows = USERS, pending["rows"]
-        return {
-            u: RetainedProposal(
-                rows[u][0],
-                rows[u][1],
-                [dr[i * U + u] for i in range(1, K + 1)],
-                [post[i * U + u] for i in range(K + 1)],
-            )
-            for u in rows
-        }
-
-    def _round(self, rows):
-        """One round now. Returns {row: RetainedProposal}."""
-        return self._collect(self._launch(rows))
-
-    def _drop_ahead(self):
-        if self._ahead is not None:
-            if self._ahead["event"] is not None:
-                ttnn.event_synchronize(self._ahead["event"])
-            self._ahead = None
-            self._bstats["ahead_dropped"] += 1
-
-    def _allocated_drafts(self, row, position):
-        """How many of the round's drafts at `position` have their KV slots allocated: the anchor (position) and the
-        accepted drafts (position + 1 ..) must land in real blocks; block 0 is vLLM's null block. -1: the anchor itself
-        is unallocated."""
-        return allocated_drafts(self._pt[row], self._kv_block_size, position)
 
     # -- prefill -----------------------------------------------------------------------------------------------------
     def prefill_forward(self, *args, page_tables_per_layer=None, **kwargs):
+        self._pf_n = getattr(self, "_pf_n", 0) + 1
         if self._dflash is None:
             return GptOssForCausalLM.prefill_forward(self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs)
         prompt_lens = kwargs.get("prompt_lens")
         slots = kwargs.get("empty_slots")
         start_pos = kwargs.get("start_pos")
         if start_pos is not None and any(int(s) for s in start_pos):
-            raise RuntimeError("gpt-oss batched DFlash: cached prefixes are not supported")
+            bs_ = int(self._dflash.draft.block_size)
+            al = APC_ALIGN
+            new = []
+            for i_, (s_, n_) in enumerate(zip(start_pos, prompt_lens)):
+                cap = max(0, int(n_) - DRAFT_WINDOW - 2 * bs_)
+                v_ = (min(int(s_), cap) // al) * al
+                top_ = APC_TOP  # (the padded suffix must end inside the table)
+                while v_ > 0 and v_ + (1 << max(7, (int(n_) - v_ - 1).bit_length())) > top_:
+                    v_ -= al
+                if APC_BUCKET_ALIGN:
+                    # (the resumed prefill's chunked SDPA needs the resume position on a multiple of its q and k chunks,
+                    # which depend on the padded suffix bucket: attention_configs prefill_chunk_regimes, 256 below
+                    # 4096, 512 below 16384, else 1024. A misaligned start emits garbage)
+                    keys_ = _SlidingRings.chain(kwargs["tokens"][i_], int(n_)) if SWR else None
+                    x_ = v_
+                    v_ = 0
+                    while x_ > 0:
+                        b_ = 1 << max(7, (int(n_) - x_ - 1).bit_length())
+                        if b_ > APC_MAX_SUFFIX:
+                            # (a resumed suffix padded past this hit L1 clashes (ttnn.move, rms_norm) under the
+                            # batch-1 runner's resident buffers and killed the ring: a full prefill instead)
+                            break
+                        need_ = 256 if b_ < 4096 else 512 if b_ < 16384 else 1024
+                        if os.environ.get("DFLASH_RESUME_SDPA"):
+                            need_ = max([need_] + [int(x) for x in os.environ["DFLASH_RESUME_SDPA"].split(",")])
+                        if x_ <= cap and x_ % need_ == 0 and x_ + b_ <= top_ and (not SWR or self._swr.has(keys_, x_)):
+                            v_ = x_
+                            break
+                        x_ -= al
+                    if SWR:
+                        self._swr.stats["hit" if v_ > 0 else "miss"] += 1
+                elif SWR and v_ > 0:  # (the sliding layers' window before the resume position: a snapshot)
+                    keys_ = _SlidingRings.chain(kwargs["tokens"][i_], int(n_))
+                    v_ = self._swr.pick(keys_, v_, int(n_), top_)
+                new.append(v_)
+            logger.info(
+                f"gpt-oss batched DFlash: prefix cache hit {[int(x) for x in start_pos]} of "
+                f"{[int(x) for x in prompt_lens]} tokens: resuming at {new}"
+                + (f" (sliding-window snapshots {self._swr.stats}, {len(self._swr.snaps)} held)" if SWR else "")
+            )
+            if isinstance(start_pos, torch.Tensor):
+                kwargs["start_pos"] = torch.tensor(new, dtype=start_pos.dtype)
+            elif hasattr(start_pos, "dtype"):  # numpy
+                import numpy as _np
+
+                kwargs["start_pos"] = _np.array(new, dtype=start_pos.dtype)
+            else:
+                kwargs["start_pos"] = list(new)
         if slots is None:
             slots = list(range(len(prompt_lens)))
+        for i_, (s_, n_) in enumerate(zip(slots, prompt_lens)):
+            if int(s_) < USERS:
+                self._pe[int(s_)] = [int(n_), None, None, None, int(n_), None]
+                if SAMPLE:  # (a new request: its own random stream unless it brings a seed)
+                    import random as _rnd
+
+                    if PSEED and kwargs.get("tokens") is not None:
+                        # (DFLASH_SAMPLE_PSEED, measurement only) the stream from a hash of the prompt: the same
+                        # request draws the same stream in every run, so A/B arms of an exact change write the same text
+                        import zlib as _zl
+
+                        import numpy as _npz
+
+                        t_ = kwargs["tokens"][i_]
+                        t_ = t_.reshape(-1)[: int(n_)] if hasattr(t_, "reshape") else list(t_)[: int(n_)]
+                        b_ = (
+                            t_.to(torch.int64).numpy().tobytes()
+                            if hasattr(t_, "numpy")
+                            else _npz.asarray(t_, dtype=_npz.int64).tobytes()
+                        )
+                        self._samp_rseed()[int(s_)] = (_zl.crc32(b_) & 0x7FFFFFFF) or 1
+                    else:
+                        self._samp_rseed()[int(s_)] = _rnd.getrandbits(31)
+        if SAMPLE:
+            self._samp_prefill(kwargs.get("sampling_params"), slots)
+        if SWR:
+            sp_ = kwargs.get("start_pos")
+            self._swr_ctx = {}
+            for i_, (s_, n_) in enumerate(zip(slots, prompt_lens)):
+                if int(s_) >= USERS:
+                    continue
+                S0_ = int(sp_[i_]) if sp_ is not None else 0
+                keys_ = _SlidingRings.chain(kwargs["tokens"][i_], int(n_))
+                self._swr_ctx[int(s_)] = self._swr.plan(self._phys[int(s_)], int(n_), S0_, keys_)
         mesh = self._dflash.mesh
+        t_pf = time.perf_counter()
+        self._gap(t_pf)
         n0 = mesh.num_program_cache_entries()
         # eager (the taps are Python hooks); the generator's per-user or batched prefill passes take the prompts in
         # request order (prefill_forward_single_user_text)
         kwargs["enable_trace"] = False
         self._prefill_queue = [(int(s), int(n)) for s, n in zip(slots, prompt_lens)]
+        if LOOKUP and kwargs.get("tokens") is not None:
+            toks = kwargs["tokens"]
+            for i, (s, n) in enumerate(zip(slots, prompt_lens)):
+                if int(s) < USERS:
+                    self._hist[int(s)] = toks[i, : int(n)].tolist()
+                    self._lidx[int(s)] = [{}, 0]
+                    self._plen[int(s)] = int(n)
+                    self._dema[int(s)], self._lema[int(s)], self._lskip[int(s)] = 3.0, [4.0, 4.0], 0
+                    self._rq[int(s)] = [0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    self._post[int(s)] = False
+                    if DEFIDX:  # (indexed right after this prompt's prefill is dispatched, while the device runs it)
+                        self._idx_pending[int(s)] = int(n)
+                    else:
+                        self._hist_set(int(s), int(n), [])  # (index the prompt now, in the prefill)
         try:
             out = GptOssForCausalLM.prefill_forward(self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs)
         finally:
             left, self._prefill_queue = self._prefill_queue, None
+            for s_ in list(self._idx_pending):  # (any prompt whose index was not built behind its prefill)
+                self._index_now(s_)
         if left:
             raise RuntimeError(f"gpt-oss batched DFlash: prefill left prompts without a drafter context: {left}")
         for s in slots:
             self._props[int(s)] = None
             self._withheld[int(s)] = False
-        self._stale = True
-        if self._dflash.traces is not None and mesh.num_program_cache_entries() != n0:
-            self._drop_ahead()
+            self._fresh.add(int(s))  # (a round queued ahead holds nothing for the new prompt)
+        traced = self._traced()
+        if traced and mesh.num_program_cache_entries() != n0:
+            self._drop_ahead("compile")
             logger.warning("gpt-oss batched DFlash: the prefill compiled new programs; re-capturing the round trace")
             self._seed_round_inputs()
-            self._dflash.capture_traces()
+            self._capture()
+        if PRE_BOOT:
+            try:
+                self._pre_boot(out, slots, prompt_lens, kwargs.get("page_table"))
+            except Exception as e:  # (diagnosis: never fail a prefill over the optimisation)
+                logger.warning(f"gpt-oss batched DFlash: pre-boot skipped: {e!r}")
+        self._t_last = time.perf_counter()
+        self._bstats["t_prefill"] += self._t_last - t_pf
+        self._bstats["prefills"] += 1
         return out
 
     def prefill_forward_single_user_text(self, tokens, page_table, user_id, last_token_idx, *args, **kwargs):
+        if L1_FENCE > 0:
+            self._l1_fence_check()
+        self._b2_dev = None  # (r1x B2_DEVIN: a prefill invalidates the two-user round's device-written inputs)
+        self._pf_n = getattr(self, "_pf_n", 0) + 1
+        last = last_token_idx if isinstance(last_token_idx, (list, tuple)) else [last_token_idx]
+        if (
+            not self._prefill_queue
+            and self._dflash is not None
+            and not self._traced()
+            and (
+                all(get_padded_prefill_len(int(x) + 1) <= DRAFT_WINDOW for x in last)
+                or (SEL and TAP_DEFER and sum(get_padded_prefill_len(int(x) + 1) for x in last) <= SEL_WARM)
+            )
+        ):
+            # vLLM's prefill warmup (before any trace capture) of the padded lengths a short prompt takes (128 and
+            # 1024 rows: one context shape each, see specs below), and with SEL of the longer ones up to SEL_WARM rows
+            # in all: tap it into the spare drafter cache, so those programs exist before the round traces are
+            # captured. (Not the larger warmups: with the taps' tensors held, the layer's ttnn.move of a > 32K-row
+            # residual picks a programme whose circular buffers clash with the resident L1 floor.)
+            self._prefill_queue = [(None, int(x) + 1) for x in last]
+            try:
+                return self.prefill_forward_single_user_text(tokens, page_table, user_id, last_token_idx, *args,
+                                                             **kwargs)  # fmt: skip
+            finally:
+                self._prefill_queue = None
         if not self._prefill_queue:
             return super(GptOssDFlashForCausalLM, self).prefill_forward_single_user_text(
                 tokens, page_table, user_id, last_token_idx, *args, **kwargs
@@ -261,23 +414,50 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             rows_of = list(user_id)
         else:
             reqs = [self._prefill_queue.pop(0)]
-        # per prompt: (slot, prompt length, first position the drafter needs)
-        specs = [(s, L, max(0, ((L - DRAFT_WINDOW - bs) // bs) * bs)) for s, L in reqs]
+        # per prompt: (slot, context length, first position the drafter needs). A prompt padded to at most the window
+        # (get_padded_prefill_len: 128 or 1024 rows) gets the context of all its padded rows: the taps and
+        # the context then take one shape per padded length, not one per prompt length (every new programme makes the
+        # round traces re-capture, ~1 s). The rows past the prompt hold the padding's features; a round writes each
+        # position's context before the drafter reads it.
+        specs = []
+        S_tok = int(tokens.shape[-1])  # (the prompt's padded rows: vLLM pads to get_padded_prefill_len)
+        sel = {}  # prompt index -> the first position of its gathered window (SEL)
+        for i, (s, L) in enumerate(reqs):
+            P = S_tok
+            if L <= P <= DRAFT_WINDOW:
+                specs.append((s, P, 0))
+            elif SEL and TAP_DEFER:
+                sel[i] = max(0, (L - DRAFT_WINDOW) // bs * bs)  # (add_prompt_context's first ring position)
+                specs.append((s, L, sel[i]))
+            else:
+                specs.append((s, L, max(0, ((L - DRAFT_WINDOW - bs) // bs) * bs)))
+        old = [i for i in range(len(specs)) if i not in sel]  # (prompts the slice taps record)
+        self._sel_users = [(i, rows_of[i] if batched else 0, first) for i, first in sel.items()]
+        self._sel_acc, self._sel_idx, self._sel_S = {i: {} for i in sel}, {}, S_tok
+        n_cached = int(kwargs.get("num_cached_tokens", 0) or 0)  # (a resumed prompt: the rows start at this position)
+        self._sel_off = dict.fromkeys(self._tap_layers, n_cached)
         if batched:
             S = int(tokens.shape[-1])
-            self._tap_users = [(i, rows_of[i], lo, L, S) for i, (_, L, lo) in enumerate(specs)]
+            self._tap_users = [(i, rows_of[i], lo, L, S) for i, (_, L, lo) in enumerate(specs) if i in old]
             self._tap_pieces = {i: {} for i in range(len(specs))}
-            # (layer i's input is target layer i - 1's output)
-            hooks = {
-                i: (lambda t, rows_split=False, L=i - 1: self._tap_multi(L, t, rows_split)) for i in self._dflash_hooks
-            }
+            tap = self._tap_multi
         else:
             _, L, lo = specs[0]
             self._tap_range, self._tap_rows = (lo, L), {}
-            self._tap_off = dict.fromkeys(self._tap_layers, 0)
-            hooks = self._dflash_hooks
+            self._tap_off = dict.fromkeys(self._tap_layers, n_cached)
+            tap = self._tap
+        # (layer i's input is target layer i - 1's output)
+        hooks = {
+            i: (lambda t, rows_split=False, L=i - 1: self._tap_hook(tap if old else None, L, t, rows_split, batched))
+            for i in self._dflash_hooks
+        }
         for i, hook in hooks.items():
             model.layers[i].capture_input = hook
+        _pc0 = r.mesh.num_program_cache_entries()
+        if SWR:
+            if batched:
+                raise RuntimeError("gpt-oss batched DFlash: SWR needs DFLASH_NO_BATCHED_PREFILL=1")
+            self._swr.ctx = (getattr(self, "_swr_ctx", None) or {}).get(reqs[0][0])
         try:
             out = super(GptOssDFlashForCausalLM, self).prefill_forward_single_user_text(
                 tokens, page_table, user_id, last_token_idx, *args, **kwargs
@@ -285,72 +465,42 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         finally:
             for i in hooks:
                 model.layers[i].capture_input = None
+            if SWR and self._swr.ctx is not None:
+                self._swr.release(self._swr.ctx)
+                self._swr.ctx = None
+        for s_, _L, _lo in specs:  # (DEFIDX: the prompt's lookup index, while the device runs the prefill)
+            if s_ is not None and s_ in self._idx_pending:
+                self._index_now(s_)
+        t_feat = t_ctx = 0.0
+        _pc1 = r.mesh.num_program_cache_entries()
         for i, (slot, L, lo) in enumerate(specs):
             if batched:
                 self._tap_range, self._tap_rows = (lo, L), self._tap_pieces[i]
-            self._add_context(slot, L, lo, self._tap_features())
+            ta = time.perf_counter()
+            if i in sel:
+                feats = self._sel_features(i)
+            else:
+                feats = self._tap_features_device(bs) if TAP_DEFER else None
+            if feats is None:
+                if TAP_DEFER:
+                    logger.warning(f"gpt-oss batched DFlash: the device taps do not cover positions [{lo}, {L}) "
+                                   f"(slot {slot}); building the features on the host")  # fmt: skip
+                feats = self._tap_features()
+            tb = time.perf_counter()
+            _pc2 = r.mesh.num_program_cache_entries()
+            self._add_context(slot, L, lo, feats)
+            _pc3 = r.mesh.num_program_cache_entries()
+            if _pc3 != _pc0:
+                logger.info(
+                    f"DFLASH_PC tokens {tuple(tokens.shape)} cached {n_cached} L {L} lo {lo} sel {i in sel}: "
+                    f"target +{_pc1 - _pc0}, features +{_pc2 - _pc1}, context +{_pc3 - _pc2}"
+                )
+            t_feat, t_ctx = t_feat + tb - ta, t_ctx + time.perf_counter() - tb
+        for v in self._sel_idx.values():
+            for x in v or ():
+                x.deallocate(True)
+        self._sel_idx, self._sel_users = {}, []
         return out
-
-    def _tap_multi(self, L, t, rows_split=False):
-        """Target layer L's output in a batched prefill forward: each prompt's rows within its [lo, hi) positions, on
-        the host (per prompt: dflash/vllm.py _tap on its rows). rows_split: device d holds positions d * S / TP onward
-        of every prompt, stacked by device row ([B * S / TP] rows); else every device holds all B * S rows."""
-        hidden = self._dflash.capture.hidden
-        ndev = len(ttnn.get_device_tensors(t))
-        for key, b, lo, hi, S in self._tap_users:
-            pieces = self._tap_pieces[key].setdefault(L, [])
-            if rows_split:
-                S_l = S // ndev
-                base = b * S_l
-                ranges = {d: (max(lo - d * S_l, 0), min(hi - d * S_l, S_l)) for d in range(ndev)}
-            else:
-                S_l, base = S, b * S
-                ranges = dict.fromkeys(range(ndev), (max(lo, 0), min(hi, S)))
-            ranges = {d: x for d, x in ranges.items() if x[0] < x[1]}
-            if not ranges:
-                continue
-            a32 = (min(a for a, _ in ranges.values()) // 32) * 32
-            b32 = min(-(-max(e for _, e in ranges.values()) // 32) * 32, S_l)
-            part = ttnn.slice(t, [0, 0, base + a32, 0], [1, 1, base + b32, t.shape[-1]])
-            devs = ttnn.get_device_tensors(part)
-            if rows_split:
-                for d in ranges:
-                    pieces.append((d * S_l + a32, ttnn.to_torch(devs[d]).float().reshape(b32 - a32, -1)))
-            else:
-                use = devs if t.shape[-1] != hidden else devs[:1]
-                pieces.append((a32, torch.cat([ttnn.to_torch(dv).float().reshape(b32 - a32, -1) for dv in use], -1)))
-            part.deallocate(True)
-
-    def _add_context(self, slot, L, lo, feats):
-        """The drafter's prompt context of the request at `slot` from its target features of positions [lo, L)."""
-        r = self._dflash
-        bs = int(r.draft.block_size)
-        rows = -(-feats.shape[0] // bs) * bs
-        f = torch.zeros(1, 1, rows, feats.shape[1])
-        f[0, 0, : feats.shape[0]] = feats
-        dev = ttnn.from_torch(f, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=r.mesh,
-                              mesh_mapper=ttnn.ReplicateTensorToMesh(r.mesh))  # fmt: skip
-        r.draft.add_prompt_context(dev, user=self._phys[slot], n=L, start=lo)
-        dev.deallocate(True)
-
-    # -- decode / verify ---------------------------------------------------------------------------------------------
-    def _note_step(self, kwargs, rows):
-        remap = kwargs.get("slot_remap")
-        if remap is not None:
-            # row i now holds the state of slot remap[i]: the drafter caches and proposals follow
-            remap = [int(x) for x in torch.as_tensor(remap).reshape(-1).tolist()][:USERS]
-            if sorted(remap) != list(range(len(remap))):
-                raise RuntimeError(f"gpt-oss batched DFlash: slot_remap {remap} is not a permutation of its rows")
-            if remap != list(range(len(remap))):
-                self._phys = [self._phys[s] for s in remap] + self._phys[len(remap) :]
-                self._props = [self._props[s] for s in remap] + self._props[len(remap) :]
-                self._withheld = [self._withheld[s] for s in remap] + self._withheld[len(remap) :]
-                self._stale = True  # (a round queued ahead used the old rows)
-        pt = kwargs.get("page_table")
-        if pt is not None:
-            n = min(pt.shape[-1], self._dflash_pt_width)
-            self._pt.zero_()
-            self._pt[: min(rows, USERS), :n] = pt[: min(rows, USERS), :n].int()
 
     def decode_forward(self, *args, page_tables_per_layer=None, **kwargs):
         spec_mode = kwargs.pop("spec_mode", None)
@@ -363,44 +513,49 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
         t0 = time.perf_counter()
         s = self._bstats
+        self._gap(t0)
         s["steps"] += 1
         if s["steps"] % 500 == 0:
             n = 500
             logger.info(
                 f"gpt-oss batched DFlash: last {n} steps: decode {s['t_decode'] / n * 1e3:.2f} ms, propose "
                 f"{s['t_propose'] / n * 1e3:.2f} ms (device wait {s['t_wait'] / n * 1e3:.2f}); rounds {s['rounds']} "
-                f"(bootstrap {s['bootstrap_rounds']}, ahead used {s['ahead_used']}, dropped {s['ahead_dropped']}), "
-                f"{s['tokens']} tokens committed via proposals, {s['partial_rows']} partial rows, {s['plain_steps']} plain "
-                f"steps"
+                f"(bootstrap {s['bootstrap_rounds']}, ahead used {s['ahead_used']} (partly {s.get('ahead_partial', 0)}), "
+                f"dropped {s['ahead_dropped']}), "
+                f"{s['tokens']} tokens committed via proposals, {s['partial_rows']} partial rows, rounds per lane "
+                f"{dict(sorted(s.get('lane_rounds', {}).items()))}; host between calls {s['t_gap'] / n * 1e3:.2f} ms "
+                f"per step, {s['prefills']} prefill calls {s['t_prefill']:.2f} s; lookup rounds {self._lstat['lr']} "
+                f"({self._lstat['la'] / max(1, self._lstat['lr']):.2f} tokens/round), drafter rounds {self._lstat['dr']} "
+                f"({self._lstat['da'] / max(1, self._lstat['dr']):.2f}) {self._lstat}; lane early launched {s.get('early_launched', 0)} used "
+                f"{s.get('early_used', 0)} dropped {s.get('early_dropped', 0)} skip_look {s.get('early_skip_look', 0)} "
+                f"look_block {s.get('early_look_block', 0)} inskip {s.get('inskip', 0)} "
+                f"inskip_chk {s.get('inskip_chk', 0)} inskip_bad {s.get('inskip_bad', 0)}"
             )
-            for key in ("t_decode", "t_propose", "t_wait"):
+            for key in ("t_decode", "t_propose", "t_wait", "t_gap", "t_prefill"):
                 s[key] = 0.0
+            s["prefills"] = 0
         tokens, start_pos = self._inputs(args, kwargs)
         rows = self._rows(tokens)
         live = [u for u in self._live_rows(start_pos, rows) if u < USERS]
+        if SAMPLE:
+            self._samp_update(kwargs.get("sampling_params"), live)
         self._note_step(kwargs, rows)
-        sampling = kwargs.get("sampling_params")
-        sampled = {u: why for u in live if (why := self._not_greedy(sampling, u, kwargs)) is not None}
-        self._sampled = bool(sampled)
-        if sampled:
-            # vLLM sends a step with such a row as an ordinary decode (it offers that request no drafts, and drops the
-            # other rows' drafts): the plain decode samples every row with its own parameters
-            if spec_mode is not None:
-                raise RuntimeError(f"gpt-oss batched DFlash: a verify with rows the rounds cannot answer: {sampled}")
-            self._drop_ahead()
-            self._props = [None] * USERS
-            self._stale = True
-            s["plain_steps"] += 1
-            out = GptOssForCausalLM.decode_forward(self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs)
-            s["t_decode"] += time.perf_counter() - t0
-            return out
-        width = K + 1
+        width = KQ + 1
         valid = num_valid.reshape(-1).tolist() if num_valid is not None else [0] * rows
         answers = {}
         need = {}
         for u in live:
             block = self._row(tokens, rows, u)
             pos = self._row(start_pos, rows, u)[0]
+            pe_ = self._pe[u]
+            if pe_ is not None and pe_[1] is None:
+                pe_[1] = pe_[5] = time.perf_counter()
+                if int(block[0]) in (200002, 200012):
+                    pe_[2], pe_[3] = pe_[1], int(pos)
+            if LOOKUP and self._hist[u] is not None and len(self._hist[u]) >= pos:
+                self._hist_set(
+                    u, pos, [block[0]]
+                )  # (the step input token: the first one after prefill is in no commit)
             n = int(valid[u]) if spec_mode is not None and u < len(valid) else 0
             p = self._props[u]
             ok = p is not None and not p.consumed and p.anchor_token == block[0] and p.anchor_position == pos
@@ -417,39 +572,30 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._withheld[u] = True
             else:
                 need[u] = (block[0], pos)
-        unallocated = [u for u, (_, pos) in need.items() if self._allocated_drafts(u, pos) < 0]
-        if unallocated:
-            # a row's anchor has no KV block in this step's page table (vLLM allocates it before the step): a round
-            # would write that row into the null block and answer from a history without it, so the plain decode
-            # answers the step (dflash/vllm.py does the same when its row's anchor has no block)
-            if any(int(valid[u]) > 0 for u in live if spec_mode is not None and u < len(valid)):
-                raise RuntimeError(
-                    f"gpt-oss batched DFlash: rows {unallocated} have no KV block at their anchor in a verify step "
-                    "with drafts"
-                )
-            self._drop_ahead()
-            self._props = [None] * USERS
-            self._stale = True
-            s["plain_steps"] += 1
-            if spec_mode is None:
-                out = GptOssForCausalLM.decode_forward(
-                    self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs
-                )
-            else:
-                first = self._plain_first_column(args, kwargs, page_tables_per_layer, tokens, start_pos, rows)
-                ids = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
-                for u in live:
-                    ids[u, 0] = int(first[u])
-                out = VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
-            s["t_decode"] += time.perf_counter() - t0
-            return out
+        self._plain_step = False
+        sampling_ = kwargs.get("sampling_params")
+        plain_ = sorted(u for u in live if self._round_reject(sampling_, u, kwargs) is not None)
+        unalloc_ = sorted(u for u, (_, pos_) in need.items() if self._allocated_drafts(u, int(pos_)) < 0)
+        if plain_ or unalloc_:
+            return self._plain_answer(
+                args, kwargs, page_tables_per_layer, spec_mode, valid, live, answers, plain_, unalloc_, t0
+            )
         if need:  # rows without a proposal (first step after prefill): a round with only them live
             self._bstats["bootstrap_rounds"] += 1
             answers.update(self._round(need))
+            if BOOT_AHEAD and self._ahead is None and len(need) == 1 and len(live) == 1:
+                (u_,) = need
+                wh_ = self._withheld[u_]
+                self._withheld[u_] = True  # (this step commits only the target's first argmax)
+                self._queue_next({u_: answers[u_]}, int(self.model_args[0].max_seq_len))
+                self._withheld[u_] = wh_
+                self._fresh.discard(u_)
+                self._stale = False  # (queued after the slot remap of this step)
+                self._bstats["boot_ahead"] = self._bstats.get("boot_ahead", 0) + 1
         for p in answers.values():
             p.consumed = True
-        # the device sampler did not run: apply this step's commands (slot remap, parameter reloads, penalty-state
-        # resets) so that it is current for the next plain decode
+        # the device sampler did not run: apply the step's sampling commands (slot remap, parameters, seeds) so a later
+        # plain decode samples from current state (penalty histories come only with penalty rows, which run plain)
         self._prepare_sampling_state(kwargs, start_pos, rows)
         if spec_mode is None:
             out = torch.zeros(rows, dtype=torch.int32)
@@ -458,9 +604,11 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         else:
             ids = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
             for u, p in answers.items():
-                ids[u] = torch.tensor(p.posterior[:width], dtype=torch.int32)
+                pp_ = p.posterior[:width]
+                ids[u, : len(pp_)] = torch.tensor(pp_, dtype=torch.int32)
             out = VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
-        s["t_decode"] += time.perf_counter() - t0
+        self._t_last = time.perf_counter()
+        s["t_decode"] += self._t_last - t0
         return out
 
     # -- propose -----------------------------------------------------------------------------------------------------
@@ -469,16 +617,13 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
         del hidden
         t0 = time.perf_counter()
+        self._gap(t0)
         k = int(num_drafts)
         rows = int(committed.shape[0]) if committed.dim() > 1 else 1
         out = torch.zeros((rows, k), dtype=torch.int32)
         valid = torch.zeros(rows, dtype=torch.int32)
         max_len = int(self.model_args[0].max_seq_len)
         round_rows, offer = {}, {}
-        if self._sampled:  # the next step is a plain decode (vLLM drafts for none of its rows): no round
-            self._drop_ahead()
-            self._bstats["t_propose"] += time.perf_counter() - t0
-            return DraftOutput(draft_token_ids=out, num_valid=valid)
         for u in self._live_rows(positions, rows):
             if u >= USERS:
                 continue
@@ -486,8 +631,21 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             c = max(1, min(int(counts.reshape(-1)[u]) if counts is not None else 1, len(block)))
             anchor = block[c - 1]
             pos = self._row(positions, rows, u)[c - 1]
+            pe_ = self._pe[u]
+            if pe_ is not None and pe_[1] is not None:
+                p0_, t_ = int(self._row(positions, rows, u)[0]), time.perf_counter()
+                if pe_[2] is None:
+                    for i_, x_ in enumerate(block[:c]):
+                        if int(x_) in (200002, 200012):
+                            pe_[2], pe_[3] = t_, p0_ + i_
+                            break
+                pe_[4], pe_[5] = max(pe_[4], p0_ + c - 1), t_
+            if LOOKUP and self._hist[u] is not None:
+                p0 = self._row(positions, rows, u)[0]
+                self._hist_set(u, p0, block[:c])
             self._bstats["tokens"] += c
-            n = min(k, self._allocated_drafts(u, pos), max_len - 1 - pos)
+            # (after a plain-decode step vLLM's next step offers no drafts either: no round)
+            n = 0 if self._plain_step else min(k, self._allocated_drafts(u, pos), max_len - 1 - pos)
             if n < k:
                 self._bstats["partial_rows"] += 1
             if n <= 0:
@@ -497,48 +655,139 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         ahead, self._ahead = self._ahead, None
         if not round_rows:
             self._ahead = ahead
-            self._drop_ahead()
-            self._bstats["t_propose"] += time.perf_counter() - t0
+            self._drop_ahead("norows")
+            self._t_last = time.perf_counter()
+            self._bstats["t_propose"] += self._t_last - t0
             return DraftOutput(draft_token_ids=out, num_valid=valid)
-        if ahead is not None and not self._stale and ahead["rows"] == round_rows:
-            # the round queued after the previous proposal has exactly this step's inputs
-            props = self._collect(ahead)
-            for u in offer:
+        # rows whose (token, position) the round queued after the previous proposal guessed right take its result
+        # (each row's result depends only on its own inputs); the others (a different commit, a new or re-prefilled
+        # request) get a round of their own, with only them live
+        keep = set()
+        if ahead is not None and not self._stale:
+            keep = {u for u, rp in round_rows.items() if ahead["rows"].get(u) == rp and u not in self._fresh}
+        early = None
+        learly = None
+        if keep:
+            got = ahead.get("got")
+            if LANE_EARLY and got is None and keep == set(round_rows):
+                learly = self._lane_early(ahead, keep)
+            if (
+                EARLY
+                and got is None
+                and ahead.get("b1")
+                and keep == set(round_rows)
+                and self._b1 is not None
+                and self._b1.round_trace is not None
+            ):
+                early = dict(rows={}, alloc={}, subs=[])
+
+                def cb_(u, p, early=early, max_len=max_len):
+                    tok, pos = (p.posterior[0], p.anchor_position + 1) if self._withheld[u] else p.device_next()
+                    if LOOKUP and self._hist[u] is not None:
+                        k_ = 0 if self._withheld[u] else p.accepted()
+                        self._hist_set(u, p.anchor_position, [p.anchor_token] + list(p.drafts[:k_]) + [tok])
+                    n_ = min(K, self._allocated_drafts(u, pos), max_len - 1 - pos)
+                    b2p_ = ahead.get("b2sub")
+                    if EARLY_B2 and b2p_ is not None and u in b2p_["rows"]:
+                        b2w = early.setdefault("b2w", {})
+                        if n_ > 0:
+                            b2w[u] = (tok, pos, n_)
+                        early["b2n"] = early.get("b2n", 0) + 1
+                        if early["b2n"] == len(b2p_["rows"]) and b2w:
+                            res_ = self._launch({v: (t_, p_) for v, (t_, p_, _) in b2w.items()})
+                            if res_.get("b2") is not None and not res_.get("b1"):
+                                early["b2sub"] = res_
+                                self._lstat["early_b2"] = self._lstat.get("early_b2", 0) + 1
+                            else:
+                                early["subs"].extend(res_["subs"])
+                                self._lstat["early_b2split"] = self._lstat.get("early_b2split", 0) + 1
+                            for v, (t_, p_, m_) in b2w.items():
+                                early["rows"][v], early["alloc"][v] = (t_, p_), m_
+                        return
+                    if n_ <= 0:
+                        return
+                    early["subs"].append(self._launch_b1(u, tok, pos))
+                    early["rows"][u], early["alloc"][u] = (tok, pos), n_
+
+                got = self._collect(ahead, cb=cb_)
+                self._bstats["early"] = self._bstats.get("early", 0) + 1
+            elif got is None:
+                got = self._collect(ahead)
+            props = {u: got[u] for u in keep}
+            for u in keep:
                 offer[u] = min(offer[u], ahead["alloc"][u])
+            rest = {u: rp for u, rp in round_rows.items() if u not in keep}
+            if rest:
+                props.update(self._round(rest))
+                self._bstats["ahead_partial"] = self._bstats.get("ahead_partial", 0) + 1
             self._bstats["ahead_used"] += 1
         else:
             self._ahead = ahead
-            self._drop_ahead()
-            props = self._round(round_rows)
+            self._drop_ahead(
+                "stale" if self._stale else ("fresh" if any(u in self._fresh for u in round_rows) else "miss")
+            )
+            props = self._round(dict(round_rows))
         self._stale = False
+        self._fresh.clear()
         for u, p in props.items():
             self._props[u] = p
+            offer[u] = min(offer[u], len(p.drafts))
             p.offered = offer[u]
             out[u, : offer[u]] = torch.tensor(p.drafts[: offer[u]], dtype=torch.int32)
             valid[u] = offer[u]
-        self._queue_next(props, max_len)
-        self._bstats["t_propose"] += time.perf_counter() - t0
+        if early is not None:  # (already queued row by row inside the collect)
+            if early["subs"]:
+                self._ahead = dict(
+                    rows=early["rows"],
+                    subs=early["subs"],
+                    event=early["subs"][-1][2],
+                    users=1,
+                    b1=True,
+                    t0=time.perf_counter(),
+                    alloc=early["alloc"],
+                )
+                if early.get("b2sub") is not None:
+                    self._ahead["b2sub"] = early["b2sub"]
+            elif early.get("b2sub") is not None:
+                self._ahead = early["b2sub"]
+                self._ahead["alloc"] = {v: early["alloc"][v] for v in self._ahead["rows"]}
+        elif learly is not None and self._early_finish(learly, ahead, props, max_len):
+            pass
+        else:
+            if learly is not None:  # (queued on the device already: wait it out before the host's own round)
+                self._ahead = learly
+                self._drop_ahead("early")
+                self._bstats["early_dropped"] = self._bstats.get("early_dropped", 0) + 1
+            self._queue_next(props, max_len)
+        self._t_last = time.perf_counter()
+        self._bstats["t_propose"] += self._t_last - t0
         return DraftOutput(draft_token_ids=out, num_valid=valid)
-
-    def _queue_next(self, props, max_len):
-        """Queue the round after this one now, from each row's next (token, position) if the host accepts what the
-        device's greedy walk accepts, so the device runs it while the host finishes this step. Skipped when a row's
-        next anchor has no KV block yet."""
-        nxt, alloc = {}, {}
-        for u, p in props.items():
-            # (a withheld row commits only the target's first argmax)
-            tok, pos = (p.posterior[0], p.anchor_position + 1) if self._withheld[u] else p.device_next()
-            n = min(K, self._allocated_drafts(u, pos), max_len - 1 - pos)
-            if n <= 0:
-                return
-            nxt[u], alloc[u] = (tok, pos), n
-        pending = self._launch(nxt)
-        pending["alloc"] = alloc
-        self._ahead = pending
 
     def release_request(self, slot):
         slot = int(slot)
+        pe_ = self._pe[slot] if 0 <= slot < USERS else None
+        if pe_ is not None and pe_[1] is not None:
+            n_, t0_, te_, pe_pos, last_, tl_ = pe_
+            total_ = last_ - n_ + 1  # (output tokens: positions n .. the last committed)
+            pre_ = total_ if te_ is None else pe_pos - n_ + 1  # (through the end token)
+            te_ = tl_ if te_ is None else te_
+            logger.info(
+                f"DFLASH_PREEND prompt {n_} first_tok_t {t0_:.4f} end_tok_t {te_:.4f} pre_end_tokens {pre_} "
+                f"total_tokens {total_} pre_end_tsu {(pre_ - 1) / (te_ - t0_) if te_ > t0_ else 0.0:.2f}"
+            )
         if 0 <= slot < USERS:
+            self._pe[slot] = None
+        if 0 <= slot < USERS:
+            q = self._rq[slot]
+            if LOOKUP and q[0] + q[2] > 0:
+                logger.info(
+                    f"DFLASH_REQ prompt {self._plen[slot]}: lookup rounds {q[0]} ({q[1] / max(1, q[0]):.2f}), "
+                    f"drafter rounds {q[2]} ({q[3] / max(1, q[2]):.2f}), dema {self._dema[slot]:.2f}, "
+                    f"lema {[round(x, 2) for x in self._lema[slot]]}, wall ms/round after drafter {q[5] * 1e3 / max(1, q[6]):.2f} "
+                    f"(n {q[6]}), after lookup {q[7] * 1e3 / max(1, q[8]):.2f} (n {q[8]}), drafter acc by output pos "
+                    f"{[(round(q[10 + 2 * k] / q[11 + 2 * k], 2), q[11 + 2 * k]) if q[11 + 2 * k] else None for k in range(4)]}; ring drafter accept hist {self._lstat.get('h')}; b2 {[(k_, self._lstat.get(k_)) for k_ in ('b2r', 'b2a', 'b2la')]}"
+                )
+            self._rq[slot] = [0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             self._props[slot] = None
         # the generator's per-slot state (the request's sampling seed); not the batch-1 class's session handling
         GptOssForCausalLM.release_request(self, slot)

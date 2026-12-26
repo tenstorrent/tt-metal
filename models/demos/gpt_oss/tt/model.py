@@ -10,6 +10,7 @@ import ttnn
 from models.common.sampling.generator import SamplingGenerator
 from models.common.utility_functions import nearest_32
 from models.demos.gpt_oss.config import MeshConfig, Mode, ModeConfig
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.demos.gpt_oss.utils.general_utils import get_cache_file_name, get_default_num_links
 from models.demos.gpt_oss.utils.substate import substate
 from models.tt_transformers.tt.common import copy_host_to_device, rope_scaling_model_factory
@@ -24,6 +25,9 @@ from .layer import DecoderLayer, prefill_residual_bf16
 from .rms_norm import RMSNorm
 from .stream_prefill_linear import StreamPrefillLinear, resplit_vocab
 from .weight_source import dense_rounded_tag
+
+# (batched DFlash) a model built while this is set uses this device embedding table instead of loading its own copy
+SHARED_EMBEDDING = None
 
 # Sequence-parallel prefill (Model._forward_layers_and_head, DecoderLayer._prefill_forward_sp): on by default
 # where every layer supports it; GPT_OSS_PREFILL_SP=0 keeps the residual stream replicated.
@@ -137,7 +141,7 @@ def select_tile_rows(rows, sel_tt, cluster_axis=None):
     if cluster_axis is None:
         return picked
     out = ttnn.all_reduce(
-        picked, topology=ttnn.Topology.Ring, cluster_axis=cluster_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        picked, topology=_ring_topology(), cluster_axis=cluster_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
     picked.deallocate(True)
     return out
@@ -270,13 +274,17 @@ class Model:
         else:
             embedding_weight = None
 
-        self.embedding_weight = ttnn.as_tensor(
-            embedding_weight,
-            dtype=ttnn.bfloat16,
-            device=mesh_device,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            cache_file_name=get_cache_file_name(tensor_cache_path, "model.embed_tokens.weight"),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        self.embedding_weight = (
+            SHARED_EMBEDDING
+            if SHARED_EMBEDDING is not None
+            else ttnn.as_tensor(
+                embedding_weight,
+                dtype=ttnn.bfloat16,
+                device=mesh_device,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                cache_file_name=get_cache_file_name(tensor_cache_path, "model.embed_tokens.weight"),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         )
         # Fused decode: the token's embedding row and the Q/K RoPE rows come from one op (fused_decode/inputs.py).
         self.decode_inputs = (
@@ -591,7 +599,9 @@ class Model:
             if batch_size > 1:
                 assert get_last_token == -1, "a batched sequence-parallel prefill selects rows via a per-user list"
                 rows = hidden_states
-                hidden_states = gather_users(rows, batch_size, sp_axis)
+                # (all_gather_async on the persistent CCL semaphores: a ttnn.all_gather program per (B, S) keeps
+                # L1_SMALL semaphores for good)
+                hidden_states = gather_users(rows, batch_size, sp_axis, self.ccl_manager)
                 rows.deallocate(True)
             elif trace_sel is not None:
                 # Traced: the last token's tile by the persistent selection (device d takes its S / N columns of it;
@@ -949,20 +959,122 @@ class Model:
         # rows, and extract_last_tokens_batched_prefill + _apply_norm_and_lm_head run the head on one row per user.
         # Every other batched call with get_last_token == -1 (e.g. traced batched prefill) gets logits of all rows.
 
-        # Forward through layers and head (shared with decode)
-        logits = self._forward_layers_and_head(
-            hidden_states=x,
-            rope_mats=rope_mats,
-            current_pos=None,  # No current_pos for prefill
-            page_table=page_table,
-            kv_cache=kv_cache,
-            get_last_token=get_last_token,
-            is_decode=False,
-            user_id=user_id,
-            batch_size=batch_size,
-            skip_lm_head=skip_lm_head,
-            page_tables_per_layer=page_tables_per_layer,
+        # A resumed prompt (prefix cache hit, chunk_start_idx = the cached length S > 0): the rows are positions
+        # S .. S + seq_len - 1 (RoPE at those positions); the attention fills the cache through chunk_page_table and
+        # attends the cached prefix through the paged cache (attention/prefill.py CHUNK)
+        from .attention import prefill as _apf
+
+        S0 = int(chunk_start_idx) if isinstance(chunk_start_idx, int) else 0
+        if S0 > 0:
+            assert batch_size == 1 and chunk_page_table is not None and page_table is not None
+            # RoPE rows by index (ttnn.embedding over row-major tables) and the SDPA start from a device tensor: no
+            # programme depends on S0 (a slice or the int start would compile per offset and re-capture the round trace)
+            import torch as _torch
+
+            # (fresh: built per hit and freed after it. A device tensor that outlives the call and is first allocated
+            # after a trace was recorded can sit in the trace's scratch memory: every replay then overwrites it and every
+            # later hit emits garbage)
+            fresh = True
+            rg = None if fresh else getattr(self, "_rope_rm", None)
+            if rg is None:
+                rg = tuple(
+                    ttnn.to_layout(m, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    for m in (self.rope_setup.cos_matrix_prefill, self.rope_setup.sin_matrix_prefill)
+                )
+                if not fresh:
+                    self._rope_rm = rg
+            top = self.rope_setup.cos_matrix_prefill.shape[2]
+            rep_ = ttnn.ReplicateTensorToMesh(self.mesh_device)
+            idx = ttnn.from_torch(
+                _torch.clamp(_torch.arange(S0, S0 + seq_len, dtype=_torch.int32), max=top - 1)[None],
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                mesh_mapper=rep_,
+            )
+            _n0 = self.mesh_device.num_program_cache_entries()
+            rope_mats = [
+                ttnn.reshape(ttnn.embedding(idx, m, layout=ttnn.TILE_LAYOUT), [1, 1, seq_len, m.shape[-1]]) for m in rg
+            ]
+            _apf.PCD["rope"] = self.mesh_device.num_program_cache_entries() - _n0
+            idx.deallocate(True)
+            # (one persistent device tensor, rewritten in place: SDPA keys its programme on the tensor attribute)
+            host_t = ttnn.from_torch(
+                _torch.tensor([S0], dtype=_torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=rep_,
+            )
+            start_t = None if fresh else getattr(self, "_chunk_start_t", None)
+            if start_t is None:
+                start_t = ttnn.to_device(host_t, self.mesh_device)
+                if not fresh:
+                    self._chunk_start_t = start_t
+            else:
+                ttnn.copy_host_to_device_tensor(host_t, start_t)
+            self._apc_fresh = (rg + (start_t,)) if fresh else None
+            # (the flexible SDPA sizes its programme from the page table's width: pad it to the fixed maximum, -1 past
+            # the user's blocks, as the generator's traced prefix-cache path does)
+            W = 2048
+            w = int(page_table.shape[-1])
+            pt_pad = None
+            if w < W:
+                h = getattr(self, "_host_page_table", None)
+                if h is not None and tuple(h.shape) == (1, w):
+                    h = h.to(_torch.int32)
+                else:
+                    h = ttnn.to_torch(ttnn.get_device_tensors(page_table)[0]).reshape(1, w).to(_torch.int32)
+                self._host_page_table = None
+                pt_pad = ttnn.from_torch(
+                    _torch.cat([h, _torch.full((1, W - w), -1, dtype=_torch.int32)], dim=1),
+                    dtype=page_table.dtype,
+                    layout=page_table.layout,
+                    device=self.mesh_device,
+                    mesh_mapper=rep_,
+                )
+            _apf.CHUNK = (chunk_page_table, S0, start_t, pt_pad)
+        _apf.NOPAD_REAL = (
+            get_last_token + 32
+            if _apf.NOPAD
+            and S0 == 0
+            and chunk_page_table is None
+            and batch_size == 1
+            and isinstance(get_last_token, int)
+            and 0 <= get_last_token < seq_len
+            else None
         )
+        try:
+            # Forward through layers and head (shared with decode)
+            logits = self._forward_layers_and_head(
+                hidden_states=x,
+                rope_mats=rope_mats,
+                current_pos=None,  # No current_pos for prefill
+                page_table=page_table,
+                kv_cache=kv_cache,
+                get_last_token=get_last_token,
+                is_decode=False,
+                user_id=user_id,
+                batch_size=batch_size,
+                skip_lm_head=skip_lm_head,
+                page_tables_per_layer=page_tables_per_layer,
+            )
+        finally:
+            _apf_pt = _apf.CHUNK[3] if _apf.CHUNK is not None else None
+            _apf.CHUNK = None
+            _apf.NOPAD_REAL = None
+            if S0 > 0 and any(_apf.PCD.values()):
+                from loguru import logger as _lg
+
+                _lg.info(f"DFLASH_PCD S0 {S0} seq {seq_len}: {_apf.PCD}")
+            _apf.PCD.clear()
+            if S0 > 0:
+                rope_mats[0].deallocate(True)
+                rope_mats[1].deallocate(True)
+                if _apf_pt is not None:
+                    _apf_pt.deallocate(True)
+                for t in getattr(self, "_apc_fresh", None) or ():
+                    t.deallocate(True)
+                self._apc_fresh = None
 
         return logits
 
@@ -1639,6 +1751,13 @@ class Model:
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
 
+        # (a resumed prompt: ttnn_prefill_forward pads this table from the host copy, not by reading the device's back:
+        # that read waits for every queued device op and idles the device while the rest of the prefill is dispatched)
+        self._host_page_table = (
+            page_table
+            if (chunk_page_table is not None and page_table is not None and page_table.shape[0] == 1)
+            else None
+        )
         if chunk_page_table is not None:
             tt_chunk_page_table = ttnn.from_torch(
                 chunk_page_table, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
