@@ -47,6 +47,10 @@ void kernel_main() {
     const LocalCBInterface& k = get_local_cb_interface(d::KRING);
     const uint32_t ring = k.fifo_limit - k.fifo_size, slots = k.fifo_size / d::KVB;
     uint32_t seq = 0;  // blocks of this core before the current user
+    // units landed in the ring in this launch: the CB's counter has 16 bits, and the reads may be more than 32K units (60 blocks)
+    // behind the user looked at; between two looks it moves by a ring at most
+    uint32_t landed = 0;
+    uint16_t landed16 = 0;
     for (uint32_t l = 0; l < LAYERS; ++l) {
         d::mark_layer(l);
         ++n;
@@ -65,6 +69,9 @@ void kernel_main() {
         };
         while (q < NV || o < NV || li < NV || lo < NV) {
             invalidate_l1_cache();
+            const uint16_t now = static_cast<uint16_t>(*get_cb_tiles_received_ptr(d::KRING));
+            landed += static_cast<uint16_t>(now - landed16);
+            landed16 = now;
             if (q < NV) {
                 // the rows q .. e - 1 share their blocks; usually it is one row
                 const uint32_t e = d::unit_end(l, q), z = e - 1;
@@ -111,7 +118,7 @@ void kernel_main() {
                         }
                     }
                 } else if (cb_pages_reservable_at_back(d::MASK, 4) && cb_pages_reservable_at_back(d::T_TAIL, 1) &&
-                           static_cast<int16_t>(*get_cb_tiles_received_ptr(d::KRING) - (seq + nb) * (d::KVB / 64)) >= 0) {
+                           landed >= (seq + nb) * (d::KVB / 64)) {
                     // the tail block, the last of this core's, has landed (the ring may be shorter than the user's blocks)
                     const uint32_t blk = ring + (seq + nb - 1) % slots * d::KVB, t = pos % d::BLOCK;
                     const uint32_t p = at(pt)[q * PT_W + r.hi / d::SDPA];

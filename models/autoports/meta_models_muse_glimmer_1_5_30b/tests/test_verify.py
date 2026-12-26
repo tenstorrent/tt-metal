@@ -86,9 +86,9 @@ if __name__ == "__main__":
                 want[r] = alone(r // size, int(pos[r]))
             after = [(i, a + abs(n)) for i, (a, n) in enumerate(case)]; then = [alone(i, p) for i, p in after]
             v.set_table(t); wrong = logits(v, np.where(pos >= 0, (tok * 7 + 11) % 200000, 0), pos, list(lead)); x = logits(v, tok, pos, list(lead))
-            same = [bool(np.array_equal(x[k], want[r])) for k, r in enumerate(live)]; differs = any(np.array_equal(wrong[k], want[r]) for k, r in enumerate(live))
+            same = [bool(np.array_equal(x[r], want[r])) for r in live]; differs = any(np.array_equal(wrong[r], want[r]) for r in live)
             kept = [bool(np.array_equal(alone(i, p), y)) for (i, p), y in zip(after, then)]; good = all(same) and all(kept) and not differs; ok &= good
-            err = max(np.abs(x[k] - want[r]).max() for k, r in enumerate(live))
+            err = max(np.abs(x[r] - want[r]).max() for r in live)
             print(f"OUT long {case}: {'ok' if good else 'WRONG'}; equal rows {sum(same)}/{len(same)}, max difference {err:.2e}, next token from the stored KV equal {kept}", flush=True)
         for a in (4000, 32700, 131000, 1048000):
             for size in (16, 8, 4):
