@@ -1,0 +1,132 @@
+# Cascade attention measurements
+
+All times UTC, 26 December 2026. The parent report accounts for token costs and shared wall clock. Device work used committed snapshots from `job.py`. Some waiting intervals overlap evaluation harness preparation.
+
+## Decode
+
+The layer uses one 100-worker program with distributed RMSNorm, QKV projections, paged append, causal SDPA, output projection and TP sum. Eight query heads on each rank share one 128-wide KV head. Store K,V in BF16 for 512 bytes per position on each rank. Thus cached KV alone takes at least 32.768 µs at 32,768 tokens, 131.072 µs at 131,072 and 1048.576 µs at 1,048,576. Replication across pairs permits a local attention traversal. The one-rank synthetic test excludes the distributed projection reduction, compares all ranks independently, permutes physical pages, poisons uninitialized rows with NaNs and checks the appended KV rows exactly.
+
+| Item | Estimate h | Wall h | Outcome |
+|---|---:|---:|---|
+| Design and implement mixer and harness | 0.40 | 0.108 | 01:43:35–01:50:04, 0d0f9ac2ff2 and 6dd5c4640e8. |
+| Descriptor and dispatch buffer | 0.10 | 0.085 | 01:50:04–01:55:10. Set unpack modes as a descriptor property. Reserve 160 KiB extra dispatch space after 1,488-byte shortfall. 96b60aae0af passed first two tokens. |
+| FP32 RMSNorm | 0.08 | 0.035 | 01:55:10–01:57:17. Isolated drift by rounding sums and reciprocal on CPU. Layer 19 branch relative L2 0.038204 at ecc2a8f9246, 0.018495 at cac6c756c7c. |
+| NoC tree and long position tests | 0.15 | 0.215 | 01:57:17–02:10:13, including queue. The 8,192 position hung at the peer read barrier, logical column 6 waiting for 7. Query mesh coordinates in bed9b79e22f. Measured translated NoC0 x equal 1–7, 10–12, y equal 2–11. |
+
+At f7c125c738a all six checkpoint deltas passed at 128 positions. Relative L2 by layer 5/12/19/26/33/42 was 0.005819/0.017431/0.018495/0.007157/0.007052/0.008262. Shuffled synthetic B1 position 32,768 relative L2 0.001717, PCC 0.99999857. Last valid position 1,048,575 relative L2 0.001762. Worst across 11 positions 0.001821. At b917cb4ec5d B16 passed staggered positions through 65,535. Relative L2 at maximum position 32,768 was 0.001750, PCC 0.99999815.
+
+## Prefill mixer
+
+A writer stripes aligned cache appends or scatters half rows at unaligned offsets. A mesh-local barrier publishes completion before workers stream pages. K,V are read once for a query tile and a group of up to four heads. Retaining FP32 max, denominator and output avoids intermediate score and state rounding. Each traversal skips wholly future pages. Query groups at opposite ends of the sequence pair up to balance causal work. The FPU floor for length T at prefix S uses 4096 × (S × T + T × (T+1) / 2) useful FLOPs per rank. The 100-worker HiFi4 grid at 1350 MHz provides 138.24 TFLOP/s. The read floor accounts for this schedule's repeated KV page reads at 512 GB/s. Each group of H heads for query tile r, indexed from one, reads ceil((S+32r)/128) × 65536 bytes. Projection and TP costs are separate.
+
+| Prefix | Length | H | FPU µs | KV read µs |
+|---:|---:|---:|---:|---:|
+| 0 | 128 | 1 | 0.24 | 4.10 |
+| 0 | 1536 | 2 | 34.98 | 159.74 |
+| 0 | 4096 | 4 | 248.61 | 540.67 |
+| 32768 | 4096 | 4 | 4225.43 | 8929.28 |
+
+Initial implementation and tests estimated 0.45 h, actual 02:07:53–02:15:03 (0.119 h). 073db3b0545 failed JIT after the shared fabric acquired a BATCH_SIZE dependency. Specifying a full 32-row tile in 7258260c05b fixed it. The synthetic suite then passed at 26ab627b79b, but the CPU projection used BF16 weights with FP32 activations. Casting the checkpoint matrices in the test fixed that. All cases passed on 94bf0981630. Trace medians of three rounds of three launches at the four floor points above were 57.41, 616.71, 2745.11 and 40841.66 µs respectively. The long case samples 434 uniformly spaced query rows for a relative L2 of 0.001770. An unaligned start at 127 with 129 tokens and a start of 3141 with 31 tokens also passed. All checks verify exact cache writes and compare finite attention results to FP32 SDPA. With BF16 QKV from checkpoint projections and FP32 output projection and TP sum on CPU, layer 5/12/19/26/33/42 residual delta relative L2 was 0.003323/0.010109/0.008566/0.004804/0.004968/0.006291. Worst post-residual error was 0.005044.
+
+To support a single captured prompt tile, d8fbc8028b7 takes a valid length in metadata[0,2] when the live count is between one and 31. Estimated 0.06 h, actual 02:19:52–02:23:15 (0.056 h with queue). 1825ec5a843 passed all distinct tail lengths tested (1, 2, 3, 7, 15, 16, 17, 31) plus a full 32-row tile, T128 and checkpoint layers 5 and 19. These include starts and ends crossing page and tile boundaries.
+
+## Stage work
+
+Explicitly handle an append at exactly 1,048,576 cached tokens in the benchmark build only. The reader caps the DRAM table to its normal 32,768 bytes and synthesizes one private page index per user into spare space within CB30. This keeps the full shared read-only prefix intact. All users read their complete KV histories. The ordinary server stops at the configured maximum length.
+
+The profiler uses traced pairs of site 0 and 1 and reports median elapsed time in µs for five runs of ten trace launches, including output projection and TP. Writer cycle counts are separately sampled on the first 84 workers. B16 has a shared read-only prefix at 131,072 and 1,048,576, plus independent last pages. The 1,048,576 B1 case also uses a private last page. Context zero is a separate probe.
+
+| Context | B1 µs | B1 mixer cycles | B16 µs | B16 mixer cycles |
+|---:|---:|---:|---:|---:|
+| 0 | 148.765 | 53,496 | 654.895 | 515,822 |
+| 4,096 | 211.352 | 126,036 | 797.207 | 652,260 |
+| 32,768 | 291.278 | 210,347 | 1,818.882 | 2,005,604 |
+| 131,072 | 564.422 | 557,646 | 5,690.421 | 7,090,634 |
+| 1,048,576 | 2,953.291 | 3,692,617 | 42,375.878 | 55,675,080 |
+
+Profiling and full cache support estimated 0.2 h, actual 02:15:18–02:23:48 (0.142 h including queue). d4f23cf26ea imported a collective pool before its commit landed. After the shared import was resolved, 1821269a0b7 established the first B1 baseline. The table above uses d8fbc8028b7 B1 and 5554661e1f2 B16. This is a synthetic timing test. The separate shuffled page tests verify arithmetic and exact append.
+
+The B1 32,768 case traverses at most five 128-token pages per worker followed by up to six tree levels. Copying six FP32 tiles back to a fixed state bank on each transition costs up to 270,336 bytes of writes plus as many reads on the critical path. At 32 bytes/cycle per direction that alone is around 6 µs at 1350 MHz, with repeated CB waits and handshakes expected to bring potential savings to 10–20 µs. The alternating-bank implementation predicts the child state from its page and merge counts. Host enumeration verified every child for 1–8193 pages and batches 1–16. The first commit attempt hit a temporary git index lock. The normal commit succeeded when it cleared.
+
+Alternating bank estimate 0.1 h. Implementation 02:18:44–02:24:31 (0.096 h) overlapped full cache profiling. Verification ended 02:34:42 after queued jobs. d960d52aa06 retained accurate short attention and exact cache writes with all six checkpoint layers (ffbc7c94080) and B16 synthetic mixed positions (2969c9ae5ad). At 32,768 the B1 sampled mixer improved from 210,347 to 205,712 cycles (3.43 µs), less than expected. The full layer including concurrent projection changes improved to 270.129 µs. B16 sampled mixer at this position was nearly unchanged at 2,011,527 cycles. At 1,048,576 the B1 and B16 whole layers took 2,926 and 41,988 µs.
+
+To make the arithmetic identical across batch sizes, use the same reduction tree with up to 96 logical leaves. A physical core can reduce a power-of-two subtree locally, storing one pending left child at each of four levels. Host enumeration compared the entire reduction order and active bank mapping over 8193 page counts and every supported batch. Moving from 64 to 96 workers cuts the maximum pages per worker from five to three at B1 32,768, potentially saving two 14 µs page traversals at a cost of one extra tree level (about 10 µs). ff5a1b12012 passed all six real layers and 16 B16 synthetic positions from 0 to 65,535. Every first row matched solo bit for bit. Estimate 0.2 h, design and implementation 02:20:00–02:30:42 (0.178 h overlapping the prefill sweep), first verification ended 02:35:11.
+
+Before changing output transfer, the B1 Q-head broadcasts occupied about 22,250 cycles and the interval including the final barrier was over 400,000 cycles in the B16 position-zero probe. Each of 84 output workers needs 2,048 bytes per row. Per source the 172,032-byte transfer thus takes at least 5,376 cycles at 32 bytes/cycle, excluding NoC headers, issue overhead and contention. Direct consumer reads should recover order 10 µs at B1 and 200 µs at B16. The producer retains each output state through the closing barrier.
+
+## Long prefill probe
+
+With a single physically populated, shuffled 1,048,576-token cache on each chip, d88d2d81a38 yielded the following median µs per rank-local program including append, equivalent to the wall time for the four simultaneous ranks. Median of three individual trace replays. Four query rows spanning each chunk were checked against dense FP32 SDPA. Worst relative L2 0.00183 and exact agreement across replicated ranks. Estimated 0.17 h, preparation 02:27:25–02:29:34 (0.036 h), run 02:33:25–02:34:00 (0.010 h).
+
+| Chunk | Prefix 131,072 | Final chunk ending at 1,048,576 |
+|---:|---:|---:|
+| 32 | 13,555 | 107,884 |
+| 128 | 13,578 | 108,013 |
+| 512 | 51,948 | 413,776 |
+| 1024 | 87,386 | 696,766 |
+| 2048 | 97,070 | 774,578 |
+| 4096 | 155,159 | 1,216,703 |
+
+A 32-token tile has eight independent heads. Splitting each traversal among twelve workers uses 96 cores and still reads 8 × 512 MiB at the end of a full prompt, a nominal 8.39 ms floor. The measured 107.88 ms with eight workers suggests a 15–25 ms target allowing for DRAM saturation and state exchange. The first valid key for the earliest query must be available to each stripe. Cap the stripe count by this query's visible pages to avoid a local softmax of all negative infinities. Four query tiles at length 128 have 32 independently parallel heads and can use three stripes each.
+
+
+f4182fbdcfd cut T32 to 2,715.35 µs and 20,994.12 µs at the same two prefixes. T128 measured 10,484.45 µs and 83,280.82 µs. All synthetic cases, including unaligned starts, and checkpoint cases passed, with worst long sample relative L2 0.001794. Estimated 0.25 h, actual 02:27:50–02:32:05 (0.071 h), queued test 02:44:11–02:44:31.
+
+For T4096 at a long prefix the H4 schedule gives 256 tasks on 100 cores in three waves. The last wave has 56 tasks. A worker on the critical path computes 12 query-head tiles. Use all 110 cores and groups of five query-head tiles. This gives 205 tasks in two waves and 10 query-head tiles on the longest path. Since groups can span two neighboring query tiles, compute the causal mask for each tile and clip trailing writes. The upper bound on KV reads in the final chunk falls from 268.4 to 215.0 ms at 512 GB/s. Expect 12–17% lower mixer time for long prefixes. afe87a25b4c estimate 0.17 h, actual 02:42:15–02:46:14 (0.066 h).
+
+For T128 use four heads per traversal and twelve workers per query group when enough visible keys exist. This gives eight independent query groups instead of 32, reducing the read floor at the end of a 1M prompt from 33.55 to 8.39 ms. Grouping means each worker still processes the same number of query-head tiles at long prefixes. Estimated target 40 ms, with a possible penalty at short prefixes from reduced parallelism. d6abb321ef4 estimate 0.1 h, actual 02:46:14–02:47:09 (0.015 h).
+
+## Decode reductions and transfer
+
+64baacd2596 and 93f5dc614ae validated all six real checkpoint layers and a complete positional sweep including every one of the 16 rows against its solo counterpart at 0, 896, 4,096 and 32,768. All outputs matched solo bit for bit. Median traced µs by batch and context include the projections and TP. The transfer experiment is isolated by the writer's markers after reduction and before the output projection.
+
+| Context | 64baacd2596 B1 | 93f5dc614ae B1 | 64baacd2596 B16 | 93f5dc614ae B16 |
+|---:|---:|---:|---:|---:|
+| 0 | 139.993 | 167.308 | 534.718 | 230.277 |
+| 4,096 | 200.065 | 227.488 | 706.465 | 425.146 |
+| 32,768 | 262.433 | 290.711 | 1,706.948 | 1,659.256 |
+| 131,072 | 520.164 | 546.561 | 5,581.187 | 5,576.689 |
+| 1,048,576 | 2,851.944 | 2,875.674 | 41,990.178 | 42,029.110 |
+
+At B16 position zero, independent reads recovered 304.44 µs, above the estimated 200 µs. At B1 the sender bottleneck cost 27.3 µs instead of saving 10 µs. The measured final transfer and barrier interval grew from ~23,080 cycles to ~61,020. Keep independent reads for batched groups. Estimate 0.12 h, implementation including every-row test 02:33:49–02:35:55 (0.035 h), runs 02:45:37 and 02:46:42.
+
+At B1 test a compact broadcast. Each sender has eight contiguous rows of 32 bytes per half-tile. Replacing 64 independent 32-byte transfers by eight 256-byte transfers cuts header and instruction pressure. A local transpose plus one more barrier should take about 5,000–8,000 cycles compared to the previous 23,080. 796ff14e0be estimate 0.1 h, implementation 02:47:09–02:48:03 (0.015 h).
+
+A child merge costs about 11,000 cycles on an unblocked level. Keeping both children and both FP32 scale factors in four DEST tiles, working only on the upper two faces and packing each output once saves five intermediate packs and reloads per level. Estimate 6,000–9,000 cycles per level for a B1 gain of 15–30 µs across seven levels. 8adff8f53a7 estimate 0.12 h, implementation 02:48:03–02:48:26 (0.006 h).
+
+796ff14e0be at 02:56:49 passed all six checkpoint deltas and all 16 synthetic rows at the four positions. The compact solo broadcast and local transpose took 7,574 cycles after the pre-transfer barrier (805 cycles), close to the predicted range. B1 at 0, 4,096 and 32,768 took 128.213, 187.773 and 251.691 µs, 11–12 µs less than the original broadcast. B16 at the same positions took 229.618, 428.801 and 1657.110 µs.
+
+### Grouped prompt measurements
+
+afe87a25b4c ran at 02:55:17 for 24 s. T4096 over 110 cores yielded 2.276 ms, 128.714 ms and 1008.805 ms at prefixes 0, 131,072 and 1,044,480. Improvement was 17.1%, 17.0% and 17.1%. This includes paged append. Sampled relative L2 was 0.001702, 0.001756 and 0.001788. A start at 127 took 2.451 ms and gave 0.001758. At the last chunk the grid's 152.064 TFLOP/s HiFi4 peak implies a useful matmul floor of 115.46 ms and utilization of about 11.4%. Linear interpolation over 256 chunks projects about 776 s in the six mixers combined, excluding projections.
+
+d6abb321ef4 ran at 02:56:21 for 16 s. T128 dropped to 4.679 ms at 131,072 and 34.424 ms on the last chunk at 1M. The latter improved by 58.7%. At 0, 127, 255, 511, 1,024, 2,048, 8,192 and 32,768 the median µs were 88.4, 147.1, 182.4, 223.9, 234.4, 306.8, 538.0 and 1343.0. This costs 25 µs per layer at a cold start compared with 63.4 µs on afe87a25b4c. At 1M the useful matmul floor is 3.98 ms. Overall a linear traversal would take about 850 s in the six mixers alone if using 128-token chunks all the way. All real and synthetic tests passed.
+
+## NoC and memory probes
+
+The balanced-tree B1 leader completed 86 pages at about 18,100 cycles per page at 1M, yet the slowest worker held up the merge until about 41,000 cycles per page. The 96-worker read-only floor is 16,589 cycles per 64 KiB page. At B16 the measured 42 ms is 2.5 times the nominal 16.78 ms KV read floor. In f251c5f6784, each reader samples cycles in issuing and waiting for page reads separately from cycles blocked on a full buffer, omitting initial double-buffer priming and the irregular tail page. Counters use the spare columns of CB36 and only exist when profiling. Estimate 0.06 h, implementation 02:50:58–02:51:58 (0.017 h).
+
+At 03:00:11, 018aeec8946 measured the paired FP32 merge above. A single unblocked merge took 7,490 cycles. At 32,768 the mixer dropped from 168,950 to 142,516 cycles, a 19.58 µs saving. Whole-layer µs at 0, 4,096, 32,768 went to 125.41, 165.33 and 225.71 at B1. At B16 they went to 227.76, 408.08 and 1,620.74. All six real layers and every staggered row against solo passed on this version.
+
+At 03:01:51, f251c5f6784 used the original NoC1 reader and NoC0 writer. Traces omitted counters during measurement. The subsequent sampled program recorded these medians across workers that processed at least one additional full page after the first two. The two cycle columns give cumulative counts per worker divided by its number of sampled pages, then separate medians across workers. The maximum is a single full-page read, including waits on the NoC.
+
+| Batch | Context | µs | Read cycles/page | Free-buffer wait cycles/page | Max read |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 32,768 | 232.400 | 29,446 | 36,110 | 41,274 |
+| 1 | 131,072 | 486.004 | 29,435 | 9,724 | 168,282 |
+| 1 | 1,048,576 | 2,848.316 | 24,426 | 4,455 | 394,199 |
+| 16 | 32,768 | 1,621.768 | 24,144 | 5,071 | 275,387 |
+| 16 | 131,072 | 5,602.922 | 24,896 | 3,785 | 337,978 |
+| 16 | 1,048,576 | 42,058.143 | 24,449 | 3,586 | 357,754 |
+
+Projection microbenchmarks at 3889d169879 and related probes showed NoC0 faster at reading matrices. With similar speedups on KV, a T32 prompt tile at 1M could approach 14 ms from 21 ms and the 42 ms decode layer could approach 28 ms. T128 and larger tiles have more independent work per read so expect much less benefit there. NoC0 prompt reader 40b26ce1e9f estimated 0.05 h, 02:57:14–02:58:35 (0.023 h including formatting and waiting). Use 19b11b65167 for B1 and B16 decode with the new direction.
+
+## Persistent 1024-token prompt
+
+A 1024-token program can match T128 arithmetic by using eight successive waves of the T128 stripe assignment, with all eight traversals per worker sharing metadata and setup. Each parent acknowledges a read of its child's entire partial state via a separate L1 semaphore. The child recycles its state only once this arrives. With the measured T128 4.679 and 34.424 ms at the long prefixes, estimate 37 and 275 ms for T1024 against the former 87 and 697 ms. Estimate 0.18 h, implementation 02:59:50–03:03:03 (0.054 h with lock contention). Host scheduling checks covered every length 1 through 4096 and the physical worker boundaries. A git index lock conflict occurred during a commit race. The same operation succeeded after the lock cleared.
+
+The a0488d6c856 T1024 test ran at 03:10:52 for 22 s. At starting positions 0, 127, 128, 4096 and 32768, a full T1024 dispatch gave exactly the same 1024 rows on all four ranks as eight T128 dispatches. The two independent KV caches also matched at every position. Measured medians in ms were 1.012, 1.456, 1.141, 2.562 and 10.009. At 131,072 and the last 1024 rows of a 1M prompt the medians were 35.637 and 274.432 ms, respectively. Worst-case T1024 linear interpolation predicts 846 s across the six mixers for one full 1M prompt, excluding projections. T32 at both long positions improved to 2.137 and 16.300 ms on NoC0. T128 measured 4.674 and 34.535 ms. The test process closed all devices and exited zero. The post-run allocation check timed out on the Slurm controller. Further device launches require the runner's ordinary allocation check.
+
+The 19b11b65167 NoC0 decode test passed shuffled mixed histories and real layer 19 but the profile import referred to a CLI-only variable. The direct CLI accepts the same arguments, and 868fae303a3 fixes the import.
+
+For batched decode, 16 independent producers and 84 consumers had issued 86,016 unicast reads of 32 bytes each. The measured transfer was about 96,000 cycles. In 098b8416db0, 64 workers each own 16 columns. Collect 1024 half-rows into 64 strips in temporary L1, then issue 5,376 contiguous unicast writes. At 512 bytes per strip and 32 bytes/cycle the sender and destination payload floors are 1,344 and 1,024 cycles. Allowing for NoC contention, headers and issue, expect 15–25k cycles. Estimate 0.1 h, design and script 02:53:32–02:54:16, commit 03:04:52–03:05:28 (0.022 h total).
