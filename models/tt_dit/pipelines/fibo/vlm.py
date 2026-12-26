@@ -170,7 +170,7 @@ class Vlm:
         if self._edit:
             # FIBO-edit-vlm ends texture descriptions with this.
             text = text.replace(_TEXTURE_END, "")
-        caption = clean(text)
+        caption = clean(text, edit=self._edit)
         return json.dumps(caption, separators=(",", ":")) if caption is not None else text.strip()
 
     def generate_raw(
@@ -316,11 +316,20 @@ class Vlm:
         )
 
 
-def clean(text: str) -> dict[str, Any] | None:
+def clean(text: str, *, edit: bool = False) -> dict[str, Any] | None:
     """Reduces generated output to the fields FIBO takes, or None when it is not in the expected format."""
     try:
         record = json.loads(text)
-        caption = _drop_empty({field: record[field] for field in _FIELDS if field in record})
+        caption = {field: record[field] for field in _FIELDS if field in record}
+        if edit:
+            # The edit VLM can emit JSON-encoded fields.
+            for field, value in caption.items():
+                if isinstance(value, str):
+                    try:
+                        caption[field] = json.loads(value)
+                    except json.JSONDecodeError:
+                        pass
+        caption = _drop_empty(caption)
 
         scores = {name: _level(record[key], thresholds) for key, name, thresholds in _SCORES if key in record}
         if scores:
