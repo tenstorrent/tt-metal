@@ -237,6 +237,17 @@ pf-rel (80ce3b1addd) = today's build + empty lists + B + bfp8 outputs. P_OUT16=1
 Expected: bits equal; empty lists and B 4.6 ms on a first chunk, 7 at 32K; bfp8 4.8 to 4.9 ms, so just under its limit.
 The build of record until all of that is there is today's.
 
+**Outcome 1, 22:00Z (p_len_now2 against p_rel_same2 with P_OUT16=1, one opening each):** all 19 logits checksums that both have are the same, and so is the KL of every position of
+own_swe32k 32,768 and own_bio 512. Empty lists and B change no bit. They gain less than the 3 ms a chunk that were asked for, so **alone they stay out**; the whole branch hangs on bfp8.
+
+| Prompt | Today, s | Empty lists + B, s | Gain, ms a 2048 chunk |
+|---|---|---|---|
+| 4096 (long32k) | 0.547 | 0.548 | -0.5 |
+| 32,768 (own_swe32k) | 5.013 | 4.979 | 2.2 |
+| 32,769 (long32k) | 5.053 | 5.025 | 1.8 |
+| 32,769 (random tokens) | 5.188 | 5.177 | 0.7 |
+| 131,072 (long32k repeated) | 24.456 | 24.353 | 1.6 |
+
 ### Plan for long prompts, 27.12. 05:00Z to 22:00Z (written 26.12. 21:55Z, on paper; main picks at 01:00Z)
 
 **In short.** Build the sparse attention first (P5: scores, then hand-over with the exponentials beside the FPU), the boundary beside both shuffles at the same time (P4).
