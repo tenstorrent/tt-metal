@@ -268,7 +268,7 @@ Local differences include the seeded subset, a single trial, the mini-swe-agent 
 | 8 | pytorch-model-recovery | Timeout, miss | 1/5 | 938.21 s | Missing model.pt, including in inference and loss tests. |
 | 9 | torch-pipeline-parallelism | Timeout, miss | 0/4 | 955.92 s | Missing pipeline_parallel.py. Last 16 logged commands included dependency installation. |
 
-The run took 3,649.395 s (1.014 h). It began at 10:00:10 UTC. The longest task's 3,600 s limit and a verifier allowance of 60 s implied 1.017 h. The next suite launched at 11:01:02. The server processed 258 requests, 12,581,847 prompt tokens and 534,176 generated tokens in the measured window. Of these, 11,948,672 (94.97%) prompt tokens came from cache. Submitted new prompt tokens were exactly 633,175. The server recorded no preemptions, length stops or generation errors. Mean TTFT was 1,043.99 ms. Throughput was 44.25 tokens/s per active user by inverse mean ITL and 146.37 total / 36.59 per configured user over the wall interval.
+The run took 3,649.395 s (1.014 h). It began at 10:00:10 UTC. The original four-slot estimate was 0.42–1.00 h. The longest task reached its 3,600 s deadline and took about another 49 s for setup and verification. The next suite launched at 11:01:02. The server processed 258 requests, 12,581,847 prompt tokens and 534,176 generated tokens in the measured window. Of these, 11,948,672 (94.97%) prompt tokens came from cache. Submitted new prompt tokens were exactly 633,175. The server recorded no preemptions, length stops or generation errors. Mean TTFT was 1,043.99 ms. Throughput was 44.25 tokens/s per active user by inverse mean ITL and 146.37 total / 36.59 per configured user over the wall interval.
 
 Of 257 task rows in the relay log, 251 include usage. The six others correspond to tasks 0, 2, 4, 6, 8 and 9 whose agents reached their deadlines while waiting for replies. Each request returned HTTP 200, but the downstream socket had closed. The original relay recorded six BrokenPipe errors before copying those replies to disk. One additional task 3 request was still running in the final server snapshot. The client log therefore records 405,138 generated tokens, 129,038 fewer than the server (111.02 total / 27.75 per configured user over wall time). Between the final Terminal snapshot and the initial τ³ snapshot, server counters rose 60 generated tokens, of which eight were the probe. Zero requests remained active when τ³ measurement began.
 
@@ -287,3 +287,79 @@ From the checkout root, run `HF_HUB_OFFLINE=1 python models/autoports/nemotron_c
 | 617 | Simulated user | Task 8 cap | 4,579 | 4,808 | 65,536 |
 
 The controls and cases require a recorded same-speaker prior thought. For the separate HTTP probe, `tau_probe.py` uses the first natural stop with no content or tool call per task and speaker. On each prompt replay the original history or restore the speaker's own earlier reasoning. Match task, speaker, system prompt and transcript, including function name, call ID and argument bytes. Ignore a duplicate top-level call name only if it equals the nested function name. A history restart clears the previous session. Each speaker receives only their own private reasoning history. Compare user temperatures 0 and 1, agent temperature 1 and top-p 0.95. Keep thinking enabled on every request. Test the capped simulated-user prompts separately at 1 with restored history. No scored verifier reads these probes.
+
+## τ³ v1.0.1 on d6654d01b53
+
+The original rollout on all 20 frozen tasks is **incomplete**. The simulator exhausted its stock retries on every task without a reward. An accuracy estimate, a 95% score interval and a difference to the 72.9% card reference are undefined for this run. There is no pass threshold. The error classification reflects the stock tau2-bench terminal status. It does not indicate a device or network failure.
+
+The run used the text suite and stock orchestrator across six concurrent task workers. Cascade 3 served both agent and simulated user. Both retained default thinking. The agent used temperature 1 and the simulated user used temperature 0. No task reached the configured local assertion judge, which also used Cascade 3 at temperature 0. Differences from the card include the sampled tasks, a single rollout per task, this specific agent and simulated-user pairing, stock retry settings, turn and time caps, and locally chosen user and judge temperatures. The card gives no matching simulator details.
+
+For each of the original trials, the client reported that UserMessage or AssistantMessage needed content or tool calls. The pinned client reattempted each task three times. The sequence column identifies the invalid reply in order across these four attempts. U means simulated user and A means agent. The two count columns show one-token empty stops / longer stops without a usable response / length stops. Elapsed seconds include the original retries. Indices map to the exact IDs in `tau/run.json`.
+
+| Index | Domain | Seconds | Replies | Generated | U counts | A counts | Sequence |
+|---:|---|---:|---:|---:|---|---|---|
+| 0 | airline | 52.6 | 12 | 2,008 | 4/0/0 | 0/0/0 | UUUU |
+| 1 | airline | 644.3 | 47 | 31,646 | 2/0/0 | 2/0/0 | AUUA |
+| 2 | airline | 440.4 | 54 | 21,352 | 2/0/0 | 1/1/0 | AAUU |
+| 3 | airline | 581.1 | 56 | 28,595 | 1/0/0 | 3/0/0 | UAAA |
+| 4 | retail | 2813.3 | 50 | 164,624 | 0/2/2 | 0/0/0 | UUUU |
+| 5 | retail | 72.5 | 12 | 2,956 | 4/0/0 | 0/0/0 | UUUU |
+| 6 | retail | 20.4 | 12 | 532 | 4/0/0 | 0/0/0 | UUUU |
+| 7 | retail | 36.3 | 12 | 1,428 | 4/0/0 | 0/0/0 | UUUU |
+| 8 | retail | 3415.6 | 44 | 281,272 | 0/0/4 | 0/0/0 | UUUU |
+| 9 | retail | 34.2 | 12 | 1,384 | 4/0/0 | 0/0/0 | UUUU |
+| 10 | retail | 47.4 | 16 | 2,004 | 0/0/0 | 4/0/0 | AAAA |
+| 11 | retail | 60.4 | 24 | 2,624 | 4/0/0 | 0/0/0 | UUUU |
+| 12 | telecom | 176.1 | 41 | 8,400 | 1/0/0 | 0/3/0 | UAAA |
+| 13 | telecom | 146.5 | 40 | 6,913 | 0/0/0 | 3/1/0 | AAAA |
+| 14 | telecom | 301.6 | 42 | 14,330 | 3/0/0 | 0/1/0 | AUUU |
+| 15 | telecom | 61.9 | 20 | 2,508 | 0/0/0 | 0/4/0 | AAAA |
+| 16 | telecom | 166.7 | 61 | 7,420 | 0/0/0 | 3/1/0 | AAAA |
+| 17 | telecom | 226.3 | 51 | 11,007 | 3/0/0 | 0/1/0 | AUUU |
+| 18 | telecom | 103.1 | 24 | 4,448 | 4/0/0 | 0/0/0 | UUUU |
+| 19 | telecom | 126.8 | 46 | 6,520 | 0/0/0 | 3/1/0 | AAAA |
+
+At each invalid request the client omitted a recoverable same-speaker prior thought. With the unmodified card template this renders an empty pair of thinking tags in the corresponding earlier assistant turn. All fresh calls still received the opening thinking tag. This association motivated the separate replay measurements above.
+
+The original cap cases occurred in the simulated user at retail indices 4 and 8. Both reached 65,536 tokens of reasoning without an answer or tool call. For each task the request and response message were byte-equivalent across all matching capped retries. The last 90 characters occurred 435 and 121 times, respectively. The final 62,112 retokenized IDs at index 8 had a period of 520 tokens. The simulator could not use the result. We preserved the limits, retry policy, verifier and complete results.
+
+The natural-stop probe design, exact-history check and command preparation ran 11:01:55–11:05:35, estimate 0.12 h and elapsed 0.061 h. The second matcher handles a duplicate function name in tau2 transcripts. Checked 720 tool calls, with exact duplicated names in every case. The update ran 11:10:44–11:12:10, estimate 0.05 h and elapsed 0.024 h. The first two submissions spent 0.104 and 0.228 h waiting for the same lock and were replaced before dispatch. Separating the capped and natural-stop probes and preparing the CPU inputs took 11:24:25–11:25:52 and 11:32:37–11:34:12, estimate 0.10 h and elapsed 0.051 h. The CPU fixture from the committed program matched the original fixture byte for byte.
+
+There were 59 one-token stops, 15 longer stops with reasoning alone and 6 capped thinking turns. All 80 invalid replies could be matched to previous same-speaker reasoning. Three additional reasoning strings at indices 371, 438 and 519 on telecom task 14 each began with two U+FFFD replacement characters. All three strings were identical, with 651 characters and a valid tool call. The raw IDs of those responses are unavailable. A count of U+FFFD cannot establish whether the source was sampling or text decoding. No stock retry, time cap or guard was changed on this run. Replaying the user prompts is a diagnostic separate from the original failed attempt.
+
+## Long evaluation service measurements on d6654d01b53
+
+The server exited cleanly at 11:59:21 UTC after writing all timestamps. Combined wall time was 21,146.013 s (5.874 h), including server startup, three suites, shutdown and log processing. The launcher returned 1 because τ³ was incomplete. The τ³ estimate of 0.25–0.58 h assumed 7,000–15,000 generated tokens per task. It took 0.969 h because the failed attempts consumed 601,971 generated tokens. The other two suites' scores, deadlines and verifier outcomes are unchanged.
+
+| Metric | SWE Pro V1 | Terminal-Bench 2.1 | τ³ incomplete |
+|---|---:|---:|---:|
+| Seconds including tools and verifiers | 13,852.155 | 3,649.395 | 3,488.615 |
+| Configured workers | 6 | 4 | 6 |
+| Server generated | 2,115,645 | 534,176 | 601,971 |
+| Logged response generated | 2,115,645 | 405,138 | 601,971 |
+| Served output tokens/s over wall, total / worker | 152.73 / 25.46 | 146.37 / 36.59 | 172.55 / 28.76 |
+| Active output tokens/s, total / user | 168.37 / 31.71 | 149.93 / 44.25 | 176.03 / 65.19 |
+| Mean TTFT ms | 1,015.47 | 1,043.99 | 210.58 |
+| Host sampled decode steps | 0/446,910 | 0/173,367 | 0/285,158 |
+| Host sampled prompt draws | 0/2,580 | 0/258 | 0/676 |
+| Cached tokens / total prompt | 216,993,920 / 221,083,703 | 11,948,672 / 12,581,847 | 3,881,600 / 4,188,145 |
+| Submitted prompt tokens | 4,089,783 | 633,175 | 306,545 |
+| Excess submissions / generated history replayed | 0 / 0 | 0 / 0 | 0 / 0 |
+| Logged multi-chunk requests / chunks | 1,104 / 3,939 | 145 / 605 | 57 / 224 |
+| Logged chunk tokens | 3,333,598 | 532,645 | 199,986 |
+| Repeated or uncovered logged chunk tokens | 0 | 0 | 0 |
+| Preemptions | 0 | 0 | 0 |
+| Prompt intervals | 5,289 | 752 | 832 |
+| Prefill seconds | 1,410.797 | 190.069 | 90.424 |
+| Decode seconds | 12,517.671 | 3,558.421 | 3,412.090 |
+| Overlap seconds | 675.553 | 116.776 | 31.537 |
+| Active union seconds | 13,252.915 | 3,631.713 | 3,470.978 |
+| Wall seconds outside observed intervals | 599.240 | 17.682 | 17.637 |
+| Prefill fraction of prefill plus decode | 10.13% | 5.07% | 2.58% |
+| Prefill fraction of active union | 10.65% | 5.23% | 2.61% |
+| Mean exposed host gap ms | 0.07265 | 0.01627 | 0.01324 |
+| Overlapping / uninterrupted step pairs | 431,487 / 441,648 | 171,400 / 172,636 | 282,377 / 284,326 |
+
+Each suite's `accounting.json` contains its trace statistics. `traffic_audit.json` compares the original server and relay counters. The wall rates use server outputs, and per-slot rates divide by configured workers. Active total rate uses inter-token samples divided by decode interval union plus uncovered gaps. Active per-user rate uses inverse mean vLLM ITL across requests. Timing intervals reflect host-visible submission through ready or completion markers, including queue waits and delayed observation. Simultaneous phases overlap, so both the prefill fraction with overlap counted twice and its share of the union appear above. No decode step lacks a ready event.
+
+Terminal had one unfinished request at the boundary. The server counted 173,367 steps, two more than those starting inside the timing window. Its completed-request KV metric recorded 610,211 new tokens, 22,964 fewer than the 633,175 actually submitted. The six detached requests left 10,611 decode steps with five active rows despite four workers. Terminal's chunk records include only requests with logged usage. The other two suites matched step counts, server and client traffic and observed cache use exactly.
