@@ -69,7 +69,7 @@ A user's arithmetic is that of a job alone, so rows and neighbours cannot matter
 Time: head about 20 us, 16 jobs of about 28 us (one-user block at position 4095: input to columns sent), tail about 62 us (window layer:
 o to next input): **about 530 us per item**, 6.4 ms per step for 12.
 
-**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; switched on with `sparse=2` or `HY41_SPARSE=2`). Selection is the block
+**Second version: all users at once** (`u_dsa.hpp`, `u_att_*.hpp`; off by default, on with `sparse=2` or `HY41_SPARSE=2`). Selection is the block
 `v_*` (below). Behind it user core u attends for user u: the list is made there, and in a sparse item the core has 900 KB of L1 to spare. What goes round
 between the chips, every packet with the item's number as its last word, so nobody counts and no lane RISC has to hand things out:
 
@@ -79,13 +79,37 @@ between the chips, every packet with the item's number as its last word, so nobo
 | query on the latents, 8 of 32 heads | 3 packets of 3 KB, to all | |
 | sums of the 32 heads, 8 for each chip, and divisors | 2 packets of 4.3 KB to each | 209 KB per lane: about 13 us if all users send at once |
 
-- latents: 32 tokens are a unit, a chip's share is about 16 units, 4,600 reads of 128 B, half on each data-movement RISC: 24 us at 14 cycles a read;
-- products at HiFi3, 8 units at once: 18 tiles per unit for the scores, 17 for the sums and the divisor, about 27 us, one batch behind the reads;
+- latents: a group (4 tokens, 36 pieces of 128 B in a row) is one read of 4.6 KB into a staging slot; writes inside the core put the pieces into the
+  tiles. 8 groups are a unit, 7 units a batch; two batches and four staging slots of 4 groups fill 590 KB. Both RISCs read, from the two ends of a
+  batch: one starts when the list is there, the other fills its waits for the query with it;
+- products at HiFi3, up to 7 units at once: 18 tiles per unit for the scores, 17 for the sums and the divisor, 14.5 us per full batch (measured);
+- more than 112 groups on a chip (from 2048 tokens on always, 146 the most seen in the goldens): a third batch, read while the second is computed;
 - the owner chip's user core adds the four chips' sums in order, divides, and writes the user's row to the W cores. Their tail is that of a window layer;
-- a longer list (nothing balances the chips) goes through two buffers of 8 units, sums kept in L1 as fp32;
 - order of all sums: the user's list, then the chips. Rows and neighbours cannot matter.
-Estimated: query 20, selection 18 / 39 / 114 at 4K / 32K / 128K (measured alone), latents and attention 40, exchange 13, tail 62: **about 155 / 175 / 250 us per item**.
-Earlier plan, dropped: two cores per user for the attention. It would save about 15 us per item, 0.2 ms per step; still open.
+
+Measured, layer 5 alone, items chained, last core, us after the item's input (tests/test_dec16.py 5 attn 5 [mixed4k], commit 3de1564990d):
+
+| | 600-2000 tokens, nothing to select | 600-4096 tokens |
+|---|---|---|
+| own query at the user cores | 28 | 27 |
+| query of all chips | 40 | 40 |
+| list complete | 3 | 47 |
+| first batch computed | 58 | 82 |
+| last batch computed | 77 | 105 |
+| o at the W cores | 92 | 120 |
+| next item's input sent | 142 | 172 |
+| **time per item** (mean of three chained) | **164** | **183** |
+| first form: 36 reads of 128 B per group, half of them only behind the query | 296 | 281 |
+
+What small reads cost: a read of 128 B took 28 ns and more instead of the 10 ns of its issue, because each waits in the bank's queue behind 16 KB reads of
+the weights, and they held up the W cores' writes too (query of the chip at the user cores 75 us instead of 28). Rule: next to the weights' stream ask a
+bank for few large pieces.
+
+Two errors on the way. (1) The two RISCs of a user core could disagree about the last batch if a list ended exactly with one: the core then hung. Now both
+look at the next batch's first group; 60,000 random cases of a host model agree. (2) The selection's K-core kernel ran over its stack into its own notes: a
+data-movement RISC has 8 KB for firmware, static data and stack. `work/stk.sh` compares room and frames of the binaries after a build.
+
+Dropped: two cores per user for the attention (about 15 us per item, 0.2 ms per step); still open.
 
 Code space of the W cores: 63.8 of 70.7 KB with the sparse kind, since all plain products share one function (`mm_any`, 12.7 KB less;
 it needs `noclone`, else the compiler makes a copy per shape). L1 of the first 16 K cores: the sparse block keeps the one-user map's
@@ -114,7 +138,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Experts dealt by rank in the union, exact sums, reads start before the weights | 0.7 | 0.6 | 37 us per MoE item (1.5 ms per step): spread of the readers' ends 53-105 us, head 6 us | spread 1.5 us, head 30 -> 23.7 us, 1.96 us per expert (DRAM 1.944) |
 | Window attention: query norm as a factor of the scores' exponent, results streamed to the owners, four units scored at once | 0.5 | 0.6 | about 29 us per item | 120 -> 98-102 us alone; layers 2-4 chained 528 -> 492 us per layer at 156 experts (DRAM 316 of it) |
 | Sparse attention, first version: jobs on the one-user kernels, W and lane edges, class SixteenUsers, test of whole steps | 2.5 | 1.5 | 530 us per item | whole step passes on 42 layers: 4105 steps, 12559 of 12559 compared rows bit for bit equal in other rows and slots; KL as with one user (3931465b735). 24.0 ms per step to 600 tokens, 26.4 ms to 4096, but with only 4 different texts |
-| Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 0.4 so far | 530 -> 155-250 us per item, 4.5 ms per step at 4K | compiles, not yet run |
+| Sparse attention, second version: attention on the user cores, exchanges, integration of the selection | 2 | 2.5, a good half of it waiting for the boards | 530 -> 155-250 us per item, 4.5 ms per step at 4K | layer 5: 164 us without, 183 us with selection at 4K; first form 296 / 281 us. 42 layers over 600 positions pass with the first form: 24.0 -> 21.7 ms per step (copies of 4 texts). Whole step with the final form: queued |
 
 ## Where the time goes (one item of its kind at a time, us after the input reaches the W cores)
 The experts are read and multiplied at 2.02 us each (DRAM 1.94), so what counts is the time from the last expert of a layer to the
