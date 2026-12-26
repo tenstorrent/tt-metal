@@ -22,7 +22,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
 
-_EDGES = (0, 512, 2048, 8192, 12288, 24576, 31744, 49152, 81920, 122880, 159744, 253952, 1 << 21)
+_EDGES = (0, 512, 2048, 8192, 12288, 24576, 31744, 49152, 81920, 122880, 159744, 253952, 327680, 458752, 1 << 21)
 BUCKETS = tuple(zip(_EDGES, _EDGES[1:]))
 
 

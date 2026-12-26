@@ -81,8 +81,14 @@ def evaluate(spec, texts, refs, W, dtype):
     cast = (lambda w: w.bfloat16()) if dtype == "bf16" else (lambda w: w)
     kvf = (lambda c, x: quantize(x, kv[c] + "/in") if c in kv else x) if kv else None
     tf = lambda layer, s, w: cast(quantize(w, pick(layer, s), layer, s))
-    hs = ref.run_layerwise([t["ids"] for t in texts], W, transform=tf, kv_transform=kvf)
-    nw, head = W.final_norm(), cast(quantize(W.lm_head(), pick(-1, "lm_head"), -1, "lm_head"))
+    fold = any(
+        pick(i, s) for i in range(ref.CFG.n_layers) for s in ref.MATMULS
+    )  # as the device packs: gains folded in, then rounded
+    hs = ref.run_layerwise([t["ids"] for t in texts], W, transform=tf, fold=fold, kv_transform=kvf)
+    nw, head = W.final_norm(), W.lm_head()
+    if fold:
+        nw, head = torch.ones_like(nw), head * nw[None]
+    head = cast(quantize(head, pick(-1, "lm_head"), -1, "lm_head"))
     out = {}
     for t, h, r in zip(texts, hs, refs):
         parts = []
@@ -130,7 +136,14 @@ def main():
             report(res)
         s = summary({k: torch.cat([m[k] for m in res.values()]) for k in ("kl", "top1", "gain")})
         s |= dict(
-            name=name, spec=spec, mats=a.mats, tokens=a.tokens, set=a.set, texts=a.texts, secs=round(time.time() - t)
+            name=name,
+            spec=spec,
+            mats=a.mats,
+            tokens=a.tokens,
+            folded=True,
+            set=a.set,
+            texts=a.texts,
+            secs=round(time.time() - t),
         )
         s["per_text"] = {n: summary(m) for n, m in res.items()}
         (WORK / "quant_kl").mkdir(exist_ok=True)

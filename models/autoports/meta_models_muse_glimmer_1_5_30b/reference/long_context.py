@@ -133,7 +133,7 @@ def run_prefix(ids, pos, W, d):
             str(d / f"kv_{i:02d}.safetensors"),
         )
         print(f"layer {i}: {time.time() - t:.0f} s", flush=True)
-        if (i + 1) % 8 == 0:
+        if i % 4 == 3 and i + 1 < ref.CFG.n_layers:
             torch.save(x, d / f"hidden_{i + 1:02d}.pt")
             for c in ck:
                 c.unlink()

@@ -7,6 +7,9 @@ W [out, in] (HF). Input features are quantized one after the other; the rounding
 not yet quantized features with the calibration inputs' second moment H = X^T X. Each step rounds W[:, j] with ordinary
 bfp blocks of 16 along out, so the result is a plain bfp tensor: packing it again changes nothing, and the device
 runs it at the same speed.
+
+The weights are rounded in the form the device stores (model.fold_gains, lm_head * final norm gain): the files hold folded
+weights, HF orientation [out, in]. Use them without the gains, and pack them as they are.
 """
 
 import argparse
@@ -114,8 +117,8 @@ def main():
             if "lm_head" not in want:
                 break
             nw = W.final_norm()
-            X = torch.cat([ref.rms(x, ref.CFG.eps) * nw for x in xs])
-            q = gptq(W.lm_head(), inv_chol(X.T @ X, a.damp), a.bits, mse=a.bits == 3)
+            X = torch.cat([ref.rms(x, ref.CFG.eps) for x in xs])
+            q = gptq(W.lm_head() * nw[None], inv_chol(X.T @ X, a.damp), a.bits, mse=a.bits == 3)
             save_file({"lm_head": q.bfloat16()}, str(out / "lm_head.safetensors"))
             break
         w = W.layer(i)
@@ -123,9 +126,12 @@ def main():
         for j, x in enumerate(xs):
             tap = {}
             xs[j], _ = ref.decoder_layer(x, w, i, tap=tap)
+            tap["attn_norm"] = ref.rms(tap["input"], ref.CFG.eps)  # inputs of the folded weights: before the gain
+            tap["ffn_norm"] = ref.rms(tap["resid_mid"], ref.CFG.eps)
             for key in {INPUT_OF[s] for s in want if s in INPUT_OF}:
                 h = ref.matmul_t(tap[key].T, tap[key].T)
                 H[key] = H[key].add_(h) if key in H else h
+        ref.fold_gains(w)
         t1, U, res = time.time(), {}, {}
         for s, key in INPUT_OF.items():
             if s not in want:

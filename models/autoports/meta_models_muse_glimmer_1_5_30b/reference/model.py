@@ -16,11 +16,15 @@ Attention sees, for the token at absolute position i:
   (HF: ``kv_idx > q_idx - sliding_window`` and ``kv_idx <= q_idx``).
 """
 
+import ctypes
 import glob
+import hashlib
 import json
 import os
+import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 from safetensors import safe_open
@@ -29,6 +33,8 @@ HF_HOME = os.environ.get("HF_HOME", "/home/ttuser/bringup-muse-opus56/hf")
 
 
 THREADS = int(os.environ.get("REF_THREADS", 6))  # leaves cores to the server and the evals
+
+BUILD = Path("/home/ttuser/bringup-muse-opus56/work/ref/build")  # compiled attn.cpp
 
 
 def snapshot_dir():
@@ -94,9 +100,11 @@ class Weights:
             self.files[f] = safe_open(f"{self.path}/{f}", "pt")
         return self.files[f].get_tensor(name).to(dtype or self.dtype)
 
-    def layer(self, i, transform=None):
+    def layer(self, i, transform=None, fold=False):
         """transform(layer, short_name, W) -> W, for matmul weights only (quantization studies)."""
         w = {s: self.get(f"model.language_model.layers.{i}.{n}") for s, n in LAYER_TENSORS.items()}
+        if fold:
+            fold_gains(w)
         if transform is not None:
             for s in MATMULS:
                 w[s] = transform(i, s, w[s])
@@ -113,6 +121,16 @@ class Weights:
 
     def final_norm(self):
         return self.get("model.language_model.norm.weight", torch.float32)
+
+
+def fold_gains(w):
+    """The form the device stores (tt/layout.py): the gains of the two input norms multiplied into the matmuls that read
+    them, as fp32, before any block-float rounding. Changes w in place."""
+    for gain, names in (("n_in", ("q", "k", "v", "attn_gate")), ("n_pre_ffn", ("gate", "up"))):
+        for s in names:
+            w[s] = w[s] * (1.0 + w[gain].float())[None]
+        w[gain] = torch.zeros_like(w[gain])
+    return w
 
 
 def matmul_t(x, w):
@@ -150,7 +168,7 @@ def apply_rope(x, cos, sin):
     return torch.cat((a * cos - b * sin, b * cos + a * sin), -1)
 
 
-def attention(q, k, v, q0, k0, window=None, qblk=128, kblk=1024):
+def attention_torch(q, k, v, q0, k0, window=None, qblk=128, kblk=1024):
     """Masked softmax attention, one sequence.
 
     q: [32, T, 128] at absolute positions q0.., k/v: [2, N, 128] at positions k0... Returns [T, 32, 128].
@@ -185,6 +203,42 @@ def attention(q, k, v, q0, k0, window=None, qblk=128, kblk=1024):
                 den += s.sum(-1, keepdim=True)
                 num += matmul_t(s, v[g, c:d].T)
             out[a:b, g * r : (g + 1) * r] = (num / den).view(r, b - a, D).transpose(0, 1)
+    return out
+
+
+_attn_lib = None
+
+
+def attention(q, k, v, q0, k0, window=None):
+    """attention_torch with the AVX-512 kernel of attn.cpp (compiled on first use, cached by source and CPU)."""
+    global _attn_lib
+    if _attn_lib is None:
+        src = Path(__file__).with_name("attn.cpp")
+        so = BUILD / f"attn_{hashlib.sha1(src.read_bytes()).hexdigest()[:12]}.so"
+        so.parent.mkdir(parents=True, exist_ok=True)
+        if not so.exists():
+            tmp = so.with_suffix(f".{os.getpid()}")
+            cmd = [
+                "g++",
+                "-O3",
+                "-march=native",
+                "-std=c++20",
+                "-shared",
+                "-fPIC",
+                "-pthread",
+                str(src),
+                "-o",
+                str(tmp),
+            ]
+            subprocess.run(cmd, check=True)
+            tmp.rename(so)
+        _attn_lib = ctypes.CDLL(str(so))
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    (H, T, D), (G, N, _) = q.shape, k.shape
+    out = torch.empty(T, H, D)
+    ptr = [ctypes.c_void_p(t.data_ptr()) for t in (q, k, v, out)]
+    dims = [ctypes.c_long(x) for x in (H, T, G, N, q0, k0, window or 0)]
+    _attn_lib.attention(*ptr, *dims, ctypes.c_int(torch.get_num_threads()))
     return out
 
 
@@ -285,7 +339,16 @@ def raw_logits(h, w_norm, w_head, blk=1024):
 
 @torch.no_grad()
 def run_layerwise(
-    seqs, weights, layers=None, transform=None, kv_transform=None, on_layer=None, hidden=None, first=0, verbose=False
+    seqs,
+    weights,
+    layers=None,
+    transform=None,
+    fold=False,
+    kv_transform=None,
+    on_layer=None,
+    hidden=None,
+    first=0,
+    verbose=False,
 ):
     """Teacher-force every id sequence through layers first..; returns the list of hidden states after the last one.
 
@@ -296,7 +359,7 @@ def run_layerwise(
     xs = list(xs)
     for i in range(first, n):
         t = time.time()
-        w = weights.layer(i, transform)
+        w = weights.layer(i, transform, fold)
         t1 = time.time()
         for j in range(len(xs)):
             y, _ = decoder_layer(xs[j], w, i, kv_transform=kv_transform)
