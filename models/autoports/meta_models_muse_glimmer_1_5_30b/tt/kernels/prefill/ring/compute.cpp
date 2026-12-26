@@ -33,8 +33,11 @@ constexpr uint32_t AGR = O_AGR / 2048, Q2 = O_Q2 / 2048, P4 = O_P4 / 2048;
 constexpr uint32_t XH = 8 * R, ARH = 8 * R, CSH = 4 * R, QH = 4 * R;  // tiles per half-chunk in X, the all-reduce buffers, CS, Q / G
 constexpr uint32_t J = CST + 8, M_LT = 9, M_UT = 10, M_Z = 11;  // constant tiles: rows of ones 0..7, all ones, masks
 
+// Out of line: the program must fit the 69 KB kernel-config ring.
+#define OUTLINE __attribute__((noinline))
+
 template <ckernel::MathFidelity F>
-ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt) {
+OUTLINE void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt) {
     reconfig_data_format<SrcOrder::Reverse>(in0, in1);
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, rt, kt)));
     MATH((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, transpose, ct, rt)));
@@ -45,29 +48,34 @@ ALWI void mm(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst,
     UNPACK(({ for (uint32_t k = 0; k < steps; ++k) llk_unpack_AB_matmul(in0, in1, i0 + k, i1 + k * stride, ct, rt, kt); }));
     MATH((llk_math_matmul<F, MM_THROTTLE>(dst, ct, rt, steps)));
 }
-ALWI void out_fmt(uint32_t cb) { pack_reconfig_data_format(cb); }
-ALWI void bin_fmt(uint32_t a, uint32_t b) { reconfig_data_format(a, b); }
+OUTLINE void out_fmt(uint32_t cb) { pack_reconfig_data_format(cb); }
+OUTLINE void bin_fmt(uint32_t a, uint32_t b) { reconfig_data_format(a, b); }
 ALWI void to_pack() { tile_regs_commit(); tile_regs_wait(); }
 ALWI void put(uint32_t dst, uint32_t cb, uint32_t idx) { pack_tile<true>(dst, cb, idx); }
 ALWI void td_wait() { cb_wait_front(CB_TD, 1); cb_pop_front(CB_TD, 1); }
 ALWI void tc_push() { cb_reserve_back(CB_TC, 1); cb_push_back(CB_TC, 1); }
 // everything packed so far is in L1 before the unpacker goes on
-ALWI void packed() { cb_reserve_back(CB_TP, 1); cb_push_back(CB_TP, 1); cb_wait_front(CB_TP, 1); cb_pop_front(CB_TP, 1); }
-ALWI void copy_fmt() { reconfig_data_format_srca(CB_D32); copy_init(CB_D32); }
+OUTLINE void packed() { cb_reserve_back(CB_TP, 1); cb_push_back(CB_TP, 1); cb_wait_front(CB_TP, 1); cb_pop_front(CB_TP, 1); }
+OUTLINE void copy_fmt() { reconfig_data_format_srca(CB_D32); copy_init(CB_D32); }
 
 ALWI uint32_t ctl(uint32_t w) { return read_tile_value(CB_A32, O_CTRL / 4096, w); }
 
 uint32_t s, team, me, role, h0, H = 0;  // H: the half-chunk being worked on
 
-// sums of squares of each token over `cols` tiles: SQ (one tile per row) -> U (row i = the 32 tokens of tile row i)
-template <typename F>
-ALWI void token_sums(uint32_t cb, uint32_t cols, F idx) {
+// tile (row i, column c) of the reduce-scatter layout: quarter c / 2, then rows, then 2 columns
+constexpr uint32_t qi(uint32_t i, uint32_t c) { return (c / 2) * 2 * R + i * 2 + (c & 1); }
+
+// sums of squares of each token over `cols` tiles from tile `base` of CB_A32, row by row, or over the 8 tiles of the
+// reduce-scatter layout in CB_A16 (cols = 0): SQ (one tile per row) -> U (row i = the 32 tokens of tile row i)
+OUTLINE void token_sums(uint32_t base, uint32_t cols) {
+    const uint32_t cb = cols ? CB_A32 : CB_A16;
+    auto idx = [&](uint32_t i, uint32_t c) { return base + (cols ? i * cols + c : qi(i, c)); };
     bin_fmt(cb, cb);
     mul_init(cb, cb, true);
     out_fmt(CB_A32);
     for (uint32_t i = 0; i < R; ++i) {
         tile_regs_acquire();
-        for (uint32_t c = 0; c < cols; ++c) mul_tiles(cb, cb, idx(i, c), idx(i, c), 0);
+        for (uint32_t c = 0; c < (cols ? cols : 8); ++c) mul_tiles(cb, cb, idx(i, c), idx(i, c), 0);
         to_pack();
         put(0, CB_A32, SQ + i);
         tile_regs_release();
@@ -75,7 +83,7 @@ ALWI void token_sums(uint32_t cb, uint32_t cols, F idx) {
     packed();
 }
 // U -> team reduction -> BC (one tile per row: every column = 1 / rms of the token)
-void norm_scale(uint32_t eps) {
+OUTLINE void norm_scale(uint32_t eps) {
     mm_init<HIFI4>(CB_A16, CB_A32, 1, 1, 1, 1);
     out_fmt(CB_A32);
     tile_regs_acquire();
@@ -113,7 +121,7 @@ void norm_scale(uint32_t eps) {
 constexpr uint32_t EPS5 = 0x3727c5ac, EPS8 = 0x322bcc77;  // 1e-5, 1e-8
 
 // out = X * BC, 4 tiles per DEST section
-void scale_x(uint32_t cb_out, uint32_t out) {
+OUTLINE void scale_x(uint32_t cb_out, uint32_t out) {
     bin_fmt(CB_A32, CB_A32);
     mul_init(CB_A32, CB_A32, true);
     out_fmt(cb_out);
@@ -128,7 +136,7 @@ void scale_x(uint32_t cb_out, uint32_t out) {
     }
 }
 void pre_norm() {
-    token_sums(CB_A32, 8, [](uint32_t i, uint32_t c) { return X + H * XH + i * 8 + c; });
+    token_sums(X + H * XH, 8);
     norm_scale(EPS5);
     scale_x(CB_A16, XN);
     tc_push();
@@ -149,7 +157,7 @@ ALWI uint32_t at_group(uint32_t g, uint32_t left) { return g * 24 - (g >= left ?
 // [R, ks] x [ks, cols] of the front ring block, weights from K-tile k0 behind the weight CB's read pointer on; added up in
 // P + base
 template <ckernel::MathFidelity F>
-ALWI void mm_block(uint32_t ks, uint32_t cols, uint32_t k0, uint32_t base) {
+OUTLINE void mm_block(uint32_t ks, uint32_t cols, uint32_t k0, uint32_t base) {
     const uint32_t ct = cols == 8 ? 4 : 3, kg = 24 / cols, left = groups_left();
     for (uint32_t i = 0; i < R; ++i) {
         for (uint32_t c = 0; c < cols; c += ct) {
@@ -209,9 +217,6 @@ void mm_o() {
     pack_reconfig_l1_acc(0);
 }
 
-// tile (row i, column c) of the reduce-scatter layout: quarter c / 2, then rows, then 2 columns
-constexpr uint32_t qi(uint32_t i, uint32_t c) { return (c / 2) * 2 * R + i * 2 + (c & 1); }
-
 // partial at P -> the reduce-scatter's buffers of this half-chunk
 void ar_pack() {
     copy_fmt();
@@ -252,7 +257,7 @@ void ar_sum(uint32_t h) {
 }
 void post_norm() {
     td_wait();  // all-gather complete
-    token_sums(CB_A16, 8, [](uint32_t i, uint32_t c) { return AGR + H * ARH + qi(i, c); });
+    token_sums(AGR + H * ARH, 0);
     norm_scale(EPS8);
     // S = (1 / rms) x (1 + w): row 0 of the weight tiles against column 0 of BC
     mm_init<HIFI4>(CB_A32, CB_A32, 0, 4, 1, 1);
@@ -285,7 +290,7 @@ void post_norm() {
 // q or k of the core's rows: rms over 128 dims, scale, rope -> Q2 (bf16) or KO (bfp8)
 template <uint32_t QK_SCALE, uint32_t QK_EPS>
 void qk_norm(bool rope, uint32_t cb_out, uint32_t out) {
-    token_sums(CB_A32, 4, [](uint32_t i, uint32_t c) { return QIN + H * QH + i * 4 + c; });
+    token_sums(QIN + H * QH, 4);
     mm_init<HIFI4>(CB_A32, CB_A16, 0, 1, 1, 1);
     for (uint32_t i = 0; i < R; ++i) {
         tile_regs_acquire();
@@ -615,7 +620,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < R; ++i) tilize_block(CB_A16, 8, CB_A32, O_P / 2048 + i * 8, x + i * 8);
         tilize_uninit(CB_A16, CB_A32);
         packed();
-        token_sums(CB_A32, 8, [](uint32_t i, uint32_t c) { return X + H * XH + i * 8 + c; });
+        token_sums(X + H * XH, 8);
         norm_scale(EPS5);
         scale_x(CB_A32, x);
         packed();
