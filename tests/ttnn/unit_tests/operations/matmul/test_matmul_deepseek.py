@@ -953,6 +953,56 @@ def test_matmul_batched_dram_sharded(device, test_case):
 
 
 @pytest.mark.parametrize(
+    "k, a_pad, m, in0_block_w, batches_per_core",
+    [
+        pytest.param(1, 1024, 32, 1, 1, id="a-large"),
+        pytest.param(1, float("nan"), 32, 1, 1, id="a-nan"),
+        pytest.param(32, 1, 32, 1, 1, id="aligned"),
+        pytest.param(48, float("nan"), 64, 2, 2, id="multi-row-rem16"),
+        pytest.param(57, 1024, 32, 1, 2, id="two-tiles-rem25"),
+    ],
+)
+def test_matmul_batched_dram_sharded_k_padding(device, k, a_pad, m, in0_block_w, batches_per_core):
+    padded_k = pad_to_tile(k, ttnn.TILE_SIZE)
+    n = padded_k
+    workers = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    batch = batches_per_core * len(workers)
+    worker_grid = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in workers])
+    dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(len(workers) - 1, 0))})
+
+    def height_sharded(grid, buffer_type, height, width):
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            buffer_type,
+            ttnn.ShardSpec(grid, [batches_per_core * height, width], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    def padded_view(physical, shape, memory_config):
+        full = ttnn.from_torch(
+            physical, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config, preserve_nan_values=True
+        )
+        return ttnn.reshape(full, shape, padded_shape=physical.shape)
+
+    config = ttnn.MatmulMultiCoreReuseMultiCastBatchedDRAMShardedProgramConfig(
+        in0_block_w=in0_block_w,
+        per_core_M=m // ttnn.TILE_SIZE,
+        per_core_N=n // ttnn.TILE_SIZE,
+    )
+    # Leave B's padding at one so any uncleared A padding contributes to the dot product.
+    a = torch.ones(1, batch, m, padded_k, dtype=torch.bfloat16)
+    a[..., k:] = a_pad
+    b = torch.ones(1, batch, padded_k, n, dtype=torch.bfloat16)
+    a_mem = height_sharded(worker_grid, ttnn.BufferType.L1, m, padded_k)
+    b_mem = height_sharded(dram_grid, ttnn.BufferType.DRAM, padded_k, n)
+    x = padded_view(a, (1, batch, m, k), a_mem)
+    y = padded_view(b, (1, batch, k, n), b_mem)
+    output = ttnn.matmul(x, y, program_config=config, memory_config=a_mem)
+    expected = a[..., :k].float() @ b[..., :k, :].float()
+    torch.testing.assert_close(ttnn.to_torch(output).float(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(ttnn.to_torch(x), a[..., :k], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
     "batch, m, k, n",
     [
         (12, 32, 64, 32),

@@ -318,6 +318,19 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
     std::map<std::string, std::string> reader_defines;
     std::map<std::string, std::string> writer_defines;
 
+    const auto last_w = in0_tensor.logical_shape()[-1] % in0_tile.get_width();
+    if (last_w != 0) {
+        TT_FATAL(
+            in0_tensor.memory_config().is_l1(), "Batched DRAM matmul with partial K requires input A shards in L1");
+        const auto [face_h, face_w] = in0_tile.get_face_shape();
+        TT_FATAL(
+            face_h == tt::constants::FACE_HEIGHT && face_w == tt::constants::FACE_WIDTH &&
+                !in0_tile.get_transpose_of_faces() && !in0_tile.get_transpose_within_face(),
+            "Batched DRAM matmul with partial K requires untransposed input A tiles with 16x16 faces");
+        reader_defines["IN0_LAST_KTILE_W"] = std::to_string(last_w);
+        reader_defines["IN0_BLOCK_W"] = std::to_string(in0_block_w);
+    }
+
     if (bias_tensor.has_value()) {
         mm_kernel_defines["FUSE_BIAS"] = "1";
         writer_defines["FUSE_BIAS"] = "1";
