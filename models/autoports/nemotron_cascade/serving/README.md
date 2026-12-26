@@ -1857,3 +1857,29 @@ generator, actual 0.376 h device shared with the main run ledger.
   separators, both renderers matched 2,285,976 server input IDs.
   All 15 d8af9ab2355 timing reports were byte-identical after the
   same injected metadata.
+
+### Guarded packing results
+
+* 19:00:41–19:03:31 UTC, 16ceb039dc5, 0.047 h device after
+  2.20 h in the shared job queue. With both fast sampler and TP
+  readback flags active, all 22,937,600 logits matched serial calls,
+  including four permuted followups. Seeded IDs were exact. Five
+  full-cache checks covered 5,600,296,960 bytes including active,
+  guard and idle slots and pages. The following medians include
+  host transfers and sampling for real users only.
+
+| Active clients | Executed rows of 128 | Serial ms | Split ms | Packed ms |
+|---:|---:|---:|---:|---:|
+| 2 | 2 | 86.315 | — | 63.622 |
+| 3 | 4 | 130.068 | 106.645 | 91.071 |
+| 4 | 4 | 173.988 | — | 90.567 |
+| 5 | 8 | 216.812 | 133.144 | 135.098 |
+| 6 | 8 | 266.967 | 153.852 | 136.312 |
+| 7 | 8 | 307.382 | 196.391 | 135.347 |
+| 8 | 8 | 347.658 | — | 134.915 |
+
+* Choose padding at 3, 6 and 7 users for integration. It saved
+  15.57, 17.54 and 61.04 ms, near estimates of 16.3, 19.1 and
+  62.4 ms. A five-user tail should split 4+1 (1.95 ms faster).
+  This predicts about 313 ms of adapter prefill for the 1+8+7
+  pattern previously measured at 665 ms.
