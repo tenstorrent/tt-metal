@@ -6,7 +6,7 @@ import json, os, sys
 from types import SimpleNamespace
 W = os.path.expanduser("~/bringup-muse-opus56/work/"); os.environ["MUSE_SPECULATE"] = os.environ["MUSE_DRAFTER"] = "1"; os.environ.setdefault("MUSE_TT_CACHE", W + "tt_cache")
 import numpy as np, torch, ttnn
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, generator as G, kv as KV
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, draft as DR, generator as G, kv as KV
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 
 N, CYCLES, MORE = int((sys.argv[1:] + ["9000"])[0]), int((sys.argv[2:] + ["16"])[0]), len(sys.argv) > 3
@@ -72,6 +72,25 @@ def run(g, R, first, blocks, ids, traced):
     return text, hist, differ
 
 
+def variant(g, R, **kw):
+    """the lane's stage B with other options"""
+    d = g.spec_by_rows[R].drafter.block; have = {k: getattr(d, k) for k in ("taps", "pos", "state", "table", "table_width", "kv", "record", "tokens", "embed_rows", "head", "rows", "shared", "fidelity", "dtypes")}
+    return DR.Draft(d.mesh, d.w, stages="B", **(have | kw))
+
+
+def probe(g, text, a, b):
+    """stage B at several anchors of a known text, on the context the cycles stored (a) and prefill's (b)"""
+    v = {"16 rows": (16, g.spec_by_rows[16].drafter.block), "8 rows": (8, g.spec_by_rows[8].drafter.block), "8 rows, ring 500": (8, variant(g, 8, ring_kb=500)), "8 rows, HiFi2": (8, variant(g, 8, fidelity="HiFi2"))}
+    for name, blocks in (("prefill", b), ("cycles", a), ("prefill", b)):
+        for s in (N, N + 3, N + 8, N + 16, N + 33, N - 500, N - 507):
+            for k, (R, prog) in v.items():
+                lane = g.spec_by_rows[R]; kept, lane.drafter.block = lane.drafter.block, prog
+                try: got = begin(g, R, text[s], s, blocks, False)
+                finally: lane.drafter.block = kept
+                same = next((i for i, (x, y) in enumerate(zip(got, text[s + 1 :])) if x != y), len(got))
+                print(f"OUT   {name} context, anchor {s}, {k}: {same} right, {got[:7]}; text {text[s + 1 : s + 8]}", flush=True)
+
+
 if __name__ == "__main__":
     ids = [i for t in json.load(open(W + "ref/draft/texts_gpqa.json")) for i in t["ids"]][:N]; mesh = open_mesh(); ok = True
     try:
@@ -85,7 +104,9 @@ if __name__ == "__main__":
                 a = sets.pop(); first = fill(g, ids, a); text, hist, differ = run(g, R, first, a, ids, traced); mean[R] = np.minimum(hist, 8).mean(); got = cache(g, a, N, len(text) - 1)
                 if MORE:  # the last cycle's A + B once more, now after a program of the drafter
                     lane = g.spec_by_rows[R]; rec = record(lane); lo = len(text) - 1 - hist[-1]; again(lane, rec, lane.drafter.run); twice = cache(g, a, lo, len(text) - 1)
-                fill(g, text, b); want = cache(g, b, N, len(text) - 1)
+                fill(g, text, b)
+                if MORE and R == 16: probe(g, text, a, b)
+                want = cache(g, b, N, len(text) - 1)
                 print(f"OUT {R} rows, {'traced' if traced else 'untraced'}: tokens per cycle {hist}, {mean[R]:.2f} counting at most 8; cycles whose drafts differ from stage B's alone: {differ}", flush=True)
                 off = compare(f"{R} rows, context the cycles stored", got, want); ok &= off < 0.1
                 if MORE:
