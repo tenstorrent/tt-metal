@@ -1,4 +1,4 @@
-Current item — T128 scheduling and 131072 profiling | 2026-12-26T05:57:55Z | Next — deeper down-weight prefetch and calibration check | B1 32768 DRAM 59.93%
+Current item — increase down-projection read-ahead on long prompts | 2026-12-26T05:58:36Z | Next — 131072 measurements and calibrated precision | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -943,3 +943,5 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * b067d65e298 packing overlap, 31.01 s. E1/E8 T1024 control 4.0454/4.2655 ms, early gathering 4.1046/4.2936, deferred completion 4.1129/4.3041, with FP32 prefix also 4.0987/4.2835. Exact across all four ranks and on identical rows. E1 cumulative gather-to-gate 2181488→2069687 cycles but gate-to-output increased 402247→651975. The 3.9 ms saving did not materialize, leave disabled.
 * 13e08d40e94 parallel T128 schedule, 26.01 s. E1/8/51 control 1.6946/1.5625/1.6732 ms, two workers 1.6619/1.5571/1.6442 and four workers 1.6498/1.5373/1.6288. Schedule cost E1 114018→50464 cycles. All slices and FP32 restoration passed comparisons. Enable four workers, projected 0.88 ms across 23 layers vs 0.5 predicted.
 * The 1048576 CPU fp32 reference completed layer 5 at 05:57:29 UTC without nonfinite rows. First attention time 12669.96 s including the checkpoint. Observed mean seconds Mamba 194.81, MoE 308.87. Remaining 20 Mamba, 21 MoE and 5 attention predict 20.48 h to completion around December 27 at 02:27 UTC. Keep eight CPU threads.
+
+* Down-weight staging estimate 0.3 h. b067d65e298 E1 2181488 cycles from wave start to publication, or 29.93 µs/wave. Six up columns per projection group demand 6 × 1260 × 2048 bytes or 30.24 µs at peak. The reader may be blocked on a third dissimilar down slice while the math workers finish the current wave. Grow the 30-tile down window in 15-tile increments to 90, enough to span all six. If only one in four of 54 wave starts can move forward by 10 µs, that recovers 3.11 ms per 1024 prompt over 23 layers. Check local SRAM headroom with both the full receive pool and sampler before selecting a shipping depth.
