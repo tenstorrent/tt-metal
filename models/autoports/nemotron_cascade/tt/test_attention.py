@@ -262,6 +262,71 @@ def study_kernels(original, name):
     return directory
 
 
+class FullSync:
+    """Per-study compute configuration, independent of the selected model defaults."""
+
+    def __init__(self, ttnn):
+        self.ttnn = ttnn
+
+    def __getattr__(self, name):
+        return getattr(self.ttnn, name)
+
+    def ComputeConfigDescriptor(self, **config):
+        config["dst_full_sync_en"] = True
+        return self.ttnn.ComputeConfigDescriptor(**config)
+
+
+def score_kernels(original, name):
+    """Reuse the complete-page prefill arithmetic but visit eight active rows."""
+    directory = Path.cwd() / f"gqa-full-{name}"
+    shutil.copytree(original, directory)
+    if name == "sync":
+        return directory
+    maximum = directory / "attention_max.hpp"
+    source = maximum.read_text()
+    assert source.count("pair < 4;") == 1
+    maximum.write_text(source.replace("pair < 4;", "pair < 1;"))
+    score = Path(__file__).with_name("test_attention_score.hpp").read_text()
+    path = directory / "attention_compute.hpp"
+    body = path.read_text()
+    pos = body.index("// Decode has eight")
+    body = body[:pos] + "}  // namespace cascade_attention\n" + score + "\nnamespace cascade_attention {\n" + body[pos:]
+    start = body.index("    reconfig_data_format(k, q);", body.index("inline void page_step("))
+    end = body.index("    reconfig_data_format(v, scores);", start)
+    body = (
+        body[:start]
+        + """
+    if (!masked) {
+        complete_scores(first, m, new_m);
+    } else {
+"""
+        + body[start:end]
+        + """
+        if (!first) {
+            sub_exp_block<scale>(m, new_m, f, 1);
+            cb_pop_front(m, 1);
+        }
+    }
+"""
+        + body[end:].replace("        sub_exp_block<scale>(m, new_m, f, 1);\n        cb_pop_front(m, 1);\n", "")
+    )
+    if name == "pv":
+        values = (directory / "attention_prefill_fused.hpp").read_text()
+        assert values.count("band < 8;") == 1
+        values = values.replace("band < 8;", "band < 2;")
+        values = values.replace('#include "attention_prefill_overlap.hpp"', "")
+        values = values.replace(
+            "namespace cascade_prefill {\n", "namespace cascade_prefill {\nconstexpr uint32_t heads = 1;\n"
+        )
+        pos = body.index("namespace cascade_attention")
+        body = body[:pos] + values + body[pos:]
+        begin = body.index("    reconfig_data_format(v, scores);", body.index("inline void page_step("))
+        end = body.index("\n}", begin)
+        body = body[:begin] + "    cascade_prefill::output_page<scores, v, f>(m, new_m, first);" + body[end:]
+    path.write_text(body)
+    return directory
+
+
 def main():
     import ttnn
 
@@ -277,6 +342,7 @@ def main():
     parser.add_argument("--reps", type=int, default=10)
     parser.add_argument("--against", help="A local ancestor with the same CB layout and compatible headers")
     parser.add_argument("--merge-studies", choices=MERGE_STUDIES, nargs="+", default=[])
+    parser.add_argument("--score-studies", choices=("sync", "qk", "pv"), nargs="+", default=[])
     args = parser.parse_args()
     if args.profile:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -298,13 +364,20 @@ def main():
 
         original = layer.KERNELS
         baseline = None
-        if (args.against or args.merge_studies) and not (args.layers or args.positions or args.extra_cases):
+        if (args.against or args.merge_studies or args.score_studies) and not (
+            args.layers or args.positions or args.extra_cases
+        ):
             raise ValueError("Select at least one bitwise comparison")
         variants = [comparison_kernels(original, args.against), original] if args.against else [original]
         if args.merge_studies:
             variants.extend(study_kernels(original, mode) for mode in args.merge_studies)
             variants.append(original)
+        full_sync = {score_kernels(original, mode): mode for mode in args.score_studies}
+        if full_sync:
+            variants.extend(full_sync)
+            variants.append(original)
         for variant in variants:
+            layer.ttnn = FullSync(ttnn) if variant in full_sync else ttnn
             layer.KERNELS = variant
             print("Mixer kernels", variant, flush=True)
             torch.manual_seed(794)
@@ -334,6 +407,7 @@ def main():
                     assert torch.equal(a, b), int(torch.count_nonzero(a != b))
                 print("Bitwise baseline match", variant, flush=True)
         layer.KERNELS = original
+        layer.ttnn = ttnn
     finally:
         ttnn.close_mesh_device(mesh)
 

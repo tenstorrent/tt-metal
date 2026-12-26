@@ -606,3 +606,26 @@ The device probe compares active output bits and full shuffled KV bytes
 across all four ranks against T128 launches, checks NaN-padded inputs
 produce zeroed inactive outputs and measures dense FP32 agreement.
 Implementation estimate 0.05 h, initial implementation 0.046 h.
+
+### Decode QK and PV in full DEST
+
+Full-page QK has four FP32 tiles and eight live rows. Keeping all four
+in DEST through maximum, centering and exponentiation skips 16 KiB of
+writes, 32 KiB of raw score reloads and two reloads of a broadcast
+maximum, about 1,792 cycles at 32 B/cycle. The baseline SFPU maximum
+processes four times as many rows and uses separate launches for
+centering and scaling. Eliminating their overhead could add ~1,500
+cycles. Keeping PV in DEST through the numerator update saves a further
+32 KiB of round-trip traffic, 1,024 cycles. Expect 2.5–4.5 µs per
+compute-limited complete page, or up to ~100 µs at B16 per layer at
+32K after allowing some memory contention. At B1 32K three pages leave
+about 5–12 µs per layer. Full synchronization may slow tree and head
+steps, so compare it separately. Keep the original masked path,
+FP32 online correction, per-page denominator reduction order and
+all original bitwise checks. Estimate 0.12 h, start 19:56:28 UTC.
+
+Implementation and host generation through 19:58:30 UTC, 0.034 h.
+The test-only descriptor supplies full synchronization when selected.
+`test_attention --score-studies sync qk pv` generates three independent
+copies of the active kernels and compares their outputs with the
+original half-sync layer at the beginning and end of the run.
