@@ -349,6 +349,18 @@ Those 160 tokens accepted less than the four texts do (host, 11,156 positions, a
 and 13.54 ms for 4 rows) had read those tables from disk. The K cores' single writes cost nothing: 10.94 ms for 4 rows at position 80 with and without them (1226_141923,
 1226_141932).
 
+Measured on the boards (1226_142924, own_chem, 400 tokens a run, not yet through the server), tokens/s, mean over the runs (lowest to highest); all 30 streams are those
+of single rows:
+
+| From position | Temperature | Runs | 2 drafts | 3 drafts | 4 drafts |
+|---|---|---|---|---|---|
+| 700 | 0.9 | 4 seeds | 197 (194-200) | 207 (201-212) | 212 (207-219) |
+| 700 | greedy | 1 | 195 | 207 | 207 |
+| 2300 | 0.9 | 4 seeds | 196 (190-209) | 206 (196-223) | 205 (195-219) |
+| 2300 | greedy | 1 | 195 | 205 | 203 |
+
+One text only; the acceptance here (2.62 and 2.70 tokens a round with 3 drafts) is that of the four texts (2.67 and 2.65). Planned setting: 3 drafts.
+
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
 (found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
 (relative error against fp32, worst user):
