@@ -83,6 +83,12 @@ and any may follow any other: a launch leaves only the cache, the record and its
   taller tile is packed: the block's k, whose stale keys could make exp(score) infinite, which a mask of 0 does not cancel. They are now
   cleared (clear_rows.hpp). The same test with the same arguments gave 1 of 40 drafts before (draftP2) and 36 of 40 after (draftP4). In between,
   another order of programs had passed without the fix (draftD1, 26 of 28): what the registers held decided.
+- Faces 2 and 3 of that k were still taken for zeros, because nobody writes them. They are not: releasing DEST only marks its rows as
+  empty, and copy_tile of an fp32 tile to DEST t marks all four faces of tile t % 4 as filled again, whatever the tile's shape. The RoPE copies
+  to DEST 4 and 5 thus showed the packer what the last program with 32-row tiles had left in tiles 0 and 1. After a decode step with live
+  rows every draft was wrong until the next prefill: served, the 8-row lane made 1.02 tokens per cycle. Texts stayed right, and the tests
+  above never ran a decode step. Run draftL6 (2cf11570beb): decode alone does it (7 of 7 drafts right before, 0 after), not the sampler,
+  accept or stage A; of the k tiles in L1 only the lower halves of 0 and 1 differed. Now cleared too (4bd46b12519).
 - Keys that went through the norm cannot do this: the largest |score| the gains of the five layers allow is 37, exp overflows above 88.
 
 Run draftP4 (b267b811617, tests/test_draft_pair.py, all bfp8, fp32 taps): 30 launches of the four programs in mixed order, 12 of them from traces
@@ -128,6 +134,7 @@ the work up.
 | speed | 0.8 | 0.5 (04:47-05:18Z): 2.83 -> 1.90 ms, most of it by bfp4 weights; ended by the coordinator with ~0.3 ms of idle DRAM left |
 | a fault of my own: the edits for 8 rows (5a15e5dd883) packed the block's k through a CB of 32-row tiles; a format change does not re-program the packer's loop, so rows 16-31 kept old L1. Committed unmeasured with a speed change on top, first blamed on that one. Since then: branch `draft`, tests with exit codes | - | 0.4 |
 | 8 rows and both Drafters on one state | not estimated apart | 3.0 (05:42-08:43Z), ~2 of it waits for the boards, one of them after a failed reset. Three faults: the root's tile layout, bfp8 exponents at 8 rows, stale rows in the block's k |
+| wrong drafts of the served 8-row lane (above) | 1.5 more (the coordinator's budget, set at 10:02Z) | 1.2 to the fix (09:31-10:42Z), 6 board jobs of ~3 min. First blamed on stage A, then cleared the programs before it by launching them with idle rows only, which leave harmless values |
 
 ## Results
 **Against fp32 goldens** (tests/test_draft.py; relative error per row, mean / worst; 1 x 16, 2 x 8, 4 x 4, an empty context, the 2048
