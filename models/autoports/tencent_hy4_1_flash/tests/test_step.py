@@ -87,6 +87,12 @@ def main(eng):  # reads of the L1 buffer are 0.5 GB: few of them
             u.step()
         ttnn.synchronize_device(m)
         print(f"RES traced loop: {(time.perf_counter() - t0) / n * 1e6:.1f} us per step")
+        mem, r, n_it = d.read(), d.r, len(items)
+        it = int(mem[0, d.ix[r.root], (M.STATE + 28) // 4]) - 1  # the last item, the head of the last step
+        S = lambda cs, who, i, k: mem[0, [d.ix[c] for c in cs], (M.STAMPS + who * 256 + (i % 4) * 64) // 4 + k].astype(np.int64)
+        z = S([r.root], 0, it - n_it, 0)[0]  # the token of the step before
+        us = lambda v: np.round((np.asarray(v) - z) / 1350, 1).tolist()
+        print("RES us after the last token was known: head's input at W", us(S(r.W, 2, it, 0).min()), "| head's products done, first and last core", us([S(r.W, 2, it, 1).min(), S(r.W, 2, it, 1).max()]), "| next token", us(S([r.root], 0, it, 0)[0]))
         bad |= d.stuck_report()
         if eng:
             got = [u.token(u.feed - i) for i in range(8)]
