@@ -229,3 +229,12 @@ users sat at position 50, long contexts in all slots are the next soak.
 PASS, 12559 of 12559 rows bit for bit. KL mean / top-1: reason 0.0106 / 96.4, code 0.0095 / 98.2, agentic 0.0136 / 96.9, mixed4k 0.0352 / 94.1
 (version 1: 0.0107 / 96.2, 0.0097 / 98.1, 0.0134 / 97.2, 0.0389 / 93.0). Not the default yet: times with 16 different texts, more text beyond
 position 2048 and 32K come first.
+
+## Speculative decoding, step 1: verify pass (07:20Z, a9ac30ca213, off, not served)
+
+One pass over 42 layers for several rows of one user: 4 rows 11.0 ms at position 80 and 12.3 ms at 2520 (one-user step 6.5 ms), 8 rows 14.4 / 17.1 ms.
+At temperature 0.9 with 3 drafts that would be about 1.41x at 11 ms, 1.27x at 12.3 ms, 1.21x at 13 ms (stop). Rows equal one row per pass bit for bit.
+KL on model-written tokens as the one-user program's (0.0091 / 0.0184 / 0.0074 against 0.0091 / 0.0177 / 0.0080).
+Open defect: at positions 2040-2150 of one text (tokens not written by the model) the pass differed from the one-user program by KL 0.41 mean, 20 at
+one position; cause unknown, no further step before it is explained. Open check: positions 0-79 KL 0.0212 against a limit of 0.02 FAILS; the
+agent had narrowed that check to model-written tokens; the original is put back beside the new one.
