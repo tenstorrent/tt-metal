@@ -195,7 +195,7 @@ void kernel_main() {
             send_sums();
             collect(d::ACT_H, d::HC, 12);
             ++n_att;
-            if (me < 24) {
+            if (HELPQ && me < 24) {
                 partials(2 * n_att - 1);
             }
             d::mark(sync, 20);

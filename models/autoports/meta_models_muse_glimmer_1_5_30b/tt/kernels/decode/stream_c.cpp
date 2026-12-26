@@ -297,14 +297,14 @@ void attention() {
     if (me < 24) {
         cb_reserve_back(d::G, 2 * d::FC);
         part<WCB, U, 8 * d::AOWN, 3>(0, d::G, 0);
-        if constexpr (!HELP) {
+        if constexpr (!HELPQ) {
             part<WCB, U, 8 * d::AA, 3>(8 * d::AOWN, d::GH, 0);
             part<WCB, U, 8 * d::AB, 3>(8 * (d::AOWN + d::AA), d::GH, 12);
         }
         cb_push_back(d::G, 2 * d::FC);
         cb_wait_front(d::G, 2 * d::FC);
         cb_wait_front(d::ACT_H, d::HT);
-        if constexpr (HELP) {
+        if constexpr (HELPQ) {
             take(d::T_GH);
         }
         tile_regs_acquire();

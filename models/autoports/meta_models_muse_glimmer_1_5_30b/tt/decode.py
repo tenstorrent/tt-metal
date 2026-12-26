@@ -86,6 +86,7 @@ class Decode:
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
         # the SDPA cores compute part of the FFN's first matmuls while DRAM would idle (common.hpp): needs whole layers
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
+        self.helpq = self.help and os.environ.get("HELPQ", "1") == "1"
         self.kv_ring = kv_ring or (6 if self.help else 10)
         self.maxb = self.kv_ring // 2  # KV blocks per accumulation: the rest of the ring fills meanwhile
         self.ring_kb = ring_kb
@@ -259,7 +260,7 @@ class Decode:
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
                 ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
                 ("HEAD", str(int(self.head is not None))), ("EMBED", str(1 if self.embed else 2 if self.x_from is not None else 0)), ("GRP", str(2 if self.rows > 4 else 13)),
-                ("HELP", str(int(bool(self.help)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("MAXB", str(self.maxb)),
+                ("HELP", str(int(bool(self.help)))), ("HELPQ", str(int(bool(self.helpq)))), ("HA", str(PARTS[0])), ("HB", str(PARTS[1])), ("MAXB", str(self.maxb)),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54, GH=60).items()]  # fmt: skip
@@ -316,7 +317,7 @@ class Decode:
                     s = self.helpers[h].index(c)
                     g0, bk = 52 - PARTS[0] - PARTS[1] + (PARTS[0] if h else 0), [b for b, _ in banks_of(s)]
                     row = {t: int(L.place(lens[t], s, torch.tensor([0]))[1][0]) * tb[t] for t in "AM"}
-                    qkvg, k0 = int(s < 24), 0 if c in self.strip_cores else 8 * WIDE
+                    qkvg, k0 = int(self.helpq and s < 24), 0 if c in self.strip_cores else 8 * WIDE
                     sb[c[0]][c[1]].extend([PARTS[h], g0, len(bk), i & 3, h, qkvg] + (bk + [0] * 4)[:4]
                                           + [w[t].buffer_address() + row[t] for t in "AM" for w in self.weights])  # fmt: skip
                     sn[c[0]][c[1]].extend([h, v(st[s]).x, v(st[s]).y, qkvg])
