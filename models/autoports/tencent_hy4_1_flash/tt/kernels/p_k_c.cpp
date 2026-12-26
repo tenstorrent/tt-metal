@@ -1,5 +1,5 @@
 // Prefill sliding-window attention, compute. See p_k.hpp. bfp8 weights go to SrcB where they are in0: SrcB has 7 bits in the first two
-// fidelity phases, what bfp8 has; values for SrcA keep 10 bits. A bf16 in0 is rounded to 7 bits first or gets the third phase.
+// fidelity phases, what bfp8 has; values for SrcA keep 10 bits. A bf16 in0 is rounded to 7 bits first.
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -12,12 +12,13 @@
 // The SFPU runs on the pack thread, on the half of DEST that waits to be packed, while the math thread fills the other half.
 #define SFPU(f, ...) PACK((TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()), ckernel::sfpu::f(__VA_ARGS__), \
                            ckernel::math::reset_counters(ckernel::p_setrwc::SET_D), TTI_STALLWAIT(ckernel::p_stall::STALL_PACK, ckernel::p_stall::WAIT_SFPU)))
-constexpr auto M2 = MathFidelity::HiFi2, M3 = MathFidelity::HiFi3, M4 = MathFidelity::HiFi4;
+constexpr auto M2 = MathFidelity::HiFi2, M4 = MathFidelity::HiFi4;
+#define ONCE __attribute__((noipa))  // one copy of the code
 uint32_t B;
 inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 inline void stamp(uint32_t i) { PACK((ckernel::tensix_sync(), W32(B + STAMP_C)[i] = now())); }
 inline void rd(uint32_t cb, uint32_t a) { UNPACK((get_local_cb_interface(cb).fifo_rd_ptr = (B + a) >> 4)); }
-inline void begin(uint32_t cb) {
+ONCE void begin(uint32_t cb) {
     reconfig_full_operand_srca(cb);
     copy_init(cb);
 }
@@ -37,11 +38,14 @@ inline void signal(uint32_t cb) { cb_reserve_back(cb, 1); cb_push_back(cb, 1); }
 inline void await(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
 inline void packed() { signal(H_L1); await(H_L1); }  // what was packed so far may be unpacked
 // matmul with the fidelity as an argument; in1's tiles side by side in DEST are `stride` tiles apart in L1
-template <MathFidelity F>
-inline void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt, uint32_t stride = 1) {
+ONCE void mm_formats(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt, uint32_t stride) {
     reconfig_full_operand<SrcOrder::Reverse>(in0, in1);
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, rt, kt)));
     UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(in1, stride)));
+}
+template <MathFidelity F>
+inline void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt, uint32_t stride = 1) {
+    mm_formats(in0, in1, transpose, ct, rt, kt, stride);
     MATH((llk_math_matmul_init<F, 0, true>(in0, in1, transpose, ct, rt)));
 }
 template <MathFidelity F>
@@ -51,9 +55,8 @@ inline void mm(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t ds
 }
 
 // one normalised row of n tiles, raw at `raw`, to `out`; `valid` tokens, the others become 0
-template <bool Q>
-void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
-    constexpr uint32_t n = Q ? 32 : 16;
+ONCE void normalise(bool Q, uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
+    const uint32_t n = Q ? 32 : 16;
     begin(F32D);
     pack_reconfig_data_format(O32);
     for (uint32_t t = 0; t < n; t += 3) {
@@ -70,8 +73,7 @@ void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
     tile_regs_acquire();
     load(F32D, P_ACC, 0);
     math_done();
-    if constexpr (Q) SFPU(inverse_rms_q, (int)valid);
-    else SFPU(inverse_rms_k, (int)valid);
+    SFPU(inverse_rms, Q ? 1.0f / 1024 : 1.0f / 512, (int)valid);
     store(O32, P_ACC, 0);
     tile_regs_release();
     packed();
@@ -83,7 +85,7 @@ void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
         load(F32D, weights + t / 8 * T32, 2);
         load(F32D, P_ACC, 3);
         math_done();
-        if constexpr (Q) SFPU(scale_q, t % 8);
+        if (Q) SFPU(scale_q, t % 8);
         else SFPU(scale_k, t % 8);
         store(O16, out + t * T16, 0);
         store(O16, out + (t + 1) * T16, 1);
@@ -91,6 +93,31 @@ void normalise(uint32_t raw, uint32_t out, uint32_t weights, uint32_t valid) {
     }
 }
 
+// sigmoid of the core's gates, four tiles per step; the packer writes bf16
+struct Gates {
+    uint32_t rows, r = 0, c = 0, n = 0;
+    Gates(const Me& me) : rows(me.rows()) {}
+    __attribute__((noinline)) bool step() {
+        uint32_t src[4], k = 0;
+        for (; r < rows && k < 4; ++c) {
+            if (c == PK_COLS) { c = -1; ++r; continue; }
+            if (W32(B + TILECOLS)[c] >> 8 == 0) src[k++] = P_IN + (r * PK_COLS + c) * T32;
+        }
+        if (!k) return false;
+        begin(F32D);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < k; ++i) load(F32D, src[i], i);
+        math_done();
+        SFPU(sigmoid4);
+        for (uint32_t i = 0; i < k; ++i) {
+            cb_reserve_back(H_GATE, 1);
+            store(O16, P_GN + (n++ % GSLOTS) * T16, i);
+            cb_push_back(H_GATE, 1);
+        }
+        tile_regs_release();
+        return true;
+    }
+};
 // a tile row of one head's attention; exponentials, gates and values of two rows in turn
 struct Row {
     uint32_t i, v, w0, nw, first, q, e, g, out;
@@ -121,11 +148,11 @@ __attribute__((noinline)) void scores(const Row& o, uint32_t w) {
 // gate / (sum of the exponentials + bias), in place of the gate
 __attribute__((noinline)) void gates(const Row& o, float bias) {
     for (uint32_t d = 0; d < 8; d += 3) {
-        if (d == 0) mm_init<M3>(F16, F16, 0, 1, 1, o.nw);
+        if (d == 0) mm_init<M2>(F16, F16, 0, 1, 1, o.nw);
         tile_regs_acquire();
         if (d == 0) {
             UNPACK(({ get_local_cb_interface(F16).fifo_rd_ptr = B >> 4; for (uint32_t k = 0; k < o.nw; ++k) llk_unpack_AB_matmul(F16, F16, o.e / T16 + k, P_ONES / T16, 1, 1, o.nw); }));
-            MATH((llk_math_matmul<M3, 0, true>(3, 1, 1, o.nw)));
+            MATH((llk_math_matmul<M2, 0, true>(3, 1, 1, o.nw)));
         } else {
             begin(F32D);
             load(F32D, P_SUM, 3);
@@ -149,10 +176,10 @@ __attribute__((noinline)) void gates(const Row& o, float bias) {
 // value tiles d and d + 1
 __attribute__((noinline)) void values(const Row& o, uint32_t d) {
     if (d == 0) await(H_L1), cb_reserve_back(H_OUT, 1);  // the row's gates; place
-    mm_init<M3>(F16, F16, 1, 2, 1, o.nw);
+    mm_init<M2>(F16, F16, 1, 2, 1, o.nw);
     tile_regs_acquire();
     UNPACK(({ get_local_cb_interface(F16).fifo_rd_ptr = B >> 4; for (uint32_t k = 0; k < o.nw; ++k) llk_unpack_AB_matmul(F16, F16, o.e / T16 + k, P_V / T16 + (o.first + k) * 8 + d, 2, 1, o.nw); }));
-    MATH((llk_math_matmul<M3, 0, true>(0, 2, 1, o.nw)));
+    MATH((llk_math_matmul<M2, 0, true>(0, 2, 1, o.nw)));
     begin(F16);
     load(F16, o.g + d * T16, 2);
     load(F16, o.g + (d + 1) * T16, 3);
@@ -182,16 +209,19 @@ void kernel_main() {
         packed();
     }
     auto valid = [&](uint32_t r) { return r * 32 >= len ? 0u : umin(len - r * 32, 32); };
-    // 1. norms, rope, gates
+    // 1. norms, rope; some of the gates while the rows come together
+    Gates gate(me);
+    pack_reconfig_data_format(O16);
+    for (uint32_t i = 0; i < GSLOTS / 4; ++i) gate.step();  // no more: the BRISC takes them after the rows
     if (me.owns_q()) {
         await(H_TASK);
-        normalise<true>(P_QRAW, P_QN, P_NW, valid(me.row0() + me.y));
+        normalise(true, P_QRAW, P_QN, P_NW, valid(me.row0() + me.y));
         signal(H_DONE);
     }
     for (uint32_t i = 0; i < me.n_k(); ++i) {
         const uint32_t raw = P_KRAW + i * 18 * T32, out = P_LN + i * (LPAGE + KRPAGE);
         await(H_TASK);
-        normalise<false>(raw, out, P_NW + 4 * T32, valid(me.k_row(i)));
+        normalise(false, raw, out, P_NW + 4 * T32, valid(me.k_row(i)));
         for (uint32_t t = 0; t < 2; ++t) {
             tile_regs_acquire();
             load(F32D, raw + (16 + t) * T32, 0);
@@ -224,47 +254,23 @@ void kernel_main() {
         signal(H_DONE);
     }
     stamp(1);
-    begin(F32D);
-    pack_reconfig_data_format(O16);
-    {
-        uint32_t src[4], k = 0, n = 0;
-        const uint32_t rows = me.rows();
-        auto flush = [&]() {
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < k; ++i) load(F32D, src[i], i);
-            math_done();
-            SFPU(sigmoid4);
-            for (uint32_t i = 0; i < k; ++i) {
-                cb_reserve_back(H_GATE, 1);
-                store(O16, P_GN + (n++ % GSLOTS) * T16, i);
-                cb_push_back(H_GATE, 1);
-            }
-            tile_regs_release();
-            k = 0;
-        };
-        for (uint32_t r = 0; r < rows; ++r) {
-            for (uint32_t c = 0; c < PK_COLS; ++c) {
-                if (W32(B + TILECOLS)[c] >> 8) continue;
-                src[k++] = P_IN + (r * PK_COLS + c) * T32;
-                if (k == 4) flush();
-            }
-        }
-        if (k) flush();
-    }
-    stamp(2);
     // 2. passes
     for (uint32_t p = 0; p < PASSES; ++p) {
-        if (!me.works(p)) continue;
+        if (!me.works(p)) {
+            pack_reconfig_data_format(O16);
+            while (gate.step());
+            continue;
+        }
         const Span a = me.att(), kv = me.kv();
         cb_wait_front(H_W, 1);
         if (p == 0) stamp(3);
+        pack_reconfig_data_format(O16);
         for (uint32_t i = 0; i < a.n(); ++i) {
             cb_wait_front(H_QA, 1);
             const uint32_t in = P_QA + (i & 1) * QPAGE, out = P_Q + i * QROW;
-            pack_reconfig_data_format(O16);
             for (uint32_t d = 0; d < 8; d += d ? 2 : 4) {
                 const uint32_t n = d ? 2 : 4;
-                if (d < 6) mm_init<M2>(F16, F8, 0, n, 1, 32);
+                mm_init<M2>(F16, F8, 0, n, 1, 32);
                 tile_regs_acquire();
                 rd(F16, in);
                 rd(F8, P_WQ);
@@ -281,9 +287,13 @@ void kernel_main() {
                 if (d == 6) pack_reconfig_data_format(O32);
                 for (uint32_t t = 0; t < n; ++t) store(d < 6 ? O16 : O32, out + (d < 6 ? (d + t) * T16 : 6 * T16 + t * T32), t);
                 tile_regs_release();
+                if (d == 6) pack_reconfig_data_format(O16);
+                gate.step();
             }
             cb_pop_front(H_QA, 1);
         }
+        while (gate.step());
+        if (p == 0) stamp(2);
         cb_pop_front(H_W, 1);
         if (p == 0) stamp(4);
         cb_wait_front(H_W, 1);

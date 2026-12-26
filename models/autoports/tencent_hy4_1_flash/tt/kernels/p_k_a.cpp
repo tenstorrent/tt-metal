@@ -14,7 +14,7 @@ void kernel_main() {
     const uint32_t ROPE = get_common_arg_val<uint32_t>(A_ROPE), QA = get_common_arg_val<uint32_t>(A_QA), GT = get_common_arg_val<uint32_t>(A_G);
     const Me me(get_arg_val<uint32_t>(0), start);
     auto stamp = [&](uint32_t i) { W32(B + STAMP_A)[i] = get_timestamp_32b(); };
-    // 1. constants, rope rows of my k rows; my raw tiles to the owners of their rows
+    // 1. constants, rope rows of my k rows, a row of the ring; then the weights for the first pass
     for (uint32_t i = me.owns_q() ? 0 : me.n_k() ? 4 : 6; i < 7; ++i) {  // no core has rows of both kinds
         if (i == 4 && me.owns_q()) i = 6;
         noc_async_read(page(get_common_arg_val<uint32_t>(A_CONST), T32, get_common_arg_val<uint32_t>(A_CPAGE) + i), B + P_NW + i * T32, i == 6 ? 64 : T32);
@@ -24,27 +24,12 @@ void kernel_main() {
         const uint32_t row = (start / 32 - me.P + me.prior()) & 31;
         noc_async_read(page(get_common_arg_val<uint32_t>(A_RING), LPAGE, get_common_arg_val<uint32_t>(A_RINGPAGE) + ch.ring * 32 + row), B + P_PRIOR, LPAGE);
     }
-    for (uint32_t r = 0; r < me.rows(); ++r) {
-        const uint32_t oq = r * 11 + me.x, ok = (6 + (r & 3)) * 11 + me.x;
-        uint32_t nq = 0, nk = 0;
-        for (uint32_t c = 0; c < PK_COLS; ++c) {
-            const uint32_t t = W32(B + TILECOLS)[c], src = B + P_IN + (r * PK_COLS + c) * T32;
-            if (t >> 8 == 1) noc_async_write(src, at(oq, B + P_QRAW + (t & 255) * T32), T32), ++nq;
-            if (t >> 8 == 2) noc_async_write(src, at(ok, B + P_KRAW + ((r >> 2) * 18 + (t & 255)) * T32), T32), ++nk;
-        }
-        noc_async_write_barrier();  // counts may overtake data
-        if (nq) noc_semaphore_inc(at(oq, B + C_RAWQ), nq);
-        if (nk) noc_semaphore_inc(at(ok, B + C_RAWK + (r >> 2) * 16), nk);
-    }
     noc_async_read_barrier();
+    invalidate_l1_cache();
     for (uint32_t i = 0; i < 16; ++i) W32(B + SINK)[i] = W32(B + P_NW + 6 * T32)[i];
-    if (me.owns_q()) wait_ge(B + C_RAWQ, 32), push(H_TASK);
-    for (uint32_t i = 0; i < me.n_k(); ++i) wait_ge(B + C_RAWK + i * 16, 18), push(H_TASK);
-    if (me.prior() >= 0) push(H_TASK);
+    W32(B + L_IN)[0] = 1;
     stamp(1);
-    uint32_t bars = 1, nw = 0, ng = 0, wr = 0, gr = 0, kv = 0, outs = 0;
-    wait_ge(B + F_BAR, bars);
-    stamp(2);
+    uint32_t nw = 0, ng = 0, wr = 0, gr = 0, kv = 0;
     const uint32_t gi = me.gi(), g0 = me.g - gi;
     const uint32_t wlead = core_of(g0, me.j), box = umin(g0 + G, 11);  // the head's leader and the end of its cores in grid row j
     const bool lead_w = gi == 0, lead_g = me.j == 7;
@@ -101,14 +86,14 @@ void kernel_main() {
     for (uint32_t p = 0; p < PASSES; ++p) {
         const bool last2 = PASSES == 2 && p == 1;
         auto homes = [&]() {  // two passes: the first pass's values from DRAM to their place
-            ++bars;
-            wait_ge(B + F_BAR, bars);
+            wait_ge(B + F_BAR, 3);
             if (me.y < 8) {
                 for (uint32_t r = 0; r < me.rows(); ++r) noc_async_read(page(get_common_arg_val<uint32_t>(A_O), OPAGE, (me.row0() + r) * 8 + me.y), B + P_HOME + r * OPAGE, OPAGE);
             }
         };
         if (!me.works(p)) {
             if (last2) {
+                wait_ge(B + F_BAR, 2);
                 noc_semaphore_inc(at(109, B + C_BAR), 1);
                 homes();
                 noc_async_read_barrier();
@@ -117,10 +102,12 @@ void kernel_main() {
         }
         const uint32_t w = W0 + me.head(p) * HEAD_PAGES;
         const Span a = me.att(), k = me.kv();
-        wait_ge(B + L_OUT, p);  // region C is free
-        weights(w, WQ_PAGES, B + P_WQ);
-        push(H_W);
+        wait_ge(B + L_OUT, p);  // the values of the pass before are gone
+        weights(w, p ? PK_LATE : WQ_PAGES, B + P_WQ);
         if (p == 0) stamp(3);
+        wait_ge(B + F_BAR, 1);
+        if (p == 0) stamp(2);
+        push(H_W);
         for (uint32_t i = 0; i < a.n(); ++i) {
             cb_reserve_back(H_QA, 1);
             const uint32_t s = B + P_QA + (i & 1) * QPAGE;
@@ -130,7 +117,8 @@ void kernel_main() {
             noc_async_read_barrier();
             push(H_QA);
         }
-        cb_reserve_back(H_W, 1);  // q is done
+        cb_reserve_back(H_W, 1);  // q is done, and the gates: K and V may come where they were
+        wait_ge(B + L_GATES, 1);
         if (p == 0) stamp(4);
         weights(w + WQ_PAGES, WKV_PAGES, B + P_WKV);
         push(H_W);
@@ -145,6 +133,7 @@ void kernel_main() {
         cb_reserve_back(H_LAT, 2);
         wait_ge(B + L_PROD, p + 1);
         cb_reserve_back(H_W, 1);  // K and V of my rows are done
+        wait_ge(B + F_BAR, 2);  // all gates are in DRAM
         if (last2) noc_semaphore_inc(at(109, B + C_BAR), 1);
         if (p == 0) stamp(5);
         if (a.n()) {
@@ -162,6 +151,7 @@ void kernel_main() {
             noc_async_read(page(GT, OPAGE, (a.a + i) * 16 + me.head(p)), B + P_GATE + (i & 1) * OPAGE, OPAGE);
             noc_async_read_barrier();
             push(H_G);
+            if (PASSES == 2 && p == 0 && i == umin(1, a.n() - 1)) weights(w + 8 * HEAD_PAGES + PK_LATE, WQ_PAGES - PK_LATE, B + P_WQ + PK_LATE * WPAGE);  // of the next pass
             if (last2 && i == umin(1, a.n() - 1)) homes();
         }
         if (last2 && !a.n()) homes();

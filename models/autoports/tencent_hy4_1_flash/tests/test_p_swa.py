@@ -96,6 +96,7 @@ def main(layer, T, start, end, text, reps):
         st = D.Stage(m, size + 4096)
         ringt = D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE)
         page = D.dram(m, np.tile(np.array([start, end, 7, 1] + [0] * 12, np.uint32), (4, 1)), 64)
+        st.write(np.zeros((4, 110, size // 4 + 1024), np.uint32))  # makes the tensor
         stage = swa.Swa(m, Checkpoint(), T, st.l1, 4096, [layer], (ringt, 3, [-1, layer]), page)
         stage.inputs(start)
         stage.defs["ROUND_V"] = int(os.environ.get("ROUND_V", "1"))

@@ -17,6 +17,7 @@ HEAD_PAGES = 30
 def shape(R):
     """tile rows of a chunk -> groups of 8 heads' cores, passes, tile rows per group"""
     G, passes = (13, 2) if R > 32 else (6, 1)
+    assert passes == 1 or -(-R // -(-R // G)) == G  # in two passes no group may be without rows
     return dict(PK_R=R, PK_PER=-(-R // 11), PK_G=G, PK_PASSES=passes, PK_ATT=-(-R // G))
 
 
@@ -31,20 +32,23 @@ def l1_map(R, cols, base):
             d[name], at = at, at + (size + T32 - 1) // T32 * T32
         return at
 
-    r0 = 4096
-    e0 = lay(r0, [("P_IN", per * cols * T32), ("P_QRAW", 32 * T32), ("P_KRAW", 2 * 18 * T32), ("P_QN", QPAGE), ("P_LN", 2 * (LPAGE + KRPAGE)), ("P_GN", 16 * T16),
-                  ("P_NW", 7 * T32), ("P_ROPE", 2 * KRPAGE), ("P_ACC", T32), ("P_ZERO", T32), ("P_PRIOR", LPAGE + KRPAGE), ("P_CHUNK", 64)])  # fmt: skip
-    SL, home = att + 16, 2 * per * OPAGE
+    r0, SL, home = 4096, att + 16, 2 * per * OPAGE
+    a = lay(r0, [("P_IN", per * cols * T32), ("P_GN", 16 * T16)])  # the raw gates stay until the queries are done, where K and V come then
+    # 1. norms; a core has rows of q_a or of latents, not both
+    e0 = lay(a, [("P_QRAW", 2 * 18 * T32), ("P_QN", QPAGE + LPAGE + KRPAGE), ("P_NW", 7 * T32), ("P_ACC", T32), ("P_ZERO", T32), ("P_CHUNK", 64)])
+    d.update(P_KRAW=d["P_QRAW"], P_LN=d["P_QN"], P_PRIOR=d["P_QN"] + QPAGE, P_ROPE=d["P_QN"] + 2 * (LPAGE + KRPAGE))
+    assert d["P_ROPE"] + 2 * KRPAGE <= d["P_NW"]
+    # 2. passes
     c = lay(r0, [("P_K", SL * 6 * T8), ("P_V", SL * 8 * T16), ("P_KR", max(SL * KRPAGE, 2 * QPAGE)), ("P_Q", att * (6 * T16 + 2 * T32))])
+    assert d["P_KR"] >= a
     d.update(P_QA=d["P_KR"], P_LAT=d["P_KR"], P_PROD=d["P_KR"] + 2 * 16 * T16)
     assert 3 * (6 * T8 + 8 * T16) <= d["P_Q"] - d["P_PROD"]
-    e1 = lay(c, [("P_WQ", 16 * WPAGE), ("P_QROPE", 2 * KRPAGE)])
-    e2 = lay(c, [("P_WKV", 14 * WPAGE)])
-    e3 = lay(c, [("P_E", 2 * 17 * T16), ("P_ONES", T16), ("P_SUM", T32), ("P_OUT", 2 * OPAGE), ("P_GATE", 2 * OPAGE)] + ([("P_HOME", home)] if two else []))
-    end = max(e0, e1, e2, e3)
-    if not two:  # the values of a fast core may arrive while a slow one still has weights there
-        end = lay(max(e1, e2, e3), [("P_HOME", home)])
-        end = max(end, e0)
+    e3 = lay(c, [("P_E", 2 * 17 * T16), ("P_ONES", T16), ("P_SUM", T32), ("P_OUT", 2 * OPAGE), ("P_GATE", 2 * OPAGE)])
+    # one pass: the values of a fast core may arrive while a slow one still has weights, so they get a place of their own
+    top = max(lay(e3, [("P_HOME", home)]) if two else e3, e0 + 16 * WPAGE, c + 2 * KRPAGE + 16 * WPAGE) + 63 & ~63
+    d.update(P_QROPE=c, P_WQ=top - 16 * WPAGE, P_WKV=top - 14 * WPAGE)  # the weights of q are there before the norms are done
+    d["PK_LATE"] = min(16, max(0, -(-(e3 - d["P_WQ"]) // WPAGE)))  # so many of the second pass's have to wait for the end of the first
+    end = top if two else lay((top + T32 - 1) // T32 * T32, [("P_HOME", home)])
     return d, end
 
 

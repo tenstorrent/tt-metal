@@ -22,7 +22,26 @@ void kernel_main() {
         }
     };
     auto enter = [&]() { noc_semaphore_inc(at(109, B + C_BAR), 1); };
-    // 1. normalised rows and gates to DRAM
+    // 1. my raw tiles to the owners of their rows; normalised rows to DRAM
+    for (uint32_t r = 0; r < me.rows(); ++r) {
+        const uint32_t oq = r * 11 + me.x, ok = (6 + (r & 3)) * 11 + me.x;
+        for (uint32_t c = 0; c < PK_COLS; ++c) {
+            const uint32_t t = W32(B + TILECOLS)[c], src = B + P_IN + (r * PK_COLS + c) * T32;
+            if (t >> 8 == 1) noc_async_write(src, at(oq, B + P_QRAW + (t & 255) * T32), T32);
+            if (t >> 8 == 2) noc_async_write(src, at(ok, B + P_KRAW + ((r >> 2) * 18 + (t & 255)) * T32), T32);
+        }
+    }
+    noc_async_write_barrier();  // counts may overtake data
+    uint32_t nq = 0, nk = 0;
+    for (uint32_t c = 0; c < PK_COLS; ++c) nq += W32(B + TILECOLS)[c] >> 8 == 1, nk += W32(B + TILECOLS)[c] >> 8 == 2;
+    for (uint32_t r = 0; r < me.rows(); ++r) {
+        if (nq) noc_semaphore_inc(at(r * 11 + me.x, B + C_RAWQ), nq);
+        if (nk) noc_semaphore_inc(at((6 + (r & 3)) * 11 + me.x, B + C_RAWK + (r >> 2) * 16), nk);
+    }
+    wait_ge(B + L_IN, 1);
+    if (me.owns_q()) wait_ge(B + C_RAWQ, 32), push(H_TASK);
+    for (uint32_t i = 0; i < me.n_k(); ++i) wait_ge(B + C_RAWK + i * 16, 18), push(H_TASK);
+    if (me.prior() >= 0) push(H_TASK);
     if (me.owns_q()) {
         cb_wait_front(H_DONE, 1);
         noc_async_write(B + P_QN, page(QA, QPAGE, me.row0() + me.y), QPAGE);
@@ -39,7 +58,12 @@ void kernel_main() {
         noc_async_write(B + P_PRIOR, page(LAT, LPAGE, me.prior()), LPAGE);
         noc_async_write(B + P_PRIOR + LPAGE, page(KR, KRPAGE, me.prior()), KRPAGE);
     }
+    noc_async_write_barrier();
     stamp(1);
+    enter();
+    gather();
+    wait_ge(B + F_BAR, 1);
+    // gates to DRAM while the compute threads make them
     uint32_t n = 0;
     for (uint32_t r = 0; r < me.rows(); ++r) {
         for (uint32_t c = 0; c < PK_COLS; ++c) {
@@ -52,9 +76,9 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+    W32(B + L_GATES)[0] = 1;
     enter();
     gather();
-    wait_ge(B + F_BAR, 1);
     stamp(2);
     for (uint32_t p = 0; p < PASSES; ++p) {
         const bool last2 = PASSES == 2 && p == 1;
@@ -88,7 +112,7 @@ void kernel_main() {
         if (p == 0) stamp(3);
         if (last2) {
             gather();
-            wait_ge(B + F_BAR, 2);
+            wait_ge(B + F_BAR, 3);
         }
         for (uint32_t i = 0; i < a.n(); ++i) {
             const uint32_t r = a.a + i, h = me.head(p), s = B + P_OUT + (i & 1) * OPAGE;
@@ -134,9 +158,10 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+    wait_ge(B + F_BAR, PASSES + 1);
     enter();
     gather();
-    wait_ge(B + F_BAR, PASSES + 1);
+    wait_ge(B + F_BAR, PASSES + 2);
     noc_async_full_barrier();
     stamp(6);
 }

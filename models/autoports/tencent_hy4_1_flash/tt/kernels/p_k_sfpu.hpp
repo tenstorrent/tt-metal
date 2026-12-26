@@ -80,17 +80,16 @@ template <int g> struct squares_ { RUN {
 } };
 PLANES(squares, squares_, 8)
 // tile 0 = the sums -> 1 / rms; rows from `n` on: 0
-template <int D, int... g>
-inline void inverse_rms(int n, std::integer_sequence<int, g...>) {
+template <int... g>
+inline void inverse_rms_(float part, int n, std::integer_sequence<int, g...>) {
     (([&]() __attribute__((always_inline)) {
-        vFloat s = rsqrt(vFloat(dst_reg[plane_of(g)]) * (1.0f / D) + 1e-5f);
+        vFloat s = rsqrt(vFloat(dst_reg[plane_of(g)]) * part + 1e-5f);
         v_if((vConstTileId >> 4) >= n - 4 * g) { s = 0.0f; }
         v_endif;
         dst_reg[plane_of(g)] = s;
     }()), ...);
 }
-inline void inverse_rms_q(int n) { inverse_rms<1024>(n, std::make_integer_sequence<int, 8>{}); }
-inline void inverse_rms_k(int n) { inverse_rms<512>(n, std::make_integer_sequence<int, 8>{}); }
+inline void inverse_rms(float part, int n) { inverse_rms_(part, n, std::make_integer_sequence<int, 8>{}); }
 // tiles 0, 1 times tile 3 (1 / rms) times the weights of tile 2: plane 4 t + quarter of columns, t = tile % 8. The pair's 8 weight planes
 // go to the front first, so there is one copy of the long code.
 template <int p, int K>
@@ -197,11 +196,14 @@ template <int p> struct ones_ { RUN { dst_reg[p] = 1.0f; } };
 PLANES(ones, ones_, 32)
 template <int p> struct zeros_ { RUN { dst_reg[p] = 0.0f; } };
 PLANES(zeros, zeros_, 32)
-// 2^x to bf16. lo: tile index of the window's oldest tile (column > row is inside) or -1, hi: of the newest (column <= row) or -1
+// The exponentials are in0: only 7 bits count. So half of the 7th is added, relative to the middle of [1, 2), and the rest cut off.
+constexpr float HALF7 = 1.0f / 185;
+// 2^x. lo: tile index of the window's oldest tile (column > row is inside) or -1, hi: of the newest (column <= row) or -1
 template <int EDGE, int q>
 sfpi_inline void exp_plane() {
     constexpr int d = q % 2 + q % 16 / 8 * 16 - 4 * group_of(q);
-    vFloat y = nearest16(exp2_(dst_reg[q]));
+    vFloat y = exp2_(dst_reg[q]);
+    y = y * HALF7 + y;
     if constexpr (EDGE == 1) {
         v_if((vConstTileId & 15) - (vConstTileId >> 4) + d <= 0) { y = 0.0f; }
         v_endif;
@@ -215,11 +217,12 @@ sfpi_inline void exp_plane() {
 template <int EDGE, int... p>
 sfpi_inline void exp_tile(std::integer_sequence<int, p...>) { (exp_plane<EDGE, p>(), ...); }
 __attribute__((noinline)) inline void exps_inside(uint32_t from, uint32_t to) {
+    TTI_SFPLOADI(7, 0, 0x3BB1);  // HALF7
     load_replay_buf(0, 24, []() __attribute__((always_inline)) {
         TTI_SFPADDI(0x42FE, 0, 0); TTI_SFPADDI(0x42FE, 3, 0);
         TTI_SFPSWAP(0, 0, 9, 1); TTI_SFPSWAP(0, 3, 9, 1);
         exp_front<0, 1, 2>();
-        TTI_SFP_STOCH_RND(0, 0, 9, 1, 1, 1); TTI_SFP_STOCH_RND(0, 0, 9, 4, 4, 1);
+        TTI_SFPMAD(1, 7, 1, 1, 0); TTI_SFPMAD(4, 7, 4, 4, 0);
     });
     for (uint32_t t = from; t < to; ++t) {
         pairs<1>(24, std::make_integer_sequence<int, 16>{});

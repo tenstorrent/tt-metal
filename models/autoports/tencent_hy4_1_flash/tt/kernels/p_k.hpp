@@ -1,6 +1,7 @@
 // Prefill, sliding-window attention of one layer: q_a, kv_a and gate of a chunk (raw, 2D matmul's output block) -> gate x head
 // values, the input of o_proj, and the latent ring in DRAM. Scores and values in K/V form, 16 heads per chip.
-//  1. the cores of the input block: norms and rope per tile row at one owner core, sigmoid in place; results parked in DRAM
+//  1. the cores of the input block: norms and rope per tile row at one owner core, results parked in DRAM; the gates' sigmoid runs on
+//     the SFPU behind the first matmuls of the passes
 //  2. per pass, 8 heads x G groups of cores: a group serves ATT tile rows of tokens; q = q_a W, [K | V]^T = W lat^T for a share of
 //     the rows, exchanged along the head's cores; scores, 2^x, values
 // Offsets, sizes and the shape are defines, made by tt/prefill/swa.py. All counts and flags of the control block are 0 when the stage starts.
@@ -15,7 +16,7 @@ constexpr uint32_t QROW = 6 * T16 + 2 * T32, KROW = 6 * T8, VROW = 8 * T16, PROW
 enum : uint32_t {
     C_BAR = 0x00, C_RAWQ = 0x10, C_RAWK = 0x20 /* and 0x30 */, C_WR = 0x40, C_GR = 0x50, C_KV = 0x60,  // counts
     F_BAR = 0x80, F_W = 0x90, F_G = 0xA0, L_PROD = 0xB0, L_OUT = 0xC0, L_A = 0xD0,                    // flags
-    F_SRC = 0xE0, F_SRC2 = 0xF0, SINK = 0x100, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, TILECOLS = 0x400, CHUNK = 0x500 /* start, end, slot, ring: from the chunk page, the last word of the line says that they are here */, CTL = 0x600
+    F_SRC = 0xE0, F_SRC2 = 0xF0, L_IN = 0x4C /* constants, rope and prior row are here */, L_GATES = 0x5C /* the core's gates are in DRAM */, SINK = 0x100, STAMP_A = 0x140, STAMP_B = 0x180, STAMP_C = 0x1C0, XYS = 0x200, TILECOLS = 0x400, CHUNK = 0x500 /* start, end, slot, ring: from the chunk page, the last word of the line says that they are here */, CTL = 0x600
 };
 // TILECOLS: per output column of this core's input block: kind (0 gate, 1 q_a, 2 kv_a) << 8 | tile index
 enum : uint32_t { A_B, A_W, A_CONST, A_ROPE, A_RING, A_QA, A_LAT, A_KR, A_G, A_O, A_CHUNK, A_RINGPAGE, A_CPAGE, A_WPAGE };  // A_RINGPAGE: the layer's first page, rings of 32 pages follow. A_CPAGE: the layer's 7 pages of constants: weights of the norms (q 4, k 2), sink terms
