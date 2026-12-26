@@ -20,7 +20,8 @@ two steps of 16 users go between two calls, read when the next call has been sub
 the same calls with a wait after each and nothing between them, and the steps' tokens those of the other stretches.
 
 Batches of rows that run in parts (more groups than there is room for) must have been among them: counted on the device in some of the stretches, 0 is a failure.
-HY41_SPEC_UNITS=40 makes nearly all of them run in parts.
+HY41_SPEC_UNITS=40 makes nearly all of them run in parts. So must have been stretches by rounds that go over position 2048, where rows that attend to all groups and
+rows that choose share a batch: two prompts end just before it, 0 is a failure.
 
 A stop is reported by name with HY41_BAIL (waits give up after so many cycles), else by the backend with HY41_TRIAGE.
 
@@ -33,7 +34,8 @@ from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, DecodeStep, Reload, Sampling
 
 IDS = "/home/ttuser/bringup-hy41-opus56/work/own/own_131k_prompt.json"
-LENGTHS = [38076, 27058, 300, 1500, 2049, 5000, 9100, 17000, 33000, 12000, 700, 130, 2460, 24000, 3500, 641]
+LENGTHS = [38076, 27058, 300, 1940, 2049, 5000, 9100, 17000, 33000, 12000, 1988, 130, 2460, 24000, 3500, 641]
+EDGE = 2048  # from this position on a row chooses 511 groups; rows before it attend to all
 CALL = 2048  # tokens of one prefill call of the server
 MOST = 400  # steps of a stretch; with the window's 511 positions inside the ring of 1024
 
@@ -175,6 +177,7 @@ def main(minutes, seed, most):
                         print(f"RES WRONG slot {s} (position {LENGTHS[s]}): token {i}, read late, after {steps} steps", flush=True)
 
         count, seen = time.time() + 20, []  # batches in parts (s_d_map.h NU), read after a stretch now and then
+        crossed = [0, 0]  # stretches by rounds that went over EDGE: of one user, of several in turns
         duo = 0  # steps of several users by rounds, also counted among those of 16
         far, wholes, between = {}, 0, 0  # slot -> logits behind its whole prompt; prompts read whole; steps between their calls
         while time.time() < end:
@@ -235,6 +238,7 @@ def main(minutes, seed, most):
                         sys.exit("RES FAIL stopped")
             steps[B] += n
             duo += n * (by_rounds and k > 1)
+            crossed[k > 1] += by_rounds and any(LENGTHS[s] < EDGE - 3 and LENGTHS[s] + n > EDGE + 4 for s in rows)
             if by_rounds and n >= 20 and time.time() > count and b.arena.now == "verify":
                 ttnn.synchronize_device(m)
                 seen.append(int(b.verify.d.parts(b.verify.d.read()).sum()))
@@ -262,6 +266,8 @@ def main(minutes, seed, most):
             print("RES rounds:", {k: v for k, v in c.items() if k.startswith("spec_")}, f"; {c['spec_tokens_read'] / max(1, c['spec_rounds_read']):.2f} tokens a round; {duo} steps of 2 to {turns} users in turns", flush=True)
             print(f"RES batches in parts: {sum(seen)} further parts in {len(seen)} stretches looked at, {sum(v > 0 for v in seen)} of them with some{'' if sum(seen) else ': WRONG, not tested'}", flush=True)
             wrong += not sum(seen)
+            print(f"RES stretches by rounds over position {EDGE}: {crossed[0]} of one user, {crossed[1]} in turns{'' if crossed[0] and (crossed[1] or turns == 1) else ': WRONG, not tested'}", flush=True)
+            wrong += not crossed[0] or (turns > 1 and not crossed[1])
             print(f"RES the one-user program chooses another token within {MOST} in {len(parted)} of {sum(k[0] == 1 for k in ref)} slots, first at (slot: token) {parted}", flush=True)
         print(f"RES {'PASS' if not wrong else 'FAIL'} {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wholes} whole ones with {between} steps between their calls, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
         b.close()
