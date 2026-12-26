@@ -15,8 +15,8 @@ void kernel_main() {
     r.close();
     l.close();
 #else
-    LaneTake t{me, arg(A_CHIP), L, arg(A_B), arg(A_W)};
-    for (uint32_t it = 0; it < N; ++it) t.item(W(L + L_STAMPS + it * 16));
+    LaneTake t{me, arg(A_CHIP), L, arg(A_B), arg(A_W), arg(A_WO)};
+    for (uint32_t it = 0; it < N; ++it) t.item(W(L + L_STAMPS + (it & 7) * 16));
 #endif
     noc_async_full_barrier();
 }

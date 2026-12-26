@@ -4,12 +4,27 @@
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/d_map.h"
 namespace dsa {
 inline volatile tt_l1_ptr uint32_t* W(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
-inline uint32_t arg(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
+inline uint32_t arg(uint32_t i) { return get_common_arg_val<uint32_t>(DSA_ARG0 + i); }
 inline uint64_t at(uint32_t xy, uint32_t a) { return get_noc_addr(xy & 0xFF, xy >> 8 & 0xFF, a); }
 inline uint64_t kat(uint32_t c, uint32_t a) { return at(arg(A_KXY + c), a); }
 inline bool reached(uint32_t a, uint32_t v) { return (int32_t)(*W(a) - v) >= 0; }
+inline bool gave_up([[maybe_unused]] uint32_t t0, [[maybe_unused]] uint32_t a, [[maybe_unused]] uint32_t v) {
+#ifdef DEC_BAIL
+    if (get_timestamp_32b() - t0 > DEC_BAIL) {
+#ifdef COMPILE_FOR_BRISC
+        volatile tt_l1_ptr uint32_t* k = W(arg(A_B) - DBLK + D_STUCK);
+#else
+        volatile tt_l1_ptr uint32_t* k = W(arg(A_B) - DBLK + D_STUCK + 16);
+#endif
+        if (k[0] == 0) { k[1] = v; k[2] = *W(a); k[0] = a; }
+        return true;
+    }
+#endif
+    return false;
+}
 inline void wait_for(uint32_t a, uint32_t v) {
-    do { invalidate_l1_cache(); } while (!reached(a, v));
+    const uint32_t t0 = get_timestamp_32b();
+    do { invalidate_l1_cache(); } while (!reached(a, v) && !gave_up(t0, a, v));
 }
 inline void take(uint32_t cb) { cb_wait_front(cb, 1); cb_pop_front(cb, 1); }
 inline uint32_t groups_of(uint32_t own, uint32_t chip) { return (own + 3 - chip) >> 2; }  // groups < own with g % 4 == chip

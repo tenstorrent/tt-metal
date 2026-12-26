@@ -9,9 +9,16 @@ struct LaneSend {
     uint32_t n0 = 0, n1 = 0, n2 = 0, n3 = 0, n4 = 0;  // own arrivals used
     uint32_t hub_x, hub_y;
     void init() {
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* s = W(L + L_SAVE);
+        n0 = s[0], n1 = s[1], n2 = s[2], n3 = s[3], n4 = s[4];
         const uint64_t a = kat(HUB, 0);
         hub_x = NOC_UNICAST_ADDR_X(a);
         hub_y = NOC_UNICAST_ADDR_Y(a);
+    }
+    void save() const {
+        volatile tt_l1_ptr uint32_t* s = W(L + L_SAVE);
+        s[0] = n0, s[1] = n1, s[2] = n2, s[3] = n3, s[4] = n4;
     }
     void item(fr::Dir& r, fr::Dir& l) {
         const uint32_t x = my_x[noc_index], y = my_y[noc_index];
@@ -21,8 +28,13 @@ struct LaneSend {
             one.send(src, len, dx, dy, dst, cnt, 1, 1, sig);
         };
         bool x0 = false, x1 = false;
+        const uint32_t since = get_timestamp_32b();
         for (;;) {
             invalidate_l1_cache();
+            if (gave_up(since, L + L_OWN + 64, n4 + N4)) {
+                n4 += N4;
+                return;
+            }
             if (!x0 && reached(L + L_OWN, n0 + N0)) {
                 n0 += N0;
                 x0 = true;
@@ -55,15 +67,19 @@ struct LaneSend {
     }
 };
 struct LaneTake {
-    uint32_t me, chip, L, B, WB;
+    uint32_t me, chip, L, B, WB, WO;
     uint32_t seq = 0;
+    void init() { invalidate_l1_cache(); seq = *W(L + L_SAVE + 20); }
+    void save() const { *W(L + L_SAVE + 20) = seq; }
     inline bool here(uint32_t x, uint32_t c, uint32_t own) const { return c == chip ? reached(L + L_OWN + 16 * x, own * seq) : reached(L + l_fab(x, c), seq); }
     inline void local(uint32_t src, uint32_t dst, uint32_t len) const { noc_async_write_one_packet(src, get_noc_addr(dst), len); }
     void item(volatile tt_l1_ptr uint32_t* st) {
         ++seq;
         uint32_t t0 = 15, t1 = 15, t4 = 15;
+        const uint32_t since = get_timestamp_32b();
         while (t0 | t1 | t4) {
             invalidate_l1_cache();
+            if (gave_up(since, L + L_OWN + 16 * (t0 ? 0 : t1 ? 1 : 4), t0 << 16 | t1 << 8 | t4)) return;
             for (uint32_t c = 0; c < 4; ++c) {
                 const uint32_t bit = 1u << c;
                 if ((t0 & bit) && here(0, c, N0)) {
@@ -94,7 +110,7 @@ struct LaneTake {
                             const uint32_t w = arg(A_WXY + (me * 4 + h) * 4 + p);
                             noc_async_write_one_packet(a + h * 1024, at(w, WB + W_NUM + c * 1024), 1024);
                             noc_async_write_one_packet(a + 4096 + h * 64, at(w, WB + W_DEN + c * 64), 64);
-                            noc_semaphore_inc(at(w, WB + W_OL), 1);
+                            noc_semaphore_inc(at(w, WO), 1);
                         }
                     }
                 }

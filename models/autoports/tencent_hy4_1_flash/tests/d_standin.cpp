@@ -42,7 +42,7 @@ void kernel_main() {
                 noc_semaphore_inc(at(arg(A_LXY + l), L + L_OWN + 16), 1);
             }
         }
-        wait_for(WB + W_OL, 4 * (it + 1));
+        wait_for(arg(A_WO), 4 * (it + 1));
         st[1] = get_timestamp_32b();
         for (uint32_t i = 0; i < 1088; ++i) W(res + 1024 + it * 4352)[i] = W(WB + W_NUM)[i];  // keep for the check
     }
