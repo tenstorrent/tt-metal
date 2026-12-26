@@ -1,6 +1,8 @@
 """Prefill's sparse attention, stage 2, alone on all chips: the chosen groups of every token, from golden queries and keys.
 
-  python -m models.autoports.tencent_hy4_1_flash.tests.test_p_dsa2 layer T start end text          (tools/djob.sh)
+  python -m models.autoports.tencent_hy4_1_flash.tests.test_p_dsa2 layer T start end text [clocks] [every=N]         (tools/djob.sh)
+clocks: where every processor's time goes (P_CNT in p_d2.hpp). every=N: behind far contexts only each N-th token's choice is held
+against the host's (a probe of the time, whose host side would take minutes; the result says so).
 Checks: the chosen set against an exact choice from the device's own scores (equal scores: lower group), which must be the same;
 the scores against fp64 on the golden inputs; how many groups differ from the golden's choice.
 A text like mixed4k+32768 moves the tokens that far on: the groups in front are the golden's keys again and again with noise, and
@@ -69,7 +71,23 @@ def limit(q, vq, k, w):
     return y.sum(0), SIGMAS * ((w[:, None] ** 2 * v * on).sum(0)).sqrt() + 2.0**-10 * y.abs().sum(0) + 2.0**-18
 
 
-def main(layer, T, start, end, text):
+def spent(w, cores, perq, team):
+    """w [4 chips, 110, 4 x 32 words]: the processors' clocks: us of the mean and of the slowest core, and the cycles per score"""
+    names = (("NCRISC", {0: "inputs and weights", 1: "keys", 2: "nothing to do", 5: "waiting for scores", 6: "looking", 7: "cuts", 8: "telling"}),
+             ("BRISC", {0: "start and queries", 1: "portion before not taken", 2: "waiting for own scores", 3: "sending them", 5: "waiting for the portion", 6: "looking", 7: "cuts", 8: "telling"}),
+             ("unpack", {0: "queries", 1: "waiting for keys", 2: "scoring with the wait for room"}), ("pack", {3: "waiting for room"}))  # fmt: skip
+    w = w.reshape(4, 110, 4, 32)[:, :cores].reshape(-1, 4, 32)
+    for r, (name, what) in enumerate(names):
+        v, all_ = w[:, r], (w[:, r, 31] - w[:, r, 30]) % 2**32
+        last = int(all_.argmax())
+        print(f"RES {name}: {all_.mean() / 1350:.0f} mean, {all_[last] / 1350:.0f} slowest; " + ", ".join(f"{k} {v[:, i].mean() / 1350:.0f} | {v[last, i] / 1350:.0f}" for i, k in what.items()))
+        if r < 2:
+            on = v[:, 20] > 0
+            a, c = v[on, 6].sum() / v[on, 20].sum(), v[on, 7].sum() / max(v[on, 21].sum(), 1)
+            print(f"RES   per processor {v[on, 20].mean():.0f} scores looked at ({a:.1f} cycles each), {v[on, 23].mean():.0f} entered, {v[on, 21].mean():.0f} in {v[on, 22].mean():.1f} cuts ({c:.1f} cycles each)")
+
+
+def main(layer, T, start, end, text, clocks=False, every=1):
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh, noc
@@ -87,6 +105,9 @@ def main(layer, T, start, end, text):
     team, perq = dsa2.shape(R)
     defs, size = dsa2.l1_map(R)
     size += 4096
+    frame = size - 4096  # the shuffle's counters
+    if clocks:
+        defs["P_CNT"], size = size, size + 4096
     scored, nb, layers, sub, slot = (end - 1) // 4 > 511, -(-end // 256), 2, 1, 3
     blocks = max(24, (nb + 8) // 8 * 8)
     table = np.zeros((16, 4096), np.uint16)
@@ -122,7 +143,7 @@ def main(layer, T, start, end, text):
         ts = [*t.values(), pool[1], pool[3]]
         ttnn.generic_op([*ts, st.l1], a)
         mid = st.read()  # the scores: the shuffle's scratch lies over them
-        ttnn.generic_op([tt, st.l1], D.shuffle_program(st, tt, pages, size - 4096, defs["P_SHUF"]))
+        ttnn.generic_op([tt, st.l1], D.shuffle_program(st, tt, pages, frame, defs["P_SHUF"]))
         ttnn.generic_op([*ts, st.l1], b)
         ttnn.synchronize_device(m)
         got = st.read()
@@ -148,7 +169,7 @@ def main(layer, T, start, end, text):
         kt, near, wrong, diff, far = torch.from_numpy(k[:G]), 0, 0, [], 0.0
         (fq, vq), fk, fdiff, ffar, odd = queries(layer, qn, start), torch.from_numpy(bfp8(k[:G])), [], (0.0, 0.0), 0
         fq32, fk32 = fq.float(), fk.float()
-        for q in range(n):
+        for q in range(0, n, every):
             own_ = int(own[q])
             y = torch.einsum("h,hg->g", torch.from_numpy(hw[q].copy()), (iq[q] @ kt[:own_].T).relu())
             top = y.topk(min(511, own_))
@@ -172,7 +193,7 @@ def main(layer, T, start, end, text):
             odd += int((off > 1).sum())
             if len(off) and float(off.max()) > ffar[0]:
                 ffar = float(off.max()), float((zs - float(zt.values[-1])).abs()[(mine != fb)[close]].max())
-        print(f"RES {start} tokens before: {np.mean(diff):.2f} of 511 groups differ from the host's choice, at most {max(diff)}; the farthest of them is {far:.3f} from the cut (limit 0.1); groups within 0.1 of the cut: {near / n:.0f} per token")
+        print(f"RES {start} tokens before: {np.mean(diff):.2f} of 511 groups differ from the host's choice, at most {max(diff)}; the farthest of them is {far:.3f} from the cut (limit 0.1); groups within 0.1 of the cut: {near / len(diff):.0f} per token")
         print(f"RES against the host's choice in the device's formats: {np.mean(fdiff):.2f} of 511 groups differ, at most {max(fdiff)}; distance from the cut at most {ffar[0]:.2f} of the limit ({ffar[1]:.4f}); beyond the limit: {odd}")
         fails += ["choice in the same formats"] * bool(odd)
         fails += ["choice"] * bool(wrong)
@@ -228,6 +249,8 @@ def main(layer, T, start, end, text):
                 off.append(511 - int(pick[q, gs[gs >= 0]].sum()))
         print(f"RES chosen sets that are not the exact choice from the device's scores: {wrong} groups; against the golden's choice {np.mean(off):.2f} of 511 differ, at most {max(off)} ({len(off)} tokens)")
         fails += ["choice"] * bool(wrong) + ["scores"] * bool(e.max() > 0.1)  # known miss: the formats alone give up to 0.16 (PREFILL.md), see the line above
+    if clocks:
+        spent(got[:, :, defs["P_CNT"] // 4 :][:, :, :128].astype(np.int64), len(range(0, n, 32)) * team, perq, team)
     st_ = got[:, :, 0x140 // 4 : 0x200 // 4].astype(np.int64)
     on = np.zeros(110, bool)
     on[: len(range(0, n, 32)) * team] = True
@@ -235,6 +258,8 @@ def main(layer, T, start, end, text):
     us = lambda i: np.round((st_[:, on, i].max(1) - t0[:, 0]) / 1350, 1).tolist()
     if scored:
         print(f"RES us, last core of each chip: inputs here {us(2)}, first weights {us(32)}, all weights {us(3)}, queries made {us(33)}, all queries here {us(34)}, scores {us(35)}, scores at the selecting cores {us(16)}, best 511 of the chip {us(17)}, cut over the chips begins {us(18)}, lists in DRAM {us(19)}; L1 {size} bytes")
+    if shift and every > 1:
+        print(f"RES the choice was checked for each {every}th token only")
     print("RES", "FAIL" if fails else "PASS", fails[:8])
     sys.exit(bool(fails))
 
@@ -244,4 +269,4 @@ if __name__ == "__main__":
     guard = threading.Timer(110, stalled)
     guard.daemon = True
     guard.start()
-    main(int(a[0]), int(a[1]), int(a[2]), int(a[3]), a[4])
+    main(int(a[0]), int(a[1]), int(a[2]), int(a[3]), a[4], "clocks" in a, next((int(x[6:]) for x in a if x.startswith("every=")), 1))

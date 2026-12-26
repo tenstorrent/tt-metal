@@ -91,7 +91,7 @@ def install():
     D.dram = lambda m, a, page: Buf(a)
     D.per_chip = lambda build: [build(c) for c in ALL4]
     D.connect = lambda *a, **k: None
-    D.bcbs = lambda cores: []
+    D.bcbs = lambda cores, part8=False: []
     D.dm = lambda r, n: ("dm", r, n)
     D.compute = lambda *a, **k: ("compute",)
     return D
@@ -431,7 +431,7 @@ def boundary(b, P, name):
         for c in k.cores:
             i = gi(c)
             a = lambda kind, label, off, size, p, **q: b.add(kind, label, i, off, size, k.src, p, **q)
-            a("R", ("parts", "zero"), D["B_PART"], 4 * n * 2048, 1)
+            a("R", ("parts", "zero"), D["B_PART"], 4 * n * (1088 if "B_PART8" in D else 2048), 1)
             a("W", "bos", D["B_OS"], n * 4096, 1, own=True)
             a("W", "bs", D["B_S"], 5 * 4096 + (m + 3) // 4 * 4 * 2048, (0, 3), sync="messages")
             a("W", "stamps", D["B_CTL"] + 0x140, 0x10, (0, 3))
@@ -501,6 +501,7 @@ def glue(b, P, name):
     small = num(k, "G_PLANES") == 16
     s16, s32 = (1024, 2048) if small else (2048, 4096)
     ins = 2048 if name == "add parts" else s32
+    s16 = 1088 if "G_OUT8" in k.d else s16
     mm = LAST.get("mm") if src == ("out32",) or src == ("engraw",) else None  # columns that a core has fewer than others hold nothing
     for c, rt in k.rt.items():
         i = gi(c)

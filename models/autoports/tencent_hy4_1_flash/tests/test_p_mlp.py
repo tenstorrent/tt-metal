@@ -14,6 +14,19 @@ rel = lambda a, r: np.linalg.norm(a - r, axis=-1) / np.linalg.norm(r, axis=-1)
 wide = lambda b: (np.ascontiguousarray(b).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
+def wide_out(v):
+    """uint8 [.., bytes of tiles] in the format of a half layer's output (frame.OUT), bf16 or bfp8 -> fp32 [.., 1024 per tile]"""
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
+
+    v = np.ascontiguousarray(v)
+    if F.OUTB == S.T16:
+        return wide(v)
+    v = v.reshape(*v.shape[:-1], -1, S.T8)
+    e, m = v[..., :64].astype(np.int32), v[..., 64:].reshape(*v.shape[:-1], 64, 16)  # an exponent per 16 values; sign, 7 bits with the leading one
+    x = np.ldexp((m & 127).astype(np.float32), (e - 127 - 6)[..., None]) * np.where(m >> 7, -1, 1)
+    return x.reshape(*v.shape[:-2], -1).astype(np.float32)
+
+
 def main(layers, sizes, texts, cap):
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 
@@ -66,7 +79,7 @@ def one(m, layer, T, text, cap):
     for r in range(R):
         for k in range(96):
             c, o = M.out_at(r, k)
-            out[:, r, k] = wide(got[:, c, o : o + 2048])
+            out[:, r, k] = wide_out(got[:, c, o : o + F.OUTB])
     e = rel(untile(out.sum(0)), gold["moe_up"] + gold["shared_out"])
     print(f"RES SUMMARY MLP half, layer {layer} {text} T {T}: output against the golden sum, relative error per token mean {e.mean():.3e} max {e.max():.3e}")
     print("RES host time per program with its first compile, ms: " + ", ".join(f"{n} {u:.0f}" for n, u in us), flush=True)

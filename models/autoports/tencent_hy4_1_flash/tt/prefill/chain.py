@@ -144,7 +144,7 @@ class Chain:
                 f()
             self.late = send[n:]
         for k in self.A:
-            self.att[k].inputs(start)
+            self.att[k].inputs(start, end)
 
     def run(self, each=None, before=None, part=slice(None)):
         """untraced; each(layer, name): called behind every program, before(layer, name): in front of it"""

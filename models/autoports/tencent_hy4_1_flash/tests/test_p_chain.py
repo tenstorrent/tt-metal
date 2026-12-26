@@ -1,12 +1,15 @@
 """Prefill, a run of layers with their attentions: from the golden residual (or the token ids, from layer 0 on) to the residual behind each layer.
   python -m ...tests.test_p_chain first last T text [tokens]      (tools/djob.sh)
-tokens: how many of the chunk's T are there, the rest is padding; compared are only these"""
+tokens: how many of the chunk's T are there, the rest is padding; compared are only these
+ab=N: last, a second chain whose half layers travel as bf16 (as P_OUT16=1), and both as traces in turns on this opening, N rounds of bf16, bfp8, bfp8, bf16. A round's
+difference is the mean of its two bf16 runs less that of its two bfp8 runs; the result is the median over the rounds, times 82 / (2 x layers): the model has 82 half layers."""
 import os, sys, time
 import numpy as np
 
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
 from models.autoports.tencent_hy4_1_flash.tests.test_p_layer import rel
+from models.autoports.tencent_hy4_1_flash.tests.test_p_mlp import wide_out
 from models.autoports.tencent_hy4_1_flash.tests.test_p_mm import tiles, untile
 from models.autoports.tencent_hy4_1_flash.tt.engram.engram import Tables
 from models.autoports.tencent_hy4_1_flash.tt.prefill import shuffle as S
@@ -25,12 +28,13 @@ def residual(x, f, R):
     return np.stack([untile(a) for a in s], 1)
 
 
-def main(first, last, T, text, used_tokens=None):
+def main(first, last, T, text, used_tokens=None, rounds=0):
     if os.environ.get("P_BAD_SUM"):  # the stage stops: what does the host get, and when? (read when ttnn is loaded)
         os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "30")
     import ttnn
     from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F
     from models.autoports.tencent_hy4_1_flash.tt.prefill.device import GRID, Stage, dram
     from models.autoports.tencent_hy4_1_flash.tt.prefill.swa import Swa
     from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
@@ -58,7 +62,8 @@ def main(first, last, T, text, used_tokens=None):
             pool = SimpleNamespace(pool=[z(len(dsa) * blocks * 16, X.GROUP), z(len(dsa) * blocks, X.KEYPAGE), z(len(dsa) * 16, X.PARTPAGE), X.same(m, table, X.PTPAGE)],
                                    pool_stride=(blocks * 2 * X.GROUP, blocks // 8 * X.KEYPAGE), dsa=dsa)  # fmt: skip
             att["dsa"] = X.Dsa(m, ck, T, st.l1, 0x1000, dsa, pool, page, fixed=X.Fixed(m, ck, dsa, stop=None))
-        c = C.Chain(m, C.Fixed(m, ck, W, ls), W, T, st.l1, SIZE, att, page)
+        c_fixed = C.Fixed(m, ck, W, ls)
+        c = C.Chain(m, c_fixed, W, T, st.l1, SIZE, att, page)
         f = c.start.f
         mem = np.zeros((4, 110, SIZE // 4), np.uint32)
         gr, n = S.groups(R)
@@ -149,7 +154,8 @@ def main(first, last, T, text, used_tokens=None):
                 report("post weights behind the attention", l, post(y), gold("attn_hc_post_w"))
             elif name == "o_proj to bf16":
                 y = x()
-                report("o_proj", l, sum(bf16_rows(y, O.out_at, 96, [h]) for h in range(4)), gold("o_proj"))
+                out = np.stack([np.stack([wide_out(y[:, o[0], o[1] : o[1] + F.OUTB]).sum(0) for o in (O.out_at(r, j) for j in range(96))]) for r in range(R)])
+                report("o_proj", l, untile(out), gold("o_proj"))
             elif name == "boundary" and seen[l] == last - 1:
                 report("residual behind the attention", l, residual(x(), f, R), gold("resid_mid"))
 
@@ -205,6 +211,35 @@ def main(first, last, T, text, used_tokens=None):
                 same = np.array_equal(residual(st.read().view(np.uint8).reshape(4, 110, -1), f, R), residual(clean.view(np.uint8).reshape(4, 110, -1), f, R))
                 print(f"RES on used memory ({kind}): residual {'equal' if same else 'DIFFERENT'}", flush=True)
                 bad += [] if same else [kind]
+        if rounds:
+            assert F.OUTB == S.T8, "this chain is the bfp8 one: P_OUT16 must not be set"
+            F.OUT, F.OUTB = F.B16, S.T16
+            c2 = C.Chain(m, c_fixed, W, T, st.l1, SIZE, att, page)
+            F.OUT, F.OUTB = F.B8, S.T8
+            c2.inputs(np.r_[[120002, 120002], ids[:N]].astype(np.int32), 0, N, 0, Tables(ram=False))
+            c2.run(None, lambda l, name: print(f"bf16: layer {l} {name}", flush=True))
+            ttnn.synchronize_device(m)
+            c2.trace()
+
+            def timed(x):
+                ttnn.synchronize_device(m)
+                t = time.perf_counter()
+                x.go()
+                ttnn.synchronize_device(m)
+                return (time.perf_counter() - t) * 1e3
+
+            timed(c), timed(c2)
+            t4 = np.array([[timed(x) for x in (c2, c, c, c2)] for _ in range(rounds)])
+            d, k = (t4[:, 0] + t4[:, 3] - t4[:, 1] - t4[:, 2]) / 2, 82 / (2 * len(ls))
+            draw = np.median(d[np.random.default_rng(0).integers(0, rounds, (10000, rounds))], 1)
+            print(f"RES SUMMARY bf16 against bfp8, {rounds} rounds, layers {first}-{last}, T {T}: medians {np.median(t4[:, [0, 3]]):.3f} and {np.median(t4[:, [1, 2]]):.3f} ms; difference median {np.median(d):.3f} ms, mean "
+                  f"{d.mean():.3f}; times {k:.3f} = {np.median(d) * k:.2f} ms a chunk (95 % of the median {np.quantile(draw, 0.025) * k:.2f} to {np.quantile(draw, 0.975) * k:.2f}); the two bfp8 runs of a round "
+                  f"differ by {np.median(t4[:, 1] - t4[:, 2]):+.3f} (median)", flush=True)
+            for name, x in (("bfp8", c), ("bf16", c2)):
+                timed(x)
+                v = rel(residual(st.read().view(np.uint8).reshape(4, 110, -1), x.start.f, R)[:N], g.resid_in(last + 1)[:N].numpy())
+                print(f"RES {name}: residual at the end {v.mean():.4e} mean (first run of the bfp8 chain {e.mean():.4e})", flush=True)
+                bad += [] if np.isfinite(v).all() and (v.mean() == e.mean() if x is c else v.mean() <= 0.1) else [f"{name} at the end"]
         print(f"RES experts: {len(tasks)} stages, {sum(map(abs, tasks))} tasks, sums wrong in {sum(n <= 0 for n in tasks)}")
         bad += ["tasks"] * any(n <= 0 for n in tasks)
     print("RES", "FAIL" if bad else "PASS", bad)
@@ -212,5 +247,5 @@ def main(first, last, T, text, used_tokens=None):
 
 
 if __name__ == "__main__":
-    a = sys.argv[1:]
-    main(int(a[0]), int(a[1]), int(a[2]), a[3], int(a[4]) if len(a) > 4 else None)
+    a = [x for x in sys.argv[1:] if not x.startswith("ab=")]
+    main(int(a[0]), int(a[1]), int(a[2]), a[3], int(a[4]) if len(a) > 4 else None, next((int(x[3:]) for x in sys.argv if x.startswith("ab=")), 0))
