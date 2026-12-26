@@ -10,6 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 export TT_METAL_HOME="$PWD"
 export M5_CHECKPOINT="$M5_FLASH_CI_ROOT/checkpoint"
+export PREFILL_TTNN_CACHE="${PREFILL_TTNN_CACHE:-$M5_FLASH_CI_ROOT/ttnn_cache}"
 export TT_D_GEN_HOME="$M5_FLASH_CI_ROOT/tt-d-gen"
 
 check_file() {
@@ -38,7 +39,6 @@ if (( $# != 0 )) && [[ $# != 2 || "$1" != --variant || "${2:-}" != packed ]]; th
     echo "Use --variant packed for F4" >&2; exit 2
 fi
 export PREFILL_HF_MODEL="$M5_CHECKPOINT"
-export PREFILL_TTNN_CACHE="$M5_FLASH_CI_ROOT/ttnn_cache"
 export PREFILL_TRACE_DIR="$M5_FLASH_CI_ROOT/gold$tokens"
 check_file "$PREFILL_TRACE_DIR/metadata.json"
 python3 - "$PREFILL_SUMMARIES" "$PREFILL_TRACE_DIR" "$tokens" "$config" <<'PY'

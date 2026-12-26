@@ -45,6 +45,12 @@ work=$(mktemp -d)
 python -m pytest "$pkg/tests/host" "$pkg/tests/bringup" -q
 ```
 
+For repeated MoE tests, point `PREFILL_TTNN_CACHE` at the same private, writable
+directory for both stages and widths. Keep it separate from the temporary results
+and kernel caches. The first load writes about 5.91 GiB of BFP4_B weights per MoE
+layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint, mesh,
+expert order and conversion version. Use a separate directory for a new checkpoint.
+
 On an idle Galaxy, `bash "$pkg/scripts/verify.sh" "$work/blocks"` runs the local host,
 single-chip operator and isolated 4×4 block suites serially. It writes per-suite logs
 and JUnit XML and rejects skipped cases. The [block guide](docs/blocks.md) covers
