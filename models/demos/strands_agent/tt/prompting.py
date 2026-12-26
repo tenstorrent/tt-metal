@@ -146,10 +146,18 @@ def option_token_index(offsets, spans, base: int = 0) -> list[int]:
     return out
 
 
-def _fit(tokenizer, state_text: str, question_texts: list[str], max_len: int):
+def _fit(tokenizer, state_text: str, question_texts: list[str], max_len: int, strict: bool):
     enc = tokenizer(question_texts, add_special_tokens=False, return_offsets_mapping=True)
     q, offs = enc["input_ids"], enc["offset_mapping"]
     longest = max(len(x) for x in q)
+    if strict:
+        s = tokenizer(state_text, add_special_tokens=True)["input_ids"]
+        if len(s) + longest > max_len:
+            raise ValueError(
+                f"prompt of {len(s) + longest} tokens ({len(s)} state + {longest} question) "
+                f"exceeds the context window of {max_len} tokens"
+            )
+        return s, q, offs
     reserve = min(longest, max(1, int(max_len * MAX_QUESTION_FRACTION)))
     cut = [max(0, len(x) - reserve) for x in q]
     offs = [o[c:] for o, c in zip(offs, cut)]
@@ -159,7 +167,11 @@ def _fit(tokenizer, state_text: str, question_texts: list[str], max_len: int):
     return s, q, offs
 
 
-def encode_request(tokenizer, state, questions: dict, max_length: int = 4096) -> list[EncodedQuestion]:
+def encode_request(
+    tokenizer, state, questions: dict, max_length: int = 4096, strict: bool = False
+) -> list[EncodedQuestion]:
+    """Encode one row per question. A prompt over max_length tokens loses the end of the state (and the start of a
+    very long question), or raises ValueError when strict is set."""
     validate_questions(questions)
     state_text = render_state(state)
     names = list(questions)
@@ -167,7 +179,7 @@ def encode_request(tokenizer, state, questions: dict, max_length: int = 4096) ->
     out = []
     for g in range(0, len(names), MAX_BATCH):
         chunk = rendered[g : g + MAX_BATCH]
-        s, q, offs = _fit(tokenizer, state_text, [r[0] for r in chunk], max_length)
+        s, q, offs = _fit(tokenizer, state_text, [r[0] for r in chunk], max_length, strict)
         for i, (text, labels, spans, descs) in enumerate(chunk):
             ids = s + q[i]
             positions = [len(s) + p for p in option_token_index(offs[i], spans, 0)]

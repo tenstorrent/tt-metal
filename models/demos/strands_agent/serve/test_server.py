@@ -42,6 +42,48 @@ def test_malformed_question_fields_return_422(server, questions):
     assert rt.counts == {"ok": 0, "422": 1, "5xx": 0}
 
 
+def test_prompt_over_the_window_returns_422(server):
+    from fastapi.testclient import TestClient
+
+    from models.demos.strands_agent.tests.common import CharTokenizer
+
+    app = server.create_app(start_worker=False)
+    rt = app.state.runtime
+    rt.state = rt.tok_state = "ok"
+    rt.encoder.auto_tokenizer = SimpleNamespace(from_pretrained=lambda _: CharTokenizer())
+    rt.encoder.max_length = 500
+    submitted = []
+
+    async def submit(qs):
+        submitted.append(qs)
+        return {
+            "ok": True,
+            "result": {},
+            "t_submit": 0.0,
+            "timing": {
+                "t_batch_start": 0.0,
+                "device_ms": 1.0,
+                "batch_id": 1,
+                "batch_requests": 1,
+                "batch_questions": 1,
+            },
+        }
+
+    rt.submit = submit
+    client = TestClient(app, raise_server_exceptions=False)
+    questions = {"q": {"type": "noul", "instructions": "Is it raining?"}}
+
+    def post(state):
+        return client.post("/v1/systemone", json={"state": state, "questions": questions})
+
+    r = post("x" * 1000)
+    assert r.status_code == 422, r.text
+    assert "exceeds the context window of 500 tokens" in r.json()["detail"]
+    assert submitted == []  # refused before batching, so it cannot fail other requests' batch
+    assert post("x").status_code == 200
+    assert rt.counts == {"ok": 1, "422": 1, "5xx": 0}
+
+
 def test_submit_after_worker_failure_returns_503(server, expect_error):
     # The worker can fail while a request tokenizes; _fail() has then already resolved the pending futures.
     rt = server.Runtime(dict(server.DEFAULT_CONFIG))
