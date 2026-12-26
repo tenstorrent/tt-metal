@@ -17,7 +17,16 @@ from .sampler import Sampler
 
 
 def test(
-    mesh, batch=16, padding=False, transport=False, depth=False, shared=False, diagnose=False, down=False, balance=None
+    mesh,
+    batch=16,
+    padding=False,
+    transport=False,
+    depth=False,
+    shared=False,
+    diagnose=False,
+    down=False,
+    balance=None,
+    rank=False,
 ):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
@@ -52,6 +61,9 @@ def test(
     if shared:
         assert batch > 1
         cases = [0, 1, 2, 3]
+    if rank:
+        assert shared and padding
+        cases = [False, True]
     if padding:
         assert batch == 16 or shared
         if not shared:
@@ -71,6 +83,8 @@ def test(
             tuning = dict(shared_io=cfg[0], split=cfg[1])
         elif diagnose:
             tuning = dict(decode_cut=cfg)
+        elif rank:
+            tuning = dict(union_shared=1, omit_padding=True, metadata=metadata, packed_rank=cfg)
         elif shared:
             tuning = dict(union_shared=cfg, omit_padding=True, metadata=metadata)
         elif transport:
@@ -218,6 +232,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 6, 8, 16), default=16)
+    parser.add_argument("--rank", action="store_true")
     parser.add_argument("--padding", action="store_true")
     parser.add_argument("--transport", action="store_true")
     parser.add_argument("--depth", action="store_true")
@@ -259,6 +274,7 @@ if __name__ == "__main__":
             args.diagnose,
             args.down,
             args.balance,
+            args.rank,
         )
     finally:
         ttnn.close_mesh_device(dev)

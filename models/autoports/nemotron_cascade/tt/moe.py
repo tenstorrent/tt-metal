@@ -27,9 +27,24 @@ CALIBRATED = {
 }
 
 
+def bias_rows(bias):
+    # Q24 converts by truncation towards zero. FP32 values remain exact
+    # under a power-of-two scale. The row offset leaves the stored bit
+    # patterns normal, finite and positive even for equal corrections.
+    if bias.shape != (128,) or not bias.isfinite().all() or bias.abs().max() >= 126:
+        raise ValueError("Invalid expert correction vector")
+    q = (bias.double() * (1 << 24)).trunc().long()
+    if q.max() - q.min() >= (1 << 23):
+        raise ValueError("Correction range exceeds compact rank capacity")
+    priorities = 0x10000000 + ((q - q.min()) << 7) + torch.arange(127, -1, -1)
+    rows = bias.float().expand(32, 128).clone()
+    rows[1] = priorities.int().view(torch.float32)
+    return rows
+
+
 def prepare(mesh, state, *, snapshot=None, index=None):
     gate = upload(mesh, state["gate.weight"].T)
-    bias = state["gate.e_score_correction_bias"].float().expand(32, 128)
+    bias = bias_rows(state["gate.e_score_correction_bias"])
     bias = ttnn.from_torch(
         bias.contiguous(),
         dtype=ttnn.float32,

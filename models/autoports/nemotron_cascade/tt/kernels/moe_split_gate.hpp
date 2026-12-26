@@ -20,6 +20,14 @@ inline void gate_candidates(uint32_t shard, uint32_t row = 0) {
 #endif
     auto bias = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(11));
     auto sorted = reinterpret_cast<volatile tt_l1_ptr GateItem*>(get_write_ptr(9));
+#ifdef PACKED_RANK
+    rank_gate<1>(raw, bias, [&](uint32_t j, uint32_t key, uint32_t id, uint32_t value) {
+        // The original four-way merge compares signed keys.
+        sorted[j].key = static_cast<int32_t>(key ^ 0x80000000u);
+        sorted[j].id = id;
+        sorted[j].value = value;
+    });
+#else
     for (uint32_t i = 0; i < 6; i++) {
         sorted[i].key = -2147483647;
         sorted[i].id = 0;
@@ -42,6 +50,7 @@ inline void gate_candidates(uint32_t shard, uint32_t row = 0) {
             sorted[pos].value = value;
         }
     }
+#endif
 #ifdef ROUTE_UNION
     noc_async_write(get_write_ptr(9), peer_addr(row, get_write_ptr(9) + 512 + shard * 96), 96);
 #else

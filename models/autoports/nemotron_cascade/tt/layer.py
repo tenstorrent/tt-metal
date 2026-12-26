@@ -115,6 +115,7 @@ def run(
     head_depth=168,
     dual_expert=None,
     split_gate=True,
+    packed_rank=False,
     early_collect=None,
     pair_read=None,
     compact_io=None,
@@ -477,6 +478,9 @@ def run(
         defines.append(("UNION_LOG", "1"))
     if union_shared:
         defines.append(("UNION_SHARED", str(union_shared)))
+    if packed_rank:
+        assert mode == "MOE"
+        defines.append(("PACKED_RANK", "1"))
     if union_gate:
         assert route_union and batch in (2, 4, 6, 8, 16) and union_gate in (1, 2, 3)
         if union_gate & 1:

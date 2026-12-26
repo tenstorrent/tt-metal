@@ -12,6 +12,9 @@ inline int32_t q24(uint32_t bits) {
     return (bits >> 31) ? -v : v;
 }
 
+#ifdef PACKED_RANK
+#include "moe_rank.hpp"
+#endif
 #ifdef SPLIT_GATE
 #include "moe_split_gate.hpp"
 #endif
@@ -25,6 +28,12 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     uint32_t vals[6] = {};
 #ifdef SPLIT_GATE
     merge_gate(scores, ids, vals);
+#elif defined(PACKED_RANK)
+    rank_gate<4>(
+        raw + (row % 16) * 16 + (row / 16) * 512, corr, [&](uint32_t j, uint32_t, uint32_t id, uint32_t value) {
+            ids[j] = id;
+            vals[j] = value;
+        });
 #else
     for (uint32_t i = 0; i < 128; i++) {
         uint32_t index = (i / 32) * 1024 + ((i / 16) % 2) * 256 + i % 16;
