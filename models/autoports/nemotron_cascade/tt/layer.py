@@ -374,10 +374,10 @@ def run(
     if early_collect:
         defines.append(("EARLY_COLLECT", "1"))
     if omit_padding:
-        assert batch == 16 and route_union and metadata is not None
+        assert batch in (2, 4, 6, 8, 16) and route_union and metadata is not None
         defines.append(("OMIT_PADDING", "1"))
     if union_gate:
-        assert route_union and batch == 16 and union_gate in (1, 2, 3)
+        assert route_union and batch in (2, 4, 6, 8, 16) and union_gate in (1, 2, 3)
         if union_gate & 1:
             defines.append(("GATHER_GATES", "1"))
         if union_gate & 2:
