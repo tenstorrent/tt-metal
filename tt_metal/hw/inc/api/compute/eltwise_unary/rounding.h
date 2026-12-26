@@ -8,6 +8,9 @@
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_rounding_ops.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/round.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -90,8 +93,12 @@ ALWI void trunc_tile(uint32_t idst) {
  */
 // clang-format on
 ALWI void round_tile(uint32_t idst, int32_t decimals) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Round::execute<DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst, idst, decimals)));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, _calculate_round_, (APPROX, 8 /*ITERATIONS*/), idst, VectorMode::RC, decimals));
+#endif
 }
 
 // clang-format off
