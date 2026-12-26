@@ -121,6 +121,7 @@ void kernel_main() {
         wait_ge(B + L_GATES, 1);
         if (p == 0) stamp(4);
         weights(w + WQ_PAGES, WKV_PAGES, B + P_WKV);
+        if (p == 0) stamp(8);
         push(H_W);
         for (uint32_t i = 0; i < k.n(); ++i) {
             cb_reserve_back(H_LAT, 1);

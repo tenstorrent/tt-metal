@@ -20,6 +20,9 @@ constexpr auto M2 = MathFidelity::HiFi2, M4 = MathFidelity::HiFi4;
 uint32_t B;
 inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 inline void stamp(uint32_t i) { PACK((ckernel::tensix_sync(), W32(B + STAMP_C)[i] = now())); }
+// cycles that thread T spent in a wait, all passes, behind the stamps: 10 query inputs, 11 latents, 12 room for gates, 13 for K and V
+[[maybe_unused]] uint32_t since;
+#define WAITED(T, i, ...) { T((since = now())); __VA_ARGS__; T((W32(B + STAMP_C)[i] += now() - since)); }
 inline void rd(uint32_t cb, uint32_t a) { UNPACK((get_local_cb_interface(cb).fifo_rd_ptr = (B + a) >> 4)); }
 ONCE void begin(uint32_t cb) {
     reconfig_full_operand_srca(cb);
@@ -113,7 +116,7 @@ struct Gates {
         math_done();
         SFPU(sigmoid4);
         for (uint32_t i = 0; i < k; ++i) {
-            cb_reserve_back(H_GATE, 1);
+            WAITED(PACK, 12, cb_reserve_back(H_GATE, 1));
             store(O16, P_GN + (n++ % GSLOTS) * T16, i);
             cb_push_back(H_GATE, 1);
         }
@@ -269,7 +272,7 @@ void kernel_main() {
         if (p == 0) stamp(3);
         pack_reconfig_data_format(O16);
         for (uint32_t i = 0; i < a.n(); ++i) {
-            cb_wait_front(H_QA, 1);
+            WAITED(UNPACK, 10, cb_wait_front(H_QA, 1));
             const uint32_t in = P_QA + (i & 1) * QPAGE, out = P_Q + i * QROW;
             for (uint32_t d = 0; d < 8; d += d ? 2 : 4) {
                 const uint32_t n = d ? 2 : 4;
@@ -301,8 +304,8 @@ void kernel_main() {
         if (p == 0) stamp(4);
         cb_wait_front(H_W, 1);
         for (uint32_t i = 0; i < kv.n(); ++i) {
-            cb_wait_front(H_LAT, 1);
-            cb_reserve_back(H_PROD, 1);
+            WAITED(UNPACK, 11, cb_wait_front(H_LAT, 1));
+            WAITED(PACK, 13, cb_reserve_back(H_PROD, 1));
             const uint32_t in = P_LAT + (i & 1) * 16 * T16, out = P_PROD + (i % PRODS) * PROW;
             // [K 6 | V 8] rows of weights: 4 and 2 of K, then 4 and 4 of V
             for (uint32_t d = 0; d < 14; d += d == 4 ? 2 : 4) {
@@ -321,6 +324,7 @@ void kernel_main() {
             }
             cb_pop_front(H_LAT, 1);
             cb_push_back(H_PROD, 1);
+            if (p == 0 && i == 0) stamp(9);
         }
         cb_pop_front(H_W, 1);
         if (p == 0) stamp(5);

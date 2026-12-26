@@ -79,5 +79,5 @@ for c in range(110):
         pos, up = np.arange(t * 32, t * 32 + 32)[:, None] + P * 32, np.arange(w0 * 32, v1 * 32)[None]
         E = np.exp2(s) * ((up <= pos) & (up > pos - 512))
         ed = mat(f16(at(c, "P_E", 2 * 17 * 2048)).reshape(2, 17, 1024)[(b - a - 1) & 1, : v1 - w0], 1, v1 - w0)
-        out += f" E {rel(ed, E):.1e} masked wrong {int(((ed != 0) != (E != 0)).sum())} ones {np.unique(f16(at(c, "P_ONES", 2048)))[:4]} sum {rel(mat(at(c, "P_SUM", 4096).view(np.float32).reshape(1, 1024), 1, 1)[:, 0], 1 / (E.sum(1) + 1)):.1e}"
+        out += f" E {rel(ed, E):.1e} masked wrong {int(((ed != 0) != (E != 0)).sum())} ones {np.unique(f16(at(c, "P_ONES", 2048)))[:4]}"
     print(out)

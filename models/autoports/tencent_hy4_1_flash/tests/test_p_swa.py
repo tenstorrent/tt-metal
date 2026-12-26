@@ -115,7 +115,7 @@ def main(layer, T, start, end, text, reps):
             ttnn.generic_op(tensors, program)
             ttnn.synchronize_device(m)
             got = st.read()[:, :, 1024:]
-            sa, sb, sc = (got[:, :, a // 4 :][:, :, :9].astype(np.int64) for a in (0x140, 0x180, 0x1C0))
+            sa, sb, sc = (got[:, :, a // 4 :][:, :, :14].astype(np.int64) for a in (0x140, 0x180, 0x1C0))
             t0 = np.minimum(sa[..., 0], sb[..., 0]).min(1)[:, None, None]
             times.append(((sb[..., 6].max(1) - t0[:, 0, 0]) / 1350).max())
         after = np.stack([ttnn.to_torch(a).numpy().reshape(6 * 32, -1) for a in ttnn.get_device_tensors(ringt)]).astype(np.int64).astype(np.uint32)
@@ -158,11 +158,14 @@ def main(layer, T, start, end, text, reps):
     ok += ["ring"] * bool(el.max() > 2e-3 or ek.max() > 1e-4)
     us = lambda s, i: (s[..., i] - t0[..., 0]) / 1350
     act = sc[..., 7] > 0
-    for name, s, i in (("raw rows at their owners", sa, 1), ("rows normalised", sc, 1), ("rows in DRAM", sb, 1), ("gates done", sc, 2), ("barrier", sa, 2), ("pass 1: weights of q here", sa, 3),
-                       ("q done", sc, 4), ("K, V of my rows done", sc, 5), ("K, V sent", sb, 3), ("keys here", sa, 5), ("window here", sc, 6), ("attention done", sc, 7), ("values sent", sb, 4), ("all passes", sb, 5), ("end", sb, 6)):  # fmt: skip
+    for name, s, i in (("constants here", sa, 1), ("rows normalised", sc, 1), ("rows in DRAM", sb, 1), ("weights of q here", sa, 3), ("all rows in DRAM", sa, 2), ("gates done", sc, 2), ("gates in DRAM", sb, 2), ("q done", sc, 4),
+                       ("weights of K, V here", sa, 8), ("first row of K, V", sc, 9), ("K, V of my rows done", sc, 5), ("K, V sent", sb, 3), ("keys here", sa, 5), ("window here", sc, 6), ("attention done", sc, 7), ("values sent", sb, 4), ("all passes", sb, 5), ("end", sb, 6)):  # fmt: skip
         v = us(s, i)[s[..., i] > 0]
-        if v.size:
+        if v.size:  # 110 cores of 4 chips; cores that do not take part have no time
             print(f"RES   {name:26s} first {v.min():7.1f}  median {np.median(v):7.1f}  last {v.max():7.1f}")
+    for name, i in (("query inputs", 10), ("latents", 11), ("room for gates", 12), ("room for K, V", 13)):
+        v = sc[..., i][sc[..., 7] > 0] / 1350
+        print(f"RES   waits for {name:16s} first {v.min():7.1f}  median {np.median(v):7.1f}  last {v.max():7.1f}")
     print(f"RES SUMMARY layer {layer} T {T} start {start} end {end} {text}: {', '.join(f'{v:.1f}' for v in times)} us")
     print("RES", "FAIL " + str(ok) if ok else "PASS")
     sys.exit(bool(ok))
