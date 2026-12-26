@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Compare the same 128 recurrent steps including TP and all peer exchanges."""
+
+import argparse
+import statistics
+import time
+from unittest.mock import patch
+
+import torch
+
+import ttnn
+
+from . import model
+from .timeline import Timeline
+
+
+def test(mesh, modes):
+    tokens = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["tokens"].int().flatten()
+    m = model.Model(mesh, 16, 1048576, prefix_slots=128)
+    original = model.run
+    try:
+        m.allocate_cache(8208, 128)
+        timeline = Timeline(m, 1350)
+        timeline.index = 0
+        timeline.tick()
+        m.warmup(1, sample=True)
+        m._table(torch.tensor([[31]], dtype=torch.int32))
+        configurations = [(0, None), *((mode, True) for mode in modes)]
+
+        def run(*args, **kwargs):
+            return original(*args, **kwargs, pair_read=mode, early_collect=early)
+
+        for mode, early in configurations:
+            print("compile", mode, early, flush=True)
+            with patch.object(model, "run", run):
+                m.warmup(1)
+        for number, (mode, early) in enumerate(configurations):
+            with patch.object(model, "run", run):
+                m.traces["timed", number] = timeline.capture(lambda: m._forward(1), False)
+                m._trace(1, True)
+                m.traces["plain", number] = m.traces.pop((1, True))
+
+        for number, cfg in enumerate(configurations):
+            samples = []
+            rows = []
+            for pos in range(len(tokens)):
+                m._inputs(tokens[pos : pos + 1], torch.tensor([pos]), [0])
+                ttnn.synchronize_device(mesh)
+                marked = pos == len(tokens) - 1
+                trace = m.traces["timed" if marked else "plain", number]
+                start = time.perf_counter()
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+                samples.append((time.perf_counter() - start) * 1000)
+                rows.append(m.read(1))
+            data = torch.cat(rows)
+            if number == 0:
+                reference = data
+            torch.testing.assert_close(data, reference, atol=0, rtol=0)
+            print(
+                "matched", list(data.shape), "config", cfg, "ms", round(statistics.median(samples[1:-1]), 5), flush=True
+            )
+            timeline.report(1, pos)
+    finally:
+        m.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--modes", type=int, nargs="+", default=list(range(5)))
+    args = parser.parse_args()
+    torch.set_num_threads(4)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4),
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - 160 * 1024,
+        l1_small_size=24576,
+        trace_region_size=192000000,
+    )
+    try:
+        test(mesh, args.modes)
+    finally:
+        ttnn.close_mesh_device(mesh)

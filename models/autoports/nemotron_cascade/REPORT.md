@@ -1,4 +1,4 @@
-Current item — pipelined token gathers for large expert prompts | 2026-12-26T05:19:34Z | Next — check generator and SWE2 results | B1 32768 DRAM 59.93%
+Current item — B1 joined gather and retirement comparison | 2026-12-26T05:21:08Z | Next — SWE2 audit and queued prompt measurements | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -862,3 +862,5 @@ Mean marker interval 0.904 µs.
 * B1 activation exchange estimate 0.35 h. Normalization and distribution in E layers cost 516 µs of 2.65 ms, much more than the 64 bytes × 84 sources / 32 bytes per cycle × 23 layers / 1350 MHz = 2.9 µs ideal receive time alone. Avoid repeated NoC state setup on the second 32-byte face, use single-packet reads, and group reads by worker row to amortize address calculations. At 15 cycles saved per packet on 168+240 face reads across 23 layers, about 0.104 ms are recoverable. Also test the immutable CB50 retirement on M and attention where the post-read rendezvous is still present.
 
 * Pipeline estimate 0.4 h. T1024 uses 84 cores each gathering 8192 BF16 rows across 54 waves at E1. For an up projection the hardware executes at least 84 × 64 cycles of HiFi4 math per active core. Hiding 80% of the 4.0 µs compute span by gathering the next wave in the existing six-tile staging area saves 0.17 ms per E layer or 3.9 ms per 1024. Probe separate deferred read completion and overlapping the initial FP32 prefix lookup. Add accumulated timestamps for all waves, since first-wave timing includes filling the reader queues.
+
+* B1 joined comparison estimate 0.15 h. Check all logits from 128 teacher-forced decode positions for each issue pattern, with the same reserve for sampling and the full TP pool. Profile the no-retirement change separately, 29 layers at one 1 µs barrier each for ~0.029 ms potential saving on M and attention. Keep the post-projection rendezvous on re-used memory.
