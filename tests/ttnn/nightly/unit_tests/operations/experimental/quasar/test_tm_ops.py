@@ -990,6 +990,29 @@ def test_quasar_tilize_with_val_padding_32_bit_dest_each_factory(device, case, d
     assert torch.equal(ttnn.from_device(output).to_torch_with_padded_shape(), expected)
 
 
+# FP8_E4M3 has 1-byte elements, so a row of 63 elements is 63 bytes and the width padding starts at an odd address.
+# That is the case where a fill that does not clamp short, unaligned ranges writes outside the padding (#70486).
+# The block-interleaved reader that fill belongs to is not selected today (see the factory notes in the op), so this
+# runs through the Default factory; it will cover the block reader once that factory is selected again.
+@pytest.mark.skipif(not is_quasar(), reason="Quasar-only test: it uses the Quasar tilize_with_val_padding op")
+def test_quasar_tilize_with_val_padding_fp8_unaligned_row_width(device):
+    input_shape = [1, 1, 32, 63]
+    padded_shape = [1, 1, 32, 64]
+    pad_value = 2.0  # exactly representable in FP8_E4M3 (0x40), and nonzero so a missing fill is caught
+
+    torch.manual_seed(0)
+    torch_input = (torch.rand(input_shape) * 2 - 1).to(torch.float32)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    tiled = ttnn.experimental.quasar.tilize_with_val_padding(input_tensor, padded_shape, pad_value, use_multicore=True)
+    output = ttnn.to_torch(ttnn.untilize(tiled)).float()
+
+    # The device-quantized FP8 values are the golden for the real data; the padding column must be exactly pad_value.
+    golden = ttnn.to_torch(ttnn.to_dtype(input_tensor.cpu(), ttnn.float32)).float()
+    assert torch.equal(output[..., :63], golden)
+    assert torch.all(output[..., 63:] == pad_value), output[..., 63:].unique()
+
+
 @pytest.mark.parametrize("dtype", _PAD_DTYPES, ids=["bf16", "int32"])
 @pytest.mark.parametrize("shard_orient", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
 def test_quasar_pad_rm_sharded_height_only_non_contiguous_grid(device, shard_orient, dtype):
