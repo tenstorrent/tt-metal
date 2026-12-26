@@ -3,6 +3,7 @@
 different times.
 
   python tests/test_step16.py 1-3 40           these layers between embedding and LM head: does a step end; copies agree bit for bit
+  python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
 import sys, time
@@ -16,6 +17,7 @@ from models.autoports.tencent_hy4_1_flash.tt.backend import OneUser
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M
+from models.autoports.tencent_hy4_1_flash.tt.decode16.program import M as D16
 from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 from models.autoports.tencent_hy4_1_flash.tt.engram import engram as E
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
@@ -44,6 +46,50 @@ def stuck(d, what):
 
 def rel(a, b):
     return float(np.abs(a - b).max() / np.abs(b).max())  # 0: bit for bit
+
+
+def speed(layers, ram):
+    """rows read different parts of long32k; longer contexts repeat a row's own blocks in its page table, so all keys are read and scored"""
+    ck, tok = Checkpoint(), Golden("long32k").tokens
+    tab = E.Tables() if ram else E.Tables(ram=False, populate=False, keep_warm=0)
+    N, blocks = 3840, 17
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        own = [1 + u * blocks + np.arange(blocks) for u in range(16)]
+        for u in range(16):
+            one.d.write_table(u, 0, own[u])
+        hist = [np.r_[120002, 120002, tok[1800 * u : 1800 * u + N + 1]] for u in range(16)]
+        slot, greedy, t0 = list(range(16)), [GREEDY] * 16, time.time()
+        for p in range(N):
+            six.force([h[p : p + 3] for h in hist], [p] * 16, slot, greedy)
+            six.step()
+            if p < 2 and stuck(six.d, f"step {p}"):
+                return
+            if p == 1:
+                six.capture()
+        ttnn.synchronize_device(m)
+        print(f"RES read 16 x {N} tokens in {time.time() - t0:.1f} s", flush=True)
+        for ctx in (N + 256, 32768, 131072, 1048576):
+            if ctx > 4096:
+                for u in range(16):
+                    one.d.table[u, : ctx // 256] = np.resize(own[u][: N // 256], ctx // 256)
+                one.d._to_all(one.d.table, one.d.pool[3])
+            six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
+            for _ in range(20):
+                f = six.step()
+            ttnn.synchronize_device(m)
+            t0 = time.perf_counter()
+            for _ in range(100):
+                f = six.step()
+            ttnn.synchronize_device(m)
+            ms = (time.perf_counter() - t0) * 10
+            mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
+            run = np.stack([six.tokens(f - i) for i in range(20)])
+            print(f"RES context {ctx}: {ms:.3f} ms per step; distinct experts in the last layer's last step {int(mem[D16.UNI // 4 + 32])}, different tokens per step {np.mean([len(set(x)) for x in run]):.1f}", flush=True)
+            if stuck(six.d, f"context {ctx}"):
+                return
+        one.close()
 
 
 def main(layers, n, ram):
@@ -154,6 +200,10 @@ def main(layers, n, ram):
 
 if __name__ == "__main__":
     a, b = (int(v) for v in sys.argv[1].split("-"))
-    main(list(range(a, b + 1)), int(sys.argv[2]), "ram" in sys.argv)
+    layers = list(range(a, b + 1))
+    if sys.argv[2] == "speed":
+        speed(layers, "ram" in sys.argv)
+    else:
+        main(layers, int(sys.argv[2]), "ram" in sys.argv)
     print("RES", "PASS" if ok else "FAIL")
     sys.exit(not ok)
