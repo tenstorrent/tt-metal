@@ -235,6 +235,18 @@ code 0.0184 / 0.0177 (512), mixed4k from 2440 0.0074 / 0.0080 (59). It is not bi
 of the first two texts. So a reply that mixes 1-row steps and passes can leave the text of the one-user program at near-ties. **Accepted for now as a known limit**, of the same class as one user against the
 16-user program: other order of sums, same distance to fp32. A loop that uses passes only (1 row costs 7.8 ms) does not have it.
 
+**Positions 2040-2149 of a shuffled text (mixed4k): the difference that was a defect, of the one-user program.** The pass and the one-user program differed there by KL 0.41 in the
+mean and 20 at one position. The same text twice through the one-user program gave the same bits at 10 of 110 positions, through the pass (three slots) at 110. Cause: the
+hub core's own late copy of its multicast list, in `d_b.hpp`, fixed in 88d229b476c. The verify pass sends its finished list once and does not have it.
+
+| 42 layers, KL to fp32, mean / median | verify pass (213aebb1f0c) | one-user, before the fix | one-user, 88d229b476c |
+|---|---|---|---|
+| mixed4k 2040-2149, no token written by the model | 0.889 / 0.073 | 1.091 / 0.063 | 1.062 / 0.057 |
+| own_chem 2040-2149, all written by the model | 0.0148 / 0.0025 | 0.0152 / 0.0024 | not measured |
+| text twice, positions with the same bits (mixed4k; own_chem) | 110; 110 of 110 | 10; 9 | 110; not measured |
+
+What the fix does not explain: at 2041 (nothing is chosen there) and 2083 both programs stay far from fp32 (6.7 and 8.0; 12.2 and 12.6). Not looked at layer by layer.
+
 **Stop rule:** below 2048 tokens the pass is at the limit of 11 ms, past them 1.3 ms above it, in the zone that asks for named latencies:
 
 | What | Saves per pass of 4 rows, estimated |

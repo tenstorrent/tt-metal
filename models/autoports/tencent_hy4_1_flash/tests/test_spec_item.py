@@ -112,7 +112,7 @@ class Sparse:
         self.l, self.toks = l, toks
         self.lat, self.kr, self.gk, self.tk = st("latent"), st("k_rot"), st("index_group_keys"), st("index_token_keys")
         self.sel, self.q = st("index_selected")[toks], st("q")[toks].astype(np.float64)
-        self.rows = np.concatenate([bf16(self.lat), bf16(self.kr)], 1)
+        self.rows, self.dev = np.concatenate([bf16(self.lat), bf16(self.kr)], 1), {}
 
     def fill(self, d, t, act):
         rng, S, P = np.random.default_rng(int(t[0])), D.S, d.share.pool_blocks
@@ -159,6 +159,8 @@ class Sparse:
                 gwant.append(self.gk[own])
                 w[:, 32:].reshape(4, 2, 16, 16)[:, :, j] = m
                 w[:, :32].reshape(4, 2, 16)[:, :, j] = ex
+        for u, x in zip(users, rows):
+            self.dev.setdefault(int(t[u]), x)  # as the device wrote it first
         rows = np.stack(rows)
         rep("latents written", rows[:, :512], self.lat[t[users]], 1e-2)
         rep("rotated keys written", rows[:, 512:], self.kr[t[users]], 1e-2)
@@ -168,9 +170,9 @@ class Sparse:
         bad = [int((a != b).sum()) for a, b in zip(got, self.h)]
         check("pool in DRAM: the new rows and keys and nothing else", not any(bad), f"{bad} words differ")
 
-    def o(self, d, t, parts=False, own_q=None):
+    def o(self, d, t, parts=False, own_q=None, own_rows=False):
         """[8, 32 heads, 512]: attention over the latents with the groups the fp32 reference chose, fp64. own_q [32, 576]: the device's
-        query, then also over the latents as the pool holds them (bf16)"""
+        query, then also over the latents as the pool holds them (bf16); own_rows: those of this pass as the device wrote them"""
         w = lambda n: d.hc.w(f"model.layers.{self.l}.self_attn." + n).astype(np.float64)
         kv, sink, out = w("kv_b_proj.weight").reshape(32, 448, 512)[:, :192], np.exp(w("learnable_sink_param").reshape(-1, 1)), []
         for n in t:
@@ -182,6 +184,8 @@ class Sparse:
             qv = np.einsum("hk,hkl->hl", q[:, :192], kv)
             if own_q is not None:
                 a = (self.rows[p].astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+                for k in np.flatnonzero(np.isin(p, list(self.dev))) if own_rows else ():
+                    a[k] = self.dev[int(p[k])]
                 z = np.exp(own_q.astype(np.float64) @ a.T / 16)
                 return z @ a[:, :512], z.sum(1)
             z = np.exp((qv @ self.lat[p].T + q[:, 192:] @ self.kr[p].T) / 16)
@@ -363,6 +367,9 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         num, den = sp.o(d, t[u : u + 1], own_q=q18)
         rep("last job: sums by head, from the device's query", nd, num, 1e-2)
         rep("last job: divisors, from the device's query", dd, den[None], 1e-2)
+        # what is left to the sums' own stages (exponentials, products, adding up): the tokens of this pass as the device wrote them, too
+        num, den = sp.o(d, t[u : u + 1], own_q=q18, own_rows=True)
+        rep("last job: sums by head, from the device's query and its rows of this pass", nd, num, 1e-2)
         print("RES   divisors, heads 0-3, by chip", got[1][0, :, :4].round(2).tolist(), "reference", den[:4].round(2).tolist())
         ol = h(M.OL, 512)
         check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
