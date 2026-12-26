@@ -3,7 +3,8 @@
   python -m ...tests.test_p_time read file.csv layer:T:text ...   (host; the cases in the order in which they ran)
   TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=2000 (and the two above) python -m ...tests.test_p_time chain T text     (tools/djob.sh)
   python -m ...tests.test_p_time readchain file.csv file.json T      (host)
-chain: layers 0-5 with their attentions (tests/test_p_chain.py), time by kind of layer and program, and from it the time of 42 layers.
+chain: layers 0-5 with their attentions (tests/test_p_chain.py), time by kind of layer and program, and from it the time of 42 layers
+(layer 0 is the dense one; the last layer only writes its state and is not counted).
 Each case is tests/test_p_layer.py as it is (from gate x values on), all under one mesh. The table is of the last replay of the trace."""
 import contextlib, os, sys
 import numpy as np
@@ -113,7 +114,7 @@ def readchain(path, names_, T):
         parts.setdefault(k, {}).setdefault(n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in")), {}).setdefault(l, 0)
         parts[k][n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in"))][l] += span[b]
     floor, low, att = floors(T), {}, ("swa", *SPARSE)
-    n, total, rows = {"start": 1, "dense": 1, "engram": len(L.ENGRAM), "sparse": len(L.DSA) - 1, "sliding": 42 - len(L.DSA)}, 0, {}
+    n, total, rows = {"start": 1, "dense": 1, "engram": len(L.ENGRAM), "sparse": len(L.DSA) - 2, "sliding": 42 - len(L.DSA)}, 0, {}
     for k, q in parts.items():
         print(f"RES -- {k} ({n[k]} in the model): " + "; ".join(f"{a} {'/'.join(f'{v:.0f}' for v in x.values())}" for a, x in q.items()))
         for a, x in q.items():
