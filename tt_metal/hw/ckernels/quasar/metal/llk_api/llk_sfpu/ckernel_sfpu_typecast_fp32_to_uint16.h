@@ -26,14 +26,8 @@ inline void _calculate_typecast_fp32_to_uint16_rows() {
         0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
 
     // Clamp negatives to 0 before the cast; the unsigned conversion does not saturate them.
-    // Predication is left enabled (CC_en = 1) from SFPU init, with every lane's CC_res set, so
-    // SFPSETCC narrows the active lanes to the negative ones and SFPENCC(0, 0) re-widens them to
-    // all lanes afterwards, leaving CC_en alone for whatever SFPU code follows.
-    // SFPSETCC imm12_math bit 11 selects how src_c is read: it must be set for an FP32 LREG,
-    // otherwise the float bits are compared as two's-complement int32.
-    TTI_SFPSETCC(ckernel::p_sfpu::cc::FP32_SM32_EN, p_sfpu::LREG0, 0);  // CC_res <= (LREG0 < 0), src read as FP32
-    TTI_SFPLOADI(p_sfpu::LREG0, 0, 0);                                  // loads zeros where lreg[0] is negative
-    TTI_SFPENCC(0, 0);                                                  // CC_res <= 1: all lanes active again
+    // Quasar's hardware SFPNONLINEAR RELU does max(x, 0) in a single cycle with no CC predication.
+    TTI_SFPNONLINEAR(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpnonlinear::RELU_MODE);
 
     // Single-instruction fp32 -> uint16 convert, round-nearest-even. Unlike the two-step
     // SFPCAST-then-narrow sequence, this mode saturates on overflow, so inputs above 65535 land on

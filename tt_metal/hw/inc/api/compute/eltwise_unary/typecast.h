@@ -493,7 +493,7 @@ ALWI void typecast_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-template <uint32_t IN_DTYPE, uint32_t OUT_DTYPE>
+template <uint32_t IN_DTYPE, uint32_t OUT_DTYPE, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void typecast_tile_init() {
     constexpr DataFormat in_format = static_cast<DataFormat>(IN_DTYPE);
     constexpr DataFormat out_format = static_cast<DataFormat>(OUT_DTYPE);
@@ -506,7 +506,8 @@ ALWI void typecast_tile_init() {
     constexpr DataFormat effective_output_format = is_mx_format(out_format) ? DataFormat::Float16_b : out_format;
     constexpr bool is_sfpu_no_op = detail::_typecast_is_sfpu_no_op_(effective_input_format, effective_output_format);
     if constexpr (effective_input_format != effective_output_format && !is_sfpu_no_op) {
-        MATH(SFPU_UNARY_INIT(typecast, sfpu::init_typecast));
+        MATH(SFPU_UNARY_INIT_FN(
+            typecast, sfpu::init_typecast, (effective_input_format, effective_output_format, is_fp32_dest_acc_en)));
     }
 #else
     if constexpr (in_format == DataFormat::Float32 && out_format == DataFormat::Float16_b) {

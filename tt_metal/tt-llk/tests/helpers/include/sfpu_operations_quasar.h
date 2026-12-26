@@ -417,7 +417,13 @@ inline constexpr bool unary_sfpu_init_runs_sfpu_init(SfpuType op)
  * @tparam EMA_OUT_TILE_DELTA Ema only: 0 writes in place (the fused path); EMA_OUTPUT_TILE_DELTA is `ema_init`'s.
  * @note Pair with @ref call_unary_sfpu_operation_quasar for the calculate step.
  */
-template <SfpuType OPERATION, bool is_fp32_dest_acc_en, bool APPROX = false, std::uint32_t EMA_OUT_TILE_DELTA = 0>
+template <
+    SfpuType OPERATION,
+    bool is_fp32_dest_acc_en,
+    bool APPROX                      = false,
+    std::uint32_t EMA_OUT_TILE_DELTA = 0,
+    DataFormat TYPECAST_IN_FORMAT    = DataFormat::Float32,
+    DataFormat TYPECAST_OUT_FORMAT   = DataFormat::Float16_b>
 void init_unary_sfpu_operation_quasar()
 {
     if constexpr (OPERATION == SfpuType::gelu)
@@ -477,7 +483,7 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::typecast)
     {
-        init_typecast();
+        init_typecast<TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT, is_fp32_dest_acc_en>();
     }
     // The trig *_tile_init calls take the op's own init with the kernel's APPROX.
     else if constexpr (OPERATION == SfpuType::sine)
