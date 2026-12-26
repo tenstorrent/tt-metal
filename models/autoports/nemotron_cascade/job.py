@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Run from checkout root. Each invocation exports a committed model snapshot."""
+import argparse
+import fcntl
+import os
+import signal
+import subprocess as sp
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+MODEL = Path(__file__).resolve().parent.relative_to(ROOT)
+RUN = Path("/tmp/nemotron-cascade-qb2")
+
+
+def check():
+    allocation = sp.check_output(["squeue", "-h", "-j", "312892", "-o", "%T %N"], text=True)
+    if allocation.strip() != "RUNNING qb2-120-p04t04":
+        raise RuntimeError(f"Allocation changed: {allocation}")
+    check_devices = sp.run(["lsof", "-w", "-nP", *map(str, Path("/dev/tenstorrent").glob("[0-9]*"))])
+    if check_devices.returncode != 1:
+        raise RuntimeError("Check board users before proceeding")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--timeout", type=int, default=900)
+    p.add_argument("--idle", type=int, default=240)
+    p.add_argument("command", nargs="+")
+    args = p.parse_args()
+    RUN.mkdir(exist_ok=True)
+    with (RUN / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        check()
+        rev = sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        folder = RUN / (time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + rev[:11])
+        folder.mkdir()
+        print(folder, flush=True)
+        sp.run(["tar", "xf", "-", "-C", folder], input=sp.check_output(["git", "archive", rev, str(MODEL)]), check=True)
+        for part in ("models", "models/autoports"):
+            (folder / part / "__init__.py").write_text(
+                "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
+            )
+        env = dict(
+            os.environ,
+            TT_METAL_HOME=str(ROOT),
+            PYTHONPATH=f"{folder}:{ROOT}:" + os.getenv("PYTHONPATH", ""),
+            PYTHONUNBUFFERED="1",
+        )
+        log = folder / "job.log"
+        cmd = [a.replace("@", str(folder / MODEL)) for a in args.command]
+        start = time.time()
+        with log.open("w") as f:
+            print(rev, cmd, start, file=f, flush=True)
+            proc = sp.Popen(cmd, stdout=f, stderr=sp.STDOUT, env=env, start_new_session=True, cwd=folder)
+            while proc.poll() is None:
+                if time.time() > min(start + args.timeout, log.stat().st_mtime + args.idle):
+                    sp.run(["timeout", "40", "python", ROOT / "tools/tt-triage.py"], stdout=f, stderr=f, env=env)
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    break
+                time.sleep(1)
+            rc = proc.wait()
+            print("exit", rc, "elapsed", time.time() - start, file=f)
+        sp.run(["tail", "-30", log])
+        check()
+        if rc and (rc < 0 or any(w in log.read_bytes() for w in (b"TT_FATAL", b"TT_THROW", b"TT_ASSERT"))):
+            sp.run(["tt-smi", "-r"], check=True)
+            time.sleep(60)
+        raise SystemExit(rc)
+
+
+if __name__ == "__main__":
+    main()
