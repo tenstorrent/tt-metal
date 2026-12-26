@@ -10,7 +10,7 @@ different times.
   python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the model-written tokens, then a free run for the time per
                                                step, and a change to one user and back. ram: the lookup tables in RAM, as served"""
-import json, sys, time, zlib
+import json, os, sys, time, zlib
 from pathlib import Path
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
@@ -66,15 +66,20 @@ def speed(layers, ram):
             one.d.write_table(u, 0, own[u])
         hist = [np.r_[120002, 120002, tok[1800 * u : 1800 * u + N + 1]] for u in range(16)]
         slot, greedy, t0 = list(range(16)), [GREEDY] * 16, time.time()
-        for p in range(N):
+        passes = int(os.environ.get("T16_PASSES", 1))  # more: the same positions again and again, to look for a rare stop
+        for p in range(N * passes):
+            i, p = p, p % N
             six.force([h[p : p + 3] for h in hist], [p] * 16, slot, greedy)
             six.step()
-            if p < 2 and stuck(six.d, f"step {p}"):
+            if i < 2 and stuck(six.d, f"step {p}"):
                 return
-            if p == 1:
+            if i == 1:
                 six.capture()
+                print(f"RES L1 base {six.d.l1.buffer_address()}", flush=True)
+            if i % 256 == 0:
+                print(f"RES step {i} handed over", flush=True)  # a run that stops shows it by silence
         ttnn.synchronize_device(m)
-        print(f"RES read 16 x {N} tokens in {time.time() - t0:.1f} s", flush=True)
+        print(f"RES read 16 x {N} tokens, {passes} times, in {time.time() - t0:.1f} s", flush=True)
         for ctx in (N + 256, 32768, 131072, 1048576):
             if ctx > 4096:
                 for u in range(16):
