@@ -1597,3 +1597,48 @@ generator, actual 0.376 h device shared with the main run ledger.
   loopback server passed the complete suite including these cases.
   On shutdown the adapter prints actual packed calls by width.
   The earlier prefix cache, cancellation and reload probes passed.
+
+### Validation clock audit, 65950df9335
+
+* 15:43:28–15:55:01 UTC, estimate 0.10 h host, actual 0.078 h
+  active plus 0.113 h while the server completed. Run
+  `python -m models.autoports.nemotron_cascade.serving.audit JOB`
+  on the profiled validation directory. It pairs request timestamps
+  with all asynchronous events, validates their ordering, and checks
+  every phase boundary against the two sampling counters. Both the
+  13:11:00 db4ecd5fea7 run and 15:40:37 65950df9335 passed.
+* Under the same seed 1798290881678920142, 128/128 was 212.911
+  tokens/s and 44.4365 ms to first token. No host draw in 635
+  measured or 762 total decode steps. The adapter counter accounts
+  for 41.0621 ms of TTFT, other prefill 1.0678 ms, queue 0.0110,
+  remaining engine 0.9306 and HTTP/client 1.3650. A second partition
+  uses direct timestamps from the same monotonic clock. Client start
+  to adapter entry was 2.20065 ms, paired adapter events 41.06752
+  and return to first client token 1.16831. On db4 these intervals
+  were 8.47555, 43.64561 and 2.28000 ms. Host load and model
+  implementation both changed.
+* Across 630 adjacent decode pairs, 625 new calls overlapped a
+  pending response. The only exposed times were between calls one
+  and two on each request, mean 0.40335 ms (3.85428 in db4).
+  Spread over all pairs these positive gaps average 0.00320 ms.
+  Adapter output intervals averaged 4.68181 ms, client intervals
+  including the first token 4.69679 ms. Ready-to-client lag across
+  635 decode outputs was 0.28448 ms median and 3.65840 maximum.
+* API passed all 22 in 365.68 s, 8,890 host steps of 13,955.
+  Default thinking/tool checks used 0/112, cache 0/216. The cold
+  and restored 4,225-token calls took 608.77 and 21.28 ms, matching
+  all IDs and 16 concurrent warm copies. Eight seeded concurrent
+  restores also matched. Staggered wall 87.064 s, slowest client
+  59.92 tokens/s. All 26,720 generated IDs were identical to db4
+  and to ten solo repeats. Both 192-token session continuations
+  matched continuous generation, with 29,952 and 0 cached tokens.
+  The full probe took 223.792 s, host 0/37,491.
+* All phases together had 8,890 host draws of 54,721 decode steps,
+  all in API. In 243 prompt calls there were 46 host and 186 device
+  draws with 127 intermediate rows. All 127 asynchronous completions
+  were paired. The adapter recorded 15 saves, 36 hits, 150,400 tokens
+  restored, 144,578 original tokens computed and zero generated
+  tokens replayed. Peak trace allocation was 56,492,032 bytes.
+* At 15:58:21 all 26,720 IDs also matched an independent cold
+  generator after the server released the mesh. Combined job
+  exit 0 after 1,065.16 s, 0.296 h device.
