@@ -23,19 +23,24 @@ def _cb(index, count, fp=False):
     return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
 
 
-def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs):
+def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates):
     if collective.batch != 32:
         raise ValueError("Prompt TP requires the full-tile ring")
     pool = collective.pool
     mesh = collective.mesh
     pairs = pool.prompt_pairs
-    all_cores = _workers().merge(_grid(10, 0, 10, 9 if pairs else 3))
+    all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 4, 6, 7, 8)]
     base = pool.buf.buffer_address()
     gate = ttnn.get_global_semaphore_address(pool.sem)
     if stripe_pairs:
         partner_gate = ttnn.get_global_semaphore_address(pool.partner_sem)
     coords = [c.x + (c.y << 8) for c in pool.targets]
+    inboxes = []
+    if worker_gates:
+        for i in range(0, 84, 2):
+            c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % 10, i // 10))
+            inboxes.append(c.x + (c.y << 8))
     desc = ttnn.MeshProgramDescriptor()
     for rank in range(4):
         program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
@@ -53,9 +58,11 @@ def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs):
         for helper, core in enumerate(pool.helpers):
             link = helper % 2
             sender = helper >= 8 if pairs else helper < 2
+            if worker_gates and not sender:
+                continue
             args = ttnn.RuntimeArgs()
             args[core.x][core.y] = [
-                base + rank * collective.payload,
+                base + rank * (4096 if worker_gates else collective.payload),
                 gate,
                 coords[link],
                 coords[link + 2],
@@ -66,16 +73,19 @@ def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs):
                 args[core.x][core.y].extend([base, coords[link + 4], coords[link + 6], helper])
             if stripe_pairs:
                 args[core.x][core.y].extend([partner_gate, rank % 2])
+            if worker_gates:
+                args[core.x][core.y].extend(inboxes[link * 21 : (link + 1) * 21] + worker_gates)
             kernel = ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "prompt_sender.cpp"),
                 core_ranges=_grid(core.x, core.y, core.x, core.y),
-                compile_time_args=[collective.chunk],
+                compile_time_args=[4096 if worker_gates else collective.chunk],
                 defines=[
                     ("SENDER", str(int(sender))),
                     ("GROUPS", str(groups)),
                     ("PAIRED", str(int(pairs))),
                     ("OVERLAP_ROWS", str(int(overlap_rows))),
                     ("STRIPE_PAIRS", str(int(stripe_pairs))),
+                    ("WORKER_PAIRS", str(int(bool(worker_gates)))),
                 ],
                 runtime_args=args,
                 config=ttnn.DataMovementConfigDescriptor(
@@ -120,6 +130,7 @@ def _run(
     broadcast_rms=False,
     overlap_rows=False,
     stripe_pairs=None,
+    worker_pairs=None,
     scan=None,
 ):
     post = collective is not None
@@ -167,6 +178,14 @@ def _run(
         if not post or not collective.pool.prompt_pairs or collective.pool.partner_sem is None:
             raise ValueError("Striping requires a paired TP pool with a partner counter")
         flags.append(("STRIPE_PAIRS", "1"))
+    if worker_pairs is None:
+        worker_pairs = post and bool(collective.pool.worker_gates)
+    worker_gates = []
+    if worker_pairs:
+        if not post or not overlap_rows or stripe_pairs or len(collective.pool.worker_gates) != 4:
+            raise ValueError("Worker receive slots require the four-row paired sender")
+        worker_gates = [ttnn.get_global_semaphore_address(s) for s in collective.pool.worker_gates]
+        flags.append(("WORKER_PAIRS", "1"))
     if fp_input:
         flags.append(("FP32_INPUT", "1"))
     if fp_output:
@@ -215,6 +234,10 @@ def _run(
         args[7] = metadata
         args.extend([0] * (30 - len(args)))
         args.extend(aux)
+    if worker_gates:
+        # Preserve the fused Mamba metadata and auxiliary tensor indices.
+        args.extend([0] * (34 - len(args)))
+        args.extend(worker_gates)
     address = [a.buffer_address() if isinstance(a, ttnn.Tensor) else a or 0 for a in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):
@@ -254,7 +277,7 @@ def _run(
         for name, config in cfg.items()
     ]
     if post:
-        desc = _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs)
+        desc = _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates)
     else:
         sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in (0, 1, 4)]
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
@@ -308,6 +331,7 @@ def post(
     read_noc0=None,
     overlap_rows=None,
     stripe_pairs=None,
+    worker_pairs=None,
 ):
     """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
     if overlap_rows is None:
@@ -327,6 +351,7 @@ def post(
         read_noc0,
         overlap_rows=overlap_rows,
         stripe_pairs=stripe_pairs,
+        worker_pairs=worker_pairs,
     )
 
 

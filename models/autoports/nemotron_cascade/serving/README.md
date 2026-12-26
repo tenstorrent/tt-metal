@@ -692,3 +692,22 @@ Use the ordinary uncached tokenizer where such reuse is undesirable.
   overlapping transfers and the additional local handshake. Exercise
   `tt.test_prompt_projection --cases post direct --fp32 --profile
   --benchmark --compare-stripe --length 128` and repeat at 1,024.
+* 05:30:29–05:34:03, direct worker-pair delivery. Estimate 0.27 h
+  including validation and implementation, implementation 0.060 h.
+  `CASCADE_TP_WORKER_PAIRS=1` sends each 4,096-byte fabric packet to
+  its two destination columns' even worker. The odd worker fetches
+  three 2,048-byte tiles from its immediate neighbor. Extending the
+  helper pool's existing L1 shard to the whole grid avoids reserving
+  another L1 address range. Four row-specific global counters receive
+  packet notifications on the same worker as the payload. Reuse of
+  rows 0/1 is safe after all peers send row 3, which requires local
+  row 1 consumption. Reuse of rows 2/3 is safe after all peers send
+  the next row 0, which requires local row 3 consumption. A CPU
+  dependency walk over 32 groups verified all 2,976 reuse edges and
+  both payload halves for every rank, link and column. This removes
+  the receiver pair's 5.97 µs/row fanout bottleneck at the cost of
+  a final send fence, a neighbor read and one additional packet per
+  42 columns if a larger packet was available. Estimate 3–5 µs saved
+  per 32-token row after overlaps, 0.62–1.04 ms at T128 across 52
+  blocks, 5.0–8.3 ms at T1024. Default off. Test as above with
+  `--compare-workers`.

@@ -226,7 +226,7 @@ inline uint64_t helper(uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 25
 #ifdef PAIRED
 // Two independent receiver sites per pair, one for each 32-token row.
 // The local partial stays on CB6 until its peers have arrived.
-inline void exchange_pair(uint32_t core, uint32_t pair) {
+inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
     constexpr uint32_t payload = 42 * 2048;
     const uint32_t link = core / 42;
     const uint32_t sender = get_arg_val<uint32_t>(29 + link);
@@ -251,6 +251,22 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
     noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
 #endif
     for (uint32_t r = 0; r < 2; ++r) {
+#ifdef WORKER_PAIRS
+        // Each 4 KiB packet belongs to an adjacent pair of tile columns.
+        // The even worker receives it and releases the odd worker only
+        // after all three remote ranks have published to its local slot.
+        const uint32_t row = 2 * pair + r;
+        if ((core & 1) == 0) {
+            auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(35 + row));
+            noc_semaphore_wait(gate, 3);
+            noc_semaphore_set(gate, 0);
+            noc_semaphore_inc(peer_addr(core + 1, get_semaphore(6)), 1);
+        } else {
+            auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
+            noc_semaphore_wait_min(gate, group * 4 + row + 1);
+        }
+        const uint32_t inbox = get_arg_val<uint32_t>(10) + row * 16384 + (core & 1) * 2048;
+#else
         auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore((r ? 2 : 7) + link));
         noc_semaphore_wait(ready, 1);
         noc_semaphore_set(ready, 0);
@@ -259,14 +275,20 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
 #ifdef STRIPE_PAIRS
         const uint32_t alternate = get_arg_val<uint32_t>((r ? 11 + pair * 4 : 25 + pair * 2) + link);
 #endif
+#endif
         cb_reserve_back(34, 4);
         for (uint32_t peer = 0; peer < 4; ++peer) {
+#ifdef WORKER_PAIRS
+            const auto source =
+                peer == rank ? get_noc_addr(get_read_ptr(6)) : peer_addr(core & ~1U, inbox + peer * 4096);
+#else
 #ifdef STRIPE_PAIRS
             const uint32_t site = peer & 1 ? alternate : receiver;
 #else
             const uint32_t site = receiver;
 #endif
             const auto source = peer == rank ? get_noc_addr(get_read_ptr(6)) : helper(site, slots + peer * payload);
+#endif
             noc_async_read(source, get_write_ptr(34) + peer * 2048, 2048);
         }
         noc_async_read_barrier();
@@ -277,7 +299,15 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
         // This makes row r's release semaphore safe to reuse and lets
         // peers reclaim their receive buffers in the following group.
         if (pair == 0) {
+#ifdef WORKER_PAIRS
+            noc_semaphore_inc(helper(sender, get_semaphore(r == 0 ? 4 : 3)), 1);
+        } else if (r == 1) {
+            auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link));
+            noc_semaphore_wait(done, 1);
+            noc_semaphore_set(done, 0);
+#else
             noc_semaphore_inc(helper(sender, get_semaphore(r == 0 ? 4 : 6)), 1);
+#endif
         }
 #endif
     }
@@ -324,7 +354,7 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
     stamp(6);
 #ifdef PAIRED
     for (uint32_t pair = 0; pair < 2; ++pair) {
-        exchange_pair(core, pair);
+        exchange_pair(core, pair, group);
         stamp(8 + 2 * pair);
     }
 #else

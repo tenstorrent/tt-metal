@@ -37,7 +37,7 @@ def _cb(index, count, fp32=False):
 class CollectivePool:
     """The two alternating receive sites occupy disjoint pairs of x=10 helpers."""
 
-    def __init__(self, mesh, rows=32, prompt_pairs=False, *, stripe_pairs=None):
+    def __init__(self, mesh, rows=32, prompt_pairs=False, *, stripe_pairs=None, worker_pairs=None):
         self.mesh = mesh
         self.rows = rows
         self.prompt_pairs = prompt_pairs
@@ -45,7 +45,12 @@ class CollectivePool:
         count = 10 if prompt_pairs else 4
         self.helpers = [ttnn.CoreCoord(10, y) for y in range(count)]
         self.targets = [mesh.worker_core_from_logical_core(c) for c in self.helpers]
-        grid = _grid(10, 0, 10, count - 1)
+        if worker_pairs is None:
+            worker_pairs = os.getenv("CASCADE_TP_WORKER_PAIRS", "0") == "1"
+        worker_pairs = prompt_pairs and worker_pairs
+        # A worker inbox aliases no static CBs. Extending the same L1 shard
+        # to the worker grid retains the helper-only address and stride.
+        grid = _grid(0 if worker_pairs else 10, 0, 10, count - 1)
         pages = (4 * 42 * 64 * rows + 2047) // 2048
         memory = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
@@ -53,7 +58,7 @@ class CollectivePool:
             ttnn.ShardSpec(grid, (32, 32 * pages), ttnn.ShardOrientation.ROW_MAJOR),
         )
         self.buf = ttnn.empty(
-            [1, 1, 32, count * pages * 32],
+            [1, 1, 32, (110 if worker_pairs else count) * pages * 32],
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=mesh,
@@ -65,6 +70,13 @@ class CollectivePool:
         # An odd sender uses its partner's site. Its arrival counter must
         # survive a packet beating the local launch, just like the first.
         self.partner_sem = ttnn.create_global_semaphore(mesh, grid, 0) if prompt_pairs and stripe_pairs else None
+        self.worker_gates = []
+        if worker_pairs:
+            if rows != 32 or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
+                raise ValueError("Worker pairs require 4096-byte fabric payloads and 32-row sites")
+            if self.partner_sem is not None:
+                raise ValueError("Select only one paired receiver layout")
+            self.worker_gates = [self.sem] + [ttnn.create_global_semaphore(mesh, grid, 0) for _ in range(3)]
 
 
 class Collective:

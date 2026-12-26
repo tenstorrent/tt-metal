@@ -22,13 +22,16 @@ void kernel_main() {
     const uint32_t lo = get_arg_val<uint32_t>(5);
     const uint32_t hi = get_arg_val<uint32_t>(6);
     auto* local = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
+#if !WORKER_PAIRS
     auto* remote = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv);
 #if STRIPE_PAIRS
     const uint32_t partner_gate = get_arg_val<uint32_t>(11);
     const uint32_t parity = get_arg_val<uint32_t>(12);
     auto* paired = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
 #endif
+#endif
     const auto announce = [&](uint32_t index) {
+#if !WORKER_PAIRS
 #if STRIPE_PAIRS
         // Even ranks deposited this row here. Odd ranks used the sibling
         // site. The sibling signals once every one of those packets landed.
@@ -39,13 +42,17 @@ void kernel_main() {
         noc_semaphore_wait(remote, 3 * chunks);
 #endif
         noc_semaphore_set(remote, 0);
+#endif
         const uint32_t ready = get_semaphore(index + link);
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 1);
         noc_semaphore_set_multicast(ready, get_noc_multicast_addr(lo & 255, lo >> 8, hi & 255, hi >> 8, ready), 100);
         noc_async_write_barrier();
     };
 #if SENDER
-#if PAIRED
+#if WORKER_PAIRS
+    static_assert(chunks == 21 && chunk == 4096);
+    size_t arg = 36;
+#elif PAIRED
     const uint32_t destinations[] = {even, get_arg_val<uint32_t>(8), odd, get_arg_val<uint32_t>(9)};
     size_t arg = STRIPE_PAIRS ? 13 : 11;
 #else
@@ -63,6 +70,11 @@ void kernel_main() {
     }
     fabric.open_finish();
     for (uint32_t row = 0; row < 4 * GROUPS; ++row) {
+#if WORKER_PAIRS
+        const uint32_t source = get_arg_val<uint32_t>(7) + (row % 4) * payload;
+        const uint32_t row_slot = buffer + (row % 4) * 4 * chunk;
+        const uint32_t gate_address = get_arg_val<uint32_t>(32 + (row % 4));
+#else
 #if PAIRED
         const uint32_t coordinator = destinations[row % 4];
 #if STRIPE_PAIRS
@@ -80,19 +92,33 @@ void kernel_main() {
 #else
         const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, recv, 0);
 #endif
+#endif
         // In the four-row schedule, row 1 uses the row 0 signal.
         // Rows 2 and 3 each require the corresponding earlier receive.
         if (!PAIRED || row % 2 == 0 || (OVERLAP_ROWS && row % 4 == 3)) {
             auto* gate = (OVERLAP_ROWS && row % 4 == 2)
                              ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4))
                              : local;
+#if WORKER_PAIRS
+            // Incoming packets can beat our local launch. Keep row 1 ACKs
+            // on another counter so they cannot masquerade as deposits.
+            if (row % 4 == 3) {
+                gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+            }
+#endif
             noc_semaphore_wait(gate, 42);
             noc_semaphore_set(gate, 0);
         }
         for (uint32_t c = 0; c < chunks; ++c) {
             const uint32_t h = c % depth;
             const uint32_t size = c + 1 < chunks ? chunk : payload - c * chunk;
+#if WORKER_PAIRS
+            const uint32_t xy = get_arg_val<uint32_t>(11 + c);
+            const uint64_t sem = safe_get_noc_addr(xy & 255, xy >> 8, gate_address, 0);
+            const uint64_t dest = safe_get_noc_addr(xy & 255, xy >> 8, row_slot, 0);
+#else
             const uint64_t dest = safe_get_noc_addr(xy & 255, xy >> 8, buffer + chunk * c, 0);
+#endif
             const uint8_t hops = (link + c) % 2 ? 1 : 2;
             if (c >= depth) {
                 noc_async_writes_flushed();
@@ -112,7 +138,13 @@ void kernel_main() {
             send(fabric.get_backward_connection(), backward[h]);
         }
         noc_async_writes_flushed();
-#if PAIRED
+#if WORKER_PAIRS
+        // Workers may consume earlier rows while this sender is in flight.
+        // Only the fourth row needs to fence reuse of the outgoing buffer.
+        if (row % 4 == 3) {
+            announce(7);
+        }
+#elif PAIRED
         // Each receiver announces arrival only after its local payload
         // has been sent. This protects both the source and ready slots.
         noc_semaphore_inc(get_noc_addr(coordinator & 255, coordinator >> 8, get_semaphore(6)), 1);
