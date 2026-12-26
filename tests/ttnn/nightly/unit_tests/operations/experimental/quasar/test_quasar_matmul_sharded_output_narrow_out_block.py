@@ -219,6 +219,51 @@ def test_quasar_matmul_1d_height_sharded_in0_copied(device, m, k, transpose_a):
     assert torch.equal(ttnn.to_torch(ttnn_input_a), logical_a_before)
 
 
+def test_quasar_matmul_transpose_a_sharded_in0_above_one_tile_is_rejected(device):
+    """A sharded in0 keeps the stored tile order (only the inside of each tile is transposed), so transpose_a with more
+    than one tile per batch gave wrong values: the op rejects it, as the legacy op does."""
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    in0_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(1, grid, row_wise=True), [64, 64], ttnn.ShardOrientation.ROW_MAJOR
+        ),
+    )
+    ttnn_input_a = ttnn.from_torch(
+        torch.randn(1, 1, 64, 64, dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=in0_memory_config,
+    )
+    ttnn_input_b = ttnn.from_torch(
+        torch.randn(1, 1, 64, 64, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device
+    )
+    program_config = qsr.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=grid,
+        in0_block_w=2,
+        out_subblock_h=1,
+        out_subblock_w=2,
+        out_block_h=2,
+        out_block_w=2,
+        per_core_M=2,
+        per_core_N=2,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=False,
+        gather_in0=False,
+    )
+    with pytest.raises(RuntimeError, match="transpose_a with an L1-sharded input A supports one tile per batch"):
+        ttnn.experimental.quasar.matmul(
+            ttnn_input_a,
+            ttnn_input_b,
+            transpose_a=True,
+            program_config=program_config,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+
 def test_quasar_matmul_2d_height_sharded_in0_single_column(device):
     """2D factory on one column with a height-sharded in0: there is no other column to multicast in0 to, and the in0
     sender copies each in0 block out of the shard into its own buffer."""
