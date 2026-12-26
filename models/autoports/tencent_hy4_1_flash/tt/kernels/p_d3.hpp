@@ -4,7 +4,8 @@
 //     Per head: q = q_a W_q, qv = q[0:192] W_k; scores [qv | q rotated] [latent | k_rot]^T; exp(s / 16) times mask; sums over
 //     the latents and of the exponentials; values = sums W_v. The exponentials are not normalised, so chips' sums just add up.
 //  b (p_d3_o*): the owner of a head adds the 4 chips' parts: sum / (exp(sink) + exponentials) times the gate -> o_proj's input
-// A block: 16 latent tiles, 2 rotary, 1 mask, bf16. Blocks travel in halves of up to HALF (3 or 4); a set's ring holds two halves. A chip that
+// A program serves the R tile rows of the chunk from row A_ROW0 on; PER: rows of the whole chunk per owner's column.
+// A block: 16 latent tiles, 2 rotary, 1 mask, bf16. Blocks travel in halves of up to HALF (2 to 4); a set's ring holds two halves. A chip that
 // has no group for a row sends one block of zeros, so that all counts stay the same.
 #pragma once
 #include <cstdint>
@@ -33,6 +34,11 @@ inline uint32_t sender_core(uint32_t set, uint32_t i) {
     return s < 10 ? s * 11 + 10 : (8 + (s - 10) / 2) * 11 + 8 + (s - 10) % 2;
 }
 constexpr uint32_t rows_of(uint32_t set) { return R > set ? (R - set + SETS - 1) / SETS : 0; }
+// the rows of the pass that a column of owners holds
+struct Rows {
+    uint32_t c0, lo, hi;
+    Rows(uint32_t x, uint32_t row0) : c0(x * PER), lo(c0 > row0 ? c0 : row0), hi(umin(c0 + PER, row0 + R)) {}
+};
 #if !defined(COMPILE_FOR_TRISC)
 #include "api/dataflow/dataflow_api.h"
 inline uint32_t carg(uint32_t i) { return get_common_arg_val<uint32_t>(i); }

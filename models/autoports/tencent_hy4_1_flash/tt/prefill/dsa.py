@@ -121,7 +121,7 @@ class Dsa:
     """The sparse attention of one chunk size, for chain.Chain: from gate, q_a, kv_a of the first matmul to gate x values, and the state
     that decode reads. Chunks begin at a multiple of 256; start + T is at most `reach`."""
 
-    def __init__(self, m, ck, T, l1, base, layers, pool, page, fixed=None, reach=131072):
+    def __init__(self, m, ck, T, l1, base, layers, pool, page, fixed=None, reach=1 << 20):
         """pool: decode's program, or an object with its pool (latents, keys, token keys, page table), pool_stride and dsa (the layers
         in the pool, in order). page: the chunk page. fixed: a Fixed that other chunk sizes use too"""
         from ..weights import image as I
@@ -134,19 +134,27 @@ class Dsa:
         P, _ = PL.plan(layers[0], ["gate", "q_a", "kv_a"], 6, I.offsets(layers[0]))
         self.d1, e1 = l1_map(self.R, max(len(q) for _, q, _ in P))
 
-        def mapped(mod):  # the size of the shuffle's table is part of the map
+        # stages 2 and 3 take at most 16 tile rows at a time
+        self.passes = list(range(0, self.R, 16))
+        Rp = min(self.R, 16)
+        # the shuffles count in the frame's words at the start of the block, which nobody resets
+
+        def mapped(exchange, l1_map_):  # the size of the shuffle's table is part of the map
             for pages in (1, 2, 3, 4):
-                d, e = mod.l1_map(self.R, *([reach] if mod is dsa3 else []), pages)
-                a = mod.exchange(self.R, d, xy, base)
-                n = a.shape[2] * 4 // 16384
-                if n <= pages:
-                    t = D.dram(m, a, 16384)
-                    # it counts in the frame's words at the start of the block, which nobody resets
-                    return d, e, t, D.shuffle_program(self.st, t, n, 0, base + d["P_SHUF"])
+                d, e = l1_map_(pages)
+                a = [exchange(d, r) for r in self.passes]
+                if max(v.shape[2] for v in a) * 4 <= pages * 16384:
+                    out = []
+                    for v in a:
+                        t = D.dram(m, v, 16384)
+                        out.append((t, D.shuffle_program(self.st, t, v.shape[2] * 4 // 16384, 0, base + d["P_SHUF"])))
+                    return d, e, out
             raise AssertionError("the shuffle's table is too large")
 
-        self.d2, e2, self.t2, self.s2 = mapped(dsa2)
-        self.d3, e3, self.t3, self.s3 = mapped(dsa3)
+        self.d2, e2, self.s2 = mapped(lambda d, r: dsa2.exchange(Rp, d, xy, base), lambda pages: dsa2.l1_map(Rp, pages))
+        self.d3, e3, self.s3 = mapped(lambda d, r: dsa3.exchange(Rp, d, xy, base, r), lambda pages: dsa3.l1_map(Rp, reach, pages, self.R))
+        if len(self.passes) > 1:  # stage 2 of a later pass must not reach into the output of the first
+            assert e2 <= self.d3["P_HOME"]
         self.home, self.end, self.ends = base + self.d3["P_HOME"], base + max(e1, e2, e3), (e1, e2, e3)
         z = lambda pages, size: same(m, np.zeros((pages, size // 4), np.uint32), size)
         R = self.R
@@ -172,6 +180,9 @@ class Dsa:
             return out
         t.update(wq=f.wq[layer], wa=f.wa[layer], sink=f.sink[layer])
         io = [*t.values(), *p, l1]
-        a, b = dsa2.programs(self.st, self.base, self.d2, t, p, stride, sub)
-        c, d = dsa3.programs(self.st, self.base, self.d3, t, p, stride, sub, self.home)
-        return out + [("scores", a, io), ("lists", self.s2, [self.t2, l1]), ("choice", b, io), ("sparse attention", c, io), ("parts", self.s3, [self.t3, l1]), ("sum of parts", d, io)]
+        for n, r in enumerate(self.passes):
+            a, b = dsa2.programs(self.st, self.base, self.d2, t, p, stride, sub, r)
+            c, d = dsa3.programs(self.st, self.base, self.d3, t, p, stride, sub, self.home, r)
+            (t2, s2), (t3, s3) = self.s2[n], self.s3[n]
+            out += [("scores", a, io), ("lists", s2, [t2, l1]), ("choice", b, io), ("sparse attention", c, io), ("parts", s3, [t3, l1]), ("sum of parts", d, io)]
+        return out
