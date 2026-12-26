@@ -281,6 +281,29 @@ vllm-tt-plugin, after its base 431a5cb621b1; each is off by default and turned o
 The plugin's AGENTS.md (section 6) asks for a person's approval of every new model capability. The run's rules allow such switches here; before a pull request to the plugin the two new keys
 (`spec_last_positions`, `spec_serves_logit_bias_min_p`) still need that approval.
 
+## Settings the server ships with
+| setting | value | why |
+|---|---|---|
+| precision | weights and KV bfp8, matmuls HiFi3 in decode and prefill attention, HiFi2 in prefill's feed-forward, sums fp32 | within the accuracy bounds; HiFi2 in decode doubles the KL and saves about 1 % |
+| users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 131K so far |
+| speculation | on: DFlash-2 drafter, up to 4 users at a time; the text is the plain text token for token | 1.8 to 3 times the tokens/s of plain decoding |
+| sampling | on the device, top_k up to 64 (the card's 1.0 / 0.95 / 64) | no step of the sweep or of the evals was sampled on the host |
+| thinking | on, at the card's `xhigh`; only a request can turn it off | the default prompt is unchanged token for token |
+| prefix cache | on | 98.9 % of DeepSWE's prompt tokens came from it |
+
+## Known limits
+- 8 to 16 users at the full context at once do not fit: the KV pool holds 1048576 tokens in all.
+- Above 4 users decoding is plain: 16 rows is the widest decode program.
+- Requests with `logit_bias`, `min_p` or a repetition, presence or frequency penalty are sampled on the host (about 50 tokens/s for one user). While one of them runs, nobody in its steps speculates. Seeded neighbours
+  keep their seeds, but a draw made on the host may pick another token than the device's draw would.
+- A reply that ends by itself (not by `max_tokens`) may leave one speculation cycle running, up to 20 ms, before the next prompt starts.
+- Under a stream of long prompts the running users share the device with the prefill: 5.6 tokens/s in the worst 5 s, above the target of 5 but not by much.
+- Prefill runs at the chips' 125 W power limit, at about 1000 to 1050 of 1350 MHz; cooler or higher-limited boards would be faster, none were tried.
+
+## Versions
+Claude Code 2.1.358, model claude-opus-5-6, bring-up plugin 0.2.1. Stack: tenstorrent/agentic-models@19d964d7ad62; tt-metal 57d4ca8d9112 + 36 patches (`bringup-base`, 863da32db8f); vllm-tt-plugin f6fe76b63366 + 17 patches (431a5cb621b1), then
+the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Blackhole chips), firmware 19.8.1.0, KMD 2.10.0. The run's spec: run_spec.json beside this file.
+
 ## Incidents
 - 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
   reset the boards as it does after an unclean exit; that `tt-smi -r` hung past its 300 s limit and device 3 dropped off PCIe. One more
