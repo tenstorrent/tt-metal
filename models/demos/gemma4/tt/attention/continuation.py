@@ -148,15 +148,19 @@ def drop_leading_null_blocks(row, first_block, rel_start, block_size, chunk_bloc
     return first_block, rel_start
 
 
-def continuation_window_table(table, first_block, cols, valid_cols=None):
+# ``paged_fill_cache`` drops the rows of a block whose page-table entry is -1 (SKIP_PAGE_TABLE_ENTRY in its writer).
+FILL_SKIP_BLOCK = -1
+
+
+def continuation_window_table(table, first_block, cols, valid_cols=None, pad_block=0):
     """Columns ``[first_block, first_block + cols)`` of every row of the host page table ``table`` (``[rows, w]``):
-    the first ``valid_cols`` (default all) copied, the rest the null block 0 (also past the table's width), so the
-    stick-padding columns can only ever address the null block."""
+    the first ``valid_cols`` (default all) copied, the rest ``pad_block`` (default the null block 0; also past the
+    table's width)."""
     t = table if table.dim() > 1 else table.unsqueeze(0)
     rows, width = int(t.shape[0]), int(t.shape[-1])
     cols = int(cols)
     valid = cols if valid_cols is None else max(0, min(int(valid_cols), cols))
-    out = torch.zeros((rows, cols), dtype=torch.int32)
+    out = torch.full((rows, cols), int(pad_block), dtype=torch.int32)
     lo, hi = int(first_block), min(int(first_block) + valid, width)
     if hi > lo:
         out[:, : hi - lo] = t[:, lo:hi].to(torch.int32)
@@ -299,7 +303,9 @@ class PrefillContinuation:
         legacy_table=None,
         legacy_mapper=None,
         max_seq_len=None,
+        null_block_reserved=True,
     ):
+        self._null_block_reserved = bool(null_block_reserved)
         self.chunk_start = int(chunk_start)
         self.seq_len = int(seq_len)
         # The served context: the global layers' table is sized from it (``continuation_sdpa_table_cols``) so the
@@ -366,20 +372,20 @@ class PrefillContinuation:
         group's table (the host cut of what ``_own_chunk_slice`` sliced on device, keyed on the column).
 
         ``valid_cols`` (default ``cols``): the columns holding the chunk's real tokens; every later column is
-        the null block 0, so the padded chunk's rows past them are written there and the K/V fill can take the
+        ``FILL_SKIP_BLOCK``, so the padded chunk's rows past them are not written and the K/V fill can take the
         whole padded chunk at one height per bucket (``paged_fill_cache`` compiles its writer per input height:
         the per-prompt tile-rounded valid length keyed a kernel build on its first use, 2026-10-30)."""
         group = self._group(layer_idx)
         if group is None:
             return None
         key, table, layout, mapper = group
-        valid, cols = int(cols), pad_page_table_cols(cols)  # null columns past the chunk's blocks (never written)
+        valid, cols = int(cols), pad_page_table_cols(cols)  # skip columns past the chunk's blocks (never written)
         if valid_cols is not None:
             valid = max(0, min(int(valid_cols), valid))
         cache_key = (key, "fill", int(block_size), int(first_col), cols, valid)
         dev = self._cache.get(cache_key)
         if dev is None:
-            host = continuation_window_table(table, first_col, cols, valid_cols=valid)
+            host = continuation_window_table(table, first_col, cols, valid_cols=valid, pad_block=FILL_SKIP_BLOCK)
             dev = self._upload_table(host, layout, mapper, layer_idx)
             self._cache[cache_key] = dev
         return dev
@@ -400,7 +406,9 @@ class PrefillContinuation:
         dev = self._cache.get(cache_key)
         if dev is None:
             halves = [
-                continuation_window_table(half_block_write_table(table, h), first_col, cols, valid_cols=valid)
+                continuation_window_table(
+                    half_block_write_table(table, h), first_col, cols, valid_cols=valid, pad_block=FILL_SKIP_BLOCK
+                )
                 for h in range(PAIR)
             ]
             n_cols = int(self.mesh_device.shape[1])
@@ -439,7 +447,7 @@ class PrefillContinuation:
         first_block, cols, rel_start = continuation_window_plan(
             self.chunk_start, self.seq_len, sliding_window, block_size, align
         )
-        if int(table.shape[0]) == 1:
+        if self._null_block_reserved and int(table.shape[0]) == 1:
             # The served path (one row: the user's); a multi-row table shares one frame, so it keeps the plan.
             first_block, rel_start = drop_leading_null_blocks(
                 table[0], first_block, rel_start, block_size, self.chunk_start // int(block_size)
