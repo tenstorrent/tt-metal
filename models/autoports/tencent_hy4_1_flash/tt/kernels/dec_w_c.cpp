@@ -426,8 +426,8 @@ void kernel_main() {
             STAMP_P(5);
             ++att;
         } else if (kind == ENG) {
-            wait_feed(EVR + EVS * t[T_SUB], L(B + HDR)[H_FEED]);
-            mm<12, 15, 4>(EVR + EVS * t[T_SUB] + 64 + 768 * chip, OEG);
+            wait_feed(evw_at(t[T_SUB]), L(B + HDR)[H_FEED]);
+            mm<12, 15, 4>(evw_at(t[T_SUB]) + 64 + 768 * chip, OEG);
             ready();
         } else if (kind == DENSE) {
             mm<96, 7, 4>(X, OPR);

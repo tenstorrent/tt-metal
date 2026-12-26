@@ -201,8 +201,8 @@ def main(l, what, tok, chain):
         d.put(D.GRID, M.S_X, np.array([int(kind != D.START)], np.uint32))
         d.put([r.root], M.TOK, np.array([int(g.tokens[tok])], np.uint32))
         if kind == D.ENG:
-            d.put(r.W, M.EVR, np.array([1000], np.uint32))
-            d.put(r.W, M.EVR + 64, D.bf16(st("engram_vec")))
+            d.put([r.root], M.EVR, np.array([1000], np.uint32))
+            d.put([r.root], M.EVR + 64, D.bf16(st("engram_vec")))
         for i in range(4):
             d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
         if kind == D.SWA:

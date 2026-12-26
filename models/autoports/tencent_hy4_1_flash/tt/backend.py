@@ -29,9 +29,9 @@ class OneUser:
         self.feed, self.trace, self.loop = 0, None, None  # feed: the last number given out
         if tables is None:  # tests of steps without engram layers
             return
-        a, b = (m.worker_core_from_logical_core(ttnn.CoreCoord(*c)) for c in ((0, 0), (10, 9)))
+        a = m.worker_core_from_logical_core(ttnn.CoreCoord(*self.d.r.root))  # one core: see dec.hpp, evw_at
         base = self.d.l1.buffer_address() + M.EVR
-        self.loop = E.TokenLoop(tables, list(m.get_device_ids()), [(a.x, a.y, b.x, b.y, base + i * M.EVS) for i in range(4)], max_bucket=16)
+        self.loop = E.TokenLoop(tables, list(m.get_device_ids()), [(a.x, a.y, a.x, a.y, base + i * M.EVS) for i in range(4)], max_bucket=16)
         self.d.host_page = self.loop.host_addr(0)
 
     def force(self, last3, pos, slot=0, sampling=GREEDY):

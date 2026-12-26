@@ -58,6 +58,9 @@ constexpr uint32_t EVR = 0x112000, EVS = 49216;
 // The chips' packets as the lanes multicast them: generation g (exchange number % GENS) [lane][chip][PKT]. One user's rows
 // leave most of the four engram regions free: generations 0-3 lie there, 4-7 behind them.
 constexpr uint32_t PM_GEN = 2 * 4 * 3072, PM_TOP = EVR + 4 * EVS;
+// The host writes the rows of engram layer g to EVR + g EVS of the root only (flag line, then the rows): its multicasts have no
+// path reservation and could lock up with the lanes' or the dispatcher's. The root hands them to all cores at evw_at(g).
+constexpr uint32_t evw_at(uint32_t g) { return EVR + g * EVS + 28672; }
 constexpr uint32_t pm_at(uint32_t g) { return g < 4 ? EVR + g * EVS + 4096 : PM_TOP + (g - 4) * PM_GEN; }
 constexpr uint32_t OHD = OOP, OBEST = OSD;                                     // LM head: 30 tiles of logits; best per lane
 constexpr uint32_t DGI = OSD;                                                  // layer 0: gated activations, 16x16 tiles

@@ -94,6 +94,9 @@ void kernel_main() {
         }
         for (uint32_t i = 0; i < 10; ++i) t[word_of((i < 8 ? PL_BASE : PL_SCALE - 8) + i)] = L(B + HCB + e[T_CONST] * 64)[i];
         if (kind == ENG) {
+            const uint32_t reg = EVR + EVS * e[T_SUB], feed = L(B + HDR)[H_FEED];
+            wait_for<true>(B + reg, feed);
+            bcast(reg + 64, evw_at(e[T_SUB]) + 64, 3072, evw_at(e[T_SUB]), *L(B + reg));
             wait_for(B + S_G, g += OWNERS);
             give(H_P);
             take(H_STATS);
