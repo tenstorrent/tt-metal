@@ -150,6 +150,18 @@ unmasked. `own_texts.py prompt own_131k` has written `<work>/own/own_131k_prompt
   (5.2 M query-key pairs/s measured on 131072 keys; 72% to 100% of the 103 G pairs, 72% is the share at 32K). On all 8 cores, idle: 4 to 5 h.
   Peak RSS about 31 GB: 8.0 / 9.9 / 13.7 GB at 1.6K / 12K / 33K tokens lie on a line. Disk: 3 GB, and 6.4 GB for the state while it runs.
 
+## `own_swe32k`: the accuracy text at 32K
+36864 tokens of one trajectory of `swe-short-2` (served by 9ce1b20a885 beside other users, temperature 0.9), for measuring only. Built by
+`own_texts.py served`: the agent sends earlier replies back as text and the server tokenises them again, 18 of the 38 differently; here every
+reply stands with the ids the model generated (their text is equal in all 38). Scored are only those, by position of the token:
+
+| 0-2K | 2K-8K | 8K-16K | 16K-24K | 24K-30K | 30K-36K | 16K-36K | all |
+|---|---|---|---|---|---|---|---|
+| 0 | 274 | 1415 | 6776 | 5273 | 3771 | 15820 | 17509 |
+
+It replaces `long32k`, whose assistant turns are written by hand, as the accuracy figure at 32768. The task (an Ansible issue) belongs to a
+reported eval, so nothing may be fitted on it.
+
 ## GPTQ rounding of the experts (`gptq.py`, `gptq.cpp`, `calib_prompts.py`): second try, in progress
 Gate: relative error of `moe_sum` on the golden stages at most 0.6x of plain bfp4. Error at the assistant's (hand-written) tokens:
 
@@ -236,9 +248,13 @@ card's sampling (temperature 0.9, top_p 1.0, reasoning_effort high except the fo
   sane text: no broken characters, no repetition loop (16-token runs, compression ratio). Overlap of replies and tool output with eval and
   golden text: chat markup, licence headers and common Python idioms, and in `46_agent` eight runs of C function signatures, probably from
   code that `long32k` quotes: that session stays out of the fit.
-- Fault of the first run: the caps were too small. 66 of the 68 long single prompts were cut off while still thinking, so outside the agent
-  sessions only 1365 of the generated tokens are answers. `calib_prompts.py more` continues such replies from the ids they had, by up to
-  6000 tokens; it has to run before the fit. Tested against the stand-in server only.
+- The caps of the first run were too small: 66 of the 68 long single prompts were cut off while still thinking. `calib_prompts.py more` continued
+  them by up to 6000 tokens in the next session: 624805 tokens, 525940 generated; 28 of the 66 then ended by themselves, 38 are still cut.
+- Second overlap check, on the whole sequences, against the questions of GPQA and MMLU-Pro, the SWE-bench Pro rows and the task texts of
+  Terminal-Bench, and by the names of the tasks in `evals/tasklists.json`: no task's name, no question; shared 8-word runs are counting sequences,
+  code idioms and one stock legal phrase.
+- The fit takes about 250K tokens of it (`finish --tokens 250000`): all of it would be about 15 h of fp32 on 3 cores.
+
 - `own_texts.py pair DIR ID=NAME` writes one generated reply twice, as the ids served and as its text tokenised again: the difference of
   their fp32 excess (`sampled.py`) is the share of the 0.032 nats that re-tokenising costs, the last part of that split still open.
 - `gptq.py table` compares the table `tt/weights/image.py` decodes the codes with against `gptq.cpp` on 4096 random inputs (524288 values,

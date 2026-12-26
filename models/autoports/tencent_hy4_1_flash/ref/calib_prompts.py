@@ -628,9 +628,7 @@ def finish(out, tokens=0):
                                 f"prompt {s['prompt']} tokens, {s['reply']} generated in {s['turns']} turns, ids as served, {s['finish_reason']}, "
                                 f"temperature {s['temperature']} top_p {s['top_p']}"))  # fmt: skip
         k += 1
-    for t in sorted(os.listdir(ROOT)):
-        if not t.startswith("own_"):
-            continue
+    for t in ("own_bio", "own_chem", "own_phys", "own_quantum"):  # not the long ones: every token here costs fp32 time
         g, d = Golden(t), f"{out}/{k:02d}"
         link(out, k, None)  # a stale link would be written through
         np.save(f"{d}/tokens.npy", g.tokens)

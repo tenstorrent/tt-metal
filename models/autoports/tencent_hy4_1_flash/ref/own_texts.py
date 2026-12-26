@@ -5,6 +5,7 @@
   python own_texts.py list    LOG                                     # conversations, tokens, whether ids were recorded
   python own_texts.py reply   LOG NAME=ITEM[:MAX_TOKENS] ...          # one-turn replies, optionally only their head
   python own_texts.py session LOG NAME=ITEM --total 33152             # an agent's conversation, cut at --total tokens
+  python own_texts.py served  LOG NAME --total 36864                  # as session, for logs with served ids: every reply as generated
   python own_texts.py prompt  NAME --total 131072 --reply 640         # a long prompt of repository files, <work>/own/NAME_prompt.json
   python own_texts.py ask     NAME --port 8000                        # sends it to the server; the end is then the model's
   python own_texts.py calib   LOG ITEM[:MAX_TOKENS] ... --out DIR     # calibration set for gptq.py; the own_* goldens go along, held out
@@ -123,6 +124,39 @@ def session(tok, recs, total):
                        f"{dropped} without their reasoning; cut at {len(ids)}")  # fmt: skip
 
 
+def served(tok, recs, total, lo=16384):
+    """Of a log with served ids, the conversation with the most tokens of the model between `lo` and `total`: (ids, mask, note). The agent sends
+    earlier replies back as text, which the server tokenises again, often differently. Here every reply stands with the ids the model generated,
+    everything else as in the last prompt; a reply whose text is not equal is left as it is and not masked."""
+    talks, best = {}, None
+    for r in recs:
+        talks.setdefault(json.dumps(next(m for m in r["request"]["messages"] if m["role"] == "user")), []).append(r)
+    think = tok.enc(THINK)[0]
+    for rs in talks.values():
+        last = max(rs, key=lambda r: r["reply"]["usage"]["prompt_tokens"])
+        said, p = {key(r["reply"]): r["reply"]["token_ids"] for r in rs}, np.array(last["reply"]["prompt_token_ids"])
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], tok.roles(p) == 2, [0]]).astype(int)))
+        spans, turns = list(zip(edges[::2], edges[1::2]))[:-1], [m for m in last["request"]["messages"] if m["role"] == "assistant"]
+        assert len(spans) == len(turns) and p[-1] == think, (len(spans), len(turns))
+        ids, mask, at, other, again = [], [], 0, 0, 0
+        for (a, b), m in zip(spans, turns):
+            assert p[a] == think
+            old, new = p[a + 1 : b].tolist(), said.get(key(m))
+            mine = new is not None and tok.dec(new) == tok.dec(old)
+            other, again = other + (not mine), again + (mine and new != old)
+            ids += p[at : a + 1].tolist() + (new if mine else old)
+            mask += [0] * (a + 1 - at) + [int(mine)] * (len(ids) - len(mask) - (a + 1 - at))
+            at = b
+        ids += p[at:].tolist() + last["reply"]["token_ids"]
+        mask += [0] * (len(p) - at) + [1] * len(last["reply"]["token_ids"])
+        n = sum(mask[lo:total])
+        if best is None or n > best[0]:
+            best = n, np.array(ids), np.array(mask), (f"last request {last['uid']}, {len(turns) + 1} replies, {other} not matched (unmasked), the others with the ids "
+                                                      f"as generated, {again} of them tokenised otherwise in the later prompts")  # fmt: skip
+    _, ids, mask, note = best
+    return ids[:total], mask[:total], f"{note}; cut at {min(total, len(ids))} of {len(ids)}, temperature 0.9"
+
+
 def long_prompt(tok, name, total, reply):
     """One user turn: files of the base commit, then the question. Exactly total - reply tokens, <think> included."""
     names = subprocess.run(["git", "-C", texts.REPO, "ls-tree", "-r", "--name-only", texts.BASE, "tech_reports", "docs", "tt_metal/api"],
@@ -230,7 +264,7 @@ def write(tok, name, log, item, ids, mask, note):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["list", "reply", "session", "prompt", "ask", "calib", "pair"])
+    ap.add_argument("what", choices=["list", "reply", "session", "prompt", "ask", "calib", "pair", "served"])
     ap.add_argument("log", help="the proxy's log; for prompt and ask: NAME")
     ap.add_argument("named", nargs="*")
     ap.add_argument("--total", type=int, default=33152)
@@ -257,6 +291,8 @@ def main():
                   "ids recorded" if v[0]["reply"].get("token_ids") else "text only")  # fmt: skip
         return
     tok = Tok()
+    if a.what == "served":
+        return write(tok, a.named[0], a.log, "-", *served(tok, [r for v in by.values() for r in v], a.total))
     if a.what == "calib":
         return calib(tok, a.log, by, a.named, a.out)
     for n in a.named:
