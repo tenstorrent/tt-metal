@@ -375,6 +375,8 @@ The other three cases stay as they were (rms within 2 %).
 The bar was set by the main session on 2026-12-26, 18:05Z, before any of the paired numbers existed. New settings (ROT=4, SUM=1 outside the router) less old ones (ROT=1, SUM=0), over the four own_*
 texts and over own_swe32k: SUM=1 stays if in both sets the mean KL difference is at most +0.0003 and the upper end of its 95 % interval at most +0.0008. Otherwise it goes out everywhere and the
 build is qualified again. Both runs from 0c4763cf7d0, compared with tools/paired_kl.py.
+If SUM=1 fails, ROT=4 alone (SUM=0) is run on both sets and has to meet the same bar against the old settings; if it fails too, both defaults go back to ROT=1, SUM=0 and repeat 0 is run on
+that build (set by the main session at 18:13Z, also before any paired number). Top-1 in pairs is shown beside it and has no bar of its own.
 
 ## Selection for 16 users (`tt/kernels/v_*`, tests/test_v_sel.py)
 A chip's batches (4 key blocks of one user: 64 groups, 1024 tokens of context) stand in one list, and each of the 24 K cores takes an equal contiguous
