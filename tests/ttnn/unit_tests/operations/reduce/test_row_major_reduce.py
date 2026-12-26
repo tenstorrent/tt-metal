@@ -325,9 +325,9 @@ def test_mean_multi_dim_row_major(device, input_shape, dims, keepdim):
     torch_output_tensor = torch.mean(torch_input_tensor, dim=dims, keepdim=keepdim)
 
     # Create tensor without specifying layout - defaults to ROW_MAJOR
-    input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.bfloat16, device=device)
 
-    # assert input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT, "Input should be in ROW_MAJOR_LAYOUT"
+    assert input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT, "Input should be in ROW_MAJOR_LAYOUT"
 
     output_tensor = ttnn.mean(input_tensor, dim=dims, keepdim=keepdim)
     output_tensor = ttnn.to_torch(output_tensor)
