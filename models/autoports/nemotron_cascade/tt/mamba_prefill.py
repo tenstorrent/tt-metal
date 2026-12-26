@@ -33,7 +33,7 @@ def run(
     lookahead=None,
     wide_carry=False,
     gather_pipeline=None,
-    fold_norm=False,
+    fold_norm=None,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -56,6 +56,8 @@ def run(
         split_norm = compact and broadcast_prefix and os.getenv("CASCADE_FAST_SCAN", "1") == "1"
     if gather_pipeline is None:
         gather_pipeline = split_norm and broadcast_prefix
+    if fold_norm is None:
+        fold_norm = split_norm and gather_pipeline
     if lookahead is None:
         lookahead = split_norm and compact and length == 128
     if lookahead and not (split_norm and compact):

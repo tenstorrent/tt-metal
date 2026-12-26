@@ -722,3 +722,23 @@ with `tt.test_mamba --bucket-sweep --steps 32 --solo <B1 dump>` and
 `tt.test_mamba_prefill --layer 2 --length 31 32 128 256 512 1024
 --compare-recommended --benchmark`. Combined estimate 0.14 h, active
 0.06 h plus 196.05 s on the device including JIT and 0.17 h queued.
+
+### Grouping SSD square additions
+
+The split schedule spent 4.8k cycles on grouped RMS. Feeding each of five
+successive SFPU calls three columns at once retains the FP32 order and
+uses four Dst registers. Removing ten invocations should save 1–1.5k
+cycles per 32 rows, up to 0.8 ms over all 23 mixers at T1024. At
+`acad736487e`, `tt.test_mamba_prefill --layer 2 --length 31 32 128
+256 512 1024 --benchmark --compare-recommended --compare-fold` measured
+4,808 → 3,953 cycles and 529.038 → 511.698 µs at T1024. This projects
+to a 0.399 ms saving. T31, 32, 128, 256 and 512 took 26.135, 26.134,
+72.104, 135.362 and 260.121 µs vs 26.638, 26.687, 74.877, 141.116 and
+269.898. Layer 0 prefix runs agreed with the improvement at T128
+(75.533 → 74.324) and T1024 (528.899 → 508.137). Every active output
+and both caches matched the original unsplit schedule exactly, including
+15 counted tails compared with separate T32 calls and interior snapshots
+restored from independent slots. Enabled with standalone split and
+pipelined gather. Setting `CASCADE_FAST_SCAN=0` restores the original
+schedule. Estimate 0.15 h, active 0.06 h plus 122.02 s on device and
+0.06 h queued.
