@@ -43,7 +43,6 @@ void kernel_main() {
         }
     }
     d::mark(0);
-    best.sort();
     const uint32_t val = base + d::OWN_VAL, logits = d::addr(d::ACT_F);
     for (uint32_t j = 0; j < TOP; ++j) {
         const uint32_t s = best.h[j].id >> 8, at = logits + (best.h[j].id & 255) * d::TB32 + 64 * r;
@@ -53,7 +52,7 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     Best top(TOP);
-    for (uint32_t j = 0; j < TOP && best.h[j].key >= top.floor(); ++j) {  // from the best tile down, until none can still enter
+    for (uint32_t j = 0; j < TOP; ++j) {
         const uint32_t s = best.h[j].id >> 8, first = CHIP * VOCAB_CHIP + 32 * ((s < 24 ? 64 * s : 1536 + 32 * (s - 24)) + (best.h[j].id & 255));
         volatile tt_l1_ptr int32_t* v = reinterpret_cast<volatile tt_l1_ptr int32_t*>(val + 128 * j);
         for (uint32_t i = 0; i < 32; ++i) {

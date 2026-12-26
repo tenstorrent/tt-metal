@@ -229,7 +229,7 @@ class Draft:
             args("prep_c", c, [h])
         for i, c in enumerate(self.sd):
             x, kv = i // NS, [addr(t[i // NS]) for t in self.kv]
-            args("sdpa_b", c, [x, i % NS, addr(self.table), self.table.shape[-1] * 4] + kv)
+            args("sdpa_b", c, [x, i % NS, addr(self.table), 16 * self.table_width * 4] + kv)
             args("sdpa_n", c, [x, i % NS] + kv + xy(PREP[4 * x : 4 * x + 4]))
             args("sdpa_c", c, [x, i % NS])
         where = dict(stream_b=self.st, stream_n=self.st, stream_c=self.st, hub_b=D.HUBS, root_n=[D.HUBS[0]], root_c=[D.HUBS[0]], collector_n=[D.HUBS[1]],
