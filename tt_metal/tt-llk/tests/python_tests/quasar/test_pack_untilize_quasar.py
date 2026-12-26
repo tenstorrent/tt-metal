@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from enum import Enum
 from typing import List
 
 import pytest
@@ -11,6 +12,8 @@ from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import UntilizeGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
+    DestSync,
+    PackerReluType,
     PerfRunType,
 )
 from helpers.param_config import (
@@ -25,12 +28,17 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import StimuliMode, TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
+    NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    NUM_TILES_IN_BLOCK,
+    RELU_CONFIG,
+    RELU_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
@@ -138,10 +146,6 @@ def generate_pack_untilize_combinations(
         in_fmt, out_fmt = fmt.input_format, fmt.output_format
 
         if not is_supported_format_conversion(in_fmt, out_fmt):
-            continue
-
-        # MX as output format produces flaky results on Quasar.
-        if out_fmt.is_mx_format():
             continue
 
         for dest_acc in get_dest_acc_modes(in_fmt):
@@ -352,3 +356,108 @@ def test_pack_untilize_float32_quasar(
         [PerfRunType.L1_TO_L1],
         1,
     )
+
+
+class PackAfterMxUntilize(Enum):
+    """The pack that follows an odd MX untilize, as (kernel, output format, tiles per row)."""
+
+    WIDER_MX_UNTILIZE = ("pack_untilize_quasar_test", DataFormat.MxInt8, 2)
+    PACK = ("pack_quasar_test", DataFormat.Float16_b, 4)
+    # Last, because its failure is a packer hang that the cases after it would inherit
+    UNTILIZE = ("pack_untilize_quasar_test", DataFormat.Float16_b, 1)
+
+
+def _one_row_pack_config(kernel, output_format, tiles):
+    """A Float16_b input packed as one row of 32x32 tiles, and what L1 must hold after it."""
+    formats = InputOutputFormat(DataFormat.Float16_b, output_format)
+    tile_shape = construct_tile_shape((32, 32))
+    input_dimensions = [32, 32 * tiles]
+    src_A, tile_cnt, src_B, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+        spec_A=StimuliSpec.sequential(),
+        spec_B=StimuliSpec.sequential(),
+    )
+    templates = [LOOP_FACTOR(1), DEST_SYNC(DestSync.Half)]
+    runtimes = [
+        TEST_FACE_DIMS(tile_shape.face_r_dim),
+        NUM_FACES(tile_shape.total_num_faces()),
+        TILE_COUNT(tile_cnt),
+        NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
+        NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
+    ]
+    input_dim = generate_input_dim(input_dimensions, input_dimensions)
+    if kernel == "pack_quasar_test":
+        golden = src_A
+        templates.append(RELU_TYPE(PackerReluType.NoRelu))
+        runtimes += [
+            NUM_BLOCKS(1),
+            NUM_TILES_IN_BLOCK(tile_cnt),
+            RELU_CONFIG(0),
+            input_dim,
+        ]
+    else:
+        golden = get_golden_generator(UntilizeGolden)(
+            src_A,
+            output_format,
+            input_dimensions,
+            input_format=formats.input_format,
+        )
+        templates += [input_dim, UNPACKER_ENGINE_SEL()]
+    config = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs={
+            "test_name": f"sources/quasar/{kernel}.cpp",
+            "formats": formats,
+            "templates": templates,
+            "runtimes": runtimes,
+            "variant_stimuli": StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                output_format,
+                tile_count_A=tile_cnt,
+                tile_count_B=tile_cnt,
+                tile_count_res=tile_cnt,
+            ),
+            "unpack_to_dest": False,
+            "dest_acc": DestAccumulation.No,
+        },
+    )
+    return config, golden
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("following", list(PackAfterMxUntilize))
+def test_pack_after_odd_mx_untilize_quasar(following, monkeypatch):
+    """An MX untilize of an odd number of tiles must not affect the pack that runs after it.
+
+    The packer state it could leave behind lasts across kernels and flips with every odd MX
+    untilize, so the pair runs twice to cover both states an earlier test could have left.
+    """
+    if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
+        # The stimuli cache keys on the pytest node id, one slot per test
+        pytest.skip("this test cannot use the stimuli cache")
+    mx_untilize, _ = _one_row_pack_config(
+        "pack_untilize_quasar_test", DataFormat.MxInt8, 1
+    )
+    following_pack, golden = _one_row_pack_config(*following.value)
+    # Build every ELF first: under --compile-producer each run skips once it has built its own
+    mx_untilize.prepare()
+    following_pack.prepare()
+
+    output_format = following_pack.variant_stimuli.stimuli_res_format
+    for _ in range(2):
+        with monkeypatch.context() as patch:
+            # Each bit-exactness rerun untilizes the odd tile again, and an even count hides the bug
+            patch.setattr(TestConfig, "BIT_EXACT_RUNS", 1)
+            mx_untilize.run()
+        following_pack.variant_stimuli.clear_result_buffer(TestConfig.TENSIX_LOCATION)
+        result = following_pack.run().result
+        assert passed_test(
+            golden, result_tensor(result, output_format, golden), output_format
+        ), f"{following.name} is wrong after an odd MX untilize"
