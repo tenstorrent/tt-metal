@@ -138,6 +138,9 @@ their probabilities on 13 prompts, 64 tokens each or up to the first difference:
   1 of about 640. That fits rounding that tips the choice of an expert or group, but is not shown for this position: fp32 on the same
   context is still to be made.
 
+Positions 0-7, where single layers of the two programs differ by 3-10 %: over all 42 layers both are equally far from fp32 there and closer to
+each other (commit 3de1564990d), so rounding, not a fault of one of them.
+
 Known limit until then, and the check stays as it is and FAILS: a greedy reply can differ with whether other requests run at the same time.
 
 ## Defect: prefill's choice of experts could be wrong for some tokens (found by reading 2026-12-26 05:50Z, fix 7d3d05222f9)
