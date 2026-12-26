@@ -98,7 +98,7 @@ def run(
     dual_expert=None,
     split_gate=True,
     early_collect=None,
-    pair_read=0,
+    pair_read=None,
     compact_io=0,
     decode_ring=None,
     ablation=None,
@@ -147,8 +147,12 @@ def run(
             specs[53] = (late_k, ttnn.bfloat16)
         specs[3] = (84 - late_k, ttnn.bfloat16)
     early_shared = mode == "MOE" and batch == 1 and not route_union
+    # One packet per active face, with a single remote address lookup.
+    # Each B1 consumer holds the normalized column until program exit.
+    if pair_read is None:
+        pair_read = int(batch == 1 and mode in ("MAMBA", "ATTENTION", "LM_HEAD", "MOE") and not route_union)
     if early_collect is None:
-        early_collect = early_shared
+        early_collect = early_shared or (batch == 1 and bool(pair_read))
     if early_shared:
         specs[3] = (48, ttnn.bfloat16)
         specs[51] = (30, ttnn.bfloat16)
