@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Run from checkout root. Each invocation exports a committed model snapshot."""
+
 import argparse
 import fcntl
 import os
@@ -48,6 +49,7 @@ def main():
             TT_METAL_HOME=str(ROOT),
             PYTHONPATH=f"{folder}:{ROOT}:" + os.getenv("PYTHONPATH", ""),
             PYTHONUNBUFFERED="1",
+            PWD=str(folder),
         )
         log = folder / "job.log"
         cmd = [a.replace("@", str(folder / MODEL)) for a in args.command]
@@ -57,9 +59,18 @@ def main():
             proc = sp.Popen(cmd, stdout=f, stderr=sp.STDOUT, env=env, start_new_session=True, cwd=folder)
             while proc.poll() is None:
                 if time.time() > min(start + args.timeout, log.stat().st_mtime + args.idle):
-                    sp.run(["timeout", "40", "python", ROOT / "tools/tt-triage.py"], stdout=f, stderr=f, env=env)
+                    # Triage itself can block in the PCI driver behind the
+                    # stalled worker. Reap the worker before waiting for triage.
+                    dump = sp.Popen(
+                        ["python", ROOT / "tools/tt-triage.py"], stdout=f, stderr=f, env=env, start_new_session=True
+                    )
+                    try:
+                        dump.wait(timeout=40)
+                    except sp.TimeoutExpired:
+                        os.killpg(dump.pid, signal.SIGKILL)
                     if proc.poll() is None:
                         os.killpg(proc.pid, signal.SIGKILL)
+                    dump.wait(timeout=30)
                     break
                 time.sleep(1)
             rc = proc.wait()

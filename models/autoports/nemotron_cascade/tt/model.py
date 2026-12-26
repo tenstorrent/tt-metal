@@ -187,7 +187,7 @@ class Model:
         if not reload_inputs and (batch, True, True) not in self.traces:
             raise RuntimeError("A new sampling trace requires fresh token and position inputs")
         trace = self._trace(batch, True, True)
-        if reload_page_table or self.page_ids is None:
+        if reload_inputs or reload_page_table or self.page_ids is None:
             self._table(page_table)
         if reload_inputs:
             self._inputs(tokens, start_pos.view(-1), slots)
