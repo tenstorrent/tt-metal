@@ -34,6 +34,7 @@
 // accumulator's output writes), per_chip_accumulator_table (a home chip's accumulator cores from a DRAM table),
 // shared_landing (slot grants instead of rings), landing_on_flat_expert_cores (the slots on the flat expert cores).
 
+#define WIRE_LIGHT 0
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -342,7 +343,7 @@ void kernel_main() {
             noc_async_write(
                 get_read_ptr(cb_out) + (token % rows_per_tile_) * row_bytes,
                 ob.get_noc_addr(token * A + acc_me),
-                row_bytes);
+                WIRE_LIGHT ? 64 : row_bytes);  // LABFREE2
             noc_async_writes_flushed();
             cb_pop_front(cb_out, NT_);
             cb_pop_front(cb_finished, 1);
@@ -595,8 +596,15 @@ void kernel_main() {
             const uint32_t packet_bytes = piece_bytes + (p + 1 == row_pieces ? 32 : 0);
             auto* h = hdr_at(home, sent % NH);
             h->to_noc_unicast_write(NocUnicastCommandHeader{dn + p * piece_bytes}, packet_bytes);
+#if WIRE_LIGHT
+            const uint32_t light = p + 1 == row_pieces ? row_bytes - 32 : p * piece_bytes;
+            h->to_noc_unicast_write(NocUnicastCommandHeader{dn + light}, 64);
+            conn.wait_for_empty_write_slot();
+            conn.send_current_slot_non_blocking(src + light, 64, reinterpret_cast<uint32_t>(h));
+#else
             conn.wait_for_empty_write_slot();
             conn.send_current_slot_non_blocking(src + p * piece_bytes, packet_bytes, reinterpret_cast<uint32_t>(h));
+#endif
             ++sent;
             ++unflushed;
         }

@@ -56,7 +56,7 @@ void kernel_main() {
     constexpr uint32_t h_pieces = get_named_compile_time_arg_val("h_pieces");
     constexpr uint32_t out_cb = get_named_compile_time_arg_val("out_cb");
     constexpr uint32_t out_tiles = get_named_compile_time_arg_val("out_tiles");
-    constexpr uint32_t n_slices = flat_options::gate_up_core_count;
+    constexpr uint32_t n_slices = flat_options::h_gather_slices;  // (gate/up slices of an h buffer)
     constexpr uint32_t n_down = flat_options::down_core_count;
     constexpr uint32_t harr_sem_id = flat_options::h_arrived_sem;
     constexpr uint32_t hsfree_sem_id = flat_options::h_slot_free_sem;
@@ -66,12 +66,18 @@ void kernel_main() {
     constexpr uint32_t mt = flat_options::row_tiles_per_sub_block;
     constexpr uint32_t pcd = flat_options::down_columns;
     constexpr uint32_t ht = flat_options::hidden_tiles;
-    static_assert(hbuf <= 4);
-    const uint32_t gath_ids[4] = {
-        flat_options::h_gather_sem_0, flat_options::h_gather_sem_1, flat_options::h_gather_sem_2, 0};
+    static_assert(hbuf <= 6);
+    const uint32_t gath_ids[6] = {
+        flat_options::h_gather_sem_0,
+        flat_options::h_gather_sem_1,
+        flat_options::h_gather_sem_2,
+        flat_options::h_gather_sem_3,
+        flat_options::h_gather_sem_4,
+        flat_options::h_gather_sem_5};
     constexpr uint32_t h_bytes = h_all_tiles * h_tile_bytes;
     constexpr uint32_t piece_bytes = h_bytes / h_pieces;
-    constexpr uint32_t link_depth = 3;
+    constexpr uint32_t link_depth = flat_options::h_link_depth;
+    constexpr uint32_t kYTrid = 5 + (link_depth > 4 ? link_depth - 4 : 0);  // (LAB: the y writes, past the chain's 1..3)
 
     const uint32_t h_all = moe_block_args::arg(0);
     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(2), cxy = moe_block_args::arg(3);
@@ -96,7 +102,8 @@ void kernel_main() {
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
     volatile tt_l1_ptr uint32_t* harr = sem(harr_sem_id);
     volatile tt_l1_ptr uint32_t* hsfree = sem(hsfree_sem_id);
-    volatile tt_l1_ptr uint32_t* gath[4] = {sem(gath_ids[0]), sem(gath_ids[1]), sem(gath_ids[2]), sem(gath_ids[3])};
+    volatile tt_l1_ptr uint32_t* gath[6] = {
+        sem(gath_ids[0]), sem(gath_ids[1]), sem(gath_ids[2]), sem(gath_ids[3]), sem(gath_ids[4]), sem(gath_ids[5])};
     volatile tt_l1_ptr uint32_t* done_sem = sem(done_sem_id);
     const uint64_t pred_free = get_noc_addr(pxy >> 16, pxy & 0xFFFF, get_semaphore(hsfree_sem_id));
     const uint64_t succ_harr = get_noc_addr(sxy >> 16, sxy & 0xFFFF, get_semaphore(harr_sem_id));
@@ -105,6 +112,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* dw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done_words);
     const bool head = pxy == 0;
     auto write_trid = [](uint32_t src, uint64_t dst, uint32_t bytes, uint32_t trid) {
+        if constexpr ((flat_options::lab_flags & (1u << 27)) != 0) { bytes = 64; }  // LABFREE2
         for (uint32_t o = 0; o < bytes; o += NOC_MAX_BURST_SIZE) {
             const uint32_t n = bytes - o < NOC_MAX_BURST_SIZE ? bytes - o : NOC_MAX_BURST_SIZE;
             noc_async_write_one_packet_with_trid(src + o, dst + o, n, trid, write_cmd_buf, noc_index, h_vc);
@@ -167,7 +175,7 @@ void kernel_main() {
             noc_semaphore_inc(done_noc, freed - done_sent);
             done_sent = freed;
         }
-        if constexpr (flat_options::y_row_major) {
+        if constexpr (flat_options::y_row_major || !flat_options::down_rs_owner) {  // (LAB K-split non-owners: no y)
             out_done = num_v;  // (the y writes are down_weight_reader.cpp's)
         } else if (!y_pending && out_done < num_v && cb_pages_available_at_front(out_cb, out_tiles)) {
             const uint32_t src = get_read_ptr(out_cb);
@@ -177,12 +185,21 @@ void kernel_main() {
                 }
                 const uint32_t trow = schedule.first_row[y_a] / kTileRows + y_s * mt + r;
                 for (uint32_t c = 0; c < pcd; ++c) {
-                    noc_async_write_page(trow * ht + col0 + c, y, src + (r * pcd + c) * out_page);
+                    // (LAB: own transaction id, so the y slot frees without waiting for the h chain's writes)
+                    noc_async_write_one_packet_with_trid(
+                        src + (r * pcd + c) * out_page,
+                        y.get_noc_addr(trow * ht + col0 + c),
+                        out_page,
+                        kYTrid,
+                        write_cmd_buf,
+                        noc_index,
+                        NOC_UNICAST_WRITE_VC);
                 }
             }
             y_pending = true;
         }
-        if (y_pending && ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+        if (y_pending && noc_cmd_buf_ready(noc_index, write_cmd_buf) &&
+            ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, kYTrid)) {
             cb_pop_front(out_cb, out_tiles);
             ++out_done;
             if (++y_s == schedule.sub_blocks[y_a]) {
@@ -223,5 +240,12 @@ void kernel_main() {
     // NOC packet tags must be zero")
     noc_async_write_set_trid(0);
     // leave no NoC transaction in flight (reads, writes, atomics, posted writes): the next program starts clean
-    noc_async_full_barrier();
+    if constexpr ((flat_options::lab_flags & 16) != 0) {
+        // (LAB: the NCRISC reads weights on this NoC, so its read responses do not match this RISC's count; this RISC's
+        // own reads ended before it published the schedule)
+        while (!ncrisc_noc_posted_writes_sent(noc_index)) {
+        }
+    } else {
+        noc_async_full_barrier();
+    }
 }

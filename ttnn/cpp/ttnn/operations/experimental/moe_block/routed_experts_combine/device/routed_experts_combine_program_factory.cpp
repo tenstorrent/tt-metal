@@ -257,7 +257,8 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
                 *flat_routed_expert::flat_routed_expert_plan(mesh_device, p.flat_config),
                 t.flat,
                 p.flat_config.y_l1 ? ttsl::optional_reference<const tt::tt_metal::MeshTensor>(t.table.mesh_tensor())
-                                   : std::nullopt);
+                                   : std::nullopt,
+                static_cast<uint32_t>(coord[0] * mesh_device.num_cols() + coord[1]));
             TT_FATAL(
                 build.flat.y_writers.size() == p.flat.writers.size(),
                 "routed_experts_combine: {} y writers in the program, {} planned",
@@ -420,6 +421,7 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
         shared_variables_t sv{
             .addresses = program_addresses(
                 converted, builds[i], i, p, arena_backed_cbs(program, desc, bufs[CombineBuf::Arena]))};
+        sv.addresses.drisc_session = builds[i].flat.drisc_session;
         add_chip_program(workload, one, i, std::move(program));
         shared.emplace(r, std::move(sv));
     }

@@ -9,6 +9,7 @@
 #include <memory>
 #include <tuple>
 #include <utility>
+#include <array>
 #include <vector>
 
 #include <tt-metalium/data_formats/data_format.hpp>
@@ -81,6 +82,9 @@ struct FlatRoutedExpertPlan {
     // that does (a ring that is not whole experts is a stream ring: block b of the stream in slot b % ring, kernels/
     // gate_up_compute.cpp)
     uint32_t gate_up_weight_ring_blocks = 1;
+    bool gate_up_drisc_stream = false;
+    // (LAB, a bank: its first [0] gate/up cores are fed by DRISC seat 0, the next [1] by seat 1, the rest read)
+    std::vector<std::array<uint32_t, 2>> gate_up_seat_cores;
     // the pin chunk (the op's `pin`) where the gate/up ring holds two whole experts - the pinned schedule's regions -
     // else 0: a smaller ring has no region for a cycling expert, so the schedule stays in plain order
     uint32_t pin = 0;
@@ -90,6 +94,9 @@ struct FlatRoutedExpertPlan {
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
+    // LAB (Mistral 5 / Ergo, FLAT_NONGATED=1): non-gated experts h = relu(x Wu)^2. gate_up_pairs_per_core is then the
+    // up tiles a core (gate_up_weight_tiles_per_row = h_tiles_per_core = it, column_groups = It / it)
+    bool nongated = false;
     // 16-column units (half_width_gate_up; gate_up_pairs_per_core is then 0): a core's gate/up block is
     // units_per_core weight tiles a row ([gate | up] of units cg units_per_core ..), its h a run of h_tiles_per_core h
     // tiles from K tile cg units_per_core / 2, the first / last one half its own when cg units_per_core /
@@ -124,6 +131,30 @@ struct FlatRoutedExpertPlan {
     uint32_t down_h_buffers = 3;            // h buffers a down core
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
+    // LAB down K-split (FLAT_DN_KSPLIT=k, FLAT_DN_KCOLS=c): the hidden tiles are spread over teams of k down cores, at
+    // most c output columns a team (teams may differ by one column). Member s of a team holds h K-tiles [s Ks, (s + 1) Ks)
+    // (Ks = down_k_tiles = It / k) and computes partials of all its team's columns; then the team reduce-scatters. k = 1: off.
+    uint32_t down_ksplit = 1, down_k_tiles = 0, down_slice_chains = 1;
+    // (LAB K-split: members 0 .. down_owners - 1 of a team own its columns, split evenly with the first ones taking the
+    // remainder, and write y; the others only send partials - FLAT_DN_OWNERS, default k. down_out_columns: the most
+    // columns an owner has)
+    uint32_t down_owners = 1, down_out_columns = 0;
+    bool down_is_owner(uint32_t d) const { return down_ksplit <= 1 || down_member.at(d) < down_owners; }
+    // per down core (k > 1): its first K tile, member and team, and the output columns it owns: the first one, that
+    // one's place within the team, how many
+    std::vector<uint32_t> down_k_first, down_member, down_team, down_out_first, down_out_offset, down_out_count;
+    std::vector<std::vector<uint32_t>> down_teams;  // team t: its down core indices by member
+    // the down cores by kernel set (same columns computed, same place and number of columns written), the cores that
+    // write y first; the y writers are numbered in this order
+    struct DownGroup {
+        uint32_t columns = 0, out_offset = 0, out_columns = 0;
+        bool owner = true;
+        std::vector<uint32_t> cores;
+    };
+    std::vector<DownGroup> down_groups() const;
+    uint32_t down_part_tile_bytes = 2048;  // (LAB: the partials' tile, bf16 or bfp8 with FLAT_RS_BFP8)
+    uint32_t down_rs_depth = 2;                                // (LAB: sub-blocks of partials in flight, FLAT_RS_DEPTH)
+    uint32_t down_partial_offset = 0, down_reduce_offset = 0;  // (k > 1: the partial CB 17, the reduce CB 18)
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,

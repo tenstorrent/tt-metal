@@ -143,12 +143,15 @@ void kernel_main() {
                         const uint32_t exponent_offset = half / rows::kValuesPerExponent;
                         const uint32_t mantissas = dst + gathered_tiles * rows::kBfpExponents + half;
                         const auto fetch = [&](uint32_t r, uint64_t addr) {
+                            if constexpr ((flat_options::lab_flags & (1u << 30)) != 0) {  // LAB bound: no x reads (wrong x)
+                                return;
+                            }
                             noc_async_read_one_packet(
                                 addr + exponent_offset,
                                 dst + exponent_offset + r * rows::kBfpExponents,
                                 values / rows::kValuesPerExponent);
                             noc_async_read_one_packet(
-                                addr + rows::kBfpExponents + half, mantissas + r * rows::kMantissas, values);
+                                addr + rows::kBfpExponents + half, mantissas + r * rows::kMantissas, (flat_options::lab_flags & (1u << 26)) ? 64u : values);  // LABFREE2
                         };
                         if constexpr (limit_read_bursts) {
                             for (uint32_t r = 0; r < live; ++r) {
