@@ -1,4 +1,4 @@
-Status: current: which 16-user settings stay (pairs of old and new on the same texts), then repeat past position 2048 and the soak of that build | started at: 2026-12-26T18:10:00Z | next: server session 5 (drafter on and off) | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: soak of 0c4763cf7d0 with the drafter on (30 min) | started at: 2026-12-26T19:11:00Z | next: server session 5 (drafter on and off) | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -127,6 +127,7 @@ Through the drafter's verify pass (3e0a69de436, 1226_172035_spec), the same text
 positions; behind 16,384 prefilled tokens 0.0085 / 97.40, +0.00006 (+-0.00021) over 15,820; one position above KL 1 in each run (1.48, 1.18), where the one-user step is far off too (0.81, 0.93).
 With 16 users in use, two rows with this text 37 steps apart beside 14 rows of other texts (0c4763cf7d0, 1226_173701_step16): KL 0.0082, p95 0.040, largest 0.98, top-1 97.35 over 17,509 positions;
 from 30K on 0.0058 / 98.4 (3,770). Both rows bit for bit equal at every position.
+Repeats with 16 different texts in use at 1000-1199, 2060-2259 and 3700-3899, and 12 pairs of rows between 24K and 41K, each after a fresh load of the program: 19,200 and 3,840 rows, all bit for bit equal (25b8830d868, same `tt` as 0c4763cf7d0, 1226_190420_step16).
 **Not known yet:** accuracy at 131,072; the fp32 reference for 640 own tokens behind 130,432 (own_131k) is running.
 
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
