@@ -40,11 +40,27 @@ inline void normalize(uint32_t core) {
         cb_push_back(7, 12);
         cb_wait_front(8, 1);
     }
+#ifdef GROUPED_PROBE
+    if (core < 84) {
+        cb_reserve_back(9, 4);
+    }
+#endif
     barrier(core);
     stamp(3);
     if (core < 48) {
         cb_pop_front(33, 1);
     }
+#ifdef GROUPED_PROBE
+    // Every feature column needs the same four inverse scales. Multicast
+    // from their four owners instead of serving 84 reads from each.
+    if (core < 4) {
+        exchange(core, get_read_ptr(8), get_write_ptr(9) + core * 4096, 4096);
+    }
+    barrier(core);
+    if (core < 84) {
+        cb_push_back(9, 4);
+    }
+#else
     if (core < 84) {
         cb_reserve_back(9, 4);
         for (uint32_t i = 0; i < 4; ++i) {
@@ -54,6 +70,7 @@ inline void normalize(uint32_t core) {
         noc_async_read_barrier();
         cb_push_back(9, 4);
     }
+#endif
 }
 #endif
 
@@ -214,12 +231,24 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
     const uint32_t sender = get_arg_val<uint32_t>(29 + link);
     const uint32_t slots = get_arg_val<uint32_t>(10) + (core % 42) * 2048;
     const uint32_t rank = get_arg_val<uint32_t>(13);
+#ifdef GROUPED_PROBE
+    // All four outgoing rows fit exactly in the sender. The local CB6
+    // read pointer is four-tile aligned even when it also carries output.
+    if (pair == 0) {
+        for (uint32_t r = 0; r < 4; ++r) {
+            noc_async_write(get_read_ptr(6) + r * 2048, helper(sender, slots + r * payload), 2048);
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
+    }
+#else
     cb_wait_front(6, 2);
     for (uint32_t r = 0; r < 2; ++r) {
         noc_async_write(get_read_ptr(6) + r * 2048, helper(sender, slots + r * payload), 2048);
     }
     noc_async_write_barrier();
     noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
+#endif
     for (uint32_t r = 0; r < 2; ++r) {
         auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore((r ? 2 : 7) + link));
         noc_semaphore_wait(ready, 1);
@@ -234,6 +263,14 @@ inline void exchange_pair(uint32_t core, uint32_t pair) {
         noc_async_read_barrier();
         cb_pop_front(6, 1);
         cb_push_back(34, 4);
+#ifdef GROUPED_PROBE
+        // Send row r+2 once every local consumer has drained row r.
+        // This makes row r's release semaphore safe to reuse and lets
+        // peers reclaim their receive buffers in the following group.
+        if (pair == 0) {
+            noc_semaphore_inc(helper(sender, get_semaphore(r == 0 ? 4 : 6)), 1);
+        }
+#endif
     }
 }
 #else

@@ -22,7 +22,7 @@ def _cb(index, count, fp=False):
     return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
 
 
-def _ring(collective, kernels, cbs, groups):
+def _ring(collective, kernels, cbs, groups, probe):
     if collective.batch != 32:
         raise ValueError("Prompt TP requires the full-tile ring")
     pool = collective.pool
@@ -65,7 +65,12 @@ def _ring(collective, kernels, cbs, groups):
                 kernel_source=str(KERNELS / "prompt_sender.cpp"),
                 core_ranges=_grid(core.x, core.y, core.x, core.y),
                 compile_time_args=[collective.chunk],
-                defines=[("SENDER", str(int(sender))), ("GROUPS", str(groups)), ("PAIRED", str(int(pairs)))],
+                defines=[
+                    ("SENDER", str(int(sender))),
+                    ("GROUPS", str(groups)),
+                    ("PAIRED", str(int(pairs))),
+                    ("GROUPED_PROBE", str(int(probe))),
+                ],
                 runtime_args=args,
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
@@ -92,7 +97,7 @@ def _ring(collective, kernels, cbs, groups):
     return desc
 
 
-def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast, read_noc0):
+def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, timing, multicast, read_noc0, probe):
     post = collective is not None
     # NoC1 relays adjacent slices while NoC0 reads projection weights.
     # The 81-column mixer benefits from a multicast down each column.
@@ -126,6 +131,10 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
             ]
         )
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
+    if probe:
+        if post and not collective.pool.prompt_pairs:
+            raise ValueError("Overlapping TP requires paired receive sites")
+        flags.append(("GROUPED_PROBE", "1"))
     if fp_input:
         flags.append(("FP32_INPUT", "1"))
     if fp_output:
@@ -196,7 +205,7 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
         for name, config in cfg.items()
     ]
     if post:
-        desc = _ring(collective, kernels, cbs, groups)
+        desc = _ring(collective, kernels, cbs, groups, probe)
     else:
         sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0) for i in (0, 1, 4)]
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
@@ -204,7 +213,9 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
     return output
 
 
-def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=None, read_noc0=None):
+def project(
+    mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, multicast=None, read_noc0=None, probe=False
+):
     """Normalize and multiply groups of 128 token rows by one input projection."""
     return _run(
         mesh,
@@ -219,6 +230,7 @@ def project(mesh, x, layer, output, ids=None, embeddings=None, *, timing=None, m
         timing,
         multicast,
         read_noc0,
+        probe,
     )
 
 
@@ -235,6 +247,7 @@ def post(
     timing=None,
     multicast=None,
     read_noc0=None,
+    probe=False,
 ):
     """Multiply, reduce TP partials and add x. A None layer takes direct MoE partials."""
     return _run(
@@ -250,4 +263,5 @@ def post(
         timing,
         multicast,
         read_noc0,
+        probe,
     )

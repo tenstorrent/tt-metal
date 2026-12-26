@@ -86,6 +86,19 @@ def exercise(mesh, args):
         finally:
             args.read_noc0, args.multicast, args.striped, args.unicast = saved
 
+    def compare_probe(fn, tensor, ref, label, stages, workers):
+        if not args.compare_probe:
+            return
+        name = f"{label} grouped probe"
+        print(name, flush=True)
+        fn(probe=True)
+        torch.testing.assert_close(shards(tensor), ref, atol=0, rtol=0)
+        if args.benchmark:
+            benchmark(mesh, lambda: fn(probe=True), name, length)
+        if args.profile:
+            profile(lambda timer: fn(timer, probe=True), stages, workers)
+        torch.testing.assert_close(shards(tensor), ref, atol=0, rtol=0)
+
     embeddings = []
 
     def profile(fn, stages, workers):
@@ -114,13 +127,14 @@ def exercise(mesh, args):
         residual = hidden(torch.zeros(4, length, 2688), True)
         if "project" in args.cases:
 
-            def first(timing=None):
+            def first(timing=None, probe=False):
                 project(
                     mesh,
                     x,
                     layer,
                     projected,
                     timing=timing,
+                    probe=probe,
                     multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
@@ -143,6 +157,7 @@ def exercise(mesh, args):
             if args.profile:
                 profile(first, [0, 1, 2, 3, 4, 5, 11, 12], width)
             assert torch.equal(actual, shards(projected))
+            compare_probe(first, projected, actual, f"project {kind}", [0, 1, 2, 3, 4, 5, 11, 12], width)
             sweep(first, projected, actual, f"project {kind}")
         for case in ("direct", "post"):
             if case not in args.cases or (case == "direct" and idx != 0):
@@ -158,7 +173,7 @@ def exercise(mesh, args):
             if not args.fp32:
                 want = want.bfloat16().float()
 
-            def last(timing=None):
+            def last(timing=None, probe=False):
                 post(
                     mesh,
                     x,
@@ -167,6 +182,7 @@ def exercise(mesh, args):
                     residual,
                     collective,
                     timing=timing,
+                    probe=probe,
                     multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
@@ -183,8 +199,10 @@ def exercise(mesh, args):
                 benchmark(mesh, last, f"{case} {kind}", length)
             else:
                 last()
+            stages = ([0] if direct else [0, 4, 5]) + ([6, 8, 10] if args.paired else [6, 7, 8, 9, 10]) + [11, 12]
             if args.profile:
-                profile(last, ([0] if direct else [0, 4, 5]) + [6, 7, 8, 9, 10, 11, 12], 84)
+                profile(last, stages, 84)
+            compare_probe(last, residual, got, f"{case} {kind}", stages, 84)
             assert torch.equal(got, shards(residual))
             if not direct:
                 sweep(last, residual, got, f"post {kind}")
@@ -202,6 +220,7 @@ if __name__ == "__main__":
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--embed", action="store_true")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--compare-probe", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--multicast", action="store_true", default=None)
     mode.add_argument("--direct", action="store_false", dest="multicast")
