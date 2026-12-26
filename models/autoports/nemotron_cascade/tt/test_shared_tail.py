@@ -78,6 +78,13 @@ def test(
                 host = torch.zeros(1, 32, dtype=torch.int32)
                 host[0, 2] = n
                 ttnn.copy_host_to_device_tensor(host_tensor(mesh, host), meta)
+                if n == 128:
+                    # Program cache buffers persist across all eight
+                    # lengths. Compile every descriptor before capture.
+                    for mask in range(4):
+                        step(mask, timings)
+                        step(mask)
+                    ttnn.synchronize_device(mesh)
                 for mask in range(4):
                     step(mask, timings)
                     actual = read()
