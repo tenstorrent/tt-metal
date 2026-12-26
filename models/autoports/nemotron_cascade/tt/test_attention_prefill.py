@@ -132,6 +132,23 @@ def test(mesh, start, length, reps, real=None):
     measure(mesh, step, reps)
     result = torch.stack([ttnn.to_torch(t).view(padded, 1024).float() for t in ttnn.get_device_tensors(out)])
     assert torch.isfinite(result).all()
+    if length == 1024 and real is None:
+        # Compare the full resident program with eight separately launched
+        # T128 programs on a fresh shuffled cache. This includes ranks and
+        # rows omitted by the long FP32 sample.
+        short_cache = [layer.upload(mesh, z.view(pages, 128, 128)[order.argsort()]) for z in prior]
+        for i in range(0, length, 128):
+            pos[0, 1] = start + i
+            short = layer.upload(mesh, qkv[i : i + 128])
+            target = layer.upload(mesh, torch.zeros(128, 1024))
+            attention_prefill.run(mesh, short, target, short_cache, metadata(mesh, pos), block_table, 128)
+            for rank, t in enumerate(ttnn.get_device_tensors(target)):
+                expected = ttnn.to_torch(t).view(128, 1024)
+                assert torch.equal(result[rank, i : i + 128], expected)
+        for full, short in zip(cache, short_cache, strict=True):
+            for x, y in zip(ttnn.get_device_tensors(full), ttnn.get_device_tensors(short), strict=True):
+                torch.testing.assert_close(ttnn.to_torch(x), ttnn.to_torch(y), atol=0, rtol=0, equal_nan=True)
+        print("All 1024 output and KV rows exactly match eight T128 launches on four ranks", flush=True)
     sample_count = min(length, max(16, 16000000 // total))
     rows = torch.linspace(0, length - 1, sample_count).round().long()
     for rank, y in enumerate(result):

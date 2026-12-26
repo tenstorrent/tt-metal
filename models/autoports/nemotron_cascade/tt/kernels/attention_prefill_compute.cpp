@@ -27,7 +27,7 @@ void kernel_main() {
     const uint32_t total = count(length);
     cb_pop_front(3, 1);
     matmul_init(q, k);
-    for (uint32_t work = core; work < total * lanes; work += worker_count) {
+    for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
         const uint32_t row = first_row(task(i, total));
@@ -93,6 +93,13 @@ void kernel_main() {
             if (lane) {
                 cb_reserve_back(21, 1);
                 cb_push_back(21, 1);
+                if (total * lanes > wave) {
+                    cb_wait_front(23, 1);
+                    cb_pop_front(23, 1);
+                    cb_pop_front(state, heads);
+                    cb_pop_front(state + 1, heads);
+                    cb_pop_front(state + 2, heads * 4);
+                }
                 continue;
             }
         }

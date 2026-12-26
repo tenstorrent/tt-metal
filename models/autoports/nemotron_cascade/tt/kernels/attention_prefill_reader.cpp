@@ -66,7 +66,7 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[1] = length;
     cb_push_back(3, 1);
     const uint32_t total = count(length);
-    for (uint32_t work = core; work < total * lanes; work += worker_count) {
+    for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
         const uint32_t item = task(i, total);

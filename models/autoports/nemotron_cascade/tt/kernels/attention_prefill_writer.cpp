@@ -73,7 +73,7 @@ void kernel_main() {
         noc_async_write_barrier();
     }
     if constexpr (lanes > 1) {
-        for (uint32_t level = 0; level < 4; ++level) {
+        for (uint32_t level = 0; level < 5; ++level) {
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(22) + level * 32), 0);
         }
     }
@@ -81,7 +81,7 @@ void kernel_main() {
     cb_push_back(0, 1);
 
     const uint32_t total = count(length);
-    for (uint32_t work = core; work < total * lanes; work += worker_count) {
+    for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
         const uint32_t i = work / lanes;
         const uint32_t lane = work % lanes;
         if constexpr (lanes > 1) {
@@ -97,6 +97,15 @@ void kernel_main() {
                     cb_wait_front(21, 1);
                     noc_semaphore_inc(peer_addr(core - stride, signal), 1);
                     cb_pop_front(21, 1);
+                    if (total * lanes > wave) {
+                        // The parent has consumed this child's entire online
+                        // state before it can be recycled in the next wave.
+                        auto* ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(22) + 128);
+                        noc_semaphore_wait(ack, 1);
+                        noc_semaphore_set(ack, 0);
+                        cb_reserve_back(23, 1);
+                        cb_push_back(23, 1);
+                    }
                     break;
                 }
                 const uint32_t child = lane + stride;
@@ -116,6 +125,10 @@ void kernel_main() {
                     noc_async_read(
                         peer_addr(core + stride, get_read_ptr(state + 2)), get_write_ptr(19), 4 * heads * 4096);
                     noc_async_read_barrier();
+                    if (total * lanes > wave) {
+                        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 0);
+                        noc_semaphore_inc(peer_addr(core + stride, get_write_ptr(22) + 128), 1);
+                    }
                     cb_push_back(17, heads);
                     cb_push_back(18, heads);
                     cb_push_back(19, heads * 4);

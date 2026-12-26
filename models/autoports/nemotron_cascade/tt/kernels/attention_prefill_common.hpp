@@ -10,6 +10,10 @@ static_assert(lanes <= 12 && (lanes == 1 || heads <= 4));
 // Otherwise a row with all scores masked starts its max at -infinity.
 constexpr uint32_t active(uint32_t first) { return first / 128 + 1 < lanes ? first / 128 + 1 : lanes; }
 constexpr uint32_t worker_count = PREFILL_WORKERS;
+// Every stripe group occupies a contiguous interval within a wave.
+// Keep the same rank within a group when a worker advances a wave.
+constexpr uint32_t wave = lanes > 1 ? 96 : worker_count;
+static_assert(wave % lanes == 0);
 // A traced single tile can be partially filled. Preserve the static
 // length for larger chunks and for untraced partial dispatches.
 constexpr uint32_t valid_length(uint32_t length, uint32_t valid) {
