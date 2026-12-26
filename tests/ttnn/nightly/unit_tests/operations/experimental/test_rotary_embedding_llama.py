@@ -19,7 +19,7 @@ from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import (
     comp_pcc,
 )
 from models.common.reference_rope import apply_rotary_emb, precompute_freqs_cis
-from tt_py_test_utils_common.utility_functions import skip_for_blackhole, nearest_32, skip_for_wormhole_b0
+from tt_py_test_utils_common.utility_functions import is_blackhole, nearest_32, skip_for_wormhole_b0
 from models.tt_transformers.tt.common import (
     precompute_freqs,
     get_rot_transformation_mat,
@@ -46,6 +46,16 @@ class PytorchLlamaRotaryModel(torch.nn.Module):
         return xq, xk
 
 
+# Not run on a Blackhole P100 (7 DRAM banks), and #61539 reports that cases in this file fail there.
+skip_on_blackhole_p100 = pytest.mark.usefixtures("blackhole_p100_skip")
+
+
+@pytest.fixture
+def blackhole_p100_skip(device):
+    if is_blackhole() and device.dram_grid_size().x == 7:
+        pytest.skip("Not verified on Blackhole P100, see #61539")
+
+
 @pytest.mark.parametrize("seq_len", (64, 256), ids=("prefill_64", "prefill_256"))
 @pytest.mark.parametrize("n_heads, n_kv_heads, head_dim", ((8, 1, 128), (16, 4, 256), (32, 8, 128)))
 def test_rotary_embedding_llama_prefill_head_split(seq_len, n_heads, n_kv_heads, head_dim, device):
@@ -53,7 +63,7 @@ def test_rotary_embedding_llama_prefill_head_split(seq_len, n_heads, n_kv_heads,
     run_test_rotary_embedding_llama(device, 1, seq_len, 0.9997, n_heads, n_kv_heads, head_dim, max(4096, seq_len))
 
 
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
+@skip_on_blackhole_p100
 @pytest.mark.parametrize(
     "batch, seq_len",
     (
@@ -135,7 +145,7 @@ def test_rotary_embedding_llama(
     )
 
 
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
+@skip_on_blackhole_p100
 @pytest.mark.parametrize(
     "batch, seq_len",
     (
@@ -378,7 +388,7 @@ def test_rotary_embedding_llama_empty_cos_sin(device, batch):
     assert torch.equal(out, torch.zeros_like(out))
 
 
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
+@skip_on_blackhole_p100
 @pytest.mark.parametrize(
     "q_seq_len, rope_seq_len",
     (
@@ -401,7 +411,7 @@ def test_rotary_embedding_llama_direct_cos_padding_tail(q_seq_len, rope_seq_len,
 
 # Full-grid sharded cos/sin, one sequence tile per core: core k's own shard is sequence tile k.
 # With batch > 1 the cores of later batches restart at tile 0, so their own shard is the wrong row.
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
+@skip_on_blackhole_p100
 @pytest.mark.parametrize("batch", (2, 4))
 def test_rotary_embedding_llama_sharded_cos_sin_batch(batch, device):
     compute_grid_size = device.compute_with_storage_grid_size()
@@ -435,7 +445,7 @@ def test_rotary_embedding_llama_sharded_cos_sin_batch(batch, device):
 
 
 # One sequence tile per core: a COL_MAJOR shard puts tile k on a different core than the one processing it.
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
+@skip_on_blackhole_p100
 @pytest.mark.parametrize(
     "orientation",
     (ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR),
@@ -472,7 +482,7 @@ def test_rotary_embedding_llama_sharded_cos_sin_orientation(orientation, device)
     assert torch.equal(actual, expected)
 
 
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
+@skip_on_blackhole_p100
 @pytest.mark.parametrize(
     "batch, seq_len",
     (
@@ -656,7 +666,7 @@ def run_test_rotary_embedding_llama_prefill_cos_sin_and_trans_mat_sharding(
     assert passing, f"Prefill PCC {out_pcc} below threshold {pcc}"
 
 
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
+@skip_on_blackhole_p100
 @pytest.mark.parametrize(
     "trans_mat_sharded",
     (
