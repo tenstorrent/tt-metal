@@ -26,7 +26,7 @@ from typing import Callable
 from ttexalens.umd_device import TimeoutDeviceRegisterError
 
 from inspector_capnp import BuildEnvData, KernelData
-from inspector_data import run as get_inspector_data, InspectorData
+from inspector_data import run as get_inspector_data, InspectorData, InspectorRpcController
 from metal_device_id_mapping import run as get_metal_device_id_mapping, MetalDeviceIdMapping
 from elfs_cache import run as get_elfs_cache, ElfsCache
 from triage import triage_singleton, ScriptConfig, run_script, log_check_location
@@ -118,10 +118,6 @@ class DispatcherData:
     ):
         self.inspector_data = inspector_data
         self.metal_device_id_mapping = metal_device_id_mapping
-        self.programs = inspector_data.getPrograms().programs
-        self.kernels = {kernel.watcherKernelId: kernel for program in self.programs for kernel in program.kernels}
-        self.use_rpc_kernel_find = True
-
         # Caches that are populated on demand
         self.lock = threading.Lock()
         self._mailboxes_cache: dict[OnChipCoordinate, ElfVariable] = {}
@@ -275,18 +271,18 @@ class DispatcherData:
             " the program should remain alive on host while its kernel is running."
         )
 
+    @cached_property
+    def _saved_kernels(self) -> dict[int, KernelData]:
+        programs = self.inspector_data.getPrograms().programs
+        return {kernel.watcherKernelId: kernel for program in programs for kernel in program.kernels}
+
     def find_kernel(self, watcher_kernel_id):
-        # Try to get kernel from RPC inspector data first, then fallback to cached kernels
-        # RPC kernel find won't work if we are not connected to RPC, but are reading serialized data or logs
-        if self.use_rpc_kernel_find:
-            try:
-                return self.inspector_data.getKernel(watcher_kernel_id).kernel
-            except Exception:
-                pass
-        if watcher_kernel_id in self.kernels:
-            self.use_rpc_kernel_find = False
-            return self.kernels[watcher_kernel_id]
-        raise TTTriageError(f"Kernel {watcher_kernel_id} not found in inspector data.")
+        if isinstance(self.inspector_data, InspectorRpcController):
+            return self.inspector_data.getKernel(watcher_kernel_id).kernel
+        try:
+            return self._saved_kernels[watcher_kernel_id]
+        except KeyError:
+            raise TTTriageError(f"Kernel {watcher_kernel_id} not found in inspector data.") from None
 
     @staticmethod
     def _inspector_kernel_elf_path(kernel, proc_type: int) -> str | None:
