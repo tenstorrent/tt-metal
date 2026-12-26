@@ -210,6 +210,8 @@ class Model:
         return Prompt(self)
 
     def prefill(self, tokens, pos, slot, page_table):
+        if tokens.numel() >= 32:
+            return self.prompt.prefill(tokens, pos, slot, page_table)
         return self.recurrent(tokens, pos, slot, page_table)
 
     def recurrent(self, tokens, pos, slot, page_table):
