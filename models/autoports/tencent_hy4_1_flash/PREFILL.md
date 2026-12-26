@@ -110,10 +110,51 @@ shuffles about 34 ms of 24.5 expected. Experts and sparse attention are now half
 
 **The host's share.** A prompt with one such chunk takes 256 ms in the whole model, 24 more than the profile. Before the chunk is submitted
 the host looks up the engram rows of 2048 tokens and lays them out: 6.6-8.5 ms for the lookup, 12.5-21 for the layout, 5-6 per copy of the
-26 MB (measured on the host alone, tables mapped from files, other jobs beside it). Later chunks of a prompt hide it behind the device's work, the first
-cannot: it adds to the time to the first token. At 512 tokens it is about 5 ms, at 128 about 3. On pf-next (not run yet): one copy
-less, the padding mask once instead of per layer (13.5 -> 7.8 ms), and the trace in two parts, so that the device starts as soon as layer 1's
-rows are there. Expected: 15-20 ms less for a first chunk of 2048, 1-3 ms for 512, the same bits.
+26 MB (measured on the host alone, tables mapped from files, other jobs beside it). Offline, later chunks of a prompt hide it behind the
+device's work. In the server they did not: until d6e94a00952 the backend waited for the boards after every call, so every chunk paid. At 512
+tokens it is about 5 ms, at 128 about 3. Two changes, neither run on the boards yet (branch pf-host, job p_late_host2):
+- the trace in two parts, rows laid out with one copy, the padding mask once (0a927331faa): the first trace is submitted as soon as layer 1's rows
+  are there. Host alone, without the transfer: 21.6 -> 9.6 ms until the first submission at 2048, 4.0 -> 3.3 at 512, 2.0 -> 0.3 at 128. All
+  pages equal to those of 6ccbcdf5d03 in 388 chunks (five texts, three sizes, starts at 0 and random 256 edges up to 33K, full and partial).
+- a call without a result waits for the call before it only (d6e94a00952, main): the next chunk's rows are prepared while this one runs.
+Expected: 15-20 ms less for a first chunk of 2048, 1-3 ms for 512, up to 24 ms for every later chunk in the server, the same bits.
+
+### The first token of a 128-token prompt in the server, stage by stage (2026-12-26 15:45)
+
+Measured in the server: 75.2 ms (6ccbcdf5d03) and 81.4 ms (9ce1b20a885, the fp32 reference running beside it). The stages come from
+different runs, with other jobs on the host; the server's own time is from the stand-in backend (real plugin and engine, no boards).
+
+| Stage | ms | Who | Can it overlap with the chunk? |
+|---|---|---|---|
+| Request to the first backend call (HTTP, engine, scheduler) | 4.6 (4.6-5.5) | host | no, the tokens are not known before |
+| Engram rows until the chunk is submitted | 2-3 | host | all but layer 1's: 0.3 left on pf-host |
+| The chunk (127 tokens; floor about 35, reading the experts) | about 60 | boards | - |
+| Change to the one-user program | 0.4 | boards | no |
+| The prompt's last token through decode, with its reload | 7.6 (a steady step: 6.2) | boards, host about 1 | its rows' lookup only, well below 1 ms |
+| Token back to the client | 3.2 (2.9-3.8) | host | no |
+| Sum | 78 to 79 | host about 11 | |
+
+So the host has about 11 ms of it and 2 of those can go. The rest of the gap is the chunk itself.
+
+Between two calls of one prompt the server needs 3 ms (16 calls: 47.5 ms in all), and at 32,768 tokens 52-63 ms from the last call's return
+to the first token at the client, against 3 at 128. That is not the ids sent back (the same without them); cause not looked for, 1 % of 5.6 s.
+
+### What waits for prefill, in order of expected gain per hour (2026-12-26 15:38)
+
+All gains are expected, none measured; ms per 2048 chunk. Hours: work left, without waiting for boards.
+
+| Item | At 0-2048 | At 32K | Hours | State |
+|---|---|---|---|---|
+| Host: early start and layout | 15-20 | 15-20 | 0.2 | built, job queued |
+| Host: no wait after a call without a result | - | up to 24, not in addition to the line above | - | built (main), same job |
+| bfp8 outputs | 4.8 | 4.8 | 0.3 | built, jobs queued; bits change, KL rule |
+| No lists between chips up to 2048 | 4.6, first chunk only | 0 | 0.2 | built, job queued |
+| B, choice skips what cannot win | 0-1.6 | 7 | 0.2 | built, jobs queued |
+| A, scores | 0 | 6-9 (131K: 20-35) | 2 | designed; waits for p_dsaclk |
+| Experts: kernel, split experts read once | 6 or dropped, 16 at most | same | 3 | waits for p_fxk1 |
+| bfp8 inputs | 3.6 | 3.6 | 1.5 | only if the outputs stay |
+| C, weights kept over the passes | 1.8-3.1 | 4.3-5.6 | 2 | designed; waits for p_page2 |
+| Attention matmul at 128 | 1.2 at 128 tokens only | - | 1.5 | clocks queued |
 
 ### Where the time of a 512 chunk goes on X (p_n1_prof512, 2026-12-26 14:06, one run)
 
