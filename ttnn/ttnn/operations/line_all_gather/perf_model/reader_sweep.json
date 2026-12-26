@@ -1,0 +1,4 @@
+{"op": "line_all_gather", "case": "port readers, own shard [1408,1536] bfp8_b, 2 links x 2 directions",
+ "work_bytes": 9191424, "top": 5, "max_l1_bytes": 262144,
+ "candidates": [{"name": "port_reader", "family": "dram_read", "placement": "interleaved", "noc": 0}],
+ "vary": {"cores": [2, 4, 8], "bytes": [1088, 4352, 7072, 14144], "batch": [2, 4, 8]}}

@@ -1,0 +1,35 @@
+{
+  "spec": {
+    "name": "line_all_gather (perf focus: box case of the model's [5632,1536] bfloat8_b gather)",
+    "hyperparams": {
+      "H": {"value": 1408, "meaning": "rows of the per-chip shard (gathered dim 2)"},
+      "W": {"value": 1536, "meaning": "columns of the shard"},
+      "G": {"value": 4, "meaning": "chips on the line (cluster_axis 1 of a (1,4) mesh)"}
+    },
+    "math": "out_q[p*H + h, w] = x_p[h, w] for every chip q and group position p of the line",
+    "tensors": {
+      "x": {"dir": "in", "axes": ["m", "n"], "shape": [1408, 1536], "dtype": "bfp8_b",
+            "page": {"bytes": 1088, "is": "tile"}, "where": "dram", "banks": "interleaved", "chips": {"m": "mesh_x"}},
+      "out": {"dir": "out", "axes": ["m", "n"], "shape": [5632, 1536], "dtype": "bfp8_b",
+              "page": {"bytes": 1088, "is": "tile"}, "where": "dram", "banks": "interleaved", "chips": {"m": "replicated"}}
+    },
+    "constraints": {"fidelity": "LoFi", "fp32_dest_acc": false},
+    "hardware": {"system": "bh_galaxy", "mesh": [1, 4], "torus": "none", "links": 2, "line_rate_gbs": 24.0,
+                 "max_payload": 14400},
+    "reference": {"sol_ns": 143740, "source": "eval/golden_tests/line_all_gather/feature_spec.py (sol at 24 GB/s/link)"}
+  },
+  "pipeline": {
+    "axes": {"m": 44, "n": 48},
+    "groups": {"ports": {"cores": "$ports"}},
+    "split": {"m": {"over": "ports"}},
+    "unit": {"m": 1},
+    "order": ["m"],
+    "stages": [
+      {"name": "read_x", "op": "read", "tensor": "x", "on": "ports.reader", "batch": 4},
+      {"name": "send", "op": "send", "tensor": "x", "to": "ports", "on": "ports.eth", "after": "read_x"},
+      {"name": "write_out", "op": "write", "tensor": "out", "on": "ports.writer", "after": "send"}
+    ],
+    "fabric": {"axis": 1, "slices": "m", "pattern": "$pattern", "payload": 14144}
+  },
+  "knobs": {"ports": [4], "pattern": ["direct"]}
+}
