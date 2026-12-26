@@ -2,12 +2,25 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import shlex
 from pathlib import Path
 from shutil import copyfile
 
 from tracy import *
 from tracy.perf_counter_multipass import plan_perf_counter_capture, run_perf_counter_passes
 from tracy.serve_wasm import launch_server_subprocess, point_embed_at_trace
+
+
+def workload_command(original_args, args):
+    """Quote tracy's arguments for the shell that starts the profiled child.
+
+    A workload that begins with a whole command line, such as -m "pytest test.py", is left for the shell to split.
+    """
+    quoted = [shlex.quote(arg) for arg in original_args]
+    command = args[0]
+    if any(c.isspace() for c in command) and not os.path.exists(command):
+        quoted[-len(args)] = command
+    return " ".join(quoted)
 
 
 def main():
@@ -382,9 +395,9 @@ def main():
             captureProcess = run_report_setup(options.verbose, outputFolder, binaryFolder, port)
 
             originalArgs = ["--no-capture-tool"] + originalArgs[1:]
-            osCmd = " ".join(originalArgs)
+            osCmd = workload_command(originalArgs, args)
 
-            testCommand = f"{sys.executable} -m tracy {osCmd}"
+            testCommand = f"{shlex.quote(sys.executable)} -m tracy {osCmd}"
 
             envVars = dict(os.environ)
             if options.device:
