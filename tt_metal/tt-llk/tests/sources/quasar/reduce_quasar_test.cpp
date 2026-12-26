@@ -16,6 +16,8 @@
 #include "sfpu_stub.h"
 #include "tensor_shape.h"
 
+using namespace ckernel;
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "ckernel_buf_desc.h"
@@ -35,9 +37,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B                      = params.buffer_B;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
-
+    const bool data_is_2x                     = (static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_A || static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_B);
+    const bool single_bank_data               = (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && !data_is_2x);
     {
         START_PERF_MEASURE("INIT")
+        set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
+
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape_A, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
@@ -47,7 +52,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         const auto data_format      = static_cast<DataFormat>(formats.unpack_A_dst);
         const auto scaler_format    = static_cast<DataFormat>(formats.unpack_B_dst);
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(data_in_srcb ? scaler_format : data_format, data_in_srcb ? data_format : scaler_format);
-        const bool data_2x = data_format == DataFormat::MxFp4_2x_A || data_format == DataFormat::MxFp4_2x_B;
+        const bool data_2x = (data_format == DataFormat::MxFp4_2x_A || data_format == DataFormat::MxFp4_2x_B);
         _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
         PROFILER_SYNC();
     }
@@ -58,7 +63,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            if (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM)
+            if (single_bank_data)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
@@ -67,13 +72,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
             else
             {
+                const std::uint32_t nf = tensor_shape_A.total_num_faces();
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
                     for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
                     {
                         constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
                         _perf_unpack_loop_set_valid<data_in_srcb /*set_a*/, !data_in_srcb /*set_b*/>(1 /*iterations*/);
-                        _perf_unpack_loop_set_valid<!data_in_srcb /*set_a*/, data_in_srcb /*set_b*/>(tensor_shape_A.total_num_faces());
+                        _perf_unpack_loop_set_valid<!data_in_srcb /*set_a*/, data_in_srcb /*set_b*/>(nf);
                     }
                 }
             }
@@ -108,31 +114,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
+    const std::uint32_t TILE_CNT = params.TILE_CNT;
+    const bool IS_REDUCE_TO_ONE  = params.IS_REDUCE_TO_ONE;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
+    const bool data_is_2x                     = (static_cast<DataFormat>(formats.math) == DataFormat::MxFp4_2x_A || static_cast<DataFormat>(formats.math) == DataFormat::MxFp4_2x_B);
+    const bool single_bank_data               = (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && !data_is_2x);
     constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
-    // Reduce-to-one folds every tile into DEST index 0 inside one section, the production REDUCE_ROW shape.
-    const std::uint32_t tiles_per_section = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
+    const std::uint32_t tiles_per_section     = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
+    const std::uint32_t output_tile_cnt       = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
+    const bool inline_pack_clr_dvalid =
+        (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) && (dest_sync == DstSync::SyncHalf) && (output_tile_cnt % std::min(output_tile_cnt, max_tiles_dest) == 0);
+    const bool auto_inc_dest = !IS_REDUCE_TO_ONE;
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
     {
-        _llk_math_pack_sync_init_<dest_sync>();
+        set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            if (!inline_pack_clr_dvalid)
+            {
+                TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_0, 0);
+            }
+        }
     }
     {
         START_PERF_MEASURE("INIT")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
-        {
-            // Math isolate keeps the FPU→PACK dest-dvalid producer setup.
-            set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
-        }
-
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
-
         _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, DENSE_TILES>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A);
+            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A, auto_inc_dest);
         PROFILER_SYNC();
     }
     {
@@ -142,7 +152,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            if (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM)
+            if (single_bank_data)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
@@ -151,12 +161,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
             else
             {
+                const std::uint32_t nf = tensor_shape_A.total_num_faces();
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
                     for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
                     {
                         constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
-                        _perf_math_loop_clear_valid<!data_in_srcb /*clear_a*/, data_in_srcb /*clear_b*/>(tensor_shape_A.total_num_faces());
+                        _perf_math_loop_clear_valid<!data_in_srcb /*clear_a*/, data_in_srcb /*clear_b*/>(nf);
                         _perf_math_loop_clear_valid<data_in_srcb /*clear_a*/, !data_in_srcb /*clear_b*/>(1 /*iterations*/);
                     }
                 }
@@ -164,6 +175,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
+            std::uint32_t math_clear_bank_id = 0u;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t block_start = 0; block_start < TILE_CNT; block_start += tiles_per_section)
@@ -171,16 +183,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t block_tiles = std::min(TILE_CNT - block_start, tiles_per_section);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_wait_for_dest_available_();
+                        if (inline_pack_clr_dvalid)
+                        {
+                            TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_0, math_clear_bank_id);
+                            math_clear_bank_id ^= 1u;
+                        }
                     }
+                    TTI_SETRWC(0, 0, 0, p_setrwc::SET_D);
                     for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
                     {
-                        const std::uint32_t dst_tile_idx = IS_REDUCE_TO_ONE ? 0 : block_tile;
-                        _llk_math_reduce_<POOL_TYPE, REDUCE_DIM>(dst_tile_idx, tensor_shape_A);
+                        _llk_math_reduce_<POOL_TYPE, REDUCE_DIM, true /*SKIP_DST_ADDR*/>(0, tensor_shape_A);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                     }
                 }
             }
@@ -198,7 +214,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack_common.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
 __attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -207,9 +222,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
-    const Operand& buffer_Res       = params.buffer_Res;
+    const std::uint32_t TILE_CNT = params.TILE_CNT;
+    const bool IS_REDUCE_TO_ONE  = params.IS_REDUCE_TO_ONE;
+    const Operand& buffer_Res    = params.buffer_Res;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
     const ckernel::TensorShape tensor_shape_dense =
@@ -220,16 +235,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape_out = DENSE_TILES ? tensor_shape_dense : tensor_shape_A;
     constexpr std::uint32_t max_tiles_dest      = is_fp32_dest_acc_en ? 4 : 8;
     const std::uint32_t output_tile_cnt         = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
+    const std::uint32_t pack_block_tiles        = std::min(output_tile_cnt, max_tiles_dest);
+    const bool inline_pack_clr_dvalid =
+        (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) && (dest_sync == DstSync::SyncHalf) && (output_tile_cnt % pack_block_tiles == 0);
+    const bool multi_tile_pack = (output_tile_cnt % pack_block_tiles == 0);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
     }
     {
         START_PERF_MEASURE("INIT")
-        // Match WH/BH PACK_ISOLATE: no math↔pack handshake; pack from whatever is in dest.
-        // Explicitly clear wait_mask — CFG can persist across run-types in the same session.
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
             set_up_zero_dest_dvalid_handshake_for_pack();
@@ -238,7 +254,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_out, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, tensor_shape_out, 1 /*num_tiles_per_pack*/);
+        _llk_pack_init_(bfd_pack, tensor_shape_out, multi_tile_pack ? pack_block_tiles : 1u, inline_pack_clr_dvalid);
         _llk_pack_reduce_mask_config_<REDUCE_DIM>(tensor_shape_out);
         PROFILER_SYNC();
     }
@@ -254,17 +270,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block_start = 0; block_start < output_tile_cnt; block_start += max_tiles_dest)
                 {
                     const std::uint32_t block_tiles = std::min(output_tile_cnt - block_start, max_tiles_dest);
+                    if (multi_tile_pack)
+                    {
+                        _llk_pack_(0, block_start, tensor_shape_out);
+                    }
+                    else
+                    {
+                        for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
+                        {
+                            _llk_pack_(block_tile, block_start + block_tile, tensor_shape_out);
+                        }
+                    }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_packer_wait_for_math_done_();
-                    }
-                    for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
-                    {
-                        _llk_pack_(block_tile, block_start + block_tile, tensor_shape_out);
-                    }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                        if (!inline_pack_clr_dvalid)
+                        {
+                            _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                        }
                     }
                 }
             }
@@ -277,7 +299,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void uninit_zone()
 {
     ZONE_SCOPED("UNINIT")
-    // reduce_uninit's pack half.
     _llk_pack_reduce_mask_clear_();
 }
 #endif
