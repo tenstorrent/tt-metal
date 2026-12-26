@@ -1,7 +1,7 @@
 # DFlash-2 drafter on the device: one fused program per chip and cycle
 
 Semantics: reference/DRAFTER.md. Code: tt/draft.py, tt/kernels/draft/. Tests: tests/test_draft*.py. Structure and weight streams are
-those of the decode program (DESIGN.md); this page says what differs. 16 rows, 1 x 16, 2 x 8 or 4 x 4 consecutive positions.
+those of the decode program (DESIGN.md); this page says what differs. 16 rows, 1 x 16, 2 x 8, 4 x 4 or 8 x 2 consecutive positions; 8 rows; 32 rows, 8 x 4 or 16 x 2.
 
 ## Work per chip and cycle (bfp8 weights, TP 4)
 | stage | MB | us at 512 GB/s | tile matmuls of a stream core (16 rows) | us at LoFi / HiFi2 (16.4 / 24.4 cycles) |
@@ -74,9 +74,22 @@ no softcap, no multiplier; 4.84 against 3.56 tokens per step at K = 15 in fp32)
 Stream core: activations 364 (hidden 208 + feed-forward 156, which also hold the taps' 260, the attention output and the
 logits), Q 32 (every core), landing 64, residual and sums 60, gate / up 24, convolution constants 60, context k, v and RoPE 20 ->
 ~625, weight ring ~620. SDPA: 364 (strip) + 32 + 680 K, V + 22 rows + 80 masks, exp and sums = 1180. Prep: sums 125. Owners < 100.
-Persistent (class Shared): 3904 B of sync words, 4096 B of the norm root's sums on (5, 0), `starts` 64 B on (6, 0); the allocator takes an
-address on every core at once, so 8.1 KB per core, for all drafter programs of a mesh together. It was 8.9 KB for each program, 17.9 KB per
+Persistent (class Shared): 4736 B of sync words, 4096 B of the norm root's sums on (5, 0), `starts` 128 B on (6, 0); the allocator takes an
+address on every core at once, so 8.8 KB per core, for all drafter programs of a mesh together. It was 8.9 KB for each program, 17.9 KB per
 lane. Everything else is program buffers, shared with the other lanes.
+
+## 32 rows in one launch
+Two launches of 16 rows read every weight twice, 2.3 ms of DRAM time at bfp8. One launch needs twice the activations. Stream cores, hubs and the root have tiles of
+32 rows; the attention's cores and the row owners do rows 0-15 and then 16-31 with the arithmetic of a 16-row program (PIECES, common.hpp), so the
+drafts are those of two launches bit for bit. No group crosses row 16: groups have 2 or 4 rows.
+- Stream core: what is not needed at the same time shares its place: gated values and attention output lie in the hidden states' place (so the
+  collector waits for all slices before it sends the next ones), logits behind it over Q, the kernels, gate / up and the landing buffers, the residual over the RoPE table.
+  824 KB + 32 of constants, weight ring ~335 KB instead of ~580.
+- A partial of an all-reduce is 16 KB: two fabric packets, the second one counts it.
+- SDPA core: up to 12 blocks of a layer (6 for each half), one layer at a time: 408 KB.
+- Owner o has rows 2 o and 2 o + 1. Both rows' candidates go on to the next rows' owner before any row is scored, so the walk waits for two scores and not for a chain.
+- The taps are read from DRAM, the root's tiles are the decode program's.
+- Leaders' rows get no draft; since this version no program looks for their candidates.
 
 ## 8 rows beside 16, one state
 `Drafter(rows=8)` and `Drafter(rows=16)` are four programs (A + B and B of each). They share weights, RoPE tables, cache, `starts` and Shared,

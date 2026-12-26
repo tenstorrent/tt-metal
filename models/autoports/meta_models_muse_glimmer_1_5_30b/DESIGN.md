@@ -329,8 +329,16 @@ all texts the plain ones; 1.80 to 1.91 tokens per cycle with 10 and 16 users, 3.
 Against the bound, at 4K: the verify without sampler takes 22.0 ms (21 expected), layer 1, a sliding-window one, 381 us (395 expected); about 2.2 ms are left for the longer reads of the 13 full-attention layers, the head (0.7 by DRAM alone) and the step's start and end (0.6 assumed). What stood in the way: the helpers read their activations at the wrong
 place (NaN in every row), and the norms' root polled and cleared 832 words per norm: looking at the last row only saves 1.4 ms with 32 rows and 0.3 with 16. L1: buffers of different phases share space, two users per prep core,
 the taps go to DRAM, the weight ring is 554 KB instead of 755. About 1.5 hours for the build, between the drafter's fixes; no estimate was written down before.
-Left: one drafter launch for 32 rows in place of two (about 2.3 ms; it needs a layout with twice the activations on the stream cores, 1.2 MB as it stands), and the prep cores computing Q, K, V of both users before the gates
-(estimated 0.15 ms).
+
+Second round for the 32-row cycle, from 2026-12-26 19:55Z. Bounds from the timeline of 97430cbba8a (4K, 32 rows: 22.0 ms, a layer 381 us, DRAM idle for 178 us of it); hours of code and host tests, estimated ones were not written down:
+
+| attempt | expected at 4K, ms per cycle | measured | hours |
+|---|---|---|---|
+| 26bd5bde1a6: a collector's data and its counter on one linked path, so no wait for the data to leave before the counter goes | up to 1, less at 16 rows | - | 0.1 |
+| 65c8ee3627c: pairs of rows (4 in full-attention layers from 64 blocks on) share their KV reads in every layer, blocks end to end over the cores | 0.8 to 1.0 | - | 0.15 |
+| the same commit: the queries of the two users of a prep core in two flights, and Q, K, V of both before the gates | 0.5 | - | |
+| c56f955f4ed: one drafter launch of 32 rows in place of two (DRAFT.md) | 1.2 to 1.5 (first bound 2.3, from bfp8 times) | - | 0.3 |
+| outside the layers: 2.35 ms where 0.6 were expected | 1.1 not explained yet | - | |
 
 Long contexts, 2026-12-26 05:10Z. The 16 rows of a verify each read their request's KV blocks: 16 times the same bytes. Since 4bd35e30766 the
 rows of a group share the reads in units of 4 in full-attention layers from 64 blocks (8192 tokens) on: a unit has one core order, each block is read
