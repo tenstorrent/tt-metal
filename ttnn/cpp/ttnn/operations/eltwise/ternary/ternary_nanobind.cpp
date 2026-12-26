@@ -40,6 +40,11 @@ void bind_ternary_where(nb::module_& mod, const std::string& description) {
 
 
         Note:
+            When the predicate is an int32/uint32 tensor and both value
+            arguments are int literals, the output dtype is the condition's
+            dtype (an int result); float literals such as ``1.0`` and ``0.0``
+            keep the float32 path.
+
             Supported dtypes and layouts:
 
             .. list-table::
