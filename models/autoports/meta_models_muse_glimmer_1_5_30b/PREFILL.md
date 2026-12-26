@@ -199,7 +199,13 @@ row of a core (9.50 ms at 1048064), so no idea below gets under 2350 (253 s at 1
 too. Measured then: chains of up to 4 blocks in a ring of 8 receive in 5.82 ms (1440 cycles). Ablation with the short exp and the
 transport on, cycles per row: everything 2987, without exp 2410, without scores 2507, without value sums 2700, without row sums 2805,
 exp alone 2394, nothing but packs 2380, blocks only received 2350. All but the first are near the transport's floor, so they do not
-split the compute; the same ablation without transport follows (`k_abl2`). Compute alone is 2982: today the compute binds.
+split the compute.
+
+Compute alone (no block is sent; 1b64942970f), cycles per row: everything 2982, in-tree exp 3700, without exp 2045, without scores 2471,
+without value sums 2691, without row sums 2798, exp alone 2076, packs and inits alone 558, loop alone 68. So:
+- the FPU side alone (products, packs, inits) takes 2045 for 1600 cycles of products: no room for a stall between MVMULs;
+- the exp side alone takes 2076 = 1518 (12.0 per vector minus what hides) + 558. The two sides overlap by about 560 of 2000;
+- idea a is worth 512 cycles if nothing else changes: 2470, or 2350 at best with today's transport. Row sums cost 184 for 64 of products.
 
 | idea, same bits | cycles per row | global attention at 1048576, s | at 131072, s |
 |---|---|---|---|
@@ -213,7 +219,7 @@ split the compute; the same ablation without transport follows (`k_abl2`). Compu
 
 Carrying value sums over without the halves gives nothing: DEST has two banks, so an exp hides one FPU section wherever it stands.
 
-Decode's stall is not expected here, by reading LLK's order, not by measurement: an MVMUL waits when it adds to the DEST rows of the one
+Decode's stall does not occur here, by LLK's order and by the ablation above (2045 cycles without the exp): an MVMUL waits when it adds to the DEST rows of the one
 before (8-row tiles meet the same rows every second MVMUL, decode's halves every fourth, which was enough). With 32-row tiles DEST
 moves on by 8 rows each time and meets the same rows after 8. The other two decode gains do not carry over directly: the block
 transport is already hidden, and inits are idea c.
