@@ -291,6 +291,14 @@ Standing checks from here on: repeats of the same steps past 2048 (test_repeat.p
 2048-token chunks, first numbers of the whole model: 8193 tokens 1514.8 ms, 7019 tokens 1483.9 ms, 3150 tokens 716.6 ms, 1500 tokens 352.1 ms (417.7
 with 512); 816 MB per chip with traces.
 
+## Risk: overlapping multicasts (found by reading 2026-12-26 09:20Z, no hang traced to it, open)
+
+Blackhole's NoC can lose a flit and hang if a multicast with path reservation (tt-metal's default) is refused two or more hops from its sender because
+another multicast holds the virtual channel there (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md; tt-metal's cq_dispatch.cpp:762 works around it).
+Our prefill matmuls do overlap ('I have room', 11 cores of a row at once); in decode there are candidates. 1,200 soaked chunks ran without a hang. A
+hang would end in the 30 s timeout and a reset, not in wrong output. Decision: test sessions run; the release build keeps the rule everywhere (one
+multicast at a time on the same routers, acknowledged before the next). Audit of all kernels and a probe for the rate are under way.
+
 ## Better rounding of the bfp4 experts: bound (08:00Z, host simulation)
 
 Of the KL of 0.0169 the bfp4 experts cause nearly all: on own_phys + own_bio 0.0186 as on the boards, 0.0183 with only the experts in bfp4, 0.0019 with
