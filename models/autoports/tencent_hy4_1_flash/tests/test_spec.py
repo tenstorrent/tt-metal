@@ -1,6 +1,6 @@
 """The verify pass (tt/spec): consecutive positions of one user as rows of one pass, against the same tokens one by one.
 
-  python tests/test_spec.py 0-4 [text] [long|model] [one] [time] [stages] [pool] [ram]     these layers between embedding and LM head
+  python tests/test_spec.py 0-4 [text] [long|model] [one] [twice] [time] [stages] [pool] [ram]     these layers between embedding and LM head
   python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N]     several texts; layers: the N worst positions layer by layer
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
 
@@ -125,17 +125,23 @@ def one_text(one, v, text, layers, span, a):
     if stuck(v, "passes"):
         return False
     if "one" in a or len(layers) == 42:
-        got = []
-        for p in range(span[1]):
-            one.force(tok[p : p + 3], p, 3)
-            one.step()
-            if one.trace is None:
-                ttnn.synchronize_device(m)
-                one.capture()
-            if p >= span[0]:
-                ttnn.synchronize_device(m)
-                got.append(one.d.read_logits())
-        got = np.stack(got)
+        runs = []
+        for slot in (3, 2) if "twice" in a else (3,):  # twice: the whole text again, in the slot of the passes with wrong tokens
+            got = []
+            for p in range(span[1]):
+                one.force(tok[p : p + 3], p, slot)
+                one.step()
+                if one.trace is None:
+                    ttnn.synchronize_device(m)
+                    one.capture()
+                if p >= span[0]:
+                    ttnn.synchronize_device(m)
+                    got.append(one.d.read_logits())
+            runs.append(np.stack(got))
+        got = runs[0]
+        if len(runs) == 2:
+            same = (runs[0] == runs[1]).all(1)
+            check("one-user program, the text twice: the same logits bit for bit", same.all(), f"{same.sum()} of {n}")
         close("against the one-user program", ref, got)
         kl = np.asarray(metrics.compare(got, ref)[0])
         if len(layers) == 42:
