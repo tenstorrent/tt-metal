@@ -806,6 +806,259 @@ TEST_F(CommandListTest, UpdatesEveryTargetOfAParameter) {
     EXPECT_EQ(read_node(kNode, kAddressC), kPatchedValue);
 }
 
+m2::ProgramSpec make_l1_array_write_spec(
+    const std::string& name, uint32_t rta_size, uint32_t crta_size, const m2::Nodes& target_nodes = kNode) {
+    const m2::KernelSpecName kernel_name{kKernelName};
+    auto kernel = MakeMinimalGen1DMKernel(kKernelName, DataMovementProcessor::RISCV_0);
+    kernel.source = KernelSpec::SourceCode{R"(
+#include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
+void kernel_main() {
+    volatile tt_l1_ptr uint32_t* destination = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::address));
+    uint32_t i = 0;
+    for (uint32_t v : get_arg(args::rta_values)) {
+        destination[i++] = v;
+    }
+    for (uint32_t v : get_arg(args::crta_values)) {
+        destination[i++] = v;
+    }
+}
+)"};
+    kernel.runtime_arg_schema = {
+        .runtime_arg_names = {"address"},
+        .common_runtime_arg_names = {"unused_scalar"},
+        .runtime_array_args = {{.name = "rta_values", .size = rta_size}},
+        .common_runtime_array_args = {{.name = "crta_values", .size = crta_size}},
+    };
+    return m2::ProgramSpec{
+        .name = name,
+        .kernels = {kernel},
+        .work_units = {m2::WorkUnitSpec{.name = "main", .kernels = {kernel_name}, .target_nodes = target_nodes}},
+    };
+}
+
+std::vector<uint32_t> read_l1_words(
+    const std::shared_ptr<MeshDevice>& mesh_device, const m2::NodeCoord& node, uint32_t address, uint32_t num_words) {
+    std::vector<uint32_t> result;
+    ::tt::tt_metal::detail::ReadFromDeviceL1(device(mesh_device), node, address, num_words * sizeof(uint32_t), result);
+    return result;
+}
+
+void zero_l1_words(
+    const std::shared_ptr<MeshDevice>& mesh_device, const m2::NodeCoord& node, uint32_t address, uint32_t num_words) {
+    std::vector<uint32_t> zeros(num_words, 0);
+    ::tt::tt_metal::detail::WriteToDeviceL1(device(mesh_device), node, address, zeros);
+}
+
+TEST_F(CommandListTest, UpdatesRuntimeAndCommonRuntimeArrayArgumentsTransactionally) {
+    // Size the RTA array to exceed one DRAM-aligned patch window so it spans at least two windows on every
+    // architecture (32-byte alignment on Wormhole, 64-byte on Blackhole/Quasar), plus 4 CRTA words.
+    const uint32_t rta_size = hal::get_dram_alignment() / sizeof(uint32_t) + 2;
+    constexpr uint32_t kCrtaSize = 4;
+    const uint32_t total_words = rta_size + kCrtaSize;
+    std::vector<uint32_t> rta_initial(rta_size);
+    std::iota(rta_initial.begin(), rta_initial.end(), 10u);
+    const std::vector<uint32_t> crta_initial = {100, 101, 102, 103};
+    std::vector<uint32_t> rta_patched(rta_size);
+    std::iota(rta_patched.begin(), rta_patched.end(), 10u + rta_size);
+    const std::vector<uint32_t> crta_patched = {200, 201, 202, 203};
+
+    distributed::MeshWorkload workload(*mesh_device_, make_l1_array_write_spec("patch_arrays", rta_size, kCrtaSize));
+    auto& program = workload.get_programs().begin()->second;
+    m2::ProgramRunArgs run_args;
+    run_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"unused_scalar", 0}},
+        .runtime_array_arg_values = {{"rta_values", {{kNode, rta_initial}}}},
+        .common_runtime_array_arg_values = {{"crta_values", crta_initial}},
+    }};
+    program.set_program_run_args(run_args);
+
+    const CmdListRuntimeArrayArgName rta_param{"rta_arr"};
+    const CmdListCommonRuntimeArrayArgName crta_param{"crta_arr"};
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(
+        cq,
+        workload,
+        CmdListParameters{
+            .runtime_array_parameters =
+                {{rta_param,
+                  std::vector<CmdListRuntimeArgInfo>{{
+                      .program = std::cref(program),
+                      .kernel_name = m2::KernelSpecName{kKernelName},
+                      .arg_name = "rta_values",
+                      .nodes = {kNode},
+                  }}}},
+            .common_runtime_array_parameters =
+                {{crta_param,
+                  std::vector<CmdListCommonRuntimeArgInfo>{{
+                      .program = std::cref(program),
+                      .kernel_name = m2::KernelSpecName{kKernelName},
+                      .arg_name = "crta_values",
+                  }}}},
+        });
+    auto command_list = builder.build(cq);
+
+    auto concat = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+        std::vector<uint32_t> out = a;
+        out.insert(out.end(), b.begin(), b.end());
+        return out;
+    };
+
+    // Initial replay writes the recorded arrays.
+    zero_l1_words(mesh_device_, kNode, kAddressA, total_words);
+    EnqueueCommandList(cq, command_list, /*blocking=*/true);
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, total_words), concat(rta_initial, crta_initial));
+
+    // Unknown parameter names and wrong lengths are rejected transactionally without modifying recorded values.
+    EXPECT_THAT(
+        [&] {
+            command_list.update_args(CmdListArgPatch{
+                .runtime_array_args = {{CmdListRuntimeArrayArgName{"unknown"}, rta_patched}},
+            });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Unknown command-list runtime-array parameter")));
+    EXPECT_THAT(
+        [&] {
+            command_list.update_args(CmdListArgPatch{
+                .common_runtime_array_args = {{CmdListCommonRuntimeArrayArgName{"unknown"}, crta_patched}},
+            });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Unknown command-list common-runtime-array parameter")));
+    EXPECT_THAT(
+        [&] {
+            command_list.update_args(CmdListArgPatch{
+                .runtime_array_args = {{rta_param, {1, 2, 3}}},
+                .common_runtime_array_args = {{crta_param, crta_patched}},
+            });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("expects " + std::to_string(rta_size) + " elements, got 3")));
+    EXPECT_THAT(
+        [&] {
+            command_list.update_args(CmdListArgPatch{
+                .runtime_array_args = {{rta_param, rta_patched}},
+                .common_runtime_array_args = {{crta_param, {1, 2, 3, 4, 5}}},
+            });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("expects 4 elements, got 5")));
+
+    // Rejected patches leave the recorded values untouched.
+    zero_l1_words(mesh_device_, kNode, kAddressA, total_words);
+    EnqueueCommandList(cq, command_list, /*blocking=*/true);
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, total_words), concat(rta_initial, crta_initial));
+
+    // A valid patch replaces both arrays whole for subsequent replays.
+    command_list.update_args(CmdListArgPatch{
+        .runtime_array_args = {{rta_param, rta_patched}},
+        .common_runtime_array_args = {{crta_param, crta_patched}},
+    });
+    zero_l1_words(mesh_device_, kNode, kAddressA, total_words);
+    EnqueueCommandList(cq, command_list, /*blocking=*/true);
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, total_words), concat(rta_patched, crta_patched));
+}
+
+TEST_F(CommandListTest, UpdatesArrayParametersAcrossMultipleNodesAndWorkloads) {
+    // First workload runs on three nodes; rta_param targets two of them (leaving the third unchanged).
+    // Second workload runs on kNode writing to kAddressB; crta_param targets both workloads across two add() calls.
+    constexpr uint32_t kRtaSize = 3;
+    constexpr uint32_t kCrtaSize = 2;
+    constexpr uint32_t kTotalWords = kRtaSize + kCrtaSize;
+    const m2::NodeCoord node1{1, 0};
+    const m2::NodeCoord node2{2, 0};
+    const std::vector<uint32_t> rta_initial = {1, 2, 3};
+    const std::vector<uint32_t> crta_initial = {10, 20};
+    const std::vector<uint32_t> rta_patched = {7, 8, 9};
+    const std::vector<uint32_t> crta_patched = {70, 80};
+
+    distributed::MeshWorkload multi_node(
+        *mesh_device_, make_l1_array_write_spec("multi_node_arrays", kRtaSize, kCrtaSize, m2::NodeRange(kNode, node2)));
+    auto& multi_program = multi_node.get_programs().begin()->second;
+    auto multi_rtas = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}});
+    m2::AddRuntimeArgsForNode(multi_rtas, node1, {{"address", kAddressA}});
+    m2::AddRuntimeArgsForNode(multi_rtas, node2, {{"address", kAddressA}});
+    m2::ProgramRunArgs multi_args;
+    multi_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = multi_rtas,
+        .common_runtime_arg_values = {{"unused_scalar", 0}},
+        .runtime_array_arg_values =
+            {{"rta_values", {{kNode, rta_initial}, {node1, rta_initial}, {node2, rta_initial}}}},
+        .common_runtime_array_arg_values = {{"crta_values", crta_initial}},
+    }};
+    multi_program.set_program_run_args(multi_args);
+
+    distributed::MeshWorkload single_node(
+        *mesh_device_, make_l1_array_write_spec("single_node_arrays", kRtaSize, kCrtaSize));
+    auto& single_program = single_node.get_programs().begin()->second;
+    m2::ProgramRunArgs single_args;
+    single_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressB}}),
+        .common_runtime_arg_values = {{"unused_scalar", 0}},
+        .runtime_array_arg_values = {{"rta_values", {{kNode, rta_initial}}}},
+        .common_runtime_array_arg_values = {{"crta_values", crta_initial}},
+    }};
+    single_program.set_program_run_args(single_args);
+
+    const CmdListRuntimeArrayArgName rta_param{"rta_arr"};
+    const CmdListCommonRuntimeArrayArgName crta_param{"crta_arr"};
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(
+        cq,
+        multi_node,
+        CmdListParameters{
+            .runtime_array_parameters =
+                {{rta_param,
+                  std::vector<CmdListRuntimeArgInfo>{{
+                      .program = std::cref(multi_program),
+                      .kernel_name = m2::KernelSpecName{kKernelName},
+                      .arg_name = "rta_values",
+                      .nodes = {kNode, node1},
+                  }}}},
+            .common_runtime_array_parameters =
+                {{crta_param,
+                  std::vector<CmdListCommonRuntimeArgInfo>{{
+                      .program = std::cref(multi_program),
+                      .kernel_name = m2::KernelSpecName{kKernelName},
+                      .arg_name = "crta_values",
+                  }}}},
+        });
+    builder.add(
+        cq,
+        single_node,
+        CmdListParameters{
+            .common_runtime_array_parameters =
+                {{crta_param,
+                  std::vector<CmdListCommonRuntimeArgInfo>{{
+                      .program = std::cref(single_program),
+                      .kernel_name = m2::KernelSpecName{kKernelName},
+                      .arg_name = "crta_values",
+                  }}}},
+        });
+    auto command_list = builder.build(cq);
+
+    command_list.update_args(CmdListArgPatch{
+        .runtime_array_args = {{rta_param, rta_patched}},
+        .common_runtime_array_args = {{crta_param, crta_patched}},
+    });
+
+    for (const auto& node : {kNode, node1, node2}) {
+        zero_l1_words(mesh_device_, node, kAddressA, kTotalWords);
+    }
+    zero_l1_words(mesh_device_, kNode, kAddressB, kTotalWords);
+    EnqueueCommandList(cq, command_list, /*blocking=*/true);
+
+    const std::vector<uint32_t> patched_both = {7, 8, 9, 70, 80};
+    const std::vector<uint32_t> initial_rta_patched_crta = {1, 2, 3, 70, 80};
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, kTotalWords), patched_both);
+    EXPECT_EQ(read_l1_words(mesh_device_, node1, kAddressA, kTotalWords), patched_both);
+    EXPECT_EQ(read_l1_words(mesh_device_, node2, kAddressA, kTotalWords), initial_rta_patched_crta);
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressB, kTotalWords), initial_rta_patched_crta);
+}
+
 TEST_F(CommandListTest, OrdersNonBlockingPatchesWithReplays) {
     // Each iteration retargets the write to its own L1 slot and value without waiting. A replay that fetched its
     // commands before the preceding patch landed would leave its slot unwritten.
@@ -1312,6 +1565,57 @@ TEST_F(CommandListMultiDeviceTest, RejectsParameterUnderPerDeviceRunArg) {
     EnqueueCommandList(cq, command_list, /*blocking=*/true);
     for (const auto& coord : all_devices) {
         EXPECT_EQ(read_l1(mesh_device_, coord, kAddressA), kValueB) << "Device coordinate: " << coord;
+    }
+}
+
+TEST_F(CommandListMultiDeviceTest, RejectsArrayParameterUnderPerDeviceRunArg) {
+    constexpr uint32_t kRtaSize = 2;
+    constexpr uint32_t kCrtaSize = 2;
+    distributed::MeshWorkload workload(
+        *mesh_device_, make_l1_array_write_spec("per_device_array_overlap", kRtaSize, kCrtaSize));
+    const MeshCoordinateRange all_devices(mesh_device_->shape());
+    auto& program = workload.get_programs().at(all_devices);
+    m2::ProgramRunArgs run_args;
+    run_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"unused_scalar", 0}},
+        .runtime_array_arg_values = {{"rta_values", {{kNode, {1, 2}}}}},
+        .common_runtime_array_arg_values = {{"crta_values", {10, 20}}},
+    }};
+    program.set_program_run_args(run_args);
+
+    m2::ProgramRunArgs per_device_args;
+    per_device_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_array_arg_values = {{"rta_values", {{kNode, {3, 4}}}}},
+        .common_runtime_array_arg_values = {{"crta_values", {30, 40}}},
+    }};
+    workload.update_program_run_args_for_device(all_devices, *std::next(all_devices.begin()), per_device_args);
+
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    {
+        CmdListParameters parameters;
+        parameters.common_runtime_array_parameters[CmdListCommonRuntimeArrayArgName{"crta_arr"}] = {
+            {.program = std::cref(program), .kernel_name = m2::KernelSpecName{kKernelName}, .arg_name = "crta_values"}};
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload, parameters);
+        EXPECT_THAT(
+            [&] { (void)builder.build(cq); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("overlaps a per-device runtime argument")));
+    }
+    {
+        CmdListParameters parameters;
+        parameters.runtime_array_parameters[CmdListRuntimeArrayArgName{"rta_arr"}] = {
+            {.program = std::cref(program),
+             .kernel_name = m2::KernelSpecName{kKernelName},
+             .arg_name = "rta_values",
+             .nodes = {kNode}}};
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload, parameters);
+        EXPECT_THAT(
+            [&] { (void)builder.build(cq); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("overlaps a per-device runtime argument")));
     }
 }
 
@@ -1877,6 +2181,230 @@ TEST_F(CommandListTest, RejectsUnresolvableParametersWithoutChangingTheRecording
     EXPECT_THAT(
         [&] { (void)builder.build(cq); },
         ThrowsMessage<std::runtime_error>(HasSubstr("Cannot build an empty CommandList")));
+}
+
+TEST_F(CommandListTest, RejectsInvalidArrayParametersWithoutChangingTheRecording) {
+    distributed::MeshWorkload workload(*mesh_device_, make_l1_array_write_spec("bad_array_params", 3, 2));
+    auto& program = workload.get_programs().begin()->second;
+    m2::ProgramRunArgs run_args;
+    run_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"unused_scalar", 0}},
+        .runtime_array_arg_values = {{"rta_values", {{kNode, {1, 2, 3}}}}},
+        .common_runtime_array_arg_values = {{"crta_values", {10, 20}}},
+    }};
+    program.set_program_run_args(run_args);
+
+    const CmdListRuntimeArrayArgName rta_param{"rta_arr"};
+    const CmdListCommonRuntimeArrayArgName crta_param{"crta_arr"};
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    CommandListBuilder builder(*mesh_device_);
+    auto expect_add_throws = [&](const CmdListParameters& parameters, const std::string& message) {
+        EXPECT_THAT(
+            [&] { builder.add(cq, workload, parameters); }, ThrowsMessage<std::runtime_error>(HasSubstr(message)));
+    };
+
+    // Undeclared array arguments.
+    expect_add_throws(
+        {.runtime_array_parameters =
+             {{rta_param,
+               std::vector<CmdListRuntimeArgInfo>{
+                   {.program = std::cref(program),
+                    .kernel_name = m2::KernelSpecName{kKernelName},
+                    .arg_name = "missing",
+                    .nodes = {kNode}}}}}},
+        "Runtime array argument 'missing' is not declared");
+    expect_add_throws(
+        {.common_runtime_array_parameters =
+             {{crta_param,
+               std::vector<CmdListCommonRuntimeArgInfo>{
+                   {.program = std::cref(program),
+                    .kernel_name = m2::KernelSpecName{kKernelName},
+                    .arg_name = "missing"}}}}},
+        "Common runtime array argument 'missing' is not declared");
+
+    // Scalar arguments passed to array parameter tables, and array arguments passed to scalar tables.
+    expect_add_throws(
+        {.runtime_array_parameters =
+             {{rta_param,
+               std::vector<CmdListRuntimeArgInfo>{
+                   {.program = std::cref(program),
+                    .kernel_name = m2::KernelSpecName{kKernelName},
+                    .arg_name = "address",
+                    .nodes = {kNode}}}}}},
+        "is a scalar argument; register it in runtime_parameters");
+    expect_add_throws(
+        {.common_runtime_array_parameters =
+             {{crta_param,
+               std::vector<CmdListCommonRuntimeArgInfo>{
+                   {.program = std::cref(program),
+                    .kernel_name = m2::KernelSpecName{kKernelName},
+                    .arg_name = "unused_scalar"}}}}},
+        "is a scalar argument; register it in common_runtime_parameters");
+    expect_add_throws(
+        {.runtime_parameters =
+             {{CmdListRuntimeArgName{"scalar_rta"},
+               std::vector<CmdListRuntimeArgInfo>{
+                   {.program = std::cref(program),
+                    .kernel_name = m2::KernelSpecName{kKernelName},
+                    .arg_name = "rta_values",
+                    .nodes = {kNode}}}}}},
+        "is an array argument; register it in runtime_array_parameters");
+    expect_add_throws(
+        {.common_runtime_parameters =
+             {{CmdListCommonRuntimeArgName{"scalar_crta"},
+               std::vector<CmdListCommonRuntimeArgInfo>{
+                   {.program = std::cref(program),
+                    .kernel_name = m2::KernelSpecName{kKernelName},
+                    .arg_name = "crta_values"}}}}},
+        "is an array argument; register it in common_runtime_array_parameters");
+
+    // Empty nodes list for a runtime array parameter.
+    expect_add_throws(
+        {.runtime_array_parameters =
+             {{rta_param,
+               std::vector<CmdListRuntimeArgInfo>{
+                   {.program = std::cref(program),
+                    .kernel_name = m2::KernelSpecName{kKernelName},
+                    .arg_name = "rta_values",
+                    .nodes = {}}}}}},
+        "must name at least one node");
+
+    // Binding arrays of different lengths to the same parameter name within a single add() call is rejected.
+    auto multi_array_kernel = MakeMinimalGen1DMKernel(kKernelName, DataMovementProcessor::RISCV_0);
+    multi_array_kernel.source = KernelSpec::SourceCode{R"(
+#include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
+void kernel_main() {}
+)"};
+    multi_array_kernel.runtime_arg_schema = {
+        .runtime_array_args = {{.name = "rta_a", .size = 3}, {.name = "rta_b", .size = 4}},
+        .common_runtime_array_args = {{.name = "crta_a", .size = 2}, {.name = "crta_b", .size = 3}},
+    };
+    distributed::MeshWorkload multi_array_workload(
+        *mesh_device_,
+        m2::ProgramSpec{
+            .name = "intra_add_array_mismatch",
+            .kernels = {multi_array_kernel},
+            .work_units = {MakeMinimalWorkUnit("main", kNode, {kKernelName})},
+        });
+    auto& multi_array_program = multi_array_workload.get_programs().begin()->second;
+    m2::ProgramRunArgs multi_array_args;
+    multi_array_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_array_arg_values = {{"rta_a", {{kNode, {1, 2, 3}}}}, {"rta_b", {{kNode, {1, 2, 3, 4}}}}},
+        .common_runtime_array_arg_values = {{"crta_a", {10, 20}}, {"crta_b", {10, 20, 30}}},
+    }};
+    multi_array_program.set_program_run_args(multi_array_args);
+
+    EXPECT_THAT(
+        [&] {
+            builder.add(
+                cq,
+                multi_array_workload,
+                CmdListParameters{
+                    .runtime_array_parameters =
+                        {{rta_param,
+                          std::vector<CmdListRuntimeArgInfo>{
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "rta_a",
+                               .nodes = {kNode}},
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "rta_b",
+                               .nodes = {kNode}}}}},
+                });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("targets arrays of different lengths (3 and 4)")));
+    EXPECT_THAT(
+        [&] {
+            builder.add(
+                cq,
+                multi_array_workload,
+                CmdListParameters{
+                    .common_runtime_array_parameters =
+                        {{crta_param,
+                          std::vector<CmdListCommonRuntimeArgInfo>{
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "crta_a"},
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "crta_b"}}}},
+                });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("targets arrays of different lengths (2 and 3)")));
+
+    // None of the failed calls staged the workload.
+    EXPECT_THAT(
+        [&] { (void)builder.build(cq); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Cannot build an empty CommandList")));
+
+    // Binding arrays of different lengths to the same parameter name across add() calls is rejected.
+    builder.add(
+        cq,
+        workload,
+        CmdListParameters{
+            .runtime_array_parameters =
+                {{rta_param,
+                  std::vector<CmdListRuntimeArgInfo>{
+                      {.program = std::cref(program),
+                       .kernel_name = m2::KernelSpecName{kKernelName},
+                       .arg_name = "rta_values",
+                       .nodes = {kNode}}}}},
+            .common_runtime_array_parameters =
+                {{crta_param,
+                  std::vector<CmdListCommonRuntimeArgInfo>{
+                      {.program = std::cref(program),
+                       .kernel_name = m2::KernelSpecName{kKernelName},
+                       .arg_name = "crta_values"}}}},
+        });
+
+    distributed::MeshWorkload different_sizes(*mesh_device_, make_l1_array_write_spec("different_array_sizes", 4, 3));
+    auto& different_program = different_sizes.get_programs().begin()->second;
+    m2::ProgramRunArgs different_args;
+    different_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressB}}),
+        .common_runtime_arg_values = {{"unused_scalar", 0}},
+        .runtime_array_arg_values = {{"rta_values", {{kNode, {1, 2, 3, 4}}}}},
+        .common_runtime_array_arg_values = {{"crta_values", {10, 20, 30}}},
+    }};
+    different_program.set_program_run_args(different_args);
+
+    EXPECT_THAT(
+        [&] {
+            builder.add(
+                cq,
+                different_sizes,
+                CmdListParameters{
+                    .runtime_array_parameters =
+                        {{rta_param,
+                          std::vector<CmdListRuntimeArgInfo>{
+                              {.program = std::cref(different_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "rta_values",
+                               .nodes = {kNode}}}}},
+                });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("targets arrays of different lengths (3 and 4)")));
+    EXPECT_THAT(
+        [&] {
+            builder.add(
+                cq,
+                different_sizes,
+                CmdListParameters{
+                    .common_runtime_array_parameters =
+                        {{crta_param,
+                          std::vector<CmdListCommonRuntimeArgInfo>{
+                              {.program = std::cref(different_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "crta_values"}}}},
+                });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("targets arrays of different lengths (2 and 3)")));
 }
 
 TEST_F(CommandListTest, PatchesTensorParameterOfProgramWithArenaAllocatedDFB) {

@@ -133,6 +133,16 @@ struct CapturedCommonRuntimePatch {
     CapturedArgLocation location;
 };
 
+struct CapturedRuntimeArrayPatch {
+    CmdListRuntimeArrayArgName name;
+    CapturedArgLocation location;
+};
+
+struct CapturedCommonRuntimeArrayPatch {
+    CmdListCommonRuntimeArrayArgName name;
+    CapturedArgLocation location;
+};
+
 struct CapturedTensorPatch {
     CmdListTensorArgName name;
     CapturedArgLocation location;
@@ -188,6 +198,8 @@ struct CapturedProgram {
     std::shared_ptr<const PerDeviceRuntimeArgs> per_device_runtime_args;
     std::vector<CapturedRuntimePatch> runtime_patches;
     std::vector<CapturedCommonRuntimePatch> common_runtime_patches;
+    std::vector<CapturedRuntimeArrayPatch> runtime_array_patches;
+    std::vector<CapturedCommonRuntimeArrayPatch> common_runtime_array_patches;
     std::vector<CapturedTensorPatch> tensor_patches;
     std::vector<CapturedPrefetcherPipePatch> prefetcher_pipe_patches;
 };
@@ -221,6 +233,8 @@ struct PrefetcherPipePatchTarget {
 struct CommandListParameterRegistry {
     std::unordered_map<CmdListRuntimeArgName, std::vector<PatchTarget>> runtime_targets;
     std::unordered_map<CmdListCommonRuntimeArgName, std::vector<PatchTarget>> common_runtime_targets;
+    std::unordered_map<CmdListRuntimeArrayArgName, std::vector<PatchTarget>> runtime_array_targets;
+    std::unordered_map<CmdListCommonRuntimeArrayArgName, std::vector<PatchTarget>> common_runtime_array_targets;
     std::unordered_map<CmdListTensorArgName, std::vector<TensorPatchTarget>> tensor_targets;
     std::vector<MeshCoordinateRange> device_ranges;
     // windows[range_index][offset] holds the current contents of one window of that range's command stream.
@@ -323,6 +337,18 @@ size_t record_patch_targets(
             ++num_recorded;
         }
     }
+    for (const auto& patch : program.runtime_array_patches) {
+        if (auto target = locate(patch.location)) {
+            registry.runtime_array_targets[patch.name].push_back(*target);
+            ++num_recorded;
+        }
+    }
+    for (const auto& patch : program.common_runtime_array_patches) {
+        if (auto target = locate(patch.location)) {
+            registry.common_runtime_array_targets[patch.name].push_back(*target);
+            ++num_recorded;
+        }
+    }
     for (const auto& patch : program.tensor_patches) {
         if (auto target = locate(patch.location)) {
             registry.tensor_targets[patch.name].push_back({.target = *target, .binding = patch.binding});
@@ -363,6 +389,12 @@ void capture_patch_windows(
         std::ranges::for_each(targets, capture);
     }
     for (const auto& [_, targets] : registry.common_runtime_targets) {
+        std::ranges::for_each(targets, capture);
+    }
+    for (const auto& [_, targets] : registry.runtime_array_targets) {
+        std::ranges::for_each(targets, capture);
+    }
+    for (const auto& [_, targets] : registry.common_runtime_array_targets) {
         std::ranges::for_each(targets, capture);
     }
     for (const auto& [_, targets] : registry.tensor_targets) {
@@ -585,16 +617,20 @@ public:
 private:
     struct OfflineDispatchState;
 
-    // Appends the location of each parameter to the runtime_patches, common_runtime_patches, tensor_patches, or
-    // prefetcher_pipe_patches of the CapturedProgram in staged_node that it belongs to. Appends a snapshot of each
-    // PrefetcherPipe parameter to new_pipe_bindings; patches index the snapshots as if appended to
-    // prefetcher_pipe_bindings. Maps each of those parameters to its index in new_pipe_bindings.
+    // Appends the location of each parameter to the runtime_patches, common_runtime_patches, runtime_array_patches,
+    // common_runtime_array_patches, tensor_patches, or prefetcher_pipe_patches of the CapturedProgram in staged_node
+    // that it belongs to. Appends a snapshot of each PrefetcherPipe parameter to new_pipe_bindings; patches index the
+    // snapshots as if appended to prefetcher_pipe_bindings. Maps each of those parameters to its index in
+    // new_pipe_bindings. Records the declared length of each array parameter in new_runtime_array_sizes /
+    // new_common_runtime_array_sizes and rejects mismatches against earlier targets.
     using ListedPipeParameters = std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t>;
     void resolve_parameters(
         StagedCommandListNode& staged_node,
         const CmdListParameters& parameters,
         std::vector<PrefetcherPipeBindingSnapshot>& new_pipe_bindings,
-        ListedPipeParameters& listed_pipe_parameters) const;
+        ListedPipeParameters& listed_pipe_parameters,
+        std::unordered_map<CmdListRuntimeArrayArgName, uint32_t>& new_runtime_array_sizes,
+        std::unordered_map<CmdListCommonRuntimeArrayArgName, uint32_t>& new_common_runtime_array_sizes) const;
     static std::vector<MeshCoordinateRange> compute_device_ranges(
         const std::vector<StagedCommandListNode>& staged_nodes, const MeshCoordinateRange& local_mesh_range);
     // One entry per staged node: the program it runs on range, or nullptr if it has none there.
@@ -623,6 +659,9 @@ private:
     // program or a dummy GO signal, so these are the same for the whole mesh.
     DispatchArray<std::optional<TraceWorkerDescriptor>> worker_descriptors;
     std::vector<std::shared_ptr<MeshBuffer>> retained_binary_buffers;
+    // Declared lengths of array parameters added so far, to reject mismatches across add() calls.
+    std::unordered_map<CmdListRuntimeArrayArgName, uint32_t> runtime_array_sizes;
+    std::unordered_map<CmdListCommonRuntimeArrayArgName, uint32_t> common_runtime_array_sizes;
     // Become CommandListParameterRegistry::tensor_regions and tensor_region_slots at build().
     std::vector<BoundTensorFootprint> tensor_regions;
     std::unordered_map<CmdListTensorArgName, std::vector<size_t>> tensor_region_slots;
@@ -825,6 +864,32 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
             stage(target, ttsl::Span<const uint32_t>(&word, 1));
         }
     }
+    std::vector<uint32_t> array_words;
+    auto stage_array = [&](const auto& targets_map, const auto& args_map, const char* kind) {
+        for (const auto& [name, value] : args_map) {
+            const auto it = targets_map.find(name);
+            TT_FATAL(it != targets_map.end(), "Unknown command-list {} parameter '{}'", kind, *name);
+            for (const auto& target : it->second) {
+                TT_FATAL(
+                    value.size() == target.num_words,
+                    "Command-list {} parameter '{}' expects {} elements, got {}",
+                    kind,
+                    *name,
+                    target.num_words,
+                    value.size());
+            }
+            array_words.clear();
+            array_words.reserve(value.size());
+            for (size_t i = 0; i < value.size(); ++i) {
+                array_words.push_back(value[i].to_uint32());
+            }
+            for (const auto& target : it->second) {
+                stage(target, array_words);
+            }
+        }
+    };
+    stage_array(registry.runtime_array_targets, patch.runtime_array_args, "runtime-array");
+    stage_array(registry.common_runtime_array_targets, patch.common_runtime_array_args, "common-runtime-array");
     std::vector<uint32_t> tensor_words;
     std::vector<std::pair<size_t, detail::BoundTensorFootprint>> staged_regions;
     for (const auto& [name, argument] : patch.tensor_args) {
@@ -1230,6 +1295,7 @@ CommandListData CommandListBuilderImpl::serialize_range(
             "Failed to locate every per-device runtime argument in the serialized command stream");
         TT_FATAL(
             num_recorded == captured.runtime_patches.size() + captured.common_runtime_patches.size() +
+                                captured.runtime_array_patches.size() + captured.common_runtime_array_patches.size() +
                                 captured.tensor_patches.size() + captured.prefetcher_pipe_patches.size(),
             "Failed to locate every command list parameter in the serialized command stream");
 
@@ -1257,6 +1323,12 @@ CommandListData CommandListBuilderImpl::serialize_range(
             std::ranges::for_each(targets, check);
         }
         for (const auto& [_, targets] : registry.common_runtime_targets) {
+            std::ranges::for_each(targets, check);
+        }
+        for (const auto& [_, targets] : registry.runtime_array_targets) {
+            std::ranges::for_each(targets, check);
+        }
+        for (const auto& [_, targets] : registry.common_runtime_array_targets) {
             std::ranges::for_each(targets, check);
         }
         for (const auto& [_, targets] : registry.tensor_targets) {
@@ -1361,7 +1433,9 @@ void CommandListBuilderImpl::resolve_parameters(
     StagedCommandListNode& staged_node,
     const CmdListParameters& parameters,
     std::vector<PrefetcherPipeBindingSnapshot>& new_pipe_bindings,
-    ListedPipeParameters& listed_pipe_parameters) const {
+    ListedPipeParameters& listed_pipe_parameters,
+    std::unordered_map<CmdListRuntimeArrayArgName, uint32_t>& new_runtime_array_sizes,
+    std::unordered_map<CmdListCommonRuntimeArrayArgName, uint32_t>& new_common_runtime_array_sizes) const {
     auto find_captured_program = [&](const Program& program) -> CapturedProgram& {
         for (auto& captured : staged_node.programs) {
             if (captured.trace_node.program.get() == &program.impl()) {
@@ -1378,6 +1452,25 @@ void CommandListBuilderImpl::resolve_parameters(
         TT_FATAL(schema != nullptr, "Kernel '{}' has no runtime argument schema", kernel_name);
         return schema;
     };
+    auto check_array_size = [](const auto& existing, auto& pending, const auto& name, uint32_t size, const char* kind) {
+        if (const auto it = existing.find(name); it != existing.end()) {
+            TT_FATAL(
+                it->second == size,
+                "Command list {} parameter '{}' targets arrays of different lengths ({} and {})",
+                kind,
+                *name,
+                it->second,
+                size);
+        }
+        auto [it, inserted] = pending.try_emplace(name, size);
+        TT_FATAL(
+            inserted || it->second == size,
+            "Command list {} parameter '{}' targets arrays of different lengths ({} and {})",
+            kind,
+            *name,
+            it->second,
+            size);
+    };
 
     for (const auto& [name, infos] : parameters.runtime_parameters) {
         for (const auto& info : infos) {
@@ -1386,8 +1479,7 @@ void CommandListBuilderImpl::resolve_parameters(
             const auto* schema = rta_schema_of(captured, info.kernel_name);
             TT_FATAL(
                 !schema->runtime_array_arg_slots.contains(info.arg_name),
-                "Runtime argument '{}' of kernel '{}' is an array argument, which command list parameters do not "
-                "support yet",
+                "Runtime argument '{}' of kernel '{}' is an array argument; register it in runtime_array_parameters",
                 info.arg_name,
                 info.kernel_name);
             const auto slot = schema->runtime_arg_name_to_slot.find(info.arg_name);
@@ -1412,8 +1504,8 @@ void CommandListBuilderImpl::resolve_parameters(
             const auto* schema = rta_schema_of(captured, info.kernel_name);
             TT_FATAL(
                 !schema->common_runtime_array_arg_slots.contains(info.arg_name),
-                "Common runtime argument '{}' of kernel '{}' is an array argument, which command list parameters do "
-                "not support yet",
+                "Common runtime argument '{}' of kernel '{}' is an array argument; register it in "
+                "common_runtime_array_parameters",
                 info.arg_name,
                 info.kernel_name);
             const auto slot = schema->common_runtime_arg_name_to_slot.find(info.arg_name);
@@ -1426,6 +1518,64 @@ void CommandListBuilderImpl::resolve_parameters(
             for (const auto& location : resolve_arg_locations(
                      kernel->common_runtime_args_data(), slot->second, 1, command_sequence_of(captured))) {
                 captured.common_runtime_patches.push_back({.name = name, .location = location});
+            }
+        }
+    }
+
+    for (const auto& [name, infos] : parameters.runtime_array_parameters) {
+        for (const auto& info : infos) {
+            TT_FATAL(
+                !info.nodes.empty(), "Command list runtime array parameter '{}' must name at least one node", *name);
+            auto& captured = find_captured_program(info.program.get());
+            const auto* schema = rta_schema_of(captured, info.kernel_name);
+            TT_FATAL(
+                !schema->runtime_arg_name_to_slot.contains(info.arg_name),
+                "Runtime argument '{}' of kernel '{}' is a scalar argument; register it in runtime_parameters",
+                info.arg_name,
+                info.kernel_name);
+            const auto slot = schema->runtime_array_arg_slots.find(info.arg_name);
+            TT_FATAL(
+                slot != schema->runtime_array_arg_slots.end(),
+                "Runtime array argument '{}' is not declared by kernel '{}'",
+                info.arg_name,
+                info.kernel_name);
+            const auto first_slot = static_cast<uint32_t>(slot->second.first_slot);
+            const auto num_words = static_cast<uint32_t>(slot->second.size);
+            check_array_size(runtime_array_sizes, new_runtime_array_sizes, name, num_words, "runtime array");
+            auto kernel = captured.trace_node.program->get_kernel_by_spec_name(*info.kernel_name);
+            for (const auto& node : info.nodes) {
+                for (const auto& location : resolve_arg_locations(
+                         kernel->runtime_args_data(node), first_slot, num_words, command_sequence_of(captured))) {
+                    captured.runtime_array_patches.push_back({.name = name, .location = location});
+                }
+            }
+        }
+    }
+
+    for (const auto& [name, infos] : parameters.common_runtime_array_parameters) {
+        for (const auto& info : infos) {
+            auto& captured = find_captured_program(info.program.get());
+            const auto* schema = rta_schema_of(captured, info.kernel_name);
+            TT_FATAL(
+                !schema->common_runtime_arg_name_to_slot.contains(info.arg_name),
+                "Common runtime argument '{}' of kernel '{}' is a scalar argument; register it in "
+                "common_runtime_parameters",
+                info.arg_name,
+                info.kernel_name);
+            const auto slot = schema->common_runtime_array_arg_slots.find(info.arg_name);
+            TT_FATAL(
+                slot != schema->common_runtime_array_arg_slots.end(),
+                "Common runtime array argument '{}' is not declared by kernel '{}'",
+                info.arg_name,
+                info.kernel_name);
+            const auto first_slot = static_cast<uint32_t>(slot->second.first_slot);
+            const auto num_words = static_cast<uint32_t>(slot->second.size);
+            check_array_size(
+                common_runtime_array_sizes, new_common_runtime_array_sizes, name, num_words, "common runtime array");
+            auto kernel = captured.trace_node.program->get_kernel_by_spec_name(*info.kernel_name);
+            for (const auto& location : resolve_arg_locations(
+                     kernel->common_runtime_args_data(), first_slot, num_words, command_sequence_of(captured))) {
+                captured.common_runtime_array_patches.push_back({.name = name, .location = location});
             }
         }
     }
@@ -1541,7 +1691,15 @@ void CommandListBuilderImpl::add(
     }
     std::vector<PrefetcherPipeBindingSnapshot> new_pipe_bindings;
     ListedPipeParameters listed_pipe_parameters;
-    resolve_parameters(staged_node, parameters, new_pipe_bindings, listed_pipe_parameters);
+    std::unordered_map<CmdListRuntimeArrayArgName, uint32_t> new_runtime_array_sizes;
+    std::unordered_map<CmdListCommonRuntimeArrayArgName, uint32_t> new_common_runtime_array_sizes;
+    resolve_parameters(
+        staged_node,
+        parameters,
+        new_pipe_bindings,
+        listed_pipe_parameters,
+        new_runtime_array_sizes,
+        new_common_runtime_array_sizes);
     std::vector<PrefetcherPipeEnd> new_pipe_ends;
     for (auto& [device_range, program] : workload.get_programs()) {
         const auto& program_impl = program.impl();
@@ -1607,6 +1765,12 @@ void CommandListBuilderImpl::add(
         prefetcher_pipe_binding_slots[binding.name].push_back(prefetcher_pipe_bindings.size());
         prefetcher_pipe_bindings.push_back(std::move(binding));
     }
+    for (const auto& [name, size] : new_runtime_array_sizes) {
+        runtime_array_sizes.try_emplace(name, size);
+    }
+    for (const auto& [name, size] : new_common_runtime_array_sizes) {
+        common_runtime_array_sizes.try_emplace(name, size);
+    }
     prefetcher_pipe_ends.insert(
         prefetcher_pipe_ends.end(),
         std::make_move_iterator(new_pipe_ends.begin()),
@@ -1654,6 +1818,8 @@ void CommandListBuilderImpl::clear() {
     staged_nodes.clear();
     worker_descriptors = {};
     retained_binary_buffers.clear();
+    runtime_array_sizes.clear();
+    common_runtime_array_sizes.clear();
     tensor_regions.clear();
     tensor_region_slots.clear();
     prefetcher_pipe_bindings.clear();
