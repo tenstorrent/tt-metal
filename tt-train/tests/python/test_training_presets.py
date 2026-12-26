@@ -38,11 +38,13 @@ PRESET = {
     "preset": {
         "name": "test/two-devices-lora",
         "model": "org/model",
-        "device_type": "P150",
         "method": "lora",
-        "limits": {"max_sequence_length": 256, "max_tokens_per_device": 1024},
     },
-    "device": {"mesh_shape": [1, 2], "enable_ddp": True},
+    "device": {"type": "P150", "mesh_shape": [1, 2], "enable_ddp": True},
+    "limits": {
+        "general": {"max_sequence_length": 256},
+        "model": {"lora": {"max_rank": 8, "target_modules": ["q_proj", "v_proj"]}},
+    },
     "components": {
         "model": {"runner_type": "memory_efficient"},
         "optimizer": {"master_dtype": "float32"},
@@ -96,23 +98,28 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
     assert llama_8b <= names
     for preset in presets():
         length = preset.limits.max_sequence_length
-        mesh = plan_mesh(read_device({"training_config": {}, "device_config": dict(preset.device)}))
-        limit_batch = (preset.limits.max_tokens_per_device // length) * mesh.dp_size
+        mesh = plan_mesh(read_device({"training_config": {}, "device_config": dict(preset.device_config)}))
         optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in preset.optimizer_config}
         job = _job(
             preset.model_id,
             lora=preset.method == "lora",
             length=length,
-            batch_size=limit_batch,
+            batch_size=mesh.dp_size,
             optimizer=optimizer,
         )
         settings = read_config(apply_preset(preset, job))
-        assert list(settings.device.mesh_shape) == list(preset.device["mesh_shape"]), preset.name
+        assert list(settings.device.mesh_shape) == list(preset.device_config["mesh_shape"]), preset.name
         assert settings.model.runner_type == preset.runner_type, preset.name
         plan_mesh(settings.device).check_batch(settings.data.batch_size, "training_config.batch_size")
-        too_big = _job(preset.model_id, lora=preset.method == "lora", length=length, batch_size=limit_batch + 1)
-        with expect_error(ValueError, "tokens a device: past"):
-            apply_preset(preset, too_big)
+        too_long = _job(
+            preset.model_id,
+            lora=preset.method == "lora",
+            length=length + 32,
+            batch_size=mesh.dp_size,
+            optimizer=optimizer,
+        )
+        with expect_error(ValueError, "max_sequence_length"):
+            apply_preset(preset, too_long)
 
 
 def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_error):
@@ -173,11 +180,34 @@ def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_
             _job(length=512),
             "transformer_config.max_sequence_length 512 is past the preset 'test/two-devices-lora''s 256",
         ),
-        (_job(batch_size=32), "is 2048 tokens a device: past the preset 'test/two-devices-lora''s 1024"),
-        # ceil(9 / 2) * 256 = 5 * 256 = 1280 > 1024 tests non-divisible ceil behavior.
-        (_job(length=256, batch_size=9), "is 1280 tokens a device: past the preset 'test/two-devices-lora''s 1024"),
+        (
+            {
+                **_job(),
+                "training_config": {
+                    **_job()["training_config"],
+                    "sft_config": {
+                        "data": {"provider": "sst2"},
+                        "lora": {"r": 16, "alpha": 32, "target_modules": ["q_proj"]},
+                    },
+                },
+            },
+            r"lora\.r 16 is past the preset 'test/two-devices-lora''s limits\.model\.lora\.max_rank \(8\)",
+        ),
+        (
+            {
+                **_job(),
+                "training_config": {
+                    **_job()["training_config"],
+                    "sft_config": {
+                        "data": {"provider": "sst2"},
+                        "lora": {"r": 4, "alpha": 8, "target_modules": ["q_proj", "k_proj"]},
+                    },
+                },
+            },
+            r"lora\.target_modules \['k_proj'\] are not in the preset 'test/two-devices-lora''s limits\.model\.lora\.target_modules",
+        ),
     ],
-    ids=["mesh", "runner", "precision", "model", "method", "sequence length", "tokens a device", "ceil tokens"],
+    ids=["mesh", "runner", "precision", "model", "method", "sequence length", "lora rank", "lora target"],
 )
 def test_a_job_the_preset_was_not_run_at_is_refused(registry, job, message, expect_error):
     register_preset(PRESET)
@@ -271,7 +301,16 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
 @pytest.mark.parametrize(
     "change,message",
     [
-        (lambda p: p["preset"].pop("limits"), "preset.limits: Field required"),
+        (lambda p: p.pop("limits"), "needs a limits block"),
+        (
+            lambda p: p["limits"]["general"].pop("max_sequence_length"),
+            "limits.general.max_sequence_length: Field required",
+        ),
+        (lambda p: p["limits"]["general"].update(max_tokens_per_device=1024), "max_tokens_per_device: Extra inputs"),
+        (lambda p: p["limits"]["model"].update(lora={}), "must set 'max_rank' and/or 'target_modules'"),
+        (lambda p: p["preset"].update(method="full"), "limits.model.lora is only valid for method 'lora'"),
+        (lambda p: p["device"].pop("type"), "device.type must be a non-empty string"),
+        (lambda p: p["device"].update(type="  "), "device.type must be a non-empty string"),
         (lambda p: p["preset"].update(method="qlora"), "preset.method: Input should be 'lora' or 'full'"),
         (
             lambda p: p["preset"].update(model="org/unregistered-model"),
@@ -348,6 +387,12 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
     ],
     ids=[
         "no limits",
+        "no max_sequence_length",
+        "removed max_tokens_per_device",
+        "empty lora limits",
+        "lora limits on full method",
+        "missing device.type",
+        "blank device.type",
         "method",
         "unregistered model",
         "hf_config on preset",
@@ -384,7 +429,7 @@ def test_a_preset_can_pin_model_provider_options_and_embedding_placement(registr
     and reduce_dtype under components.model, preserving job-level model fields like revision and refusing clashes."""
     preset_dict = yaml.safe_load(yaml.safe_dump(PRESET))
     preset_dict["preset"]["name"] = "test/plugin-provider-lora"
-    preset_dict["device"] = {"mesh_shape": [1, 2], "enable_tp": True}
+    preset_dict["device"] = {"type": "p150", "mesh_shape": [1, 2], "enable_tp": True}
     preset_dict["components"] = {
         "model": {
             "provider": "my_bringup_provider",
@@ -515,6 +560,7 @@ def test_a_preset_can_pin_optimizer_and_loss(registry, expect_error):
     # is refused before merging.
     full_opt_preset = yaml.safe_load(yaml.safe_dump(PRESET))
     full_opt_preset["preset"].update(name="test/full-opt-full", method="full")
+    full_opt_preset["limits"].pop("model", None)
     full_opt_preset["components"]["optimizer"] = {"type": "AdamW", "options": {"lr": 1e-4}}
     p_full_opt = register_preset(full_opt_preset)
     job_no_opt = _job(lora=False)
@@ -604,7 +650,8 @@ def test_a_name_is_registered_once_malformed_yaml_and_atomic_builtin_load(
     with expect_error(ValueError, "must not contain non-finite float"):
         register_trainable_model({"id": "org/nan-hf", "hf_config": {"a": float("nan")}})
     spaced = yaml.safe_load(yaml.safe_dump(PRESET))
-    spaced["preset"].update(name="  test/spaced  ", model="  org/spaced  ", device_type="  P300  ")
+    spaced["preset"].update(name="  test/spaced  ", model="  org/spaced  ")
+    spaced["device"]["type"] = "  P300  "
     sp_preset = register_preset(spaced)
     assert sp_preset.name == "test/spaced" and sp_preset.model_id == "org/spaced" and sp_preset.device_type == "p300"
     assert sp_preset.covers("org/spaced") and find_presets("org/spaced", " P300 ", "lora") == [sp_preset]
@@ -687,19 +734,9 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     base_job = _job("org/guarded", length=64, batch_size=4)
     with_nulls = {**base_job, "device_config": None, "transformer_config": None}
     merged = apply_preset(preset, with_nulls)
-    assert merged["device_config"] == PRESET["device"]
+    assert merged["device_config"] == {"mesh_shape": [1, 2], "enable_ddp": True}
+    assert "type" not in merged["device_config"]
     assert merged["transformer_config"]["runner_type"] == "memory_efficient"
-
-    # batch_size=None falls back to DEFAULT_BATCH_SIZE (64): ceil(64/2)*64 = 2048 > 1024 is refused.
-    none_batch = _job("org/guarded", length=64, batch_size=None)
-    with expect_error(ValueError, "batch_size 64 over 2 data-parallel device"):
-        apply_preset(preset, none_batch)
-
-    # validation_batch_size exceeding max_tokens_per_device is refused.
-    big_val = _job("org/guarded", length=256, batch_size=2)
-    big_val["training_config"]["validation_batch_size"] = 10  # ceil(10/2)*256 = 1280 > 1024
-    with expect_error(ValueError, "validation_batch_size"):
-        apply_preset(preset, big_val)
 
     # training_config.model_config clashes with preset transformer_config.
     with_model_cfg = _job("org/guarded", length=64, batch_size=2)
@@ -718,29 +755,23 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     (int_bool_dir / "config.json").write_text(json.dumps({"model_type": "llama", "tie_word_embeddings": 0}))
     assert not preset.covers(str(int_bool_dir))
 
-    # Strict schema checks: bool in Limits, max_tokens_per_device < max_sequence_length, blank name, FSDP+LoRA.
+    # Strict schema checks: bool in Limits, non-multiple-of-32 max_sequence_length, blank name, FSDP+LoRA.
     for bad_preset, pat in [
         (
             {
                 **PRESET,
-                "preset": {
-                    **PRESET["preset"],
-                    "name": "test/bad1",
-                    "limits": {"max_sequence_length": 256, "max_tokens_per_device": True},
-                },
+                "preset": {**PRESET["preset"], "name": "test/bad1"},
+                "limits": {"general": {"max_sequence_length": True}},
             },
-            "max_tokens_per_device",
+            "max_sequence_length",
         ),
         (
             {
                 **PRESET,
-                "preset": {
-                    **PRESET["preset"],
-                    "name": "test/bad2",
-                    "limits": {"max_sequence_length": 256, "max_tokens_per_device": 128},
-                },
+                "preset": {**PRESET["preset"], "name": "test/bad2"},
+                "limits": {"general": {"max_sequence_length": 48}},
             },
-            "must be at least max_sequence_length",
+            "multiple of 32",
         ),
         (
             {**PRESET, "preset": {**PRESET["preset"], "name": "   "}},
@@ -750,7 +781,7 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
             {
                 **PRESET,
                 "preset": {**PRESET["preset"], "name": "test/bad_fsdp"},
-                "device": {"mesh_shape": [1, 2], "enable_fsdp": True},
+                "device": {"type": "p300x2", "mesh_shape": [1, 2], "enable_fsdp": True},
             },
             "LoRA under FSDP",
         ),
@@ -771,7 +802,8 @@ def test_the_command_line_runs_a_job_over_a_plugins_preset(registry, tmp_path, m
     hf_llama(model_dir, tied=False)
     preset = yaml.safe_load(yaml.safe_dump(PRESET))
     preset["preset"].update(name=f"test/{uuid.uuid4().hex[:8]}", model=str(model_dir), method="full")
-    preset["device"] = {"mesh_shape": [1, 1]}
+    preset["limits"].pop("model", None)
+    preset["device"] = {"type": "p150", "mesh_shape": [1, 1]}
     (tmp_path / "preset.yaml").write_text(yaml.safe_dump(preset))
     name = f"bringup_{uuid.uuid4().hex[:8]}"
     (tmp_path / f"{name}.py").write_text(

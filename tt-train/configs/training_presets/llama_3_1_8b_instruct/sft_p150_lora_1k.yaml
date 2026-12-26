@@ -1,16 +1,16 @@
-# A training preset (ttml.jobs.presets): the device, components, and the limits it was run at.
+# A training preset (ttml.jobs.presets): the device, limits, and components it was verified at.
 # A job lays its data, hyperparameters and run over it: python -m ttml.jobs --preset llama-3.1-8b-instruct/sft-p150-lora-1k job.yaml
 preset:
   name: llama-3.1-8b-instruct/sft-p150-lora-1k
   model: meta-llama/Llama-3.1-8B-Instruct
   strategy: sft
-  device_type: p150
   method: lora
-  limits:
-    max_sequence_length: 1024
-    max_tokens_per_device: 2048
 device:
+  type: p150
   mesh_shape: [1, 1]
+limits:
+  general:
+    max_sequence_length: 1024
 components:
   model:
     runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass

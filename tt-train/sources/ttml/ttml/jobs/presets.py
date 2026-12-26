@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Trainable models and training presets: what models are offered as trainable, how each trains on a kind of hardware
-with a strategy and method, and the limits it was verified at.
+with a strategy and method, and the limits verified during bring-up.
 
 Each trainable model is registered separately (under ``tt-train/configs/training_models/`` or via
 ``register_trainable_model``), once per model id, with its optional ``hf_config`` covering local copies and exported
@@ -16,27 +16,29 @@ fine-tunes:
         hidden_size: 4096
         ...
 
-Each preset binds one registered trainable model to a strategy, device type, method, tested limits, device mesh, and
-optional component configuration — decoupled from ``train.py``'s ``training_config`` / ``transformer_config`` layout:
+Each preset binds one registered trainable model to its ``device`` (``type`` plus mesh/parallelism), bring-up
+``limits`` (partitioned into ``general``, ``model``, ``optimizer``, ``loss``), and optional ``components`` — decoupled
+from ``train.py``'s ``training_config`` / ``transformer_config`` layout:
 
     preset:
       name: llama-3.1-8b-instruct/sft-p150-lora-1k
       model: meta-llama/Llama-3.1-8B-Instruct
       strategy: sft
-      device_type: p150
       method: lora
-      limits:
-        max_sequence_length: 1024
-        max_tokens_per_device: 2048
     device:
+      type: p150
       mesh_shape: [1, 1]
+    limits:
+      general:
+        max_sequence_length: 1024
     components:
       model:
         runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass
 
-Under ``components``, the general trainer uses ``model``, ``loss``, and ``optimizer`` (each built-in or external). Each
-component owns its own validator and applier so future specialized trainers (``components.trainer``) can reuse the exact
-same contract for whichever components remain composable (e.g. ``optimizer`` when only forward and loss are fused).
+Under ``components``, the general trainer uses ``model``, ``loss``, and ``optimizer`` (each registered independently in
+ttml, built-in or external). Each component owns its own validator and applier so future specialized trainers
+(``components.trainer``) can reuse the exact same contract for whichever components remain composable (e.g.
+``optimizer`` when only forward and loss are fused).
 """
 
 from __future__ import annotations
@@ -59,7 +61,7 @@ from ._block import Block, NonEmptyStr, StrictInt, read_block
 logger = logging.getLogger(__name__)
 
 # Top-level blocks a preset YAML may contain alongside `preset`.
-PRESET_BLOCKS = ("device", "components")
+PRESET_BLOCKS = ("device", "limits", "components")
 
 # Component keys allowed by the built-in `sft` preset strategy.
 _SFT_COMPONENTS = ("model", "optimizer", "loss")
@@ -179,12 +181,10 @@ class TrainableModel:
             if extra := sorted(set(raw) - {"model"}):
                 raise ValueError(f"{source}: a trainable model file sets 'model' only; unexpected {extra}")
             body = raw["model"]
-            path = "model"
         else:
             body = raw
-            path = "model"
         try:
-            header = read_block(TrainableModelHeader, body, path)
+            header = read_block(TrainableModelHeader, body, "model")
         except ValueError as error:
             raise ValueError(f"{source}: {error}") from None
         if header.hf_config is not None:
@@ -200,41 +200,68 @@ class TrainableModel:
         )
 
 
-# ── Presets ──
+# ── Presets & limits ──
 
 
-class Limits(Block):
-    """The largest job a preset was run at: its sequence length, and its tokens per data-parallel device a step
-    (``training_config.batch_size`` over those devices, times the sequence length)."""
+class GeneralLimits(Block):
+    """Run-wide bring-up bounds checked against every job using the preset."""
 
     max_sequence_length: StrictInt = Field(gt=0, multiple_of=32)
-    max_tokens_per_device: StrictInt = Field(gt=0)
+
+
+class LoraLimits(Block):
+    """Model LoRA bring-up bounds checked against ``sft_config.lora``."""
+
+    max_rank: Optional[StrictInt] = Field(default=None, gt=0)
+    target_modules: Optional[list[NonEmptyStr]] = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
-    def _tokens_fit_one_sequence(self) -> "Limits":
-        if self.max_tokens_per_device < self.max_sequence_length:
-            raise ValueError(
-                f"max_tokens_per_device ({self.max_tokens_per_device}) must be at least "
-                f"max_sequence_length ({self.max_sequence_length})"
-            )
+    def _at_least_one_bound(self) -> "LoraLimits":
+        if self.max_rank is None and self.target_modules is None:
+            raise ValueError("limits.model.lora must set 'max_rank' and/or 'target_modules'")
         return self
 
 
+class ModelLimits(Block):
+    """Model-scoped bring-up bounds (e.g. LoRA rank and allowed projection targets)."""
+
+    lora: Optional[LoraLimits] = None
+
+
+class OptimizerLimits(Block):
+    """Optimizer-scoped bring-up bounds (extensible for future optimizer constraints)."""
+
+
+class LossLimits(Block):
+    """Loss-scoped bring-up bounds (extensible for future loss constraints)."""
+
+
+class Limits(Block):
+    """Bring-up bounds verified for a preset, partitioned by scope: ``general``, ``model``, ``optimizer``, ``loss``."""
+
+    general: GeneralLimits
+    model: Optional[ModelLimits] = None
+    optimizer: Optional[OptimizerLimits] = None
+    loss: Optional[LossLimits] = None
+
+    @property
+    def max_sequence_length(self) -> int:
+        return self.general.max_sequence_length
+
+
 class PresetHeader(Block):
-    """A preset's ``preset`` block."""
+    """A preset's ``preset`` identity block."""
 
     name: NonEmptyStr
     model: NonEmptyStr
     strategy: NonEmptyStr = "sft"
-    device_type: NonEmptyStr
     method: Literal["lora", "full"]
-    limits: Limits
     description: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class Preset:
-    """A registered preset: one trainable model, its strategy/device/method/limits, mesh, and pinned components."""
+    """A registered preset: one trainable model, its strategy/method, hardware device, bring-up limits, and components."""
 
     name: str
     trainable_model: TrainableModel
@@ -256,6 +283,11 @@ class Preset:
     def hf_config(self) -> Optional[Mapping[str, Any]]:
         """The ``hf_config`` from this preset's registered trainable model, or None."""
         return self.trainable_model.hf_config
+
+    @property
+    def device_config(self) -> Mapping[str, Any]:
+        """The ``device_config`` fields (``device`` minus ``type``) forwarded to ``ttml.jobs``."""
+        return _freeze({k: v for k, v in self.device.items() if k != "type"})
 
     @property
     def model_component(self) -> Mapping[str, Any]:
@@ -363,7 +395,7 @@ class Preset:
         from .config import read_device
 
         if not isinstance(raw, Mapping) or "preset" not in raw:
-            raise ValueError(f"{source}: a preset needs a preset block (name, model, device_type, method, limits)")
+            raise ValueError(f"{source}: a preset needs preset, device, and limits blocks")
         try:
             header = read_block(PresetHeader, raw["preset"], "preset")
         except ValueError as error:
@@ -383,12 +415,23 @@ class Preset:
             raise ValueError(f"{source}: a preset sets {list(PRESET_BLOCKS)} only; {extra_blocks} are the job's")
 
         raw_device = raw.get("device")
-        if raw_device is None:
-            device_block: dict[str, Any] = {}
-        elif isinstance(raw_device, Mapping):
-            device_block = dict(raw_device)
-        else:
-            raise ValueError(f"{source}: device must be a mapping")
+        if not isinstance(raw_device, Mapping):
+            raise ValueError(f"{source}: device must be a mapping with 'type'")
+        raw_device_type = raw_device.get("type")
+        if not isinstance(raw_device_type, str) or not raw_device_type.strip():
+            raise ValueError(f"{source}: device.type must be a non-empty string")
+        device_type = raw_device_type.strip().lower()
+        device_cfg_fields = {k: v for k, v in raw_device.items() if k != "type"}
+        device_block = {"type": device_type, **device_cfg_fields}
+
+        if "limits" not in raw:
+            raise ValueError(f"{source}: a preset needs a limits block (limits.general.max_sequence_length)")
+        try:
+            limits = read_block(Limits, raw["limits"], "limits")
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from None
+        if header.method == "full" and limits.model is not None and limits.model.lora is not None:
+            raise ValueError(f"{source}: limits.model.lora is only valid for method 'lora', not 'full'")
 
         raw_components = raw.get("components")
         if raw_components is None:
@@ -398,9 +441,9 @@ class Preset:
         else:
             raise ValueError(f"{source}: components must be a mapping")
 
-        probe = {"training_config": {}}
-        if device_block:
-            probe["device_config"] = dict(device_block)
+        probe: dict[str, Any] = {"training_config": {}}
+        if device_cfg_fields:
+            probe["device_config"] = dict(device_cfg_fields)
         try:
             device = read_device(probe)
         except (TypeError, ValueError, RuntimeError) as error:
@@ -414,9 +457,9 @@ class Preset:
         return cls(
             name=header.name.strip(),
             trainable_model=trainable,
-            device_type=header.device_type.strip().lower(),
+            device_type=device_type,
             method=header.method,
-            limits=header.limits,
+            limits=limits,
             device=_freeze(device_block),
             components=_freeze(components_block),
             source=source,
@@ -855,11 +898,41 @@ def _strategy_rules(strategy: str, source: str) -> _StrategyPresetRules:
     return rules
 
 
+def _check_model_limits(preset: Preset, config: Mapping[str, Any], *, strategy_key: str) -> None:
+    """Check ``limits.model`` bounds (currently LoRA rank and allowed projection targets) against *config*."""
+    model_limits = preset.limits.model
+    if model_limits is None or model_limits.lora is None:
+        return
+    lora_limits = model_limits.lora
+    name = f"the preset {preset.name!r}"
+    training = config.get("training_config") or {}
+    strat_block = training.get(strategy_key) or {}
+    raw_lora = strat_block.get("lora")
+    if not isinstance(raw_lora, Mapping):
+        return
+    if lora_limits.max_rank is not None:
+        rank = raw_lora.get("r")
+        if isinstance(rank, int) and not isinstance(rank, bool) and rank > lora_limits.max_rank:
+            raise ValueError(
+                f"training_config.{strategy_key}.lora.r {rank} is past {name}'s limits.model.lora.max_rank "
+                f"({lora_limits.max_rank})"
+            )
+    if lora_limits.target_modules is not None:
+        allowed = set(lora_limits.target_modules)
+        targets = raw_lora.get("target_modules")
+        if isinstance(targets, (list, tuple)):
+            disallowed = sorted(t for t in targets if t not in allowed)
+            if disallowed:
+                raise ValueError(
+                    f"training_config.{strategy_key}.lora.target_modules {disallowed} are not in {name}'s "
+                    f"limits.model.lora.target_modules ({list(lora_limits.target_modules)})"
+                )
+
+
 def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     """The config of *job* laid over *preset* (a ``Preset`` or a registered name), checked with no device: the job
-    may not set what the preset sets, and its model, method and size must be ones the preset was run at."""
-    from .config import DEFAULT_BATCH_SIZE, _get_or, _whole, read_device, read_transformer
-    from .device import plan_mesh
+    may not set what the preset sets, and its model, method and bounds must stay within the preset's limits."""
+    from .config import read_transformer
     from .strategies import strategy_config_keys
 
     if not isinstance(job, Mapping):
@@ -886,15 +959,16 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
                 f"job needs a mapping at training_config.{rules.config_key}"
             )
 
-    # 1. Apply device topology.
-    if preset.device:
+    # 1. Apply device topology (device minus `type`).
+    device_cfg = preset.device_config
+    if device_cfg:
         raw_device = config.get("device_config")
         if raw_device is None:
-            config["device_config"] = _thaw(preset.device)
+            config["device_config"] = _thaw(device_cfg)
         elif isinstance(raw_device, Mapping):
             if raw_device:
                 raise ValueError(f"the preset {preset.name!r} sets device_config {sorted(raw_device)}: the job may not")
-            config["device_config"] = _thaw(preset.device)
+            config["device_config"] = _thaw(device_cfg)
         else:
             raise ValueError(f"device_config must be a mapping, got {raw_device!r}")
 
@@ -902,7 +976,7 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     if preset.components:
         rules.apply_components(preset, config)
 
-    # 3. Validate coverage, method, and hardware limits.
+    # 3. Validate coverage, method, and bring-up limits.
     training = config.get("training_config") or {}
     name = f"the preset {preset.name!r}"
     source = training.get("model_source")
@@ -912,25 +986,8 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     if (method := rules.method_of(config)) != preset.method:
         raise ValueError(f"{name} is for {preset.method} training, and the job's is {method}")
     length = read_transformer(config).max_sequence_length
-    limits = preset.limits
-    if length > limits.max_sequence_length:
-        raise ValueError(
-            f"transformer_config.max_sequence_length {length} is past {name}'s {limits.max_sequence_length}"
-        )
-    devices = plan_mesh(read_device(config)).dp_size
-    batch = _whole(_get_or(training, "batch_size", DEFAULT_BATCH_SIZE), "training_config.batch_size", 1)
-    tokens = math.ceil(batch / devices) * length
-    if tokens > limits.max_tokens_per_device:
-        raise ValueError(
-            f"training_config.batch_size {batch} over {devices} data-parallel device(s), times "
-            f"{length} tokens, is {tokens} tokens a device: past {name}'s {limits.max_tokens_per_device}"
-        )
-    if (raw_val_batch := training.get("validation_batch_size")) is not None:
-        val_batch = _whole(raw_val_batch, "training_config.validation_batch_size", 1)
-        val_tokens = math.ceil(val_batch / devices) * length
-        if val_tokens > limits.max_tokens_per_device:
-            raise ValueError(
-                f"training_config.validation_batch_size {val_batch} over {devices} data-parallel device(s), times "
-                f"{length} tokens, is {val_tokens} tokens a device: past {name}'s {limits.max_tokens_per_device}"
-            )
+    max_seq = preset.limits.general.max_sequence_length
+    if length > max_seq:
+        raise ValueError(f"transformer_config.max_sequence_length {length} is past {name}'s {max_seq}")
+    _check_model_limits(preset, config, strategy_key=rules.config_key)
     return config
