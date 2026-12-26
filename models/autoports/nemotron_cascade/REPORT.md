@@ -1,4 +1,4 @@
-Current item — compile all page schedules before measuring their traces | 2026-12-26T23:03:30Z | Next — compare controls and audit the short evals | B1 32768 DRAM 67.00%
+Current item — GPQA-10 and SWE-bench Pro short tasks on c6f141e3fee | 2026-12-26T23:06:42Z | Next — exact combined and HTTP teacher replays | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1621,3 +1621,8 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 * 8b286b3b79d offline measurement check. The physical profile at 24bf08ffbbd returned 1602769920 B per chip at B1 32768 vs 1699537920 with BF16 experts. Malformed dictionary, absent marker, 22-layer list and invalid expert or head sizes rejected. Preserve the actual tile record for all subsequent runs.
 
 * c5f9b28c76b 20261226-230218 17.006 s and c2c26850215 20261226-230235 17.005 s both completed the first full page and stopped before the first replay on 97 active rows. Allocation tracker reported six live program-cache buffers 73/80, 92/99, 111/118. The test compiled marked and plain variants for three additional modes with the first trace already live. Estimate .05 h repair and .07 h device. Precompile both marked and plain for all four modes before any capture and keep all assertions and allocation tracking. These scripts now use the same selected expert defaults as 3c78af28823. No timing retained from the partial runs.
+
+### Five-layer expert trial, short evaluations
+
+* 20261226-230622-c6f141e3fee. Server and harness both c6f141e3fee. GPQA-10 from the frozen list with 131072 cap and 7 concurrent requests, Pro short from the original two pinned tasks, same API and weight settings as in 20261226-223628. Estimate .45–.70 h total. No selection by short scores.
+* 9aa1e408a00 20261226-225913 confirmed fixed-peak attention over the full 16K prefix, 1220722688 KV bytes and model logits exact. 34 joined tails including 255/511/1023 beyond 16K produced 22282240 identical logits, all five full-cache checks passed, also snapshot restore, packed prompts and sampling. One 16K pair 2.0292→2.0358 s. Enable ae77756d18c for the extended context run, based on exactness and the measured single-layer improvements at 131072 and 1048576.
