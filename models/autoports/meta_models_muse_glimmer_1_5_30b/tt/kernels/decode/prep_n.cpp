@@ -74,6 +74,7 @@ void kernel_main() {
         // Q tiles + the bfp8 rows of k (row 8 of P_KV 0-3) and v (row 0 of 4-7)
         cb_wait_front(d::P_Q, 4);
         cb_wait_front(d::P_KV, 8);
+        d::mark(SYNC, 5);
         invalidate_l1_cache();
         const uint32_t out = A_Q + U * 5 * d::T16, kv = get_read_ptr(d::P_KV), rec = out + 4 * d::T16;
         noc_async_read(get_noc_addr(get_read_ptr(d::P_Q)), out, 4 * d::T16);

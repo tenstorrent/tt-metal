@@ -2,6 +2,7 @@
 the goldens' K, V up to its position and garbage after. args: rows halves(1 attention, 3 whole layer) short|long layers..."""
 import sys, torch, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import kv as KV, layout as L
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.decode import Decode
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_decode_ffn import ROOT, golden, check
@@ -44,6 +45,13 @@ if __name__ == "__main__":
             m = dec.marks()[0].double() / 1350; t0 = m[:, 0, 0].min()
             for r, nm, idx in ((0, "brisc", (0, 1)), (1, "ncrisc", (11, 12, 13, 14, 15, 16, 17, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)), (2, "trisc", (0, 11, 12, 13, 14, 1, 2, 3, 4, 5, 6))):
                 print(f"FFN marks {nm} max us " + " ".join(f"{i}:{(m[:, r, i].max() - t0).item():.1f}" for i in idx), flush=True)
+            # prep and SDPA cores, NCRISC marks: per core kind the earliest and latest
+            raw = D.read_sharded(dec.sync, dec.cores).to(torch.int64)[0, :, 0, 1024 : 1024 + 192] & 0xFFFFFFFF
+            st0 = raw[[dec.cores.index(c) for c in dec.st]][:, 0].min()
+            for nm, cs, names in (("prep n", D.PREP[:rows], {64: "pos", 65: "qkvg in", 69: "Q ready", 66: "Q sent", 67: "sums in", 68: "row out"}),
+                                  ("sdpa n", dec.sd, {64: "first Q", 65: "last Q", 66: "last sum out", 67: "leader in", 68: "leader out"})):
+                q = (raw[[dec.cores.index(c) for c in cs]] - st0).double() / 1350
+                print(f"FFN {nm}: " + ", ".join(f"{t} {q[:, i].min():.1f}-{q[:, i].max():.1f}" for i, t in names.items()), flush=True)
     finally:
         close_mesh(mesh)
     print("FFN", "PASS" if ok else "FAIL")

@@ -44,6 +44,7 @@ void kernel_main() {
     for (uint32_t l = 0; l < LAYERS; ++l) {
         ++n;
         uint32_t q = 0, o = 0, li = me, lo = me;  // next user to: get its query, send its sum, reduce, send the reduction
+        bool marked = false;
         bool given = false;  // user q's query is with the compute kernel, its tail block is not
         auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), d::logical(P, u)); };
         auto any = [&](uint32_t u) {
@@ -71,6 +72,11 @@ void kernel_main() {
                         }
                         token(d::T_Q);
                         given = true;
+                        if (!marked) {
+                            d::mark(SYNC, 0);
+                            marked = true;
+                        }
+                        d::mark(SYNC, 1);
                     }
                 } else if (!tail) {
                     seq += nb;
@@ -123,6 +129,7 @@ void kernel_main() {
                     noc_async_writes_flushed();
                     cb_pop_front(d::R_OUT, 5);
                     ++o;
+                    d::mark(SYNC, 2);
                 }
             }
             if (li < NV) {
@@ -134,6 +141,7 @@ void kernel_main() {
                 if (all) {
                     if (any(li)) {
                         token(d::T_R1);
+                        d::mark(SYNC, 3);
                     }
                     li += 8;
                 }
@@ -150,6 +158,7 @@ void kernel_main() {
                     noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, SYNC + 16 * (d::F_R2 + grp)), 4);
                     noc_async_writes_flushed();
                     cb_pop_front(d::R1_OUT, 5);
+                    d::mark(SYNC, 4);
                     lo += 8;
                 }
             }
