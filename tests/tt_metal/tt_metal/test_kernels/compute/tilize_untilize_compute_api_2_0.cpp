@@ -85,6 +85,7 @@ void kernel_main() {
             false /*narrow_row*/,
             TILE_C_DIM /*row_num_datums*/,
             false /*dense*/,
+            true /*configure_remap*/,
             relu,
             relu_threshold>(out.template back<Out>());
         if constexpr (at_once) {

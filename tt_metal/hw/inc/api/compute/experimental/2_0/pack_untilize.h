@@ -225,6 +225,7 @@ ALWI void pack_untilize_src_to_dest_block(
  * | Template   | narrow_row    | Whether the provided input is narrow              | bool       | true/false                | False                 |
  * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1; <= 16 if narrow_row | False                 |
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
+ * | Template   | configure_remap | (Re)configure the Blackhole Dest remap (as legacy; false skips it when an earlier init already did) | bool | true/false | False (default true) |
  * | Template   | relu          | Packer ReLU, as pack_init                         | Relu       | None, Zero, MinThreshold, MaxThreshold | False (default None) |
  * | Template   | relu_threshold| Threshold of the threshold modes, as pack_init    | uint32_t   | 0 unless a threshold mode | False (default 0)     |
  * | Function   | out           | Output operand (row-major destination; format+geometry) | LLKOperand |                     | True                  |
@@ -237,6 +238,7 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false,
+    bool configure_remap = true,
     Relu relu = Relu::None,
     std::uint32_t relu_threshold = 0,
     DataFormat OutFormat,
@@ -247,7 +249,9 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_init: full_ct_dim must be a positive multiple of block_ct_dim.");
-    MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
+    if constexpr (configure_remap) {
+        MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
+    }
     PACK((llk_pack_untilize_init<
           LLKOperand<OutFormat, OutShape>::descriptor,
           DST_ACCUM_MODE,
